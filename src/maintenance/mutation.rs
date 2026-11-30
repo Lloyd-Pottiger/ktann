@@ -61,7 +61,7 @@ use crate::search::rabitq::RaBitQ7;
 use crate::storage::backend::{Backend, WriteTxn};
 use crate::storage::keys::TreeKey;
 use crate::storage::values::{
-    IndexManifest, LeafEntry, OpaquePayload, PartitionHeader, RecordLocation, VectorRecord,
+    IndexManifest, LeafEntry, OpaquePayload, PartitionHeader, RecordLocation, VectorRecord, source,
 };
 use crate::storage::{WriteLogicalTxn, membership};
 
@@ -570,17 +570,7 @@ struct PreparedRecord {
 impl PreparedRecord {
     /// Derives one validated caller Record's persistent projection.
     fn new(manifest: &IndexManifest, kernel: &VectorKernel, record: &Record) -> Result<Self> {
-        let config = manifest.config();
-        let mut tree_values = Vec::with_capacity(config.tree_key_fields().len());
-        for field_id in config.tree_key_fields() {
-            let value = record
-                .fields()
-                .get(usize::from(field_id.0))
-                .ok_or_else(Error::invalid_argument)?;
-            tree_values.push(value.clone());
-        }
-        let (types, type_count) = manifest.tree_key_types();
-        let tree_key = TreeKey::encode(&types[..type_count], &tree_values)?;
+        let tree_key = source::project_tree_key(manifest, record.fields())?;
         let routing = kernel.preprocess(record.vector())?;
         let rabitq7 = RaBitQ7::quantize(&routing)?;
         Ok(Self {

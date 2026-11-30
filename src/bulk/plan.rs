@@ -10,16 +10,15 @@ use xxhash_rust::xxh3::{xxh3_64, xxh3_128_with_seed};
 
 use crate::api::{Error, ErrorKind, MAX_RECORD_ID_BYTES, Result};
 use crate::maintenance::routing::kernel_for;
-use crate::refinement::mean;
+use crate::refinement::{add_to_sum, finish_mean, mean};
 use crate::search::numeric::VectorKernel;
-use crate::storage::keys::{MAX_TREE_KEY_BYTES, TreeKey};
+use crate::storage::keys::TreeKey;
 use crate::storage::values::{IndexManifest, source};
 
 use super::files::corrupt;
 use super::input::InputSnapshot;
 use super::sharded::{
-    ScratchCursor, ScratchQuota, push_f32s, push_sized, read_checksummed_bytes,
-    write_checksummed_bytes,
+    ScratchCursor, ScratchQuota, ScratchWriter, read_checksummed_bytes, write_checksummed_bytes,
 };
 
 pub(super) const SAMPLE_SEED: u64 = 0x6b74_616e_6e62_756c;
@@ -478,33 +477,27 @@ impl ShardPlan {
         quota: &ScratchQuota,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<u64> {
-        let id_bounds_len = u32::try_from(self.id_bounds.len())
-            .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-        let heavy_len = u32::try_from(self.heavy_trees.len())
-            .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-        let mut buf = Vec::new();
-        buf.extend_from_slice(PLAN_MAGIC);
-        buf.extend_from_slice(&(self.target_shard_rows as u64).to_be_bytes());
-        buf.extend_from_slice(&self.light_shard_start.to_be_bytes());
-        buf.extend_from_slice(&self.light_shard_count.to_be_bytes());
-        buf.extend_from_slice(&self.total_shards.to_be_bytes());
-        buf.extend_from_slice(&id_bounds_len.to_be_bytes());
+        let mut w = ScratchWriter::new();
+        w.raw(PLAN_MAGIC);
+        w.u64(self.target_shard_rows as u64);
+        w.u32(self.light_shard_start);
+        w.u32(self.light_shard_count);
+        w.u32(self.total_shards);
+        w.len_u32(self.id_bounds.len())?;
         for bound in &self.id_bounds {
-            push_sized(&mut buf, bound)?;
+            w.sized(bound)?;
         }
-        buf.extend_from_slice(&heavy_len.to_be_bytes());
+        w.len_u32(self.heavy_trees.len())?;
         for heavy in &self.heavy_trees {
-            let centers_len = u32::try_from(heavy.centers.len())
-                .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-            push_sized(&mut buf, heavy.tree_key.as_bytes())?;
-            buf.extend_from_slice(&heavy.shard_start.to_be_bytes());
-            buf.extend_from_slice(&heavy.shard_count.to_be_bytes());
-            buf.extend_from_slice(&centers_len.to_be_bytes());
+            w.sized(heavy.tree_key.as_bytes())?;
+            w.u32(heavy.shard_start);
+            w.u32(heavy.shard_count);
+            w.len_u32(heavy.centers.len())?;
             for center in &heavy.centers {
-                push_f32s(&mut buf, center)?;
+                w.f32s(center)?;
             }
         }
-        write_checksummed_bytes(path, &buf, quota, check)
+        write_checksummed_bytes(path, &w.into_bytes(), quota, check)
     }
 
     /// Loads and validates a persisted plan from `workspace/{token}/plan-e{epoch}.bin`.
@@ -516,11 +509,8 @@ impl ShardPlan {
     ) -> Result<Self> {
         check()?;
         let raw_file = read_checksummed_bytes(path)?;
-        let file_len = raw_file.len() as u64;
         let mut r = ScratchCursor::new(&raw_file);
-        if r.take(8)? != PLAN_MAGIC {
-            return Err(corrupt());
-        }
+        r.expect_magic(PLAN_MAGIC)?;
         let target_shard_rows = usize::try_from(r.u64()?).map_err(|_| corrupt())?;
         if target_shard_rows == 0 {
             return Err(corrupt());
@@ -566,7 +556,7 @@ impl ShardPlan {
 
         for _ in 0..heavy_len {
             check()?;
-            let tree_key = TreeKey::from_encoded(tree_types, r.bytes(MAX_TREE_KEY_BYTES)?)?;
+            let tree_key = r.tree_key(tree_types)?;
             if let Some(prev) = heavy_trees.last()
                 && prev.tree_key.as_bytes() >= tree_key.as_bytes()
             {
@@ -579,10 +569,10 @@ impl ShardPlan {
             if shard_start != expected_shard_start
                 || shard_count < 2
                 || centers_len != shard_count as usize
-                || (centers_len as u64).saturating_mul(center_bytes as u64) > file_len
             {
                 return Err(corrupt());
             }
+            r.check_min_items(centers_len, center_bytes)?;
             expected_shard_start = expected_shard_start
                 .checked_add(shard_count)
                 .filter(|&end| end <= light_shard_start)
@@ -593,9 +583,7 @@ impl ShardPlan {
                 if c_idx.is_multiple_of(256) {
                     check()?;
                 }
-                let mut vec = vec![0.0_f32; dim];
-                r.f32s_into(&mut vec)?;
-                centers.push(vec.into_boxed_slice());
+                centers.push(r.f32s(dim)?);
             }
             let (super_centers, super_children) = build_super_index(&kernel, &centers, check)?;
             heavy_trees.push(HeavyTreePlan {
@@ -773,22 +761,11 @@ pub(crate) fn train_centers(
         }
     }
     let dim = kernel.dimension();
-    let mut mean = vec![0.0_f64; dim];
-    for (_, vec) in &entries {
-        for (s, v) in mean.iter_mut().zip(vec.iter()) {
-            *s += f64::from(*v);
-        }
-    }
-    let mut mean: Vec<f32> = mean
-        .into_iter()
-        .map(|v| (v / entries.len() as f64) as f32)
-        .collect();
-    if kernel.is_cosine() {
-        mean = match kernel.normalize_centroid(&mean) {
-            Ok(normed) => normed.into_vec(),
-            Err(_) => entries[0].1.to_vec(),
-        };
-    }
+    let center: Box<[f32]> = match mean(kernel, entries.iter().map(|(_, v)| v.as_ref()), 2) {
+        Ok(centroid) => Box::from(centroid.components()),
+        Err(_) if kernel.is_cosine() => entries[0].1.clone(),
+        Err(err) => return Err(err),
+    };
 
     let mut seeds: Vec<Box<[f32]>> = Vec::with_capacity(k);
     let mut min_dists = vec![f64::INFINITY; entries.len()];
@@ -799,7 +776,7 @@ pub(crate) fn train_centers(
         let mut farthest = 0;
         let mut max_d = f64::NEG_INFINITY;
         let prev = if seed_idx == 0 {
-            &mean[..]
+            &center[..]
         } else {
             &seeds[seed_idx - 1][..]
         };
@@ -823,7 +800,7 @@ pub(crate) fn train_centers(
 
     let mut previous = vec![usize::MAX; entries.len()];
     let mut sums = vec![vec![0.0_f64; dim]; k];
-    let mut counts = vec![0_u64; k];
+    let mut counts = vec![0_usize; k];
     for _ in 0..max_iters {
         check()?;
         for sum in &mut sums {
@@ -839,20 +816,15 @@ pub(crate) fn train_centers(
             changed |= previous[i] != label;
             previous[i] = label;
             counts[label] += 1;
-            for (s, v) in sums[label].iter_mut().zip(vec.iter()) {
-                *s += f64::from(*v);
-            }
+            add_to_sum(&mut sums[label], vec);
         }
         if !changed {
             break;
         }
         for (label, sum) in sums.iter().enumerate() {
             if counts[label] != 0 {
-                let m: Vec<f32> = sum
-                    .iter()
-                    .map(|v| (v / counts[label] as f64) as f32)
-                    .collect();
-                seeds[label] = kernel.normalize_centroid(&m)?;
+                let centroid = finish_mean(kernel, sum, counts[label], 2)?;
+                seeds[label] = Box::from(centroid.components());
             }
         }
     }
