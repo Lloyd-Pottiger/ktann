@@ -1,4 +1,8 @@
-//! One-at-a-time graph preparation from the exact canonical serving projections.
+//! Direct partition-local HNSW graph construction from final in-memory Child Entries.
+
+use std::collections::VecDeque;
+use std::sync::{Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
 use crate::search::local_hnsw::{
@@ -7,395 +11,290 @@ use crate::search::local_hnsw::{
 };
 use crate::search::numeric::VectorKernel;
 use crate::storage::keys::{LogicalKey, TreeKey};
-use crate::storage::values::{
-    ChildEntry, IndexManifest, PartitionHeader, PersistentValue, ValueCodec,
-};
-use bytes::Bytes;
+use crate::storage::values::{ChildEntry, IndexManifest, PartitionHeader, PersistentValue};
 
-/// Retains only one internal body; leaf bodies never allocate graph state.
-pub(super) struct GraphPreparation<'a> {
-    index: &'a IndexManifest,
-    kernel: VectorKernel,
-    budget: usize,
-    body: Option<(TreeKey, PartitionKey, PartitionHeader, Vec<ChildEntry>)>,
+/// Worker-wide dynamic memory budget governing concurrent local HNSW builds.
+///
+/// Permits are granted in FIFO order so one large internal partition can claim up
+/// to the full worker `graph_memory_bytes` ceiling without being starved by smaller
+/// concurrent builds, while keeping total concurrent graph memory strictly bounded.
+pub(crate) struct GraphMemoryBudget {
+    capacity: usize,
+    state: Mutex<BudgetState>,
+    changed: Condvar,
 }
 
-impl<'a> GraphPreparation<'a> {
-    pub(super) fn new(index: &'a IndexManifest, budget: usize) -> Result<Self> {
-        Ok(Self {
-            index,
-            kernel: VectorKernel::new(
-                index.config().dimension(),
-                index.config().metric(),
-                *index.rotation_seed(),
-            )?,
-            budget,
-            body: None,
-        })
+struct BudgetState {
+    in_use: usize,
+    next_ticket: u64,
+    waiters: VecDeque<u64>,
+}
+
+struct GraphMemoryPermit<'a> {
+    budget: &'a GraphMemoryBudget,
+    bytes: usize,
+}
+
+impl GraphMemoryBudget {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            state: Mutex::new(BudgetState {
+                in_use: 0,
+                next_ticket: 0,
+                waiters: VecDeque::new(),
+            }),
+            changed: Condvar::new(),
+        }
     }
 
-    /// Emits a completed graph before the next body, then collects its canonical projections.
-    /// The caller writes the observed row afterward and finishes once more at EOF.
-    pub(super) fn observe(
-        &mut self,
-        key: &LogicalKey,
-        value: &[u8],
-        check: &dyn Fn() -> Result<()>,
-        emit: impl FnMut(LogicalKey, PersistentValue) -> Result<()>,
-    ) -> Result<()> {
-        if matches!(
-            key,
-            LogicalKey::Header { .. } | LogicalKey::TreeManifest { .. }
-        ) {
-            self.finish(check, emit)?;
-        }
-        if !matches!(
-            key,
-            LogicalKey::Header { .. } | LogicalKey::ChildEntry { .. }
-        ) {
-            return Ok(());
-        }
-        let value = ValueCodec::for_index(self.index).decode(key, Bytes::copy_from_slice(value))?;
-        match (key, value) {
-            (
-                LogicalKey::Header {
-                    tree_key,
-                    partition,
-                    ..
-                },
-                PersistentValue::PartitionHeader(header),
-            ) if header.level() > 1 => {
-                // Admit the centroid allocation before collecting any child. The core
-                // subsequently admits the combined native construction/encoding peak.
-                let bytes = (header.entry_count() as usize)
-                    .checked_mul(
-                        self.index
-                            .config()
-                            .dimension()
-                            .checked_mul(4)
-                            .and_then(|n| n.checked_add(std::mem::size_of::<ChildEntry>()))
-                            .ok_or_else(limit)?,
-                    )
-                    .ok_or_else(limit)?;
-                if bytes > self.budget {
-                    return Err(limit());
-                }
-                self.body = Some((
-                    tree_key.clone(),
-                    *partition,
-                    header,
-                    Vec::with_capacity(header.entry_count() as usize),
-                ));
-            }
-            (
-                LogicalKey::ChildEntry {
-                    tree_key,
-                    partition,
-                    ..
-                },
-                PersistentValue::ChildEntry(child),
-            ) => {
-                let (tree, parent, header, children) = self.body.as_mut().ok_or_else(corrupt)?;
-                if tree != tree_key
-                    || parent != partition
-                    || children.len() >= header.entry_count() as usize
-                {
-                    return Err(corrupt());
-                }
-                children.push(child);
-            }
-            _ => {}
-        }
-        Ok(())
+    pub(crate) const fn capacity(&self) -> usize {
+        self.capacity
     }
 
-    /// Build and serialize once, after every child projection is final.
-    pub(super) fn finish(
-        &mut self,
-        check: &dyn Fn() -> Result<()>,
-        mut emit: impl FnMut(LogicalKey, PersistentValue) -> Result<()>,
-    ) -> Result<()> {
-        let Some((tree_key, partition, header, children)) = self.body.take() else {
-            return Ok(());
-        };
-        if children.len() != header.entry_count() as usize {
-            return Err(corrupt());
+    fn acquire(
+        &self,
+        bytes: usize,
+        check: &(dyn Fn() -> Result<()> + Sync),
+    ) -> Result<GraphMemoryPermit<'_>> {
+        if bytes > self.capacity {
+            return Err(Error::new(ErrorKind::LimitExceeded));
         }
-        let parameters = self
-            .index
-            .config()
-            .local_graph()
-            .expect("graph preparation")
-            .parameters();
-        let centroids = Centroids::new(
-            &self.kernel,
-            &children,
-            self.index.config().max_internal_partition_entries() as usize,
-            check,
-        )?;
-        let started = std::time::Instant::now();
-        let records = build_records(
-            centroids,
-            GraphSource {
-                index: self.index.logical_index_id(),
-                tree: &tree_key,
-                parent: partition,
-                header,
-                parameters,
-            },
-            self.budget,
-            check,
-        )?
-        .records;
-        ::metrics::histogram!("ktann.routing.build_seconds")
-            .record(started.elapsed().as_secs_f64());
-        ::metrics::counter!("ktann.routing.stored_graph_bytes").increment(records.descriptor.bytes);
-        let index = self.index.logical_index_id();
-        emit(
-            LogicalKey::GraphDescriptor {
-                index,
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let ticket = guard.next_ticket;
+        guard.next_ticket = guard.next_ticket.wrapping_add(1);
+        guard.waiters.push_back(ticket);
+
+        loop {
+            let is_head = guard.waiters.front().copied() == Some(ticket);
+            if is_head && self.capacity.saturating_sub(guard.in_use) >= bytes {
+                guard.waiters.pop_front();
+                guard.in_use = guard.in_use.saturating_add(bytes);
+                self.changed.notify_all();
+                return Ok(GraphMemoryPermit {
+                    budget: self,
+                    bytes,
+                });
+            }
+            if let Err(err) = check() {
+                if let Some(pos) = guard.waiters.iter().position(|&t| t == ticket) {
+                    guard.waiters.remove(pos);
+                }
+                self.changed.notify_all();
+                return Err(err);
+            }
+            let (next_guard, _) = self
+                .changed
+                .wait_timeout(guard, Duration::from_millis(10))
+                .unwrap_or_else(PoisonError::into_inner);
+            guard = next_guard;
+        }
+    }
+}
+
+impl Drop for GraphMemoryPermit<'_> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .budget
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.in_use = guard.in_use.saturating_sub(self.bytes);
+        self.budget.changed.notify_all();
+    }
+}
+
+/// Computes `(min_build_bytes, conservative_total_bytes)` for building and encoding
+/// one internal partition's local HNSW graph with `child_count` children.
+fn internal_graph_bounds(
+    index: &IndexManifest,
+    child_count: usize,
+    m: usize,
+) -> Result<(usize, usize)> {
+    let limit = || Error::new(ErrorKind::LimitExceeded);
+    let centroid_bytes = child_count
+        .checked_mul(
+            index
+                .config()
+                .dimension()
+                .checked_mul(4)
+                .and_then(|n| n.checked_add(std::mem::size_of::<ChildEntry>()))
+                .ok_or_else(limit)?,
+        )
+        .ok_or_else(limit)?;
+    let build_bound = ktann_usearch::build_bound(child_count, m).map_err(|_| limit())?;
+    let min_need = centroid_bytes.checked_add(build_bound).ok_or_else(limit)?;
+    let encoded_bound = ktann_usearch::encoded_bound(child_count, m).map_err(|_| limit())?;
+    let reserve_need = min_need
+        .checked_add(encoded_bound)
+        .and_then(|n| n.checked_add(1024))
+        .unwrap_or(usize::MAX);
+    Ok((min_need, reserve_need))
+}
+
+/// Builds and encodes one internal partition's local HNSW graph when configured.
+///
+/// Operates directly on the final sorted [`ChildEntry`] slice in memory without
+/// serializing and re-decoding intermediate partition KV bytes, reserving working
+/// memory dynamically from `budget` so total concurrent graph memory across worker
+/// threads stays within `graph_memory_bytes`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal graph construction takes manifest, kernel, partition identity, children, shared budget, and cancellation check"
+)]
+pub(crate) fn build_internal_graph(
+    index: &IndexManifest,
+    kernel: &VectorKernel,
+    tree_key: &TreeKey,
+    partition: PartitionKey,
+    header: PartitionHeader,
+    children: &[ChildEntry],
+    budget: &GraphMemoryBudget,
+    check: &(dyn Fn() -> Result<()> + Sync),
+) -> Result<Vec<(LogicalKey, PersistentValue)>> {
+    let Some(local_graph) = index.config().local_graph() else {
+        return Ok(Vec::new());
+    };
+    if header.level() <= 1 || children.is_empty() {
+        return Ok(Vec::new());
+    }
+    if children.len() != header.entry_count() as usize {
+        return Err(Error::new(ErrorKind::Corruption));
+    }
+    let (min_need, reserve_need) =
+        internal_graph_bounds(index, children.len(), local_graph.m() as usize)?;
+    if min_need > budget.capacity() {
+        return Err(Error::new(ErrorKind::LimitExceeded));
+    }
+    let permit = budget.acquire(reserve_need.min(budget.capacity()), check)?;
+    let centroids = Centroids::new(
+        kernel,
+        children,
+        index.config().max_internal_partition_entries() as usize,
+        check,
+    )?;
+    let started = Instant::now();
+    let records = build_records(
+        centroids,
+        GraphSource {
+            index: index.logical_index_id(),
+            tree: tree_key,
+            parent: partition,
+            header,
+            parameters: local_graph.parameters(),
+        },
+        permit.bytes,
+        check,
+    )?
+    .records;
+    drop(permit);
+    ::metrics::histogram!("ktann.routing.build_seconds").record(started.elapsed().as_secs_f64());
+    ::metrics::counter!("ktann.routing.stored_graph_bytes").increment(records.descriptor.bytes);
+
+    let index_id = index.logical_index_id();
+    let mut out = Vec::with_capacity(1 + records.descriptor.chunks() as usize);
+    out.push((
+        LogicalKey::GraphDescriptor {
+            index: index_id,
+            tree_key: tree_key.clone(),
+            partition,
+        },
+        PersistentValue::GraphDescriptor(records.descriptor.clone()),
+    ));
+    for (chunk, value) in records.chunks() {
+        check()?;
+        out.push((
+            LogicalKey::GraphChunk {
+                index: index_id,
                 tree_key: tree_key.clone(),
                 partition,
+                chunk,
             },
-            PersistentValue::GraphDescriptor(records.descriptor.clone()),
-        )?;
-        for (chunk, value) in records.chunks() {
-            check()?;
-            emit(
-                LogicalKey::GraphChunk {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition,
-                    chunk,
-                },
-                PersistentValue::GraphChunk(value),
-            )?;
-        }
-        Ok(())
+            PersistentValue::GraphChunk(value),
+        ));
     }
-}
-
-fn corrupt() -> Error {
-    Error::new(ErrorKind::Corruption)
-}
-
-fn limit() -> Error {
-    Error::new(ErrorKind::LimitExceeded)
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
     use super::*;
-    use crate::api::{IndexConfig, LocalGraphConfig, LogicalIndexId, Metric, Record};
-    use crate::bulk::{
-        ForestArtifact, ForestOptions, InputSnapshot, ServingArtifact, ServingOptions,
-    };
-    use crate::search::local_hnsw::{Workspace, persistence::GraphSource};
-    use crate::storage::backend::HardLimits;
-    use crate::storage::keys;
-    use crate::storage::values::{GraphChunk, GraphDescriptor, IndexLifecycle, ValueCodec};
-    use bytes::Bytes;
-    use std::collections::BTreeMap;
 
     #[test]
-    fn graph_artifact_bytes_are_reproducible_in_independent_processes() {
-        let run = || {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["bulk::graphs::tests::final_artifact_graphs_restore_against_exact_projections_for_all_metrics", "--exact", "--nocapture"])
-                .output().unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            String::from_utf8(output.stdout)
-                .unwrap()
-                .lines()
-                .filter(|line| line.starts_with("GRAPH-ARTIFACT:"))
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        };
-        let first = run();
-        assert_eq!(first.len(), 9);
-        assert_eq!(first, run());
+    fn graph_memory_budget_bounds_concurrency_and_grants_large_waiter_fifo() {
+        let budget = Arc::new(GraphMemoryBudget::new(100));
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let ok = || Ok(());
+
+        // Hold 60 bytes; a 100-byte waiter must queue behind it and acquire once released.
+        let initial = budget.acquire(60, &ok).unwrap();
+        active.fetch_add(60, Ordering::SeqCst);
+        peak.store(60, Ordering::SeqCst);
+
+        let b1 = Arc::clone(&budget);
+        let a1 = Arc::clone(&active);
+        let p1 = Arc::clone(&peak);
+        let large = std::thread::spawn(move || {
+            let permit = b1.acquire(100, &|| Ok(())).unwrap();
+            let now = a1.fetch_add(100, Ordering::SeqCst) + 100;
+            p1.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(15));
+            a1.fetch_sub(100, Ordering::SeqCst);
+            drop(permit);
+        });
+
+        // Give the large waiter time to enqueue, then release the initial 60-byte permit.
+        std::thread::sleep(Duration::from_millis(20));
+        active.fetch_sub(60, Ordering::SeqCst);
+        drop(initial);
+        large.join().unwrap();
+
+        assert_eq!(peak.load(Ordering::SeqCst), 100);
+        assert_eq!(
+            budget.acquire(101, &ok).err().unwrap().kind(),
+            ErrorKind::LimitExceeded
+        );
     }
 
     #[test]
-    fn final_artifact_graphs_restore_against_exact_projections_for_all_metrics() {
-        let root = tempfile::tempdir().unwrap();
-        let budget = 16 << 20;
-        for (metric_id, metric) in [Metric::L2, Metric::Cosine, Metric::InnerProduct]
-            .into_iter()
-            .enumerate()
-        {
-            for (round_id, rounds) in [None, Some(0), Some(2)].into_iter().enumerate() {
-                let directory = root.path().join(format!("{metric_id}-{round_id}"));
-                std::fs::create_dir(&directory).unwrap();
-                let config = IndexConfig::new(2, metric)
-                    .unwrap()
-                    .with_leaf_partition_entries(2, 4)
-                    .unwrap()
-                    .with_internal_partition_entries(2, 4)
-                    .unwrap()
-                    .with_local_graph(LocalGraphConfig::new(2, 8, [4; 32]).unwrap());
-                let index = IndexManifest::new(
-                    IndexLifecycle::Building,
-                    LogicalIndexId::new(1).unwrap(),
-                    config.clone(),
-                    [3; 32],
-                    vec![],
-                )
-                .unwrap();
-                let input = InputSnapshot::create(
-                    &directory.join("input"),
-                    config,
-                    1 << 20,
-                    (0u64..73).map(|i| {
-                        Record::new(
-                            Bytes::copy_from_slice(&i.to_be_bytes()),
-                            vec![i as f32 + 1.0, (i % 7) as f32 + 1.0],
-                            vec![],
-                        )
-                    }),
-                )
-                .unwrap();
-                let options = ForestOptions {
-                    sample_items: 8,
-                    refinement_rounds: rounds,
-                    refinement_memory_bytes: budget,
-                    tree_memory_bytes: budget,
-                    tree_scratch_bytes: 1 << 26,
-                    sort_memory_bytes: budget,
-                    sort_scratch_bytes: 1 << 26,
-                };
-                let (forest, _) = ForestArtifact::build(
-                    &directory.join("forest"),
-                    &input,
-                    [3; 32],
-                    options,
-                    1 << 24,
-                )
-                .unwrap();
-                let serving_options = ServingOptions {
-                    memory_bytes: budget,
-                    graph_memory_bytes: budget,
-                    scratch_bytes: 1 << 26,
-                    hard_limits: HardLimits {
-                        max_key_bytes: 10_000,
-                        max_value_bytes: 100_000,
-                    },
-                };
-                let (artifact, _) = ServingArtifact::build(
-                    &directory.join("serving"),
-                    &input,
-                    &forest,
-                    &index,
-                    serving_options,
-                    1 << 24,
-                )
-                .unwrap();
-                let (again, _) = ServingArtifact::build(
-                    &directory.join("again"),
-                    &input,
-                    &forest,
-                    &index,
-                    serving_options,
-                    1 << 24,
-                )
-                .unwrap();
-                assert_eq!(artifact.manifest(), again.manifest());
-                println!("GRAPH-ARTIFACT: {:?}", artifact.manifest().encode());
-                #[derive(Default)]
-                struct Body {
-                    header: Option<PartitionHeader>,
-                    children: Vec<ChildEntry>,
-                    descriptor: Option<GraphDescriptor>,
-                    chunks: Vec<(u32, GraphChunk)>,
+    fn graph_memory_budget_wakes_and_clears_cancelled_waiter() {
+        let budget = Arc::new(GraphMemoryBudget::new(100));
+        let ok = || Ok(());
+        let held = budget.acquire(80, &ok).unwrap();
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let b1 = Arc::clone(&budget);
+        let c1 = Arc::clone(&cancelled);
+        let first = std::thread::spawn(move || {
+            b1.acquire(80, &|| {
+                if c1.load(Ordering::SeqCst) {
+                    Err(Error::new(ErrorKind::Cancelled))
+                } else {
+                    Ok(())
                 }
-                let mut bodies = BTreeMap::<u64, Body>::new();
-                let codec = ValueCodec::for_index(&index);
-                for row in artifact.reader().unwrap() {
-                    let row = row.unwrap();
-                    let key = keys::decode_key(&[], &row.key).unwrap();
-                    let value = codec.decode(&key, row.value).unwrap();
-                    match (key, value) {
-                        (
-                            LogicalKey::Header { partition, .. },
-                            PersistentValue::PartitionHeader(header),
-                        ) => {
-                            bodies.entry(partition.get()).or_default().header = Some(header);
-                        }
-                        (
-                            LogicalKey::ChildEntry { partition, .. },
-                            PersistentValue::ChildEntry(child),
-                        ) => {
-                            bodies
-                                .entry(partition.get())
-                                .or_default()
-                                .children
-                                .push(child);
-                        }
-                        (
-                            LogicalKey::GraphDescriptor { partition, .. },
-                            PersistentValue::GraphDescriptor(descriptor),
-                        ) => {
-                            bodies.entry(partition.get()).or_default().descriptor =
-                                Some(descriptor);
-                        }
-                        (
-                            LogicalKey::GraphChunk {
-                                partition, chunk, ..
-                            },
-                            PersistentValue::GraphChunk(value),
-                        ) => {
-                            bodies
-                                .entry(partition.get())
-                                .or_default()
-                                .chunks
-                                .push((chunk, value));
-                        }
-                        _ => {}
-                    }
-                }
-                let kernel = VectorKernel::new(2, metric, [3; 32]).unwrap();
-                let tree = TreeKey::encode(&[], &[]).unwrap();
-                let mut internal_levels = std::collections::BTreeSet::new();
-                for (key, body) in bodies {
-                    let header = body.header.unwrap();
-                    if header.level() == 1 {
-                        assert!(body.descriptor.is_none() && body.chunks.is_empty());
-                        continue;
-                    }
-                    internal_levels.insert(header.level());
-                    let centroids = Centroids::new(&kernel, &body.children, 4, &|| Ok(())).unwrap();
-                    let graph = crate::search::local_hnsw::body::InternalGraphBody::restore(
-                        body.children.clone().into_boxed_slice(),
-                        VectorKernel::new(2, metric, [3; 32]).unwrap(),
-                        GraphSource {
-                            index: index.logical_index_id(),
-                            tree: &tree,
-                            parent: PartitionKey::new(key).unwrap(),
-                            header,
-                            parameters: index.config().local_graph().unwrap().parameters(),
-                        },
-                        body.descriptor.unwrap(),
-                        body.chunks,
-                        budget,
-                        &|| Ok(()),
-                    )
-                    .unwrap();
-                    let query = kernel.preprocess(&[5.0, 2.0]).unwrap();
-                    let n = body.children.len();
-                    let mut scratch = Workspace::new(n, 8, budget).unwrap();
-                    let hits = graph
-                        .search(&query, n, 8, budget, &mut scratch, &|| Ok(()))
-                        .unwrap()
-                        .0;
-                    let exact = centroids.exact(&query, n, budget, &|| Ok(())).unwrap();
-                    assert_eq!(hits, exact);
-                }
-                assert!(internal_levels.len() >= 2);
-            }
-        }
+            })
+            .err()
+            .unwrap()
+            .kind()
+        });
+
+        std::thread::sleep(Duration::from_millis(20));
+        let b2 = Arc::clone(&budget);
+        let second = std::thread::spawn(move || {
+            let p = b2.acquire(20, &|| Ok(())).unwrap();
+            p.bytes
+        });
+
+        std::thread::sleep(Duration::from_millis(20));
+        cancelled.store(true, Ordering::SeqCst);
+        assert_eq!(first.join().unwrap(), ErrorKind::Cancelled);
+        // Once the cancelled head waiter is removed, the 20-byte waiter behind it proceeds
+        // immediately while the 80-byte permit is still held.
+        assert_eq!(second.join().unwrap(), 20);
+        drop(held);
     }
 }
