@@ -4,7 +4,7 @@ use std::fmt;
 
 use bytes::Bytes;
 
-use crate::api::{Error, Result};
+use crate::api::{Error, ErrorKind, Result};
 use crate::bulk::LtHash;
 
 use super::corrupt;
@@ -47,11 +47,14 @@ impl BuildPhase {
     }
 }
 
-/// Durable stage progress and sealed inventory digest of one Bulk Build.
+/// Durable stage progress, writer fence, failure state, and sealed inventory digest of one Bulk Build.
 #[derive(Clone, Eq, PartialEq)]
 pub struct BuildProgress {
     pub(crate) phase: BuildPhase,
     pub(crate) epoch: u64,
+    /// Non-zero while writers for `epoch` are authorized; `[0; 32]` once frozen for validation.
+    pub(crate) writer_token: [u8; 32],
+    pub(crate) failure: Option<ErrorKind>,
     pub(crate) total_records: u64,
     pub(crate) loaded_entries: u64,
     pub(crate) total_entries: u64,
@@ -62,38 +65,15 @@ pub struct BuildProgress {
 }
 
 impl BuildProgress {
-    /// Current persisted phase.
-    #[must_use]
-    pub const fn phase(&self) -> BuildPhase {
-        self.phase
-    }
-
-    /// Monotonic attempt epoch, starting at one.
-    #[must_use]
-    pub const fn epoch(&self) -> u64 {
-        self.epoch
-    }
-
-    /// Serving entries committed so far.
-    #[must_use]
-    pub const fn loaded_entries(&self) -> u64 {
-        self.loaded_entries
-    }
-
-    /// Total serving entries expected once sealed.
-    #[must_use]
-    pub const fn total_entries(&self) -> u64 {
-        self.total_entries
-    }
-
     /// Disjoint keyspace slices (`validation_split_keys.len() + 1`) used during validation.
     #[must_use]
-    pub const fn validation_slices(&self) -> u32 {
+    pub(crate) const fn validation_slices(&self) -> u32 {
         (self.validation_split_keys.len() as u32) + 1
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
         if self.epoch == 0
+            || (self.phase == BuildPhase::Validating) != (self.writer_token == [0; 32])
             || self.loaded_entries > self.total_entries
             || (matches!(self.phase, BuildPhase::Loaded | BuildPhase::Validating)
                 && self.loaded_entries != self.total_entries)
@@ -115,6 +95,7 @@ impl fmt::Debug for BuildProgress {
         f.debug_struct("BuildProgress")
             .field("phase", &self.phase)
             .field("epoch", &self.epoch)
+            .field("failure", &self.failure)
             .field("loaded_entries", &self.loaded_entries)
             .field("total_entries", &self.total_entries)
             .finish_non_exhaustive()
@@ -125,6 +106,19 @@ pub(super) fn encode(encoder: &mut Encoder, p: &BuildProgress) -> Result<()> {
     p.validate()?;
     encoder.u8(p.phase.to_u8());
     encoder.u64(p.epoch);
+    encoder.bytes(&p.writer_token);
+    encoder.u8(match p.failure {
+        None => 0,
+        Some(ErrorKind::Corruption) => 1,
+        Some(ErrorKind::InvalidArgument) => 2,
+        Some(ErrorKind::LimitExceeded) => 3,
+        Some(ErrorKind::Other) => 4,
+        Some(ErrorKind::UnsupportedFormat) => 5,
+        Some(ErrorKind::IdExhausted) => 6,
+        Some(ErrorKind::RecordAlreadyExists) => 7,
+        Some(ErrorKind::TransactionTooLarge) => 8,
+        _ => return Err(Error::invalid_argument()),
+    });
     encoder.u64(p.total_records);
     encoder.u64(p.loaded_entries);
     encoder.u64(p.total_entries);
@@ -141,6 +135,19 @@ pub(super) fn encode(encoder: &mut Encoder, p: &BuildProgress) -> Result<()> {
 pub(super) fn decode(decoder: &mut Decoder) -> Result<BuildProgress> {
     let phase = BuildPhase::from_u8(decoder.u8()?)?;
     let epoch = decoder.u64()?;
+    let writer_token = decoder.array()?;
+    let failure = match decoder.u8()? {
+        0 => None,
+        1 => Some(ErrorKind::Corruption),
+        2 => Some(ErrorKind::InvalidArgument),
+        3 => Some(ErrorKind::LimitExceeded),
+        4 => Some(ErrorKind::Other),
+        5 => Some(ErrorKind::UnsupportedFormat),
+        6 => Some(ErrorKind::IdExhausted),
+        7 => Some(ErrorKind::RecordAlreadyExists),
+        8 => Some(ErrorKind::TransactionTooLarge),
+        _ => return Err(corrupt()),
+    };
     let total_records = decoder.u64()?;
     let loaded_entries = decoder.u64()?;
     let total_entries = decoder.u64()?;
@@ -159,6 +166,8 @@ pub(super) fn decode(decoder: &mut Decoder) -> Result<BuildProgress> {
     let value = BuildProgress {
         phase,
         epoch,
+        writer_token,
+        failure,
         total_records,
         loaded_entries,
         total_entries,

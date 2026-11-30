@@ -1019,20 +1019,17 @@ fn bulk_workspace_golden_and_malformed_ownership() {
     let mut golden = vec![0x0f, 0, 0, 0, 5];
     golden.extend_from_slice(b"/bulk");
     // parallelism=1, distributed_workers=1, unit_lease=(0s, 10_000_000ns), memory=1, graph_mem=1,
-    // scratch=1, load.max_mutations=2, load.max_bytes=1, hard_limits=(1, 1)
+    // scratch=1, load.max_mutations=2, load.max_bytes=1
     for n in [1_u64, 1, 0] {
         golden.extend_from_slice(&n.to_be_bytes());
     }
     let nanos_offset = golden.len();
     golden.extend_from_slice(&10_000_000_u32.to_be_bytes());
-    for n in [1_u64, 1, 1, 2, 1, 1, 1] {
+    for n in [1_u64, 1, 1, 2, 1] {
         golden.extend_from_slice(&n.to_be_bytes());
     }
     let token_offset = golden.len();
     golden.extend_from_slice(&[1; 32]);
-    golden.extend_from_slice(&[2; 32]); // writer_token
-    golden.extend_from_slice(&1_u64.to_be_bytes());
-    golden.push(0);
     let value = codec.decode(&key, Bytes::from(golden.clone())).unwrap();
     assert_eq!(codec.encode(&value).unwrap(), golden);
     for length in 0..golden.len() {
@@ -1045,11 +1042,9 @@ fn bulk_workspace_golden_and_malformed_ownership() {
     let mut bad_nanos = golden.clone();
     bad_nanos[nanos_offset..nanos_offset + 4].copy_from_slice(&1_000_000_000_u32.to_be_bytes());
     assert!(codec.decode(&key, Bytes::from(bad_nanos)).is_err());
-    for (offset, replacement) in [(5, b'x'), (golden.len() - 1, 255)] {
-        let mut malformed = golden.clone();
-        malformed[offset] = replacement;
-        assert!(codec.decode(&key, Bytes::from(malformed)).is_err());
-    }
+    let mut bad_root = golden.clone();
+    bad_root[5] = b'x'; // relative path must fail closed
+    assert!(codec.decode(&key, Bytes::from(bad_root)).is_err());
     let mut zero_token = golden.clone();
     zero_token[token_offset..token_offset + 32].fill(0);
     assert!(codec.decode(&key, Bytes::from(zero_token)).is_err());
@@ -1063,7 +1058,12 @@ fn bulk_progress_and_unit_golden_and_malformed_values() {
     let codec = ValueCodec::bootstrap();
     let pkey = LogicalKey::BuildProgress(id(1));
     let mut p_golden = vec![0x0e, 2]; // Loaded
-    for n in [1_u64, 19, 42, 42, 1, 3] {
+    p_golden.extend_from_slice(&1_u64.to_be_bytes()); // epoch
+    let writer_token_offset = p_golden.len();
+    p_golden.extend_from_slice(&[2_u8; 32]); // writer_token
+    let failure_offset = p_golden.len();
+    p_golden.push(0); // failure = None
+    for n in [19_u64, 42, 42, 1, 3] {
         p_golden.extend_from_slice(&n.to_be_bytes());
     }
     p_golden.extend_from_slice(&[7_u8; 64]); // expected_kv_lthash
@@ -1085,8 +1085,25 @@ fn bulk_progress_and_unit_golden_and_malformed_values() {
     let mut zero_epoch = p_golden.clone();
     zero_epoch[2..10].fill(0);
     assert!(codec.decode(&pkey, Bytes::from(zero_epoch)).is_err());
+    let mut zero_writer_when_loaded = p_golden.clone();
+    zero_writer_when_loaded[writer_token_offset..writer_token_offset + 32].fill(0);
+    assert!(
+        codec
+            .decode(&pkey, Bytes::from(zero_writer_when_loaded))
+            .is_err()
+    );
+    let mut nonzero_writer_when_validating = p_golden.clone();
+    nonzero_writer_when_validating[1] = 3; // Validating must have zero writer_token
+    assert!(
+        codec
+            .decode(&pkey, Bytes::from(nonzero_writer_when_validating))
+            .is_err()
+    );
+    let mut bad_failure = p_golden.clone();
+    bad_failure[failure_offset] = 255;
+    assert!(codec.decode(&pkey, Bytes::from(bad_failure)).is_err());
     let mut mismatched_loaded = p_golden.clone();
-    mismatched_loaded[18..26].copy_from_slice(&41_u64.to_be_bytes());
+    mismatched_loaded[51..59].copy_from_slice(&41_u64.to_be_bytes());
     assert!(codec.decode(&pkey, Bytes::from(mismatched_loaded)).is_err());
     p_golden.push(0);
     assert!(codec.decode(&pkey, Bytes::from(p_golden)).is_err());

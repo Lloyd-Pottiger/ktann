@@ -18,7 +18,8 @@ use bytes::Bytes;
 use tokio::sync::Semaphore;
 
 use crate::api::{
-    BulkBuildReport, Error, ErrorKind, LogicalIndexId, OperationOptions, PartitionKey, Result,
+    BulkBuildReport, BulkWorkerOptions, Error, ErrorKind, LogicalIndexId, OperationOptions,
+    PartitionKey, Result,
 };
 use crate::bulk::files::io_error;
 use crate::bulk::graphs::GraphMemoryBudget;
@@ -42,8 +43,8 @@ use crate::observe::labels::Operation;
 use crate::storage::backend::{AdmissionBudget, Backend, ScanLimits, WriteTxn};
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
-    BuildDescriptor, BuildPhase, BuildProgress, BuildUnit, BuildWorkspace, IndexManifest,
-    PartitionCentroid, PersistentValue,
+    BuildDescriptor, BuildPhase, BuildProgress, BuildUnit, IndexManifest, PartitionCentroid,
+    PersistentValue,
 };
 use crate::storage::{LogicalRange, ReadLogicalTxn, WriteLogicalTxn};
 
@@ -97,7 +98,7 @@ fn lock_mutex<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[derive(Clone, Copy)]
 pub(crate) enum StageFence {
     Write(WriteFence),
-    Validate { ws_token: [u8; 32], epoch: u64 },
+    Validate { epoch: u64 },
 }
 
 impl StageFence {
@@ -105,7 +106,7 @@ impl StageFence {
     pub(crate) const fn epoch(self) -> u64 {
         match self {
             Self::Write(wf) => wf.epoch,
-            Self::Validate { epoch, .. } => epoch,
+            Self::Validate { epoch } => epoch,
         }
     }
 
@@ -118,12 +119,9 @@ impl StageFence {
     }
 
     fn warm_keys(self, id: LogicalIndexId, ukey: Option<LogicalKey>) -> Vec<LogicalKey> {
-        let mut warm = Vec::with_capacity(4);
+        let mut warm = Vec::with_capacity(3);
         warm.push(LogicalKey::Manifest(id));
-        warm.push(LogicalKey::BuildWorkspace(id));
-        if matches!(self, Self::Validate { .. }) {
-            warm.push(LogicalKey::BuildProgress(id));
-        }
+        warm.push(LogicalKey::BuildProgress(id));
         if let Some(uk) = ukey {
             warm.push(uk);
         }
@@ -137,8 +135,8 @@ impl StageFence {
     ) -> Result<()> {
         match self {
             Self::Write(wf) => check_writer_fence(txn, manifest, wf).await,
-            Self::Validate { ws_token, epoch } => {
-                fence_validation(txn, manifest, ws_token, epoch).await?;
+            Self::Validate { epoch } => {
+                fence_validation(txn, manifest, epoch).await?;
                 Ok(())
             }
         }
@@ -146,40 +144,31 @@ impl StageFence {
 }
 
 /// Verifies in a write transaction that `manifest` remains in frozen `(Building, Validating)`
-/// at `(ws_token, expected_epoch)` with writers revoked (`writer_token == [0; 32]`).
+/// at `expected_epoch` with writers revoked (`writer_token == [0; 32]`).
 pub(crate) async fn fence_validation<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     index: &IndexManifest,
-    ws_token: [u8; 32],
     expected_epoch: u64,
 ) -> Result<BuildProgress> {
     building_in_flight(txn, index).await?;
     let id = index.logical_index_id();
-    let ws = txn.get_for_update(LogicalKey::BuildWorkspace(id)).await?;
-    let prog = match txn.get(LogicalKey::BuildProgress(id)).await? {
-        Some(PersistentValue::BuildProgress(p))
-            if p.phase == BuildPhase::Validating && p.epoch == expected_epoch =>
-        {
-            validate_split_keys_in_index(id, &p.validation_split_keys)?;
-            p
-        }
-        Some(PersistentValue::BuildProgress(_)) => {
-            return Err(Error::new(ErrorKind::BulkBuildSuperseded));
-        }
-        _ => return Err(corrupt()),
-    };
-    match ws {
-        Some(PersistentValue::BuildWorkspace(w)) => {
-            if let Some(kind) = w.failure {
+    match txn.get_for_update(LogicalKey::BuildProgress(id)).await? {
+        Some(PersistentValue::BuildProgress(p)) => {
+            if let Some(kind) = p.failure {
                 return Err(Error::new(kind));
             }
-            if w.token != ws_token || w.epoch != expected_epoch || w.writer_token != [0; 32] {
+            if p.phase != BuildPhase::Validating
+                || p.epoch != expected_epoch
+                || p.writer_token != [0; 32]
+            {
                 return Err(Error::new(ErrorKind::BulkBuildSuperseded));
             }
+            validate_split_keys_in_index(id, &p.validation_split_keys)?;
+            Ok(p)
         }
-        _ => return Err(corrupt()),
+        None => Err(Error::new(ErrorKind::BulkBuildSuperseded)),
+        _ => Err(corrupt()),
     }
-    Ok(prog)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -938,7 +927,7 @@ impl StageStore {
     async fn remove_disk_files<B: Backend>(
         &self,
         env: &StageEnv<B>,
-        lock: &Arc<File>,
+        lock: &Arc<Option<File>>,
         keys: Vec<String>,
     ) -> Result<()> {
         if keys.is_empty() {
@@ -970,7 +959,7 @@ impl StageStore {
     async fn reclaim_scatter_ids<B: Backend>(
         &self,
         env: &StageEnv<B>,
-        lock: &Arc<File>,
+        lock: &Arc<Option<File>>,
         scatter_units: u32,
     ) -> Result<()> {
         match &self.inner {
@@ -992,7 +981,7 @@ impl StageStore {
     async fn reclaim_scatter_vecs<B: Backend>(
         &self,
         env: &StageEnv<B>,
-        lock: &Arc<File>,
+        lock: &Arc<Option<File>>,
         scatter_units: u32,
     ) -> Result<()> {
         match &self.inner {
@@ -1014,7 +1003,7 @@ impl StageStore {
     async fn reclaim_round_proposals<B: Backend>(
         &self,
         env: &StageEnv<B>,
-        lock: &Arc<File>,
+        lock: &Arc<Option<File>>,
         round: u8,
         heavy_shards: u32,
     ) -> Result<()> {
@@ -1033,7 +1022,7 @@ impl StageStore {
     async fn reclaim_round<B: Backend>(
         &self,
         env: &StageEnv<B>,
-        lock: &Arc<File>,
+        lock: &Arc<Option<File>>,
         round: u8,
         heavy_shards: u32,
     ) -> Result<()> {
@@ -1059,7 +1048,7 @@ impl StageStore {
     async fn reclaim_emit_records<B: Backend>(
         &self,
         env: &StageEnv<B>,
-        lock: &Arc<File>,
+        lock: &Arc<Option<File>>,
         id_buckets: u32,
         leaf_plan: &LeafPlan,
         plan: &ShardPlan,
@@ -1091,7 +1080,7 @@ impl StageStore {
     async fn reclaim_final_shards<B: Backend>(
         &self,
         env: &StageEnv<B>,
-        lock: &Arc<File>,
+        lock: &Arc<Option<File>>,
         leaf_plan: &LeafPlan,
         plan: &ShardPlan,
     ) -> Result<()> {
@@ -1117,7 +1106,7 @@ impl StageStore {
 /// Initializes and drives a pure CPU/workspace `BuildUnit` stage while holding the shared workspace lock.
 async fn drive_cpu_stage<B, F>(
     env: &StageEnv<B>,
-    lock: &Arc<File>,
+    lock: &Arc<Option<File>>,
     stage: u8,
     unit_count: u32,
     concurrency: usize,
@@ -1208,16 +1197,17 @@ fn prune_stale_epoch_files(dir: &Path, epoch: u64) -> Result<()> {
 /// Executes the unified sharded Bulk Build pipeline over `StageStore::Memory` or `StageStore::Disk`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "pipeline entry binds context, manifest, descriptor, workspace state, writer fence, storage mode, root lock, and retry policy"
+    reason = "pipeline entry binds context, manifest, descriptor, options, optional workspace dir, writer fence, storage mode, root lock, and retry policy"
 )]
 pub(crate) async fn run_pipeline<B: Backend>(
     context: &mut OperationContext<B>,
     index: &IndexManifest,
     descriptor: &BuildDescriptor,
-    state: &BuildWorkspace,
+    options: &BulkWorkerOptions,
+    work_dir: Option<PathBuf>,
     fence: WriteFence,
     in_memory: bool,
-    lock: Arc<File>,
+    lock: Arc<Option<File>>,
     retry: RetryPolicy,
 ) -> Result<BulkBuildReport> {
     let mut report = BulkBuildReport {
@@ -1225,19 +1215,18 @@ pub(crate) async fn run_pipeline<B: Backend>(
         rotation_seed: *index.rotation_seed(),
         ..BulkBuildReport::default()
     };
-    let parallelism = state.options.parallelism.max(1);
-    let budget = effective_budget(context.backend().admission_budget(), state.options.load)?;
-    let effective_mem = state.options.memory_bytes;
+    let parallelism = options.parallelism.max(1);
+    let budget = effective_budget(context.backend().admission_budget(), options.load)?;
+    let effective_mem = options.memory_bytes;
     let quota = Arc::new(ScratchQuota::new(
-        state.options.scratch_bytes,
-        state.options.distributed_workers > 1,
+        options.scratch_bytes,
+        options.distributed_workers > 1,
     ));
-    let work_dir = state.directory();
-    let hard_limits = state.hard_limits;
-    let graph_memory_bytes = state.options.graph_memory_bytes;
+    let hard_limits = context.backend().hard_limits();
+    let graph_memory_bytes = options.graph_memory_bytes;
     let ep = fence.epoch;
 
-    if ep > 1 && state.options.distributed_workers == 1 {
+    if ep > 1 && options.distributed_workers == 1 {
         clear_stale_serving_data(context, index, fence, budget, retry).await?;
     }
 
@@ -1247,18 +1236,18 @@ pub(crate) async fn run_pipeline<B: Backend>(
         let desc = descriptor.clone();
         let manifest = index.clone();
         let dir = work_dir.clone();
-        let single_worker = state.options.distributed_workers == 1;
+        let single_worker = options.distributed_workers == 1;
         let guard = Arc::clone(&lock);
         let quota_c = Arc::clone(&quota);
         context
             .compute(move |control| {
                 let _lock = guard;
                 let check = || crate::runtime::check_control(control);
-                if !in_memory {
+                if let Some(dir) = dir.as_deref() {
                     if single_worker {
-                        prune_stale_epoch_files(&dir, ep)?;
+                        prune_stale_epoch_files(dir, ep)?;
                     }
-                    quota_c.seed_existing(&dir)?;
+                    quota_c.seed_existing(dir)?;
                 }
                 let snap = InputSnapshot::open(
                     desc.source(),
@@ -1269,7 +1258,10 @@ pub(crate) async fn run_pipeline<B: Backend>(
                 let plan = if in_memory || single_worker {
                     ShardPlan::build(&snap, &manifest, sample_items, effective_mem, &check)?
                 } else {
-                    let plan_path = dir.join(format!("plan-e{ep}.bin"));
+                    let plan_path = dir
+                        .as_deref()
+                        .ok_or_else(corrupt)?
+                        .join(format!("plan-e{ep}.bin"));
                     if plan_path.exists() {
                         let row_bytes = manifest
                             .config()
@@ -1329,10 +1321,10 @@ pub(crate) async fn run_pipeline<B: Backend>(
     let store = Arc::new(if in_memory {
         StageStore::memory(ep)
     } else {
-        StageStore::disk(ep, work_dir, Arc::clone(&quota))
+        StageStore::disk(ep, work_dir.ok_or_else(corrupt)?, Arc::clone(&quota))
     });
 
-    let writer_lanes = if state.options.distributed_workers > 1
+    let writer_lanes = if options.distributed_workers > 1
         || context.backend().capabilities().transactional_clear_range
     {
         parallelism.clamp(1, 8)
@@ -1343,13 +1335,13 @@ pub(crate) async fn run_pipeline<B: Backend>(
     let env = StageEnv {
         backend: context.backend(),
         control: context.options.clone(),
-        distributed_workers: state.options.distributed_workers,
+        distributed_workers: options.distributed_workers,
         writer_lanes,
         commit_sem: Arc::new(Semaphore::new(writer_lanes)),
         admission: context.cpu_keep_alive(),
         manifest: index.clone(),
         fence: StageFence::Write(fence),
-        unit_lease: state.options.unit_lease,
+        unit_lease: options.unit_lease,
         budget,
         retry,
     };
@@ -1371,13 +1363,13 @@ pub(crate) async fn run_pipeline<B: Backend>(
     let leaf_conc = (effective_mem / (96 * 1024 * 1024))
         .clamp(1, parallelism.min(8))
         .min(coarse_shards.max(1) as usize);
-    let emit_conc = if in_memory || state.options.distributed_workers > 1 {
+    let emit_conc = if in_memory || options.distributed_workers > 1 {
         parallelism.min(8)
     } else {
         (effective_mem / (64 * 1024 * 1024)).clamp(1, parallelism.min(8))
     };
 
-    let cached_leaf_plan = if store.is_disk() && state.options.distributed_workers > 1 {
+    let cached_leaf_plan = if store.is_disk() && options.distributed_workers > 1 {
         let store_c = Arc::clone(&store);
         let manifest_c = env.manifest.clone();
         let guard = Arc::clone(&lock);
@@ -2094,7 +2086,7 @@ pub(crate) async fn run_pipeline<B: Backend>(
 async fn finalize_leaf_plan<B: Backend>(
     env: &StageEnv<B>,
     store: &Arc<StageStore>,
-    lock: &Arc<File>,
+    lock: &Arc<Option<File>>,
     scatter_records: u64,
     final_round: u8,
     plan: &ShardPlan,
@@ -2229,7 +2221,7 @@ fn compute_non_empty_runs_by_shard(
 async fn run_halo_refinement<B: Backend>(
     env: &StageEnv<B>,
     store: &Arc<StageStore>,
-    lock: &Arc<File>,
+    lock: &Arc<Option<File>>,
     plan: &ShardPlan,
     rounds: u8,
     effective_mem: usize,
@@ -2521,7 +2513,7 @@ async fn open_stage_read_txn<B: Backend>(
     let fetched = rtxn
         .batch_get(vec![
             LogicalKey::Manifest(id),
-            LogicalKey::BuildWorkspace(id),
+            LogicalKey::BuildProgress(id),
         ])
         .await?;
     if fetched.len() != 2 {
@@ -2529,18 +2521,25 @@ async fn open_stage_read_txn<B: Backend>(
     }
     check_manifest_building_in_flight(fetched[0].as_ref(), &env.manifest)?;
     match &fetched[1] {
-        Some(PersistentValue::BuildWorkspace(w)) => {
-            if let Some(kind) = w.failure {
+        Some(PersistentValue::BuildProgress(p)) => {
+            if let Some(kind) = p.failure {
                 return Err(Error::new(kind));
             }
             match env.fence {
                 StageFence::Write(wf) => {
-                    if w.epoch != wf.epoch || w.writer_token != wf.owner || wf.owner == [0; 32] {
+                    if p.phase == BuildPhase::Validating
+                        || p.epoch != wf.epoch
+                        || p.writer_token != wf.owner
+                        || wf.owner == [0; 32]
+                    {
                         return Err(Error::new(ErrorKind::BulkBuildSuperseded));
                     }
                 }
-                StageFence::Validate { ws_token, epoch } => {
-                    if w.token != ws_token || w.epoch != epoch || w.writer_token != [0; 32] {
+                StageFence::Validate { epoch } => {
+                    if p.phase != BuildPhase::Validating
+                        || p.epoch != epoch
+                        || p.writer_token != [0; 32]
+                    {
                         return Err(Error::new(ErrorKind::BulkBuildSuperseded));
                     }
                 }

@@ -263,12 +263,14 @@ impl<B: Backend> BulkBuildJob<B> {
     /// Immutable index identity, configuration, and persisted construction seed.
     /// The lifecycle here is the handle's opening snapshot; use `status` for
     /// current lifecycle. Reading it confers no backend write authority.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn index_manifest(&self) -> &IndexManifest {
         &self.manifest
     }
 
     /// Immutable input locator, checksum, and construction parameters.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn descriptor(&self) -> &BuildDescriptor {
         &self.descriptor
@@ -351,12 +353,14 @@ impl<B: Backend> BulkBuildJob<B> {
 
     /// Executes sharded construction and backend emission, leaving the index hidden in `Loaded`.
     /// Call `publish` to validate and activate it.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn run_worker(&self, options: BulkWorkerOptions) -> Result<()> {
         self.run_worker_with_control(options, OperationOptions::default())
             .await
     }
 
     /// Runs a worker with explicit cancellation/deadline control.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn run_worker_with_control(
         &self,
         options: BulkWorkerOptions,
@@ -389,11 +393,13 @@ impl<B: Backend> BulkBuildJob<B> {
 
     /// Requires completed loading, runs parallel slice validation, and atomically publishes.
     /// Unknown publication is resolved by the original Logical Index identity.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn publish(&self) -> Result<super::Index<B>> {
         self.publish_with_control(OperationOptions::default()).await
     }
 
     /// Publishes with cancellation and deadline control.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn publish_with_control(&self, control: OperationOptions) -> Result<super::Index<B>> {
         let (control, _drop_guard) = crate::runtime::bulk_worker::drop_guarded_options(&control);
         let manifest = self.manifest.clone();

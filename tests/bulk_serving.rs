@@ -217,11 +217,15 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
             let work_mem = directory.path().join("work-mem");
             fs::create_dir(&work_mem).unwrap();
             let (idx_mem, rep_mem) = job_mem
-                .complete_with_report(BulkWorkerOptions::new(work_mem), Default::default())
+                .complete_with_report(BulkWorkerOptions::new(work_mem.clone()), Default::default())
                 .await
                 .unwrap();
             assert!(rep_mem.in_memory_mode);
             assert_eq!(rep_mem.scratch_written_bytes, 0);
+            assert!(
+                fs::read_dir(&work_mem).unwrap().next().is_none(),
+                "zero-disk in_memory_mode must not create workspace files or lock files"
+            );
 
             // Build 2: constrained disk BuildUnit mode (`memory_bytes` forces disk spill).
             let job_disk = rt
@@ -288,8 +292,8 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
                     });
                     assert_eq!(actual.payload(), &payload);
                 }
-                // Post-publication cleanup reclaims BuildWorkspace and transient BuildUnits
-                // while keeping compact BuildDescriptor and BuildProgress for idempotent status/reports.
+                // Post-publication activation + cleanup reclaims all transient build metadata
+                // (`BuildWorkspace`, `BuildDescriptor`, `BuildProgress`, and `BuildUnit`s).
                 let lid = idx.logical_index_id();
                 let mut rtxn = ReadLogicalTxn::bootstrap(backend.begin_read().await.unwrap());
                 assert!(
@@ -298,18 +302,17 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
                         .unwrap()
                         .is_none()
                 );
-                match rtxn.get(LogicalKey::BuildProgress(lid)).await.unwrap() {
-                    Some(PersistentValue::BuildProgress(p)) => {
-                        assert!(p.total_entries() > 0);
-                        assert_eq!(p.validation_slices(), 1);
-                    }
-                    other => panic!("expected compact BuildProgress, got {other:?}"),
-                }
+                assert!(
+                    rtxn.get(LogicalKey::BuildProgress(lid))
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
                 assert!(
                     rtxn.get(LogicalKey::BuildDescriptor(lid))
                         .await
                         .unwrap()
-                        .is_some()
+                        .is_none()
                 );
                 drop(rtxn);
                 let mut raw_rtxn = backend.begin_read().await.unwrap();
@@ -328,17 +331,17 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
                 assert!(leftover_units.items().is_empty());
             }
 
-            // Idempotent `complete_with_report` after publication + cleanup still reports exact counts.
+            // Idempotent `complete_with_report` after publication returns the Active index
+            // without reading reclaimed `BuildProgress` counts.
             let idempotent_work = directory.path().join("work-idempotent");
             fs::create_dir(&idempotent_work).unwrap();
-            let (_, rep_again) = job_mem
+            let (idx_again, rep_again) = job_mem
                 .complete_with_report(BulkWorkerOptions::new(idempotent_work), Default::default())
                 .await
                 .unwrap();
-            assert_eq!(rep_again.records, 73);
-            assert!(rep_again.trees > 0);
-            assert!(rep_again.partitions > 0);
-            assert!(rep_again.entries > 0);
+            assert_eq!(idx_again.logical_index_id(), idx_mem.logical_index_id());
+            assert_eq!(rep_again.records, 0);
+            assert_eq!(rep_again.rotation_seed, rep_mem.rotation_seed);
 
             // Compare LeafEntry encoding bit-for-bit against online inserts sharing rotation_seed.
             let mut rtxn = ReadLogicalTxn::bootstrap(backend.begin_read().await.unwrap());

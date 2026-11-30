@@ -657,13 +657,23 @@ pub(crate) fn serving_data_range(index: LogicalIndexId) -> KeyRange {
     KeyRange::new(start, end)
 }
 
-/// Contiguous range of transient `BuildUnit` keys (`[0x07..0x08)`) owned by `index`,
-/// preserving `BuildDescriptor` (`0x05`) and `BuildProgress` (`0x06`).
+/// Contiguous range of transient `BuildUnit` keys (`[0x07..0x08)`) owned by `index`.
 #[must_use]
 pub(crate) fn transient_build_unit_range(index: LogicalIndexId) -> KeyRange {
     let mut prefix = index_prefix(index);
     prefix.push(KIND_BUILD_UNIT);
     KeyRange::for_prefix(prefix)
+}
+
+/// Contiguous range of all index-scoped Bulk Build metadata (`BuildDescriptor` `0x05`,
+/// `BuildProgress` `0x06`, and `BuildUnit` `0x07`, i.e. `[0x05..0x08)`).
+#[must_use]
+pub(crate) fn build_metadata_range(index: LogicalIndexId) -> KeyRange {
+    let mut start = index_prefix(index);
+    start.push(KIND_BUILD_DESCRIPTOR);
+    let mut end = index_prefix(index);
+    end.push(KIND_BUILD_UNIT + 1);
+    KeyRange::new(start, end)
 }
 
 /// The Vector Record key for `id` in `index`.

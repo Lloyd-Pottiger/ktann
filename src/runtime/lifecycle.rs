@@ -703,17 +703,16 @@ pub(crate) async fn open_build<B: Backend>(
         _ => return Err(Error::new(ErrorKind::Corruption)),
     };
     let manifest = read_manifest(&mut txn, entry.logical_index_id()).await?;
-    if manifest.lifecycle() == IndexLifecycle::Dropping {
-        return Err(Error::new(ErrorKind::IndexDropping));
+    match manifest.lifecycle() {
+        IndexLifecycle::Dropping => return Err(Error::new(ErrorKind::IndexDropping)),
+        IndexLifecycle::Active => return Err(Error::invalid_argument()),
+        IndexLifecycle::Building => {}
     }
     let descriptor = match txn
         .get(LogicalKey::BuildDescriptor(entry.logical_index_id()))
         .await?
     {
         Some(PersistentValue::BuildDescriptor(descriptor)) => descriptor,
-        None if manifest.lifecycle() != IndexLifecycle::Building => {
-            return Err(Error::invalid_argument());
-        }
         _ => return Err(Error::new(ErrorKind::Corruption)),
     };
     Ok((manifest, descriptor))
@@ -738,81 +737,75 @@ pub(crate) async fn build_status<B: Backend>(
     if !manifest.has_same_immutable_identity(&expected) {
         return Err(Error::new(ErrorKind::Corruption));
     }
-    // Dropping may already have removed the request descriptor in a prior page.
-    if manifest.lifecycle() == IndexLifecycle::Dropping {
-        return Ok(BulkBuildStatus::Dropping);
+    match manifest.lifecycle() {
+        IndexLifecycle::Dropping => return Ok(BulkBuildStatus::Dropping),
+        IndexLifecycle::Active => return Ok(BulkBuildStatus::Published),
+        IndexLifecycle::Building => {}
     }
     match txn.get(LogicalKey::BuildDescriptor(id)).await? {
         Some(PersistentValue::BuildDescriptor(actual)) if actual == descriptor => {}
         _ => return Err(Error::new(ErrorKind::Corruption)),
     }
-    Ok(match manifest.lifecycle() {
-        IndexLifecycle::Building => {
-            if let Some(PersistentValue::BuildWorkspace(w)) =
-                txn.get(LogicalKey::BuildWorkspace(id)).await?
-                && let Some(kind) = w.failure
-            {
+    Ok(match txn.get(LogicalKey::BuildProgress(id)).await? {
+        None => BulkBuildStatus::Preparing,
+        Some(PersistentValue::BuildProgress(p)) => {
+            if let Some(kind) = p.failure {
                 return Ok(BulkBuildStatus::Failed { kind });
             }
-            match txn.get(LogicalKey::BuildProgress(id)).await? {
-                None => BulkBuildStatus::Preparing,
-                Some(PersistentValue::BuildProgress(p)) => match p.phase {
-                    crate::storage::values::BuildPhase::Preparing => BulkBuildStatus::Preparing,
-                    crate::storage::values::BuildPhase::Loading => BulkBuildStatus::Loading {
-                        loaded_entries: p.loaded_entries,
-                        total_entries: p.total_entries.max(p.loaded_entries),
-                    },
-                    crate::storage::values::BuildPhase::Loaded => BulkBuildStatus::Loaded {
-                        entries: p.total_entries,
-                    },
-                    crate::storage::values::BuildPhase::Validating => {
-                        let range = crate::storage::LogicalRange::build_units(
-                            id,
-                            crate::runtime::bulk_publish::STAGE_VALIDATE,
-                        );
-                        let mut cursor = None;
-                        let mut verified_entries = 0_u64;
-                        loop {
-                            let page = txn
-                                .scan(
-                                    &range,
-                                    cursor.as_ref(),
-                                    crate::storage::backend::ScanLimits {
-                                        item_limit: 260,
-                                        byte_limit: 256 * 1024,
-                                    },
-                                )
-                                .await?;
-                            for item in page.items() {
-                                let PersistentValue::BuildUnit(u) = item.value() else {
-                                    return Err(Error::new(ErrorKind::Corruption));
-                                };
-                                if u.epoch != p.epoch {
-                                    return Err(Error::new(ErrorKind::Corruption));
-                                }
-                                if u.complete {
-                                    verified_entries = verified_entries
-                                        .checked_add(u.kv_count)
-                                        .filter(|&sum| sum <= p.total_entries)
-                                        .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-                                }
+            match p.phase {
+                crate::storage::values::BuildPhase::Preparing => BulkBuildStatus::Preparing,
+                crate::storage::values::BuildPhase::Loading => BulkBuildStatus::Loading {
+                    loaded_entries: p.loaded_entries,
+                    total_entries: p.total_entries.max(p.loaded_entries),
+                },
+                crate::storage::values::BuildPhase::Loaded => BulkBuildStatus::Loaded {
+                    entries: p.total_entries,
+                },
+                crate::storage::values::BuildPhase::Validating => {
+                    let range = crate::storage::LogicalRange::build_units(
+                        id,
+                        crate::runtime::bulk_publish::STAGE_VALIDATE,
+                    );
+                    let mut cursor = None;
+                    let mut verified_entries = 0_u64;
+                    loop {
+                        let page = txn
+                            .scan(
+                                &range,
+                                cursor.as_ref(),
+                                crate::storage::backend::ScanLimits {
+                                    item_limit: 260,
+                                    byte_limit: 256 * 1024,
+                                },
+                            )
+                            .await?;
+                        for item in page.items() {
+                            let PersistentValue::BuildUnit(u) = item.value() else {
+                                return Err(Error::new(ErrorKind::Corruption));
+                            };
+                            if u.epoch != p.epoch {
+                                return Err(Error::new(ErrorKind::Corruption));
                             }
-                            cursor = page.into_next_cursor();
-                            if cursor.is_none() {
-                                break;
+                            if u.complete {
+                                verified_entries = verified_entries
+                                    .checked_add(u.kv_count)
+                                    .filter(|&sum| sum <= p.total_entries)
+                                    .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
                             }
                         }
-                        BulkBuildStatus::Validating {
-                            verified_entries,
-                            total_entries: p.total_entries,
+                        cursor = page.into_next_cursor();
+                        if cursor.is_none() {
+                            break;
                         }
                     }
-                },
-                _ => return Err(Error::new(ErrorKind::Corruption)),
+                    BulkBuildStatus::Validating {
+                        verified_entries,
+                        total_entries: p.total_entries,
+                    }
+                }
             }
         }
-        IndexLifecycle::Active => BulkBuildStatus::Published,
-        IndexLifecycle::Dropping => unreachable!("handled above"),
+        _ => return Err(Error::new(ErrorKind::Corruption)),
     })
 }
 

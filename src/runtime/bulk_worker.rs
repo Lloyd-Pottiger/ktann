@@ -321,33 +321,6 @@ pub(crate) async fn normalize_options<B: Backend>(
     Ok(options)
 }
 
-async fn fill_report_counts_from_progress<B: Backend>(
-    context: &OperationContext<B>,
-    id: LogicalIndexId,
-    retry: RetryPolicy,
-    report: &mut BulkBuildReport,
-) -> Result<()> {
-    if report.records > 0 || report.entries > 0 {
-        return Ok(());
-    }
-    let backend = context.backend();
-    let val = retry_read(&context.options, Operation::PublishBulkBuild, retry, || {
-        let backend = Arc::clone(&backend);
-        async move {
-            let mut rtxn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
-            rtxn.get(LogicalKey::BuildProgress(id)).await
-        }
-    })
-    .await?;
-    if let Some(PersistentValue::BuildProgress(p)) = val {
-        report.records = p.total_records;
-        report.trees = p.trees;
-        report.partitions = p.partitions;
-        report.entries = p.total_entries;
-    }
-    Ok(())
-}
-
 async fn complete_attempt<B: Backend>(
     context: &mut OperationContext<B>,
     index: &IndexManifest,
@@ -362,13 +335,12 @@ async fn complete_attempt<B: Backend>(
     report.publish += started.elapsed();
     match publication {
         Err(error) if error.kind() == ErrorKind::BulkBuildBusy => {
-            let normalized = normalize_options(context, options.clone()).await?;
             let pub_elapsed = report.publish;
             *report = run_normalized(
                 context,
                 index.clone(),
                 descriptor.clone(),
-                normalized,
+                options.clone(),
                 retry,
             )
             .await?;
@@ -417,7 +389,6 @@ pub(crate) async fn complete<B: Backend>(
         };
         match result {
             Ok(active) => {
-                fill_report_counts_from_progress(context, id, retry, &mut report).await?;
                 let started = Instant::now();
                 match cleanup(context, id, retry).await {
                     Err(error) if error.kind() == ErrorKind::BulkBuildBusy => {}
@@ -442,6 +413,7 @@ pub(crate) async fn complete<B: Backend>(
 }
 
 /// Runs sharded construction and backend emission, leaving the index in `Loaded`.
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) async fn run<B: Backend>(
     context: &mut OperationContext<B>,
     index: IndexManifest,
@@ -449,7 +421,6 @@ pub(crate) async fn run<B: Backend>(
     options: BulkWorkerOptions,
     retry: RetryPolicy,
 ) -> Result<BulkBuildReport> {
-    let options = normalize_options(context, options).await?;
     run_normalized(context, index, descriptor, options, retry).await
 }
 
@@ -457,7 +428,7 @@ async fn peer_completed_loading<B: Backend>(
     context: &OperationContext<B>,
     expected: &IndexManifest,
     retry: RetryPolicy,
-) -> Result<Option<BuildProgress>> {
+) -> Result<Option<Option<BuildProgress>>> {
     let id = expected.logical_index_id();
     let backend = context.backend();
     retry_read(&context.options, Operation::RunBulkBuild, retry, || {
@@ -473,15 +444,12 @@ async fn peer_completed_loading<B: Backend>(
                 return Err(corrupt());
             }
             match m.lifecycle() {
-                IndexLifecycle::Active => match rtxn.get(LogicalKey::BuildProgress(id)).await? {
-                    Some(PersistentValue::BuildProgress(p)) => Ok(Some(p)),
-                    _ => Ok(None),
-                },
+                IndexLifecycle::Active => Ok(Some(None)),
                 IndexLifecycle::Building => match rtxn.get(LogicalKey::BuildProgress(id)).await? {
                     Some(PersistentValue::BuildProgress(p))
                         if matches!(p.phase, BuildPhase::Loaded | BuildPhase::Validating) =>
                     {
-                        Ok(Some(p))
+                        Ok(Some(Some(p)))
                     }
                     _ => Ok(None),
                 },
@@ -492,6 +460,23 @@ async fn peer_completed_loading<B: Backend>(
     .await
 }
 
+fn report_from_loaded(index: &IndexManifest, progress: Option<BuildProgress>) -> BulkBuildReport {
+    match progress {
+        Some(p) => BulkBuildReport {
+            records: p.total_records,
+            trees: p.trees,
+            partitions: p.partitions,
+            entries: p.total_entries,
+            rotation_seed: *index.rotation_seed(),
+            ..BulkBuildReport::default()
+        },
+        None => BulkBuildReport {
+            rotation_seed: *index.rotation_seed(),
+            ..BulkBuildReport::default()
+        },
+    }
+}
+
 async fn run_normalized<B: Backend>(
     context: &mut OperationContext<B>,
     index: IndexManifest,
@@ -499,71 +484,71 @@ async fn run_normalized<B: Backend>(
     options: BulkWorkerOptions,
     retry: RetryPolicy,
 ) -> Result<BulkBuildReport> {
+    options.validate()?;
     let collab = options.distributed_workers > 1;
     if collab
         && super::bulk_publish::already_active_retry(context, &index, retry)
             .await?
             .is_some()
     {
-        let mut report = BulkBuildReport {
-            rotation_seed: *index.rotation_seed(),
-            ..BulkBuildReport::default()
-        };
-        fill_report_counts_from_progress(context, index.logical_index_id(), retry, &mut report)
-            .await?;
-        return Ok(report);
+        return Ok(report_from_loaded(&index, None));
     }
 
-    let root = options.workspace.clone();
-    let lock = Arc::new(blocking(context, move || lock_root(&root, false)).await?);
-    let (state, fence) = match claim(context, &index, &descriptor, options, retry).await {
-        Ok(ClaimOutcome::AlreadyLoaded(p)) => {
-            return Ok(BulkBuildReport {
-                records: p.total_records,
-                trees: p.trees,
-                partitions: p.partitions,
-                entries: p.total_entries,
-                rotation_seed: *index.rotation_seed(),
-                ..BulkBuildReport::default()
-            });
-        }
-        Ok(ClaimOutcome::Claimed(state, fence)) => (state, fence),
-        Err(e) if collab && e.kind() == ErrorKind::BulkBuildSuperseded => {
-            if let Some(p) = peer_completed_loading(context, &index, retry).await? {
-                return Ok(BulkBuildReport {
-                    records: p.total_records,
-                    trees: p.trees,
-                    partitions: p.partitions,
-                    entries: p.total_entries,
-                    rotation_seed: *index.rotation_seed(),
-                    ..BulkBuildReport::default()
-                });
-            }
-            return Err(e);
-        }
-        Err(e) => return Err(e),
+    let in_memory =
+        options.distributed_workers == 1 && fits_in_memory(&index, &descriptor, &options);
+    let (options, lock) = if in_memory {
+        (options, Arc::new(None))
+    } else {
+        let options = normalize_options(context, options).await?;
+        let root = options.workspace.clone();
+        let lock = Arc::new(Some(
+            blocking(context, move || lock_root(&root, false)).await?,
+        ));
+        (options, lock)
     };
 
-    let in_memory = state.options.distributed_workers == 1
-        && fits_in_memory(&index, &descriptor, &state.options);
-    if !in_memory {
-        let dir = state.directory();
+    let (workspace, options, fence) =
+        match claim(context, &index, &descriptor, options, in_memory, retry).await {
+            Ok(ClaimOutcome::AlreadyLoaded(p)) => {
+                return Ok(report_from_loaded(&index, p));
+            }
+            Ok(ClaimOutcome::Claimed {
+                workspace,
+                options,
+                fence,
+            }) => (workspace, options, fence),
+            Err(e) if collab && e.kind() == ErrorKind::BulkBuildSuperseded => {
+                if let Some(p) = peer_completed_loading(context, &index, retry).await? {
+                    return Ok(report_from_loaded(&index, p));
+                }
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
+
+    let work_dir = if let Some(ws) = &workspace {
+        let dir = ws.directory();
         let guard = lock.clone();
+        let dir_c = dir.clone();
         blocking(context, move || {
             let _lock = guard;
-            fs::create_dir_all(&dir).map_err(io)?;
-            File::open(dir.parent().expect("workspace root"))
+            fs::create_dir_all(&dir_c).map_err(io)?;
+            File::open(dir_c.parent().expect("workspace root"))
                 .and_then(|f| f.sync_all())
                 .map_err(io)
         })
         .await?;
-    }
+        Some(dir)
+    } else {
+        None
+    };
 
     let result = bulk_pipeline::run_pipeline(
         context,
         &index,
         &descriptor,
-        &state,
+        &options,
+        work_dir,
         fence,
         in_memory,
         lock,
@@ -575,16 +560,17 @@ async fn run_normalized<B: Backend>(
             && error.kind() == ErrorKind::BulkBuildSuperseded
             && let Some(p) = peer_completed_loading(context, &index, retry).await?
         {
-            return Ok(BulkBuildReport {
-                records: p.total_records,
-                trees: p.trees,
-                partitions: p.partitions,
-                entries: p.total_entries,
-                rotation_seed: *index.rotation_seed(),
-                ..BulkBuildReport::default()
-            });
+            return Ok(report_from_loaded(&index, p));
         }
-        record_failure(context, &index, &state, Some(fence), error.kind(), retry).await?;
+        record_failure(
+            context,
+            &index,
+            fence.epoch,
+            Some(fence),
+            error.kind(),
+            retry,
+        )
+        .await?;
     }
     result
 }
@@ -615,16 +601,22 @@ fn fits_in_memory(
 }
 
 enum ClaimOutcome {
-    AlreadyLoaded(BuildProgress),
-    Claimed(BuildWorkspace, WriteFence),
+    AlreadyLoaded(Option<BuildProgress>),
+    Claimed {
+        workspace: Option<BuildWorkspace>,
+        options: BulkWorkerOptions,
+        fence: WriteFence,
+    },
 }
 
-/// Claims or joins the workspace and installs `BuildWorkspace.writer_token`.
+/// Claims or joins the build epoch and installs `BuildProgress.writer_token`.
+/// Persists `BuildWorkspace` only when `!in_memory`.
 async fn claim<B: Backend>(
     context: &mut OperationContext<B>,
     index: &IndexManifest,
     descriptor: &BuildDescriptor,
     options: BulkWorkerOptions,
+    in_memory: bool,
     retry: RetryPolicy,
 ) -> Result<ClaimOutcome> {
     let ws_token = non_zero_token()?;
@@ -648,13 +640,8 @@ async fn claim<B: Backend>(
                 IndexLifecycle::Building => {}
                 IndexLifecycle::Dropping => return Err(Error::new(ErrorKind::IndexDropping)),
                 IndexLifecycle::Active if options.distributed_workers > 1 => {
-                    if let Some(PersistentValue::BuildProgress(p)) =
-                        txn.get(LogicalKey::BuildProgress(id)).await?
-                    {
-                        txn.rollback().await;
-                        return Ok((None, ClaimOutcome::AlreadyLoaded(p)));
-                    }
-                    return Err(Error::new(ErrorKind::BulkBuildSuperseded));
+                    txn.rollback().await;
+                    return Ok((None, ClaimOutcome::AlreadyLoaded(None)));
                 }
                 IndexLifecycle::Active => return Err(Error::invalid_argument()),
             }
@@ -668,100 +655,78 @@ async fn claim<B: Backend>(
                 Some(PersistentValue::BuildProgress(p)) => Some(p),
                 _ => return Err(corrupt()),
             };
+            if let Some(p) = existing_progress.as_ref() {
+                if let Some(kind) = p.failure {
+                    return Err(Error::new(kind));
+                }
+                if p.phase == BuildPhase::Validating || p.writer_token == [0; 32] {
+                    return Err(Error::new(ErrorKind::BulkBuildSuperseded));
+                }
+                if p.phase == BuildPhase::Loaded {
+                    let loaded_prog = p.clone();
+                    txn.rollback().await;
+                    return Ok((None, ClaimOutcome::AlreadyLoaded(Some(loaded_prog))));
+                }
+            }
 
-            let (state, fence) = match txn.get_for_update(LogicalKey::BuildWorkspace(id)).await? {
-                None => {
-                    if existing_progress
-                        .as_ref()
-                        .is_some_and(|p| p.phase == BuildPhase::Validating)
-                    {
-                        return Err(Error::new(ErrorKind::BulkBuildSuperseded));
-                    }
-                    let state = BuildWorkspace {
-                        options: options.clone(),
-                        hard_limits: backend.hard_limits(),
-                        token: ws_token,
-                        writer_token,
-                        epoch: 1,
-                        failure: None,
-                    };
-                    (
-                        state,
-                        WriteFence {
-                            epoch: 1,
-                            owner: writer_token,
-                        },
-                    )
-                }
-                Some(PersistentValue::BuildWorkspace(mut w)) => {
-                    if w.options != options || w.hard_limits != backend.hard_limits() {
-                        return Err(Error::invalid_argument());
-                    }
-                    if let Some(kind) = w.failure {
-                        return Err(Error::new(kind));
-                    }
-                    if w.writer_token == [0; 32]
-                        || existing_progress
-                            .as_ref()
-                            .is_some_and(|p| p.phase == BuildPhase::Validating)
-                    {
-                        return Err(Error::new(ErrorKind::BulkBuildSuperseded));
-                    }
-                    if let Some(p) = existing_progress.as_ref()
-                        && p.phase == BuildPhase::Loaded
-                    {
-                        let loaded_prog = p.clone();
-                        txn.rollback().await;
-                        return Ok((None, ClaimOutcome::AlreadyLoaded(loaded_prog)));
-                    }
-                    if options.distributed_workers > 1 {
-                        let existing_fence = WriteFence {
-                            epoch: w.epoch,
-                            owner: w.writer_token,
+            let mut mutated = false;
+            let workspace = if in_memory {
+                None
+            } else {
+                match txn.get_for_update(LogicalKey::BuildWorkspace(id)).await? {
+                    None => {
+                        let ws = BuildWorkspace {
+                            options: options.clone(),
+                            token: ws_token,
                         };
-                        if existing_progress
-                            .as_ref()
-                            .is_some_and(|p| p.epoch == w.epoch)
-                        {
-                            txn.rollback().await;
-                            return Ok((None, ClaimOutcome::Claimed(w, existing_fence)));
-                        }
-                        (w, existing_fence)
-                    } else {
-                        w.epoch = w
-                            .epoch
-                            .checked_add(1)
-                            .ok_or_else(|| Error::new(ErrorKind::IdExhausted))?;
-                        w.writer_token = writer_token;
-                        (
-                            w.clone(),
-                            WriteFence {
-                                epoch: w.epoch,
-                                owner: writer_token,
-                            },
+                        txn.put(
+                            LogicalKey::BuildWorkspace(id),
+                            PersistentValue::BuildWorkspace(ws.clone()),
                         )
+                        .await?;
+                        mutated = true;
+                        Some(ws)
                     }
+                    Some(PersistentValue::BuildWorkspace(w)) => {
+                        if w.options != options {
+                            return Err(Error::invalid_argument());
+                        }
+                        Some(w)
+                    }
+                    _ => return Err(corrupt()),
                 }
-                _ => return Err(corrupt()),
             };
 
-            txn.put(
-                LogicalKey::BuildWorkspace(id),
-                PersistentValue::BuildWorkspace(state.clone()),
-            )
-            .await?;
-            if existing_progress.is_none() || options.distributed_workers == 1 {
-                let disk_mode =
-                    options.distributed_workers > 1 || !fits_in_memory(index, descriptor, &options);
+            let fence = if options.distributed_workers > 1
+                && let Some(p) = existing_progress.as_ref()
+            {
+                WriteFence {
+                    epoch: p.epoch,
+                    owner: p.writer_token,
+                }
+            } else {
+                let next_epoch = match existing_progress.as_ref() {
+                    None => 1,
+                    Some(p) => p
+                        .epoch
+                        .checked_add(1)
+                        .ok_or_else(|| Error::new(ErrorKind::IdExhausted))?,
+                };
+                let fence = WriteFence {
+                    epoch: next_epoch,
+                    owner: writer_token,
+                };
                 let total_records = descriptor.input().items();
                 let est_entries = total_records.saturating_mul(4).saturating_add(64);
                 let progress = BuildProgress {
-                    phase: if disk_mode {
-                        BuildPhase::Preparing
-                    } else {
+                    phase: if in_memory {
                         BuildPhase::Loading
+                    } else {
+                        BuildPhase::Preparing
                     },
                     epoch: fence.epoch,
+                    writer_token: fence.owner,
+                    failure: None,
                     total_records,
                     loaded_entries: 0,
                     total_entries: if total_records == 0 { 0 } else { est_entries },
@@ -775,8 +740,20 @@ async fn claim<B: Backend>(
                     PersistentValue::BuildProgress(progress),
                 )
                 .await?;
+                mutated = true;
+                fence
+            };
+
+            let outcome = ClaimOutcome::Claimed {
+                workspace,
+                options: options.clone(),
+                fence,
+            };
+            if !mutated {
+                txn.rollback().await;
+                return Ok((None, outcome));
             }
-            Ok((Some(txn), ClaimOutcome::Claimed(state, fence)))
+            Ok((Some(txn), outcome))
         }
         .await;
 
@@ -1285,7 +1262,7 @@ pub(super) fn split_into_chunks(
     Ok(chunks)
 }
 
-/// Conflict-protects `BuildWorkspace(id)` without mutating it, verifying that `fence` remains the
+/// Conflict-protects `BuildProgress(id)` without mutating it, verifying that `fence` remains the
 /// active writer authority for `index`.
 pub(crate) async fn check_writer_fence<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
@@ -1294,12 +1271,16 @@ pub(crate) async fn check_writer_fence<T: WriteTxn>(
 ) -> Result<()> {
     building_in_flight(txn, index).await?;
     let id = index.logical_index_id();
-    match txn.get_for_update(LogicalKey::BuildWorkspace(id)).await? {
-        Some(PersistentValue::BuildWorkspace(w)) => {
-            if let Some(kind) = w.failure {
+    match txn.get_for_update(LogicalKey::BuildProgress(id)).await? {
+        Some(PersistentValue::BuildProgress(p)) => {
+            if let Some(kind) = p.failure {
                 return Err(Error::new(kind));
             }
-            if w.epoch == fence.epoch && w.writer_token == fence.owner && fence.owner != [0; 32] {
+            if p.phase != BuildPhase::Validating
+                && p.epoch == fence.epoch
+                && p.writer_token == fence.owner
+                && fence.owner != [0; 32]
+            {
                 Ok(())
             } else {
                 Err(Error::new(ErrorKind::BulkBuildSuperseded))
@@ -1352,6 +1333,8 @@ pub(crate) async fn seal_loaded<B: Backend>(
             let next = BuildProgress {
                 phase: BuildPhase::Loaded,
                 epoch: fence.epoch,
+                writer_token: fence.owner,
+                failure: None,
                 loaded_entries: summary.entries,
                 total_entries: summary.entries,
                 total_records: summary.records,
@@ -1371,12 +1354,12 @@ pub(crate) async fn seal_loaded<B: Backend>(
     .await
 }
 
-/// Persists terminal failures for the current workspace epoch; transient errors,
+/// Persists terminal failures for the current build epoch; transient errors,
 /// cancellation, contention, and superseded ownership leave the build resumable.
 pub(crate) async fn record_failure<B: Backend>(
     context: &mut OperationContext<B>,
     index: &IndexManifest,
-    before: &BuildWorkspace,
+    expected_epoch: u64,
     worker_fence: Option<WriteFence>,
     kind: ErrorKind,
     retry: RetryPolicy,
@@ -1423,36 +1406,28 @@ pub(crate) async fn record_failure<B: Backend>(
                     }
                     Err(e) => return Err(e),
                 }
-                if let Some(fence) = worker_fence {
-                    if check_writer_fence(&mut txn, index, fence).await.is_err() {
-                        txn.rollback().await;
-                        return Ok((None, ()));
-                    }
-                    if matches!(
-                        txn.get_for_update(LogicalKey::BuildProgress(id)).await?,
-                        Some(PersistentValue::BuildProgress(p)) if p.phase == BuildPhase::Validating
-                    ) {
-                        txn.rollback().await;
-                        return Ok((None, ()));
-                    }
-                }
-                let key = LogicalKey::BuildWorkspace(id);
+                let key = LogicalKey::BuildProgress(id);
                 let mut current = match txn.get_for_update(key.clone()).await? {
-                    Some(PersistentValue::BuildWorkspace(w)) => w,
+                    Some(PersistentValue::BuildProgress(p)) => p,
                     _ => {
                         txn.rollback().await;
                         return Ok((None, ()));
                     }
                 };
-                if current.failure.is_some()
-                    || current.epoch != before.epoch
-                    || current.token != before.token
+                if current.failure.is_some() || current.epoch != expected_epoch {
+                    txn.rollback().await;
+                    return Ok((None, ()));
+                }
+                if let Some(fence) = worker_fence
+                    && (current.phase == BuildPhase::Validating
+                        || current.writer_token != fence.owner
+                        || fence.owner == [0; 32])
                 {
                     txn.rollback().await;
                     return Ok((None, ()));
                 }
                 current.failure = Some(kind);
-                txn.put(key, PersistentValue::BuildWorkspace(current))
+                txn.put(key, PersistentValue::BuildProgress(current))
                     .await?;
                 Ok((Some(txn), ()))
             }
@@ -1528,7 +1503,7 @@ pub(crate) async fn cleanup<B: Backend>(
     retry: RetryPolicy,
 ) -> Result<()> {
     let backend = context.backend();
-    let (active_manifest, state_opt) =
+    let (active_manifest, state_opt, has_build_metadata) =
         retry_read(&context.options, Operation::CleanupBulkBuild, retry, || {
             let backend = Arc::clone(&backend);
             async move {
@@ -1548,7 +1523,24 @@ pub(crate) async fn cleanup<B: Backend>(
                     Some(PersistentValue::BuildWorkspace(w)) => Some(w),
                     _ => return Err(corrupt()),
                 };
-                Ok((active_manifest, state))
+                let has_build_metadata = if active_manifest.is_some() {
+                    let range = LogicalRange::build_metadata_all(id);
+                    !snapshot
+                        .scan(
+                            &range,
+                            None,
+                            ScanLimits {
+                                item_limit: 1,
+                                byte_limit: 4096,
+                            },
+                        )
+                        .await?
+                        .items()
+                        .is_empty()
+                } else {
+                    false
+                };
+                Ok((active_manifest, state, has_build_metadata))
             }
         })
         .await?;
@@ -1670,7 +1662,9 @@ pub(crate) async fn cleanup<B: Backend>(
         drop(lock);
     }
 
-    if let Some(active) = &active_manifest {
+    if let Some(active) = &active_manifest
+        && has_build_metadata
+    {
         let budget = context.backend().admission_budget();
         clear_index_range(
             context,

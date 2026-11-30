@@ -61,6 +61,10 @@ async fn build_publish_reopen_cleanup_and_online_mutations_are_complete() {
         assert_eq!(hits.hits.len(), usize::from(count != 0));
         assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Published);
         assert_eq!(
+            runtime.open_bulk_build("bulk").await.unwrap_err().kind(),
+            ErrorKind::InvalidArgument
+        );
+        assert_eq!(
             job.abort().await.unwrap_err().kind(),
             ErrorKind::InvalidArgument
         );
@@ -879,9 +883,10 @@ async fn status_during_loading_is_bounded_without_scanning_build_units() {
         .to_vec();
     drop(rtxn);
     // Wire layout: [0] = ValueKind tag, [1] = BuildPhase (1 = Loading),
-    // [2..10] = epoch, [10..18] = total_records, [18..26] = loaded_entries.
+    // [2..10] = epoch, [10..42] = writer_token, [42] = failure,
+    // [43..51] = total_records, [51..59] = loaded_entries.
     raw[1] = 1;
-    raw[18..26].copy_from_slice(&0_u64.to_be_bytes());
+    raw[51..59].copy_from_slice(&0_u64.to_be_bytes());
     let mut txn = memory.begin_write().await.unwrap();
     txn.put(progress_key, Bytes::from(raw)).await.unwrap();
     txn.put(
@@ -905,5 +910,109 @@ async fn status_during_loading_is_bounded_without_scanning_build_units() {
     txn.delete(unit_key).await.unwrap();
     txn.commit().await.unwrap();
     job.abort().await.unwrap();
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn collaborative_publish_before_cleanup_verifies_cleanly_on_non_clear_range_backend() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(Metric::L2, true);
+    let input = InputSnapshot::create(
+        &dir.path().join("source"),
+        cfg.clone(),
+        1024 * 1024,
+        (0..24).map(|n| Ok(record(n))),
+    )
+    .unwrap();
+    let memory = MemoryBackend::new();
+    assert!(!memory.capabilities().transactional_clear_range);
+    let runtime = runtime(memory.clone());
+
+    let job = runtime
+        .start_bulk_build("collab-verify", &input, construction_options())
+        .await
+        .unwrap();
+    let mut opts = worker_options(&dir);
+    opts.distributed_workers = 2;
+    let lock_path = opts.workspace.join(".ktann-build-lock");
+    job.run_worker(opts).await.unwrap();
+
+    // Hold a shared workspace lock during `publish()` so post-activation `cleanup()`
+    // returns `BulkBuildBusy` and is swallowed, leaving collaborative `0x07` units in place.
+    let shared_lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    shared_lock.try_lock_shared().unwrap();
+    let index = job.publish().await.unwrap();
+    let id = index.logical_index_id();
+
+    let mut rtxn = ReadLogicalTxn::bootstrap(memory.begin_read().await.unwrap());
+    assert!(
+        rtxn.get(LogicalKey::BuildDescriptor(id))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        rtxn.get(LogicalKey::BuildProgress(id))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    drop(rtxn);
+
+    let mut raw_rtxn = memory.begin_read().await.unwrap();
+    let unit_range = keys::KeyRange::new(
+        keys::build_unit_key(id, 0, 0),
+        keys::build_unit_key(id, u8::MAX, u32::MAX),
+    );
+    let pre_cleanup_units = raw_rtxn
+        .scan(
+            &unit_range,
+            ScanLimits {
+                item_limit: 10,
+                byte_limit: 64 * 1024,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        !pre_cleanup_units.items().is_empty(),
+        "non-clear_range collaborative publish should leave 0x07 units until cleanup"
+    );
+    drop(raw_rtxn);
+
+    let verified = index.verify(VerifyOptions::default()).await.unwrap();
+    assert!(
+        verified.complete && verified.issues.is_empty(),
+        "verify before cleanup must succeed: {:?}",
+        verified.issues
+    );
+    assert_eq!(verified.objects.vector_records, 24);
+
+    drop(shared_lock);
+    runtime.cleanup_bulk_builds(8, None).await.unwrap();
+    let mut raw_rtxn = memory.begin_read().await.unwrap();
+    let post_cleanup_units = raw_rtxn
+        .scan(
+            &unit_range,
+            ScanLimits {
+                item_limit: 10,
+                byte_limit: 64 * 1024,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(post_cleanup_units.items().is_empty());
+    drop(raw_rtxn);
+
+    let verified_after = index.verify(VerifyOptions::default()).await.unwrap();
+    assert!(
+        verified_after.complete && verified_after.issues.is_empty(),
+        "{:?}",
+        verified_after.issues
+    );
     runtime.shutdown().await.unwrap();
 }
