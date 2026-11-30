@@ -7,7 +7,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::api::{
     BulkBuildReport, BulkLoadOptions, BulkWorkerOptions, Error, ErrorKind, LogicalIndexId,
@@ -21,9 +20,12 @@ use crate::storage::values::{
     BuildDescriptor, BuildPhase, BuildState, BuildWorkspace, IndexLifecycle, IndexManifest,
     MAX_SPLIT_KEYS, PersistentValue,
 };
-use crate::storage::{LogicalRange, ReadLogicalTxn, WriteLogicalTxn};
+use crate::storage::{LogicalRange, LogicalScanCursor, ReadLogicalTxn, WriteLogicalTxn};
 
-use super::{OperationContext, lifecycle::RetryPolicy};
+use super::{
+    CpuAdmission, OperationContext,
+    lifecycle::{self, RetryPolicy},
+};
 
 #[path = "bulk_pipeline.rs"]
 pub(crate) mod bulk_pipeline;
@@ -74,6 +76,121 @@ pub(crate) struct UnitLease {
     pub lock: Arc<tokio::sync::RwLock<()>>,
 }
 
+/// Bulk-build execution context borrowing a foreground [`OperationContext`],
+/// owning bulk-only prepared-commit classification, compute, and retry policy.
+pub(crate) struct BulkContext<'a, B: Backend> {
+    context: &'a mut OperationContext<B>,
+    retry: RetryPolicy,
+}
+
+impl<'a, B: Backend> BulkContext<'a, B> {
+    pub(crate) fn new(context: &'a mut OperationContext<B>, retry: RetryPolicy) -> Self {
+        Self { context, retry }
+    }
+
+    pub(crate) fn backend(&self) -> Arc<B> {
+        self.context.backend()
+    }
+
+    pub(crate) fn options(&self) -> &OperationOptions {
+        &self.context.options
+    }
+
+    pub(crate) const fn retry(&self) -> RetryPolicy {
+        self.retry
+    }
+
+    pub(crate) fn checkpoint(&self) -> Result<()> {
+        self.context.checkpoint()
+    }
+
+    pub(crate) fn cpu_admission(&self) -> CpuAdmission<B> {
+        self.context.cpu_admission()
+    }
+
+    /// Runs synchronous CPU/disk work off Tokio with control access while retaining foreground admission.
+    pub(crate) async fn compute<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&OperationOptions) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.context.compute(work).await
+    }
+
+    /// Runs synchronous CPU/disk work off Tokio while retaining foreground admission
+    /// and cancelling inner loops if the owning async future drops.
+    pub(crate) async fn blocking<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.context.compute(|_options| work()).await
+    }
+
+    /// Commits an optional prepared write transaction through the foreground commit boundary,
+    /// classifying prepare-time aborts separately from commit-time errors for retry loops.
+    pub(crate) async fn commit_prepared<W, T>(
+        &mut self,
+        prepared: Result<(Option<WriteLogicalTxn<'_, W>>, T)>,
+    ) -> CommitStep<T>
+    where
+        W: WriteTxn,
+    {
+        match prepared {
+            Ok((None, out)) => CommitStep::Done(out),
+            Ok((Some(txn), out)) => match self.context.commit(|start| txn.commit_with(start)).await
+            {
+                Ok(()) => CommitStep::Done(out),
+                Err(e) => CommitStep::CommitFailed(e),
+            },
+            Err(e) if e.kind() == ErrorKind::RetryableAbort => CommitStep::PrepareAbort,
+            Err(e) => CommitStep::Fatal(e),
+        }
+    }
+}
+
+/// Fencing mode shared across writer `BuildUnit` stages and frozen `STAGE_VALIDATE` slices.
+#[derive(Clone, Copy)]
+pub(crate) enum StageFence {
+    Write(WriteFence),
+    Validate { epoch: u64 },
+}
+
+impl StageFence {
+    #[must_use]
+    pub(crate) const fn epoch(self) -> u64 {
+        match self {
+            Self::Write(wf) => wf.epoch,
+            Self::Validate { epoch } => epoch,
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn operation(self) -> Operation {
+        match self {
+            Self::Write(_) => Operation::RunBulkBuild,
+            Self::Validate { .. } => Operation::PublishBulkBuild,
+        }
+    }
+
+    pub(crate) fn warm_keys(self, id: LogicalIndexId, ukey: Option<LogicalKey>) -> Vec<LogicalKey> {
+        let mut warm = Vec::with_capacity(3);
+        warm.push(LogicalKey::Manifest(id));
+        warm.push(LogicalKey::BuildState(id));
+        if let Some(uk) = ukey {
+            warm.push(uk);
+        }
+        warm
+    }
+}
+
+/// Policy for handling [`ErrorKind::CommitOutcomeUnknown`] in [`retry_ctx_write`].
+#[derive(Clone, Copy)]
+pub(crate) enum UnknownCommit {
+    /// Idempotent writes may retry and resolve the outcome on the next snapshot.
+    Retry,
+    /// Non-idempotent identity/epoch allocations must return `CommitOutcomeUnknown` immediately.
+    Propagate,
+}
+
 /// Outcome of one prepare-and-commit write attempt before retry policy resolution.
 pub(crate) enum CommitStep<T> {
     Done(T),
@@ -88,12 +205,19 @@ impl<T> CommitStep<T> {
         op: Operation,
         retry: RetryPolicy,
         attempts: &mut u32,
+        unknown: UnknownCommit,
     ) -> Result<Option<T>> {
         match self {
             Self::Done(v) => Ok(Some(v)),
             Self::PrepareAbort => {
                 retry.wait_or_exhaust(op, attempts).await?;
                 Ok(None)
+            }
+            Self::CommitFailed(e)
+                if matches!(unknown, UnknownCommit::Propagate)
+                    && e.kind() == ErrorKind::CommitOutcomeUnknown =>
+            {
+                Err(e)
             }
             Self::CommitFailed(e) => {
                 retry.after_commit_error(op, attempts, e).await?;
@@ -120,11 +244,11 @@ pub(crate) async fn commit_raw_prepared<W: WriteTxn, T>(
 
 /// Executes a context-managed bootstrap write transaction with bounded retries.
 pub(crate) async fn retry_ctx_write<'b, B, T, F, Fut>(
-    context: &mut OperationContext<B>,
+    bulk: &mut BulkContext<'_, B>,
     backend: &'b B,
     budget: AdmissionBudget,
     op: Operation,
-    retry: RetryPolicy,
+    unknown: UnknownCommit,
     mut prepare: F,
 ) -> Result<T>
 where
@@ -132,10 +256,11 @@ where
     F: FnMut(WriteLogicalTxn<'b, B::WriteTxn<'b>>) -> Fut,
     Fut: Future<Output = Result<(Option<WriteLogicalTxn<'b, B::WriteTxn<'b>>>, T)>>,
 {
+    let retry = bulk.retry();
     let mut attempts = 0;
     loop {
         let step = {
-            context.checkpoint()?;
+            bulk.checkpoint()?;
             let prepared = match backend.begin_write().await {
                 Ok(raw) => {
                     prepare(WriteLogicalTxn::bootstrap(
@@ -147,9 +272,9 @@ where
                 }
                 Err(e) => Err(e),
             };
-            context.commit_prepared(prepared).await
+            bulk.commit_prepared(prepared).await
         };
-        if let Some(done) = step.resolve(op, retry, &mut attempts).await? {
+        if let Some(done) = step.resolve(op, retry, &mut attempts, unknown).await? {
             return Ok(done);
         }
     }
@@ -170,7 +295,10 @@ where
     loop {
         super::check_control(control)?;
         let outcome = step().await;
-        if let Some(done) = outcome.resolve(op, retry, &mut attempts).await? {
+        if let Some(done) = outcome
+            .resolve(op, retry, &mut attempts, UnknownCommit::Retry)
+            .await?
+        {
             return Ok(done);
         }
     }
@@ -200,17 +328,6 @@ where
     }
 }
 
-/// Binds a drop-triggered cancellation token to `base` so dropping the owning async future
-/// immediately cancels synchronous CPU/disk loops running inside `spawn_blocking`.
-pub(crate) fn drop_guarded_options(base: &OperationOptions) -> (OperationOptions, DropGuard) {
-    let token = match base.cancellation() {
-        Some(parent) => parent.child_token(),
-        None => CancellationToken::new(),
-    };
-    let guard = token.clone().drop_guard();
-    (base.clone().with_cancellation(token), guard)
-}
-
 /// Shared root advisory lock retained across native workspace IO; exclusive cleanup
 /// cannot delete directories while any local worker holds a shared lock.
 pub(crate) fn lock_root(root: &Path, exclusive: bool) -> Result<File> {
@@ -235,14 +352,6 @@ pub(crate) fn lock_root(root: &Path, exclusive: bool) -> Result<File> {
         std::fs::TryLockError::Error(e) => io(e),
     })?;
     Ok(lock)
-}
-
-/// Runs synchronous CPU/disk work while retaining foreground CPU admission and drop-cancellation.
-pub(crate) async fn blocking<B: Backend, T: Send + 'static>(
-    context: &OperationContext<B>,
-    work: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<T> {
-    context.compute(|_options| work()).await
 }
 
 /// Reads and conflict-protects the exact handle identity before lifecycle decisions.
@@ -304,60 +413,52 @@ pub(crate) async fn building_in_flight<T: WriteTxn>(
 }
 
 pub(crate) async fn normalize_options<B: Backend>(
-    context: &OperationContext<B>,
+    bulk: &BulkContext<'_, B>,
     mut options: BulkWorkerOptions,
 ) -> Result<BulkWorkerOptions> {
     options.validate()?;
     let root = options.workspace.clone();
-    options.workspace = blocking(context, move || {
-        let root = fs::canonicalize(root).map_err(io)?;
-        if !fs::metadata(&root).map_err(io)?.is_dir() {
-            return Err(Error::invalid_argument());
-        }
-        Ok(root)
-    })
-    .await?;
+    options.workspace = bulk
+        .blocking(move || {
+            let root = fs::canonicalize(root).map_err(io)?;
+            if !fs::metadata(&root).map_err(io)?.is_dir() {
+                return Err(Error::invalid_argument());
+            }
+            Ok(root)
+        })
+        .await?;
     options.validate()?;
     Ok(options)
 }
 
 async fn complete_attempt<B: Backend>(
-    context: &mut OperationContext<B>,
+    bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
     descriptor: &BuildDescriptor,
     options: &BulkWorkerOptions,
-    retry: RetryPolicy,
     report: &mut BulkBuildReport,
 ) -> Result<IndexManifest> {
     let started = Instant::now();
-    let publication = super::bulk_publish::publish(
-        context,
+    let publication = super::bulk_publish::publish_with_bulk(
+        bulk,
         index.clone(),
         descriptor.clone(),
         Some(options),
-        retry,
     )
     .await;
     report.publish += started.elapsed();
     match publication {
         Err(error) if error.kind() == ErrorKind::BulkBuildBusy => {
             let pub_elapsed = report.publish;
-            *report = run_normalized(
-                context,
-                index.clone(),
-                descriptor.clone(),
-                options.clone(),
-                retry,
-            )
-            .await?;
+            *report =
+                run_normalized(bulk, index.clone(), descriptor.clone(), options.clone()).await?;
             report.publish = pub_elapsed;
             let started = Instant::now();
-            let publication = super::bulk_publish::publish(
-                context,
+            let publication = super::bulk_publish::publish_with_bulk(
+                bulk,
                 index.clone(),
                 descriptor.clone(),
                 Some(options),
-                retry,
             )
             .await;
             report.publish += started.elapsed();
@@ -376,32 +477,28 @@ pub(crate) async fn complete<B: Backend>(
     retry: RetryPolicy,
 ) -> Result<(IndexManifest, BulkBuildReport)> {
     options.validate()?;
+    let mut bulk = BulkContext::new(context, retry);
     let mut attempts = 0;
     let mut report = BulkBuildReport::default();
     let id = index.logical_index_id();
     loop {
-        context.checkpoint()?;
-        let result = match super::bulk_publish::already_active_retry(context, &index, retry).await?
-        {
+        bulk.checkpoint()?;
+        let result = match super::bulk_publish::already_active_retry(&bulk, &index).await? {
             Some(active) => Ok(active),
-            None => {
-                complete_attempt(context, &index, &descriptor, &options, retry, &mut report).await
-            }
+            None => complete_attempt(&mut bulk, &index, &descriptor, &options, &mut report).await,
         };
 
         let result = match result {
             Ok(active) => Ok(active),
-            Err(error) => {
-                match super::bulk_publish::already_active_retry(context, &index, retry).await {
-                    Ok(Some(active)) => Ok(active),
-                    _ => Err(error),
-                }
-            }
+            Err(error) => match super::bulk_publish::already_active_retry(&bulk, &index).await {
+                Ok(Some(active)) => Ok(active),
+                _ => Err(error),
+            },
         };
         match result {
             Ok(active) => {
                 let started = Instant::now();
-                match cleanup(context, id, retry).await {
+                match cleanup_with_bulk(&mut bulk, id).await {
                     Err(error) if error.kind() == ErrorKind::BulkBuildBusy => {}
                     result => result?,
                 }
@@ -432,42 +529,47 @@ pub(crate) async fn run<B: Backend>(
     options: BulkWorkerOptions,
     retry: RetryPolicy,
 ) -> Result<BulkBuildReport> {
-    run_normalized(context, index, descriptor, options, retry).await
+    let mut bulk = BulkContext::new(context, retry);
+    run_normalized(&mut bulk, index, descriptor, options).await
 }
 
 async fn peer_completed_loading<B: Backend>(
-    context: &OperationContext<B>,
+    bulk: &BulkContext<'_, B>,
     expected: &IndexManifest,
-    retry: RetryPolicy,
 ) -> Result<Option<Option<BuildState>>> {
     let id = expected.logical_index_id();
-    let backend = context.backend();
-    retry_read(&context.options, Operation::RunBulkBuild, retry, || {
-        let backend = Arc::clone(&backend);
-        async move {
-            let mut rtxn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
-            let Some(PersistentValue::IndexManifest(m)) =
-                rtxn.get(LogicalKey::Manifest(id)).await?
-            else {
-                return Ok(None);
-            };
-            if !m.has_same_immutable_identity(expected) {
-                return Err(corrupt());
+    let backend = bulk.backend();
+    retry_read(
+        bulk.options(),
+        Operation::RunBulkBuild,
+        bulk.retry(),
+        || {
+            let backend = Arc::clone(&backend);
+            async move {
+                let mut rtxn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
+                let Some(PersistentValue::IndexManifest(m)) =
+                    rtxn.get(LogicalKey::Manifest(id)).await?
+                else {
+                    return Ok(None);
+                };
+                if !m.has_same_immutable_identity(expected) {
+                    return Err(corrupt());
+                }
+                match m.lifecycle() {
+                    IndexLifecycle::Active => Ok(Some(None)),
+                    IndexLifecycle::Building => match rtxn.get(LogicalKey::BuildState(id)).await? {
+                        Some(PersistentValue::BuildState(s))
+                            if matches!(s.phase, BuildPhase::Loaded | BuildPhase::Validating) =>
+                        {
+                            Ok(Some(Some(s)))
+                        }
+                        _ => Ok(None),
+                    },
+                    IndexLifecycle::Dropping => Err(Error::new(ErrorKind::IndexDropping)),
+                }
             }
-            match m.lifecycle() {
-                IndexLifecycle::Active => Ok(Some(None)),
-                IndexLifecycle::Building => match rtxn.get(LogicalKey::BuildState(id)).await? {
-                    Some(PersistentValue::BuildState(s))
-                        if matches!(s.phase, BuildPhase::Loaded | BuildPhase::Validating) =>
-                    {
-                        Ok(Some(Some(s)))
-                    }
-                    _ => Ok(None),
-                },
-                IndexLifecycle::Dropping => Err(Error::new(ErrorKind::IndexDropping)),
-            }
-        }
-    })
+        },
+    )
     .await
 }
 
@@ -489,16 +591,15 @@ fn report_from_loaded(index: &IndexManifest, state: Option<BuildState>) -> BulkB
 }
 
 async fn run_normalized<B: Backend>(
-    context: &mut OperationContext<B>,
+    bulk: &mut BulkContext<'_, B>,
     index: IndexManifest,
     descriptor: BuildDescriptor,
     options: BulkWorkerOptions,
-    retry: RetryPolicy,
 ) -> Result<BulkBuildReport> {
     options.validate()?;
     let collab = options.distributed_workers > 1;
     if collab
-        && super::bulk_publish::already_active_retry(context, &index, retry)
+        && super::bulk_publish::already_active_retry(bulk, &index)
             .await?
             .is_some()
     {
@@ -510,18 +611,16 @@ async fn run_normalized<B: Backend>(
     let (options, lock) = if in_memory {
         (options, Arc::new(None))
     } else {
-        let options = normalize_options(context, options).await?;
+        let options = normalize_options(bulk, options).await?;
         let root = options.workspace.clone();
-        let lock = Arc::new(Some(
-            blocking(context, move || lock_root(&root, false)).await?,
-        ));
+        let lock = Arc::new(Some(bulk.blocking(move || lock_root(&root, false)).await?));
         (options, lock)
     };
 
     let (workspace, options, fence) =
-        match claim(context, &index, &descriptor, options, in_memory, retry).await {
-            Ok(ClaimOutcome::AlreadyLoaded(p)) => {
-                return Ok(report_from_loaded(&index, p));
+        match claim(bulk, &index, &descriptor, options, in_memory).await {
+            Ok(ClaimOutcome::AlreadyLoaded(s)) => {
+                return Ok(report_from_loaded(&index, s));
             }
             Ok(ClaimOutcome::Claimed {
                 workspace,
@@ -529,8 +628,8 @@ async fn run_normalized<B: Backend>(
                 fence,
             }) => (workspace, options, fence),
             Err(e) if collab && e.kind() == ErrorKind::BulkBuildSuperseded => {
-                if let Some(p) = peer_completed_loading(context, &index, retry).await? {
-                    return Ok(report_from_loaded(&index, p));
+                if let Some(s) = peer_completed_loading(bulk, &index).await? {
+                    return Ok(report_from_loaded(&index, s));
                 }
                 return Err(e);
             }
@@ -541,7 +640,7 @@ async fn run_normalized<B: Backend>(
         let dir = ws.directory();
         let guard = lock.clone();
         let dir_c = dir.clone();
-        blocking(context, move || {
+        bulk.blocking(move || {
             let _lock = guard;
             fs::create_dir_all(&dir_c).map_err(io)?;
             File::open(dir_c.parent().expect("workspace root"))
@@ -555,7 +654,7 @@ async fn run_normalized<B: Backend>(
     };
 
     let result = bulk_pipeline::run_pipeline(
-        context,
+        bulk,
         &index,
         &descriptor,
         &options,
@@ -563,25 +662,16 @@ async fn run_normalized<B: Backend>(
         fence,
         in_memory,
         lock,
-        retry,
     )
     .await;
     if let Err(error) = &result {
         if collab
             && error.kind() == ErrorKind::BulkBuildSuperseded
-            && let Some(p) = peer_completed_loading(context, &index, retry).await?
+            && let Some(s) = peer_completed_loading(bulk, &index).await?
         {
-            return Ok(report_from_loaded(&index, p));
+            return Ok(report_from_loaded(&index, s));
         }
-        record_failure(
-            context,
-            &index,
-            fence.epoch,
-            Some(fence),
-            error.kind(),
-            retry,
-        )
-        .await?;
+        record_failure(bulk, &index, fence.epoch, Some(fence), error.kind()).await?;
     }
     result
 }
@@ -623,34 +713,32 @@ enum ClaimOutcome {
 /// Claims or joins the build epoch and installs `BuildState.writer_token`.
 /// Persists `BuildWorkspace` only when `!in_memory`.
 async fn claim<B: Backend>(
-    context: &mut OperationContext<B>,
+    bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
     descriptor: &BuildDescriptor,
     options: BulkWorkerOptions,
     in_memory: bool,
-    retry: RetryPolicy,
 ) -> Result<ClaimOutcome> {
     let ws_token = non_zero_token()?;
     let writer_token = non_zero_token()?;
-
-    let _ = effective_budget(context.backend().admission_budget(), options.load)?;
+    let backend = bulk.backend();
+    let budget = backend.admission_budget();
+    let _ = effective_budget(budget, options.load)?;
     let id = index.logical_index_id();
+    let options_ref = &options;
 
-    let mut attempts = 0;
-    loop {
-        context.checkpoint()?;
-        let backend = context.backend();
-        let prepared = async {
-            let mut txn = WriteLogicalTxn::bootstrap(
-                backend.begin_write().await?,
-                backend.hard_limits(),
-                backend.admission_budget(),
-            );
+    retry_ctx_write(
+        bulk,
+        backend.as_ref(),
+        budget,
+        Operation::RunBulkBuild,
+        UnknownCommit::Propagate,
+        |mut txn| async move {
             let current_manifest = manifest(&mut txn, index).await?;
             match current_manifest.lifecycle() {
                 IndexLifecycle::Building => {}
                 IndexLifecycle::Dropping => return Err(Error::new(ErrorKind::IndexDropping)),
-                IndexLifecycle::Active if options.distributed_workers > 1 => {
+                IndexLifecycle::Active if options_ref.distributed_workers > 1 => {
                     txn.rollback().await;
                     return Ok((None, ClaimOutcome::AlreadyLoaded(None)));
                 }
@@ -679,14 +767,14 @@ async fn claim<B: Backend>(
             let workspace = if in_memory {
                 None
             } else {
-                let collaborative = options.distributed_workers > 1;
+                let collaborative = options_ref.distributed_workers > 1;
                 match txn.get_for_update(LogicalKey::BuildWorkspace(id)).await? {
                     None => {
                         let ws = BuildWorkspace {
-                            root: options.workspace.clone(),
+                            root: options_ref.workspace.clone(),
                             token: ws_token,
                             collaborative,
-                            memory_bytes: options.memory_bytes,
+                            memory_bytes: options_ref.memory_bytes,
                         };
                         txn.put(
                             LogicalKey::BuildWorkspace(id),
@@ -697,9 +785,9 @@ async fn claim<B: Backend>(
                         Some(ws)
                     }
                     Some(PersistentValue::BuildWorkspace(w)) => {
-                        if w.root != options.workspace
+                        if w.root != options_ref.workspace
                             || w.collaborative != collaborative
-                            || w.memory_bytes != options.memory_bytes
+                            || w.memory_bytes != options_ref.memory_bytes
                         {
                             return Err(Error::invalid_argument());
                         }
@@ -709,7 +797,7 @@ async fn claim<B: Backend>(
                 }
             };
 
-            let fence = if options.distributed_workers > 1 && existing_state.epoch > 0 {
+            let fence = if options_ref.distributed_workers > 1 && existing_state.epoch > 0 {
                 WriteFence {
                     epoch: existing_state.epoch,
                     owner: existing_state.writer_token,
@@ -754,7 +842,7 @@ async fn claim<B: Backend>(
 
             let outcome = ClaimOutcome::Claimed {
                 workspace,
-                options: options.clone(),
+                options: options_ref.clone(),
                 fence,
             };
             if !mutated {
@@ -762,32 +850,9 @@ async fn claim<B: Backend>(
                 return Ok((None, outcome));
             }
             Ok((Some(txn), outcome))
-        }
-        .await;
-
-        let (txn_opt, outcome) = match prepared {
-            Ok(v) => v,
-            Err(e) if e.kind() == ErrorKind::RetryableAbort => {
-                retry
-                    .wait_or_exhaust(Operation::RunBulkBuild, &mut attempts)
-                    .await?;
-                continue;
-            }
-            Err(e) => return Err(e),
-        };
-        let Some(txn) = txn_opt else {
-            return Ok(outcome);
-        };
-        match context.commit(|start| txn.commit_with(start)).await {
-            Ok(()) => return Ok(outcome),
-            Err(e) if e.kind() == ErrorKind::RetryableAbort => {
-                retry
-                    .wait_or_exhaust(Operation::RunBulkBuild, &mut attempts)
-                    .await?;
-            }
-            Err(e) => return Err(e),
-        }
-    }
+        },
+    )
+    .await
 }
 
 pub(crate) fn effective_budget(
@@ -802,7 +867,7 @@ pub(crate) fn effective_budget(
     Ok(budget)
 }
 
-/// Advances `BuildProgress` (`Preparing -> Loading` and/or `loaded_entries += delta`).
+/// Advances `BuildState` (`Preparing -> Loading` and/or `loaded_entries += delta`).
 pub(crate) async fn advance_loading_progress<B: Backend>(
     backend: &B,
     control: &OperationOptions,
@@ -821,12 +886,8 @@ pub(crate) async fn advance_loading_progress<B: Backend>(
             backend.hard_limits(),
             backend.admission_budget(),
         );
-        building_in_flight(&mut txn, index).await?;
-        check_writer_fence(&mut txn, index, fence).await?;
-        if let Some(PersistentValue::BuildState(mut s)) =
-            txn.get_for_update(LogicalKey::BuildState(id)).await?
-            && s.epoch == fence.epoch
-            && matches!(s.phase, BuildPhase::Preparing | BuildPhase::Loading)
+        let mut s = check_txn_fence(&mut txn, index, StageFence::Write(fence)).await?;
+        if matches!(s.phase, BuildPhase::Preparing | BuildPhase::Loading)
             && (delta_entries > 0 || s.phase == BuildPhase::Preparing)
         {
             s.phase = BuildPhase::Loading;
@@ -884,21 +945,20 @@ pub(crate) struct SealedSummary {
 }
 
 pub(crate) async fn finalize_and_seal_loaded<B: Backend>(
-    context: &mut OperationContext<B>,
+    bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
     fence: WriteFence,
     plan: &ShardPlan,
     summary: SealedSummary,
-    retry: RetryPolicy,
     report: &mut BulkBuildReport,
 ) -> Result<()> {
     let split_keys = build_validation_split_keys(
         index.logical_index_id(),
         plan,
         summary.entries,
-        context.backend().hard_limits(),
+        bulk.backend().hard_limits(),
     )?;
-    seal_loaded(context, index, fence, summary, split_keys, retry).await?;
+    seal_loaded(bulk, index, fence, summary, split_keys).await?;
     report.records = summary.records;
     report.trees = summary.trees;
     report.partitions = summary.partitions;
@@ -1023,7 +1083,7 @@ async fn check_range_clear_guard<T: WriteTxn>(
     let id = index.logical_index_id();
     match guard {
         RangeClearGuard::StaleServing(fence) => {
-            check_writer_fence(txn, index, fence).await?;
+            check_txn_fence(txn, index, StageFence::Write(fence)).await?;
             Ok(true)
         }
         RangeClearGuard::PublishedTransient => {
@@ -1051,157 +1111,88 @@ async fn check_range_clear_guard<T: WriteTxn>(
 }
 
 /// Clears a logical key range via `transactional_clear_range` when supported or bounded
-/// point-delete batches otherwise, sharing retry and pagination logic between epoch recovery
-/// and post-publication `BuildUnit` reclamation.
+/// point-delete pages otherwise, sharing [`lifecycle::prepare_range_clear_step`] with drop.
 async fn clear_index_range<B: Backend>(
-    context: &mut OperationContext<B>,
+    bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
     range: LogicalRange,
     guard: RangeClearGuard,
     op: Operation,
     budget: AdmissionBudget,
-    retry: RetryPolicy,
 ) -> Result<()> {
-    let backend = context.backend();
+    let backend = bulk.backend();
+    let capabilities = backend.capabilities();
     let hard_limits = backend.hard_limits();
+    let txn_budget = if capabilities.transactional_clear_range {
+        backend.admission_budget()
+    } else {
+        budget
+    };
     let range_ref = &range;
-    if backend.capabilities().transactional_clear_range {
-        let adm = backend.admission_budget();
-        return retry_ctx_write(
-            context,
+    let mut cursor: Option<LogicalScanCursor> = None;
+    loop {
+        let cursor_ref = cursor.as_ref();
+        let (more, next_cursor) = retry_ctx_write(
+            bulk,
             backend.as_ref(),
-            adm,
+            txn_budget,
             op,
-            retry,
+            UnknownCommit::Retry,
             |raw_boot| async move {
                 let mut txn =
-                    WriteLogicalTxn::for_index(raw_boot.into_raw(), index, hard_limits, adm);
+                    WriteLogicalTxn::for_index(raw_boot.into_raw(), index, hard_limits, txn_budget);
                 if !check_range_clear_guard(&mut txn, index, guard).await? {
                     txn.rollback().await;
-                    return Ok::<_, Error>((None, ()));
+                    return Ok::<_, Error>((None, (false, None)));
                 }
-                txn.clear_range(range_ref).await?;
-                Ok((Some(txn), ()))
+                match lifecycle::prepare_range_clear_step(
+                    &mut txn,
+                    range_ref,
+                    capabilities,
+                    cursor_ref,
+                    |_| false,
+                )
+                .await?
+                {
+                    lifecycle::RangeClearStep::ClearedAll => Ok((Some(txn), (false, None))),
+                    lifecycle::RangeClearStep::Empty => {
+                        txn.rollback().await;
+                        Ok((None, (false, None)))
+                    }
+                    lifecycle::RangeClearStep::Advance { cursor } => {
+                        txn.rollback().await;
+                        Ok((None, (true, Some(cursor))))
+                    }
+                    lifecycle::RangeClearStep::DeletedBatch { next_cursor, more } => {
+                        Ok((Some(txn), (more, next_cursor)))
+                    }
+                }
             },
         )
-        .await;
-    }
-
-    let max_del_muts = budget.max_mutations.max(1);
-    let max_del_bytes = budget.max_mutation_bytes.max(1);
-    let mut cursor = None;
-    loop {
-        context.checkpoint()?;
-        let page = retry_read(&context.options, op, retry, || {
-            let backend = Arc::clone(&backend);
-            let cursor_ref = cursor.clone();
-            async move {
-                let mut rtxn = ReadLogicalTxn::for_index(backend.begin_read().await?, index);
-                rtxn.scan(
-                    range_ref,
-                    cursor_ref.as_ref(),
-                    ScanLimits {
-                        item_limit: max_del_muts,
-                        byte_limit: max_del_bytes,
-                    },
-                )
-                .await
-            }
-        })
         .await?;
-        if page.items().is_empty() {
+        if !more {
             return Ok(());
         }
-        let next_cursor = page.next_cursor().cloned();
-        let del_batches = split_delete_keys(
-            page.into_items().into_iter().map(|it| it.key().clone()),
-            budget,
-        )?;
-        for batch_keys in del_batches {
-            let batch_ref = &batch_keys;
-            let proceed = retry_ctx_write(
-                context,
-                backend.as_ref(),
-                budget,
-                op,
-                retry,
-                |raw_boot| async move {
-                    let mut txn =
-                        WriteLogicalTxn::for_index(raw_boot.into_raw(), index, hard_limits, budget);
-                    if !check_range_clear_guard(&mut txn, index, guard).await? {
-                        txn.rollback().await;
-                        return Ok::<_, Error>((None, false));
-                    }
-                    let mut batch = txn.mutations();
-                    for lk in batch_ref {
-                        batch.delete(lk.clone())?;
-                    }
-                    txn.apply(batch).await?;
-                    Ok((Some(txn), true))
-                },
-            )
-            .await?;
-            if !proceed {
-                return Ok(());
-            }
-        }
-        match next_cursor {
-            Some(nc) => cursor = Some(nc),
-            None => return Ok(()),
-        }
+        cursor = next_cursor;
     }
 }
 
 /// Clears any serving KV keys (`0x01..0x05`) left by an earlier aborted epoch before rewriting.
 pub(crate) async fn clear_stale_serving_data<B: Backend>(
-    context: &mut OperationContext<B>,
+    bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
     fence: WriteFence,
     budget: AdmissionBudget,
-    retry: RetryPolicy,
 ) -> Result<()> {
     clear_index_range(
-        context,
+        bulk,
         index,
         LogicalRange::serving_data(index),
         RangeClearGuard::StaleServing(fence),
         Operation::RunBulkBuild,
         budget,
-        retry,
     )
     .await
-}
-
-fn split_delete_keys(
-    keys_iter: impl Iterator<Item = LogicalKey>,
-    budget: AdmissionBudget,
-) -> Result<Vec<Vec<LogicalKey>>> {
-    let max_muts = budget.max_mutations.max(1);
-    let max_bytes = budget.max_mutation_bytes.max(1);
-    let mut batches = Vec::new();
-    let mut cur = Vec::new();
-    let mut cur_bytes = 0_usize;
-    for lk in keys_iter {
-        let raw_len = keys::encode_key(&lk)?.len();
-        let cost = raw_len
-            .checked_add(budget.mutation_key_overhead_bytes)
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-        if cost > max_bytes {
-            return Err(Error::new(ErrorKind::LimitExceeded));
-        }
-        if !cur.is_empty()
-            && (cur.len() >= max_muts || cur_bytes.checked_add(cost).is_none_or(|n| n > max_bytes))
-        {
-            batches.push(std::mem::take(&mut cur));
-            cur_bytes = 0;
-        }
-        cur_bytes += cost;
-        cur.push(lk);
-    }
-    if !cur.is_empty() {
-        batches.push(cur);
-    }
-    Ok(batches)
 }
 
 pub(super) fn split_into_chunks(
@@ -1267,62 +1258,104 @@ pub(super) fn split_into_chunks(
     Ok(chunks)
 }
 
-/// Conflict-protects `BuildState(id)` without mutating it, verifying that `fence` remains the
-/// active writer authority for `index`.
-pub(crate) async fn check_writer_fence<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    index: &IndexManifest,
-    fence: WriteFence,
-) -> Result<()> {
-    building_in_flight(txn, index).await?;
-    let id = index.logical_index_id();
-    match txn.get_for_update(LogicalKey::BuildState(id)).await? {
-        Some(PersistentValue::BuildState(s)) => {
-            if let Some(kind) = s.failure {
-                return Err(Error::new(kind));
-            }
-            if s.phase != BuildPhase::Validating
-                && s.epoch == fence.epoch
-                && s.writer_token == fence.owner
-                && fence.owner != [0; 32]
+/// Authoritative in-flight fence check operating on `(IndexManifest, BuildState)`.
+///
+/// Validates that `manifest_val` matches `expected` in `Building` lifecycle,
+/// `state_val` is a valid `BuildState` without terminal failure, and its phase,
+/// epoch, and `writer_token` satisfy `fence` (including split-key bounds during
+/// validation).
+pub(crate) fn check_in_flight_fence<'a>(
+    manifest_val: Option<&PersistentValue>,
+    state_val: Option<&'a PersistentValue>,
+    expected: &IndexManifest,
+    fence: StageFence,
+) -> Result<&'a BuildState> {
+    check_manifest_building_in_flight(manifest_val, expected)?;
+    let state = match state_val {
+        Some(PersistentValue::BuildState(s)) => s,
+        None => return Err(Error::new(ErrorKind::BulkBuildSuperseded)),
+        _ => return Err(corrupt()),
+    };
+    if let Some(kind) = state.failure {
+        return Err(Error::new(kind));
+    }
+    match fence {
+        StageFence::Write(wf) => {
+            if state.phase == BuildPhase::Validating
+                || state.epoch != wf.epoch
+                || state.writer_token != wf.owner
+                || wf.owner == [0; 32]
             {
-                Ok(())
-            } else {
-                Err(Error::new(ErrorKind::BulkBuildSuperseded))
+                return Err(Error::new(ErrorKind::BulkBuildSuperseded));
             }
         }
-        None => Err(Error::new(ErrorKind::BulkBuildSuperseded)),
-        _ => Err(corrupt()),
+        StageFence::Validate { epoch } => {
+            if state.phase != BuildPhase::Validating
+                || state.epoch != epoch
+                || state.writer_token != [0; 32]
+            {
+                return Err(Error::new(ErrorKind::BulkBuildSuperseded));
+            }
+            validate_split_keys_in_index(
+                expected.logical_index_id(),
+                &state.validation_split_keys,
+            )?;
+        }
     }
+    Ok(state)
+}
+
+/// Conflict-protects `(Manifest, BuildState)` in `txn` and checks `fence`, returning the current `BuildState`.
+pub(crate) async fn check_txn_fence<T: WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    expected: &IndexManifest,
+    fence: StageFence,
+) -> Result<BuildState> {
+    let id = expected.logical_index_id();
+    let m = txn.get_for_update(LogicalKey::Manifest(id)).await?;
+    let s = txn.get_for_update(LogicalKey::BuildState(id)).await?;
+    Ok(check_in_flight_fence(m.as_ref(), s.as_ref(), expected, fence)?.clone())
+}
+
+/// Opens a bootstrap `ReadLogicalTxn` and verifies `(Manifest, BuildState)` satisfy `fence` in the same snapshot.
+pub(crate) async fn open_fenced_read<'a, B: Backend>(
+    backend: &'a B,
+    expected: &IndexManifest,
+    fence: StageFence,
+) -> Result<ReadLogicalTxn<'static, B::ReadTxn<'a>>> {
+    let id = expected.logical_index_id();
+    let mut rtxn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
+    let fetched = rtxn
+        .batch_get(vec![LogicalKey::Manifest(id), LogicalKey::BuildState(id)])
+        .await?;
+    if fetched.len() != 2 {
+        return Err(Error::new(ErrorKind::Backend));
+    }
+    check_in_flight_fence(fetched[0].as_ref(), fetched[1].as_ref(), expected, fence)?;
+    Ok(rtxn)
 }
 
 pub(crate) async fn seal_loaded<B: Backend>(
-    context: &mut OperationContext<B>,
+    bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
     fence: WriteFence,
     summary: SealedSummary,
     validation_split_keys: Vec<Bytes>,
-    retry: RetryPolicy,
 ) -> Result<()> {
     let id = index.logical_index_id();
     validate_split_keys_in_index(id, &validation_split_keys)?;
-    let backend = context.backend();
+    let backend = bulk.backend();
     let budget = backend.admission_budget();
     let split_ref = &validation_split_keys;
 
     retry_ctx_write(
-        context,
+        bulk,
         backend.as_ref(),
         budget,
         Operation::RunBulkBuild,
-        retry,
+        UnknownCommit::Retry,
         |mut txn| async move {
-            check_writer_fence(&mut txn, index, fence).await?;
-
-            let cur = match txn.get_for_update(LogicalKey::BuildState(id)).await? {
-                Some(PersistentValue::BuildState(s)) => s,
-                _ => return Err(corrupt()),
-            };
+            let cur = check_txn_fence(&mut txn, index, StageFence::Write(fence)).await?;
             if cur.phase == BuildPhase::Loaded
                 && cur.epoch == fence.epoch
                 && cur.total_entries == summary.entries
@@ -1330,9 +1363,6 @@ pub(crate) async fn seal_loaded<B: Backend>(
             {
                 txn.rollback().await;
                 return Ok((None, ()));
-            }
-            if cur.phase == BuildPhase::Validating || cur.epoch != fence.epoch {
-                return Err(Error::new(ErrorKind::BulkBuildSuperseded));
             }
 
             let next = BuildState {
@@ -1363,12 +1393,11 @@ pub(crate) async fn seal_loaded<B: Backend>(
 /// Persists terminal failures for the current build epoch; transient errors,
 /// cancellation, contention, and superseded ownership leave the build resumable.
 pub(crate) async fn record_failure<B: Backend>(
-    context: &mut OperationContext<B>,
+    bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
     expected_epoch: u64,
     worker_fence: Option<WriteFence>,
     kind: ErrorKind,
-    retry: RetryPolicy,
 ) -> Result<()> {
     if !matches!(
         kind,
@@ -1383,85 +1412,68 @@ pub(crate) async fn record_failure<B: Backend>(
     ) {
         return Ok(());
     }
-    let mut attempts = 0;
     let id = index.logical_index_id();
-    loop {
-        if context.checkpoint().is_err() {
-            return Ok(());
-        }
-        let step = {
-            let backend = context.backend();
-            let prepared = async {
-                let mut txn = WriteLogicalTxn::bootstrap(
-                    backend.begin_write().await?,
-                    backend.hard_limits(),
-                    backend.admission_budget(),
-                );
-                match building(&mut txn, index).await {
-                    Ok(()) => {}
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            ErrorKind::IndexDropping
-                                | ErrorKind::IndexNotFound
-                                | ErrorKind::InvalidArgument
-                        ) =>
-                    {
-                        txn.rollback().await;
-                        return Ok((None, ()));
-                    }
-                    Err(e) => return Err(e),
-                }
-                let key = LogicalKey::BuildState(id);
-                let mut current = match txn.get_for_update(key.clone()).await? {
-                    Some(PersistentValue::BuildState(s)) => s,
-                    _ => {
-                        txn.rollback().await;
-                        return Ok((None, ()));
-                    }
-                };
-                if current.failure.is_some() || current.epoch != expected_epoch {
-                    txn.rollback().await;
-                    return Ok((None, ()));
-                }
-                if let Some(fence) = worker_fence
-                    && (current.phase == BuildPhase::Validating
-                        || current.writer_token != fence.owner
-                        || fence.owner == [0; 32])
+    let backend = bulk.backend();
+    let budget = backend.admission_budget();
+    let res = retry_ctx_write(
+        bulk,
+        backend.as_ref(),
+        budget,
+        Operation::RunBulkBuild,
+        UnknownCommit::Retry,
+        |mut txn| async move {
+            match building(&mut txn, index).await {
+                Ok(()) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::IndexDropping
+                            | ErrorKind::IndexNotFound
+                            | ErrorKind::InvalidArgument
+                    ) =>
                 {
                     txn.rollback().await;
                     return Ok((None, ()));
                 }
-                current.failure = Some(kind);
-                txn.put(key, PersistentValue::BuildState(current)).await?;
-                Ok((Some(txn), ()))
+                Err(e) => return Err(e),
             }
-            .await;
-            context.commit_prepared(prepared).await
-        };
-        match step {
-            CommitStep::Done(()) => return Ok(()),
-            CommitStep::PrepareAbort => {
-                if retry
-                    .wait_or_exhaust(Operation::RunBulkBuild, &mut attempts)
-                    .await
-                    .is_err()
-                {
-                    return Ok(());
+            let key = LogicalKey::BuildState(id);
+            let mut current = match txn.get_for_update(key.clone()).await? {
+                Some(PersistentValue::BuildState(s)) => s,
+                _ => {
+                    txn.rollback().await;
+                    return Ok((None, ()));
                 }
+            };
+            if current.failure.is_some() || current.epoch != expected_epoch {
+                txn.rollback().await;
+                return Ok((None, ()));
             }
-            CommitStep::CommitFailed(e)
-                if matches!(e.kind(), ErrorKind::Cancelled | ErrorKind::DeadlineExceeded) =>
+            if let Some(fence) = worker_fence
+                && (current.phase == BuildPhase::Validating
+                    || current.writer_token != fence.owner
+                    || fence.owner == [0; 32])
             {
-                return Ok(());
+                txn.rollback().await;
+                return Ok((None, ()));
             }
-            CommitStep::CommitFailed(e) => {
-                retry
-                    .after_commit_error(Operation::RunBulkBuild, &mut attempts, e)
-                    .await?;
-            }
-            CommitStep::Fatal(e) => return Err(e),
+            current.failure = Some(kind);
+            txn.put(key, PersistentValue::BuildState(current)).await?;
+            Ok((Some(txn), ()))
+        },
+    )
+    .await;
+    match res {
+        Ok(()) => Ok(()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::Cancelled | ErrorKind::DeadlineExceeded | ErrorKind::ContentionExhausted
+            ) =>
+        {
+            Ok(())
         }
+        Err(e) => Err(e),
     }
 }
 
@@ -1507,9 +1519,18 @@ pub(crate) async fn cleanup<B: Backend>(
     id: LogicalIndexId,
     retry: RetryPolicy,
 ) -> Result<()> {
-    let backend = context.backend();
+    let mut bulk = BulkContext::new(context, retry);
+    cleanup_with_bulk(&mut bulk, id).await
+}
+
+pub(crate) async fn cleanup_with_bulk<B: Backend>(
+    bulk: &mut BulkContext<'_, B>,
+    id: LogicalIndexId,
+) -> Result<()> {
+    let backend = bulk.backend();
+    let retry = bulk.retry();
     let (active_manifest, state_opt, has_build_metadata) =
-        retry_read(&context.options, Operation::CleanupBulkBuild, retry, || {
+        retry_read(bulk.options(), Operation::CleanupBulkBuild, retry, || {
             let backend = Arc::clone(&backend);
             async move {
                 let mut snapshot = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
@@ -1556,7 +1577,7 @@ pub(crate) async fn cleanup<B: Backend>(
             let mut lock_attempts = 0;
             loop {
                 let root_c = state.root.clone();
-                match blocking(context, move || lock_root(&root_c, true)).await {
+                match bulk.blocking(move || lock_root(&root_c, true)).await {
                     Ok(file) => break Arc::new(file),
                     Err(e)
                         if e.kind() == ErrorKind::BulkBuildBusy
@@ -1577,11 +1598,11 @@ pub(crate) async fn cleanup<B: Backend>(
         // peer holds an unexpired `BuildUnit` lease, and `BuildWorkspace` still matches `state`
         // before touching disk.
         let workspace_present = retry_ctx_write(
-            context,
+            bulk,
             backend.as_ref(),
             budget,
             Operation::CleanupBulkBuild,
-            retry,
+            UnknownCommit::Retry,
             |mut txn| async move {
                 if let Some(value) = txn.get_for_update(LogicalKey::Manifest(id)).await? {
                     match value {
@@ -1614,9 +1635,7 @@ pub(crate) async fn cleanup<B: Backend>(
             // transaction so large workspaces or shared mounts never stall or time out KV txns.
             let path = state.directory();
             let guard = Arc::clone(&lock);
-            let keep_alive = context.cpu_keep_alive();
-            tokio::task::spawn_blocking(move || {
-                let _adm = keep_alive;
+            bulk.blocking(move || {
                 let _lock = guard;
                 match fs::remove_dir_all(&path) {
                     Ok(()) => {}
@@ -1627,15 +1646,14 @@ pub(crate) async fn cleanup<B: Backend>(
                     .and_then(|f| f.sync_all())
                     .map_err(io)
             })
-            .await
-            .map_err(|e| Error::with_source(ErrorKind::Other, e))??;
+            .await?;
 
             retry_ctx_write(
-                context,
+                bulk,
                 backend.as_ref(),
                 budget,
                 Operation::CleanupBulkBuild,
-                retry,
+                UnknownCommit::Retry,
                 |mut txn| async move {
                     if let Some(value) = txn.get_for_update(LogicalKey::Manifest(id)).await? {
                         match value {
@@ -1670,15 +1688,14 @@ pub(crate) async fn cleanup<B: Backend>(
     if let Some(active) = &active_manifest
         && has_build_metadata
     {
-        let budget = context.backend().admission_budget();
+        let budget = bulk.backend().admission_budget();
         clear_index_range(
-            context,
+            bulk,
             active,
             LogicalRange::transient_build_state(active),
             RangeClearGuard::PublishedTransient,
             Operation::CleanupBulkBuild,
             budget,
-            retry,
         )
         .await?;
     }
@@ -1703,7 +1720,8 @@ pub(crate) async fn cleanup_pending<B: Backend>(
     if maximum == 0 || maximum > 1000 {
         return Err(Error::invalid_argument());
     }
-    let backend = context.backend();
+    let mut bulk = BulkContext::new(context, retry);
+    let backend = bulk.backend();
     let (ids, has_more) = {
         let mut rtxn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
         let ws_range = LogicalRange::build_workspaces(after);
@@ -1734,7 +1752,7 @@ pub(crate) async fn cleanup_pending<B: Backend>(
         next,
     };
     for id in ids {
-        context.checkpoint()?;
+        bulk.checkpoint()?;
         let mut read = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
         let building = match read.get(LogicalKey::Manifest(id)).await? {
             Some(PersistentValue::IndexManifest(m)) => m.lifecycle() == IndexLifecycle::Building,
@@ -1746,7 +1764,7 @@ pub(crate) async fn cleanup_pending<B: Backend>(
             result.pending += 1;
             continue;
         }
-        match cleanup(context, id, retry).await {
+        match cleanup_with_bulk(&mut bulk, id).await {
             Ok(()) => result.reclaimed += 1,
             Err(e) if e.kind() == ErrorKind::BulkBuildBusy => result.pending += 1,
             Err(e) => return Err(e),

@@ -559,6 +559,82 @@ enum DropStep {
     },
 }
 
+/// Result of staging one bounded transactional range-clear or point-delete step.
+pub(crate) enum RangeClearStep {
+    /// Transactional `clear_range` cleared the entire range in this transaction.
+    ClearedAll,
+    /// One bounded point-delete batch was staged; `more` indicates keys may remain.
+    DeletedBatch {
+        next_cursor: Option<LogicalScanCursor>,
+        more: bool,
+    },
+    /// The scanned page contained only skipped keys; advance without committing.
+    Advance { cursor: LogicalScanCursor },
+    /// No deletable keys remain in the range.
+    Empty,
+}
+
+/// Stages either one transactional `clear_range` or one budget-bounded point-delete
+/// page from `range` onto `txn`, skipping keys where `skip(key)` returns `true`.
+pub(crate) async fn prepare_range_clear_step<T: WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    range: &LogicalRange,
+    capabilities: Capabilities,
+    cursor: Option<&LogicalScanCursor>,
+    mut skip: impl FnMut(&LogicalKey) -> bool,
+) -> Result<RangeClearStep> {
+    if capabilities.transactional_clear_range {
+        txn.clear_range(range).await?;
+        return Ok(RangeClearStep::ClearedAll);
+    }
+
+    let budget = txn.admission_budget();
+    let page = txn
+        .scan(
+            range,
+            cursor,
+            ScanLimits {
+                item_limit: budget.max_mutations.max(1),
+                byte_limit: budget.max_mutation_bytes.max(1),
+            },
+        )
+        .await?;
+    let page_next = page.next_cursor().cloned();
+    let mut batch = txn.mutations();
+    let mut deleted = 0_usize;
+    let mut stopped_early = false;
+    for item in page.items() {
+        if skip(item.key()) {
+            continue;
+        }
+        match batch.delete(item.key().clone()) {
+            Ok(()) => deleted += 1,
+            Err(e) if e.kind() == ErrorKind::LimitExceeded && deleted > 0 => {
+                stopped_early = true;
+                break;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    if deleted == 0 {
+        return Ok(match page_next {
+            Some(cursor) => RangeClearStep::Advance { cursor },
+            None => RangeClearStep::Empty,
+        });
+    }
+    txn.apply(batch).await?;
+    let more = stopped_early || page_next.is_some();
+    Ok(RangeClearStep::DeletedBatch {
+        next_cursor: if stopped_early {
+            cursor.cloned()
+        } else {
+            page_next
+        },
+        more,
+    })
+}
+
 /// Prepares one bounded deletion step, removing the name and manifest only when deletion is complete.
 async fn prepare_delete_step<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
@@ -568,42 +644,20 @@ async fn prepare_delete_step<T: WriteTxn>(
     cursor: Option<&LogicalScanCursor>,
 ) -> Result<DropStep> {
     let range = LogicalRange::index(manifest);
-    if capabilities.transactional_clear_range {
-        txn.clear_range(&range).await?;
-        txn.delete(name_key.clone()).await?;
-        return Ok(DropStep::Commit {
-            cursor: None,
-            complete: true,
-        });
-    }
-
-    let budget = txn.admission_budget();
-    let page = txn
-        .scan(
-            &range,
-            cursor,
-            ScanLimits {
-                item_limit: budget.max_mutations.max(1),
-                byte_limit: budget.max_mutation_bytes.max(1),
-            },
-        )
-        .await?;
-    let next_cursor = page.next_cursor().cloned();
-    let mut deleted = 0_usize;
-    for item in page.items() {
-        if matches!(item.key(), LogicalKey::Manifest(_)) {
-            continue;
-        }
-        txn.delete(item.key().clone()).await?;
-        deleted += 1;
-    }
-
-    if deleted == 0 {
-        if let Some(next_cursor) = next_cursor {
-            Ok(DropStep::Advance {
-                cursor: next_cursor,
+    match prepare_range_clear_step(txn, &range, capabilities, cursor, |key| {
+        matches!(key, LogicalKey::Manifest(_))
+    })
+    .await?
+    {
+        RangeClearStep::ClearedAll => {
+            txn.delete(name_key.clone()).await?;
+            Ok(DropStep::Commit {
+                cursor: None,
+                complete: true,
             })
-        } else {
+        }
+        RangeClearStep::Advance { cursor } => Ok(DropStep::Advance { cursor }),
+        RangeClearStep::Empty => {
             txn.delete(LogicalKey::Manifest(manifest.logical_index_id()))
                 .await?;
             txn.delete(name_key.clone()).await?;
@@ -612,11 +666,10 @@ async fn prepare_delete_step<T: WriteTxn>(
                 complete: true,
             })
         }
-    } else {
-        Ok(DropStep::Commit {
+        RangeClearStep::DeletedBatch { next_cursor, .. } => Ok(DropStep::Commit {
             cursor: next_cursor,
             complete: false,
-        })
+        }),
     }
 }
 

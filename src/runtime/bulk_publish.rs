@@ -14,14 +14,15 @@ use crate::storage::values::{
     BuildDescriptor, BuildPhase, BuildState, BuildUnit, BuildWorkspace, IndexLifecycle,
     IndexManifest, PersistentValue, ValueCodec,
 };
-use crate::storage::{LogicalRange, LogicalScanCursor, ReadLogicalTxn, WriteLogicalTxn};
+use crate::storage::{LogicalRange, LogicalScanCursor, ReadLogicalTxn};
 
 use super::{
     OperationContext,
     bulk_worker::{
-        self, CommitStep,
-        bulk_pipeline::{StageEnv, StageFence, UnitOutput, drive_stage, fence_validation},
-        corrupt, effective_budget, retry_ctx_write, retry_read, validate_split_keys_in_index,
+        self, BulkContext, StageFence, UnknownCommit,
+        bulk_pipeline::{StageEnv, UnitOutput, drive_stage},
+        check_txn_fence, corrupt, effective_budget, open_fenced_read, retry_ctx_write, retry_read,
+        validate_split_keys_in_index,
     },
     lifecycle::RetryPolicy,
 };
@@ -29,6 +30,7 @@ use super::{
 pub(crate) const STAGE_VALIDATE: u8 = 40;
 const READ_SNAPSHOT_ROTATE_INTERVAL: Duration = Duration::from_secs(2);
 
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) async fn publish<B: Backend>(
     context: &mut OperationContext<B>,
     index: IndexManifest,
@@ -36,9 +38,19 @@ pub(crate) async fn publish<B: Backend>(
     options: Option<&BulkWorkerOptions>,
     retry: RetryPolicy,
 ) -> Result<IndexManifest> {
-    let result = publish_inner(context, index.clone(), descriptor, options, retry).await;
+    let mut bulk = BulkContext::new(context, retry);
+    publish_with_bulk(&mut bulk, index, descriptor, options).await
+}
+
+pub(crate) async fn publish_with_bulk<B: Backend>(
+    bulk: &mut BulkContext<'_, B>,
+    index: IndexManifest,
+    descriptor: BuildDescriptor,
+    options: Option<&BulkWorkerOptions>,
+) -> Result<IndexManifest> {
+    let result = publish_inner(bulk, index.clone(), descriptor, options).await;
     if result.is_err()
-        && let Ok(Some(active)) = already_active_retry(context, &index, retry).await
+        && let Ok(Some(active)) = already_active_retry(bulk, &index).await
     {
         return Ok(active);
     }
@@ -46,39 +58,43 @@ pub(crate) async fn publish<B: Backend>(
 }
 
 async fn publish_inner<B: Backend>(
-    context: &mut OperationContext<B>,
+    bulk: &mut BulkContext<'_, B>,
     index: IndexManifest,
     descriptor: BuildDescriptor,
     options: Option<&BulkWorkerOptions>,
-    retry: RetryPolicy,
 ) -> Result<IndexManifest> {
-    context.checkpoint()?;
+    bulk.checkpoint()?;
     let id = index.logical_index_id();
-    let backend = context.backend();
-    let initial = retry_read(&context.options, Operation::PublishBulkBuild, retry, || {
-        let backend = Arc::clone(&backend);
-        let expected = &index;
-        let expected_desc = &descriptor;
-        async move {
-            let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
-            if let Some(active) = read_active(&mut txn, expected).await? {
-                return Ok((Some(active), None, None));
+    let backend = bulk.backend();
+    let initial = retry_read(
+        bulk.options(),
+        Operation::PublishBulkBuild,
+        bulk.retry(),
+        || {
+            let backend = Arc::clone(&backend);
+            let expected = &index;
+            let expected_desc = &descriptor;
+            async move {
+                let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
+                if let Some(active) = read_active(&mut txn, expected).await? {
+                    return Ok((Some(active), None, None));
+                }
+                let state = match txn.get(LogicalKey::BuildState(id)).await? {
+                    Some(PersistentValue::BuildState(s)) if &s.descriptor == expected_desc => s,
+                    _ => return Err(corrupt()),
+                };
+                if state.epoch == 0 {
+                    return Err(Error::new(ErrorKind::BulkBuildBusy));
+                }
+                let ws = match txn.get(LogicalKey::BuildWorkspace(id)).await? {
+                    Some(PersistentValue::BuildWorkspace(w)) => Some(w),
+                    None => None,
+                    _ => return Err(corrupt()),
+                };
+                Ok((None, Some(state), ws))
             }
-            let state = match txn.get(LogicalKey::BuildState(id)).await? {
-                Some(PersistentValue::BuildState(s)) if &s.descriptor == expected_desc => s,
-                _ => return Err(corrupt()),
-            };
-            if state.epoch == 0 {
-                return Err(Error::new(ErrorKind::BulkBuildBusy));
-            }
-            let ws = match txn.get(LogicalKey::BuildWorkspace(id)).await? {
-                Some(PersistentValue::BuildWorkspace(w)) => Some(w),
-                None => None,
-                _ => return Err(corrupt()),
-            };
-            Ok((None, Some(state), ws))
-        }
-    })
+        },
+    )
     .await?;
 
     let (initial_state, ws_opt) = match initial {
@@ -92,40 +108,35 @@ async fn publish_inner<B: Backend>(
     let initial_epoch = initial_state.epoch;
 
     let result = async {
-        let state = begin_validation(context, &index, &descriptor, initial_epoch, retry).await?;
-        validate_all_slices(context, &index, options, ws_opt.as_ref(), &state, retry).await?;
-        activate(
-            context,
-            &index,
-            &descriptor,
-            options,
-            ws_opt.as_ref(),
-            &state,
-            retry,
-        )
-        .await
+        let state = begin_validation(bulk, &index, &descriptor, initial_epoch).await?;
+        validate_all_slices(bulk, &index, options, ws_opt.as_ref(), &state).await?;
+        activate(bulk, &index, &descriptor, options, ws_opt.as_ref(), &state).await
     }
     .await;
     if let Err(e) = &result {
-        bulk_worker::record_failure(context, &index, initial_epoch, None, e.kind(), retry).await?;
+        bulk_worker::record_failure(bulk, &index, initial_epoch, None, e.kind()).await?;
     }
     result
 }
 
 /// Recognizes publication for the handle's immutable identity across transient read aborts.
 pub(super) async fn already_active_retry<B: Backend>(
-    context: &OperationContext<B>,
+    bulk: &BulkContext<'_, B>,
     expected: &IndexManifest,
-    retry: RetryPolicy,
 ) -> Result<Option<IndexManifest>> {
-    let backend = context.backend();
-    retry_read(&context.options, Operation::PublishBulkBuild, retry, || {
-        let backend = Arc::clone(&backend);
-        async move {
-            let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
-            read_active(&mut txn, expected).await
-        }
-    })
+    let backend = bulk.backend();
+    retry_read(
+        bulk.options(),
+        Operation::PublishBulkBuild,
+        bulk.retry(),
+        || {
+            let backend = Arc::clone(&backend);
+            async move {
+                let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
+                read_active(&mut txn, expected).await
+            }
+        },
+    )
     .await
 }
 
@@ -151,22 +162,21 @@ async fn read_active<T: ReadTxn>(
 
 /// Atomically clears `BuildState.writer_token` and flips `BuildState` to `Validating`.
 async fn begin_validation<B: Backend>(
-    context: &mut OperationContext<B>,
+    bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
     descriptor: &BuildDescriptor,
     initial_epoch: u64,
-    retry: RetryPolicy,
 ) -> Result<BuildState> {
     let id = index.logical_index_id();
-    let backend = context.backend();
+    let backend = bulk.backend();
     let budget = backend.admission_budget();
 
     retry_ctx_write(
-        context,
+        bulk,
         backend.as_ref(),
         budget,
         Operation::PublishBulkBuild,
-        retry,
+        UnknownCommit::Retry,
         |mut txn| async move {
             bulk_worker::building_in_flight(&mut txn, index).await?;
             let state = match txn.get_for_update(LogicalKey::BuildState(id)).await? {
@@ -242,12 +252,11 @@ fn slice_logical_range(
 }
 
 async fn validate_all_slices<B: Backend>(
-    context: &mut OperationContext<B>,
+    bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
     options: Option<&BulkWorkerOptions>,
     ws_opt: Option<&BuildWorkspace>,
     state: &BuildState,
-    retry: RetryPolicy,
 ) -> Result<()> {
     let slices = state.validation_slices();
     let (distributed_workers, parallelism, unit_lease, load) = match options {
@@ -270,22 +279,22 @@ async fn validate_all_slices<B: Backend>(
             BulkLoadOptions::default(),
         ),
     };
-    let budget = effective_budget(context.backend().admission_budget(), load)?;
+    let budget = effective_budget(bulk.backend().admission_budget(), load)?;
     let concurrency = parallelism.clamp(1, 16).min(slices as usize);
     let split_keys = Arc::new(state.validation_split_keys.clone());
 
     let env = StageEnv {
-        backend: context.backend(),
-        control: context.options.clone(),
+        backend: bulk.backend(),
+        control: bulk.options().clone(),
         distributed_workers,
         writer_lanes: 1,
         commit_sem: Arc::new(tokio::sync::Semaphore::new(1)),
-        admission: context.cpu_keep_alive(),
+        admission: bulk.cpu_admission(),
         manifest: index.clone(),
         fence: StageFence::Validate { epoch: state.epoch },
         unit_lease,
         budget,
-        retry,
+        retry: bulk.retry(),
     };
 
     drive_stage(&env, STAGE_VALIDATE, slices, concurrency, {
@@ -439,30 +448,14 @@ async fn open_frozen_validation_snapshot<'a, B: Backend>(
     expected_manifest: &'a IndexManifest,
     expected_epoch: u64,
 ) -> Result<ReadLogicalTxn<'a, B::ReadTxn<'a>>> {
-    let id = expected_manifest.logical_index_id();
-    let mut boot = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
-    let fetched = boot
-        .batch_get(vec![LogicalKey::Manifest(id), LogicalKey::BuildState(id)])
-        .await?;
-    if fetched.len() != 2 {
-        return Err(Error::new(ErrorKind::Backend));
-    }
-    bulk_worker::check_manifest_building_in_flight(fetched[0].as_ref(), expected_manifest)?;
-    match &fetched[1] {
-        Some(PersistentValue::BuildState(s)) => {
-            if let Some(kind) = s.failure {
-                return Err(Error::new(kind));
-            }
-            if s.phase != BuildPhase::Validating
-                || s.epoch != expected_epoch
-                || s.writer_token != [0; 32]
-            {
-                return Err(Error::new(ErrorKind::BulkBuildSuperseded));
-            }
-        }
-        None => return Err(Error::new(ErrorKind::BulkBuildSuperseded)),
-        _ => return Err(corrupt()),
-    }
+    let boot = open_fenced_read(
+        backend,
+        expected_manifest,
+        StageFence::Validate {
+            epoch: expected_epoch,
+        },
+    )
+    .await?;
     Ok(ReadLogicalTxn::for_index(
         boot.into_raw(),
         expected_manifest,
@@ -473,13 +466,12 @@ async fn open_frozen_validation_snapshot<'a, B: Backend>(
 /// metadata (`BuildState` and `BuildUnit`s when atomic clear or inline deletion fits), and
 /// atomically activates the `IndexManifest`.
 async fn activate<B: Backend>(
-    context: &mut OperationContext<B>,
+    bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
     descriptor: &BuildDescriptor,
     options: Option<&BulkWorkerOptions>,
     ws_opt: Option<&BuildWorkspace>,
     state: &BuildState,
-    retry: RetryPolicy,
 ) -> Result<IndexManifest> {
     let active = index.clone().with_lifecycle(IndexLifecycle::Active);
     let id = index.logical_index_id();
@@ -489,153 +481,124 @@ async fn activate<B: Backend>(
         |o| o.distributed_workers == 1,
     );
     let unit_range = LogicalRange::build_units(id, STAGE_VALIDATE);
-    let mut attempts = 0;
+    let unit_range_ref = &unit_range;
+    let active_ref = &active;
+    let backend = bulk.backend();
+    let capabilities = backend.capabilities();
+    let budget = backend.admission_budget();
 
-    loop {
-        let step = {
-            context.checkpoint()?;
-            let backend = context.backend();
-            let prepared = async {
-                let mut txn = WriteLogicalTxn::bootstrap(
-                    backend.begin_write().await?,
-                    backend.hard_limits(),
-                    backend.admission_budget(),
-                );
+    retry_ctx_write(
+        bulk,
+        backend.as_ref(),
+        budget,
+        Operation::PublishBulkBuild,
+        UnknownCommit::Retry,
+        |mut txn| async move {
+            let warm = vec![LogicalKey::Manifest(id), LogicalKey::BuildState(id)];
+            txn.warm_for_update(warm).await?;
 
-                let warm = vec![LogicalKey::Manifest(id), LogicalKey::BuildState(id)];
-                txn.warm_for_update(warm).await?;
+            let current = bulk_worker::manifest(&mut txn, index).await?;
+            if current.lifecycle() == IndexLifecycle::Active {
+                txn.rollback().await;
+                return Ok((None, current));
+            }
+            let cur_state =
+                check_txn_fence(&mut txn, index, StageFence::Validate { epoch: state.epoch })
+                    .await?;
+            if cur_state.descriptor != *descriptor
+                || cur_state.total_records != descriptor.input().items()
+                || cur_state.validation_slices() != slices
+            {
+                return Err(corrupt());
+            }
 
-                let current = bulk_worker::manifest(&mut txn, index).await?;
-                if current.lifecycle() == IndexLifecycle::Active {
-                    txn.rollback().await;
-                    return Ok((None, current));
+            let mut cursor = None;
+            let mut seen_slices = 0_u32;
+            let mut total_verified = 0_u64;
+            let mut total_lt = LtHash::ZERO;
+            loop {
+                let page = txn
+                    .scan(
+                        unit_range_ref,
+                        cursor.as_ref(),
+                        ScanLimits {
+                            item_limit: 260,
+                            byte_limit: 512 * 1024,
+                        },
+                    )
+                    .await?;
+                for item in page.items() {
+                    let PersistentValue::BuildUnit(u) = item.value() else {
+                        return Err(corrupt());
+                    };
+                    let BuildUnit::Complete {
+                        epoch,
+                        kv_count,
+                        kv_lthash,
+                        ..
+                    } = *u
+                    else {
+                        return Err(Error::new(ErrorKind::BulkBuildBusy));
+                    };
+                    if epoch != cur_state.epoch {
+                        return Err(Error::new(ErrorKind::BulkBuildBusy));
+                    }
+                    seen_slices += 1;
+                    total_verified = total_verified.checked_add(kv_count).ok_or_else(corrupt)?;
+                    total_lt.add_assign(kv_lthash);
                 }
-                let cur_state = fence_validation(&mut txn, index, state.epoch).await?;
-                if cur_state.descriptor != *descriptor
-                    || cur_state.total_records != descriptor.input().items()
-                    || cur_state.validation_slices() != slices
-                {
-                    return Err(corrupt());
+                cursor = page.into_next_cursor();
+                if cursor.is_none() {
+                    break;
                 }
+            }
+            if seen_slices != slices {
+                return Err(Error::new(ErrorKind::BulkBuildBusy));
+            }
+            if total_verified != cur_state.total_entries || total_lt != cur_state.expected_kv_lthash
+            {
+                return Err(corrupt());
+            }
 
-                let mut cursor = None;
-                let mut seen_slices = 0_u32;
-                let mut total_verified = 0_u64;
-                let mut total_lt = LtHash::ZERO;
-                loop {
-                    let page = txn
-                        .scan(
-                            &unit_range,
-                            cursor.as_ref(),
-                            ScanLimits {
-                                item_limit: 260,
-                                byte_limit: 512 * 1024,
-                            },
-                        )
-                        .await?;
-                    for item in page.items() {
-                        let PersistentValue::BuildUnit(u) = item.value() else {
-                            return Err(corrupt());
-                        };
-                        let BuildUnit::Complete {
-                            epoch,
-                            kv_count,
-                            kv_lthash,
-                            ..
-                        } = *u
-                        else {
-                            return Err(Error::new(ErrorKind::BulkBuildBusy));
-                        };
-                        if epoch != cur_state.epoch {
-                            return Err(Error::new(ErrorKind::BulkBuildBusy));
+            txn.delete(LogicalKey::BuildState(id)).await?;
+            txn.put(
+                LogicalKey::Manifest(id),
+                PersistentValue::IndexManifest(active_ref.clone()),
+            )
+            .await?;
+            if capabilities.transactional_clear_range {
+                match txn.clear_range(&LogicalRange::build_units_all(id)).await {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == ErrorKind::LimitExceeded => {}
+                    Err(e) => return Err(e),
+                }
+            } else if single_worker {
+                let mut unit_deletes = txn.mutations();
+                let mut fits = true;
+                for unit in 0..slices {
+                    match unit_deletes.delete(LogicalKey::BuildUnit {
+                        index: id,
+                        stage: STAGE_VALIDATE,
+                        unit,
+                    }) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == ErrorKind::LimitExceeded => {
+                            fits = false;
+                            break;
                         }
-                        seen_slices += 1;
-                        total_verified =
-                            total_verified.checked_add(kv_count).ok_or_else(corrupt)?;
-                        total_lt.add_assign(kv_lthash);
-                    }
-                    cursor = page.into_next_cursor();
-                    if cursor.is_none() {
-                        break;
+                        Err(e) => return Err(e),
                     }
                 }
-                if seen_slices != slices {
-                    return Err(Error::new(ErrorKind::BulkBuildBusy));
-                }
-                if total_verified != cur_state.total_entries
-                    || total_lt != cur_state.expected_kv_lthash
-                {
-                    return Err(corrupt());
-                }
-
-                txn.delete(LogicalKey::BuildState(id)).await?;
-                txn.put(
-                    LogicalKey::Manifest(id),
-                    PersistentValue::IndexManifest(active.clone()),
-                )
-                .await?;
-                if backend.capabilities().transactional_clear_range {
-                    match txn.clear_range(&LogicalRange::build_units_all(id)).await {
+                if fits {
+                    match txn.apply(unit_deletes).await {
                         Ok(()) => {}
                         Err(e) if e.kind() == ErrorKind::LimitExceeded => {}
                         Err(e) => return Err(e),
                     }
-                } else if single_worker {
-                    let mut unit_deletes = txn.mutations();
-                    let mut fits = true;
-                    for unit in 0..slices {
-                        match unit_deletes.delete(LogicalKey::BuildUnit {
-                            index: id,
-                            stage: STAGE_VALIDATE,
-                            unit,
-                        }) {
-                            Ok(()) => {}
-                            Err(e) if e.kind() == ErrorKind::LimitExceeded => {
-                                fits = false;
-                                break;
-                            }
-                            Err(e) => return Err(e),
-                        }
-                    }
-                    if fits {
-                        match txn.apply(unit_deletes).await {
-                            Ok(()) => {}
-                            Err(e) if e.kind() == ErrorKind::LimitExceeded => {}
-                            Err(e) => return Err(e),
-                        }
-                    }
-                }
-                Ok((Some(txn), active.clone()))
-            }
-            .await;
-            context.commit_prepared(prepared).await
-        };
-
-        match step {
-            CommitStep::Done(published) => return Ok(published),
-            CommitStep::PrepareAbort => {
-                retry
-                    .wait_or_exhaust(Operation::PublishBulkBuild, &mut attempts)
-                    .await?;
-            }
-            CommitStep::CommitFailed(e) if e.kind() == ErrorKind::CommitOutcomeUnknown => {
-                if let Some(active_now) = already_active_retry(context, index, retry).await? {
-                    return Ok(active_now);
-                }
-                if retry
-                    .wait_or_exhaust(Operation::PublishBulkBuild, &mut attempts)
-                    .await
-                    .is_err()
-                {
-                    return Err(e);
                 }
             }
-            CommitStep::CommitFailed(e) if e.kind() == ErrorKind::RetryableAbort => {
-                retry
-                    .wait_or_exhaust(Operation::PublishBulkBuild, &mut attempts)
-                    .await?;
-            }
-            CommitStep::CommitFailed(e) | CommitStep::Fatal(e) => return Err(e),
-        }
-    }
+            Ok((Some(txn), active_ref.clone()))
+        },
+    )
+    .await
 }

@@ -7,7 +7,6 @@
 //! while `StageStore::Disk` persists checksummed files under `ScratchQuota` and
 //! coordinates collaborative `BuildUnit` leases when `distributed_workers > 1`.
 
-use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -18,8 +17,7 @@ use bytes::Bytes;
 use tokio::sync::Semaphore;
 
 use crate::api::{
-    BulkBuildReport, BulkWorkerOptions, Error, ErrorKind, LogicalIndexId, OperationOptions,
-    PartitionKey, Result,
+    BulkBuildReport, BulkWorkerOptions, Error, ErrorKind, OperationOptions, PartitionKey, Result,
 };
 use crate::bulk::files::io_error;
 use crate::bulk::graphs::GraphMemoryBudget;
@@ -40,20 +38,18 @@ use crate::bulk::sharded::{
 use crate::bulk::{InputSnapshot, LtHash, ShardPlan};
 use crate::maintenance::routing::kernel_for;
 use crate::observe::labels::Operation;
-use crate::storage::backend::{AdmissionBudget, Backend, ScanLimits, WriteTxn};
+use crate::storage::backend::{AdmissionBudget, Backend, ScanLimits};
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
-    BuildDescriptor, BuildPhase, BuildState, BuildUnit, IndexManifest, PartitionCentroid,
-    PersistentValue,
+    BuildDescriptor, BuildUnit, IndexManifest, PartitionCentroid, PersistentValue,
 };
-use crate::storage::{LogicalRange, ReadLogicalTxn, WriteLogicalTxn};
+use crate::storage::{LogicalRange, WriteLogicalTxn};
 
 use super::{
-    MAX_WRITER_LANES, OperationContext, RetryPolicy, SealedSummary, UnitLease, WriteFence,
-    advance_loading_progress, building_in_flight, check_manifest_building_in_flight,
-    check_writer_fence, clear_stale_serving_data, commit_raw_prepared, corrupt,
-    drop_guarded_options, effective_budget, expiry, finalize_and_seal_loaded, non_zero_token,
-    now_ms, retry_raw_write, retry_read, seal_loaded, validate_split_keys_in_index,
+    BulkContext, CpuAdmission, MAX_WRITER_LANES, RetryPolicy, SealedSummary, StageFence, UnitLease,
+    WriteFence, advance_loading_progress, check_txn_fence, clear_stale_serving_data,
+    commit_raw_prepared, corrupt, effective_budget, expiry, finalize_and_seal_loaded,
+    non_zero_token, now_ms, open_fenced_read, retry_raw_write, retry_read, seal_loaded,
 };
 
 const STAGE_SCATTER: u8 = 1;
@@ -92,83 +88,6 @@ fn shard_final_round(shard: u32, final_round: u8, plan: &ShardPlan) -> u8 {
 
 fn lock_mutex<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Fencing mode shared across writer `BuildUnit` stages and frozen `STAGE_VALIDATE` slices.
-#[derive(Clone, Copy)]
-pub(crate) enum StageFence {
-    Write(WriteFence),
-    Validate { epoch: u64 },
-}
-
-impl StageFence {
-    #[must_use]
-    pub(crate) const fn epoch(self) -> u64 {
-        match self {
-            Self::Write(wf) => wf.epoch,
-            Self::Validate { epoch } => epoch,
-        }
-    }
-
-    #[must_use]
-    pub(crate) const fn operation(self) -> Operation {
-        match self {
-            Self::Write(_) => Operation::RunBulkBuild,
-            Self::Validate { .. } => Operation::PublishBulkBuild,
-        }
-    }
-
-    fn warm_keys(self, id: LogicalIndexId, ukey: Option<LogicalKey>) -> Vec<LogicalKey> {
-        let mut warm = Vec::with_capacity(3);
-        warm.push(LogicalKey::Manifest(id));
-        warm.push(LogicalKey::BuildState(id));
-        if let Some(uk) = ukey {
-            warm.push(uk);
-        }
-        warm
-    }
-
-    pub(crate) async fn check<T: WriteTxn>(
-        self,
-        txn: &mut WriteLogicalTxn<'_, T>,
-        manifest: &IndexManifest,
-    ) -> Result<()> {
-        match self {
-            Self::Write(wf) => check_writer_fence(txn, manifest, wf).await,
-            Self::Validate { epoch } => {
-                fence_validation(txn, manifest, epoch).await?;
-                Ok(())
-            }
-        }
-    }
-}
-
-/// Verifies in a write transaction that `manifest` remains in frozen `(Building, Validating)`
-/// at `expected_epoch` with writers revoked (`writer_token == [0; 32]`).
-pub(crate) async fn fence_validation<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    index: &IndexManifest,
-    expected_epoch: u64,
-) -> Result<BuildState> {
-    building_in_flight(txn, index).await?;
-    let id = index.logical_index_id();
-    match txn.get_for_update(LogicalKey::BuildState(id)).await? {
-        Some(PersistentValue::BuildState(s)) => {
-            if let Some(kind) = s.failure {
-                return Err(Error::new(kind));
-            }
-            if s.phase != BuildPhase::Validating
-                || s.epoch != expected_epoch
-                || s.writer_token != [0; 32]
-            {
-                return Err(Error::new(ErrorKind::BulkBuildSuperseded));
-            }
-            validate_split_keys_in_index(id, &s.validation_split_keys)?;
-            Ok(s)
-        }
-        None => Err(Error::new(ErrorKind::BulkBuildSuperseded)),
-        _ => Err(corrupt()),
-    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -225,7 +144,7 @@ pub(crate) struct StageEnv<B: Backend> {
     pub distributed_workers: usize,
     pub writer_lanes: usize,
     pub commit_sem: Arc<Semaphore>,
-    pub admission: Option<Arc<dyn Any + Send + Sync>>,
+    pub admission: CpuAdmission<B>,
     pub manifest: IndexManifest,
     pub fence: StageFence,
     pub unit_lease: Duration,
@@ -262,18 +181,15 @@ impl<B: Backend> StageEnv<B> {
 
     pub(crate) async fn spawn_cpu<T: Send + 'static>(
         &self,
-        work: impl FnOnce(OperationOptions) -> Result<T> + Send + 'static,
+        work: impl FnOnce(&OperationOptions) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         crate::runtime::check_control(&self.control)?;
-        let adm = self.admission.clone();
-        let (ctrl, _drop_guard) = drop_guarded_options(&self.control);
-        tokio::task::spawn_blocking(move || {
-            let _adm = adm;
-            crate::runtime::check_control(&ctrl)?;
-            work(ctrl)
-        })
+        crate::runtime::compute::controlled_compute(
+            self.control.clone(),
+            self.admission.clone(),
+            work,
+        )
         .await
-        .map_err(|e| Error::with_source(ErrorKind::Other, e))?
     }
 
     async fn begin_fenced_txn(
@@ -290,7 +206,7 @@ impl<B: Backend> StageEnv<B> {
         let mut warm = self.fence.warm_keys(id, ukey);
         warm.extend(extra_warm);
         txn.warm_for_update(warm).await?;
-        self.fence.check(&mut txn, &self.manifest).await?;
+        check_txn_fence(&mut txn, &self.manifest, self.fence).await?;
         Ok(txn)
     }
 
@@ -332,7 +248,7 @@ impl<B: Backend> StageEnv<B> {
                     });
                     txn.warm_for_update(self.fence.warm_keys(id, ukey.clone()))
                         .await?;
-                    check_writer_fence(&mut txn, &self.manifest, wf).await?;
+                    check_txn_fence(&mut txn, &self.manifest, StageFence::Write(wf)).await?;
                     if let (Some(l), Some(ukey)) = (lease, ukey) {
                         match txn.get_for_update(ukey).await? {
                             Some(PersistentValue::BuildUnit(u))
@@ -1214,10 +1130,10 @@ fn prune_stale_epoch_files(dir: &Path, epoch: u64) -> Result<()> {
 /// Executes the unified sharded Bulk Build pipeline over `StageStore::Memory` or `StageStore::Disk`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "pipeline entry binds context, manifest, descriptor, options, optional workspace dir, writer fence, storage mode, root lock, and retry policy"
+    reason = "pipeline entry binds bulk context, manifest, descriptor, options, optional workspace dir, writer fence, storage mode, and root lock"
 )]
 pub(crate) async fn run_pipeline<B: Backend>(
-    context: &mut OperationContext<B>,
+    bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
     descriptor: &BuildDescriptor,
     options: &BulkWorkerOptions,
@@ -1225,7 +1141,6 @@ pub(crate) async fn run_pipeline<B: Backend>(
     fence: WriteFence,
     in_memory: bool,
     lock: Arc<Option<File>>,
-    retry: RetryPolicy,
 ) -> Result<BulkBuildReport> {
     let mut report = BulkBuildReport {
         in_memory_mode: in_memory,
@@ -1233,15 +1148,15 @@ pub(crate) async fn run_pipeline<B: Backend>(
         ..BulkBuildReport::default()
     };
     let parallelism = options.parallelism.max(1);
-    let budget = effective_budget(context.backend().admission_budget(), options.load)?;
+    let budget = effective_budget(bulk.backend().admission_budget(), options.load)?;
     let effective_mem = options.memory_bytes;
     let quota = Arc::new(ScratchQuota::new(options.scratch_bytes));
-    let hard_limits = context.backend().hard_limits();
+    let hard_limits = bulk.backend().hard_limits();
     let graph_memory_bytes = options.graph_memory_bytes;
     let ep = fence.epoch;
 
     if ep > 1 && options.distributed_workers == 1 {
-        clear_stale_serving_data(context, index, fence, budget, retry).await?;
+        clear_stale_serving_data(bulk, index, fence, budget).await?;
     }
 
     // 1. Open InputSnapshot and build or load deterministic `ShardPlan`.
@@ -1253,51 +1168,45 @@ pub(crate) async fn run_pipeline<B: Backend>(
         let single_worker = options.distributed_workers == 1;
         let guard = Arc::clone(&lock);
         let quota_c = Arc::clone(&quota);
-        context
-            .compute(move |control| {
-                let _lock = guard;
-                let check = || crate::runtime::check_control(control);
-                if single_worker && let Some(dir) = dir.as_deref() {
-                    prune_stale_epoch_files(dir, ep)?;
-                }
-                let snap = InputSnapshot::open(
-                    desc.source(),
-                    manifest.config().clone(),
-                    desc.input().clone(),
-                )?;
-                let sample_items = desc.options().sample_items;
-                let plan = if in_memory || single_worker {
-                    ShardPlan::build(&snap, &manifest, sample_items, effective_mem, &check)?
-                } else {
-                    let plan_path = dir
-                        .as_deref()
-                        .ok_or_else(corrupt)?
-                        .join(format!("plan-e{ep}.bin"));
-                    if plan_path.exists() {
-                        let row_bytes = manifest
-                            .config()
-                            .dimension()
-                            .saturating_mul(4)
-                            .saturating_add(128);
-                        if effective_mem < row_bytes.saturating_mul(16) {
-                            return Err(Error::new(ErrorKind::LimitExceeded));
-                        }
-                        ShardPlan::load(&plan_path, &manifest, snap.manifest().items(), &check)?
-                    } else {
-                        let built = ShardPlan::build(
-                            &snap,
-                            &manifest,
-                            sample_items,
-                            effective_mem,
-                            &check,
-                        )?;
-                        built.save(&plan_path, &quota_c, &check)?;
-                        built
+        bulk.compute(move |control| {
+            let _lock = guard;
+            let check = || crate::runtime::check_control(control);
+            if single_worker && let Some(dir) = dir.as_deref() {
+                prune_stale_epoch_files(dir, ep)?;
+            }
+            let snap = InputSnapshot::open(
+                desc.source(),
+                manifest.config().clone(),
+                desc.input().clone(),
+            )?;
+            let sample_items = desc.options().sample_items;
+            let plan = if in_memory || single_worker {
+                ShardPlan::build(&snap, &manifest, sample_items, effective_mem, &check)?
+            } else {
+                let plan_path = dir
+                    .as_deref()
+                    .ok_or_else(corrupt)?
+                    .join(format!("plan-e{ep}.bin"));
+                if plan_path.exists() {
+                    let row_bytes = manifest
+                        .config()
+                        .dimension()
+                        .saturating_mul(4)
+                        .saturating_add(128);
+                    if effective_mem < row_bytes.saturating_mul(16) {
+                        return Err(Error::new(ErrorKind::LimitExceeded));
                     }
-                };
-                Ok((snap, plan))
-            })
-            .await?
+                    ShardPlan::load(&plan_path, &manifest, snap.manifest().items(), &check)?
+                } else {
+                    let built =
+                        ShardPlan::build(&snap, &manifest, sample_items, effective_mem, &check)?;
+                    built.save(&plan_path, &quota_c, &check)?;
+                    built
+                }
+            };
+            Ok((snap, plan))
+        })
+        .await?
     };
     report.plan = plan_start.elapsed();
 
@@ -1310,15 +1219,7 @@ pub(crate) async fn run_pipeline<B: Backend>(
     }
 
     if snapshot.manifest().items() == 0 {
-        seal_loaded(
-            context,
-            index,
-            fence,
-            SealedSummary::default(),
-            Vec::new(),
-            retry,
-        )
-        .await?;
+        seal_loaded(bulk, index, fence, SealedSummary::default(), Vec::new()).await?;
         report.scratch_written_bytes = quota.written();
         report.peak_scratch_bytes = quota.peak();
         return Ok(report);
@@ -1336,7 +1237,7 @@ pub(crate) async fn run_pipeline<B: Backend>(
     });
 
     let writer_lanes = if options.distributed_workers > 1
-        || context.backend().capabilities().transactional_clear_range
+        || bulk.backend().capabilities().transactional_clear_range
     {
         parallelism.clamp(1, 8)
     } else {
@@ -1344,17 +1245,17 @@ pub(crate) async fn run_pipeline<B: Backend>(
     };
 
     let env = StageEnv {
-        backend: context.backend(),
-        control: context.options.clone(),
+        backend: bulk.backend(),
+        control: bulk.options().clone(),
         distributed_workers: options.distributed_workers,
         writer_lanes,
         commit_sem: Arc::new(Semaphore::new(writer_lanes)),
-        admission: context.cpu_keep_alive(),
+        admission: bulk.cpu_admission(),
         manifest: index.clone(),
         fence: StageFence::Write(fence),
         unit_lease: options.unit_lease,
         budget,
-        retry,
+        retry: bulk.retry(),
     };
 
     let seg_mem_est = (16_384_usize)
@@ -2061,7 +1962,7 @@ pub(crate) async fn run_pipeline<B: Backend>(
     }
 
     finalize_and_seal_loaded(
-        context,
+        bulk,
         index,
         fence,
         &plan,
@@ -2072,7 +1973,6 @@ pub(crate) async fn run_pipeline<B: Backend>(
             entries: total_entries,
             expected_kv_lthash,
         },
-        retry,
         &mut report,
     )
     .await?;
@@ -2502,45 +2402,8 @@ fn apply_round_shard(
 
 async fn open_stage_read_txn<B: Backend>(
     env: &StageEnv<B>,
-) -> Result<ReadLogicalTxn<'static, B::ReadTxn<'_>>> {
-    let id = env.manifest.logical_index_id();
-    let mut rtxn = ReadLogicalTxn::bootstrap(env.backend.begin_read().await?);
-    let fetched = rtxn
-        .batch_get(vec![LogicalKey::Manifest(id), LogicalKey::BuildState(id)])
-        .await?;
-    if fetched.len() != 2 {
-        return Err(Error::new(ErrorKind::Backend));
-    }
-    check_manifest_building_in_flight(fetched[0].as_ref(), &env.manifest)?;
-    match &fetched[1] {
-        Some(PersistentValue::BuildState(s)) => {
-            if let Some(kind) = s.failure {
-                return Err(Error::new(kind));
-            }
-            match env.fence {
-                StageFence::Write(wf) => {
-                    if s.phase == BuildPhase::Validating
-                        || s.epoch != wf.epoch
-                        || s.writer_token != wf.owner
-                        || wf.owner == [0; 32]
-                    {
-                        return Err(Error::new(ErrorKind::BulkBuildSuperseded));
-                    }
-                }
-                StageFence::Validate { epoch } => {
-                    if s.phase != BuildPhase::Validating
-                        || s.epoch != epoch
-                        || s.writer_token != [0; 32]
-                    {
-                        return Err(Error::new(ErrorKind::BulkBuildSuperseded));
-                    }
-                }
-            }
-        }
-        None => return Err(Error::new(ErrorKind::BulkBuildSuperseded)),
-        _ => return Err(corrupt()),
-    }
-    Ok(rtxn)
+) -> Result<crate::storage::ReadLogicalTxn<'static, B::ReadTxn<'_>>> {
+    open_fenced_read(env.backend.as_ref(), &env.manifest, env.fence).await
 }
 
 async fn is_stage_complete<B: Backend>(
@@ -2930,79 +2793,57 @@ async fn try_claim_unit<B: Backend>(
         stage,
         unit,
     };
-    let mut attempts = 0;
-    loop {
-        crate::runtime::check_control(&env.control)?;
-        let prepared = async {
-            let mut txn = env
-                .begin_fenced_txn(Some(ukey.clone()), std::iter::empty())
-                .await?;
-            let now = now_ms()?;
-            match txn.get_for_update(ukey.clone()).await? {
-                None => {}
-                Some(PersistentValue::BuildUnit(u)) if u.epoch() != epoch => {
-                    return Err(Error::new(ErrorKind::BulkBuildSuperseded));
-                }
-                Some(PersistentValue::BuildUnit(BuildUnit::Complete { .. })) => {
-                    txn.rollback().await;
-                    return Ok((None, None));
-                }
-                Some(PersistentValue::BuildUnit(BuildUnit::Leased {
-                    owner: cur_owner,
-                    expires_ms,
-                    ..
-                })) => {
-                    if cur_owner == owner {
-                        txn.rollback().await;
-                        return Ok((None, Some(expires_ms)));
+    let res = retry_raw_write(&env.control, op, env.retry, || {
+        let ukey = ukey.clone();
+        async move {
+            let prepared = async {
+                let mut txn = env
+                    .begin_fenced_txn(Some(ukey.clone()), std::iter::empty())
+                    .await?;
+                let now = now_ms()?;
+                match txn.get_for_update(ukey.clone()).await? {
+                    None => {}
+                    Some(PersistentValue::BuildUnit(u)) if u.epoch() != epoch => {
+                        return Err(Error::new(ErrorKind::BulkBuildSuperseded));
                     }
-                    if expires_ms > now {
+                    Some(PersistentValue::BuildUnit(BuildUnit::Complete { .. })) => {
                         txn.rollback().await;
                         return Ok((None, None));
                     }
+                    Some(PersistentValue::BuildUnit(BuildUnit::Leased {
+                        owner: cur_owner,
+                        expires_ms,
+                        ..
+                    })) => {
+                        if cur_owner == owner {
+                            txn.rollback().await;
+                            return Ok((None, Some(expires_ms)));
+                        }
+                        if expires_ms > now {
+                            txn.rollback().await;
+                            return Ok((None, None));
+                        }
+                    }
+                    _ => return Err(corrupt()),
                 }
-                _ => return Err(corrupt()),
+                let exp = expiry(env.unit_lease)?;
+                let leased = BuildUnit::Leased {
+                    epoch,
+                    owner,
+                    expires_ms: exp,
+                };
+                txn.put(ukey, PersistentValue::BuildUnit(leased)).await?;
+                Ok((Some(txn), Some(exp)))
             }
-            let exp = expiry(env.unit_lease)?;
-            let leased = BuildUnit::Leased {
-                epoch,
-                owner,
-                expires_ms: exp,
-            };
-            txn.put(ukey.clone(), PersistentValue::BuildUnit(leased))
-                .await?;
-            Ok((Some(txn), Some(exp)))
+            .await;
+            commit_raw_prepared(prepared).await
         }
-        .await;
-
-        let (txn_opt, exp_opt) = match prepared {
-            Ok(v) => v,
-            Err(e) if e.kind() == ErrorKind::RetryableAbort => {
-                if env.retry.would_exhaust(attempts) {
-                    return Ok(None);
-                }
-                env.retry.wait(attempts).await;
-                attempts += 1;
-                continue;
-            }
-            Err(e) => return Err(e),
-        };
-        let Some(txn) = txn_opt else {
-            return Ok(exp_opt);
-        };
-        match txn.commit().await {
-            Ok(()) => return Ok(exp_opt),
-            Err(e) if e.kind() == ErrorKind::RetryableAbort => {
-                if env.retry.would_exhaust(attempts) {
-                    return Ok(None);
-                }
-                env.retry.wait(attempts).await;
-                attempts += 1;
-            }
-            Err(e) => {
-                env.retry.after_commit_error(op, &mut attempts, e).await?;
-            }
-        }
+    })
+    .await;
+    match res {
+        Ok(exp_opt) => Ok(exp_opt),
+        Err(e) if e.kind() == ErrorKind::ContentionExhausted => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
