@@ -16,7 +16,7 @@ use super::{IndexName, LogicalIndexId, OperationOptions, Result};
 pub struct BulkBuildOptions {
     /// Maximum deterministic training sample size (`>= 2`).
     pub sample_items: usize,
-    /// None preserves constructed centroids; Some(0) refreshes them without moves.
+    /// Optional number of post-construction refinement rounds (`None` or `Some(0)` skips refinement).
     pub refinement_rounds: Option<u8>,
 }
 

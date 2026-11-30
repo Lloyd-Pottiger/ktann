@@ -95,7 +95,7 @@ pub(crate) struct ScratchQuota {
 }
 
 impl ScratchQuota {
-    pub(crate) fn new(limit: u64, _shared: bool) -> Self {
+    pub(crate) fn new(limit: u64) -> Self {
         Self {
             limit,
             state: Mutex::new(QuotaState::default()),
@@ -104,11 +104,6 @@ impl ScratchQuota {
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, QuotaState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Retains the startup hook without scanning the workspace directory.
-    pub(crate) fn seed_existing(&self, _dir: &Path) -> Result<()> {
-        Ok(())
     }
 
     pub(crate) fn ensure_headroom(
@@ -293,7 +288,6 @@ pub(crate) type IdFrameEntry = (Bytes, SourceFrameRef);
 /// Output of ingesting one `InputSnapshot` segment range into compact routing shards and ID buckets.
 pub(crate) struct SegmentIngest {
     pub records: u64,
-    pub id_lthash: LtHash,
     pub ids_by_bucket: Vec<Vec<IdFrameEntry>>,
     pub rows_by_shard: Vec<ShardRows>,
 }
@@ -322,7 +316,6 @@ pub(crate) fn ingest_segment_range(
 
     let mut rows_by_shard: Vec<ShardRows> = (0..num_shards).map(|_| ShardRows::new(dim)).collect();
     let mut ids_by_bucket = vec![Vec::new(); num_buckets];
-    let mut id_lthash = LtHash::ZERO;
     let mut records = 0_u64;
     let mut vec_buf = vec![0.0_f32; dim];
     let mut rot_buf = vec![0.0_f32; dim];
@@ -362,7 +355,6 @@ pub(crate) fn ingest_segment_range(
                 None => source::project_tree_key(manifest, &fields)?,
             };
 
-            id_lthash.add_assign(LtHash::from_id(&id));
             ids_by_bucket[plan.id_bucket(&id) as usize].push((
                 id.clone(),
                 SourceFrameRef {
@@ -382,25 +374,18 @@ pub(crate) fn ingest_segment_range(
     }
     Ok(SegmentIngest {
         records,
-        id_lthash,
         ids_by_bucket,
         rows_by_shard,
     })
 }
 
 /// Checks strict global Record ID uniqueness within one disjoint ID-range bucket.
-pub(crate) fn verify_id_bucket(
-    mut ids: Vec<IdFrameEntry>,
-) -> Result<(u64, LtHash, Vec<IdFrameEntry>)> {
+pub(crate) fn verify_id_bucket(mut ids: Vec<IdFrameEntry>) -> Result<Vec<IdFrameEntry>> {
     ids.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     if ids.windows(2).any(|w| w[0].0 == w[1].0) {
         return Err(Error::new(ErrorKind::RecordAlreadyExists));
     }
-    let mut hash = LtHash::ZERO;
-    for (id, _) in &ids {
-        hash.add_assign(LtHash::from_id(id));
-    }
-    Ok((ids.len() as u64, hash, ids))
+    Ok(ids)
 }
 
 /// Remaps any underfull heavy-tree coarse shards (`0 < count < min_leaf`) into
@@ -717,16 +702,13 @@ pub(crate) struct MoveProposal {
 }
 
 /// Per-leaf byte reservation during refinement candidate scoring.
-pub(crate) const fn refinement_per_leaf_bytes(dim: usize, rounds: u8) -> usize {
-    let base = dim.saturating_mul(4).saturating_add(64);
-    if rounds > 0 {
-        base.saturating_add(std::mem::size_of::<LeafNeighbors>())
-    } else {
-        base
-    }
+pub(crate) const fn refinement_per_leaf_bytes(dim: usize) -> usize {
+    dim.saturating_mul(4)
+        .saturating_add(64)
+        .saturating_add(std::mem::size_of::<LeafNeighbors>())
 }
 
-/// Refines (or refreshes when `rounds == 0`) one light-tree Coarse Shard independently.
+/// Refines one light-tree Coarse Shard independently.
 pub(crate) fn refine_single_light_shard(
     manifest: &IndexManifest,
     shard: &mut ShardState,
@@ -734,14 +716,14 @@ pub(crate) fn refine_single_light_shard(
     memory_budget_bytes: usize,
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<()> {
+    if rounds == 0 || shard.leaves.is_empty() {
+        return Ok(());
+    }
     let config = manifest.config();
     let dim = config.dimension();
-    let per_leaf = refinement_per_leaf_bytes(dim, rounds);
+    let per_leaf = refinement_per_leaf_bytes(dim);
     if memory_budget_bytes < per_leaf.saturating_mul(2) {
         return Err(Error::new(ErrorKind::LimitExceeded));
-    }
-    if shard.leaves.is_empty() {
-        return Ok(());
     }
     let kernel = kernel_for(manifest)?;
     let min_leaf = config.min_leaf_partition_entries() as usize;
@@ -768,15 +750,6 @@ pub(crate) fn refine_single_light_shard(
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
         if needed > memory_budget_bytes {
             return Err(Error::new(ErrorKind::LimitExceeded));
-        }
-        if rounds == 0 {
-            for leaf in leaves.iter_mut() {
-                check()?;
-                if !leaf.members.is_empty() {
-                    leaf.centroid = compute_leaf_centroid(&kernel, &shard.rows, &leaf.members)?;
-                }
-            }
-            continue;
         }
         if count < 2 {
             continue;
@@ -2625,12 +2598,11 @@ mod tests {
     #[test]
     fn scratch_quota_tracks_writes_truncations_releases_and_limits_without_dir_scan() {
         let dir = tempfile::tempdir().unwrap();
-        // Place an untracked peer file larger than the local limit to verify `shared = true`
+        // Place an untracked peer file larger than the local limit to verify `ScratchQuota`
         // tracks in-process bytes without rescanning the directory.
         fs::write(dir.path().join("peer-file.bin"), vec![0_u8; 256]).unwrap();
 
-        let quota = ScratchQuota::new(100, true);
-        quota.seed_existing(dir.path()).unwrap();
+        let quota = ScratchQuota::new(100);
         let ok = || Ok(());
 
         let a = dir.path().join("a.bin");

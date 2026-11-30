@@ -1218,10 +1218,7 @@ pub(crate) async fn run_pipeline<B: Backend>(
     let parallelism = options.parallelism.max(1);
     let budget = effective_budget(context.backend().admission_budget(), options.load)?;
     let effective_mem = options.memory_bytes;
-    let quota = Arc::new(ScratchQuota::new(
-        options.scratch_bytes,
-        options.distributed_workers > 1,
-    ));
+    let quota = Arc::new(ScratchQuota::new(options.scratch_bytes));
     let hard_limits = context.backend().hard_limits();
     let graph_memory_bytes = options.graph_memory_bytes;
     let ep = fence.epoch;
@@ -1243,11 +1240,8 @@ pub(crate) async fn run_pipeline<B: Backend>(
             .compute(move |control| {
                 let _lock = guard;
                 let check = || crate::runtime::check_control(control);
-                if let Some(dir) = dir.as_deref() {
-                    if single_worker {
-                        prune_stale_epoch_files(dir, ep)?;
-                    }
-                    quota_c.seed_existing(dir)?;
+                if single_worker && let Some(dir) = dir.as_deref() {
+                    prune_stale_epoch_files(dir, ep)?;
                 }
                 let snap = InputSnapshot::open(
                     desc.source(),
@@ -1290,8 +1284,9 @@ pub(crate) async fn run_pipeline<B: Backend>(
     };
     report.plan = plan_start.elapsed();
 
-    if let Some(rounds) = descriptor.refinement_rounds() {
-        let per_leaf = refinement_per_leaf_bytes(index.config().dimension(), rounds);
+    let refinement_rounds = descriptor.refinement_rounds().unwrap_or(0);
+    if refinement_rounds > 0 {
+        let per_leaf = refinement_per_leaf_bytes(index.config().dimension());
         if effective_mem < per_leaf.saturating_mul(2) {
             return Err(Error::new(ErrorKind::LimitExceeded));
         }
@@ -1315,7 +1310,6 @@ pub(crate) async fn run_pipeline<B: Backend>(
     let id_buckets = plan.id_bucket_count();
     let coarse_shards = plan.total_shards;
     let heavy_shards = plan.light_shard_start;
-    let refinement_rounds = descriptor.refinement_rounds();
     let sample_items = descriptor.options().sample_items;
 
     let store = Arc::new(if in_memory {
@@ -1404,11 +1398,9 @@ pub(crate) async fn run_pipeline<B: Backend>(
                         check,
                     )?;
                     let records = seg.records;
-                    let id_lthash = seg.id_lthash;
                     store_c.put_scatter_run(unit, manifest, seg, check)?;
                     Ok(UnitOutput {
                         records,
-                        aux_lthash: id_lthash,
                         ..UnitOutput::default()
                     })
                 }
@@ -1416,10 +1408,6 @@ pub(crate) async fn run_pipeline<B: Backend>(
             .await?;
 
         let scatter_records: u64 = scatter_done.iter().map(|u| u.records).sum();
-        let mut scatter_id_lt = LtHash::ZERO;
-        for u in &scatter_done {
-            scatter_id_lt.add_assign(u.aux_lthash);
-        }
         report.ingest = ingest_start.elapsed();
 
         // 3. Stage 2 (Global ID Dedup) & Stage 3 (Sharded Leaf Construction + Light-Shard Refinement).
@@ -1434,11 +1422,11 @@ pub(crate) async fn run_pipeline<B: Backend>(
                     }
                     store_c.take_id_bucket(run, b as usize, &mut ids)?;
                 }
-                let (count, hash, sorted) = verify_id_bucket(ids)?;
+                let sorted = verify_id_bucket(ids)?;
+                let count = sorted.len() as u64;
                 store_c.put_id_refs(b, sorted, check)?;
                 Ok(UnitOutput {
                     records: count,
-                    aux_lthash: hash,
                     ..UnitOutput::default()
                 })
             }
@@ -1446,11 +1434,7 @@ pub(crate) async fn run_pipeline<B: Backend>(
         .await?;
 
         let dedup_records: u64 = dedup_done.iter().map(|u| u.records).sum();
-        let mut dedup_id_lt = LtHash::ZERO;
-        for u in &dedup_done {
-            dedup_id_lt.add_assign(u.aux_lthash);
-        }
-        if scatter_records != dedup_records || scatter_id_lt != dedup_id_lt {
+        if scatter_records != dedup_records {
             return Err(corrupt());
         }
         store
@@ -1542,13 +1526,11 @@ pub(crate) async fn run_pipeline<B: Backend>(
                         } else {
                             build_shard_leaves(manifest, sample_items, rows, check)?
                         };
-                        if let Some(rounds) = refinement_rounds
-                            && s >= plan_c.light_shard_start
-                        {
+                        if refinement_rounds > 0 && s >= plan_c.light_shard_start {
                             refine_single_light_shard(
                                 manifest,
                                 &mut shard_state,
-                                rounds,
+                                refinement_rounds,
                                 light_per_worker_mem,
                                 check,
                             )?;
@@ -1572,15 +1554,14 @@ pub(crate) async fn run_pipeline<B: Backend>(
 
         // 4. Optional Bounded-Halo Refinement across heavy-tree shards (`0..heavy_shards`).
         let mut final_round = 0_u8;
-        let rounds = refinement_rounds.unwrap_or(0);
-        if refinement_rounds.is_some() && heavy_shards > 0 {
+        if refinement_rounds > 0 && heavy_shards > 0 {
             let refine_start = Instant::now();
             final_round = run_halo_refinement(
                 &env,
                 &store,
                 &lock,
                 &plan,
-                rounds,
+                refinement_rounds,
                 effective_mem,
                 parallelism,
                 leaf_conc,
@@ -1591,7 +1572,7 @@ pub(crate) async fn run_pipeline<B: Backend>(
 
         let lp =
             finalize_leaf_plan(&env, &store, &lock, scatter_records, final_round, &plan).await?;
-        if refinement_rounds.is_some_and(|rds| lp.final_round < rds) && heavy_shards > 0 {
+        if lp.final_round < refinement_rounds && heavy_shards > 0 {
             store
                 .reclaim_round_proposals(&env, &lock, lp.final_round, heavy_shards)
                 .await?;
@@ -2228,12 +2209,9 @@ async fn run_halo_refinement<B: Backend>(
     parallelism: usize,
     leaf_conc: usize,
 ) -> Result<u8> {
-    let per_leaf = refinement_per_leaf_bytes(env.manifest.config().dimension(), rounds);
+    let per_leaf = refinement_per_leaf_bytes(env.manifest.config().dimension());
     if effective_mem < per_leaf.saturating_mul(2) {
         return Err(Error::new(ErrorKind::LimitExceeded));
-    }
-    if rounds == 0 {
-        return Ok(0);
     }
 
     let heavy_shards = plan.light_shard_start;

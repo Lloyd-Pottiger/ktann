@@ -11,7 +11,6 @@ use sha2::{Digest, Sha512};
 use crate::api::PartitionKey;
 
 const DOMAIN_KV: u8 = 0x01;
-const DOMAIN_ID: u8 = 0x02;
 const DOMAIN_MEMBERSHIP: u8 = 0x03;
 const DOMAIN_EDGE: u8 = 0x04;
 
@@ -34,15 +33,6 @@ impl LtHash {
             h.update(key);
             h.update((value.len() as u32).to_be_bytes());
             h.update(value);
-        })
-    }
-
-    /// Hashes one canonical Record ID.
-    #[must_use]
-    pub fn from_id(id: &[u8]) -> Self {
-        Self::hash(DOMAIN_ID, |h| {
-            h.update((id.len() as u32).to_be_bytes());
-            h.update(id);
         })
     }
 

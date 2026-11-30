@@ -19,9 +19,9 @@
 //! # Value layout
 //!
 //! `u16`, `u32`, `u64`, `i64`, `f32`, and `f64` below are fixed-width
-//! big-endian values. `bytes32` is exactly 32 bytes. `sizedN<T>` is an unsigned
-//! `N`-bit element count followed by that many `T` values; bare `sized<T>` uses
-//! a `u32` count. Every row starts with `[tag: u8]`:
+//! big-endian values. `bytes32` and `bytes64` are fixed 32- and 64-byte arrays.
+//! `sizedN<T>` is an unsigned `N`-bit element count followed by that many `T`
+//! values; bare `sized<T>` uses a `u32` count. Every row starts with `[tag: u8]`:
 //!
 //! ```text
 //! 00 IndexIdAllocator   u64 high_water
@@ -29,7 +29,9 @@
 //! 02 IndexManifest      u16 format, u8 lifecycle,
 //!                       u64 id, u32 dimension, u8 metric,
 //!                       sized16<FieldSchema>, sized16<u16 tree_field>,
-//!                       u32 min_entries, u32 max_entries, bytes32 seed
+//!                       u32 leaf_min, u32 leaf_max,
+//!                       u32 internal_min, u32 internal_max,
+//!                       optional LocalGraphConfig, bytes32 seed
 //! 03 TreeManifest       u64 root, u64 partition_key_high_water
 //! 04 VectorRecord       sized16<u8 record_id>, sized<VectorComponent>,
 //!                       sized16<TypedValue>
@@ -43,6 +45,22 @@
 //! 0b PartitionSynopsis  sized16<FieldSynopsis>
 //! 0c PartitionState     u8 state, u64 started_at_unix_millis,
 //!                       state-specific u64 keys
+//! 0d BuildDescriptor    sized<u8 source>, sized<u8 input_manifest>,
+//!                       u64 sample_items, u8 refinement_rounds_tag
+//! 0e BuildProgress      u8 phase, u64 epoch, bytes32 writer_token,
+//!                       u8 failure, u64 total_records,
+//!                       u64 loaded_entries, u64 total_entries,
+//!                       u64 trees, u64 partitions,
+//!                       bytes64 expected_kv_lthash,
+//!                       sized16<sized<u8 split_key>>
+//! 0f BuildWorkspace     BulkWorkerOptions, bytes32 token
+//! 10 BuildUnit          u64 epoch, bytes32 owner, u64 expires_ms,
+//!                       u8 complete, u64 records, u64 kv_count,
+//!                       u64 aux_count, bytes64 kv_lthash,
+//!                       bytes64 aux_lthash, bytes64 aux2_lthash
+//! 12 GraphDescriptor    u8 encoding, u32 nodes, u64 epoch, u64 bytes,
+//!                       bytes32 binding, bytes32 sha256
+//! 13 GraphChunk         sized<u8>
 //! 14 DrainHeader        u32 count, u64 epoch
 //! ```
 //!

@@ -17,8 +17,9 @@
 //! `Namespace` scope (`0x00`) keys address the whole Backend Namespace:
 //!
 //! ```text
-//! [ 0x00 ][ 0x00 ]            IndexIdAllocator
-//! [ 0x00 ][ 0x01 ][ name ]    IndexNameDirectory(name)
+//! [ 0x00 ][ 0x00 ]                       IndexIdAllocator
+//! [ 0x00 ][ 0x01 ][ name ]               IndexNameDirectory(name)
+//! [ 0x00 ][ 0x02 ][ index_id: u64 BE ]   BuildWorkspace(index_id)
 //! ```
 //!
 //! `Index` scope (`0x01`) keys begin with a big-endian Logical Index ID, so one
@@ -28,16 +29,20 @@
 //! [ 0x01 ][ index_id: u64 BE ][ kind ][ ... ]
 //! ```
 //!
-//! The index-scoped `kind` byte selects the family. `Manifest`, `RecordGroup`,
-//! `TreeManifest`, and `Partition` address index-level objects. A Record Group
-//! contains one self-terminating Record ID followed by the `Record`, `Location`,
-//! or `Payload` subkind, keeping all three values adjacent by Record ID.
-//! `TreeManifest` ends with the canonical Tree Key. `Partition` is followed by
-//! the canonical Tree Key, the big-endian Partition Key, a subkind byte
-//! (`Header`, `Synopsis`, `State`, `Centroid`, `LeafEntry`, `ChildEntry`,
-//! `GraphDescriptor`, `GraphChunk`, `DrainHeader`, `DrainSynopsis`), and —
-//! only for `LeafEntry`, `ChildEntry`, and `GraphChunk` — a terminal Record ID,
-//! child Partition Key, or chunk ordinal.
+//! The index-scoped `kind` byte selects the family:
+//! - `0x00` `Manifest`: index configuration and lifecycle.
+//! - `0x01` `RecordGroup`: one self-terminating Record ID followed by the
+//!   `Record`, `Location`, or `Payload` subkind, keeping all three values
+//!   adjacent by Record ID.
+//! - `0x03` `TreeManifest`: ends with the canonical Tree Key.
+//! - `0x04` `Partition`: canonical Tree Key, big-endian Partition Key, subkind
+//!   byte (`Header`, `Synopsis`, `State`, `Centroid`, `LeafEntry`, `ChildEntry`,
+//!   `GraphDescriptor`, `GraphChunk`, `DrainHeader`, `DrainSynopsis`), and —
+//!   only for `LeafEntry`, `ChildEntry`, and `GraphChunk` — a terminal Record ID,
+//!   child Partition Key, or chunk ordinal.
+//! - `0x05` `BuildDescriptor`: immutable Bulk Build source identity and options.
+//! - `0x06` `BuildProgress`: fenced Bulk Build phase, inventory, and digest state.
+//! - `0x07` `BuildUnit`: `[stage: u8][unit: u32 BE]` per-unit lease and digests.
 //!
 //! # Fail closed
 //!
