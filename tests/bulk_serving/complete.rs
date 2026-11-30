@@ -761,7 +761,7 @@ async fn unkeyed_build_reports_real_stage_metrics_and_reuses_published_index() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn collaborative_halo_early_convergence_and_corrupt_leafkeys_fail_closed() {
+async fn collaborative_halo_heterogeneous_memory_and_corrupt_plan_fail_closed() {
     let dir = tempfile::tempdir().unwrap();
     let memory = MemoryBackend::new();
     let rt1 = runtime(memory.clone());
@@ -788,20 +788,73 @@ async fn collaborative_halo_early_convergence_and_corrupt_leafkeys_fail_closed()
         .unwrap();
     let job2 = rt2.open_bulk_build("halo-conv").await.unwrap();
 
-    let opts = worker_options(&dir)
+    // Collaborative peers with different local `memory_bytes` share `plan.bin`'s bound
+    // `max_halo_leaves` and recompute identical `LeafPlan`s in memory (no `leafkeys.bin`).
+    let opts1 = worker_options(&dir)
         .with_distributed_workers(2)
         .unwrap()
         .with_parallelism(2)
         .unwrap()
-        .with_memory_bytes(128 * 1024) // Force multi-shard heavy tree + disk halo refinement
+        .with_memory_bytes(128 * 1024)
+        .unwrap();
+    let opts2 = worker_options(&dir)
+        .with_distributed_workers(2)
+        .unwrap()
+        .with_parallelism(2)
+        .unwrap()
+        .with_memory_bytes(256 * 1024)
         .unwrap();
 
-    let (r1, r2) = tokio::join!(job1.complete(opts.clone()), job2.complete(opts.clone()));
+    let (r1, r2) = tokio::join!(job1.complete(opts1), job2.complete(opts2));
     let idx = r1.unwrap();
     assert_eq!(idx.logical_index_id(), r2.unwrap().logical_index_id());
     let verified = idx.verify(VerifyOptions::default()).await.unwrap();
     assert!(verified.complete && verified.issues.is_empty());
     assert_eq!(verified.objects.vector_records, 120);
+
+    // Collaborative peer with a different `workspace` root must still be rejected (`InvalidArgument`),
+    // and no `leafkeys-e*.bin` file is persisted in the workspace directory.
+    let dir_ws_a = tempfile::tempdir().unwrap();
+    let dir_ws_b = tempfile::tempdir().unwrap();
+    let job_ws = rt1
+        .start_bulk_build("ws-check", &input, construction_options())
+        .await
+        .unwrap();
+    let opts_a = worker_options(&dir_ws_a)
+        .with_distributed_workers(2)
+        .unwrap()
+        .with_memory_bytes(16 * 1024)
+        .unwrap();
+    let opts_b = worker_options(&dir_ws_b)
+        .with_distributed_workers(2)
+        .unwrap()
+        .with_memory_bytes(16 * 1024)
+        .unwrap();
+    job_ws.run_worker(opts_a.clone()).await.unwrap();
+    for entry in fs::read_dir(opts_a.workspace().unwrap()).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_dir() {
+            for f in fs::read_dir(entry.path()).unwrap() {
+                let name = f.unwrap().file_name().to_string_lossy().into_owned();
+                assert!(!name.starts_with("leafkeys-"), "unexpected {name}");
+            }
+        }
+    }
+    // Reset phase to Preparing so a peer attempts to join the active workspace with another root.
+    let mut wtxn = memory.begin_write().await.unwrap();
+    let state_key = Bytes::from(keys::build_state_key(job_ws.logical_index_id()));
+    let reserved = ktann::storage::values::ValueCodec::bootstrap()
+        .encode(&PersistentValue::BuildState(
+            ktann::storage::values::BuildState::reserved(job_ws.descriptor().clone()),
+        ))
+        .unwrap();
+    wtxn.put(state_key, Bytes::from(reserved)).await.unwrap();
+    wtxn.commit().await.unwrap();
+    assert_eq!(
+        job_ws.run_worker(opts_b).await.unwrap_err().kind(),
+        ErrorKind::InvalidArgument
+    );
+    job_ws.abort().await.unwrap();
 
     // Corrupt `plan-e1.bin` (`total_shards = 0` on non-empty input with valid checksum) fails closed
     // when a collaborative peer loads the shared plan file.
@@ -823,6 +876,7 @@ async fn collaborative_halo_early_convergence_and_corrupt_leafkeys_fail_closed()
             let mut corrupt_body = Vec::new();
             corrupt_body.extend_from_slice(b"KTANNPL2");
             corrupt_body.extend_from_slice(&16_384_u64.to_be_bytes()); // target_shard_rows
+            corrupt_body.extend_from_slice(&32_u32.to_be_bytes()); // max_halo_leaves
             corrupt_body.extend_from_slice(&0_u32.to_be_bytes()); // light_shard_start
             corrupt_body.extend_from_slice(&0_u32.to_be_bytes()); // light_shard_count
             corrupt_body.extend_from_slice(&0_u32.to_be_bytes()); // total_shards = 0 for 120 items!

@@ -845,7 +845,6 @@ async fn claim<B: Backend>(
                             root: root.clone(),
                             token: ws_token,
                             collaborative,
-                            memory_bytes: options_ref.memory_bytes,
                         };
                         txn.put(
                             LogicalKey::BuildWorkspace(id),
@@ -856,10 +855,7 @@ async fn claim<B: Backend>(
                         Some(ws)
                     }
                     Some(PersistentValue::BuildWorkspace(w)) => {
-                        if &w.root != root
-                            || w.collaborative != collaborative
-                            || w.memory_bytes != options_ref.memory_bytes
-                        {
+                        if &w.root != root || w.collaborative != collaborative {
                             return Err(Error::invalid_argument());
                         }
                         Some(w)

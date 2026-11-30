@@ -23,17 +23,17 @@ use crate::bulk::files::io_error;
 use crate::bulk::graphs::GraphMemoryBudget;
 use crate::bulk::plan::MAX_TOTAL_SHARDS;
 use crate::bulk::sharded::{
-    AssignedLeafKey, DonorRow, INDEX_ENTRY_BYTES, IdFrameEntry, LeafPlan, MAX_HALO_LEAVES_CAP,
-    MoveProposal, ScratchQuota, SegmentIngest, ShardRows, ShardState, TreePlanEntry,
-    apply_moves_to_shard, arbitrate_tree_proposals, assign_leaf_partition_keys, build_shard_leaves,
-    compute_shard_remap, decode_id_refs, decode_id_slice, decode_leaf_keys_plan,
-    decode_locations_slice, decode_outbound_slice, decode_proposals, decode_shard_centers,
-    decode_shard_slice, decode_shard_state, encode_id_buckets, encode_id_refs,
-    encode_leaf_keys_plan, encode_leaf_shard, encode_outbound_slices, encode_proposals,
+    AssignedLeafKey, DonorRow, INDEX_ENTRY_BYTES, IdFrameEntry, LeafPlan, MoveProposal,
+    ScratchQuota, SegmentIngest, ShardRows, ShardState, TreePlanEntry, apply_moves_to_shard,
+    arbitrate_tree_proposals, assign_leaf_partition_keys, build_shard_leaves, compute_shard_remap,
+    decode_id_refs, decode_id_slice, decode_locations_slice, decode_outbound_slice,
+    decode_proposals, decode_shard_centers, decode_shard_slice, decode_shard_state,
+    encode_id_buckets, encode_id_refs, encode_leaf_shard, encode_outbound_slices, encode_proposals,
     encode_record_group_bucket, encode_shard_slices, encode_shard_state, encode_upper_tree_nodes,
-    ingest_segment_range, parallel_chunks, plan_upper_tree, read_checksummed_bytes,
-    read_indexed_counts, read_indexed_slice, refine_single_light_shard, refinement_per_leaf_bytes,
-    score_halo_shard, verify_id_bucket, write_checksummed_bytes, write_indexed_slices,
+    halo_needed_bytes, ingest_segment_range, parallel_chunks, plan_upper_tree,
+    read_checksummed_bytes, read_indexed_counts, read_indexed_slice, refine_single_light_shard,
+    refinement_per_leaf_bytes, score_halo_shard, verify_id_bucket, write_checksummed_bytes,
+    write_indexed_slices,
 };
 use crate::bulk::{InputSnapshot, LtHash, ShardPlan};
 use crate::maintenance::routing::kernel_for;
@@ -359,17 +359,6 @@ impl StageStore {
         }
     }
 
-    fn is_disk(&self) -> bool {
-        matches!(self.inner, StoreBackend::Disk { .. })
-    }
-
-    fn has_leaf_plan(&self) -> bool {
-        match &self.inner {
-            StoreBackend::Disk { dir, .. } => dir.join(self.leafkeys_key()).exists(),
-            StoreBackend::Memory(_) => false,
-        }
-    }
-
     fn ids_key(&self, run: u32) -> String {
         format!("ids-e{}-{run:06}.bin", self.epoch)
     }
@@ -388,10 +377,6 @@ impl StageStore {
 
     fn out_key(&self, round: u8, shard: u32) -> String {
         format!("out-e{}-r{round}-{shard:06}.bin", self.epoch)
-    }
-
-    fn leafkeys_key(&self) -> String {
-        format!("leafkeys-e{}.bin", self.epoch)
     }
 
     fn shard_keys(&self, round: u8, s: u32) -> (String, String, String) {
@@ -823,42 +808,6 @@ impl StageStore {
         }
     }
 
-    fn load_leaf_plan(
-        &self,
-        coarse_shards: u32,
-        manifest: &IndexManifest,
-    ) -> Result<Option<LeafPlan>> {
-        let StoreBackend::Disk { dir, .. } = &self.inner else {
-            return Ok(None);
-        };
-        let path = dir.join(self.leafkeys_key());
-        if !path.exists() {
-            return Ok(None);
-        }
-        Ok(Some(decode_leaf_keys_plan(
-            &read_checksummed_bytes(&path)?,
-            coarse_shards,
-            manifest,
-        )?))
-    }
-
-    fn save_leaf_plan(
-        &self,
-        leaf_plan: &LeafPlan,
-        check: &(dyn Fn() -> Result<()> + Sync),
-    ) -> Result<()> {
-        let StoreBackend::Disk { dir, quota } = &self.inner else {
-            return Ok(());
-        };
-        write_checksummed_bytes(
-            &dir.join(self.leafkeys_key()),
-            &encode_leaf_keys_plan(leaf_plan)?,
-            quota,
-            check,
-        )?;
-        Ok(())
-    }
-
     async fn remove_disk_files<B: Backend>(
         &self,
         env: &StageEnv<B>,
@@ -948,6 +897,9 @@ impl StageStore {
                 Ok(())
             }
             StoreBackend::Disk { .. } => {
+                if env.distributed_workers > 1 {
+                    return Ok(());
+                }
                 let keys = (0..heavy_shards).map(|s| self.prop_key(round, s)).collect();
                 self.remove_disk_files(env, lock, keys).await
             }
@@ -973,7 +925,10 @@ impl StageStore {
                 let mut obsolete = Vec::with_capacity((heavy_shards as usize) * 5);
                 for s in 0..heavy_shards {
                     let (sk, ck, lk) = self.shard_keys(round, s);
-                    obsolete.extend([sk, ck, lk, self.prop_key(round, s), self.out_key(round, s)]);
+                    obsolete.extend([sk, lk, self.out_key(round, s)]);
+                    if env.distributed_workers == 1 {
+                        obsolete.extend([ck, self.prop_key(round, s)]);
+                    }
                 }
                 self.remove_disk_files(env, lock, obsolete).await
             }
@@ -1030,7 +985,9 @@ impl StageStore {
                     let r_use = shard_final_round(s, leaf_plan.final_round, plan);
                     let (sk, ck, _) = self.shard_keys(r_use, s);
                     obsolete.push(sk);
-                    obsolete.push(ck);
+                    if env.distributed_workers == 1 {
+                        obsolete.push(ck);
+                    }
                 }
                 self.remove_disk_files(env, lock, obsolete).await
             }
@@ -1108,18 +1065,13 @@ fn prune_stale_epoch_files(dir: &Path, epoch: u64) -> Result<()> {
     };
     let epoch_tag = format!("-e{epoch}-");
     let plan_name = format!("plan-e{epoch}.bin");
-    let leafkeys_name = format!("leafkeys-e{epoch}.bin");
     for entry in entries {
         let entry = entry.map_err(io_error)?;
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if name == ".ktann-build-lock"
-            || name == plan_name
-            || name == leafkeys_name
-            || name.contains(&epoch_tag)
-        {
+        if name == ".ktann-build-lock" || name == plan_name || name.contains(&epoch_tag) {
             continue;
         }
         let _ = fs::remove_file(path);
@@ -1285,222 +1237,200 @@ pub(crate) async fn run_pipeline<B: Backend>(
         (effective_mem / (64 * 1024 * 1024)).clamp(1, parallelism.min(8))
     };
 
-    let cached_leaf_plan = if store.is_disk() && options.distributed_workers > 1 {
+    // 2. Stage 1: Scatter input segments into Coarse Shards and Record-ID buckets.
+    let ingest_start = Instant::now();
+    let scatter_done = drive_cpu_stage(&env, &lock, STAGE_SCATTER, scatter_units, scatter_conc, {
         let store_c = Arc::clone(&store);
-        let manifest_c = env.manifest.clone();
-        let guard = Arc::clone(&lock);
-        env.spawn_cpu(move |_ctrl| {
-            let _lock = guard;
-            store_c.load_leaf_plan(coarse_shards, &manifest_c)
-        })
-        .await?
-    } else {
-        None
-    };
+        let snap_c = snapshot.clone();
+        let plan_c = plan.clone();
+        move |unit, manifest, check| {
+            let seg_start = (unit as usize) * segs_per_run;
+            let seg_end = (seg_start + segs_per_run).min(seg_count);
+            let seg = ingest_segment_range(
+                &snap_c,
+                seg_start..seg_end,
+                manifest,
+                &plan_c,
+                hard_limits,
+                check,
+            )?;
+            let records = seg.records;
+            store_c.put_scatter_run(unit, manifest, seg, check)?;
+            Ok(UnitOutput {
+                records,
+                ..UnitOutput::default()
+            })
+        }
+    })
+    .await?;
 
-    let leaf_plan = if let Some(loaded) = cached_leaf_plan {
-        loaded
-    } else {
-        // 2. Stage 1: Scatter input segments into Coarse Shards and Record-ID buckets.
-        let ingest_start = Instant::now();
-        let scatter_done =
-            drive_cpu_stage(&env, &lock, STAGE_SCATTER, scatter_units, scatter_conc, {
+    let scatter_records: u64 = scatter_done.iter().map(|u| u.records).sum();
+    report.ingest = ingest_start.elapsed();
+
+    // 3. Stage 2 (Global ID Dedup) & Stage 3 (Sharded Leaf Construction + Light-Shard Refinement).
+    let construct_start = Instant::now();
+    let dedup_done = drive_cpu_stage(&env, &lock, STAGE_DEDUP, id_buckets, parallelism, {
+        let store_c = Arc::clone(&store);
+        move |b, _manifest, check| {
+            let mut ids = Vec::new();
+            for run in 0..scatter_units {
+                if run.is_multiple_of(32) {
+                    check()?;
+                }
+                store_c.take_id_bucket(run, b as usize, &mut ids)?;
+            }
+            let sorted = verify_id_bucket(ids)?;
+            let count = sorted.len() as u64;
+            store_c.put_id_refs(b, sorted, check)?;
+            Ok(UnitOutput {
+                records: count,
+                ..UnitOutput::default()
+            })
+        }
+    })
+    .await?;
+
+    let dedup_records: u64 = dedup_done.iter().map(|u| u.records).sum();
+    if scatter_records != dedup_records {
+        return Err(corrupt());
+    }
+    store
+        .reclaim_scatter_ids(&env, &lock, scatter_units)
+        .await?;
+
+    if !is_stage_complete(&env, STAGE_LEAVES, coarse_shards).await? {
+        let run_sources = {
+            let store_c = Arc::clone(&store);
+            let manifest_c = env.manifest.clone();
+            let plan_c = plan.clone();
+            let guard = Arc::clone(&lock);
+            env.spawn_cpu(move |ctrl| {
+                let _lock = guard;
+                compute_non_empty_runs_by_shard(
+                    &store_c,
+                    scatter_units,
+                    coarse_shards,
+                    &manifest_c,
+                    &plan_c,
+                    effective_mem,
+                    ctrl,
+                )
+            })
+            .await
+        };
+        let run_sources = match run_sources {
+            Ok(v) => Some(Arc::new(v)),
+            Err(_)
+                if env.distributed_workers > 1
+                    && is_stage_complete(&env, STAGE_LEAVES, coarse_shards).await? =>
+            {
+                None
+            }
+            Err(e) => return Err(e),
+        };
+        if let Some(sources) = run_sources {
+            let light_per_worker_mem = effective_mem / leaf_conc.max(1);
+            drive_cpu_stage(&env, &lock, STAGE_LEAVES, coarse_shards, leaf_conc, {
                 let store_c = Arc::clone(&store);
-                let snap_c = snapshot.clone();
                 let plan_c = plan.clone();
-                move |unit, manifest, check| {
-                    let seg_start = (unit as usize) * segs_per_run;
-                    let seg_end = (seg_start + segs_per_run).min(seg_count);
-                    let seg = ingest_segment_range(
-                        &snap_c,
-                        seg_start..seg_end,
-                        manifest,
-                        &plan_c,
-                        hard_limits,
-                        check,
-                    )?;
-                    let records = seg.records;
-                    store_c.put_scatter_run(unit, manifest, seg, check)?;
+                move |s, manifest, check| {
+                    let mut rows = ShardRows::new(manifest.config().dimension());
+                    match sources.as_ref() {
+                        RemappedSources::Indexed(by_dst) => {
+                            for (idx, &(run, src_s)) in by_dst[s as usize].iter().enumerate() {
+                                if idx.is_multiple_of(32) {
+                                    check()?;
+                                }
+                                store_c.take_scatter_shard_rows(
+                                    run,
+                                    src_s as usize,
+                                    manifest,
+                                    &mut rows,
+                                )?;
+                            }
+                        }
+                        RemappedSources::OnDemand {
+                            scatter_units,
+                            src_shards_by_dst,
+                        } => {
+                            let src_shards = &src_shards_by_dst[s as usize];
+                            if !src_shards.is_empty() {
+                                for run in 0..*scatter_units {
+                                    if run.is_multiple_of(32) {
+                                        check()?;
+                                    }
+                                    for &src_s in src_shards {
+                                        store_c.take_scatter_shard_rows(
+                                            run,
+                                            src_s as usize,
+                                            manifest,
+                                            &mut rows,
+                                        )?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let base_count = rows.rows.len() as u64;
+                    let mut shard_state = if base_count == 0 {
+                        ShardState {
+                            rows,
+                            leaves: Vec::new(),
+                        }
+                    } else {
+                        build_shard_leaves(manifest, sample_items, rows, check)?
+                    };
+                    if refinement_rounds > 0 && s >= plan_c.light_shard_start {
+                        refine_single_light_shard(
+                            manifest,
+                            &mut shard_state,
+                            refinement_rounds,
+                            light_per_worker_mem,
+                            check,
+                        )?;
+                    }
+                    let leaf_count = shard_state.leaves.len() as u64;
+                    store_c.put_shard_state(0, s, manifest, &plan_c, shard_state, check)?;
                     Ok(UnitOutput {
-                        records,
+                        records: base_count,
+                        aux_count: leaf_count,
                         ..UnitOutput::default()
                     })
                 }
             })
             .await?;
-
-        let scatter_records: u64 = scatter_done.iter().map(|u| u.records).sum();
-        report.ingest = ingest_start.elapsed();
-
-        // 3. Stage 2 (Global ID Dedup) & Stage 3 (Sharded Leaf Construction + Light-Shard Refinement).
-        let construct_start = Instant::now();
-        let dedup_done = drive_cpu_stage(&env, &lock, STAGE_DEDUP, id_buckets, parallelism, {
-            let store_c = Arc::clone(&store);
-            move |b, _manifest, check| {
-                let mut ids = Vec::new();
-                for run in 0..scatter_units {
-                    if run.is_multiple_of(32) {
-                        check()?;
-                    }
-                    store_c.take_id_bucket(run, b as usize, &mut ids)?;
-                }
-                let sorted = verify_id_bucket(ids)?;
-                let count = sorted.len() as u64;
-                store_c.put_id_refs(b, sorted, check)?;
-                Ok(UnitOutput {
-                    records: count,
-                    ..UnitOutput::default()
-                })
-            }
-        })
-        .await?;
-
-        let dedup_records: u64 = dedup_done.iter().map(|u| u.records).sum();
-        if scatter_records != dedup_records {
-            return Err(corrupt());
-        }
-        store
-            .reclaim_scatter_ids(&env, &lock, scatter_units)
-            .await?;
-
-        if !is_stage_complete(&env, STAGE_LEAVES, coarse_shards).await?
-            && !(env.distributed_workers > 1 && store.has_leaf_plan())
-        {
-            let run_sources = {
-                let store_c = Arc::clone(&store);
-                let manifest_c = env.manifest.clone();
-                let plan_c = plan.clone();
-                let guard = Arc::clone(&lock);
-                env.spawn_cpu(move |ctrl| {
-                    let _lock = guard;
-                    compute_non_empty_runs_by_shard(
-                        &store_c,
-                        scatter_units,
-                        coarse_shards,
-                        &manifest_c,
-                        &plan_c,
-                        effective_mem,
-                        ctrl,
-                    )
-                })
-                .await
-            };
-            let run_sources = match run_sources {
-                Ok(v) => Some(Arc::new(v)),
-                Err(_)
-                    if env.distributed_workers > 1
-                        && (is_stage_complete(&env, STAGE_LEAVES, coarse_shards).await?
-                            || store.has_leaf_plan()) =>
-                {
-                    None
-                }
-                Err(e) => return Err(e),
-            };
-            if let Some(sources) = run_sources {
-                let light_per_worker_mem = effective_mem / leaf_conc.max(1);
-                drive_cpu_stage(&env, &lock, STAGE_LEAVES, coarse_shards, leaf_conc, {
-                    let store_c = Arc::clone(&store);
-                    let plan_c = plan.clone();
-                    move |s, manifest, check| {
-                        let mut rows = ShardRows::new(manifest.config().dimension());
-                        match sources.as_ref() {
-                            RemappedSources::Indexed(by_dst) => {
-                                for (idx, &(run, src_s)) in by_dst[s as usize].iter().enumerate() {
-                                    if idx.is_multiple_of(32) {
-                                        check()?;
-                                    }
-                                    store_c.take_scatter_shard_rows(
-                                        run,
-                                        src_s as usize,
-                                        manifest,
-                                        &mut rows,
-                                    )?;
-                                }
-                            }
-                            RemappedSources::OnDemand {
-                                scatter_units,
-                                src_shards_by_dst,
-                            } => {
-                                let src_shards = &src_shards_by_dst[s as usize];
-                                if !src_shards.is_empty() {
-                                    for run in 0..*scatter_units {
-                                        if run.is_multiple_of(32) {
-                                            check()?;
-                                        }
-                                        for &src_s in src_shards {
-                                            store_c.take_scatter_shard_rows(
-                                                run,
-                                                src_s as usize,
-                                                manifest,
-                                                &mut rows,
-                                            )?;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        let base_count = rows.rows.len() as u64;
-                        let mut shard_state = if base_count == 0 {
-                            ShardState {
-                                rows,
-                                leaves: Vec::new(),
-                            }
-                        } else {
-                            build_shard_leaves(manifest, sample_items, rows, check)?
-                        };
-                        if refinement_rounds > 0 && s >= plan_c.light_shard_start {
-                            refine_single_light_shard(
-                                manifest,
-                                &mut shard_state,
-                                refinement_rounds,
-                                light_per_worker_mem,
-                                check,
-                            )?;
-                        }
-                        let leaf_count = shard_state.leaves.len() as u64;
-                        store_c.put_shard_state(0, s, manifest, &plan_c, shard_state, check)?;
-                        Ok(UnitOutput {
-                            records: base_count,
-                            aux_count: leaf_count,
-                            ..UnitOutput::default()
-                        })
-                    }
-                })
-                .await?;
-                store
-                    .reclaim_scatter_vecs(&env, &lock, scatter_units)
-                    .await?;
-            }
-        }
-        report.construct = construct_start.elapsed();
-
-        // 4. Optional Bounded-Halo Refinement across heavy-tree shards (`0..heavy_shards`).
-        let mut final_round = 0_u8;
-        if refinement_rounds > 0 && heavy_shards > 0 {
-            let refine_start = Instant::now();
-            final_round = run_halo_refinement(
-                &env,
-                &store,
-                &lock,
-                &plan,
-                refinement_rounds,
-                effective_mem,
-                parallelism,
-                leaf_conc,
-            )
-            .await?;
-            report.refine = refine_start.elapsed();
-        }
-
-        let lp =
-            finalize_leaf_plan(&env, &store, &lock, scatter_records, final_round, &plan).await?;
-        if lp.final_round < refinement_rounds && heavy_shards > 0 {
             store
-                .reclaim_round_proposals(&env, &lock, lp.final_round, heavy_shards)
+                .reclaim_scatter_vecs(&env, &lock, scatter_units)
                 .await?;
         }
-        lp
-    };
+    }
+    report.construct = construct_start.elapsed();
+
+    // 4. Optional Bounded-Halo Refinement across heavy-tree shards (`0..heavy_shards`).
+    let mut final_round = 0_u8;
+    if refinement_rounds > 0 && heavy_shards > 0 {
+        let refine_start = Instant::now();
+        final_round = run_halo_refinement(
+            &env,
+            &store,
+            &lock,
+            &plan,
+            refinement_rounds,
+            effective_mem,
+            parallelism,
+            leaf_conc,
+        )
+        .await?;
+        report.refine = refine_start.elapsed();
+    }
+
+    let leaf_plan =
+        finalize_leaf_plan(&env, &store, &lock, scatter_records, final_round, &plan).await?;
+    if leaf_plan.final_round < refinement_rounds && heavy_shards > 0 {
+        store
+            .reclaim_round_proposals(&env, &lock, leaf_plan.final_round, heavy_shards)
+            .await?;
+    }
 
     // 5. Emit serving KVs in ascending keyspace order:
     //    `STAGE_EMIT_RECORDS ([0x01])` -> `STAGE_EMIT_TREES ([0x03/0x04])` -> `STAGE_EMIT_LEAVES ([0x04])`.
@@ -1997,56 +1927,29 @@ async fn finalize_leaf_plan<B: Backend>(
     let manifest_c = env.manifest.clone();
     let plan_c = plan.clone();
     let guard = Arc::clone(lock);
-    let collab = env.distributed_workers > 1;
-    let res = env
-        .spawn_cpu(move |ctrl| {
-            let _lock = guard;
-            if collab && let Some(loaded) = store_c.load_leaf_plan(coarse_shards, &manifest_c)? {
-                return Ok(loaded);
+    env.spawn_cpu(move |ctrl| {
+        let _lock = guard;
+        let check = || crate::runtime::check_control(ctrl);
+        let mut shard_tks = Vec::with_capacity(coarse_shards as usize);
+        for s in 0..coarse_shards {
+            if s.is_multiple_of(64) {
+                check()?;
             }
-            let check = || crate::runtime::check_control(ctrl);
-            let mut shard_tks = Vec::with_capacity(coarse_shards as usize);
-            for s in 0..coarse_shards {
-                if s.is_multiple_of(64) {
-                    check()?;
-                }
-                let r_use = shard_final_round(s, final_round, &plan_c);
-                let centers = store_c.read_shard_centers(r_use, s, &manifest_c)?;
-                shard_tks.push(centers.into_iter().map(|(tk, _, _)| tk).collect::<Vec<_>>());
-            }
-            let (assigned, trees, tree_buckets) =
-                assign_leaf_partition_keys(&shard_tks, |tks| tks.iter())?;
-            let leaf_plan = LeafPlan {
-                scatter_records,
-                final_round,
-                tree_buckets,
-                assigned,
-                trees,
-            };
-            if collab {
-                store_c.save_leaf_plan(&leaf_plan, &check)?;
-            }
-            Ok(leaf_plan)
-        })
-        .await;
-
-    match res {
-        Ok(v) => Ok(v),
-        Err(e) if env.distributed_workers > 1 && store.is_disk() => {
-            let store_c = Arc::clone(store);
-            let manifest_c = env.manifest.clone();
-            let guard = Arc::clone(lock);
-            env.spawn_cpu(move |_ctrl| {
-                let _lock = guard;
-                match store_c.load_leaf_plan(coarse_shards, &manifest_c)? {
-                    Some(loaded) => Ok(loaded),
-                    None => Err(e),
-                }
-            })
-            .await
+            let r_use = shard_final_round(s, final_round, &plan_c);
+            let centers = store_c.read_shard_centers(r_use, s, &manifest_c)?;
+            shard_tks.push(centers.into_iter().map(|(tk, _, _)| tk).collect::<Vec<_>>());
         }
-        Err(e) => Err(e),
-    }
+        let (assigned, trees, tree_buckets) =
+            assign_leaf_partition_keys(&shard_tks, |tks| tks.iter())?;
+        Ok(LeafPlan {
+            scatter_records,
+            final_round,
+            tree_buckets,
+            assigned,
+            trees,
+        })
+    })
+    .await
 }
 
 fn compute_non_empty_runs_by_shard(
@@ -2135,19 +2038,17 @@ async fn run_halo_refinement<B: Backend>(
     }
 
     let heavy_shards = plan.light_shard_start;
+    let max_halo_leaves = plan.max_halo_leaves;
     let halo_unit_budget = (effective_mem / 2)
         .max(per_leaf.saturating_mul(2))
+        .max(halo_needed_bytes(max_halo_leaves, per_leaf).unwrap_or(effective_mem))
         .min(effective_mem);
-    let max_halo_leaves = (halo_unit_budget / per_leaf.max(1)).min(MAX_HALO_LEAVES_CAP);
     let halo_conc = (effective_mem / halo_unit_budget.max(1))
         .clamp(1, parallelism.min(8))
         .min(heavy_shards.max(1) as usize);
 
     let mut final_round = 0_u8;
     for r in 0..rounds {
-        if env.distributed_workers > 1 && store.has_leaf_plan() {
-            return Ok(final_round);
-        }
         let stage_prop = STAGE_REFINE_BASE + 3 * r;
         let stage_ext = STAGE_REFINE_BASE + 3 * r + 1;
         let stage_app = STAGE_REFINE_BASE + 3 * r + 2;
@@ -2234,9 +2135,6 @@ async fn run_halo_refinement<B: Backend>(
             {
                 final_round = r + 1;
                 continue;
-            }
-            Err(_) if env.distributed_workers > 1 && store.has_leaf_plan() => {
-                return Ok(r);
             }
             Err(e) => return Err(e),
         };

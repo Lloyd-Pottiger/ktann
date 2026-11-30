@@ -40,7 +40,6 @@ use super::plan::{MAX_TOTAL_SHARDS, SAMPLE_SEED, ShardPlan, nearest_center, trai
 
 pub(crate) const MAX_HALO_LEAVES_CAP: usize = 32_768;
 pub(crate) const INDEX_ENTRY_BYTES: u64 = 32; // `(offset: u64, len: u64, xxh3_64: u64, count: u64)`
-const LEAF_KEYS_MAGIC: &[u8; 8] = b"KTANNLK2";
 
 /// Runs `f` over `workers`-bounded immutable slice chunks using scoped OS threads.
 pub(crate) fn parallel_chunks<T, R, F>(items: &[T], workers: usize, f: F) -> Result<Vec<R>>
@@ -719,6 +718,35 @@ pub(crate) const fn refinement_per_leaf_bytes(dim: usize) -> usize {
         .saturating_add(std::mem::size_of::<LeafNeighbors>())
 }
 
+/// Total working bytes required to score a halo neighborhood of `leaves` leaves.
+pub(crate) fn halo_needed_bytes(leaves: usize, per_leaf: usize) -> Option<usize> {
+    leaves
+        .checked_mul(per_leaf)?
+        .checked_add(candidate_scratch_bytes(leaves, 1).ok()?)
+}
+
+/// Deterministically derives the layout-binding `max_halo_leaves` cap from dimension
+/// and planner `worker_memory_bytes` so persisted `plan.bin` fixes halo admission across
+/// collaborative peers regardless of each worker's local `memory_bytes`.
+pub(crate) fn compute_max_halo_leaves(dim: usize, worker_memory_bytes: usize) -> usize {
+    let per_leaf = refinement_per_leaf_bytes(dim);
+    let halo_unit_budget = (worker_memory_bytes / 2)
+        .max(per_leaf.saturating_mul(2))
+        .min(worker_memory_bytes);
+    let upper = (halo_unit_budget / per_leaf.max(1)).clamp(1, MAX_HALO_LEAVES_CAP);
+    let mut lo = 1_usize;
+    let mut hi = upper;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if halo_needed_bytes(mid, per_leaf).is_some_and(|b| b <= halo_unit_budget) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
 /// Refines one light-tree Coarse Shard independently.
 pub(crate) fn refine_single_light_shard(
     manifest: &IndexManifest,
@@ -801,15 +829,15 @@ pub(crate) fn score_halo_shard(
         return Ok(Vec::new());
     }
     let src_leaves = src_state.leaves.len();
-    let src_needed = src_leaves
-        .checked_mul(per_leaf)
-        .and_then(|b| b.checked_add(candidate_scratch_bytes(src_leaves, 1).ok()?))
+    let src_needed = halo_needed_bytes(src_leaves, per_leaf)
         .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
     if src_needed > per_worker_budget {
         return Err(Error::new(ErrorKind::LimitExceeded));
     }
 
-    let worker_halo_cap = (per_worker_budget / per_leaf.max(1)).min(max_halo_leaves);
+    // Neighbor admission is governed solely by `plan.max_halo_leaves` so peers with
+    // different local `memory_bytes` build identical halo neighborhoods; workers whose
+    // local budget cannot hold the admitted halo fail closed with `LimitExceeded`.
     let ranked_nbrs = plan.halo_shards(kernel, src_shard);
     let src_centers: Vec<PartitionCentroid> = src_state
         .leaves
@@ -820,7 +848,7 @@ pub(crate) fn score_halo_shard(
     let mut chosen_shards = vec![(src_shard, src_centers)];
 
     for &nbr_shard in ranked_nbrs.iter().skip(1) {
-        if chosen_leaves >= worker_halo_cap {
+        if chosen_leaves >= max_halo_leaves {
             break;
         }
         check()?;
@@ -829,17 +857,15 @@ pub(crate) fn score_halo_shard(
             continue;
         }
         let next_leaves = chosen_leaves + nbr_centers.len();
-        if next_leaves > worker_halo_cap {
-            break;
-        }
-        let next_bytes = next_leaves
-            .checked_mul(per_leaf)
-            .and_then(|b| b.checked_add(candidate_scratch_bytes(next_leaves, 1).ok()?));
-        if next_bytes.is_none_or(|b| b > per_worker_budget) {
+        if next_leaves > max_halo_leaves {
             break;
         }
         chosen_shards.push((nbr_shard, nbr_centers));
         chosen_leaves = next_leaves;
+    }
+
+    if halo_needed_bytes(chosen_leaves, per_leaf).is_none_or(|b| b > per_worker_budget) {
+        return Err(Error::new(ErrorKind::LimitExceeded));
     }
 
     chosen_shards.sort_unstable_by_key(|(s, _)| *s);
@@ -1698,14 +1724,6 @@ impl ScratchWriter {
         self.buf.extend_from_slice(bytes);
     }
 
-    pub(crate) fn u8(&mut self, value: u8) {
-        self.buf.push(value);
-    }
-
-    pub(crate) fn bool(&mut self, value: bool) {
-        self.u8(u8::from(value));
-    }
-
     pub(crate) fn u32(&mut self, value: u32) {
         self.buf.extend_from_slice(&value.to_be_bytes());
     }
@@ -1810,18 +1828,6 @@ impl<'a> ScratchCursor<'a> {
         self.take(N)?.try_into().map_err(|_| corrupt())
     }
 
-    pub(crate) fn u8(&mut self) -> Result<u8> {
-        Ok(self.take(1)?[0])
-    }
-
-    pub(crate) fn bool(&mut self) -> Result<bool> {
-        match self.u8()? {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => Err(corrupt()),
-        }
-    }
-
     pub(crate) fn u32(&mut self) -> Result<u32> {
         Ok(u32::from_be_bytes(self.array()?))
     }
@@ -1837,10 +1843,6 @@ impl<'a> ScratchCursor<'a> {
             return Err(corrupt());
         }
         Ok(val)
-    }
-
-    pub(crate) fn partition_key(&mut self) -> Result<PartitionKey> {
-        PartitionKey::new(self.u64()?).map_err(|_| corrupt())
     }
 
     pub(crate) fn bytes(&mut self, max_len: usize) -> Result<Bytes> {
@@ -2341,29 +2343,6 @@ pub(crate) fn decode_locations_slice(
     r.finish()
 }
 
-pub(crate) fn encode_leaf_keys_plan(leaf_plan: &LeafPlan) -> Result<Vec<u8>> {
-    let mut w = ScratchWriter::new();
-    w.raw(LEAF_KEYS_MAGIC);
-    w.u64(leaf_plan.scatter_records);
-    w.u8(leaf_plan.final_round);
-    w.u32(leaf_plan.tree_buckets);
-    w.len_u32(leaf_plan.trees.len())?;
-    for t in &leaf_plan.trees {
-        w.sized(t.tree_key.as_bytes())?;
-        w.u64(t.total_leaves);
-    }
-    w.len_u32(leaf_plan.assigned.len())?;
-    for keys in &leaf_plan.assigned {
-        w.len_u32(keys.len())?;
-        for ak in keys {
-            w.u32(ak.tree_id);
-            w.u64(ak.partition_key.get());
-            w.bool(ak.is_single_leaf_root);
-        }
-    }
-    Ok(w.into_bytes())
-}
-
 pub(crate) type DonorRow = (u32, CompactMeta, Vec<f32>);
 
 pub(crate) fn encode_outbound_slices(
@@ -2428,120 +2407,6 @@ pub(crate) fn decode_outbound_slice(
         ));
     }
     r.finish()
-}
-
-pub(crate) fn decode_leaf_keys_plan(
-    raw: &[u8],
-    expected_shards: u32,
-    manifest: &IndexManifest,
-) -> Result<LeafPlan> {
-    let mut r = ScratchCursor::new(raw);
-    r.expect_magic(LEAF_KEYS_MAGIC)?;
-    let scatter_records = r.u64()?;
-    let final_round = r.u8()?;
-    if usize::from(final_round) > crate::api::MAX_REFINEMENT_ROUNDS {
-        return Err(corrupt());
-    }
-    let tree_buckets = r.u32()?;
-    let tree_count = r.u32()? as usize;
-    if tree_buckets != tree_count.clamp(1, 64) as u32 {
-        return Err(corrupt());
-    }
-    r.check_min_items(tree_count, 12)?;
-    let (types, tcount) = manifest.tree_key_types();
-    let tree_types = &types[..tcount];
-    let mut trees: Vec<TreePlanEntry> = Vec::with_capacity(tree_count.min(65_536));
-    let mut total_declared_leaves = 0_u64;
-    for idx in 0..tree_count {
-        let tk = r.tree_key(tree_types)?;
-        let total_leaves = r.u64()?;
-        if total_leaves == 0
-            || trees
-                .last()
-                .is_some_and(|prev| prev.tree_key.as_bytes() >= tk.as_bytes())
-        {
-            return Err(corrupt());
-        }
-        total_declared_leaves = total_declared_leaves
-            .checked_add(total_leaves)
-            .ok_or_else(corrupt)?;
-        trees.push(TreePlanEntry {
-            tree_bucket: (idx % tree_buckets as usize) as u32,
-            tree_key: tk,
-            total_leaves,
-        });
-    }
-    let shard_count = r.u32()?;
-    if shard_count != expected_shards || (shard_count as usize) > MAX_TOTAL_SHARDS {
-        return Err(corrupt());
-    }
-    if scatter_records == 0 {
-        if final_round != 0 || !trees.is_empty() {
-            return Err(corrupt());
-        }
-    } else if trees.is_empty() || total_declared_leaves > scatter_records {
-        return Err(corrupt());
-    }
-
-    let mut seen_pks_by_tree: Vec<Vec<u64>> = vec![Vec::new(); trees.len()];
-    let mut assigned = Vec::with_capacity(shard_count as usize);
-    for _ in 0..shard_count {
-        let k_len = r.u32()? as usize;
-        if scatter_records == 0 && k_len != 0 {
-            return Err(corrupt());
-        }
-        r.check_min_items(k_len, 13)?;
-        let mut keys = Vec::with_capacity(k_len);
-        for _ in 0..k_len {
-            let tree_id = r.u32()?;
-            let Some(tree_entry) = trees.get(tree_id as usize) else {
-                return Err(corrupt());
-            };
-            let pk = r.partition_key()?;
-            let is_single_leaf_root = r.bool()?;
-            if is_single_leaf_root != (tree_entry.total_leaves == 1) {
-                return Err(corrupt());
-            }
-            seen_pks_by_tree[tree_id as usize].push(pk.get());
-            keys.push(AssignedLeafKey {
-                tree_id,
-                partition_key: pk,
-                is_single_leaf_root,
-            });
-        }
-        assigned.push(keys);
-    }
-    r.finish()?;
-
-    for (tree_entry, mut pks) in trees.iter().zip(seen_pks_by_tree) {
-        if pks.len() as u64 != tree_entry.total_leaves {
-            return Err(corrupt());
-        }
-        pks.sort_unstable();
-        if tree_entry.total_leaves == 1 {
-            if pks.as_slice() != [1] {
-                return Err(corrupt());
-            }
-        } else {
-            let expected_last = 1_u64
-                .checked_add(tree_entry.total_leaves)
-                .ok_or_else(corrupt)?;
-            if pks[0] != 2
-                || pks[pks.len() - 1] != expected_last
-                || pks.windows(2).any(|w| w[0] >= w[1])
-            {
-                return Err(corrupt());
-            }
-        }
-    }
-
-    Ok(LeafPlan {
-        scatter_records,
-        final_round,
-        tree_buckets,
-        assigned,
-        trees,
-    })
 }
 
 pub(crate) fn encode_proposals(proposals: &[MoveProposal]) -> Result<Vec<u8>> {
@@ -2769,6 +2634,7 @@ mod tests {
             light_shard_count: 1,
             total_shards: 1,
             target_shard_rows: 16,
+            max_halo_leaves: 16,
         };
         let tk = TreeKey::encode(&[], &[]).unwrap();
         let mut rows = ShardRows::new(2);

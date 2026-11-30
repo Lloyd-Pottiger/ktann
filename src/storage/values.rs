@@ -52,8 +52,7 @@
 //!                       u64 total_entries, u64 trees, u64 partitions,
 //!                       bytes64 expected_kv_lthash,
 //!                       sized16<sized<u8 split_key>>
-//! 0f BuildWorkspace     sized<u8 root>, bytes32 token,
-//!                       u8 collaborative, u64 memory_bytes
+//! 0f BuildWorkspace     sized<u8 root>, bytes32 token, u8 collaborative
 //! 10 BuildUnit          u8 state (0=Leased, 1=Complete), u64 epoch,
 //!                       bytes32 owner, u64 expires_ms [, u64 records,
 //!                       u64 kv_count, u64 aux_count, bytes64 kv_lthash,

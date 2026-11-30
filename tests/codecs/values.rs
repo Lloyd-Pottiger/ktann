@@ -1028,8 +1028,6 @@ fn bulk_workspace_golden_and_malformed_ownership() {
     golden.extend_from_slice(&[1; 32]);
     let collab_offset = golden.len();
     golden.push(1); // collaborative = true
-    let mem_offset = golden.len();
-    golden.extend_from_slice(&(64 * 1024_u64).to_be_bytes()); // memory_bytes
     let value = codec.decode(&key, Bytes::from(golden.clone())).unwrap();
     assert_eq!(codec.encode(&value).unwrap(), golden);
     for length in 0..golden.len() {
@@ -1048,9 +1046,6 @@ fn bulk_workspace_golden_and_malformed_ownership() {
     let mut bad_collab = golden.clone();
     bad_collab[collab_offset] = 2; // noncanonical bool tag
     assert!(codec.decode(&key, Bytes::from(bad_collab)).is_err());
-    let mut zero_mem = golden.clone();
-    zero_mem[mem_offset..mem_offset + 8].fill(0);
-    assert!(codec.decode(&key, Bytes::from(zero_mem)).is_err());
     let mut trailing = golden;
     trailing.push(0);
     assert!(codec.decode(&key, Bytes::from(trailing)).is_err());

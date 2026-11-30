@@ -18,7 +18,8 @@ use crate::storage::values::{IndexManifest, source};
 use super::files::corrupt;
 use super::input::InputSnapshot;
 use super::sharded::{
-    ScratchCursor, ScratchQuota, ScratchWriter, read_checksummed_bytes, write_checksummed_bytes,
+    MAX_HALO_LEAVES_CAP, ScratchCursor, ScratchQuota, ScratchWriter, compute_max_halo_leaves,
+    read_checksummed_bytes, write_checksummed_bytes,
 };
 
 pub(super) const SAMPLE_SEED: u64 = 0x6b74_616e_6e62_756c;
@@ -66,6 +67,9 @@ pub(crate) struct ShardPlan {
     pub light_shard_count: u32,
     pub total_shards: u32,
     pub target_shard_rows: usize,
+    /// Layout-binding halo leaf cap persisted in `plan.bin` so collaborative peers
+    /// produce identical refinement proposals regardless of local `memory_bytes`.
+    pub max_halo_leaves: usize,
 }
 
 impl fmt::Debug for ShardPlan {
@@ -77,6 +81,7 @@ impl fmt::Debug for ShardPlan {
             .field("light_shard_count", &self.light_shard_count)
             .field("total_shards", &self.total_shards)
             .field("target_shard_rows", &self.target_shard_rows)
+            .field("max_halo_leaves", &self.max_halo_leaves)
             .finish()
     }
 }
@@ -113,9 +118,10 @@ impl Ord for SampledRow {
 impl ShardPlan {
     /// Samples uniformly across segments and constructs a deterministic coarse shard plan.
     ///
-    /// All workers of one build share identical `BulkWorkerOptions` and `BuildDescriptor`,
-    /// so `worker_memory_bytes` deterministically lowers `target_shard_rows` when working
-    /// memory is constrained.
+    /// Persisted layout parameters (`target_shard_rows`, `max_halo_leaves`, shard splitters,
+    /// and coarse centroids) are derived once from the planner's `worker_memory_bytes` and
+    /// shared via `plan.bin` so collaborative peers produce identical layouts regardless of
+    /// local `memory_bytes`.
     pub(crate) fn build(
         snapshot: &InputSnapshot,
         manifest: &IndexManifest,
@@ -129,6 +135,7 @@ impl ShardPlan {
         if worker_memory_bytes < row_bytes.saturating_mul(16) {
             return Err(Error::new(ErrorKind::LimitExceeded));
         }
+        let max_halo_leaves = compute_max_halo_leaves(config.dimension(), worker_memory_bytes);
 
         let total_items = snapshot.manifest().items();
         if total_items == 0 {
@@ -139,6 +146,7 @@ impl ShardPlan {
                 light_shard_count: 0,
                 total_shards: 0,
                 target_shard_rows: DEFAULT_SHARD_TARGET_ROWS as usize,
+                max_halo_leaves,
             });
         }
 
@@ -323,6 +331,7 @@ impl ShardPlan {
             light_shard_count,
             total_shards,
             target_shard_rows,
+            max_halo_leaves,
         })
     }
 
@@ -421,9 +430,14 @@ impl ShardPlan {
         quota: &ScratchQuota,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<u64> {
+        let max_halo_leaves = u32::try_from(self.max_halo_leaves)
+            .ok()
+            .filter(|&n| n >= 1 && (n as usize) <= MAX_HALO_LEAVES_CAP)
+            .ok_or_else(corrupt)?;
         let mut w = ScratchWriter::new();
         w.raw(PLAN_MAGIC);
         w.u64(self.target_shard_rows as u64);
+        w.u32(max_halo_leaves);
         w.u32(self.light_shard_start);
         w.u32(self.light_shard_count);
         w.u32(self.total_shards);
@@ -457,6 +471,10 @@ impl ShardPlan {
         r.expect_magic(PLAN_MAGIC)?;
         let target_shard_rows = usize::try_from(r.u64()?).map_err(|_| corrupt())?;
         if target_shard_rows == 0 {
+            return Err(corrupt());
+        }
+        let max_halo_leaves = r.u32()? as usize;
+        if max_halo_leaves == 0 || max_halo_leaves > MAX_HALO_LEAVES_CAP {
             return Err(corrupt());
         }
         let light_shard_start = r.u32()?;
@@ -555,6 +573,7 @@ impl ShardPlan {
             light_shard_count,
             total_shards,
             target_shard_rows,
+            max_halo_leaves,
         })
     }
 }
@@ -961,5 +980,58 @@ mod tests {
         assert!(light_scaled >= 1);
         assert!(heavy_scaled + light_scaled <= MAX_TOTAL_SHARDS);
         assert!(scaled.iter().all(|c| c.shards >= 2));
+    }
+
+    #[test]
+    fn plan_codec_persists_max_halo_leaves_and_rejects_out_of_bounds_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plan-e1.bin");
+        let quota = ScratchQuota::new(1024 * 1024);
+        let config = crate::api::IndexConfig::new(2, crate::api::Metric::L2).unwrap();
+        let manifest = IndexManifest::new(
+            crate::storage::values::IndexLifecycle::Building,
+            crate::api::LogicalIndexId::new(1).unwrap(),
+            config,
+            [3; 32],
+            Vec::new(),
+        )
+        .unwrap();
+        let plan = ShardPlan {
+            id_bounds: vec![Bytes::from_static(b"mid")],
+            heavy_trees: vec![HeavyTreePlan {
+                tree_key: TreeKey::encode(&[], &[]).unwrap(),
+                shard_start: 0,
+                shard_count: 2,
+                centers: vec![Box::from([0.0_f32, 1.0]), Box::from([1.0_f32, 0.0])],
+                super_centers: Vec::new(),
+                super_children: Vec::new(),
+            }],
+            light_shard_start: 2,
+            light_shard_count: 0,
+            total_shards: 2,
+            target_shard_rows: 128,
+            max_halo_leaves: 37,
+        };
+        plan.save(&path, &quota, &|| Ok(())).unwrap();
+        let loaded = ShardPlan::load(&path, &manifest, 100, &|| Ok(())).unwrap();
+        assert_eq!(loaded.target_shard_rows, 128);
+        assert_eq!(loaded.max_halo_leaves, 37);
+        assert_eq!(loaded.total_shards, 2);
+
+        // Corrupt `max_halo_leaves` to 0 and `MAX_HALO_LEAVES_CAP + 1` with valid checksum.
+        let mut raw = std::fs::read(&path).unwrap();
+        let body_len = raw.len() - 8;
+        for invalid in [0_u32, (MAX_HALO_LEAVES_CAP as u32) + 1] {
+            raw[16..20].copy_from_slice(&invalid.to_be_bytes());
+            let csum = xxh3_64(&raw[..body_len]);
+            raw[body_len..].copy_from_slice(&csum.to_be_bytes());
+            std::fs::write(&path, &raw).unwrap();
+            assert_eq!(
+                ShardPlan::load(&path, &manifest, 100, &|| Ok(()))
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::Corruption
+            );
+        }
     }
 }
