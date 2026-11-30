@@ -30,7 +30,6 @@ pub(crate) mod bulk_pipeline;
 
 pub(super) const MAX_WRITER_LANES: usize = 8;
 const MAX_TXN_AFFECTED_BYTES: usize = 8 * 1024 * 1024;
-pub(super) const BUILD_UNIT_MUTATION_BYTES: usize = 296;
 
 pub(crate) fn non_zero_token() -> Result<[u8; 32]> {
     let mut token = [0_u8; 32];
@@ -65,13 +64,14 @@ pub(crate) struct WriteFence {
 
 /// Coordinates background lease heartbeats with foreground chunk/completion commits
 /// on the same `BuildUnit` so a worker never conflict-aborts its own transactions.
+/// Chunk commits take a shared read lock (allowing multi-lane pipelining), while lease
+/// renewals and unit completion take an exclusive write lock.
 #[derive(Clone)]
 pub(crate) struct UnitLease {
     pub stage: u8,
     pub unit: u32,
     pub owner: [u8; 32],
-    pub duration: Duration,
-    pub lock: Arc<tokio::sync::Mutex<()>>,
+    pub lock: Arc<tokio::sync::RwLock<()>>,
 }
 
 /// Outcome of one prepare-and-commit write attempt before retry policy resolution.
@@ -1225,26 +1225,12 @@ fn split_delete_keys(
 pub(super) fn split_into_chunks(
     kvs: &[(Bytes, Bytes)],
     budget: AdmissionBudget,
-    has_unit_fence: bool,
 ) -> Result<Vec<Vec<(Bytes, Bytes)>>> {
-    let reserved_muts = usize::from(has_unit_fence);
-    let reserved_bytes = if has_unit_fence {
-        BUILD_UNIT_MUTATION_BYTES
-            .checked_add(budget.mutation_key_overhead_bytes)
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?
-    } else {
-        0
-    };
-    let max_muts = budget
-        .max_mutations
-        .checked_sub(reserved_muts)
-        .filter(|&m| m >= 1)
-        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-    let max_bytes = budget
-        .max_mutation_bytes
-        .checked_sub(reserved_bytes)
-        .filter(|&b| b >= 1)
-        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+    let max_muts = budget.max_mutations;
+    let max_bytes = budget.max_mutation_bytes;
+    if max_muts == 0 || max_bytes == 0 {
+        return Err(Error::new(ErrorKind::LimitExceeded));
+    }
     let base_affected = 5_usize
         .saturating_mul(32_usize.saturating_add(budget.mutation_key_overhead_bytes))
         .saturating_mul(3)

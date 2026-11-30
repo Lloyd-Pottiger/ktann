@@ -785,42 +785,18 @@ async fn collaborative_halo_early_convergence_and_corrupt_leafkeys_fail_closed()
     assert!(verified.complete && verified.issues.is_empty());
     assert_eq!(verified.objects.vector_records, 120);
 
-    // Corrupt `plan-e1.bin` (`total_shards = 0` on non-empty input with valid checksum) fails closed.
+    // Corrupt `plan-e1.bin` (`total_shards = 0` on non-empty input with valid checksum) fails closed
+    // when a collaborative peer loads the shared plan file.
     let dir_bad = tempfile::tempdir().unwrap();
     let job_bad = rt1
         .start_bulk_build("bad-plan", &input, construction_options())
         .await
         .unwrap();
     let mut bad_opts = worker_options(&dir_bad);
+    bad_opts.distributed_workers = 2;
     bad_opts.memory_bytes = 16 * 1024;
     job_bad.run_worker(bad_opts.clone()).await.unwrap();
 
-    // Start a fresh build and pre-seed a valid-checksummed corrupt `plan-e1.bin` (`total_shards = 0`)
-    // in its owned workspace directory after interrupting before `Loaded`.
-    let job_bad2 = rt1
-        .start_bulk_build("bad-plan-2", &input, construction_options())
-        .await
-        .unwrap();
-    let cancel = tokio_util::sync::CancellationToken::new();
-    cancel.cancel();
-    let _ = job_bad2
-        .run_worker_with_control(
-            bad_opts.clone(),
-            ktann::api::OperationOptions::default().with_cancellation(cancel),
-        )
-        .await;
-    // Claim epoch 1 workspace, then tamper `plan-e1.bin` with valid xxh3_64 trailer.
-    let mut rtxn = ReadLogicalTxn::bootstrap(memory.begin_read().await.unwrap());
-    if rtxn
-        .get(LogicalKey::BuildWorkspace(job_bad2.logical_index_id()))
-        .await
-        .unwrap()
-        .is_none()
-    {
-        // Trigger claim + disk spill, then bump epoch via re-run with tampered `plan-e2.bin`.
-        job_bad2.run_worker(bad_opts.clone()).await.unwrap();
-    }
-    drop(rtxn);
     for entry in fs::read_dir(&bad_opts.workspace).unwrap() {
         let entry = entry.unwrap();
         if entry.file_type().unwrap().is_dir() {
@@ -834,19 +810,19 @@ async fn collaborative_halo_early_convergence_and_corrupt_leafkeys_fail_closed()
             corrupt_body.extend_from_slice(&0_u32.to_be_bytes()); // heavy_len
             let csum = xxhash_rust::xxh3::xxh3_64(&corrupt_body);
             corrupt_body.extend_from_slice(&csum.to_be_bytes());
-            fs::write(entry.path().join("plan-e2.bin"), corrupt_body).unwrap();
+            fs::write(entry.path().join("plan-e1.bin"), corrupt_body).unwrap();
         }
     }
-    // Reset `BuildProgress` to `Preparing` so epoch 2 runs `ShardPlan::load` on `plan-e2.bin`.
+    // Reset `BuildProgress` to `Preparing` so a collaborative peer runs `ShardPlan::load` on `plan-e1.bin`.
     let mut wtxn = memory.begin_write().await.unwrap();
     wtxn.delete(Bytes::from(keys::build_progress_key(
-        job_bad2.logical_index_id(),
+        job_bad.logical_index_id(),
     )))
     .await
     .unwrap();
     wtxn.commit().await.unwrap();
     assert_eq!(
-        job_bad2.run_worker(bad_opts).await.unwrap_err().kind(),
+        job_bad.run_worker(bad_opts).await.unwrap_err().kind(),
         ErrorKind::Corruption
     );
 

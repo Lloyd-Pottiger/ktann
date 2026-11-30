@@ -20,9 +20,7 @@ use super::{
     OperationContext,
     bulk_worker::{
         self, CommitStep,
-        bulk_pipeline::{
-            StageEnv, StageFence, UnitOutput, drive_stage, fence_validation, init_stage_units,
-        },
+        bulk_pipeline::{StageEnv, StageFence, UnitOutput, drive_stage, fence_validation},
         corrupt, effective_budget, retry_ctx_write, retry_read, validate_split_keys_in_index,
     },
     lifecycle::RetryPolicy,
@@ -274,7 +272,6 @@ async fn validate_all_slices<B: Backend>(
         retry,
     };
 
-    init_stage_units(&env, STAGE_VALIDATE, slices).await?;
     drive_stage(&env, STAGE_VALIDATE, slices, concurrency, {
         let env = env.clone();
         move |slice, _lease| {

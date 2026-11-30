@@ -31,11 +31,10 @@ use crate::bulk::sharded::{
     decode_locations_slice, decode_outbound_slice, decode_proposals, decode_shard_centers,
     decode_shard_slice, decode_shard_state, encode_id_buckets, encode_id_refs,
     encode_leaf_keys_plan, encode_leaf_shard, encode_outbound_slices, encode_proposals,
-    encode_record_group_bucket, encode_shard_locations, encode_shard_slices, encode_shard_state,
-    encode_upper_tree_nodes, ingest_segment_range, parallel_chunks, plan_upper_tree,
-    read_checksummed_bytes, read_indexed_counts, read_indexed_slice, refine_single_light_shard,
-    refinement_per_leaf_bytes, score_halo_shard, verify_id_bucket, write_checksummed_bytes,
-    write_indexed_slices,
+    encode_record_group_bucket, encode_shard_slices, encode_shard_state, encode_upper_tree_nodes,
+    ingest_segment_range, parallel_chunks, plan_upper_tree, read_checksummed_bytes,
+    read_indexed_counts, read_indexed_slice, refine_single_light_shard, refinement_per_leaf_bytes,
+    score_halo_shard, verify_id_bucket, write_checksummed_bytes, write_indexed_slices,
 };
 use crate::bulk::{InputSnapshot, LtHash, ShardPlan};
 use crate::maintenance::routing::kernel_for;
@@ -49,19 +48,17 @@ use crate::storage::values::{
 use crate::storage::{LogicalRange, ReadLogicalTxn, WriteLogicalTxn};
 
 use super::{
-    BUILD_UNIT_MUTATION_BYTES, CommitStep, MAX_WRITER_LANES, OperationContext, RetryPolicy,
-    SealedSummary, UnitLease, WriteFence, advance_loading_progress, building_in_flight,
-    check_manifest_building_in_flight, check_writer_fence, clear_stale_serving_data,
-    commit_raw_prepared, corrupt, drop_guarded_options, effective_budget, expiry,
-    finalize_and_seal_loaded, non_zero_token, now_ms, retry_raw_write, retry_read, seal_loaded,
-    validate_split_keys_in_index,
+    MAX_WRITER_LANES, OperationContext, RetryPolicy, SealedSummary, UnitLease, WriteFence,
+    advance_loading_progress, building_in_flight, check_manifest_building_in_flight,
+    check_writer_fence, clear_stale_serving_data, commit_raw_prepared, corrupt,
+    drop_guarded_options, effective_budget, expiry, finalize_and_seal_loaded, non_zero_token,
+    now_ms, retry_raw_write, retry_read, seal_loaded, validate_split_keys_in_index,
 };
 
 const STAGE_SCATTER: u8 = 1;
 const STAGE_DEDUP: u8 = 2;
 const STAGE_LEAVES: u8 = 3;
 const STAGE_REFINE_BASE: u8 = 10; // 10 + 3*r = Propose, 11 + 3*r = Extract, 12 + 3*r = Apply
-const STAGE_EMIT_LOCS: u8 = 29; // Disk early-convergence fallback when final_round < rounds
 const STAGE_EMIT_RECORDS: u8 = 30;
 const STAGE_EMIT_TREES: u8 = 31;
 const STAGE_EMIT_LEAVES: u8 = 32;
@@ -310,7 +307,7 @@ impl<B: Backend> StageEnv<B> {
             self.retry,
             || async {
                 let _lease_guard = match lease {
-                    Some(l) => Some(l.lock.lock().await),
+                    Some(l) => Some(l.lock.read().await),
                     None => None,
                 };
                 let prepared = async {
@@ -329,13 +326,9 @@ impl<B: Backend> StageEnv<B> {
                         .await?;
                     check_writer_fence(&mut txn, &self.manifest, wf).await?;
                     if let (Some(l), Some(ukey)) = (lease, ukey) {
-                        match txn.get_for_update(ukey.clone()).await? {
-                            Some(PersistentValue::BuildUnit(mut u))
-                                if u.epoch == wf.epoch && u.owner == l.owner && !u.complete =>
-                            {
-                                u.expires_ms = u.expires_ms.max(expiry(l.duration)?);
-                                txn.put(ukey, PersistentValue::BuildUnit(u)).await?;
-                            }
+                        match txn.get_for_update(ukey).await? {
+                            Some(PersistentValue::BuildUnit(u))
+                                if u.epoch == wf.epoch && u.owner == l.owner && !u.complete => {}
                             _ => return Err(Error::new(ErrorKind::BulkBuildSuperseded)),
                         }
                     }
@@ -361,14 +354,11 @@ impl<B: Backend> StageEnv<B> {
         if kvs.is_empty() {
             return Ok(());
         }
-        let chunks = super::split_into_chunks(&kvs, self.budget, lease.is_some())?;
-        let fanout = if lease.is_none() {
-            self.writer_lanes
-                .clamp(1, MAX_WRITER_LANES)
-                .min(chunks.len())
-        } else {
-            1
-        };
+        let chunks = super::split_into_chunks(&kvs, self.budget)?;
+        let fanout = self
+            .writer_lanes
+            .clamp(1, MAX_WRITER_LANES)
+            .min(chunks.len());
         if fanout <= 1 {
             for chunk in chunks {
                 self.commit_chunk(lease, chunk).await?;
@@ -381,13 +371,14 @@ impl<B: Backend> StageEnv<B> {
         for _ in 0..fanout {
             let q = Arc::clone(&queue);
             let env_c = self.clone();
+            let lease_c = lease.cloned();
             workers.spawn(async move {
                 loop {
                     crate::runtime::check_control(&env_c.control)?;
                     let Some(chunk) = lock_mutex(&q).next() else {
                         return Ok(());
                     };
-                    env_c.commit_chunk(None, chunk).await?;
+                    env_c.commit_chunk(lease_c.as_ref(), chunk).await?;
                 }
             });
         }
@@ -633,10 +624,6 @@ impl StageStore {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "stores round shard state, centers, and optional location buckets under quota and cancellation"
-    )]
     fn put_shard_state(
         &self,
         round: u8,
@@ -644,7 +631,6 @@ impl StageStore {
         manifest: &IndexManifest,
         plan: &ShardPlan,
         state: ShardState,
-        write_locs: bool,
         check: &(dyn Fn() -> Result<()> + Sync),
     ) -> Result<()> {
         match &self.inner {
@@ -657,7 +643,7 @@ impl StageStore {
                 let s_path = dir.join(s_key);
                 let c_path = dir.join(c_key);
                 let loc_path = dir.join(loc_key);
-                let (centers_buf, rest) = encode_shard_state(manifest, plan, &state, write_locs)?;
+                let (centers_buf, rest) = encode_shard_state(manifest, plan, &state, true)?;
                 let Some((shard_buf, loc_slices)) = rest else {
                     write_checksummed_bytes(&c_path, &centers_buf, quota, check)?;
                     return Ok(());
@@ -678,27 +664,6 @@ impl StageStore {
                 Ok(())
             }
         }
-    }
-
-    fn write_shard_locations(
-        &self,
-        round: u8,
-        s: u32,
-        manifest: &IndexManifest,
-        plan: &ShardPlan,
-        check: &(dyn Fn() -> Result<()> + Sync),
-    ) -> Result<()> {
-        let StoreBackend::Disk { dir, quota } = &self.inner else {
-            return Ok(());
-        };
-        let state = self.read_shard_state(round, s, manifest, false)?;
-        if state.leaves.is_empty() {
-            return Ok(());
-        }
-        let (_, _, loc_key) = self.shard_keys(round, s);
-        let loc_slices = encode_shard_locations(plan, &state)?;
-        write_indexed_slices(&dir.join(loc_key), &loc_slices, None, quota, check)?;
-        Ok(())
     }
 
     fn prepare_memory_locations(&self, leaf_plan: &LeafPlan, plan: &ShardPlan) -> Result<()> {
@@ -1081,10 +1046,10 @@ impl StageStore {
                 Ok(())
             }
             StoreBackend::Disk { .. } => {
-                let mut obsolete = Vec::with_capacity((heavy_shards as usize) * 4);
+                let mut obsolete = Vec::with_capacity((heavy_shards as usize) * 5);
                 for s in 0..heavy_shards {
-                    let (sk, ck, _) = self.shard_keys(round, s);
-                    obsolete.extend([sk, ck, self.prop_key(round, s), self.out_key(round, s)]);
+                    let (sk, ck, lk) = self.shard_keys(round, s);
+                    obsolete.extend([sk, ck, lk, self.prop_key(round, s), self.out_key(round, s)]);
                 }
                 self.remove_disk_files(env, lock, obsolete).await
             }
@@ -1192,7 +1157,6 @@ where
             .await;
     }
 
-    init_stage_units(env, stage, unit_count).await?;
     let work = Arc::new(work);
     let env_outer = env.clone();
     let lock_outer = Arc::clone(lock);
@@ -1302,7 +1266,7 @@ pub(crate) async fn run_pipeline<B: Backend>(
                     desc.input().clone(),
                 )?;
                 let sample_items = desc.options().sample_items;
-                let plan = if in_memory {
+                let plan = if in_memory || single_worker {
                     ShardPlan::build(&snap, &manifest, sample_items, effective_mem, &check)?
                 } else {
                     let plan_path = dir.join(format!("plan-e{ep}.bin"));
@@ -1413,7 +1377,7 @@ pub(crate) async fn run_pipeline<B: Backend>(
         (effective_mem / (64 * 1024 * 1024)).clamp(1, parallelism.min(8))
     };
 
-    let cached_leaf_plan = if store.is_disk() {
+    let cached_leaf_plan = if store.is_disk() && state.options.distributed_workers > 1 {
         let store_c = Arc::clone(&store);
         let manifest_c = env.manifest.clone();
         let guard = Arc::clone(&lock);
@@ -1501,7 +1465,6 @@ pub(crate) async fn run_pipeline<B: Backend>(
             .reclaim_scatter_ids(&env, &lock, scatter_units)
             .await?;
 
-        init_stage_units(&env, STAGE_LEAVES, coarse_shards).await?;
         if !is_stage_complete(&env, STAGE_LEAVES, coarse_shards).await?
             && !(env.distributed_workers > 1 && store.has_leaf_plan())
         {
@@ -1599,17 +1562,7 @@ pub(crate) async fn run_pipeline<B: Backend>(
                             )?;
                         }
                         let leaf_count = shard_state.leaves.len() as u64;
-                        let write_locs =
-                            s >= plan_c.light_shard_start || refinement_rounds.unwrap_or(0) == 0;
-                        store_c.put_shard_state(
-                            0,
-                            s,
-                            manifest,
-                            &plan_c,
-                            shard_state,
-                            write_locs,
-                            check,
-                        )?;
+                        store_c.put_shard_state(0, s, manifest, &plan_c, shard_state, check)?;
                         Ok(UnitOutput {
                             records: base_count,
                             aux_count: leaf_count,
@@ -1673,7 +1626,7 @@ pub(crate) async fn run_pipeline<B: Backend>(
         let plan_c = plan.clone();
         env.spawn_cpu(move |_ctrl| store_c.prepare_memory_locations(&lp_c, &plan_c))
             .await?;
-    } else if !env.persists_units() {
+    } else {
         advance_loading_progress(
             env.backend.as_ref(),
             &env.control,
@@ -1684,7 +1637,6 @@ pub(crate) async fn run_pipeline<B: Backend>(
         )
         .await?;
     }
-    init_stage_units(&env, STAGE_EMIT_RECORDS, id_buckets).await?;
     let rec_emit_done = drive_stage(&env, STAGE_EMIT_RECORDS, id_buckets, emit_conc, {
         let env = env.clone();
         let store_c = Arc::clone(&store);
@@ -1791,7 +1743,6 @@ pub(crate) async fn run_pipeline<B: Backend>(
     let graph_threads = (parallelism / tree_conc).max(1);
     let graph_budget = Arc::new(GraphMemoryBudget::new(graph_memory_bytes));
 
-    init_stage_units(&env, STAGE_EMIT_TREES, tree_buckets).await?;
     let tree_emit_done = drive_stage(&env, STAGE_EMIT_TREES, tree_buckets, tree_conc, {
         let env = env.clone();
         let store_c = Arc::clone(&store);
@@ -2017,7 +1968,6 @@ pub(crate) async fn run_pipeline<B: Backend>(
     .await?;
 
     // Stage 32: Emit `[0x04 Leaf Partitions]` and reclaim final shard state.
-    init_stage_units(&env, STAGE_EMIT_LEAVES, coarse_shards).await?;
     let leaf_emit_done = drive_stage(&env, STAGE_EMIT_LEAVES, coarse_shards, emit_conc, {
         let env = env.clone();
         let store_c = Arc::clone(&store);
@@ -2154,10 +2104,11 @@ async fn finalize_leaf_plan<B: Backend>(
     let manifest_c = env.manifest.clone();
     let plan_c = plan.clone();
     let guard = Arc::clone(lock);
+    let collab = env.distributed_workers > 1;
     let res = env
         .spawn_cpu(move |ctrl| {
             let _lock = guard;
-            if let Some(loaded) = store_c.load_leaf_plan(coarse_shards, &manifest_c)? {
+            if collab && let Some(loaded) = store_c.load_leaf_plan(coarse_shards, &manifest_c)? {
                 return Ok(loaded);
             }
             let check = || crate::runtime::check_control(&ctrl);
@@ -2179,7 +2130,9 @@ async fn finalize_leaf_plan<B: Backend>(
                 assigned,
                 trees,
             };
-            store_c.save_leaf_plan(&leaf_plan, &check)?;
+            if collab {
+                store_c.save_leaf_plan(&leaf_plan, &check)?;
+            }
             Ok(leaf_plan)
         })
         .await;
@@ -2415,13 +2368,12 @@ async fn run_halo_refinement<B: Backend>(
             .await?;
         }
 
-        let write_locs = r + 1 == rounds;
         drive_cpu_stage(env, lock, stage_app, heavy_shards, leaf_conc, {
             let store_c = Arc::clone(store);
             let plan_c = plan.clone();
             let acc = Arc::clone(&accepted_moves);
             move |s, manifest, check| {
-                apply_round_shard(&store_c, r, s, manifest, &plan_c, &acc, write_locs, check)?;
+                apply_round_shard(&store_c, r, s, manifest, &plan_c, &acc, check)?;
                 Ok(UnitOutput::default())
             }
         })
@@ -2429,21 +2381,6 @@ async fn run_halo_refinement<B: Backend>(
 
         store.reclaim_round(env, lock, r, heavy_shards).await?;
         final_round = r + 1;
-    }
-    if store.is_disk()
-        && rounds > 0
-        && final_round < rounds
-        && !(env.distributed_workers > 1 && store.has_leaf_plan())
-    {
-        drive_cpu_stage(env, lock, STAGE_EMIT_LOCS, heavy_shards, leaf_conc, {
-            let store_c = Arc::clone(store);
-            let plan_c = plan.clone();
-            move |s, manifest, check| {
-                store_c.write_shard_locations(final_round, s, manifest, &plan_c, check)?;
-                Ok(UnitOutput::default())
-            }
-        })
-        .await?;
     }
     Ok(final_round)
 }
@@ -2543,10 +2480,6 @@ fn arbitrate_round(
     })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "applies round moves for one shard and emits final loc slices only on the last planned round"
-)]
 fn apply_round_shard(
     store: &StageStore,
     round: u8,
@@ -2554,7 +2487,6 @@ fn apply_round_shard(
     manifest: &IndexManifest,
     plan: &ShardPlan,
     acc: &AcceptedRoundMoves,
-    write_locs: bool,
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<()> {
     check()?;
@@ -2574,15 +2506,7 @@ fn apply_round_shard(
         }
         apply_moves_to_shard(&kernel, shard_id, &mut shard, moved_out, moved_in)?;
     }
-    store.put_shard_state(
-        round + 1,
-        shard_id,
-        manifest,
-        plan,
-        shard,
-        write_locs,
-        check,
-    )
+    store.put_shard_state(round + 1, shard_id, manifest, plan, shard, check)
 }
 
 // ============================================================================
@@ -2666,6 +2590,12 @@ async fn is_stage_complete<B: Backend>(
                     .await?;
                 pages_on_txn += 1;
                 for item in page.items() {
+                    let LogicalKey::BuildUnit { unit, .. } = *item.key() else {
+                        return Err(corrupt());
+                    };
+                    if unit >= unit_count {
+                        return Err(corrupt());
+                    }
                     let PersistentValue::BuildUnit(u) = item.value() else {
                         return Err(corrupt());
                     };
@@ -2686,102 +2616,6 @@ async fn is_stage_complete<B: Backend>(
         }
     })
     .await
-}
-
-pub(crate) async fn init_stage_units<B: Backend>(
-    env: &StageEnv<B>,
-    stage: u8,
-    unit_count: u32,
-) -> Result<()> {
-    if unit_count == 0 {
-        return Ok(());
-    }
-    if !env.persists_units() {
-        return Ok(());
-    }
-    let id = env.manifest.logical_index_id();
-    let epoch = env.fence.epoch();
-    let op = env.fence.operation();
-
-    let unit_mut_bytes = BUILD_UNIT_MUTATION_BYTES
-        .checked_add(env.budget.mutation_key_overhead_bytes)
-        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-    let max_by_bytes = env.budget.max_mutation_bytes / unit_mut_bytes.max(1);
-    let max_by_muts = env.budget.max_mutations;
-    if max_by_bytes == 0 || max_by_muts == 0 {
-        return Err(Error::new(ErrorKind::LimitExceeded));
-    }
-    let max_per_txn = max_by_muts.min(max_by_bytes).clamp(1, 512) as u32;
-
-    if matches!(env.fence, StageFence::Write(_)) && stage >= STAGE_EMIT_RECORDS {
-        retry_raw_write(&env.control, op, env.retry, || async {
-            let prepared = async {
-                let mut txn = env
-                    .begin_fenced_txn(None, std::iter::once(LogicalKey::BuildProgress(id)))
-                    .await?;
-                if let Some(PersistentValue::BuildProgress(mut p)) =
-                    txn.get_for_update(LogicalKey::BuildProgress(id)).await?
-                    && p.epoch == epoch
-                    && p.phase == BuildPhase::Preparing
-                {
-                    p.phase = BuildPhase::Loading;
-                    txn.put(
-                        LogicalKey::BuildProgress(id),
-                        PersistentValue::BuildProgress(p),
-                    )
-                    .await?;
-                    return Ok::<_, Error>((Some(txn), ()));
-                }
-                txn.rollback().await;
-                Ok((None, ()))
-            }
-            .await;
-            commit_raw_prepared(prepared).await
-        })
-        .await?;
-    }
-
-    for batch_start in (0..unit_count).step_by(max_per_txn as usize) {
-        let batch_end = (batch_start + max_per_txn).min(unit_count);
-        retry_raw_write(&env.control, op, env.retry, || async {
-            let prepared = async {
-                let extra = (batch_start..batch_end).map(|u| LogicalKey::BuildUnit {
-                    index: id,
-                    stage,
-                    unit: u,
-                });
-                let mut txn = env.begin_fenced_txn(None, extra).await?;
-                let mut any_written = false;
-                for u in batch_start..batch_end {
-                    let ukey = LogicalKey::BuildUnit {
-                        index: id,
-                        stage,
-                        unit: u,
-                    };
-                    match txn.get_for_update(ukey.clone()).await? {
-                        Some(PersistentValue::BuildUnit(existing)) if existing.epoch == epoch => {}
-                        _ => {
-                            txn.put(
-                                ukey,
-                                PersistentValue::BuildUnit(BuildUnit::unclaimed(epoch)),
-                            )
-                            .await?;
-                            any_written = true;
-                        }
-                    }
-                }
-                if !any_written {
-                    txn.rollback().await;
-                    return Ok::<_, Error>((None, ()));
-                }
-                Ok((Some(txn), ()))
-            }
-            .await;
-            commit_raw_prepared(prepared).await
-        })
-        .await?;
-    }
-    Ok(())
 }
 
 pub(crate) async fn drive_stage<B, F, Fut>(
@@ -2851,8 +2685,7 @@ where
                             stage,
                             unit: u,
                             owner: task_token,
-                            duration: env_c.unit_lease,
-                            lock: Arc::new(tokio::sync::Mutex::new(())),
+                            lock: Arc::new(tokio::sync::RwLock::new(())),
                         };
                         let _ = complete_unit(&env_c, &unit_lease, out, false).await?;
                     }
@@ -2921,8 +2754,7 @@ where
                         stage,
                         unit,
                         owner: task_token,
-                        duration: env_c.unit_lease,
-                        lock: Arc::new(tokio::sync::Mutex::new(())),
+                        lock: Arc::new(tokio::sync::RwLock::new(())),
                     };
                     let outcome = async {
                         let out = run_with_unit_heartbeat(
@@ -2943,10 +2775,10 @@ where
                     match outcome {
                         Ok(()) => {}
                         Err(e) if e.kind() == ErrorKind::BulkBuildSuperseded => {
-                            check_epoch_still_active(&env_c).await?;
+                            let _ = read_completed_unit(&env_c, stage, unit).await?;
                         }
                         Err(e) => {
-                            if is_unit_completed_by_peer(&env_c, stage, unit).await? {
+                            if read_completed_unit(&env_c, stage, unit).await?.is_some() {
                                 continue;
                             }
                             return Err(e);
@@ -3008,29 +2840,6 @@ async fn read_completed_unit<B: Backend>(
     .await
 }
 
-async fn is_unit_completed_by_peer<B: Backend>(
-    env: &StageEnv<B>,
-    stage: u8,
-    unit: u32,
-) -> Result<bool> {
-    check_epoch_still_active(env).await?;
-    Ok(read_completed_unit(env, stage, unit).await?.is_some())
-}
-
-async fn check_epoch_still_active<B: Backend>(env: &StageEnv<B>) -> Result<()> {
-    retry_raw_write(&env.control, env.fence.operation(), env.retry, || async {
-        match env.begin_fenced_txn(None, std::iter::empty()).await {
-            Ok(txn) => {
-                txn.rollback().await;
-                CommitStep::Done(())
-            }
-            Err(e) if e.kind() == ErrorKind::RetryableAbort => CommitStep::PrepareAbort,
-            Err(e) => CommitStep::Fatal(e),
-        }
-    })
-    .await
-}
-
 async fn scan_stage_status<B: Backend>(
     env: &StageEnv<B>,
     stage: u8,
@@ -3044,7 +2853,6 @@ async fn scan_stage_status<B: Backend>(
     if from_unit >= unit_count {
         return Ok(Vec::new());
     }
-    let expected_tail = (unit_count - from_unit) as usize;
     let range = LogicalRange::build_units_from(id, stage, from_unit);
     let (newly_done, claimable) =
         retry_read(&env.control, env.fence.operation(), env.retry, || {
@@ -3053,7 +2861,7 @@ async fn scan_stage_status<B: Backend>(
                 let now = now_ms()?;
                 let mut rtxn = open_stage_read_txn(env).await?;
                 let mut cursor = None;
-                let mut seen_tail = 0_usize;
+                let mut next_expected = from_unit;
                 let mut newly_done: Vec<(u32, BuildUnit)> = Vec::new();
                 let mut claimable = Vec::new();
                 let mut pages_on_txn = 0_usize;
@@ -3077,30 +2885,30 @@ async fn scan_stage_status<B: Backend>(
                         let LogicalKey::BuildUnit { unit, .. } = *item.key() else {
                             return Err(corrupt());
                         };
-                        if unit != from_unit + seen_tail as u32 {
+                        if unit < next_expected || unit >= unit_count {
                             return Err(corrupt());
                         }
+                        // Absent BuildUnit keys in `[0..unit_count)` are implicitly unclaimed.
+                        claimable.extend(next_expected..unit);
                         let PersistentValue::BuildUnit(u) = item.value().clone() else {
                             return Err(corrupt());
                         };
                         if u.epoch != epoch {
                             return Err(Error::new(ErrorKind::BulkBuildSuperseded));
                         }
-                        seen_tail += 1;
                         if u.complete {
                             newly_done.push((unit, u));
                         } else if u.owner == [0; 32] || u.expires_ms <= now {
                             claimable.push(unit);
                         }
+                        next_expected = unit + 1;
                     }
                     cursor = page.into_next_cursor();
                     if cursor.is_none() {
                         break;
                     }
                 }
-                if seen_tail != expected_tail {
-                    return Err(corrupt());
-                }
+                claimable.extend(next_expected..unit_count);
                 Ok((newly_done, claimable))
             }
         })
@@ -3142,6 +2950,7 @@ async fn try_claim_unit<B: Backend>(
                 .await?;
             let now = now_ms()?;
             let mut u = match txn.get_for_update(ukey.clone()).await? {
+                None => BuildUnit::unclaimed(epoch),
                 Some(PersistentValue::BuildUnit(u)) if u.epoch == epoch => u,
                 Some(PersistentValue::BuildUnit(_)) => {
                     return Err(Error::new(ErrorKind::BulkBuildSuperseded));
@@ -3233,9 +3042,10 @@ async fn renew_unit<B: Backend>(
     lease: &UnitLease,
     confirmed_expires_ms: &mut u64,
 ) -> Result<()> {
-    let Ok(_guard) = lease.lock.try_lock() else {
-        return Ok(());
-    };
+    let lock_wait = (env.unit_lease / 6).clamp(Duration::from_millis(5), Duration::from_secs(2));
+    let _guard = tokio::time::timeout(lock_wait, lease.lock.write())
+        .await
+        .ok();
     let id = env.manifest.logical_index_id();
     let epoch = env.fence.epoch();
     let ukey = LogicalKey::BuildUnit {
@@ -3297,7 +3107,7 @@ async fn complete_unit<B: Backend>(
         unit: lease.unit,
     };
     retry_raw_write(&env.control, env.fence.operation(), env.retry, || async {
-        let _lease_guard = lease.lock.lock().await;
+        let _lease_guard = lease.lock.write().await;
         let prepared = async {
             let mut txn = env
                 .begin_fenced_txn(Some(ukey.clone()), std::iter::empty())
