@@ -1,10 +1,11 @@
 # ADR 0030: Sharded, direct-loading, and collaborative Bulk Build
 
-Status: Accepted; supersedes the monolithic `ForestArtifact`/`ServingArtifact`
-files and single-lane sequential load/validation cursors in
-[ADR 0027](0027-bulk-workspace-and-publication.md), and extends
-[ADR 0028](0028-automatic-bulk-scheduling.md) with multi-worker collaboration
-within a single Bulk Build job.
+Status: Accepted; amended 2026-11-30. Supersedes the monolithic
+`ForestArtifact`/`ServingArtifact` files and single-lane sequential
+load/validation cursors in [ADR 0027](0027-bulk-workspace-and-publication.md).
+Multi-worker collaboration runs directly via caller-driven `open_bulk_build` +
+`complete` + `BuildUnit` leases ([ADR 0028](0028-automatic-bulk-scheduling.md)
+was subsequently superseded).
 
 ## Context
 
@@ -82,3 +83,38 @@ on one large build (`10M–10B` vectors).
   any missing, extra, or altered backend byte), atomic visibility, and
   namespace-owned workspace reclamation are preserved across Memory, RocksDB,
   and FoundationDB.
+
+## Amendment (2026-11-30)
+
+- **Caller-driven collaboration**: Removed the built-in KV scheduler daemon,
+  `BuildSchedule`, `BuildScheduleSlot`, and `BulkSchedulerOptions` (superseding
+  [ADR 0028](0028-automatic-bulk-scheduling.md)). Multi-worker collaboration uses
+  `Runtime::open_bulk_build` + `BulkBuildJob::complete` over a shared workspace
+  coordinated by `BuildUnit` leases, and `cleanup()` checks `[0x07..0x08)` for
+  unexpired `BuildUnit` leases before deleting `{workspace}/{token}`.
+- **True zero-disk `in_memory_mode` and `BuildProgress` fencing**: Resident
+  single-worker builds skip workspace canonicalization, `.ktann-build-lock`,
+  directory creation/`fsync`, and `BuildWorkspace` KV writes. `writer_token` and
+  terminal `failure` moved from `BuildWorkspace` to `BuildProgress` (enforcing
+  `(phase == Validating) == (writer_token == [0; 32])`), and `BuildWorkspace`
+  dropped adapter hard-limit snapshots to store only disk options and token.
+- **Implicitly unclaimed `BuildUnit`s and lock-free chunk fanout**: Removed
+  eager per-stage `BuildUnit` pre-materialization; absent `BuildUnit` keys are
+  implicitly unclaimed. Chunk commits read-protect `BuildProgress.writer_token`
+  and the active `BuildUnit` key under a unit read lock without rewriting
+  `BuildUnit` on every chunk.
+- **Pipeline and digest streamlining**: Removed the unused location-emission
+  stage (`STAGE_EMIT_LOCS`), the redundant per-record `LtHash` ID-set digest
+  (global ID uniqueness is enforced directly by sorted `STAGE_DEDUP` plus record
+  counts and `RecordLocation == LeafEntry` membership digests), and the distinct
+  `refinement_rounds = Some(0)` refresh branch (`Some(0)` now skips refinement
+  identically to `None`).
+- **Activation reclamation and public job surface**: `activate()` atomically
+  deletes `BuildDescriptor` (`0x05`) and `BuildProgress` (`0x06`) with the
+  `Building -> Active` Manifest put and reclaims `BuildUnit` (`0x07`) keys inline
+  via `clear_range` (or exact-budget point deletes for single-worker
+  non-`clear_range` builds), deferring remaining `0x07` cleanup to `cleanup()`
+  only on `LimitExceeded` or multi-worker builds. `open_bulk_build` rejects
+  `Active` indexes (`InvalidArgument`), and low-level phase hooks
+  (`run_worker*`, `publish*`, `index_manifest`, `descriptor`) are gated to
+  tests/`test-support`.

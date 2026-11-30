@@ -1,9 +1,10 @@
 # ADR 0027: Durable workspace ownership and exact Bulk Build publication
 
-Status: Accepted. The automatic-scheduling deferral is superseded by
-[ADR 0028](0028-automatic-bulk-scheduling.md); monolithic offline
+Status: Accepted; amended 2026-11-30. Monolithic offline
 `ForestArtifact`/`ServingArtifact` files and single-lane sequential loading/proof
-cursors are superseded by [ADR 0030](0030-sharded-collaborative-bulk-build.md).
+cursors are superseded by [ADR 0030](0030-sharded-collaborative-bulk-build.md);
+[ADR 0028](0028-automatic-bulk-scheduling.md) (built-in KV scheduling) was
+subsequently superseded in favor of caller-driven collaboration.
 
 ## Context
 
@@ -48,3 +49,26 @@ unchanged Manifest/Load writes add no guarantee. The manual complete operation
 uses publication's phase checks and starts a worker only when publication is not
 ready. Loading and validation keep separate checkpoints because they describe
 distinct progress and terminal evidence.
+
+## Amendment (2026-11-30)
+
+- **Zero-disk `in_memory_mode`**: Single-worker builds that fit in
+  `memory_bytes` execute without touching the workspace filesystem — no
+  `.ktann-build-lock`, no `{workspace}/{token}` directory creation or `fsync`,
+  and no namespace `BuildWorkspace` KV record.
+- **`BuildProgress` fencing & failure**: Active `writer_token` fencing and
+  terminal `failure` live on `BuildProgress` rather than `BuildWorkspace`, so
+  resident and disk/collaborative builds share one fencing and failure contract.
+  `BuildWorkspace` persists only `BulkWorkerOptions` and the directory token
+  when a build spills to disk or uses `distributed_workers > 1`.
+- **Activation reclamation**: `activate()` atomically deletes `BuildDescriptor`
+  (`0x05`) and `BuildProgress` (`0x06`) alongside the `Building -> Active`
+  Manifest transition, and reclaims `BuildUnit` (`0x07`) keys inline (via
+  `clear_range` or exact-budget point deletes on single-worker non-`clear_range`
+  backends) or defers remaining `0x07` reclamation to `cleanup()`. Post-activation
+  `BulkBuildJob::status` and `complete` retries resolve `Active` from
+  `IndexManifest` alone, and `Runtime::open_bulk_build` rejects an already-`Active`
+  index with `InvalidArgument`.
+- **Shared-filesystem cleanup guard**: Without scheduler slot records,
+  `cleanup()` scans `[0x07..0x08)` to verify no `BuildUnit` holds an unexpired
+  lease before deleting `{workspace}/{token}`.

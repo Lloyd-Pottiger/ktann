@@ -131,8 +131,8 @@ Apply uses ordinary bounded write attempts; cancellation or an unknown commit
 outcome can leave a valid, partially refined index.
 
 Bulk Build creates a new hidden index and publishes it only after exact
-validation. Its [dedicated contract](bulk-build.md) owns manual completion,
-automatic scheduling, worker admission, cancellation, and recovery.
+validation. Its [dedicated contract](bulk-build.md) owns single-worker and
+collaborative completion, worker admission, cancellation, recovery, and cleanup.
 
 ## 5. Metrics, tracing, and privacy
 

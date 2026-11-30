@@ -163,9 +163,11 @@ pub enum Predicate {
 `FieldSchema` has private fields and constructor/builders:
 `new(name, data_type)`, `nullable()`, and `with_synopsis(config)`. Its default is
 non-null `MinMax`. Every field, including every Tree Key field, maintains its
-configured leaf synopsis. Public configuration structs use private fields,
-`#[non_exhaustive]`, `Default` where meaningful, and consuming builders; they do
-not expose serde or public struct literals.
+configured leaf synopsis. Core index and runtime configuration structs use private fields,
+`#[non_exhaustive]`, `Default` where meaningful, and consuming builders; Bulk
+Build option and report structs (`BulkBuildOptions`, `BulkLoadOptions`,
+`BulkWorkerOptions`, `BulkCleanupPage`, `BulkBuildReport`) expose public fields
+directly. Public configuration types do not expose serde.
 
 Field names are nonempty, at most 255 UTF-8 bytes, unique by case-sensitive
 bytes, and unnormalized. Strings are at most 1 KiB and compare by raw UTF-8
@@ -326,14 +328,17 @@ there is no session completion or whole-load atomicity contract.
 ### 7.2 Bulk Build
 
 `Runtime::start_bulk_build` reserves a hidden Building index from an immutable
-Input Snapshot; `open_bulk_build` recovers its identity-bound `BulkBuildJob`.
-Call `job.complete` for manual completion, or opt into automatic execution with
-`job.schedule` and `Runtime::run_bulk_scheduler`. Publication returns an ordinary
-Active `Index`; incomplete builds are not available to serving operations.
+Input Snapshot; `open_bulk_build` recovers an in-flight `Building` index's
+identity-bound `BulkBuildJob` (rejecting already-`Active` indexes with
+`InvalidArgument`). Call `job.complete` (or `complete_with_control` /
+`complete_with_report`) to execute construction, loading, validation,
+publication, and cleanup; multiple processes collaborate on one build by opening
+the same job and calling `complete` with `distributed_workers > 1` over a shared
+workspace. Publication returns an ordinary Active `Index`; incomplete builds are
+not available to serving operations.
 
 The [Bulk Build contract](bulk-build.md) defines segmented input capture,
-explicit phase control, collaborative worker options, status, recovery,
-cancellation, and cleanup.
+collaborative worker options, status, recovery, cancellation, and cleanup.
 
 ### 7.3 Offline refinement
 

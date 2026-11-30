@@ -143,7 +143,7 @@ the lifecycle records.
 The core defines one logical namespace for:
 
 - allocator and Index Name mapping;
-- namespace-owned Build Workspace, Build Schedule, and Build Schedule Slot;
+- namespace-owned Build Workspace (persisted only for disk or multi-worker builds);
 - Index Manifest, Build Descriptor, Build Progress, and Build Unit;
 - Vector Record, Opaque Payload, and Record Location;
 - Tree Manifest directory entries;
@@ -263,36 +263,32 @@ or hashing is not permitted.
 
 ### 6.3 Build metadata
 
-Bulk Build persists six logical key families:
+Bulk Build persists four logical key families:
 
 - **Build Descriptor** (`0x05`, value `0x0d`) binds the segmented source locator
   and `InputManifest`, construction options, and optional refinement semantics to
-  the Building index. It remains attached after publication so post-publication
-  status and job recovery stay idempotent until index drop.
+  the `Building` index. Deleted atomically on activation (and on abort/drop).
 - **Build Progress** (`0x06`, value `0x0e`) records the authoritative `BuildPhase`
-  (`Preparing`, `Loading`, `Loaded`, `Validating`), attempt epoch, topology and
-  entry counts, expected 512-bit homomorphic serving KV digest (`LtHash`), and
-  parallel validation split keys (`0..=255` splitters defining `1..=256` slices).
-- **Build Workspace** (namespace `[0,2] || id`, value `0x0f`) binds worker
-  options, adapter key/value limits, workspace directory token, active
-  writer-fence token (`[0; 32]` once frozen for validation), attempt epoch, and
-  terminal failure. Its namespace scope lets cleanup survive index deletion.
+  (`Preparing`, `Loading`, `Loaded`, `Validating`), attempt epoch, active
+  `writer_token` (`[0; 32]` iff `Validating`), optional terminal `failure`
+  (`ErrorKind`), topology and entry counts, expected 512-bit homomorphic serving
+  KV digest (`LtHash`), and parallel validation split keys (`0..=255` splitters
+  defining `1..=256` slices). Deleted atomically on activation.
+- **Build Workspace** (namespace `[0,2] || id`, value `0x0f`) is persisted only
+  when a build spills to disk or collaborates across multiple workers
+  (`distributed_workers > 1`); zero-disk `in_memory_mode` writes no
+  `BuildWorkspace` record. It binds `BulkWorkerOptions` and the random 32-byte
+  workspace directory token. Its namespace scope lets exclusive-lock directory
+  reclamation survive index deletion.
 - **Build Unit** (`0x07`, value `0x10`, keyed by `(index, stage, unit)`) records
-  disk stage work units (`stage = 1..32`, including `Propose = 10+3r`,
-  `Extract = 11+3r`, and `Apply = 12+3r`) and parallel validation slices
-  (`stage = 40`), carrying the build epoch, renewable worker owner token/expiry,
-  completion flag, counts, and 512-bit `LtHash` digests. Post-publication
-  cleanup reclaims `[0x07..0x08)` (`BuildUnit`s) while compact
-  `BuildDescriptor` (`0x05`) and `BuildProgress` (`0x06`, with
-  `validation_split_keys` cleared on activation) remain attached for idempotent
-  status and report counts until index drop.
-- **Build Schedule** (namespace `[0,3] || id`, value `0x11`) records the queued
-  index name and automatic execution options (including `distributed_workers`).
-- **Build Schedule Slot** (namespace `[0,4] || id || slot`, value `0x10`) records
-  renewable worker slot leases (`slot = 0..distributed_workers`) for both
-  single-worker and collaborative scheduled or peer builds outside the index
-  prefix so a committed token change fences superseded writers and index drop or
-  post-publication cleanup never leaves orphaned scheduler or worker slot keys.
+  claimed or completed disk stage work units (`stage = 1..32`, including
+  `Propose = 10+3r`, `Extract = 11+3r`, and `Apply = 12+3r`) and parallel
+  validation slices (`stage = 40`), carrying the build epoch, renewable worker
+  owner token/expiry, completion flag, counts, and 512-bit `LtHash` digests.
+  Absent keys are implicitly unclaimed (no upfront pre-materialization).
+  Activation reclaims `[0x07..0x08)` inline via `clear_range` (or exact-budget
+  point deletes for single-worker non-`clear_range` builds); any deferred
+  `BuildUnit` keys are reclaimed by post-activation `cleanup()`.
 
 Build metadata Debug output redacts source/workspace locators, validation split
 keys, worker options, and ownership tokens.
@@ -300,9 +296,8 @@ keys, worker options, and ownership tokens.
 Canonical layouts and validation belong to
 [`build.rs`](../../src/storage/values/build.rs),
 [`progress.rs`](../../src/storage/values/progress.rs),
-[`workspace.rs`](../../src/storage/values/workspace.rs),
-[`unit.rs`](../../src/storage/values/unit.rs), and
-[`schedule.rs`](../../src/storage/values/schedule.rs).
+[`workspace.rs`](../../src/storage/values/workspace.rs), and
+[`unit.rs`](../../src/storage/values/unit.rs).
 [Bulk Build](bulk-build.md) defines recovery and publication.
 
 ## 7. Typed atomic operations

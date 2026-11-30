@@ -1,8 +1,14 @@
 # ADR 0028: Renewable automatic Bulk Build scheduling
 
-Status: Accepted; supersedes the automatic-scheduling deferral in ADR 0027.
-Single-worker-per-job execution is extended to multi-slot intra-job collaboration
-by [ADR 0030](0030-sharded-collaborative-bulk-build.md).
+Status: **Superseded** (2026-11-30). The built-in KV scheduler daemon
+(`Runtime::run_bulk_scheduler`, `BulkBuildJob::schedule`), `BuildSchedule`,
+`BuildScheduleSlot`, and `BulkSchedulerOptions` were removed. Multi-worker
+collaboration uses caller-driven `Runtime::open_bulk_build` +
+`BulkBuildJob::complete` (or `complete_with_control` / `complete_with_report`)
+coordinated through renewable `BuildUnit` leases
+([ADR 0030](0030-sharded-collaborative-bulk-build.md)), and shared-filesystem
+cleanup verifies that no `BuildUnit` in `[0x07..0x08)` holds an unexpired lease
+before removing `{workspace}/{token}`.
 
 ## Context
 
