@@ -19,7 +19,7 @@ use super::files::corrupt;
 use super::input::InputSnapshot;
 use super::sharded::{
     MAX_HALO_LEAVES_CAP, ScratchCursor, ScratchQuota, ScratchWriter, compute_max_halo_leaves,
-    read_checksummed_bytes, write_checksummed_bytes,
+    read_checksummed_bytes, write_checksummed_bytes_if_absent,
 };
 
 pub(super) const SAMPLE_SEED: u64 = 0x6b74_616e_6e62_756c;
@@ -423,13 +423,15 @@ impl ShardPlan {
         out
     }
 
-    /// Persists the deterministic plan to `workspace/{token}/plan-e{epoch}.bin` under `quota`.
-    pub(crate) fn save(
+    /// Atomically publishes the deterministic plan to `workspace/{token}/plan-e{epoch}.bin`
+    /// only if it does not yet exist (`Ok(true)`), returning `Ok(false)` when a collaborative
+    /// peer already published the winning plan so callers can reload it.
+    pub(crate) fn save_if_absent(
         &self,
         path: &Path,
         quota: &ScratchQuota,
         check: &dyn Fn() -> Result<()>,
-    ) -> Result<u64> {
+    ) -> Result<bool> {
         let max_halo_leaves = u32::try_from(self.max_halo_leaves)
             .ok()
             .filter(|&n| n >= 1 && (n as usize) <= MAX_HALO_LEAVES_CAP)
@@ -455,7 +457,7 @@ impl ShardPlan {
                 w.f32s(center)?;
             }
         }
-        write_checksummed_bytes(path, &w.into_bytes(), quota, check)
+        Ok(write_checksummed_bytes_if_absent(path, &w.into_bytes(), quota, check)?.is_some())
     }
 
     /// Loads and validates a persisted plan from `workspace/{token}/plan-e{epoch}.bin`.
@@ -1012,11 +1014,66 @@ mod tests {
             target_shard_rows: 128,
             max_halo_leaves: 37,
         };
-        plan.save(&path, &quota, &|| Ok(())).unwrap();
+        assert!(plan.save_if_absent(&path, &quota, &|| Ok(())).unwrap());
+        let first_written = quota.written();
+        assert!(first_written > 0);
+
+        // Concurrent peer with divergent layout loses `save_if_absent`, leaves the winner's
+        // file untouched, and does not charge committed/written quota bytes.
+        let mut rival = plan.clone();
+        rival.target_shard_rows = 512;
+        rival.max_halo_leaves = 99;
+        let rival_quota = ScratchQuota::new(1024 * 1024);
+        assert!(
+            !rival
+                .save_if_absent(&path, &rival_quota, &|| Ok(()))
+                .unwrap()
+        );
+        assert_eq!(rival_quota.written(), 0);
+        // Ensure losing peer released its reservation so full quota headroom remains available.
+        rival_quota.ensure_headroom(1024 * 1024, &[]).unwrap();
+
         let loaded = ShardPlan::load(&path, &manifest, 100, &|| Ok(())).unwrap();
         assert_eq!(loaded.target_shard_rows, 128);
         assert_eq!(loaded.max_halo_leaves, 37);
         assert_eq!(loaded.total_shards, 2);
+
+        // Concurrent barrier-synchronized peers with distinct plans must elect exactly one
+        // winner via `save_if_absent` and all converge on the winner's `ShardPlan` on load.
+        let race_path = dir.path().join("plan-race.bin");
+        let barrier = std::sync::Barrier::new(4);
+        let outcomes: Vec<(bool, usize, usize)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4_usize)
+                .map(|idx| {
+                    let mut p = plan.clone();
+                    p.target_shard_rows = 64 + idx * 32;
+                    p.max_halo_leaves = 10 + idx * 5;
+                    let race_path = &race_path;
+                    let manifest = &manifest;
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        let q = ScratchQuota::new(1024 * 1024);
+                        barrier.wait();
+                        let won = p.save_if_absent(race_path, &q, &|| Ok(())).unwrap();
+                        let effective = if won {
+                            p
+                        } else {
+                            assert_eq!(q.written(), 0);
+                            ShardPlan::load(race_path, manifest, 100, &|| Ok(())).unwrap()
+                        };
+                        (won, effective.target_shard_rows, effective.max_halo_leaves)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(outcomes.iter().filter(|(won, _, _)| *won).count(), 1);
+        let first = (outcomes[0].1, outcomes[0].2);
+        assert!(
+            outcomes
+                .iter()
+                .all(|&(_, rows, halo)| (rows, halo) == first)
+        );
 
         // Corrupt `max_halo_leaves` to 0 and `MAX_HALO_LEAVES_CAP + 1` with valid checksum.
         let mut raw = std::fs::read(&path).unwrap();

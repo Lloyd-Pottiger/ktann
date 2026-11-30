@@ -788,21 +788,23 @@ async fn collaborative_halo_heterogeneous_memory_and_corrupt_plan_fail_closed() 
         .unwrap();
     let job2 = rt2.open_bulk_build("halo-conv").await.unwrap();
 
-    // Collaborative peers with different local `memory_bytes` share `plan.bin`'s bound
-    // `max_halo_leaves` and recompute identical `LeafPlan`s in memory (no `leafkeys.bin`).
+    // Collaborative peers starting concurrently from a cold workspace with diverging
+    // `memory_bytes` (producing different `target_shard_rows` and `max_halo_leaves`) must
+    // atomically elect one `plan-e1.bin`, converge on its bound layout, and recompute
+    // identical `LeafPlan`s in memory (no `leafkeys.bin`).
     let opts1 = worker_options(&dir)
         .with_distributed_workers(2)
         .unwrap()
         .with_parallelism(2)
         .unwrap()
-        .with_memory_bytes(128 * 1024)
+        .with_memory_bytes(64 * 1024)
         .unwrap();
     let opts2 = worker_options(&dir)
         .with_distributed_workers(2)
         .unwrap()
         .with_parallelism(2)
         .unwrap()
-        .with_memory_bytes(256 * 1024)
+        .with_memory_bytes(512 * 1024)
         .unwrap();
 
     let (r1, r2) = tokio::join!(job1.complete(opts1), job2.complete(opts2));

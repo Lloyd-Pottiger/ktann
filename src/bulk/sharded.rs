@@ -133,11 +133,40 @@ impl ScratchQuota {
         check: &dyn Fn() -> Result<()>,
         write_fn: impl FnOnce(&mut BufWriter<File>) -> Result<()>,
     ) -> Result<u64> {
+        self.write_exact_inner(path, expected_bytes, false, check, write_fn)?
+            .ok_or_else(corrupt)
+    }
+
+    /// Atomically publishes `path` only if it does not yet exist (`Ok(Some(bytes))`),
+    /// returning `Ok(None)` and releasing temporary files and quota reservations when
+    /// a collaborative peer already published `path`.
+    pub(crate) fn write_exact_if_absent(
+        &self,
+        path: &Path,
+        expected_bytes: u64,
+        check: &dyn Fn() -> Result<()>,
+        write_fn: impl FnOnce(&mut BufWriter<File>) -> Result<()>,
+    ) -> Result<Option<u64>> {
+        self.write_exact_inner(path, expected_bytes, true, check, write_fn)
+    }
+
+    fn write_exact_inner(
+        &self,
+        path: &Path,
+        expected_bytes: u64,
+        create_if_absent: bool,
+        check: &dyn Fn() -> Result<()>,
+        write_fn: impl FnOnce(&mut BufWriter<File>) -> Result<()>,
+    ) -> Result<Option<u64>> {
         check()?;
         let temp_path = make_temp_path(path)?;
         {
             let mut st = self.lock_state();
-            let credit = st.files.get(path).copied().unwrap_or(0);
+            let credit = if create_if_absent {
+                0
+            } else {
+                st.files.get(path).copied().unwrap_or(0)
+            };
             let projected = st
                 .live_bytes()?
                 .saturating_sub(credit)
@@ -168,7 +197,25 @@ impl ScratchQuota {
                 let _ = fs::remove_file(&temp_path);
                 return Err(err);
             }
-            if let Err(err) = fs::rename(&temp_path, path) {
+            if create_if_absent {
+                match fs::hard_link(&temp_path, path) {
+                    Ok(()) => {
+                        let _ = fs::remove_file(&temp_path);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        st.reserved = st.reserved.saturating_sub(expected_bytes);
+                        drop(st);
+                        let _ = fs::remove_file(&temp_path);
+                        return Ok(None);
+                    }
+                    Err(err) => {
+                        st.reserved = st.reserved.saturating_sub(expected_bytes);
+                        drop(st);
+                        let _ = fs::remove_file(&temp_path);
+                        return Err(io_error(err));
+                    }
+                }
+            } else if let Err(err) = fs::rename(&temp_path, path) {
                 st.reserved = st.reserved.saturating_sub(expected_bytes);
                 drop(st);
                 let _ = fs::remove_file(&temp_path);
@@ -183,7 +230,7 @@ impl ScratchQuota {
             st.written = st.written.saturating_add(actual);
         }
         sync_parent_dir(path)?;
-        Ok(actual)
+        Ok(Some(actual))
     }
 
     pub(crate) fn release_path(&self, path: &Path) {
@@ -1934,6 +1981,23 @@ pub(crate) fn write_checksummed_bytes(
         .checked_add(8)
         .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
     quota.write_exact(path, total_len, check, |w| {
+        w.write_all(body).map_err(io_error)?;
+        w.write_all(&checksum.to_be_bytes()).map_err(io_error)
+    })
+}
+
+/// Atomically publishes a checksummed file only if `path` does not yet exist.
+pub(crate) fn write_checksummed_bytes_if_absent(
+    path: &Path,
+    body: &[u8],
+    quota: &ScratchQuota,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Option<u64>> {
+    let checksum = xxh3_64(body);
+    let total_len = (body.len() as u64)
+        .checked_add(8)
+        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+    quota.write_exact_if_absent(path, total_len, check, |w| {
         w.write_all(body).map_err(io_error)?;
         w.write_all(&checksum.to_be_bytes()).map_err(io_error)
     })

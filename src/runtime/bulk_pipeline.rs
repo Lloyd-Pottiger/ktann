@@ -2,8 +2,7 @@
 //! and multi-worker collaborative `BuildUnit` execution.
 //!
 //! One stage graph (`Plan -> Scatter -> Dedup -> Leaves -> [Halo Refine] -> Emit`)
-//! executes via [`PipelineContext`] over two separated [`StageStorage`] backends:
-//! [`MemoryStore`] keeps resident per-slot structures and `Arc<ShardState>` in
+//! executes via [`PipelineContext`] over a split [`StageStore`]: [`MemoryStore`] keeps resident per-slot structures and `Arc<ShardState>` in
 //! process memory (`0 B` scratch disk I/O, zero codec round-trips, zero whole-shard
 //! cloning), while [`DiskStore`] persists checksummed files under `ScratchQuota`
 //! and coordinates collaborative `BuildUnit` leases with deterministic single-owner
@@ -2309,25 +2308,28 @@ async fn load_or_build_plan<B: Backend>(
         let plan = if in_memory || single_worker {
             ShardPlan::build(&snap, &manifest, sample_items, effective_mem, &check)?
         } else {
+            let row_bytes = manifest
+                .config()
+                .dimension()
+                .saturating_mul(4)
+                .saturating_add(128);
+            if effective_mem < row_bytes.saturating_mul(16) {
+                return Err(Error::new(ErrorKind::LimitExceeded));
+            }
             let plan_path = dir
                 .as_deref()
                 .ok_or_else(corrupt)?
                 .join(format!("plan-e{ep}.bin"));
             if plan_path.exists() {
-                let row_bytes = manifest
-                    .config()
-                    .dimension()
-                    .saturating_mul(4)
-                    .saturating_add(128);
-                if effective_mem < row_bytes.saturating_mul(16) {
-                    return Err(Error::new(ErrorKind::LimitExceeded));
-                }
                 ShardPlan::load(&plan_path, &manifest, snap.manifest().items(), &check)?
             } else {
                 let built =
                     ShardPlan::build(&snap, &manifest, sample_items, effective_mem, &check)?;
-                built.save(&plan_path, &quota_c, &check)?;
-                built
+                if built.save_if_absent(&plan_path, &quota_c, &check)? {
+                    built
+                } else {
+                    ShardPlan::load(&plan_path, &manifest, snap.manifest().items(), &check)?
+                }
             }
         };
         Ok((snap, plan))
