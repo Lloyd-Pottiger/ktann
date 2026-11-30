@@ -21,6 +21,7 @@ use crate::api::{
     BulkBuildReport, Error, ErrorKind, LogicalIndexId, OperationOptions, PartitionKey, Result,
 };
 use crate::bulk::files::io_error;
+use crate::bulk::graphs::GraphMemoryBudget;
 use crate::bulk::plan::MAX_TOTAL_SHARDS;
 use crate::bulk::sharded::{
     AssignedLeafKey, DonorRow, INDEX_ENTRY_BYTES, IdFrameEntry, LeafPlan, MAX_HALO_LEAVES_CAP,
@@ -63,13 +64,27 @@ const STAGE_DEDUP: u8 = 2;
 const STAGE_LEAVES: u8 = 3;
 const STAGE_REFINE_BASE: u8 = 10; // 10 + 3*r = Propose, 11 + 3*r = Extract, 12 + 3*r = Apply
 const STAGE_EMIT_LOCS: u8 = 29; // Disk early-convergence fallback when final_round < rounds
-pub(crate) const STAGE_EMIT_RECORDS: u8 = 30;
-pub(crate) const STAGE_EMIT_TREES: u8 = 31;
-pub(crate) const STAGE_EMIT_LEAVES: u8 = 32;
+const STAGE_EMIT_RECORDS: u8 = 30;
+const STAGE_EMIT_TREES: u8 = 31;
+const STAGE_EMIT_LEAVES: u8 = 32;
 
 type UpperTreeBucket = (TreeKey, u64, Vec<(PartitionKey, PartitionCentroid)>);
 type RecordLocationEntry = (Bytes, TreeKey, PartitionKey);
-type NonEmptyRunSources = Vec<(u32, Vec<usize>)>;
+
+/// Memory-bounded mapping from each destination Coarse Shard to the scatter runs
+/// and remapped source shards that feed it during `STAGE_LEAVES`.
+enum RemappedSources {
+    /// Precomputed compact `(run, orig_shard)` pairs per destination shard when
+    /// the sparse matrix fits within `memory_bytes / 4`.
+    Indexed(Vec<Vec<(u32, u32)>>),
+    /// Strictly $O(\text{coarse\_shards})$ fallback (`<= 256 KiB` at 65,536 shards)
+    /// when `scatter_units` is large enough that precomputing all pairs would
+    /// exceed `memory_bytes / 4`.
+    OnDemand {
+        scatter_units: u32,
+        src_shards_by_dst: Vec<Vec<u32>>,
+    },
+}
 
 fn shard_final_round(shard: u32, final_round: u8, plan: &ShardPlan) -> u8 {
     if shard < plan.light_shard_start {
@@ -944,7 +959,6 @@ impl StageStore {
     fn load_leaf_plan(
         &self,
         coarse_shards: u32,
-        tree_buckets: u32,
         manifest: &IndexManifest,
     ) -> Result<Option<LeafPlan>> {
         let StoreBackend::Disk { dir, .. } = &self.inner else {
@@ -957,7 +971,6 @@ impl StageStore {
         Ok(Some(decode_leaf_keys_plan(
             &read_checksummed_bytes(&path)?,
             coarse_shards,
-            tree_buckets,
             manifest,
         )?))
     }
@@ -965,7 +978,6 @@ impl StageStore {
     fn save_leaf_plan(
         &self,
         leaf_plan: &LeafPlan,
-        tree_buckets: u32,
         check: &(dyn Fn() -> Result<()> + Sync),
     ) -> Result<()> {
         let StoreBackend::Disk { dir, quota } = &self.inner else {
@@ -973,7 +985,7 @@ impl StageStore {
         };
         write_checksummed_bytes(
             &dir.join(self.leafkeys_key()),
-            &encode_leaf_keys_plan(leaf_plan, tree_buckets)?,
+            &encode_leaf_keys_plan(leaf_plan)?,
             quota,
             check,
         )?;
@@ -1369,7 +1381,6 @@ pub(crate) async fn run_pipeline<B: Backend>(
     let id_buckets = plan.id_bucket_count();
     let coarse_shards = plan.total_shards;
     let heavy_shards = plan.light_shard_start;
-    let tree_buckets = id_buckets.clamp(1, 64);
     let refinement_rounds = descriptor.refinement_rounds();
     let sample_items = descriptor.options().sample_items;
 
@@ -1432,7 +1443,7 @@ pub(crate) async fn run_pipeline<B: Backend>(
         let guard = Arc::clone(&lock);
         env.spawn_cpu(move |_ctrl| {
             let _lock = guard;
-            store_c.load_leaf_plan(coarse_shards, tree_buckets, &manifest_c)
+            store_c.load_leaf_plan(coarse_shards, &manifest_c)
         })
         .await?
     } else {
@@ -1531,6 +1542,7 @@ pub(crate) async fn run_pipeline<B: Backend>(
                         coarse_shards,
                         &manifest_c,
                         &plan_c,
+                        effective_mem,
                         &ctrl,
                     )
                 })
@@ -1554,13 +1566,40 @@ pub(crate) async fn run_pipeline<B: Backend>(
                     let plan_c = plan.clone();
                     move |s, manifest, check| {
                         let mut rows = ShardRows::new(manifest.config().dimension());
-                        for (idx, (run, src_shards)) in sources[s as usize].iter().enumerate() {
-                            if idx.is_multiple_of(32) {
-                                check()?;
+                        match sources.as_ref() {
+                            RemappedSources::Indexed(by_dst) => {
+                                for (idx, &(run, src_s)) in by_dst[s as usize].iter().enumerate() {
+                                    if idx.is_multiple_of(32) {
+                                        check()?;
+                                    }
+                                    store_c.take_scatter_shard_rows(
+                                        run,
+                                        src_s as usize,
+                                        manifest,
+                                        &mut rows,
+                                    )?;
+                                }
                             }
-                            for &src_s in src_shards {
-                                store_c
-                                    .take_scatter_shard_rows(*run, src_s, manifest, &mut rows)?;
+                            RemappedSources::OnDemand {
+                                scatter_units,
+                                src_shards_by_dst,
+                            } => {
+                                let src_shards = &src_shards_by_dst[s as usize];
+                                if !src_shards.is_empty() {
+                                    for run in 0..*scatter_units {
+                                        if run.is_multiple_of(32) {
+                                            check()?;
+                                        }
+                                        for &src_s in src_shards {
+                                            store_c.take_scatter_shard_rows(
+                                                run,
+                                                src_s as usize,
+                                                manifest,
+                                                &mut rows,
+                                            )?;
+                                        }
+                                    }
+                                }
                             }
                         }
                         let base_count = rows.rows.len() as u64;
@@ -1629,16 +1668,8 @@ pub(crate) async fn run_pipeline<B: Backend>(
             report.refine = refine_start.elapsed();
         }
 
-        let lp = finalize_leaf_plan(
-            &env,
-            &store,
-            &lock,
-            scatter_records,
-            final_round,
-            &plan,
-            tree_buckets,
-        )
-        .await?;
+        let lp =
+            finalize_leaf_plan(&env, &store, &lock, scatter_records, final_round, &plan).await?;
         if refinement_rounds.is_some_and(|rds| lp.final_round < rds) && heavy_shards > 0 {
             store
                 .reclaim_round_proposals(&env, &lock, lp.final_round, heavy_shards)
@@ -1781,14 +1812,10 @@ pub(crate) async fn run_pipeline<B: Backend>(
         .await?;
 
     // Stage 31: Build and emit Upper Trees + Partition-Local HNSW graphs (`[0x03]` + `[0x04]`).
-    let min_graph_thread_mem = (16 * 1024 * 1024).min(graph_memory_bytes.max(1));
-    let max_graph_concurrency = (graph_memory_bytes / min_graph_thread_mem).clamp(1, parallelism);
-    let tree_conc = max_graph_concurrency
-        .min(4)
-        .min(tree_buckets as usize)
-        .max(1);
-    let graph_threads = (max_graph_concurrency / tree_conc).max(1);
-    let per_thread_graph_mem = (graph_memory_bytes / (tree_conc * graph_threads).max(1)).max(1);
+    let tree_buckets = leaf_plan.tree_buckets;
+    let tree_conc = parallelism.min(4).min(tree_buckets as usize).max(1);
+    let graph_threads = (parallelism / tree_conc).max(1);
+    let graph_budget = Arc::new(GraphMemoryBudget::new(graph_memory_bytes));
 
     init_stage_units(&env, STAGE_EMIT_TREES, tree_buckets).await?;
     let tree_emit_done = drive_stage(&env, STAGE_EMIT_TREES, tree_buckets, tree_conc, {
@@ -1797,12 +1824,14 @@ pub(crate) async fn run_pipeline<B: Backend>(
         let leaf_plan_c = Arc::clone(&leaf_plan);
         let plan_c = plan.clone();
         let lock = Arc::clone(&lock);
+        let graph_budget_c = Arc::clone(&graph_budget);
         move |tb, u_lease| {
             let env_c = env.clone();
             let store_u = Arc::clone(&store_c);
             let lp_c = Arc::clone(&leaf_plan_c);
             let plan_u = plan_c.clone();
             let guard = Arc::clone(&lock);
+            let graph_budget_u = Arc::clone(&graph_budget_c);
             async move {
                 let mut bucket_trees: Vec<UpperTreeBucket> = env_c
                     .spawn_cpu({
@@ -1919,6 +1948,7 @@ pub(crate) async fn run_pipeline<B: Backend>(
                             let manifest_e = env_c.manifest.clone();
                             let guard_e = Arc::clone(&guard);
                             let tk_e = tk.clone();
+                            let budget_e = Arc::clone(&graph_budget_u);
                             let enc = env_c
                                 .spawn_cpu(move |ctrl| {
                                     let _lock = guard_e;
@@ -1927,7 +1957,7 @@ pub(crate) async fn run_pipeline<B: Backend>(
                                         &manifest_e,
                                         &tk_e,
                                         &node_batch,
-                                        per_thread_graph_mem,
+                                        &budget_e,
                                         hard_limits,
                                         graph_threads,
                                         &check,
@@ -1944,6 +1974,7 @@ pub(crate) async fn run_pipeline<B: Backend>(
                     } else {
                         let manifest_w = env_c.manifest.clone();
                         let guard_w = Arc::clone(&guard);
+                        let budget_w = Arc::clone(&graph_budget_u);
                         let (w_parts, w_kvs, w_kv_lt, w_def_lt, w_ref_lt) = env_c
                             .spawn_cpu(move |ctrl| {
                                 let _lock = guard_w;
@@ -1973,7 +2004,7 @@ pub(crate) async fn run_pipeline<B: Backend>(
                                             &manifest_w,
                                             &tk,
                                             &planned.internal_nodes,
-                                            per_thread_graph_mem,
+                                            &budget_w,
                                             hard_limits,
                                             graph_threads,
                                             &check,
@@ -2035,13 +2066,17 @@ pub(crate) async fn run_pipeline<B: Backend>(
                             let r_use = shard_final_round(s, lp_c.final_round, &plan_u);
                             let shard_state =
                                 store_u.read_shard_state(r_use, s, &manifest, true)?;
+                            let assigned = lp_c.assigned.get(s as usize).ok_or_else(corrupt)?;
+                            if shard_state.leaves.len() != assigned.len() {
+                                return Err(corrupt());
+                            }
                             if shard_state.leaves.is_empty() {
                                 return Ok(None);
                             }
                             Ok(Some(encode_leaf_shard(
                                 &manifest,
                                 &shard_state,
-                                &lp_c.assigned[s as usize],
+                                assigned,
                                 hard_limits,
                                 &check,
                             )?))
@@ -2139,7 +2174,6 @@ async fn finalize_leaf_plan<B: Backend>(
     scatter_records: u64,
     final_round: u8,
     plan: &ShardPlan,
-    tree_buckets: u32,
 ) -> Result<LeafPlan> {
     let coarse_shards = plan.total_shards;
     let store_c = Arc::clone(store);
@@ -2149,9 +2183,7 @@ async fn finalize_leaf_plan<B: Backend>(
     let res = env
         .spawn_cpu(move |ctrl| {
             let _lock = guard;
-            if let Some(loaded) =
-                store_c.load_leaf_plan(coarse_shards, tree_buckets, &manifest_c)?
-            {
+            if let Some(loaded) = store_c.load_leaf_plan(coarse_shards, &manifest_c)? {
                 return Ok(loaded);
             }
             let check = || crate::runtime::check_control(&ctrl);
@@ -2164,15 +2196,16 @@ async fn finalize_leaf_plan<B: Backend>(
                 let centers = store_c.read_shard_centers(r_use, s, &manifest_c)?;
                 shard_tks.push(centers.into_iter().map(|(tk, _, _)| tk).collect::<Vec<_>>());
             }
-            let (assigned, trees) =
-                assign_leaf_partition_keys(&shard_tks, tree_buckets, |tks| tks.iter())?;
+            let (assigned, trees, tree_buckets) =
+                assign_leaf_partition_keys(&shard_tks, |tks| tks.iter())?;
             let leaf_plan = LeafPlan {
                 scatter_records,
                 final_round,
+                tree_buckets,
                 assigned,
                 trees,
             };
-            store_c.save_leaf_plan(&leaf_plan, tree_buckets, &check)?;
+            store_c.save_leaf_plan(&leaf_plan, &check)?;
             Ok(leaf_plan)
         })
         .await;
@@ -2185,7 +2218,7 @@ async fn finalize_leaf_plan<B: Backend>(
             let guard = Arc::clone(lock);
             env.spawn_cpu(move |_ctrl| {
                 let _lock = guard;
-                match store_c.load_leaf_plan(coarse_shards, tree_buckets, &manifest_c)? {
+                match store_c.load_leaf_plan(coarse_shards, &manifest_c)? {
                     Some(loaded) => Ok(loaded),
                     None => Err(e),
                 }
@@ -2202,23 +2235,22 @@ fn compute_non_empty_runs_by_shard(
     coarse_shards: u32,
     manifest: &IndexManifest,
     plan: &ShardPlan,
+    memory_budget_bytes: usize,
     ctrl: &OperationOptions,
-) -> Result<Vec<NonEmptyRunSources>> {
+) -> Result<RemappedSources> {
     let mut totals = vec![0_u64; coarse_shards as usize];
-    let mut per_run_non_empty: Vec<Vec<usize>> = Vec::with_capacity(scatter_units as usize);
+    let mut total_non_empty_pairs = 0_usize;
     for run in 0..scatter_units {
         if run.is_multiple_of(64) {
             crate::runtime::check_control(ctrl)?;
         }
         let c = store.read_scatter_counts(run, coarse_shards as usize)?;
-        let mut run_origins = Vec::new();
         for (orig, v) in c.into_iter().enumerate() {
             if v > 0 {
                 totals[orig] = totals[orig].checked_add(v).ok_or_else(corrupt)?;
-                run_origins.push(orig);
+                total_non_empty_pairs = total_non_empty_pairs.saturating_add(1);
             }
         }
-        per_run_non_empty.push(run_origins);
     }
     let kernel = kernel_for(manifest)?;
     let remap = compute_shard_remap(
@@ -2228,18 +2260,39 @@ fn compute_non_empty_runs_by_shard(
         u64::from(manifest.config().min_leaf_partition_entries()),
         u64::from(manifest.config().max_leaf_partition_entries()),
     );
-    let mut by_dst: Vec<NonEmptyRunSources> = vec![Vec::new(); coarse_shards as usize];
-    for (run_idx, origins) in per_run_non_empty.into_iter().enumerate() {
-        let run_u32 = run_idx as u32;
-        for orig in origins {
-            let dst = remap[orig] as usize;
-            match by_dst[dst].last_mut() {
-                Some((last_run, list)) if *last_run == run_u32 => list.push(orig),
-                _ => by_dst[dst].push((run_u32, vec![orig])),
+
+    // Keep the sparse `(run, orig_shard)` index bounded within `memory_bytes / 4`
+    // (8 bytes per pair). Fall back to $O(\text{coarse\_shards})$ on-demand scanning
+    // if `scatter_units` is very large so `STAGE_LEAVES` never exceeds working memory.
+    let pair_budget_bytes = (memory_budget_bytes / 4).max(64 * 1024);
+    let pair_bytes = total_non_empty_pairs.saturating_mul(std::mem::size_of::<(u32, u32)>());
+    if pair_bytes > pair_budget_bytes {
+        let mut src_shards_by_dst: Vec<Vec<u32>> = vec![Vec::new(); coarse_shards as usize];
+        for (orig, &dst) in remap.iter().enumerate() {
+            if totals[orig] > 0 {
+                src_shards_by_dst[dst as usize].push(orig as u32);
+            }
+        }
+        return Ok(RemappedSources::OnDemand {
+            scatter_units,
+            src_shards_by_dst,
+        });
+    }
+
+    let mut by_dst: Vec<Vec<(u32, u32)>> = vec![Vec::new(); coarse_shards as usize];
+    for run in 0..scatter_units {
+        if run.is_multiple_of(64) {
+            crate::runtime::check_control(ctrl)?;
+        }
+        let c = store.read_scatter_counts(run, coarse_shards as usize)?;
+        for (orig, v) in c.into_iter().enumerate() {
+            if v > 0 {
+                let dst = remap[orig] as usize;
+                by_dst[dst].push((run, orig as u32));
             }
         }
     }
-    Ok(by_dst)
+    Ok(RemappedSources::Indexed(by_dst))
 }
 
 #[expect(
@@ -2842,7 +2895,7 @@ where
                             duration: env_c.unit_lease,
                             lock: Arc::new(tokio::sync::Mutex::new(())),
                         };
-                        complete_unit(&env_c, &unit_lease, out, false).await?;
+                        let _ = complete_unit(&env_c, &unit_lease, out, false).await?;
                     }
                     local_done.push((u, bu));
                 }
@@ -2887,11 +2940,13 @@ where
 
         let claimable_len = ordered.len();
         let queue = Arc::new(Mutex::new(ordered.into_iter()));
+        let wave_kv_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let mut tasks = tokio::task::JoinSet::<Result<()>>::new();
         for _ in 0..worker_conc.min(claimable_len) {
             let q = Arc::clone(&queue);
             let env_c = env.clone();
             let work_c = Arc::clone(&work);
+            let wave_kv = Arc::clone(&wave_kv_count);
             tasks.spawn(async move {
                 let task_token = non_zero_token()?;
                 loop {
@@ -2918,7 +2973,12 @@ where
                             work_c(unit, Some(unit_lease.clone())),
                         )
                         .await?;
-                        complete_unit(&env_c, &unit_lease, out, true).await
+                        let kv_count = out.kv_count;
+                        let transitioned = complete_unit(&env_c, &unit_lease, out, true).await?;
+                        if transitioned && stage >= STAGE_EMIT_RECORDS && kv_count > 0 {
+                            wave_kv.fetch_add(kv_count, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        Ok::<_, Error>(())
                     }
                     .await;
                     match outcome {
@@ -2938,6 +2998,24 @@ where
         }
         while let Some(res) = tasks.join_next().await {
             res.map_err(|e| Error::with_source(ErrorKind::Other, e))??;
+        }
+        if let StageFence::Write(wf) = env.fence
+            && stage >= STAGE_EMIT_RECORDS
+        {
+            let delta = wave_kv_count.load(std::sync::atomic::Ordering::Relaxed);
+            if delta > 0 {
+                advance_loading_progress(
+                    env.backend.as_ref(),
+                    &env.control,
+                    env.sched_lease_lock.as_deref(),
+                    env.bulk_authority,
+                    &env.manifest,
+                    wf,
+                    delta,
+                    None,
+                )
+                .await?;
+            }
         }
     }
 }
@@ -3264,7 +3342,7 @@ async fn complete_unit<B: Backend>(
     lease: &UnitLease,
     out: UnitOutput,
     require_owner: bool,
-) -> Result<()> {
+) -> Result<bool> {
     let id = env.manifest.logical_index_id();
     let epoch = env.fence.epoch();
     let ukey = LogicalKey::BuildUnit {
@@ -3287,7 +3365,7 @@ async fn complete_unit<B: Backend>(
                 match txn.get_for_update(ukey.clone()).await? {
                     Some(PersistentValue::BuildUnit(u)) if u.epoch == epoch && u.complete => {
                         txn.rollback().await;
-                        return Ok((None, ()));
+                        return Ok((None, false));
                     }
                     Some(PersistentValue::BuildUnit(mut u))
                         if u.epoch == epoch && (!require_owner || u.owner == lease.owner) =>
@@ -3304,7 +3382,7 @@ async fn complete_unit<B: Backend>(
                     }
                     _ => return Err(corrupt()),
                 }
-                Ok((Some(txn), ()))
+                Ok((Some(txn), true))
             }
             .await;
             commit_raw_prepared(prepared).await

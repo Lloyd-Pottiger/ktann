@@ -853,3 +853,81 @@ async fn collaborative_halo_early_convergence_and_corrupt_leafkeys_fail_closed()
     rt1.shutdown().await.unwrap();
     rt2.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cleanup_recovers_from_retryable_abort_after_workspace_removal() {
+    let dir = tempfile::tempdir().unwrap();
+    let memory = MemoryBackend::with_test_config(TestConfig::default());
+    let runtime = runtime(memory.clone());
+    let (job, _) = reservation(&runtime, &dir, 23).await;
+    let mut opts = worker_options(&dir);
+    opts.memory_bytes = 8 * 1024; // trigger disk mode so workspace scratch files exist
+    job.run_worker(opts.clone()).await.unwrap();
+    runtime.drop_index("bulk").await.unwrap();
+    assert_eq!(artifact_directories(&opts.workspace), 1);
+
+    // Inject a RetryableAbort on the BuildWorkspace delete transaction after filesystem
+    // removal has already run outside the transaction; cleanup must retry cleanly.
+    memory
+        .set_fault_plan(vec![CommitFault::Abort, CommitFault::Normal])
+        .unwrap();
+    job.cleanup().await.unwrap();
+    assert_eq!(artifact_directories(&opts.workspace), 0);
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_during_loading_is_bounded_without_scanning_build_units() {
+    let dir = tempfile::tempdir().unwrap();
+    let memory = MemoryBackend::new();
+    let runtime = runtime(memory.clone());
+    let (job, _) = reservation(&runtime, &dir, 17).await;
+    let id = job.logical_index_id();
+    job.run_worker(worker_options(&dir)).await.unwrap();
+    let expected_total = match job.status().await.unwrap() {
+        BulkBuildStatus::Loaded { entries } => entries,
+        other => panic!("expected Loaded, got {other:?}"),
+    };
+
+    // Rewrite the persisted BuildProgress to `Loading` with `loaded_entries = 0` and
+    // plant corrupt bytes under `STAGE_EMIT_LEAVES` (`stage = 32`): `job.status()` must
+    // read `BuildProgress` in O(1) without scanning `BuildUnit` ranges.
+    let progress_key = Bytes::from(keys::build_progress_key(id));
+    let unit_key = Bytes::from(keys::build_unit_key(id, 32, 0));
+    let mut rtxn = memory.begin_read().await.unwrap();
+    let mut raw = rtxn
+        .get(progress_key.clone())
+        .await
+        .unwrap()
+        .unwrap()
+        .to_vec();
+    drop(rtxn);
+    // Wire layout: [0] = ValueKind tag, [1] = BuildPhase (1 = Loading),
+    // [2..10] = epoch, [10..18] = total_records, [18..26] = loaded_entries.
+    raw[1] = 1;
+    raw[18..26].copy_from_slice(&0_u64.to_be_bytes());
+    let mut txn = memory.begin_write().await.unwrap();
+    txn.put(progress_key, Bytes::from(raw)).await.unwrap();
+    txn.put(
+        unit_key.clone(),
+        Bytes::from_static(b"not-scanned-during-loading-status"),
+    )
+    .await
+    .unwrap();
+    txn.commit().await.unwrap();
+
+    assert_eq!(
+        job.status().await.unwrap(),
+        BulkBuildStatus::Loading {
+            loaded_entries: 0,
+            total_entries: expected_total,
+        }
+    );
+
+    // Clean up the synthetic corrupt unit key before aborting via range scan.
+    let mut txn = memory.begin_write().await.unwrap();
+    txn.delete(unit_key).await.unwrap();
+    txn.commit().await.unwrap();
+    job.abort().await.unwrap();
+    runtime.shutdown().await.unwrap();
+}

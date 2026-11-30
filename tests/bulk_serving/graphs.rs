@@ -280,3 +280,67 @@ async fn missing_graph_chunk_in_sealed_backend_fails_closed_before_publish() {
     job.abort().await.unwrap();
     runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn high_parallelism_single_tree_graph_build_uses_full_worker_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = MemoryBackend::new();
+    let runtime = runtime(backend);
+    // Single unkeyed 512D tree with ~5,500–6,000 leaves under one root internal node
+    // and multiple ID buckets (`id_buckets = 2`). Under static `graph_memory_bytes /
+    // (tree_conc * graph_threads)` subdivision, `32 MiB` with `parallelism = 16`
+    // collapsed to `16 MiB` per thread and failed with `LimitExceeded` (`min_need
+    // ≈ 20+ MiB`). Dynamic `GraphMemoryBudget` grants the root partition up to the
+    // full `32 MiB` ceiling while keeping total concurrent graph memory bounded.
+    let dim = 512;
+    let config = IndexConfig::new(dim, Metric::Cosine)
+        .unwrap()
+        .with_leaf_partition_entries(2, 4)
+        .unwrap()
+        .with_internal_partition_entries(64, 16_384)
+        .unwrap()
+        .with_local_graph(LocalGraphConfig::new(16, 16, [7; 32]).unwrap());
+    let count: u64 = 16_500;
+    let mut vec_buf = vec![0.0_f32; dim];
+    let input = InputSnapshot::create(
+        &dir.path().join("source"),
+        config,
+        1 << 30,
+        (0..count).map(|id| {
+            let bucket = (id as usize) % dim;
+            vec_buf.fill(0.01);
+            vec_buf[bucket] = 1.0 + ((id / dim as u64) as f32) * 0.001;
+            Ok(Record::new(
+                Bytes::from(format!("r{id:08}")),
+                vec_buf.clone(),
+                Vec::new(),
+            )
+            .unwrap())
+        }),
+    )
+    .unwrap();
+    let job = runtime
+        .start_bulk_build(
+            "single_tree_graph_budget",
+            &input,
+            BulkBuildOptions {
+                sample_items: 1024,
+                refinement_rounds: None,
+            },
+        )
+        .await
+        .unwrap();
+    let mut options = worker(&dir);
+    options.parallelism = 16;
+    options.graph_memory_bytes = 32 * 1024 * 1024;
+    options.memory_bytes = 512 * 1024 * 1024;
+    let index = job.complete(options).await.unwrap();
+    let verification = index.verify(VerifyOptions::default()).await.unwrap();
+    assert!(
+        verification.complete && verification.issues.is_empty(),
+        "{:?}",
+        verification.issues
+    );
+    assert_eq!(verification.objects.vector_records, count);
+    runtime.shutdown().await.unwrap();
+}

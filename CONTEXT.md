@@ -145,7 +145,7 @@ _Avoid_: Search-time validation, automatic repair
 A finite, immutable, caller-owned directory of segmented canonical source Records (`seg-{i:08x}.bin`) and an **Input Manifest**, bound to an Index Configuration and per-segment SHA-256 digests for Bulk Build preparation. It is not a backend transaction snapshot or a serving Logical Index.
 
 **Coarse Shard**:
-A deterministic build-time partition of routing work produced by `ShardPlan` from a bounded prefix sample (`<= 32,768` records). Heavy Tree Keys split across multiple vector-space coarse centers; light Tree Keys hash into shared coarse shards. Coarse Shards exist only during Bulk Build and are not serving partitions.
+A deterministic build-time partition of routing work produced by `ShardPlan` from a bounded uniform strided full-segment sample (scaling up to `131,072` records within `memory_bytes`). Heavy Tree Keys split across multiple vector-space coarse centers; light Tree Keys hash into shared coarse shards. Coarse Shards exist only during Bulk Build and are not serving partitions.
 _Avoid_: Leaf Partition, Tree Key
 
 **Offline Refinement**:

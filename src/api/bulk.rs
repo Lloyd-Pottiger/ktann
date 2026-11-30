@@ -162,7 +162,7 @@ pub struct BulkWorkerOptions {
     pub unit_lease: Duration,
     /// Per-worker memory budget for sharded construction and halo refinement.
     pub memory_bytes: usize,
-    /// Working memory ceiling for one internal partition's local graph build.
+    /// Worker-wide concurrent working memory ceiling for local HNSW graph builds.
     pub graph_memory_bytes: usize,
     /// Workspace scratch-file ceiling in bytes.
     pub scratch_bytes: u64,

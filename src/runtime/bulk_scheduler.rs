@@ -432,7 +432,7 @@ pub(crate) async fn ensure_no_peer_scheduler_leases<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     id: LogicalIndexId,
     distributed_workers: usize,
-) -> Result<()> {
+) -> Result<bool> {
     let now = now_ms()?;
     let sched_slots = match txn.get_for_update(LogicalKey::BuildSchedule(id)).await? {
         Some(PersistentValue::BuildSchedule(s)) => s.options.distributed_workers,
@@ -446,10 +446,12 @@ pub(crate) async fn ensure_no_peer_scheduler_leases<T: WriteTxn>(
         return Err(Error::new(ErrorKind::BulkBuildBusy));
     }
     let max_inline_del = txn.admission_budget().max_mutations.saturating_sub(2);
+    let mut deleted_any = false;
     for skey in expired.into_iter().take(max_inline_del) {
         txn.delete(skey).await?;
+        deleted_any = true;
     }
-    Ok(())
+    Ok(deleted_any)
 }
 
 /// Retires orphaned `BuildSchedule` and `BuildScheduleSlot` entries once an index has been

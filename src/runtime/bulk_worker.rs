@@ -1651,12 +1651,11 @@ pub(crate) async fn cleanup<B: Backend>(
         };
 
         let auth = context.bulk_authority;
-        let adm = context.cpu_keep_alive();
-        let adm_ref = &adm;
         let budget = backend.admission_budget();
         let state_ref = &state;
-        let lock_ref = &lock;
-        retry_ctx_write(
+        // First verify in a short transaction that the index is non-Building, no peer holds an
+        // active schedule slot, and `BuildWorkspace` still matches `state` before touching disk.
+        let workspace_present = retry_ctx_write(
             context,
             backend.as_ref(),
             budget,
@@ -1671,44 +1670,90 @@ pub(crate) async fn cleanup<B: Backend>(
                         _ => return Err(Error::invalid_argument()),
                     }
                 }
-                ensure_no_peer_scheduler_leases(
+                let deleted_expired = ensure_no_peer_scheduler_leases(
                     auth,
                     &mut txn,
                     id,
                     state_ref.options.distributed_workers,
                 )
                 .await?;
-                let key = LogicalKey::BuildWorkspace(id);
-                match txn.get_for_update(key.clone()).await? {
+                match txn.get_for_update(LogicalKey::BuildWorkspace(id)).await? {
                     None => {
                         txn.rollback().await;
-                        return Ok((None, ()));
+                        Ok((None, false))
                     }
-                    Some(PersistentValue::BuildWorkspace(w)) if &w == state_ref => {}
-                    _ => return Err(corrupt()),
+                    Some(PersistentValue::BuildWorkspace(w)) if &w == state_ref => {
+                        if deleted_expired {
+                            Ok((Some(txn), true))
+                        } else {
+                            txn.rollback().await;
+                            Ok((None, true))
+                        }
+                    }
+                    _ => Err(corrupt()),
                 }
-                let path = state_ref.directory();
-                let guard = Arc::clone(lock_ref);
-                let keep_alive = adm_ref.clone();
-                tokio::task::spawn_blocking(move || {
-                    let _adm = keep_alive;
-                    let _lock = guard;
-                    match fs::remove_dir_all(&path) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(io(e)),
-                    };
-                    File::open(path.parent().expect("root"))
-                        .and_then(|f| f.sync_all())
-                        .map_err(io)
-                })
-                .await
-                .map_err(|e| Error::with_source(ErrorKind::Other, e))??;
-                txn.delete(key).await?;
-                Ok((Some(txn), ()))
             },
         )
         .await?;
+
+        if workspace_present {
+            // Execute recursive filesystem removal and parent-directory fsync outside any backend
+            // transaction so large workspaces or shared mounts never stall or time out KV txns.
+            let path = state.directory();
+            let guard = Arc::clone(&lock);
+            let keep_alive = context.cpu_keep_alive();
+            tokio::task::spawn_blocking(move || {
+                let _adm = keep_alive;
+                let _lock = guard;
+                match fs::remove_dir_all(&path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(io(e)),
+                };
+                File::open(path.parent().expect("root"))
+                    .and_then(|f| f.sync_all())
+                    .map_err(io)
+            })
+            .await
+            .map_err(|e| Error::with_source(ErrorKind::Other, e))??;
+
+            retry_ctx_write(
+                context,
+                backend.as_ref(),
+                budget,
+                Operation::CleanupBulkBuild,
+                retry,
+                |mut txn| async move {
+                    if let Some(value) = txn.get_for_update(LogicalKey::Manifest(id)).await? {
+                        match value {
+                            PersistentValue::IndexManifest(m)
+                                if m.logical_index_id() == id
+                                    && m.lifecycle() != IndexLifecycle::Building => {}
+                            _ => return Err(Error::invalid_argument()),
+                        }
+                    }
+                    let _ = ensure_no_peer_scheduler_leases(
+                        auth,
+                        &mut txn,
+                        id,
+                        state_ref.options.distributed_workers,
+                    )
+                    .await?;
+                    let key = LogicalKey::BuildWorkspace(id);
+                    match txn.get_for_update(key.clone()).await? {
+                        None => {
+                            txn.rollback().await;
+                            return Ok((None, ()));
+                        }
+                        Some(PersistentValue::BuildWorkspace(w)) if &w == state_ref => {}
+                        _ => return Err(corrupt()),
+                    }
+                    txn.delete(key).await?;
+                    Ok((Some(txn), ()))
+                },
+            )
+            .await?;
+        }
 
         drop(lock);
     }

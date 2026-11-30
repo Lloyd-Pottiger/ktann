@@ -2,7 +2,7 @@
 //! direct serving KV encoding, and checksummed scratch codecs.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -22,7 +22,7 @@ use crate::refinement::{
 use crate::search::numeric::VectorKernel;
 use crate::search::rabitq::RaBitQ7;
 use crate::storage::backend::HardLimits;
-use crate::storage::keys::{self, LogicalKey, MAX_TREE_KEY_BYTES, TreeKey, tree_key_hash};
+use crate::storage::keys::{self, LogicalKey, MAX_TREE_KEY_BYTES, TreeKey};
 use crate::storage::values::{
     ChildEntry, IndexManifest, LeafEntry, MAX_VALUE_BYTES, PartitionCentroid, PartitionHeader,
     PartitionState, PartitionSynopsis, PartitionTransition, PersistentValue, RecordLocation,
@@ -34,7 +34,7 @@ use super::files::{
     SegmentFileReader, corrupt, io_error, make_temp_path, read_at_exact, sync_parent_dir,
     write_temp_file,
 };
-use super::graphs::build_internal_graph;
+use super::graphs::{GraphMemoryBudget, build_internal_graph};
 use super::input::InputSnapshot;
 use super::plan::{MAX_TOTAL_SHARDS, SAMPLE_SEED, ShardPlan, nearest_center, train_centers};
 
@@ -377,7 +377,8 @@ pub(crate) struct SegmentIngest {
     pub rows_by_shard: Vec<ShardRows>,
 }
 
-/// Decodes a contiguous range of input segments into one scatter run (`<= 2,048` runs total).
+/// Decodes a contiguous range of input segments into one scatter run (`ceil(segments / segs_per_run)`
+/// runs total, bounded by per-run working memory).
 pub(crate) fn ingest_segment_range(
     snapshot: &InputSnapshot,
     seg_range: std::ops::Range<usize>,
@@ -1019,15 +1020,24 @@ pub(crate) fn score_halo_shard(
     Ok(out)
 }
 
+/// Compact accepted relocation produced by [`arbitrate_tree_proposals`].
+#[derive(Clone, Copy)]
+pub(crate) struct AcceptedMove {
+    pub src_shard: u32,
+    pub src_row_idx: u32,
+    pub dst_shard: u32,
+    pub dst_local_leaf: u32,
+}
+
 /// Arbitrates all `MoveProposal`s for one heavy tree (`[shard_start, shard_start + shard_count)`),
-/// returning the accepted proposals in deterministic `(gain DESC, id ASC)` order.
+/// accepting capacity-safe moves in deterministic `(gain DESC, id ASC)` order in place.
 pub(crate) fn arbitrate_tree_proposals(
     shard_start: u32,
     shard_leaf_member_counts: &[Vec<usize>],
     mut proposals: Vec<MoveProposal>,
     min_leaf: usize,
     max_leaf: usize,
-) -> Result<Vec<MoveProposal>> {
+) -> Result<Vec<AcceptedMove>> {
     let shard_count = shard_leaf_member_counts.len() as u32;
     let end_shard = shard_start.checked_add(shard_count).ok_or_else(corrupt)?;
     let mut leaf_offsets = Vec::with_capacity(shard_leaf_member_counts.len() + 1);
@@ -1042,9 +1052,9 @@ pub(crate) fn arbitrate_tree_proposals(
     }
     proposals.sort_unstable_by(|a, b| b.gain.total_cmp(&a.gain).then_with(|| a.id.cmp(&b.id)));
 
-    let mut raw_moves = Vec::with_capacity(proposals.len());
-    let mut seen_src_rows = BTreeSet::new();
-    for (rank, p) in proposals.iter().enumerate() {
+    let mut seen_src_rows = HashSet::with_capacity(proposals.len());
+    let mut accepted = Vec::new();
+    for p in proposals {
         if p.src_shard < shard_start
             || p.src_shard >= end_shard
             || p.dst_shard < shard_start
@@ -1062,17 +1072,19 @@ pub(crate) fn arbitrate_tree_proposals(
         }
         let g_src = leaf_offsets[local_src] + p.src_local_leaf as usize;
         let g_dst = leaf_offsets[local_dst] + p.dst_local_leaf as usize;
-        raw_moves.push((p.gain, rank, g_src, g_dst));
+        if counts[g_src] > min_leaf && counts[g_dst] < max_leaf {
+            counts[g_src] -= 1;
+            counts[g_dst] += 1;
+            accepted.push(AcceptedMove {
+                src_shard: p.src_shard,
+                src_row_idx: p.src_row_idx,
+                dst_shard: p.dst_shard,
+                dst_local_leaf: p.dst_local_leaf,
+            });
+        }
     }
-
-    let mut chosen = Vec::new();
-    accept_moves(raw_moves, &mut counts, min_leaf, max_leaf, |rank, _, _| {
-        chosen.push(rank);
-    });
-    Ok(chosen
-        .into_iter()
-        .map(|rank| proposals[rank].clone())
-        .collect())
+    crate::observe::metrics::refinement_round(accepted.len());
+    Ok(accepted)
 }
 
 /// Applies accepted intra-shard and inbound cross-shard moves to `shard`, compacting its rows
@@ -1181,6 +1193,7 @@ pub(crate) struct AssignedLeafKey {
 pub(crate) struct LeafPlan {
     pub scatter_records: u64,
     pub final_round: u8,
+    pub tree_buckets: u32,
     pub assigned: Vec<Vec<AssignedLeafKey>>,
     pub trees: Vec<TreePlanEntry>,
 }
@@ -1197,18 +1210,14 @@ pub(crate) type InternalNodePlan = (
 
 type EncodedNodeBatch = (Vec<(Bytes, Bytes)>, LtHash, LtHash, LtHash);
 
-fn tree_bucket_for(tk: &TreeKey, tree_buckets: u32) -> u32 {
-    let tk_hash = u64::from_be_bytes(tree_key_hash(tk)[..8].try_into().expect("sha256 prefix"));
-    (tk_hash % u64::from(tree_buckets.max(1))) as u32
-}
-
 /// Assigns deterministic per-tree PartitionKeys across per-shard `TreeKey` iterators (`1` if
-/// single-leaf root, else `2 ..= 1 + total_leaves` per tree).
+/// single-leaf root, else `2 ..= 1 + total_leaves` per tree) and sizes `tree_buckets` from the
+/// actual distinct tree count (`1..=64`) with deterministic round-robin assignment so every
+/// bucket is populated whenever at least one tree exists.
 pub(crate) fn assign_leaf_partition_keys<'a, S, I>(
     shards: &'a [S],
-    tree_buckets: u32,
     leaves_of: impl Fn(&'a S) -> I,
-) -> Result<(Vec<Vec<AssignedLeafKey>>, Vec<TreePlanEntry>)>
+) -> Result<(Vec<Vec<AssignedLeafKey>>, Vec<TreePlanEntry>, u32)>
 where
     I: IntoIterator<Item = &'a TreeKey>,
 {
@@ -1225,13 +1234,14 @@ where
         }
     }
 
+    let tree_buckets = tree_leaf_totals.len().clamp(1, 64) as u32;
     let mut trees = Vec::with_capacity(tree_leaf_totals.len());
     let mut tree_state: BTreeMap<Bytes, (u32, u64, u64)> = BTreeMap::new();
     for (idx, (raw, (tk, total))) in tree_leaf_totals.into_iter().enumerate() {
         let tree_id = u32::try_from(idx).map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
         let cursor = if total == 1 { 1 } else { 2 };
         trees.push(TreePlanEntry {
-            tree_bucket: tree_bucket_for(&tk, tree_buckets),
+            tree_bucket: (idx % tree_buckets as usize) as u32,
             tree_key: tk,
             total_leaves: total,
         });
@@ -1255,7 +1265,7 @@ where
         }
         assigned.push(shard_keys);
     }
-    Ok((assigned, trees))
+    Ok((assigned, trees, tree_buckets))
 }
 
 /// Encoded outputs from one Coarse Shard's final leaves.
@@ -1276,6 +1286,9 @@ pub(crate) fn encode_leaf_shard(
     hard_limits: HardLimits,
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<EncodedLeafShard> {
+    if shard.leaves.len() != assigned.len() {
+        return Err(corrupt());
+    }
     let index_id = manifest.logical_index_id();
     let codec = ValueCodec::for_index(manifest);
     let mut records = 0_u64;
@@ -1626,7 +1639,7 @@ pub(crate) fn encode_upper_tree_nodes(
     manifest: &IndexManifest,
     tree_key: &TreeKey,
     internal_nodes: &[InternalNodePlan],
-    per_thread_graph_memory_bytes: usize,
+    graph_budget: &GraphMemoryBudget,
     hard_limits: HardLimits,
     parallelism: usize,
     check: &(dyn Fn() -> Result<()> + Sync),
@@ -1731,7 +1744,7 @@ pub(crate) fn encode_upper_tree_nodes(
                     *pk,
                     header,
                     &typed_children,
-                    per_thread_graph_memory_bytes,
+                    graph_budget,
                     check,
                 )?;
                 for (gk, gv) in graph_items {
@@ -2342,7 +2355,7 @@ pub(crate) fn decode_locations_slice(
     r.finish()
 }
 
-pub(crate) fn encode_leaf_keys_plan(leaf_plan: &LeafPlan, tree_buckets: u32) -> Result<Vec<u8>> {
+pub(crate) fn encode_leaf_keys_plan(leaf_plan: &LeafPlan) -> Result<Vec<u8>> {
     let shard_count = u32::try_from(leaf_plan.assigned.len())
         .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
     let tree_count =
@@ -2351,7 +2364,7 @@ pub(crate) fn encode_leaf_keys_plan(leaf_plan: &LeafPlan, tree_buckets: u32) -> 
     buf.extend_from_slice(LEAF_KEYS_MAGIC);
     buf.extend_from_slice(&leaf_plan.scatter_records.to_be_bytes());
     buf.push(leaf_plan.final_round);
-    buf.extend_from_slice(&tree_buckets.to_be_bytes());
+    buf.extend_from_slice(&leaf_plan.tree_buckets.to_be_bytes());
     buf.extend_from_slice(&tree_count.to_be_bytes());
     for t in &leaf_plan.trees {
         push_sized(&mut buf, t.tree_key.as_bytes())?;
@@ -2434,7 +2447,6 @@ pub(crate) fn decode_outbound_slice(
 pub(crate) fn decode_leaf_keys_plan(
     raw: &[u8],
     expected_shards: u32,
-    expected_tree_buckets: u32,
     manifest: &IndexManifest,
 ) -> Result<LeafPlan> {
     let mut r = ScratchCursor::new(raw);
@@ -2447,10 +2459,10 @@ pub(crate) fn decode_leaf_keys_plan(
         return Err(corrupt());
     }
     let tree_buckets = r.u32()?;
-    if tree_buckets != expected_tree_buckets || tree_buckets == 0 {
+    let tree_count = r.u32()? as usize;
+    if tree_buckets != tree_count.clamp(1, 64) as u32 {
         return Err(corrupt());
     }
-    let tree_count = r.u32()? as usize;
     if (tree_count as u64).saturating_mul(12) > (raw.len() as u64) {
         return Err(corrupt());
     }
@@ -2458,7 +2470,7 @@ pub(crate) fn decode_leaf_keys_plan(
     let tree_types = &types[..tcount];
     let mut trees: Vec<TreePlanEntry> = Vec::with_capacity(tree_count.min(65_536));
     let mut total_declared_leaves = 0_u64;
-    for _ in 0..tree_count {
+    for idx in 0..tree_count {
         let tk = r.tree_key(tree_types)?;
         let total_leaves = r.u64()?;
         if total_leaves == 0
@@ -2472,7 +2484,7 @@ pub(crate) fn decode_leaf_keys_plan(
             .checked_add(total_leaves)
             .ok_or_else(corrupt)?;
         trees.push(TreePlanEntry {
-            tree_bucket: tree_bucket_for(&tk, tree_buckets),
+            tree_bucket: (idx % tree_buckets as usize) as u32,
             tree_key: tk,
             total_leaves,
         });
@@ -2549,6 +2561,7 @@ pub(crate) fn decode_leaf_keys_plan(
     Ok(LeafPlan {
         scatter_records,
         final_round,
+        tree_buckets,
         assigned,
         trees,
     })
@@ -2633,5 +2646,55 @@ mod tests {
         let n = u64::MAX;
         let sizes = group_sizes(&[n, 0], 1);
         assert_eq!(sizes, [n - n.div_ceil(4), n.div_ceil(4)]);
+    }
+
+    #[test]
+    fn assign_leaf_partition_keys_sizes_tree_buckets_to_actual_trees() {
+        let tk1 = TreeKey::encode(&[DataType::I64], &[Value::I64(1)]).unwrap();
+        let tk2 = TreeKey::encode(&[DataType::I64], &[Value::I64(2)]).unwrap();
+        let tk3 = TreeKey::encode(&[DataType::I64], &[Value::I64(3)]).unwrap();
+
+        let (assigned_one, trees_one, buckets_one) =
+            assign_leaf_partition_keys(&[vec![tk1.clone(), tk1.clone()]], |v| v.iter()).unwrap();
+        assert_eq!(buckets_one, 1);
+        assert_eq!(trees_one.len(), 1);
+        assert_eq!(trees_one[0].tree_bucket, 0);
+        assert_eq!(assigned_one[0].len(), 2);
+
+        let (_, trees_three, buckets_three) =
+            assign_leaf_partition_keys(&[vec![tk1, tk2, tk3]], |v| v.iter()).unwrap();
+        assert_eq!(buckets_three, 3);
+        let distinct_buckets: Vec<u32> = trees_three.iter().map(|t| t.tree_bucket).collect();
+        assert_eq!(distinct_buckets, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn encode_leaf_shard_rejects_leaf_and_assigned_length_mismatch() {
+        let config = IndexConfig::new(2, crate::api::Metric::L2).unwrap();
+        let manifest = IndexManifest::new(
+            crate::storage::values::IndexLifecycle::Building,
+            crate::api::LogicalIndexId::new(1).unwrap(),
+            config,
+            [1; 32],
+            Vec::new(),
+        )
+        .unwrap();
+        let shard = ShardState {
+            rows: ShardRows::new(2),
+            leaves: Vec::new(),
+        };
+        let extra = [AssignedLeafKey {
+            tree_id: 0,
+            partition_key: PartitionKey::new(1).unwrap(),
+            is_single_leaf_root: true,
+        }];
+        let limits = HardLimits {
+            max_key_bytes: 10_000,
+            max_value_bytes: 100_000,
+        };
+        let err = encode_leaf_shard(&manifest, &shard, &extra, limits, &|| Ok(()))
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), ErrorKind::Corruption);
     }
 }

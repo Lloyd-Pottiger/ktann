@@ -55,8 +55,11 @@ on one large build (`10M–10B` vectors).
    `index_range` in parallel with 512-bit SHA-512 `LtHash` + full `ValueCodec`
    decoding.** Serving writes batch up to `4 MiB` / `5,000` mutations (capped at
    `8 MiB` estimated FoundationDB affected bytes) across up to 8 concurrent
-   writer tasks per worker whose read-conflict-protected `BuildWorkspace` check
-   conflicts only when epoch ownership changes or validation freezes writers.
+   writer tasks per worker when `distributed_workers > 1` or when the backend
+   supports `transactional_clear_range` (and 1 lane for single-worker builds on
+   Memory/RocksDB), with read-conflict-protected `BuildWorkspace.writer_token`
+   fencing that conflicts only when epoch ownership changes or validation freezes
+   writers.
    Three 512-bit homomorphic multiset equations verify global ID uniqueness,
    `RecordLocation == LeafEntry` equality, and `Centroid == ChildEntry` closure;
    `publish` freezes writers by clearing `BuildWorkspace.writer_token`, scans

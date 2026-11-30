@@ -139,11 +139,15 @@ constrained-memory or multi-worker builds (`StageStore::Disk`,
      and Record-ID order, reading verified `InputSnapshot` frames at exact frame
      offsets in per-segment order via `SegmentFileReader` and immediately
      reclaiming `idref-*` and `loc-*`.
-   - `STAGE_EMIT_TREES` reads non-root leaf centroids directly from `StageStore`
-     (`centers-*` on disk, opening only shards with multi-leaf trees in the target
-     bucket), groups internal levels bottom-up, builds partition-local HNSW graphs
-     within the worker-wide `graph_memory_bytes` ceiling, and streams `[0x03]`
-     `TreeManifest` + `[0x04]` internal partition KVs in bounded node batches.
+   - `STAGE_EMIT_TREES` partitions trees across `trees.len().clamp(1, 64)`
+     non-empty `tree_buckets`, reads non-root leaf centroids directly from
+     `StageStore` (`centers-*` on disk, opening only shards with multi-leaf trees
+     in the target bucket), groups internal levels bottom-up, builds
+     partition-local HNSW graphs gated by a worker-wide dynamic
+     `graph_memory_bytes` budget so one large internal node can use up to the
+     full ceiling while concurrent smaller nodes share it in parallel, and
+     streams `[0x03]` `TreeManifest` + `[0x04]` internal partition KVs in bounded
+     node batches.
    - `STAGE_EMIT_LEAVES` expands `PartitionSynopsis` inline, emits `[0x04]` leaf
      `Header`, `Synopsis`, `State`, `Centroid`, and `LeafEntry` KVs in ascending
      `(tree_key, leaf_pk)` order, and reclaims final shard state immediately.
@@ -160,10 +164,14 @@ with zero intermediate `BuildUnit` KV writes.
 logical KV bytes per write transaction, additionally capped at `8 MiB` of
 estimated FoundationDB affected bytes (`3 * key_bytes + value_bytes + 64` per
 mutation plus conflict ranges) and the adapter's `AdmissionBudget`. Mutations
-are pipelined across up to 8 concurrent writer tasks per worker that read-protect
-`BuildWorkspace.writer_token` with read-before-write warming so concurrent async
-writers overlap CPU encoding with backend commits without conflicting with one
-another or serializing on a single progress key.
+are pipelined across up to 8 concurrent writer tasks per worker when
+`distributed_workers > 1` or when the backend supports
+`transactional_clear_range` (such as FoundationDB), and serialized on 1 writer
+lane for single-worker builds on adapters without `transactional_clear_range`
+(Memory and RocksDB). Every writer read-protects `BuildWorkspace.writer_token`
+with read-before-write warming so concurrent async writers overlap CPU encoding
+with backend commits without conflicting with one another or serializing on a
+single progress key.
 
 ## 4. Homomorphic Multiset Verification and Publication
 
@@ -243,7 +251,7 @@ filter field, cosine metric, local HNSW enabled):
 | --- | --- | --- |
 | **Input Snapshot** | `610,352` segments (`16,384` rows, `~49 MiB` each); `segments.bin` = `29.3 MiB` | `~30.1 TiB` immutable segments; `O(1)`-FD segment reads |
 | **`ShardPlan` memory & I/O** | Uniform strided full-segment sample scaling up to `131,072` rows; `65,536` Coarse Shards (`~152,588` rows/shard) with `256` super-centers (`3` candidate lists, `~512` distance evals/vector) + `4,096` ID buckets | `~410 MiB` max sample RAM; `plan.bin` = `201 MiB` (read once per worker) |
-| **Per-worker RAM (`W` workers, `P` threads/worker)** | Scatter/Leaf/Emit hold at most `P` Coarse Shards (`152,588 * ~3,200 B ≈ 488 MiB`/shard); Halo refinement caps at `max_halo_leaves = 32,768` (`~26` shards, `~105 MiB` centroids + HNSW) + `1` active shard (`~488 MiB`) | `2–4 GiB` RAM per worker (`O(1)` in dataset size $N$) |
+| **Per-worker RAM (`W` workers, `P` threads/worker)** | Scatter/Leaf/Emit hold at most `P` Coarse Shards (`152,588 * ~3,200 B ≈ 488 MiB`/shard); `STAGE_LEAVES` falls back to $O(\text{coarse\_shards})$ (`<= 256 KiB`) on-demand run scanning when the sparse run-shard map exceeds `memory_bytes / 4`; Halo scoring caps at `max_halo_leaves = 32,768` (`~26` shards, `~105 MiB` centroids + HNSW) + `1` active shard (`~488 MiB`). *Current limit*: per-round heavy-tree proposal arbitration (`arbitrate_round`) holds one heavy tree's proposals in RAM bounded by `memory_bytes` (returning `LimitExceeded` if exceeded), so `10B` single-tree builds require `refinement_rounds = None`/`Some(0)` or future sharded/streaming arbitration. | `2–4 GiB` RAM per worker for Scatter/Leaves/Emit (`O(1)` in $N$); multi-round single-tree halo arbitration bounded by `memory_bytes` |
 | **Intermediate coarse-shard storage** | Scatter (`vec-*` + `ids-*`): `~31.4 TiB`, consolidated into `65,536` self-contained `shard-*`, `centers-*`, outbound donor slices `out-*`, and final-round compact `(id, local_leaf)` `loc-*` files (`vec-*` immediately deleted after `STAGE_LEAVES`) | Peak simultaneous scratch `~32–34 TiB` on shared object/file store (`~1.05x–1.15x` raw vectors) |
 | **Inter-worker coordination & KV metadata** | Workers share zero direct RPCs; coordination uses KV `BuildUnit` claims (`610k` scatter + `4k` dedup + `65.5k` leaf + `65.5k * 3R` refine + `70k` emit + `256` validate $\approx 1.14 \times 10^6$ units for `R = 2`, `< 330 MiB` transient KV metadata reclaimed on cleanup) | `< 350` lease/claim txns/sec across `64` workers (`30 s` lease) |
 | **Serving KV write transactions** | `~2.08 \times 10^{10}` serving KV records (`~64 TiB` logical bytes) batched at `4 MiB` / `5,000` mutations across up to 8 pipelined writer lanes per worker | `~1.6 \times 10^7` write txns total (`~250k` txns/worker across `64` workers), zero whole-index serial bottleneck |
