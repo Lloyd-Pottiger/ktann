@@ -16,8 +16,8 @@ use crate::api::{
 };
 use crate::maintenance::routing::kernel_for;
 use crate::refinement::{
-    LeafCenter, LeafNeighbors, accept_moves, best_move, candidate_scratch_bytes, leaf_neighbors,
-    mean,
+    LeafCenter, LeafNeighbors, RefineLeaf, accept_moves, best_move, candidate_scratch_bytes,
+    leaf_neighbors, mean, refine_leaves,
 };
 use crate::search::numeric::VectorKernel;
 use crate::search::rabitq::RaBitQ7;
@@ -454,6 +454,17 @@ impl LeafCenter for ShardLeaf {
     }
 }
 
+impl RefineLeaf for ShardLeaf {
+    fn members(&self) -> &[usize] {
+        &self.members
+    }
+
+    fn set_refined(&mut self, centroid: PartitionCentroid, members: Vec<usize>) {
+        self.centroid = centroid;
+        self.members = members;
+    }
+}
+
 /// Complete leaf state of one Coarse Shard.
 #[derive(Clone)]
 pub(crate) struct ShardState {
@@ -754,59 +765,17 @@ pub(crate) fn refine_single_light_shard(
         if count < 2 {
             continue;
         }
-        for _ in 0..rounds {
-            check()?;
-            let neighbors = leaf_neighbors(&check, &kernel, leaves)?;
-            let mut moves: Vec<(f64, usize, usize, usize)> = Vec::new();
-            for (src, leaf) in leaves.iter().enumerate() {
-                for &row_idx in &leaf.members {
-                    let vec = shard.rows.vector(shard.rows.rows[row_idx].vec_slot);
-                    if let Some((gain, dst)) = best_move(&kernel, leaves, src, vec, &neighbors[src])
-                    {
-                        moves.push((gain, row_idx, src, dst));
-                    }
-                }
-            }
-            if moves.is_empty() {
-                break;
-            }
-            moves.sort_unstable_by(|a, b| {
-                b.0.total_cmp(&a.0)
-                    .then_with(|| shard.rows.rows[a.1].id.cmp(&shard.rows.rows[b.1].id))
-            });
-            let row_ids: Vec<usize> = moves.iter().map(|m| m.1).collect();
-            let indexed_moves: Vec<(f64, usize, usize, usize)> = moves
-                .into_iter()
-                .enumerate()
-                .map(|(rank, (gain, _, src, dst))| (gain, rank, src, dst))
-                .collect();
-            let mut counts: Vec<usize> = leaves.iter().map(|l| l.members.len()).collect();
-            let mut moved_row_to_dst: BTreeMap<usize, usize> = BTreeMap::new();
-            let accepted = accept_moves(
-                indexed_moves,
-                &mut counts,
-                min_leaf,
-                max_leaf,
-                |rank, _src, dst| {
-                    moved_row_to_dst.insert(row_ids[rank], dst);
-                },
-            );
-            if accepted == 0 {
-                break;
-            }
-            let mut next_members = vec![Vec::new(); leaves.len()];
-            for (src, leaf) in leaves.iter().enumerate() {
-                for &row_idx in &leaf.members {
-                    let dst = moved_row_to_dst.get(&row_idx).copied().unwrap_or(src);
-                    next_members[dst].push(row_idx);
-                }
-            }
-            for (leaf, mut mem) in leaves.iter_mut().zip(next_members) {
-                mem.sort_unstable_by(|&a, &b| shard.rows.rows[a].id.cmp(&shard.rows.rows[b].id));
-                leaf.centroid = compute_leaf_centroid(&kernel, &shard.rows, &mem)?;
-                leaf.members = mem;
-            }
-        }
+        refine_leaves(
+            &check,
+            &kernel,
+            leaves,
+            min_leaf,
+            max_leaf,
+            rounds as usize,
+            |row_idx| shard.rows.vector(shard.rows.rows[row_idx].vec_slot),
+            |&a, &b| shard.rows.rows[a].id.cmp(&shard.rows.rows[b].id),
+            |_, _, _, _| {},
+        )?;
     }
     Ok(())
 }
@@ -927,11 +896,11 @@ pub(crate) struct AcceptedMove {
 }
 
 /// Arbitrates all `MoveProposal`s for one heavy tree (`[shard_start, shard_start + shard_count)`),
-/// accepting capacity-safe moves in deterministic `(gain DESC, id ASC)` order in place.
+/// accepting capacity-safe moves in deterministic `(gain DESC, id ASC)` order via [`accept_moves`].
 pub(crate) fn arbitrate_tree_proposals(
     shard_start: u32,
     shard_leaf_member_counts: &[Vec<usize>],
-    mut proposals: Vec<MoveProposal>,
+    proposals: Vec<MoveProposal>,
     min_leaf: usize,
     max_leaf: usize,
 ) -> Result<Vec<AcceptedMove>> {
@@ -947,10 +916,9 @@ pub(crate) fn arbitrate_tree_proposals(
     if proposals.is_empty() || counts.len() < 2 {
         return Ok(Vec::new());
     }
-    proposals.sort_unstable_by(|a, b| b.gain.total_cmp(&a.gain).then_with(|| a.id.cmp(&b.id)));
 
     let mut seen_src_rows = HashSet::with_capacity(proposals.len());
-    let mut accepted = Vec::new();
+    let mut candidates = Vec::with_capacity(proposals.len());
     for p in proposals {
         if p.src_shard < shard_start
             || p.src_shard >= end_shard
@@ -969,18 +937,25 @@ pub(crate) fn arbitrate_tree_proposals(
         }
         let g_src = leaf_offsets[local_src] + p.src_local_leaf as usize;
         let g_dst = leaf_offsets[local_dst] + p.dst_local_leaf as usize;
-        if counts[g_src] > min_leaf && counts[g_dst] < max_leaf {
-            counts[g_src] -= 1;
-            counts[g_dst] += 1;
+        candidates.push((p.gain, p, g_src, g_dst));
+    }
+
+    let mut accepted = Vec::new();
+    accept_moves(
+        candidates,
+        &mut counts,
+        min_leaf,
+        max_leaf,
+        |left, right| left.id.cmp(&right.id),
+        |p, _, _| {
             accepted.push(AcceptedMove {
                 src_shard: p.src_shard,
                 src_row_idx: p.src_row_idx,
                 dst_shard: p.dst_shard,
                 dst_local_leaf: p.dst_local_leaf,
             });
-        }
-    }
-    crate::observe::metrics::refinement_round(accepted.len());
+        },
+    );
     Ok(accepted)
 }
 
@@ -1640,7 +1615,7 @@ pub(crate) fn encode_upper_tree_nodes(
                     typed_children.push(ce);
                 }
 
-                let graph_items = build_internal_graph(
+                build_internal_graph(
                     manifest,
                     &kernel,
                     tree_key,
@@ -1648,13 +1623,13 @@ pub(crate) fn encode_upper_tree_nodes(
                     header,
                     &typed_children,
                     graph_budget,
+                    hard_limits,
                     check,
+                    |gkv| {
+                        kv_lt.add_assign(LtHash::from_kv(&gkv.0, &gkv.1));
+                        kvs.push(gkv);
+                    },
                 )?;
-                for (gk, gv) in graph_items {
-                    let gkv = encode_kv(codec, hard_limits, gk, gv)?;
-                    kv_lt.add_assign(LtHash::from_kv(&gkv.0, &gkv.1));
-                    kvs.push(gkv);
-                }
             }
             Ok((kvs, kv_lt, def_lt, ref_lt))
         })?;

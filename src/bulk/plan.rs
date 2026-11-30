@@ -260,77 +260,34 @@ impl ShardPlan {
                 let desired = est_rows
                     .div_ceil(target_shard_rows as u64)
                     .clamp(2, initial_heavy_cap as u64) as usize;
-                let k = desired.min(tree_samples.len()).max(2);
-                heavy_candidates.push((tree_key, tree_samples, est_rows, k));
-            }
-        }
-
-        let raw_heavy_est: u64 = heavy_candidates
-            .iter()
-            .fold(0_u64, |acc, c| acc.saturating_add(c.2));
-        let raw_light_est = total_items.saturating_sub(raw_heavy_est);
-        let needs_light_initial = has_tree_fields || heavy_candidates.is_empty();
-        let desired_light = if needs_light_initial {
-            raw_light_est
-                .max(1)
-                .div_ceil(target_shard_rows as u64)
-                .clamp(1, MAX_TOTAL_SHARDS as u64) as usize
-        } else {
-            0
-        };
-        let sum_heavy_k: usize = heavy_candidates.iter().map(|c| c.3).sum();
-        let max_heavy_budget = if !needs_light_initial {
-            MAX_TOTAL_SHARDS
-        } else if heavy_candidates.is_empty() {
-            0
-        } else if sum_heavy_k.saturating_add(desired_light) <= MAX_TOTAL_SHARDS {
-            MAX_TOTAL_SHARDS - desired_light
-        } else {
-            let total_desired = sum_heavy_k.saturating_add(desired_light).max(1) as u128;
-            let reserved_light = ((desired_light as u128 * MAX_TOTAL_SHARDS as u128)
-                / total_desired)
-                .clamp(1, (MAX_TOTAL_SHARDS - 2) as u128) as usize;
-            MAX_TOTAL_SHARDS - reserved_light
-        };
-
-        // Enforce global `MAX_TOTAL_SHARDS` ceiling across all heavy trees combined.
-        if sum_heavy_k > max_heavy_budget {
-            // Keep the largest heavy trees if there are more than `max_heavy_budget / 2` candidates.
-            if heavy_candidates.len() * 2 > max_heavy_budget {
-                heavy_candidates.sort_by(|a, b| {
-                    b.2.cmp(&a.2)
-                        .then_with(|| a.0.as_bytes().cmp(b.0.as_bytes()))
+                let shards = desired.min(tree_samples.len()).max(2);
+                heavy_candidates.push(HeavyCandidate {
+                    tree_key,
+                    samples: tree_samples,
+                    est_rows,
+                    shards,
                 });
-                heavy_candidates.truncate(max_heavy_budget / 2);
-                heavy_candidates.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-            }
-            let remaining_sum: usize = heavy_candidates.iter().map(|c| c.3).sum();
-            if remaining_sum > max_heavy_budget {
-                let extra_budget = max_heavy_budget.saturating_sub(heavy_candidates.len() * 2);
-                let extra_desired = remaining_sum
-                    .saturating_sub(heavy_candidates.len() * 2)
-                    .max(1);
-                for cand in &mut heavy_candidates {
-                    let over = cand.3.saturating_sub(2);
-                    cand.3 = 2 + (over * extra_budget) / extra_desired;
-                }
             }
         }
 
-        let kept_heavy_est: u64 = heavy_candidates
-            .iter()
-            .fold(0_u64, |acc, c| acc.saturating_add(c.2));
-        let light_est_rows = total_items.saturating_sub(kept_heavy_est);
+        let light_shard_count = allocate_shard_budgets(
+            &mut heavy_candidates,
+            total_items,
+            target_shard_rows,
+            has_tree_fields,
+        ) as u32;
 
         let mut heavy_trees = Vec::with_capacity(heavy_candidates.len());
         let mut next_shard = 0_u32;
-        for (tree_key, tree_samples, _, k) in heavy_candidates {
+        for cand in heavy_candidates {
             check()?;
+            let k = cand.shards;
             let train_cap = sample_items
                 .max(k.saturating_mul(2))
-                .min(tree_samples.len());
-            let stride = (tree_samples.len() / train_cap.max(1)).max(1);
-            let train_samples: Vec<_> = tree_samples
+                .min(cand.samples.len());
+            let stride = (cand.samples.len() / train_cap.max(1)).max(1);
+            let train_samples: Vec<_> = cand
+                .samples
                 .into_iter()
                 .step_by(stride)
                 .take(train_cap)
@@ -344,7 +301,7 @@ impl ShardPlan {
                 .checked_add(shard_count)
                 .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
             heavy_trees.push(HeavyTreePlan {
-                tree_key,
+                tree_key: cand.tree_key,
                 shard_start,
                 shard_count,
                 centers,
@@ -353,19 +310,6 @@ impl ShardPlan {
             });
         }
 
-        // Always keep at least one light shard if the schema has Tree Key fields
-        // (so unseen Tree Keys have a deterministic home) or when no heavy trees exist.
-        let needs_light = has_tree_fields || heavy_trees.is_empty();
-        let remaining_shards = (MAX_TOTAL_SHARDS as u32).saturating_sub(next_shard);
-        let light_shard_count = if needs_light {
-            (light_est_rows
-                .max(1)
-                .div_ceil(target_shard_rows as u64)
-                .clamp(1, MAX_TOTAL_SHARDS as u64) as u32)
-                .min(remaining_shards.max(1))
-        } else {
-            0
-        };
         let light_shard_start = next_shard;
         let total_shards = next_shard
             .checked_add(light_shard_count)
@@ -875,4 +819,147 @@ fn build_super_index(
         }
     }
     Ok((super_centers, super_children))
+}
+
+struct HeavyCandidate<T> {
+    tree_key: TreeKey,
+    samples: T,
+    est_rows: u64,
+    shards: usize,
+}
+
+fn desired_shards(rows: u64, target_rows: usize) -> usize {
+    rows.max(1)
+        .div_ceil(target_rows as u64)
+        .clamp(1, MAX_TOTAL_SHARDS as u64) as usize
+}
+
+/// Allocates coarse shard budgets across heavy trees and the shared light pool in one pass,
+/// guaranteeing `sum(heavy.shards) + light_shards <= MAX_TOTAL_SHARDS` and preserving at least
+/// one light shard whenever `has_tree_fields || heavy.is_empty()`.
+fn allocate_shard_budgets<T>(
+    heavy: &mut Vec<HeavyCandidate<T>>,
+    total_items: u64,
+    target_shard_rows: usize,
+    has_tree_fields: bool,
+) -> usize {
+    let needs_light = has_tree_fields || heavy.is_empty();
+    if heavy.is_empty() {
+        return desired_shards(total_items, target_shard_rows);
+    }
+
+    let raw_heavy_est = heavy
+        .iter()
+        .fold(0_u64, |acc, c| acc.saturating_add(c.est_rows));
+    let raw_light_want = if needs_light {
+        desired_shards(total_items.saturating_sub(raw_heavy_est), target_shard_rows)
+    } else {
+        0
+    };
+    let heavy_want: usize = heavy.iter().map(|c| c.shards).sum();
+    if heavy_want.saturating_add(raw_light_want) <= MAX_TOTAL_SHARDS {
+        return raw_light_want;
+    }
+
+    let light_floor = if needs_light {
+        let total_want = (heavy_want as u128).saturating_add(raw_light_want as u128);
+        ((raw_light_want as u128 * MAX_TOTAL_SHARDS as u128) / total_want)
+            .clamp(1, (MAX_TOTAL_SHARDS - 2) as u128) as usize
+    } else {
+        0
+    };
+    let heavy_budget = MAX_TOTAL_SHARDS - light_floor;
+    if heavy.len() * 2 > heavy_budget {
+        heavy.sort_by(|a, b| {
+            b.est_rows
+                .cmp(&a.est_rows)
+                .then_with(|| a.tree_key.as_bytes().cmp(b.tree_key.as_bytes()))
+        });
+        heavy.truncate(heavy_budget / 2);
+        heavy.sort_by(|a, b| a.tree_key.as_bytes().cmp(b.tree_key.as_bytes()));
+    }
+    let remaining_want: usize = heavy.iter().map(|c| c.shards).sum();
+    if remaining_want > heavy_budget {
+        let base = heavy.len() * 2;
+        let extra_budget = heavy_budget.saturating_sub(base) as u128;
+        let extra_want = remaining_want.saturating_sub(base).max(1) as u128;
+        for cand in heavy.iter_mut() {
+            let over = cand.shards.saturating_sub(2) as u128;
+            cand.shards = 2 + ((over * extra_budget) / extra_want) as usize;
+        }
+    }
+    if !needs_light {
+        return 0;
+    }
+    let used_heavy: usize = heavy.iter().map(|c| c.shards).sum();
+    let kept_heavy_est = heavy
+        .iter()
+        .fold(0_u64, |acc, c| acc.saturating_add(c.est_rows));
+    desired_shards(
+        total_items.saturating_sub(kept_heavy_est),
+        target_shard_rows,
+    )
+    .min(MAX_TOTAL_SHARDS - used_heavy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::{DataType, Value};
+
+    fn tk(id: i64) -> TreeKey {
+        TreeKey::encode(&[DataType::I64], &[Value::I64(id)]).unwrap()
+    }
+
+    #[test]
+    fn allocate_shard_budgets_respects_ceiling_and_light_pool_invariants() {
+        // Empty heavy candidates allocate only light shards.
+        let mut empty: Vec<HeavyCandidate<()>> = Vec::new();
+        assert_eq!(allocate_shard_budgets(&mut empty, 1_000, 100, false), 10);
+
+        // Single-tree schema with one heavy tree needs no light shards.
+        let mut single = vec![HeavyCandidate {
+            tree_key: TreeKey::encode(&[], &[]).unwrap(),
+            samples: (),
+            est_rows: 10_000,
+            shards: 10,
+        }];
+        assert_eq!(allocate_shard_budgets(&mut single, 10_000, 1_000, false), 0);
+        assert_eq!(single[0].shards, 10);
+
+        // Over-subscribed candidates (> MAX_TOTAL_SHARDS / 2 heavy trees) truncate to largest
+        // trees in canonical TreeKey order while reserving light shards within the global cap.
+        let mut many: Vec<HeavyCandidate<()>> = (0..40_000_i64)
+            .map(|i| HeavyCandidate {
+                tree_key: tk(i),
+                samples: (),
+                est_rows: (i as u64 + 1) * 100,
+                shards: 2,
+            })
+            .collect();
+        let light = allocate_shard_budgets(&mut many, 1_000_000_000, 1_000, true);
+        let heavy_sum: usize = many.iter().map(|c| c.shards).sum();
+        assert!(light >= 1);
+        assert!(heavy_sum + light <= MAX_TOTAL_SHARDS);
+        assert!(many.iter().all(|c| c.shards >= 2));
+        assert!(
+            many.windows(2)
+                .all(|w| w[0].tree_key.as_bytes() < w[1].tree_key.as_bytes())
+        );
+
+        // Over-subscribed proportional scaling keeps every heavy tree >= 2 and total <= cap.
+        let mut scaled: Vec<HeavyCandidate<()>> = (0..10_i64)
+            .map(|i| HeavyCandidate {
+                tree_key: tk(i),
+                samples: (),
+                est_rows: 10_000_000,
+                shards: 10_000,
+            })
+            .collect();
+        let light_scaled = allocate_shard_budgets(&mut scaled, 100_000_000, 1_000, true);
+        let heavy_scaled: usize = scaled.iter().map(|c| c.shards).sum();
+        assert!(light_scaled >= 1);
+        assert!(heavy_scaled + light_scaled <= MAX_TOTAL_SHARDS);
+        assert!(scaled.iter().all(|c| c.shards >= 2));
+    }
 }
