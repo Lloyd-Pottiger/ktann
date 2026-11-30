@@ -38,9 +38,7 @@ async fn filtered_search_finds_sparse_matches_across_tree_levels() {
         .start_bulk_build("filtered", &input, construction_options())
         .await
         .unwrap();
-    let work = dir.path().join("work");
-    fs::create_dir(&work).unwrap();
-    let worker = BulkWorkerOptions::new(work);
+    let worker = BulkWorkerOptions::new();
     job.run_worker(worker.clone()).await.unwrap();
     let index = job.complete(worker).await.unwrap();
 

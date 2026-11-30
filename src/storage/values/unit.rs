@@ -18,6 +18,8 @@ const STATE_COMPLETE: u8 = 1;
 /// on the wire); a completed unit appends the item counts and 512-bit `LtHash`
 /// conservation digests (~266 bytes).
 #[derive(Clone, Eq, PartialEq)]
+// Avoid heap allocation per decoded BuildUnit; wire encoding omits digests on Leased.
+#[allow(clippy::large_enum_variant)]
 pub enum BuildUnit {
     /// Unit currently leased by an active worker; absent digests keep lease rows compact.
     Leased {

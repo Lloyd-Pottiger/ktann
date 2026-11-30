@@ -9,8 +9,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 
 use crate::api::{
-    BulkBuildReport, BulkLoadOptions, BulkWorkerOptions, Error, ErrorKind, LogicalIndexId,
-    OperationOptions, PartitionKey, Result,
+    BulkBuildReport, BulkWorkerOptions, Error, ErrorKind, LogicalIndexId, OperationOptions,
+    PartitionKey, Result,
 };
 use crate::bulk::{LtHash, ShardPlan};
 use crate::observe::labels::Operation;
@@ -412,23 +412,84 @@ pub(crate) async fn building_in_flight<T: WriteTxn>(
     }
 }
 
-pub(crate) async fn normalize_options<B: Backend>(
+async fn normalize_workspace_root<B: Backend>(
     bulk: &BulkContext<'_, B>,
-    mut options: BulkWorkerOptions,
-) -> Result<BulkWorkerOptions> {
-    options.validate()?;
-    let root = options.workspace.clone();
-    options.workspace = bulk
-        .blocking(move || {
-            let root = fs::canonicalize(root).map_err(io)?;
-            if !fs::metadata(&root).map_err(io)?.is_dir() {
-                return Err(Error::invalid_argument());
+    root: std::path::PathBuf,
+) -> Result<std::path::PathBuf> {
+    bulk.blocking(move || {
+        let root = fs::canonicalize(root).map_err(io)?;
+        if !fs::metadata(&root).map_err(io)?.is_dir() {
+            return Err(Error::invalid_argument());
+        }
+        Ok(root)
+    })
+    .await
+}
+
+enum CompleteDispatch {
+    Active(IndexManifest),
+    NeedsRun,
+    ReadyToPublish,
+}
+
+/// Classifies the current durable build phase from one `(Manifest, BuildState)` snapshot.
+async fn dispatch_complete<B: Backend>(
+    bulk: &BulkContext<'_, B>,
+    index: &IndexManifest,
+    descriptor: &BuildDescriptor,
+) -> Result<CompleteDispatch> {
+    let id = index.logical_index_id();
+    let backend = bulk.backend();
+    retry_read(
+        bulk.options(),
+        Operation::RunBulkBuild,
+        bulk.retry(),
+        || {
+            let backend = Arc::clone(&backend);
+            async move {
+                let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
+                let fetched = txn
+                    .batch_get(vec![LogicalKey::Manifest(id), LogicalKey::BuildState(id)])
+                    .await?;
+                if fetched.len() != 2 {
+                    return Err(Error::new(ErrorKind::Backend));
+                }
+                match &fetched[0] {
+                    None => return Err(Error::new(ErrorKind::IndexNotFound)),
+                    Some(PersistentValue::IndexManifest(m))
+                        if m.has_same_immutable_identity(index) =>
+                    {
+                        match m.lifecycle() {
+                            IndexLifecycle::Active => {
+                                return Ok(CompleteDispatch::Active(m.clone()));
+                            }
+                            IndexLifecycle::Dropping => {
+                                return Err(Error::new(ErrorKind::IndexDropping));
+                            }
+                            IndexLifecycle::Building => {}
+                        }
+                    }
+                    _ => return Err(corrupt()),
+                }
+                match &fetched[1] {
+                    Some(PersistentValue::BuildState(s)) if s.descriptor == *descriptor => {
+                        if let Some(kind) = s.failure {
+                            return Err(Error::new(kind));
+                        }
+                        if s.epoch > 0
+                            && matches!(s.phase, BuildPhase::Loaded | BuildPhase::Validating)
+                        {
+                            Ok(CompleteDispatch::ReadyToPublish)
+                        } else {
+                            Ok(CompleteDispatch::NeedsRun)
+                        }
+                    }
+                    _ => Err(corrupt()),
+                }
             }
-            Ok(root)
-        })
-        .await?;
-    options.validate()?;
-    Ok(options)
+        },
+    )
+    .await
 }
 
 async fn complete_attempt<B: Backend>(
@@ -438,17 +499,21 @@ async fn complete_attempt<B: Backend>(
     options: &BulkWorkerOptions,
     report: &mut BulkBuildReport,
 ) -> Result<IndexManifest> {
-    let started = Instant::now();
-    let publication = super::bulk_publish::publish_with_bulk(
-        bulk,
-        index.clone(),
-        descriptor.clone(),
-        Some(options),
-    )
-    .await;
-    report.publish += started.elapsed();
-    match publication {
-        Err(error) if error.kind() == ErrorKind::BulkBuildBusy => {
+    match dispatch_complete(bulk, index, descriptor).await? {
+        CompleteDispatch::Active(active) => Ok(active),
+        CompleteDispatch::ReadyToPublish => {
+            let started = Instant::now();
+            let publication = super::bulk_publish::publish_with_bulk(
+                bulk,
+                index.clone(),
+                descriptor.clone(),
+                Some(options),
+            )
+            .await;
+            report.publish += started.elapsed();
+            publication
+        }
+        CompleteDispatch::NeedsRun => {
             let pub_elapsed = report.publish;
             *report =
                 run_normalized(bulk, index.clone(), descriptor.clone(), options.clone()).await?;
@@ -464,7 +529,6 @@ async fn complete_attempt<B: Backend>(
             report.publish += started.elapsed();
             publication
         }
-        other => other,
     }
 }
 
@@ -483,10 +547,7 @@ pub(crate) async fn complete<B: Backend>(
     let id = index.logical_index_id();
     loop {
         bulk.checkpoint()?;
-        let result = match super::bulk_publish::already_active_retry(&bulk, &index).await? {
-            Some(active) => Ok(active),
-            None => complete_attempt(&mut bulk, &index, &descriptor, &options, &mut report).await,
-        };
+        let result = complete_attempt(&mut bulk, &index, &descriptor, &options, &mut report).await;
 
         let result = match result {
             Ok(active) => Ok(active),
@@ -611,9 +672,15 @@ async fn run_normalized<B: Backend>(
     let (options, lock) = if in_memory {
         (options, Arc::new(None))
     } else {
-        let options = normalize_options(bulk, options).await?;
-        let root = options.workspace.clone();
+        let Some(raw_root) = options.workspace.clone() else {
+            return Err(Error::new(ErrorKind::LimitExceeded));
+        };
+        let root = normalize_workspace_root(bulk, raw_root).await?;
+        let mut options = options.with_workspace(root.clone())?;
+        options.validate()?;
         let lock = Arc::new(Some(bulk.blocking(move || lock_root(&root, false)).await?));
+        // Clear any trailing relative assumptions; `options.workspace` is canonicalized.
+        let _ = &mut options;
         (options, lock)
     };
 
@@ -723,7 +790,7 @@ async fn claim<B: Backend>(
     let writer_token = non_zero_token()?;
     let backend = bulk.backend();
     let budget = backend.admission_budget();
-    let _ = effective_budget(budget, options.load)?;
+    let _ = effective_budget(budget, options.max_txn_mutations, options.max_txn_bytes)?;
     let id = index.logical_index_id();
     let options_ref = &options;
 
@@ -767,11 +834,15 @@ async fn claim<B: Backend>(
             let workspace = if in_memory {
                 None
             } else {
+                let root = options_ref
+                    .workspace
+                    .as_ref()
+                    .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
                 let collaborative = options_ref.distributed_workers > 1;
                 match txn.get_for_update(LogicalKey::BuildWorkspace(id)).await? {
                     None => {
                         let ws = BuildWorkspace {
-                            root: options_ref.workspace.clone(),
+                            root: root.clone(),
                             token: ws_token,
                             collaborative,
                             memory_bytes: options_ref.memory_bytes,
@@ -785,7 +856,7 @@ async fn claim<B: Backend>(
                         Some(ws)
                     }
                     Some(PersistentValue::BuildWorkspace(w)) => {
-                        if w.root != options_ref.workspace
+                        if &w.root != root
                             || w.collaborative != collaborative
                             || w.memory_bytes != options_ref.memory_bytes
                         {
@@ -811,8 +882,6 @@ async fn claim<B: Backend>(
                     epoch: next_epoch,
                     owner: writer_token,
                 };
-                let total_records = descriptor.input().items();
-                let est_entries = total_records.saturating_mul(4).saturating_add(64);
                 let state = BuildState {
                     descriptor: existing_state.descriptor,
                     phase: if in_memory {
@@ -823,9 +892,8 @@ async fn claim<B: Backend>(
                     epoch: fence.epoch,
                     writer_token: fence.owner,
                     failure: None,
-                    total_records,
-                    loaded_entries: 0,
-                    total_entries: if total_records == 0 { 0 } else { est_entries },
+                    total_records: descriptor.input().items(),
+                    total_entries: 0,
                     trees: 0,
                     partitions: 0,
                     expected_kv_lthash: LtHash::ZERO,
@@ -857,81 +925,47 @@ async fn claim<B: Backend>(
 
 pub(crate) fn effective_budget(
     mut budget: AdmissionBudget,
-    load: BulkLoadOptions,
+    max_mutations: usize,
+    max_bytes: usize,
 ) -> Result<AdmissionBudget> {
-    budget.max_mutations = budget.max_mutations.min(load.max_mutations);
-    budget.max_mutation_bytes = budget.max_mutation_bytes.min(load.max_bytes);
+    budget.max_mutations = budget.max_mutations.min(max_mutations);
+    budget.max_mutation_bytes = budget.max_mutation_bytes.min(max_bytes);
     if budget.max_mutations < 2 || budget.max_mutation_bytes == 0 {
         return Err(Error::invalid_argument());
     }
     Ok(budget)
 }
 
-/// Advances `BuildState` (`Preparing -> Loading` and/or `loaded_entries += delta`).
-pub(crate) async fn advance_loading_progress<B: Backend>(
+/// Transitions `BuildState` once from `Preparing` to `Loading` before serving KV emission.
+pub(crate) async fn mark_loading_phase<B: Backend>(
     backend: &B,
     control: &OperationOptions,
     index: &IndexManifest,
     fence: WriteFence,
-    delta_entries: u64,
-    retry: Option<RetryPolicy>,
+    retry: RetryPolicy,
 ) -> Result<()> {
-    if delta_entries == 0 && retry.is_none() {
-        return Ok(());
-    }
     let id = index.logical_index_id();
-    let step_once = || async {
-        let mut txn = WriteLogicalTxn::bootstrap(
-            backend.begin_write().await?,
-            backend.hard_limits(),
-            backend.admission_budget(),
-        );
-        let mut s = check_txn_fence(&mut txn, index, StageFence::Write(fence)).await?;
-        if matches!(s.phase, BuildPhase::Preparing | BuildPhase::Loading)
-            && (delta_entries > 0 || s.phase == BuildPhase::Preparing)
-        {
-            s.phase = BuildPhase::Loading;
-            s.loaded_entries = s.loaded_entries.saturating_add(delta_entries);
-            if s.loaded_entries > s.total_entries {
-                s.total_entries = s.loaded_entries;
+    retry_raw_write(control, Operation::RunBulkBuild, retry, || async {
+        let prepared = async {
+            let mut txn = WriteLogicalTxn::bootstrap(
+                backend.begin_write().await?,
+                backend.hard_limits(),
+                backend.admission_budget(),
+            );
+            let mut s = check_txn_fence(&mut txn, index, StageFence::Write(fence)).await?;
+            if s.phase == BuildPhase::Preparing {
+                s.phase = BuildPhase::Loading;
+                txn.put(LogicalKey::BuildState(id), PersistentValue::BuildState(s))
+                    .await?;
+                return Ok::<_, Error>((Some(txn), ()));
             }
-            txn.put(LogicalKey::BuildState(id), PersistentValue::BuildState(s))
-                .await?;
-            return Ok::<_, Error>((Some(txn), ()));
+            txn.rollback().await;
+            Ok((None, ()))
         }
-        txn.rollback().await;
-        Ok((None, ()))
-    };
-
-    if let Some(policy) = retry {
-        retry_raw_write(control, Operation::RunBulkBuild, policy, || async {
-            commit_raw_prepared(step_once().await).await
-        })
-        .await
-    } else {
-        match step_once().await {
-            Ok((Some(txn), ())) => {
-                if let Err(e) = txn.commit().await
-                    && e.kind() == ErrorKind::Corruption
-                {
-                    return Err(e);
-                }
-                Ok(())
-            }
-            Ok((None, ())) => Ok(()),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    ErrorKind::RetryableAbort
-                        | ErrorKind::LimitExceeded
-                        | ErrorKind::CommitOutcomeUnknown
-                ) =>
-            {
-                Ok(())
-            }
-            Err(e) => Err(e),
-        }
-    }
+        .await;
+        commit_raw_prepared(prepared).await
+    })
+    .await
 }
 
 /// Sealed serving inventory totals and homomorphic digest committed when entering `Loaded`.
@@ -1371,7 +1405,6 @@ pub(crate) async fn seal_loaded<B: Backend>(
                 epoch: fence.epoch,
                 writer_token: fence.owner,
                 failure: None,
-                loaded_entries: summary.entries,
                 total_entries: summary.entries,
                 total_records: summary.records,
                 trees: summary.trees,
@@ -1477,10 +1510,10 @@ pub(crate) async fn record_failure<B: Backend>(
     }
 }
 
-/// Verifies no collaborative `BuildUnit` in `[0x07..0x08)` still holds an unexpired lease so
+/// Verifies no collaborative `BuildUnit` in `[0x06..0x07)` still holds an unexpired lease so
 /// shared-filesystem workspace removal cannot delete scratch directories under an active peer.
-async fn ensure_no_active_build_unit_leases<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
+async fn ensure_no_active_build_unit_leases<T: crate::storage::backend::ReadOps>(
+    txn: &mut ReadLogicalTxn<'_, T>,
     id: LogicalIndexId,
 ) -> Result<()> {
     let now = now_ms()?;
@@ -1512,6 +1545,23 @@ async fn ensure_no_active_build_unit_leases<T: WriteTxn>(
     }
 }
 
+/// Validates that `Manifest(id)` is non-`Building` (or absent) and matches `id`.
+fn check_non_building_manifest(
+    value: Option<&PersistentValue>,
+    id: LogicalIndexId,
+) -> Result<Option<IndexManifest>> {
+    match value {
+        None => Ok(None),
+        Some(PersistentValue::IndexManifest(m)) if m.logical_index_id() == id => {
+            if m.lifecycle() == IndexLifecycle::Building {
+                return Err(Error::invalid_argument());
+            }
+            Ok((m.lifecycle() == IndexLifecycle::Active).then(|| m.clone()))
+        }
+        _ => Err(corrupt()),
+    }
+}
+
 /// Reclaims generated child directories under exclusive `.ktann-build-lock` and removes
 /// transient post-publication metadata once no collaborative peer holds an active unit lease.
 pub(crate) async fn cleanup<B: Backend>(
@@ -1534,16 +1584,8 @@ pub(crate) async fn cleanup_with_bulk<B: Backend>(
             let backend = Arc::clone(&backend);
             async move {
                 let mut snapshot = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
-                let active_manifest = match snapshot.get(LogicalKey::Manifest(id)).await? {
-                    None => None,
-                    Some(PersistentValue::IndexManifest(m)) if m.logical_index_id() == id => {
-                        if m.lifecycle() == IndexLifecycle::Building {
-                            return Err(Error::invalid_argument());
-                        }
-                        (m.lifecycle() == IndexLifecycle::Active).then_some(m)
-                    }
-                    _ => return Err(corrupt()),
-                };
+                let manifest_val = snapshot.get(LogicalKey::Manifest(id)).await?;
+                let active_manifest = check_non_building_manifest(manifest_val.as_ref(), id)?;
                 let state = match snapshot.get(LogicalKey::BuildWorkspace(id)).await? {
                     None => None,
                     Some(PersistentValue::BuildWorkspace(w)) => Some(w),
@@ -1592,43 +1634,28 @@ pub(crate) async fn cleanup_with_bulk<B: Backend>(
             }
         };
 
-        let budget = backend.admission_budget();
         let state_ref = &state;
-        // First verify in a short transaction that the index is non-Building, no collaborative
-        // peer holds an unexpired `BuildUnit` lease, and `BuildWorkspace` still matches `state`
-        // before touching disk.
-        let workspace_present = retry_ctx_write(
-            bulk,
-            backend.as_ref(),
-            budget,
-            Operation::CleanupBulkBuild,
-            UnknownCommit::Retry,
-            |mut txn| async move {
-                if let Some(value) = txn.get_for_update(LogicalKey::Manifest(id)).await? {
-                    match value {
-                        PersistentValue::IndexManifest(m)
-                            if m.logical_index_id() == id
-                                && m.lifecycle() != IndexLifecycle::Building => {}
-                        _ => return Err(Error::invalid_argument()),
+        // Under the exclusive root lock, confirm in one read snapshot that the index is
+        // non-Building, no collaborative peer holds an unexpired `BuildUnit` lease, and
+        // `BuildWorkspace` still matches `state` before touching disk.
+        let workspace_present =
+            retry_read(bulk.options(), Operation::CleanupBulkBuild, retry, || {
+                let backend = Arc::clone(&backend);
+                async move {
+                    let mut snapshot = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
+                    let manifest_val = snapshot.get(LogicalKey::Manifest(id)).await?;
+                    check_non_building_manifest(manifest_val.as_ref(), id)?;
+                    if collab {
+                        ensure_no_active_build_unit_leases(&mut snapshot, id).await?;
+                    }
+                    match snapshot.get(LogicalKey::BuildWorkspace(id)).await? {
+                        None => Ok(false),
+                        Some(PersistentValue::BuildWorkspace(w)) if &w == state_ref => Ok(true),
+                        _ => Err(corrupt()),
                     }
                 }
-                if collab {
-                    ensure_no_active_build_unit_leases(&mut txn, id).await?;
-                }
-                match txn.get_for_update(LogicalKey::BuildWorkspace(id)).await? {
-                    None => {
-                        txn.rollback().await;
-                        Ok((None, false))
-                    }
-                    Some(PersistentValue::BuildWorkspace(w)) if &w == state_ref => {
-                        txn.rollback().await;
-                        Ok((None, true))
-                    }
-                    _ => Err(corrupt()),
-                }
-            },
-        )
-        .await?;
+            })
+            .await?;
 
         if workspace_present {
             // Execute recursive filesystem removal and parent-directory fsync outside any backend
@@ -1648,6 +1675,7 @@ pub(crate) async fn cleanup_with_bulk<B: Backend>(
             })
             .await?;
 
+            let budget = backend.admission_budget();
             retry_ctx_write(
                 bulk,
                 backend.as_ref(),
@@ -1655,17 +1683,8 @@ pub(crate) async fn cleanup_with_bulk<B: Backend>(
                 Operation::CleanupBulkBuild,
                 UnknownCommit::Retry,
                 |mut txn| async move {
-                    if let Some(value) = txn.get_for_update(LogicalKey::Manifest(id)).await? {
-                        match value {
-                            PersistentValue::IndexManifest(m)
-                                if m.logical_index_id() == id
-                                    && m.lifecycle() != IndexLifecycle::Building => {}
-                            _ => return Err(Error::invalid_argument()),
-                        }
-                    }
-                    if collab {
-                        ensure_no_active_build_unit_leases(&mut txn, id).await?;
-                    }
+                    let manifest_val = txn.get_for_update(LogicalKey::Manifest(id)).await?;
+                    check_non_building_manifest(manifest_val.as_ref(), id)?;
                     let key = LogicalKey::BuildWorkspace(id);
                     match txn.get_for_update(key.clone()).await? {
                         None => {

@@ -805,10 +805,7 @@ pub(crate) async fn build_status<B: Backend>(
     }
     Ok(match state.phase {
         BuildPhase::Preparing => BulkBuildStatus::Preparing,
-        BuildPhase::Loading => BulkBuildStatus::Loading {
-            loaded_entries: state.loaded_entries,
-            total_entries: state.total_entries.max(state.loaded_entries),
-        },
+        BuildPhase::Loading => BulkBuildStatus::Loading,
         BuildPhase::Loaded => BulkBuildStatus::Loaded {
             entries: state.total_entries,
         },

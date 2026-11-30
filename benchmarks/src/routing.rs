@@ -70,19 +70,20 @@ impl Experiment {
 
     /// Resolves semantic Bulk Build options for the native runner and bridge.
     pub fn bulk_options(&self, refinement_rounds: Option<u8>) -> ktann::api::BulkBuildOptions {
-        ktann::api::BulkBuildOptions {
-            sample_items: self.sample_items,
-            refinement_rounds,
-        }
+        ktann::api::BulkBuildOptions::new()
+            .with_sample_items(self.sample_items)
+            .and_then(|opts| opts.with_refinement_rounds(refinement_rounds))
+            .expect("validated routing experiment bulk options")
     }
 
     /// Applies explicit memory/scratch ceilings at their Bulk Build owner.
     pub fn worker(&self, workspace: std::path::PathBuf) -> ktann::api::BulkWorkerOptions {
-        let mut worker = ktann::api::BulkWorkerOptions::new(workspace);
-        worker.memory_bytes = self.build_memory_bytes;
-        worker.graph_memory_bytes = self.build_memory_bytes;
-        worker.scratch_bytes = self.build_scratch_bytes;
-        worker
+        ktann::api::BulkWorkerOptions::new()
+            .with_workspace(workspace)
+            .and_then(|w| w.with_memory_bytes(self.build_memory_bytes))
+            .and_then(|w| w.with_graph_memory_bytes(self.build_memory_bytes))
+            .and_then(|w| w.with_scratch_bytes(self.build_scratch_bytes))
+            .expect("validated routing experiment worker options")
     }
 
     /// Persistent graph parameters, identical across routing policies.

@@ -4,8 +4,8 @@ use std::path::Path;
 
 use bytes::Bytes;
 use ktann::api::{
-    BulkBuildOptions, BulkBuildStatus, BulkLoadOptions, DataType, ErrorKind, FieldId, FieldSchema,
-    IndexConfig, Metric, Record, RuntimeConfig, Value,
+    BulkBuildOptions, BulkBuildStatus, BulkWorkerOptions, DataType, ErrorKind, FieldId,
+    FieldSchema, IndexConfig, Metric, Record, RuntimeConfig, Value,
 };
 use ktann::bulk::InputSnapshot;
 use ktann::runtime::Runtime;
@@ -90,10 +90,7 @@ async fn exercise_mode<B: Backend>(
         }),
     )
     .unwrap();
-    let tree = BulkBuildOptions {
-        sample_items: 16,
-        refinement_rounds: None,
-    };
+    let tree = BulkBuildOptions::new().with_sample_items(16).unwrap();
     let runtime = Runtime::new(
         backend(),
         RuntimeConfig::default().with_maintenance(0, 1).unwrap(),
@@ -106,17 +103,22 @@ async fn exercise_mode<B: Backend>(
     let id = job.logical_index_id();
     let root = directory.join("worker");
     std::fs::create_dir(&root).unwrap();
-    let mut worker = ktann::api::BulkWorkerOptions::new(root);
-    worker.memory_bytes = if updates {
-        64 * 1024 * 1024
-    } else {
-        8 * 1024 // Exercise disk BuildUnit path on real adapters too!
-    };
-    worker.scratch_bytes = 32 * 1024 * 1024;
-    worker.load = BulkLoadOptions {
-        max_mutations: if updates { 512 } else { 32 },
-        max_bytes: if updates { 256 * 1024 } else { 8192 },
-    };
+    let worker = BulkWorkerOptions::new()
+        .with_workspace(root)
+        .unwrap()
+        .with_memory_bytes(if updates {
+            64 * 1024 * 1024
+        } else {
+            8 * 1024 // Exercise disk BuildUnit path on real adapters too!
+        })
+        .unwrap()
+        .with_scratch_bytes(32 * 1024 * 1024)
+        .unwrap()
+        .with_txn_limits(
+            if updates { 512 } else { 32 },
+            if updates { 256 * 1024 } else { 8192 },
+        )
+        .unwrap();
     job.run_worker(worker.clone()).await.unwrap();
     runtime.shutdown().await.unwrap();
 
@@ -225,7 +227,11 @@ async fn exercise_mode<B: Backend>(
     assert_eq!(reopened.status().await.unwrap(), BulkBuildStatus::Published);
     runtime.drop_index("bulk-loader").await.unwrap();
     assert_eq!(
-        runtime.cleanup_bulk_builds(10, None).await.unwrap().pending,
+        runtime
+            .cleanup_bulk_builds(10, None)
+            .await
+            .unwrap()
+            .pending(),
         0
     );
     runtime.shutdown().await.unwrap();

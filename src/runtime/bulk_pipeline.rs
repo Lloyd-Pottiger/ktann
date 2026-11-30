@@ -47,9 +47,9 @@ use crate::storage::{LogicalRange, WriteLogicalTxn};
 
 use super::{
     BulkContext, CpuAdmission, MAX_WRITER_LANES, RetryPolicy, SealedSummary, StageFence, UnitLease,
-    WriteFence, advance_loading_progress, check_txn_fence, clear_stale_serving_data,
-    commit_raw_prepared, corrupt, effective_budget, expiry, finalize_and_seal_loaded,
-    non_zero_token, now_ms, open_fenced_read, retry_raw_write, retry_read, seal_loaded,
+    WriteFence, check_txn_fence, clear_stale_serving_data, commit_raw_prepared, corrupt,
+    effective_budget, expiry, finalize_and_seal_loaded, mark_loading_phase, non_zero_token, now_ms,
+    open_fenced_read, retry_raw_write, retry_read, seal_loaded,
 };
 
 const STAGE_SCATTER: u8 = 1;
@@ -1064,7 +1064,7 @@ where
         return env
             .spawn_cpu(move |ctrl| {
                 let _lock = guard;
-                let check = || crate::runtime::check_control(&ctrl);
+                let check = || crate::runtime::check_control(ctrl);
                 let units: Vec<u32> = (0..unit_count).collect();
                 let batches = parallel_chunks(&units, workers, |_, chunk| {
                     let mut out = Vec::with_capacity(chunk.len());
@@ -1091,7 +1091,7 @@ where
             env_c
                 .spawn_cpu(move |ctrl| {
                     let _lock = guard;
-                    let check = || crate::runtime::check_control(&ctrl);
+                    let check = || crate::runtime::check_control(ctrl);
                     work_c(unit, &manifest, &check)
                 })
                 .await
@@ -1148,7 +1148,11 @@ pub(crate) async fn run_pipeline<B: Backend>(
         ..BulkBuildReport::default()
     };
     let parallelism = options.parallelism.max(1);
-    let budget = effective_budget(bulk.backend().admission_budget(), options.load)?;
+    let budget = effective_budget(
+        bulk.backend().admission_budget(),
+        options.max_txn_mutations,
+        options.max_txn_bytes,
+    )?;
     let effective_mem = options.memory_bytes;
     let quota = Arc::new(ScratchQuota::new(options.scratch_bytes));
     let hard_limits = bulk.backend().hard_limits();
@@ -1376,7 +1380,7 @@ pub(crate) async fn run_pipeline<B: Backend>(
                         &manifest_c,
                         &plan_c,
                         effective_mem,
-                        &ctrl,
+                        ctrl,
                     )
                 })
                 .await
@@ -1518,13 +1522,12 @@ pub(crate) async fn run_pipeline<B: Backend>(
         env.spawn_cpu(move |_ctrl| store_c.prepare_memory_locations(&lp_c, &plan_c))
             .await?;
     } else {
-        advance_loading_progress(
+        mark_loading_phase(
             env.backend.as_ref(),
             &env.control,
             &env.manifest,
             fence,
-            0,
-            Some(env.retry),
+            env.retry,
         )
         .await?;
     }
@@ -1548,7 +1551,7 @@ pub(crate) async fn run_pipeline<B: Backend>(
                         let guard_init = Arc::clone(&guard);
                         move |ctrl| {
                             let _lock = guard_init;
-                            let check = || crate::runtime::check_control(&ctrl);
+                            let check = || crate::runtime::check_control(ctrl);
                             let id_refs = store_u.take_id_refs(b)?;
                             let mut locs: Vec<RecordLocationEntry> =
                                 Vec::with_capacity(id_refs.len());
@@ -1593,7 +1596,7 @@ pub(crate) async fn run_pipeline<B: Backend>(
                     let (kvs, kv_lt, loc_lt) = env_c
                         .spawn_cpu(move |ctrl| {
                             let _lock = guard_sub;
-                            let check = || crate::runtime::check_control(&ctrl);
+                            let check = || crate::runtime::check_control(ctrl);
                             let mut seg_reader = snap_sub.frame_reader();
                             encode_record_group_bucket(
                                 &manifest_sub,
@@ -1655,7 +1658,7 @@ pub(crate) async fn run_pipeline<B: Backend>(
                         let guard_load = Arc::clone(&guard);
                         move |ctrl| {
                             let _lock = guard_load;
-                            let check = || crate::runtime::check_control(&ctrl);
+                            let check = || crate::runtime::check_control(ctrl);
                             let mut by_key: BTreeMap<Bytes, UpperTreeBucket> = BTreeMap::new();
                             for t in &lp_c.trees {
                                 if t.tree_bucket == tb {
@@ -1735,7 +1738,7 @@ pub(crate) async fn run_pipeline<B: Backend>(
                         let planned = env_c
                             .spawn_cpu(move |ctrl| {
                                 let _lock = guard_p;
-                                let check = || crate::runtime::check_control(&ctrl);
+                                let check = || crate::runtime::check_control(ctrl);
                                 plan_upper_tree(
                                     &manifest_p,
                                     &tk_p,
@@ -1768,7 +1771,7 @@ pub(crate) async fn run_pipeline<B: Backend>(
                             let enc = env_c
                                 .spawn_cpu(move |ctrl| {
                                     let _lock = guard_e;
-                                    let check = || crate::runtime::check_control(&ctrl);
+                                    let check = || crate::runtime::check_control(ctrl);
                                     encode_upper_tree_nodes(
                                         &manifest_e,
                                         &tk_e,
@@ -1794,7 +1797,7 @@ pub(crate) async fn run_pipeline<B: Backend>(
                         let (w_parts, w_kvs, w_kv_lt, w_def_lt, w_ref_lt) = env_c
                             .spawn_cpu(move |ctrl| {
                                 let _lock = guard_w;
-                                let check = || crate::runtime::check_control(&ctrl);
+                                let check = || crate::runtime::check_control(ctrl);
                                 let mut kvs = Vec::new();
                                 let mut w_kv = LtHash::ZERO;
                                 let mut w_def = LtHash::ZERO;
@@ -1877,7 +1880,7 @@ pub(crate) async fn run_pipeline<B: Backend>(
                         let manifest = env_c.manifest.clone();
                         move |ctrl| {
                             let _lock = guard;
-                            let check = || crate::runtime::check_control(&ctrl);
+                            let check = || crate::runtime::check_control(ctrl);
                             let r_use = shard_final_round(s, lp_c.final_round, &plan_u);
                             let shard_state =
                                 store_u.read_shard_state(r_use, s, &manifest, true)?;
@@ -2001,7 +2004,7 @@ async fn finalize_leaf_plan<B: Backend>(
             if collab && let Some(loaded) = store_c.load_leaf_plan(coarse_shards, &manifest_c)? {
                 return Ok(loaded);
             }
-            let check = || crate::runtime::check_control(&ctrl);
+            let check = || crate::runtime::check_control(ctrl);
             let mut shard_tks = Vec::with_capacity(coarse_shards as usize);
             for s in 0..coarse_shards {
                 if s.is_multiple_of(64) {
@@ -2209,7 +2212,7 @@ async fn run_halo_refinement<B: Backend>(
                 let guard = Arc::clone(lock);
                 move |ctrl| {
                     let _lock = guard;
-                    let check = || crate::runtime::check_control(&ctrl);
+                    let check = || crate::runtime::check_control(ctrl);
                     arbitrate_round(
                         &store_c,
                         r,
@@ -2514,24 +2517,6 @@ where
                         continue;
                     }
                     let out = work_c(u, None).await?;
-                    if let StageFence::Write(wf) = env_c.fence
-                        && out.kv_count > 0
-                    {
-                        let _permit = env_c
-                            .commit_sem
-                            .acquire()
-                            .await
-                            .map_err(|_| Error::new(ErrorKind::Other))?;
-                        advance_loading_progress(
-                            env_c.backend.as_ref(),
-                            &env_c.control,
-                            &env_c.manifest,
-                            wf,
-                            out.kv_count,
-                            None,
-                        )
-                        .await?;
-                    }
                     if persist_unit {
                         let unit_lease = UnitLease {
                             stage,
@@ -2584,13 +2569,11 @@ where
 
         let claimable_len = ordered.len();
         let queue = Arc::new(Mutex::new(ordered.into_iter()));
-        let wave_kv_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let mut tasks = tokio::task::JoinSet::<Result<()>>::new();
         for _ in 0..worker_conc.min(claimable_len) {
             let q = Arc::clone(&queue);
             let env_c = env.clone();
             let work_c = Arc::clone(&work);
-            let wave_kv = Arc::clone(&wave_kv_count);
             tasks.spawn(async move {
                 let task_token = non_zero_token()?;
                 loop {
@@ -2616,11 +2599,7 @@ where
                             work_c(unit, Some(unit_lease.clone())),
                         )
                         .await?;
-                        let kv_count = out.kv_count;
-                        let transitioned = complete_unit(&env_c, &unit_lease, out, true).await?;
-                        if transitioned && stage >= STAGE_EMIT_RECORDS && kv_count > 0 {
-                            wave_kv.fetch_add(kv_count, std::sync::atomic::Ordering::Relaxed);
-                        }
+                        let _ = complete_unit(&env_c, &unit_lease, out, true).await?;
                         Ok::<_, Error>(())
                     }
                     .await;
@@ -2641,22 +2620,6 @@ where
         }
         while let Some(res) = tasks.join_next().await {
             res.map_err(|e| Error::with_source(ErrorKind::Other, e))??;
-        }
-        if let StageFence::Write(wf) = env.fence
-            && stage >= STAGE_EMIT_RECORDS
-        {
-            let delta = wave_kv_count.load(std::sync::atomic::Ordering::Relaxed);
-            if delta > 0 {
-                advance_loading_progress(
-                    env.backend.as_ref(),
-                    &env.control,
-                    &env.manifest,
-                    wf,
-                    delta,
-                    None,
-                )
-                .await?;
-            }
         }
     }
 }

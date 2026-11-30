@@ -49,8 +49,7 @@
 //!                       u64 sample_items, u8 refinement_rounds_tag,
 //!                       u8 phase, u64 epoch, bytes32 writer_token,
 //!                       u8 failure, u64 total_records,
-//!                       u64 loaded_entries, u64 total_entries,
-//!                       u64 trees, u64 partitions,
+//!                       u64 total_entries, u64 trees, u64 partitions,
 //!                       bytes64 expected_kv_lthash,
 //!                       sized16<sized<u8 split_key>>
 //! 0f BuildWorkspace     sized<u8 root>, bytes32 token,

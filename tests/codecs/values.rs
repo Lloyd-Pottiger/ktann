@@ -980,10 +980,7 @@ fn building_manifest_and_reserved_build_state_have_canonical_bytes() {
     input_bytes[..9].copy_from_slice(b"KTANNBF\x00\x01");
     input_bytes[50..58].copy_from_slice(&46_u64.to_be_bytes());
     let input = InputManifest::decode(&input_bytes).unwrap();
-    let options = BulkBuildOptions {
-        sample_items: 8,
-        refinement_rounds: None,
-    };
+    let options = BulkBuildOptions::new().with_sample_items(8).unwrap();
     let descriptor = BuildDescriptor::new("/source".into(), input, options).unwrap();
     let value = PersistentValue::BuildState(BuildState::reserved(descriptor));
     let key = LogicalKey::BuildState(id(1));
@@ -999,7 +996,7 @@ fn building_manifest_and_reserved_build_state_have_canonical_bytes() {
     expected.extend_from_slice(&0_u64.to_be_bytes()); // epoch = 0 (reserved)
     expected.extend_from_slice(&[0_u8; 32]); // writer_token = zero
     expected.push(0); // failure = None
-    for n in [0_u64, 0, 0, 0, 0] {
+    for n in [0_u64, 0, 0, 0] {
         expected.extend_from_slice(&n.to_be_bytes());
     }
     expected.extend_from_slice(&[0_u8; 64]); // expected_kv_lthash = ZERO
@@ -1081,8 +1078,7 @@ fn bulk_state_and_compact_unit_golden_and_malformed_values() {
     s_golden.extend_from_slice(&[2_u8; 32]); // writer_token
     let failure_offset = s_golden.len();
     s_golden.push(0); // failure = None
-    let loaded_offset = s_golden.len() + 8;
-    for n in [19_u64, 42, 42, 1, 3] {
+    for n in [19_u64, 42, 1, 3] {
         s_golden.extend_from_slice(&n.to_be_bytes());
     }
     s_golden.extend_from_slice(&[7_u8; 64]); // expected_kv_lthash
@@ -1121,9 +1117,6 @@ fn bulk_state_and_compact_unit_golden_and_malformed_values() {
     let mut bad_failure = s_golden.clone();
     bad_failure[failure_offset] = 255;
     assert!(codec.decode(&skey, Bytes::from(bad_failure)).is_err());
-    let mut mismatched_loaded = s_golden.clone();
-    mismatched_loaded[loaded_offset..loaded_offset + 8].copy_from_slice(&41_u64.to_be_bytes());
-    assert!(codec.decode(&skey, Bytes::from(mismatched_loaded)).is_err());
     s_golden.push(0);
     assert!(codec.decode(&skey, Bytes::from(s_golden)).is_err());
 

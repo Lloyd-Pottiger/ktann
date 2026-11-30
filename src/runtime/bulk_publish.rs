@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 
-use crate::api::{BulkLoadOptions, BulkWorkerOptions, Error, ErrorKind, Result};
+use crate::api::{BulkWorkerOptions, Error, ErrorKind, Result};
 use crate::bulk::LtHash;
 use crate::observe::labels::Operation;
 use crate::storage::backend::{Backend, ReadTxn, ScanLimits};
@@ -16,16 +16,14 @@ use crate::storage::values::{
 };
 use crate::storage::{LogicalRange, LogicalScanCursor, ReadLogicalTxn};
 
-use super::{
-    OperationContext,
-    bulk_worker::{
-        self, BulkContext, StageFence, UnknownCommit,
-        bulk_pipeline::{StageEnv, UnitOutput, drive_stage},
-        check_txn_fence, corrupt, effective_budget, open_fenced_read, retry_ctx_write, retry_read,
-        validate_split_keys_in_index,
-    },
-    lifecycle::RetryPolicy,
+use super::bulk_worker::{
+    self, BulkContext, StageFence, UnknownCommit,
+    bulk_pipeline::{StageEnv, UnitOutput, drive_stage},
+    check_txn_fence, corrupt, effective_budget, open_fenced_read, retry_ctx_write, retry_read,
+    validate_split_keys_in_index,
 };
+#[cfg(any(test, feature = "test-support"))]
+use super::{OperationContext, lifecycle::RetryPolicy};
 
 pub(crate) const STAGE_VALIDATE: u8 = 40;
 const READ_SNAPSHOT_ROTATE_INTERVAL: Duration = Duration::from_secs(2);
@@ -259,27 +257,30 @@ async fn validate_all_slices<B: Backend>(
     state: &BuildState,
 ) -> Result<()> {
     let slices = state.validation_slices();
-    let (distributed_workers, parallelism, unit_lease, load) = match options {
+    let (distributed_workers, parallelism, unit_lease, max_mutations, max_bytes) = match options {
         Some(opts) => (
             opts.distributed_workers,
             opts.parallelism,
             opts.unit_lease,
-            opts.load,
+            opts.max_txn_mutations,
+            opts.max_txn_bytes,
         ),
-        None => (
-            if ws_opt.is_some_and(|w| w.collaborative) {
-                2
-            } else {
-                1
-            },
-            std::thread::available_parallelism()
-                .map_or(1, usize::from)
-                .clamp(1, 16),
-            Duration::from_secs(30),
-            BulkLoadOptions::default(),
-        ),
+        None => {
+            let defaults = BulkWorkerOptions::new();
+            (
+                if ws_opt.is_some_and(|w| w.collaborative) {
+                    2
+                } else {
+                    1
+                },
+                defaults.parallelism.clamp(1, 16),
+                defaults.unit_lease,
+                defaults.max_txn_mutations,
+                defaults.max_txn_bytes,
+            )
+        }
     };
-    let budget = effective_budget(bulk.backend().admission_budget(), load)?;
+    let budget = effective_budget(bulk.backend().admission_budget(), max_mutations, max_bytes)?;
     let concurrency = parallelism.clamp(1, 16).min(slices as usize);
     let split_keys = Arc::new(state.validation_split_keys.clone());
 
@@ -401,7 +402,7 @@ async fn scan_validation_slice<B: Backend>(
                     let mut lt = LtHash::ZERO;
                     for (i, (k, v)) in raw_items.into_iter().enumerate() {
                         if i.is_multiple_of(256) {
-                            super::check_control(&ctrl)?;
+                            super::check_control(ctrl)?;
                         }
                         let lk = keys::decode_key(&types[..tcount], &k)?;
                         if lk.index() != Some(manifest_c.logical_index_id()) {

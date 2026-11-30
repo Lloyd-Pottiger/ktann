@@ -127,7 +127,6 @@ pub struct BuildState {
     pub(crate) writer_token: [u8; 32],
     pub(crate) failure: Option<ErrorKind>,
     pub(crate) total_records: u64,
-    pub(crate) loaded_entries: u64,
     pub(crate) total_entries: u64,
     pub(crate) trees: u64,
     pub(crate) partitions: u64,
@@ -147,7 +146,6 @@ impl BuildState {
             writer_token: [0; 32],
             failure: None,
             total_records,
-            loaded_entries: 0,
             total_entries: 0,
             trees: 0,
             partitions: 0,
@@ -174,7 +172,6 @@ impl BuildState {
                 || self.writer_token != [0; 32]
                 || self.failure.is_some()
                 || self.total_records != self.descriptor.input().items()
-                || self.loaded_entries != 0
                 || self.total_entries != 0
                 || self.trees != 0
                 || self.partitions != 0
@@ -186,9 +183,6 @@ impl BuildState {
             return Ok(());
         }
         if (self.phase == BuildPhase::Validating) != (self.writer_token == [0; 32])
-            || self.loaded_entries > self.total_entries
-            || (matches!(self.phase, BuildPhase::Loaded | BuildPhase::Validating)
-                && self.loaded_entries != self.total_entries)
             || self.validation_split_keys.len() > MAX_SPLIT_KEYS
             || self
                 .validation_split_keys
@@ -208,7 +202,6 @@ impl fmt::Debug for BuildState {
             .field("phase", &self.phase)
             .field("epoch", &self.epoch)
             .field("failure", &self.failure)
-            .field("loaded_entries", &self.loaded_entries)
             .field("total_entries", &self.total_entries)
             .finish_non_exhaustive()
     }
@@ -249,7 +242,6 @@ pub(super) fn encode(encoder: &mut Encoder, state: &BuildState) -> Result<()> {
         _ => return Err(Error::invalid_argument()),
     });
     encoder.u64(state.total_records);
-    encoder.u64(state.loaded_entries);
     encoder.u64(state.total_entries);
     encoder.u64(state.trees);
     encoder.u64(state.partitions);
@@ -297,7 +289,6 @@ pub(super) fn decode(decoder: &mut Decoder) -> Result<BuildState> {
         _ => return Err(corrupt()),
     };
     let total_records = decoder.u64()?;
-    let loaded_entries = decoder.u64()?;
     let total_entries = decoder.u64()?;
     let trees = decoder.u64()?;
     let partitions = decoder.u64()?;
@@ -318,7 +309,6 @@ pub(super) fn decode(decoder: &mut Decoder) -> Result<BuildState> {
         writer_token,
         failure,
         total_records,
-        loaded_entries,
         total_entries,
         trees,
         partitions,

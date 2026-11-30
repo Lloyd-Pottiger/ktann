@@ -46,9 +46,7 @@ async fn build(
         .start_bulk_build("routing", &input, construction_options())
         .await
         .unwrap();
-    let work = dir.path().join("work");
-    fs::create_dir(&work).unwrap();
-    let worker = BulkWorkerOptions::new(work);
+    let worker = BulkWorkerOptions::new();
     job.run_worker(worker.clone()).await.unwrap();
     let index = job.complete(worker).await.unwrap();
     let report = index.verify(VerifyOptions::default()).await.unwrap();

@@ -995,15 +995,15 @@ pub(crate) fn bulk_build_settings(
 ) -> serde_json::Map<String, serde_json::Value> {
     use serde_json::json;
     [
-        ("sample_items", json!(options.sample_items)),
-        ("parallelism", json!(worker.parallelism)),
-        ("distributed_workers", json!(worker.distributed_workers)),
-        ("worker_memory_bytes", json!(worker.memory_bytes)),
-        ("refinement_memory_bytes", json!(worker.memory_bytes)),
-        ("graph_memory_bytes", json!(worker.graph_memory_bytes)),
-        ("scratch_bytes", json!(worker.scratch_bytes)),
-        ("load_max_mutations", json!(worker.load.max_mutations)),
-        ("load_max_bytes", json!(worker.load.max_bytes)),
+        ("sample_items", json!(options.sample_items())),
+        ("parallelism", json!(worker.parallelism())),
+        ("distributed_workers", json!(worker.distributed_workers())),
+        ("worker_memory_bytes", json!(worker.memory_bytes())),
+        ("refinement_memory_bytes", json!(worker.memory_bytes())),
+        ("graph_memory_bytes", json!(worker.graph_memory_bytes())),
+        ("scratch_bytes", json!(worker.scratch_bytes())),
+        ("load_max_mutations", json!(worker.max_txn_mutations())),
+        ("load_max_bytes", json!(worker.max_txn_bytes())),
     ]
     .into_iter()
     .map(|(key, value)| (key.to_owned(), value))

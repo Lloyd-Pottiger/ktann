@@ -8,7 +8,7 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use super::*;
-use ktann::api::{BulkBuildJob, BulkBuildStatus, BulkLoadOptions, OperationOptions, Result};
+use ktann::api::{BulkBuildJob, BulkBuildStatus, OperationOptions, Result};
 use ktann::storage::backend::{
     AdmissionBudget, Capabilities, CommitStart, HardLimits, InsertOutcome, Mutation as RawMutation,
     ScanLimits, ScanPage,
@@ -17,12 +17,8 @@ use ktann::storage::keys::KeyRange;
 use ktann_memory::test_support::{CommitFault, CommitOutcome, TestConfig};
 use ktann_memory::{MemoryReadTxn, MemoryWriteTxn};
 
-pub(super) fn load_options() -> BulkLoadOptions {
-    BulkLoadOptions {
-        max_mutations: 7,
-        max_bytes: 2048,
-    }
-}
+pub(super) const TEST_MAX_TXN_MUTATIONS: usize = 7;
+pub(super) const TEST_MAX_TXN_BYTES: usize = 2048;
 
 pub(super) async fn reservation<B: Backend>(
     runtime: &Runtime<B>,
@@ -221,12 +217,13 @@ async fn claims_and_chunks_respect_budgets_and_recover_unknown_outcomes() {
             let (job, _) = reservation(&rt, &dir, 19).await;
             let work = dir.path().join("work");
             fs::create_dir(&work).unwrap();
-            let mut opts = BulkWorkerOptions::new(work);
-            opts.parallelism = 1;
-            opts.load = BulkLoadOptions {
-                max_mutations: 24,
-                max_bytes: 4096,
-            };
+            let opts = BulkWorkerOptions::new()
+                .with_workspace(work)
+                .unwrap()
+                .with_parallelism(1)
+                .unwrap()
+                .with_txn_limits(24, 4096)
+                .unwrap();
 
             let mut faults = vec![];
             if !at_claim {
@@ -252,14 +249,14 @@ async fn claims_and_chunks_respect_budgets_and_recover_unknown_outcomes() {
             job.run_worker(opts.clone()).await.unwrap();
             assert_eq!(before, memory.history().len());
 
-            // Every committed transaction respects `opts.load` mutation and byte bounds.
+            // Every committed transaction respects the configured mutation and byte bounds.
             for h in memory
                 .history()
                 .iter()
                 .filter(|h| h.outcome == CommitOutcome::Committed)
             {
-                assert!(h.mutations <= opts.load.max_mutations);
-                assert!(h.mutation_bytes <= opts.load.max_bytes);
+                assert!(h.mutations <= opts.max_txn_mutations());
+                assert!(h.mutation_bytes <= opts.max_txn_bytes());
             }
             let index = job.publish().await.unwrap();
             let verified = index.verify(VerifyOptions::default()).await.unwrap();
@@ -286,9 +283,13 @@ async fn cancellation_mid_load_recovers_cleanly_on_reopen() {
     let (job, _) = reservation(&rt, &dir, 19).await;
     let work = dir.path().join("work");
     fs::create_dir(&work).unwrap();
-    let mut opts = BulkWorkerOptions::new(work);
-    opts.parallelism = 1;
-    opts.load = load_options();
+    let opts = BulkWorkerOptions::new()
+        .with_workspace(work)
+        .unwrap()
+        .with_parallelism(1)
+        .unwrap()
+        .with_txn_limits(TEST_MAX_TXN_MUTATIONS, TEST_MAX_TXN_BYTES)
+        .unwrap();
 
     gate.arm(3);
     let cancel = CancellationToken::new();
@@ -327,7 +328,7 @@ async fn corrupt_input_segment_fails_closed_before_publication() {
 
     let work = dir.path().join("work");
     fs::create_dir(&work).unwrap();
-    let opts = BulkWorkerOptions::new(work);
+    let opts = BulkWorkerOptions::new().with_workspace(work).unwrap();
     assert_eq!(
         job.run_worker(opts).await.unwrap_err().kind(),
         ErrorKind::Corruption
@@ -353,14 +354,17 @@ async fn sub_millisecond_unit_lease_and_tight_load_options_round_trip_across_col
 
     let work = dir.path().join("work");
     fs::create_dir(&work).unwrap();
-    let mut opts = BulkWorkerOptions::new(work);
-    opts.distributed_workers = 2;
-    opts.parallelism = 2;
-    opts.unit_lease = Duration::from_micros(50_500);
-    opts.load = BulkLoadOptions {
-        max_mutations: 6,
-        max_bytes: 2048,
-    };
+    let opts = BulkWorkerOptions::new()
+        .with_workspace(work)
+        .unwrap()
+        .with_distributed_workers(2)
+        .unwrap()
+        .with_parallelism(2)
+        .unwrap()
+        .with_unit_lease(Duration::from_micros(50_500))
+        .unwrap()
+        .with_txn_limits(6, 2048)
+        .unwrap();
 
     let (r1, r2) = tokio::join!(job1.run_worker(opts.clone()), job2.run_worker(opts.clone()));
     r1.unwrap();
@@ -372,8 +376,8 @@ async fn sub_millisecond_unit_lease_and_tight_load_options_round_trip_across_col
         .iter()
         .filter(|h| h.outcome == CommitOutcome::Committed)
     {
-        assert!(h.mutations <= opts.load.max_mutations);
-        assert!(h.mutation_bytes <= opts.load.max_bytes);
+        assert!(h.mutations <= opts.max_txn_mutations());
+        assert!(h.mutation_bytes <= opts.max_txn_bytes());
     }
 
     let index = job1.publish().await.unwrap();
@@ -393,7 +397,9 @@ async fn publish_rejects_stray_keys_outside_serving_range_fail_closed() {
         let (job, _) = reservation(&rt, &dir, 12).await;
         let work = dir.path().join("work");
         fs::create_dir(&work).unwrap();
-        job.run_worker(BulkWorkerOptions::new(work)).await.unwrap();
+        job.run_worker(BulkWorkerOptions::new().with_workspace(work).unwrap())
+            .await
+            .unwrap();
 
         let mut raw_key = vec![0x01];
         raw_key.extend_from_slice(&job.logical_index_id().get().to_be_bytes());
@@ -440,9 +446,13 @@ async fn dropping_in_flight_worker_future_cancels_background_execution() {
     let (job, _) = reservation(&rt, &dir, 40).await;
     let work = dir.path().join("work");
     fs::create_dir(&work).unwrap();
-    let mut opts = BulkWorkerOptions::new(work);
-    opts.parallelism = 1;
-    opts.load = load_options();
+    let opts = BulkWorkerOptions::new()
+        .with_workspace(work)
+        .unwrap()
+        .with_parallelism(1)
+        .unwrap()
+        .with_txn_limits(TEST_MAX_TXN_MUTATIONS, TEST_MAX_TXN_BYTES)
+        .unwrap();
 
     // Pause on commit #3 (after `claim` already committed and consumed `CancelBeforeCommit`).
     gate.arm(3);
@@ -460,7 +470,7 @@ async fn dropping_in_flight_worker_future_cancels_background_execution() {
     // Background execution must have stopped rather than sealing `Loaded`.
     assert!(matches!(
         job.status().await.unwrap(),
-        BulkBuildStatus::Loading { .. } | BulkBuildStatus::Preparing
+        BulkBuildStatus::Loading | BulkBuildStatus::Preparing
     ));
     let index = job.complete(opts).await.unwrap();
     assert_eq!(

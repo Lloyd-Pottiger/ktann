@@ -8,12 +8,17 @@ pub(super) fn worker_options(dir: &tempfile::TempDir) -> BulkWorkerOptions {
     if !root.exists() {
         fs::create_dir(&root).unwrap();
     }
-    let mut worker = BulkWorkerOptions::new(root);
-    worker.parallelism = 2;
-    worker.memory_bytes = 8 * 1024 * 1024;
-    worker.scratch_bytes = 64 * 1024 * 1024;
-    worker.load = load_options();
-    worker
+    BulkWorkerOptions::new()
+        .with_workspace(root)
+        .unwrap()
+        .with_parallelism(2)
+        .unwrap()
+        .with_memory_bytes(8 * 1024 * 1024)
+        .unwrap()
+        .with_scratch_bytes(64 * 1024 * 1024)
+        .unwrap()
+        .with_txn_limits(TEST_MAX_TXN_MUTATIONS, TEST_MAX_TXN_BYTES)
+        .unwrap()
 }
 
 fn artifact_directories(root: &std::path::Path) -> usize {
@@ -73,7 +78,7 @@ async fn build_publish_reopen_cleanup_and_online_mutations_are_complete() {
             id
         );
 
-        assert_eq!(artifact_directories(&opts.workspace), 0);
+        assert_eq!(artifact_directories(opts.workspace().unwrap()), 0);
         assert!(dir.path().join("relocated-source/manifest.bin").exists());
         let report = index.verify(VerifyOptions::default()).await.unwrap();
         assert!(
@@ -187,7 +192,7 @@ async fn sealed_backend_damage_is_terminal_and_cannot_publish() {
             ErrorKind::Corruption
         );
         job.abort().await.unwrap();
-        assert_eq!(artifact_directories(&opts.workspace), 0);
+        assert_eq!(artifact_directories(opts.workspace().unwrap()), 0);
         runtime.shutdown().await.unwrap();
     }
 }
@@ -260,8 +265,7 @@ async fn abort_during_worker_execution_fences_writes_and_reclaims_workspace() {
     )
     .unwrap();
     let (job, _) = reservation(&runtime, &dir, 19).await;
-    let mut opts = worker_options(&dir);
-    opts.parallelism = 1;
+    let opts = worker_options(&dir).with_parallelism(1).unwrap();
     gate.arm(2);
     let worker = job.clone();
     let args = opts.clone();
@@ -275,9 +279,9 @@ async fn abort_during_worker_execution_fences_writes_and_reclaims_workspace() {
         ErrorKind::IndexNotFound | ErrorKind::IndexDropping
     ));
     let report = runtime.cleanup_bulk_builds(10, None).await.unwrap();
-    assert!(report.reclaimed <= 1);
-    assert_eq!(report.pending, 0);
-    assert_eq!(artifact_directories(&opts.workspace), 0);
+    assert!(report.reclaimed() <= 1);
+    assert_eq!(report.pending(), 0);
+    assert_eq!(artifact_directories(opts.workspace().unwrap()), 0);
     assert!(dir.path().join("source/manifest.bin").exists());
     runtime.shutdown().await.unwrap();
 }
@@ -321,8 +325,7 @@ async fn worker_claim_and_chunk_unknown_outcomes_recover() {
             let memory = MemoryBackend::with_test_config(TestConfig::default());
             let runtime = runtime(memory.clone());
             let (job, _) = reservation(&runtime, &dir, 19).await;
-            let mut opts = worker_options(&dir);
-            opts.parallelism = 1;
+            let opts = worker_options(&dir).with_parallelism(1).unwrap();
             let mut plan = vec![CommitFault::Normal; position];
             plan.push(fault);
             memory.set_fault_plan(plan).unwrap();
@@ -342,7 +345,7 @@ async fn worker_claim_and_chunk_unknown_outcomes_recover() {
                     .issues
                     .is_empty()
             );
-            assert_eq!(artifact_directories(&opts.workspace), 0);
+            assert_eq!(artifact_directories(opts.workspace().unwrap()), 0);
             runtime.shutdown().await.unwrap();
         }
     }
@@ -376,7 +379,7 @@ async fn abort_wins_against_a_prepared_publication_transaction() {
     );
     assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Aborted);
     let _ = runtime.cleanup_bulk_builds(10, None).await.unwrap();
-    assert_eq!(artifact_directories(&opts.workspace), 0);
+    assert_eq!(artifact_directories(opts.workspace().unwrap()), 0);
     runtime.shutdown().await.unwrap();
 }
 
@@ -386,9 +389,11 @@ async fn preparation_failure_is_durable_and_partial_files_are_owned_until_abort(
     let memory = MemoryBackend::new();
     let runtime = runtime(memory.clone());
     let (job, _) = reservation(&runtime, &dir, 19).await;
-    let mut opts = worker_options(&dir);
-    opts.memory_bytes = 8 * 1024; // trigger disk mode
-    opts.scratch_bytes = 100; // fail scratch quota
+    let opts = worker_options(&dir)
+        .with_memory_bytes(8 * 1024) // trigger disk mode
+        .unwrap()
+        .with_scratch_bytes(100) // fail scratch quota
+        .unwrap();
     assert_eq!(
         job.run_worker(opts.clone()).await.unwrap_err().kind(),
         ErrorKind::LimitExceeded
@@ -409,9 +414,9 @@ async fn preparation_failure_is_durable_and_partial_files_are_owned_until_abort(
         job.publish().await.unwrap_err().kind(),
         ErrorKind::LimitExceeded
     );
-    assert_eq!(artifact_directories(&opts.workspace), 1);
+    assert_eq!(artifact_directories(opts.workspace().unwrap()), 1);
     job.abort().await.unwrap();
-    assert_eq!(artifact_directories(&opts.workspace), 0);
+    assert_eq!(artifact_directories(opts.workspace().unwrap()), 0);
     assert!(dir.path().join("source/manifest.bin").exists());
     runtime.shutdown().await.unwrap();
 }
@@ -422,24 +427,25 @@ async fn cleanup_outcome_unknown_and_pagination_are_recoverable_after_drop() {
     let memory = MemoryBackend::with_test_config(TestConfig::default());
     let runtime = runtime(memory.clone());
     let (job, _) = reservation(&runtime, &dir, 19).await;
-    let mut opts = worker_options(&dir);
-    opts.memory_bytes = 8 * 1024; // trigger disk mode so owned scratch files exist before cleanup
+    let opts = worker_options(&dir)
+        .with_memory_bytes(8 * 1024) // trigger disk mode so owned scratch files exist before cleanup
+        .unwrap();
     job.run_worker(opts.clone()).await.unwrap();
     runtime.drop_index("bulk").await.unwrap();
-    assert_eq!(artifact_directories(&opts.workspace), 1);
+    assert_eq!(artifact_directories(opts.workspace().unwrap()), 1);
     memory
         .set_fault_plan(vec![CommitFault::UnknownApplied])
         .unwrap();
     let page = runtime.cleanup_bulk_builds(1, None).await.unwrap();
-    assert_eq!(page.reclaimed, 1);
-    assert_eq!(page.pending, 0);
-    assert_eq!(artifact_directories(&opts.workspace), 0);
+    assert_eq!(page.reclaimed(), 1);
+    assert_eq!(page.pending(), 0);
+    assert_eq!(artifact_directories(opts.workspace().unwrap()), 0);
     assert_eq!(
         runtime
-            .cleanup_bulk_builds(1, page.next)
+            .cleanup_bulk_builds(1, page.next())
             .await
             .unwrap()
-            .reclaimed,
+            .reclaimed(),
         0
     );
     runtime.shutdown().await.unwrap();
@@ -486,8 +492,7 @@ async fn single_worker_takeover_fences_stale_writer_lanes() {
     )
     .unwrap();
     let (job, _) = reservation(&runtime, &dir, 19).await;
-    let mut opts = worker_options(&dir);
-    opts.parallelism = 1;
+    let opts = worker_options(&dir).with_parallelism(1).unwrap();
     gate.arm(2);
     let old = job.clone();
     let old_options = opts.clone();
@@ -524,8 +529,7 @@ async fn premature_publish_does_not_fail_an_in_progress_load() {
             job.publish().await.unwrap_err().kind(),
             ErrorKind::BulkBuildBusy
         );
-        let mut opts = worker_options(&dir);
-        opts.parallelism = 1;
+        let opts = worker_options(&dir).with_parallelism(1).unwrap();
         gate.arm(commit);
         let worker = job.clone();
         let pending = tokio::spawn(async move { worker.run_worker(opts).await });
@@ -567,8 +571,7 @@ async fn complete_resumes_after_concurrent_publication_and_reclaimed_paths() {
     )
     .unwrap();
     let (job, _) = reservation(&runtime, &dir, 73).await;
-    let mut options = worker_options(&dir);
-    options.parallelism = 1;
+    let options = worker_options(&dir).with_parallelism(1).unwrap();
     gate.arm(1);
     let worker = job.clone();
     let first_options = options.clone();
@@ -579,7 +582,7 @@ async fn complete_resumes_after_concurrent_publication_and_reclaimed_paths() {
     let second = pending.await.unwrap().unwrap();
     assert_eq!(first.logical_index_id(), second.logical_index_id());
     fs::remove_dir_all(dir.path().join("source")).unwrap();
-    fs::remove_dir_all(&options.workspace).unwrap();
+    fs::remove_dir_all(options.workspace().unwrap()).unwrap();
     let recovered = job.complete(options).await.unwrap();
     assert_eq!(recovered.logical_index_id(), first.logical_index_id());
     let report = recovered.verify(VerifyOptions::default()).await.unwrap();
@@ -621,7 +624,7 @@ async fn completed_validation_publishes_without_workspace_files() {
         job.status().await.unwrap(),
         BulkBuildStatus::Validating { .. }
     ));
-    for entry in fs::read_dir(&options.workspace).unwrap() {
+    for entry in fs::read_dir(options.workspace().unwrap()).unwrap() {
         let entry = entry.unwrap();
         if entry.file_type().unwrap().is_dir() {
             fs::remove_dir_all(entry.path()).unwrap();
@@ -658,21 +661,28 @@ async fn collaborative_workers_execute_disjoint_units_and_reclaim_crashed_leases
         .start_bulk_build(
             "collab",
             &input,
-            ktann::api::BulkBuildOptions {
-                refinement_rounds: Some(1),
-                ..construction_options()
-            },
+            construction_options()
+                .with_refinement_rounds(Some(1))
+                .unwrap(),
         )
         .await
         .unwrap();
     let job2 = rt2.open_bulk_build("collab").await.unwrap();
     let job3 = rt3.open_bulk_build("collab").await.unwrap();
 
-    let mut opts = worker_options(&dir);
-    opts.distributed_workers = 3;
-    opts.parallelism = 2;
-    opts.unit_lease = Duration::from_millis(80);
-    opts.load = BulkLoadOptions::default();
+    let default_worker = BulkWorkerOptions::new();
+    let opts = worker_options(&dir)
+        .with_distributed_workers(3)
+        .unwrap()
+        .with_parallelism(2)
+        .unwrap()
+        .with_unit_lease(Duration::from_millis(80))
+        .unwrap()
+        .with_txn_limits(
+            default_worker.max_txn_mutations(),
+            default_worker.max_txn_bytes(),
+        )
+        .unwrap();
 
     // Start worker 1, cancel it mid-flight to leave leased units, and let workers 2 & 3 finish!
     let cancel = CancellationToken::new();
@@ -720,19 +730,19 @@ async fn unkeyed_build_reports_real_stage_metrics_and_reuses_published_index() {
         .complete_with_report(opts.clone(), Default::default())
         .await
         .unwrap();
-    assert!(!report.ingest.is_zero() && !report.construct.is_zero());
-    assert!(!report.emit.is_zero() && !report.publish.is_zero());
-    assert!(report.in_memory_mode);
-    assert_eq!(report.scratch_written_bytes, 0);
-    assert_eq!(report.records, 73);
-    assert_eq!(report.trees, 1);
-    assert_eq!(report.rotation_seed, *job.index_manifest().rotation_seed());
+    assert!(!report.ingest().is_zero() && !report.construct().is_zero());
+    assert!(!report.emit().is_zero() && !report.publish().is_zero());
+    assert!(report.in_memory_mode());
+    assert_eq!(report.scratch_written_bytes(), 0);
+    assert_eq!(report.records(), 73);
+    assert_eq!(report.trees(), 1);
+    assert_eq!(report.rotation_seed(), job.index_manifest().rotation_seed());
 
     let (_, reused) = job
         .complete_with_report(opts, Default::default())
         .await
         .unwrap();
-    assert!(reused.ingest.is_zero() && reused.construct.is_zero() && reused.emit.is_zero());
+    assert!(reused.ingest().is_zero() && reused.construct().is_zero() && reused.emit().is_zero());
 
     let verified = index.verify(VerifyOptions::default()).await.unwrap();
     assert!(verified.complete && verified.issues.is_empty());
@@ -768,19 +778,23 @@ async fn collaborative_halo_early_convergence_and_corrupt_leafkeys_fail_closed()
         .start_bulk_build(
             "halo-conv",
             &input,
-            BulkBuildOptions {
-                sample_items: 16,
-                refinement_rounds: Some(4),
-            },
+            BulkBuildOptions::new()
+                .with_sample_items(16)
+                .unwrap()
+                .with_refinement_rounds(Some(4))
+                .unwrap(),
         )
         .await
         .unwrap();
     let job2 = rt2.open_bulk_build("halo-conv").await.unwrap();
 
-    let mut opts = worker_options(&dir);
-    opts.distributed_workers = 2;
-    opts.parallelism = 2;
-    opts.memory_bytes = 128 * 1024; // Force multi-shard heavy tree + disk halo refinement
+    let opts = worker_options(&dir)
+        .with_distributed_workers(2)
+        .unwrap()
+        .with_parallelism(2)
+        .unwrap()
+        .with_memory_bytes(128 * 1024) // Force multi-shard heavy tree + disk halo refinement
+        .unwrap();
 
     let (r1, r2) = tokio::join!(job1.complete(opts.clone()), job2.complete(opts.clone()));
     let idx = r1.unwrap();
@@ -796,12 +810,14 @@ async fn collaborative_halo_early_convergence_and_corrupt_leafkeys_fail_closed()
         .start_bulk_build("bad-plan", &input, construction_options())
         .await
         .unwrap();
-    let mut bad_opts = worker_options(&dir_bad);
-    bad_opts.distributed_workers = 2;
-    bad_opts.memory_bytes = 16 * 1024;
+    let bad_opts = worker_options(&dir_bad)
+        .with_distributed_workers(2)
+        .unwrap()
+        .with_memory_bytes(16 * 1024)
+        .unwrap();
     job_bad.run_worker(bad_opts.clone()).await.unwrap();
 
-    for entry in fs::read_dir(&bad_opts.workspace).unwrap() {
+    for entry in fs::read_dir(bad_opts.workspace().unwrap()).unwrap() {
         let entry = entry.unwrap();
         if entry.file_type().unwrap().is_dir() {
             let mut corrupt_body = Vec::new();
@@ -847,11 +863,12 @@ async fn cleanup_recovers_from_retryable_abort_after_workspace_removal() {
     let memory = MemoryBackend::with_test_config(TestConfig::default());
     let runtime = runtime(memory.clone());
     let (job, _) = reservation(&runtime, &dir, 23).await;
-    let mut opts = worker_options(&dir);
-    opts.memory_bytes = 8 * 1024; // trigger disk mode so workspace scratch files exist
+    let opts = worker_options(&dir)
+        .with_memory_bytes(8 * 1024) // trigger disk mode so workspace scratch files exist
+        .unwrap();
     job.run_worker(opts.clone()).await.unwrap();
     runtime.drop_index("bulk").await.unwrap();
-    assert_eq!(artifact_directories(&opts.workspace), 1);
+    assert_eq!(artifact_directories(opts.workspace().unwrap()), 1);
 
     // Inject a RetryableAbort on the BuildWorkspace delete transaction after filesystem
     // removal has already run outside the transaction; cleanup must retry cleanly.
@@ -859,7 +876,7 @@ async fn cleanup_recovers_from_retryable_abort_after_workspace_removal() {
         .set_fault_plan(vec![CommitFault::Abort, CommitFault::Normal])
         .unwrap();
     job.cleanup().await.unwrap();
-    assert_eq!(artifact_directories(&opts.workspace), 0);
+    assert_eq!(artifact_directories(opts.workspace().unwrap()), 0);
     runtime.shutdown().await.unwrap();
 }
 
@@ -871,14 +888,14 @@ async fn status_during_loading_is_bounded_without_scanning_build_units() {
     let (job, _) = reservation(&runtime, &dir, 17).await;
     let id = job.logical_index_id();
     job.run_worker(worker_options(&dir)).await.unwrap();
-    let expected_total = match job.status().await.unwrap() {
-        BulkBuildStatus::Loaded { entries } => entries,
-        other => panic!("expected Loaded, got {other:?}"),
-    };
+    assert!(matches!(
+        job.status().await.unwrap(),
+        BulkBuildStatus::Loaded { .. }
+    ));
 
-    // Rewrite the persisted BuildState to `Loading` with `loaded_entries = 0` and
-    // plant corrupt bytes under `STAGE_EMIT_LEAVES` (`stage = 32`): `job.status()` must
-    // read `BuildState` in O(1) without scanning `BuildUnit` ranges.
+    // Rewrite the persisted BuildState to `Loading` and plant corrupt bytes under
+    // `STAGE_EMIT_LEAVES` (`stage = 32`): `job.status()` must read `BuildState` in O(1)
+    // without scanning `BuildUnit` ranges.
     let state_key = Bytes::from(keys::build_state_key(id));
     let unit_key = Bytes::from(keys::build_unit_key(id, 32, 0));
     let mut rtxn = memory.begin_read().await.unwrap();
@@ -887,10 +904,8 @@ async fn status_during_loading_is_bounded_without_scanning_build_units() {
     // Descriptor prefix length: 1 (tag) + 4 + source.len() + 4 + 90 (input) + 8 + 1.
     let source_len = u32::from_be_bytes(raw[1..5].try_into().unwrap()) as usize;
     let phase_offset = 1 + 4 + source_len + 4 + 90 + 8 + 1;
-    // Mutable suffix: [phase: 1][epoch: 8][writer_token: 32][failure: 1][total_records: 8][loaded_entries: 8].
+    // Mutable suffix begins with `[phase: 1]`.
     raw[phase_offset] = 1; // Loading
-    let loaded_offset = phase_offset + 1 + 8 + 32 + 1 + 8;
-    raw[loaded_offset..loaded_offset + 8].copy_from_slice(&0_u64.to_be_bytes());
     let mut txn = memory.begin_write().await.unwrap();
     txn.put(state_key, Bytes::from(raw)).await.unwrap();
     txn.put(
@@ -901,13 +916,7 @@ async fn status_during_loading_is_bounded_without_scanning_build_units() {
     .unwrap();
     txn.commit().await.unwrap();
 
-    assert_eq!(
-        job.status().await.unwrap(),
-        BulkBuildStatus::Loading {
-            loaded_entries: 0,
-            total_entries: expected_total,
-        }
-    );
+    assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Loading);
 
     // Clean up the synthetic corrupt unit key before aborting via range scan.
     let mut txn = memory.begin_write().await.unwrap();
@@ -936,13 +945,12 @@ async fn collaborative_publish_before_cleanup_verifies_cleanly_on_non_clear_rang
         .start_bulk_build("collab-verify", &input, construction_options())
         .await
         .unwrap();
-    let mut opts = worker_options(&dir);
-    opts.distributed_workers = 2;
-    let lock_path = opts.workspace.join(".ktann-build-lock");
+    let opts = worker_options(&dir).with_distributed_workers(2).unwrap();
+    let lock_path = opts.workspace().unwrap().join(".ktann-build-lock");
     job.run_worker(opts).await.unwrap();
 
     // Hold a shared workspace lock during `publish()` so post-activation `cleanup()`
-    // returns `BulkBuildBusy` and is swallowed, leaving collaborative `0x07` units in place.
+    // returns `BulkBuildBusy` and is swallowed, leaving collaborative `0x06` units in place.
     let shared_lock = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -978,7 +986,7 @@ async fn collaborative_publish_before_cleanup_verifies_cleanly_on_non_clear_rang
         .unwrap();
     assert!(
         !pre_cleanup_units.items().is_empty(),
-        "non-clear_range collaborative publish should leave 0x07 units until cleanup"
+        "non-clear_range collaborative publish should leave 0x06 units until cleanup"
     );
     drop(raw_rtxn);
 
