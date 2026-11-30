@@ -189,17 +189,19 @@ common Backend API does not invent a long-lived snapshot facility.
 ### 6.7 Bulk Build
 
 [Bulk Build](bulk-build.md) constructs a new Logical Index from an immutable
-segmented Input Snapshot. Reservation hides it in Building state. Caller-driven
-single-worker or multi-worker completion (`open_bulk_build` + `complete`)
-partitions work into deterministic Coarse Shards and Record-ID buckets, performs
-optional halo-bounded refinement without whole-tree residency, emits canonical
-serving KV records directly across fenced writer lanes, and validates frozen
-backend bytes plus 512-bit homomorphic multiset digests (`LtHash`) before
-atomically publishing the original identity as Active and reclaiming build
-metadata. Ample-memory single-worker builds execute with zero workspace
-filesystem I/O or `BuildWorkspace` KV writes; constrained-memory and
-multi-worker builds coordinate resumable `BuildUnit`s with renewable KV leases.
-It does not replace an existing Active index.
+segmented Input Snapshot. Reservation hides it in Building state with a unified
+`BuildState` (`0x05`). Caller-driven single-worker or multi-worker completion
+(`open_bulk_build` + `complete`) partitions work into deterministic Coarse
+Shards and Record-ID buckets, performs optional halo-bounded refinement without
+whole-tree residency, emits canonical serving KV records directly across fenced
+writer lanes, and validates frozen backend bytes plus 512-bit homomorphic
+multiset digests (`LtHash`) before atomically publishing the original identity
+as Active and reclaiming build metadata. Ample-memory single-worker builds
+(including the default `workspace = None` zero-disk mode) execute with zero
+workspace filesystem I/O or `BuildWorkspace` KV writes; constrained-memory and
+multi-worker builds coordinate through `BuildState` (`0x05`), compact tagged
+`BuildUnit` (`0x06`) renewable KV leases, and a minimal `BuildWorkspace`
+disk-scratch ledger. It does not replace an existing Active index.
 
 ## 7. Performance and operational constraints
 

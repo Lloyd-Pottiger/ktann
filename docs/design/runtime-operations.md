@@ -131,8 +131,14 @@ Apply uses ordinary bounded write attempts; cancellation or an unknown commit
 outcome can leave a valid, partially refined index.
 
 Bulk Build creates a new hidden index and publishes it only after exact
-validation. Its [dedicated contract](bulk-build.md) owns single-worker and
-collaborative completion, worker admission, cancellation, recovery, and cleanup.
+validation. It shares the runtime's unified `controlled_compute` /
+`drop_guarded_options` blocking-CPU boundary (retaining typed `CpuAdmission<B>`
+until blocking tasks exit even if the awaiting future drops), the shared
+`prepare_range_clear_step` helper used by index drop (with `LimitExceeded`
+page splitting), and a single authoritative `(IndexManifest, BuildState)`
+fencing layer (`check_in_flight_fence` / `check_txn_fence` / `open_fenced_read`).
+Its [dedicated contract](bulk-build.md) owns single-worker and collaborative
+completion, worker admission, cancellation, recovery, and cleanup.
 
 ## 5. Metrics, tracing, and privacy
 
@@ -167,6 +173,9 @@ deadline, and cancellation bounds:
 - Leaf Entry field/code agreement with the Vector Record;
 - conservative synopsis contents recomputed from leaf entries;
 - allocator high-water marks and ownership ranges;
+- absence of leftover `BuildState` (`0x05`) keys on an Active index (while
+  tolerating deferred transient `BuildUnit` `0x06` keys until `cleanup()`
+  completes);
 - for graph-enabled indexes, every nonempty internal partition's complete graph and
   every non-root centroid's agreement with its incoming Child Entry.
 

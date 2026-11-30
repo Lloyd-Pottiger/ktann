@@ -7,8 +7,8 @@ collaboration uses caller-driven `Runtime::open_bulk_build` +
 `BulkBuildJob::complete` (or `complete_with_control` / `complete_with_report`)
 coordinated through renewable `BuildUnit` leases
 ([ADR 0030](0030-sharded-collaborative-bulk-build.md)), and shared-filesystem
-cleanup verifies that no `BuildUnit` in `[0x07..0x08)` holds an unexpired lease
-before removing `{workspace}/{token}`.
+cleanup verifies that no `BuildUnit` in `[0x06..0x07)` holds an unexpired lease
+before removing `{root}/{token}`.
 
 ## Context
 

@@ -90,31 +90,58 @@ on one large build (`10M–10B` vectors).
   `BuildSchedule`, `BuildScheduleSlot`, and `BulkSchedulerOptions` (superseding
   [ADR 0028](0028-automatic-bulk-scheduling.md)). Multi-worker collaboration uses
   `Runtime::open_bulk_build` + `BulkBuildJob::complete` over a shared workspace
-  coordinated by `BuildUnit` leases, and `cleanup()` checks `[0x07..0x08)` for
-  unexpired `BuildUnit` leases before deleting `{workspace}/{token}`.
-- **True zero-disk `in_memory_mode` and `BuildProgress` fencing**: Resident
-  single-worker builds skip workspace canonicalization, `.ktann-build-lock`,
-  directory creation/`fsync`, and `BuildWorkspace` KV writes. `writer_token` and
-  terminal `failure` moved from `BuildWorkspace` to `BuildProgress` (enforcing
-  `(phase == Validating) == (writer_token == [0; 32])`), and `BuildWorkspace`
-  dropped adapter hard-limit snapshots to store only disk options and token.
-- **Implicitly unclaimed `BuildUnit`s and lock-free chunk fanout**: Removed
-  eager per-stage `BuildUnit` pre-materialization; absent `BuildUnit` keys are
-  implicitly unclaimed. Chunk commits read-protect `BuildProgress.writer_token`
-  and the active `BuildUnit` key under a unit read lock without rewriting
-  `BuildUnit` on every chunk.
-- **Pipeline and digest streamlining**: Removed the unused location-emission
-  stage (`STAGE_EMIT_LOCS`), the redundant per-record `LtHash` ID-set digest
-  (global ID uniqueness is enforced directly by sorted `STAGE_DEDUP` plus record
-  counts and `RecordLocation == LeafEntry` membership digests), and the distinct
-  `refinement_rounds = Some(0)` refresh branch (`Some(0)` now skips refinement
-  identically to `None`).
+  coordinated by `BuildUnit` leases, and `cleanup()` runs a read-only ownership
+  pre-check (including verifying no unexpired `BuildUnit` lease in `[0x06..0x07)`
+  for collaborative builds) before deleting `{root}/{token}` and removing
+  `BuildWorkspace` in a single write transaction.
+- **KV metadata consolidation (`BuildState` `0x05`, compact tagged `BuildUnit`
+  `0x06`, minimal `BuildWorkspace`)**: Collapsed `BuildDescriptor` and
+  `BuildProgress` into unified `LogicalKey::BuildState` (`0x05`, value `0x0d`,
+  enforcing `epoch == 0` vs `epoch >= 1` and
+  `(phase == Validating) == (writer_token == [0; 32])`). Shifted
+  `LogicalKey::BuildUnit` to `0x06` (value `0x10`) as a compact fail-closed
+  tagged enum (`Leased` ~50 B / `Complete` ~266 B); absent keys remain
+  implicitly unclaimed. Slimmed `BuildWorkspace` (`[0x00, 0x02] || id`, value
+  `0x0f`) to the minimal disk-scratch ledger `{ root, token, collaborative }`,
+  written only when disk scratch is created (resident single-worker builds skip
+  workspace canonicalization, `.ktann-build-lock`, directory creation/`fsync`,
+  and `BuildWorkspace` KV writes). Removed local `memory_bytes` and tuning
+  equality gates on `BuildWorkspace` by binding `max_halo_leaves` alongside
+  `target_shard_rows` inside `plan.bin` (`KTANNPL2`).
+- **Public builder API, `Option<PathBuf>` workspace, and progress cleanup**:
+  Aligned `BulkBuildOptions`, `BulkWorkerOptions`, `BulkBuildStatus`,
+  `BulkCleanupPage`, and `BulkBuildReport` with `docs/design/api.md`
+  (`#[non_exhaustive]`, private fields, validated `with_*` builders, and
+  getters). Removed `BulkLoadOptions` (folded onto
+  `BulkWorkerOptions::with_txn_limits`), changed `BulkWorkerOptions.workspace`
+  to `Option<PathBuf>` (`None` = zero-disk resident-only), and removed
+  fabricated entry estimates and per-unit loading-progress hot-key writes
+  (`BulkBuildStatus::Loading` is a unit variant; `BuildState` transitions
+  `Preparing -> Loading` once on emit entry).
+- **Pipeline, refinement, codec, and runtime consolidation**:
+  - Removed the unused location-emission stage, the redundant per-record ID-set
+    `LtHash` digest, the distinct `refinement_rounds = Some(0)` branch, and
+    redundant `leafkeys.bin` persistence (deriving deterministic `LeafPlan`
+    directly in memory from `centers-*`).
+  - Unified light-shard refinement (`refine_single_light_shard`) and heavy-tree
+    proposal arbitration (`arbitrate_tree_proposals`) onto `src/refinement.rs`,
+    streamed internal-graph encoding directly to `(Bytes, Bytes)`, unified
+    scratch codecs (`ScratchWriter`/`ScratchCursor`), and replaced hardcoded
+    wire offsets with fail-closed `LeafEntry`/`ChildEntry`/`PartitionCentroid`
+    slice accessors.
+  - Decomposed `run_pipeline` into `PipelineContext` per-stage methods, cleanly
+    separated resident `Memory` mode (`Arc<ShardState>` / per-slot arrays without
+    disk-spill emulation) from `Disk` mode, replaced error-swallowing
+    peer-reclaim races with deterministic single-owner barrier-gated scratch
+    reclamation, and consolidated `controlled_compute`, shared range-clear
+    (`prepare_range_clear_step`), single authoritative fencing
+    (`check_in_flight_fence`/`check_txn_fence`/`open_fenced_read`), and
+    single-snapshot `complete` dispatch.
 - **Activation reclamation and public job surface**: `activate()` atomically
-  deletes `BuildDescriptor` (`0x05`) and `BuildProgress` (`0x06`) with the
-  `Building -> Active` Manifest put and reclaims `BuildUnit` (`0x07`) keys inline
-  via `clear_range` (or exact-budget point deletes for single-worker
-  non-`clear_range` builds), deferring remaining `0x07` cleanup to `cleanup()`
-  only on `LimitExceeded` or multi-worker builds. `open_bulk_build` rejects
-  `Active` indexes (`InvalidArgument`), and low-level phase hooks
-  (`run_worker*`, `publish*`, `index_manifest`, `descriptor`) are gated to
-  tests/`test-support`.
+  deletes `BuildState` (`0x05`) with the `Building -> Active` Manifest put and
+  reclaims `BuildUnit` (`0x06`) keys inline via `clear_range` (or exact-budget
+  point deletes for single-worker non-`clear_range` builds), deferring remaining
+  `0x06` cleanup to `cleanup()` only on `LimitExceeded` or multi-worker builds.
+  `open_bulk_build` rejects `Active` indexes (`InvalidArgument`), and low-level
+  phase hooks (`run_worker*`, `publish*`, `index_manifest`, `descriptor`) are
+  gated to tests/`test-support`.

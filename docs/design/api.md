@@ -163,11 +163,12 @@ pub enum Predicate {
 `FieldSchema` has private fields and constructor/builders:
 `new(name, data_type)`, `nullable()`, and `with_synopsis(config)`. Its default is
 non-null `MinMax`. Every field, including every Tree Key field, maintains its
-configured leaf synopsis. Core index and runtime configuration structs use private fields,
-`#[non_exhaustive]`, `Default` where meaningful, and consuming builders; Bulk
-Build option and report structs (`BulkBuildOptions`, `BulkLoadOptions`,
-`BulkWorkerOptions`, `BulkCleanupPage`, `BulkBuildReport`) expose public fields
-directly. Public configuration types do not expose serde.
+configured leaf synopsis. Configuration, option, status, and report structs
+across the public API — including Bulk Build types (`BulkBuildOptions`,
+`BulkWorkerOptions`, `BulkBuildStatus`, `BulkCleanupPage`, `BulkBuildReport`) —
+use private fields, `#[non_exhaustive]`, `Default` where meaningful, validated
+consuming `with_*` builders, and read-only getters. Public configuration types
+do not expose serde.
 
 Field names are nonempty, at most 255 UTF-8 bytes, unique by case-sensitive
 bytes, and unnormalized. Strings are at most 1 KiB and compare by raw UTF-8
@@ -328,14 +329,23 @@ there is no session completion or whole-load atomicity contract.
 ### 7.2 Bulk Build
 
 `Runtime::start_bulk_build` reserves a hidden Building index from an immutable
-Input Snapshot; `open_bulk_build` recovers an in-flight `Building` index's
-identity-bound `BulkBuildJob` (rejecting already-`Active` indexes with
+Input Snapshot using `BulkBuildOptions::new()` (`with_sample_items`,
+`with_refinement_rounds`); `open_bulk_build` recovers an in-flight `Building`
+index's identity-bound `BulkBuildJob` (rejecting already-`Active` indexes with
 `InvalidArgument`). Call `job.complete` (or `complete_with_control` /
-`complete_with_report`) to execute construction, loading, validation,
-publication, and cleanup; multiple processes collaborate on one build by opening
-the same job and calling `complete` with `distributed_workers > 1` over a shared
-workspace. Publication returns an ordinary Active `Index`; incomplete builds are
-not available to serving operations.
+`complete_with_report`) with `BulkWorkerOptions::new()` to execute construction,
+loading, validation, publication, and cleanup. `BulkWorkerOptions::workspace()`
+is `Option<&Path>` and defaults to `None` (resident-only zero-disk execution,
+failing with `LimitExceeded` if spill is required or `InvalidArgument` if
+`distributed_workers > 1`); `with_workspace(dir)` enables disk spill and
+multi-worker collaboration, and `with_txn_limits(max_mutations, max_bytes)`
+bounds per-transaction write size. Multiple processes collaborate on one build
+by opening the same job and calling `complete` with `distributed_workers > 1`
+over a shared workspace. `job.status()` reports `BulkBuildStatus` (where
+`Loading` is a unit variant without fabricated entry estimates, while `Loaded`
+and `Validating` report exact sealed/verified serving entry counts). Publication
+returns an ordinary Active `Index`; incomplete builds are not available to
+serving operations.
 
 The [Bulk Build contract](bulk-build.md) defines segmented input capture,
 collaborative worker options, status, recovery, cancellation, and cleanup.
