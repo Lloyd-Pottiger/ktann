@@ -627,27 +627,6 @@ impl ShardPlan {
     }
 }
 
-fn score_batch_4(kernel: &VectorKernel, vector: &[f32], batch: &[&[f32]]) -> [f64; 4] {
-    match *batch {
-        [a, b, c, d] => kernel.routing_distances_validated([a, b, c, d], vector),
-        [a, b, c] => {
-            let d = kernel.routing_distances_validated([a, b, c], vector);
-            [d[0], d[1], d[2], f64::INFINITY]
-        }
-        [a, b] => {
-            let d = kernel.routing_distances_validated([a, b], vector);
-            [d[0], d[1], f64::INFINITY, f64::INFINITY]
-        }
-        [a] => [
-            kernel.routing_distances_validated([vector], a)[0],
-            f64::INFINITY,
-            f64::INFINITY,
-            f64::INFINITY,
-        ],
-        _ => [f64::INFINITY; 4],
-    }
-}
-
 fn nearest_by(
     kernel: &VectorKernel,
     vector: &[f32],
@@ -658,20 +637,13 @@ fn nearest_by(
     let idx_at = |pos: usize| indices.map_or(pos, |ix| ix[pos] as usize);
     let mut best = idx_at(0);
     let mut best_dist = f64::INFINITY;
-    for chunk_start in (0..len).step_by(4) {
-        let chunk_len = (len - chunk_start).min(4);
-        let mut refs: [&[f32]; 4] = [&[]; 4];
-        for (lane, dst) in refs.iter_mut().take(chunk_len).enumerate() {
-            *dst = &centers[idx_at(chunk_start + lane)];
-        }
-        let dists = score_batch_4(kernel, vector, &refs[..chunk_len]);
-        for (lane, candidate) in dists.into_iter().take(chunk_len).enumerate() {
-            let idx = idx_at(chunk_start + lane);
-            let ord = candidate.total_cmp(&best_dist);
-            if ord.is_lt() || (ord.is_eq() && idx < best) {
-                best = idx;
-                best_dist = candidate;
-            }
+    for pos in 0..len {
+        let idx = idx_at(pos);
+        let candidate = kernel.routing_distances_validated([&centers[idx]], vector)[0];
+        let ord = candidate.total_cmp(&best_dist);
+        if ord.is_lt() || (ord.is_eq() && idx < best) {
+            best = idx;
+            best_dist = candidate;
         }
     }
     best

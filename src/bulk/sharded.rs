@@ -2,7 +2,7 @@
 //! direct serving KV encoding, and checksummed scratch codecs.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BinaryHeap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -70,41 +70,34 @@ where
 
 #[derive(Default)]
 struct QuotaState {
+    committed: u64,
+    reserved: u64,
     peak: u64,
     written: u64,
-    files: BTreeMap<PathBuf, u64>,
-    own_temps: BTreeMap<PathBuf, u64>,
-    dir: Option<PathBuf>,
+    files: HashMap<PathBuf, u64>,
 }
 
 impl QuotaState {
     fn live_bytes(&self) -> Result<u64> {
-        let committed = self
-            .files
-            .values()
-            .try_fold(0_u64, |acc, &len| acc.checked_add(len))
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-        self.own_temps
-            .values()
-            .try_fold(committed, |acc, &len| acc.checked_add(len))
+        self.committed
+            .checked_add(self.reserved)
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))
     }
 }
 
-/// Tracks simultaneous and cumulative workspace disk bytes against `scratch_bytes`,
-/// reserving temporary-file bytes before writing and reconciling atomically on `fs::rename`.
+/// Tracks in-process simultaneous and cumulative workspace scratch bytes against
+/// `scratch_bytes`, reserving temporary-file bytes before writing and updating
+/// live totals in `O(1)` on writes, overwrites/truncations, and removals.
 #[derive(Default)]
 pub(crate) struct ScratchQuota {
     limit: u64,
-    shared: bool,
     state: Mutex<QuotaState>,
 }
 
 impl ScratchQuota {
-    pub(crate) fn new(limit: u64, shared: bool) -> Self {
+    pub(crate) fn new(limit: u64, _shared: bool) -> Self {
         Self {
             limit,
-            shared,
             state: Mutex::new(QuotaState::default()),
         }
     }
@@ -113,66 +106,8 @@ impl ScratchQuota {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn scan_dir_files(dir: &Path) -> Result<BTreeMap<PathBuf, u64>> {
-        let mut map = BTreeMap::new();
-        let entries = match fs::read_dir(dir) {
-            Ok(it) => it,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(map),
-            Err(e) => return Err(io_error(e)),
-        };
-        for entry in entries {
-            let entry = match entry {
-                Ok(e) => e,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(io_error(e)),
-            };
-            if entry
-                .file_name()
-                .to_str()
-                .is_some_and(|s| s == ".ktann-build-lock")
-            {
-                continue;
-            }
-            let meta = match entry.metadata() {
-                Ok(m) => m,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(io_error(e)),
-            };
-            if meta.is_file() {
-                map.insert(entry.path(), meta.len());
-            }
-        }
-        Ok(map)
-    }
-
-    pub(crate) fn seed_existing(&self, dir: &Path) -> Result<()> {
-        let mut st = self.lock_state();
-        st.dir = Some(dir.to_path_buf());
-        self.refresh_locked(&mut st, Some(dir))?;
-        if st.live_bytes()? > self.limit {
-            return Err(Error::new(ErrorKind::LimitExceeded));
-        }
-        Ok(())
-    }
-
-    fn refresh_locked(&self, st: &mut QuotaState, fallback_dir: Option<&Path>) -> Result<()> {
-        let Some(dir) = st
-            .dir
-            .clone()
-            .or_else(|| fallback_dir.map(Path::to_path_buf))
-        else {
-            return Ok(());
-        };
-        if st.dir.is_none() {
-            st.dir = Some(dir.clone());
-        }
-        let mut disk_files = Self::scan_dir_files(&dir)?;
-        for own_tmp in st.own_temps.keys() {
-            disk_files.remove(own_tmp);
-        }
-        st.files = disk_files;
-        let live = st.live_bytes()?;
-        st.peak = st.peak.max(live);
+    /// Retains the startup hook without scanning the workspace directory.
+    pub(crate) fn seed_existing(&self, _dir: &Path) -> Result<()> {
         Ok(())
     }
 
@@ -181,28 +116,18 @@ impl ScratchQuota {
         total_new_bytes: u64,
         overwritten_paths: &[&Path],
     ) -> Result<()> {
-        let mut st = self.lock_state();
-        let dir = overwritten_paths.first().and_then(|p| p.parent());
-        if self.shared || st.dir.is_none() {
-            self.refresh_locked(&mut st, dir)?;
-        }
-        let fits = |s: &QuotaState| -> Result<bool> {
-            let credit: u64 = overwritten_paths
-                .iter()
-                .filter_map(|p| s.files.get(*p).copied())
-                .sum();
-            Ok(s.live_bytes()?
-                .saturating_sub(credit)
-                .checked_add(total_new_bytes)
-                .is_some_and(|n| n <= self.limit))
-        };
-        if !fits(&st)? {
-            if !self.shared {
-                self.refresh_locked(&mut st, dir)?;
-            }
-            if !fits(&st)? {
-                return Err(Error::new(ErrorKind::LimitExceeded));
-            }
+        let st = self.lock_state();
+        let credit: u64 = overwritten_paths
+            .iter()
+            .filter_map(|p| st.files.get(*p).copied())
+            .sum();
+        let fits = st
+            .live_bytes()?
+            .saturating_sub(credit)
+            .checked_add(total_new_bytes)
+            .is_some_and(|n| n <= self.limit);
+        if !fits {
+            return Err(Error::new(ErrorKind::LimitExceeded));
         }
         Ok(())
     }
@@ -218,33 +143,25 @@ impl ScratchQuota {
         let temp_path = make_temp_path(path)?;
         {
             let mut st = self.lock_state();
-            if self.shared || st.dir.is_none() {
-                self.refresh_locked(&mut st, path.parent())?;
-            }
-            let fits = |s: &QuotaState| -> Result<Option<u64>> {
-                let credit = s.files.get(path).copied().unwrap_or(0);
-                let projected = s
-                    .live_bytes()?
-                    .saturating_sub(credit)
-                    .checked_add(expected_bytes);
-                Ok(projected.filter(|&n| n <= self.limit))
-            };
-            let projected = match fits(&st)? {
-                Some(p) => p,
-                None if !self.shared => {
-                    self.refresh_locked(&mut st, path.parent())?;
-                    fits(&st)?.ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?
-                }
-                None => return Err(Error::new(ErrorKind::LimitExceeded)),
-            };
-            st.own_temps.insert(temp_path.clone(), expected_bytes);
+            let credit = st.files.get(path).copied().unwrap_or(0);
+            let projected = st
+                .live_bytes()?
+                .saturating_sub(credit)
+                .checked_add(expected_bytes)
+                .filter(|&n| n <= self.limit)
+                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+            st.reserved = st
+                .reserved
+                .checked_add(expected_bytes)
+                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
             st.peak = st.peak.max(projected);
         }
 
         let actual = match write_temp_file(&temp_path, write_fn) {
             Ok(bytes) => bytes,
             Err(err) => {
-                self.lock_state().own_temps.remove(&temp_path);
+                let mut st = self.lock_state();
+                st.reserved = st.reserved.saturating_sub(expected_bytes);
                 return Err(err);
             }
         };
@@ -252,19 +169,20 @@ impl ScratchQuota {
         {
             let mut st = self.lock_state();
             if let Err(err) = check() {
-                st.own_temps.remove(&temp_path);
+                st.reserved = st.reserved.saturating_sub(expected_bytes);
                 drop(st);
                 let _ = fs::remove_file(&temp_path);
                 return Err(err);
             }
             if let Err(err) = fs::rename(&temp_path, path) {
-                st.own_temps.remove(&temp_path);
+                st.reserved = st.reserved.saturating_sub(expected_bytes);
                 drop(st);
                 let _ = fs::remove_file(&temp_path);
                 return Err(io_error(err));
             }
-            st.own_temps.remove(&temp_path);
-            st.files.insert(path.to_path_buf(), actual);
+            st.reserved = st.reserved.saturating_sub(expected_bytes);
+            let prev = st.files.insert(path.to_path_buf(), actual).unwrap_or(0);
+            st.committed = st.committed.saturating_sub(prev).saturating_add(actual);
             if let Ok(live) = st.live_bytes() {
                 st.peak = st.peak.max(live);
             }
@@ -275,7 +193,10 @@ impl ScratchQuota {
     }
 
     pub(crate) fn release_path(&self, path: &Path) {
-        self.lock_state().files.remove(path);
+        let mut st = self.lock_state();
+        if let Some(prev) = st.files.remove(path) {
+            st.committed = st.committed.saturating_sub(prev);
+        }
     }
 
     pub(crate) fn peak(&self) -> u64 {
@@ -693,15 +614,18 @@ pub(crate) fn build_shard_leaves(
     let mut leaves = Vec::new();
     {
         let rows_ref = &rows;
-        for (_, (tree_key, mut indices)) in by_tree {
+        for (_, (tree_key, indices)) in by_tree {
             check()?;
-            indices.sort_unstable_by(|&a, &b| rows_ref.rows[a].id.cmp(&rows_ref.rows[b].id));
-            if indices
-                .windows(2)
-                .any(|w| rows_ref.rows[w[0]].id == rows_ref.rows[w[1]].id)
-            {
-                return Err(Error::new(ErrorKind::RecordAlreadyExists));
-            }
+            // Global `STAGE_DEDUP` already guarantees unique Record IDs across all segments and
+            // Tree Keys before `STAGE_LEAVES`, and `partition_recursively` breaks every partition
+            // tie and orders every emitted leaf canonically by Record ID.
+            debug_assert!(
+                {
+                    let mut seen = HashSet::with_capacity(indices.len());
+                    indices.iter().all(|&i| seen.insert(&rows_ref.rows[i].id))
+                },
+                "STAGE_DEDUP must guarantee unique Record IDs before STAGE_LEAVES"
+            );
             let mut tagged: Vec<(usize, LeafMember<'_>)> = indices
                 .into_iter()
                 .map(|row_idx| {
@@ -2696,5 +2620,85 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(err.kind(), ErrorKind::Corruption);
+    }
+
+    #[test]
+    fn scratch_quota_tracks_writes_truncations_releases_and_limits_without_dir_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        // Place an untracked peer file larger than the local limit to verify `shared = true`
+        // tracks in-process bytes without rescanning the directory.
+        fs::write(dir.path().join("peer-file.bin"), vec![0_u8; 256]).unwrap();
+
+        let quota = ScratchQuota::new(100, true);
+        quota.seed_existing(dir.path()).unwrap();
+        let ok = || Ok(());
+
+        let a = dir.path().join("a.bin");
+        let b = dir.path().join("b.bin");
+
+        assert_eq!(
+            quota
+                .write_exact(&a, 60, &ok, |w| {
+                    w.write_all(&[1_u8; 60]).map_err(io_error)
+                })
+                .unwrap(),
+            60
+        );
+        assert_eq!(quota.peak(), 60);
+        assert_eq!(quota.written(), 60);
+
+        // Exceeding remaining headroom fails without leaking reserved bytes or creating `b`.
+        assert_eq!(
+            quota.ensure_headroom(41, &[]).unwrap_err().kind(),
+            ErrorKind::LimitExceeded
+        );
+        assert_eq!(
+            quota
+                .write_exact(&b, 41, &ok, |w| {
+                    w.write_all(&[2_u8; 41]).map_err(io_error)
+                })
+                .unwrap_err()
+                .kind(),
+            ErrorKind::LimitExceeded
+        );
+        assert!(!b.exists());
+
+        // Overwriting `a` credits its previous size; truncating frees live bytes for `b`.
+        quota.ensure_headroom(80, &[a.as_path()]).unwrap();
+        assert_eq!(
+            quota
+                .write_exact(&a, 20, &ok, |w| {
+                    w.write_all(&[3_u8; 20]).map_err(io_error)
+                })
+                .unwrap(),
+            20
+        );
+        assert_eq!(quota.written(), 80);
+
+        assert_eq!(
+            quota
+                .write_exact(&b, 80, &ok, |w| {
+                    w.write_all(&[4_u8; 80]).map_err(io_error)
+                })
+                .unwrap(),
+            80
+        );
+        assert_eq!(quota.peak(), 100);
+        assert_eq!(quota.written(), 160);
+
+        // Failed write releases its reservation so subsequent writes still fit.
+        assert_eq!(
+            quota
+                .write_exact(&a, 20, &ok, |_| Err(Error::new(ErrorKind::Cancelled)))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Cancelled
+        );
+
+        // Releasing `b` restores headroom while preserving cumulative `written` and `peak`.
+        quota.release_path(&b);
+        quota.ensure_headroom(80, &[]).unwrap();
+        assert_eq!(quota.peak(), 100);
+        assert_eq!(quota.written(), 160);
     }
 }

@@ -154,10 +154,8 @@ impl InputSnapshot {
     ///
     /// # Errors
     ///
-    /// Returns I/O or corruption errors if the snapshot directory, manifest,
-    /// segment index, or first segment is missing or invalid.
+    /// Returns I/O or corruption errors if the first segment is missing or invalid.
     pub fn reader(&self) -> Result<InputReader> {
-        open_segments(&self.directory, &self.manifest)?;
         let mut reader = InputReader {
             snapshot: self.clone(),
             next_segment: 0,
@@ -168,12 +166,14 @@ impl InputSnapshot {
         Ok(reader)
     }
 
-    /// Verifies every segment, frame, canonical record body, and segment hash.
+    /// Verifies the on-disk manifest, segment index, and every segment's frames,
+    /// canonical record bodies, and whole-segment SHA-256 digest.
     ///
     /// # Errors
     ///
     /// Returns [`crate::api::ErrorKind::Corruption`] or I/O errors on invalid data.
     pub fn verify(&self) -> Result<()> {
+        open_segments(&self.directory, &self.manifest)?;
         for record in self.reader()? {
             record?;
         }
