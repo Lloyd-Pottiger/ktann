@@ -1096,10 +1096,6 @@ fn bulk_progress_and_unit_golden_and_malformed_values() {
         stage: 40,
         unit: 0,
     };
-    let skey = LogicalKey::BuildScheduleSlot {
-        index: id(1),
-        slot: 2,
-    };
     let mut u_golden = vec![0x10];
     u_golden.extend_from_slice(&1_u64.to_be_bytes());
     u_golden.extend_from_slice(&[2_u8; 32]);
@@ -1111,10 +1107,8 @@ fn bulk_progress_and_unit_golden_and_malformed_values() {
     u_golden.extend_from_slice(&[3_u8; 64]);
     u_golden.extend_from_slice(&[4_u8; 64]);
     u_golden.extend_from_slice(&[5_u8; 64]);
-    for key in [&ukey, &skey] {
-        let uvalue = codec.decode(key, Bytes::from(u_golden.clone())).unwrap();
-        assert_eq!(codec.encode(&uvalue).unwrap(), u_golden);
-    }
+    let uvalue = codec.decode(&ukey, Bytes::from(u_golden.clone())).unwrap();
+    assert_eq!(codec.encode(&uvalue).unwrap(), u_golden);
     for length in 0..u_golden.len() {
         assert!(
             codec
@@ -1127,36 +1121,6 @@ fn bulk_progress_and_unit_golden_and_malformed_values() {
     assert!(codec.decode(&ukey, Bytes::from(bad_complete)).is_err());
     u_golden.push(0);
     assert!(codec.decode(&ukey, Bytes::from(u_golden)).is_err());
-}
-
-#[test]
-fn build_schedule_golden_and_malformed_lease() {
-    let codec = ValueCodec::bootstrap();
-    let key = LogicalKey::BuildSchedule(id(1));
-    let mut golden = vec![0x11, 0, 0, 0, 1, b'x', 0, 0, 0, 5];
-    golden.extend_from_slice(b"/bulk");
-    for n in [1_u64, 1, 0] {
-        golden.extend_from_slice(&n.to_be_bytes());
-    }
-    golden.extend_from_slice(&10_000_000_u32.to_be_bytes());
-    for n in [1_u64, 1, 1, 2, 1] {
-        golden.extend_from_slice(&n.to_be_bytes());
-    }
-    let value = codec.decode(&key, Bytes::from(golden.clone())).unwrap();
-    assert_eq!(codec.encode(&value).unwrap(), golden);
-    for length in 0..golden.len() {
-        assert!(
-            codec
-                .decode(&key, Bytes::copy_from_slice(&golden[..length]))
-                .is_err()
-        );
-    }
-    let mut invalid = golden.clone();
-    let length = invalid.len();
-    invalid[length - 8..].fill(0);
-    assert!(codec.decode(&key, Bytes::from(invalid)).is_err());
-    golden.push(0);
-    assert!(codec.decode(&key, Bytes::from(golden)).is_err());
 }
 
 #[test]

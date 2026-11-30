@@ -477,6 +477,3 @@ async fn dropping_in_flight_worker_future_cancels_background_execution() {
 
 #[path = "complete.rs"]
 mod complete;
-
-#[path = "scheduler.rs"]
-mod scheduler;

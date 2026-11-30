@@ -9,12 +9,11 @@ use bytes::Bytes;
 use ktann::api::{DataType, ErrorKind, IndexName, LogicalIndexId, PartitionKey, Value};
 use ktann::storage::keys::{
     LogicalKey, MAX_RECORD_ID_BYTES, MAX_STRING_BYTES, MAX_TREE_KEY_BYTES, TreeKey,
-    build_descriptor_key, build_progress_key, build_schedule_key, build_schedule_slot_key,
-    build_unit_key, build_workspace_key, centroid_key, child_entry_key, decode_key,
-    drain_header_key, drain_synopsis_key, header_key, index_id_allocator_key, index_range,
-    leaf_entry_key, location_key, manifest_key, name_directory_key, partition_range, payload_key,
-    record_key, state_key, synopsis_key, tree_manifest_key, tree_manifest_prefix_range,
-    tree_manifest_range,
+    build_descriptor_key, build_progress_key, build_unit_key, build_workspace_key, centroid_key,
+    child_entry_key, decode_key, drain_header_key, drain_synopsis_key, header_key,
+    index_id_allocator_key, index_range, leaf_entry_key, location_key, manifest_key,
+    name_directory_key, partition_range, payload_key, record_key, state_key, synopsis_key,
+    tree_manifest_key, tree_manifest_prefix_range, tree_manifest_range,
 };
 
 fn id(value: u64) -> LogicalIndexId {
@@ -1060,26 +1059,13 @@ fn string_terminator_delimits_partition_suffix_and_exact_field_prefix() {
 }
 
 #[test]
-fn build_metadata_and_schedule_slot_golden_and_malformed_keys() {
+fn build_metadata_golden_and_malformed_keys() {
     let idx = id(7);
     let cases = [
         (
             build_workspace_key(idx),
             b"\x00\x02\x00\x00\x00\x00\x00\x00\x00\x07".as_slice(),
             LogicalKey::BuildWorkspace(idx),
-        ),
-        (
-            build_schedule_key(idx),
-            b"\x00\x03\x00\x00\x00\x00\x00\x00\x00\x07".as_slice(),
-            LogicalKey::BuildSchedule(idx),
-        ),
-        (
-            build_schedule_slot_key(idx, 3),
-            b"\x00\x04\x00\x00\x00\x00\x00\x00\x00\x07\x00\x00\x00\x03".as_slice(),
-            LogicalKey::BuildScheduleSlot {
-                index: idx,
-                slot: 3,
-            },
         ),
         (
             build_descriptor_key(idx),
@@ -1118,11 +1104,6 @@ fn build_metadata_and_schedule_slot_golden_and_malformed_keys() {
 
     // Zero LogicalIndexId is invalid in both namespace-scoped and index-scoped build keys.
     assert!(is_corrupt(&[], b"\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00"));
-    assert!(is_corrupt(&[], b"\x00\x03\x00\x00\x00\x00\x00\x00\x00\x00"));
-    assert!(is_corrupt(
-        &[],
-        b"\x00\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
-    ));
     assert!(is_corrupt(&[], b"\x01\x00\x00\x00\x00\x00\x00\x00\x00\x05"));
     assert!(is_corrupt(&[], b"\x01\x00\x00\x00\x00\x00\x00\x00\x00\x06"));
     assert!(is_corrupt(

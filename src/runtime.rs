@@ -29,7 +29,6 @@ pub use graph_maintenance::GraphMaintenance;
 mod routing_graph;
 
 pub(crate) mod bulk_publish;
-pub(crate) mod bulk_scheduler;
 pub(crate) mod bulk_worker;
 pub(crate) mod fixup;
 pub(crate) mod lifecycle;
@@ -52,18 +51,6 @@ pub struct Runtime<B: Backend> {
 }
 
 impl<B: Backend> Runtime<B> {
-    /// Runs automatic distributed Bulk Build scheduling until cancelled or shutdown.
-    /// Call once per participating Runtime. Jobs are durably queued with
-    /// `BulkBuildJob::schedule`; expiry permits another process to take over.
-    /// This future owns its bounded workers; dropping it cancels local work.
-    pub async fn run_bulk_scheduler(
-        &self,
-        options: crate::api::BulkSchedulerOptions,
-        control: OperationOptions,
-    ) -> Result<()> {
-        bulk_scheduler::run(self, options, control).await
-    }
-
     /// Reserves a new, hidden Logical Index and its immutable source identity.
     ///
     /// Repeating an identical request reopens the reservation. This API does
@@ -420,8 +407,6 @@ impl WriteRoutingControl {
 }
 
 pub(crate) struct OperationContext<B: Backend> {
-    pub(crate) bulk_authority: Option<bulk_scheduler::BulkAuthority>,
-    pub(crate) bulk_lease_lock: Option<Arc<tokio::sync::RwLock<()>>>,
     backend: Arc<B>,
     pub(crate) options: OperationOptions,
     write_beam_size: u32,
@@ -632,7 +617,6 @@ impl<B: Backend> RuntimeInner<B> {
                 | Operation::Verify
                 | Operation::Refine
                 | Operation::RunBulkBuild
-                | Operation::ScheduleBulkBuild
                 | Operation::PublishBulkBuild
                 | Operation::CleanupBulkBuild
         ) {
@@ -650,8 +634,6 @@ impl<B: Backend> RuntimeInner<B> {
         let deadline = options.deadline();
         let (commit_cancellation, commit_start) = CommitCancellation::pair();
         let context = OperationContext {
-            bulk_authority: None,
-            bulk_lease_lock: None,
             backend,
             options,
             write_beam_size: self.config.write_beam_size(),

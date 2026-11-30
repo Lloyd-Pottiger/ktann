@@ -1,11 +1,10 @@
 //! Unified sharded Bulk Build worker claims, transaction chunking, and workspace reclamation.
 
-use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use tokio_util::sync::{CancellationToken, DropGuard};
@@ -24,15 +23,7 @@ use crate::storage::values::{
 };
 use crate::storage::{LogicalRange, ReadLogicalTxn, WriteLogicalTxn};
 
-use super::{
-    OperationContext,
-    bulk_scheduler::{
-        BulkAuthority, acquire_unscheduled_peer_slot, authorize_raw,
-        ensure_no_peer_scheduler_leases, non_zero_token, release_unscheduled_peer_slot,
-        retire_orphaned_schedule, run_authority_lease_renewals,
-    },
-    lifecycle::RetryPolicy,
-};
+use super::{OperationContext, lifecycle::RetryPolicy};
 
 #[path = "bulk_pipeline.rs"]
 pub(crate) mod bulk_pipeline;
@@ -40,6 +31,31 @@ pub(crate) mod bulk_pipeline;
 pub(super) const MAX_WRITER_LANES: usize = 8;
 const MAX_TXN_AFFECTED_BYTES: usize = 8 * 1024 * 1024;
 pub(super) const BUILD_UNIT_MUTATION_BYTES: usize = 296;
+
+pub(crate) fn non_zero_token() -> Result<[u8; 32]> {
+    let mut token = [0_u8; 32];
+    getrandom::fill(&mut token).map_err(|e| Error::with_source(ErrorKind::Other, e))?;
+    if token == [0_u8; 32] {
+        token[0] = 1;
+    }
+    Ok(token)
+}
+
+pub(crate) fn now_ms() -> Result<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .ok_or_else(|| Error::new(ErrorKind::Other))
+}
+
+pub(crate) fn expiry(delay: Duration) -> Result<u64> {
+    let delay_ms = u64::try_from(delay.as_nanos().div_ceil(1_000_000))
+        .map_err(|_| Error::invalid_argument())?;
+    now_ms()?
+        .checked_add(delay_ms)
+        .ok_or_else(Error::invalid_argument)
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct WriteFence {
@@ -102,16 +118,7 @@ pub(crate) async fn commit_raw_prepared<W: WriteTxn, T>(
     }
 }
 
-pub(crate) async fn lock_sched_read(
-    lock: &Option<Arc<tokio::sync::RwLock<()>>>,
-) -> Option<tokio::sync::RwLockReadGuard<'_, ()>> {
-    match lock {
-        Some(l) => Some(l.read().await),
-        None => None,
-    }
-}
-
-/// Executes a context-managed bootstrap write transaction with scheduler read-lock protection and retries.
+/// Executes a context-managed bootstrap write transaction with bounded retries.
 pub(crate) async fn retry_ctx_write<'b, B, T, F, Fut>(
     context: &mut OperationContext<B>,
     backend: &'b B,
@@ -125,12 +132,10 @@ where
     F: FnMut(WriteLogicalTxn<'b, B::WriteTxn<'b>>) -> Fut,
     Fut: Future<Output = Result<(Option<WriteLogicalTxn<'b, B::WriteTxn<'b>>>, T)>>,
 {
-    let sched_lock = context.bulk_lease_lock.clone();
     let mut attempts = 0;
     loop {
         let step = {
             context.checkpoint()?;
-            let _sched_guard = lock_sched_read(&sched_lock).await;
             let prepared = match backend.begin_write().await {
                 Ok(raw) => {
                     prepare(WriteLogicalTxn::bootstrap(
@@ -150,10 +155,9 @@ where
     }
 }
 
-/// Executes a non-context write transaction step with scheduler read-lock protection and retries.
+/// Executes a non-context write transaction step with bounded retries.
 pub(crate) async fn retry_raw_write<T, F, Fut>(
     control: &OperationOptions,
-    sched_lock: Option<&tokio::sync::RwLock<()>>,
     op: Operation,
     retry: RetryPolicy,
     mut step: F,
@@ -165,12 +169,7 @@ where
     let mut attempts = 0;
     loop {
         super::check_control(control)?;
-        let guard = match sched_lock {
-            Some(l) => Some(l.read().await),
-            None => None,
-        };
         let outcome = step().await;
-        drop(guard);
         if let Some(done) = outcome.resolve(op, retry, &mut attempts).await? {
             return Ok(done);
         }
@@ -349,54 +348,6 @@ async fn fill_report_counts_from_progress<B: Backend>(
     Ok(())
 }
 
-async fn run_with_optional_peer_slot<B, T, F>(
-    context: &mut OperationContext<B>,
-    id: LogicalIndexId,
-    peer_slot: Option<ActivePeerSlot>,
-    options: &BulkWorkerOptions,
-    retry: RetryPolicy,
-    work: F,
-) -> Result<T>
-where
-    B: Backend,
-    F: AsyncFnOnce(&mut OperationContext<B>) -> Result<T>,
-{
-    let Some((slot, owner, initial_exp, lease_lock)) = peer_slot else {
-        return work(context).await;
-    };
-    let backend = context.backend();
-    let auth = BulkAuthority {
-        slot,
-        owner,
-        scheduled: false,
-    };
-    let lease = options.unit_lease;
-    let outcome = tokio::select! {
-        res = work(context) => res,
-        err = run_authority_lease_renewals(backend, lease_lock, id, auth, lease, initial_exp) => Err(err),
-    };
-    release_unscheduled_peer_slot(context, id, slot, owner, retry).await?;
-    outcome
-}
-
-type ActivePeerSlot = (u32, [u8; 32], u64, Arc<tokio::sync::RwLock<()>>);
-
-async fn maybe_acquire_peer_slot<B: Backend>(
-    context: &mut OperationContext<B>,
-    index: &IndexManifest,
-    options: &BulkWorkerOptions,
-    retry: RetryPolicy,
-) -> Result<Option<ActivePeerSlot>> {
-    if options.distributed_workers <= 1 || context.bulk_authority.is_some() {
-        return Ok(None);
-    }
-    let (slot, owner, initial_exp) =
-        acquire_unscheduled_peer_slot(context, index, options, retry).await?;
-    let lease_lock = Arc::new(tokio::sync::RwLock::new(()));
-    context.bulk_lease_lock = Some(Arc::clone(&lease_lock));
-    Ok(Some((slot, owner, initial_exp, lease_lock)))
-}
-
 async fn complete_attempt<B: Backend>(
     context: &mut OperationContext<B>,
     index: &IndexManifest,
@@ -447,22 +398,12 @@ pub(crate) async fn complete<B: Backend>(
     let id = index.logical_index_id();
     loop {
         context.checkpoint()?;
-        let peer_slot = if super::bulk_publish::already_active_retry(context, &index, retry)
-            .await?
-            .is_some()
+        let result = match super::bulk_publish::already_active_retry(context, &index, retry).await?
         {
-            Ok(None)
-        } else {
-            maybe_acquire_peer_slot(context, &index, &options, retry).await
-        };
-        let result = match peer_slot {
-            Ok(slot_opt) => {
-                run_with_optional_peer_slot(context, id, slot_opt, &options, retry, async |ctx| {
-                    complete_attempt(ctx, &index, &descriptor, &options, retry, &mut report).await
-                })
-                .await
+            Some(active) => Ok(active),
+            None => {
+                complete_attempt(context, &index, &descriptor, &options, retry, &mut report).await
             }
-            Err(error) => Err(error),
         };
 
         let result = match result {
@@ -479,10 +420,7 @@ pub(crate) async fn complete<B: Backend>(
                 fill_report_counts_from_progress(context, id, retry, &mut report).await?;
                 let started = Instant::now();
                 match cleanup(context, id, retry).await {
-                    Err(error)
-                        if error.kind() == ErrorKind::BulkBuildBusy
-                            && (options.distributed_workers > 1
-                                || context.bulk_authority.is_none()) => {}
+                    Err(error) if error.kind() == ErrorKind::BulkBuildBusy => {}
                     result => result?,
                 }
                 report.publish += started.elapsed();
@@ -512,13 +450,7 @@ pub(crate) async fn run<B: Backend>(
     retry: RetryPolicy,
 ) -> Result<BulkBuildReport> {
     let options = normalize_options(context, options).await?;
-    let id = index.logical_index_id();
-    let peer_slot = maybe_acquire_peer_slot(context, &index, &options, retry).await?;
-    let options_ref = options.clone();
-    run_with_optional_peer_slot(context, id, peer_slot, &options_ref, retry, async |ctx| {
-        run_normalized(ctx, index, descriptor, options, retry).await
-    })
-    .await
+    run_normalized(context, index, descriptor, options, retry).await
 }
 
 async fn peer_completed_loading<B: Backend>(
@@ -726,7 +658,6 @@ async fn claim<B: Backend>(
                 }
                 IndexLifecycle::Active => return Err(Error::invalid_argument()),
             }
-            super::bulk_scheduler::authorize(context, &mut txn, id).await?;
             match txn.get(LogicalKey::BuildDescriptor(id)).await? {
                 Some(PersistentValue::BuildDescriptor(d)) if d == *descriptor => {}
                 _ => return Err(corrupt()),
@@ -887,15 +818,9 @@ pub(crate) fn effective_budget(
 }
 
 /// Advances `BuildProgress` (`Preparing -> Loading` and/or `loaded_entries += delta`).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "progress advancement accepts explicit backend/control/fencing handles from both OperationContext and StageEnv"
-)]
 pub(crate) async fn advance_loading_progress<B: Backend>(
     backend: &B,
     control: &OperationOptions,
-    sched_lease_lock: Option<&tokio::sync::RwLock<()>>,
-    bulk_authority: Option<BulkAuthority>,
     index: &IndexManifest,
     fence: WriteFence,
     delta_entries: u64,
@@ -912,7 +837,6 @@ pub(crate) async fn advance_loading_progress<B: Backend>(
             backend.admission_budget(),
         );
         building_in_flight(&mut txn, index).await?;
-        authorize_raw(&mut txn, id, bulk_authority).await?;
         check_writer_fence(&mut txn, index, fence).await?;
         if let Some(PersistentValue::BuildProgress(mut p)) =
             txn.get_for_update(LogicalKey::BuildProgress(id)).await?
@@ -937,19 +861,11 @@ pub(crate) async fn advance_loading_progress<B: Backend>(
     };
 
     if let Some(policy) = retry {
-        retry_raw_write(
-            control,
-            sched_lease_lock,
-            Operation::RunBulkBuild,
-            policy,
-            || async { commit_raw_prepared(step_once().await).await },
-        )
+        retry_raw_write(control, Operation::RunBulkBuild, policy, || async {
+            commit_raw_prepared(step_once().await).await
+        })
         .await
     } else {
-        let _guard = match sched_lease_lock {
-            Some(l) => Some(l.read().await),
-            None => None,
-        };
         match step_once().await {
             Ok((Some(txn), ())) => {
                 if let Err(e) = txn.commit().await
@@ -1120,14 +1036,12 @@ enum RangeClearGuard {
 async fn check_range_clear_guard<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     index: &IndexManifest,
-    bulk_authority: Option<BulkAuthority>,
     guard: RangeClearGuard,
 ) -> Result<bool> {
     let id = index.logical_index_id();
     match guard {
         RangeClearGuard::StaleServing(fence) => {
             check_writer_fence(txn, index, fence).await?;
-            authorize_raw(txn, id, bulk_authority).await?;
             Ok(true)
         }
         RangeClearGuard::PublishedTransient => {
@@ -1166,7 +1080,6 @@ async fn clear_index_range<B: Backend>(
     budget: AdmissionBudget,
     retry: RetryPolicy,
 ) -> Result<()> {
-    let bulk_authority = context.bulk_authority;
     let backend = context.backend();
     let hard_limits = backend.hard_limits();
     let range_ref = &range;
@@ -1181,7 +1094,7 @@ async fn clear_index_range<B: Backend>(
             |raw_boot| async move {
                 let mut txn =
                     WriteLogicalTxn::for_index(raw_boot.into_raw(), index, hard_limits, adm);
-                if !check_range_clear_guard(&mut txn, index, bulk_authority, guard).await? {
+                if !check_range_clear_guard(&mut txn, index, guard).await? {
                     txn.rollback().await;
                     return Ok::<_, Error>((None, ()));
                 }
@@ -1233,7 +1146,7 @@ async fn clear_index_range<B: Backend>(
                 |raw_boot| async move {
                     let mut txn =
                         WriteLogicalTxn::for_index(raw_boot.into_raw(), index, hard_limits, budget);
-                    if !check_range_clear_guard(&mut txn, index, bulk_authority, guard).await? {
+                    if !check_range_clear_guard(&mut txn, index, guard).await? {
                         txn.rollback().await;
                         return Ok::<_, Error>((None, false));
                     }
@@ -1423,7 +1336,6 @@ pub(crate) async fn seal_loaded<B: Backend>(
     validate_split_keys_in_index(id, &validation_split_keys)?;
     let backend = context.backend();
     let budget = backend.admission_budget();
-    let auth = context.bulk_authority;
     let split_ref = &validation_split_keys;
 
     retry_ctx_write(
@@ -1434,7 +1346,6 @@ pub(crate) async fn seal_loaded<B: Backend>(
         retry,
         |mut txn| async move {
             check_writer_fence(&mut txn, index, fence).await?;
-            authorize_raw(&mut txn, id, auth).await?;
 
             let cur = match txn.get_for_update(LogicalKey::BuildProgress(id)).await? {
                 Some(PersistentValue::BuildProgress(p)) => p,
@@ -1497,7 +1408,6 @@ pub(crate) async fn record_failure<B: Backend>(
     ) {
         return Ok(());
     }
-    let sched_lock = context.bulk_lease_lock.clone();
     let mut attempts = 0;
     let id = index.logical_index_id();
     loop {
@@ -1505,7 +1415,6 @@ pub(crate) async fn record_failure<B: Backend>(
             return Ok(());
         }
         let step = {
-            let _sched_guard = lock_sched_read(&sched_lock).await;
             let backend = context.backend();
             let prepared = async {
                 let mut txn = WriteLogicalTxn::bootstrap(
@@ -1527,13 +1436,6 @@ pub(crate) async fn record_failure<B: Backend>(
                         return Ok((None, ()));
                     }
                     Err(e) => return Err(e),
-                }
-                if super::bulk_scheduler::authorize(context, &mut txn, id)
-                    .await
-                    .is_err()
-                {
-                    txn.rollback().await;
-                    return Ok((None, ()));
                 }
                 if let Some(fence) = worker_fence {
                     if check_writer_fence(&mut txn, index, fence).await.is_err() {
@@ -1597,8 +1499,43 @@ pub(crate) async fn record_failure<B: Backend>(
     }
 }
 
+/// Verifies no collaborative `BuildUnit` in `[0x07..0x08)` still holds an unexpired lease so
+/// shared-filesystem workspace removal cannot delete scratch directories under an active peer.
+async fn ensure_no_active_build_unit_leases<T: WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    id: LogicalIndexId,
+) -> Result<()> {
+    let now = now_ms()?;
+    let range = LogicalRange::build_units_all(id);
+    let mut cursor = None;
+    loop {
+        let page = txn
+            .scan(
+                &range,
+                cursor.as_ref(),
+                ScanLimits {
+                    item_limit: 260,
+                    byte_limit: 256 * 1024,
+                },
+            )
+            .await?;
+        for item in page.items() {
+            let PersistentValue::BuildUnit(u) = item.value() else {
+                return Err(corrupt());
+            };
+            if !u.complete && u.owner != [0; 32] && u.expires_ms > now {
+                return Err(Error::new(ErrorKind::BulkBuildBusy));
+            }
+        }
+        cursor = page.into_next_cursor();
+        if cursor.is_none() {
+            return Ok(());
+        }
+    }
+}
+
 /// Reclaims generated child directories under exclusive `.ktann-build-lock` and removes
-/// transient post-publication and orphaned scheduler metadata once no peer holds an active lease.
+/// transient post-publication metadata once no collaborative peer holds an active unit lease.
 pub(crate) async fn cleanup<B: Backend>(
     context: &mut OperationContext<B>,
     id: LogicalIndexId,
@@ -1631,6 +1568,7 @@ pub(crate) async fn cleanup<B: Backend>(
         .await?;
 
     if let Some(state) = state_opt {
+        let collab = state.options.distributed_workers > 1;
         let lock = {
             let mut lock_attempts = 0;
             loop {
@@ -1639,7 +1577,7 @@ pub(crate) async fn cleanup<B: Backend>(
                     Ok(file) => break Arc::new(file),
                     Err(e)
                         if e.kind() == ErrorKind::BulkBuildBusy
-                            && context.bulk_authority.is_some()
+                            && collab
                             && !retry.would_exhaust(lock_attempts) =>
                     {
                         retry.wait(lock_attempts).await;
@@ -1650,11 +1588,11 @@ pub(crate) async fn cleanup<B: Backend>(
             }
         };
 
-        let auth = context.bulk_authority;
         let budget = backend.admission_budget();
         let state_ref = &state;
-        // First verify in a short transaction that the index is non-Building, no peer holds an
-        // active schedule slot, and `BuildWorkspace` still matches `state` before touching disk.
+        // First verify in a short transaction that the index is non-Building, no collaborative
+        // peer holds an unexpired `BuildUnit` lease, and `BuildWorkspace` still matches `state`
+        // before touching disk.
         let workspace_present = retry_ctx_write(
             context,
             backend.as_ref(),
@@ -1670,25 +1608,17 @@ pub(crate) async fn cleanup<B: Backend>(
                         _ => return Err(Error::invalid_argument()),
                     }
                 }
-                let deleted_expired = ensure_no_peer_scheduler_leases(
-                    auth,
-                    &mut txn,
-                    id,
-                    state_ref.options.distributed_workers,
-                )
-                .await?;
+                if collab {
+                    ensure_no_active_build_unit_leases(&mut txn, id).await?;
+                }
                 match txn.get_for_update(LogicalKey::BuildWorkspace(id)).await? {
                     None => {
                         txn.rollback().await;
                         Ok((None, false))
                     }
                     Some(PersistentValue::BuildWorkspace(w)) if &w == state_ref => {
-                        if deleted_expired {
-                            Ok((Some(txn), true))
-                        } else {
-                            txn.rollback().await;
-                            Ok((None, true))
-                        }
+                        txn.rollback().await;
+                        Ok((None, true))
                     }
                     _ => Err(corrupt()),
                 }
@@ -1732,13 +1662,9 @@ pub(crate) async fn cleanup<B: Backend>(
                             _ => return Err(Error::invalid_argument()),
                         }
                     }
-                    let _ = ensure_no_peer_scheduler_leases(
-                        auth,
-                        &mut txn,
-                        id,
-                        state_ref.options.distributed_workers,
-                    )
-                    .await?;
+                    if collab {
+                        ensure_no_active_build_unit_leases(&mut txn, id).await?;
+                    }
                     let key = LogicalKey::BuildWorkspace(id);
                     match txn.get_for_update(key.clone()).await? {
                         None => {
@@ -1757,8 +1683,6 @@ pub(crate) async fn cleanup<B: Backend>(
 
         drop(lock);
     }
-
-    retire_orphaned_schedule(context, id, retry).await?;
 
     if let Some(active) = &active_manifest {
         let budget = context.backend().admission_budget();
@@ -1784,70 +1708,7 @@ pub(crate) fn corrupt() -> Error {
     Error::new(ErrorKind::Corruption)
 }
 
-async fn scan_distinct_slot_ids<T: crate::storage::backend::ReadOps>(
-    rtxn: &mut ReadLogicalTxn<'_, T>,
-    after: Option<LogicalIndexId>,
-    maximum: usize,
-) -> Result<(Vec<LogicalIndexId>, bool)> {
-    let mut slot_ids = Vec::with_capacity(maximum);
-    let mut cursor = after;
-    let mut has_more = false;
-    while slot_ids.len() < maximum {
-        let range = LogicalRange::build_schedule_slots_after(cursor);
-        let page = rtxn
-            .scan(
-                &range,
-                None,
-                ScanLimits {
-                    item_limit: 64,
-                    byte_limit: 64 * 1024,
-                },
-            )
-            .await?;
-        if page.items().is_empty() {
-            break;
-        }
-        for item in page.items() {
-            let LogicalKey::BuildScheduleSlot { index: id, .. } = *item.key() else {
-                return Err(corrupt());
-            };
-            if slot_ids.last() != Some(&id) {
-                slot_ids.push(id);
-                cursor = Some(id);
-                if slot_ids.len() == maximum {
-                    has_more = page.next_cursor().is_some();
-                    break;
-                }
-            }
-        }
-        if slot_ids.len() == maximum {
-            if !has_more {
-                let probe = LogicalRange::build_schedule_slots_after(cursor);
-                has_more = !rtxn
-                    .scan(
-                        &probe,
-                        None,
-                        ScanLimits {
-                            item_limit: 1,
-                            byte_limit: 1024,
-                        },
-                    )
-                    .await?
-                    .items()
-                    .is_empty();
-            }
-            break;
-        }
-        if page.next_cursor().is_none() {
-            break;
-        }
-    }
-    Ok((slot_ids, has_more))
-}
-
-/// Visits a bounded page of namespace cleanup records across `BuildWorkspace`,
-/// `BuildSchedule`, and orphaned `BuildScheduleSlot` entries without skipping
-/// records when individual scan legs paginate at different Logical Index IDs.
+/// Visits a bounded page of namespace `BuildWorkspace` cleanup records.
 pub(crate) async fn cleanup_pending<B: Backend>(
     context: &mut OperationContext<B>,
     maximum: usize,
@@ -1861,7 +1722,6 @@ pub(crate) async fn cleanup_pending<B: Backend>(
     let (ids, has_more) = {
         let mut rtxn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
         let ws_range = LogicalRange::build_workspaces(after);
-        let sched_range = LogicalRange::build_schedules(after);
         let ws_page = rtxn
             .scan(
                 &ws_range,
@@ -1872,57 +1732,14 @@ pub(crate) async fn cleanup_pending<B: Backend>(
                 },
             )
             .await?;
-        let sched_page = rtxn
-            .scan(
-                &sched_range,
-                None,
-                ScanLimits {
-                    item_limit: maximum,
-                    byte_limit: 1024 * 1024,
-                },
-            )
-            .await?;
-        let (slot_ids, slot_more) = scan_distinct_slot_ids(&mut rtxn, after, maximum).await?;
-
-        let mut ws_ids = Vec::with_capacity(ws_page.items().len());
+        let mut ids = Vec::with_capacity(ws_page.items().len());
         for item in ws_page.items() {
             match *item.key() {
-                LogicalKey::BuildWorkspace(id) => ws_ids.push(id),
+                LogicalKey::BuildWorkspace(id) => ids.push(id),
                 _ => return Err(corrupt()),
             }
         }
-        let mut sched_ids = Vec::with_capacity(sched_page.items().len());
-        for item in sched_page.items() {
-            match *item.key() {
-                LogicalKey::BuildSchedule(id) => sched_ids.push(id),
-                _ => return Err(corrupt()),
-            }
-        }
-
-        let ws_more = ws_page.next_cursor().is_some();
-        let sched_more = sched_page.next_cursor().is_some();
-        let upper_bound = [
-            (ws_ids.last().copied(), ws_more),
-            (sched_ids.last().copied(), sched_more),
-            (slot_ids.last().copied(), slot_more),
-        ]
-        .into_iter()
-        .filter_map(|(last, more)| more.then_some(last).flatten())
-        .min();
-
-        let mut merged = BTreeSet::new();
-        merged.extend(ws_ids);
-        merged.extend(sched_ids);
-        merged.extend(slot_ids);
-
-        let total_merged = merged.len();
-        let ids: Vec<LogicalIndexId> = merged
-            .into_iter()
-            .filter(|&id| upper_bound.is_none_or(|ub| id <= ub))
-            .take(maximum)
-            .collect();
-        let has_more = ids.len() < total_merged || ws_more || sched_more || slot_more;
-        (ids, has_more)
+        (ids, ws_page.next_cursor().is_some())
     };
 
     let next = if has_more { ids.last().copied() } else { None };

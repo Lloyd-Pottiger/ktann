@@ -18,14 +18,12 @@ use crate::storage::{LogicalRange, LogicalScanCursor, ReadLogicalTxn, WriteLogic
 
 use super::{
     OperationContext,
-    bulk_scheduler::authorize_raw,
     bulk_worker::{
         self, CommitStep,
         bulk_pipeline::{
             StageEnv, StageFence, UnitOutput, drive_stage, fence_validation, init_stage_units,
         },
-        corrupt, effective_budget, lock_sched_read, retry_ctx_write, retry_read,
-        validate_split_keys_in_index,
+        corrupt, effective_budget, retry_ctx_write, retry_read, validate_split_keys_in_index,
     },
     lifecycle::RetryPolicy,
 };
@@ -143,7 +141,6 @@ async fn begin_validation<B: Backend>(
     let id = index.logical_index_id();
     let backend = context.backend();
     let budget = backend.admission_budget();
-    let bulk_authority = context.bulk_authority;
 
     retry_ctx_write(
         context,
@@ -153,7 +150,6 @@ async fn begin_validation<B: Backend>(
         retry,
         |mut txn| async move {
             bulk_worker::building_in_flight(&mut txn, index).await?;
-            authorize_raw(&mut txn, id, bulk_authority).await?;
             let ws = txn.get_for_update(LogicalKey::BuildWorkspace(id)).await?;
             match txn.get(LogicalKey::BuildDescriptor(id)).await? {
                 Some(PersistentValue::BuildDescriptor(d)) if d == *descriptor => {}
@@ -264,8 +260,6 @@ async fn validate_all_slices<B: Backend>(
     let env = StageEnv {
         backend: context.backend(),
         control: context.options.clone(),
-        bulk_authority: context.bulk_authority,
-        sched_lease_lock: context.bulk_lease_lock.clone(),
         distributed_workers: state.options.distributed_workers,
         writer_lanes: 1,
         commit_sem: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -485,13 +479,11 @@ async fn activate<B: Backend>(
     let id = index.logical_index_id();
     let slices = progress.validation_slices();
     let unit_range = LogicalRange::build_units(id, STAGE_VALIDATE);
-    let sched_lock = context.bulk_lease_lock.clone();
     let mut attempts = 0;
 
     loop {
         let step = {
             context.checkpoint()?;
-            let _sched_guard = lock_sched_read(&sched_lock).await;
             let backend = context.backend();
             let prepared = async {
                 let mut txn = WriteLogicalTxn::bootstrap(
@@ -500,15 +492,11 @@ async fn activate<B: Backend>(
                     backend.admission_budget(),
                 );
 
-                let mut warm = vec![
+                let warm = vec![
                     LogicalKey::Manifest(id),
                     LogicalKey::BuildWorkspace(id),
                     LogicalKey::BuildProgress(id),
-                    LogicalKey::BuildSchedule(id),
                 ];
-                if let Some(auth) = context.bulk_authority {
-                    warm.push(auth.slot_key(id));
-                }
                 txn.warm_for_update(warm).await?;
 
                 let current = bulk_worker::manifest(&mut txn, index).await?;
@@ -518,7 +506,6 @@ async fn activate<B: Backend>(
                 }
                 let cur_prog =
                     fence_validation(&mut txn, index, state.token, progress.epoch).await?;
-                authorize_raw(&mut txn, id, context.bulk_authority).await?;
                 match txn.get(LogicalKey::BuildDescriptor(id)).await? {
                     Some(PersistentValue::BuildDescriptor(d)) if d == *descriptor => {}
                     _ => return Err(corrupt()),

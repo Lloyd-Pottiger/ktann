@@ -58,7 +58,7 @@ impl TreeKeySchema {
 /// serving ranges bind both the Logical Index ID and the Tree Key schema required
 /// to decode their keys; bootstrap metadata ranges bind `index = None` (and an
 /// optional `bootstrap_index` so both bootstrap and index-bound transactions can
-/// scan index-scoped `BuildUnit` or `BuildScheduleSlot` metadata).
+/// scan index-scoped `BuildUnit` metadata).
 #[derive(Clone, Eq, PartialEq)]
 pub struct LogicalRange {
     index: Option<LogicalIndexId>,
@@ -111,36 +111,14 @@ impl LogicalRange {
         }
     }
 
-    /// Selects all collaborative `BuildScheduleSlot`s of `index` for bootstrap or index-bound scans.
+    /// Selects all `BuildUnit`s across every stage of `index` for bootstrap or index-bound scans.
     #[must_use]
-    pub(crate) fn build_schedule_slots(index: LogicalIndexId) -> Self {
+    pub(crate) fn build_units_all(index: LogicalIndexId) -> Self {
         Self {
             index: None,
             bootstrap_index: Some(index),
             schema: TreeKeySchema::empty(),
-            raw: keys::build_schedule_slot_range(index),
-        }
-    }
-
-    /// Selects namespace `BuildScheduleSlot` entries strictly after all slots of `after`.
-    #[must_use]
-    pub(crate) fn build_schedule_slots_after(after: Option<LogicalIndexId>) -> Self {
-        Self {
-            index: None,
-            bootstrap_index: None,
-            schema: TreeKeySchema::empty(),
-            raw: keys::build_schedule_slot_all_range(after),
-        }
-    }
-
-    /// Selects namespace `BuildSchedule` entries strictly after `after`.
-    #[must_use]
-    pub(crate) fn build_schedules(after: Option<LogicalIndexId>) -> Self {
-        Self {
-            index: None,
-            bootstrap_index: None,
-            schema: TreeKeySchema::empty(),
-            raw: keys::build_schedule_range(after),
+            raw: keys::transient_build_unit_range(index),
         }
     }
 
@@ -453,11 +431,7 @@ impl<'manifest> LogicalBinding<'manifest> {
             ),
             (Some(manifest), Some(index)) => index == manifest.logical_index_id(),
             (Some(manifest), None) => match key {
-                LogicalKey::BuildWorkspace(id)
-                | LogicalKey::BuildSchedule(id)
-                | LogicalKey::BuildScheduleSlot { index: id, .. } => {
-                    *id == manifest.logical_index_id()
-                }
+                LogicalKey::BuildWorkspace(id) => *id == manifest.logical_index_id(),
                 _ => self.allow_name_mapping && matches!(key, LogicalKey::IndexNameDirectory(_)),
             },
         };

@@ -40,9 +40,6 @@ use crate::bulk::sharded::{
 use crate::bulk::{InputSnapshot, LtHash, ShardPlan};
 use crate::maintenance::routing::kernel_for;
 use crate::observe::labels::Operation;
-use crate::runtime::bulk_scheduler::{
-    BulkAuthority, authorize_raw, expiry, non_zero_token, now_ms,
-};
 use crate::storage::backend::{AdmissionBudget, Backend, ScanLimits, WriteTxn};
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
@@ -55,8 +52,9 @@ use super::{
     BUILD_UNIT_MUTATION_BYTES, CommitStep, MAX_WRITER_LANES, OperationContext, RetryPolicy,
     SealedSummary, UnitLease, WriteFence, advance_loading_progress, building_in_flight,
     check_manifest_building_in_flight, check_writer_fence, clear_stale_serving_data,
-    commit_raw_prepared, corrupt, drop_guarded_options, effective_budget, finalize_and_seal_loaded,
-    lock_sched_read, retry_raw_write, retry_read, seal_loaded, validate_split_keys_in_index,
+    commit_raw_prepared, corrupt, drop_guarded_options, effective_budget, expiry,
+    finalize_and_seal_loaded, non_zero_token, now_ms, retry_raw_write, retry_read, seal_loaded,
+    validate_split_keys_in_index,
 };
 
 const STAGE_SCATTER: u8 = 1;
@@ -122,21 +120,12 @@ impl StageFence {
         }
     }
 
-    fn warm_keys(
-        self,
-        id: LogicalIndexId,
-        bulk_authority: Option<BulkAuthority>,
-        ukey: Option<LogicalKey>,
-    ) -> Vec<LogicalKey> {
-        let mut warm = Vec::with_capacity(6);
+    fn warm_keys(self, id: LogicalIndexId, ukey: Option<LogicalKey>) -> Vec<LogicalKey> {
+        let mut warm = Vec::with_capacity(4);
         warm.push(LogicalKey::Manifest(id));
         warm.push(LogicalKey::BuildWorkspace(id));
         if matches!(self, Self::Validate { .. }) {
             warm.push(LogicalKey::BuildProgress(id));
-        }
-        warm.push(LogicalKey::BuildSchedule(id));
-        if let Some(auth) = bulk_authority {
-            warm.push(auth.slot_key(id));
         }
         if let Some(uk) = ukey {
             warm.push(uk);
@@ -228,8 +217,6 @@ impl UnitOutput {
 pub(crate) struct StageEnv<B: Backend> {
     pub backend: Arc<B>,
     pub control: OperationOptions,
-    pub bulk_authority: Option<BulkAuthority>,
-    pub sched_lease_lock: Option<Arc<tokio::sync::RwLock<()>>>,
     pub distributed_workers: usize,
     pub writer_lanes: usize,
     pub commit_sem: Arc<Semaphore>,
@@ -246,8 +233,6 @@ impl<B: Backend> Clone for StageEnv<B> {
         Self {
             backend: Arc::clone(&self.backend),
             control: self.control.clone(),
-            bulk_authority: self.bulk_authority,
-            sched_lease_lock: self.sched_lease_lock.clone(),
             distributed_workers: self.distributed_workers,
             writer_lanes: self.writer_lanes,
             commit_sem: Arc::clone(&self.commit_sem),
@@ -297,11 +282,10 @@ impl<B: Backend> StageEnv<B> {
             self.backend.hard_limits(),
             self.budget,
         );
-        let mut warm = self.fence.warm_keys(id, self.bulk_authority, ukey);
+        let mut warm = self.fence.warm_keys(id, ukey);
         warm.extend(extra_warm);
         txn.warm_for_update(warm).await?;
         self.fence.check(&mut txn, &self.manifest).await?;
-        authorize_raw(&mut txn, id, self.bulk_authority).await?;
         Ok(txn)
     }
 
@@ -322,7 +306,6 @@ impl<B: Backend> StageEnv<B> {
         let chunk_ref = &chunk;
         retry_raw_write(
             &self.control,
-            self.sched_lease_lock.as_deref(),
             Operation::RunBulkBuild,
             self.retry,
             || async {
@@ -342,14 +325,9 @@ impl<B: Backend> StageEnv<B> {
                         stage: l.stage,
                         unit: l.unit,
                     });
-                    txn.warm_for_update(self.fence.warm_keys(
-                        id,
-                        self.bulk_authority,
-                        ukey.clone(),
-                    ))
-                    .await?;
+                    txn.warm_for_update(self.fence.warm_keys(id, ukey.clone()))
+                        .await?;
                     check_writer_fence(&mut txn, &self.manifest, wf).await?;
-                    authorize_raw(&mut txn, id, self.bulk_authority).await?;
                     if let (Some(l), Some(ukey)) = (lease, ukey) {
                         match txn.get_for_update(ukey.clone()).await? {
                             Some(PersistentValue::BuildUnit(mut u))
@@ -1401,8 +1379,6 @@ pub(crate) async fn run_pipeline<B: Backend>(
     let env = StageEnv {
         backend: context.backend(),
         control: context.options.clone(),
-        bulk_authority: context.bulk_authority,
-        sched_lease_lock: context.bulk_lease_lock.clone(),
         distributed_workers: state.options.distributed_workers,
         writer_lanes,
         commit_sem: Arc::new(Semaphore::new(writer_lanes)),
@@ -1701,8 +1677,6 @@ pub(crate) async fn run_pipeline<B: Backend>(
         advance_loading_progress(
             env.backend.as_ref(),
             &env.control,
-            env.sched_lease_lock.as_deref(),
-            env.bulk_authority,
             &env.manifest,
             fence,
             0,
@@ -2740,84 +2714,71 @@ pub(crate) async fn init_stage_units<B: Backend>(
     let max_per_txn = max_by_muts.min(max_by_bytes).clamp(1, 512) as u32;
 
     if matches!(env.fence, StageFence::Write(_)) && stage >= STAGE_EMIT_RECORDS {
-        retry_raw_write(
-            &env.control,
-            env.sched_lease_lock.as_deref(),
-            op,
-            env.retry,
-            || async {
-                let prepared = async {
-                    let mut txn = env
-                        .begin_fenced_txn(None, std::iter::once(LogicalKey::BuildProgress(id)))
-                        .await?;
-                    if let Some(PersistentValue::BuildProgress(mut p)) =
-                        txn.get_for_update(LogicalKey::BuildProgress(id)).await?
-                        && p.epoch == epoch
-                        && p.phase == BuildPhase::Preparing
-                    {
-                        p.phase = BuildPhase::Loading;
-                        txn.put(
-                            LogicalKey::BuildProgress(id),
-                            PersistentValue::BuildProgress(p),
-                        )
-                        .await?;
-                        return Ok::<_, Error>((Some(txn), ()));
-                    }
-                    txn.rollback().await;
-                    Ok((None, ()))
+        retry_raw_write(&env.control, op, env.retry, || async {
+            let prepared = async {
+                let mut txn = env
+                    .begin_fenced_txn(None, std::iter::once(LogicalKey::BuildProgress(id)))
+                    .await?;
+                if let Some(PersistentValue::BuildProgress(mut p)) =
+                    txn.get_for_update(LogicalKey::BuildProgress(id)).await?
+                    && p.epoch == epoch
+                    && p.phase == BuildPhase::Preparing
+                {
+                    p.phase = BuildPhase::Loading;
+                    txn.put(
+                        LogicalKey::BuildProgress(id),
+                        PersistentValue::BuildProgress(p),
+                    )
+                    .await?;
+                    return Ok::<_, Error>((Some(txn), ()));
                 }
-                .await;
-                commit_raw_prepared(prepared).await
-            },
-        )
+                txn.rollback().await;
+                Ok((None, ()))
+            }
+            .await;
+            commit_raw_prepared(prepared).await
+        })
         .await?;
     }
 
     for batch_start in (0..unit_count).step_by(max_per_txn as usize) {
         let batch_end = (batch_start + max_per_txn).min(unit_count);
-        retry_raw_write(
-            &env.control,
-            env.sched_lease_lock.as_deref(),
-            op,
-            env.retry,
-            || async {
-                let prepared = async {
-                    let extra = (batch_start..batch_end).map(|u| LogicalKey::BuildUnit {
+        retry_raw_write(&env.control, op, env.retry, || async {
+            let prepared = async {
+                let extra = (batch_start..batch_end).map(|u| LogicalKey::BuildUnit {
+                    index: id,
+                    stage,
+                    unit: u,
+                });
+                let mut txn = env.begin_fenced_txn(None, extra).await?;
+                let mut any_written = false;
+                for u in batch_start..batch_end {
+                    let ukey = LogicalKey::BuildUnit {
                         index: id,
                         stage,
                         unit: u,
-                    });
-                    let mut txn = env.begin_fenced_txn(None, extra).await?;
-                    let mut any_written = false;
-                    for u in batch_start..batch_end {
-                        let ukey = LogicalKey::BuildUnit {
-                            index: id,
-                            stage,
-                            unit: u,
-                        };
-                        match txn.get_for_update(ukey.clone()).await? {
-                            Some(PersistentValue::BuildUnit(existing))
-                                if existing.epoch == epoch => {}
-                            _ => {
-                                txn.put(
-                                    ukey,
-                                    PersistentValue::BuildUnit(BuildUnit::unclaimed(epoch)),
-                                )
-                                .await?;
-                                any_written = true;
-                            }
+                    };
+                    match txn.get_for_update(ukey.clone()).await? {
+                        Some(PersistentValue::BuildUnit(existing)) if existing.epoch == epoch => {}
+                        _ => {
+                            txn.put(
+                                ukey,
+                                PersistentValue::BuildUnit(BuildUnit::unclaimed(epoch)),
+                            )
+                            .await?;
+                            any_written = true;
                         }
                     }
-                    if !any_written {
-                        txn.rollback().await;
-                        return Ok::<_, Error>((None, ()));
-                    }
-                    Ok((Some(txn), ()))
                 }
-                .await;
-                commit_raw_prepared(prepared).await
-            },
-        )
+                if !any_written {
+                    txn.rollback().await;
+                    return Ok::<_, Error>((None, ()));
+                }
+                Ok((Some(txn), ()))
+            }
+            .await;
+            commit_raw_prepared(prepared).await
+        })
         .await?;
     }
     Ok(())
@@ -2876,8 +2837,6 @@ where
                         advance_loading_progress(
                             env_c.backend.as_ref(),
                             &env_c.control,
-                            env_c.sched_lease_lock.as_deref(),
-                            env_c.bulk_authority,
                             &env_c.manifest,
                             wf,
                             out.kv_count,
@@ -3007,8 +2966,6 @@ where
                 advance_loading_progress(
                     env.backend.as_ref(),
                     &env.control,
-                    env.sched_lease_lock.as_deref(),
-                    env.bulk_authority,
                     &env.manifest,
                     wf,
                     delta,
@@ -3061,22 +3018,16 @@ async fn is_unit_completed_by_peer<B: Backend>(
 }
 
 async fn check_epoch_still_active<B: Backend>(env: &StageEnv<B>) -> Result<()> {
-    retry_raw_write(
-        &env.control,
-        env.sched_lease_lock.as_deref(),
-        env.fence.operation(),
-        env.retry,
-        || async {
-            match env.begin_fenced_txn(None, std::iter::empty()).await {
-                Ok(txn) => {
-                    txn.rollback().await;
-                    CommitStep::Done(())
-                }
-                Err(e) if e.kind() == ErrorKind::RetryableAbort => CommitStep::PrepareAbort,
-                Err(e) => CommitStep::Fatal(e),
+    retry_raw_write(&env.control, env.fence.operation(), env.retry, || async {
+        match env.begin_fenced_txn(None, std::iter::empty()).await {
+            Ok(txn) => {
+                txn.rollback().await;
+                CommitStep::Done(())
             }
-        },
-    )
+            Err(e) if e.kind() == ErrorKind::RetryableAbort => CommitStep::PrepareAbort,
+            Err(e) => CommitStep::Fatal(e),
+        }
+    })
     .await
 }
 
@@ -3185,7 +3136,6 @@ async fn try_claim_unit<B: Backend>(
     let mut attempts = 0;
     loop {
         crate::runtime::check_control(&env.control)?;
-        let _sched_guard = lock_sched_read(&env.sched_lease_lock).await;
         let prepared = async {
             let mut txn = env
                 .begin_fenced_txn(Some(ukey.clone()), std::iter::empty())
@@ -3222,7 +3172,6 @@ async fn try_claim_unit<B: Backend>(
         let (txn_opt, exp_opt) = match prepared {
             Ok(v) => v,
             Err(e) if e.kind() == ErrorKind::RetryableAbort => {
-                drop(_sched_guard);
                 if env.retry.would_exhaust(attempts) {
                     return Ok(None);
                 }
@@ -3238,7 +3187,6 @@ async fn try_claim_unit<B: Backend>(
         match txn.commit().await {
             Ok(()) => return Ok(exp_opt),
             Err(e) if e.kind() == ErrorKind::RetryableAbort => {
-                drop(_sched_guard);
                 if env.retry.would_exhaust(attempts) {
                     return Ok(None);
                 }
@@ -3246,7 +3194,6 @@ async fn try_claim_unit<B: Backend>(
                 attempts += 1;
             }
             Err(e) => {
-                drop(_sched_guard);
                 env.retry.after_commit_error(op, &mut attempts, e).await?;
             }
         }
@@ -3289,7 +3236,6 @@ async fn renew_unit<B: Backend>(
     let Ok(_guard) = lease.lock.try_lock() else {
         return Ok(());
     };
-    let _sched_guard = lock_sched_read(&env.sched_lease_lock).await;
     let id = env.manifest.logical_index_id();
     let epoch = env.fence.epoch();
     let ukey = LogicalKey::BuildUnit {
@@ -3350,43 +3296,37 @@ async fn complete_unit<B: Backend>(
         stage: lease.stage,
         unit: lease.unit,
     };
-    retry_raw_write(
-        &env.control,
-        env.sched_lease_lock.as_deref(),
-        env.fence.operation(),
-        env.retry,
-        || async {
-            let _lease_guard = lease.lock.lock().await;
-            let prepared = async {
-                let mut txn = env
-                    .begin_fenced_txn(Some(ukey.clone()), std::iter::empty())
-                    .await?;
+    retry_raw_write(&env.control, env.fence.operation(), env.retry, || async {
+        let _lease_guard = lease.lock.lock().await;
+        let prepared = async {
+            let mut txn = env
+                .begin_fenced_txn(Some(ukey.clone()), std::iter::empty())
+                .await?;
 
-                match txn.get_for_update(ukey.clone()).await? {
-                    Some(PersistentValue::BuildUnit(u)) if u.epoch == epoch && u.complete => {
-                        txn.rollback().await;
-                        return Ok((None, false));
-                    }
-                    Some(PersistentValue::BuildUnit(mut u))
-                        if u.epoch == epoch && (!require_owner || u.owner == lease.owner) =>
-                    {
-                        out.apply_to(&mut u, lease.owner);
-                        txn.put(ukey.clone(), PersistentValue::BuildUnit(u)).await?;
-                    }
-                    None if !require_owner => {
-                        let u = out.into_completed(epoch, lease.owner);
-                        txn.put(ukey.clone(), PersistentValue::BuildUnit(u)).await?;
-                    }
-                    Some(PersistentValue::BuildUnit(_)) | None => {
-                        return Err(Error::new(ErrorKind::BulkBuildSuperseded));
-                    }
-                    _ => return Err(corrupt()),
+            match txn.get_for_update(ukey.clone()).await? {
+                Some(PersistentValue::BuildUnit(u)) if u.epoch == epoch && u.complete => {
+                    txn.rollback().await;
+                    return Ok((None, false));
                 }
-                Ok((Some(txn), true))
+                Some(PersistentValue::BuildUnit(mut u))
+                    if u.epoch == epoch && (!require_owner || u.owner == lease.owner) =>
+                {
+                    out.apply_to(&mut u, lease.owner);
+                    txn.put(ukey.clone(), PersistentValue::BuildUnit(u)).await?;
+                }
+                None if !require_owner => {
+                    let u = out.into_completed(epoch, lease.owner);
+                    txn.put(ukey.clone(), PersistentValue::BuildUnit(u)).await?;
+                }
+                Some(PersistentValue::BuildUnit(_)) | None => {
+                    return Err(Error::new(ErrorKind::BulkBuildSuperseded));
+                }
+                _ => return Err(corrupt()),
             }
-            .await;
-            commit_raw_prepared(prepared).await
-        },
-    )
+            Ok((Some(txn), true))
+        }
+        .await;
+        commit_raw_prepared(prepared).await
+    })
     .await
 }

@@ -82,8 +82,6 @@ const SCOPE_INDEX: u8 = 0x01;
 const NS_INDEX_ID_ALLOCATOR: u8 = 0x00;
 const NS_INDEX_NAME_DIRECTORY: u8 = 0x01;
 const NS_BUILD_WORKSPACE: u8 = 0x02;
-const NS_BUILD_SCHEDULE: u8 = 0x03;
-const NS_BUILD_SCHEDULE_SLOT: u8 = 0x04;
 
 const KIND_MANIFEST: u8 = 0x00;
 const KIND_RECORD_GROUP: u8 = 0x01;
@@ -132,15 +130,6 @@ pub enum LogicalKey {
     BuildProgress(LogicalIndexId),
     /// Durable workspace ownership and failure ledger, outside index data.
     BuildWorkspace(LogicalIndexId),
-    /// Durable distributed scheduler queue and lease.
-    BuildSchedule(LogicalIndexId),
-    /// Renewable worker-slot lease for a collaborative scheduled Bulk Build.
-    BuildScheduleSlot {
-        /// The target Logical Index ID.
-        index: LogicalIndexId,
-        /// Zero-based worker slot (`0..distributed_workers`).
-        slot: u32,
-    },
     /// Per-stage lease and completion record for one Bulk Build unit.
     BuildUnit {
         /// The owning Logical Index ID.
@@ -280,11 +269,7 @@ impl LogicalKey {
     /// Returns the owning Logical Index ID for an index-scoped key.
     pub(crate) const fn index(&self) -> Option<LogicalIndexId> {
         match self {
-            Self::IndexIdAllocator
-            | Self::IndexNameDirectory(_)
-            | Self::BuildWorkspace(_)
-            | Self::BuildSchedule(_)
-            | Self::BuildScheduleSlot { .. } => None,
+            Self::IndexIdAllocator | Self::IndexNameDirectory(_) | Self::BuildWorkspace(_) => None,
             Self::Manifest(index)
             | Self::BuildDescriptor(index)
             | Self::BuildProgress(index)
@@ -326,8 +311,6 @@ impl LogicalKey {
             | Self::BuildDescriptor(_)
             | Self::BuildProgress(_)
             | Self::BuildWorkspace(_)
-            | Self::BuildSchedule(_)
-            | Self::BuildScheduleSlot { .. }
             | Self::BuildUnit { .. }
             | Self::Record { .. }
             | Self::Location { .. }
@@ -342,14 +325,6 @@ impl fmt::Debug for LogicalKey {
             Self::IndexIdAllocator => formatter.write_str("IndexIdAllocator"),
             Self::IndexNameDirectory(_) => formatter.write_str("IndexNameDirectory([REDACTED])"),
             Self::Manifest(index) => formatter.debug_tuple("Manifest").field(index).finish(),
-            Self::BuildSchedule(index) => {
-                formatter.debug_tuple("BuildSchedule").field(index).finish()
-            }
-            Self::BuildScheduleSlot { index, slot } => formatter
-                .debug_struct("BuildScheduleSlot")
-                .field("index", index)
-                .field("slot", slot)
-                .finish(),
             Self::BuildWorkspace(index) => formatter
                 .debug_tuple("BuildWorkspace")
                 .field(index)
@@ -632,26 +607,6 @@ pub fn build_workspace_key(index: LogicalIndexId) -> Vec<u8> {
     namespace_build_key(NS_BUILD_WORKSPACE, index)
 }
 
-/// Namespace scheduler queue key, surviving index-prefix deletion.
-#[must_use]
-pub fn build_schedule_key(index: LogicalIndexId) -> Vec<u8> {
-    namespace_build_key(NS_BUILD_SCHEDULE, index)
-}
-
-/// Namespace collaborative scheduler slot key, surviving index-prefix deletion.
-#[must_use]
-pub fn build_schedule_slot_key(index: LogicalIndexId, slot: u32) -> Vec<u8> {
-    let mut bytes = namespace_build_key(NS_BUILD_SCHEDULE_SLOT, index);
-    bytes.extend_from_slice(&slot.to_be_bytes());
-    bytes
-}
-
-/// Contiguous namespace range of every collaborative scheduler slot for `index`.
-#[must_use]
-pub(crate) fn build_schedule_slot_range(index: LogicalIndexId) -> KeyRange {
-    KeyRange::for_prefix(namespace_build_key(NS_BUILD_SCHEDULE_SLOT, index))
-}
-
 fn namespace_build_key(kind: u8, index: LogicalIndexId) -> Vec<u8> {
     let mut bytes = vec![SCOPE_NAMESPACE, kind];
     bytes.extend_from_slice(&index.get().to_be_bytes());
@@ -896,8 +851,6 @@ pub(crate) fn encode_key(key: &LogicalKey) -> Result<Vec<u8>> {
         LogicalKey::BuildDescriptor(index) => Ok(build_descriptor_key(*index)),
         LogicalKey::BuildProgress(index) => Ok(build_progress_key(*index)),
         LogicalKey::BuildWorkspace(index) => Ok(build_workspace_key(*index)),
-        LogicalKey::BuildSchedule(index) => Ok(build_schedule_key(*index)),
-        LogicalKey::BuildScheduleSlot { index, slot } => Ok(build_schedule_slot_key(*index, *slot)),
         LogicalKey::BuildUnit { index, stage, unit } => Ok(build_unit_key(*index, *stage, *unit)),
         LogicalKey::Record { index, id } => record_key(*index, id),
         LogicalKey::Location { index, id } => location_key(*index, id),
@@ -982,17 +935,6 @@ fn decode_namespace_key(body: &[u8]) -> Result<LogicalKey> {
             LogicalIndexId::new(u64::from_be_bytes(body[1..].try_into().expect("fixed id")))
                 .map_err(|_| corrupt())?,
         )),
-        Some(&NS_BUILD_SCHEDULE) if body.len() == 9 => Ok(LogicalKey::BuildSchedule(
-            LogicalIndexId::new(u64::from_be_bytes(body[1..].try_into().expect("fixed id")))
-                .map_err(|_| corrupt())?,
-        )),
-        Some(&NS_BUILD_SCHEDULE_SLOT) if body.len() == 13 => {
-            let index =
-                LogicalIndexId::new(u64::from_be_bytes(body[1..9].try_into().expect("fixed id")))
-                    .map_err(|_| corrupt())?;
-            let slot = u32::from_be_bytes(body[9..13].try_into().expect("fixed slot"));
-            Ok(LogicalKey::BuildScheduleSlot { index, slot })
-        }
         Some(&NS_INDEX_NAME_DIRECTORY) => {
             Ok(LogicalKey::IndexNameDirectory(decode_name(&body[1..])?))
         }
@@ -1144,21 +1086,6 @@ fn decode_partition_key(
 /// Namespace-owned workspace records strictly after the supplied index ID.
 pub(crate) fn build_workspace_range(after: Option<LogicalIndexId>) -> KeyRange {
     namespace_build_range(NS_BUILD_WORKSPACE, after)
-}
-
-/// Scheduled build records strictly after the supplied index ID.
-pub(crate) fn build_schedule_range(after: Option<LogicalIndexId>) -> KeyRange {
-    namespace_build_range(NS_BUILD_SCHEDULE, after)
-}
-
-/// Collaborative scheduler slot records strictly after all slots of `after`.
-pub(crate) fn build_schedule_slot_all_range(after: Option<LogicalIndexId>) -> KeyRange {
-    let mut range = KeyRange::for_prefix(vec![SCOPE_NAMESPACE, NS_BUILD_SCHEDULE_SLOT]);
-    if let Some(index) = after {
-        range.start = build_schedule_slot_key(index, u32::MAX);
-        range.start.push(0);
-    }
-    range
 }
 
 /// Resume strictly after the last processed key, retaining the full namespace

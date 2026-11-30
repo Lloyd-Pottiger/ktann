@@ -228,46 +228,5 @@ async fn exercise_mode<B: Backend>(
         runtime.cleanup_bulk_builds(10, None).await.unwrap().pending,
         0
     );
-    let scheduled = runtime
-        .start_bulk_build("bulk-scheduled", &source, tree)
-        .await
-        .unwrap();
-    scheduled.schedule(worker).await.unwrap();
-    let scheduler_runtime = runtime.clone();
-    let scheduler = tokio::spawn(async move {
-        scheduler_runtime
-            .run_bulk_scheduler(
-                ktann::api::BulkSchedulerOptions::default(),
-                ktann::api::OperationOptions::default(),
-            )
-            .await
-    });
-    let publication = tokio::time::timeout(std::time::Duration::from_secs(60), async {
-        loop {
-            if scheduled.status().await.unwrap() == BulkBuildStatus::Published {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await;
-    if publication.is_err() {
-        let status = scheduled.status().await;
-        if scheduler.is_finished() {
-            panic!(
-                "scheduled {directory:?}: status={status:?}, scheduler={:?}",
-                scheduler.await
-            );
-        }
-        panic!("scheduled {directory:?}: status={status:?}, scheduler still running");
-    }
-    let index = runtime.open_index("bulk-scheduled").await.unwrap();
-    let report = index
-        .verify(ktann::api::VerifyOptions::default())
-        .await
-        .unwrap();
-    assert!(report.complete && report.issues.is_empty());
-    runtime.drop_index("bulk-scheduled").await.unwrap();
     runtime.shutdown().await.unwrap();
-    scheduler.await.unwrap().unwrap();
 }

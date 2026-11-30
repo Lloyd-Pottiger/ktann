@@ -70,7 +70,6 @@ mod graph;
 mod manifest;
 mod progress;
 mod record;
-mod schedule;
 pub(crate) mod source;
 mod synopsis;
 mod unit;
@@ -95,7 +94,6 @@ pub(crate) use progress::MAX_SPLIT_KEYS;
 pub use progress::{BuildPhase, BuildProgress};
 #[doc(inline)]
 pub use record::{OpaquePayload, RecordLocation, VectorRecord};
-pub use schedule::BuildSchedule;
 #[doc(inline)]
 pub use synopsis::{FieldSynopsis, PartitionSynopsis};
 pub use unit::BuildUnit;
@@ -152,7 +150,6 @@ const TAG_BUILD_DESCRIPTOR: u8 = 0x0d;
 const TAG_BUILD_PROGRESS: u8 = 0x0e;
 const TAG_BUILD_WORKSPACE: u8 = 0x0f;
 const TAG_BUILD_UNIT: u8 = 0x10;
-const TAG_BUILD_SCHEDULE: u8 = 0x11;
 const TAG_GRAPH_DESCRIPTOR: u8 = 0x12;
 const TAG_GRAPH_CHUNK: u8 = 0x13;
 const TAG_DRAIN_HEADER: u8 = 0x14;
@@ -169,8 +166,6 @@ pub enum ValueKind {
     BuildDescriptor,
     /// Bulk Build workspace ownership and failure metadata.
     BuildWorkspace,
-    /// Distributed scheduler lease.
-    BuildSchedule,
     /// Per-unit Bulk Build lease and digest record.
     BuildUnit,
     /// Bulk Build stage and sealed inventory progress.
@@ -212,7 +207,6 @@ impl ValueKind {
             Self::GraphChunk => TAG_GRAPH_CHUNK,
             Self::BuildDescriptor => TAG_BUILD_DESCRIPTOR,
             Self::BuildWorkspace => TAG_BUILD_WORKSPACE,
-            Self::BuildSchedule => TAG_BUILD_SCHEDULE,
             Self::BuildUnit => TAG_BUILD_UNIT,
             Self::BuildProgress => TAG_BUILD_PROGRESS,
             Self::IndexIdAllocator => TAG_INDEX_ID_ALLOCATOR,
@@ -245,8 +239,6 @@ pub enum PersistentValue {
     BuildDescriptor(BuildDescriptor),
     /// Bulk Build workspace ownership and failure metadata.
     BuildWorkspace(BuildWorkspace),
-    /// Durable automatic scheduling request.
-    BuildSchedule(BuildSchedule),
     /// Per-unit Bulk Build lease and digest record.
     BuildUnit(BuildUnit),
     /// Bulk Build stage and sealed inventory progress.
@@ -290,7 +282,6 @@ impl PersistentValue {
             Self::GraphChunk(_) => ValueKind::GraphChunk,
             Self::BuildDescriptor(_) => ValueKind::BuildDescriptor,
             Self::BuildWorkspace(_) => ValueKind::BuildWorkspace,
-            Self::BuildSchedule(_) => ValueKind::BuildSchedule,
             Self::BuildUnit(_) => ValueKind::BuildUnit,
             Self::BuildProgress(_) => ValueKind::BuildProgress,
             Self::IndexIdAllocator(_) => ValueKind::IndexIdAllocator,
@@ -384,7 +375,6 @@ impl<'a> ValueCodec<'a> {
             PersistentValue::GraphChunk(value) => graph::encode_chunk(&mut encoder, value)?,
             PersistentValue::BuildDescriptor(value) => build::encode(&mut encoder, value)?,
             PersistentValue::BuildWorkspace(value) => workspace::encode(&mut encoder, value)?,
-            PersistentValue::BuildSchedule(value) => schedule::encode(&mut encoder, value)?,
             PersistentValue::BuildUnit(value) => unit::encode(&mut encoder, value)?,
             PersistentValue::BuildProgress(value) => progress::encode(&mut encoder, value)?,
             PersistentValue::IndexIdAllocator(value) => {
@@ -468,9 +458,6 @@ impl<'a> ValueCodec<'a> {
         }
         let mut decoder = Decoder::framed(expected, bytes)?;
         let value = match expected {
-            ValueKind::BuildSchedule => {
-                PersistentValue::BuildSchedule(schedule::decode(&mut decoder)?)
-            }
             ValueKind::BuildWorkspace => {
                 PersistentValue::BuildWorkspace(workspace::decode(&mut decoder)?)
             }
@@ -557,8 +544,7 @@ const fn value_kind_for_key(key: &LogicalKey) -> ValueKind {
         LogicalKey::Manifest(_) => ValueKind::IndexManifest,
         LogicalKey::BuildDescriptor(_) => ValueKind::BuildDescriptor,
         LogicalKey::BuildWorkspace(_) => ValueKind::BuildWorkspace,
-        LogicalKey::BuildSchedule(_) => ValueKind::BuildSchedule,
-        LogicalKey::BuildScheduleSlot { .. } | LogicalKey::BuildUnit { .. } => ValueKind::BuildUnit,
+        LogicalKey::BuildUnit { .. } => ValueKind::BuildUnit,
         LogicalKey::BuildProgress(_) => ValueKind::BuildProgress,
         LogicalKey::Record { .. } => ValueKind::VectorRecord,
         LogicalKey::Location { .. } => ValueKind::RecordLocation,
