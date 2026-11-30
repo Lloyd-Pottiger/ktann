@@ -9,11 +9,11 @@ use bytes::Bytes;
 use ktann::api::{DataType, ErrorKind, IndexName, LogicalIndexId, PartitionKey, Value};
 use ktann::storage::keys::{
     LogicalKey, MAX_RECORD_ID_BYTES, MAX_STRING_BYTES, MAX_TREE_KEY_BYTES, TreeKey,
-    build_descriptor_key, build_progress_key, build_unit_key, build_workspace_key, centroid_key,
-    child_entry_key, decode_key, drain_header_key, drain_synopsis_key, header_key,
-    index_id_allocator_key, index_range, leaf_entry_key, location_key, manifest_key,
-    name_directory_key, partition_range, payload_key, record_key, state_key, synopsis_key,
-    tree_manifest_key, tree_manifest_prefix_range, tree_manifest_range,
+    build_state_key, build_unit_key, build_workspace_key, centroid_key, child_entry_key,
+    decode_key, drain_header_key, drain_synopsis_key, header_key, index_id_allocator_key,
+    index_range, leaf_entry_key, location_key, manifest_key, name_directory_key, partition_range,
+    payload_key, record_key, state_key, synopsis_key, tree_manifest_key,
+    tree_manifest_prefix_range, tree_manifest_range,
 };
 
 fn id(value: u64) -> LogicalIndexId {
@@ -893,9 +893,9 @@ fn encode_rejects_invalid_input() {
 }
 
 #[test]
-fn build_descriptor_key_is_canonical_and_index_owned() {
-    let key = LogicalKey::BuildDescriptor(id(1));
-    let encoded = ktann::storage::keys::build_descriptor_key(id(1));
+fn build_state_and_unit_keys_are_canonical_and_index_owned() {
+    let key = LogicalKey::BuildState(id(1));
+    let encoded = ktann::storage::keys::build_state_key(id(1));
     assert_eq!(
         encoded.as_slice(),
         b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x05"
@@ -905,20 +905,6 @@ fn build_descriptor_key_is_canonical_and_index_owned() {
     overlong.push(0);
     assert!(decode_key(&[], &Bytes::from(overlong)).is_err());
 
-    let progress_key = LogicalKey::BuildProgress(id(1));
-    let progress_enc = ktann::storage::keys::build_progress_key(id(1));
-    assert_eq!(
-        progress_enc.as_slice(),
-        b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x06"
-    );
-    assert_eq!(
-        decode_key(&[], &Bytes::from(progress_enc.clone())).unwrap(),
-        progress_key
-    );
-    let mut bad_prog = progress_enc;
-    bad_prog.push(0);
-    assert!(decode_key(&[], &Bytes::from(bad_prog)).is_err());
-
     let unit_key = LogicalKey::BuildUnit {
         index: id(1),
         stage: 40,
@@ -927,7 +913,7 @@ fn build_descriptor_key_is_canonical_and_index_owned() {
     let unit_enc = ktann::storage::keys::build_unit_key(id(1), 40, 7);
     assert_eq!(
         unit_enc.as_slice(),
-        b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x07\x28\x00\x00\x00\x07"
+        b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x06\x28\x00\x00\x00\x07"
     );
     assert_eq!(
         decode_key(&[], &Bytes::from(unit_enc.clone())).unwrap(),
@@ -937,6 +923,11 @@ fn build_descriptor_key_is_canonical_and_index_owned() {
     let mut bad_unit = unit_enc;
     bad_unit.push(0);
     assert!(decode_key(&[], &Bytes::from(bad_unit)).is_err());
+    // Removed legacy 0x07 kind must fail closed.
+    assert!(is_corrupt(
+        &[],
+        b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x07\x28\x00\x00\x00\x07"
+    ));
 }
 
 #[test]
@@ -1068,18 +1059,13 @@ fn build_metadata_golden_and_malformed_keys() {
             LogicalKey::BuildWorkspace(idx),
         ),
         (
-            build_descriptor_key(idx),
+            build_state_key(idx),
             b"\x01\x00\x00\x00\x00\x00\x00\x00\x07\x05".as_slice(),
-            LogicalKey::BuildDescriptor(idx),
-        ),
-        (
-            build_progress_key(idx),
-            b"\x01\x00\x00\x00\x00\x00\x00\x00\x07\x06".as_slice(),
-            LogicalKey::BuildProgress(idx),
+            LogicalKey::BuildState(idx),
         ),
         (
             build_unit_key(idx, 40, 2),
-            b"\x01\x00\x00\x00\x00\x00\x00\x00\x07\x07\x28\x00\x00\x00\x02".as_slice(),
+            b"\x01\x00\x00\x00\x00\x00\x00\x00\x07\x06\x28\x00\x00\x00\x02".as_slice(),
             LogicalKey::BuildUnit {
                 index: idx,
                 stage: 40,
@@ -1105,9 +1091,8 @@ fn build_metadata_golden_and_malformed_keys() {
     // Zero LogicalIndexId is invalid in both namespace-scoped and index-scoped build keys.
     assert!(is_corrupt(&[], b"\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00"));
     assert!(is_corrupt(&[], b"\x01\x00\x00\x00\x00\x00\x00\x00\x00\x05"));
-    assert!(is_corrupt(&[], b"\x01\x00\x00\x00\x00\x00\x00\x00\x00\x06"));
     assert!(is_corrupt(
         &[],
-        b"\x01\x00\x00\x00\x00\x00\x00\x00\x00\x07\x00\x00\x00\x00\x00"
+        b"\x01\x00\x00\x00\x00\x00\x00\x00\x00\x06\x00\x00\x00\x00\x00"
     ));
 }

@@ -40,9 +40,9 @@
 //!   `GraphDescriptor`, `GraphChunk`, `DrainHeader`, `DrainSynopsis`), and —
 //!   only for `LeafEntry`, `ChildEntry`, and `GraphChunk` — a terminal Record ID,
 //!   child Partition Key, or chunk ordinal.
-//! - `0x05` `BuildDescriptor`: immutable Bulk Build source identity and options.
-//! - `0x06` `BuildProgress`: fenced Bulk Build phase, inventory, and digest state.
-//! - `0x07` `BuildUnit`: `[stage: u8][unit: u32 BE]` per-unit lease and digests.
+//! - `0x05` `BuildState`: unified Bulk Build request identity, phase, writer
+//!   fence, failure state, and sealed validation inventory.
+//! - `0x06` `BuildUnit`: `[stage: u8][unit: u32 BE]` per-unit lease and digests.
 //!
 //! # Fail closed
 //!
@@ -92,9 +92,8 @@ const KIND_MANIFEST: u8 = 0x00;
 const KIND_RECORD_GROUP: u8 = 0x01;
 const KIND_TREE_MANIFEST: u8 = 0x03;
 const KIND_PARTITION: u8 = 0x04;
-const KIND_BUILD_DESCRIPTOR: u8 = 0x05;
-const KIND_BUILD_PROGRESS: u8 = 0x06;
-const KIND_BUILD_UNIT: u8 = 0x07;
+const KIND_BUILD_STATE: u8 = 0x05;
+const KIND_BUILD_UNIT: u8 = 0x06;
 
 const RECORD_VALUE: u8 = 0x00;
 const RECORD_LOCATION: u8 = 0x01;
@@ -129,11 +128,9 @@ pub enum LogicalKey {
     IndexNameDirectory(IndexName),
     /// The Index Manifest of one Logical Index.
     Manifest(LogicalIndexId),
-    /// Immutable input identity and construction parameters of a Bulk Build.
-    BuildDescriptor(LogicalIndexId),
-    /// Fenced stage, entry, and multiset-digest progress of a Bulk Build.
-    BuildProgress(LogicalIndexId),
-    /// Durable workspace ownership and failure ledger, outside index data.
+    /// Unified Bulk Build request identity, phase, fence, and sealed digest state.
+    BuildState(LogicalIndexId),
+    /// Durable workspace ownership ledger, outside index data.
     BuildWorkspace(LogicalIndexId),
     /// Per-stage lease and completion record for one Bulk Build unit.
     BuildUnit {
@@ -275,10 +272,9 @@ impl LogicalKey {
     pub(crate) const fn index(&self) -> Option<LogicalIndexId> {
         match self {
             Self::IndexIdAllocator | Self::IndexNameDirectory(_) | Self::BuildWorkspace(_) => None,
-            Self::Manifest(index)
-            | Self::BuildDescriptor(index)
-            | Self::BuildProgress(index)
-            | Self::BuildUnit { index, .. } => Some(*index),
+            Self::Manifest(index) | Self::BuildState(index) | Self::BuildUnit { index, .. } => {
+                Some(*index)
+            }
             Self::Record { index, .. }
             | Self::Location { index, .. }
             | Self::Payload { index, .. }
@@ -313,8 +309,7 @@ impl LogicalKey {
             Self::IndexIdAllocator
             | Self::IndexNameDirectory(_)
             | Self::Manifest(_)
-            | Self::BuildDescriptor(_)
-            | Self::BuildProgress(_)
+            | Self::BuildState(_)
             | Self::BuildWorkspace(_)
             | Self::BuildUnit { .. }
             | Self::Record { .. }
@@ -340,13 +335,7 @@ impl fmt::Debug for LogicalKey {
                 .field("stage", stage)
                 .field("unit", unit)
                 .finish(),
-            Self::BuildProgress(index) => {
-                formatter.debug_tuple("BuildProgress").field(index).finish()
-            }
-            Self::BuildDescriptor(index) => formatter
-                .debug_tuple("BuildDescriptor")
-                .field(index)
-                .finish(),
+            Self::BuildState(index) => formatter.debug_tuple("BuildState").field(index).finish(),
             Self::Record { index, .. } => formatter
                 .debug_struct("Record")
                 .field("index", index)
@@ -590,19 +579,11 @@ pub fn manifest_key(index: LogicalIndexId) -> Vec<u8> {
     bytes
 }
 
-/// The immutable Bulk Build request key for `index`.
+/// The unified Bulk Build state key for `index`.
 #[must_use]
-pub fn build_descriptor_key(index: LogicalIndexId) -> Vec<u8> {
+pub fn build_state_key(index: LogicalIndexId) -> Vec<u8> {
     let mut bytes = index_prefix(index);
-    bytes.push(KIND_BUILD_DESCRIPTOR);
-    bytes
-}
-
-/// The Bulk Build stage and multiset-digest progress key for `index`.
-#[must_use]
-pub fn build_progress_key(index: LogicalIndexId) -> Vec<u8> {
-    let mut bytes = index_prefix(index);
-    bytes.push(KIND_BUILD_PROGRESS);
+    bytes.push(KIND_BUILD_STATE);
     bytes
 }
 
@@ -658,11 +639,11 @@ pub(crate) fn serving_data_range(index: LogicalIndexId) -> KeyRange {
     let mut start = index_prefix(index);
     start.push(KIND_RECORD_GROUP);
     let mut end = index_prefix(index);
-    end.push(KIND_BUILD_DESCRIPTOR);
+    end.push(KIND_BUILD_STATE);
     KeyRange::new(start, end)
 }
 
-/// Contiguous range of transient `BuildUnit` keys (`[0x07..0x08)`) owned by `index`.
+/// Contiguous range of transient `BuildUnit` keys (`[0x06..0x07)`) owned by `index`.
 #[must_use]
 pub(crate) fn transient_build_unit_range(index: LogicalIndexId) -> KeyRange {
     let mut prefix = index_prefix(index);
@@ -670,12 +651,12 @@ pub(crate) fn transient_build_unit_range(index: LogicalIndexId) -> KeyRange {
     KeyRange::for_prefix(prefix)
 }
 
-/// Contiguous range of all index-scoped Bulk Build metadata (`BuildDescriptor` `0x05`,
-/// `BuildProgress` `0x06`, and `BuildUnit` `0x07`, i.e. `[0x05..0x08)`).
+/// Contiguous range of all index-scoped Bulk Build metadata (`BuildState` `0x05`
+/// and `BuildUnit` `0x06`, i.e. `[0x05..0x07)`).
 #[must_use]
 pub(crate) fn build_metadata_range(index: LogicalIndexId) -> KeyRange {
     let mut start = index_prefix(index);
-    start.push(KIND_BUILD_DESCRIPTOR);
+    start.push(KIND_BUILD_STATE);
     let mut end = index_prefix(index);
     end.push(KIND_BUILD_UNIT + 1);
     KeyRange::new(start, end)
@@ -863,8 +844,7 @@ pub(crate) fn encode_key(key: &LogicalKey) -> Result<Vec<u8>> {
         LogicalKey::IndexIdAllocator => Ok(index_id_allocator_key()),
         LogicalKey::IndexNameDirectory(name) => Ok(name_directory_key(name)),
         LogicalKey::Manifest(index) => Ok(manifest_key(*index)),
-        LogicalKey::BuildDescriptor(index) => Ok(build_descriptor_key(*index)),
-        LogicalKey::BuildProgress(index) => Ok(build_progress_key(*index)),
+        LogicalKey::BuildState(index) => Ok(build_state_key(*index)),
         LogicalKey::BuildWorkspace(index) => Ok(build_workspace_key(*index)),
         LogicalKey::BuildUnit { index, stage, unit } => Ok(build_unit_key(*index, *stage, *unit)),
         LogicalKey::Record { index, id } => record_key(*index, id),
@@ -975,11 +955,8 @@ fn decode_index_key(types: &[DataType], key: &Bytes, offset: usize) -> Result<Lo
             );
             Ok(LogicalKey::BuildUnit { index, stage, unit })
         }
-        KIND_BUILD_PROGRESS if body.len() == LOGICAL_INDEX_ID_BYTES + 1 => {
-            Ok(LogicalKey::BuildProgress(index))
-        }
-        KIND_BUILD_DESCRIPTOR if body.len() == LOGICAL_INDEX_ID_BYTES + 1 => {
-            Ok(LogicalKey::BuildDescriptor(index))
+        KIND_BUILD_STATE if body.len() == LOGICAL_INDEX_ID_BYTES + 1 => {
+            Ok(LogicalKey::BuildState(index))
         }
         KIND_MANIFEST if body.len() == LOGICAL_INDEX_ID_BYTES + 1 => {
             Ok(LogicalKey::Manifest(index))

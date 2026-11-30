@@ -817,11 +817,18 @@ async fn collaborative_halo_early_convergence_and_corrupt_leafkeys_fail_closed()
             fs::write(entry.path().join("plan-e1.bin"), corrupt_body).unwrap();
         }
     }
-    // Reset `BuildProgress` to `Preparing` so a collaborative peer runs `ShardPlan::load` on `plan-e1.bin`.
+    // Reset `BuildState` to reserved (`epoch = 0`, `Preparing`) so a collaborative peer
+    // starts epoch 1 and runs `ShardPlan::load` on the corrupted `plan-e1.bin`.
     let mut wtxn = memory.begin_write().await.unwrap();
-    wtxn.delete(Bytes::from(keys::build_progress_key(
-        job_bad.logical_index_id(),
-    )))
+    let reserved = ktann::storage::values::ValueCodec::bootstrap()
+        .encode(&PersistentValue::BuildState(
+            ktann::storage::values::BuildState::reserved(job_bad.descriptor().clone()),
+        ))
+        .unwrap();
+    wtxn.put(
+        Bytes::from(keys::build_state_key(job_bad.logical_index_id())),
+        Bytes::from(reserved),
+    )
     .await
     .unwrap();
     wtxn.commit().await.unwrap();
@@ -869,26 +876,23 @@ async fn status_during_loading_is_bounded_without_scanning_build_units() {
         other => panic!("expected Loaded, got {other:?}"),
     };
 
-    // Rewrite the persisted BuildProgress to `Loading` with `loaded_entries = 0` and
+    // Rewrite the persisted BuildState to `Loading` with `loaded_entries = 0` and
     // plant corrupt bytes under `STAGE_EMIT_LEAVES` (`stage = 32`): `job.status()` must
-    // read `BuildProgress` in O(1) without scanning `BuildUnit` ranges.
-    let progress_key = Bytes::from(keys::build_progress_key(id));
+    // read `BuildState` in O(1) without scanning `BuildUnit` ranges.
+    let state_key = Bytes::from(keys::build_state_key(id));
     let unit_key = Bytes::from(keys::build_unit_key(id, 32, 0));
     let mut rtxn = memory.begin_read().await.unwrap();
-    let mut raw = rtxn
-        .get(progress_key.clone())
-        .await
-        .unwrap()
-        .unwrap()
-        .to_vec();
+    let mut raw = rtxn.get(state_key.clone()).await.unwrap().unwrap().to_vec();
     drop(rtxn);
-    // Wire layout: [0] = ValueKind tag, [1] = BuildPhase (1 = Loading),
-    // [2..10] = epoch, [10..42] = writer_token, [42] = failure,
-    // [43..51] = total_records, [51..59] = loaded_entries.
-    raw[1] = 1;
-    raw[51..59].copy_from_slice(&0_u64.to_be_bytes());
+    // Descriptor prefix length: 1 (tag) + 4 + source.len() + 4 + 90 (input) + 8 + 1.
+    let source_len = u32::from_be_bytes(raw[1..5].try_into().unwrap()) as usize;
+    let phase_offset = 1 + 4 + source_len + 4 + 90 + 8 + 1;
+    // Mutable suffix: [phase: 1][epoch: 8][writer_token: 32][failure: 1][total_records: 8][loaded_entries: 8].
+    raw[phase_offset] = 1; // Loading
+    let loaded_offset = phase_offset + 1 + 8 + 32 + 1 + 8;
+    raw[loaded_offset..loaded_offset + 8].copy_from_slice(&0_u64.to_be_bytes());
     let mut txn = memory.begin_write().await.unwrap();
-    txn.put(progress_key, Bytes::from(raw)).await.unwrap();
+    txn.put(state_key, Bytes::from(raw)).await.unwrap();
     txn.put(
         unit_key.clone(),
         Bytes::from_static(b"not-scanned-during-loading-status"),
@@ -950,13 +954,7 @@ async fn collaborative_publish_before_cleanup_verifies_cleanly_on_non_clear_rang
 
     let mut rtxn = ReadLogicalTxn::bootstrap(memory.begin_read().await.unwrap());
     assert!(
-        rtxn.get(LogicalKey::BuildDescriptor(id))
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        rtxn.get(LogicalKey::BuildProgress(id))
+        rtxn.get(LogicalKey::BuildState(id))
             .await
             .unwrap()
             .is_none()

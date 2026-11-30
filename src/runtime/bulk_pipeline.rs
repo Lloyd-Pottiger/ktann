@@ -43,7 +43,7 @@ use crate::observe::labels::Operation;
 use crate::storage::backend::{AdmissionBudget, Backend, ScanLimits, WriteTxn};
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
-    BuildDescriptor, BuildPhase, BuildProgress, BuildUnit, IndexManifest, PartitionCentroid,
+    BuildDescriptor, BuildPhase, BuildState, BuildUnit, IndexManifest, PartitionCentroid,
     PersistentValue,
 };
 use crate::storage::{LogicalRange, ReadLogicalTxn, WriteLogicalTxn};
@@ -121,7 +121,7 @@ impl StageFence {
     fn warm_keys(self, id: LogicalIndexId, ukey: Option<LogicalKey>) -> Vec<LogicalKey> {
         let mut warm = Vec::with_capacity(3);
         warm.push(LogicalKey::Manifest(id));
-        warm.push(LogicalKey::BuildProgress(id));
+        warm.push(LogicalKey::BuildState(id));
         if let Some(uk) = ukey {
             warm.push(uk);
         }
@@ -149,22 +149,22 @@ pub(crate) async fn fence_validation<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     index: &IndexManifest,
     expected_epoch: u64,
-) -> Result<BuildProgress> {
+) -> Result<BuildState> {
     building_in_flight(txn, index).await?;
     let id = index.logical_index_id();
-    match txn.get_for_update(LogicalKey::BuildProgress(id)).await? {
-        Some(PersistentValue::BuildProgress(p)) => {
-            if let Some(kind) = p.failure {
+    match txn.get_for_update(LogicalKey::BuildState(id)).await? {
+        Some(PersistentValue::BuildState(s)) => {
+            if let Some(kind) = s.failure {
                 return Err(Error::new(kind));
             }
-            if p.phase != BuildPhase::Validating
-                || p.epoch != expected_epoch
-                || p.writer_token != [0; 32]
+            if s.phase != BuildPhase::Validating
+                || s.epoch != expected_epoch
+                || s.writer_token != [0; 32]
             {
                 return Err(Error::new(ErrorKind::BulkBuildSuperseded));
             }
-            validate_split_keys_in_index(id, &p.validation_split_keys)?;
-            Ok(p)
+            validate_split_keys_in_index(id, &s.validation_split_keys)?;
+            Ok(s)
         }
         None => Err(Error::new(ErrorKind::BulkBuildSuperseded)),
         _ => Err(corrupt()),
@@ -182,21 +182,40 @@ pub(crate) struct UnitOutput {
 }
 
 impl UnitOutput {
-    fn apply_to(self, u: &mut BuildUnit, owner: [u8; 32]) {
-        u.owner = owner;
-        u.complete = true;
-        u.records = self.records;
-        u.kv_count = self.kv_count;
-        u.aux_count = self.aux_count;
-        u.kv_lthash = self.kv_lthash;
-        u.aux_lthash = self.aux_lthash;
-        u.aux2_lthash = self.aux2_lthash;
+    fn into_completed(self, epoch: u64, owner: [u8; 32], expires_ms: u64) -> BuildUnit {
+        BuildUnit::Complete {
+            epoch,
+            owner,
+            expires_ms,
+            records: self.records,
+            kv_count: self.kv_count,
+            aux_count: self.aux_count,
+            kv_lthash: self.kv_lthash,
+            aux_lthash: self.aux_lthash,
+            aux2_lthash: self.aux2_lthash,
+        }
     }
 
-    fn into_completed(self, epoch: u64, owner: [u8; 32]) -> BuildUnit {
-        let mut u = BuildUnit::unclaimed(epoch);
-        self.apply_to(&mut u, owner);
-        u
+    fn from_completed(unit: &BuildUnit) -> Option<Self> {
+        match *unit {
+            BuildUnit::Complete {
+                records,
+                kv_count,
+                aux_count,
+                kv_lthash,
+                aux_lthash,
+                aux2_lthash,
+                ..
+            } => Some(Self {
+                records,
+                kv_count,
+                aux_count,
+                kv_lthash,
+                aux_lthash,
+                aux2_lthash,
+            }),
+            BuildUnit::Leased { .. } => None,
+        }
     }
 }
 
@@ -317,7 +336,7 @@ impl<B: Backend> StageEnv<B> {
                     if let (Some(l), Some(ukey)) = (lease, ukey) {
                         match txn.get_for_update(ukey).await? {
                             Some(PersistentValue::BuildUnit(u))
-                                if u.epoch == wf.epoch && u.owner == l.owner && !u.complete => {}
+                                if u.is_leased_by(wf.epoch, l.owner) => {}
                             _ => return Err(Error::new(ErrorKind::BulkBuildSuperseded)),
                         }
                     }
@@ -1111,7 +1130,7 @@ async fn drive_cpu_stage<B, F>(
     unit_count: u32,
     concurrency: usize,
     work: F,
-) -> Result<Vec<BuildUnit>>
+) -> Result<Vec<UnitOutput>>
 where
     B: Backend,
     F: Fn(u32, &IndexManifest, &(dyn Fn() -> Result<()> + Sync)) -> Result<UnitOutput>
@@ -1125,7 +1144,6 @@ where
     if !env.persists_units() {
         let manifest = env.manifest.clone();
         let guard = Arc::clone(lock);
-        let epoch = env.fence.epoch();
         let workers = concurrency.max(1).min(unit_count as usize);
         return env
             .spawn_cpu(move |ctrl| {
@@ -1136,8 +1154,7 @@ where
                     let mut out = Vec::with_capacity(chunk.len());
                     for &u in chunk {
                         check()?;
-                        let uo = work(u, &manifest, &check)?;
-                        out.push(uo.into_completed(epoch, [0; 32]));
+                        out.push(work(u, &manifest, &check)?);
                     }
                     Ok(out)
                 })?;
@@ -2489,34 +2506,31 @@ async fn open_stage_read_txn<B: Backend>(
     let id = env.manifest.logical_index_id();
     let mut rtxn = ReadLogicalTxn::bootstrap(env.backend.begin_read().await?);
     let fetched = rtxn
-        .batch_get(vec![
-            LogicalKey::Manifest(id),
-            LogicalKey::BuildProgress(id),
-        ])
+        .batch_get(vec![LogicalKey::Manifest(id), LogicalKey::BuildState(id)])
         .await?;
     if fetched.len() != 2 {
         return Err(Error::new(ErrorKind::Backend));
     }
     check_manifest_building_in_flight(fetched[0].as_ref(), &env.manifest)?;
     match &fetched[1] {
-        Some(PersistentValue::BuildProgress(p)) => {
-            if let Some(kind) = p.failure {
+        Some(PersistentValue::BuildState(s)) => {
+            if let Some(kind) = s.failure {
                 return Err(Error::new(kind));
             }
             match env.fence {
                 StageFence::Write(wf) => {
-                    if p.phase == BuildPhase::Validating
-                        || p.epoch != wf.epoch
-                        || p.writer_token != wf.owner
+                    if s.phase == BuildPhase::Validating
+                        || s.epoch != wf.epoch
+                        || s.writer_token != wf.owner
                         || wf.owner == [0; 32]
                     {
                         return Err(Error::new(ErrorKind::BulkBuildSuperseded));
                     }
                 }
                 StageFence::Validate { epoch } => {
-                    if p.phase != BuildPhase::Validating
-                        || p.epoch != epoch
-                        || p.writer_token != [0; 32]
+                    if s.phase != BuildPhase::Validating
+                        || s.epoch != epoch
+                        || s.writer_token != [0; 32]
                     {
                         return Err(Error::new(ErrorKind::BulkBuildSuperseded));
                     }
@@ -2576,10 +2590,10 @@ async fn is_stage_complete<B: Backend>(
                     let PersistentValue::BuildUnit(u) = item.value() else {
                         return Err(corrupt());
                     };
-                    if u.epoch != epoch {
+                    if u.epoch() != epoch {
                         return Err(Error::new(ErrorKind::BulkBuildSuperseded));
                     }
-                    if !u.complete {
+                    if !u.is_complete() {
                         return Ok(false);
                     }
                     seen_complete += 1;
@@ -2601,7 +2615,7 @@ pub(crate) async fn drive_stage<B, F, Fut>(
     unit_count: u32,
     concurrency: usize,
     work: F,
-) -> Result<Vec<BuildUnit>>
+) -> Result<Vec<UnitOutput>>
 where
     B: Backend,
     F: Fn(u32, Option<UnitLease>) -> Fut + Send + Sync + 'static,
@@ -2615,7 +2629,7 @@ where
 
     if env.distributed_workers == 1 {
         let next_unit = Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let mut tasks = tokio::task::JoinSet::<Result<Vec<(u32, BuildUnit)>>>::new();
+        let mut tasks = tokio::task::JoinSet::<Result<Vec<(u32, UnitOutput)>>>::new();
         for _ in 0..worker_conc {
             let counter = Arc::clone(&next_unit);
             let env_c = env.clone();
@@ -2655,8 +2669,6 @@ where
                         )
                         .await?;
                     }
-                    let owner = if persist_unit { task_token } else { [0; 32] };
-                    let bu = out.into_completed(env_c.fence.epoch(), owner);
                     if persist_unit {
                         let unit_lease = UnitLease {
                             stage,
@@ -2666,7 +2678,7 @@ where
                         };
                         let _ = complete_unit(&env_c, &unit_lease, out, false).await?;
                     }
-                    local_done.push((u, bu));
+                    local_done.push((u, out));
                 }
             });
         }
@@ -2675,10 +2687,10 @@ where
             results.extend(res.map_err(|e| Error::with_source(ErrorKind::Other, e))??);
         }
         results.sort_unstable_by_key(|(u, _)| *u);
-        return Ok(results.into_iter().map(|(_, bu)| bu).collect());
+        return Ok(results.into_iter().map(|(_, uo)| uo).collect());
     }
 
-    let mut completed: Vec<Option<BuildUnit>> = vec![None; unit_count as usize];
+    let mut completed: Vec<Option<UnitOutput>> = vec![None; unit_count as usize];
     let mut prefix_done = 0_u32;
     let wave_cap = (worker_conc * 4).max(8);
     loop {
@@ -2790,7 +2802,7 @@ async fn read_completed_unit<B: Backend>(
     env: &StageEnv<B>,
     stage: u8,
     unit: u32,
-) -> Result<Option<BuildUnit>> {
+) -> Result<Option<UnitOutput>> {
     let id = env.manifest.logical_index_id();
     let epoch = env.fence.epoch();
     retry_read(
@@ -2807,8 +2819,8 @@ async fn read_completed_unit<B: Backend>(
                 })
                 .await?
             {
-                Some(PersistentValue::BuildUnit(u)) if u.complete && u.epoch == epoch => {
-                    Ok(Some(u))
+                Some(PersistentValue::BuildUnit(u)) if u.epoch() == epoch => {
+                    Ok(UnitOutput::from_completed(&u))
                 }
                 _ => Ok(None),
             }
@@ -2822,7 +2834,7 @@ async fn scan_stage_status<B: Backend>(
     stage: u8,
     unit_count: u32,
     prefix_done: &mut u32,
-    completed: &mut [Option<BuildUnit>],
+    completed: &mut [Option<UnitOutput>],
 ) -> Result<Vec<u32>> {
     let id = env.manifest.logical_index_id();
     let epoch = env.fence.epoch();
@@ -2839,7 +2851,7 @@ async fn scan_stage_status<B: Backend>(
                 let mut rtxn = open_stage_read_txn(env).await?;
                 let mut cursor = None;
                 let mut next_expected = from_unit;
-                let mut newly_done: Vec<(u32, BuildUnit)> = Vec::new();
+                let mut newly_done: Vec<(u32, UnitOutput)> = Vec::new();
                 let mut claimable = Vec::new();
                 let mut pages_on_txn = 0_usize;
                 loop {
@@ -2867,15 +2879,15 @@ async fn scan_stage_status<B: Backend>(
                         }
                         // Absent BuildUnit keys in `[0..unit_count)` are implicitly unclaimed.
                         claimable.extend(next_expected..unit);
-                        let PersistentValue::BuildUnit(u) = item.value().clone() else {
+                        let PersistentValue::BuildUnit(u) = item.value() else {
                             return Err(corrupt());
                         };
-                        if u.epoch != epoch {
+                        if u.epoch() != epoch {
                             return Err(Error::new(ErrorKind::BulkBuildSuperseded));
                         }
-                        if u.complete {
-                            newly_done.push((unit, u));
-                        } else if u.owner == [0; 32] || u.expires_ms <= now {
+                        if let Some(done) = UnitOutput::from_completed(u) {
+                            newly_done.push((unit, done));
+                        } else if !u.is_active_lease(now) {
                             claimable.push(unit);
                         }
                         next_expected = unit + 1;
@@ -2891,11 +2903,11 @@ async fn scan_stage_status<B: Backend>(
         })
         .await?;
 
-    for (unit, bu) in newly_done {
+    for (unit, uo) in newly_done {
         if let Some(slot) = completed.get_mut(unit as usize)
             && slot.is_none()
         {
-            *slot = Some(bu);
+            *slot = Some(uo);
         }
     }
     while (*prefix_done as usize) < completed.len() && completed[*prefix_done as usize].is_some() {
@@ -2926,31 +2938,39 @@ async fn try_claim_unit<B: Backend>(
                 .begin_fenced_txn(Some(ukey.clone()), std::iter::empty())
                 .await?;
             let now = now_ms()?;
-            let mut u = match txn.get_for_update(ukey.clone()).await? {
-                None => BuildUnit::unclaimed(epoch),
-                Some(PersistentValue::BuildUnit(u)) if u.epoch == epoch => u,
-                Some(PersistentValue::BuildUnit(_)) => {
+            match txn.get_for_update(ukey.clone()).await? {
+                None => {}
+                Some(PersistentValue::BuildUnit(u)) if u.epoch() != epoch => {
                     return Err(Error::new(ErrorKind::BulkBuildSuperseded));
                 }
+                Some(PersistentValue::BuildUnit(BuildUnit::Complete { .. })) => {
+                    txn.rollback().await;
+                    return Ok((None, None));
+                }
+                Some(PersistentValue::BuildUnit(BuildUnit::Leased {
+                    owner: cur_owner,
+                    expires_ms,
+                    ..
+                })) => {
+                    if cur_owner == owner {
+                        txn.rollback().await;
+                        return Ok((None, Some(expires_ms)));
+                    }
+                    if expires_ms > now {
+                        txn.rollback().await;
+                        return Ok((None, None));
+                    }
+                }
                 _ => return Err(corrupt()),
-            };
-            if u.complete {
-                txn.rollback().await;
-                return Ok((None, None));
-            }
-            if u.owner == owner {
-                let exp = u.expires_ms;
-                txn.rollback().await;
-                return Ok((None, Some(exp)));
-            }
-            if u.owner != [0; 32] && u.expires_ms > now {
-                txn.rollback().await;
-                return Ok((None, None));
             }
             let exp = expiry(env.unit_lease)?;
-            u.owner = owner;
-            u.expires_ms = exp;
-            txn.put(ukey.clone(), PersistentValue::BuildUnit(u)).await?;
+            let leased = BuildUnit::Leased {
+                epoch,
+                owner,
+                expires_ms: exp,
+            };
+            txn.put(ukey.clone(), PersistentValue::BuildUnit(leased))
+                .await?;
             Ok((Some(txn), Some(exp)))
         }
         .await;
@@ -3035,12 +3055,21 @@ async fn renew_unit<B: Backend>(
             .begin_fenced_txn(Some(ukey.clone()), std::iter::empty())
             .await?;
         match txn.get_for_update(ukey.clone()).await? {
-            Some(PersistentValue::BuildUnit(mut u))
-                if u.epoch == epoch && u.owner == lease.owner && !u.complete =>
-            {
-                let next_exp = u.expires_ms.max(expiry(env.unit_lease)?);
-                u.expires_ms = next_exp;
-                txn.put(ukey, PersistentValue::BuildUnit(u)).await?;
+            Some(PersistentValue::BuildUnit(BuildUnit::Leased {
+                epoch: u_epoch,
+                owner,
+                expires_ms,
+            })) if u_epoch == epoch && owner == lease.owner => {
+                let next_exp = expires_ms.max(expiry(env.unit_lease)?);
+                txn.put(
+                    ukey,
+                    PersistentValue::BuildUnit(BuildUnit::Leased {
+                        epoch,
+                        owner,
+                        expires_ms: next_exp,
+                    }),
+                )
+                .await?;
                 txn.commit().await?;
                 Ok(next_exp)
             }
@@ -3091,19 +3120,25 @@ async fn complete_unit<B: Backend>(
                 .await?;
 
             match txn.get_for_update(ukey.clone()).await? {
-                Some(PersistentValue::BuildUnit(u)) if u.epoch == epoch && u.complete => {
+                Some(PersistentValue::BuildUnit(BuildUnit::Complete {
+                    epoch: u_epoch, ..
+                })) if u_epoch == epoch => {
                     txn.rollback().await;
                     return Ok((None, false));
                 }
-                Some(PersistentValue::BuildUnit(mut u))
-                    if u.epoch == epoch && (!require_owner || u.owner == lease.owner) =>
-                {
-                    out.apply_to(&mut u, lease.owner);
-                    txn.put(ukey.clone(), PersistentValue::BuildUnit(u)).await?;
+                Some(PersistentValue::BuildUnit(BuildUnit::Leased {
+                    epoch: u_epoch,
+                    owner,
+                    expires_ms,
+                })) if u_epoch == epoch && (!require_owner || owner == lease.owner) => {
+                    let completed = out.into_completed(epoch, lease.owner, expires_ms);
+                    txn.put(ukey.clone(), PersistentValue::BuildUnit(completed))
+                        .await?;
                 }
                 None if !require_owner => {
-                    let u = out.into_completed(epoch, lease.owner);
-                    txn.put(ukey.clone(), PersistentValue::BuildUnit(u)).await?;
+                    let completed = out.into_completed(epoch, lease.owner, 0);
+                    txn.put(ukey.clone(), PersistentValue::BuildUnit(completed))
+                        .await?;
                 }
                 Some(PersistentValue::BuildUnit(_)) | None => {
                     return Err(Error::new(ErrorKind::BulkBuildSuperseded));

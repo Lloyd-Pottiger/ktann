@@ -414,8 +414,14 @@ impl<B: Backend> BulkBuildJob<B> {
                 Some(self.logical_index_id()),
                 control,
                 move |mut context| async move {
-                    crate::runtime::bulk_publish::publish(&mut context, manifest, descriptor, retry)
-                        .await
+                    crate::runtime::bulk_publish::publish(
+                        &mut context,
+                        manifest,
+                        descriptor,
+                        None,
+                        retry,
+                    )
+                    .await
                 },
             )
             .await?;

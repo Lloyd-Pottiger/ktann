@@ -205,7 +205,7 @@ pub(crate) async fn reserve_index<B: Backend>(
                 let manifest = read_manifest_for_update(&mut txn, entry.logical_index_id()).await?;
                 if let Some(expected) = &descriptor {
                     let stored = txn
-                        .get_for_update(LogicalKey::BuildDescriptor(entry.logical_index_id()))
+                        .get_for_update(LogicalKey::BuildState(entry.logical_index_id()))
                         .await?;
                     txn.rollback().await;
                     return classify_build(manifest, &config, expected, stored)
@@ -255,8 +255,10 @@ pub(crate) async fn reserve_index<B: Backend>(
 
             if let Some(descriptor) = &descriptor {
                 txn.put(
-                    LogicalKey::BuildDescriptor(logical_index_id),
-                    PersistentValue::BuildDescriptor(descriptor.clone()),
+                    LogicalKey::BuildState(logical_index_id),
+                    PersistentValue::BuildState(crate::storage::values::BuildState::reserved(
+                        descriptor.clone(),
+                    )),
                 )
                 .await?;
             }
@@ -327,7 +329,7 @@ async fn recover_create<B: Backend>(
     }
     let manifest = read_manifest(&mut txn, entry.logical_index_id()).await?;
     if let Some((id, expected)) = build {
-        let stored = txn.get(LogicalKey::BuildDescriptor(id)).await?;
+        let stored = txn.get(LogicalKey::BuildState(id)).await?;
         return classify_build(manifest, config, expected, stored);
     }
     classify_existing(manifest, config)
@@ -345,14 +347,12 @@ fn classify_build(
         IndexLifecycle::Dropping => Err(Error::new(ErrorKind::IndexDropping)),
         IndexLifecycle::Active => Err(Error::new(ErrorKind::IndexAlreadyExists)),
         IndexLifecycle::Building => match stored {
-            Some(PersistentValue::BuildDescriptor(actual))
-                if &actual == expected && manifest.config() == config =>
+            Some(PersistentValue::BuildState(actual))
+                if actual.descriptor() == expected && manifest.config() == config =>
             {
                 Ok(manifest)
             }
-            Some(PersistentValue::BuildDescriptor(_)) => {
-                Err(Error::new(ErrorKind::IndexAlreadyExists))
-            }
+            Some(PersistentValue::BuildState(_)) => Err(Error::new(ErrorKind::IndexAlreadyExists)),
             _ => Err(Error::new(ErrorKind::Corruption)),
         },
     }
@@ -709,10 +709,10 @@ pub(crate) async fn open_build<B: Backend>(
         IndexLifecycle::Building => {}
     }
     let descriptor = match txn
-        .get(LogicalKey::BuildDescriptor(entry.logical_index_id()))
+        .get(LogicalKey::BuildState(entry.logical_index_id()))
         .await?
     {
-        Some(PersistentValue::BuildDescriptor(descriptor)) => descriptor,
+        Some(PersistentValue::BuildState(state)) => state.descriptor,
         _ => return Err(Error::new(ErrorKind::Corruption)),
     };
     Ok((manifest, descriptor))
@@ -725,6 +725,7 @@ pub(crate) async fn build_status<B: Backend>(
     descriptor: crate::storage::values::BuildDescriptor,
 ) -> Result<crate::api::BulkBuildStatus> {
     use crate::api::BulkBuildStatus;
+    use crate::storage::values::{BuildPhase, BuildUnit};
     context.checkpoint()?;
     let backend = context.backend();
     let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
@@ -742,70 +743,64 @@ pub(crate) async fn build_status<B: Backend>(
         IndexLifecycle::Active => return Ok(BulkBuildStatus::Published),
         IndexLifecycle::Building => {}
     }
-    match txn.get(LogicalKey::BuildDescriptor(id)).await? {
-        Some(PersistentValue::BuildDescriptor(actual)) if actual == descriptor => {}
+    let state = match txn.get(LogicalKey::BuildState(id)).await? {
+        Some(PersistentValue::BuildState(state)) if state.descriptor == descriptor => state,
         _ => return Err(Error::new(ErrorKind::Corruption)),
+    };
+    if let Some(kind) = state.failure {
+        return Ok(BulkBuildStatus::Failed { kind });
     }
-    Ok(match txn.get(LogicalKey::BuildProgress(id)).await? {
-        None => BulkBuildStatus::Preparing,
-        Some(PersistentValue::BuildProgress(p)) => {
-            if let Some(kind) = p.failure {
-                return Ok(BulkBuildStatus::Failed { kind });
-            }
-            match p.phase {
-                crate::storage::values::BuildPhase::Preparing => BulkBuildStatus::Preparing,
-                crate::storage::values::BuildPhase::Loading => BulkBuildStatus::Loading {
-                    loaded_entries: p.loaded_entries,
-                    total_entries: p.total_entries.max(p.loaded_entries),
-                },
-                crate::storage::values::BuildPhase::Loaded => BulkBuildStatus::Loaded {
-                    entries: p.total_entries,
-                },
-                crate::storage::values::BuildPhase::Validating => {
-                    let range = crate::storage::LogicalRange::build_units(
-                        id,
-                        crate::runtime::bulk_publish::STAGE_VALIDATE,
-                    );
-                    let mut cursor = None;
-                    let mut verified_entries = 0_u64;
-                    loop {
-                        let page = txn
-                            .scan(
-                                &range,
-                                cursor.as_ref(),
-                                crate::storage::backend::ScanLimits {
-                                    item_limit: 260,
-                                    byte_limit: 256 * 1024,
-                                },
-                            )
-                            .await?;
-                        for item in page.items() {
-                            let PersistentValue::BuildUnit(u) = item.value() else {
-                                return Err(Error::new(ErrorKind::Corruption));
-                            };
-                            if u.epoch != p.epoch {
-                                return Err(Error::new(ErrorKind::Corruption));
-                            }
-                            if u.complete {
-                                verified_entries = verified_entries
-                                    .checked_add(u.kv_count)
-                                    .filter(|&sum| sum <= p.total_entries)
-                                    .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-                            }
-                        }
-                        cursor = page.into_next_cursor();
-                        if cursor.is_none() {
-                            break;
-                        }
+    Ok(match state.phase {
+        BuildPhase::Preparing => BulkBuildStatus::Preparing,
+        BuildPhase::Loading => BulkBuildStatus::Loading {
+            loaded_entries: state.loaded_entries,
+            total_entries: state.total_entries.max(state.loaded_entries),
+        },
+        BuildPhase::Loaded => BulkBuildStatus::Loaded {
+            entries: state.total_entries,
+        },
+        BuildPhase::Validating => {
+            let range = crate::storage::LogicalRange::build_units(
+                id,
+                crate::runtime::bulk_publish::STAGE_VALIDATE,
+            );
+            let mut cursor = None;
+            let mut verified_entries = 0_u64;
+            loop {
+                let page = txn
+                    .scan(
+                        &range,
+                        cursor.as_ref(),
+                        crate::storage::backend::ScanLimits {
+                            item_limit: 260,
+                            byte_limit: 256 * 1024,
+                        },
+                    )
+                    .await?;
+                for item in page.items() {
+                    let PersistentValue::BuildUnit(u) = item.value() else {
+                        return Err(Error::new(ErrorKind::Corruption));
+                    };
+                    if u.epoch() != state.epoch {
+                        return Err(Error::new(ErrorKind::Corruption));
                     }
-                    BulkBuildStatus::Validating {
-                        verified_entries,
-                        total_entries: p.total_entries,
+                    if let BuildUnit::Complete { kv_count, .. } = *u {
+                        verified_entries = verified_entries
+                            .checked_add(kv_count)
+                            .filter(|&sum| sum <= state.total_entries)
+                            .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
                     }
                 }
+                cursor = page.into_next_cursor();
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            BulkBuildStatus::Validating {
+                verified_entries,
+                total_entries: state.total_entries,
             }
         }
-        _ => return Err(Error::new(ErrorKind::Corruption)),
     })
 }
 

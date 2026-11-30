@@ -293,7 +293,7 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
                     assert_eq!(actual.payload(), &payload);
                 }
                 // Post-publication activation + cleanup reclaims all transient build metadata
-                // (`BuildWorkspace`, `BuildDescriptor`, `BuildProgress`, and `BuildUnit`s).
+                // (`BuildWorkspace`, `BuildState`, and `BuildUnit`s).
                 let lid = idx.logical_index_id();
                 let mut rtxn = ReadLogicalTxn::bootstrap(backend.begin_read().await.unwrap());
                 assert!(
@@ -303,13 +303,7 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
                         .is_none()
                 );
                 assert!(
-                    rtxn.get(LogicalKey::BuildProgress(lid))
-                        .await
-                        .unwrap()
-                        .is_none()
-                );
-                assert!(
-                    rtxn.get(LogicalKey::BuildDescriptor(lid))
+                    rtxn.get(LogicalKey::BuildState(lid))
                         .await
                         .unwrap()
                         .is_none()

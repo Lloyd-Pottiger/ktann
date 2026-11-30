@@ -84,8 +84,8 @@ impl LogicalRange {
         )
     }
 
-    /// Selects all index-scoped Bulk Build metadata (`[0x05..0x08)`: `BuildDescriptor`,
-    /// `BuildProgress`, and `BuildUnit`) owned by one Logical Index.
+    /// Selects all index-scoped Bulk Build metadata (`[0x05..0x07)`: `BuildState`
+    /// and `BuildUnit`) owned by one Logical Index.
     #[must_use]
     pub(crate) fn transient_build_state(manifest: &IndexManifest) -> Self {
         Self::bind(
@@ -94,7 +94,7 @@ impl LogicalRange {
         )
     }
 
-    /// Selects all index-scoped Bulk Build metadata (`[0x05..0x08)`) for bootstrap or index-bound scans.
+    /// Selects all index-scoped Bulk Build metadata (`[0x05..0x07)`) for bootstrap or index-bound scans.
     #[must_use]
     pub(crate) fn build_metadata_all(index: LogicalIndexId) -> Self {
         Self {
@@ -435,10 +435,7 @@ impl<'manifest> LogicalBinding<'manifest> {
             (None, None) => true,
             (None, Some(_)) => matches!(
                 key,
-                LogicalKey::Manifest(_)
-                    | LogicalKey::BuildDescriptor(_)
-                    | LogicalKey::BuildProgress(_)
-                    | LogicalKey::BuildUnit { .. }
+                LogicalKey::Manifest(_) | LogicalKey::BuildState(_) | LogicalKey::BuildUnit { .. }
             ),
             (Some(manifest), Some(index)) => index == manifest.logical_index_id(),
             (Some(manifest), None) => match key {
