@@ -999,7 +999,7 @@ fn building_manifest_and_reserved_build_state_have_canonical_bytes() {
     for n in [0_u64, 0, 0, 0] {
         expected.extend_from_slice(&n.to_be_bytes());
     }
-    expected.extend_from_slice(&[0_u8; 64]); // expected_kv_lthash = ZERO
+    expected.push(0); // expected_kv_lthash = None
     expected.extend_from_slice(&0_u16.to_be_bytes()); // 0 split keys
     assert_eq!(bytes.as_slice(), expected.as_slice());
     assert_eq!(decode(codec, &key, &bytes).unwrap(), value);
@@ -1012,6 +1012,12 @@ fn building_manifest_and_reserved_build_state_have_canonical_bytes() {
     let mut invalid = bytes.to_vec();
     invalid[5] = b'x'; // relative path must fail closed
     assert_corrupt(decode(codec, &key, &invalid));
+    // Reserved state (epoch = 0) with Some(expected_kv_lthash) must fail closed.
+    let mut reserved_with_lthash = expected[..expected.len() - 3].to_vec();
+    reserved_with_lthash.push(1);
+    reserved_with_lthash.extend_from_slice(&[0_u8; 64]);
+    reserved_with_lthash.extend_from_slice(&0_u16.to_be_bytes());
+    assert_corrupt(decode(codec, &key, &reserved_with_lthash));
     for kind in [1, 2, 3] {
         input_bytes[9] = kind;
         assert!(InputManifest::decode(&input_bytes).is_err());
@@ -1076,6 +1082,8 @@ fn bulk_state_and_compact_unit_golden_and_malformed_values() {
     for n in [19_u64, 42, 1, 3] {
         s_golden.extend_from_slice(&n.to_be_bytes());
     }
+    let lthash_tag_offset = s_golden.len();
+    s_golden.push(1); // expected_kv_lthash = Some(...)
     s_golden.extend_from_slice(&[7_u8; 64]); // expected_kv_lthash
     s_golden.extend_from_slice(&1_u16.to_be_bytes());
     s_golden.extend_from_slice(&3_u32.to_be_bytes());
@@ -1089,6 +1097,27 @@ fn bulk_state_and_compact_unit_golden_and_malformed_values() {
                 .is_err()
         );
     }
+    // Loaded BuildState with expected_kv_lthash = None (tag 0) round-trips canonically.
+    let mut loaded_without_lthash = s_golden[..lthash_tag_offset].to_vec();
+    loaded_without_lthash.push(0);
+    loaded_without_lthash.extend_from_slice(&0_u16.to_be_bytes());
+    let loaded_none = codec
+        .decode(&skey, Bytes::from(loaded_without_lthash.clone()))
+        .unwrap();
+    assert_eq!(codec.encode(&loaded_none).unwrap(), loaded_without_lthash);
+    // Validating BuildState with zero writer_token but missing expected_kv_lthash must fail closed.
+    let mut validating_without_lthash = loaded_without_lthash;
+    validating_without_lthash[phase_offset] = 3;
+    validating_without_lthash[writer_token_offset..writer_token_offset + 32].fill(0);
+    assert!(
+        codec
+            .decode(&skey, Bytes::from(validating_without_lthash))
+            .is_err()
+    );
+    // Noncanonical expected_kv_lthash tag (>= 2) must fail closed.
+    let mut bad_lthash_tag = s_golden.clone();
+    bad_lthash_tag[lthash_tag_offset] = 2;
+    assert!(codec.decode(&skey, Bytes::from(bad_lthash_tag)).is_err());
     let mut bad_phase = s_golden.clone();
     bad_phase[phase_offset] = 4; // Unknown phase discriminator must fail closed
     assert!(codec.decode(&skey, Bytes::from(bad_phase)).is_err());

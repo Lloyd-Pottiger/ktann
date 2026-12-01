@@ -883,7 +883,7 @@ async fn collaborative_halo_heterogeneous_memory_and_corrupt_plan_fail_closed() 
         let entry = entry.unwrap();
         if entry.file_type().unwrap().is_dir() {
             let mut corrupt_body = Vec::new();
-            corrupt_body.extend_from_slice(b"KTANNPL2");
+            corrupt_body.extend_from_slice(b"KTANNPL3");
             corrupt_body.extend_from_slice(&16_384_u64.to_be_bytes()); // target_shard_rows
             corrupt_body.extend_from_slice(&32_u32.to_be_bytes()); // max_halo_leaves
             corrupt_body.extend_from_slice(&0_u32.to_be_bytes()); // light_shard_start
@@ -1208,5 +1208,121 @@ async fn default_validate_before_activate_false_skips_db_readback_and_verifies_c
         report2.issues
     );
     assert_eq!(report2.objects.vector_records, 73);
+    rt.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn publish_with_validation_on_loaded_without_kv_lthash_fails_closed_without_poisoning() {
+    let dir = tempfile::tempdir().unwrap();
+    let memory = MemoryBackend::new();
+    let rt = runtime(memory.clone());
+
+    // 1. Non-empty index loaded with default `validate_before_activate = false` (disk-spill mode).
+    let (job, _) = reservation(&rt, &dir, 73).await;
+    let opts_no_val = worker_options(&dir).with_memory_bytes(8 * 1024).unwrap();
+    assert!(!opts_no_val.validate_before_activate());
+    job.run_worker(opts_no_val.clone()).await.unwrap();
+
+    // Requesting `validate_before_activate = true` on a `Loaded` build whose `expected_kv_lthash`
+    // was skipped must fail closed with `InvalidArgument` (never false `Corruption`) and leave
+    // the build unpoisoned so direct `publish()` still succeeds.
+    let err = job
+        .complete(opts_no_val.clone().with_validate_before_activate(true))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidArgument);
+    assert!(matches!(
+        job.status().await.unwrap(),
+        BulkBuildStatus::Loaded { .. }
+    ));
+
+    let index = job.publish().await.unwrap();
+    let report = index.verify(VerifyOptions::default()).await.unwrap();
+    assert!(
+        report.complete && report.issues.is_empty(),
+        "{:?}",
+        report.issues
+    );
+    assert_eq!(report.objects.vector_records, 73);
+
+    // 2. Empty snapshot loaded with `validate_before_activate = false` obeys the same contract.
+    let dir_empty = tempfile::tempdir().unwrap();
+    let empty_input = InputSnapshot::create(
+        &dir_empty.path().join("source"),
+        config(Metric::L2, true),
+        1024 * 1024,
+        std::iter::empty(),
+    )
+    .unwrap();
+    let job_empty = rt
+        .start_bulk_build("bulk-empty-no-val", &empty_input, construction_options())
+        .await
+        .unwrap();
+    let opts_empty = worker_options(&dir_empty);
+    job_empty.run_worker(opts_empty.clone()).await.unwrap();
+    let err_empty = job_empty
+        .complete(opts_empty.with_validate_before_activate(true))
+        .await
+        .unwrap_err();
+    assert_eq!(err_empty.kind(), ErrorKind::InvalidArgument);
+    let empty_index = job_empty.publish().await.unwrap();
+    let empty_report = empty_index.verify(VerifyOptions::default()).await.unwrap();
+    assert!(
+        empty_report.complete && empty_report.issues.is_empty(),
+        "{:?}",
+        empty_report.issues
+    );
+    assert_eq!(empty_report.objects.vector_records, 0);
+
+    // 3. Collaborative peer requesting `validate_before_activate = true` cannot join an
+    // active epoch claimed without `expected_kv_lthash` and does not poison the build.
+    let dir_collab = tempfile::tempdir().unwrap();
+    let collab_input = InputSnapshot::create(
+        &dir_collab.path().join("source"),
+        config(Metric::L2, true),
+        1024 * 1024,
+        (0..24).map(|id| Ok(record(id))),
+    )
+    .unwrap();
+    let job_collab = rt
+        .start_bulk_build("bulk-collab-no-val", &collab_input, construction_options())
+        .await
+        .unwrap();
+    let opts_collab = worker_options(&dir_collab)
+        .with_distributed_workers(2)
+        .unwrap();
+    job_collab.run_worker(opts_collab.clone()).await.unwrap();
+    // Flip persisted phase from Loaded (2) to Preparing (0) with `expected_kv_lthash = None`
+    // to simulate an in-flight epoch 1 claimed with `validate_before_activate = false`.
+    let state_key = Bytes::from(keys::build_state_key(job_collab.logical_index_id()));
+    let mut rtxn = memory.begin_read().await.unwrap();
+    let mut raw = rtxn.get(state_key.clone()).await.unwrap().unwrap().to_vec();
+    drop(rtxn);
+    let source_len = u32::from_be_bytes(raw[1..5].try_into().unwrap()) as usize;
+    let phase_offset = 1 + 4 + source_len + 4 + 90 + 8 + 1;
+    raw[phase_offset] = 0; // Preparing
+    let mut wtxn = memory.begin_write().await.unwrap();
+    wtxn.put(state_key, Bytes::from(raw)).await.unwrap();
+    wtxn.commit().await.unwrap();
+
+    let err_join = job_collab
+        .run_worker(opts_collab.clone().with_validate_before_activate(true))
+        .await
+        .unwrap_err();
+    assert_eq!(err_join.kind(), ErrorKind::InvalidArgument);
+    assert_eq!(
+        job_collab.status().await.unwrap(),
+        BulkBuildStatus::Preparing
+    );
+    // Peer with matching `validate_before_activate = false` completes and publishes cleanly.
+    let collab_index = job_collab.complete(opts_collab).await.unwrap();
+    let collab_report = collab_index.verify(VerifyOptions::default()).await.unwrap();
+    assert!(
+        collab_report.complete && collab_report.issues.is_empty(),
+        "{:?}",
+        collab_report.issues
+    );
+    assert_eq!(collab_report.objects.vector_records, 24);
+
     rt.shutdown().await.unwrap();
 }

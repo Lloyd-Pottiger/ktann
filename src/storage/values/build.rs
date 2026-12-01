@@ -130,7 +130,8 @@ pub struct BuildState {
     pub(crate) total_entries: u64,
     pub(crate) trees: u64,
     pub(crate) partitions: u64,
-    pub(crate) expected_kv_lthash: LtHash,
+    /// Optional 512-bit homomorphic KV digest computed when `validate_before_activate` is enabled.
+    pub(crate) expected_kv_lthash: Option<LtHash>,
     pub(crate) validation_split_keys: Vec<Bytes>,
 }
 
@@ -149,7 +150,7 @@ impl BuildState {
             total_entries: 0,
             trees: 0,
             partitions: 0,
-            expected_kv_lthash: LtHash::ZERO,
+            expected_kv_lthash: None,
             validation_split_keys: Vec::new(),
         }
     }
@@ -175,7 +176,7 @@ impl BuildState {
                 || self.total_entries != 0
                 || self.trees != 0
                 || self.partitions != 0
-                || self.expected_kv_lthash != LtHash::ZERO
+                || self.expected_kv_lthash.is_some()
                 || !self.validation_split_keys.is_empty()
             {
                 return Err(Error::invalid_argument());
@@ -183,6 +184,7 @@ impl BuildState {
             return Ok(());
         }
         if (self.phase == BuildPhase::Validating) != (self.writer_token == [0; 32])
+            || (self.phase == BuildPhase::Validating && self.expected_kv_lthash.is_none())
             || self.validation_split_keys.len() > MAX_SPLIT_KEYS
             || self
                 .validation_split_keys
@@ -245,7 +247,13 @@ pub(super) fn encode(encoder: &mut Encoder, state: &BuildState) -> Result<()> {
     encoder.u64(state.total_entries);
     encoder.u64(state.trees);
     encoder.u64(state.partitions);
-    encoder.bytes(&state.expected_kv_lthash.encode());
+    match state.expected_kv_lthash {
+        None => encoder.u8(0),
+        Some(hash) => {
+            encoder.u8(1);
+            encoder.bytes(&hash.encode());
+        }
+    }
     encoder.u16(state.validation_split_keys.len() as u16);
     for key in &state.validation_split_keys {
         encoder.sized_bytes(key, MAX_SPLIT_KEY_BYTES)?;
@@ -292,8 +300,14 @@ pub(super) fn decode(decoder: &mut Decoder) -> Result<BuildState> {
     let total_entries = decoder.u64()?;
     let trees = decoder.u64()?;
     let partitions = decoder.u64()?;
-    let lthash_bytes: [u8; 64] = decoder.array()?;
-    let expected_kv_lthash = LtHash::decode(&lthash_bytes);
+    let expected_kv_lthash = match decoder.u8()? {
+        0 => None,
+        1 => {
+            let lthash_bytes: [u8; 64] = decoder.array()?;
+            Some(LtHash::decode(&lthash_bytes))
+        }
+        _ => return Err(corrupt()),
+    };
     let split_count = usize::from(decoder.u16()?);
     if split_count > MAX_SPLIT_KEYS {
         return Err(corrupt());

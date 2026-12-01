@@ -708,7 +708,6 @@ impl<'a> SegmentFileReader<'a> {
     /// Defaults to `true`. Setting `false` skips whole-segment SHA-256 re-hashing (for stages
     /// running after `STAGE_SCATTER` has already verified every segment) while still checking
     /// segment size, header magic/version/kind/binding on open, and per-frame `xxh3_64` on read.
-    #[cfg_attr(not(test), expect(dead_code, reason = "Wave 2 pipeline-opt seam"))]
     #[must_use]
     pub(crate) fn with_verify_segments(mut self, verify: bool) -> Self {
         self.verify_segments = verify;

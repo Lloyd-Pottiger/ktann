@@ -25,17 +25,17 @@ use crate::bulk::files::io_error;
 use crate::bulk::graphs::GraphMemoryBudget;
 use crate::bulk::plan::MAX_TOTAL_SHARDS;
 use crate::bulk::sharded::{
-    DonorRow, INDEX_ENTRY_BYTES, IdFrameEntry, LeafPlan, MoveProposal, ScratchQuota, SegmentIngest,
-    ShardRows, ShardState, apply_moves_to_shard, arbitrate_tree_proposals,
-    assign_leaf_partition_keys, build_shard_leaves, compute_shard_remap, decode_id_refs,
-    decode_id_slice, decode_locations_slice, decode_outbound_slice, decode_proposals,
-    decode_shard_centers, decode_shard_slice, decode_shard_state, encode_id_buckets,
-    encode_id_refs, encode_leaf_shard, encode_outbound_slices, encode_proposals,
-    encode_record_group_bucket, encode_shard_slices, encode_shard_state, encode_upper_tree_nodes,
-    halo_needed_bytes, ingest_segment_range, parallel_chunks, plan_upper_tree,
-    read_checksummed_bytes, read_indexed_counts, read_indexed_slice, refine_single_light_shard,
-    refinement_per_leaf_bytes, score_halo_shard, verify_id_bucket, write_checksummed_bytes,
-    write_indexed_slices,
+    DonorRow, INDEX_ENTRY_BYTES, IdFrameEntry, IndexedFileCache, LeafPlan, MoveProposal,
+    ScratchQuota, SegmentIngest, ShardRows, ShardState, apply_moves_to_shard,
+    arbitrate_tree_proposals, assign_leaf_partition_keys, build_shard_leaves_with_parallelism,
+    compute_shard_remap, decode_id_refs, decode_id_slice, decode_locations_slice,
+    decode_outbound_slice, decode_proposals, decode_shard_centers, decode_shard_slice,
+    decode_shard_state, encode_id_buckets, encode_id_refs, encode_leaf_shard,
+    encode_outbound_slices, encode_proposals, encode_record_group_bucket, encode_shard_slices,
+    encode_shard_state, encode_upper_tree_nodes, halo_needed_bytes, ingest_segment_range,
+    parallel_chunks, plan_upper_tree_with_parallelism, read_checksummed_bytes,
+    refine_single_light_shard, refinement_per_leaf_bytes, score_halo_shard, verify_id_bucket,
+    write_checksummed_bytes, write_indexed_slices,
 };
 use crate::bulk::{InputSnapshot, LtHash, ShardPlan};
 use crate::maintenance::routing::kernel_for;
@@ -61,6 +61,7 @@ const STAGE_REFINE_BASE: u8 = 10; // 10 + 3*r = Propose, 11 + 3*r = Extract, 12 
 const STAGE_EMIT_RECORDS: u8 = 30;
 const STAGE_EMIT_TREES: u8 = 31;
 const STAGE_EMIT_LEAVES: u8 = 32;
+const INDEXED_FILE_CACHE_CAPACITY: usize = 64;
 
 type UpperTreeBucket = (TreeKey, u64, Vec<(PartitionKey, PartitionCentroid)>);
 type RecordLocationEntry = (Bytes, TreeKey, PartitionKey);
@@ -671,6 +672,7 @@ struct DiskStore {
     epoch: u64,
     dir: PathBuf,
     quota: Arc<ScratchQuota>,
+    indexed_cache: IndexedFileCache,
 }
 
 impl DiskStore {
@@ -804,7 +806,16 @@ impl DiskStore {
     ) -> Result<()> {
         let keys = self.reclaim_keys(stage, plan, collaborative);
         if keys.is_empty() {
+            if matches!(stage, ReclaimStage::FinalShards { .. }) {
+                self.indexed_cache.clear();
+            }
             return Ok(());
+        }
+        for name in &keys {
+            self.indexed_cache.invalidate(&self.dir.join(name));
+        }
+        if matches!(stage, ReclaimStage::FinalShards { .. }) {
+            self.indexed_cache.clear();
         }
         if !owns_reclaim {
             for name in keys {
@@ -843,22 +854,14 @@ impl StageStore {
                 Ok(())
             }
             Self::Disk(d) => {
+                let ids_path = d.dir.join(d.ids_key(run));
                 let ids_slices = encode_id_buckets(&seg.ids_by_bucket)?;
-                write_indexed_slices(
-                    &d.dir.join(d.ids_key(run)),
-                    &ids_slices,
-                    None,
-                    &d.quota,
-                    check,
-                )?;
+                write_indexed_slices(&ids_path, &ids_slices, None, &d.quota, check)?;
+                d.indexed_cache.invalidate(&ids_path);
+                let vec_path = d.dir.join(d.vec_key(run));
                 let (vec_slices, row_counts) = encode_shard_slices(manifest, &seg.rows_by_shard)?;
-                write_indexed_slices(
-                    &d.dir.join(d.vec_key(run)),
-                    &vec_slices,
-                    Some(&row_counts),
-                    &d.quota,
-                    check,
-                )?;
+                write_indexed_slices(&vec_path, &vec_slices, Some(&row_counts), &d.quota, check)?;
+                d.indexed_cache.invalidate(&vec_path);
                 Ok(())
             }
         }
@@ -880,9 +883,11 @@ impl StageStore {
                 Ok(())
             }
             Self::Disk(d) => {
-                if let Some(raw) =
-                    read_indexed_slice(&d.dir.join(d.ids_key(run)), bucket, MAX_TOTAL_SHARDS)?
-                {
+                if let Some(raw) = d.indexed_cache.read_slice(
+                    &d.dir.join(d.ids_key(run)),
+                    bucket,
+                    MAX_TOTAL_SHARDS,
+                )? {
                     decode_id_slice(&raw, out)?;
                 }
                 Ok(())
@@ -933,7 +938,9 @@ impl StageStore {
                 }
                 Ok(shards.iter().map(|s| s.rows.len() as u64).collect())
             }
-            Self::Disk(d) => read_indexed_counts(&d.dir.join(d.vec_key(run)), coarse_shards),
+            Self::Disk(d) => d
+                .indexed_cache
+                .read_counts(&d.dir.join(d.vec_key(run)), coarse_shards),
         }
     }
 
@@ -957,9 +964,11 @@ impl StageStore {
                 Ok(())
             }
             Self::Disk(d) => {
-                if let Some(raw) =
-                    read_indexed_slice(&d.dir.join(d.vec_key(run)), src_shard, MAX_TOTAL_SHARDS)?
-                {
+                if let Some(raw) = d.indexed_cache.read_slice(
+                    &d.dir.join(d.vec_key(run)),
+                    src_shard,
+                    MAX_TOTAL_SHARDS,
+                )? {
                     decode_shard_slice(&raw, manifest, dst)?;
                 }
                 Ok(())
@@ -1004,6 +1013,7 @@ impl StageStore {
                 write_checksummed_bytes(&c_path, &centers_buf, &d.quota, check)?;
                 if let Some(locs) = loc_slices {
                     write_indexed_slices(&loc_path, &locs, None, &d.quota, check)?;
+                    d.indexed_cache.invalidate(&loc_path);
                 }
                 Ok(())
             }
@@ -1083,14 +1093,10 @@ impl StageStore {
                 Ok(())
             }
             Self::Disk(d) => {
+                let path = d.dir.join(d.out_key(round, donor_shard));
                 let (raw_slices, counts) = encode_outbound_slices(manifest, &slices)?;
-                write_indexed_slices(
-                    &d.dir.join(d.out_key(round, donor_shard)),
-                    &raw_slices,
-                    Some(&counts),
-                    &d.quota,
-                    check,
-                )?;
+                write_indexed_slices(&path, &raw_slices, Some(&counts), &d.quota, check)?;
+                d.indexed_cache.invalidate(&path);
                 Ok(())
             }
         }
@@ -1117,7 +1123,9 @@ impl StageStore {
             }
             Self::Disk(d) => {
                 let path = d.dir.join(d.out_key(round, donor_shard));
-                if let Some(raw) = read_indexed_slice(&path, dst_shard as usize, MAX_TOTAL_SHARDS)?
+                if let Some(raw) =
+                    d.indexed_cache
+                        .read_slice(&path, dst_shard as usize, MAX_TOTAL_SHARDS)?
                 {
                     decode_outbound_slice(&raw, manifest, out)?;
                 }
@@ -1153,9 +1161,11 @@ impl StageStore {
                     }
                     let r_use = shard_final_round(s as u32, leaf_plan.final_round, plan);
                     let (_, _, loc_key) = d.shard_keys(r_use, s as u32);
-                    if let Some(raw) =
-                        read_indexed_slice(&d.dir.join(loc_key), bucket as usize, MAX_TOTAL_SHARDS)?
-                    {
+                    if let Some(raw) = d.indexed_cache.read_slice(
+                        &d.dir.join(loc_key),
+                        bucket as usize,
+                        MAX_TOTAL_SHARDS,
+                    )? {
                         decode_locations_slice(&raw, shard_assigned, &leaf_plan.trees, &mut locs)?;
                     }
                 }
@@ -1279,6 +1289,7 @@ struct PipelineContext<B: Backend> {
     lock: Arc<Option<File>>,
     quota: Arc<ScratchQuota>,
     hard_limits: HardLimits,
+    compute_kv_lthash: bool,
     sample_items: usize,
     refinement_rounds: u8,
     effective_mem: usize,
@@ -1377,6 +1388,7 @@ impl<B: Backend> PipelineContext<B> {
         quota: Arc<ScratchQuota>,
         descriptor: &BuildDescriptor,
         options: &BulkWorkerOptions,
+        compute_kv_lthash: bool,
         in_memory: bool,
     ) -> Result<Arc<Self>> {
         let parallelism = options.parallelism.max(1);
@@ -1413,6 +1425,7 @@ impl<B: Backend> PipelineContext<B> {
                 epoch: env.fence.epoch(),
                 dir: work_dir.ok_or_else(corrupt)?,
                 quota: Arc::clone(&quota),
+                indexed_cache: IndexedFileCache::new(INDEXED_FILE_CACHE_CAPACITY),
             })
         };
         let hard_limits = env.backend.hard_limits();
@@ -1425,6 +1438,7 @@ impl<B: Backend> PipelineContext<B> {
             lock,
             quota,
             hard_limits,
+            compute_kv_lthash,
             sample_items: descriptor.options().sample_items,
             refinement_rounds,
             effective_mem,
@@ -1691,7 +1705,14 @@ impl<B: Backend> PipelineContext<B> {
                 leaves: Vec::new(),
             }
         } else {
-            build_shard_leaves(manifest, self.sample_items, rows, check)?
+            let intra_shard_parallelism = (self.parallelism / self.leaf_conc.max(1)).max(1);
+            build_shard_leaves_with_parallelism(
+                manifest,
+                self.sample_items,
+                rows,
+                intra_shard_parallelism,
+                check,
+            )?
         };
         if self.refinement_rounds > 0 && s >= self.plan.light_shard_start {
             refine_single_light_shard(
@@ -1976,8 +1997,11 @@ impl<B: Backend> PipelineContext<B> {
                         .spawn_cpu(move |ctrl| {
                             let check = || crate::runtime::check_control(ctrl);
                             // Persist one `SegmentFileReader` (and its 32-FD cache) across all
-                            // subbatches and buckets handled by this worker.
-                            let mut seg_reader = ctx_w.snapshot.frame_reader();
+                            // subbatches and buckets handled by this worker. `STAGE_SCATTER` has
+                            // already verified every segment's whole-segment SHA-256; per-frame
+                            // `xxh3_64` and header checks remain active on every read.
+                            let mut seg_reader =
+                                ctx_w.snapshot.frame_reader().with_verify_segments(false);
                             let mut local_done = Vec::new();
                             loop {
                                 check()?;
@@ -2080,6 +2104,7 @@ impl<B: Backend> PipelineContext<B> {
                 sub_refs,
                 sub_locs,
                 self.hard_limits,
+                self.compute_kv_lthash,
                 check,
             )?;
             total.kv_count += kvs.len() as u64;
@@ -2106,7 +2131,9 @@ impl<B: Backend> PipelineContext<B> {
             .spawn_cpu(move |ctrl| {
                 let check = || crate::runtime::check_control(ctrl);
                 // Persist one `SegmentFileReader` (and its 32-FD cache) across all subbatches.
-                let mut seg_reader = ctx_sub.snapshot.frame_reader();
+                // `STAGE_SCATTER` already verified whole-segment SHA-256; per-frame `xxh3_64`
+                // and header checks remain active on every read.
+                let mut seg_reader = ctx_sub.snapshot.frame_reader().with_verify_segments(false);
                 ctx_sub.encode_and_send_record_bucket(
                     bucket,
                     &leaf_plan,
@@ -2300,13 +2327,14 @@ impl<B: Backend> PipelineContext<B> {
         let planned = self
             .spawn_cpu(move |ctrl| {
                 let check = || crate::runtime::check_control(ctrl);
-                plan_upper_tree(
+                plan_upper_tree_with_parallelism(
                     &ctx_p.env.manifest,
                     &tk_p,
                     total_l,
                     children,
                     ctx_p.sample_items,
                     ctx_p.hard_limits,
+                    graph_threads,
                     &check,
                 )
             })
@@ -2314,7 +2342,11 @@ impl<B: Backend> PipelineContext<B> {
 
         let mut out = UnitOutput {
             kv_count: 1,
-            kv_lthash: LtHash::from_kv(&planned.tree_manifest_kv.0, &planned.tree_manifest_kv.1),
+            kv_lthash: if self.compute_kv_lthash {
+                LtHash::from_kv(&planned.tree_manifest_kv.0, &planned.tree_manifest_kv.1)
+            } else {
+                LtHash::ZERO
+            },
             ..UnitOutput::default()
         };
         let mut pending_manifest = Some(planned.tree_manifest_kv);
@@ -2345,6 +2377,7 @@ impl<B: Backend> PipelineContext<B> {
                         &budget_e,
                         ctx_e.hard_limits,
                         graph_threads,
+                        ctx_e.compute_kv_lthash,
                         &check,
                     )
                 })
@@ -2386,19 +2419,22 @@ impl<B: Backend> PipelineContext<B> {
                 let mut kvs = Vec::new();
                 let mut out = UnitOutput::default();
                 for (tk, total_l, children) in wave {
-                    let planned = plan_upper_tree(
+                    let planned = plan_upper_tree_with_parallelism(
                         &ctx_w.env.manifest,
                         &tk,
                         total_l,
                         children,
                         ctx_w.sample_items,
                         ctx_w.hard_limits,
+                        graph_threads,
                         &check,
                     )?;
-                    out.kv_lthash.add_assign(LtHash::from_kv(
-                        &planned.tree_manifest_kv.0,
-                        &planned.tree_manifest_kv.1,
-                    ));
+                    if ctx_w.compute_kv_lthash {
+                        out.kv_lthash.add_assign(LtHash::from_kv(
+                            &planned.tree_manifest_kv.0,
+                            &planned.tree_manifest_kv.1,
+                        ));
+                    }
                     kvs.push(planned.tree_manifest_kv);
                     if !planned.internal_nodes.is_empty() {
                         let enc = encode_upper_tree_nodes(
@@ -2408,6 +2444,7 @@ impl<B: Backend> PipelineContext<B> {
                             &budget_w,
                             ctx_w.hard_limits,
                             graph_threads,
+                            ctx_w.compute_kv_lthash,
                             &check,
                         )?;
                         out.aux_count += enc.partitions;
@@ -2492,6 +2529,7 @@ impl<B: Backend> PipelineContext<B> {
                     &shard_state,
                     assigned,
                     ctx_enc.hard_limits,
+                    ctx_enc.compute_kv_lthash,
                     &check,
                 )?))
             })
@@ -2521,6 +2559,7 @@ fn verify_and_summarize_emissions(
     rec_emit_done: &[UnitOutput],
     tree_emit_done: &[UnitOutput],
     leaf_emit_done: &[UnitOutput],
+    compute_kv_lthash: bool,
 ) -> Result<SealedSummary> {
     let leaf_partitions: u64 = leaf_plan.trees.iter().map(|t| t.total_leaves).sum();
     let loc_records: u64 = rec_emit_done.iter().map(|u| u.records).sum();
@@ -2558,7 +2597,9 @@ fn verify_and_summarize_emissions(
     for list in [rec_emit_done, tree_emit_done, leaf_emit_done] {
         for u in list {
             total_entries = total_entries.checked_add(u.kv_count).ok_or_else(corrupt)?;
-            expected_kv_lthash.add_assign(u.kv_lthash);
+            if compute_kv_lthash {
+                expected_kv_lthash.add_assign(u.kv_lthash);
+            }
         }
     }
 
@@ -2567,7 +2608,7 @@ fn verify_and_summarize_emissions(
         trees: total_trees,
         partitions: leaf_partitions + internal_parts,
         entries: total_entries,
-        expected_kv_lthash,
+        expected_kv_lthash: compute_kv_lthash.then_some(expected_kv_lthash),
     })
 }
 
@@ -2617,6 +2658,7 @@ async fn load_or_build_plan<B: Backend>(
     let dir = work_dir.map(Path::to_path_buf);
     let single_worker = options.distributed_workers == 1;
     let effective_mem = options.memory_bytes;
+    let plan_parallelism = options.parallelism.max(1);
     let guard = Arc::clone(lock);
     let quota_c = Arc::clone(quota);
     bulk.compute(move |control| {
@@ -2632,7 +2674,14 @@ async fn load_or_build_plan<B: Backend>(
         )?;
         let sample_items = desc.options().sample_items;
         let plan = if in_memory || single_worker {
-            ShardPlan::build(&snap, &manifest, sample_items, effective_mem, &check)?
+            ShardPlan::build(
+                &snap,
+                &manifest,
+                sample_items,
+                effective_mem,
+                plan_parallelism,
+                &check,
+            )?
         } else {
             let row_bytes = manifest
                 .config()
@@ -2649,8 +2698,14 @@ async fn load_or_build_plan<B: Backend>(
             if plan_path.exists() {
                 ShardPlan::load(&plan_path, &manifest, snap.manifest().items(), &check)?
             } else {
-                let built =
-                    ShardPlan::build(&snap, &manifest, sample_items, effective_mem, &check)?;
+                let built = ShardPlan::build(
+                    &snap,
+                    &manifest,
+                    sample_items,
+                    effective_mem,
+                    plan_parallelism,
+                    &check,
+                )?;
                 if built.save_if_absent(&plan_path, &quota_c, &check)? {
                     built
                 } else {
@@ -2675,6 +2730,7 @@ pub(crate) async fn run_pipeline<B: Backend>(
     options: &BulkWorkerOptions,
     work_dir: Option<PathBuf>,
     fence: WriteFence,
+    compute_kv_lthash: bool,
     in_memory: bool,
     lock: Arc<Option<File>>,
 ) -> Result<BulkBuildReport> {
@@ -2688,7 +2744,8 @@ pub(crate) async fn run_pipeline<B: Backend>(
         options.max_txn_mutations,
         options.max_txn_bytes,
     )?;
-    let quota = Arc::new(ScratchQuota::new(options.scratch_bytes));
+    let collaborative = options.distributed_workers > 1;
+    let quota = Arc::new(ScratchQuota::new(options.scratch_bytes).with_fsync(collaborative));
     let ep = fence.epoch;
 
     if ep > 1 && options.distributed_workers == 1 {
@@ -2720,7 +2777,11 @@ pub(crate) async fn run_pipeline<B: Backend>(
     }
 
     if snapshot.manifest().items() == 0 {
-        seal_loaded(bulk, index, fence, SealedSummary::default(), Vec::new()).await?;
+        let summary = SealedSummary {
+            expected_kv_lthash: compute_kv_lthash.then_some(LtHash::ZERO),
+            ..SealedSummary::default()
+        };
+        seal_loaded(bulk, index, fence, summary, Vec::new()).await?;
         report.scratch_written_bytes = quota.written();
         report.peak_scratch_bytes = quota.peak();
         return Ok(report);
@@ -2742,7 +2803,16 @@ pub(crate) async fn run_pipeline<B: Backend>(
         retry: bulk.retry(),
     };
     let ctx = PipelineContext::new(
-        env, snapshot, plan, work_dir, lock, quota, descriptor, options, in_memory,
+        env,
+        snapshot,
+        plan,
+        work_dir,
+        lock,
+        quota,
+        descriptor,
+        options,
+        compute_kv_lthash,
+        in_memory,
     )?;
 
     // 2. Stage 1: Scatter input segments into Coarse Shards and Record-ID buckets.
@@ -2790,6 +2860,7 @@ pub(crate) async fn run_pipeline<B: Backend>(
         &rec_emit_done,
         &tree_emit_done,
         &leaf_emit_done,
+        ctx.compute_kv_lthash,
     )?;
     finalize_and_seal_loaded(
         bulk,
@@ -2798,7 +2869,6 @@ pub(crate) async fn run_pipeline<B: Backend>(
         &ctx.plan,
         &leaf_plan,
         summary,
-        options.validate_before_activate,
         &mut report,
     )
     .await?;
@@ -4028,6 +4098,7 @@ mod tests {
             epoch: 1,
             dir: dir.path().to_path_buf(),
             quota: Arc::clone(&quota),
+            indexed_cache: IndexedFileCache::new(INDEXED_FILE_CACHE_CAPACITY),
         };
         let plan = ShardPlan {
             id_bounds: Vec::new(),
@@ -4039,10 +4110,18 @@ mod tests {
             max_halo_leaves: 16,
         };
         let ids0 = dir.path().join(store.ids_key(0));
-        write_checksummed_bytes(&ids0, b"payload", &quota, &|| Ok(())).unwrap();
+        write_indexed_slices(&ids0, &[b"payload".to_vec()], None, &quota, &|| Ok(())).unwrap();
+        assert_eq!(
+            store
+                .indexed_cache
+                .read_slice(&ids0, 0, MAX_TOTAL_SHARDS)
+                .unwrap(),
+            Some(b"payload".to_vec())
+        );
         assert!(ids0.exists());
 
-        // Non-owning collaborative peer releases local quota tracking without unlinking the file.
+        // Non-owning collaborative peer releases local quota tracking and invalidates cache
+        // without unlinking the file.
         store
             .reclaim(
                 &ReclaimStage::ScatterIds { scatter_units: 1 },
@@ -4052,8 +4131,17 @@ mod tests {
             )
             .unwrap();
         assert!(ids0.exists());
+        // Overwriting the file after non-owning reclaim must be observed via cache reload.
+        write_indexed_slices(&ids0, &[b"updated".to_vec()], None, &quota, &|| Ok(())).unwrap();
+        assert_eq!(
+            store
+                .indexed_cache
+                .read_slice(&ids0, 0, MAX_TOTAL_SHARDS)
+                .unwrap(),
+            Some(b"updated".to_vec())
+        );
 
-        // Single owner removes the file cleanly (and tolerates sparse missing files).
+        // Single owner invalidates cached FD and removes the file cleanly (tolerating sparse files).
         store
             .reclaim(
                 &ReclaimStage::ScatterIds { scatter_units: 2 },
@@ -4063,6 +4151,14 @@ mod tests {
             )
             .unwrap();
         assert!(!ids0.exists());
+        assert_eq!(
+            store
+                .indexed_cache
+                .read_slice(&ids0, 0, MAX_TOTAL_SHARDS)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Backend
+        );
 
         // Attempting to unlink a directory fails closed instead of swallowing `Err(_)`.
         let subdir = dir.path().join("not-a-file.bin");

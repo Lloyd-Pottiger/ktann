@@ -124,7 +124,9 @@ async fn publish_inner<B: Backend>(
         activate(bulk, &index, &descriptor, options, ws_opt.as_ref(), &state).await
     }
     .await;
-    if let Err(e) = &result {
+    if let Err(e) = &result
+        && e.kind() != ErrorKind::InvalidArgument
+    {
         bulk_worker::record_failure(bulk, &index, initial_epoch, None, e.kind()).await?;
     }
     result
@@ -315,7 +317,11 @@ async fn begin_validation<B: Backend>(
                     txn.rollback().await;
                     return Ok((None, state));
                 }
-                BuildPhase::Loaded => {}
+                BuildPhase::Loaded => {
+                    if state.expected_kv_lthash.is_none() {
+                        return Err(Error::invalid_argument());
+                    }
+                }
             }
 
             let next = BuildState {
@@ -669,8 +675,8 @@ async fn activate<B: Backend>(
             if seen_slices != slices {
                 return Err(Error::new(ErrorKind::BulkBuildBusy));
             }
-            if total_verified != cur_state.total_entries || total_lt != cur_state.expected_kv_lthash
-            {
+            let expected_kv_lthash = cur_state.expected_kv_lthash.ok_or_else(corrupt)?;
+            if total_verified != cur_state.total_entries || total_lt != expected_kv_lthash {
                 return Err(corrupt());
             }
 

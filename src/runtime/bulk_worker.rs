@@ -685,7 +685,7 @@ async fn run_normalized<B: Backend>(
         (options, lock)
     };
 
-    let (workspace, options, fence) =
+    let (workspace, options, fence, compute_kv_lthash) =
         match claim(bulk, &index, &descriptor, options, in_memory).await {
             Ok(ClaimOutcome::AlreadyLoaded(s)) => {
                 return Ok(report_from_loaded(&index, s));
@@ -694,7 +694,8 @@ async fn run_normalized<B: Backend>(
                 workspace,
                 options,
                 fence,
-            }) => (workspace, options, fence),
+                compute_kv_lthash,
+            }) => (workspace, options, fence, compute_kv_lthash),
             Err(e) if collab && e.kind() == ErrorKind::BulkBuildSuperseded => {
                 if let Some(s) = peer_completed_loading(bulk, &index).await? {
                     return Ok(report_from_loaded(&index, s));
@@ -728,6 +729,7 @@ async fn run_normalized<B: Backend>(
         &options,
         work_dir,
         fence,
+        compute_kv_lthash,
         in_memory,
         lock,
     )
@@ -775,6 +777,7 @@ enum ClaimOutcome {
         workspace: Option<BuildWorkspace>,
         options: BulkWorkerOptions,
         fence: WriteFence,
+        compute_kv_lthash: bool,
     },
 }
 
@@ -865,50 +868,60 @@ async fn claim<B: Backend>(
                 }
             };
 
-            let fence = if options_ref.distributed_workers > 1 && existing_state.epoch > 0 {
-                WriteFence {
-                    epoch: existing_state.epoch,
-                    owner: existing_state.writer_token,
-                }
-            } else {
-                let next_epoch = existing_state
-                    .epoch
-                    .checked_add(1)
-                    .ok_or_else(|| Error::new(ErrorKind::IdExhausted))?;
-                let fence = WriteFence {
-                    epoch: next_epoch,
-                    owner: writer_token,
+            let (fence, compute_kv_lthash) =
+                if options_ref.distributed_workers > 1 && existing_state.epoch > 0 {
+                    let epoch_computes_kv_lthash = existing_state.expected_kv_lthash.is_some();
+                    if options_ref.validate_before_activate && !epoch_computes_kv_lthash {
+                        return Err(Error::invalid_argument());
+                    }
+                    (
+                        WriteFence {
+                            epoch: existing_state.epoch,
+                            owner: existing_state.writer_token,
+                        },
+                        epoch_computes_kv_lthash,
+                    )
+                } else {
+                    let next_epoch = existing_state
+                        .epoch
+                        .checked_add(1)
+                        .ok_or_else(|| Error::new(ErrorKind::IdExhausted))?;
+                    let fence = WriteFence {
+                        epoch: next_epoch,
+                        owner: writer_token,
+                    };
+                    let compute_kv_lthash = options_ref.validate_before_activate;
+                    let state = BuildState {
+                        descriptor: existing_state.descriptor,
+                        phase: if in_memory {
+                            BuildPhase::Loading
+                        } else {
+                            BuildPhase::Preparing
+                        },
+                        epoch: fence.epoch,
+                        writer_token: fence.owner,
+                        failure: None,
+                        total_records: descriptor.input().items(),
+                        total_entries: 0,
+                        trees: 0,
+                        partitions: 0,
+                        expected_kv_lthash: compute_kv_lthash.then_some(LtHash::ZERO),
+                        validation_split_keys: Vec::new(),
+                    };
+                    txn.put(
+                        LogicalKey::BuildState(id),
+                        PersistentValue::BuildState(state),
+                    )
+                    .await?;
+                    mutated = true;
+                    (fence, compute_kv_lthash)
                 };
-                let state = BuildState {
-                    descriptor: existing_state.descriptor,
-                    phase: if in_memory {
-                        BuildPhase::Loading
-                    } else {
-                        BuildPhase::Preparing
-                    },
-                    epoch: fence.epoch,
-                    writer_token: fence.owner,
-                    failure: None,
-                    total_records: descriptor.input().items(),
-                    total_entries: 0,
-                    trees: 0,
-                    partitions: 0,
-                    expected_kv_lthash: LtHash::ZERO,
-                    validation_split_keys: Vec::new(),
-                };
-                txn.put(
-                    LogicalKey::BuildState(id),
-                    PersistentValue::BuildState(state),
-                )
-                .await?;
-                mutated = true;
-                fence
-            };
 
             let outcome = ClaimOutcome::Claimed {
                 workspace,
                 options: options_ref.clone(),
                 fence,
+                compute_kv_lthash,
             };
             if !mutated {
                 txn.rollback().await;
@@ -965,20 +978,16 @@ pub(crate) async fn mark_loading_phase<B: Backend>(
     .await
 }
 
-/// Sealed serving inventory totals and homomorphic digest committed when entering `Loaded`.
+/// Sealed serving inventory totals and optional homomorphic digest committed when entering `Loaded`.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SealedSummary {
     pub records: u64,
     pub trees: u64,
     pub partitions: u64,
     pub entries: u64,
-    pub expected_kv_lthash: LtHash,
+    pub expected_kv_lthash: Option<LtHash>,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "seals validated build totals and optional split keys into BuildState and updates the report"
-)]
 pub(crate) async fn finalize_and_seal_loaded<B: Backend>(
     bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
@@ -986,10 +995,9 @@ pub(crate) async fn finalize_and_seal_loaded<B: Backend>(
     plan: &ShardPlan,
     leaf_plan: &LeafPlan,
     summary: SealedSummary,
-    validate_before_activate: bool,
     report: &mut BulkBuildReport,
 ) -> Result<()> {
-    let split_keys = if validate_before_activate {
+    let split_keys = if summary.expected_kv_lthash.is_some() {
         build_validation_split_keys(
             index.logical_index_id(),
             plan,

@@ -129,6 +129,7 @@ impl ShardPlan {
         manifest: &IndexManifest,
         sample_items: usize,
         worker_memory_bytes: usize,
+        parallelism: usize,
         check: &(dyn Fn() -> Result<()> + Sync),
     ) -> Result<Self> {
         check()?;
@@ -287,7 +288,7 @@ impl ShardPlan {
             has_tree_fields,
         ) as u32;
 
-        let plan_parallelism = default_plan_parallelism();
+        let plan_parallelism = parallelism.clamp(1, 8);
         let mut heavy_trees = Vec::with_capacity(heavy_candidates.len());
         let mut next_shard = 0_u32;
         for cand in heavy_candidates {
@@ -680,12 +681,6 @@ fn nearest_indexed_center(
     indices: &[u32],
 ) -> u32 {
     nearest_by(kernel, vector, centers, Some(indices)) as u32
-}
-
-fn default_plan_parallelism() -> usize {
-    std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .clamp(1, 8)
 }
 
 fn nearest_flat_center(

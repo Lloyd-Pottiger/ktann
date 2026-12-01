@@ -50,7 +50,8 @@
 //!                       u8 phase, u64 epoch, bytes32 writer_token,
 //!                       u8 failure, u64 total_records,
 //!                       u64 total_entries, u64 trees, u64 partitions,
-//!                       bytes64 expected_kv_lthash,
+//!                       u8 expected_kv_lthash_tag (0=None, 1=Some),
+//!                       [bytes64 expected_kv_lthash],
 //!                       sized16<sized<u8 split_key>>
 //! 0f BuildWorkspace     sized<u8 root>, bytes32 token, u8 collaborative
 //! 10 BuildUnit          u8 state (0=Leased, 1=Complete), u64 epoch,

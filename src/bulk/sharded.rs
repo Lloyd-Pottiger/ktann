@@ -172,7 +172,6 @@ impl ScratchQuota {
     /// Defaults to `true` (required when collaborative peers share a workspace across
     /// processes/hosts). Single-worker builds wipe prior epoch files on restart and can
     /// disable scratch `fsync` to eliminate per-file filesystem sync stalls.
-    #[cfg_attr(not(test), expect(dead_code, reason = "Wave 2 pipeline-opt seam"))]
     #[must_use]
     pub(crate) fn with_fsync(mut self, enabled: bool) -> Self {
         self.fsync = enabled;
@@ -933,17 +932,6 @@ where
     Ok(out)
 }
 
-/// Constructs initial leaves for one Coarse Shard in memory.
-pub(crate) fn build_shard_leaves(
-    manifest: &IndexManifest,
-    sample_items: usize,
-    rows: ShardRows,
-    check: &(dyn Fn() -> Result<()> + Sync),
-) -> Result<ShardState> {
-    let parallelism = if rows.rows.len() >= 8_192 { 2 } else { 1 };
-    build_shard_leaves_with_parallelism(manifest, sample_items, rows, parallelism, check)
-}
-
 /// Constructs initial leaves for one Coarse Shard with explicit intra-shard parallelism.
 pub(crate) fn build_shard_leaves_with_parallelism(
     manifest: &IndexManifest,
@@ -1659,12 +1647,14 @@ pub(crate) struct EncodedLeafShard {
 }
 
 /// Encodes all Leaf Partitions of one Coarse Shard into canonical KV bytes, expanding
-/// `PartitionSynopsis` inline and computing homomorphic KV, membership, and centroid digests.
+/// `PartitionSynopsis` inline and computing homomorphic membership, centroid, and optional
+/// KV digests.
 pub(crate) fn encode_leaf_shard(
     manifest: &IndexManifest,
     shard: &ShardState,
     assigned: &[AssignedLeafKey],
     hard_limits: HardLimits,
+    compute_kv_lthash: bool,
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<EncodedLeafShard> {
     if shard.leaves.len() != assigned.len() {
@@ -1771,7 +1761,9 @@ pub(crate) fn encode_leaf_shard(
         )?;
 
         for kv in [header_kv, synopsis_kv, state_kv] {
-            kv_lthash.add_assign(LtHash::from_kv(&kv.0, &kv.1));
+            if compute_kv_lthash {
+                kv_lthash.add_assign(LtHash::from_kv(&kv.0, &kv.1));
+            }
             kvs.push(kv);
         }
 
@@ -1791,12 +1783,16 @@ pub(crate) fn encode_leaf_shard(
                 pk,
                 PartitionCentroid::encoded_payload_slice(&centroid_kv.1)?,
             ));
-            kv_lthash.add_assign(LtHash::from_kv(&centroid_kv.0, &centroid_kv.1));
+            if compute_kv_lthash {
+                kv_lthash.add_assign(LtHash::from_kv(&centroid_kv.0, &centroid_kv.1));
+            }
             kvs.push(centroid_kv);
         }
 
         for kv in leaf_entry_kvs {
-            kv_lthash.add_assign(LtHash::from_kv(&kv.0, &kv.1));
+            if compute_kv_lthash {
+                kv_lthash.add_assign(LtHash::from_kv(&kv.0, &kv.1));
+            }
             kvs.push(kv);
         }
     }
@@ -1822,6 +1818,7 @@ pub(crate) fn encode_record_group_bucket(
     mut id_refs: Vec<IdFrameEntry>,
     mut locations: Vec<(Bytes, TreeKey, PartitionKey)>,
     hard_limits: HardLimits,
+    compute_kv_lthash: bool,
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<EncodedLocationBatch> {
     if id_refs.len() != locations.len() {
@@ -1892,7 +1889,9 @@ pub(crate) fn encode_record_group_bucket(
         {
             return Err(Error::new(ErrorKind::LimitExceeded));
         }
-        kv_lthash.add_assign(LtHash::from_kv(&rec_key, &rec_val));
+        if compute_kv_lthash {
+            kv_lthash.add_assign(LtHash::from_kv(&rec_key, &rec_val));
+        }
         kvs.push((rec_key, rec_val));
 
         let loc_kv = encode_kv(
@@ -1904,7 +1903,9 @@ pub(crate) fn encode_record_group_bucket(
             },
             PersistentValue::RecordLocation(RecordLocation::new(tree_key, leaf)),
         )?;
-        kv_lthash.add_assign(LtHash::from_kv(&loc_kv.0, &loc_kv.1));
+        if compute_kv_lthash {
+            kv_lthash.add_assign(LtHash::from_kv(&loc_kv.0, &loc_kv.1));
+        }
         kvs.push(loc_kv);
 
         if let Some(pay_bytes) = pay_val {
@@ -1914,7 +1915,9 @@ pub(crate) fn encode_record_group_bucket(
             {
                 return Err(Error::new(ErrorKind::LimitExceeded));
             }
-            kv_lthash.add_assign(LtHash::from_kv(&pay_key, &pay_bytes));
+            if compute_kv_lthash {
+                kv_lthash.add_assign(LtHash::from_kv(&pay_key, &pay_bytes));
+            }
             kvs.push((pay_key, pay_bytes));
         }
     }
@@ -1937,36 +1940,8 @@ pub(crate) struct UpperTreePlan {
     pub internal_nodes: Vec<InternalNodePlan>,
 }
 
-/// Plans internal levels (`level >= 2`) and encodes `TreeManifest` for one tree.
-pub(crate) fn plan_upper_tree(
-    manifest: &IndexManifest,
-    tree_key: &TreeKey,
-    total_leaves: u64,
-    children: Vec<(PartitionKey, PartitionCentroid)>,
-    sample_items: usize,
-    hard_limits: HardLimits,
-    check: &(dyn Fn() -> Result<()> + Sync),
-) -> Result<UpperTreePlan> {
-    let parallelism = if children.len() >= PARALLEL_PARTITION_MIN_ITEMS {
-        std::thread::available_parallelism()
-            .map_or(1, std::num::NonZeroUsize::get)
-            .clamp(1, 4)
-    } else {
-        1
-    };
-    plan_upper_tree_with_parallelism(
-        manifest,
-        tree_key,
-        total_leaves,
-        children,
-        sample_items,
-        hard_limits,
-        parallelism,
-        check,
-    )
-}
-
-/// Plans internal levels (`level >= 2`) with explicit partitioning parallelism.
+/// Plans internal levels (`level >= 2`) and encodes `TreeManifest` for one tree with
+/// explicit partitioning parallelism.
 #[expect(
     clippy::too_many_arguments,
     reason = "upper-tree planner binds manifest, tree key, leaf count, children, sampling, limits, parallelism, and cancellation"
@@ -2072,6 +2047,10 @@ pub(crate) fn plan_upper_tree_with_parallelism(
 }
 
 /// Encodes a slice of planned internal partitions and builds their partition-local HNSW graphs.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal node encoder binds manifest, tree key, planned nodes, graph budget, limits, parallelism, KV digest mode, and cancellation"
+)]
 pub(crate) fn encode_upper_tree_nodes(
     manifest: &IndexManifest,
     tree_key: &TreeKey,
@@ -2079,6 +2058,7 @@ pub(crate) fn encode_upper_tree_nodes(
     graph_budget: &GraphMemoryBudget,
     hard_limits: HardLimits,
     parallelism: usize,
+    compute_kv_lthash: bool,
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<EncodedUpperTree> {
     check()?;
@@ -2131,7 +2111,9 @@ pub(crate) fn encode_upper_tree_nodes(
                     }),
                 )?;
                 for kv in [header_kv, state_kv] {
-                    kv_lt.add_assign(LtHash::from_kv(&kv.0, &kv.1));
+                    if compute_kv_lthash {
+                        kv_lt.add_assign(LtHash::from_kv(&kv.0, &kv.1));
+                    }
                     kvs.push(kv);
                 }
                 if pk.get() != 1 {
@@ -2150,7 +2132,9 @@ pub(crate) fn encode_upper_tree_nodes(
                         *pk,
                         PartitionCentroid::encoded_payload_slice(&c_kv.1)?,
                     ));
-                    kv_lt.add_assign(LtHash::from_kv(&c_kv.0, &c_kv.1));
+                    if compute_kv_lthash {
+                        kv_lt.add_assign(LtHash::from_kv(&c_kv.0, &c_kv.1));
+                    }
                     kvs.push(c_kv);
                 }
 
@@ -2173,7 +2157,9 @@ pub(crate) fn encode_upper_tree_nodes(
                         *child_pk,
                         ChildEntry::encoded_centroid_slice(&ce_kv.1)?,
                     ));
-                    kv_lt.add_assign(LtHash::from_kv(&ce_kv.0, &ce_kv.1));
+                    if compute_kv_lthash {
+                        kv_lt.add_assign(LtHash::from_kv(&ce_kv.0, &ce_kv.1));
+                    }
                     kvs.push(ce_kv);
                     typed_children.push(ce);
                 }
@@ -2189,7 +2175,9 @@ pub(crate) fn encode_upper_tree_nodes(
                     hard_limits,
                     check,
                     |gkv| {
-                        kv_lt.add_assign(LtHash::from_kv(&gkv.0, &gkv.1));
+                        if compute_kv_lthash {
+                            kv_lt.add_assign(LtHash::from_kv(&gkv.0, &gkv.1));
+                        }
                         kvs.push(gkv);
                     },
                 )?;
@@ -2568,91 +2556,6 @@ pub(crate) fn write_indexed_slices(
     })
 }
 
-/// Reads per-slice item counts from an indexed slice file header in a single sequential read.
-pub(crate) fn read_indexed_counts(path: &Path, expected_slices: usize) -> Result<Vec<u64>> {
-    let file = File::open(path).map_err(io_error)?;
-    let file_len = file.metadata().map_err(io_error)?.len();
-    if expected_slices > MAX_TOTAL_SHARDS || file_len < 4 {
-        return Err(corrupt());
-    }
-    let mut count_b = [0_u8; 4];
-    read_at_exact(&file, &mut count_b, 0)?;
-    let count = u32::from_be_bytes(count_b) as usize;
-    let table_bytes = (count as u64)
-        .checked_mul(INDEX_ENTRY_BYTES)
-        .ok_or_else(corrupt)?;
-    if count != expected_slices || 4_u64.checked_add(table_bytes).is_none_or(|n| n > file_len) {
-        return Err(corrupt());
-    }
-    let mut table = vec![0_u8; table_bytes as usize];
-    read_at_exact(&file, &mut table, 4)?;
-    let mut r = ScratchCursor::new(&table);
-    let mut out = Vec::with_capacity(count);
-    for _ in 0..count {
-        let _offset = r.u64()?;
-        let len = r.u64()?;
-        let _hash = r.u64()?;
-        let items = r.u64()?;
-        if (len == 0) != (items == 0) {
-            return Err(corrupt());
-        }
-        out.push(items);
-    }
-    r.finish()?;
-    Ok(out)
-}
-
-/// Reads and checksum-verifies one indexed slice via `pread` without buffering the whole file.
-pub(crate) fn read_indexed_slice(
-    path: &Path,
-    slice_idx: usize,
-    max_slices: usize,
-) -> Result<Option<Vec<u8>>> {
-    let file = File::open(path).map_err(io_error)?;
-    let file_len = file.metadata().map_err(io_error)?.len();
-    if file_len < 4 {
-        return Err(corrupt());
-    }
-    let mut count_b = [0_u8; 4];
-    read_at_exact(&file, &mut count_b, 0)?;
-    let count = u32::from_be_bytes(count_b) as usize;
-    let body_min_offset = 4_u64
-        .checked_add(
-            (count as u64)
-                .checked_mul(INDEX_ENTRY_BYTES)
-                .ok_or_else(corrupt)?,
-        )
-        .ok_or_else(corrupt)?;
-    if slice_idx >= count || count > max_slices || body_min_offset > file_len {
-        return Err(corrupt());
-    }
-
-    let mut meta = [0_u8; 24];
-    read_at_exact(&file, &mut meta, 4 + (slice_idx as u64) * INDEX_ENTRY_BYTES)?;
-    let mut r = ScratchCursor::new(&meta);
-    let offset = r.u64()?;
-    let len = r.u64()?;
-    let expected_hash = r.u64()?;
-    r.finish()?;
-    if len == 0 {
-        return if expected_hash == 0 {
-            Ok(None)
-        } else {
-            Err(corrupt())
-        };
-    }
-    if offset < body_min_offset || offset.checked_add(len).is_none_or(|end| end > file_len) {
-        return Err(corrupt());
-    }
-    let len_usize = usize::try_from(len).map_err(|_| corrupt())?;
-    let mut buf = vec![0_u8; len_usize];
-    read_at_exact(&file, &mut buf, offset)?;
-    if xxh3_64(&buf) != expected_hash {
-        return Err(corrupt());
-    }
-    Ok(Some(buf))
-}
-
 #[derive(Clone, Copy)]
 struct IndexedSliceEntry {
     offset: u64,
@@ -2681,13 +2584,11 @@ struct IndexedFileCacheState {
 /// Shares `Arc`-owned file handles across concurrent `pread` callers so multi-slice stages
 /// (`STAGE_DEDUP`, `STAGE_LEAVES`, `STAGE_REFINE`, and `STAGE_EMIT_RECORDS`) reuse open file
 /// descriptors and parsed index tables instead of repeating `open`/`fstat`/header reads per slice.
-#[cfg_attr(not(test), expect(dead_code, reason = "Wave 2 pipeline-opt seam"))]
 pub(crate) struct IndexedFileCache {
     capacity: usize,
     state: Mutex<IndexedFileCacheState>,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "Wave 2 pipeline-opt seam"))]
 impl IndexedFileCache {
     /// Creates an empty cache retaining at most `capacity.max(1)` open indexed files.
     #[must_use]
@@ -2799,7 +2700,6 @@ impl IndexedFileCache {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "Wave 2 pipeline-opt seam"))]
 fn open_and_parse_indexed_file(path: &Path, max_slices: usize) -> Result<CachedIndexedFile> {
     let file = File::open(path).map_err(io_error)?;
     let file_len = file.metadata().map_err(io_error)?.len();
@@ -3413,18 +3313,43 @@ mod tests {
             max_value_bytes: 100_000,
         };
         let encoded =
-            encode_leaf_shard(&manifest, &reloaded, &assigned[0], limits, &|| Ok(())).unwrap();
+            encode_leaf_shard(&manifest, &reloaded, &assigned[0], limits, true, &|| Ok(()))
+                .unwrap();
         assert_eq!(encoded.records as usize, n);
         assert!(encoded.kvs.windows(2).all(|w| w[0].0 < w[1].0));
+        assert_ne!(encoded.kv_lthash, LtHash::ZERO);
+        let encoded_no_kv_lt = encode_leaf_shard(
+            &manifest,
+            &reloaded,
+            &assigned[0],
+            limits,
+            false,
+            &|| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(encoded_no_kv_lt.kv_lthash, LtHash::ZERO);
+        assert_eq!(encoded_no_kv_lt.kvs, encoded.kvs);
+        assert_eq!(
+            encoded_no_kv_lt.membership_lthash,
+            encoded.membership_lthash
+        );
+        assert_eq!(encoded_no_kv_lt.edge_def_lthash, encoded.edge_def_lthash);
 
         // Corrupt packed `row.fields` and verify `encode_leaf_shard` fails closed.
         let mut corrupt_shard = reloaded;
         corrupt_shard.rows.rows[0].fields = Bytes::from_static(b"\x04bad");
         assert_eq!(
-            encode_leaf_shard(&manifest, &corrupt_shard, &assigned[0], limits, &|| Ok(()))
-                .err()
-                .unwrap()
-                .kind(),
+            encode_leaf_shard(
+                &manifest,
+                &corrupt_shard,
+                &assigned[0],
+                limits,
+                true,
+                &|| Ok(()),
+            )
+            .err()
+            .unwrap()
+            .kind(),
             ErrorKind::Corruption
         );
 
@@ -3501,7 +3426,7 @@ mod tests {
             max_key_bytes: 10_000,
             max_value_bytes: 100_000,
         };
-        let err = encode_leaf_shard(&manifest, &shard, &extra, limits, &|| Ok(()))
+        let err = encode_leaf_shard(&manifest, &shard, &extra, limits, true, &|| Ok(()))
             .err()
             .unwrap();
         assert_eq!(err.kind(), ErrorKind::Corruption);
