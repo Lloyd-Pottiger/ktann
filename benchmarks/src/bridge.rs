@@ -605,11 +605,16 @@ impl<B: Backend> Service<B> {
                 refinement_rounds,
                 refinement_memory_bytes,
             } => {
-                if refinement_rounds > 5 || refinement_memory_bytes == 0 {
+                let rounds = u8::try_from(refinement_rounds).ok().filter(|&r| {
+                    ktann::api::BulkBuildOptions::new()
+                        .with_refinement_rounds(r)
+                        .is_ok()
+                });
+                let Some(rounds) = rounds.filter(|_| refinement_memory_bytes > 0) else {
                     return Err(invalid(
-                        "refinement requires 0..=5 rounds and positive memory bytes",
+                        "refinement requires valid rounds and positive memory bytes",
                     ));
-                }
+                };
                 if dataset.is_empty() || dataset.len() > 1024 {
                     return Err(invalid("dataset identity required (at most 1024 bytes)"));
                 }
@@ -668,13 +673,7 @@ impl<B: Backend> Service<B> {
                 let experiment = self.experiment.clone();
                 state.bulk = Some(
                     tokio::task::spawn_blocking(move || {
-                        bulk::Build::new(
-                            root,
-                            config,
-                            experiment,
-                            refinement_rounds as u8,
-                            refinement_memory_bytes,
-                        )
+                        bulk::Build::new(root, config, experiment, rounds, refinement_memory_bytes)
                     })
                     .await
                     .map_err(|e| ("other", e.to_string()))?

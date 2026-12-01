@@ -709,17 +709,45 @@ fn fits_in_memory(
         return true;
     }
     let effective_mem = options.memory_bytes as u64;
-    let dim = index.config().dimension() as u64;
+    let config = index.config();
+    let dim = config.dimension() as u64;
     let per_row = dim.saturating_mul(4).saturating_add(320);
     let wave_size = (options.parallelism.clamp(1, 16)) as u64;
     let est_segments = items.div_ceil(16_384).max(1);
     let avg_seg_bytes = descriptor.input().bytes() / est_segments;
     let wave_frame_bytes = avg_seg_bytes.saturating_mul(wave_size.min(est_segments));
     let seg_overhead = items.min(16_384).saturating_mul(per_row);
+
+    // Account for Stage 3 resident leaf centroids plus concurrent intra-shard flat
+    // balanced Lloyd scratch (`owner`, packed centers, top-48 neighbors, candidate moves).
+    let avg_leaf_rows = u64::from(config.min_leaf_partition_entries())
+        .saturating_add(u64::from(config.max_leaf_partition_entries()))
+        .div_ceil(2)
+        .max(1);
+    let est_total_leaves = items.div_ceil(avg_leaf_rows).max(1);
+    let leaf_centroid_bytes =
+        est_total_leaves.saturating_mul(dim.saturating_mul(4).saturating_add(64));
+    let stage3_refine_bytes = if descriptor.refinement_rounds() > 0 {
+        let est_shards = items.div_ceil(16_384).max(1);
+        let conc_shards = (options.parallelism.clamp(1, 8) as u64).min(est_shards);
+        let est_shard_rows = items.div_ceil(est_shards).max(1);
+        let est_shard_leaves = est_shard_rows
+            .div_ceil(u64::from(config.min_leaf_partition_entries()).max(1))
+            .max(1);
+        let per_shard = est_shard_rows.saturating_mul(64).saturating_add(
+            est_shard_leaves.saturating_mul(dim.saturating_mul(4).saturating_add(256)),
+        );
+        conc_shards.saturating_mul(per_shard)
+    } else {
+        0
+    };
+
     let needed = items
         .saturating_mul(per_row)
         .saturating_add(wave_frame_bytes)
         .saturating_add(seg_overhead)
+        .saturating_add(leaf_centroid_bytes)
+        .saturating_add(stage3_refine_bytes)
         .saturating_add(4096);
     needed <= effective_mem
 }
@@ -1766,11 +1794,9 @@ mod tests {
             light_shard_count: 1,
             total_shards: 1,
             target_shard_rows: 16_384,
-            max_halo_leaves: 64,
         };
         let leaf_plan = LeafPlan {
             scatter_records: 1_000_000,
-            final_round: 0,
             tree_buckets: 2,
             assigned: Vec::new(),
             trees: [(0, 1_i64, 1_000_u64), (1, 2, 3_000)]

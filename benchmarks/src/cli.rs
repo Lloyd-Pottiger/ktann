@@ -525,12 +525,17 @@ fn run_worker(options: WorkerOptions) -> Result<(), String> {
         scenario.leaf_beam_sweep = vec![beam];
     }
     if let Some(rounds) = options.execution.refinement_rounds {
-        if rounds > 5
+        let valid_rounds = u8::try_from(rounds).ok().is_some_and(|r| {
+            ktann::api::BulkBuildOptions::new()
+                .with_refinement_rounds(r)
+                .is_ok()
+        });
+        if !valid_rounds
             || scenario.leaf_beam_sweep.is_empty()
             || scenario.routing_experiment.is_none()
         {
             return Err(
-                "--refinement-rounds requires --routing-experiment on a quality sweep and 0..=5 rounds"
+                "--refinement-rounds requires --routing-experiment on a quality sweep and valid rounds"
                     .to_owned(),
             );
         }

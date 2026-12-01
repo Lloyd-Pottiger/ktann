@@ -346,12 +346,13 @@ across segments when Optimize builds the index rather than when a batch is
 received; unknown inserts must not be replayed automatically.
 
 Optimize checks the expected record count and seals the segmented Input Snapshot.
-All routing modes run sharded construction and optional halo-bounded refinement
-before direct serving KV emission, pipelined multi-lane loading, optional
-pre-activation frozen validation (`validate_before_activate`, default `false`),
-and atomic publication. Core validation owns topology correctness; the bridge
-admits search after query preparation. Repeated successful Optimize returns the
-existing result without rebuilding or refining.
+All routing modes run sharded leaf construction with Stage 3 intra-shard flat
+balanced Lloyd refinement before direct serving KV emission, pipelined
+multi-lane loading, optional pre-activation frozen validation
+(`validate_before_activate`, default `false`), and atomic publication. Core
+validation owns topology correctness; the bridge admits search after query
+preparation. Repeated successful Optimize returns the existing result without
+rebuilding or refining.
 
 The bridge retains sealed input and the same core Bulk Build job for retries.
 Cancellation and transient build failures resume that job; terminal preparation
@@ -361,14 +362,16 @@ never implies that no index exists. Search stays closed until all preparation
 succeeds. Shutdown cancels at operation checkpoints and waits for admitted work
 before dropping the index; socket timeouts do not release exclusive access.
 
-Reset requires `refinement_rounds` (0..5) and `refinement_memory_bytes` (positive).
-The Python client defaults to two rounds and 32 GiB. Zero rounds skips halo
+Reset requires `refinement_rounds` (0..=5) and `refinement_memory_bytes` (positive).
+Core `BulkBuildOptions` defaults to four rounds; the Python client passes its
+configured round count and 32 GiB. Zero rounds disables Stage 3 intra-shard
 refinement. `refinement_memory_bytes` configures the Bulk
 Build worker's working-memory budget (`BulkWorkerOptions::memory_bytes`):
 ample budgets (`>= ~4 GiB` on Cohere 1M) run the zero-disk resident fast path,
 while smaller budgets (e.g., `512 MiB`) automatically spill bounded Coarse Shards
 to the temporary workspace directory. Reports record the effective
-`bulk_build.refinement_rounds` and `bulk_build.refinement_memory_bytes`.
+`bulk_build.refinement_rounds`, `bulk_build.worker_memory_bytes`, and
+`bulk_build.refinement_memory_bytes`.
 
 Construction uses IndexConfig defaults (leaf 16/128, internal 64/16384,
 local HNSW graphs with M=16, ef_construction=200, seed=7), a sample
@@ -418,8 +421,9 @@ vectordbbench ktann --socket-path /tmp/ktann-bench.sock \
   --refinement-rounds 2 --refinement-memory-bytes 12884901888
 ```
 
-With Coarse-Shard planning and halo-bounded refinement, Cohere 1M builds in
-resident mode above `~4 GiB` and in bounded disk-spill mode down to `512 MiB`.
+With Coarse-Shard planning and Stage 3 intra-shard balanced Lloyd refinement,
+Cohere 1M builds in resident mode above `~4 GiB` and in bounded disk-spill mode
+down to `512 MiB`.
 
 This queries `labels == "label_1p"` against
 `neighbors_labels_label_1p.parquet`, with labels loaded from
@@ -464,7 +468,7 @@ refinement and router preparation; canonical total load time includes both phase
 Native reports identify `build_mode: bulk`, effective refinement controls,
 `phases.input_staging_seconds`, total `phases.optimize_seconds`, and detailed Bulk
 Build stages (`plan_seconds`, `ingest_seconds`, `construct_seconds`,
-`refine_seconds`, `emit_seconds`, `prepare_load_seconds`, and
+`emit_seconds`, `prepare_load_seconds`, and
 `validate_publish_cleanup_seconds`). Core stage timings describe
 the successful completion call (reused stages have zero duration); Optimize timers
 accumulate failed attempts as well as successful ones. Successful repeated
@@ -488,8 +492,8 @@ large-dataset throughput, recall, peak memory or multi-host filesystem behavior.
 ### Bulk Build measurements
 
 Use the bridge's companion report for input staging, shard planning, segment
-ingestion, leaf construction, halo refinement, direct serving KV emission/loading,
-and publication/cleanup timings. Reports include `in_memory_mode`, the rotation
+ingestion, leaf construction and intra-shard refinement, direct serving KV
+emission/loading, and publication/cleanup timings. Reports include `in_memory_mode`, the rotation
 seed, workspace scratch written and peak simultaneous bytes, and emitted
 record/tree/partition/KV-entry counts. Routing experiment reports also record
 `validate_before_activate`. VectorDBBench supplies query
@@ -524,7 +528,8 @@ The graph indexes they build support writes after publication; the frozen worklo
 is an experimental control, not an index capability.
 
 `ktann-bench run --routing-experiment JSON` uses production Bulk Build and
-publication, including optional halo refinement **before** graphs are built.
+publication, including Stage 3 intra-shard balanced Lloyd refinement **before**
+graphs are built.
 It is supported by `large` quality scenarios and `quality-routing-smoke`. The
 ordinary online scenarios retain their existing import path. JSON rejects unknown
 fields; reports retain every resolved experiment setting. For example:

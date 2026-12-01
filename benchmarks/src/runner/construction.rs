@@ -533,7 +533,6 @@ async fn prepare_bulk_index<B: Backend>(
         "plan_seconds": stages.plan().as_secs_f64(),
         "ingest_seconds": stages.ingest().as_secs_f64(),
         "construct_seconds": stages.construct().as_secs_f64(),
-        "refine_seconds": stages.refine().as_secs_f64(),
         "emit_seconds": stages.emit().as_secs_f64(),
         "publish_seconds": stages.publish().as_secs_f64(),
         "in_memory_mode": stages.in_memory_mode(),

@@ -38,7 +38,6 @@ pub mod benchmark;
 pub mod bulk;
 pub mod maintenance;
 mod observe;
-mod refinement;
 pub mod runtime;
 pub mod search;
 pub mod storage;

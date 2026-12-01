@@ -1,7 +1,7 @@
 //! Unified sharded Bulk Build pipeline across resident memory, bounded disk spill,
 //! and multi-worker collaborative `BuildUnit` execution.
 //!
-//! One stage graph (`Plan -> Scatter -> Dedup -> Leaves -> [Halo Refine] -> Emit`)
+//! One stage graph (`Plan -> Scatter -> Dedup -> Leaves -> Emit`)
 //! executes via [`PipelineContext`] over a split [`StageStore`]: [`MemoryStore`] keeps resident per-slot structures and `Arc<ShardState>` in
 //! process memory (`0 B` scratch disk I/O, zero codec round-trips, zero whole-shard
 //! cloning), while [`DiskStore`] persists checksummed files under `ScratchQuota`
@@ -25,17 +25,14 @@ use crate::bulk::files::io_error;
 use crate::bulk::graphs::GraphMemoryBudget;
 use crate::bulk::plan::MAX_TOTAL_SHARDS;
 use crate::bulk::sharded::{
-    DonorRow, EncodedUpperTree, INDEX_ENTRY_BYTES, IdFrameEntry, IndexedFileCache, LeafPlan,
-    MoveProposal, ScratchQuota, SegmentIngest, ShardRows, ShardState, apply_moves_to_shard,
-    arbitrate_tree_proposals, assign_leaf_partition_keys, build_shard_leaves_with_parallelism,
-    compute_shard_remap, decode_id_entries, decode_locations_slice, decode_outbound_slice,
-    decode_proposals, decode_shard_centers, decode_shard_slice, decode_shard_state,
-    encode_id_buckets, encode_id_entries, encode_leaf_shard, encode_outbound_slices,
-    encode_proposals, encode_record_group_bucket, encode_shard_slices, encode_shard_state,
-    encode_upper_tree_nodes, halo_needed_bytes, ingest_segment_range, parallel_chunks,
-    plan_upper_tree_with_parallelism, read_checksummed_bytes, refine_single_light_shard,
-    refinement_per_leaf_bytes, score_halo_shard, verify_id_bucket, write_checksummed_bytes,
-    write_indexed_slices,
+    EncodedUpperTree, INDEX_ENTRY_BYTES, IdFrameEntry, IndexedFileCache, LeafPlan, ScratchQuota,
+    SegmentIngest, ShardRows, ShardState, assign_leaf_partition_keys,
+    build_shard_leaves_with_parallelism, compute_shard_remap, decode_id_entries,
+    decode_locations_slice, decode_shard_centers, decode_shard_slice, decode_shard_state,
+    encode_id_buckets, encode_id_entries, encode_leaf_shard, encode_record_group_bucket,
+    encode_shard_slices, encode_shard_state, encode_upper_tree_nodes, ingest_segment_range,
+    parallel_chunks, plan_upper_tree_with_parallelism, read_checksummed_bytes, verify_id_bucket,
+    write_checksummed_bytes, write_indexed_slices,
 };
 use crate::bulk::{InputSnapshot, LtHash, ShardPlan};
 use crate::maintenance::routing::kernel_for;
@@ -57,7 +54,6 @@ use super::{
 const STAGE_SCATTER: u8 = 1;
 const STAGE_DEDUP: u8 = 2;
 const STAGE_LEAVES: u8 = 3;
-const STAGE_REFINE_BASE: u8 = 10; // 10 + 3*r = Propose, 11 + 3*r = Extract, 12 + 3*r = Apply
 const STAGE_EMIT_RECORDS: u8 = 30;
 const STAGE_EMIT_TREES: u8 = 31;
 const STAGE_EMIT_LEAVES: u8 = 32;
@@ -92,14 +88,6 @@ enum RemappedSources {
         scatter_units: u32,
         src_shards_by_dst: Vec<Vec<u32>>,
     },
-}
-
-fn shard_final_round(shard: u32, final_round: u8, plan: &ShardPlan) -> u8 {
-    if shard < plan.light_shard_start {
-        final_round
-    } else {
-        0
-    }
 }
 
 fn lock_mutex<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -431,10 +419,8 @@ impl ChunkCommitPipeline {
 enum ReclaimStage {
     ScatterIds(u32),
     ScatterVecs(u32),
-    RoundProposals(u8, u32),
-    Round(u8, u32),
     EmitRecords(u32, Arc<LeafPlan>),
-    FinalShards(Arc<LeafPlan>),
+    FinalShards,
 }
 
 /// Resident per-slot intermediate storage for zero-disk single-worker builds.
@@ -442,45 +428,27 @@ struct MemoryStore {
     scatter_ids: Vec<Mutex<Vec<Vec<IdFrameEntry>>>>,
     scatter_shards: Vec<Mutex<Vec<ShardRows>>>,
     id_refs: Vec<Mutex<Option<Vec<IdFrameEntry>>>>,
-    round_shards: Vec<Vec<Mutex<Option<Arc<ShardState>>>>>,
-    proposals: Vec<Mutex<Option<Vec<MoveProposal>>>>,
-    outbound: Vec<Mutex<Option<Vec<Vec<DonorRow>>>>>,
+    shards: Vec<Mutex<Option<Arc<ShardState>>>>,
     locs_by_bucket: Mutex<Option<Arc<LocationBucketSlots>>>,
 }
 
 impl MemoryStore {
-    fn new(
-        scatter_units: u32,
-        id_buckets: u32,
-        coarse_shards: u32,
-        heavy_shards: u32,
-        refinement_rounds: u8,
-    ) -> Self {
-        let mut round_shards = Vec::with_capacity(usize::from(refinement_rounds) + 1);
-        round_shards.push(slots(coarse_shards as usize));
-        for _ in 0..refinement_rounds {
-            round_shards.push(slots(heavy_shards as usize));
-        }
+    fn new(scatter_units: u32, id_buckets: u32, coarse_shards: u32) -> Self {
         Self {
             scatter_ids: slots(scatter_units as usize),
             scatter_shards: slots(scatter_units as usize),
             id_refs: slots(id_buckets as usize),
-            round_shards,
-            proposals: slots(heavy_shards as usize),
-            outbound: slots(heavy_shards as usize),
+            shards: slots(coarse_shards as usize),
             locs_by_bucket: Mutex::new(None),
         }
     }
 
-    fn shard_slot(&self, round: u8, s: u32) -> Result<&Mutex<Option<Arc<ShardState>>>> {
-        self.round_shards
-            .get(usize::from(round))
-            .and_then(|r| r.get(s as usize))
-            .ok_or_else(corrupt)
+    fn shard_slot(&self, s: u32) -> Result<&Mutex<Option<Arc<ShardState>>>> {
+        self.shards.get(s as usize).ok_or_else(corrupt)
     }
 
-    fn read_arc_shard(&self, round: u8, s: u32) -> Result<Arc<ShardState>> {
-        lock_mutex(self.shard_slot(round, s)?)
+    fn read_arc_shard(&self, s: u32) -> Result<Arc<ShardState>> {
+        lock_mutex(self.shard_slot(s)?)
             .as_ref()
             .map(Arc::clone)
             .ok_or_else(corrupt)
@@ -501,10 +469,7 @@ impl MemoryStore {
             if s.is_multiple_of(64) {
                 check()?;
             }
-            let state = self.read_arc_shard(
-                shard_final_round(s as u32, leaf_plan.final_round, plan),
-                s as u32,
-            )?;
+            let state = self.read_arc_shard(s as u32)?;
             if state.leaves.len() != shard_assigned.len() {
                 return Err(corrupt());
             }
@@ -530,19 +495,11 @@ impl MemoryStore {
         match stage {
             ReclaimStage::ScatterIds(_) => clear_slots(&self.scatter_ids),
             ReclaimStage::ScatterVecs(_) => clear_slots(&self.scatter_shards),
-            ReclaimStage::RoundProposals(_, _) => clear_slots(&self.proposals),
-            ReclaimStage::Round(round, _) => {
-                if let Some(s) = self.round_shards.get(usize::from(*round)) {
-                    clear_slots(s);
-                }
-                clear_slots(&self.proposals);
-                clear_slots(&self.outbound);
-            }
             ReclaimStage::EmitRecords(_, _) => {
                 clear_slots(&self.id_refs);
                 *lock_mutex(&self.locs_by_bucket) = None;
             }
-            ReclaimStage::FinalShards(_) => self.round_shards.iter().for_each(|r| clear_slots(r)),
+            ReclaimStage::FinalShards => clear_slots(&self.shards),
         }
     }
 }
@@ -561,14 +518,9 @@ impl DiskStore {
             .join(format!("{prefix}-e{}-{idx:06}.bin", self.epoch))
     }
 
-    fn round_path(&self, prefix: &str, round: u8, s: u32) -> PathBuf {
-        self.dir
-            .join(format!("{prefix}-e{}-r{round}-{s:06}.bin", self.epoch))
-    }
-
-    fn load_shard_state(&self, round: u8, s: u32, manifest: &IndexManifest) -> Result<ShardState> {
-        let centers_raw = read_checksummed_bytes(&self.round_path("centers", round, s))?;
-        let s_path = self.round_path("shard", round, s);
+    fn load_shard_state(&self, s: u32, manifest: &IndexManifest) -> Result<ShardState> {
+        let centers_raw = read_checksummed_bytes(&self.key_path("centers", s))?;
+        let s_path = self.key_path("shard", s);
         let shard_raw = s_path
             .exists()
             .then(|| read_checksummed_bytes(&s_path))
@@ -591,41 +543,19 @@ impl DiskStore {
             ReclaimStage::ScatterVecs(n) => {
                 paths.extend((0..*n).map(|run| self.key_path("vec", run)));
             }
-            ReclaimStage::RoundProposals(round, heavy) if !collaborative => {
-                // Collaborative mode keeps small proposals until cleanup so trailing peers never race.
-                paths.extend((0..*heavy).map(|s| self.round_path("prop", *round, s)));
-            }
-            ReclaimStage::RoundProposals(_, _) => {}
-            ReclaimStage::Round(round, heavy) => {
-                for s in 0..*heavy {
-                    paths.extend([
-                        self.round_path("shard", *round, s),
-                        self.round_path("loc", *round, s),
-                        self.round_path("out", *round, s),
-                    ]);
-                    if !collaborative {
-                        paths.extend([
-                            self.round_path("centers", *round, s),
-                            self.round_path("prop", *round, s),
-                        ]);
-                    }
-                }
-            }
             ReclaimStage::EmitRecords(id_buckets, leaf_plan) => {
                 paths.extend((0..*id_buckets).map(|b| self.key_path("idref", b)));
                 for (s, assigned) in leaf_plan.assigned.iter().enumerate() {
                     if !assigned.is_empty() {
-                        let r = shard_final_round(s as u32, leaf_plan.final_round, plan);
-                        paths.push(self.round_path("loc", r, s as u32));
+                        paths.push(self.key_path("loc", s as u32));
                     }
                 }
             }
-            ReclaimStage::FinalShards(leaf_plan) => {
+            ReclaimStage::FinalShards => {
                 for s in 0..plan.total_shards {
-                    let r = shard_final_round(s, leaf_plan.final_round, plan);
-                    paths.push(self.round_path("shard", r, s));
+                    paths.push(self.key_path("shard", s));
                     if !collaborative {
-                        paths.push(self.round_path("centers", r, s));
+                        paths.push(self.key_path("centers", s));
                     }
                 }
             }
@@ -637,7 +567,7 @@ impl DiskStore {
             }
             self.quota.release_path(p);
         }
-        if matches!(stage, ReclaimStage::FinalShards(_)) {
+        if matches!(stage, ReclaimStage::FinalShards) {
             self.indexed_cache.clear();
         }
         Ok(())
@@ -800,7 +730,6 @@ impl StageStore {
 
     fn put_shard_state(
         &self,
-        round: u8,
         s: u32,
         manifest: &IndexManifest,
         plan: &ShardPlan,
@@ -809,14 +738,14 @@ impl StageStore {
     ) -> Result<()> {
         match self {
             Self::Memory(m) => {
-                *lock_mutex(m.shard_slot(round, s)?) = Some(Arc::new(state));
+                *lock_mutex(m.shard_slot(s)?) = Some(Arc::new(state));
                 Ok(())
             }
             Self::Disk(d) => {
                 let (s_path, c_path, loc_path) = (
-                    d.round_path("shard", round, s),
-                    d.round_path("centers", round, s),
-                    d.round_path("loc", round, s),
+                    d.key_path("shard", s),
+                    d.key_path("centers", s),
+                    d.key_path("loc", s),
                 );
                 let (centers_buf, rest) = encode_shard_state(manifest, plan, &state)?;
                 let Some((shard_buf, locs)) = rest else {
@@ -842,125 +771,38 @@ impl StageStore {
 
     fn read_shard_centers(
         &self,
-        round: u8,
         s: u32,
         manifest: &IndexManifest,
     ) -> Result<Vec<(TreeKey, usize, PartitionCentroid)>> {
         match self {
             Self::Memory(m) => Ok(m
-                .read_arc_shard(round, s)?
+                .read_arc_shard(s)?
                 .leaves
                 .iter()
                 .map(|l| (l.tree_key.clone(), l.members.len(), l.centroid.clone()))
                 .collect()),
             Self::Disk(d) => decode_shard_centers(
-                &read_checksummed_bytes(&d.round_path("centers", round, s))?,
+                &read_checksummed_bytes(&d.key_path("centers", s))?,
                 manifest,
             ),
         }
     }
 
-    fn read_shard_state(
-        &self,
-        round: u8,
-        s: u32,
-        manifest: &IndexManifest,
-    ) -> Result<Arc<ShardState>> {
+    #[cfg(test)]
+    fn read_shard_state(&self, s: u32, manifest: &IndexManifest) -> Result<Arc<ShardState>> {
         match self {
-            Self::Memory(m) => m.read_arc_shard(round, s),
-            Self::Disk(d) => Ok(Arc::new(d.load_shard_state(round, s, manifest)?)),
+            Self::Memory(m) => m.read_arc_shard(s),
+            Self::Disk(d) => Ok(Arc::new(d.load_shard_state(s, manifest)?)),
         }
     }
 
-    fn take_shard_state(&self, round: u8, s: u32, manifest: &IndexManifest) -> Result<ShardState> {
+    fn take_shard_state(&self, s: u32, manifest: &IndexManifest) -> Result<ShardState> {
         match self {
             Self::Memory(m) => {
-                let arc = lock_mutex(m.shard_slot(round, s)?)
-                    .take()
-                    .ok_or_else(corrupt)?;
+                let arc = lock_mutex(m.shard_slot(s)?).take().ok_or_else(corrupt)?;
                 Ok(Arc::try_unwrap(arc).unwrap_or_else(|shared| (*shared).clone()))
             }
-            Self::Disk(d) => d.load_shard_state(round, s, manifest),
-        }
-    }
-
-    fn put_outbound_rows(
-        &self,
-        round: u8,
-        donor_shard: u32,
-        heavy_shards: u32,
-        manifest: &IndexManifest,
-        moved_out: &BTreeMap<usize, (u32, u32)>,
-        check: &(dyn Fn() -> Result<()> + Sync),
-    ) -> Result<()> {
-        if !moved_out
-            .values()
-            .any(|&(dst_shard, _)| dst_shard != donor_shard)
-        {
-            return Ok(());
-        }
-        let donor = self.read_shard_state(round, donor_shard, manifest)?;
-        let mut slices: Vec<Vec<DonorRow>> = vec![Vec::new(); heavy_shards as usize];
-        for (&src_row_idx, &(dst_shard, dst_local_leaf)) in moved_out {
-            if dst_shard != donor_shard {
-                let meta = donor
-                    .rows
-                    .rows
-                    .get(src_row_idx)
-                    .ok_or_else(corrupt)?
-                    .clone();
-                let vec = donor.rows.vector(meta.vec_slot).to_vec();
-                slices
-                    .get_mut(dst_shard as usize)
-                    .ok_or_else(corrupt)?
-                    .push((dst_local_leaf, meta, vec));
-            }
-        }
-        match self {
-            Self::Memory(m) => {
-                *slot_guard(&m.outbound, donor_shard)? = Some(slices);
-                Ok(())
-            }
-            Self::Disk(d) => {
-                let path = d.round_path("out", round, donor_shard);
-                let (raw_slices, counts) = encode_outbound_slices(manifest, &slices)?;
-                write_indexed_slices(&path, &raw_slices, Some(&counts), &d.quota, check)?;
-                d.indexed_cache.invalidate(&path);
-                Ok(())
-            }
-        }
-    }
-
-    fn take_outbound_slice(
-        &self,
-        round: u8,
-        donor_shard: u32,
-        dst_shard: u32,
-        manifest: &IndexManifest,
-        out: &mut Vec<DonorRow>,
-    ) -> Result<()> {
-        match self {
-            Self::Memory(m) => {
-                let taken = std::mem::take(
-                    slot_guard(&m.outbound, donor_shard)?
-                        .as_mut()
-                        .ok_or_else(corrupt)?
-                        .get_mut(dst_shard as usize)
-                        .ok_or_else(corrupt)?,
-                );
-                out.extend(taken);
-                Ok(())
-            }
-            Self::Disk(d) => {
-                if let Some(raw) = d.indexed_cache.read_slice(
-                    &d.round_path("out", round, donor_shard),
-                    dst_shard as usize,
-                    MAX_TOTAL_SHARDS,
-                )? {
-                    decode_outbound_slice(&raw, manifest, out)?;
-                }
-                Ok(())
-            }
+            Self::Disk(d) => d.load_shard_state(s, manifest),
         }
     }
 
@@ -987,9 +829,8 @@ impl StageStore {
                     if s.is_multiple_of(64) {
                         check()?;
                     }
-                    let r = shard_final_round(s as u32, leaf_plan.final_round, plan);
                     if let Some(raw) = d.indexed_cache.read_slice(
-                        &d.round_path("loc", r, s as u32),
+                        &d.key_path("loc", s as u32),
                         bucket as usize,
                         MAX_TOTAL_SHARDS,
                     )? {
@@ -997,40 +838,6 @@ impl StageStore {
                     }
                 }
                 Ok(locs)
-            }
-        }
-    }
-
-    fn put_proposals(
-        &self,
-        round: u8,
-        s: u32,
-        proposals: Vec<MoveProposal>,
-        check: &(dyn Fn() -> Result<()> + Sync),
-    ) -> Result<()> {
-        match self {
-            Self::Memory(m) => {
-                *slot_guard(&m.proposals, s)? = Some(proposals);
-                Ok(())
-            }
-            Self::Disk(d) => {
-                write_checksummed_bytes(
-                    &d.round_path("prop", round, s),
-                    &encode_proposals(&proposals)?,
-                    false,
-                    &d.quota,
-                    check,
-                )?;
-                Ok(())
-            }
-        }
-    }
-
-    fn read_proposals(&self, round: u8, s: u32) -> Result<Vec<MoveProposal>> {
-        match self {
-            Self::Memory(m) => slot_guard(&m.proposals, s)?.take().ok_or_else(corrupt),
-            Self::Disk(d) => {
-                decode_proposals(&read_checksummed_bytes(&d.round_path("prop", round, s))?)
             }
         }
     }
@@ -1148,7 +955,7 @@ impl<B: Backend> PipelineContext<B> {
     ) -> Result<Arc<Self>> {
         let parallelism = options.parallelism.max(1);
         let effective_mem = options.memory_bytes;
-        let refinement_rounds = descriptor.refinement_rounds().unwrap_or(0);
+        let refinement_rounds = descriptor.refinement_rounds();
         let seg_count = snapshot.segments().len();
         let (scatter_conc, segs_per_run, scatter_units) = plan_scatter_layout(
             seg_count,
@@ -1172,8 +979,6 @@ impl<B: Backend> PipelineContext<B> {
                 scatter_units,
                 plan.id_bucket_count(),
                 plan.total_shards,
-                plan.light_shard_start,
-                refinement_rounds,
             ))
         } else {
             StageStore::Disk(DiskStore {
@@ -1367,10 +1172,9 @@ impl<B: Backend> PipelineContext<B> {
         .await
     }
 
-    /// Stage 3: Builds leaves per Coarse Shard (plus light-shard refinement) and reclaims `vec-*`.
+    /// Stage 3: Builds and optionally refines leaves per Coarse Shard and reclaims `vec-*`.
     async fn run_leaves_stage(self: &Arc<Self>) -> Result<()> {
         let coarse_shards = self.plan.total_shards;
-        let light_per_worker_mem = self.effective_mem / self.leaf_conc.max(1);
         let remapped: Arc<Mutex<Option<Arc<RemappedSources>>>> = Arc::new(Mutex::new(None));
         let ctx = Arc::clone(self);
         let done = self
@@ -1390,7 +1194,7 @@ impl<B: Backend> PipelineContext<B> {
                             check,
                         )
                     })?;
-                    ctx.build_leaf_shard(s, manifest, &sources, light_per_worker_mem, check)
+                    ctx.build_leaf_shard(s, manifest, &sources, check)
                 },
             )
             .await?;
@@ -1407,7 +1211,6 @@ impl<B: Backend> PipelineContext<B> {
         s: u32,
         manifest: &IndexManifest,
         sources: &RemappedSources,
-        light_per_worker_mem: usize,
         check: &(dyn Fn() -> Result<()> + Sync),
     ) -> Result<UnitOutput> {
         let mut rows = ShardRows::new(manifest.config().dimension());
@@ -1444,7 +1247,7 @@ impl<B: Backend> PipelineContext<B> {
             }
         }
         let base_count = rows.rows.len() as u64;
-        let mut shard_state = if base_count == 0 {
+        let shard_state = if base_count == 0 {
             ShardState {
                 rows,
                 leaves: Vec::new(),
@@ -1455,22 +1258,14 @@ impl<B: Backend> PipelineContext<B> {
                 manifest,
                 self.sample_items,
                 rows,
+                self.refinement_rounds,
                 intra_shard_parallelism,
                 check,
             )?
         };
-        if self.refinement_rounds > 0 && s >= self.plan.light_shard_start {
-            refine_single_light_shard(
-                manifest,
-                &mut shard_state,
-                self.refinement_rounds,
-                light_per_worker_mem,
-                check,
-            )?;
-        }
         let leaf_count = shard_state.leaves.len() as u64;
         self.store
-            .put_shard_state(0, s, manifest, &self.plan, shard_state, check)?;
+            .put_shard_state(s, manifest, &self.plan, shard_state, check)?;
         Ok(UnitOutput {
             records: base_count,
             aux_count: leaf_count,
@@ -1478,190 +1273,8 @@ impl<B: Backend> PipelineContext<B> {
         })
     }
 
-    /// Stage 4: Bounded-halo refinement across heavy-tree shards (`0..heavy_shards`).
-    async fn run_halo_refinement(self: &Arc<Self>) -> Result<u8> {
-        let per_leaf = refinement_per_leaf_bytes(self.env.manifest.config().dimension());
-        let heavy_shards = self.plan.light_shard_start;
-        let max_halo_leaves = self.plan.max_halo_leaves;
-        let halo_unit_budget = (self.effective_mem / 2)
-            .max(per_leaf.saturating_mul(2))
-            .max(halo_needed_bytes(max_halo_leaves, per_leaf).unwrap_or(self.effective_mem))
-            .min(self.effective_mem);
-        let halo_conc = (self.effective_mem / halo_unit_budget.max(1))
-            .clamp(1, self.parallelism.min(8))
-            .min(heavy_shards.max(1) as usize);
-
-        let mut final_round = 0_u8;
-        for r in 0..self.refinement_rounds {
-            let stage_prop = STAGE_REFINE_BASE + 3 * r;
-            let stage_ext = STAGE_REFINE_BASE + 3 * r + 1;
-            let stage_app = STAGE_REFINE_BASE + 3 * r + 2;
-
-            let prop_ctx = Arc::clone(self);
-            let prop_done = self
-                .drive_cpu_stage(
-                    stage_prop,
-                    heavy_shards,
-                    halo_conc,
-                    move |s, manifest, check| {
-                        prop_ctx.propose_halo_shard(
-                            r,
-                            s,
-                            manifest,
-                            max_halo_leaves,
-                            per_leaf,
-                            halo_unit_budget,
-                            check,
-                        )
-                    },
-                )
-                .await?;
-
-            let prop_counts: Vec<u64> = prop_done.outputs.iter().map(|u| u.aux_count).collect();
-            if prop_counts.iter().sum::<u64>() == 0 {
-                break;
-            }
-            if self.env.distributed_workers > 1
-                && scan_stage_initial(&self.env, stage_app, heavy_shards)
-                    .await?
-                    .0
-                    .len()
-                    == heavy_shards as usize
-            {
-                final_round = r + 1;
-                continue;
-            }
-
-            let arb_ctx = Arc::clone(self);
-            let accepted = Arc::new(
-                self.spawn_cpu(move |ctrl| {
-                    let check = || crate::runtime::check_control(ctrl);
-                    arbitrate_round(
-                        &arb_ctx.store,
-                        r,
-                        &prop_counts,
-                        &arb_ctx.env.manifest,
-                        &arb_ctx.plan,
-                        arb_ctx.effective_mem,
-                        &check,
-                    )
-                })
-                .await?,
-            );
-
-            if accepted.total_accepted == 0 {
-                break;
-            }
-
-            if accepted.has_cross_shard {
-                let ext_ctx = Arc::clone(self);
-                let acc = Arc::clone(&accepted);
-                self.drive_cpu_stage(
-                    stage_ext,
-                    heavy_shards,
-                    self.leaf_conc,
-                    move |s, manifest, check| {
-                        let moved_out = acc.outbound.get(s as usize).ok_or_else(corrupt)?;
-                        ext_ctx.store.put_outbound_rows(
-                            r,
-                            s,
-                            heavy_shards,
-                            manifest,
-                            moved_out,
-                            check,
-                        )?;
-                        Ok(UnitOutput::default())
-                    },
-                )
-                .await?;
-            }
-
-            let app_ctx = Arc::clone(self);
-            let acc = Arc::clone(&accepted);
-            let app_done = self
-                .drive_cpu_stage(
-                    stage_app,
-                    heavy_shards,
-                    self.leaf_conc,
-                    move |s, manifest, check| {
-                        apply_round_shard(
-                            &app_ctx.store,
-                            r,
-                            s,
-                            manifest,
-                            &app_ctx.plan,
-                            &acc,
-                            check,
-                        )?;
-                        Ok(UnitOutput::default())
-                    },
-                )
-                .await?;
-
-            self.reclaim(ReclaimStage::Round(r, heavy_shards), app_done.owns_reclaim)
-                .await?;
-            final_round = r + 1;
-        }
-        Ok(final_round)
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "scores one shard against its bound halo neighborhood for round r"
-    )]
-    fn propose_halo_shard(
-        &self,
-        round: u8,
-        s: u32,
-        manifest: &IndexManifest,
-        max_halo_leaves: usize,
-        per_leaf: usize,
-        halo_unit_budget: usize,
-        check: &(dyn Fn() -> Result<()> + Sync),
-    ) -> Result<UnitOutput> {
-        let kernel = kernel_for(manifest)?;
-        let src_state = self.store.read_shard_state(round, s, manifest)?;
-        let proposals = score_halo_shard(
-            &kernel,
-            &self.plan,
-            s,
-            &src_state,
-            max_halo_leaves,
-            per_leaf,
-            halo_unit_budget,
-            check,
-            |nbr| {
-                if nbr == s {
-                    return Ok(src_state
-                        .leaves
-                        .iter()
-                        .map(|l| l.centroid.clone())
-                        .collect());
-                }
-                Ok(self
-                    .store
-                    .read_shard_centers(round, nbr, manifest)?
-                    .into_iter()
-                    .map(|(_, _, c)| c)
-                    .collect())
-            },
-        )?;
-        let aux_count = proposals.len() as u64;
-        if !proposals.is_empty() {
-            self.store.put_proposals(round, s, proposals, check)?;
-        }
-        Ok(UnitOutput {
-            aux_count,
-            ..UnitOutput::default()
-        })
-    }
-
     /// Deterministically derives `LeafPlan` in memory from final per-shard centers.
-    async fn compute_leaf_plan(
-        self: &Arc<Self>,
-        scatter_records: u64,
-        final_round: u8,
-    ) -> Result<Arc<LeafPlan>> {
+    async fn compute_leaf_plan(self: &Arc<Self>, scatter_records: u64) -> Result<Arc<LeafPlan>> {
         let ctx = Arc::clone(self);
         let leaf_plan = self
             .spawn_cpu(move |ctrl| {
@@ -1672,30 +1285,19 @@ impl<B: Backend> PipelineContext<B> {
                     if s.is_multiple_of(64) {
                         check()?;
                     }
-                    let r_use = shard_final_round(s, final_round, &ctx.plan);
-                    let centers = ctx.store.read_shard_centers(r_use, s, &ctx.env.manifest)?;
+                    let centers = ctx.store.read_shard_centers(s, &ctx.env.manifest)?;
                     shard_tks.push(centers.into_iter().map(|(tk, _, _)| tk).collect::<Vec<_>>());
                 }
                 let (assigned, trees, tree_buckets) =
                     assign_leaf_partition_keys(&shard_tks, |tks| tks.iter())?;
                 Ok(LeafPlan {
                     scatter_records,
-                    final_round,
                     tree_buckets,
                     assigned,
                     trees,
                 })
             })
             .await?;
-
-        let heavy_shards = self.plan.light_shard_start;
-        if leaf_plan.final_round < self.refinement_rounds && heavy_shards > 0 {
-            self.reclaim(
-                ReclaimStage::RoundProposals(leaf_plan.final_round, heavy_shards),
-                true,
-            )
-            .await?;
-        }
         Ok(Arc::new(leaf_plan))
     }
 
@@ -1956,10 +1558,9 @@ impl<B: Backend> PipelineContext<B> {
                 continue;
             }
             check()?;
-            let r_use = shard_final_round(s as u32, leaf_plan.final_round, &self.plan);
             let centers = self
                 .store
-                .read_shard_centers(r_use, s as u32, &self.env.manifest)?;
+                .read_shard_centers(s as u32, &self.env.manifest)?;
             if centers.len() != shard_keys.len() {
                 return Err(corrupt());
             }
@@ -2079,12 +1680,8 @@ impl<B: Backend> PipelineContext<B> {
                         ctx_u
                             .spawn_cpu(move |ctrl| {
                                 let check = || crate::runtime::check_control(ctrl);
-                                let r_use = shard_final_round(s, lp_u.final_round, &ctx_enc.plan);
-                                let shard_state = ctx_enc.store.take_shard_state(
-                                    r_use,
-                                    s,
-                                    &ctx_enc.env.manifest,
-                                )?;
+                                let shard_state =
+                                    ctx_enc.store.take_shard_state(s, &ctx_enc.env.manifest)?;
                                 let assigned = lp_u.assigned.get(s as usize).ok_or_else(corrupt)?;
                                 if shard_state.leaves.len() != assigned.len() {
                                     return Err(corrupt());
@@ -2117,11 +1714,8 @@ impl<B: Backend> PipelineContext<B> {
             )
             .await?;
 
-        self.reclaim(
-            ReclaimStage::FinalShards(Arc::clone(leaf_plan)),
-            done.owns_reclaim,
-        )
-        .await?;
+        self.reclaim(ReclaimStage::FinalShards, done.owns_reclaim)
+            .await?;
         Ok(done.outputs)
     }
 }
@@ -2319,14 +1913,6 @@ pub(crate) async fn run_pipeline<B: Backend>(
     .await?;
     report.plan = plan_start.elapsed();
 
-    let refinement_rounds = descriptor.refinement_rounds().unwrap_or(0);
-    if refinement_rounds > 0 {
-        let per_leaf = refinement_per_leaf_bytes(index.config().dimension());
-        if options.memory_bytes < per_leaf.saturating_mul(2) {
-            return Err(Error::new(ErrorKind::LimitExceeded));
-        }
-    }
-
     if snapshot.manifest().items() == 0 {
         let summary = SealedSummary {
             expected_kv_lthash: compute_kv_lthash.then_some(LtHash::ZERO),
@@ -2371,21 +1957,14 @@ pub(crate) async fn run_pipeline<B: Backend>(
     let scatter_records = ctx.run_scatter_stage().await?;
     report.ingest = ingest_start.elapsed();
 
-    // 3. Stage 2 (Global ID Dedup) & Stage 3 (Sharded Leaf Construction + Light-Shard Refinement).
+    // 3. Stage 2 (Global ID Dedup) & Stage 3 (Sharded Leaf Construction + Intra-Shard Flat Lloyd).
     let construct_start = Instant::now();
     ctx.run_dedup_stage(scatter_records).await?;
     ctx.run_leaves_stage().await?;
     report.construct = construct_start.elapsed();
 
-    // 4. Optional Bounded-Halo Refinement across heavy-tree shards (`0..heavy_shards`).
-    let mut final_round = 0_u8;
-    if ctx.refinement_rounds > 0 && ctx.plan.light_shard_start > 0 {
-        let refine_start = Instant::now();
-        final_round = ctx.run_halo_refinement().await?;
-        report.refine = refine_start.elapsed();
-    }
-
-    let leaf_plan = ctx.compute_leaf_plan(scatter_records, final_round).await?;
+    // 4. Derive deterministic leaf PartitionKeys in memory (refinement ran inline in Stage 3).
+    let leaf_plan = ctx.compute_leaf_plan(scatter_records).await?;
 
     // 5. Emit serving KVs in ascending keyspace order:
     //    `STAGE_EMIT_RECORDS ([0x01])` -> `STAGE_EMIT_TREES ([0x03/0x04])` -> `STAGE_EMIT_LEAVES ([0x04])`.
@@ -2492,130 +2071,6 @@ fn compute_non_empty_runs_by_shard(
         by_dst[remap[orig as usize] as usize].push((run, orig));
     }
     Ok(RemappedSources::Indexed(by_dst))
-}
-
-struct AcceptedRoundMoves {
-    total_accepted: usize,
-    has_cross_shard: bool,
-    outbound: Vec<BTreeMap<usize, (u32, u32)>>,
-    inbound_donors_by_dst: Vec<BTreeSet<u32>>,
-}
-
-fn arbitrate_round(
-    store: &StageStore,
-    round: u8,
-    prop_counts: &[u64],
-    manifest: &IndexManifest,
-    plan: &ShardPlan,
-    memory_budget_bytes: usize,
-    check: &(dyn Fn() -> Result<()> + Sync),
-) -> Result<AcceptedRoundMoves> {
-    let heavy_shards = plan.light_shard_start as usize;
-    let mut outbound = vec![BTreeMap::new(); heavy_shards];
-    let mut inbound_donors_by_dst: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); heavy_shards];
-    let mut total_accepted = 0_usize;
-    let mut has_cross_shard = false;
-    let min_leaf = manifest.config().min_leaf_partition_entries() as usize;
-    let max_leaf = manifest.config().max_leaf_partition_entries() as usize;
-
-    for heavy in &plan.heavy_trees {
-        check()?;
-        let start = heavy.shard_start as usize;
-        let count = heavy.shard_count as usize;
-        if prop_counts[start..start + count].iter().all(|&c| c == 0) {
-            continue;
-        }
-        let mut shard_leaf_counts = Vec::with_capacity(count);
-        let mut proposals = Vec::new();
-        let mut used_mem = 0_usize;
-        for local_s in 0..count {
-            if local_s.is_multiple_of(32) {
-                check()?;
-            }
-            let s_usize = start + local_s;
-            let s = s_usize as u32;
-            let centers = store.read_shard_centers(round, s, manifest)?;
-            let l_counts: Vec<usize> = centers.into_iter().map(|(_, mc, _)| mc).collect();
-            used_mem = used_mem.saturating_add(l_counts.len().saturating_mul(16));
-            shard_leaf_counts.push(l_counts);
-
-            let expected_props = *prop_counts.get(s_usize).ok_or_else(corrupt)?;
-            if expected_props > 0 {
-                let shard_props = store.read_proposals(round, s)?;
-                if shard_props.len() as u64 != expected_props {
-                    return Err(corrupt());
-                }
-                used_mem = used_mem.saturating_add(shard_props.len().saturating_mul(96));
-                proposals.extend(shard_props);
-            }
-            if used_mem > memory_budget_bytes.max(64 * 1024) {
-                return Err(Error::new(ErrorKind::LimitExceeded));
-            }
-        }
-
-        let accepted = arbitrate_tree_proposals(
-            heavy.shard_start,
-            &shard_leaf_counts,
-            proposals,
-            min_leaf,
-            max_leaf,
-        )?;
-        total_accepted += accepted.len();
-        for p in accepted {
-            let src_idx = p.src_shard as usize;
-            let dst_idx = p.dst_shard as usize;
-            if outbound
-                .get_mut(src_idx)
-                .ok_or_else(corrupt)?
-                .insert(p.src_row_idx as usize, (p.dst_shard, p.dst_local_leaf))
-                .is_some()
-            {
-                return Err(corrupt());
-            }
-            if p.src_shard != p.dst_shard {
-                has_cross_shard = true;
-                inbound_donors_by_dst
-                    .get_mut(dst_idx)
-                    .ok_or_else(corrupt)?
-                    .insert(p.src_shard);
-            }
-        }
-    }
-    Ok(AcceptedRoundMoves {
-        total_accepted,
-        has_cross_shard,
-        outbound,
-        inbound_donors_by_dst,
-    })
-}
-
-fn apply_round_shard(
-    store: &StageStore,
-    round: u8,
-    shard_id: u32,
-    manifest: &IndexManifest,
-    plan: &ShardPlan,
-    acc: &AcceptedRoundMoves,
-    check: &(dyn Fn() -> Result<()> + Sync),
-) -> Result<()> {
-    check()?;
-    let moved_out = acc.outbound.get(shard_id as usize).ok_or_else(corrupt)?;
-    let donors = acc
-        .inbound_donors_by_dst
-        .get(shard_id as usize)
-        .ok_or_else(corrupt)?;
-
-    let mut shard = store.take_shard_state(round, shard_id, manifest)?;
-    if !moved_out.is_empty() || !donors.is_empty() {
-        let kernel = kernel_for(manifest)?;
-        let mut moved_in = Vec::new();
-        for &donor_s in donors {
-            check()?;
-            store.take_outbound_slice(round, donor_s, shard_id, manifest, &mut moved_in)?;
-        }
-        apply_moves_to_shard(&kernel, shard_id, &mut shard, moved_out, moved_in)?;
-    }
-    store.put_shard_state(round + 1, shard_id, manifest, plan, shard, check)
 }
 
 // ============================================================================
@@ -3379,7 +2834,7 @@ mod tests {
             Vec::new(),
         )
         .unwrap();
-        let store = StageStore::Memory(MemoryStore::new(1, 2, 1, 1, 1));
+        let store = StageStore::Memory(MemoryStore::new(1, 2, 1));
         let tk = TreeKey::encode(&[], &[]).unwrap();
         let mut rows = ShardRows::new(2);
         rows.push_packed(
@@ -3403,20 +2858,19 @@ mod tests {
             light_shard_count: 1,
             total_shards: 1,
             target_shard_rows: 16,
-            max_halo_leaves: 16,
         };
         store
-            .put_shard_state(0, 0, &manifest, &plan, state, &|| Ok(()))
+            .put_shard_state(0, &manifest, &plan, state, &|| Ok(()))
             .unwrap();
         let (a, b) = (
-            store.read_shard_state(0, 0, &manifest).unwrap(),
-            store.read_shard_state(0, 0, &manifest).unwrap(),
+            store.read_shard_state(0, &manifest).unwrap(),
+            store.read_shard_state(0, &manifest).unwrap(),
         );
         assert!(Arc::ptr_eq(&a, &b));
         drop((a, b));
         assert_eq!(
             store
-                .take_shard_state(0, 0, &manifest)
+                .take_shard_state(0, &manifest)
                 .unwrap()
                 .rows
                 .rows
@@ -3424,11 +2878,7 @@ mod tests {
             1
         );
         assert_eq!(
-            store
-                .read_shard_state(0, 0, &manifest)
-                .err()
-                .unwrap()
-                .kind(),
+            store.read_shard_state(0, &manifest).err().unwrap().kind(),
             ErrorKind::Corruption
         );
 

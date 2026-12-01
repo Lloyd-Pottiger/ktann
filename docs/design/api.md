@@ -370,8 +370,8 @@ rejected by ordinary serving calls with `IndexBuilding`.
 
 - **`BulkBuildOptions`** (`new()` / `Default`): immutable preparation options
   persisted with the reservation — `with_sample_items` (default `1,024`,
-  `>= 2`) and `with_refinement_rounds` (default `None`, `0..=5`, where `None`
-  and `Some(0)` both skip halo refinement).
+  `>= 2`) and `with_refinement_rounds` (`u8`, default `4`, range `0..=5`, where
+  `0` disables Stage 3 intra-shard balanced Lloyd refinement).
 - **`BulkWorkerOptions`** (`new()` / `Default`): per-worker execution bounds
   with validated consuming builders and read-only getters:
 
@@ -391,7 +391,7 @@ rejected by ordinary serving calls with `IndexBuilding`.
   `Loaded { entries }`, `Validating { verified_entries, total_entries }`,
   `Failed { kind }`, `Published`, `Dropping`, and `Aborted`.
 - **`BulkBuildReport`** exposes per-phase durations (`plan`, `ingest`,
-  `construct`, `refine`, `emit`, `publish`), emitted counts (`records`,
+  `construct`, `emit`, `publish`), emitted counts (`records`,
   `trees`, `partitions`, `entries`), scratch bytes (`scratch_written_bytes`,
   `peak_scratch_bytes`), `in_memory_mode`, and `rotation_seed`.
 - **`BulkCleanupPage`** exposes `reclaimed`, `pending`, and continuation cursor

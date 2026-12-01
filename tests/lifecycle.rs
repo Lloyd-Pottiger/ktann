@@ -890,7 +890,7 @@ async fn bulk_reservation_commit_recovery_and_validation_are_atomic() {
             ErrorKind::InvalidArgument
         );
         assert_eq!(
-            options.with_refinement_rounds(Some(6)).unwrap_err().kind(),
+            options.with_refinement_rounds(6).unwrap_err().kind(),
             ErrorKind::InvalidArgument
         );
         assert_eq!(read_allocator(&shared).await, 0);

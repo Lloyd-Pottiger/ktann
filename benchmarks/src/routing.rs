@@ -61,9 +61,11 @@ impl Experiment {
     /// Validates semantic and resource inputs before a worker creates an index.
     pub fn validate(&self) -> Result<(), String> {
         self.graph().map_err(|e| e.to_string())?;
+        if self.sample_items < 2 {
+            return Err("routing experiment sample_items must be at least 2".into());
+        }
         if self.ef_search == 0
             || self.routing_working_bytes == 0
-            || self.sample_items == 0
             || self.build_memory_bytes == 0
             || self.build_scratch_bytes == 0
         {
@@ -74,10 +76,15 @@ impl Experiment {
 
     /// Resolves semantic Bulk Build options for the native runner and bridge.
     pub fn bulk_options(&self, refinement_rounds: Option<u8>) -> ktann::api::BulkBuildOptions {
-        ktann::api::BulkBuildOptions::new()
+        let mut opts = ktann::api::BulkBuildOptions::new()
             .with_sample_items(self.sample_items)
-            .and_then(|opts| opts.with_refinement_rounds(refinement_rounds))
-            .expect("validated routing experiment bulk options")
+            .expect("validated routing experiment sample_items");
+        if let Some(rounds) = refinement_rounds {
+            opts = opts
+                .with_refinement_rounds(rounds)
+                .expect("validated routing experiment refinement_rounds");
+        }
+        opts
     }
 
     /// Applies explicit memory/scratch ceilings and validation toggle at their Bulk Build owner.

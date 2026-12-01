@@ -47,7 +47,7 @@ use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
 use crate::maintenance::routing::kernel_for;
-use crate::search::numeric::{VectorKernel, compare_finite};
+use crate::search::numeric::{VectorKernel, centroid_mean_raw, compare_finite};
 use crate::storage::backend::{ReadOps, ScanLimits};
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{IndexManifest, PartitionCentroid, PersistentValue};
@@ -305,7 +305,7 @@ fn train<I: Ord>(
             .map_err(|_| Error::new(ErrorKind::Corruption))
     };
 
-    let source = mean(kernel.dimension(), entries.iter().map(|entry| &*entry.1))?;
+    let source = centroid_mean_raw(kernel.dimension(), entries.iter().map(|entry| &*entry.1))?;
     let left_seed = farthest(&entries, &source, &distance)?;
     let right_seed = farthest(&entries, &entries[left_seed].1, &distance)?;
 
@@ -423,50 +423,14 @@ fn cluster_mean<I>(
     assignment: &[bool],
     left: bool,
 ) -> Result<PartitionCentroid> {
-    let centroid = mean(
-        kernel.dimension(),
+    kernel.centroid_mean(
         entries
             .iter()
             .zip(assignment)
             .filter(move |(_, member)| **member == left)
             .map(|(entry, _)| &*entry.1),
-    )?;
-    if kernel.is_cosine() {
-        let dispersion = if level == 1 {
-            kernel.leaf_dispersion(&centroid)
-        } else {
-            0.0
-        };
-        PartitionCentroid::with_dispersion(kernel.normalize_centroid(&centroid)?, dispersion)
-    } else {
-        Ok(PartitionCentroid::new(centroid))
-    }
-}
-
-/// Computes the component-wise mean of the members with f64 accumulation,
-/// converting to finite f32.
-///
-/// The mean of finite components lies within their range, so the conversion
-/// cannot overflow; a non-finite component — including one produced by an
-/// impossible empty cluster — is Corruption.
-fn mean<'a>(dimension: usize, members: impl Iterator<Item = &'a [f32]>) -> Result<Box<[f32]>> {
-    let mut sums = vec![0.0_f64; dimension];
-    let mut count = 0_usize;
-    for vector in members {
-        count += 1;
-        for (sum, &component) in sums.iter_mut().zip(vector.iter()) {
-            *sum += f64::from(component);
-        }
-    }
-    let mut centroid = Vec::with_capacity(dimension);
-    for sum in sums {
-        let component = (sum / count as f64) as f32;
-        if !component.is_finite() {
-            return Err(Error::new(ErrorKind::Corruption));
-        }
-        centroid.push(component);
-    }
-    Ok(centroid.into_boxed_slice())
+        level,
+    )
 }
 
 #[cfg(test)]
@@ -722,7 +686,7 @@ mod tests {
                 .map_err(|_| Error::new(ErrorKind::Corruption))
         };
 
-        let source = mean(kernel.dimension(), entries.iter().map(|entry| &*entry.1))?;
+        let source = centroid_mean_raw(kernel.dimension(), entries.iter().map(|entry| &*entry.1))?;
         let left_seed = farthest(&entries, &source, &distance)?;
         let right_seed = farthest(&entries, &entries[left_seed].1, &distance)?;
 

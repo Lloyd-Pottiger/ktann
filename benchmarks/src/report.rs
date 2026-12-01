@@ -233,7 +233,7 @@ pub struct Configuration {
     pub search_budgets: SearchBudgetConfiguration,
     /// Per-level beam used while importing records into the tree.
     pub write_beam_size: u32,
-    /// Bulk Build halo refinement rounds, or None when omitted.
+    /// Bulk Build intra-shard refinement rounds override, or None for BulkBuildOptions default.
     pub refinement_rounds: Option<usize>,
     /// Per-request leaf-level base beam override, when present.
     pub leaf_beam_size_override: Option<u32>,
@@ -988,10 +988,10 @@ pub(crate) fn bulk_build_settings(
     use serde_json::json;
     [
         ("sample_items", json!(options.sample_items())),
+        ("refinement_rounds", json!(options.refinement_rounds())),
         ("parallelism", json!(worker.parallelism())),
         ("distributed_workers", json!(worker.distributed_workers())),
         ("worker_memory_bytes", json!(worker.memory_bytes())),
-        ("refinement_memory_bytes", json!(worker.memory_bytes())),
         ("graph_memory_bytes", json!(worker.graph_memory_bytes())),
         ("scratch_bytes", json!(worker.scratch_bytes())),
         ("load_max_mutations", json!(worker.max_txn_mutations())),

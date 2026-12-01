@@ -97,7 +97,7 @@ CI both follow stable. Production code uses no nightly features.
 | Module design | Sole owner of |
 | --- | --- |
 | [Public API](api.md) | caller-visible types, validation, configuration, errors, lifecycle calls |
-| [Bulk Build](bulk-build.md) | segmented input snapshots, coarse-shard planning, halo refinement, direct KV loading, collaborative Build Units, exact publication, cleanup |
+| [Bulk Build](bulk-build.md) | segmented input snapshots, coarse-shard planning, intra-shard balanced Lloyd refinement, direct KV loading, collaborative Build Units, exact publication, cleanup |
 | [Storage](storage.md) | backend transaction contract, logical keys/codecs, typed atomic operations, manifests |
 | [Filtering](filtering.md) | predicate semantics, Tree Key range planning, synopsis classification |
 | [Partition-local HNSW](partition-local-hnsw.md) | local graph model, source binding, candidate contract and atomic graph maintenance |
@@ -190,8 +190,9 @@ common Backend API does not invent a long-lived snapshot facility.
 segmented Input Snapshot. Reservation hides it in Building state with an
 index-scoped Build State. Caller-driven single-worker or multi-worker
 completion partitions work into deterministic Coarse Shards and Record-ID
-buckets, performs optional halo-bounded refinement without whole-tree
-residency, emits canonical serving KV records directly across fenced pipelined
+buckets, runs bounded intra-shard balanced Lloyd refinement inside leaf
+construction without whole-tree residency, emits canonical serving KV records
+directly across fenced pipelined
 writer lanes, verifies exact-membership and tree-closure homomorphic multiset
 digests, and atomically publishes the original identity as Active (with opt-in
 pre-activation frozen backend validation). Ample-memory single-worker builds

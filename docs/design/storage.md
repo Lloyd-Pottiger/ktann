@@ -260,7 +260,8 @@ Bulk Build persists three logical key families:
 - **Build State** (index key kind `0x05`, value tag `0x0d`) is the unified
   authoritative state record for one `Building` index. It embeds the immutable
   request descriptor (absolute segmented source path, 90-byte `InputManifest`,
-  and `BulkBuildOptions`) together with mutable execution state: `BuildPhase`
+  and `BulkBuildOptions`: `u64 sample_items >= 2` and `u8 refinement_rounds`
+  in `0..=5`, rejecting `> 5` as `Corruption`) together with mutable execution state: `BuildPhase`
   (`0 = Preparing`, `1 = Loading`, `2 = Loaded`, `3 = Validating`), attempt
   `epoch` (`0` when freshly reserved, `>= 1` once claimed), active
   `writer_token` (`[0; 32]` when reserved or frozen in `Validating`, non-zero
@@ -280,8 +281,9 @@ Bulk Build persists three logical key families:
   stored here. Its namespace scope lets exclusive-lock directory reclamation
   survive index deletion.
 - **Build Unit** (index key kind `0x06 || stage: u8 || unit: u32 BE`, value tag
-  `0x10`) tracks stage work units (`stage = 1..32`, including halo refinement
-  stages `10+3r`, `11+3r`, `12+3r`) and opt-in validation slices (`stage = 40`).
+  `0x10`) tracks stage work units (`stage = 1..=3` for Scatter, Dedup, and
+  Leaves; `stage = 30..=32` for Emit Records, Trees, and Leaves) and opt-in
+  validation slices (`stage = 40`).
   Absent keys are implicitly unclaimed. Persisted values use a fail-closed
   tagged enum: `0 = Leased` (`epoch >= 1`, non-zero `owner`, `expires_ms > 0`;
   ~50 bytes) or `1 = Complete` (appending `records`, `kv_count`, `aux_count`,
@@ -303,10 +305,10 @@ Bulk Build binary files use `storage::FORMAT_VERSION = 1`:
     Version mismatch returns `UnsupportedFormat`; unknown kinds, checksum
     mismatches, truncation, or trailing bytes return `Corruption`.
 - **Shard Plan** (`plan-e{epoch}.bin` in collaborative workspaces): starts with
-  magic `KTANNPL3` and binds `id_bounds`, heavy-tree coarse centers and optional
-  two-level `super_index` (`super_centers` and `super_children` when
-  `centers.len() >= 32`, validated fail-closed on load), light shard bounds,
-  `target_shard_rows`, and `max_halo_leaves`.
+  magic `KTANNPL4` and binds `target_shard_rows`, light shard bounds,
+  `id_bounds`, and heavy-tree coarse centers plus optional two-level
+  `super_index` (`super_centers` and `super_children` when
+  `centers.len() >= 256`, validated fail-closed on load).
 - **Homomorphic multiset digest (`LtHash`)**: 64 bytes encoded as eight
   big-endian `u64` lanes combined by wrapping lane-wise addition over
   `(Z / 2^64 Z)^8`. `LtHash::from_kv` uses domain-separated cryptographic

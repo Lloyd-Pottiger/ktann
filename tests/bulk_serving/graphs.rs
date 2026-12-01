@@ -20,7 +20,7 @@ async fn graph_publication_preserves_membership_and_supports_mutations() {
         } else {
             &[73]
         };
-        for rounds in [None, Some(0), Some(2)] {
+        for rounds in [0_u8, 2] {
             for &count in counts {
                 let dir = tempfile::tempdir().unwrap();
                 let backend = MemoryBackend::new();
@@ -173,13 +173,15 @@ async fn graph_preparation_failure_is_terminal_hidden_and_identity_bound() {
         )
         .unwrap();
         let request = construction_options()
-            .with_refinement_rounds(refinement.then_some(2))
+            .with_refinement_rounds(if refinement { 2 } else { 0 })
             .unwrap();
         let job = runtime
             .start_bulk_build("graph", &input, request)
             .await
             .unwrap();
-        let different = request.with_refinement_rounds(Some(0)).unwrap();
+        let different = request
+            .with_refinement_rounds(if refinement { 0 } else { 2 })
+            .unwrap();
         assert!(
             runtime
                 .start_bulk_build("graph", &input, different)
@@ -232,9 +234,7 @@ async fn missing_graph_chunk_in_sealed_backend_fails_closed_before_publish() {
         .start_bulk_build(
             "graph",
             &input,
-            construction_options()
-                .with_refinement_rounds(Some(0))
-                .unwrap(),
+            construction_options().with_refinement_rounds(0).unwrap(),
         )
         .await
         .unwrap();
@@ -305,7 +305,11 @@ async fn high_parallelism_single_tree_graph_build_uses_full_worker_budget() {
         .start_bulk_build(
             "single_tree_graph_budget",
             &input,
-            BulkBuildOptions::new().with_sample_items(1024).unwrap(),
+            BulkBuildOptions::new()
+                .with_sample_items(1024)
+                .unwrap()
+                .with_refinement_rounds(0)
+                .unwrap(),
         )
         .await
         .unwrap();

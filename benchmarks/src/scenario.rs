@@ -69,7 +69,7 @@ pub struct ScenarioSpec {
     pub search_options: SearchOptions,
     /// Per-level beam used while importing records into the tree.
     pub write_beam_size: u32,
-    /// Bulk Build halo refinement rounds for routing experiments; None skips refinement.
+    /// Bulk Build intra-shard refinement rounds override; None uses BulkBuildOptions default.
     pub refinement_rounds: Option<usize>,
     /// Ordered single-variable beam values; empty for ordinary scenarios.
     pub leaf_beam_sweep: Vec<u32>,
