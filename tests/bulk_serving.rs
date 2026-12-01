@@ -525,3 +525,6 @@ mod routing;
 
 #[path = "bulk_serving/filtered.rs"]
 mod filtered;
+
+#[path = "bulk_serving/mips.rs"]
+mod mips;

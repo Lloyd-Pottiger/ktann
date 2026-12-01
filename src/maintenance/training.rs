@@ -298,10 +298,11 @@ fn train<I: Ord>(
 
     // Every input is persistent training data validated above, so the
     // kernel's caller-versus-persistent error distinction collapses to
-    // Corruption here.
+    // Corruption here. Split training uses the clustering metric (`L2` for
+    // InnerProduct) while keeping unnormalized arithmetic means for MIPS.
     let distance = |vector: &[f32], centroid: &[f32]| -> Result<f64> {
         kernel
-            .routing_distance(vector, centroid)
+            .placement_distance(vector, centroid)
             .map_err(|_| Error::new(ErrorKind::Corruption))
     };
 
@@ -361,10 +362,10 @@ fn assign<I>(
     for chunk in chunks {
         let vectors = chunk.each_ref().map(|entry| &*entry.1);
         let left = kernel
-            .routing_distances(vectors, left)
+            .placement_distances(vectors, left)
             .map_err(|_| Error::new(ErrorKind::Corruption))?;
         let right = kernel
-            .routing_distances(vectors, right)
+            .placement_distances(vectors, right)
             .map_err(|_| Error::new(ErrorKind::Corruption))?;
         differences.extend(
             left.into_iter()
@@ -374,7 +375,7 @@ fn assign<I>(
     }
     for (_, vector) in remainder {
         let [left, right] = kernel
-            .routing_centroid_distances(vector, [left, right])
+            .placement_centroid_distances(vector, [left, right])
             .map_err(|_| Error::new(ErrorKind::Corruption))?;
         differences.push(left - right);
     }
@@ -556,6 +557,37 @@ mod tests {
     }
 
     #[test]
+    fn inner_product_training_separates_norm_shells_with_unnormalized_means() {
+        // Two parallel norm shells along +e_0: under Euclidean L2 placement,
+        // split training separates r~1 from r~10 while preserving unnormalized
+        // arithmetic mean centroids (dispersion = 0) for unbiased MIPS routing.
+        let trained = train(
+            &kernel(4, Metric::InnerProduct),
+            1,
+            entries(&[
+                &[0.9, 0.0, 0.0, 0.0],
+                &[1.0, 0.0, 0.0, 0.0],
+                &[1.0, 0.0, 0.0, 0.0],
+                &[1.1, 0.0, 0.0, 0.0],
+                &[9.9, 0.0, 0.0, 0.0],
+                &[10.0, 0.0, 0.0, 0.0],
+                &[10.0, 0.0, 0.0, 0.0],
+                &[10.1, 0.0, 0.0, 0.0],
+            ]),
+        )
+        .expect("trained");
+        let mut norms = [trained.left.components()[0], trained.right.components()[0]];
+        norms.sort_by(f32::total_cmp);
+        assert!((norms[0] - 1.0).abs() < 1e-5, "inner shell mean: {norms:?}");
+        assert!(
+            (norms[1] - 10.0).abs() < 1e-5,
+            "outer shell mean: {norms:?}"
+        );
+        assert_eq!(trained.left.dispersion(), 0.0);
+        assert_eq!(trained.right.dispersion(), 0.0);
+    }
+
+    #[test]
     fn an_undersized_source_trains_degenerate_centroids() {
         let kernel = kernel(1, Metric::L2);
         // Foreground writes can legally shrink a Splitting source below two
@@ -682,7 +714,7 @@ mod tests {
         // Corruption here.
         let distance = |vector: &[f32], centroid: &[f32]| -> Result<f64> {
             kernel
-                .routing_distance(vector, centroid)
+                .placement_distance(vector, centroid)
                 .map_err(|_| Error::new(ErrorKind::Corruption))
         };
 

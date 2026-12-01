@@ -137,7 +137,8 @@ impl InternalGraphBody {
         )
     }
 
-    /// Scores groups of two to four neighbors without padding or extra scores.
+    /// Scores groups of two to four neighbors for foreground write placement without
+    /// padding, dispersion, or extra scores.
     pub(crate) fn search_batched(
         &self,
         query: &[f32],
@@ -160,7 +161,7 @@ impl InternalGraphBody {
             working_bytes,
             scratch,
             check,
-            true,
+            super::SearchMode::Write,
         )
     }
 }

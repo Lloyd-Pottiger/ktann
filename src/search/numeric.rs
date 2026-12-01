@@ -92,6 +92,20 @@ impl VectorKernel {
         self.metric
     }
 
+    /// Returns the metric used for clustering, split training, and placement.
+    ///
+    /// Inner-product indexes cluster and place vectors by squared Euclidean
+    /// distance (`L2`) over unnormalized routing vectors while keeping negated
+    /// dot product for query routing and exact reranking. Minimizing
+    /// within-cluster `L2` distortion around arithmetic means maximizes
+    /// within-cluster inner product without hub collapse or empty clusters.
+    pub(crate) const fn clustering_metric(&self) -> Metric {
+        match self.metric {
+            Metric::L2 | Metric::InnerProduct => Metric::L2,
+            Metric::Cosine => Metric::Cosine,
+        }
+    }
+
     /// Returns the configured vector dimension.
     pub(crate) const fn dimension(&self) -> usize {
         self.dimension
@@ -247,23 +261,6 @@ impl VectorKernel {
         Ok(self.routing_distances_validated([routing], centroid)[0])
     }
 
-    /// Computes independent routing distances against one shared centroid.
-    ///
-    /// Full blocks use eight f64 accumulation chains and a fixed pairwise
-    /// reduction. Every lane is bit-for-bit identical to `routing_distance`,
-    /// including signed zero; shorter vectors use direct scalar sums.
-    pub(crate) fn routing_distances<const N: usize>(
-        &self,
-        routings: [&[f32]; N],
-        centroid: &[f32],
-    ) -> Result<[f64; N]> {
-        for routing in routings {
-            validate_vector(routing, self.dimension, VectorSource::Caller)?;
-        }
-        validate_vector(centroid, self.dimension, VectorSource::Persistent)?;
-        Ok(self.routing_distances_validated(routings, centroid))
-    }
-
     /// Scores independent persistent centroids against one query, preserving
     /// the routing kernel's accumulation order and exact bits.
     pub(crate) fn routing_centroid_distances<const N: usize>(
@@ -292,74 +289,78 @@ impl VectorKernel {
         routings: [&[f32]; N],
         centroid: &[f32],
     ) -> [f64; N] {
-        // A short vector has no full block: interleave its direct sums instead
-        // of paying one kernel call and an eight-way reduction per lane.
-        if centroid.len() < 8 {
-            let mut distances = [0.0; N];
-            match self.metric {
-                Metric::L2 => {
-                    for (dimension, &component) in centroid.iter().enumerate() {
-                        let component = f64::from(component);
-                        for lane in 0..N {
-                            let difference = f64::from(routings[lane][dimension]) - component;
-                            distances[lane] += difference * difference;
-                        }
-                    }
-                }
-                Metric::Cosine | Metric::InnerProduct => {
-                    for (dimension, &component) in centroid.iter().enumerate() {
-                        let component = f64::from(component);
-                        for lane in 0..N {
-                            distances[lane] += f64::from(routings[lane][dimension]) * component;
-                        }
-                    }
-                    for distance in &mut distances {
-                        *distance = -*distance;
-                    }
-                }
-            }
-            return distances;
-        }
-        routings.map(|routing| self.routing_distance_validated(routing, centroid))
+        distances_validated(self.metric, routings, centroid)
     }
 
-    /// Scores one validated pair with a fixed eight-chain f64 reduction.
-    /// Batch callers reuse this small kernel rather than multiplying its live
-    /// accumulators and register pressure by the number of distances.
-    fn routing_distance_validated(&self, routing: &[f32], centroid: &[f32]) -> f64 {
-        let mut sums = [0.0; 8];
-        let (routing_blocks, routing_tail) = routing.as_chunks::<8>();
-        let (centroid_blocks, centroid_tail) = centroid.as_chunks::<8>();
-        match self.metric {
-            Metric::L2 => {
-                for (a, b) in routing_blocks.iter().zip(centroid_blocks) {
-                    for offset in 0..8 {
-                        let difference = f64::from(a[offset]) - f64::from(b[offset]);
-                        sums[offset] += difference * difference;
-                    }
-                }
-                for (offset, (&a, &b)) in routing_tail.iter().zip(centroid_tail).enumerate() {
-                    let difference = f64::from(a) - f64::from(b);
-                    sums[offset] += difference * difference;
-                }
-            }
-            Metric::Cosine | Metric::InnerProduct => {
-                for (a, b) in routing_blocks.iter().zip(centroid_blocks) {
-                    for offset in 0..8 {
-                        sums[offset] += f64::from(a[offset]) * f64::from(b[offset]);
-                    }
-                }
-                for (offset, (&a, &b)) in routing_tail.iter().zip(centroid_tail).enumerate() {
-                    sums[offset] += f64::from(a) * f64::from(b);
-                }
+    /// Computes the deterministic clustering/placement distance from a
+    /// preprocessed routing vector to a persistent centroid; smaller is nearer.
+    ///
+    /// Uses [`Self::clustering_metric`]: squared Euclidean distance for `L2`
+    /// and `InnerProduct`, negated dot product for `Cosine`.
+    pub(crate) fn placement_distance(&self, routing: &[f32], centroid: &[f32]) -> Result<f64> {
+        validate_vector(routing, self.dimension, VectorSource::Caller)?;
+        validate_vector(centroid, self.dimension, VectorSource::Persistent)?;
+        Ok(self.placement_distances_validated([routing], centroid)[0])
+    }
+
+    /// Computes independent clustering/placement distances against one shared centroid.
+    pub(crate) fn placement_distances<const N: usize>(
+        &self,
+        routings: [&[f32]; N],
+        centroid: &[f32],
+    ) -> Result<[f64; N]> {
+        for routing in routings {
+            validate_vector(routing, self.dimension, VectorSource::Caller)?;
+        }
+        validate_vector(centroid, self.dimension, VectorSource::Persistent)?;
+        Ok(self.placement_distances_validated(routings, centroid))
+    }
+
+    /// Scores independent persistent centroids against one routing vector under
+    /// [`Self::clustering_metric`].
+    pub(crate) fn placement_centroid_distances<const N: usize>(
+        &self,
+        routing: &[f32],
+        centroids: [&[f32]; N],
+    ) -> Result<[f64; N]> {
+        validate_vector(routing, self.dimension, VectorSource::Caller)?;
+        for centroid in centroids {
+            validate_vector(centroid, self.dimension, VectorSource::Persistent)?;
+        }
+        Ok(self.placement_distances_validated(centroids, routing))
+    }
+
+    /// Scores validated finite vectors under [`Self::clustering_metric`] using
+    /// the same fixed eight-chain `f64` reduction as [`Self::routing_distances_validated`].
+    pub(crate) fn placement_distances_validated<const N: usize>(
+        &self,
+        routings: [&[f32]; N],
+        centroid: &[f32],
+    ) -> [f64; N] {
+        distances_validated(self.clustering_metric(), routings, centroid)
+    }
+
+    /// Computes the deterministic `f64` Euclidean norm of a validated finite vector.
+    ///
+    /// Because every component is a finite `f32` and `dimension <= MAX_DIMENSION`,
+    /// the squared sum stays below `2e81 << f64::MAX` and cannot overflow.
+    pub(crate) fn norm_validated(&self, vector: &[f32]) -> f64 {
+        debug_assert_eq!(vector.len(), self.dimension);
+        let mut sums = [0.0_f64; 8];
+        let (blocks, tail) = vector.as_chunks::<8>();
+        for block in blocks {
+            for offset in 0..8 {
+                let value = f64::from(block[offset]);
+                sums[offset] += value * value;
             }
         }
-        let distance = ((sums[0] + sums[1]) + (sums[2] + sums[3]))
+        for (offset, &value) in tail.iter().enumerate() {
+            let value = f64::from(value);
+            sums[offset] += value * value;
+        }
+        let squared = ((sums[0] + sums[1]) + (sums[2] + sums[3]))
             + ((sums[4] + sums[5]) + (sums[6] + sums[7]));
-        match self.metric {
-            Metric::L2 => distance,
-            Metric::Cosine | Metric::InnerProduct => -distance,
-        }
+        squared.sqrt()
     }
 
     /// Validates one caller query and prepares its invariant exact-score data.
@@ -387,52 +388,58 @@ impl VectorKernel {
         safe_for_f32(max_abs_a, self.dimension) && safe_for_f32(max_abs_b, self.dimension)
     }
 
-    /// Scores one validated pair in fixed eight-chain non-FMA `f32` order.
+    /// Scores one validated clustering/placement pair in fixed eight-chain non-FMA `f32` order.
     ///
-    /// Callers must verify [`Self::safe_for_f32_pair`] first and fall back to
-    /// [`Self::routing_distances_validated`] when inputs exceed safe `f32` range.
+    /// Uses [`Self::clustering_metric`]. Callers must verify [`Self::safe_for_f32_pair`]
+    /// first and fall back to [`Self::placement_distances_validated`] when inputs exceed
+    /// safe `f32` range.
     #[inline]
-    pub(crate) fn routing_distance_f32(&self, a: &[f32], b: &[f32]) -> f32 {
-        dist_1x1_f32(self.metric, a, b)
+    pub(crate) fn placement_distance_f32(&self, a: &[f32], b: &[f32]) -> f32 {
+        dist_1x1_f32(self.clustering_metric(), a, b)
     }
 
-    /// Scores one row against two columns in fixed eight-chain non-FMA `f32` order.
+    /// Scores one row against two columns in fixed eight-chain non-FMA `f32` order
+    /// under [`Self::clustering_metric`].
     #[inline]
-    pub(crate) fn routing_distances_1x2_f32(&self, a: &[f32], b: [&[f32]; 2]) -> [f32; 2] {
-        dist_1x2_f32(self.metric, a, b)
+    pub(crate) fn placement_distances_1x2_f32(&self, a: &[f32], b: [&[f32]; 2]) -> [f32; 2] {
+        dist_1x2_f32(self.clustering_metric(), a, b)
     }
 
-    /// Scores four rows against one column in fixed eight-chain non-FMA `f32` order.
+    /// Scores four rows against one column in fixed eight-chain non-FMA `f32` order
+    /// under [`Self::clustering_metric`].
     #[inline]
-    pub(crate) fn routing_distances_4x1_f32(&self, a: [&[f32]; 4], b: &[f32]) -> [f32; 4] {
-        dist_4x1_f32(self.metric, a, b)
+    pub(crate) fn placement_distances_4x1_f32(&self, a: [&[f32]; 4], b: &[f32]) -> [f32; 4] {
+        dist_4x1_f32(self.clustering_metric(), a, b)
     }
 
-    /// Scores a `4x2` tile in fixed eight-chain non-FMA `f32` order, bit-identical
-    /// per cell to [`Self::routing_distance_f32`] across x86 and ARM ISAs.
+    /// Scores a `4x2` tile in fixed eight-chain non-FMA `f32` order under
+    /// [`Self::clustering_metric`], bit-identical per cell to
+    /// [`Self::placement_distance_f32`] across x86 and ARM ISAs.
     #[inline]
-    pub(crate) fn routing_distances_4x2_f32(
+    pub(crate) fn placement_distances_4x2_f32(
         &self,
         a: [&[f32]; 4],
         b: [&[f32]; 2],
     ) -> [[f32; 2]; 4] {
-        dist_4x2_f32(self.metric, a, b)
+        dist_4x2_f32(self.clustering_metric(), a, b)
     }
 
-    /// Finds the nearest flat center index for one vector, breaking ties by lowest index.
+    /// Finds the nearest flat center index for one vector under [`Self::clustering_metric`],
+    /// breaking ties by lowest index.
     pub(crate) fn nearest_center_flat(&self, vec: &[f32], centers: &[f32], use_f32: bool) -> usize {
         let dim = self.dimension;
         let k = centers.len() / dim;
         if k <= 1 {
             return 0;
         }
+        let metric = self.clustering_metric();
         if use_f32 {
             let mut best_d = f32::INFINITY;
             let mut best_idx = 0_usize;
             let mut c = 0_usize;
             while c + 1 < k {
                 let d = dist_1x2_f32(
-                    self.metric,
+                    metric,
                     vec,
                     [
                         &centers[c * dim..(c + 1) * dim],
@@ -450,7 +457,7 @@ impl VectorKernel {
                 c += 2;
             }
             if c < k {
-                let d = dist_1x1_f32(self.metric, vec, &centers[c * dim..(c + 1) * dim]);
+                let d = dist_1x1_f32(metric, vec, &centers[c * dim..(c + 1) * dim]);
                 if d < best_d {
                     best_idx = c;
                 }
@@ -461,7 +468,7 @@ impl VectorKernel {
             let mut best_idx = 0_usize;
             for c in 0..k {
                 let d =
-                    self.routing_distances_validated([&centers[c * dim..(c + 1) * dim]], vec)[0];
+                    self.placement_distances_validated([&centers[c * dim..(c + 1) * dim]], vec)[0];
                 if compare_finite(d, best_d).is_lt() {
                     best_d = d;
                     best_idx = c;
@@ -471,7 +478,8 @@ impl VectorKernel {
         }
     }
 
-    /// Finds the nearest flat center index for four arbitrary row slices in one `4x2` pass.
+    /// Finds the nearest flat center index for four arbitrary row slices in one `4x2` pass
+    /// under [`Self::clustering_metric`].
     pub(crate) fn nearest_centers_rows_4(
         &self,
         vecs: [&[f32]; 4],
@@ -483,13 +491,14 @@ impl VectorKernel {
         if k <= 1 {
             return [0; 4];
         }
+        let metric = self.clustering_metric();
         if use_f32 {
             let mut best_d = [f32::INFINITY; 4];
             let mut best_idx = [0_usize; 4];
             let mut c = 0_usize;
             while c + 1 < k {
                 let d = dist_4x2_f32(
-                    self.metric,
+                    metric,
                     vecs,
                     [
                         &centers[c * dim..(c + 1) * dim],
@@ -509,7 +518,7 @@ impl VectorKernel {
                 c += 2;
             }
             if c < k {
-                let d = dist_4x1_f32(self.metric, vecs, &centers[c * dim..(c + 1) * dim]);
+                let d = dist_4x1_f32(metric, vecs, &centers[c * dim..(c + 1) * dim]);
                 for lane in 0..4 {
                     if d[lane] < best_d[lane] {
                         best_d[lane] = d[lane];
@@ -522,7 +531,7 @@ impl VectorKernel {
             let mut best_d = [f64::INFINITY; 4];
             let mut best_idx = [0_usize; 4];
             for c in 0..k {
-                let d = self.routing_distances_validated(vecs, &centers[c * dim..(c + 1) * dim]);
+                let d = self.placement_distances_validated(vecs, &centers[c * dim..(c + 1) * dim]);
                 for lane in 0..4 {
                     if compare_finite(d[lane], best_d[lane]).is_lt() {
                         best_d[lane] = d[lane];
@@ -535,7 +544,8 @@ impl VectorKernel {
     }
 
     /// Assigns every row in flat row-major `vecs` (`n * dim`) to its nearest center
-    /// in flat `centers` (`k * dim`), breaking ties by lowest center index.
+    /// in flat `centers` (`k * dim`) under [`Self::clustering_metric`], breaking ties
+    /// by lowest center index.
     pub(crate) fn nearest_centers_flat(
         &self,
         vecs: &[f32],
@@ -578,6 +588,7 @@ impl VectorKernel {
 
         const ROW_TILE: usize = 32;
         const COL_TILE: usize = 32;
+        let metric = self.clustering_metric();
         for r_start in (0..n).step_by(ROW_TILE) {
             let r_end = (r_start + ROW_TILE).min(n);
             let strip = r_end - r_start;
@@ -598,7 +609,7 @@ impl VectorKernel {
                     let mut c = c_start;
                     while c + 1 < c_end {
                         let d = dist_4x2_f32(
-                            self.metric,
+                            metric,
                             rows,
                             [
                                 &centers[c * dim..(c + 1) * dim],
@@ -619,7 +630,7 @@ impl VectorKernel {
                         c += 2;
                     }
                     if c < c_end {
-                        let d = dist_4x1_f32(self.metric, rows, &centers[c * dim..(c + 1) * dim]);
+                        let d = dist_4x1_f32(metric, rows, &centers[c * dim..(c + 1) * dim]);
                         for (lane, &dist) in d.iter().enumerate() {
                             let idx = local_r + lane;
                             if dist < best_d[idx] {
@@ -635,7 +646,7 @@ impl VectorKernel {
                     let mut c = c_start;
                     while c + 1 < c_end {
                         let d = dist_1x2_f32(
-                            self.metric,
+                            metric,
                             row,
                             [
                                 &centers[c * dim..(c + 1) * dim],
@@ -653,7 +664,7 @@ impl VectorKernel {
                         c += 2;
                     }
                     if c < c_end {
-                        let d = dist_1x1_f32(self.metric, row, &centers[c * dim..(c + 1) * dim]);
+                        let d = dist_1x1_f32(metric, row, &centers[c * dim..(c + 1) * dim]);
                         if d < best_d[local_r] {
                             best_d[local_r] = d;
                             best_idx[local_r] = c;
@@ -666,8 +677,9 @@ impl VectorKernel {
         }
     }
 
-    /// Finds the top two nearest center indices for each row in flat `vecs` (`n * dim`),
-    /// breaking ties by lowest center index. Unused second slots hold `usize::MAX`.
+    /// Finds the top two nearest center indices for each row in flat `vecs` (`n * dim`)
+    /// under [`Self::clustering_metric`], breaking ties by lowest center index. Unused
+    /// second slots hold `usize::MAX`.
     pub(crate) fn top2_centers_flat(
         &self,
         vecs: &[f32],
@@ -698,7 +710,7 @@ impl VectorKernel {
                 let mut best2 = (f64::INFINITY, usize::MAX);
                 for c in 0..k {
                     let d = self
-                        .routing_distances_validated([&centers[c * dim..(c + 1) * dim]], row)[0];
+                        .placement_distances_validated([&centers[c * dim..(c + 1) * dim]], row)[0];
                     if compare_finite(d, best1.0).is_lt() {
                         best2 = best1;
                         best1 = (d, c);
@@ -713,6 +725,7 @@ impl VectorKernel {
 
         const ROW_TILE: usize = 32;
         const COL_TILE: usize = 32;
+        let metric = self.clustering_metric();
 
         for r_start in (0..n).step_by(ROW_TILE) {
             let r_end = (r_start + ROW_TILE).min(n);
@@ -736,7 +749,7 @@ impl VectorKernel {
                     let mut c = c_start;
                     while c + 1 < c_end {
                         let d = dist_4x2_f32(
-                            self.metric,
+                            metric,
                             rows,
                             [
                                 &centers[c * dim..(c + 1) * dim],
@@ -765,7 +778,7 @@ impl VectorKernel {
                         c += 2;
                     }
                     if c < c_end {
-                        let d = dist_4x1_f32(self.metric, rows, &centers[c * dim..(c + 1) * dim]);
+                        let d = dist_4x1_f32(metric, rows, &centers[c * dim..(c + 1) * dim]);
                         for (lane, &dist) in d.iter().enumerate() {
                             let idx = local_r + lane;
                             push_top2_f32(
@@ -785,7 +798,7 @@ impl VectorKernel {
                     let mut c = c_start;
                     while c + 1 < c_end {
                         let d = dist_1x2_f32(
-                            self.metric,
+                            metric,
                             row,
                             [
                                 &centers[c * dim..(c + 1) * dim],
@@ -811,7 +824,7 @@ impl VectorKernel {
                         c += 2;
                     }
                     if c < c_end {
-                        let d = dist_1x1_f32(self.metric, row, &centers[c * dim..(c + 1) * dim]);
+                        let d = dist_1x1_f32(metric, row, &centers[c * dim..(c + 1) * dim]);
                         push_top2_f32(
                             d,
                             c,
@@ -830,8 +843,8 @@ impl VectorKernel {
         }
     }
 
-    /// Finds the nearest center index among the union of two candidate index lists,
-    /// breaking exact distance ties by lowest center index.
+    /// Finds the nearest center index among the union of two candidate index lists
+    /// under [`Self::clustering_metric`], breaking exact distance ties by lowest center index.
     pub(crate) fn nearest_center_from_two_lists(
         &self,
         vec: &[f32],
@@ -841,6 +854,7 @@ impl VectorKernel {
         use_f32: bool,
     ) -> u32 {
         let dim = self.dimension;
+        let metric = self.clustering_metric();
         if use_f32 {
             let mut best_d = f32::INFINITY;
             let mut best_idx = u32::MAX;
@@ -855,13 +869,13 @@ impl VectorKernel {
                 for &[i0, i1] in pairs {
                     let c0 = &centers[i0 as usize * dim..(i0 as usize + 1) * dim];
                     let c1 = &centers[i1 as usize * dim..(i1 as usize + 1) * dim];
-                    let d = dist_1x2_f32(self.metric, vec, [c0, c1]);
+                    let d = dist_1x2_f32(metric, vec, [c0, c1]);
                     consider(d[0], i0);
                     consider(d[1], i1);
                 }
                 for &i0 in tail {
                     let c0 = &centers[i0 as usize * dim..(i0 as usize + 1) * dim];
-                    consider(dist_1x1_f32(self.metric, vec, c0), i0);
+                    consider(dist_1x1_f32(metric, vec, c0), i0);
                 }
             }
             if best_idx == u32::MAX { 0 } else { best_idx }
@@ -878,14 +892,15 @@ impl VectorKernel {
             for list in [list0, list1] {
                 for &i0 in list {
                     let c0 = &centers[i0 as usize * dim..(i0 as usize + 1) * dim];
-                    consider(self.routing_distances_validated([c0], vec)[0], i0);
+                    consider(self.placement_distances_validated([c0], vec)[0], i0);
                 }
             }
             if best_idx == u32::MAX { 0 } else { best_idx }
         }
     }
 
-    /// Computes distances from every row in flat `vecs` (`n * dim`) to one `center`.
+    /// Computes clustering/placement distances from every row in flat `vecs` (`n * dim`)
+    /// to one `center` under [`Self::clustering_metric`].
     pub(crate) fn distances_to_center_flat(
         &self,
         vecs: &[f32],
@@ -896,6 +911,7 @@ impl VectorKernel {
         let dim = self.dimension;
         let n = out_dists.len();
         debug_assert_eq!(vecs.len(), n * dim);
+        let metric = self.clustering_metric();
         let mut r = 0_usize;
         if use_f32 {
             while r + 4 <= n {
@@ -905,18 +921,15 @@ impl VectorKernel {
                     &vecs[(r + 2) * dim..(r + 3) * dim],
                     &vecs[(r + 3) * dim..(r + 4) * dim],
                 ];
-                let d = dist_4x1_f32(self.metric, rows, center);
+                let d = dist_4x1_f32(metric, rows, center);
                 for lane in 0..4 {
                     out_dists[r + lane] = f64::from(d[lane]);
                 }
                 r += 4;
             }
             while r < n {
-                out_dists[r] = f64::from(dist_1x1_f32(
-                    self.metric,
-                    &vecs[r * dim..(r + 1) * dim],
-                    center,
-                ));
+                out_dists[r] =
+                    f64::from(dist_1x1_f32(metric, &vecs[r * dim..(r + 1) * dim], center));
                 r += 1;
             }
         } else {
@@ -927,16 +940,90 @@ impl VectorKernel {
                     &vecs[(r + 2) * dim..(r + 3) * dim],
                     &vecs[(r + 3) * dim..(r + 4) * dim],
                 ];
-                let d = self.routing_distances_validated(rows, center);
+                let d = self.placement_distances_validated(rows, center);
                 out_dists[r..r + 4].copy_from_slice(&d);
                 r += 4;
             }
             while r < n {
                 out_dists[r] =
-                    self.routing_distances_validated([&vecs[r * dim..(r + 1) * dim]], center)[0];
+                    self.placement_distances_validated([&vecs[r * dim..(r + 1) * dim]], center)[0];
                 r += 1;
             }
         }
+    }
+}
+
+/// Scores validated finite vectors under `metric` with the fixed eight-chain `f64` reduction.
+fn distances_validated<const N: usize>(
+    metric: Metric,
+    routings: [&[f32]; N],
+    centroid: &[f32],
+) -> [f64; N] {
+    // A short vector has no full block: interleave its direct sums instead
+    // of paying one kernel call and an eight-way reduction per lane.
+    if centroid.len() < 8 {
+        let mut distances = [0.0; N];
+        match metric {
+            Metric::L2 => {
+                for (dimension, &component) in centroid.iter().enumerate() {
+                    let component = f64::from(component);
+                    for lane in 0..N {
+                        let difference = f64::from(routings[lane][dimension]) - component;
+                        distances[lane] += difference * difference;
+                    }
+                }
+            }
+            Metric::Cosine | Metric::InnerProduct => {
+                for (dimension, &component) in centroid.iter().enumerate() {
+                    let component = f64::from(component);
+                    for lane in 0..N {
+                        distances[lane] += f64::from(routings[lane][dimension]) * component;
+                    }
+                }
+                for distance in &mut distances {
+                    *distance = -*distance;
+                }
+            }
+        }
+        return distances;
+    }
+    routings.map(|routing| distance_validated(metric, routing, centroid))
+}
+
+/// Scores one validated pair under `metric` with a fixed eight-chain `f64` reduction.
+fn distance_validated(metric: Metric, routing: &[f32], centroid: &[f32]) -> f64 {
+    let mut sums = [0.0; 8];
+    let (routing_blocks, routing_tail) = routing.as_chunks::<8>();
+    let (centroid_blocks, centroid_tail) = centroid.as_chunks::<8>();
+    match metric {
+        Metric::L2 => {
+            for (a, b) in routing_blocks.iter().zip(centroid_blocks) {
+                for offset in 0..8 {
+                    let difference = f64::from(a[offset]) - f64::from(b[offset]);
+                    sums[offset] += difference * difference;
+                }
+            }
+            for (offset, (&a, &b)) in routing_tail.iter().zip(centroid_tail).enumerate() {
+                let difference = f64::from(a) - f64::from(b);
+                sums[offset] += difference * difference;
+            }
+        }
+        Metric::Cosine | Metric::InnerProduct => {
+            for (a, b) in routing_blocks.iter().zip(centroid_blocks) {
+                for offset in 0..8 {
+                    sums[offset] += f64::from(a[offset]) * f64::from(b[offset]);
+                }
+            }
+            for (offset, (&a, &b)) in routing_tail.iter().zip(centroid_tail).enumerate() {
+                sums[offset] += f64::from(a) * f64::from(b);
+            }
+        }
+    }
+    let distance =
+        ((sums[0] + sums[1]) + (sums[2] + sums[3])) + ((sums[4] + sums[5]) + (sums[6] + sums[7]));
+    match metric {
+        Metric::L2 => distance,
+        Metric::Cosine | Metric::InnerProduct => -distance,
     }
 }
 
@@ -1941,16 +2028,9 @@ mod tests {
                     let centroid: Vec<_> = (0..dimension).map(|_| component()).collect();
                     let vectors: [Vec<f32>; 4] =
                         std::array::from_fn(|_| (0..dimension).map(|_| component()).collect());
-                    let distances = kernel
-                        .routing_distances(vectors.each_ref().map(Vec::as_slice), &centroid)
-                        .unwrap();
-                    let validated_distances = kernel.routing_distances_validated(
+                    let distances = kernel.routing_distances_validated(
                         vectors.each_ref().map(Vec::as_slice),
                         &centroid,
-                    );
-                    assert_eq!(
-                        validated_distances.map(f64::to_bits),
-                        distances.map(f64::to_bits),
                     );
                     let centroid_distances = kernel
                         .routing_centroid_distances(
@@ -1958,6 +2038,22 @@ mod tests {
                             vectors.each_ref().map(Vec::as_slice),
                         )
                         .unwrap();
+                    let placement = kernel
+                        .placement_distances(vectors.each_ref().map(Vec::as_slice), &centroid)
+                        .unwrap();
+                    let placement_centroids = kernel
+                        .placement_centroid_distances(
+                            &centroid,
+                            vectors.each_ref().map(Vec::as_slice),
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        placement.map(f64::to_bits),
+                        placement_centroids.map(f64::to_bits),
+                    );
+                    if metric != Metric::InnerProduct {
+                        assert_eq!(placement.map(f64::to_bits), distances.map(f64::to_bits));
+                    }
                     for ((vector, distance), centroid_distance) in
                         vectors.iter().zip(distances).zip(centroid_distances)
                     {
@@ -2023,20 +2119,28 @@ mod tests {
                 let mut vectors = [&valid[..]; 4];
                 vectors[lane] = invalid;
                 assert_kind(
-                    kernel.routing_distances(vectors, &valid),
+                    kernel.placement_distances(vectors, &valid),
                     ErrorKind::InvalidArgument,
                 );
                 assert_kind(
                     kernel.routing_centroid_distances(&valid, vectors),
                     ErrorKind::Corruption,
                 );
+                assert_kind(
+                    kernel.placement_centroid_distances(&valid, vectors),
+                    ErrorKind::Corruption,
+                );
             }
             assert_kind(
-                kernel.routing_distances([&valid; 4], invalid),
+                kernel.placement_distances([&valid; 4], invalid),
                 ErrorKind::Corruption,
             );
             assert_kind(
                 kernel.routing_centroid_distances(invalid, [&valid; 4]),
+                ErrorKind::InvalidArgument,
+            );
+            assert_kind(
+                kernel.placement_centroid_distances(invalid, [&valid; 4]),
                 ErrorKind::InvalidArgument,
             );
         }
@@ -2058,6 +2162,17 @@ mod tests {
             .routing_distance(&[1.0, -2.0, 3.0], &[4.0, 5.0, -6.0])
             .unwrap();
         assert_eq!(distance, 24.0);
+        // Clustering/placement separates geometry from query routing: IP uses L2.
+        assert_eq!(kernel.clustering_metric(), Metric::L2);
+        let placement = kernel
+            .placement_distance(&[1.0, -2.0, 3.0], &[4.0, 5.0, -6.0])
+            .unwrap();
+        assert_eq!(placement, 9.0 + 49.0 + 81.0);
+        assert_eq!(
+            kernel.placement_distance_f32(&[1.0, -2.0, 3.0], &[4.0, 5.0, -6.0]),
+            139.0
+        );
+        assert_eq!(kernel.norm_validated(&[3.0, 4.0, 0.0]), 5.0);
     }
 
     #[test]
@@ -2144,13 +2259,13 @@ mod tests {
                 let a_refs = a.each_ref().map(Vec::as_slice);
                 let b_refs = b.each_ref().map(Vec::as_slice);
 
-                let d4x2 = kernel.routing_distances_4x2_f32(a_refs, b_refs);
-                let d4x1_0 = kernel.routing_distances_4x1_f32(a_refs, b_refs[0]);
-                let d4x1_1 = kernel.routing_distances_4x1_f32(a_refs, b_refs[1]);
+                let d4x2 = kernel.placement_distances_4x2_f32(a_refs, b_refs);
+                let d4x1_0 = kernel.placement_distances_4x1_f32(a_refs, b_refs[0]);
+                let d4x1_1 = kernel.placement_distances_4x1_f32(a_refs, b_refs[1]);
                 for row in 0..4 {
-                    let d1x2 = kernel.routing_distances_1x2_f32(a_refs[row], b_refs);
-                    let d0 = kernel.routing_distance_f32(a_refs[row], b_refs[0]);
-                    let d1 = kernel.routing_distance_f32(a_refs[row], b_refs[1]);
+                    let d1x2 = kernel.placement_distances_1x2_f32(a_refs[row], b_refs);
+                    let d0 = kernel.placement_distance_f32(a_refs[row], b_refs[0]);
+                    let d1 = kernel.placement_distance_f32(a_refs[row], b_refs[1]);
                     assert_eq!(d4x2[row][0].to_bits(), d0.to_bits());
                     assert_eq!(d4x2[row][1].to_bits(), d1.to_bits());
                     assert_eq!(d4x1_0[row].to_bits(), d0.to_bits());
@@ -2218,9 +2333,9 @@ mod tests {
                         .map(|c| {
                             let ctr = &centers[c * dim..(c + 1) * dim];
                             let d = if use_f32 {
-                                f64::from(kernel.routing_distance_f32(row, ctr))
+                                f64::from(kernel.placement_distance_f32(row, ctr))
                             } else {
-                                kernel.routing_distances_validated([ctr], row)[0]
+                                kernel.placement_distances_validated([ctr], row)[0]
                             };
                             (d, c)
                         })
@@ -2247,20 +2362,20 @@ mod tests {
                         let ca = &centers[a as usize * dim..(a as usize + 1) * dim];
                         let cb = &centers[b as usize * dim..(b as usize + 1) * dim];
                         let da = if use_f32 {
-                            f64::from(kernel.routing_distance_f32(row, ca))
+                            f64::from(kernel.placement_distance_f32(row, ca))
                         } else {
-                            kernel.routing_distances_validated([ca], row)[0]
+                            kernel.placement_distances_validated([ca], row)[0]
                         };
                         let db = if use_f32 {
-                            f64::from(kernel.routing_distance_f32(row, cb))
+                            f64::from(kernel.placement_distance_f32(row, cb))
                         } else {
-                            kernel.routing_distances_validated([cb], row)[0]
+                            kernel.placement_distances_validated([cb], row)[0]
                         };
                         compare_finite(da, db).then_with(|| a.cmp(&b))
                     })
                     .unwrap();
                 assert_eq!(got, expected);
-                if metric == Metric::L2 {
+                if matches!(metric, Metric::L2 | Metric::InnerProduct) {
                     assert_eq!(got, 0);
                 }
             }

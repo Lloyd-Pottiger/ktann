@@ -40,11 +40,17 @@ for the training statistic and quality scope.
 ### Foreground write routing
 
 Foreground writes use exact scoring for internal bodies with fewer than 1024
-nodes and HNSW for bodies with at least 1024 nodes. The snapshot Header count
-selects the path independently for each body. Both selectors retain the configured
-write beam and feed the same deterministic global candidate merge; HNSW uses
-`max(64, beam)` search effort bounded by the body size. Indexes without local graphs
-retain exact write routing. Public query routing and budgets are independent.
+nodes and HNSW for bodies with at least 1024 nodes. Both exact and HNSW write
+routing score each Child Entry with the clustering/placement metric
+(`L2` squared Euclidean distance for `L2` and `InnerProduct`, negated dot
+product for `Cosine`, with no leaf dispersion correction) so online writes land
+in the same Euclidean norm-shell regions trained by Bulk Build and online
+splits while preserving cross-parent score comparability. The snapshot Header
+count selects the path independently for each body. Both selectors retain the
+configured write beam and feed the same deterministic global candidate merge;
+HNSW uses `max(64, beam)` search effort bounded by the body size. Indexes
+without local graphs retain exact write routing. Public query routing and
+budgets are independent.
 
 Cohere lifecycle measurements found exact scoring cheaper for small bodies, while
 mature topology benefited from graph traversal. The 1024-node threshold is a
@@ -59,10 +65,23 @@ measurements covering maintenance, cache and storage costs.
 The graph core uses USearch's generic C++ graph through the private
 [`ktann-usearch`](../../ktann-usearch/README.md) bridge. It borrows KTANN's
 already-preprocessed centroids and calls the existing Rust `VectorKernel` for
-f64 routing scores. This preserves KTANN's numeric range, metric semantics and
+f64 scores. This preserves KTANN's numeric range, metric semantics and
 cross-parent score comparability without storing another vector copy or
 recomputing returned candidate distances. The upstream dense interface's f32
 scores and normalization behavior do not satisfy that contract.
+
+For `Metric::InnerProduct`, graph construction and incremental updates use
+per-parent Local-$M_p$ norm-augmented Euclidean squared distance over the
+parent's in-memory Child Entries:
+`M_p = max_i ||c_i||_2` in `f64`,
+`z_i = sqrt(max(0.0, (M_p - ||c_i||_2) * (M_p + ||c_i||_2)))`, and
+`d_aug^2(a, b) = ||c_a - c_b||^2 + (z_a - z_b)^2`.
+Lifting every child onto the radius-`M_p` upper hemisphere puts all centroids
+on the convex hull, preventing `-dot` hub pruning and interior norm-shell
+shadowing without persisting `M_p` or changing the on-disk format. Because
+`||(q, 0) - (c_i, z_i)||^2 = ||q||^2 + M_p^2 - 2 * dot(q, c_i)` is strictly
+rank-identical to `-dot(q, c_i)`, query-time HNSW navigation continues scoring
+`-dot(q, c_i)` directly with zero extra stored bytes.
 
 The algorithm has the following constraints:
 
@@ -168,7 +187,10 @@ when the target removes the graph, so deletion cannot hide corruption.
 Topology maintenance changes child sets without changing surviving centroids:
 
 - Insertion preserves every old child and centroid, inserts new native nodes,
-  then restores canonical child ordinals.
+  then restores canonical child ordinals. For `Metric::InnerProduct`, if any
+  newly inserted child has `||c||_2 > old M_p`, preparation falls back cleanly
+  to a full single-parent `build_graph` at the new `M_p`; otherwise it runs
+  incremental insertion under the existing `M_p` augmented L2 geometry.
 - Pure deletion requires a strict subset with unchanged surviving centroids. It
   physically removes native nodes, compacts slots, refreshes surviving
   neighborhoods incident to removed nodes, and audits directed reachability
@@ -222,7 +244,8 @@ affected-data accounting. These bounds admit supported transitions; they do not
 make an arbitrary topology plan or wider keyspace fit.
 
 Construction, restoration and update preparation admit their full working set:
-source and proposed centroids, kernel, native graph and scratch, validation,
+source and proposed centroids, per-parent `InnerProduct` norm-augmentation
+scratch (`8 * n` bytes), kernel, native graph and scratch, validation,
 encoding buffers, and retained results for other affected partitions. Search
 charges graph bodies, decode buffers, query workspace, result/merge buffers and
 query-wide ownership tracking. An evicted but still referenced body remains part

@@ -691,16 +691,231 @@ fn dispersion_changes_query_navigation_but_not_write_routing() {
             MEMORY,
             &mut scratch,
             &|| Ok(()),
-            true,
+            SearchMode::Write,
         )
         .unwrap();
         assert_eq!(writes[0].node, 0);
         assert_eq!(
             writes[0].distance.to_bits(),
             kernel
-                .routing_distance(&query, rows[0].centroid())
+                .placement_distance(&query, rows[0].centroid())
                 .unwrap()
                 .to_bits()
         );
     }
+}
+
+/// Parses base-layer adjacency lists from a validated USearch native stream.
+/// Returns `(min_degree, mean_degree, successor_cycle_edges)` across all `n` nodes.
+fn base_layer_topology_stats(encoded: &[u8], n: usize, m: usize) -> (usize, f64, usize) {
+    let mut pos = ktann_usearch::NATIVE_HEADER_BYTES;
+    let mut levels = Vec::with_capacity(n);
+    for _ in 0..n {
+        let level = u16::from_ne_bytes(encoded[pos..pos + 2].try_into().unwrap());
+        pos += 2;
+        levels.push(level);
+    }
+    let mut min_degree = usize::MAX;
+    let mut total_degree = 0_usize;
+    let mut successor_edges = 0_usize;
+    for (node, &level) in levels.iter().enumerate() {
+        let key = u64::from_ne_bytes(encoded[pos..pos + 8].try_into().unwrap());
+        assert_eq!(key, node as u64);
+        pos += 8;
+        let embedded = u16::from_ne_bytes(encoded[pos..pos + 2].try_into().unwrap());
+        assert_eq!(embedded, level);
+        pos += 2;
+        for layer in 0..=level {
+            let capacity = if layer == 0 { 2 * m } else { m };
+            let degree = u32::from_ne_bytes(encoded[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            let expected_successor = (node + 1) % n;
+            let mut has_successor = false;
+            for _ in 0..degree {
+                let target = u32::from_ne_bytes(encoded[pos..pos + 4].try_into().unwrap()) as usize;
+                pos += 4;
+                if layer == 0 && target == expected_successor {
+                    has_successor = true;
+                }
+            }
+            if layer == 0 {
+                min_degree = min_degree.min(degree);
+                total_degree += degree;
+                successor_edges += usize::from(has_successor);
+            }
+            pos += 4 * (capacity - degree);
+        }
+    }
+    assert_eq!(pos, encoded.len());
+    (min_degree, total_degree as f64 / n as f64, successor_edges)
+}
+
+/// Deterministic pseudo-unit vector in `R^dim` scaled to `radius`.
+fn shell_vector(seed: &mut u64, dim: usize, radius: f32) -> Vec<f32> {
+    let mut raw = Vec::with_capacity(dim);
+    let mut norm_sq = 0.0_f64;
+    for _ in 0..dim {
+        // Sum 4 uniform draws for an approximately isotropic Gaussian direction.
+        let mut s = 0.0_f64;
+        for _ in 0..4 {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            s += (*seed >> 40) as f64 / (1_u64 << 24) as f64 - 0.5;
+        }
+        raw.push(s);
+        norm_sq += s * s;
+    }
+    let scale = f64::from(radius) / norm_sq.sqrt().max(1e-12);
+    raw.into_iter().map(|v| (v * scale) as f32).collect()
+}
+
+#[test]
+fn multi_shell_inner_product_hnsw_avoids_repair_collapse_and_preserves_query_and_write_recall() {
+    let n = 1536_usize;
+    let dim = 16_usize;
+    let shells = [0.25_f32, 0.75, 1.5, 3.0, 6.0, 12.0];
+    let mut rng = 0x9e37_79b9_7f4a_7c15_u64;
+    let kernel = VectorKernel::new(dim, Metric::InnerProduct, [5; 32]).unwrap();
+    let rows = children(
+        (0..n)
+            .map(|i| {
+                let radius = shells[i % shells.len()];
+                let raw = shell_vector(&mut rng, dim, radius);
+                kernel.preprocess(&raw).unwrap().into_vec()
+            })
+            .collect(),
+    );
+    let parameters = Parameters {
+        m: 16,
+        ef_construction: 128,
+        seed: [11; 32],
+    };
+    let graph = build(&kernel, &rows, parameters);
+    let encoded = validated_encoding(&graph, parameters.m);
+    let (min_degree, mean_degree, successor_edges) =
+        base_layer_topology_stats(&encoded, n, parameters.m);
+    // `repair()` unconditionally injects `(i + 1) % n` on all `n` nodes when triggered.
+    assert!(
+        successor_edges < n / 10,
+        "repair() directed-cycle collapse must not trigger: successor_edges={successor_edges}/{n}"
+    );
+    assert!(
+        min_degree >= 1,
+        "expected connected non-degenerate base-layer degrees, got min_degree={min_degree}"
+    );
+    assert!(
+        mean_degree >= 9.0,
+        "expected healthy mean base-layer degree across 6 norm shells, got {mean_degree:.2}"
+    );
+
+    let mut scratch = Workspace::new(n, parameters.m, MEMORY).unwrap();
+
+    // 1. MIPS query routing: > 95% HNSW-vs-Exact recall across diverse query directions.
+    let query_count = 32_usize;
+    let beam = 16_usize;
+    let mut query_hits = 0_usize;
+    for q_idx in 0..query_count {
+        let raw_q = shell_vector(&mut rng, dim, 1.0 + (q_idx % 5) as f32);
+        let query = kernel.preprocess(&raw_q).unwrap();
+        let exact = graph
+            .centroids
+            .exact(&query, beam, MEMORY, &|| Ok(()))
+            .unwrap();
+        let (hits, _) = graph
+            .search(&query, beam, 96, MEMORY, &mut scratch, &|| Ok(()))
+            .unwrap();
+        assert_eq!(hits.len(), beam);
+        for hit in &hits {
+            assert_eq!(
+                hit.distance.to_bits(),
+                kernel
+                    .routing_distance(&query, rows[hit.node as usize].centroid())
+                    .unwrap()
+                    .to_bits()
+            );
+            query_hits += usize::from(exact.iter().any(|e| e.node == hit.node));
+        }
+    }
+    let mips_recall = query_hits as f64 / (query_count * beam) as f64;
+    eprintln!(
+        "multi-shell IP HNSW (n={n}, d={dim}): min_deg={min_degree}, mean_deg={mean_degree:.2}, successor={successor_edges}/{n}, mips_recall@{beam}={mips_recall:.4}"
+    );
+    assert!(
+        mips_recall > 0.95,
+        "multi-shell IP HNSW MIPS recall must exceed 95%, got {mips_recall:.4}"
+    );
+
+    // 2. Foreground write routing (`SearchMode::Write`) on the same >= 1024-node AL2 graph:
+    // test write targets from every norm shell plus 10x max norm out-of-ball writes.
+    let write_radii = [0.25_f32, 0.75, 1.5, 3.0, 6.0, 12.0, 120.0];
+    let write_beam = 8_usize;
+    let write_ef = 64_usize;
+    let per_radius = 16_usize;
+    let mut total_write_top1 = 0_usize;
+    let mut total_write_topk = 0_usize;
+    for &radius in &write_radii {
+        let mut shell_top1 = 0_usize;
+        let mut shell_topk = 0_usize;
+        for _ in 0..per_radius {
+            let raw_w = shell_vector(&mut rng, dim, radius);
+            let write_vec = kernel.preprocess(&raw_w).unwrap();
+            let mut exact_l2: Vec<(f64, u32)> = rows
+                .iter()
+                .enumerate()
+                .map(|(idx, child)| {
+                    (
+                        kernel
+                            .placement_distance(&write_vec, child.centroid())
+                            .unwrap(),
+                        idx as u32,
+                    )
+                })
+                .collect();
+            exact_l2.sort_by(|a, b| compare_finite(a.0, b.0).then(a.1.cmp(&b.1)));
+            exact_l2.truncate(write_beam);
+
+            let (hits, _) = search_graph_scoring(
+                graph.centroids,
+                &graph.graph,
+                &write_vec,
+                write_beam,
+                write_ef,
+                MEMORY,
+                &mut scratch,
+                &|| Ok(()),
+                SearchMode::Write,
+            )
+            .unwrap();
+            assert_eq!(hits.len(), write_beam);
+            for hit in &hits {
+                assert_eq!(
+                    hit.distance.to_bits(),
+                    kernel
+                        .placement_distance(&write_vec, rows[hit.node as usize].centroid())
+                        .unwrap()
+                        .to_bits()
+                );
+            }
+            if hits[0].node == exact_l2[0].1 {
+                shell_top1 += 1;
+            }
+            for hit in &hits {
+                shell_topk += usize::from(exact_l2.iter().any(|&(_, idx)| idx == hit.node));
+            }
+        }
+        total_write_top1 += shell_top1;
+        total_write_topk += shell_topk;
+    }
+    let overall_top1 = total_write_top1 as f64 / (write_radii.len() * per_radius) as f64;
+    let overall_topk =
+        total_write_topk as f64 / (write_radii.len() * per_radius * write_beam) as f64;
+    assert!(
+        overall_top1 >= 0.95,
+        "write-routing L2 top-1 recall on multi-shell IP HNSW too low: {overall_top1:.4}"
+    );
+    assert!(
+        overall_topk >= 0.90,
+        "write-routing L2 recall@{write_beam} on multi-shell IP HNSW too low: {overall_topk:.4}"
+    );
 }

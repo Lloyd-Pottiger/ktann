@@ -32,7 +32,12 @@ the mutation result or correctness.
 
 Graph-enabled indexes use the [foreground write routing policy](partition-local-hnsw.md#foreground-write-routing).
 Approximate selection preserves exact membership, complete child ownership
-validation, and final mutation fences. Indexes without local graphs route exactly.
+validation, and final mutation fences. Indexes without local graphs route
+exactly. Foreground write routing, split training, drain placement, and merge
+target selection all use [`VectorKernel::clustering_metric`](../../src/search/numeric.rs)
+(squared Euclidean `L2` over unnormalized routing vectors for both `L2` and
+`InnerProduct`, negated dot product for `Cosine`), while preserving
+unnormalized arithmetic mean centroids for `InnerProduct` MIPS queries.
 
 Grouped foreground routing may reuse committed internal bodies from the shared
 Partition Cache (ADR 0023). It reads Header and State in the current transaction,

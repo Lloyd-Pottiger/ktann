@@ -943,7 +943,7 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
                             let vectors =
                                 std::array::from_fn::<_, 4, _>(|lane| routings[group[lane].0]);
                             let distances =
-                                kernel.routing_distances_validated(vectors, entry.centroid());
+                                kernel.placement_distances_validated(vectors, entry.centroid());
                             for (&(member, repetitions), distance) in group.iter().zip(distances) {
                                 for _ in 0..repetitions {
                                     nearest[member].consider(distance, entry.child(), body);
@@ -951,8 +951,10 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
                             }
                         }
                         for &(member, repetitions) in remainder {
-                            let [distance] = kernel
-                                .routing_distances_validated([routings[member]], entry.centroid());
+                            let [distance] = kernel.placement_distances_validated(
+                                [routings[member]],
+                                entry.centroid(),
+                            );
                             for _ in 0..repetitions {
                                 nearest[member].consider(distance, entry.child(), body);
                             }
@@ -1299,8 +1301,8 @@ fn nearer_redirect_target<'a>(
     left: &'a DrainTarget,
     right: &'a DrainTarget,
 ) -> Result<(f64, &'a DrainTarget)> {
-    let left_distance = kernel.routing_distance(routing, left.centroid.components())?;
-    let right_distance = kernel.routing_distance(routing, right.centroid.components())?;
+    let left_distance = kernel.placement_distance(routing, left.centroid.components())?;
+    let right_distance = kernel.placement_distance(routing, right.centroid.components())?;
     Ok(
         if nearer_of_two(
             left.partition,
@@ -1542,7 +1544,7 @@ pub(crate) fn nearest_ready_candidate<'c>(
             continue;
         }
         let distance = kernel
-            .routing_distance(routing, candidate.centroid())
+            .placement_distance(routing, candidate.centroid())
             .map_err(|_| Error::new(ErrorKind::Corruption))?;
         if best
             .as_ref()

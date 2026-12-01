@@ -841,10 +841,10 @@ pub(crate) fn nearer_target(
     balance: &mut SplitBalance,
 ) -> Result<PartitionKey> {
     let left_distance = kernel
-        .routing_distance(routing, left_centroid.components())
+        .placement_distance(routing, left_centroid.components())
         .map_err(|_| Error::new(ErrorKind::Corruption))?;
     let right_distance = kernel
-        .routing_distance(routing, right_centroid.components())
+        .placement_distance(routing, right_centroid.components())
         .map_err(|_| Error::new(ErrorKind::Corruption))?;
     balance.choose(left, left_distance, right, right_distance)
 }

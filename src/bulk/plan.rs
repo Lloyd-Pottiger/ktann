@@ -902,7 +902,7 @@ pub(crate) fn train_centers_flat_with_seeding(
 
             // Seeds 1..k: deterministic D^2-weighted K-means++ sampling via `xxh3_64`.
             let mut min_dists = vec![f64::INFINITY; n];
-            let metric = kernel.metric();
+            let metric = kernel.clustering_metric();
             for seed_idx in 1..k {
                 if seed_idx.is_multiple_of(16) {
                     check()?;
@@ -915,30 +915,13 @@ pub(crate) fn train_centers_flat_with_seeding(
                     }
                 }
 
-                let ip_floor = if metric == Metric::InnerProduct {
-                    min_dists
-                        .iter()
-                        .zip(&chosen)
-                        .filter(|(_, is_chosen)| !**is_chosen)
-                        .map(|(&d, _)| d)
-                        .fold(f64::INFINITY, f64::min)
-                } else {
-                    0.0
-                };
                 let weight_of = |i: usize| -> f64 {
                     if chosen[i] {
                         return 0.0;
                     }
                     match metric {
-                        Metric::L2 => min_dists[i].max(0.0),
                         Metric::Cosine => (1.0 + min_dists[i]).max(0.0),
-                        Metric::InnerProduct => {
-                            if ip_floor.is_finite() {
-                                (min_dists[i] - ip_floor).max(0.0)
-                            } else {
-                                0.0
-                            }
-                        }
+                        Metric::L2 | Metric::InnerProduct => min_dists[i].max(0.0),
                     }
                 };
 
@@ -1205,9 +1188,9 @@ fn run_super_lloyd_passes_flat(
                 for b in 0..b_count {
                     let sc = &bucket_super_centers[b * dim..(b + 1) * dim];
                     let d = if use_f32_super {
-                        f64::from(kernel.routing_distance_f32(row, sc))
+                        f64::from(kernel.placement_distance_f32(row, sc))
                     } else {
-                        kernel.routing_distances_validated([sc], row)[0]
+                        kernel.placement_distances_validated([sc], row)[0]
                     };
                     if compare_finite(d, top[PROBE_BUCKETS - 1].0).is_lt() {
                         let pos = top.partition_point(|&(bd, _)| compare_finite(bd, d).is_le());
@@ -1227,7 +1210,7 @@ fn run_super_lloyd_passes_flat(
                     let mut c = range.start;
                     if use_f32_centers {
                         while c + 1 < range.end {
-                            let pair = kernel.routing_distances_1x2_f32(
+                            let pair = kernel.placement_distances_1x2_f32(
                                 row,
                                 [
                                     &centers_ref[c * dim..(c + 1) * dim],
@@ -1247,7 +1230,7 @@ fn run_super_lloyd_passes_flat(
                         }
                         if c < range.end {
                             let d =
-                                f64::from(kernel.routing_distance_f32(
+                                f64::from(kernel.placement_distance_f32(
                                     row,
                                     &centers_ref[c * dim..(c + 1) * dim],
                                 ));
@@ -1259,7 +1242,7 @@ fn run_super_lloyd_passes_flat(
                         }
                     } else {
                         while c < range.end {
-                            let d = kernel.routing_distances_validated(
+                            let d = kernel.placement_distances_validated(
                                 [&centers_ref[c * dim..(c + 1) * dim]],
                                 row,
                             )[0];
@@ -1331,9 +1314,9 @@ fn build_super_index(
         for sc_idx in 0..actual_super_k {
             let sc = &super_centers[sc_idx * dim..(sc_idx + 1) * dim];
             let d = if use_f32 {
-                f64::from(kernel.routing_distance_f32(c, sc))
+                f64::from(kernel.placement_distance_f32(c, sc))
             } else {
-                kernel.routing_distances_validated([c], sc)[0]
+                kernel.placement_distances_validated([c], sc)[0]
             };
             if compare_finite(d, best[2].0).is_lt() {
                 let pos = best.partition_point(|&(bd, _)| compare_finite(bd, d).is_le());

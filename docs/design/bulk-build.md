@@ -79,11 +79,14 @@ computes:
 - **Coarse Shards** (`<= 65,536`, targeting `16,384` rows/shard or fewer under
   tight `memory_bytes`):
   - *Heavy Tree Keys* split across `k >= 2` coarse centers in serving routing
-    space using deterministic K-means++ seeding (medoid closest to global `f64`
-    mean followed by `xxh3_64` $D^2$-weighted draws) and fixed-order non-FMA
-    `f32` `4x2` tiled Lloyd passes with exact `f64` centroid updates (plus two
-    global Lloyd passes when `k > 64`, failing closed to `f64` if inputs exceed
-    safe `f32` bounds). When `k < 256`, scatter scores all coarse centers
+    space under [`VectorKernel::clustering_metric`](../../src/search/numeric.rs)
+    (squared Euclidean `L2` for both `L2` and `InnerProduct`, negated dot
+    product for `Cosine`) using deterministic K-means++ seeding (medoid closest
+    to global `f64` mean followed by `xxh3_64` $D^2$-weighted draws) and
+    fixed-order non-FMA `f32` `4x2` tiled Lloyd passes with exact `f64`
+    centroid updates (unnormalized arithmetic means for `L2`/`InnerProduct`,
+    unit-normalized for `Cosine`, plus two global Lloyd passes when `k > 64`,
+    failing closed to `f64` if inputs exceed safe `f32` bounds). When `k < 256`, scatter scores all coarse centers
     directly in 64-row batches; when `k >= 256`, a two-level super-centroid
     index (`ceil(sqrt(k))` super-centers with 3-nearest candidate lists,
     probing the top 2 super-centers at scatter time) keeps per-vector routing
@@ -107,13 +110,16 @@ boundaries regardless of local `memory_bytes`.
    rejects any duplicate across segments or Tree Keys with
    `RecordAlreadyExists`, and reclaims scatter ID runs at the stage barrier.
 3. **Leaves (`stage = 3`)**: deterministically remaps underfull heavy-tree
-   shards (`0 < rows < min_leaf`) into their nearest sibling center (in `f64`),
+   shards (`0 < rows < min_leaf`) into their nearest sibling center (in `f64`
+   under `clustering_metric`),
    builds recursive multi-center leaves in parallel (farthest-first seeding
    with fixed-order `f32` `4x2` tiled Lloyd and deterministic margin-based
    rebalancing to preserve balanced leaf fill and capacity bounds), runs
    `refinement_rounds` (`0..=5`, default `4`) rounds of **intra-shard flat
-   balanced Lloyd** for every shard (both heavy and light), and reclaims
-   scatter vector runs at the stage barrier.
+   balanced Lloyd** for every shard (both heavy and light) under
+   `clustering_metric` (keeping unnormalized arithmetic mean centroids for
+   `InnerProduct` MIPS queries), and reclaims scatter vector runs at the stage
+   barrier.
    - Intra-shard neighbor discovery runs in pure safe Rust with no native HNSW:
      exhaustive for `L_s <= 64`, exact tiled `f32` top-48 for `64 < L_s <= 4,096`,
      and pure-Rust 2-level coarse bucketing for `L_s > 4,096`.

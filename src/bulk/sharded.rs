@@ -628,8 +628,8 @@ pub(crate) fn compute_shard_remap(
             let best_target = (0..active.len())
                 .filter(|&other| other != under && active[other] > 0)
                 .min_by(|&a, &b| {
-                    let da = kernel.routing_distances_validated([heavy.center(a)], origin)[0];
-                    let db = kernel.routing_distances_validated([heavy.center(b)], origin)[0];
+                    let da = kernel.placement_distances_validated([heavy.center(a)], origin)[0];
+                    let db = kernel.placement_distances_validated([heavy.center(b)], origin)[0];
                     da.total_cmp(&db).then_with(|| a.cmp(&b))
                 });
             let Some(target) = best_target else {
@@ -1040,9 +1040,9 @@ fn migrate_boundary_points<T: PartitionItem>(
         let vec = it.vec();
         let src_center = &centers[src * dim..(src + 1) * dim];
         let d_src = if use_f32 {
-            f64::from(kernel.routing_distance_f32(vec, src_center))
+            f64::from(kernel.placement_distance_f32(vec, src_center))
         } else {
-            kernel.routing_distances_validated([src_center], vec)[0]
+            kernel.placement_distances_validated([src_center], vec)[0]
         };
         let mut best = (f64::INFINITY, usize::MAX);
         for c in 0..k {
@@ -1051,9 +1051,9 @@ fn migrate_boundary_points<T: PartitionItem>(
             }
             let center = &centers[c * dim..(c + 1) * dim];
             let d = if use_f32 {
-                f64::from(kernel.routing_distance_f32(vec, center))
+                f64::from(kernel.placement_distance_f32(vec, center))
             } else {
-                kernel.routing_distances_validated([center], vec)[0]
+                kernel.placement_distances_validated([center], vec)[0]
             };
             let ord = compare_finite(d, best.0);
             if ord.is_lt() || (ord.is_eq() && c < best.1) {
@@ -1272,7 +1272,7 @@ fn exact_top_k_neighbors(
                             let ci = &flat_centers[i * dim..(i + 1) * dim];
                             let mut j = i + 1;
                             while j + 1 < c_end {
-                                let pair = kernel.routing_distances_1x2_f32(
+                                let pair = kernel.placement_distances_1x2_f32(
                                     ci,
                                     [
                                         &flat_centers[j * dim..(j + 1) * dim],
@@ -1286,7 +1286,7 @@ fn exact_top_k_neighbors(
                                 j += 2;
                             }
                             if j < c_end {
-                                let d = kernel.routing_distance_f32(
+                                let d = kernel.placement_distance_f32(
                                     ci,
                                     &flat_centers[j * dim..(j + 1) * dim],
                                 );
@@ -1306,7 +1306,7 @@ fn exact_top_k_neighbors(
                             ];
                             let mut j = c_start;
                             while j + 1 < c_end {
-                                let d = kernel.routing_distances_4x2_f32(
+                                let d = kernel.placement_distances_4x2_f32(
                                     rows,
                                     [
                                         &flat_centers[j * dim..(j + 1) * dim],
@@ -1323,7 +1323,7 @@ fn exact_top_k_neighbors(
                                 j += 2;
                             }
                             if j < c_end {
-                                let d = kernel.routing_distances_4x1_f32(
+                                let d = kernel.placement_distances_4x1_f32(
                                     rows,
                                     &flat_centers[j * dim..(j + 1) * dim],
                                 );
@@ -1339,7 +1339,7 @@ fn exact_top_k_neighbors(
                             let ci = &flat_centers[i * dim..(i + 1) * dim];
                             let mut j = c_start;
                             while j + 1 < c_end {
-                                let pair = kernel.routing_distances_1x2_f32(
+                                let pair = kernel.placement_distances_1x2_f32(
                                     ci,
                                     [
                                         &flat_centers[j * dim..(j + 1) * dim],
@@ -1353,7 +1353,7 @@ fn exact_top_k_neighbors(
                                 j += 2;
                             }
                             if j < c_end {
-                                let d = kernel.routing_distance_f32(
+                                let d = kernel.placement_distance_f32(
                                     ci,
                                     &flat_centers[j * dim..(j + 1) * dim],
                                 );
@@ -1381,7 +1381,7 @@ fn exact_top_k_neighbors(
                         let ci = &flat_centers[i * dim..(i + 1) * dim];
                         let j_start = (i + 1).max(c_start);
                         for j in j_start..c_end {
-                            let d = kernel.routing_distances_validated(
+                            let d = kernel.placement_distances_validated(
                                 [ci],
                                 &flat_centers[j * dim..(j + 1) * dim],
                             )[0];
@@ -1463,7 +1463,7 @@ fn score_rows_against_candidates(
                 let c_end = (c_start + COL_TILE).min(n_cand);
                 let mut c = c_start;
                 while c + 1 < c_end {
-                    let d = kernel.routing_distances_4x2_f32(
+                    let d = kernel.placement_distances_4x2_f32(
                         rows,
                         [
                             &cand_flat[c * dim..(c + 1) * dim],
@@ -1483,8 +1483,8 @@ fn score_rows_against_candidates(
                     c += 2;
                 }
                 if c < c_end {
-                    let d =
-                        kernel.routing_distances_4x1_f32(rows, &cand_flat[c * dim..(c + 1) * dim]);
+                    let d = kernel
+                        .placement_distances_4x1_f32(rows, &cand_flat[c * dim..(c + 1) * dim]);
                     let cid = cand_ids[c];
                     for lane in 0..4 {
                         if cid != ids[lane] {
@@ -1508,7 +1508,7 @@ fn score_rows_against_candidates(
             let mut top = [(f32::INFINITY, u32::MAX); FLAT_LLOYD_K_NBR];
             let mut c = 0_usize;
             while c + 1 < n_cand {
-                let d = kernel.routing_distances_1x2_f32(
+                let d = kernel.placement_distances_1x2_f32(
                     row,
                     [
                         &cand_flat[c * dim..(c + 1) * dim],
@@ -1524,7 +1524,7 @@ fn score_rows_against_candidates(
                 c += 2;
             }
             if c < n_cand && cand_ids[c] != id {
-                let d = kernel.routing_distance_f32(row, &cand_flat[c * dim..(c + 1) * dim]);
+                let d = kernel.placement_distance_f32(row, &cand_flat[c * dim..(c + 1) * dim]);
                 retain_top_k_f32(&mut top, k_nbr, d, cand_ids[c]);
             }
             let base = r * k_nbr;
@@ -1546,7 +1546,7 @@ fn score_rows_against_candidates(
                     continue;
                 }
                 let d = kernel
-                    .routing_distances_validated([&cand_flat[c * dim..(c + 1) * dim]], row)[0];
+                    .placement_distances_validated([&cand_flat[c * dim..(c + 1) * dim]], row)[0];
                 retain_top_k_f64(&mut top, k_nbr, d, cid);
             }
             let base = r * k_nbr;
@@ -1617,9 +1617,9 @@ fn bucketed_top_k_neighbors(
                 }
                 let hc = &bucket_centers[h * dim..(h + 1) * dim];
                 let d = if use_f32_coarse {
-                    f64::from(kernel.routing_distance_f32(origin, hc))
+                    f64::from(kernel.placement_distance_f32(origin, hc))
                 } else {
-                    kernel.routing_distances_validated([hc], origin)[0]
+                    kernel.placement_distances_validated([hc], origin)[0]
                 };
                 ranked_buckets.push((d, h));
             }
@@ -1722,15 +1722,15 @@ fn push_verified_move(
 ) {
     let src_c = &flat_centers[src as usize * dim..(src as usize + 1) * dim];
     let d1_c = &flat_centers[d1 as usize * dim..(d1 as usize + 1) * dim];
-    let d_src = kernel.routing_distances_validated([vec], src_c)[0];
-    let dist1 = kernel.routing_distances_validated([vec], d1_c)[0];
+    let d_src = kernel.placement_distances_validated([vec], src_c)[0];
+    let dist1 = kernel.placement_distances_validated([vec], d1_c)[0];
     let mut g1 = d_src - dist1;
     let mut target1 = d1;
     let mut g2 = 0.0_f64;
     let mut target2 = u32::MAX;
     if d2 != u32::MAX {
         let d2_c = &flat_centers[d2 as usize * dim..(d2 as usize + 1) * dim];
-        let dist2 = kernel.routing_distances_validated([vec], d2_c)[0];
+        let dist2 = kernel.placement_distances_validated([vec], d2_c)[0];
         let cand_g2 = d_src - dist2;
         if cand_g2 > 0.0 {
             g2 = cand_g2;
@@ -1804,7 +1804,7 @@ fn score_leaf_members(
                 rows.vector(rows.rows[chunk[2]].vec_slot),
                 rows.vector(rows.rows[chunk[3]].vec_slot),
             ];
-            let first = kernel.routing_distances_4x2_f32(vecs, [c_src, c_nbr0]);
+            let first = kernel.placement_distances_4x2_f32(vecs, [c_src, c_nbr0]);
             let mut d_src = [0.0_f32; 4];
             let mut b1_d = [0.0_f32; 4];
             let mut b1_l = [u32::MAX; 4];
@@ -1830,7 +1830,7 @@ fn score_leaf_members(
             while j + 1 < k_cand {
                 let c_a = &packed_centers[(1 + j) * dim..(2 + j) * dim];
                 let c_b = &packed_centers[(2 + j) * dim..(3 + j) * dim];
-                let pair = kernel.routing_distances_4x2_f32(vecs, [c_a, c_b]);
+                let pair = kernel.placement_distances_4x2_f32(vecs, [c_a, c_b]);
                 let na = nbr_buf[j];
                 let nb = nbr_buf[j + 1];
                 for lane in 0..4 {
@@ -1857,7 +1857,7 @@ fn score_leaf_members(
             }
             if j < k_cand {
                 let c_last = &packed_centers[(1 + j) * dim..(2 + j) * dim];
-                let last = kernel.routing_distances_4x1_f32(vecs, c_last);
+                let last = kernel.placement_distances_4x1_f32(vecs, c_last);
                 let nl = nbr_buf[j];
                 for lane in 0..4 {
                     update_top2_f32(
@@ -1889,7 +1889,7 @@ fn score_leaf_members(
         }
         for &row_idx in m_tail {
             let vec = rows.vector(rows.rows[row_idx].vec_slot);
-            let first = kernel.routing_distances_1x2_f32(vec, [c_src, c_nbr0]);
+            let first = kernel.placement_distances_1x2_f32(vec, [c_src, c_nbr0]);
             let d_src = first[0];
             let mut b1_d = d_src;
             let mut b1_l = u32::MAX;
@@ -1902,7 +1902,7 @@ fn score_leaf_members(
             while j + 1 < k_cand {
                 let c_a = &packed_centers[(1 + j) * dim..(2 + j) * dim];
                 let c_b = &packed_centers[(2 + j) * dim..(3 + j) * dim];
-                let pair = kernel.routing_distances_1x2_f32(vec, [c_a, c_b]);
+                let pair = kernel.placement_distances_1x2_f32(vec, [c_a, c_b]);
                 update_top2_f32(
                     d_src, pair[0], nbr_buf[j], &mut b1_d, &mut b1_l, &mut b2_d, &mut b2_l,
                 );
@@ -1919,7 +1919,7 @@ fn score_leaf_members(
             }
             if j < k_cand {
                 let c_last = &packed_centers[(1 + j) * dim..(2 + j) * dim];
-                let d_last = kernel.routing_distance_f32(vec, c_last);
+                let d_last = kernel.placement_distance_f32(vec, c_last);
                 update_top2_f32(
                     d_src, d_last, nbr_buf[j], &mut b1_d, &mut b1_l, &mut b2_d, &mut b2_l,
                 );
@@ -1941,12 +1941,12 @@ fn score_leaf_members(
     } else {
         for &row_idx in members {
             let vec = rows.vector(rows.rows[row_idx].vec_slot);
-            let d_src = kernel.routing_distances_validated([vec], c_src)[0];
+            let d_src = kernel.placement_distances_validated([vec], c_src)[0];
             let mut b1 = (d_src, u32::MAX);
             let mut b2 = (d_src, u32::MAX);
             for (j, &nbr) in nbr_buf.iter().enumerate() {
                 let c = &packed_centers[(1 + j) * dim..(2 + j) * dim];
-                let d = kernel.routing_distances_validated([vec], c)[0];
+                let d = kernel.placement_distances_validated([vec], c)[0];
                 if !compare_finite(d, d_src).is_lt() {
                     continue;
                 }
@@ -4002,7 +4002,7 @@ mod tests {
                 .filter(|&j| j != src)
                 .map(|j| {
                     let cj = &flat_centers[j * dim..(j + 1) * dim];
-                    (kernel12.routing_distance_f32(c_src, cj), j as u32)
+                    (kernel12.placement_distance_f32(c_src, cj), j as u32)
                 })
                 .collect();
             expected.sort_by(|a, b| compare_finite_f32(a.0, b.0).then_with(|| a.1.cmp(&b.1)));

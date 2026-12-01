@@ -119,16 +119,20 @@ fn internal_graph_bounds(
     m: usize,
 ) -> Result<(usize, usize)> {
     let limit = || Error::new(ErrorKind::LimitExceeded);
-    let centroid_bytes = child_count
-        .checked_mul(
-            index
-                .config()
-                .dimension()
-                .checked_mul(4)
-                .and_then(|n| n.checked_add(std::mem::size_of::<ChildEntry>()))
-                .ok_or_else(limit)?,
-        )
+    let per_child = index
+        .config()
+        .dimension()
+        .checked_mul(4)
+        .and_then(|n| n.checked_add(std::mem::size_of::<ChildEntry>() + 64))
+        .and_then(|n| {
+            if index.config().metric() == crate::api::Metric::InnerProduct {
+                n.checked_add(std::mem::size_of::<f64>())
+            } else {
+                Some(n)
+            }
+        })
         .ok_or_else(limit)?;
+    let centroid_bytes = child_count.checked_mul(per_child).ok_or_else(limit)?;
     let build_bound = ktann_usearch::build_bound(child_count, m).map_err(|_| limit())?;
     let min_need = centroid_bytes.checked_add(build_bound).ok_or_else(limit)?;
     let encoded_bound = ktann_usearch::encoded_bound(child_count, m).map_err(|_| limit())?;
