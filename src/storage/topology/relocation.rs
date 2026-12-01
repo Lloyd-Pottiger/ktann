@@ -10,10 +10,10 @@ use crate::storage::backend::{AdmissionBudget, WriteTxn};
 use crate::storage::keys::{self, LogicalKey, TreeKey};
 use crate::storage::membership::{added_entry, removed_entry};
 use crate::storage::values::{
-    ChildEntry, IndexManifest, LeafEntry, PartitionHeader, PartitionState, PartitionTransition,
-    PersistentValue, RecordLocation, VectorRecord, expect_child_entry, expect_drain_header,
-    expect_header, expect_leaf_entry, expect_location, expect_record, expect_state,
-    expect_synopsis, leaf_relocation_value_sizes,
+    ChildEntry, IndexManifest, LeafEntry, PartitionState, PartitionTransition, PersistentValue,
+    RecordLocation, VectorRecord, expect_child_entry, expect_drain_header, expect_header,
+    expect_leaf_entry, expect_location, expect_record, expect_state, expect_synopsis,
+    leaf_relocation_value_sizes,
 };
 use crate::storage::{MutationBuilder, WriteLogicalTxn};
 
@@ -693,8 +693,8 @@ pub async fn relocate_child_entries<T: WriteTxn>(
         });
     }
     let mut values = txn.batch_get_for_update(read_keys).await?.into_iter();
-    let mut target_headers: Vec<(PartitionKey, PartitionHeader)> = Vec::new();
-    for target in &targets {
+    let mut target_headers = BTreeMap::new();
+    for &target in &targets {
         let Some(value) = values.next() else {
             return Err(Error::new(ErrorKind::Backend));
         };
@@ -702,7 +702,7 @@ pub async fn relocate_child_entries<T: WriteTxn>(
         if header.state() != movement.target_state() {
             return Err(corrupt());
         }
-        target_headers.push((*target, header));
+        target_headers.insert(target, header);
     }
     let Some(source_value) = values.next() else {
         return Err(Error::new(ErrorKind::Backend));
@@ -713,7 +713,7 @@ pub async fn relocate_child_entries<T: WriteTxn>(
     if source_header.state() != movement.source_state() {
         return Err(corrupt());
     }
-    for (_, target_header) in &target_headers {
+    for target_header in target_headers.values() {
         if target_header.level() != source_header.level() {
             return Err(corrupt());
         }
@@ -732,7 +732,10 @@ pub async fn relocate_child_entries<T: WriteTxn>(
         if target_headers.len() != 1 || source_header.entry_count() > source_limit {
             return Err(Error::new(ErrorKind::LimitExceeded));
         }
-        let target_count = target_headers[0].1.entry_count();
+        let Some(&target_header) = target_headers.values().next() else {
+            return Err(Error::new(ErrorKind::LimitExceeded));
+        };
+        let target_count = target_header.entry_count();
         if u64::from(target_count) + moves.len() as u64 > u64::from(ceiling)
             || (movement == Movement::Split
                 && u64::from(source_header.entry_count()) + u64::from(target_count)
@@ -744,23 +747,26 @@ pub async fn relocate_child_entries<T: WriteTxn>(
     let moved = moves.len();
     let mut mutations = txn.mutations();
     let mut source_header = source_header;
-    for (entry, target) in &moves {
+    for (entry, target) in moves {
+        let child = entry.child();
         mutations.put(
             LogicalKey::ChildEntry {
                 index,
                 tree_key: tree_key.clone(),
-                partition: *target,
-                child: entry.child(),
+                partition: target,
+                child,
             },
-            PersistentValue::ChildEntry(entry.clone()),
+            PersistentValue::ChildEntry(entry),
         )?;
         mutations.delete(LogicalKey::ChildEntry {
             index,
             tree_key: tree_key.clone(),
             partition: source,
-            child: entry.child(),
+            child,
         })?;
         source_header = removed_entry(source_header)?;
+        let target_header = target_headers.get_mut(&target).ok_or_else(corrupt)?;
+        *target_header = added_entry(*target_header)?;
     }
 
     mutations.put(
@@ -771,12 +777,7 @@ pub async fn relocate_child_entries<T: WriteTxn>(
         },
         PersistentValue::PartitionHeader(source_header),
     )?;
-    for (target, mut header) in target_headers {
-        for (_, move_target) in &moves {
-            if move_target == &target {
-                header = added_entry(header)?;
-            }
-        }
+    for (target, header) in target_headers {
         mutations.put(
             LogicalKey::Header {
                 index,

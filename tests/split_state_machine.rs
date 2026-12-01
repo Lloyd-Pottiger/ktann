@@ -3026,3 +3026,130 @@ async fn batched_exposure_and_leaf_relocation_bound_backend_calls() {
     );
     runtime.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relocate_child_entries_accumulates_multiple_target_headers_directly() {
+    let backend = backend();
+    let runtime = make_runtime(backend.clone());
+    let index = runtime
+        .create_index("multi-target-child-reloc", config(1, 8))
+        .await
+        .expect("create");
+    let manifest = read_manifest(&backend, index.logical_index_id()).await;
+    let key = tree_key(1);
+    let index_id = manifest.logical_index_id();
+
+    let source = pk(10);
+    let targets = [pk(20), pk(30), pk(40)];
+    let moved_children: Vec<(ChildEntry, PartitionKey)> = [
+        (pk(101), targets[2]),
+        (pk(102), targets[0]),
+        (pk(103), targets[1]),
+        (pk(104), targets[0]),
+        (pk(105), targets[2]),
+        (pk(106), targets[0]),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (child, target))| (ChildEntry::new(child, vec![i as f32]), target))
+    .collect();
+
+    {
+        let mut txn = write_txn(&backend, &manifest).await;
+        txn.put(
+            LogicalKey::Header {
+                index: index_id,
+                tree_key: key.clone(),
+                partition: source,
+            },
+            PersistentValue::PartitionHeader(
+                PartitionHeader::new(2, 6, 10, PartitionState::Merging).expect("source header"),
+            ),
+        )
+        .await
+        .expect("put source header");
+        for (idx, &target) in targets.iter().enumerate() {
+            txn.put(
+                LogicalKey::Header {
+                    index: index_id,
+                    tree_key: key.clone(),
+                    partition: target,
+                },
+                PersistentValue::PartitionHeader(
+                    PartitionHeader::new(
+                        2,
+                        (idx + 1) as u32,
+                        (idx + 1) as u64,
+                        PartitionState::Ready,
+                    )
+                    .expect("target header"),
+                ),
+            )
+            .await
+            .expect("put target header");
+        }
+        for (entry, _) in &moved_children {
+            txn.put(
+                LogicalKey::ChildEntry {
+                    index: index_id,
+                    tree_key: key.clone(),
+                    partition: source,
+                    child: entry.child(),
+                },
+                PersistentValue::ChildEntry(entry.clone()),
+            )
+            .await
+            .expect("put source child");
+        }
+        txn.commit().await.expect("commit setup");
+    }
+
+    {
+        let mut txn = write_txn(&backend, &manifest).await;
+        let moved = topology::relocate_child_entries(
+            &mut txn,
+            &key,
+            source,
+            moved_children.clone(),
+            topology::Movement::Merge,
+        )
+        .await
+        .expect("relocate child entries");
+        assert_eq!(moved, 6);
+        txn.commit().await.expect("commit relocate");
+    }
+
+    let source_header = header_of(&backend, &manifest, &key, source)
+        .await
+        .expect("source header");
+    assert_eq!(source_header.entry_count(), 0);
+    assert_eq!(source_header.cache_epoch(), 16);
+    assert!(
+        scan_child_entries(&backend, &manifest, &key, source)
+            .await
+            .is_empty()
+    );
+
+    // Expected counts/epochs: target 20 (+3), target 30 (+1), target 40 (+2).
+    let expected = [
+        (targets[0], 4_u32, 4_u64, vec![pk(102), pk(104), pk(106)]),
+        (targets[1], 3_u32, 3_u64, vec![pk(103)]),
+        (targets[2], 5_u32, 5_u64, vec![pk(101), pk(105)]),
+    ];
+    for (target, expected_count, expected_epoch, expected_children) in expected {
+        let header = header_of(&backend, &manifest, &key, target)
+            .await
+            .expect("target header");
+        assert_eq!(header.entry_count(), expected_count);
+        assert_eq!(header.cache_epoch(), expected_epoch);
+        let actual: Vec<PartitionKey> = scan_child_entries(&backend, &manifest, &key, target)
+            .await
+            .into_iter()
+            .map(|c| c.child())
+            .collect();
+        assert_eq!(actual, expected_children);
+    }
+
+    drop(index);
+    runtime.shutdown().await.expect("shutdown");
+}

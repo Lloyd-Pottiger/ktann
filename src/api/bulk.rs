@@ -681,6 +681,7 @@ impl<B: Backend> BulkBuildJob<B> {
 
     /// Reclaims owned scratch files with explicit cancellation and deadline control.
     pub async fn cleanup_with_control(&self, options: OperationOptions) -> Result<()> {
+        let (options, _drop_guard) = crate::runtime::compute::drop_guarded_options(&options);
         let (id, retry) = (self.logical_index_id(), self.retry_policy());
         self.run_op(
             Operation::CleanupBulkBuild,
@@ -702,6 +703,7 @@ impl<B: Backend> BulkBuildJob<B> {
 
     /// Aborts with explicit cancellation and deadline control.
     pub async fn abort_with_control(&self, options: OperationOptions) -> Result<()> {
+        let (options, _drop_guard) = crate::runtime::compute::drop_guarded_options(&options);
         let (name, id, retry) = (
             self.name.clone(),
             self.logical_index_id(),
