@@ -2,18 +2,17 @@
 //! direct serving KV encoding, and checksummed scratch codecs.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use xxhash_rust::xxh3::{xxh3_64, xxh3_128_with_seed};
 
-use crate::api::{
-    DataType, Error, ErrorKind, IndexConfig, MAX_RECORD_ID_BYTES, PartitionKey, Result, Value,
-};
+use crate::api::{DataType, Error, ErrorKind, MAX_RECORD_ID_BYTES, PartitionKey, Result, Value};
 use crate::maintenance::routing::kernel_for;
 use crate::refinement::{
     LeafCenter, LeafNeighbors, RefineLeaf, accept_moves, best_move, candidate_scratch_bytes,
@@ -36,12 +35,16 @@ use super::files::{
 };
 use super::graphs::{GraphMemoryBudget, build_internal_graph};
 use super::input::InputSnapshot;
-use super::plan::{MAX_TOTAL_SHARDS, SAMPLE_SEED, ShardPlan, nearest_center, train_centers};
+use super::plan::{
+    MAX_TOTAL_SHARDS, SAMPLE_SEED, ShardPlan, nearest_center, train_centers_with_parallelism,
+};
 
 pub(crate) const MAX_HALO_LEAVES_CAP: usize = 32_768;
 pub(crate) const INDEX_ENTRY_BYTES: u64 = 32; // `(offset: u64, len: u64, xxh3_64: u64, count: u64)`
+const PARALLEL_PARTITION_MIN_ITEMS: usize = 1_024;
 
-/// Runs `f` over `workers`-bounded immutable slice chunks using scoped OS threads.
+/// Runs `f` over dynamically work-stolen immutable slice chunks using `workers`-bounded
+/// scoped OS threads, returning chunk outputs in exact ascending input order.
 pub(crate) fn parallel_chunks<T, R, F>(items: &[T], workers: usize, f: F) -> Result<Vec<R>>
 where
     T: Sync,
@@ -51,20 +54,76 @@ where
     if items.is_empty() {
         return Ok(Vec::new());
     }
-    let chunk_size = items.len().div_ceil(workers.max(1)).max(1);
-    std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for (chunk_idx, chunk) in items.chunks(chunk_size).enumerate() {
-            let base = chunk_idx * chunk_size;
-            let f_ref = &f;
-            handles.push(scope.spawn(move || f_ref(base, chunk)));
+    let workers = workers.max(1).min(items.len());
+    if workers == 1 {
+        return Ok(vec![f(0, items)?]);
+    }
+    let target_tasks = workers.saturating_mul(8);
+    let chunk_size = if items.len() <= target_tasks {
+        1
+    } else {
+        items.len().div_ceil(target_tasks).max(1)
+    };
+    let num_chunks = items.len().div_ceil(chunk_size);
+    let active_workers = workers.min(num_chunks);
+    let next_chunk = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+
+    let worker_loop = || -> Vec<(usize, Result<R>)> {
+        let mut local = Vec::new();
+        loop {
+            if failed.load(AtomicOrdering::Relaxed) {
+                break;
+            }
+            let chunk_idx = next_chunk.fetch_add(1, AtomicOrdering::Relaxed);
+            if chunk_idx >= num_chunks {
+                break;
+            }
+            let start = chunk_idx * chunk_size;
+            let end = (start + chunk_size).min(items.len());
+            let res = f(start, &items[start..end]);
+            if res.is_err() {
+                failed.store(true, AtomicOrdering::Relaxed);
+            }
+            local.push((chunk_idx, res));
         }
-        let mut out = Vec::with_capacity(handles.len());
-        for h in handles {
-            out.push(h.join().map_err(|_| Error::new(ErrorKind::Other))??);
+        local
+    };
+
+    let batches: Vec<Vec<(usize, Result<R>)>> = std::thread::scope(|scope| -> Result<_> {
+        let mut handles = Vec::with_capacity(active_workers.saturating_sub(1));
+        for _ in 1..active_workers {
+            handles.push(scope.spawn(worker_loop));
         }
-        Ok(out)
-    })
+        let mut all = Vec::with_capacity(active_workers);
+        all.push(worker_loop());
+        for handle in handles {
+            all.push(handle.join().map_err(|_| Error::new(ErrorKind::Other))?);
+        }
+        Ok(all)
+    })?;
+
+    let mut ordered: Vec<Option<Result<R>>> = (0..num_chunks).map(|_| None).collect();
+    for batch in batches {
+        for (idx, res) in batch {
+            ordered[idx] = Some(res);
+        }
+    }
+    if let Some(err) = ordered
+        .iter_mut()
+        .filter_map(|slot| match slot.as_ref() {
+            Some(Err(_)) => slot.take().and_then(Result::err),
+            _ => None,
+        })
+        .next()
+    {
+        return Err(err);
+    }
+    let mut out = Vec::with_capacity(num_chunks);
+    for slot in ordered {
+        out.push(slot.ok_or_else(|| Error::new(ErrorKind::Other))??);
+    }
+    Ok(out)
 }
 
 #[derive(Default)]
@@ -271,11 +330,15 @@ impl ScratchQuota {
 }
 
 /// Metadata for one compact routing row; its vector components live in `ShardRows::vectors`.
+///
+/// Filter fields are stored as packed canonical `source::encode_row_meta` bytes when the schema
+/// declares fields (and empty `Bytes` when `config.fields().is_empty()`), deferring typed
+/// `Value` decoding until leaf emission.
 #[derive(Clone)]
 pub(crate) struct CompactMeta {
     pub tree_key: TreeKey,
     pub id: Bytes,
-    pub fields: Box<[Value]>,
+    pub fields: Bytes,
     pub vec_slot: usize,
 }
 
@@ -296,11 +359,11 @@ impl ShardRows {
         }
     }
 
-    pub(crate) fn push(
+    pub(crate) fn push_packed(
         &mut self,
         tree_key: TreeKey,
         id: Bytes,
-        fields: Box<[Value]>,
+        fields: Bytes,
         rot_vec: &[f32],
     ) {
         let vec_slot = self.vectors.len() / self.dim;
@@ -311,6 +374,22 @@ impl ShardRows {
             fields,
             vec_slot,
         });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push(
+        &mut self,
+        tree_key: TreeKey,
+        id: Bytes,
+        fields: Box<[Value]>,
+        rot_vec: &[f32],
+    ) {
+        let packed = if fields.is_empty() {
+            Bytes::new()
+        } else {
+            pack_row_meta_unchecked(&id, &fields)
+        };
+        self.push_packed(tree_key, id, packed, rot_vec);
     }
 
     #[must_use]
@@ -339,6 +418,38 @@ impl ShardRows {
             });
         }
     }
+}
+
+/// Encodes `(id, fields)` into the canonical `source::encode_row_meta` byte layout for
+/// callers without an `IndexConfig` handle (such as in-memory unit fixtures).
+#[cfg(test)]
+fn pack_row_meta_unchecked(id: &Bytes, fields: &[Value]) -> Bytes {
+    let mut out = Vec::with_capacity(1 + 2 + id.len() + 2 + fields.len() * 9);
+    out.push(0x04); // ValueKind::VectorRecord tag
+    out.extend_from_slice(&(id.len() as u16).to_be_bytes());
+    out.extend_from_slice(id);
+    out.extend_from_slice(&(fields.len() as u16).to_be_bytes());
+    for value in fields {
+        match value {
+            Value::Null => out.push(0),
+            Value::Bool(b) => out.extend_from_slice(&[1, u8::from(*b)]),
+            Value::I64(v) => {
+                out.push(2);
+                out.extend_from_slice(&v.to_be_bytes());
+            }
+            Value::F64(v) => {
+                out.push(3);
+                let bits = if *v == 0.0 { 0_u64 } else { v.to_bits() };
+                out.extend_from_slice(&bits.to_be_bytes());
+            }
+            Value::String(s) => {
+                out.push(4);
+                out.extend_from_slice(&(s.len() as u32).to_be_bytes());
+                out.extend_from_slice(s.as_bytes());
+            }
+        }
+    }
+    Bytes::from(out)
 }
 
 /// Exact byte location of one canonical record frame inside an immutable `InputSnapshot` segment.
@@ -431,9 +542,15 @@ pub(crate) fn ingest_segment_range(
                 },
             ));
 
+            let packed_fields = if config.fields().is_empty() {
+                Bytes::new()
+            } else {
+                Bytes::from(source::encode_row_meta(config, &id, &fields)?)
+            };
+
             kernel.preprocess_into(&vec_buf, &mut rot_buf)?;
             let shard = plan.route_shard(&kernel, &tree_key, &rot_buf) as usize;
-            rows_by_shard[shard].push(tree_key, id, fields, &rot_buf);
+            rows_by_shard[shard].push_packed(tree_key, id, packed_fields, &rot_buf);
             records = records
                 .checked_add(1)
                 .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
@@ -585,71 +702,235 @@ impl PartitionItem for (PartitionKey, PartitionCentroid) {
 
 /// Recursive multi-center K-means partitioner shared by initial leaf construction and
 /// bottom-up internal partition grouping.
-fn partition_recursively<T: PartitionItem>(
+///
+/// Emits partitioned groups in exact deterministic cluster order `0..k`, parallelizing
+/// independent child sub-partitions within `parallelism` while preserving bit-identical output.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive partitioner carries kernel, sample/capacity/thread bounds, slice, group builder, and cancellation check"
+)]
+fn partition_recursively<T, R, F>(
     kernel: &VectorKernel,
     sample_items: usize,
     min_cap: u64,
     max_cap: usize,
+    parallelism: usize,
     items: &mut [(usize, T)],
-    emit_group: &mut impl FnMut(&mut [(usize, T)]) -> Result<()>,
+    build_group: &F,
     check: &(dyn Fn() -> Result<()> + Sync),
-) -> Result<()> {
+) -> Result<Vec<R>>
+where
+    T: PartitionItem + Send + Sync,
+    R: Send,
+    F: Fn(&mut [(usize, T)]) -> Result<R> + Sync,
+{
     if items.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     if items.len() <= max_cap {
         items.sort_unstable_by(|a, b| a.1.cmp_tie(&b.1));
-        return emit_group(items);
+        return Ok(vec![build_group(items)?]);
     }
 
     check()?;
     let cap = sample_items.max(2);
-    let mut heap = BinaryHeap::new();
-    for (pos, (_, it)) in items.iter().enumerate() {
-        let id_bytes = it.sample_key();
-        let cand = (xxh3_128_with_seed(&id_bytes, SAMPLE_SEED), id_bytes, pos);
-        if heap.len() < cap {
-            heap.push(cand);
-        } else if heap.peek().is_some_and(|max| &cand < max) {
-            heap.pop();
-            heap.push(cand);
+    let sample: Vec<(Bytes, Box<[f32]>)> = if items.len() <= cap {
+        items
+            .iter()
+            .map(|(_, it)| (it.sample_key(), Box::from(it.vec())))
+            .collect()
+    } else {
+        let mut heap = BinaryHeap::with_capacity(cap + 1);
+        for (pos, (_, it)) in items.iter().enumerate() {
+            let id_bytes = it.sample_key();
+            let cand = (xxh3_128_with_seed(&id_bytes, SAMPLE_SEED), id_bytes, pos);
+            if heap.len() < cap {
+                heap.push(cand);
+            } else if heap.peek().is_some_and(|max| &cand < max) {
+                heap.pop();
+                heap.push(cand);
+            }
         }
-    }
-    let sample: Vec<(Bytes, Box<[f32]>)> = heap
-        .into_iter()
-        .map(|(_, id_bytes, pos)| (id_bytes, Box::from(items[pos].1.vec())))
-        .collect();
+        heap.into_iter()
+            .map(|(_, id_bytes, pos)| (id_bytes, Box::from(items[pos].1.vec())))
+            .collect()
+    };
 
     let desired = (items.len() as u64).div_ceil(max_cap as u64).min(8) as usize;
-    let k = sample.len().min(desired).max(2);
-    let centers = train_centers(kernel, sample, k, 10, check)?;
-    let mut counts = vec![0_u64; centers.len()];
+    let max_feasible_k = (items.len() / (min_cap.max(1) as usize)).max(2);
+    let k = sample.len().min(desired).min(max_feasible_k).max(2);
+    let centers = train_centers_with_parallelism(kernel, sample, k, 10, parallelism, check)?;
+
+    let mut counts = vec![0_usize; centers.len()];
     for (label, it) in items.iter_mut() {
         *label = nearest_center(kernel, it.vec(), &centers);
         counts[*label] += 1;
     }
 
-    let sizes = group_sizes(&counts, min_cap);
-    let cmp = |a: &(usize, T), b: &(usize, T)| a.0.cmp(&b.0).then_with(|| a.1.cmp_tie(&b.1));
+    rebalance_by_margin(kernel, &centers, items, &mut counts, min_cap as usize);
+    items.sort_unstable_by_key(|(label, _)| *label);
+
+    let total_items = items.len();
+    let mut child_slices: Vec<&mut [(usize, T)]> = Vec::with_capacity(counts.len());
     let mut rest = items;
-    for size in sizes {
-        let size = size as usize;
-        if size < rest.len() {
-            rest.select_nth_unstable_by(size, cmp);
+    for count in counts {
+        if count == 0 {
+            continue;
         }
-        let (child, tail) = rest.split_at_mut(size);
-        partition_recursively(
-            kernel,
-            sample_items,
-            min_cap,
-            max_cap,
-            child,
-            emit_group,
-            check,
-        )?;
+        let (child, tail) = rest.split_at_mut(count);
+        child_slices.push(child);
         rest = tail;
     }
-    Ok(())
+
+    let num_children = child_slices.len();
+    if parallelism <= 1 || num_children <= 1 || total_items < PARALLEL_PARTITION_MIN_ITEMS {
+        let mut out = Vec::new();
+        for child in child_slices {
+            out.extend(partition_recursively(
+                kernel,
+                sample_items,
+                min_cap,
+                max_cap,
+                1,
+                child,
+                build_group,
+                check,
+            )?);
+        }
+        return Ok(out);
+    }
+
+    if num_children <= parallelism {
+        // Distribute thread budget across children (largest first, deterministic tie-break)
+        // so total active threads across the recursion tree never exceeds `parallelism`.
+        let mut budgets = vec![1_usize; num_children];
+        let mut extra = parallelism - num_children;
+        if extra > 0 {
+            let mut order: Vec<usize> = (0..num_children).collect();
+            order.sort_by(|&a, &b| {
+                child_slices[b]
+                    .len()
+                    .cmp(&child_slices[a].len())
+                    .then_with(|| a.cmp(&b))
+            });
+            let mut i = 0_usize;
+            while extra > 0 {
+                budgets[order[i % num_children]] += 1;
+                extra -= 1;
+                i += 1;
+            }
+        }
+        let mut iter = child_slices.into_iter().zip(budgets);
+        let (first_child, first_budget) = iter.next().expect("non-empty children");
+        let child_outputs: Vec<Result<Vec<R>>> = std::thread::scope(|scope| -> Result<_> {
+            let mut handles = Vec::with_capacity(num_children - 1);
+            for (child, budget) in iter {
+                handles.push(scope.spawn(move || {
+                    partition_recursively(
+                        kernel,
+                        sample_items,
+                        min_cap,
+                        max_cap,
+                        budget,
+                        child,
+                        build_group,
+                        check,
+                    )
+                }));
+            }
+            let first_res = partition_recursively(
+                kernel,
+                sample_items,
+                min_cap,
+                max_cap,
+                first_budget,
+                first_child,
+                build_group,
+                check,
+            );
+            let mut results = Vec::with_capacity(num_children);
+            results.push(first_res);
+            for handle in handles {
+                results.push(handle.join().map_err(|_| Error::new(ErrorKind::Other))?);
+            }
+            Ok(results)
+        })?;
+        let mut out = Vec::new();
+        for res in child_outputs {
+            out.extend(res?);
+        }
+        return Ok(out);
+    }
+
+    // More children than thread budget: steal children largest-first with `parallelism` workers
+    // and reassemble in exact `0..num_children` cluster order.
+    let mut indexed: Vec<(usize, &mut [(usize, T)])> =
+        child_slices.into_iter().enumerate().collect();
+    indexed.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+    let queue = Mutex::new(VecDeque::from(indexed));
+    let failed = AtomicBool::new(false);
+    let worker_loop = || -> Vec<(usize, Result<Vec<R>>)> {
+        let mut local = Vec::new();
+        loop {
+            if failed.load(AtomicOrdering::Relaxed) {
+                break;
+            }
+            let next = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+            let Some((idx, child)) = next else {
+                break;
+            };
+            let res = partition_recursively(
+                kernel,
+                sample_items,
+                min_cap,
+                max_cap,
+                1,
+                child,
+                build_group,
+                check,
+            );
+            if res.is_err() {
+                failed.store(true, AtomicOrdering::Relaxed);
+            }
+            local.push((idx, res));
+        }
+        local
+    };
+
+    let batches: Vec<Vec<(usize, Result<Vec<R>>)>> = std::thread::scope(|scope| -> Result<_> {
+        let mut handles = Vec::with_capacity(parallelism - 1);
+        for _ in 1..parallelism {
+            handles.push(scope.spawn(worker_loop));
+        }
+        let mut all = Vec::with_capacity(parallelism);
+        all.push(worker_loop());
+        for handle in handles {
+            all.push(handle.join().map_err(|_| Error::new(ErrorKind::Other))?);
+        }
+        Ok(all)
+    })?;
+
+    let mut ordered: Vec<Option<Result<Vec<R>>>> = (0..num_children).map(|_| None).collect();
+    for batch in batches {
+        for (idx, res) in batch {
+            ordered[idx] = Some(res);
+        }
+    }
+    if let Some(err) = ordered
+        .iter_mut()
+        .filter_map(|slot| match slot.as_ref() {
+            Some(Err(_)) => slot.take().and_then(Result::err),
+            _ => None,
+        })
+        .next()
+    {
+        return Err(err);
+    }
+    let mut out = Vec::new();
+    for slot in ordered {
+        out.extend(slot.ok_or_else(|| Error::new(ErrorKind::Other))??);
+    }
+    Ok(out)
 }
 
 /// Constructs initial leaves for one Coarse Shard in memory.
@@ -657,6 +938,18 @@ pub(crate) fn build_shard_leaves(
     manifest: &IndexManifest,
     sample_items: usize,
     rows: ShardRows,
+    check: &(dyn Fn() -> Result<()> + Sync),
+) -> Result<ShardState> {
+    let parallelism = if rows.rows.len() >= 8_192 { 2 } else { 1 };
+    build_shard_leaves_with_parallelism(manifest, sample_items, rows, parallelism, check)
+}
+
+/// Constructs initial leaves for one Coarse Shard with explicit intra-shard parallelism.
+pub(crate) fn build_shard_leaves_with_parallelism(
+    manifest: &IndexManifest,
+    sample_items: usize,
+    rows: ShardRows,
+    parallelism: usize,
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<ShardState> {
     check()?;
@@ -701,24 +994,25 @@ pub(crate) fn build_shard_leaves(
                     )
                 })
                 .collect();
-            partition_recursively(
+            let tree_leaves = partition_recursively(
                 &kernel,
                 sample_items,
                 min_leaf,
                 max_leaf,
+                parallelism,
                 &mut tagged,
-                &mut |group| {
+                &|group| {
                     let members: Vec<usize> = group.iter().map(|&(_, m)| m.row_idx).collect();
                     let centroid = compute_leaf_centroid(&kernel, rows_ref, &members)?;
-                    leaves.push(ShardLeaf {
+                    Ok(ShardLeaf {
                         tree_key: tree_key.clone(),
                         centroid,
                         members,
-                    });
-                    Ok(())
+                    })
                 },
                 check,
             )?;
+            leaves.extend(tree_leaves);
         }
     }
     Ok(ShardState { rows, leaves })
@@ -738,22 +1032,121 @@ pub(crate) fn compute_leaf_centroid(
     )
 }
 
-fn group_sizes(counts: &[u64], min: u64) -> Vec<u64> {
-    let n: u64 = counts.iter().sum();
+/// Rebalances cluster labels so every cluster satisfies `min <= counts[c] <= n - ceil(n / 4)`
+/// by migrating boundary points in ascending relative distance margin (`d(x, c_alt) - d(x, c_cur)`)
+/// with deterministic `(dst ASC, item.cmp_tie ASC)` tie-breaking.
+fn rebalance_by_margin<T: PartitionItem>(
+    kernel: &VectorKernel,
+    centers: &[Box<[f32]>],
+    items: &mut [(usize, T)],
+    counts: &mut [usize],
+    min: usize,
+) {
+    let n = items.len();
     let max = n - n.div_ceil(4);
-    let mut natural_end = 0;
-    let mut previous = 0;
-    let mut sizes = Vec::with_capacity(counts.len());
-    for (index, count) in counts.iter().enumerate() {
-        natural_end += count;
-        let remaining = (counts.len() - index - 1) as u64;
-        let lower = (previous + min).max(n.saturating_sub(remaining.saturating_mul(max)));
-        let upper = previous.saturating_add(max).min(n - remaining * min);
-        let end = natural_end.clamp(lower, upper);
-        sizes.push(end - previous);
-        previous = end;
+    if counts.iter().all(|&c| c >= min && c <= max) {
+        return;
     }
-    sizes
+
+    // Phase 1: Drain overflowing clusters (`counts[src] > max`) to their nearest open alternate
+    // cluster (`counts[dst] < max`) in ascending migration penalty `d(x, dst) - d(x, src)`.
+    while let Some(src) = counts.iter().position(|&c| c > max) {
+        let mut cands: Vec<(f64, usize, usize)> = Vec::with_capacity(counts[src]);
+        for (pos, (label, it)) in items.iter().enumerate() {
+            if *label != src {
+                continue;
+            }
+            let vec = it.vec();
+            let d_src = kernel.routing_distances_validated([&centers[src]], vec)[0];
+            let mut best_dst = usize::MAX;
+            let mut best_d = f64::INFINITY;
+            for (c, center) in centers.iter().enumerate() {
+                if c == src || counts[c] >= max {
+                    continue;
+                }
+                let d = kernel.routing_distances_validated([center], vec)[0];
+                let ord = d.total_cmp(&best_d);
+                if ord.is_lt() || (ord.is_eq() && c < best_dst) {
+                    best_d = d;
+                    best_dst = c;
+                }
+            }
+            if best_dst != usize::MAX {
+                cands.push((best_d - d_src, best_dst, pos));
+            }
+        }
+        cands.sort_unstable_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| items[a.2].1.cmp_tie(&items[b.2].1))
+        });
+        let mut moved = false;
+        for (_, dst, pos) in cands {
+            if counts[src] <= max {
+                break;
+            }
+            if counts[dst] < max {
+                items[pos].0 = dst;
+                counts[src] -= 1;
+                counts[dst] += 1;
+                moved = true;
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+
+    // Phase 2: Fill underfull clusters (`counts[u] < min`) by pulling lowest-penalty boundary
+    // points from donor clusters (`counts[src] > min`).
+    while counts.iter().any(|&c| c < min) {
+        let mut cands: Vec<(f64, usize, usize)> = Vec::new();
+        for (pos, (label, it)) in items.iter().enumerate() {
+            let src = *label;
+            if counts[src] <= min {
+                continue;
+            }
+            let vec = it.vec();
+            let d_src = kernel.routing_distances_validated([&centers[src]], vec)[0];
+            let mut best_dst = usize::MAX;
+            let mut best_d = f64::INFINITY;
+            for (c, center) in centers.iter().enumerate() {
+                if counts[c] >= min {
+                    continue;
+                }
+                let d = kernel.routing_distances_validated([center], vec)[0];
+                let ord = d.total_cmp(&best_d);
+                if ord.is_lt() || (ord.is_eq() && c < best_dst) {
+                    best_d = d;
+                    best_dst = c;
+                }
+            }
+            if best_dst != usize::MAX {
+                cands.push((best_d - d_src, best_dst, pos));
+            }
+        }
+        cands.sort_unstable_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| items[a.2].1.cmp_tie(&items[b.2].1))
+        });
+        let mut moved = false;
+        for (_, dst, pos) in cands {
+            let src = items[pos].0;
+            if counts[src] > min && counts[dst] < min {
+                items[pos].0 = dst;
+                counts[src] -= 1;
+                counts[dst] += 1;
+                moved = true;
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+
+    debug_assert_eq!(counts.iter().sum::<usize>(), n);
+    debug_assert!(counts.iter().all(|&c| c >= min && c <= max));
 }
 
 #[derive(Clone)]
@@ -1053,8 +1446,8 @@ pub(crate) fn arbitrate_tree_proposals(
     Ok(accepted)
 }
 
-/// Applies accepted intra-shard and inbound cross-shard moves to `shard`, compacting its rows
-/// and recomputing dirty leaf centroids.
+/// Applies accepted intra-shard and inbound cross-shard moves to `shard`, moving surviving
+/// rows into compacted storage without deep-cloning metadata and recomputing dirty leaf centroids.
 pub(crate) fn apply_moves_to_shard(
     kernel: &VectorKernel,
     shard_id: u32,
@@ -1084,13 +1477,6 @@ pub(crate) fn apply_moves_to_shard(
         }
     }
 
-    let active_total = next_members.iter().map(Vec::len).sum::<usize>() + moved_in.len();
-    let dim = shard.rows.dim;
-    let mut compacted = ShardRows {
-        dim,
-        rows: Vec::with_capacity(active_total),
-        vectors: Vec::with_capacity(active_total * dim),
-    };
     let old_base = shard.rows.rows.len();
     for (in_idx, (dst_l, _, _)) in moved_in.iter().enumerate() {
         next_members
@@ -1100,18 +1486,41 @@ pub(crate) fn apply_moves_to_shard(
         *dirty.get_mut(*dst_l as usize).ok_or_else(corrupt)? = true;
     }
 
+    let active_total = next_members.iter().map(Vec::len).sum::<usize>();
+    let dim = shard.rows.dim;
+    let mut compacted = ShardRows {
+        dim,
+        rows: Vec::with_capacity(active_total),
+        vectors: Vec::with_capacity(active_total * dim),
+    };
+    let mut old_rows: Vec<Option<CompactMeta>> = std::mem::take(&mut shard.rows.rows)
+        .into_iter()
+        .map(Some)
+        .collect();
+    let old_vectors = std::mem::take(&mut shard.rows.vectors);
+    let mut moved_in_slots: Vec<Option<(CompactMeta, Vec<f32>)>> =
+        moved_in.into_iter().map(|(_, r, v)| Some((r, v))).collect();
+
     for ((leaf, mut mem), changed) in shard.leaves.iter_mut().zip(next_members).zip(dirty) {
         if changed {
             mem.sort_unstable_by(|&a, &b| {
                 let id_a = if a < old_base {
-                    &shard.rows.rows[a].id
+                    &old_rows[a].as_ref().expect("active row").id
                 } else {
-                    &moved_in[a - old_base].1.id
+                    &moved_in_slots[a - old_base]
+                        .as_ref()
+                        .expect("inbound row")
+                        .0
+                        .id
                 };
                 let id_b = if b < old_base {
-                    &shard.rows.rows[b].id
+                    &old_rows[b].as_ref().expect("active row").id
                 } else {
-                    &moved_in[b - old_base].1.id
+                    &moved_in_slots[b - old_base]
+                        .as_ref()
+                        .expect("inbound row")
+                        .0
+                        .id
                 };
                 id_a.cmp(id_b)
             });
@@ -1119,14 +1528,20 @@ pub(crate) fn apply_moves_to_shard(
         let mut remapped = Vec::with_capacity(mem.len());
         for old_idx in mem {
             let new_idx = compacted.rows.len();
-            let (r, v) = if old_idx < old_base {
-                let r = shard.rows.rows.get(old_idx).ok_or_else(corrupt)?;
-                (r, shard.rows.vector(r.vec_slot))
+            if old_idx < old_base {
+                let r = old_rows
+                    .get_mut(old_idx)
+                    .and_then(Option::take)
+                    .ok_or_else(corrupt)?;
+                let start = r.vec_slot * dim;
+                let v = &old_vectors[start..start + dim];
+                compacted.push_packed(r.tree_key, r.id, r.fields, v);
             } else {
-                let (_, r, v) = &moved_in[old_idx - old_base];
-                (r, v.as_slice())
-            };
-            compacted.push(r.tree_key.clone(), r.id.clone(), r.fields.clone(), v);
+                let (r, v) = moved_in_slots[old_idx - old_base]
+                    .take()
+                    .ok_or_else(corrupt)?;
+                compacted.push_packed(r.tree_key, r.id, r.fields, &v);
+            }
             remapped.push(new_idx);
         }
         if changed {
@@ -1255,6 +1670,8 @@ pub(crate) fn encode_leaf_shard(
     if shard.leaves.len() != assigned.len() {
         return Err(corrupt());
     }
+    let config = manifest.config();
+    let has_fields = !config.fields().is_empty();
     let index_id = manifest.logical_index_id();
     let codec = ValueCodec::for_index(manifest);
     let mut records = 0_u64;
@@ -1275,7 +1692,23 @@ pub(crate) fn encode_leaf_shard(
         let mut leaf_entry_kvs = Vec::with_capacity(leaf.members.len());
         for &row_idx in &leaf.members {
             let row = &shard.rows.rows[row_idx];
-            synopsis.expand(manifest, &row.fields)?;
+            let fields = if has_fields {
+                if row.fields.is_empty() {
+                    return Err(corrupt());
+                }
+                let (decoded_id, decoded_fields) =
+                    source::decode_row_meta(config, row.fields.clone())?;
+                if decoded_id != row.id {
+                    return Err(corrupt());
+                }
+                decoded_fields
+            } else {
+                if !row.fields.is_empty() {
+                    return Err(corrupt());
+                }
+                Box::<[Value]>::default()
+            };
+            synopsis.expand(manifest, &fields)?;
             let rabitq = RaBitQ7::quantize(shard.rows.vector(row.vec_slot))?;
             let rabitq_len = rabitq.len();
             let kv = encode_kv(
@@ -1287,11 +1720,7 @@ pub(crate) fn encode_leaf_shard(
                     partition: pk,
                     id: row.id.clone(),
                 },
-                PersistentValue::LeafEntry(LeafEntry::new(
-                    row.id.clone(),
-                    row.fields.clone(),
-                    rabitq,
-                )),
+                PersistentValue::LeafEntry(LeafEntry::new(row.id.clone(), fields, rabitq)),
             )?;
             let fields_bytes = LeafEntry::encoded_fields_slice(&kv.1, rabitq_len)?;
             membership_lthash.add_assign(LtHash::from_membership(
@@ -1372,7 +1801,10 @@ pub(crate) fn encode_leaf_shard(
         }
     }
 
-    kvs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    // Leaves are emitted in ascending `(tree_key, partition_key)` order, subkinds follow
+    // `Header(0) < Synopsis(1) < State(2) < Centroid(3) < LeafEntry(4)`, and `leaf.members`
+    // is strictly sorted by `Record ID`.
+    debug_assert!(kvs.windows(2).all(|w| w[0].0 < w[1].0));
     Ok(EncodedLeafShard {
         records,
         kvs,
@@ -1510,9 +1942,43 @@ pub(crate) fn plan_upper_tree(
     manifest: &IndexManifest,
     tree_key: &TreeKey,
     total_leaves: u64,
+    children: Vec<(PartitionKey, PartitionCentroid)>,
+    sample_items: usize,
+    hard_limits: HardLimits,
+    check: &(dyn Fn() -> Result<()> + Sync),
+) -> Result<UpperTreePlan> {
+    let parallelism = if children.len() >= PARALLEL_PARTITION_MIN_ITEMS {
+        std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .clamp(1, 4)
+    } else {
+        1
+    };
+    plan_upper_tree_with_parallelism(
+        manifest,
+        tree_key,
+        total_leaves,
+        children,
+        sample_items,
+        hard_limits,
+        parallelism,
+        check,
+    )
+}
+
+/// Plans internal levels (`level >= 2`) with explicit partitioning parallelism.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "upper-tree planner binds manifest, tree key, leaf count, children, sampling, limits, parallelism, and cancellation"
+)]
+pub(crate) fn plan_upper_tree_with_parallelism(
+    manifest: &IndexManifest,
+    tree_key: &TreeKey,
+    total_leaves: u64,
     mut children: Vec<(PartitionKey, PartitionCentroid)>,
     sample_items: usize,
     hard_limits: HardLimits,
+    parallelism: usize,
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<UpperTreePlan> {
     check()?;
@@ -1555,28 +2021,31 @@ pub(crate) fn plan_upper_tree(
             internal_nodes.push((PartitionKey::new(1)?, level, centroid, children));
             break;
         }
-        let mut next_level_children = Vec::new();
         let mut tagged: Vec<(usize, (PartitionKey, PartitionCentroid))> =
             children.into_iter().map(|item| (0, item)).collect();
-        partition_recursively(
+        let groups = partition_recursively(
             &kernel,
             sample_items,
             min_internal,
             max_internal,
+            parallelism,
             &mut tagged,
-            &mut |group| {
-                high_water = high_water
-                    .checked_add(1)
-                    .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-                let pk = PartitionKey::new(high_water)?;
+            &|group| {
                 let owned: Vec<_> = group.iter().map(|(_, item)| item.clone()).collect();
                 let centroid = mean(&kernel, owned.iter().map(|(_, c)| c.components()), 2)?;
-                next_level_children.push((pk, centroid.clone()));
-                internal_nodes.push((pk, level, centroid, owned));
-                Ok(())
+                Ok((centroid, owned))
             },
             check,
         )?;
+        let mut next_level_children = Vec::with_capacity(groups.len());
+        for (centroid, owned) in groups {
+            high_water = high_water
+                .checked_add(1)
+                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+            let pk = PartitionKey::new(high_water)?;
+            next_level_children.push((pk, centroid.clone()));
+            internal_nodes.push((pk, level, centroid, owned));
+        }
         next_level_children.sort_unstable_by_key(|(pk, _)| *pk);
         children = next_level_children;
         level = level
@@ -1739,7 +2208,10 @@ pub(crate) fn encode_upper_tree_nodes(
         edge_ref_lthash.add_assign(ref_lt);
         kvs.extend(part_kvs);
     }
-    kvs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    // `internal_nodes` is strictly ascending by `PartitionKey`, `parallel_chunks` preserves
+    // chunk order, and within each node subkinds follow
+    // `Header(0) < State(2) < Centroid(3) < ChildEntry(5, child ASC) < GraphDescriptor(6) < GraphChunk(7, chunk ASC)`.
+    debug_assert!(kvs.windows(2).all(|w| w[0].0 < w[1].0));
 
     Ok(EncodedUpperTree {
         partitions: internal_nodes.len() as u64,
@@ -1832,9 +2304,13 @@ impl ScratchWriter {
         Ok(())
     }
 
-    fn compact_row(&mut self, config: &IndexConfig, row: &CompactMeta, vec: &[f32]) -> Result<()> {
+    fn compact_row(&mut self, has_fields: bool, row: &CompactMeta, vec: &[f32]) -> Result<()> {
+        if has_fields == row.fields.is_empty() {
+            return Err(corrupt());
+        }
         self.sized(row.tree_key.as_bytes())?;
-        self.sized(&source::encode_row_meta(config, &row.id, &row.fields)?)?;
+        self.sized(&row.id)?;
+        self.sized(&row.fields)?;
         self.f32s(vec)
     }
 
@@ -1960,12 +2436,16 @@ impl<'a> ScratchCursor<'a> {
 
     fn compact_row(
         &mut self,
-        config: &IndexConfig,
+        has_fields: bool,
         tree_types: &[DataType],
         vec_buf: &mut [f32],
-    ) -> Result<(TreeKey, Bytes, Box<[Value]>)> {
+    ) -> Result<(TreeKey, Bytes, Bytes)> {
         let tree_key = self.tree_key(tree_types)?;
-        let (id, fields) = source::decode_row_meta(config, self.non_empty_bytes(MAX_VALUE_BYTES)?)?;
+        let id = self.non_empty_bytes(MAX_RECORD_ID_BYTES)?;
+        let fields = self.bytes(MAX_VALUE_BYTES)?;
+        if has_fields == fields.is_empty() {
+            return Err(corrupt());
+        }
         self.f32s_into(vec_buf)?;
         Ok((tree_key, id, fields))
     }
@@ -2411,7 +2891,7 @@ pub(crate) fn encode_shard_slices(
     shards: &[ShardRows],
 ) -> Result<(Vec<Vec<u8>>, Vec<u64>)> {
     let _ = u32::try_from(shards.len()).map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-    let config = manifest.config();
+    let has_fields = !manifest.config().fields().is_empty();
     let mut slices = Vec::with_capacity(shards.len());
     let mut counts = Vec::with_capacity(shards.len());
     for shard in shards {
@@ -2421,7 +2901,7 @@ pub(crate) fn encode_shard_slices(
         } else {
             let count = w.len_u32(shard.rows.len())?;
             for row in &shard.rows {
-                w.compact_row(config, row, shard.vector(row.vec_slot))?;
+                w.compact_row(has_fields, row, shard.vector(row.vec_slot))?;
             }
             count
         };
@@ -2441,20 +2921,21 @@ fn decode_rows_from_cursor(
         return Ok(());
     }
     let config = manifest.config();
+    let has_fields = !config.fields().is_empty();
     let (types, type_count) = manifest.tree_key_types();
     let tree_types = &types[..type_count];
     let dim = config.dimension();
     let min_row_bytes = dim
         .checked_mul(4)
-        .and_then(|b| b.checked_add(8))
+        .and_then(|b| b.checked_add(12))
         .ok_or_else(corrupt)?;
     r.check_min_items(rows, min_row_bytes)?;
     dst.rows.reserve(rows.min(65_536));
     dst.vectors.reserve(rows.min(65_536).saturating_mul(dim));
     let mut vec_f32 = vec![0.0_f32; dim];
     for _ in 0..rows {
-        let (tree_key, id, fields) = r.compact_row(config, tree_types, &mut vec_f32)?;
-        dst.push(tree_key, id, fields, &vec_f32);
+        let (tree_key, id, fields) = r.compact_row(has_fields, tree_types, &mut vec_f32)?;
+        dst.push_packed(tree_key, id, fields, &vec_f32);
     }
     Ok(())
 }
@@ -2497,6 +2978,7 @@ pub(crate) fn encode_shard_state(
     emit_locs: bool,
 ) -> Result<EncodedShardState> {
     let config = manifest.config();
+    let has_fields = !config.fields().is_empty();
     let dim = config.dimension();
     let mut centers_w = ScratchWriter::new();
     centers_w.len_u32(state.leaves.len())?;
@@ -2513,7 +2995,7 @@ pub(crate) fn encode_shard_state(
     let mut shard_w = ScratchWriter::new();
     shard_w.len_u32(state.rows.rows.len())?;
     for row in &state.rows.rows {
-        shard_w.compact_row(config, row, state.rows.vector(row.vec_slot))?;
+        shard_w.compact_row(has_fields, row, state.rows.vector(row.vec_slot))?;
     }
     shard_w.len_u32(state.leaves.len())?;
     for leaf in &state.leaves {
@@ -2627,7 +3109,7 @@ pub(crate) fn encode_outbound_slices(
     slices: &[Vec<DonorRow>],
 ) -> Result<(Vec<Vec<u8>>, Vec<u64>)> {
     let _ = u32::try_from(slices.len()).map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-    let config = manifest.config();
+    let has_fields = !manifest.config().fields().is_empty();
     let mut raw_slices = Vec::with_capacity(slices.len());
     let mut counts = Vec::with_capacity(slices.len());
     for rows in slices {
@@ -2638,7 +3120,7 @@ pub(crate) fn encode_outbound_slices(
             let count = w.len_u32(rows.len())?;
             for (dst_local_leaf, meta, vec) in rows {
                 w.u32(*dst_local_leaf);
-                w.compact_row(config, meta, vec)?;
+                w.compact_row(has_fields, meta, vec)?;
             }
             count
         };
@@ -2656,12 +3138,13 @@ pub(crate) fn decode_outbound_slice(
     let mut r = ScratchCursor::new(raw);
     let count = r.u32()? as usize;
     let config = manifest.config();
+    let has_fields = !config.fields().is_empty();
     let (types, type_count) = manifest.tree_key_types();
     let tree_types = &types[..type_count];
     let dim = config.dimension();
     let min_item_bytes = dim
         .checked_mul(4)
-        .and_then(|b| b.checked_add(12))
+        .and_then(|b| b.checked_add(16))
         .ok_or_else(corrupt)?;
     if count == 0 {
         return Err(corrupt());
@@ -2671,7 +3154,7 @@ pub(crate) fn decode_outbound_slice(
     let mut vec_f32 = vec![0.0_f32; dim];
     for _ in 0..count {
         let dst_local_leaf = r.u32()?;
-        let (tree_key, id, fields) = r.compact_row(config, tree_types, &mut vec_f32)?;
+        let (tree_key, id, fields) = r.compact_row(has_fields, tree_types, &mut vec_f32)?;
         out.push((
             dst_local_leaf,
             CompactMeta {
@@ -2729,39 +3212,249 @@ pub(crate) fn decode_proposals(raw: &[u8]) -> Result<Vec<MoveProposal>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::{FieldSchema, IndexConfig};
+
+    #[derive(Clone)]
+    struct TestPoint {
+        id: Bytes,
+        vec: [f32; 2],
+    }
+
+    impl PartitionItem for TestPoint {
+        fn sample_key(&self) -> Bytes {
+            self.id.clone()
+        }
+
+        fn vec(&self) -> &[f32] {
+            &self.vec
+        }
+
+        fn cmp_tie(&self, other: &Self) -> Ordering {
+            self.id.cmp(&other.id)
+        }
+    }
 
     #[test]
-    fn boundaries_preserve_legal_counts_and_bound_degenerate_groups() {
-        for min in [1_u64, 3, 64] {
-            for k in 2..=8 {
-                let n = k * min * 2 + 1;
-                let max = n - n.div_ceil(4);
-                let mut cases = vec![vec![n / k; k as usize]];
-                cases[0][0] += n % k;
-                for center in 0..k as usize {
-                    let mut counts = vec![0; k as usize];
-                    counts[center] = n;
-                    cases.push(counts);
-                }
-                for first in 0..=n {
-                    let mut counts = vec![0; k as usize];
-                    counts[0] = first;
-                    counts[k as usize - 1] = n - first;
-                    cases.push(counts);
-                }
-                for counts in cases {
-                    let sizes = group_sizes(&counts, min);
-                    assert_eq!(sizes.iter().sum::<u64>(), n);
-                    assert!(sizes.iter().all(|&size| size >= min && size <= max));
-                    if counts.iter().all(|&count| count >= min && count <= max) {
-                        assert_eq!(sizes, counts);
-                    }
-                }
+    fn margin_rebalance_migrates_boundary_points_preserves_bounds_and_is_permutation_invariant() {
+        let kernel = VectorKernel::new(2, crate::api::Metric::L2, [1; 32]).unwrap();
+        let centers = vec![Box::from([0.0_f32, 0.0]), Box::from([10.0_f32, 0.0])];
+
+        // 8 points all nearest to center 0 (`max = 8 - ceil(8/4) = 6`, `min = 2`):
+        // points with HIGH Record IDs sit right at center 0 (`x = 0.0`), while points with
+        // LOW Record IDs sit closest to the boundary with center 1 (`x = 4.8`, `x = 4.5`).
+        // Margin clamping must migrate the two boundary points (not the high-ID interior points!).
+        let base_points = vec![
+            TestPoint {
+                id: Bytes::from_static(b"a_boundary_1"),
+                vec: [4.8, 0.0],
+            },
+            TestPoint {
+                id: Bytes::from_static(b"b_boundary_2"),
+                vec: [4.5, 0.0],
+            },
+            TestPoint {
+                id: Bytes::from_static(b"c_mid"),
+                vec: [2.0, 0.0],
+            },
+            TestPoint {
+                id: Bytes::from_static(b"d_mid"),
+                vec: [1.5, 0.0],
+            },
+            TestPoint {
+                id: Bytes::from_static(b"w_core"),
+                vec: [0.2, 0.0],
+            },
+            TestPoint {
+                id: Bytes::from_static(b"x_core"),
+                vec: [0.1, 0.0],
+            },
+            TestPoint {
+                id: Bytes::from_static(b"y_core"),
+                vec: [0.05, 0.0],
+            },
+            TestPoint {
+                id: Bytes::from_static(b"z_core"),
+                vec: [0.0, 0.0],
+            },
+        ];
+
+        let run = |pts: Vec<TestPoint>| {
+            let mut items: Vec<(usize, TestPoint)> = pts.into_iter().map(|p| (0, p)).collect();
+            let mut counts = vec![items.len(), 0];
+            rebalance_by_margin(&kernel, &centers, &mut items, &mut counts, 2);
+            assert_eq!(counts, vec![6, 2]);
+            let mut moved: Vec<Bytes> = items
+                .into_iter()
+                .filter(|(label, _)| *label == 1)
+                .map(|(_, p)| p.id)
+                .collect();
+            moved.sort();
+            moved
+        };
+
+        let moved_fwd = run(base_points.clone());
+        assert_eq!(
+            moved_fwd,
+            vec![
+                Bytes::from_static(b"a_boundary_1"),
+                Bytes::from_static(b"b_boundary_2")
+            ]
+        );
+        // Reversing input order must select the exact same boundary points.
+        let mut reversed = base_points;
+        reversed.reverse();
+        assert_eq!(run(reversed), moved_fwd);
+
+        // Multi-cluster legal and degenerate bounds check across k = 2..=6.
+        for k in 2..=6_usize {
+            let min = 2_usize;
+            let n = k * min * 2 + 1;
+            let max = n - n.div_ceil(4);
+            let k_centers: Vec<Box<[f32]>> =
+                (0..k).map(|c| Box::from([(c * 10) as f32, 0.0])).collect();
+            let mut items: Vec<(usize, TestPoint)> = (0..n)
+                .map(|i| {
+                    (
+                        0,
+                        TestPoint {
+                            id: Bytes::copy_from_slice(&(i as u32).to_be_bytes()),
+                            vec: [((i % 5) as f32) * 0.5, (i as f32) * 0.01],
+                        },
+                    )
+                })
+                .collect();
+            let mut counts = vec![0; k];
+            counts[0] = n;
+            rebalance_by_margin(&kernel, &k_centers, &mut items, &mut counts, min);
+            assert_eq!(counts.iter().sum::<usize>(), n);
+            assert!(counts.iter().all(|&c| c >= min && c <= max));
+        }
+    }
+
+    #[test]
+    fn parallel_partition_and_work_stealing_preserve_exact_determinism() {
+        let config = IndexConfig::new(8, crate::api::Metric::L2)
+            .unwrap()
+            .with_fields(vec![
+                FieldSchema::new("tag", DataType::String).unwrap(),
+                FieldSchema::new("score", DataType::I64).unwrap(),
+            ])
+            .unwrap()
+            .with_leaf_partition_entries(8, 24)
+            .unwrap();
+        let manifest = IndexManifest::new(
+            crate::storage::values::IndexLifecycle::Building,
+            crate::api::LogicalIndexId::new(1).unwrap(),
+            config.clone(),
+            [13; 32],
+            vec![None, None],
+        )
+        .unwrap();
+        let kernel = kernel_for(&manifest).unwrap();
+        let tk = TreeKey::encode(&[], &[]).unwrap();
+
+        let n = 1_400_usize;
+        assert!(n >= PARALLEL_PARTITION_MIN_ITEMS);
+        let mut rows = ShardRows::new(8);
+        for i in 0..n {
+            let id = Bytes::copy_from_slice(&(i as u32).to_be_bytes());
+            let fields = vec![
+                Value::string(format!("t{}", i % 7)).unwrap(),
+                Value::I64(i as i64),
+            ];
+            let packed = Bytes::from(source::encode_row_meta(&config, &id, &fields).unwrap());
+            let raw: Vec<f32> = (0..8)
+                .map(|d| ((i * 17 + d * 31) % 97) as f32 / 10.0)
+                .collect();
+            let rot = kernel.preprocess(&raw).unwrap();
+            rows.push_packed(tk.clone(), id, packed, &rot);
+        }
+
+        let seq = build_shard_leaves_with_parallelism(&manifest, 256, rows.clone(), 1, &|| Ok(()))
+            .unwrap();
+        for p in [2, 4, 8] {
+            let par =
+                build_shard_leaves_with_parallelism(&manifest, 256, rows.clone(), p, &|| Ok(()))
+                    .unwrap();
+            assert_eq!(seq.leaves.len(), par.leaves.len());
+            for (a, b) in seq.leaves.iter().zip(&par.leaves) {
+                assert_eq!(a.members, b.members);
+                assert_eq!(a.centroid, b.centroid);
             }
         }
-        let n = u64::MAX;
-        let sizes = group_sizes(&[n, 0], 1);
-        assert_eq!(sizes, [n - n.div_ceil(4), n.div_ceil(4)]);
+
+        // Verify packed fields survive `apply_moves_to_shard`, scratch codec round-trip, and
+        // `encode_leaf_shard` without post-sort (exercising `debug_assert!` strict key order).
+        let mut moved_shard = seq;
+        let mut moved_out = BTreeMap::new();
+        let move_row = moved_shard.leaves[0].members[0];
+        moved_out.insert(move_row, (0_u32, 1_u32));
+        apply_moves_to_shard(&kernel, 0, &mut moved_shard, &moved_out, Vec::new()).unwrap();
+
+        let plan = ShardPlan {
+            id_bounds: Vec::new(),
+            heavy_trees: Vec::new(),
+            light_shard_start: 0,
+            light_shard_count: 1,
+            total_shards: 1,
+            target_shard_rows: 2048,
+            max_halo_leaves: 64,
+        };
+        let (centers_raw, rest) =
+            encode_shard_state(&manifest, &plan, &moved_shard, false).unwrap();
+        let (shard_raw, _) = rest.unwrap();
+        let reloaded = decode_shard_state(&centers_raw, Some(&shard_raw), &manifest).unwrap();
+        let (assigned, _, _) = assign_leaf_partition_keys(&[reloaded.leaves.as_slice()], |l| {
+            l.iter().map(|leaf| &leaf.tree_key)
+        })
+        .unwrap();
+        let limits = HardLimits {
+            max_key_bytes: 10_000,
+            max_value_bytes: 100_000,
+        };
+        let encoded =
+            encode_leaf_shard(&manifest, &reloaded, &assigned[0], limits, &|| Ok(())).unwrap();
+        assert_eq!(encoded.records as usize, n);
+        assert!(encoded.kvs.windows(2).all(|w| w[0].0 < w[1].0));
+
+        // Corrupt packed `row.fields` and verify `encode_leaf_shard` fails closed.
+        let mut corrupt_shard = reloaded;
+        corrupt_shard.rows.rows[0].fields = Bytes::from_static(b"\x04bad");
+        assert_eq!(
+            encode_leaf_shard(&manifest, &corrupt_shard, &assigned[0], limits, &|| Ok(()))
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::Corruption
+        );
+
+        // Verify `parallel_chunks` dynamic work-stealing preserves exact order and errors.
+        let items: Vec<usize> = (0..100).collect();
+        let chunks = parallel_chunks(&items, 4, |base, chunk| {
+            let mapped: Vec<usize> = chunk
+                .iter()
+                .enumerate()
+                .map(|(off, &v)| {
+                    assert_eq!(v, base + off);
+                    v * 2
+                })
+                .collect();
+            Ok(mapped)
+        })
+        .unwrap();
+        let flattened: Vec<usize> = chunks.into_iter().flatten().collect();
+        let expected: Vec<usize> = (0..100).map(|v| v * 2).collect();
+        assert_eq!(flattened, expected);
+
+        let err = parallel_chunks(&items, 4, |_, chunk| {
+            if chunk.contains(&37) {
+                Err(Error::new(ErrorKind::Cancelled))
+            } else {
+                Ok(chunk.len())
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Cancelled);
     }
 
     #[test]
