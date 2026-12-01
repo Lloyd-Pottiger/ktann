@@ -116,34 +116,26 @@ impl LtHash {
 
     fn hash_fast(domain: u8, parts: &[&[u8]]) -> Self {
         let total_len = 1 + parts.iter().map(|p| 4 + p.len()).sum::<usize>();
-        if total_len <= FAST_STACK_BYTES {
-            let mut stack = [0_u8; FAST_STACK_BYTES];
-            Self::encode_fast_input(&mut stack[..total_len], domain, parts);
-            Self::lanes_from_fast(&stack[..total_len])
+        let mut stack = [0_u8; FAST_STACK_BYTES];
+        let mut heap = Vec::new();
+        let buf: &mut [u8] = if total_len <= FAST_STACK_BYTES {
+            &mut stack[..total_len]
         } else {
-            let mut heap = vec![0_u8; total_len];
-            Self::encode_fast_input(&mut heap, domain, parts);
-            Self::lanes_from_fast(&heap)
-        }
-    }
-
-    fn encode_fast_input(dst: &mut [u8], domain: u8, parts: &[&[u8]]) {
-        dst[0] = domain;
+            heap.resize(total_len, 0);
+            &mut heap
+        };
+        buf[0] = domain;
         let mut pos = 1;
         for part in parts {
-            let len_bytes = (part.len() as u32).to_be_bytes();
-            dst[pos..pos + 4].copy_from_slice(&len_bytes);
+            buf[pos..pos + 4].copy_from_slice(&(part.len() as u32).to_be_bytes());
             pos += 4;
-            dst[pos..pos + part.len()].copy_from_slice(part);
+            buf[pos..pos + part.len()].copy_from_slice(part);
             pos += part.len();
         }
-        debug_assert_eq!(pos, dst.len());
-    }
-
-    fn lanes_from_fast(input: &[u8]) -> Self {
+        debug_assert_eq!(pos, buf.len());
         let mut lanes = [0_u64; 8];
         for (i, &seed) in FAST_SEEDS.iter().enumerate() {
-            let h = xxh3_128_with_seed(input, seed);
+            let h = xxh3_128_with_seed(buf, seed);
             lanes[i * 2] = h as u64;
             lanes[i * 2 + 1] = (h >> 64) as u64;
         }
@@ -156,40 +148,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn multiset_addition_is_order_independent_and_sensitive_to_edits() {
+    fn digests_are_commutative_domain_separated_and_sensitive_to_edits() {
         let sum = |items: &[LtHash]| {
-            let mut acc = LtHash::ZERO;
-            for &it in items {
+            items.iter().fold(LtHash::ZERO, |mut acc, &it| {
                 acc.add_assign(it);
-            }
-            acc
+                acc
+            })
         };
-        let a = LtHash::from_kv(b"k1", b"v1");
-        let b = LtHash::from_kv(b"k2", b"v2");
-        let c = LtHash::from_kv(b"k3", b"v3");
+        let (a, b, c) = (
+            LtHash::from_kv(b"k1", b"v1"),
+            LtHash::from_kv(b"k2", b"v2"),
+            LtHash::from_kv(b"k3", b"v3"),
+        );
         assert_eq!(sum(&[a, b, c]), sum(&[c, a, b]));
         assert_ne!(sum(&[a, b]), sum(&[a, LtHash::from_kv(b"k2", b"v2-mut")]));
-        let ab = sum(&[a, b]);
-        assert_eq!(LtHash::decode(&ab.encode()), ab);
-    }
+        assert_eq!(LtHash::decode(&sum(&[a, b]).encode()), sum(&[a, b]));
 
-    #[test]
-    fn fast_internal_digests_are_commutative_domain_separated_and_handle_large_inputs() {
-        let pk1 = PartitionKey::new(1).unwrap();
-        let pk2 = PartitionKey::new(2).unwrap();
-
+        let (pk1, pk2) = (PartitionKey::new(1).unwrap(), PartitionKey::new(2).unwrap());
         let m1 = LtHash::from_membership(b"tk", pk1, b"id1", b"fields-a");
         let m2 = LtHash::from_membership(b"tk", pk2, b"id2", b"fields-b");
-        let mut s1 = LtHash::ZERO;
-        s1.add_assign(m1);
-        s1.add_assign(m2);
-        let mut s2 = LtHash::ZERO;
-        s2.add_assign(m2);
-        s2.add_assign(m1);
-        assert_eq!(s1, s2);
-        assert_eq!(LtHash::decode(&s1.encode()), s1);
-
-        // Sensitive to every component (tree key, partition key, id, fields).
+        assert_eq!(sum(&[m1, m2]), sum(&[m2, m1]));
         assert_ne!(
             m1,
             LtHash::from_membership(b"tk2", pk1, b"id1", b"fields-a")
@@ -198,15 +176,13 @@ mod tests {
         assert_ne!(m1, LtHash::from_membership(b"tk", pk1, b"id2", b"fields-a"));
         assert_ne!(m1, LtHash::from_membership(b"tk", pk1, b"id1", b"fields-x"));
 
-        // Edge digests cover both stack (small) and heap (> FAST_STACK_BYTES) paths.
-        let small_edge = LtHash::from_edge(b"tk", pk1, b"centroid");
-        let large_centroid = vec![0x42_u8; FAST_STACK_BYTES + 256];
-        let mut large_centroid_mut = large_centroid.clone();
-        large_centroid_mut[FAST_STACK_BYTES + 100] ^= 1;
-        let large_edge = LtHash::from_edge(b"tk", pk1, &large_centroid);
-        let large_edge_mut = LtHash::from_edge(b"tk", pk1, &large_centroid_mut);
-        assert_ne!(large_edge, large_edge_mut);
-        assert_ne!(small_edge, LtHash::from_edge(b"tk", pk2, b"centroid"));
+        let large = vec![0x42_u8; FAST_STACK_BYTES + 256];
+        let mut large_mut = large.clone();
+        large_mut[FAST_STACK_BYTES + 100] ^= 1;
+        assert_ne!(
+            LtHash::from_edge(b"tk", pk1, &large),
+            LtHash::from_edge(b"tk", pk1, &large_mut)
+        );
         assert_ne!(
             LtHash::from_membership(b"tk", pk1, b"", b""),
             LtHash::from_edge(b"tk", pk1, b"")

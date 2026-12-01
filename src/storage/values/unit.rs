@@ -21,34 +21,34 @@ const STATE_COMPLETE: u8 = 1;
 // Avoid heap allocation per decoded BuildUnit; wire encoding omits digests on Leased.
 #[allow(clippy::large_enum_variant)]
 pub enum BuildUnit {
-    /// Unit currently leased by an active worker; absent digests keep lease rows compact.
+    /// Unit currently leased by an active worker; omits digests on the wire.
     Leased {
-        /// Build attempt epoch bound to this lease.
+        /// Build attempt epoch.
         epoch: u64,
-        /// Non-zero worker owner token holding the lease.
+        /// Non-zero worker owner token.
         owner: [u8; 32],
         /// Lease expiration timestamp in Unix milliseconds.
         expires_ms: u64,
     },
-    /// Completed unit carrying immutable item counts and homomorphic multiset digests.
+    /// Completed unit carrying immutable item counts and 512-bit homomorphic multiset digests.
     Complete {
-        /// Build attempt epoch bound to this completed unit.
+        /// Build attempt epoch.
         epoch: u64,
         /// Worker owner token that completed the unit.
         owner: [u8; 32],
         /// Last lease expiration timestamp in Unix milliseconds (or zero if unleased).
         expires_ms: u64,
-        /// Primary item count (records or trees) accounted for by this unit.
+        /// Primary item count (records or trees).
         records: u64,
-        /// Number of serving key-value pairs emitted or validated by this unit.
+        /// Serving key-value entry count.
         kv_count: u64,
-        /// Auxiliary count (e.g. internal partitions or refinement proposals).
+        /// Auxiliary count (internal partitions or refinement proposals).
         aux_count: u64,
-        /// 512-bit homomorphic multiset digest of emitted or validated serving KVs.
+        /// 512-bit homomorphic digest of emitted or validated serving KVs.
         kv_lthash: LtHash,
-        /// Auxiliary 512-bit homomorphic digest (e.g. membership or edge definitions).
+        /// Auxiliary 512-bit homomorphic digest.
         aux_lthash: LtHash,
-        /// Secondary auxiliary 512-bit homomorphic digest (e.g. parent-child edges).
+        /// Secondary auxiliary 512-bit homomorphic digest.
         aux2_lthash: LtHash,
     },
 }
@@ -60,12 +60,6 @@ impl BuildUnit {
         match *self {
             Self::Leased { epoch, .. } | Self::Complete { epoch, .. } => epoch,
         }
-    }
-
-    /// Returns whether this unit has completed.
-    #[must_use]
-    pub(crate) const fn is_complete(&self) -> bool {
-        matches!(self, Self::Complete { .. })
     }
 
     /// Returns whether this unit currently holds an unexpired lease at `now_ms`.
@@ -128,39 +122,39 @@ impl fmt::Debug for BuildUnit {
 
 pub(super) fn encode(e: &mut Encoder, u: &BuildUnit) -> Result<()> {
     u.validate()?;
-    match u {
+    let (tag, epoch, owner, expires_ms) = match u {
         BuildUnit::Leased {
             epoch,
             owner,
             expires_ms,
-        } => {
-            e.u8(STATE_LEASED);
-            e.u64(*epoch);
-            e.bytes(owner);
-            e.u64(*expires_ms);
-        }
+        } => (STATE_LEASED, *epoch, owner, *expires_ms),
         BuildUnit::Complete {
             epoch,
             owner,
             expires_ms,
-            records,
-            kv_count,
-            aux_count,
-            kv_lthash,
-            aux_lthash,
-            aux2_lthash,
-        } => {
-            e.u8(STATE_COMPLETE);
-            e.u64(*epoch);
-            e.bytes(owner);
-            e.u64(*expires_ms);
-            e.u64(*records);
-            e.u64(*kv_count);
-            e.u64(*aux_count);
-            e.bytes(&kv_lthash.encode());
-            e.bytes(&aux_lthash.encode());
-            e.bytes(&aux2_lthash.encode());
-        }
+            ..
+        } => (STATE_COMPLETE, *epoch, owner, *expires_ms),
+    };
+    e.u8(tag);
+    e.u64(epoch);
+    e.bytes(owner);
+    e.u64(expires_ms);
+    if let BuildUnit::Complete {
+        records,
+        kv_count,
+        aux_count,
+        kv_lthash,
+        aux_lthash,
+        aux2_lthash,
+        ..
+    } = u
+    {
+        e.u64(*records);
+        e.u64(*kv_count);
+        e.u64(*aux_count);
+        e.bytes(&kv_lthash.encode());
+        e.bytes(&aux_lthash.encode());
+        e.bytes(&aux2_lthash.encode());
     }
     Ok(())
 }

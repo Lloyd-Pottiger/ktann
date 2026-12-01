@@ -26,10 +26,7 @@ pub struct BulkBuildOptions {
 
 impl Default for BulkBuildOptions {
     fn default() -> Self {
-        Self {
-            sample_items: 1_024,
-            refinement_rounds: None,
-        }
+        Self::new()
     }
 }
 
@@ -312,90 +309,64 @@ impl BulkWorkerOptions {
 
     /// Sets per-worker CPU and backend-write concurrency (`1..=256`).
     pub fn with_parallelism(mut self, parallelism: usize) -> Result<Self> {
-        if parallelism == 0 || parallelism > 256 {
-            return Err(Error::invalid_argument());
-        }
         self.parallelism = parallelism;
+        self.validate_bounds()?;
         Ok(self)
     }
 
     /// Sets maximum concurrent worker processes collaborating on one build (`1..=256`).
-    /// Values greater than `1` also require [`with_workspace`](Self::with_workspace).
     pub fn with_distributed_workers(mut self, distributed_workers: usize) -> Result<Self> {
-        if distributed_workers == 0 || distributed_workers > 256 {
-            return Err(Error::invalid_argument());
-        }
         self.distributed_workers = distributed_workers;
+        self.validate_bounds()?;
         Ok(self)
     }
 
-    /// Sets the renewable lease duration for individual collaborative `BuildUnit`s (`>= 10ms`).
+    /// Sets the renewable lease duration for collaborative `BuildUnit`s (`>= 10ms`).
     pub fn with_unit_lease(mut self, unit_lease: Duration) -> Result<Self> {
-        if unit_lease < Duration::from_millis(10) || unit_lease > Duration::from_secs(86_400 * 365)
-        {
-            return Err(Error::invalid_argument());
-        }
         self.unit_lease = unit_lease;
+        self.validate_bounds()?;
         Ok(self)
     }
 
     /// Sets the per-worker memory budget in bytes for sharded construction and refinement.
     pub fn with_memory_bytes(mut self, memory_bytes: usize) -> Result<Self> {
-        if memory_bytes == 0 {
-            return Err(Error::invalid_argument());
-        }
         self.memory_bytes = memory_bytes;
+        self.validate_bounds()?;
         Ok(self)
     }
 
     /// Sets the worker-wide concurrent working memory ceiling in bytes for local HNSW builds.
     pub fn with_graph_memory_bytes(mut self, graph_memory_bytes: usize) -> Result<Self> {
-        if graph_memory_bytes == 0 {
-            return Err(Error::invalid_argument());
-        }
         self.graph_memory_bytes = graph_memory_bytes;
+        self.validate_bounds()?;
         Ok(self)
     }
 
     /// Sets the workspace scratch-file ceiling in bytes.
     pub fn with_scratch_bytes(mut self, scratch_bytes: u64) -> Result<Self> {
-        if scratch_bytes == 0 {
-            return Err(Error::invalid_argument());
-        }
         self.scratch_bytes = scratch_bytes;
+        self.validate_bounds()?;
         Ok(self)
     }
 
-    /// Sets per-transaction mutation count (`>= 2`) and byte (`> 0`) limits for bulk writes
-    /// and validation scans. Adapter admission may impose smaller limits.
+    /// Sets per-transaction mutation count (`>= 2`) and byte (`> 0`) limits for bulk writes.
     pub fn with_txn_limits(mut self, max_mutations: usize, max_bytes: usize) -> Result<Self> {
-        if max_mutations < 2 || max_bytes == 0 {
-            return Err(Error::invalid_argument());
-        }
         self.max_txn_mutations = max_mutations;
         self.max_txn_bytes = max_bytes;
+        self.validate_bounds()?;
         Ok(self)
     }
 
-    /// Enables pre-activation full-backend frozen validation (`STAGE_VALIDATE`)
-    /// before transitioning `Loaded` to `Active` (defaults to `false`).
+    /// Enables pre-activation full-backend frozen validation before transitioning to `Active`.
     #[must_use]
     pub const fn with_validate_before_activate(mut self, validate_before_activate: bool) -> Self {
         self.validate_before_activate = validate_before_activate;
         self
     }
 
-    /// Validates all worker bounds and workspace requirements.
-    pub fn validate(&self) -> Result<()> {
-        if let Some(ws) = &self.workspace {
-            validate_workspace_path(ws)?;
-        } else if self.distributed_workers > 1 {
-            return Err(Error::invalid_argument());
-        }
-        if self.parallelism == 0
-            || self.parallelism > 256
-            || self.distributed_workers == 0
-            || self.distributed_workers > 256
+    fn validate_bounds(&self) -> Result<()> {
+        if !(1..=256).contains(&self.parallelism)
+            || !(1..=256).contains(&self.distributed_workers)
             || self.unit_lease < Duration::from_millis(10)
             || self.unit_lease > Duration::from_secs(86_400 * 365)
             || self.memory_bytes == 0
@@ -407,6 +378,16 @@ impl BulkWorkerOptions {
             return Err(Error::invalid_argument());
         }
         Ok(())
+    }
+
+    /// Validates all worker bounds and workspace requirements.
+    pub fn validate(&self) -> Result<()> {
+        if let Some(ws) = &self.workspace {
+            validate_workspace_path(ws)?;
+        } else if self.distributed_workers > 1 {
+            return Err(Error::invalid_argument());
+        }
+        self.validate_bounds()
     }
 
     /// Returns the optional workspace root directory.
@@ -544,6 +525,27 @@ impl<B: Backend> BulkBuildJob<B> {
         &self.descriptor
     }
 
+    fn retry_policy(&self) -> lifecycle::RetryPolicy {
+        lifecycle::RetryPolicy::from_config(self.runtime.inner.config())
+    }
+
+    async fn run_op<T, F, Fut>(
+        &self,
+        op: Operation,
+        options: OperationOptions,
+        work: F,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(crate::runtime::OperationContext<B>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<T>> + Send + 'static,
+    {
+        self.runtime
+            .inner
+            .run_foreground(op, Some(self.logical_index_id()), options, work)
+            .await
+    }
+
     /// Reads the original Logical Index's current lifecycle.
     pub async fn status(&self) -> Result<BulkBuildStatus> {
         self.status_with_control(OperationOptions::default()).await
@@ -551,19 +553,11 @@ impl<B: Backend> BulkBuildJob<B> {
 
     /// Reads status with explicit cancellation and deadline control.
     pub async fn status_with_control(&self, options: OperationOptions) -> Result<BulkBuildStatus> {
-        let manifest = self.manifest.clone();
-        let descriptor = self.descriptor.clone();
-        self.runtime
-            .inner
-            .run_foreground(
-                Operation::BulkBuildStatus,
-                Some(self.logical_index_id()),
-                options,
-                move |mut context| async move {
-                    lifecycle::build_status(&mut context, manifest, descriptor).await
-                },
-            )
-            .await
+        let (manifest, descriptor) = (self.manifest.clone(), self.descriptor.clone());
+        self.run_op(Operation::BulkBuildStatus, options, move |mut ctx| async move {
+            lifecycle::build_status(&mut ctx, manifest, descriptor).await
+        })
+        .await
     }
 
     /// Completes sharded construction, loading, validation, and atomic publication.
@@ -593,30 +587,27 @@ impl<B: Backend> BulkBuildJob<B> {
         control: OperationOptions,
     ) -> Result<(super::Index<B>, BulkBuildReport)> {
         let (control, _drop_guard) = crate::runtime::compute::drop_guarded_options(&control);
-        let manifest = self.manifest.clone();
-        let descriptor = self.descriptor.clone();
-        let retry = lifecycle::RetryPolicy::from_config(self.runtime.inner.config());
+        let (manifest, descriptor, retry) = (
+            self.manifest.clone(),
+            self.descriptor.clone(),
+            self.retry_policy(),
+        );
         let (active, report) = self
-            .runtime
-            .inner
-            .run_foreground(
+            .run_op(
                 Operation::RunBulkBuild,
-                Some(self.logical_index_id()),
                 control,
-                move |mut context| async move {
+                move |mut ctx| async move {
                     crate::runtime::bulk_worker::complete(
-                        &mut context,
-                        manifest,
-                        descriptor,
-                        options,
-                        retry,
+                        &mut ctx, manifest, descriptor, options, retry,
                     )
                     .await
                 },
             )
             .await?;
-        let index = super::Index::new(Arc::clone(&self.runtime), self.name.clone(), active)?;
-        Ok((index, report))
+        Ok((
+            super::Index::new(Arc::clone(&self.runtime), self.name.clone(), active)?,
+            report,
+        ))
     }
 
     /// Executes sharded construction and backend emission, leaving the index hidden in `Loaded`.
@@ -635,28 +626,21 @@ impl<B: Backend> BulkBuildJob<B> {
         control: OperationOptions,
     ) -> Result<()> {
         let (control, _drop_guard) = crate::runtime::compute::drop_guarded_options(&control);
-        let manifest = self.manifest.clone();
-        let descriptor = self.descriptor.clone();
-        let retry = lifecycle::RetryPolicy::from_config(self.runtime.inner.config());
-        self.runtime
-            .inner
-            .run_foreground(
-                Operation::RunBulkBuild,
-                Some(self.logical_index_id()),
-                control,
-                move |mut context| async move {
-                    crate::runtime::bulk_worker::run(
-                        &mut context,
-                        manifest,
-                        descriptor,
-                        options,
-                        retry,
-                    )
+        let (manifest, descriptor, retry) = (
+            self.manifest.clone(),
+            self.descriptor.clone(),
+            self.retry_policy(),
+        );
+        self.run_op(
+            Operation::RunBulkBuild,
+            control,
+            move |mut ctx| async move {
+                crate::runtime::bulk_worker::run(&mut ctx, manifest, descriptor, options, retry)
                     .await
-                },
-            )
-            .await
-            .map(|_| ())
+            },
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Requires completed loading, runs parallel slice validation, and atomically publishes.
@@ -670,24 +654,19 @@ impl<B: Backend> BulkBuildJob<B> {
     #[cfg(any(test, feature = "test-support"))]
     pub async fn publish_with_control(&self, control: OperationOptions) -> Result<super::Index<B>> {
         let (control, _drop_guard) = crate::runtime::compute::drop_guarded_options(&control);
-        let manifest = self.manifest.clone();
-        let descriptor = self.descriptor.clone();
-        let retry = lifecycle::RetryPolicy::from_config(self.runtime.inner.config());
+        let (manifest, descriptor, retry) = (
+            self.manifest.clone(),
+            self.descriptor.clone(),
+            self.retry_policy(),
+        );
         let cleanup_control = control.clone();
         let active = self
-            .runtime
-            .inner
-            .run_foreground(
+            .run_op(
                 Operation::PublishBulkBuild,
-                Some(self.logical_index_id()),
                 control,
-                move |mut context| async move {
+                move |mut ctx| async move {
                     crate::runtime::bulk_publish::publish(
-                        &mut context,
-                        manifest,
-                        descriptor,
-                        None,
-                        retry,
+                        &mut ctx, manifest, descriptor, None, retry,
                     )
                     .await
                 },
@@ -709,24 +688,15 @@ impl<B: Backend> BulkBuildJob<B> {
 
     /// Reclaims owned scratch files with explicit cancellation and deadline control.
     pub async fn cleanup_with_control(&self, options: OperationOptions) -> Result<()> {
-        let index = self.manifest.clone();
-        let retry = lifecycle::RetryPolicy::from_config(self.runtime.inner.config());
-        self.runtime
-            .inner
-            .run_foreground(
-                Operation::CleanupBulkBuild,
-                Some(self.logical_index_id()),
-                options,
-                move |mut context| async move {
-                    crate::runtime::bulk_worker::cleanup(
-                        &mut context,
-                        index.logical_index_id(),
-                        retry,
-                    )
-                    .await
-                },
-            )
-            .await
+        let (id, retry) = (self.logical_index_id(), self.retry_policy());
+        self.run_op(
+            Operation::CleanupBulkBuild,
+            options,
+            move |mut ctx| async move {
+                crate::runtime::bulk_worker::cleanup(&mut ctx, id, retry).await
+            },
+        )
+        .await
     }
 
     /// Removes an unpublished reservation and its backend data idempotently.
@@ -739,24 +709,23 @@ impl<B: Backend> BulkBuildJob<B> {
 
     /// Aborts with explicit cancellation and deadline control.
     pub async fn abort_with_control(&self, options: OperationOptions) -> Result<()> {
-        let name = self.name.clone();
-        let id = self.logical_index_id();
-        let retry = lifecycle::RetryPolicy::from_config(self.runtime.inner.config());
-        self.runtime
-            .inner
-            .run_foreground(
-                Operation::AbortBulkBuild,
-                Some(id),
-                options,
-                move |mut context| async move {
-                    lifecycle::drop_index_bound(&mut context, name, retry, Some(id)).await?;
-                    match crate::runtime::bulk_worker::cleanup(&mut context, id, retry).await {
-                        Err(e) if e.kind() == ErrorKind::BulkBuildBusy => Ok(()),
-                        result => result,
-                    }
-                },
-            )
-            .await
+        let (name, id, retry) = (
+            self.name.clone(),
+            self.logical_index_id(),
+            self.retry_policy(),
+        );
+        self.run_op(
+            Operation::AbortBulkBuild,
+            options,
+            move |mut ctx| async move {
+                lifecycle::drop_index_bound(&mut ctx, name, retry, Some(id)).await?;
+                match crate::runtime::bulk_worker::cleanup(&mut ctx, id, retry).await {
+                    Err(e) if e.kind() == ErrorKind::BulkBuildBusy => Ok(()),
+                    result => result,
+                }
+            },
+        )
+        .await
     }
 }
 

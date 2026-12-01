@@ -61,30 +61,22 @@ impl ChildEntry {
         self.model.components()
     }
 
-    /// Returns the canonical unframed `PartitionCentroid` payload slice inside a
-    /// `ValueCodec`-encoded `ChildEntry` value body.
+    /// Returns the unframed `PartitionCentroid` payload slice inside a `ValueCodec`-encoded `ChildEntry`.
     pub(crate) fn encoded_centroid_slice(encoded: &[u8]) -> Result<&[u8]> {
-        // Layout matches `encode_child_entry`: `[tag: 1B][child: u64][centroid payload...]`.
-        const PREFIX_LEN: usize = 1 + 8;
-        if encoded.len() < PREFIX_LEN || encoded[0] != ValueKind::ChildEntry.tag() {
-            return Err(corrupt());
-        }
-        Ok(&encoded[PREFIX_LEN..])
+        // Layout: `[tag: 1B][child: u64][centroid payload...]`.
+        encoded
+            .strip_prefix(&[ValueKind::ChildEntry.tag()])
+            .and_then(|rest| rest.get(8..))
+            .ok_or_else(corrupt)
     }
 }
 
 impl PartitionCentroid {
-    /// Returns the canonical unframed `PartitionCentroid` payload slice inside a
-    /// `ValueCodec`-encoded `PartitionCentroid` value body.
-    ///
-    /// The returned bytes match [`ChildEntry::encoded_centroid_slice`] bit-for-bit
-    /// for identical routing models.
+    /// Returns the unframed `PartitionCentroid` payload slice inside a `ValueCodec`-encoded `PartitionCentroid`.
     pub(crate) fn encoded_payload_slice(encoded: &[u8]) -> Result<&[u8]> {
-        // Layout: `[tag: 1B][centroid payload...]`.
-        if encoded.is_empty() || encoded[0] != ValueKind::PartitionCentroid.tag() {
-            return Err(corrupt());
-        }
-        Ok(&encoded[1..])
+        encoded
+            .strip_prefix(&[ValueKind::PartitionCentroid.tag()])
+            .ok_or_else(corrupt)
     }
 }
 
@@ -145,37 +137,31 @@ impl LeafEntry {
         (self.record_id, self.fields, self.rabitq7)
     }
 
-    /// Returns the canonical encoded typed-fields slice inside a `ValueCodec`-encoded
-    /// `LeafEntry` value body, verifying its frame tag, Record ID framing, and RaBitQ7 length.
+    /// Returns the canonical encoded typed-fields slice inside a `ValueCodec`-encoded `LeafEntry`.
     pub(crate) fn encoded_fields_slice(encoded: &[u8], rabitq_len: usize) -> Result<&[u8]> {
-        // Layout matches `encode_leaf_entry`:
-        // `[tag: 1B][id_len: u16][id: id_len][fields...][rabitq_len: u32][rabitq: rabitq_len]`.
-        const TAG_LEN: usize = 1;
-        const ID_LEN_BYTES: usize = 2;
-        const RABITQ_LEN_BYTES: usize = 4;
-        if encoded.len() < TAG_LEN + ID_LEN_BYTES + RABITQ_LEN_BYTES
-            || encoded[0] != ValueKind::LeafEntry.tag()
-        {
+        // Layout: `[tag: 1B][id_len: u16][id][fields...][rabitq_len: u32][rabitq]`.
+        let rest = encoded
+            .strip_prefix(&[ValueKind::LeafEntry.tag()])
+            .ok_or_else(corrupt)?;
+        if rest.len() < 6 {
             return Err(corrupt());
         }
-        let id_len = usize::from(u16::from_be_bytes([encoded[1], encoded[2]]));
-        let fields_start = TAG_LEN + ID_LEN_BYTES + id_len;
-        let rabitq_tail = RABITQ_LEN_BYTES
-            .checked_add(rabitq_len)
+        let id_len = usize::from(u16::from_be_bytes([rest[0], rest[1]]));
+        let fields_start = 2 + id_len;
+        let rabitq_header = rest
+            .len()
+            .checked_sub(4_usize.checked_add(rabitq_len).ok_or_else(corrupt)?)
             .ok_or_else(corrupt)?;
-        let rabitq_header = encoded.len().checked_sub(rabitq_tail).ok_or_else(corrupt)?;
         if fields_start > rabitq_header {
             return Err(corrupt());
         }
-        let encoded_rabitq_len = u32::from_be_bytes(
-            encoded[rabitq_header..rabitq_header + RABITQ_LEN_BYTES]
-                .try_into()
-                .map_err(|_| corrupt())?,
-        ) as usize;
-        if encoded_rabitq_len != rabitq_len {
+        let len_bytes: [u8; 4] = rest[rabitq_header..rabitq_header + 4]
+            .try_into()
+            .map_err(|_| corrupt())?;
+        if u32::from_be_bytes(len_bytes) as usize != rabitq_len {
             return Err(corrupt());
         }
-        Ok(&encoded[fields_start..rabitq_header])
+        Ok(&rest[fields_start..rabitq_header])
     }
 }
 
@@ -252,85 +238,72 @@ pub(super) fn decode_leaf_entry(
 mod tests {
     use super::*;
     use crate::api::{DataType, ErrorKind, FieldSchema, IndexConfig, LogicalIndexId, Metric};
-    use crate::storage::values::{BloomParameters, IndexLifecycle, PersistentValue, ValueCodec};
+    use crate::storage::values::{IndexLifecycle, PersistentValue, ValueCodec};
 
     #[test]
     fn encoded_slice_accessors_match_value_codec_and_fail_closed() {
-        let field_schemas = vec![
+        let schemas = vec![
             FieldSchema::new("tag", DataType::I64).unwrap(),
             FieldSchema::new("label", DataType::String).unwrap(),
         ];
-        let bloom_parameters = field_schemas
-            .iter()
-            .map(|field| BloomParameters::derive(field.synopsis()).unwrap())
-            .collect();
-        let config = IndexConfig::new(4, Metric::L2)
-            .unwrap()
-            .with_fields(field_schemas)
-            .unwrap();
         let manifest = IndexManifest::new(
             IndexLifecycle::Active,
             LogicalIndexId::new(1).unwrap(),
-            config,
+            IndexConfig::new(4, Metric::L2)
+                .unwrap()
+                .with_fields(schemas)
+                .unwrap(),
             [3; 32],
-            bloom_parameters,
+            vec![None; 2],
         )
         .unwrap();
         let codec = ValueCodec::for_index(&manifest);
-
         let fields = [Value::I64(42), Value::String("alpha".to_owned())];
         let rabitq = RaBitQ7::quantize(&[1.0, 2.0, 3.0, 4.0]).unwrap();
-        let leaf_entry = LeafEntry::new(Bytes::from_static(b"rec-1"), fields, rabitq.clone());
         let encoded_leaf = codec
-            .encode(&PersistentValue::LeafEntry(leaf_entry))
+            .encode(&PersistentValue::LeafEntry(LeafEntry::new(
+                Bytes::from_static(b"rec-1"),
+                fields.clone(),
+                rabitq.clone(),
+            )))
             .unwrap();
-
-        let mut expected_fields = Encoder::new(ValueKind::LeafEntry);
-        encode_fields(
-            &mut expected_fields,
-            manifest.config().fields(),
-            &[Value::I64(42), Value::String("alpha".to_owned())],
-        )
-        .unwrap();
-        let expected_fields = expected_fields.finish().unwrap();
+        let mut exp = Encoder::new(ValueKind::LeafEntry);
+        encode_fields(&mut exp, manifest.config().fields(), &fields).unwrap();
         assert_eq!(
             LeafEntry::encoded_fields_slice(&encoded_leaf, rabitq.len()).unwrap(),
-            &expected_fields[1..]
+            &exp.finish().unwrap()[1..]
         );
-        assert_eq!(
-            LeafEntry::encoded_fields_slice(&encoded_leaf, rabitq.len() + 1)
-                .unwrap_err()
-                .kind(),
-            ErrorKind::Corruption
-        );
-        assert_eq!(
-            LeafEntry::encoded_fields_slice(&[0x00; 16], 4)
-                .unwrap_err()
-                .kind(),
-            ErrorKind::Corruption
-        );
+        for (raw, rlen) in [(&encoded_leaf[..], rabitq.len() + 1), (&[0; 16][..], 4)] {
+            assert_eq!(
+                LeafEntry::encoded_fields_slice(raw, rlen)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::Corruption
+            );
+        }
 
-        let centroid = PartitionCentroid::with_dispersion(vec![1.0, 2.0, 3.0, 4.0], 0.25).unwrap();
-        let encoded_centroid = codec
-            .encode(&PersistentValue::PartitionCentroid(centroid.clone()))
+        let c = PartitionCentroid::with_dispersion(vec![1.0, 2.0, 3.0, 4.0], 0.25).unwrap();
+        let enc_c = codec
+            .encode(&PersistentValue::PartitionCentroid(c.clone()))
             .unwrap();
-        let child_entry = ChildEntry::from_centroid(PartitionKey::new(7).unwrap(), centroid);
-        let encoded_child = codec
-            .encode(&PersistentValue::ChildEntry(child_entry))
+        let enc_child = codec
+            .encode(&PersistentValue::ChildEntry(ChildEntry::from_centroid(
+                PartitionKey::new(7).unwrap(),
+                c,
+            )))
             .unwrap();
-
         assert_eq!(
-            PartitionCentroid::encoded_payload_slice(&encoded_centroid).unwrap(),
-            ChildEntry::encoded_centroid_slice(&encoded_child).unwrap()
+            PartitionCentroid::encoded_payload_slice(&enc_c).unwrap(),
+            ChildEntry::encoded_centroid_slice(&enc_child).unwrap()
         );
         assert_eq!(
-            PartitionCentroid::encoded_payload_slice(&encoded_child)
+            PartitionCentroid::encoded_payload_slice(&enc_child)
                 .unwrap_err()
                 .kind(),
             ErrorKind::Corruption
         );
         assert_eq!(
-            ChildEntry::encoded_centroid_slice(&encoded_centroid)
+            ChildEntry::encoded_centroid_slice(&enc_c)
                 .unwrap_err()
                 .kind(),
             ErrorKind::Corruption

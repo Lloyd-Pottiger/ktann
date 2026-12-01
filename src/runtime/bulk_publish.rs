@@ -8,18 +8,18 @@ use bytes::Bytes;
 use crate::api::{BulkWorkerOptions, Error, ErrorKind, Result};
 use crate::bulk::LtHash;
 use crate::observe::labels::Operation;
-use crate::storage::backend::{Backend, ReadTxn, ScanLimits};
+use crate::storage::backend::{Backend, ReadTxn, ScanLimits, WriteTxn};
 use crate::storage::keys::{self, LogicalKey};
 use crate::storage::values::{
     BuildDescriptor, BuildPhase, BuildState, BuildUnit, BuildWorkspace, IndexLifecycle,
     IndexManifest, PersistentValue,
 };
-use crate::storage::{LogicalRange, LogicalScanCursor, ReadLogicalTxn};
+use crate::storage::{LogicalRange, LogicalScanCursor, ReadLogicalTxn, WriteLogicalTxn};
 
 use super::bulk_worker::{
     self, BulkContext, StageFence, UnknownCommit,
     bulk_pipeline::{StageEnv, UnitOutput, drive_stage},
-    check_txn_fence, corrupt, effective_budget, open_fenced_read, retry_ctx_write, retry_read,
+    corrupt, effective_budget, open_fenced_read, retry_ctx_write, retry_read,
     validate_split_keys_in_index,
 };
 #[cfg(any(test, feature = "test-support"))]
@@ -85,11 +85,8 @@ async fn publish_inner<B: Backend>(
                 if state.epoch == 0 {
                     return Err(Error::new(ErrorKind::BulkBuildBusy));
                 }
-                let ws = match txn.get(LogicalKey::BuildWorkspace(id)).await? {
-                    Some(PersistentValue::BuildWorkspace(w)) => Some(w),
-                    None => None,
-                    _ => return Err(corrupt()),
-                };
+                let ws =
+                    bulk_worker::expect_workspace(txn.get(LogicalKey::BuildWorkspace(id)).await?)?;
                 Ok((None, Some(state), ws))
             }
         },
@@ -109,19 +106,39 @@ async fn publish_inner<B: Backend>(
         || initial_state.phase == BuildPhase::Validating;
 
     let result = async {
-        if !wants_validation {
-            match activate_direct(bulk, &index, &descriptor, initial_epoch).await? {
-                DirectActivateOutcome::Activated(active) => return Ok(active),
-                DirectActivateOutcome::EnteredValidating(state) => {
-                    validate_all_slices(bulk, &index, options, ws_opt.as_ref(), &state).await?;
-                    return activate(bulk, &index, &descriptor, options, ws_opt.as_ref(), &state)
-                        .await;
-                }
+        let state = if !wants_validation {
+            match activate_index(
+                bulk,
+                &index,
+                &descriptor,
+                options,
+                ws_opt.as_ref(),
+                initial_epoch,
+                None,
+            )
+            .await?
+            {
+                ActivateOutcome::Activated(active) => return Ok(active),
+                ActivateOutcome::EnteredValidating(state) => state,
             }
-        }
-        let state = begin_validation(bulk, &index, &descriptor, initial_epoch).await?;
+        } else {
+            begin_validation(bulk, &index, &descriptor, initial_epoch).await?
+        };
         validate_all_slices(bulk, &index, options, ws_opt.as_ref(), &state).await?;
-        activate(bulk, &index, &descriptor, options, ws_opt.as_ref(), &state).await
+        match activate_index(
+            bulk,
+            &index,
+            &descriptor,
+            options,
+            ws_opt.as_ref(),
+            state.epoch,
+            Some(state.validation_slices()),
+        )
+        .await?
+        {
+            ActivateOutcome::Activated(active) => Ok(active),
+            ActivateOutcome::EnteredValidating(_) => Err(corrupt()),
+        }
     }
     .await;
     if let Err(e) = &result
@@ -132,25 +149,59 @@ async fn publish_inner<B: Backend>(
     result
 }
 
-enum DirectActivateOutcome {
+enum ActivateOutcome {
     Activated(IndexManifest),
     EnteredValidating(BuildState),
 }
 
-/// Atomically transitions a `Loaded` index directly to `Active` when opt-in
-/// pre-activation validation is disabled, deleting `BuildState` and reclaiming
-/// `BuildUnit`s when range-clear is supported. If a concurrent publisher already
-/// froze the build into `Validating`, returns `EnteredValidating` so the caller
-/// completes the frozen validation path cleanly.
-async fn activate_direct<B: Backend>(
+async fn read_publishable_state<T: WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    id: crate::api::LogicalIndexId,
+    descriptor: &BuildDescriptor,
+    expected_epoch: u64,
+) -> Result<BuildState> {
+    let state = match txn.get_for_update(LogicalKey::BuildState(id)).await? {
+        Some(PersistentValue::BuildState(s)) if s.descriptor == *descriptor => s,
+        _ => return Err(corrupt()),
+    };
+    if let Some(kind) = state.failure {
+        return Err(Error::new(kind));
+    }
+    if state.epoch == 0 {
+        return Err(Error::new(ErrorKind::BulkBuildBusy));
+    }
+    if state.epoch != expected_epoch {
+        return Err(Error::new(ErrorKind::BulkBuildSuperseded));
+    }
+    if state.total_records != descriptor.input().items() {
+        return Err(corrupt());
+    }
+    validate_split_keys_in_index(id, &state.validation_split_keys)?;
+    Ok(state)
+}
+
+/// Atomically transitions a `Loaded` (direct) or `Validating` (`validated_slices = Some(n)`)
+/// index to `Active`, deleting `BuildState` and reclaiming `BuildUnit`s where supported.
+/// When `validated_slices` is `None` and a concurrent publisher already froze the build into
+/// `Validating`, returns `EnteredValidating` so the caller finishes frozen validation.
+async fn activate_index<B: Backend>(
     bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
     descriptor: &BuildDescriptor,
-    initial_epoch: u64,
-) -> Result<DirectActivateOutcome> {
+    options: Option<&BulkWorkerOptions>,
+    ws_opt: Option<&BuildWorkspace>,
+    expected_epoch: u64,
+    validated_slices: Option<u32>,
+) -> Result<ActivateOutcome> {
     let active = index.clone().with_lifecycle(IndexLifecycle::Active);
     let active_ref = &active;
     let id = index.logical_index_id();
+    let single_worker = options.map_or_else(
+        || !ws_opt.is_some_and(|w| w.collaborative),
+        |o| o.distributed_workers == 1,
+    );
+    let unit_range = LogicalRange::build_units(id, STAGE_VALIDATE);
+    let unit_range_ref = &unit_range;
     let backend = bulk.backend();
     let capabilities = backend.capabilities();
     let budget = backend.admission_budget();
@@ -162,49 +213,42 @@ async fn activate_direct<B: Backend>(
         Operation::PublishBulkBuild,
         UnknownCommit::Retry,
         |mut txn| async move {
-            let warm = vec![LogicalKey::Manifest(id), LogicalKey::BuildState(id)];
-            txn.warm_for_update(warm).await?;
-
+            txn.warm_for_update(vec![LogicalKey::Manifest(id), LogicalKey::BuildState(id)])
+                .await?;
             let current = bulk_worker::manifest(&mut txn, index).await?;
             match current.lifecycle() {
                 IndexLifecycle::Active => {
                     txn.rollback().await;
-                    return Ok((None, DirectActivateOutcome::Activated(current)));
+                    return Ok((None, ActivateOutcome::Activated(current)));
                 }
                 IndexLifecycle::Dropping => return Err(Error::new(ErrorKind::IndexDropping)),
                 IndexLifecycle::Building => {}
             }
 
-            let cur_state = match txn.get_for_update(LogicalKey::BuildState(id)).await? {
-                Some(PersistentValue::BuildState(s)) if s.descriptor == *descriptor => s,
-                _ => return Err(corrupt()),
-            };
-            if let Some(kind) = cur_state.failure {
-                return Err(Error::new(kind));
-            }
-            if cur_state.epoch == 0 {
-                return Err(Error::new(ErrorKind::BulkBuildBusy));
-            }
-            if cur_state.epoch != initial_epoch {
-                return Err(Error::new(ErrorKind::BulkBuildSuperseded));
-            }
-            if cur_state.total_records != descriptor.input().items() {
-                return Err(corrupt());
-            }
-            validate_split_keys_in_index(id, &cur_state.validation_split_keys)?;
-
-            match cur_state.phase {
-                BuildPhase::Preparing | BuildPhase::Loading => {
-                    return Err(Error::new(ErrorKind::BulkBuildBusy));
+            let cur_state =
+                read_publishable_state(&mut txn, id, descriptor, expected_epoch).await?;
+            if let Some(slices) = validated_slices {
+                if cur_state.phase != BuildPhase::Validating || cur_state.writer_token != [0; 32] {
+                    return Err(Error::new(ErrorKind::BulkBuildSuperseded));
                 }
-                BuildPhase::Validating => {
-                    if cur_state.writer_token != [0; 32] {
-                        return Err(corrupt());
+                if cur_state.validation_slices() != slices {
+                    return Err(corrupt());
+                }
+                verify_validation_units(&mut txn, unit_range_ref, &cur_state, slices).await?;
+            } else {
+                match cur_state.phase {
+                    BuildPhase::Preparing | BuildPhase::Loading => {
+                        return Err(Error::new(ErrorKind::BulkBuildBusy));
                     }
-                    txn.rollback().await;
-                    return Ok((None, DirectActivateOutcome::EnteredValidating(cur_state)));
+                    BuildPhase::Validating => {
+                        if cur_state.writer_token != [0; 32] {
+                            return Err(corrupt());
+                        }
+                        txn.rollback().await;
+                        return Ok((None, ActivateOutcome::EnteredValidating(cur_state)));
+                    }
+                    BuildPhase::Loaded => {}
                 }
-                BuildPhase::Loaded => {}
             }
 
             txn.delete(LogicalKey::BuildState(id)).await?;
@@ -214,19 +258,97 @@ async fn activate_direct<B: Backend>(
             )
             .await?;
             if capabilities.transactional_clear_range {
-                match txn.clear_range(&LogicalRange::build_units_all(id)).await {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == ErrorKind::LimitExceeded => {}
-                    Err(e) => return Err(e),
+                ignore_limit(txn.clear_range(&LogicalRange::build_units_all(id)).await)?;
+            } else if let Some(slices) = validated_slices
+                && single_worker
+            {
+                let mut unit_deletes = txn.mutations();
+                let mut fits = true;
+                for unit in 0..slices {
+                    match unit_deletes.delete(LogicalKey::BuildUnit {
+                        index: id,
+                        stage: STAGE_VALIDATE,
+                        unit,
+                    }) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == ErrorKind::LimitExceeded => {
+                            fits = false;
+                            break;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                if fits {
+                    ignore_limit(txn.apply(unit_deletes).await)?;
                 }
             }
-            Ok((
-                Some(txn),
-                DirectActivateOutcome::Activated(active_ref.clone()),
-            ))
+            Ok((Some(txn), ActivateOutcome::Activated(active_ref.clone())))
         },
     )
     .await
+}
+
+fn ignore_limit(res: Result<()>) -> Result<()> {
+    match res {
+        Err(e) if e.kind() == ErrorKind::LimitExceeded => Ok(()),
+        other => other,
+    }
+}
+
+async fn verify_validation_units<T: WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    unit_range: &LogicalRange,
+    state: &BuildState,
+    slices: u32,
+) -> Result<()> {
+    let mut cursor = None;
+    let mut seen_slices = 0_u32;
+    let mut total_verified = 0_u64;
+    let mut total_lt = LtHash::ZERO;
+    loop {
+        let page = txn
+            .scan(
+                unit_range,
+                cursor.as_ref(),
+                ScanLimits {
+                    item_limit: 260,
+                    byte_limit: 512 * 1024,
+                },
+            )
+            .await?;
+        for item in page.items() {
+            let PersistentValue::BuildUnit(u) = item.value() else {
+                return Err(corrupt());
+            };
+            let BuildUnit::Complete {
+                epoch,
+                kv_count,
+                kv_lthash,
+                ..
+            } = *u
+            else {
+                return Err(Error::new(ErrorKind::BulkBuildBusy));
+            };
+            if epoch != state.epoch {
+                return Err(Error::new(ErrorKind::BulkBuildBusy));
+            }
+            seen_slices += 1;
+            total_verified = total_verified.checked_add(kv_count).ok_or_else(corrupt)?;
+            total_lt.add_assign(kv_lthash);
+        }
+        cursor = page.into_next_cursor();
+        if cursor.is_none() {
+            break;
+        }
+    }
+    if seen_slices != slices {
+        return Err(Error::new(ErrorKind::BulkBuildBusy));
+    }
+    let expected_kv_lthash = state.expected_kv_lthash.ok_or_else(corrupt)?;
+    if total_verified != state.total_entries || total_lt != expected_kv_lthash {
+        return Err(corrupt());
+    }
+    Ok(())
 }
 
 /// Recognizes publication for the handle's immutable identity across transient read aborts.
@@ -289,23 +411,7 @@ async fn begin_validation<B: Backend>(
         UnknownCommit::Retry,
         |mut txn| async move {
             bulk_worker::building_in_flight(&mut txn, index).await?;
-            let state = match txn.get_for_update(LogicalKey::BuildState(id)).await? {
-                Some(PersistentValue::BuildState(s)) if s.descriptor == *descriptor => s,
-                _ => return Err(corrupt()),
-            };
-            if let Some(kind) = state.failure {
-                return Err(Error::new(kind));
-            }
-            if state.epoch == 0 {
-                return Err(Error::new(ErrorKind::BulkBuildBusy));
-            }
-            validate_split_keys_in_index(id, &state.validation_split_keys)?;
-            if state.total_records != descriptor.input().items() {
-                return Err(corrupt());
-            }
-            if state.epoch != initial_epoch {
-                return Err(Error::new(ErrorKind::BulkBuildSuperseded));
-            }
+            let state = read_publishable_state(&mut txn, id, descriptor, initial_epoch).await?;
             match state.phase {
                 BuildPhase::Preparing | BuildPhase::Loading => {
                     return Err(Error::new(ErrorKind::BulkBuildBusy));
@@ -317,11 +423,10 @@ async fn begin_validation<B: Backend>(
                     txn.rollback().await;
                     return Ok((None, state));
                 }
-                BuildPhase::Loaded => {
-                    if state.expected_kv_lthash.is_none() {
-                        return Err(Error::invalid_argument());
-                    }
+                BuildPhase::Loaded if state.expected_kv_lthash.is_none() => {
+                    return Err(Error::invalid_argument());
                 }
+                BuildPhase::Loaded => {}
             }
 
             let next = BuildState {
@@ -353,16 +458,16 @@ fn slice_logical_range(
         return Err(corrupt());
     }
     let start = if idx == 0 {
-        full.start().to_vec()
+        full.start()
     } else {
-        split_keys[idx - 1].to_vec()
+        split_keys[idx - 1].as_ref()
     };
     let end = if idx < split_keys.len() {
-        split_keys[idx].to_vec()
+        split_keys[idx].as_ref()
     } else {
-        full.end().to_vec()
+        full.end()
     };
-    LogicalRange::validation_slice(manifest, start, end)
+    LogicalRange::validation_slice(manifest, start.to_vec(), end.to_vec())
 }
 
 async fn validate_all_slices<B: Backend>(
@@ -373,31 +478,22 @@ async fn validate_all_slices<B: Backend>(
     state: &BuildState,
 ) -> Result<()> {
     let slices = state.validation_slices();
-    let (distributed_workers, parallelism, unit_lease, max_mutations, max_bytes) = match options {
-        Some(opts) => (
-            opts.distributed_workers,
-            opts.parallelism,
-            opts.unit_lease,
-            opts.max_txn_mutations,
-            opts.max_txn_bytes,
-        ),
-        None => {
-            let defaults = BulkWorkerOptions::new();
-            (
-                if ws_opt.is_some_and(|w| w.collaborative) {
-                    2
-                } else {
-                    1
-                },
-                defaults.parallelism.clamp(1, 16),
-                defaults.unit_lease,
-                defaults.max_txn_mutations,
-                defaults.max_txn_bytes,
-            )
-        }
-    };
-    let budget = effective_budget(bulk.backend().admission_budget(), max_mutations, max_bytes)?;
-    let concurrency = parallelism.clamp(1, 16).min(slices as usize);
+    let defaults = BulkWorkerOptions::new();
+    let opts = options.unwrap_or(&defaults);
+    let distributed_workers = options.map_or(
+        if ws_opt.is_some_and(|w| w.collaborative) {
+            2
+        } else {
+            1
+        },
+        |o| o.distributed_workers,
+    );
+    let budget = effective_budget(
+        bulk.backend().admission_budget(),
+        opts.max_txn_mutations,
+        opts.max_txn_bytes,
+    )?;
+    let concurrency = opts.parallelism.clamp(1, 16).min(slices as usize);
     let split_keys = Arc::new(state.validation_split_keys.clone());
 
     let env = StageEnv {
@@ -409,7 +505,7 @@ async fn validate_all_slices<B: Backend>(
         admission: bulk.cpu_admission(),
         manifest: index.clone(),
         fence: StageFence::Validate { epoch: state.epoch },
-        unit_lease,
+        unit_lease: opts.unit_lease,
         budget,
         retry: bulk.retry(),
     };
@@ -428,84 +524,55 @@ async fn validate_all_slices<B: Backend>(
 
 /// Scans `[slice_start, slice_end)` inside `serving_data_range(id)` across short-lived
 /// frozen snapshots via `scan_raw_validated`, dropping each `ReadLogicalTxn` before CPU
-/// key-validation and `LtHash` accumulation so blocking adapter pools are never pinned
-/// across CPU work. Value decoding is omitted because `LtHash::from_kv` proves byte-exact
-/// equality with the canonical encoded bytes emitted during `STAGE_EMIT_*`, while any
-/// malformed or unexpected non-serving key fails closed with `Corruption`.
+/// key-validation and `LtHash` accumulation so blocking adapter pools are never pinned.
 async fn scan_validation_slice<B: Backend>(
     env: &StageEnv<B>,
     split_keys: &[Bytes],
     slice: u32,
 ) -> Result<UnitOutput> {
     let range = slice_logical_range(&env.manifest, split_keys, slice)?;
-    let epoch = env.fence.epoch();
-    let page_items = env.budget.max_mutations.max(1);
-    let page_bytes = env.budget.max_mutation_bytes.max(1);
+    let fence = StageFence::Validate {
+        epoch: env.fence.epoch(),
+    };
+    let page_limits = ScanLimits {
+        item_limit: env.budget.max_mutations.max(1),
+        byte_limit: env.budget.max_mutation_bytes.max(1),
+    };
     let mut cursor: Option<LogicalScanCursor> = None;
     let mut slice_count = 0_u64;
     let mut slice_lt = LtHash::ZERO;
 
     loop {
-        super::check_control(&env.control)?;
-        let mut page_attempts = 0;
-        let (raw_items, next_cursor) = loop {
-            super::check_control(&env.control)?;
-            let opened = Instant::now();
-            let mut active_rtxn =
-                match open_frozen_validation_snapshot(env.backend.as_ref(), &env.manifest, epoch)
-                    .await
-                {
-                    Ok(fresh) => fresh,
-                    Err(e) if e.kind() == ErrorKind::RetryableAbort => {
-                        env.retry
-                            .wait_or_exhaust(Operation::PublishBulkBuild, &mut page_attempts)
-                            .await?;
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                };
-
-            let mut gathered = Vec::new();
-            let mut gathered_bytes = 0_usize;
-            let mut cur_cursor = cursor.clone();
-            let scan_res: Result<Option<LogicalScanCursor>> = async {
+        let start_cursor = cursor.as_ref();
+        let (raw_items, next_cursor) = retry_read(
+            &env.control,
+            Operation::PublishBulkBuild,
+            env.retry,
+            || async {
+                let opened = Instant::now();
+                let boot = open_fenced_read(env.backend.as_ref(), &env.manifest, fence).await?;
+                let mut active_rtxn = ReadLogicalTxn::for_index(boot.into_raw(), &env.manifest);
+                let (mut gathered, mut gathered_bytes) = (Vec::new(), 0_usize);
+                let mut cur_cursor = start_cursor.cloned();
                 loop {
                     let (mut items, nc) = active_rtxn
-                        .scan_raw_validated(
-                            &range,
-                            cur_cursor.as_ref(),
-                            ScanLimits {
-                                item_limit: page_items,
-                                byte_limit: page_bytes,
-                            },
-                        )
+                        .scan_raw_validated(&range, cur_cursor.as_ref(), page_limits)
                         .await?;
-                    for (k, v) in &items {
-                        gathered_bytes = gathered_bytes.saturating_add(k.len() + v.len());
-                    }
+                    gathered_bytes = items.iter().fold(gathered_bytes, |acc, (k, v)| {
+                        acc.saturating_add(k.len() + v.len())
+                    });
                     gathered.append(&mut items);
                     if nc.is_none()
                         || gathered_bytes >= VALIDATION_BATCH_BYTES
                         || opened.elapsed() >= READ_SNAPSHOT_ROTATE_INTERVAL
                     {
-                        return Ok(nc);
+                        return Ok((gathered, nc));
                     }
                     cur_cursor = nc;
                 }
-            }
-            .await;
-            drop(active_rtxn);
-
-            match scan_res {
-                Ok(nc) => break (gathered, nc),
-                Err(e) if e.kind() == ErrorKind::RetryableAbort => {
-                    env.retry
-                        .wait_or_exhaust(Operation::PublishBulkBuild, &mut page_attempts)
-                        .await?;
-                }
-                Err(e) => return Err(e),
-            }
-        };
+            },
+        )
+        .await?;
 
         if !raw_items.is_empty() {
             let manifest_c = env.manifest.clone();
@@ -558,167 +625,4 @@ async fn scan_validation_slice<B: Backend>(
         kv_lthash: slice_lt,
         ..UnitOutput::default()
     })
-}
-
-/// Opens a fresh `ReadLogicalTxn` bound to `expected_manifest` after verifying in the same
-/// snapshot that `Manifest` and `BuildState` remain frozen in
-/// `(Building, Validating, expected_epoch)` with writers revoked.
-async fn open_frozen_validation_snapshot<'a, B: Backend>(
-    backend: &'a B,
-    expected_manifest: &'a IndexManifest,
-    expected_epoch: u64,
-) -> Result<ReadLogicalTxn<'a, B::ReadTxn<'a>>> {
-    let boot = open_fenced_read(
-        backend,
-        expected_manifest,
-        StageFence::Validate {
-            epoch: expected_epoch,
-        },
-    )
-    .await?;
-    Ok(ReadLogicalTxn::for_index(
-        boot.into_raw(),
-        expected_manifest,
-    ))
-}
-
-/// Verifies the complete slice inventory sum against `BuildState`, reclaims transient build
-/// metadata (`BuildState` and `BuildUnit`s when atomic clear or inline deletion fits), and
-/// atomically activates the `IndexManifest`.
-async fn activate<B: Backend>(
-    bulk: &mut BulkContext<'_, B>,
-    index: &IndexManifest,
-    descriptor: &BuildDescriptor,
-    options: Option<&BulkWorkerOptions>,
-    ws_opt: Option<&BuildWorkspace>,
-    state: &BuildState,
-) -> Result<IndexManifest> {
-    let active = index.clone().with_lifecycle(IndexLifecycle::Active);
-    let id = index.logical_index_id();
-    let slices = state.validation_slices();
-    let single_worker = options.map_or_else(
-        || !ws_opt.is_some_and(|w| w.collaborative),
-        |o| o.distributed_workers == 1,
-    );
-    let unit_range = LogicalRange::build_units(id, STAGE_VALIDATE);
-    let unit_range_ref = &unit_range;
-    let active_ref = &active;
-    let backend = bulk.backend();
-    let capabilities = backend.capabilities();
-    let budget = backend.admission_budget();
-
-    retry_ctx_write(
-        bulk,
-        backend.as_ref(),
-        budget,
-        Operation::PublishBulkBuild,
-        UnknownCommit::Retry,
-        |mut txn| async move {
-            let warm = vec![LogicalKey::Manifest(id), LogicalKey::BuildState(id)];
-            txn.warm_for_update(warm).await?;
-
-            let current = bulk_worker::manifest(&mut txn, index).await?;
-            if current.lifecycle() == IndexLifecycle::Active {
-                txn.rollback().await;
-                return Ok((None, current));
-            }
-            let cur_state =
-                check_txn_fence(&mut txn, index, StageFence::Validate { epoch: state.epoch })
-                    .await?;
-            if cur_state.descriptor != *descriptor
-                || cur_state.total_records != descriptor.input().items()
-                || cur_state.validation_slices() != slices
-            {
-                return Err(corrupt());
-            }
-
-            let mut cursor = None;
-            let mut seen_slices = 0_u32;
-            let mut total_verified = 0_u64;
-            let mut total_lt = LtHash::ZERO;
-            loop {
-                let page = txn
-                    .scan(
-                        unit_range_ref,
-                        cursor.as_ref(),
-                        ScanLimits {
-                            item_limit: 260,
-                            byte_limit: 512 * 1024,
-                        },
-                    )
-                    .await?;
-                for item in page.items() {
-                    let PersistentValue::BuildUnit(u) = item.value() else {
-                        return Err(corrupt());
-                    };
-                    let BuildUnit::Complete {
-                        epoch,
-                        kv_count,
-                        kv_lthash,
-                        ..
-                    } = *u
-                    else {
-                        return Err(Error::new(ErrorKind::BulkBuildBusy));
-                    };
-                    if epoch != cur_state.epoch {
-                        return Err(Error::new(ErrorKind::BulkBuildBusy));
-                    }
-                    seen_slices += 1;
-                    total_verified = total_verified.checked_add(kv_count).ok_or_else(corrupt)?;
-                    total_lt.add_assign(kv_lthash);
-                }
-                cursor = page.into_next_cursor();
-                if cursor.is_none() {
-                    break;
-                }
-            }
-            if seen_slices != slices {
-                return Err(Error::new(ErrorKind::BulkBuildBusy));
-            }
-            let expected_kv_lthash = cur_state.expected_kv_lthash.ok_or_else(corrupt)?;
-            if total_verified != cur_state.total_entries || total_lt != expected_kv_lthash {
-                return Err(corrupt());
-            }
-
-            txn.delete(LogicalKey::BuildState(id)).await?;
-            txn.put(
-                LogicalKey::Manifest(id),
-                PersistentValue::IndexManifest(active_ref.clone()),
-            )
-            .await?;
-            if capabilities.transactional_clear_range {
-                match txn.clear_range(&LogicalRange::build_units_all(id)).await {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == ErrorKind::LimitExceeded => {}
-                    Err(e) => return Err(e),
-                }
-            } else if single_worker {
-                let mut unit_deletes = txn.mutations();
-                let mut fits = true;
-                for unit in 0..slices {
-                    match unit_deletes.delete(LogicalKey::BuildUnit {
-                        index: id,
-                        stage: STAGE_VALIDATE,
-                        unit,
-                    }) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == ErrorKind::LimitExceeded => {
-                            fits = false;
-                            break;
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
-                if fits {
-                    match txn.apply(unit_deletes).await {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == ErrorKind::LimitExceeded => {}
-                        Err(e) => return Err(e),
-                    }
-                }
-            }
-            Ok((Some(txn), active_ref.clone()))
-        },
-    )
-    .await
 }

@@ -77,6 +77,17 @@ pub(crate) struct UnitLease {
     pub lock: Arc<tokio::sync::RwLock<()>>,
 }
 
+impl UnitLease {
+    pub(crate) fn new(stage: u8, unit: u32, owner: [u8; 32]) -> Self {
+        Self {
+            stage,
+            unit,
+            owner,
+            lock: Arc::new(tokio::sync::RwLock::new(())),
+        }
+    }
+}
+
 /// Bulk-build execution context borrowing a foreground [`OperationContext`],
 /// owning bulk-only prepared-commit classification, compute, and retry policy.
 pub(crate) struct BulkContext<'a, B: Backend> {
@@ -173,12 +184,8 @@ impl StageFence {
     }
 
     pub(crate) fn warm_keys(self, id: LogicalIndexId, ukey: Option<LogicalKey>) -> Vec<LogicalKey> {
-        let mut warm = Vec::with_capacity(3);
-        warm.push(LogicalKey::Manifest(id));
-        warm.push(LogicalKey::BuildState(id));
-        if let Some(uk) = ukey {
-            warm.push(uk);
-        }
+        let mut warm = vec![LogicalKey::Manifest(id), LogicalKey::BuildState(id)];
+        warm.extend(ukey);
         warm
     }
 }
@@ -370,16 +377,23 @@ pub(crate) async fn manifest<T: WriteTxn>(
     }
 }
 
-/// Entry-point lifecycle check (`Active` rejects reservation/schedule/manual restart with `InvalidArgument`).
+fn check_building_lifecycle(lifecycle: IndexLifecycle, active_err: ErrorKind) -> Result<()> {
+    match lifecycle {
+        IndexLifecycle::Building => Ok(()),
+        IndexLifecycle::Dropping => Err(Error::new(ErrorKind::IndexDropping)),
+        IndexLifecycle::Active => Err(Error::new(active_err)),
+    }
+}
+
+/// Entry-point lifecycle check (`Active` rejects reservation/manual restart with `InvalidArgument`).
 pub(crate) async fn building<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     expected: &IndexManifest,
 ) -> Result<()> {
-    match manifest(txn, expected).await?.lifecycle() {
-        IndexLifecycle::Building => Ok(()),
-        IndexLifecycle::Dropping => Err(Error::new(ErrorKind::IndexDropping)),
-        IndexLifecycle::Active => Err(Error::invalid_argument()),
-    }
+    check_building_lifecycle(
+        manifest(txn, expected).await?.lifecycle(),
+        ErrorKind::InvalidArgument,
+    )
 }
 
 /// Classifies a read-only `Manifest` lookup for an in-flight worker or validator.
@@ -390,27 +404,21 @@ pub(crate) fn check_manifest_building_in_flight(
     match value {
         None => Err(Error::new(ErrorKind::IndexNotFound)),
         Some(PersistentValue::IndexManifest(m)) if m.has_same_immutable_identity(expected) => {
-            match m.lifecycle() {
-                IndexLifecycle::Building => Ok(()),
-                IndexLifecycle::Dropping => Err(Error::new(ErrorKind::IndexDropping)),
-                IndexLifecycle::Active => Err(Error::new(ErrorKind::BulkBuildSuperseded)),
-            }
+            check_building_lifecycle(m.lifecycle(), ErrorKind::BulkBuildSuperseded)
         }
         _ => Err(corrupt()),
     }
 }
 
-/// In-flight lifecycle check for worker tasks, validation slices, and sealing (`Active` means
-/// a peer already published this build and supersedes our in-flight attempt).
+/// In-flight lifecycle check (`Active` means a peer already published and supersedes this attempt).
 pub(crate) async fn building_in_flight<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     expected: &IndexManifest,
 ) -> Result<()> {
-    match manifest(txn, expected).await?.lifecycle() {
-        IndexLifecycle::Building => Ok(()),
-        IndexLifecycle::Dropping => Err(Error::new(ErrorKind::IndexDropping)),
-        IndexLifecycle::Active => Err(Error::new(ErrorKind::BulkBuildSuperseded)),
-    }
+    check_building_lifecycle(
+        manifest(txn, expected).await?.lifecycle(),
+        ErrorKind::BulkBuildSuperseded,
+    )
 }
 
 async fn normalize_workspace_root<B: Backend>(
@@ -427,19 +435,12 @@ async fn normalize_workspace_root<B: Backend>(
     .await
 }
 
-enum CompleteDispatch {
-    Active(IndexManifest),
-    NeedsRun,
-    ReadyToPublish,
-}
-
-/// Classifies the current durable build phase from one `(Manifest, BuildState)` snapshot.
-async fn dispatch_complete<B: Backend>(
+/// Reads `(Manifest, BuildState)` in one snapshot with retry; returns `None` if manifest is absent.
+async fn read_build_snapshot<B: Backend>(
     bulk: &BulkContext<'_, B>,
-    index: &IndexManifest,
-    descriptor: &BuildDescriptor,
-) -> Result<CompleteDispatch> {
-    let id = index.logical_index_id();
+    expected: &IndexManifest,
+) -> Result<Option<(IndexManifest, Option<PersistentValue>)>> {
+    let id = expected.logical_index_id();
     let backend = bulk.backend();
     retry_read(
         bulk.options(),
@@ -449,41 +450,19 @@ async fn dispatch_complete<B: Backend>(
             let backend = Arc::clone(&backend);
             async move {
                 let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
-                let fetched = txn
+                let mut fetched = txn
                     .batch_get(vec![LogicalKey::Manifest(id), LogicalKey::BuildState(id)])
                     .await?;
                 if fetched.len() != 2 {
                     return Err(Error::new(ErrorKind::Backend));
                 }
-                match &fetched[0] {
-                    None => return Err(Error::new(ErrorKind::IndexNotFound)),
+                let state = fetched.pop().unwrap();
+                match fetched.pop().unwrap() {
+                    None => Ok(None),
                     Some(PersistentValue::IndexManifest(m))
-                        if m.has_same_immutable_identity(index) =>
+                        if m.has_same_immutable_identity(expected) =>
                     {
-                        match m.lifecycle() {
-                            IndexLifecycle::Active => {
-                                return Ok(CompleteDispatch::Active(m.clone()));
-                            }
-                            IndexLifecycle::Dropping => {
-                                return Err(Error::new(ErrorKind::IndexDropping));
-                            }
-                            IndexLifecycle::Building => {}
-                        }
-                    }
-                    _ => return Err(corrupt()),
-                }
-                match &fetched[1] {
-                    Some(PersistentValue::BuildState(s)) if s.descriptor == *descriptor => {
-                        if let Some(kind) = s.failure {
-                            return Err(Error::new(kind));
-                        }
-                        if s.epoch > 0
-                            && matches!(s.phase, BuildPhase::Loaded | BuildPhase::Validating)
-                        {
-                            Ok(CompleteDispatch::ReadyToPublish)
-                        } else {
-                            Ok(CompleteDispatch::NeedsRun)
-                        }
+                        Ok(Some((m, state)))
                     }
                     _ => Err(corrupt()),
                 }
@@ -500,37 +479,38 @@ async fn complete_attempt<B: Backend>(
     options: &BulkWorkerOptions,
     report: &mut BulkBuildReport,
 ) -> Result<IndexManifest> {
-    match dispatch_complete(bulk, index, descriptor).await? {
-        CompleteDispatch::Active(active) => Ok(active),
-        CompleteDispatch::ReadyToPublish => {
-            let started = Instant::now();
-            let publication = super::bulk_publish::publish_with_bulk(
-                bulk,
-                index.clone(),
-                descriptor.clone(),
-                Some(options),
-            )
-            .await;
-            report.publish += started.elapsed();
-            publication
-        }
-        CompleteDispatch::NeedsRun => {
-            let pub_elapsed = report.publish;
-            *report =
-                run_normalized(bulk, index.clone(), descriptor.clone(), options.clone()).await?;
-            report.publish = pub_elapsed;
-            let started = Instant::now();
-            let publication = super::bulk_publish::publish_with_bulk(
-                bulk,
-                index.clone(),
-                descriptor.clone(),
-                Some(options),
-            )
-            .await;
-            report.publish += started.elapsed();
-            publication
-        }
+    let (m, state_val) = read_build_snapshot(bulk, index)
+        .await?
+        .ok_or_else(|| Error::new(ErrorKind::IndexNotFound))?;
+    match m.lifecycle() {
+        IndexLifecycle::Active => return Ok(m),
+        IndexLifecycle::Dropping => return Err(Error::new(ErrorKind::IndexDropping)),
+        IndexLifecycle::Building => {}
     }
+    let state = match state_val {
+        Some(PersistentValue::BuildState(s)) if s.descriptor == *descriptor => s,
+        _ => return Err(corrupt()),
+    };
+    if let Some(kind) = state.failure {
+        return Err(Error::new(kind));
+    }
+    let ready_to_publish =
+        state.epoch > 0 && matches!(state.phase, BuildPhase::Loaded | BuildPhase::Validating);
+    if !ready_to_publish {
+        let pub_elapsed = report.publish;
+        *report = run_normalized(bulk, index.clone(), descriptor.clone(), options.clone()).await?;
+        report.publish = pub_elapsed;
+    }
+    let started = Instant::now();
+    let publication = super::bulk_publish::publish_with_bulk(
+        bulk,
+        index.clone(),
+        descriptor.clone(),
+        Some(options),
+    )
+    .await;
+    report.publish += started.elapsed();
+    publication
 }
 
 /// Resumes the durable phase and atomically publishes the original identity.
@@ -599,57 +579,35 @@ async fn peer_completed_loading<B: Backend>(
     bulk: &BulkContext<'_, B>,
     expected: &IndexManifest,
 ) -> Result<Option<Option<BuildState>>> {
-    let id = expected.logical_index_id();
-    let backend = bulk.backend();
-    retry_read(
-        bulk.options(),
-        Operation::RunBulkBuild,
-        bulk.retry(),
-        || {
-            let backend = Arc::clone(&backend);
-            async move {
-                let mut rtxn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
-                let Some(PersistentValue::IndexManifest(m)) =
-                    rtxn.get(LogicalKey::Manifest(id)).await?
-                else {
-                    return Ok(None);
-                };
-                if !m.has_same_immutable_identity(expected) {
-                    return Err(corrupt());
-                }
-                match m.lifecycle() {
-                    IndexLifecycle::Active => Ok(Some(None)),
-                    IndexLifecycle::Building => match rtxn.get(LogicalKey::BuildState(id)).await? {
-                        Some(PersistentValue::BuildState(s))
-                            if matches!(s.phase, BuildPhase::Loaded | BuildPhase::Validating) =>
-                        {
-                            Ok(Some(Some(s)))
-                        }
-                        _ => Ok(None),
-                    },
-                    IndexLifecycle::Dropping => Err(Error::new(ErrorKind::IndexDropping)),
-                }
+    let Some((m, state_val)) = read_build_snapshot(bulk, expected).await? else {
+        return Ok(None);
+    };
+    match m.lifecycle() {
+        IndexLifecycle::Active => Ok(Some(None)),
+        IndexLifecycle::Dropping => Err(Error::new(ErrorKind::IndexDropping)),
+        IndexLifecycle::Building => match state_val {
+            Some(PersistentValue::BuildState(s))
+                if matches!(s.phase, BuildPhase::Loaded | BuildPhase::Validating) =>
+            {
+                Ok(Some(Some(s)))
             }
+            _ => Ok(None),
         },
-    )
-    .await
+    }
 }
 
 fn report_from_loaded(index: &IndexManifest, state: Option<BuildState>) -> BulkBuildReport {
-    match state {
-        Some(s) => BulkBuildReport {
-            records: s.total_records,
-            trees: s.trees,
-            partitions: s.partitions,
-            entries: s.total_entries,
-            rotation_seed: *index.rotation_seed(),
-            ..BulkBuildReport::default()
-        },
-        None => BulkBuildReport {
-            rotation_seed: *index.rotation_seed(),
-            ..BulkBuildReport::default()
-        },
+    let mut report = BulkBuildReport {
+        rotation_seed: *index.rotation_seed(),
+        ..BulkBuildReport::default()
+    };
+    if let Some(s) = state {
+        report.records = s.total_records;
+        report.trees = s.trees;
+        report.partitions = s.partitions;
+        report.entries = s.total_entries;
     }
+    report
 }
 
 async fn run_normalized<B: Backend>(
@@ -677,11 +635,8 @@ async fn run_normalized<B: Backend>(
             return Err(Error::new(ErrorKind::LimitExceeded));
         };
         let root = normalize_workspace_root(bulk, raw_root).await?;
-        let mut options = options.with_workspace(root.clone())?;
-        options.validate()?;
+        let options = options.with_workspace(root.clone())?;
         let lock = Arc::new(Some(bulk.blocking(move || lock_root(&root, false)).await?));
-        // Clear any trailing relative assumptions; `options.workspace` is canonicalized.
-        let _ = &mut options;
         (options, lock)
     };
 
@@ -712,9 +667,7 @@ async fn run_normalized<B: Backend>(
         bulk.blocking(move || {
             let _lock = guard;
             fs::create_dir_all(&dir_c).map_err(io)?;
-            File::open(dir_c.parent().expect("workspace root"))
-                .and_then(|f| f.sync_all())
-                .map_err(io)
+            crate::bulk::files::sync_parent_dir(&dir_c)
         })
         .await?;
         Some(dir)
@@ -843,7 +796,7 @@ async fn claim<B: Backend>(
                     .as_ref()
                     .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
                 let collaborative = options_ref.distributed_workers > 1;
-                match txn.get_for_update(LogicalKey::BuildWorkspace(id)).await? {
+                match expect_workspace(txn.get_for_update(LogicalKey::BuildWorkspace(id)).await?)? {
                     None => {
                         let ws = BuildWorkspace {
                             root: root.clone(),
@@ -858,13 +811,8 @@ async fn claim<B: Backend>(
                         mutated = true;
                         Some(ws)
                     }
-                    Some(PersistentValue::BuildWorkspace(w)) => {
-                        if &w.root != root || w.collaborative != collaborative {
-                            return Err(Error::invalid_argument());
-                        }
-                        Some(w)
-                    }
-                    _ => return Err(corrupt()),
+                    Some(w) if &w.root == root && w.collaborative == collaborative => Some(w),
+                    Some(_) => return Err(Error::invalid_argument()),
                 }
             };
 
@@ -892,7 +840,6 @@ async fn claim<B: Backend>(
                     };
                     let compute_kv_lthash = options_ref.validate_before_activate;
                     let state = BuildState {
-                        descriptor: existing_state.descriptor,
                         phase: if in_memory {
                             BuildPhase::Loading
                         } else {
@@ -900,13 +847,8 @@ async fn claim<B: Backend>(
                         },
                         epoch: fence.epoch,
                         writer_token: fence.owner,
-                        failure: None,
-                        total_records: descriptor.input().items(),
-                        total_entries: 0,
-                        trees: 0,
-                        partitions: 0,
                         expected_kv_lthash: compute_kv_lthash.then_some(LtHash::ZERO),
-                        validation_split_keys: Vec::new(),
+                        ..BuildState::reserved(existing_state.descriptor)
                     };
                     txn.put(
                         LogicalKey::BuildState(id),
@@ -1028,6 +970,17 @@ fn minimal_separator_prefix(prev: &[u8], cur: &[u8]) -> Bytes {
     Bytes::copy_from_slice(&cur[..lcp + 1])
 }
 
+fn downsample_dedup(keys: &mut Vec<Bytes>, max_len: usize) {
+    if keys.len() <= max_len {
+        return;
+    }
+    let step = keys.len() as f64 / max_len as f64;
+    *keys = (0..max_len)
+        .map(|i| keys[((i as f64 * step) as usize).min(keys.len() - 1)].clone())
+        .collect();
+    keys.dedup();
+}
+
 /// Builds up to `MAX_SPLIT_KEYS` (`255`) balanced validation split keys strictly inside
 /// `serving_data_range(index_id)` (`[0x01..0x05)`), using exact per-tree leaf counts
 /// from `leaf_plan` and minimal separator prefixes so `BuildState` stays compact and
@@ -1067,8 +1020,7 @@ pub(crate) fn build_validation_split_keys(
         .try_fold(0_u64, |acc, t| acc.checked_add(t.total_leaves))
         .ok_or_else(corrupt)?;
     if total_leaves > 0 && part_budget > 0 {
-        let mut tree_idx = 0_usize;
-        let mut cum_leaves = 0_u64;
+        let (mut tree_idx, mut cum_leaves) = (0_usize, 0_u64);
         for s in 1..=part_budget {
             let target_leaf =
                 ((u128::from(total_leaves) * s as u128) / (part_budget as u128 + 1)) as u64;
@@ -1079,12 +1031,12 @@ pub(crate) fn build_validation_split_keys(
                 tree_idx += 1;
             }
             let tree = &leaf_plan.trees[tree_idx];
-            let offset_in_tree = target_leaf.saturating_sub(cum_leaves);
-            let pk_num = if offset_in_tree == 0 || tree.total_leaves <= 1 {
+            let offset = target_leaf.saturating_sub(cum_leaves);
+            let pk_num = if offset == 0 || tree.total_leaves <= 1 {
                 1
             } else {
                 2_u64
-                    .saturating_add(offset_in_tree)
+                    .saturating_add(offset)
                     .min(1_u64.saturating_add(tree.total_leaves))
             };
             full_keys.push(Bytes::from(keys::header_key(
@@ -1099,13 +1051,7 @@ pub(crate) fn build_validation_split_keys(
     full_keys.retain(|k| serving.start() < k.as_ref() && k.as_ref() < serving.end());
     full_keys.sort_unstable();
     full_keys.dedup();
-    if full_keys.len() > MAX_SPLIT_KEYS {
-        let step = full_keys.len() as f64 / MAX_SPLIT_KEYS as f64;
-        full_keys = (0..MAX_SPLIT_KEYS)
-            .map(|i| full_keys[((i as f64 * step) as usize).min(full_keys.len() - 1)].clone())
-            .collect();
-        full_keys.dedup();
-    }
+    downsample_dedup(&mut full_keys, MAX_SPLIT_KEYS);
 
     let mut split_keys = Vec::with_capacity(full_keys.len());
     let mut prev: &[u8] = serving.start();
@@ -1122,11 +1068,7 @@ pub(crate) fn build_validation_split_keys(
         && split_keys.len() > 1
     {
         let next_cap = (split_keys.len() / 2).max(1);
-        let step = split_keys.len() as f64 / next_cap as f64;
-        split_keys = (0..next_cap)
-            .map(|i| split_keys[((i as f64 * step) as usize).min(split_keys.len() - 1)].clone())
-            .collect();
-        split_keys.dedup();
+        downsample_dedup(&mut split_keys, next_cap);
     }
     if split_keys.iter().map(|k| 4 + k.len()).sum::<usize>() > max_split_bytes {
         split_keys.clear();
@@ -1163,27 +1105,11 @@ async fn check_range_clear_guard<T: WriteTxn>(
             check_txn_fence(txn, index, StageFence::Write(fence)).await?;
             Ok(true)
         }
-        RangeClearGuard::PublishedTransient => {
-            match txn.get_for_update(LogicalKey::Manifest(id)).await? {
-                None => Ok(false),
-                Some(PersistentValue::IndexManifest(m))
-                    if m.logical_index_id() == id && m.lifecycle() == IndexLifecycle::Active =>
-                {
-                    Ok(true)
-                }
-                Some(PersistentValue::IndexManifest(m))
-                    if m.logical_index_id() == id && m.lifecycle() == IndexLifecycle::Dropping =>
-                {
-                    Ok(false)
-                }
-                Some(PersistentValue::IndexManifest(m))
-                    if m.logical_index_id() == id && m.lifecycle() == IndexLifecycle::Building =>
-                {
-                    Err(Error::invalid_argument())
-                }
-                _ => Err(corrupt()),
-            }
-        }
+        RangeClearGuard::PublishedTransient => Ok(check_non_building_manifest(
+            txn.get_for_update(LogicalKey::Manifest(id)).await?.as_ref(),
+            id,
+        )?
+        .is_some()),
     }
 }
 
@@ -1297,13 +1223,11 @@ pub(super) fn split_into_chunks(
             .checked_add(v.len())
             .and_then(|n| n.checked_add(budget.mutation_key_overhead_bytes))
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-        let item_affected = k
-            .len()
-            .checked_add(budget.mutation_key_overhead_bytes)
-            .and_then(|kb| kb.checked_mul(3))
-            .and_then(|n| n.checked_add(v.len()))
-            .and_then(|n| n.checked_add(64))
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+        let item_affected = crate::storage::mutation_affected_bytes(
+            k.len(),
+            v.len(),
+            budget.mutation_key_overhead_bytes,
+        )?;
 
         if item_bytes > max_bytes
             || base_affected
@@ -1443,17 +1367,14 @@ pub(crate) async fn seal_loaded<B: Backend>(
             }
 
             let next = BuildState {
-                descriptor: cur.descriptor,
                 phase: BuildPhase::Loaded,
-                epoch: fence.epoch,
-                writer_token: fence.owner,
-                failure: None,
                 total_entries: summary.entries,
                 total_records: summary.records,
                 trees: summary.trees,
                 partitions: summary.partitions,
                 expected_kv_lthash: summary.expected_kv_lthash,
                 validation_split_keys: split_ref.clone(),
+                ..cur
             };
             txn.put(
                 LogicalKey::BuildState(id),
@@ -1475,17 +1396,7 @@ pub(crate) async fn record_failure<B: Backend>(
     worker_fence: Option<WriteFence>,
     kind: ErrorKind,
 ) -> Result<()> {
-    if !matches!(
-        kind,
-        ErrorKind::Corruption
-            | ErrorKind::InvalidArgument
-            | ErrorKind::LimitExceeded
-            | ErrorKind::Other
-            | ErrorKind::UnsupportedFormat
-            | ErrorKind::IdExhausted
-            | ErrorKind::RecordAlreadyExists
-            | ErrorKind::TransactionTooLarge
-    ) {
+    if !BuildState::is_terminal_failure(kind) {
         return Ok(());
     }
     let id = index.logical_index_id();
@@ -1514,22 +1425,20 @@ pub(crate) async fn record_failure<B: Backend>(
                 Err(e) => return Err(e),
             }
             let key = LogicalKey::BuildState(id);
-            let mut current = match txn.get_for_update(key.clone()).await? {
-                Some(PersistentValue::BuildState(s)) => s,
-                _ => {
-                    txn.rollback().await;
-                    return Ok((None, ()));
-                }
-            };
-            if current.failure.is_some() || current.epoch != expected_epoch {
+            let Some(PersistentValue::BuildState(mut current)) =
+                txn.get_for_update(key.clone()).await?
+            else {
                 txn.rollback().await;
                 return Ok((None, ()));
-            }
-            if let Some(fence) = worker_fence
-                && (current.phase == BuildPhase::Validating
-                    || current.writer_token != fence.owner
-                    || fence.owner == [0; 32])
-            {
+            };
+            let superseded = current.failure.is_some()
+                || current.epoch != expected_epoch
+                || worker_fence.is_some_and(|f| {
+                    current.phase == BuildPhase::Validating
+                        || current.writer_token != f.owner
+                        || f.owner == [0; 32]
+                });
+            if superseded {
                 txn.rollback().await;
                 return Ok((None, ()));
             }
@@ -1605,6 +1514,14 @@ fn check_non_building_manifest(
     }
 }
 
+pub(super) fn expect_workspace(value: Option<PersistentValue>) -> Result<Option<BuildWorkspace>> {
+    match value {
+        None => Ok(None),
+        Some(PersistentValue::BuildWorkspace(w)) => Ok(Some(w)),
+        _ => Err(corrupt()),
+    }
+}
+
 /// Reclaims generated child directories under exclusive `.ktann-build-lock` and removes
 /// transient post-publication metadata once no collaborative peer holds an active unit lease.
 pub(crate) async fn cleanup<B: Backend>(
@@ -1629,11 +1546,7 @@ pub(crate) async fn cleanup_with_bulk<B: Backend>(
                 let mut snapshot = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
                 let manifest_val = snapshot.get(LogicalKey::Manifest(id)).await?;
                 let active_manifest = check_non_building_manifest(manifest_val.as_ref(), id)?;
-                let state = match snapshot.get(LogicalKey::BuildWorkspace(id)).await? {
-                    None => None,
-                    Some(PersistentValue::BuildWorkspace(w)) => Some(w),
-                    _ => return Err(corrupt()),
-                };
+                let state = expect_workspace(snapshot.get(LogicalKey::BuildWorkspace(id)).await?)?;
                 let has_build_metadata = if active_manifest.is_some() {
                     let range = LogicalRange::build_metadata_all(id);
                     !snapshot
@@ -1691,10 +1604,10 @@ pub(crate) async fn cleanup_with_bulk<B: Backend>(
                     if collab {
                         ensure_no_active_build_unit_leases(&mut snapshot, id).await?;
                     }
-                    match snapshot.get(LogicalKey::BuildWorkspace(id)).await? {
+                    match expect_workspace(snapshot.get(LogicalKey::BuildWorkspace(id)).await?)? {
                         None => Ok(false),
-                        Some(PersistentValue::BuildWorkspace(w)) if &w == state_ref => Ok(true),
-                        _ => Err(corrupt()),
+                        Some(w) if &w == state_ref => Ok(true),
+                        Some(_) => Err(corrupt()),
                     }
                 }
             })
@@ -1707,14 +1620,12 @@ pub(crate) async fn cleanup_with_bulk<B: Backend>(
             let guard = Arc::clone(&lock);
             bulk.blocking(move || {
                 let _lock = guard;
-                match fs::remove_dir_all(&path) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(io(e)),
-                };
-                File::open(path.parent().expect("root"))
-                    .and_then(|f| f.sync_all())
-                    .map_err(io)
+                if let Err(e) = fs::remove_dir_all(&path)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(io(e));
+                }
+                crate::bulk::files::sync_parent_dir(&path)
             })
             .await?;
 
@@ -1729,13 +1640,13 @@ pub(crate) async fn cleanup_with_bulk<B: Backend>(
                     let manifest_val = txn.get_for_update(LogicalKey::Manifest(id)).await?;
                     check_non_building_manifest(manifest_val.as_ref(), id)?;
                     let key = LogicalKey::BuildWorkspace(id);
-                    match txn.get_for_update(key.clone()).await? {
+                    match expect_workspace(txn.get_for_update(key.clone()).await?)? {
                         None => {
                             txn.rollback().await;
                             return Ok((None, ()));
                         }
-                        Some(PersistentValue::BuildWorkspace(w)) if &w == state_ref => {}
-                        _ => return Err(corrupt()),
+                        Some(w) if &w == state_ref => {}
+                        Some(_) => return Err(corrupt()),
                     }
                     txn.delete(key).await?;
                     Ok((Some(txn), ()))
@@ -1816,15 +1727,15 @@ pub(crate) async fn cleanup_pending<B: Backend>(
     for id in ids {
         bulk.checkpoint()?;
         let mut read = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
-        let building = match read.get(LogicalKey::Manifest(id)).await? {
-            Some(PersistentValue::IndexManifest(m)) => m.lifecycle() == IndexLifecycle::Building,
-            None => false,
-            _ => return Err(corrupt()),
-        };
+        let manifest_val = read.get(LogicalKey::Manifest(id)).await?;
         drop(read);
-        if building {
-            result.pending += 1;
-            continue;
+        match check_non_building_manifest(manifest_val.as_ref(), id) {
+            Err(e) if e.kind() == ErrorKind::InvalidArgument => {
+                result.pending += 1;
+                continue;
+            }
+            Err(e) => return Err(e),
+            Ok(_) => {}
         }
         match cleanup_with_bulk(&mut bulk, id).await {
             Ok(()) => result.reclaimed += 1,
@@ -1845,11 +1756,11 @@ mod tests {
     #[test]
     fn build_validation_split_keys_uses_exact_leaf_counts_and_minimal_prefixes() {
         let index_id = LogicalIndexId::new(7).unwrap();
-        let long_id_a = Bytes::from(vec![b'a'; 128]);
-        let long_id_m = Bytes::from(vec![b'm'; 128]);
-        let long_id_z = Bytes::from(vec![b'z'; 128]);
         let plan = ShardPlan {
-            id_bounds: vec![long_id_a, long_id_m, long_id_z],
+            id_bounds: (*b"amz")
+                .into_iter()
+                .map(|c| Bytes::from(vec![c; 128]))
+                .collect(),
             heavy_trees: Vec::new(),
             light_shard_start: 0,
             light_shard_count: 1,
@@ -1857,27 +1768,20 @@ mod tests {
             target_shard_rows: 16_384,
             max_halo_leaves: 64,
         };
-        let tk1 = TreeKey::encode(&[DataType::I64], &[Value::I64(1)]).unwrap();
-        let tk2 = TreeKey::encode(&[DataType::I64], &[Value::I64(2)]).unwrap();
         let leaf_plan = LeafPlan {
             scatter_records: 1_000_000,
             final_round: 0,
             tree_buckets: 2,
             assigned: Vec::new(),
-            trees: vec![
-                TreePlanEntry {
-                    tree_bucket: 0,
-                    tree_key: tk1,
-                    total_leaves: 1_000,
-                },
-                TreePlanEntry {
-                    tree_bucket: 1,
-                    tree_key: tk2,
-                    total_leaves: 3_000,
-                },
-            ],
+            trees: [(0, 1_i64, 1_000_u64), (1, 2, 3_000)]
+                .into_iter()
+                .map(|(tree_bucket, v, total_leaves)| TreePlanEntry {
+                    tree_bucket,
+                    tree_key: TreeKey::encode(&[DataType::I64], &[Value::I64(v)]).unwrap(),
+                    total_leaves,
+                })
+                .collect(),
         };
-
         let splits = build_validation_split_keys(
             index_id,
             &plan,
@@ -1889,25 +1793,12 @@ mod tests {
             },
         )
         .unwrap();
-
-        assert!(splits.len() >= 10);
+        assert!(splits.len() >= 10 && splits[0].len() <= 16);
         validate_split_keys_in_index(index_id, &splits).unwrap();
-        // Record-group splits must be compressed to minimal separator prefixes (`11` bytes
-        // instead of `>140` bytes for 128-byte Record IDs).
-        assert!(
-            splits[0].len() <= 16,
-            "expected minimal prefix, got {} bytes",
-            splits[0].len()
-        );
-        // Partition splits must cover both trees proportionally even when `heavy_trees` is empty.
-        let part_splits: Vec<&Bytes> = splits
+        let part_splits = splits
             .iter()
             .filter(|k| k.len() >= 10 && k[9] == 0x04)
-            .collect();
-        assert!(
-            part_splits.len() >= 6,
-            "expected balanced partition splits from exact LeafPlan leaf counts, got {}",
-            part_splits.len()
-        );
+            .count();
+        assert!(part_splits >= 6, "part_splits={part_splits}");
     }
 }

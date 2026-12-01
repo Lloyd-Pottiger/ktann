@@ -167,6 +167,12 @@ impl BuildState {
         (self.validation_split_keys.len() as u32) + 1
     }
 
+    /// Returns whether `kind` is a terminal persisted bulk-build failure category.
+    #[must_use]
+    pub(crate) fn is_terminal_failure(kind: ErrorKind) -> bool {
+        FAILURE_KINDS.iter().any(|&(_, k)| k == kind)
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         if self.epoch == 0 {
             if self.phase != BuildPhase::Preparing
@@ -209,40 +215,39 @@ impl fmt::Debug for BuildState {
     }
 }
 
+const FAILURE_KINDS: [(u8, ErrorKind); 8] = [
+    (1, ErrorKind::Corruption),
+    (2, ErrorKind::InvalidArgument),
+    (3, ErrorKind::LimitExceeded),
+    (4, ErrorKind::Other),
+    (5, ErrorKind::UnsupportedFormat),
+    (6, ErrorKind::IdExhausted),
+    (7, ErrorKind::RecordAlreadyExists),
+    (8, ErrorKind::TransactionTooLarge),
+];
+
 pub(super) fn encode(encoder: &mut Encoder, state: &BuildState) -> Result<()> {
     state.validate()?;
+    let desc = &state.descriptor;
     encoder.sized_bytes(
-        state
-            .descriptor
-            .source
-            .to_str()
-            .expect("validated UTF-8")
-            .as_bytes(),
+        desc.source.to_str().expect("validated UTF-8").as_bytes(),
         MAX_SOURCE_PATH_BYTES,
     )?;
-    encoder.sized_bytes(&state.descriptor.input.encode(), INPUT_MANIFEST_BYTES)?;
-    encoder.u64(state.descriptor.options.sample_items as u64);
-    encoder.u8(state
-        .descriptor
-        .options
-        .refinement_rounds
-        .map_or(0, |rounds| rounds + 1));
+    encoder.sized_bytes(&desc.input.encode(), INPUT_MANIFEST_BYTES)?;
+    encoder.u64(desc.options.sample_items as u64);
+    encoder.u8(desc.options.refinement_rounds.map_or(0, |r| r + 1));
 
     encoder.u8(state.phase.to_u8());
     encoder.u64(state.epoch);
     encoder.bytes(&state.writer_token);
-    encoder.u8(match state.failure {
+    let fail_tag = match state.failure {
         None => 0,
-        Some(ErrorKind::Corruption) => 1,
-        Some(ErrorKind::InvalidArgument) => 2,
-        Some(ErrorKind::LimitExceeded) => 3,
-        Some(ErrorKind::Other) => 4,
-        Some(ErrorKind::UnsupportedFormat) => 5,
-        Some(ErrorKind::IdExhausted) => 6,
-        Some(ErrorKind::RecordAlreadyExists) => 7,
-        Some(ErrorKind::TransactionTooLarge) => 8,
-        _ => return Err(Error::invalid_argument()),
-    });
+        Some(kind) => FAILURE_KINDS
+            .iter()
+            .find_map(|&(t, k)| (k == kind).then_some(t))
+            .ok_or_else(Error::invalid_argument)?,
+    };
+    encoder.u8(fail_tag);
     encoder.u64(state.total_records);
     encoder.u64(state.total_entries);
     encoder.u64(state.trees);
@@ -286,15 +291,12 @@ pub(super) fn decode(decoder: &mut Decoder) -> Result<BuildState> {
     let writer_token = decoder.array()?;
     let failure = match decoder.u8()? {
         0 => None,
-        1 => Some(ErrorKind::Corruption),
-        2 => Some(ErrorKind::InvalidArgument),
-        3 => Some(ErrorKind::LimitExceeded),
-        4 => Some(ErrorKind::Other),
-        5 => Some(ErrorKind::UnsupportedFormat),
-        6 => Some(ErrorKind::IdExhausted),
-        7 => Some(ErrorKind::RecordAlreadyExists),
-        8 => Some(ErrorKind::TransactionTooLarge),
-        _ => return Err(corrupt()),
+        tag => Some(
+            FAILURE_KINDS
+                .iter()
+                .find_map(|&(t, k)| (t == tag).then_some(k))
+                .ok_or_else(corrupt)?,
+        ),
     };
     let total_records = decoder.u64()?;
     let total_entries = decoder.u64()?;
@@ -302,10 +304,7 @@ pub(super) fn decode(decoder: &mut Decoder) -> Result<BuildState> {
     let partitions = decoder.u64()?;
     let expected_kv_lthash = match decoder.u8()? {
         0 => None,
-        1 => {
-            let lthash_bytes: [u8; 64] = decoder.array()?;
-            Some(LtHash::decode(&lthash_bytes))
-        }
+        1 => Some(LtHash::decode(&decoder.array()?)),
         _ => return Err(corrupt()),
     };
     let split_count = usize::from(decoder.u16()?);

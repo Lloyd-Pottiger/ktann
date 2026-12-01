@@ -107,16 +107,16 @@ impl InputSnapshot {
 
     /// Creates a bounded `O(1)`-FD reader for monotonic `(seg_idx, frame_offset)` accesses.
     #[must_use]
-    pub(crate) fn frame_reader(&self) -> SegmentFileReader<'_> {
+    pub(crate) fn frame_reader(&self) -> SegmentFileReader {
         SegmentFileReader::new(
-            &self.directory,
+            self.directory.clone(),
             schema_binding(&self.config),
-            &self.segments,
-            &self.verified_segments,
+            Arc::clone(&self.segments),
+            Arc::clone(&self.verified_segments),
         )
     }
 
-    /// Opens one segment's raw encoded frame reader for parallel ingestion.
+    /// Opens one segment's raw encoded frame reader for parallel ingestion or strided sampling.
     pub(crate) fn encoded_segment(&self, index: usize) -> Result<SegmentReader> {
         let meta = *self
             .segments
@@ -129,21 +129,6 @@ impl InputSnapshot {
             meta,
             MAX_VALUE_BYTES,
             Some((Arc::clone(&self.verified_segments), index)),
-        )
-    }
-
-    /// Opens one segment's raw encoded frame reader with a compact buffer for strided sampling.
-    pub(crate) fn encoded_segment_strided(&self, index: usize) -> Result<SegmentReader> {
-        let meta = *self
-            .segments
-            .get(index)
-            .ok_or_else(Error::invalid_argument)?;
-        SegmentReader::open_strided(
-            &self.directory,
-            index,
-            schema_binding(&self.config),
-            meta,
-            MAX_VALUE_BYTES,
         )
     }
 

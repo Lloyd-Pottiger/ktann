@@ -1,4 +1,4 @@
-//! Real-adapter persistence, reopen recovery, and scheduler checks for sharded Bulk Build.
+//! Real-adapter persistence, reopen recovery, and update checks for sharded Bulk Build.
 
 use std::path::Path;
 
@@ -17,8 +17,8 @@ mod graph_updates;
 #[path = "graph_history.rs"]
 pub mod graph_history;
 
-/// Exercises worker execution, reopen recovery, verification, online mutations,
-/// and scheduled builds across real storage adapters.
+/// Exercises worker execution, reopen recovery, verification, and online
+/// mutations across real storage adapters.
 pub async fn exercise<B: Backend>(backend: impl Fn() -> B, directory: &Path) {
     for (name, graph, metric) in [
         ("ordinary", false, Metric::L2),
