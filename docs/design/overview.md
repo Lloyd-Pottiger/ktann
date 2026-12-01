@@ -76,9 +76,7 @@ their physical keyspaces are neither portable nor mutually compatible.
 10. Invalid persistent encoding or an invariant mismatch is `Corruption`.
     Invalid caller input or non-finite caller-derived arithmetic is
     `InvalidArgument`.
-11. Centroids are immutable while serving. Caller-exclusive offline refinement
-    replaces its incoming parent projection and parent Header cache epoch
-    atomically; Partition Keys and topology remain fixed.
+11. Serving centroids are immutable.
 
 ## 5. Architecture and ownership
 

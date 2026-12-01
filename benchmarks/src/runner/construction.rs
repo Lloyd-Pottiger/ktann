@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use ktann::api::{
-    ErrorKind, Index, IndexConfig, Mutation, OperationOptions, Record, RefineOptions,
-    SearchRequest, Value, VerifyOptions,
+    ErrorKind, Index, IndexConfig, Mutation, OperationOptions, Record, SearchRequest, Value,
+    VerifyOptions,
 };
 use ktann::runtime::Runtime;
 use ktann::storage::backend::Backend;
@@ -92,27 +92,8 @@ pub(super) async fn prepare_index<B: Backend>(
     let import_backlog = metric_capture.fixup_backlog();
 
     let deadline = Instant::now() + settle_timeout(spec);
-    let (mut topology, _) =
+    let (topology, _) =
         settle_and_drain_topology(&index, dataset, spec, metric_capture, deadline).await?;
-    if let Some(rounds) = spec.refinement_rounds {
-        wait_for_maintenance_until(metric_capture, deadline).await?;
-        let options = RefineOptions::new(32 << 30)
-            .and_then(|options| options.with_refinement_rounds(rounds))
-            .map_err(|error| error_at("refinement options", error))?;
-        let refinement_started = phase_started(spec, "refinement");
-        index
-            .refine(options)
-            .await
-            .map_err(|error| error_at("offline refinement", error))?;
-        phase_completed(spec, "refinement", refinement_started);
-        topology = verified_topology(
-            &index,
-            spec,
-            "verify refined topology",
-            Instant::now() + settle_timeout(spec),
-        )
-        .await?;
-    }
     let completed = Instant::now();
     let convergence_seconds = completed.duration_since(import_completed).as_secs_f64();
     let wall_seconds = completed.duration_since(import_started).as_secs_f64();
@@ -133,8 +114,6 @@ pub(super) async fn prepare_index<B: Backend>(
         admission: import_metrics.admission_summary(),
         cache: import_metrics.cache_summary(),
     };
-    let refinement_rounds = convergence_metrics.counter("ktann.refine.rounds", &[]);
-    let refinement_moves = convergence_metrics.counter("ktann.refine.moves", &[]);
     drop(import_metrics);
     log_import_diagnostics(spec, &import);
     let convergence = ConstructionPhase {
@@ -151,8 +130,6 @@ pub(super) async fn prepare_index<B: Backend>(
     };
     let construction = ConstructionMeasurements {
         bulk: None,
-        refinement_rounds: Some(refinement_rounds),
-        refinement_moves: Some(refinement_moves),
         wall_seconds,
         cpu_seconds: Some(resources_after.cpu_seconds_since(resources_before)),
         peak_rss_bytes: Some(resources_after.peak_rss_bytes()),
@@ -574,8 +551,6 @@ async fn prepare_bulk_index<B: Backend>(
         .extend(settings);
     let measurements = ConstructionMeasurements {
         bulk: Some(bulk),
-        refinement_rounds: None,
-        refinement_moves: None,
         wall_seconds: started.elapsed().as_secs_f64(),
         cpu_seconds: Some(after.cpu_seconds_since(resources)),
         peak_rss_bytes: Some(after.peak_rss_bytes()),

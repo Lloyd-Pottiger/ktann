@@ -1051,7 +1051,6 @@ pub(crate) fn refine_single_light_shard(
             rounds as usize,
             |row_idx| shard.rows.vector(shard.rows.rows[row_idx].vec_slot),
             |&a, &b| shard.rows.rows[a].id.cmp(&shard.rows.rows[b].id),
-            |_, _, _, _| {},
         )?;
     }
     Ok(())

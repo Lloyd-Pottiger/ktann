@@ -34,8 +34,6 @@
 //! | `ktann.fixup.drain.entries` | histogram | kind |
 //! | `ktann.fixup.state_age` | histogram | kind |
 //! | `ktann.bloom.fill_ratio` | histogram | — |
-//! | `ktann.refine.rounds` | counter | — |
-//! | `ktann.refine.moves` | counter | — |
 //! | `ktann.verify.reports` | counter | outcome |
 //! | `ktann.verify.issues` | counter | kind |
 //!

@@ -123,16 +123,6 @@ succeeds without touching a same-name replacement. Bulk Build abort additionally
 rejects an Active Manifest for its bound ID. All ordinary operations validate
 Active state; mutations update-protect that Manifest read.
 
-Offline refinement preserves the Active Manifest, Partition Keys and topology.
-Record relocation preserves exact membership, payloads and capacity constraints
-in bounded transactions. Centroid replacement atomically updates the centroid,
-incoming parent projection and parent Header cache epoch. The centroid model
-includes one finite f64 dispersion in [0, 1], canonically encoded after its f32
-coordinates (negative zero is rejected). Child Entries duplicate the complete
-model. A scalar-only change also advances the parent epoch and publishes the
-matching graph binding. Both fields remain immutable during foreground writes. The operation has no
-additional persistent lifecycle state.
-
 FoundationDB may atomically clear the complete data range and remove the
 Dropping Manifest. Without transactional range clear, core deletes bounded
 pages of logical keys while preserving the Dropping Manifest, then atomically
@@ -148,7 +138,7 @@ The core defines one logical namespace for:
 - Index Manifest, Build State, and Build Unit;
 - Vector Record, Opaque Payload, and Record Location;
 - Tree Manifest directory entries;
-- Partition Header, serving-immutable Centroid, Synopsis, transition State, and
+- Partition Header, immutable Centroid, Synopsis, transition State, and
   level-1 `ReceivingSplit` Drain Header and Drain Synopsis sidecars;
 - Leaf Entry and Child Entry;
 - partition-local Graph Descriptor and numbered Graph Chunks.
@@ -214,10 +204,11 @@ payloads store the source/target references required to resume a transition and
 used for recovery age checks and diagnostic metrics. Zero denotes an unavailable timestamp. Structural drain
 and paged deletion restart from the
 current prefix beginning.
-Leaf Entries contain Record ID, typed filter fields, and absolute RaBitQ7 bytes;
-Child Entries contain child Partition Key and a centroid projection matching the
-child centroid. Serving centroids are immutable; offline refinement replaces the
-centroid and incoming projection atomically.
+Leaf Entries contain Record ID, typed filter fields, and absolute RaBitQ7 bytes.
+Partition Centroids are immutable after creation and encode f32 coordinates
+followed by one finite f64 dispersion in `[0, 1]` (negative zero is rejected).
+Child Entries contain child Partition Key and duplicate the complete child
+centroid model.
 
 Graph Descriptor and Graph Chunk values use tags `0x12` and `0x13`; their
 partition subkeys are `0x06` and `0x07`. Chunk keys end in a big-endian u32

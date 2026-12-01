@@ -1,14 +1,11 @@
-//! Candidate discovery, move arbitration and centroid arithmetic for fixed-topology refinement.
-//!
-//! The resident planner records accepted moves for transactional publication.
-//! Bulk Build uses the same numerical rules while scanning its budgeted vector cache and scratch run.
+//! Candidate discovery, move arbitration and centroid arithmetic for Bulk Build refinement.
 
 mod hnsw;
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use crate::api::{IndexConfig, PartitionKey, Result};
+use crate::api::Result;
 use crate::search::numeric::VectorKernel;
 use crate::storage::values::PartitionCentroid;
 
@@ -26,16 +23,6 @@ pub(crate) fn candidate_scratch_bytes(leaves: usize, rounds: usize) -> Result<us
     hnsw::scratch_bytes(leaves)
 }
 
-/// Existing partitions keep their identities and parent edges during refinement.
-pub(crate) struct Part {
-    pub(crate) key: PartitionKey,
-    pub(crate) parent: Option<PartitionKey>,
-    pub(crate) level: u32,
-    pub(crate) centroid: PartitionCentroid,
-    pub(crate) members: Vec<usize>,
-    pub(crate) children: Vec<PartitionKey>,
-}
-
 /// Candidate discovery and move scoring need only the routing centers of the leaves.
 pub(crate) trait LeafCenter {
     fn center(&self) -> &[f32];
@@ -48,13 +35,21 @@ pub(crate) trait RefineLeaf: LeafCenter {
     fn set_refined(&mut self, centroid: PartitionCentroid, members: Vec<usize>);
 }
 
-impl LeafCenter for Part {
+#[cfg(test)]
+pub(crate) struct TestLeaf {
+    pub(crate) centroid: PartitionCentroid,
+    pub(crate) members: Vec<usize>,
+}
+
+#[cfg(test)]
+impl LeafCenter for TestLeaf {
     fn center(&self) -> &[f32] {
         self.centroid.components()
     }
 }
 
-impl RefineLeaf for Part {
+#[cfg(test)]
+impl RefineLeaf for TestLeaf {
     fn members(&self) -> &[usize] {
         &self.members
     }
@@ -62,88 +57,6 @@ impl RefineLeaf for Part {
     fn set_refined(&mut self, centroid: PartitionCentroid, members: Vec<usize>) {
         self.centroid = centroid;
         self.members = members;
-    }
-}
-
-/// Normalized inputs shared by every tree in one admitted refinement operation.
-pub(crate) struct Planner {
-    kernel: VectorKernel,
-    vectors: Vec<Box<[f32]>>,
-    minimum: usize,
-    maximum: usize,
-}
-
-impl Planner {
-    pub(crate) fn new(
-        config: &IndexConfig,
-        seed: [u8; 32],
-        mut vectors: Vec<Box<[f32]>>,
-        check: &impl Fn() -> Result<()>,
-    ) -> Result<Self> {
-        let kernel = VectorKernel::new(config.dimension(), config.metric(), seed)?;
-        for vector in &mut vectors {
-            check()?;
-            *vector = kernel.preprocess(vector)?;
-        }
-        Ok(Self {
-            kernel,
-            vectors,
-            minimum: config.min_leaf_partition_entries() as usize,
-            maximum: config.max_leaf_partition_entries() as usize,
-        })
-    }
-
-    /// Refines fixed topology in child-before-parent order, preserving identities.
-    /// The move observer records the ordered history needed for transactional publication.
-    pub(crate) fn refine_tree(
-        &self,
-        parts: &mut [Part],
-        rounds: usize,
-        check: &impl Fn() -> Result<()>,
-        on_move: impl FnMut(usize, usize, PartitionKey, PartitionKey),
-    ) -> Result<()> {
-        parts.sort_by_key(|part| (part.level, part.key));
-        let leaves = parts.partition_point(|part| part.level == 1);
-        for leaf in &mut parts[..leaves] {
-            check()?;
-            // Empty roots retain their existing center.
-            if !leaf.members.is_empty() {
-                leaf.centroid = mean(
-                    &self.kernel,
-                    leaf.members
-                        .iter()
-                        .map(|&position| self.vectors[position].as_ref()),
-                    leaf.level,
-                )?;
-            }
-        }
-        refine(
-            check,
-            &self.kernel,
-            &self.vectors,
-            &mut parts[..leaves],
-            self.minimum,
-            self.maximum,
-            rounds,
-            on_move,
-        )?;
-        let positions: BTreeMap<_, _> = parts
-            .iter()
-            .enumerate()
-            .map(|(i, part)| (part.key, i))
-            .collect();
-        for i in leaves..parts.len() {
-            check()?;
-            parts[i].centroid = mean(
-                &self.kernel,
-                parts[i]
-                    .children
-                    .iter()
-                    .map(|key| parts[positions[key]].centroid.components()),
-                parts[i].level,
-            )?;
-        }
-        Ok(())
     }
 }
 
@@ -311,7 +224,6 @@ pub(crate) fn accept_moves<T>(
             accepted += 1;
         }
     }
-    crate::observe::metrics::refinement_round(accepted);
     accepted
 }
 
@@ -319,12 +231,11 @@ pub(crate) fn accept_moves<T>(
 /// recompute spherical means for leaves whose membership changed. Exact counts
 /// constrain every accepted move.
 ///
-/// Shared by both Offline Refinement (resident `Part` leaves) and Bulk Build
-/// light-shard refinement (`ShardLeaf`). Callers discard private planning state
-/// if any round fails.
+/// Used by Bulk Build light-shard refinement (`ShardLeaf`). Callers discard
+/// private planning state if any round fails.
 #[expect(
     clippy::too_many_arguments,
-    reason = "numerical inputs, occupancy bounds, vector/order projections, and move observation are independent"
+    reason = "numerical inputs, occupancy bounds, and vector/order projections are independent"
 )]
 pub(crate) fn refine_leaves<'a, L: RefineLeaf>(
     checkpoint: &impl Fn() -> Result<()>,
@@ -335,7 +246,6 @@ pub(crate) fn refine_leaves<'a, L: RefineLeaf>(
     rounds: usize,
     vector_of: impl Fn(usize) -> &'a [f32],
     cmp_member: impl Fn(&usize, &usize) -> Ordering,
-    mut on_move: impl FnMut(usize, usize, &L, &L),
 ) -> Result<()> {
     // Callers preprocess vectors and compute leaf centers with `mean`.
     // Each later round also uses `mean`, which validates and normalizes centers.
@@ -343,7 +253,7 @@ pub(crate) fn refine_leaves<'a, L: RefineLeaf>(
     if leaves.len() < 2 {
         return Ok(());
     }
-    for round in 0..rounds {
+    for _ in 0..rounds {
         checkpoint()?;
         let neighbors = leaf_neighbors(checkpoint, kernel, leaves)?;
         let mut moves = Vec::new();
@@ -372,7 +282,6 @@ pub(crate) fn refine_leaves<'a, L: RefineLeaf>(
             maximum,
             &cmp_member,
             |member, source, target| {
-                on_move(round, member, &leaves[source], &leaves[target]);
                 targets.insert(member, target);
                 dirty[source] = true;
                 dirty[target] = true;
@@ -399,97 +308,9 @@ pub(crate) fn refine_leaves<'a, L: RefineLeaf>(
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "numerical inputs, occupancy bounds, and move observation are independent"
-)]
-fn refine(
-    checkpoint: &impl Fn() -> Result<()>,
-    kernel: &VectorKernel,
-    vectors: &[Box<[f32]>],
-    leaves: &mut [Part],
-    minimum: usize,
-    maximum: usize,
-    rounds: usize,
-    mut on_move: impl FnMut(usize, usize, PartitionKey, PartitionKey),
-) -> Result<()> {
-    refine_leaves(
-        checkpoint,
-        kernel,
-        leaves,
-        minimum,
-        maximum,
-        rounds,
-        |position| vectors[position].as_ref(),
-        usize::cmp,
-        |round, position, source, target| on_move(round, position, source.key, target.key),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn zero_rounds_refreshes_nested_trees_from_shared_normalized_inputs() {
-        use crate::api::Metric;
-        for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
-            let config = IndexConfig::new(2, metric).unwrap();
-            let vectors = vec![
-                vec![2.0, 1.0].into_boxed_slice(),
-                vec![1.0, 4.0].into_boxed_slice(),
-            ];
-            let kernel = VectorKernel::new(2, metric, [7; 32]).unwrap();
-            let expected_leaves: Vec<_> = vectors
-                .iter()
-                .map(|vector| {
-                    kernel
-                        .normalize_centroid(&kernel.preprocess(vector).unwrap())
-                        .unwrap()
-                })
-                .collect();
-            let expected_root = mean(&kernel, expected_leaves.iter().map(Box::as_ref), 3).unwrap();
-            let planner = Planner::new(&config, [7; 32], vectors, &|| Ok(())).unwrap();
-            // Two trees reuse normalized vectors without transforming them a second time.
-            for reverse in [false, true] {
-                let mut parts: Vec<_> = [
-                    (1, 3, vec![2, 3], vec![]),
-                    (2, 2, vec![4], vec![]),
-                    (3, 2, vec![5], vec![]),
-                    (4, 1, vec![], vec![0]),
-                    (5, 1, vec![], vec![1]),
-                ]
-                .into_iter()
-                .map(|(key, level, children, members)| Part {
-                    key: PartitionKey::new(key).unwrap(),
-                    parent: None,
-                    level,
-                    centroid: PartitionCentroid::new(vec![999.0, 999.0]),
-                    members,
-                    children: children
-                        .into_iter()
-                        .map(|key| PartitionKey::new(key).unwrap())
-                        .collect(),
-                })
-                .collect();
-                if reverse {
-                    parts.reverse();
-                }
-                planner
-                    .refine_tree(&mut parts, 0, &|| Ok(()), |_, _, _, _| {
-                        panic!("zero rounds must not emit moves");
-                    })
-                    .unwrap();
-                let part = |key| parts.iter().find(|p| p.key.get() == key).unwrap();
-                for (leaf, expected) in [(4, &expected_leaves[0]), (5, &expected_leaves[1])] {
-                    let part = part(leaf);
-                    assert_eq!(part.centroid.components(), expected.as_ref());
-                    assert_eq!(part.members, [usize::try_from(leaf - 4).unwrap()]);
-                }
-                assert_eq!(part(1).centroid, expected_root);
-            }
-        }
-    }
 
     #[test]
     fn symmetric_neighbors_match_exhaustive_order_for_all_metrics() {
@@ -499,10 +320,7 @@ mod tests {
                 let kernel = VectorKernel::new(dimension, metric, [0; 32]).unwrap();
                 for count in [0_usize, 1, 2, 31, 32, 33, 34, 65] {
                     let leaves: Vec<_> = (0..count)
-                        .map(|i| Part {
-                            key: PartitionKey::new(i as u64 + 2).unwrap(),
-                            parent: None,
-                            level: 1,
+                        .map(|i| TestLeaf {
                             // Repeated and zero centers exercise exact distance ties.
                             centroid: PartitionCentroid::new(
                                 kernel
@@ -520,7 +338,6 @@ mod tests {
                                     .unwrap(),
                             ),
                             members: vec![],
-                            children: vec![],
                         })
                         .collect();
                     let actual = leaf_neighbors(&|| Ok(()), &kernel, &leaves).unwrap();
@@ -569,13 +386,9 @@ mod tests {
 
         let kernel = VectorKernel::new(1, Metric::L2, [0; 32]).unwrap();
         let leaves: Vec<_> = (0..65)
-            .map(|i| Part {
-                key: PartitionKey::new(i + 1).unwrap(),
-                parent: None,
-                level: 1,
+            .map(|i| TestLeaf {
                 centroid: PartitionCentroid::new(vec![i as f32]),
                 members: Vec::new(),
-                children: Vec::new(),
             })
             .collect();
         let checks = Cell::new(0);
@@ -604,59 +417,42 @@ mod tests {
             .map(|x| vec![x].into())
             .collect();
         let mut leaves = vec![
-            Part {
-                parent: None,
-                children: vec![],
-                key: PartitionKey::new(2).unwrap(),
-                level: 1,
+            TestLeaf {
                 members: vec![0, 2],
                 centroid: PartitionCentroid::new(vec![4.5]),
             },
-            Part {
-                parent: None,
-                children: vec![],
-                key: PartitionKey::new(3).unwrap(),
-                level: 1,
+            TestLeaf {
                 members: vec![1, 3],
                 centroid: PartitionCentroid::new(vec![5.5]),
             },
         ];
-        let mut moves = Vec::new();
-        refine(
+        refine_leaves(
             &|| Ok(()),
             &kernel,
-            &vectors,
             &mut leaves,
             2,
             2,
             2,
-            |round, position, source, target| moves.push((round, position, source, target)),
+            |position| vectors[position].as_ref(),
+            usize::cmp,
         )
         .unwrap();
         assert_eq!(leaves[0].members, [0, 2]); // A full target cannot accept a move.
-        assert!(moves.is_empty());
-        refine(
+        refine_leaves(
             &|| Ok(()),
             &kernel,
-            &vectors,
             &mut leaves,
             1,
             3,
             2,
-            |round, position, source, target| moves.push((round, position, source, target)),
+            |position| vectors[position].as_ref(),
+            usize::cmp,
         )
         .unwrap();
         assert_eq!(leaves[0].members, [0, 1]);
         assert_eq!(leaves[1].members, [2, 3]);
         assert_eq!(leaves[0].centroid.components(), [0.5]);
         assert_eq!(leaves[1].centroid.components(), [9.5]);
-        assert_eq!(
-            moves,
-            [
-                (0, 1, leaves[1].key, leaves[0].key),
-                (0, 2, leaves[0].key, leaves[1].key),
-            ]
-        );
     }
 
     #[test]
@@ -670,11 +466,7 @@ mod tests {
         // Exchange one member between adjacent clusters. The ninth leaf is
         // unchanged and exercises the centroid and candidate batch tails.
         let mut leaves: Vec<_> = (0..9)
-            .map(|cluster| Part {
-                parent: None,
-                children: vec![],
-                key: PartitionKey::new(cluster as u64 + 2).unwrap(),
-                level: 1,
+            .map(|cluster| TestLeaf {
                 members: (cluster * 3..cluster * 3 + 3).collect(),
                 centroid: PartitionCentroid::new(vec![cluster as f32 * 10.0]),
             })
@@ -683,15 +475,15 @@ mod tests {
             let (left, right) = pair.split_at_mut(1);
             std::mem::swap(&mut left[0].members[2], &mut right[0].members[2]);
         }
-        refine(
+        refine_leaves(
             &|| Ok(()),
             &kernel,
-            &vectors,
             &mut leaves,
             1,
             5,
             2,
-            |_, _, _, _| {},
+            |position| vectors[position].as_ref(),
+            usize::cmp,
         )
         .unwrap();
         for (cluster, leaf) in leaves.iter().enumerate() {

@@ -16,11 +16,7 @@ use super::record::{decode_record_id, encode_record_id};
 use super::wire::{Decoder, Encoder};
 use super::{ValueKind, corrupt};
 
-/// An internal-partition entry and its routing projection.
-///
-/// The projection is immutable during online operations. Offline refinement
-/// replaces it atomically with the child centroid and advances the parent
-/// cache epoch.
+/// An internal-partition entry and its immutable routing projection.
 #[derive(Clone, PartialEq)]
 pub struct ChildEntry {
     child: PartitionKey,

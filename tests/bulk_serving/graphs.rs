@@ -1,8 +1,7 @@
 //! Writable graph publication and operation capabilities through public entrypoints.
 use super::*;
 use ktann::api::{
-    BulkBuildOptions, BulkBuildStatus, BulkWorkerOptions, LocalGraphConfig, RefineOptions,
-    SearchRequest,
+    BulkBuildOptions, BulkBuildStatus, BulkWorkerOptions, LocalGraphConfig, SearchRequest,
 };
 
 fn worker(dir: &tempfile::TempDir) -> BulkWorkerOptions {
@@ -56,16 +55,6 @@ async fn graph_publication_preserves_membership_and_supports_mutations() {
                 fs::remove_dir_all(dir.path().join("source")).unwrap();
                 job.run_worker(options.clone()).await.unwrap();
                 let index = job.complete(options.clone()).await.unwrap();
-                // Refine the settled published topology before writes can overflow leaves.
-                index
-                    .refine(
-                        RefineOptions::new(1 << 20)
-                            .unwrap()
-                            .with_refinement_rounds(0)
-                            .unwrap(),
-                    )
-                    .await
-                    .unwrap();
                 let verification = index.verify(VerifyOptions::default()).await.unwrap();
                 assert!(
                     verification.complete && verification.issues.is_empty(),

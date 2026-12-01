@@ -15,7 +15,7 @@ requirements.
 | Question | Document |
 | --- | --- |
 | What does the system guarantee, and which module owns each concern? | [Overview](design/overview.md) |
-| How do callers configure, read, mutate, search, refine, and verify an index? | [Public API](design/api.md) |
+| How do callers configure, read, mutate, search, and verify an index? | [Public API](design/api.md) |
 | How do transactions, codecs, persistent identities, and deletion work? | [Storage](design/storage.md) |
 | How do typed predicates, NULLs, Tree Key planning, and synopsis pruning work? | [Filtering](design/filtering.md) |
 | How do traversal, ranking, budgets, and caches work? | [Search](design/search.md) |

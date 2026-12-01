@@ -41,7 +41,7 @@ pub use relocation::{
 };
 pub(crate) use transitions::{
     FinalizeOutcome, expose_split_targets_with_parent, finalize_merge_with_parent,
-    finalize_split_with_parent, update_centroid,
+    finalize_split_with_parent,
 };
 pub use transitions::{
     MergeCompletion, MergeStart, SourceRemoval, SplitCompletion, SplitExposure, SplitStart,

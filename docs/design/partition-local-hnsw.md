@@ -24,9 +24,8 @@ A graph's validity depends on agreement with its Child Entries, including legal
 non-Ready topology states. [API configuration](api.md#4-immutable-and-runtime-configuration)
 owns immutable graph parameters and capacities; [search](search.md#6-search-algorithm)
 owns per-query routing selection. Graph indexes support ordinary creation, Bulk
-Build, writes and offline `Index::refine`. Bulk Build refinement runs before initial
-graph construction; Active-index refinement atomically refreshes each changed
-parent graph with its Child Entries and partition centroids.
+Build, and online writes. Bulk Build refinement runs before initial graph
+construction.
 
 ### Query leaf scoring
 
@@ -34,9 +33,7 @@ Cosine leaf queries use `-dot(q, centroid) + 0.1 * dispersion` throughout HNSW
 navigation and Exact selection. The immutable scalar travels with each Child
 Entry and its partition-cache epoch. Geometric graph construction and its source
 identity depend only on centroid coordinates; the snapshot binding includes the
-parent epoch, so publication still binds model updates to the complete body.
-Scalar-only refinement reuses and rebinds the geometric graph; coordinate changes
-rebuild it.
+parent epoch.
 Foreground write routing never uses the query correction. See [Search](search.md)
 for the training statistic and quality scope.
 
@@ -58,15 +55,6 @@ different leaf, so policy changes require fixed-budget quality and write-lifecyc
 measurements covering maintenance, cache and storage costs.
 
 ## Local graph algorithm
-
-Caller-exclusive offline refinement rebuilds a parent's graph when centroid
-coordinates change; incremental insert/retain updates continue to require immutable
-surviving centroids. Refinement groups sibling updates into bounded transactions,
-child levels before parent levels. It validates the old graph before preparing a
-replacement and uses the existing source fences, authority envelope and atomic
-graph publication. No committed snapshot exposes new projections with the old graph.
-An unknown outcome stops the operation without replay; the caller keeps the index
-offline under the ordinary refinement failure contract.
 
 The graph core uses USearch's generic C++ graph through the private
 [`ktann-usearch`](../../ktann-usearch/README.md) bridge. It borrows KTANN's
@@ -277,18 +265,3 @@ design.
 Choose operating points from end-to-end recall, latency and resource measurements,
 not local graph speed alone. The [benchmark guide](../../benchmarks/README.md)
 owns experiment commands, fixed-rerank comparison methods and measurement limits.
-
-## Graph capacity versus partition capacity
-
-The generic native bridge accepts graph counts in its u32 ordinal domain, subject
-to explicit allocation admission. This does not enlarge a KTANN partition:
-configuration, local centroid preparation, and stored Graph Descriptor validation
-retain the 65,536-entry format ceiling (and existing stricter configuration limits).
-Refinement's transient graph instead spans leaf centroids of an entire tree.
-
-The fixed hierarchy envelope remains `floor(log_M(2^16))`, independent of node
-capacity. It bounds layers and preserves existing graph bytes and RNG consumption;
-it is not a 65,536-node limit. The native degree ceiling remains 32,768 independently
-of node count. Larger graphs require workload-specific quality/performance evidence.
-Native decode reserves u64 duplicate-edge stamps so up to 17 layers per u32-domain
-node cannot overflow the validation epoch. Size admission uses checked arithmetic.

@@ -87,8 +87,6 @@ pub(crate) enum Operation {
     PublishBulkBuild,
     /// Reclaim build-owned files.
     CleanupBulkBuild,
-    /// `Runtime::refine`.
-    Refine,
     /// `Runtime::open_index`.
     OpenIndex,
     /// `Runtime::drop_index`.
@@ -127,7 +125,6 @@ impl Operation {
             Self::RunBulkBuild => "run_bulk_build",
             Self::PublishBulkBuild => "publish_bulk_build",
             Self::CleanupBulkBuild => "cleanup_bulk_build",
-            Self::Refine => "refine",
             Self::OpenIndex => "open_index",
             Self::DropIndex => "drop_index",
             Self::Insert => "insert",

@@ -33,7 +33,6 @@ pub(crate) mod bulk_worker;
 pub(crate) mod fixup;
 pub(crate) mod lifecycle;
 pub(crate) mod reads;
-pub(crate) mod refine;
 pub(crate) mod search;
 pub(crate) mod verify;
 pub(crate) mod writes;
@@ -595,12 +594,11 @@ impl<B: Backend> RuntimeInner<B> {
             }
         };
         // Ordinary operations retain direct admission without an allocation.
-        // Search and bulk/refinement operations share admission with CPU work.
+        // Search, verify, and bulk operations share admission with CPU work.
         let admission = if matches!(
             operation,
             Operation::Search
                 | Operation::Verify
-                | Operation::Refine
                 | Operation::RunBulkBuild
                 | Operation::PublishBulkBuild
                 | Operation::CleanupBulkBuild

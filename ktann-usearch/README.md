@@ -181,5 +181,4 @@ validation uses u64 epochs, admitting the entire ordinal domain without wraparou
 The fixed degree-specific layer envelope described above remains a deterministic
 algorithm choice independent of node capacity. It preserves existing small-graph
 bytes; it does not restrict the number of graph nodes. KTANN owns its partition
-capacity restrictions separately. Its transient refinement graphs can exceed
-65,536 nodes under the refinement budget.
+capacity restrictions separately.

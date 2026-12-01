@@ -98,23 +98,19 @@ pub(super) fn neighbors(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::{Metric, PartitionKey};
-    use crate::refinement::Part;
+    use crate::api::Metric;
+    use crate::refinement::TestLeaf;
     use crate::storage::values::PartitionCentroid;
 
-    fn leaves(kernel: &VectorKernel) -> Vec<Part> {
+    fn leaves(kernel: &VectorKernel) -> Vec<TestLeaf> {
         (0..1024)
-            .map(|i| Part {
-                key: PartitionKey::new(i + 1).unwrap(),
-                parent: None,
-                level: 1,
+            .map(|i| TestLeaf {
                 centroid: PartitionCentroid::new(
                     kernel
                         .normalize_centroid(&[1.0, (i % 31) as f32, (i % 47) as f32])
                         .unwrap(),
                 ),
                 members: vec![i as usize],
-                children: vec![],
             })
             .collect()
     }
@@ -177,23 +173,24 @@ mod tests {
             leaf.centroid = super::super::mean(
                 &kernel,
                 leaf.members.iter().map(|&i| vectors[i].as_ref()),
-                leaf.level,
+                1,
             )
             .unwrap();
         }
-        let mut moves = 0;
-        super::super::refine(
+        let before: Vec<_> = leaves.iter().map(|leaf| leaf.members.clone()).collect();
+        super::super::refine_leaves(
             &|| Ok(()),
             &kernel,
-            &vectors,
             &mut leaves,
             2,
             4,
             2,
-            |_, _, _, _| moves += 1,
+            |position| vectors[position].as_ref(),
+            usize::cmp,
         )
         .unwrap();
-        assert!(moves > 0);
+        let after: Vec<_> = leaves.iter().map(|leaf| leaf.members.clone()).collect();
+        assert_ne!(before, after);
         assert!(
             leaves
                 .iter()
@@ -211,7 +208,7 @@ mod tests {
                 super::super::mean(
                     &kernel,
                     leaf.members.iter().map(|&i| vectors[i].as_ref()),
-                    leaf.level
+                    1
                 )
                 .unwrap()
             );

@@ -15,6 +15,7 @@ use super::{Error, ErrorKind, IndexName, LogicalIndexId, OperationOptions, Resul
 const DEFAULT_MAX_TXN_MUTATIONS: usize = 5_000;
 const DEFAULT_MAX_TXN_BYTES: usize = 4 * 1024 * 1024;
 const MAX_WORKSPACE_PATH_BYTES: usize = 3900;
+const MAX_REFINEMENT_ROUNDS: usize = 5;
 
 /// Immutable Bulk Build preparation semantics, persisted with the source identity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -60,7 +61,7 @@ impl BulkBuildOptions {
         if self.sample_items < 2
             || self
                 .refinement_rounds
-                .is_some_and(|rounds| usize::from(rounds) > super::MAX_REFINEMENT_ROUNDS)
+                .is_some_and(|rounds| usize::from(rounds) > MAX_REFINEMENT_ROUNDS)
         {
             return Err(Error::invalid_argument());
         }

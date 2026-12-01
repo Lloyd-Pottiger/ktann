@@ -24,9 +24,8 @@ partition models, graph construction, and foreground write routing use the
 uncorrected geometric distance. Exact record reranking is unchanged. Search beam
 width remains caller-controlled; no workload-specific beam reduction is implicit.
 
-The scalar is a training-snapshot model, not a live aggregate. Bulk construction,
-split training and offline refinement compute it from the same members as the
-centroid. Ordinary insert/delete/relocation can make both stale; no per-record
+The scalar is a training-snapshot model, not a live aggregate. Bulk Build and
+split training compute it from the same members as the centroid. Ordinary insert/delete/relocation can make both stale; no per-record
 aggregate writes or extra query IO are introduced. A zero scalar preserves the
 original distance bits, including signed zero.
 
