@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use xxhash_rust::xxh3::{xxh3_64, xxh3_128_with_seed};
@@ -32,7 +32,7 @@ use crate::storage::values::{
 use super::digest::LtHash;
 use super::files::{
     SegmentFileReader, corrupt, io_error, make_temp_path, read_at_exact, sync_parent_dir,
-    write_temp_file,
+    write_temp_file_with_sync,
 };
 use super::graphs::{GraphMemoryBudget, build_internal_graph};
 use super::input::InputSnapshot;
@@ -87,18 +87,37 @@ impl QuotaState {
 /// Tracks in-process simultaneous and cumulative workspace scratch bytes against
 /// `scratch_bytes`, reserving temporary-file bytes before writing and updating
 /// live totals in `O(1)` on writes, overwrites/truncations, and removals.
-#[derive(Default)]
 pub(crate) struct ScratchQuota {
     limit: u64,
+    fsync: bool,
     state: Mutex<QuotaState>,
+}
+
+impl Default for ScratchQuota {
+    fn default() -> Self {
+        Self::new(0)
+    }
 }
 
 impl ScratchQuota {
     pub(crate) fn new(limit: u64) -> Self {
         Self {
             limit,
+            fsync: true,
             state: Mutex::new(QuotaState::default()),
         }
+    }
+
+    /// Controls whether scratch writes invoke `sync_all` and `sync_parent_dir`.
+    ///
+    /// Defaults to `true` (required when collaborative peers share a workspace across
+    /// processes/hosts). Single-worker builds wipe prior epoch files on restart and can
+    /// disable scratch `fsync` to eliminate per-file filesystem sync stalls.
+    #[cfg_attr(not(test), expect(dead_code, reason = "Wave 2 pipeline-opt seam"))]
+    #[must_use]
+    pub(crate) fn with_fsync(mut self, enabled: bool) -> Self {
+        self.fsync = enabled;
+        self
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, QuotaState> {
@@ -180,7 +199,7 @@ impl ScratchQuota {
             st.peak = st.peak.max(projected);
         }
 
-        let actual = match write_temp_file(&temp_path, write_fn) {
+        let actual = match write_temp_file_with_sync(&temp_path, self.fsync, write_fn) {
             Ok(bytes) => bytes,
             Err(err) => {
                 let mut st = self.lock_state();
@@ -229,7 +248,9 @@ impl ScratchQuota {
             }
             st.written = st.written.saturating_add(actual);
         }
-        sync_parent_dir(path)?;
+        if self.fsync {
+            sync_parent_dir(path)?;
+        }
         Ok(Some(actual))
     }
 
@@ -2152,6 +2173,198 @@ pub(crate) fn read_indexed_slice(
     Ok(Some(buf))
 }
 
+#[derive(Clone, Copy)]
+struct IndexedSliceEntry {
+    offset: u64,
+    len: u64,
+    checksum: u64,
+    items: u64,
+}
+
+struct CachedIndexedFile {
+    file: File,
+    entries: Vec<IndexedSliceEntry>,
+}
+
+struct IndexedFileCacheEntry {
+    handle: Arc<CachedIndexedFile>,
+    last_used: u64,
+}
+
+struct IndexedFileCacheState {
+    entries: HashMap<PathBuf, IndexedFileCacheEntry>,
+    access_tick: u64,
+}
+
+/// Bounded thread-safe LRU cache of open indexed-slice scratch files and their parsed header tables.
+///
+/// Shares `Arc`-owned file handles across concurrent `pread` callers so multi-slice stages
+/// (`STAGE_DEDUP`, `STAGE_LEAVES`, `STAGE_REFINE`, and `STAGE_EMIT_RECORDS`) reuse open file
+/// descriptors and parsed index tables instead of repeating `open`/`fstat`/header reads per slice.
+#[cfg_attr(not(test), expect(dead_code, reason = "Wave 2 pipeline-opt seam"))]
+pub(crate) struct IndexedFileCache {
+    capacity: usize,
+    state: Mutex<IndexedFileCacheState>,
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "Wave 2 pipeline-opt seam"))]
+impl IndexedFileCache {
+    /// Creates an empty cache retaining at most `capacity.max(1)` open indexed files.
+    #[must_use]
+    pub(crate) fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        Self {
+            capacity,
+            state: Mutex::new(IndexedFileCacheState {
+                entries: HashMap::with_capacity(capacity),
+                access_tick: 0,
+            }),
+        }
+    }
+
+    /// Reads and checksum-verifies `slice_idx` from `path`, caching the open `File` and header table.
+    pub(crate) fn read_slice(
+        &self,
+        path: &Path,
+        slice_idx: usize,
+        max_slices: usize,
+    ) -> Result<Option<Vec<u8>>> {
+        let cached = self.get_or_open(path, max_slices)?;
+        if cached.entries.len() > max_slices || slice_idx >= cached.entries.len() {
+            return Err(corrupt());
+        }
+        let entry = cached.entries[slice_idx];
+        if entry.len == 0 {
+            return Ok(None);
+        }
+        let len_usize = usize::try_from(entry.len).map_err(|_| corrupt())?;
+        let mut buf = vec![0_u8; len_usize];
+        read_at_exact(&cached.file, &mut buf, entry.offset)?;
+        if xxh3_64(&buf) != entry.checksum {
+            return Err(corrupt());
+        }
+        Ok(Some(buf))
+    }
+
+    /// Returns per-slice item counts from the cached header table of `path`.
+    pub(crate) fn read_counts(&self, path: &Path, expected_slices: usize) -> Result<Vec<u64>> {
+        if expected_slices > MAX_TOTAL_SHARDS {
+            return Err(corrupt());
+        }
+        let cached = self.get_or_open(path, expected_slices)?;
+        if cached.entries.len() != expected_slices {
+            return Err(corrupt());
+        }
+        let mut out = Vec::with_capacity(expected_slices);
+        for entry in &cached.entries {
+            if (entry.len == 0) != (entry.items == 0) {
+                return Err(corrupt());
+            }
+            out.push(entry.items);
+        }
+        Ok(out)
+    }
+
+    /// Evicts one path from the cache (for example before reclaiming or overwriting a scratch file).
+    pub(crate) fn invalidate(&self, path: &Path) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.entries.remove(path);
+    }
+
+    /// Drops all cached file descriptors and parsed index tables.
+    pub(crate) fn clear(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.entries.clear();
+    }
+
+    fn get_or_open(&self, path: &Path, max_slices: usize) -> Result<Arc<CachedIndexedFile>> {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.entries.contains_key(path) {
+                st.access_tick = st.access_tick.wrapping_add(1);
+                let tick = st.access_tick;
+                let entry = st.entries.get_mut(path).expect("checked entry");
+                entry.last_used = tick;
+                return Ok(Arc::clone(&entry.handle));
+            }
+        }
+
+        // Open and validate the header table outside the lock so concurrent misses do not
+        // serialize on filesystem I/O.
+        let opened = Arc::new(open_and_parse_indexed_file(path, max_slices)?);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.access_tick = st.access_tick.wrapping_add(1);
+        let tick = st.access_tick;
+        if let Some(existing) = st.entries.get_mut(path) {
+            existing.last_used = tick;
+            return Ok(Arc::clone(&existing.handle));
+        }
+        if st.entries.len() >= self.capacity
+            && let Some(lru_key) = st
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            st.entries.remove(&lru_key);
+        }
+        st.entries.insert(
+            path.to_path_buf(),
+            IndexedFileCacheEntry {
+                handle: Arc::clone(&opened),
+                last_used: tick,
+            },
+        );
+        Ok(opened)
+    }
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "Wave 2 pipeline-opt seam"))]
+fn open_and_parse_indexed_file(path: &Path, max_slices: usize) -> Result<CachedIndexedFile> {
+    let file = File::open(path).map_err(io_error)?;
+    let file_len = file.metadata().map_err(io_error)?.len();
+    if file_len < 4 {
+        return Err(corrupt());
+    }
+    let mut count_b = [0_u8; 4];
+    read_at_exact(&file, &mut count_b, 0)?;
+    let count = u32::from_be_bytes(count_b) as usize;
+    let table_bytes = (count as u64)
+        .checked_mul(INDEX_ENTRY_BYTES)
+        .ok_or_else(corrupt)?;
+    let body_min_offset = 4_u64.checked_add(table_bytes).ok_or_else(corrupt)?;
+    if count > max_slices.max(MAX_TOTAL_SHARDS) || body_min_offset > file_len {
+        return Err(corrupt());
+    }
+    let mut table = vec![0_u8; table_bytes as usize];
+    read_at_exact(&file, &mut table, 4)?;
+    let mut r = ScratchCursor::new(&table);
+    let mut entries = Vec::with_capacity(count);
+    for _ in 0..count {
+        let offset = r.u64()?;
+        let len = r.u64()?;
+        let checksum = r.u64()?;
+        let items = r.u64()?;
+        if len == 0 {
+            if checksum != 0 {
+                return Err(corrupt());
+            }
+        } else if offset < body_min_offset
+            || offset.checked_add(len).is_none_or(|end| end > file_len)
+        {
+            return Err(corrupt());
+        }
+        entries.push(IndexedSliceEntry {
+            offset,
+            len,
+            checksum,
+            items,
+        });
+    }
+    r.finish()?;
+    Ok(CachedIndexedFile { file, entries })
+}
+
 pub(crate) fn encode_id_buckets(buckets: &[Vec<IdFrameEntry>]) -> Result<Vec<Vec<u8>>> {
     let mut slices = Vec::with_capacity(buckets.len());
     for bucket in buckets {
@@ -2747,5 +2960,71 @@ mod tests {
                 .kind(),
             ErrorKind::Corruption
         );
+    }
+
+    #[test]
+    fn scratch_quota_no_fsync_and_indexed_file_cache_round_trip_evict_and_validate() {
+        let dir = tempfile::tempdir().unwrap();
+        let quota = ScratchQuota::new(1024 * 1024).with_fsync(false);
+        let ok = || Ok(());
+
+        let p0 = dir.path().join("idx-0.bin");
+        let p1 = dir.path().join("idx-1.bin");
+        let p2 = dir.path().join("idx-2.bin");
+        let slices0 = vec![b"alpha".to_vec(), Vec::new(), b"gamma".to_vec()];
+        let counts0 = vec![1_u64, 0, 3];
+        write_indexed_slices(&p0, &slices0, Some(&counts0), &quota, &ok).unwrap();
+        write_indexed_slices(&p1, &[b"one".to_vec(), b"two".to_vec()], None, &quota, &ok).unwrap();
+        write_indexed_slices(&p2, &[b"three".to_vec()], Some(&[7]), &quota, &ok).unwrap();
+        assert!(quota.written() > 0);
+
+        let cache = IndexedFileCache::new(2);
+        assert_eq!(cache.read_counts(&p0, 3).unwrap(), counts0);
+        assert_eq!(
+            cache.read_slice(&p0, 0, MAX_TOTAL_SHARDS).unwrap(),
+            Some(b"alpha".to_vec())
+        );
+        assert_eq!(cache.read_slice(&p0, 1, MAX_TOTAL_SHARDS).unwrap(), None);
+        assert_eq!(
+            cache.read_slice(&p0, 2, MAX_TOTAL_SHARDS).unwrap(),
+            Some(b"gamma".to_vec())
+        );
+
+        // Open p1, touch p0 again so p1 is the LRU victim when p2 is opened.
+        assert_eq!(
+            cache.read_slice(&p1, 1, MAX_TOTAL_SHARDS).unwrap(),
+            Some(b"two".to_vec())
+        );
+        assert_eq!(
+            cache.read_slice(&p0, 0, MAX_TOTAL_SHARDS).unwrap(),
+            Some(b"alpha".to_vec())
+        );
+        assert_eq!(
+            cache.read_slice(&p2, 0, MAX_TOTAL_SHARDS).unwrap(),
+            Some(b"three".to_vec())
+        );
+        {
+            let st = cache.state.lock().unwrap();
+            assert_eq!(st.entries.len(), 2);
+            assert!(st.entries.contains_key(&p0));
+            assert!(!st.entries.contains_key(&p1));
+            assert!(st.entries.contains_key(&p2));
+        }
+
+        // Corrupt p2 body after invalidating so cache reloads and rejects checksum mismatch.
+        let mut raw = fs::read(&p2).unwrap();
+        *raw.last_mut().unwrap() ^= 0xff;
+        fs::write(&p2, &raw).unwrap();
+        cache.invalidate(&p2);
+        assert_eq!(
+            cache
+                .read_slice(&p2, 0, MAX_TOTAL_SHARDS)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
+
+        cache.clear();
+        assert!(cache.state.lock().unwrap().entries.is_empty());
     }
 }

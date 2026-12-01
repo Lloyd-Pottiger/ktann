@@ -168,12 +168,13 @@ fn input_failures_and_quota_exhaustion_never_seal_or_overwrite() {
 
 #[test]
 fn changed_truncated_extended_and_forged_length_segment_files_are_rejected() {
-    for mutation in 0..5 {
+    for mutation in 0..7 {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("input");
         let snapshot = InputSnapshot::create(&path, config(), 1_000_000, [Ok(record(0))]).unwrap();
         let seg_path = path.join("seg-00000000.bin");
         let mut bytes = fs::read(&seg_path).unwrap();
+        assert_eq!(bytes[9], 2);
         match mutation {
             0 => bytes[50] ^= 1,
             1 => {
@@ -181,11 +182,41 @@ fn changed_truncated_extended_and_forged_length_segment_files_are_rejected() {
             }
             2 => bytes.push(0),
             3 => bytes[42..46].copy_from_slice(&u32::MAX.to_be_bytes()),
-            _ => bytes[10] ^= 1,
+            4 => bytes[10] ^= 1,
+            5 => *bytes.last_mut().unwrap() ^= 1,
+            _ => bytes[9] = 0, // legacy SHA-256 per-frame segment kind must be rejected
         }
         fs::write(&seg_path, bytes).unwrap();
         assert_eq!(snapshot.verify().unwrap_err().kind(), ErrorKind::Corruption);
     }
+}
+
+#[test]
+fn segment_frame_uses_xxh3_64_checksum_and_detects_single_bit_tamper_on_stream_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("input");
+    let snapshot =
+        InputSnapshot::create(&path, config(), 1_000_000, [Ok(record(0)), Ok(record(1))]).unwrap();
+    let seg_path = path.join("seg-00000000.bin");
+    let raw = fs::read(&seg_path).unwrap();
+    assert_eq!(raw[9], 2);
+    let body0_len = u32::from_be_bytes(raw[42..46].try_into().unwrap()) as usize;
+    let frame0_end = 42 + 4 + body0_len + 8;
+    let body1_len =
+        u32::from_be_bytes(raw[frame0_end..frame0_end + 4].try_into().unwrap()) as usize;
+    assert_eq!(frame0_end + 4 + body1_len + 8, raw.len());
+
+    // Flip one bit in frame 0's trailing 8-byte xxh3_64 checksum: reader must reject frame 0
+    // immediately without waiting for segment EOF.
+    let mut bad_csum = raw;
+    bad_csum[frame0_end - 1] ^= 1;
+    fs::write(&seg_path, bad_csum).unwrap();
+    let mut reader = snapshot.reader().unwrap();
+    assert_eq!(
+        reader.next().unwrap().unwrap_err().kind(),
+        ErrorKind::Corruption
+    );
+    assert!(reader.next().is_none());
 }
 
 #[test]
