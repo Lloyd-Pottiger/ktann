@@ -139,7 +139,7 @@ async fn sealed_backend_damage_is_terminal_and_cannot_publish() {
         let memory = MemoryBackend::new();
         let runtime = runtime(memory.clone());
         let (job, _) = reservation(&runtime, &dir, 19).await;
-        let opts = worker_options(&dir);
+        let opts = worker_options(&dir).with_validate_before_activate(true);
         job.run_worker(opts.clone()).await.unwrap();
         let mut txn = memory.begin_write().await.unwrap();
         if damage != "missing" {
@@ -174,7 +174,7 @@ async fn sealed_backend_damage_is_terminal_and_cannot_publish() {
         }
         txn.commit().await.unwrap();
         assert_eq!(
-            job.publish().await.unwrap_err().kind(),
+            job.complete(opts.clone()).await.unwrap_err().kind(),
             ErrorKind::Corruption
         );
         assert_eq!(
@@ -212,12 +212,14 @@ async fn cancelled_validation_reuses_slices_and_rejects_worker_takeover() {
     .unwrap();
     let (job, _) = reservation(&runtime, &dir, 19).await;
     let opts = worker_options(&dir);
-    job.run_worker(opts.clone()).await.unwrap();
+    let opts_val = opts.clone().with_validate_before_activate(true);
+    job.run_worker(opts_val.clone()).await.unwrap();
     gate.arm(2);
     let worker = job.clone();
     let cancellation = CancellationToken::new();
     let control = OperationOptions::default().with_cancellation(cancellation.clone());
-    let pending = tokio::spawn(async move { worker.publish_with_control(control).await });
+    let pending =
+        tokio::spawn(async move { worker.complete_with_control(opts_val, control).await });
     gate.wait().await;
     assert_eq!(
         job.run_worker(opts.clone()).await.unwrap_err().kind(),
@@ -298,11 +300,12 @@ async fn unknown_outcomes_at_sealing_proof_and_publication_are_idempotent() {
             let memory = MemoryBackend::with_test_config(TestConfig::default());
             let runtime = runtime(memory.clone());
             let (job, _) = reservation(&runtime, &dir, 19).await;
-            job.run_worker(worker_options(&dir)).await.unwrap();
+            let opts = worker_options(&dir).with_validate_before_activate(true);
+            job.run_worker(opts.clone()).await.unwrap();
             let mut plan = vec![CommitFault::Normal; point];
             plan.push(fault);
             memory.set_fault_plan(plan).unwrap();
-            let index = job.publish().await.unwrap();
+            let index = job.complete(opts).await.unwrap();
             assert!(
                 index
                     .verify(VerifyOptions::default())
@@ -365,11 +368,12 @@ async fn abort_wins_against_a_prepared_publication_transaction() {
     )
     .unwrap();
     let (job, _) = reservation(&runtime, &dir, 19).await;
-    let opts = worker_options(&dir);
+    let opts = worker_options(&dir).with_validate_before_activate(true);
     job.run_worker(opts.clone()).await.unwrap();
     gate.arm(3); // begin_validation + 1 validation slice -> hold activate commit
     let publisher = job.clone();
-    let pending = tokio::spawn(async move { publisher.publish().await });
+    let pub_opts = opts.clone();
+    let pending = tokio::spawn(async move { publisher.complete(pub_opts).await });
     gate.wait().await;
     job.abort().await.unwrap();
     gate.release.notify_one();
@@ -465,10 +469,11 @@ async fn concurrent_publishers_resolve_the_same_active_identity() {
     )
     .unwrap();
     let (job, _) = reservation(&runtime, &dir, 19).await;
-    job.run_worker(worker_options(&dir)).await.unwrap();
+    let opts = worker_options(&dir).with_validate_before_activate(true);
+    job.run_worker(opts.clone()).await.unwrap();
     gate.arm(2);
     let other = job.clone();
-    let pending = tokio::spawn(async move { other.publish().await });
+    let pending = tokio::spawn(async move { other.complete(opts).await });
     gate.wait().await;
     let first = job.publish().await.unwrap();
     gate.release.notify_one();
@@ -606,12 +611,14 @@ async fn completed_validation_publishes_without_workspace_files() {
     .unwrap();
     let (job, _) = reservation(&runtime, &dir, 0).await;
     let options = worker_options(&dir);
-    job.run_worker(options.clone()).await.unwrap();
+    let options_val = options.clone().with_validate_before_activate(true);
+    job.run_worker(options_val.clone()).await.unwrap();
     gate.arm(3); // registration + 1 validation slice precede activation
     let worker = job.clone();
     let cancellation = CancellationToken::new();
     let control = OperationOptions::default().with_cancellation(cancellation.clone());
-    let pending = tokio::spawn(async move { worker.publish_with_control(control).await });
+    let pending =
+        tokio::spawn(async move { worker.complete_with_control(options_val, control).await });
     gate.wait().await;
     memory.set_fault_plan(vec![CommitFault::Abort]).unwrap();
     cancellation.cancel();
@@ -1077,4 +1084,129 @@ async fn collaborative_publish_before_cleanup_verifies_cleanly_on_non_clear_rang
         verified_after.issues
     );
     runtime.shutdown().await.unwrap();
+}
+
+#[derive(Clone)]
+struct ScanCountingBackend {
+    inner: MemoryBackend,
+    serving_scans: Arc<AtomicUsize>,
+}
+
+struct ScanCountingReadTxn {
+    inner: MemoryReadTxn,
+    serving_scans: Arc<AtomicUsize>,
+}
+
+impl ReadOps for ScanCountingReadTxn {
+    async fn get(&mut self, k: Bytes) -> Result<Option<Bytes>> {
+        self.inner.get(k).await
+    }
+
+    async fn batch_get(&mut self, k: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
+        self.inner.batch_get(k).await
+    }
+
+    async fn scan(&mut self, r: &KeyRange, l: ScanLimits) -> Result<ScanPage> {
+        // Count scans touching serving-data key kinds (`[0x01, id, 0x01..0x05)`).
+        if r.start().len() >= 10 && r.start()[0] == 0x01 && (1..=4).contains(&r.start()[9]) {
+            self.serving_scans.fetch_add(1, Ordering::SeqCst);
+        }
+        self.inner.scan(r, l).await
+    }
+
+    async fn batch_scan(&mut self, r: &[KeyRange], l: ScanLimits) -> Result<Vec<ScanPage>> {
+        self.inner.batch_scan(r, l).await
+    }
+}
+
+impl ktann::storage::backend::ReadTxn for ScanCountingReadTxn {}
+
+impl Backend for ScanCountingBackend {
+    type ReadTxn<'a> = ScanCountingReadTxn;
+    type WriteTxn<'a> = MemoryWriteTxn<'a>;
+
+    fn hard_limits(&self) -> HardLimits {
+        self.inner.hard_limits()
+    }
+
+    fn admission_budget(&self) -> AdmissionBudget {
+        self.inner.admission_budget()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+
+    async fn begin_read(&self) -> Result<ScanCountingReadTxn> {
+        Ok(ScanCountingReadTxn {
+            inner: self.inner.begin_read().await?,
+            serving_scans: Arc::clone(&self.serving_scans),
+        })
+    }
+
+    async fn begin_write(&self) -> Result<MemoryWriteTxn<'_>> {
+        self.inner.begin_write().await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn default_validate_before_activate_false_skips_db_readback_and_verifies_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let serving_scans = Arc::new(AtomicUsize::new(0));
+    let backend = ScanCountingBackend {
+        inner: MemoryBackend::new(),
+        serving_scans: Arc::clone(&serving_scans),
+    };
+    let rt = Runtime::new(
+        backend,
+        RuntimeConfig::default().with_maintenance(0, 1).unwrap(),
+    )
+    .unwrap();
+    let (job, _) = reservation(&rt, &dir, 73).await;
+    let opts = worker_options(&dir);
+    assert!(!opts.validate_before_activate());
+
+    let index = job.complete(opts).await.unwrap();
+    assert_eq!(
+        serving_scans.load(Ordering::SeqCst),
+        0,
+        "default validate_before_activate=false must skip serving-data DB readback"
+    );
+    let report = index.verify(VerifyOptions::default()).await.unwrap();
+    assert!(
+        report.complete && report.issues.is_empty(),
+        "{:?}",
+        report.issues
+    );
+    assert_eq!(report.objects.vector_records, 73);
+
+    // Explicitly opting into `validate_before_activate(true)` scans serving data.
+    let dir2 = tempfile::tempdir().unwrap();
+    let input2 = InputSnapshot::create(
+        &dir2.path().join("source"),
+        config(Metric::L2, true),
+        1024 * 1024,
+        (0..73).map(|id| Ok(record(id))),
+    )
+    .unwrap();
+    let job2 = rt
+        .start_bulk_build("bulk-val", &input2, construction_options())
+        .await
+        .unwrap();
+    serving_scans.store(0, Ordering::SeqCst);
+    let opts_val = worker_options(&dir2).with_validate_before_activate(true);
+    assert!(opts_val.validate_before_activate());
+    let index2 = job2.complete(opts_val).await.unwrap();
+    assert!(
+        serving_scans.load(Ordering::SeqCst) > 0,
+        "validate_before_activate=true must execute frozen serving-data validation scans"
+    );
+    let report2 = index2.verify(VerifyOptions::default()).await.unwrap();
+    assert!(
+        report2.complete && report2.issues.is_empty(),
+        "{:?}",
+        report2.issues
+    );
+    assert_eq!(report2.objects.vector_records, 73);
+    rt.shutdown().await.unwrap();
 }

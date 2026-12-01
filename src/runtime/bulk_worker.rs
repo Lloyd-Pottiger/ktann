@@ -12,6 +12,7 @@ use crate::api::{
     BulkBuildReport, BulkWorkerOptions, Error, ErrorKind, LogicalIndexId, OperationOptions,
     PartitionKey, Result,
 };
+use crate::bulk::sharded::LeafPlan;
 use crate::bulk::{LtHash, ShardPlan};
 use crate::observe::labels::Operation;
 use crate::storage::backend::{AdmissionBudget, Backend, HardLimits, ScanLimits, WriteTxn};
@@ -974,20 +975,31 @@ pub(crate) struct SealedSummary {
     pub expected_kv_lthash: LtHash,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "seals validated build totals and optional split keys into BuildState and updates the report"
+)]
 pub(crate) async fn finalize_and_seal_loaded<B: Backend>(
     bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
     fence: WriteFence,
     plan: &ShardPlan,
+    leaf_plan: &LeafPlan,
     summary: SealedSummary,
+    validate_before_activate: bool,
     report: &mut BulkBuildReport,
 ) -> Result<()> {
-    let split_keys = build_validation_split_keys(
-        index.logical_index_id(),
-        plan,
-        summary.entries,
-        bulk.backend().hard_limits(),
-    )?;
+    let split_keys = if validate_before_activate {
+        build_validation_split_keys(
+            index.logical_index_id(),
+            plan,
+            leaf_plan,
+            summary.entries,
+            bulk.backend().hard_limits(),
+        )?
+    } else {
+        Vec::new()
+    };
     seal_loaded(bulk, index, fence, summary, split_keys).await?;
     report.records = summary.records;
     report.trees = summary.trees;
@@ -996,12 +1008,26 @@ pub(crate) async fn finalize_and_seal_loaded<B: Backend>(
     Ok(())
 }
 
+/// Returns the shortest prefix of `cur` strictly greater than `prev` (`prev < out <= cur`),
+/// given `prev < cur`.
+fn minimal_separator_prefix(prev: &[u8], cur: &[u8]) -> Bytes {
+    let lcp = prev
+        .iter()
+        .zip(cur.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    debug_assert!(lcp < cur.len(), "cur must be strictly greater than prev");
+    Bytes::copy_from_slice(&cur[..lcp + 1])
+}
+
 /// Builds up to `MAX_SPLIT_KEYS` (`255`) balanced validation split keys strictly inside
-/// `serving_data_range(index_id)` (`[0x01..0x05)`), bounded so `BuildProgress` always fits
+/// `serving_data_range(index_id)` (`[0x01..0x05)`), using exact per-tree leaf counts
+/// from `leaf_plan` and minimal separator prefixes so `BuildState` stays compact and
 /// well inside `hard_limits.max_value_bytes`.
 pub(crate) fn build_validation_split_keys(
     index_id: LogicalIndexId,
     plan: &ShardPlan,
+    leaf_plan: &LeafPlan,
     total_entries: u64,
     hard_limits: HardLimits,
 ) -> Result<Vec<Bytes>> {
@@ -1012,59 +1038,72 @@ pub(crate) fn build_validation_split_keys(
     let rg_budget = (target_splits * 3 / 5).max(1);
     let part_budget = target_splits.saturating_sub(rg_budget + 1).max(1);
 
-    let mut split_keys = Vec::with_capacity(target_splits + 8);
+    let mut full_keys = Vec::with_capacity(target_splits + 8);
     if !plan.id_bounds.is_empty() {
         let target_rg = rg_budget.min(plan.id_bounds.len());
         for i in 0..target_rg {
             let pos = (i * plan.id_bounds.len()) / target_rg;
-            split_keys.push(Bytes::from(keys::record_key(
+            full_keys.push(Bytes::from(keys::record_key(
                 index_id,
                 &plan.id_bounds[pos],
             )?));
         }
     }
-    split_keys.push(Bytes::from(
+    full_keys.push(Bytes::from(
         keys::tree_manifest_range(index_id).start().to_vec(),
     ));
 
-    let total_heavy_shards: u64 = plan
-        .heavy_trees
+    let total_leaves: u64 = leaf_plan
+        .trees
         .iter()
-        .map(|h| u64::from(h.shard_count))
-        .sum();
-    if let Some(non_zero_heavy) = std::num::NonZeroU64::new(total_heavy_shards) {
-        for heavy in &plan.heavy_trees {
-            split_keys.push(Bytes::from(keys::header_key(
-                index_id,
-                &heavy.tree_key,
-                PartitionKey::new(1)?,
-            )));
-            let tree_splits =
-                ((u64::from(heavy.shard_count) * part_budget as u64) / non_zero_heavy) as usize;
-            let approx_leaves = u64::from(heavy.shard_count).saturating_mul(64);
-            if tree_splits > 0 && approx_leaves >= 4 {
-                for s in 1..=tree_splits {
-                    let pk_num = ((approx_leaves * s as u64) / (tree_splits as u64 + 1)).max(2);
-                    split_keys.push(Bytes::from(keys::header_key(
-                        index_id,
-                        &heavy.tree_key,
-                        PartitionKey::new(pk_num)?,
-                    )));
-                }
+        .try_fold(0_u64, |acc, t| acc.checked_add(t.total_leaves))
+        .ok_or_else(corrupt)?;
+    if total_leaves > 0 && part_budget > 0 {
+        let mut tree_idx = 0_usize;
+        let mut cum_leaves = 0_u64;
+        for s in 1..=part_budget {
+            let target_leaf =
+                ((u128::from(total_leaves) * s as u128) / (part_budget as u128 + 1)) as u64;
+            while tree_idx + 1 < leaf_plan.trees.len()
+                && cum_leaves + leaf_plan.trees[tree_idx].total_leaves <= target_leaf
+            {
+                cum_leaves += leaf_plan.trees[tree_idx].total_leaves;
+                tree_idx += 1;
             }
+            let tree = &leaf_plan.trees[tree_idx];
+            let offset_in_tree = target_leaf.saturating_sub(cum_leaves);
+            let pk_num = if offset_in_tree == 0 || tree.total_leaves <= 1 {
+                1
+            } else {
+                2_u64
+                    .saturating_add(offset_in_tree)
+                    .min(1_u64.saturating_add(tree.total_leaves))
+            };
+            full_keys.push(Bytes::from(keys::header_key(
+                index_id,
+                &tree.tree_key,
+                PartitionKey::new(pk_num)?,
+            )));
         }
     }
 
     let serving = keys::serving_data_range(index_id);
-    split_keys.retain(|k| serving.start() < k.as_ref() && k.as_ref() < serving.end());
-    split_keys.sort_unstable();
-    split_keys.dedup();
-    if split_keys.len() > MAX_SPLIT_KEYS {
-        let step = split_keys.len() as f64 / MAX_SPLIT_KEYS as f64;
-        split_keys = (0..MAX_SPLIT_KEYS)
-            .map(|i| split_keys[((i as f64 * step) as usize).min(split_keys.len() - 1)].clone())
+    full_keys.retain(|k| serving.start() < k.as_ref() && k.as_ref() < serving.end());
+    full_keys.sort_unstable();
+    full_keys.dedup();
+    if full_keys.len() > MAX_SPLIT_KEYS {
+        let step = full_keys.len() as f64 / MAX_SPLIT_KEYS as f64;
+        full_keys = (0..MAX_SPLIT_KEYS)
+            .map(|i| full_keys[((i as f64 * step) as usize).min(full_keys.len() - 1)].clone())
             .collect();
-        split_keys.dedup();
+        full_keys.dedup();
+    }
+
+    let mut split_keys = Vec::with_capacity(full_keys.len());
+    let mut prev: &[u8] = serving.start();
+    for key in &full_keys {
+        split_keys.push(minimal_separator_prefix(prev, key.as_ref()));
+        prev = key.as_ref();
     }
 
     let max_split_bytes = hard_limits
@@ -1786,4 +1825,81 @@ pub(crate) async fn cleanup_pending<B: Backend>(
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::{DataType, Value};
+    use crate::bulk::sharded::TreePlanEntry;
+    use crate::storage::keys::TreeKey;
+
+    #[test]
+    fn build_validation_split_keys_uses_exact_leaf_counts_and_minimal_prefixes() {
+        let index_id = LogicalIndexId::new(7).unwrap();
+        let long_id_a = Bytes::from(vec![b'a'; 128]);
+        let long_id_m = Bytes::from(vec![b'm'; 128]);
+        let long_id_z = Bytes::from(vec![b'z'; 128]);
+        let plan = ShardPlan {
+            id_bounds: vec![long_id_a, long_id_m, long_id_z],
+            heavy_trees: Vec::new(),
+            light_shard_start: 0,
+            light_shard_count: 1,
+            total_shards: 1,
+            target_shard_rows: 16_384,
+            max_halo_leaves: 64,
+        };
+        let tk1 = TreeKey::encode(&[DataType::I64], &[Value::I64(1)]).unwrap();
+        let tk2 = TreeKey::encode(&[DataType::I64], &[Value::I64(2)]).unwrap();
+        let leaf_plan = LeafPlan {
+            scatter_records: 1_000_000,
+            final_round: 0,
+            tree_buckets: 2,
+            assigned: Vec::new(),
+            trees: vec![
+                TreePlanEntry {
+                    tree_bucket: 0,
+                    tree_key: tk1,
+                    total_leaves: 1_000,
+                },
+                TreePlanEntry {
+                    tree_bucket: 1,
+                    tree_key: tk2,
+                    total_leaves: 3_000,
+                },
+            ],
+        };
+
+        let splits = build_validation_split_keys(
+            index_id,
+            &plan,
+            &leaf_plan,
+            1_000_000,
+            HardLimits {
+                max_key_bytes: 4096,
+                max_value_bytes: 100 * 1024,
+            },
+        )
+        .unwrap();
+
+        assert!(splits.len() >= 10);
+        validate_split_keys_in_index(index_id, &splits).unwrap();
+        // Record-group splits must be compressed to minimal separator prefixes (`11` bytes
+        // instead of `>140` bytes for 128-byte Record IDs).
+        assert!(
+            splits[0].len() <= 16,
+            "expected minimal prefix, got {} bytes",
+            splits[0].len()
+        );
+        // Partition splits must cover both trees proportionally even when `heavy_trees` is empty.
+        let part_splits: Vec<&Bytes> = splits
+            .iter()
+            .filter(|k| k.len() >= 10 && k[9] == 0x04)
+            .collect();
+        assert!(
+            part_splits.len() >= 6,
+            "expected balanced partition splits from exact LeafPlan leaf counts, got {}",
+            part_splits.len()
+        );
+    }
 }

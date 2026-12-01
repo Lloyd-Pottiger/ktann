@@ -272,6 +272,7 @@ pub struct BulkWorkerOptions {
     pub(crate) scratch_bytes: u64,
     pub(crate) max_txn_mutations: usize,
     pub(crate) max_txn_bytes: usize,
+    pub(crate) validate_before_activate: bool,
 }
 
 impl Default for BulkWorkerOptions {
@@ -297,6 +298,7 @@ impl BulkWorkerOptions {
             scratch_bytes: 64 * 1024 * 1024 * 1024,
             max_txn_mutations: DEFAULT_MAX_TXN_MUTATIONS,
             max_txn_bytes: DEFAULT_MAX_TXN_BYTES,
+            validate_before_activate: false,
         }
     }
 
@@ -375,6 +377,14 @@ impl BulkWorkerOptions {
         Ok(self)
     }
 
+    /// Enables pre-activation full-backend frozen validation (`STAGE_VALIDATE`)
+    /// before transitioning `Loaded` to `Active` (defaults to `false`).
+    #[must_use]
+    pub const fn with_validate_before_activate(mut self, validate_before_activate: bool) -> Self {
+        self.validate_before_activate = validate_before_activate;
+        self
+    }
+
     /// Validates all worker bounds and workspace requirements.
     pub fn validate(&self) -> Result<()> {
         if let Some(ws) = &self.workspace {
@@ -451,6 +461,12 @@ impl BulkWorkerOptions {
     #[must_use]
     pub const fn max_txn_bytes(&self) -> usize {
         self.max_txn_bytes
+    }
+
+    /// Returns whether pre-activation full-backend frozen validation is enabled.
+    #[must_use]
+    pub const fn validate_before_activate(&self) -> bool {
+        self.validate_before_activate
     }
 }
 

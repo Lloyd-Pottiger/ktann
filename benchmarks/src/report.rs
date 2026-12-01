@@ -1004,6 +1004,10 @@ pub(crate) fn bulk_build_settings(
         ("scratch_bytes", json!(worker.scratch_bytes())),
         ("load_max_mutations", json!(worker.max_txn_mutations())),
         ("load_max_bytes", json!(worker.max_txn_bytes())),
+        (
+            "validate_before_activate",
+            json!(worker.validate_before_activate()),
+        ),
     ]
     .into_iter()
     .map(|(key, value)| (key.to_owned(), value))

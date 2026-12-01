@@ -12,7 +12,7 @@ use crate::storage::backend::{Backend, ReadTxn, ScanLimits};
 use crate::storage::keys::{self, LogicalKey};
 use crate::storage::values::{
     BuildDescriptor, BuildPhase, BuildState, BuildUnit, BuildWorkspace, IndexLifecycle,
-    IndexManifest, PersistentValue, ValueCodec,
+    IndexManifest, PersistentValue,
 };
 use crate::storage::{LogicalRange, LogicalScanCursor, ReadLogicalTxn};
 
@@ -27,6 +27,7 @@ use super::{OperationContext, lifecycle::RetryPolicy};
 
 pub(crate) const STAGE_VALIDATE: u8 = 40;
 const READ_SNAPSHOT_ROTATE_INTERVAL: Duration = Duration::from_secs(2);
+const VALIDATION_BATCH_BYTES: usize = 4 * 1024 * 1024;
 
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) async fn publish<B: Backend>(
@@ -104,8 +105,20 @@ async fn publish_inner<B: Backend>(
         return Err(Error::new(kind));
     }
     let initial_epoch = initial_state.epoch;
+    let wants_validation = options.is_some_and(|o| o.validate_before_activate)
+        || initial_state.phase == BuildPhase::Validating;
 
     let result = async {
+        if !wants_validation {
+            match activate_direct(bulk, &index, &descriptor, initial_epoch).await? {
+                DirectActivateOutcome::Activated(active) => return Ok(active),
+                DirectActivateOutcome::EnteredValidating(state) => {
+                    validate_all_slices(bulk, &index, options, ws_opt.as_ref(), &state).await?;
+                    return activate(bulk, &index, &descriptor, options, ws_opt.as_ref(), &state)
+                        .await;
+                }
+            }
+        }
         let state = begin_validation(bulk, &index, &descriptor, initial_epoch).await?;
         validate_all_slices(bulk, &index, options, ws_opt.as_ref(), &state).await?;
         activate(bulk, &index, &descriptor, options, ws_opt.as_ref(), &state).await
@@ -115,6 +128,103 @@ async fn publish_inner<B: Backend>(
         bulk_worker::record_failure(bulk, &index, initial_epoch, None, e.kind()).await?;
     }
     result
+}
+
+enum DirectActivateOutcome {
+    Activated(IndexManifest),
+    EnteredValidating(BuildState),
+}
+
+/// Atomically transitions a `Loaded` index directly to `Active` when opt-in
+/// pre-activation validation is disabled, deleting `BuildState` and reclaiming
+/// `BuildUnit`s when range-clear is supported. If a concurrent publisher already
+/// froze the build into `Validating`, returns `EnteredValidating` so the caller
+/// completes the frozen validation path cleanly.
+async fn activate_direct<B: Backend>(
+    bulk: &mut BulkContext<'_, B>,
+    index: &IndexManifest,
+    descriptor: &BuildDescriptor,
+    initial_epoch: u64,
+) -> Result<DirectActivateOutcome> {
+    let active = index.clone().with_lifecycle(IndexLifecycle::Active);
+    let active_ref = &active;
+    let id = index.logical_index_id();
+    let backend = bulk.backend();
+    let capabilities = backend.capabilities();
+    let budget = backend.admission_budget();
+
+    retry_ctx_write(
+        bulk,
+        backend.as_ref(),
+        budget,
+        Operation::PublishBulkBuild,
+        UnknownCommit::Retry,
+        |mut txn| async move {
+            let warm = vec![LogicalKey::Manifest(id), LogicalKey::BuildState(id)];
+            txn.warm_for_update(warm).await?;
+
+            let current = bulk_worker::manifest(&mut txn, index).await?;
+            match current.lifecycle() {
+                IndexLifecycle::Active => {
+                    txn.rollback().await;
+                    return Ok((None, DirectActivateOutcome::Activated(current)));
+                }
+                IndexLifecycle::Dropping => return Err(Error::new(ErrorKind::IndexDropping)),
+                IndexLifecycle::Building => {}
+            }
+
+            let cur_state = match txn.get_for_update(LogicalKey::BuildState(id)).await? {
+                Some(PersistentValue::BuildState(s)) if s.descriptor == *descriptor => s,
+                _ => return Err(corrupt()),
+            };
+            if let Some(kind) = cur_state.failure {
+                return Err(Error::new(kind));
+            }
+            if cur_state.epoch == 0 {
+                return Err(Error::new(ErrorKind::BulkBuildBusy));
+            }
+            if cur_state.epoch != initial_epoch {
+                return Err(Error::new(ErrorKind::BulkBuildSuperseded));
+            }
+            if cur_state.total_records != descriptor.input().items() {
+                return Err(corrupt());
+            }
+            validate_split_keys_in_index(id, &cur_state.validation_split_keys)?;
+
+            match cur_state.phase {
+                BuildPhase::Preparing | BuildPhase::Loading => {
+                    return Err(Error::new(ErrorKind::BulkBuildBusy));
+                }
+                BuildPhase::Validating => {
+                    if cur_state.writer_token != [0; 32] {
+                        return Err(corrupt());
+                    }
+                    txn.rollback().await;
+                    return Ok((None, DirectActivateOutcome::EnteredValidating(cur_state)));
+                }
+                BuildPhase::Loaded => {}
+            }
+
+            txn.delete(LogicalKey::BuildState(id)).await?;
+            txn.put(
+                LogicalKey::Manifest(id),
+                PersistentValue::IndexManifest(active_ref.clone()),
+            )
+            .await?;
+            if capabilities.transactional_clear_range {
+                match txn.clear_range(&LogicalRange::build_units_all(id)).await {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == ErrorKind::LimitExceeded => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok((
+                Some(txn),
+                DirectActivateOutcome::Activated(active_ref.clone()),
+            ))
+        },
+    )
+    .await
 }
 
 /// Recognizes publication for the handle's immutable identity across transient read aborts.
@@ -231,7 +341,7 @@ fn slice_logical_range(
 ) -> Result<LogicalRange> {
     let id = manifest.logical_index_id();
     validate_split_keys_in_index(id, split_keys)?;
-    let full = keys::index_range(id);
+    let full = keys::serving_data_range(id);
     let idx = slice as usize;
     if idx > split_keys.len() {
         return Err(corrupt());
@@ -310,9 +420,12 @@ async fn validate_all_slices<B: Backend>(
     Ok(())
 }
 
-/// Scans `[slice_start, slice_end)` across short-lived frozen snapshots via `scan_raw_validated`,
-/// dropping each `ReadLogicalTxn` before CPU decoding/hashing so blocking adapter pools are never
-/// pinned across CPU work, and decoding every key/value in `index_range` fail-closed.
+/// Scans `[slice_start, slice_end)` inside `serving_data_range(id)` across short-lived
+/// frozen snapshots via `scan_raw_validated`, dropping each `ReadLogicalTxn` before CPU
+/// key-validation and `LtHash` accumulation so blocking adapter pools are never pinned
+/// across CPU work. Value decoding is omitted because `LtHash::from_kv` proves byte-exact
+/// equality with the canonical encoded bytes emitted during `STAGE_EMIT_*`, while any
+/// malformed or unexpected non-serving key fails closed with `Corruption`.
 async fn scan_validation_slice<B: Backend>(
     env: &StageEnv<B>,
     split_keys: &[Bytes],
@@ -322,7 +435,6 @@ async fn scan_validation_slice<B: Backend>(
     let epoch = env.fence.epoch();
     let page_items = env.budget.max_mutations.max(1);
     let page_bytes = env.budget.max_mutation_bytes.max(1);
-    let batch_byte_cap = page_bytes.clamp(256 * 1024, 4 * 1024 * 1024);
     let mut cursor: Option<LogicalScanCursor> = None;
     let mut slice_count = 0_u64;
     let mut slice_lt = LtHash::ZERO;
@@ -350,7 +462,6 @@ async fn scan_validation_slice<B: Backend>(
             let mut gathered = Vec::new();
             let mut gathered_bytes = 0_usize;
             let mut cur_cursor = cursor.clone();
-            let mut pages_read = 0_usize;
             let scan_res: Result<Option<LogicalScanCursor>> = async {
                 loop {
                     let (mut items, nc) = active_rtxn
@@ -367,10 +478,8 @@ async fn scan_validation_slice<B: Backend>(
                         gathered_bytes = gathered_bytes.saturating_add(k.len() + v.len());
                     }
                     gathered.append(&mut items);
-                    pages_read += 1;
                     if nc.is_none()
-                        || pages_read >= 8
-                        || gathered_bytes >= batch_byte_cap
+                        || gathered_bytes >= VALIDATION_BATCH_BYTES
                         || opened.elapsed() >= READ_SNAPSHOT_ROTATE_INTERVAL
                     {
                         return Ok(nc);
@@ -397,7 +506,6 @@ async fn scan_validation_slice<B: Backend>(
             let (c_delta, lt_delta) = env
                 .spawn_cpu(move |ctrl| {
                     let (types, tcount) = manifest_c.tree_key_types();
-                    let codec = ValueCodec::for_index(&manifest_c);
                     let mut count = 0_u64;
                     let mut lt = LtHash::ZERO;
                     for (i, (k, v)) in raw_items.into_iter().enumerate() {
@@ -408,18 +516,23 @@ async fn scan_validation_slice<B: Backend>(
                         if lk.index() != Some(manifest_c.logical_index_id()) {
                             return Err(corrupt());
                         }
-                        codec.decode(&lk, v.clone())?;
                         match lk {
-                            LogicalKey::Manifest(_)
-                            | LogicalKey::BuildState(_)
-                            | LogicalKey::BuildUnit { .. } => {}
-                            LogicalKey::DrainHeader { .. } | LogicalKey::DrainSynopsis { .. } => {
-                                return Err(corrupt());
-                            }
-                            _ => {
+                            LogicalKey::Record { .. }
+                            | LogicalKey::Location { .. }
+                            | LogicalKey::Payload { .. }
+                            | LogicalKey::TreeManifest { .. }
+                            | LogicalKey::Header { .. }
+                            | LogicalKey::Synopsis { .. }
+                            | LogicalKey::State { .. }
+                            | LogicalKey::Centroid { .. }
+                            | LogicalKey::LeafEntry { .. }
+                            | LogicalKey::ChildEntry { .. }
+                            | LogicalKey::GraphDescriptor { .. }
+                            | LogicalKey::GraphChunk { .. } => {
                                 count = count.checked_add(1).ok_or_else(corrupt)?;
                                 lt.add_assign(LtHash::from_kv(&k, &v));
                             }
+                            _ => return Err(corrupt()),
                         }
                     }
                     Ok((count, lt))

@@ -144,13 +144,13 @@ impl LogicalRange {
         }
     }
 
-    /// Selects one disjoint validation slice `[start, end)` inside `manifest`'s full index range.
+    /// Selects one disjoint validation slice `[start, end)` inside `manifest`'s serving-data range.
     pub(crate) fn validation_slice(
         manifest: &IndexManifest,
         start: Vec<u8>,
         end: Vec<u8>,
     ) -> Result<Self> {
-        let full = keys::index_range(manifest.logical_index_id());
+        let full = keys::serving_data_range(manifest.logical_index_id());
         if start.as_slice() < full.start() || end.as_slice() > full.end() || start >= end {
             return Err(Error::new(ErrorKind::Corruption));
         }

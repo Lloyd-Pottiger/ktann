@@ -2471,7 +2471,17 @@ pub(crate) async fn run_pipeline<B: Backend>(
         &tree_emit_done,
         &leaf_emit_done,
     )?;
-    finalize_and_seal_loaded(bulk, index, fence, &ctx.plan, summary, &mut report).await?;
+    finalize_and_seal_loaded(
+        bulk,
+        index,
+        fence,
+        &ctx.plan,
+        &leaf_plan,
+        summary,
+        options.validate_before_activate,
+        &mut report,
+    )
+    .await?;
     report.scratch_written_bytes = ctx.quota.written();
     report.peak_scratch_bytes = ctx.quota.peak();
     Ok(report)

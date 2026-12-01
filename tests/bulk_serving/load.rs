@@ -389,17 +389,19 @@ async fn sub_millisecond_unit_lease_and_tight_load_options_round_trip_across_col
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn publish_rejects_stray_keys_outside_serving_range_fail_closed() {
-    for stray_suffix in [&[0x00_u8, 0x99][..], &[0x09_u8][..]] {
+async fn publish_rejects_stray_keys_in_serving_range_fail_closed() {
+    for stray_suffix in [&[0x02_u8][..], &[0x01_u8, 0x99][..]] {
         let dir = tempfile::tempdir().unwrap();
         let memory = MemoryBackend::new();
         let rt = runtime(memory.clone());
         let (job, _) = reservation(&rt, &dir, 12).await;
         let work = dir.path().join("work");
         fs::create_dir(&work).unwrap();
-        job.run_worker(BulkWorkerOptions::new().with_workspace(work).unwrap())
-            .await
-            .unwrap();
+        let opts = BulkWorkerOptions::new()
+            .with_workspace(work)
+            .unwrap()
+            .with_validate_before_activate(true);
+        job.run_worker(opts.clone()).await.unwrap();
 
         let mut raw_key = vec![0x01];
         raw_key.extend_from_slice(&job.logical_index_id().get().to_be_bytes());
@@ -412,7 +414,7 @@ async fn publish_rejects_stray_keys_outside_serving_range_fail_closed() {
         txn.commit().await.unwrap();
 
         assert_eq!(
-            job.publish().await.unwrap_err().kind(),
+            job.complete(opts).await.unwrap_err().kind(),
             ErrorKind::Corruption
         );
         assert_eq!(

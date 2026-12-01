@@ -249,8 +249,8 @@ async fn missing_graph_chunk_in_sealed_backend_fails_closed_before_publish() {
         )
         .await
         .unwrap();
-    let options = worker(&dir);
-    job.run_worker(options).await.unwrap();
+    let options = worker(&dir).with_validate_before_activate(true);
+    job.run_worker(options.clone()).await.unwrap();
     let mut txn = memory.begin_write().await.unwrap();
     let tree = ktann::storage::keys::TreeKey::encode(&[], &[]).unwrap();
     txn.delete(Bytes::from(keys::graph_chunk_key(
@@ -263,7 +263,7 @@ async fn missing_graph_chunk_in_sealed_backend_fails_closed_before_publish() {
     .unwrap();
     txn.commit().await.unwrap();
     assert_eq!(
-        job.publish().await.unwrap_err().kind(),
+        job.complete(options).await.unwrap_err().kind(),
         ErrorKind::Corruption
     );
     assert_eq!(
