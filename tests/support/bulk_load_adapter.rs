@@ -1,11 +1,11 @@
-//! Real-adapter persistence, reopen recovery, and scheduler checks for sharded Bulk Build.
+//! Real-adapter persistence, reopen recovery, and update checks for sharded Bulk Build.
 
 use std::path::Path;
 
 use bytes::Bytes;
 use ktann::api::{
-    BulkBuildOptions, BulkBuildStatus, BulkLoadOptions, DataType, ErrorKind, FieldId, FieldSchema,
-    IndexConfig, Metric, Record, RuntimeConfig, Value,
+    BulkBuildOptions, BulkBuildStatus, BulkWorkerOptions, DataType, ErrorKind, FieldId,
+    FieldSchema, IndexConfig, Metric, Record, RuntimeConfig, Value,
 };
 use ktann::bulk::InputSnapshot;
 use ktann::runtime::Runtime;
@@ -17,8 +17,8 @@ mod graph_updates;
 #[path = "graph_history.rs"]
 pub mod graph_history;
 
-/// Exercises worker execution, reopen recovery, verification, online mutations,
-/// and scheduled builds across real storage adapters.
+/// Exercises worker execution, reopen recovery, verification, and online
+/// mutations across real storage adapters.
 pub async fn exercise<B: Backend>(backend: impl Fn() -> B, directory: &Path) {
     for (name, graph, metric) in [
         ("ordinary", false, Metric::L2),
@@ -90,10 +90,7 @@ async fn exercise_mode<B: Backend>(
         }),
     )
     .unwrap();
-    let tree = BulkBuildOptions {
-        sample_items: 16,
-        refinement_rounds: None,
-    };
+    let tree = BulkBuildOptions::new().with_sample_items(16).unwrap();
     let runtime = Runtime::new(
         backend(),
         RuntimeConfig::default().with_maintenance(0, 1).unwrap(),
@@ -106,17 +103,22 @@ async fn exercise_mode<B: Backend>(
     let id = job.logical_index_id();
     let root = directory.join("worker");
     std::fs::create_dir(&root).unwrap();
-    let mut worker = ktann::api::BulkWorkerOptions::new(root);
-    worker.memory_bytes = if updates {
-        64 * 1024 * 1024
-    } else {
-        8 * 1024 // Exercise disk BuildUnit path on real adapters too!
-    };
-    worker.scratch_bytes = 32 * 1024 * 1024;
-    worker.load = BulkLoadOptions {
-        max_mutations: if updates { 512 } else { 32 },
-        max_bytes: if updates { 256 * 1024 } else { 8192 },
-    };
+    let worker = BulkWorkerOptions::new()
+        .with_workspace(root)
+        .unwrap()
+        .with_memory_bytes(if updates {
+            64 * 1024 * 1024
+        } else {
+            8 * 1024 // Exercise disk BuildUnit path on real adapters too!
+        })
+        .unwrap()
+        .with_scratch_bytes(32 * 1024 * 1024)
+        .unwrap()
+        .with_txn_limits(
+            if updates { 512 } else { 32 },
+            if updates { 256 * 1024 } else { 8192 },
+        )
+        .unwrap();
     job.run_worker(worker.clone()).await.unwrap();
     runtime.shutdown().await.unwrap();
 
@@ -225,49 +227,12 @@ async fn exercise_mode<B: Backend>(
     assert_eq!(reopened.status().await.unwrap(), BulkBuildStatus::Published);
     runtime.drop_index("bulk-loader").await.unwrap();
     assert_eq!(
-        runtime.cleanup_bulk_builds(10, None).await.unwrap().pending,
+        runtime
+            .cleanup_bulk_builds(10, None)
+            .await
+            .unwrap()
+            .pending(),
         0
     );
-    let scheduled = runtime
-        .start_bulk_build("bulk-scheduled", &source, tree)
-        .await
-        .unwrap();
-    scheduled.schedule(worker).await.unwrap();
-    let scheduler_runtime = runtime.clone();
-    let scheduler = tokio::spawn(async move {
-        scheduler_runtime
-            .run_bulk_scheduler(
-                ktann::api::BulkSchedulerOptions::default(),
-                ktann::api::OperationOptions::default(),
-            )
-            .await
-    });
-    let publication = tokio::time::timeout(std::time::Duration::from_secs(60), async {
-        loop {
-            if scheduled.status().await.unwrap() == BulkBuildStatus::Published {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await;
-    if publication.is_err() {
-        let status = scheduled.status().await;
-        if scheduler.is_finished() {
-            panic!(
-                "scheduled {directory:?}: status={status:?}, scheduler={:?}",
-                scheduler.await
-            );
-        }
-        panic!("scheduled {directory:?}: status={status:?}, scheduler still running");
-    }
-    let index = runtime.open_index("bulk-scheduled").await.unwrap();
-    let report = index
-        .verify(ktann::api::VerifyOptions::default())
-        .await
-        .unwrap();
-    assert!(report.complete && report.issues.is_empty());
-    runtime.drop_index("bulk-scheduled").await.unwrap();
     runtime.shutdown().await.unwrap();
-    scheduler.await.unwrap().unwrap();
 }

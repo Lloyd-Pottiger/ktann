@@ -58,7 +58,7 @@ impl TreeKeySchema {
 /// serving ranges bind both the Logical Index ID and the Tree Key schema required
 /// to decode their keys; bootstrap metadata ranges bind `index = None` (and an
 /// optional `bootstrap_index` so both bootstrap and index-bound transactions can
-/// scan index-scoped `BuildUnit` or `BuildScheduleSlot` metadata).
+/// scan index-scoped `BuildUnit` metadata).
 #[derive(Clone, Eq, PartialEq)]
 pub struct LogicalRange {
     index: Option<LogicalIndexId>,
@@ -84,14 +84,25 @@ impl LogicalRange {
         )
     }
 
-    /// Selects transient `BuildUnit` state (`[0x07..0x08)`) owned by one Logical Index,
-    /// preserving `BuildDescriptor` (`0x05`) and `BuildProgress` (`0x06`).
+    /// Selects all index-scoped Bulk Build metadata (`[0x05..0x07)`: `BuildState`
+    /// and `BuildUnit`) owned by one Logical Index.
     #[must_use]
     pub(crate) fn transient_build_state(manifest: &IndexManifest) -> Self {
         Self::bind(
             manifest,
-            keys::transient_build_unit_range(manifest.logical_index_id()),
+            keys::build_metadata_range(manifest.logical_index_id()),
         )
+    }
+
+    /// Selects all index-scoped Bulk Build metadata (`[0x05..0x07)`) for bootstrap or index-bound scans.
+    #[must_use]
+    pub(crate) fn build_metadata_all(index: LogicalIndexId) -> Self {
+        Self {
+            index: None,
+            bootstrap_index: Some(index),
+            schema: TreeKeySchema::empty(),
+            raw: keys::build_metadata_range(index),
+        }
     }
 
     /// Selects all `BuildUnit`s in one stage of `index` for bootstrap or index-bound scans.
@@ -111,36 +122,14 @@ impl LogicalRange {
         }
     }
 
-    /// Selects all collaborative `BuildScheduleSlot`s of `index` for bootstrap or index-bound scans.
+    /// Selects all `BuildUnit`s across every stage of `index` for bootstrap or index-bound scans.
     #[must_use]
-    pub(crate) fn build_schedule_slots(index: LogicalIndexId) -> Self {
+    pub(crate) fn build_units_all(index: LogicalIndexId) -> Self {
         Self {
             index: None,
             bootstrap_index: Some(index),
             schema: TreeKeySchema::empty(),
-            raw: keys::build_schedule_slot_range(index),
-        }
-    }
-
-    /// Selects namespace `BuildScheduleSlot` entries strictly after all slots of `after`.
-    #[must_use]
-    pub(crate) fn build_schedule_slots_after(after: Option<LogicalIndexId>) -> Self {
-        Self {
-            index: None,
-            bootstrap_index: None,
-            schema: TreeKeySchema::empty(),
-            raw: keys::build_schedule_slot_all_range(after),
-        }
-    }
-
-    /// Selects namespace `BuildSchedule` entries strictly after `after`.
-    #[must_use]
-    pub(crate) fn build_schedules(after: Option<LogicalIndexId>) -> Self {
-        Self {
-            index: None,
-            bootstrap_index: None,
-            schema: TreeKeySchema::empty(),
-            raw: keys::build_schedule_range(after),
+            raw: keys::transient_build_unit_range(index),
         }
     }
 
@@ -155,13 +144,13 @@ impl LogicalRange {
         }
     }
 
-    /// Selects one disjoint validation slice `[start, end)` inside `manifest`'s full index range.
+    /// Selects one disjoint validation slice `[start, end)` inside `manifest`'s serving-data range.
     pub(crate) fn validation_slice(
         manifest: &IndexManifest,
         start: Vec<u8>,
         end: Vec<u8>,
     ) -> Result<Self> {
-        let full = keys::index_range(manifest.logical_index_id());
+        let full = keys::serving_data_range(manifest.logical_index_id());
         if start.as_slice() < full.start() || end.as_slice() > full.end() || start >= end {
             return Err(Error::new(ErrorKind::Corruption));
         }
@@ -446,18 +435,11 @@ impl<'manifest> LogicalBinding<'manifest> {
             (None, None) => true,
             (None, Some(_)) => matches!(
                 key,
-                LogicalKey::Manifest(_)
-                    | LogicalKey::BuildDescriptor(_)
-                    | LogicalKey::BuildProgress(_)
-                    | LogicalKey::BuildUnit { .. }
+                LogicalKey::Manifest(_) | LogicalKey::BuildState(_) | LogicalKey::BuildUnit { .. }
             ),
             (Some(manifest), Some(index)) => index == manifest.logical_index_id(),
             (Some(manifest), None) => match key {
-                LogicalKey::BuildWorkspace(id)
-                | LogicalKey::BuildSchedule(id)
-                | LogicalKey::BuildScheduleSlot { index: id, .. } => {
-                    *id == manifest.logical_index_id()
-                }
+                LogicalKey::BuildWorkspace(id) => *id == manifest.logical_index_id(),
                 _ => self.allow_name_mapping && matches!(key, LogicalKey::IndexNameDirectory(_)),
             },
         };
@@ -993,15 +975,15 @@ impl<'manifest> MutationBuilder<'manifest> {
         self.entries
             .iter()
             .try_fold(0_usize, |total, (key, value)| {
-                let key_bytes = key
-                    .len()
-                    .checked_add(self.budget.mutation_key_overhead_bytes)?;
+                let item = mutation_affected_bytes(
+                    key.len(),
+                    value.as_ref().map_or(0, Bytes::len),
+                    self.budget.mutation_key_overhead_bytes,
+                )?;
                 total
-                    .checked_add(key_bytes.checked_mul(3)?)?
-                    .checked_add(value.as_ref().map_or(0, Bytes::len))?
-                    .checked_add(64)
+                    .checked_add(item)
+                    .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))
             })
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))
     }
 
     /// Queues a typed put, superseding an earlier mutation to the same key.
@@ -1009,13 +991,6 @@ impl<'manifest> MutationBuilder<'manifest> {
         let encoded_key = encode_input_key(&self.binding, &key)?;
         let encoded_value = Bytes::from(self.binding.codec().encode_for_key(&key, &value)?);
         self.queue(encoded_key, Some(encoded_value))
-    }
-
-    /// Queues bytes already validated against this builder's Manifest. Internal
-    /// artifact readers own canonical codec and index-identity validation; this
-    /// method still enforces adapter hard limits and physical admission budgets.
-    pub(crate) fn put_encoded(&mut self, key: Bytes, value: Bytes) -> Result<()> {
-        self.queue(key, Some(value))
     }
 
     /// Queues a typed delete, superseding an earlier mutation to the same key.
@@ -1080,6 +1055,19 @@ impl fmt::Debug for MutationBuilder<'_> {
     }
 }
 
+pub(crate) fn mutation_affected_bytes(
+    key_len: usize,
+    value_len: usize,
+    key_overhead: usize,
+) -> Result<usize> {
+    key_len
+        .checked_add(key_overhead)
+        .and_then(|n| n.checked_mul(3))
+        .and_then(|n| n.checked_add(value_len))
+        .and_then(|n| n.checked_add(64))
+        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))
+}
+
 fn mutation_bytes(key: &Bytes, value: Option<&Bytes>) -> Result<usize> {
     key.len()
         .checked_add(value.map_or(0, Bytes::len))
@@ -1141,6 +1129,26 @@ impl<T> WriteLogicalTxn<'static, T> {
             affected_bytes: 0,
             read_cache: BTreeMap::new(),
         }
+    }
+
+    /// Rebinds a bootstrap write transaction to one Dropping Manifest transition,
+    /// preserving already-established read conflicts, cached reads, and budget accounting.
+    pub(crate) fn rebind_for_drop<'manifest>(
+        self,
+        manifest: &'manifest IndexManifest,
+    ) -> Result<WriteLogicalTxn<'manifest, T>> {
+        if manifest.lifecycle() != IndexLifecycle::Dropping {
+            return Err(Error::invalid_argument());
+        }
+        Ok(WriteLogicalTxn {
+            raw: self.raw,
+            binding: LogicalBinding::for_drop(manifest),
+            hard_limits: self.hard_limits,
+            budget: self.budget,
+            size: self.size,
+            affected_bytes: self.affected_bytes,
+            read_cache: self.read_cache,
+        })
     }
 }
 
@@ -1557,6 +1565,54 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         Ok(())
     }
 
+    /// Applies a pre-encoded, strictly key-sorted batch of blind puts directly
+    /// without rebuilding a `BTreeMap` or populating `read_cache` for newly written keys.
+    pub(crate) async fn apply_sorted_blind_puts(&mut self, kvs: Vec<(Bytes, Bytes)>) -> Result<()> {
+        if kvs.is_empty() {
+            return Ok(());
+        }
+        let mut total_bytes = 0_usize;
+        let mut total_affected = 0_usize;
+        let mut prev_key: Option<&Bytes> = None;
+        for (key, value) in &kvs {
+            if prev_key.is_some_and(|prev| prev >= key) {
+                return Err(Error::invalid_argument());
+            }
+            prev_key = Some(key);
+            check_hard_limits(self.hard_limits, key, Some(value))?;
+            total_bytes = total_bytes
+                .checked_add(mutation_bytes(key, Some(value))?)
+                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+            let item_affected = mutation_affected_bytes(
+                key.len(),
+                value.len(),
+                self.budget.mutation_key_overhead_bytes,
+            )?;
+            total_affected = total_affected
+                .checked_add(item_affected)
+                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+        }
+        let next = self.size.with_charge(kvs.len(), total_bytes, self.budget)?;
+        let next_affected = self.add_affected(total_affected)?;
+        let overlap_keys: Vec<Bytes> = self
+            .read_cache
+            .keys()
+            .filter(|cached| kvs.binary_search_by(|(k, _)| k.cmp(cached)).is_ok())
+            .cloned()
+            .collect();
+        let mutations = kvs
+            .into_iter()
+            .map(|(key, value)| Mutation::Put { key, value })
+            .collect();
+        self.raw.batch_mutate(mutations).await?;
+        for key in overlap_keys {
+            self.read_cache.remove(&key);
+        }
+        self.size = next;
+        self.affected_bytes = next_affected;
+        Ok(())
+    }
+
     /// Records this transaction's own write in the read cache.
     ///
     /// A later read must observe exactly these bytes through the backend
@@ -1777,5 +1833,137 @@ mod tests {
                 )),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn apply_sorted_blind_puts_validates_order_limits_and_skips_read_cache() {
+        use crate::storage::backend::{InsertOutcome, Mutation, ReadOps, ScanLimits, ScanPage};
+        use std::collections::BTreeMap;
+
+        #[derive(Default)]
+        struct StubTxn(BTreeMap<Bytes, Bytes>);
+
+        impl ReadOps for StubTxn {
+            async fn get(&mut self, k: Bytes) -> Result<Option<Bytes>> {
+                Ok(self.0.get(&k).cloned())
+            }
+
+            async fn batch_get(&mut self, _: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
+                unreachable!()
+            }
+
+            async fn scan(&mut self, _: &KeyRange, _: ScanLimits) -> Result<ScanPage> {
+                unreachable!()
+            }
+
+            async fn batch_scan(&mut self, _: &[KeyRange], _: ScanLimits) -> Result<Vec<ScanPage>> {
+                unreachable!()
+            }
+        }
+
+        impl WriteTxn for StubTxn {
+            async fn get_for_update(&mut self, _: Bytes) -> Result<Option<Bytes>> {
+                unreachable!()
+            }
+
+            async fn batch_get_for_update(&mut self, _: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
+                unreachable!()
+            }
+
+            async fn put(&mut self, _: Bytes, _: Bytes) -> Result<()> {
+                unreachable!()
+            }
+
+            async fn insert(&mut self, _: Bytes, _: Bytes) -> Result<InsertOutcome> {
+                unreachable!()
+            }
+
+            async fn delete(&mut self, _: Bytes) -> Result<()> {
+                unreachable!()
+            }
+
+            async fn batch_mutate(&mut self, muts: Vec<Mutation>) -> Result<()> {
+                for m in muts {
+                    match m {
+                        Mutation::Put { key, value } => {
+                            self.0.insert(key, value);
+                        }
+                        Mutation::Delete { key } => {
+                            self.0.remove(&key);
+                        }
+                    }
+                }
+                Ok(())
+            }
+
+            async fn clear_range(&mut self, _: &KeyRange) -> Result<()> {
+                unreachable!()
+            }
+
+            async fn commit_with(self, start: crate::storage::backend::CommitStart) -> Result<()> {
+                start.begin()
+            }
+
+            async fn rollback(self) {}
+        }
+
+        let limits = HardLimits {
+            max_key_bytes: 16,
+            max_value_bytes: 16,
+        };
+        let budget = AdmissionBudget {
+            max_mutations: 3,
+            max_mutation_bytes: 64,
+            mutation_key_overhead_bytes: 4,
+        };
+        let mut txn = WriteLogicalTxn::bootstrap(StubTxn::default(), limits, budget);
+        let b = Bytes::from_static;
+
+        for (k, v) in [(b(b"0_fence"), b(b"keep")), (b(b"b"), b(b"old"))] {
+            txn.read_cache.insert(
+                k,
+                ReadCacheEntry {
+                    value: Some(v),
+                    update_protected: true,
+                },
+            );
+        }
+
+        for (batch, expected) in [
+            (
+                vec![(b(b"b"), b(b"1")), (b(b"a"), b(b"2"))],
+                ErrorKind::InvalidArgument,
+            ),
+            (
+                vec![(b(b"a"), b(b"1")), (b(b"a"), b(b"2"))],
+                ErrorKind::InvalidArgument,
+            ),
+            (
+                vec![
+                    (b(b"a"), b(b"1")),
+                    (b(b"b"), b(b"2")),
+                    (b(b"c"), b(b"3")),
+                    (b(b"d"), b(b"4")),
+                ],
+                ErrorKind::LimitExceeded,
+            ),
+        ] {
+            assert_eq!(
+                txn.apply_sorted_blind_puts(batch).await.unwrap_err().kind(),
+                expected
+            );
+        }
+
+        txn.apply_sorted_blind_puts(vec![(b(b"a"), b(b"v1")), (b(b"b"), b(b"v2"))])
+            .await
+            .unwrap();
+        assert_eq!(txn.size().mutations, 2);
+        assert_eq!(txn.size().bytes, 6);
+        assert!(txn.affected_bytes() > 0);
+        assert!(txn.read_cache.contains_key(&b(b"0_fence")));
+        assert!(!txn.read_cache.contains_key(&b(b"a")));
+        assert!(!txn.read_cache.contains_key(&b(b"b")));
+        assert_eq!(txn.raw.get(b(b"b")).await.unwrap(), Some(b(b"v2")));
+        txn.commit().await.unwrap();
     }
 }

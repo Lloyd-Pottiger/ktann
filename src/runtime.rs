@@ -23,13 +23,12 @@ use crate::storage::backend::{Backend, CommitCancellation, CommitStart};
 
 use self::fixup::FixupQueue;
 
-mod compute;
+pub(crate) mod compute;
 pub(crate) mod graph_maintenance;
 pub use graph_maintenance::GraphMaintenance;
 mod routing_graph;
 
 pub(crate) mod bulk_publish;
-pub(crate) mod bulk_scheduler;
 pub(crate) mod bulk_worker;
 pub(crate) mod fixup;
 pub(crate) mod lifecycle;
@@ -52,18 +51,6 @@ pub struct Runtime<B: Backend> {
 }
 
 impl<B: Backend> Runtime<B> {
-    /// Runs automatic distributed Bulk Build scheduling until cancelled or shutdown.
-    /// Call once per participating Runtime. Jobs are durably queued with
-    /// `BulkBuildJob::schedule`; expiry permits another process to take over.
-    /// This future owns its bounded workers; dropping it cancels local work.
-    pub async fn run_bulk_scheduler(
-        &self,
-        options: crate::api::BulkSchedulerOptions,
-        control: OperationOptions,
-    ) -> Result<()> {
-        bulk_scheduler::run(self, options, control).await
-    }
-
     /// Reserves a new, hidden Logical Index and its immutable source identity.
     ///
     /// Repeating an identical request reopens the reservation. This API does
@@ -419,9 +406,16 @@ impl WriteRoutingControl {
     }
 }
 
+/// Typed shared foreground admission handle retained by background CPU tasks.
+pub(crate) struct CpuAdmission<B: Backend>(Option<Arc<Admission<B>>>);
+
+impl<B: Backend> Clone for CpuAdmission<B> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
 pub(crate) struct OperationContext<B: Backend> {
-    pub(crate) bulk_authority: Option<bulk_scheduler::BulkAuthority>,
-    pub(crate) bulk_lease_lock: Option<Arc<tokio::sync::RwLock<()>>>,
     backend: Arc<B>,
     pub(crate) options: OperationOptions,
     write_beam_size: u32,
@@ -458,11 +452,9 @@ impl<B: Backend> OperationContext<B> {
         check_control(&self.options)
     }
 
-    /// Returns an erased shared-admission token for parallel worker tasks that outlive an async poll.
-    pub(crate) fn cpu_keep_alive(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
-        self.cpu_admission
-            .as_ref()
-            .map(|guard| Arc::clone(guard) as Arc<dyn std::any::Any + Send + Sync>)
+    /// Returns a typed shared-admission handle for parallel worker tasks that outlive an async poll.
+    pub(crate) fn cpu_admission(&self) -> CpuAdmission<B> {
+        CpuAdmission(self.cpu_admission.clone())
     }
 
     /// Runs synchronous CPU or native file work off Tokio while retaining foreground admission
@@ -472,7 +464,7 @@ impl<B: Backend> OperationContext<B> {
         work: impl FnOnce(&OperationOptions) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         self.checkpoint()?;
-        compute::controlled_compute(self.options.clone(), self.cpu_admission.clone(), work).await
+        compute::controlled_compute(self.options.clone(), self.cpu_admission(), work).await
     }
 
     /// Starts one commit attempt at the Runtime's cancellation boundary.
@@ -494,28 +486,6 @@ impl<B: Backend> OperationContext<B> {
             .take()
             .unwrap_or_else(CommitStart::uncontrolled);
         commit(start).await
-    }
-
-    /// Commits an optional prepared write transaction through [`OperationContext::commit`],
-    /// classifying prepare-time aborts separately from commit-time errors for retry loops.
-    pub(crate) async fn commit_prepared<W, T>(
-        &mut self,
-        prepared: Result<(Option<crate::storage::WriteLogicalTxn<'_, W>>, T)>,
-    ) -> bulk_worker::CommitStep<T>
-    where
-        W: crate::storage::backend::WriteTxn,
-    {
-        match prepared {
-            Ok((None, out)) => bulk_worker::CommitStep::Done(out),
-            Ok((Some(txn), out)) => match self.commit(|start| txn.commit_with(start)).await {
-                Ok(()) => bulk_worker::CommitStep::Done(out),
-                Err(e) => bulk_worker::CommitStep::CommitFailed(e),
-            },
-            Err(e) if e.kind() == ErrorKind::RetryableAbort => {
-                bulk_worker::CommitStep::PrepareAbort
-            }
-            Err(e) => bulk_worker::CommitStep::Fatal(e),
-        }
     }
 }
 
@@ -632,7 +602,6 @@ impl<B: Backend> RuntimeInner<B> {
                 | Operation::Verify
                 | Operation::Refine
                 | Operation::RunBulkBuild
-                | Operation::ScheduleBulkBuild
                 | Operation::PublishBulkBuild
                 | Operation::CleanupBulkBuild
         ) {
@@ -650,8 +619,6 @@ impl<B: Backend> RuntimeInner<B> {
         let deadline = options.deadline();
         let (commit_cancellation, commit_start) = CommitCancellation::pair();
         let context = OperationContext {
-            bulk_authority: None,
-            bulk_lease_lock: None,
             backend,
             options,
             write_beam_size: self.config.write_beam_size(),

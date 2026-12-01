@@ -1,9 +1,12 @@
 # ADR 0027: Durable workspace ownership and exact Bulk Build publication
 
-Status: Accepted. The automatic-scheduling deferral is superseded by
-[ADR 0028](0028-automatic-bulk-scheduling.md); monolithic offline
-`ForestArtifact`/`ServingArtifact` files and single-lane sequential loading/proof
-cursors are superseded by [ADR 0030](0030-sharded-collaborative-bulk-build.md).
+Status: Accepted (partially superseded). Monolithic offline
+`ForestArtifact`/`ServingArtifact` files, single-lane loading/proof cursors, and
+retained post-activation build metadata are superseded by
+[ADR 0030](0030-sharded-collaborative-bulk-build.md). Current wire layouts,
+APIs, and publication contracts are authoritative in
+[Bulk Build](../design/bulk-build.md) and
+[Storage](../design/storage.md#63-build-metadata-and-bulk-file-formats).
 
 ## Context
 

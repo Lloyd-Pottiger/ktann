@@ -1,8 +1,6 @@
 //! Deterministic coarse-shard and Record-ID-bucket planning from a bounded sample.
 
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
-use std::fmt;
 use std::path::Path;
 
 use bytes::Bytes;
@@ -10,25 +8,27 @@ use xxhash_rust::xxh3::{xxh3_64, xxh3_128_with_seed};
 
 use crate::api::{Error, ErrorKind, MAX_RECORD_ID_BYTES, Result};
 use crate::maintenance::routing::kernel_for;
-use crate::refinement::mean;
+use crate::refinement::{add_to_sum, finish_mean, mean};
 use crate::search::numeric::VectorKernel;
-use crate::storage::keys::{MAX_TREE_KEY_BYTES, TreeKey};
+use crate::storage::keys::TreeKey;
 use crate::storage::values::{IndexManifest, source};
 
 use super::files::corrupt;
 use super::input::InputSnapshot;
 use super::sharded::{
-    ScratchCursor, ScratchQuota, push_f32s, push_sized, read_checksummed_bytes,
-    write_checksummed_bytes,
+    MAX_HALO_LEAVES_CAP, ScratchCursor, ScratchQuota, ScratchWriter, compute_max_halo_leaves,
+    read_checksummed_bytes, write_checksummed_bytes,
 };
 
 pub(super) const SAMPLE_SEED: u64 = 0x6b74_616e_6e62_756c;
-const PLAN_MAGIC: &[u8; 8] = b"KTANNPL2";
+const PLAN_MAGIC: &[u8; 8] = b"KTANNPL3";
 const MAX_PLAN_SAMPLES: usize = 131_072;
 const MAX_ID_BUCKETS: usize = 4_096;
 const TARGET_ID_BUCKET_ROWS: u64 = 16_384;
 const DEFAULT_SHARD_TARGET_ROWS: u64 = 16_384;
 pub(crate) const MAX_TOTAL_SHARDS: usize = 65_536;
+const SUPER_INDEX_MIN_CENTERS: usize = 32;
+const PARALLEL_ASSIGN_MIN_OPS: usize = 131_072;
 
 type TreeSampleMap = BTreeMap<Bytes, (TreeKey, Vec<(Bytes, Box<[f32]>)>)>;
 type SuperIndex = (Vec<Box<[f32]>>, Vec<Vec<u32>>);
@@ -45,17 +45,6 @@ pub(crate) struct HeavyTreePlan {
     pub super_children: Vec<Vec<u32>>,
 }
 
-impl fmt::Debug for HeavyTreePlan {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("HeavyTreePlan")
-            .field("tree_key", &"[REDACTED]")
-            .field("shard_start", &self.shard_start)
-            .field("shard_count", &self.shard_count)
-            .field("centers", &self.centers.len())
-            .finish_non_exhaustive()
-    }
-}
-
 /// Complete deterministic shard layout for one Bulk Build.
 #[derive(Clone)]
 pub(crate) struct ShardPlan {
@@ -67,61 +56,27 @@ pub(crate) struct ShardPlan {
     pub light_shard_count: u32,
     pub total_shards: u32,
     pub target_shard_rows: usize,
+    /// Layout-binding halo leaf cap persisted in `plan.bin` so collaborative peers
+    /// produce identical refinement proposals regardless of local `memory_bytes`.
+    pub max_halo_leaves: usize,
 }
 
-impl fmt::Debug for ShardPlan {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ShardPlan")
-            .field("id_bounds", &self.id_bounds.len())
-            .field("heavy_trees", &self.heavy_trees.len())
-            .field("light_shard_start", &self.light_shard_start)
-            .field("light_shard_count", &self.light_shard_count)
-            .field("total_shards", &self.total_shards)
-            .field("target_shard_rows", &self.target_shard_rows)
-            .finish()
-    }
-}
-
-struct SampledRow {
-    hash: u128,
-    id: Bytes,
-    tree_key: TreeKey,
-    rot_vec: Box<[f32]>,
-}
-
-impl PartialEq for SampledRow {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other).is_eq()
-    }
-}
-
-impl Eq for SampledRow {}
-
-impl PartialOrd for SampledRow {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for SampledRow {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.hash
-            .cmp(&other.hash)
-            .then_with(|| self.id.cmp(&other.id))
-    }
-}
+#[derive(Eq, PartialEq, Ord, PartialOrd)]
+struct SampleKey(u128, Bytes, usize);
 
 impl ShardPlan {
     /// Samples uniformly across segments and constructs a deterministic coarse shard plan.
     ///
-    /// All workers of one build share identical `BulkWorkerOptions` and `BuildDescriptor`,
-    /// so `worker_memory_bytes` deterministically lowers `target_shard_rows` when working
-    /// memory is constrained.
+    /// Persisted layout parameters (`target_shard_rows`, `max_halo_leaves`, shard splitters,
+    /// and coarse centroids) are derived once from the planner's `worker_memory_bytes` and
+    /// shared via `plan.bin` so collaborative peers produce identical layouts regardless of
+    /// local `memory_bytes`.
     pub(crate) fn build(
         snapshot: &InputSnapshot,
         manifest: &IndexManifest,
         sample_items: usize,
         worker_memory_bytes: usize,
+        parallelism: usize,
         check: &(dyn Fn() -> Result<()> + Sync),
     ) -> Result<Self> {
         check()?;
@@ -130,6 +85,7 @@ impl ShardPlan {
         if worker_memory_bytes < row_bytes.saturating_mul(16) {
             return Err(Error::new(ErrorKind::LimitExceeded));
         }
+        let max_halo_leaves = compute_max_halo_leaves(config.dimension(), worker_memory_bytes);
 
         let total_items = snapshot.manifest().items();
         if total_items == 0 {
@@ -140,6 +96,7 @@ impl ShardPlan {
                 light_shard_count: 0,
                 total_shards: 0,
                 target_shard_rows: DEFAULT_SHARD_TARGET_ROWS as usize,
+                max_halo_leaves,
             });
         }
 
@@ -167,7 +124,8 @@ impl ShardPlan {
             .min(mem_sample_cap);
 
         let segments = snapshot.segments();
-        let mut heap: BinaryHeap<SampledRow> = BinaryHeap::new();
+        let mut heap: BinaryHeap<SampleKey> = BinaryHeap::new();
+        let mut payloads: Vec<Option<(TreeKey, Box<[f32]>)>> = Vec::new();
         let mut vec_buf = vec![0.0_f32; config.dimension()];
 
         let seg_stride = if segments.len() > sample_cap {
@@ -178,63 +136,66 @@ impl ShardPlan {
         let visited_segs = segments.len().div_ceil(seg_stride).max(1);
         for seg_idx in (0..segments.len()).step_by(seg_stride) {
             check()?;
-            let seg_meta = &segments[seg_idx];
             let stride = if total_items <= sample_cap as u64 {
                 1
             } else {
-                let per_seg_target =
-                    ((sample_cap as u128 * 2) / visited_segs as u128).max(1) as u64;
-                (seg_meta.items / per_seg_target).max(1)
-            };
-            let reader = if stride > 8 {
-                snapshot.encoded_segment_strided(seg_idx)?
-            } else {
-                snapshot.encoded_segment(seg_idx)?
+                let per_seg = ((sample_cap as u128 * 2) / visited_segs as u128).max(1) as u64;
+                (segments[seg_idx].items / per_seg).max(1)
             };
             let mut visited = 0_u64;
-            reader.visit_strided_frames(stride, |frame_bytes| {
-                if visited.is_multiple_of(64) {
-                    check()?;
-                }
-                visited += 1;
-                let (id, fields, _) = source::decode_into_buf(config, frame_bytes, &mut vec_buf)?;
-                let tree_key = source::project_tree_key(manifest, &fields)?;
-                let rot_vec = kernel.preprocess(&vec_buf)?;
-                let item = SampledRow {
-                    hash: xxh3_128_with_seed(&id, SAMPLE_SEED),
-                    id,
-                    tree_key,
-                    rot_vec,
-                };
-                if heap.len() < sample_cap {
-                    heap.push(item);
-                } else if heap.peek().is_some_and(|max| &item < max) {
-                    heap.pop();
-                    heap.push(item);
-                }
-                Ok(())
-            })?;
+            snapshot
+                .encoded_segment(seg_idx)?
+                .visit_strided_frames(stride, |frame_bytes| {
+                    if visited.is_multiple_of(64) {
+                        check()?;
+                    }
+                    visited += 1;
+                    let (id, fields, _) =
+                        source::decode_into_buf(config, frame_bytes, &mut vec_buf)?;
+                    let hash = xxh3_128_with_seed(&id, SAMPLE_SEED);
+                    if heap.len() == sample_cap
+                        && heap
+                            .peek()
+                            .is_some_and(|max| (hash, &id) >= (max.0, &max.1))
+                    {
+                        return Ok(());
+                    }
+                    let tree_key = source::project_tree_key(manifest, &fields)?;
+                    let rot_vec = kernel.preprocess(&vec_buf)?;
+                    let slot = if heap.len() < sample_cap {
+                        payloads.push(Some((tree_key, rot_vec)));
+                        payloads.len() - 1
+                    } else {
+                        let evicted = heap.pop().expect("non-empty heap").2;
+                        payloads[evicted] = Some((tree_key, rot_vec));
+                        evicted
+                    };
+                    heap.push(SampleKey(hash, id, slot));
+                    Ok(())
+                })?;
         }
 
-        let mut samples: Vec<SampledRow> = heap.into_vec();
-        samples.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        let mut samples: Vec<(Bytes, TreeKey, Box<[f32]>)> = heap
+            .into_vec()
+            .into_iter()
+            .map(|SampleKey(_, id, slot)| {
+                let (tk, rv) = payloads[slot].take().expect("occupied slot");
+                (id, tk, rv)
+            })
+            .collect();
+        samples.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let sample_len = samples.len().max(1);
 
         // Quantile Record ID bounds for balanced, non-overlapping ID buckets.
         let desired_buckets = total_items
             .div_ceil(TARGET_ID_BUCKET_ROWS)
             .clamp(1, MAX_ID_BUCKETS as u64) as usize;
-        let mut unique_ids: Vec<&Bytes> = Vec::with_capacity(samples.len());
-        for s in &samples {
-            if unique_ids.last().is_none_or(|prev| *prev != &s.id) {
-                unique_ids.push(&s.id);
-            }
-        }
+        let mut unique_ids: Vec<&Bytes> = samples.iter().map(|(id, _, _)| id).collect();
+        unique_ids.dedup();
         let bucket_count = desired_buckets.min(unique_ids.len().max(1));
         let mut id_bounds = Vec::with_capacity(bucket_count.saturating_sub(1));
         for b in 1..bucket_count {
-            let idx = (b * unique_ids.len()) / bucket_count;
-            let candidate = unique_ids[idx].clone();
+            let candidate = unique_ids[(b * unique_ids.len()) / bucket_count].clone();
             if id_bounds.last().is_none_or(|prev| prev < &candidate) {
                 id_bounds.push(candidate);
             }
@@ -242,12 +203,12 @@ impl ShardPlan {
 
         // Group sample by Tree Key to distinguish heavy trees from light trees.
         let mut by_tree: TreeSampleMap = BTreeMap::new();
-        for s in samples {
+        for (id, tree_key, rot_vec) in samples {
             by_tree
-                .entry(Bytes::copy_from_slice(s.tree_key.as_bytes()))
-                .or_insert_with(|| (s.tree_key, Vec::new()))
+                .entry(Bytes::copy_from_slice(tree_key.as_bytes()))
+                .or_insert_with(|| (tree_key, Vec::new()))
                 .1
-                .push((s.id, s.rot_vec));
+                .push((id, rot_vec));
         }
 
         let has_tree_fields = !config.tree_key_fields().is_empty();
@@ -261,83 +222,43 @@ impl ShardPlan {
                 let desired = est_rows
                     .div_ceil(target_shard_rows as u64)
                     .clamp(2, initial_heavy_cap as u64) as usize;
-                let k = desired.min(tree_samples.len()).max(2);
-                heavy_candidates.push((tree_key, tree_samples, est_rows, k));
-            }
-        }
-
-        let raw_heavy_est: u64 = heavy_candidates
-            .iter()
-            .fold(0_u64, |acc, c| acc.saturating_add(c.2));
-        let raw_light_est = total_items.saturating_sub(raw_heavy_est);
-        let needs_light_initial = has_tree_fields || heavy_candidates.is_empty();
-        let desired_light = if needs_light_initial {
-            raw_light_est
-                .max(1)
-                .div_ceil(target_shard_rows as u64)
-                .clamp(1, MAX_TOTAL_SHARDS as u64) as usize
-        } else {
-            0
-        };
-        let sum_heavy_k: usize = heavy_candidates.iter().map(|c| c.3).sum();
-        let max_heavy_budget = if !needs_light_initial {
-            MAX_TOTAL_SHARDS
-        } else if heavy_candidates.is_empty() {
-            0
-        } else if sum_heavy_k.saturating_add(desired_light) <= MAX_TOTAL_SHARDS {
-            MAX_TOTAL_SHARDS - desired_light
-        } else {
-            let total_desired = sum_heavy_k.saturating_add(desired_light).max(1) as u128;
-            let reserved_light = ((desired_light as u128 * MAX_TOTAL_SHARDS as u128)
-                / total_desired)
-                .clamp(1, (MAX_TOTAL_SHARDS - 2) as u128) as usize;
-            MAX_TOTAL_SHARDS - reserved_light
-        };
-
-        // Enforce global `MAX_TOTAL_SHARDS` ceiling across all heavy trees combined.
-        if sum_heavy_k > max_heavy_budget {
-            // Keep the largest heavy trees if there are more than `max_heavy_budget / 2` candidates.
-            if heavy_candidates.len() * 2 > max_heavy_budget {
-                heavy_candidates.sort_by(|a, b| {
-                    b.2.cmp(&a.2)
-                        .then_with(|| a.0.as_bytes().cmp(b.0.as_bytes()))
+                let shards = desired.min(tree_samples.len()).max(2);
+                heavy_candidates.push(HeavyCandidate {
+                    tree_key,
+                    samples: tree_samples,
+                    est_rows,
+                    shards,
                 });
-                heavy_candidates.truncate(max_heavy_budget / 2);
-                heavy_candidates.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-            }
-            let remaining_sum: usize = heavy_candidates.iter().map(|c| c.3).sum();
-            if remaining_sum > max_heavy_budget {
-                let extra_budget = max_heavy_budget.saturating_sub(heavy_candidates.len() * 2);
-                let extra_desired = remaining_sum
-                    .saturating_sub(heavy_candidates.len() * 2)
-                    .max(1);
-                for cand in &mut heavy_candidates {
-                    let over = cand.3.saturating_sub(2);
-                    cand.3 = 2 + (over * extra_budget) / extra_desired;
-                }
             }
         }
 
-        let kept_heavy_est: u64 = heavy_candidates
-            .iter()
-            .fold(0_u64, |acc, c| acc.saturating_add(c.2));
-        let light_est_rows = total_items.saturating_sub(kept_heavy_est);
+        let light_shard_count = allocate_shard_budgets(
+            &mut heavy_candidates,
+            total_items,
+            target_shard_rows,
+            has_tree_fields,
+        ) as u32;
 
+        let plan_parallelism = parallelism.clamp(1, 8);
         let mut heavy_trees = Vec::with_capacity(heavy_candidates.len());
         let mut next_shard = 0_u32;
-        for (tree_key, tree_samples, _, k) in heavy_candidates {
+        for cand in heavy_candidates {
             check()?;
+            let k = cand.shards;
             let train_cap = sample_items
                 .max(k.saturating_mul(2))
-                .min(tree_samples.len());
-            let stride = (tree_samples.len() / train_cap.max(1)).max(1);
-            let train_samples: Vec<_> = tree_samples
+                .min(cand.samples.len());
+            let stride = (cand.samples.len() / train_cap.max(1)).max(1);
+            let train_samples: Vec<_> = cand
+                .samples
                 .into_iter()
                 .step_by(stride)
                 .take(train_cap)
                 .collect();
-            let centers = train_centers_hierarchical(&kernel, train_samples, k, 8, check)?;
-            let (super_centers, super_children) = build_super_index(&kernel, &centers, check)?;
+            let centers =
+                train_centers_hierarchical(&kernel, train_samples, k, 8, plan_parallelism, check)?;
+            let (super_centers, super_children) =
+                build_super_index(&kernel, &centers, plan_parallelism, check)?;
             let shard_count =
                 u32::try_from(centers.len()).map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
             let shard_start = next_shard;
@@ -345,7 +266,7 @@ impl ShardPlan {
                 .checked_add(shard_count)
                 .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
             heavy_trees.push(HeavyTreePlan {
-                tree_key,
+                tree_key: cand.tree_key,
                 shard_start,
                 shard_count,
                 centers,
@@ -354,19 +275,6 @@ impl ShardPlan {
             });
         }
 
-        // Always keep at least one light shard if the schema has Tree Key fields
-        // (so unseen Tree Keys have a deterministic home) or when no heavy trees exist.
-        let needs_light = has_tree_fields || heavy_trees.is_empty();
-        let remaining_shards = (MAX_TOTAL_SHARDS as u32).saturating_sub(next_shard);
-        let light_shard_count = if needs_light {
-            (light_est_rows
-                .max(1)
-                .div_ceil(target_shard_rows as u64)
-                .clamp(1, MAX_TOTAL_SHARDS as u64) as u32)
-                .min(remaining_shards.max(1))
-        } else {
-            0
-        };
         let light_shard_start = next_shard;
         let total_shards = next_shard
             .checked_add(light_shard_count)
@@ -380,6 +288,7 @@ impl ShardPlan {
             light_shard_count,
             total_shards,
             target_shard_rows,
+            max_halo_leaves,
         })
     }
 
@@ -413,7 +322,13 @@ impl ShardPlan {
                 nearest_center(kernel, rot_vec, &heavy.centers) as u32
             } else {
                 let sc = nearest_center(kernel, rot_vec, &heavy.super_centers);
-                nearest_indexed_center(kernel, rot_vec, &heavy.centers, &heavy.super_children[sc])
+                nearest_iter(
+                    kernel,
+                    rot_vec,
+                    heavy.super_children[sc]
+                        .iter()
+                        .map(|&idx| (idx as usize, heavy.centers[idx as usize].as_ref())),
+                ) as u32
             };
             return heavy.shard_start + local;
         }
@@ -471,40 +386,58 @@ impl ShardPlan {
         out
     }
 
-    /// Persists the deterministic plan to `workspace/{token}/plan-e{epoch}.bin` under `quota`.
-    pub(crate) fn save(
+    fn encode_bytes(&self, validate_super_len: bool) -> Result<Vec<u8>> {
+        let max_halo_leaves = u32::try_from(self.max_halo_leaves)
+            .ok()
+            .filter(|&n| n >= 1 && (n as usize) <= MAX_HALO_LEAVES_CAP)
+            .ok_or_else(corrupt)?;
+        let mut w = ScratchWriter::new();
+        w.raw(PLAN_MAGIC);
+        w.u64(self.target_shard_rows as u64);
+        w.u32(max_halo_leaves);
+        w.u32(self.light_shard_start);
+        w.u32(self.light_shard_count);
+        w.u32(self.total_shards);
+        w.len_u32(self.id_bounds.len())?;
+        for bound in &self.id_bounds {
+            w.sized(bound)?;
+        }
+        w.len_u32(self.heavy_trees.len())?;
+        for heavy in &self.heavy_trees {
+            w.sized(heavy.tree_key.as_bytes())?;
+            w.u32(heavy.shard_start);
+            w.u32(heavy.shard_count);
+            w.len_u32(heavy.centers.len())?;
+            for center in &heavy.centers {
+                w.f32s(center)?;
+            }
+            if validate_super_len && heavy.super_centers.len() != heavy.super_children.len() {
+                return Err(corrupt());
+            }
+            w.len_u32(heavy.super_centers.len())?;
+            for sc in &heavy.super_centers {
+                w.f32s(sc)?;
+            }
+            for children in &heavy.super_children {
+                w.len_u32(children.len())?;
+                for &child in children {
+                    w.u32(child);
+                }
+            }
+        }
+        Ok(w.into_bytes())
+    }
+
+    /// Atomically publishes the deterministic plan only if absent (`Ok(true)`), returning
+    /// `Ok(false)` when a collaborative peer already published the winning plan.
+    pub(crate) fn save_if_absent(
         &self,
         path: &Path,
         quota: &ScratchQuota,
         check: &dyn Fn() -> Result<()>,
-    ) -> Result<u64> {
-        let id_bounds_len = u32::try_from(self.id_bounds.len())
-            .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-        let heavy_len = u32::try_from(self.heavy_trees.len())
-            .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-        let mut buf = Vec::new();
-        buf.extend_from_slice(PLAN_MAGIC);
-        buf.extend_from_slice(&(self.target_shard_rows as u64).to_be_bytes());
-        buf.extend_from_slice(&self.light_shard_start.to_be_bytes());
-        buf.extend_from_slice(&self.light_shard_count.to_be_bytes());
-        buf.extend_from_slice(&self.total_shards.to_be_bytes());
-        buf.extend_from_slice(&id_bounds_len.to_be_bytes());
-        for bound in &self.id_bounds {
-            push_sized(&mut buf, bound)?;
-        }
-        buf.extend_from_slice(&heavy_len.to_be_bytes());
-        for heavy in &self.heavy_trees {
-            let centers_len = u32::try_from(heavy.centers.len())
-                .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-            push_sized(&mut buf, heavy.tree_key.as_bytes())?;
-            buf.extend_from_slice(&heavy.shard_start.to_be_bytes());
-            buf.extend_from_slice(&heavy.shard_count.to_be_bytes());
-            buf.extend_from_slice(&centers_len.to_be_bytes());
-            for center in &heavy.centers {
-                push_f32s(&mut buf, center)?;
-            }
-        }
-        write_checksummed_bytes(path, &buf, quota, check)
+    ) -> Result<bool> {
+        let bytes = self.encode_bytes(true)?;
+        Ok(write_checksummed_bytes(path, &bytes, true, quota, check)?.is_some())
     }
 
     /// Loads and validates a persisted plan from `workspace/{token}/plan-e{epoch}.bin`.
@@ -516,13 +449,14 @@ impl ShardPlan {
     ) -> Result<Self> {
         check()?;
         let raw_file = read_checksummed_bytes(path)?;
-        let file_len = raw_file.len() as u64;
         let mut r = ScratchCursor::new(&raw_file);
-        if r.take(8)? != PLAN_MAGIC {
-            return Err(corrupt());
-        }
+        r.expect_magic(PLAN_MAGIC)?;
         let target_shard_rows = usize::try_from(r.u64()?).map_err(|_| corrupt())?;
         if target_shard_rows == 0 {
+            return Err(corrupt());
+        }
+        let max_halo_leaves = r.u32()? as usize;
+        if max_halo_leaves == 0 || max_halo_leaves > MAX_HALO_LEAVES_CAP {
             return Err(corrupt());
         }
         let light_shard_start = r.u32()?;
@@ -542,8 +476,7 @@ impl ShardPlan {
         }
         let mut id_bounds = Vec::with_capacity(id_bounds_len);
         for _ in 0..id_bounds_len {
-            let bound = r.non_empty_bytes(MAX_RECORD_ID_BYTES)?;
-            id_bounds.push(bound);
+            id_bounds.push(r.bytes(1, MAX_RECORD_ID_BYTES)?);
         }
         if id_bounds.windows(2).any(|w| w[0] >= w[1])
             || (total_shards == 0 && !id_bounds.is_empty())
@@ -560,13 +493,12 @@ impl ShardPlan {
         let config = manifest.config();
         let dim = config.dimension();
         let center_bytes = dim.checked_mul(4).ok_or_else(corrupt)?;
-        let kernel = kernel_for(manifest)?;
         let mut heavy_trees: Vec<HeavyTreePlan> = Vec::with_capacity(heavy_len.min(1024));
         let mut expected_shard_start = 0_u32;
 
         for _ in 0..heavy_len {
             check()?;
-            let tree_key = TreeKey::from_encoded(tree_types, r.bytes(MAX_TREE_KEY_BYTES)?)?;
+            let tree_key = r.tree_key(tree_types)?;
             if let Some(prev) = heavy_trees.last()
                 && prev.tree_key.as_bytes() >= tree_key.as_bytes()
             {
@@ -579,7 +511,6 @@ impl ShardPlan {
             if shard_start != expected_shard_start
                 || shard_count < 2
                 || centers_len != shard_count as usize
-                || (centers_len as u64).saturating_mul(center_bytes as u64) > file_len
             {
                 return Err(corrupt());
             }
@@ -587,17 +518,57 @@ impl ShardPlan {
                 .checked_add(shard_count)
                 .filter(|&end| end <= light_shard_start)
                 .ok_or_else(corrupt)?;
-
-            let mut centers = Vec::with_capacity(centers_len);
-            for c_idx in 0..centers_len {
-                if c_idx.is_multiple_of(256) {
-                    check()?;
+            let read_centers = |r: &mut ScratchCursor<'_>, len: usize| -> Result<Vec<Box<[f32]>>> {
+                r.check_min_items(len, center_bytes)?;
+                let mut out = Vec::with_capacity(len);
+                for idx in 0..len {
+                    if idx.is_multiple_of(256) {
+                        check()?;
+                    }
+                    out.push(r.f32s(dim)?);
                 }
-                let mut vec = vec![0.0_f32; dim];
-                r.f32s_into(&mut vec)?;
-                centers.push(vec.into_boxed_slice());
+                Ok(out)
+            };
+            let centers = read_centers(&mut r, centers_len)?;
+
+            let super_len = r.u32()? as usize;
+            if (centers_len < SUPER_INDEX_MIN_CENTERS && super_len != 0)
+                || (centers_len >= SUPER_INDEX_MIN_CENTERS
+                    && (super_len == 0 || super_len > centers_len))
+            {
+                return Err(corrupt());
             }
-            let (super_centers, super_children) = build_super_index(&kernel, &centers, check)?;
+            let super_centers = read_centers(&mut r, super_len)?;
+            let mut super_children = Vec::with_capacity(super_len);
+            if super_len > 0 {
+                let mut covered = vec![false; centers_len];
+                for sc_idx in 0..super_len {
+                    if sc_idx.is_multiple_of(64) {
+                        check()?;
+                    }
+                    let list_len = r.u32()? as usize;
+                    if list_len == 0 || list_len > centers_len {
+                        return Err(corrupt());
+                    }
+                    r.check_min_items(list_len, 4)?;
+                    let mut children = Vec::with_capacity(list_len);
+                    let mut prev_child: Option<u32> = None;
+                    for _ in 0..list_len {
+                        let child = r.u32()?;
+                        if child >= shard_count || prev_child.is_some_and(|prev| prev >= child) {
+                            return Err(corrupt());
+                        }
+                        prev_child = Some(child);
+                        covered[child as usize] = true;
+                        children.push(child);
+                    }
+                    super_children.push(children);
+                }
+                if !covered.iter().all(|&c| c) {
+                    return Err(corrupt());
+                }
+            }
+
             heavy_trees.push(HeavyTreePlan {
                 tree_key,
                 shard_start,
@@ -623,55 +594,24 @@ impl ShardPlan {
             light_shard_count,
             total_shards,
             target_shard_rows,
+            max_halo_leaves,
         })
     }
 }
 
-fn score_batch_4(kernel: &VectorKernel, vector: &[f32], batch: &[&[f32]]) -> [f64; 4] {
-    match *batch {
-        [a, b, c, d] => kernel.routing_distances_validated([a, b, c, d], vector),
-        [a, b, c] => {
-            let d = kernel.routing_distances_validated([a, b, c], vector);
-            [d[0], d[1], d[2], f64::INFINITY]
-        }
-        [a, b] => {
-            let d = kernel.routing_distances_validated([a, b], vector);
-            [d[0], d[1], f64::INFINITY, f64::INFINITY]
-        }
-        [a] => [
-            kernel.routing_distances_validated([vector], a)[0],
-            f64::INFINITY,
-            f64::INFINITY,
-            f64::INFINITY,
-        ],
-        _ => [f64::INFINITY; 4],
-    }
-}
-
-fn nearest_by(
+fn nearest_iter<'a>(
     kernel: &VectorKernel,
     vector: &[f32],
-    centers: &[Box<[f32]>],
-    indices: Option<&[u32]>,
+    centers: impl Iterator<Item = (usize, &'a [f32])>,
 ) -> usize {
-    let len = indices.map_or(centers.len(), <[u32]>::len);
-    let idx_at = |pos: usize| indices.map_or(pos, |ix| ix[pos] as usize);
-    let mut best = idx_at(0);
+    let mut best = 0_usize;
     let mut best_dist = f64::INFINITY;
-    for chunk_start in (0..len).step_by(4) {
-        let chunk_len = (len - chunk_start).min(4);
-        let mut refs: [&[f32]; 4] = [&[]; 4];
-        for (lane, dst) in refs.iter_mut().take(chunk_len).enumerate() {
-            *dst = &centers[idx_at(chunk_start + lane)];
-        }
-        let dists = score_batch_4(kernel, vector, &refs[..chunk_len]);
-        for (lane, candidate) in dists.into_iter().take(chunk_len).enumerate() {
-            let idx = idx_at(chunk_start + lane);
-            let ord = candidate.total_cmp(&best_dist);
-            if ord.is_lt() || (ord.is_eq() && idx < best) {
-                best = idx;
-                best_dist = candidate;
-            }
+    for (idx, center) in centers {
+        let candidate = kernel.routing_distances_validated([center], vector)[0];
+        let ord = candidate.total_cmp(&best_dist);
+        if ord.is_lt() || (ord.is_eq() && idx < best) {
+            best = idx;
+            best_dist = candidate;
         }
     }
     best
@@ -682,56 +622,38 @@ pub(crate) fn nearest_center(
     vector: &[f32],
     centers: &[Box<[f32]>],
 ) -> usize {
-    nearest_by(kernel, vector, centers, None)
-}
-
-fn nearest_indexed_center(
-    kernel: &VectorKernel,
-    vector: &[f32],
-    centers: &[Box<[f32]>],
-    indices: &[u32],
-) -> u32 {
-    nearest_by(kernel, vector, centers, Some(indices)) as u32
+    nearest_iter(
+        kernel,
+        vector,
+        centers.iter().enumerate().map(|(i, c)| (i, c.as_ref())),
+    )
 }
 
 /// Two-level hierarchical K-means when `k > 64` so large shard counts (`k <= 65,535`)
 /// train in `O(N * sqrt(k))` distance evaluations instead of `O(N * k)`.
 fn train_centers_hierarchical(
     kernel: &VectorKernel,
-    mut entries: Vec<(Bytes, Box<[f32]>)>,
+    entries: Vec<(Bytes, Box<[f32]>)>,
     k: usize,
     max_iters: usize,
+    parallelism: usize,
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<Vec<Box<[f32]>>> {
-    if k <= 64 {
-        return train_centers(kernel, entries, k, max_iters, check);
-    }
-    if entries.len() <= k {
-        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        let mut out = Vec::with_capacity(k);
-        for (i, (_, v)) in entries.into_iter().enumerate() {
-            if i.is_multiple_of(256) {
-                check()?;
-            }
-            out.push(kernel.normalize_centroid(&v)?);
-        }
-        while out.len() < k && !out.is_empty() {
-            out.push(out[0].clone());
-        }
-        return Ok(out);
+    if k <= 64 || entries.len() <= k {
+        return train_centers(kernel, entries, k, max_iters, parallelism, check);
     }
     let super_k = (k as f64).sqrt().ceil().clamp(2.0, 256.0) as usize;
     let stride = (entries.len() / (super_k * 32).max(1)).max(1);
     let super_sample: Vec<_> = entries.iter().step_by(stride).cloned().collect();
-    let super_centers = train_centers(kernel, super_sample, super_k, max_iters, check)?;
+    let super_centers =
+        train_centers(kernel, super_sample, super_k, max_iters, parallelism, check)?;
 
     let mut buckets: Vec<Vec<(Bytes, Box<[f32]>)>> = vec![Vec::new(); super_centers.len()];
     for (idx, item) in entries.into_iter().enumerate() {
         if idx.is_multiple_of(256) {
             check()?;
         }
-        let b = nearest_center(kernel, &item.1, &super_centers);
-        buckets[b].push(item);
+        buckets[nearest_center(kernel, &item.1, &super_centers)].push(item);
     }
     buckets.retain(|b| !b.is_empty());
     let total_entries: usize = buckets.iter().map(Vec::len).sum();
@@ -745,30 +667,29 @@ fn train_centers_hierarchical(
         .map(|b| ((b.len() * k) / total_entries).clamp(1, b.len()))
         .collect();
     let mut current_sum: usize = sub_ks.iter().sum();
-    while current_sum > k {
-        if let Some((idx, _)) = sub_ks
+    while current_sum != k {
+        let dec = current_sum > k;
+        let Some(idx) = sub_ks
             .iter()
             .enumerate()
-            .filter(|&(_, &sk)| sk > 1)
-            .max_by_key(|&(i, &sk)| (sk, buckets[i].len()))
-        {
+            .filter(|&(i, &sk)| if dec { sk > 1 } else { sk < buckets[i].len() })
+            .max_by_key(|&(i, &sk)| {
+                if dec {
+                    (sk, buckets[i].len())
+                } else {
+                    (buckets[i].len() / (sk + 1), 0)
+                }
+            })
+            .map(|(i, _)| i)
+        else {
+            break;
+        };
+        if dec {
             sub_ks[idx] -= 1;
             current_sum -= 1;
         } else {
-            break;
-        }
-    }
-    while current_sum < k {
-        if let Some((idx, _)) = sub_ks
-            .iter()
-            .enumerate()
-            .filter(|&(i, &sk)| sk < buckets[i].len())
-            .max_by_key(|&(i, &sk)| buckets[i].len() / (sk + 1))
-        {
             sub_ks[idx] += 1;
             current_sum += 1;
-        } else {
-            break;
         }
     }
 
@@ -776,50 +697,53 @@ fn train_centers_hierarchical(
     for (bucket, sub_k) in buckets.into_iter().zip(sub_ks) {
         check()?;
         if sub_k == 1 {
-            let centroid = mean(kernel, bucket.iter().map(|(_, v)| v.as_ref()), 2)?;
-            all_centers.push(Box::from(centroid.components()));
+            all_centers.push(Box::from(
+                mean(kernel, bucket.iter().map(|(_, v)| v.as_ref()), 2)?.components(),
+            ));
         } else {
-            all_centers.extend(train_centers(kernel, bucket, sub_k, max_iters, check)?);
+            all_centers.extend(train_centers(
+                kernel,
+                bucket,
+                sub_k,
+                max_iters,
+                parallelism,
+                check,
+            )?);
         }
     }
     Ok(all_centers)
 }
 
-/// Deterministic farthest-first + Lloyd K-means center training shared by coarse shard
-/// planning, leaf construction, and bottom-up internal partition grouping.
+/// Deterministic farthest-first + Lloyd K-means center training over a flat vector buffer
+/// with optional parallel assignment (bit-identical across any thread count).
 pub(crate) fn train_centers(
     kernel: &VectorKernel,
     mut entries: Vec<(Bytes, Box<[f32]>)>,
     k: usize,
     max_iters: usize,
+    parallelism: usize,
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<Vec<Box<[f32]>>> {
+    if entries.is_empty() || k == 0 {
+        return Ok(Vec::new());
+    }
     entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    if kernel.is_cosine() {
-        for (_, vec) in &mut entries {
-            *vec = kernel.normalize_centroid(vec)?;
-        }
-    }
+
+    let n = entries.len();
     let dim = kernel.dimension();
-    let mut mean = vec![0.0_f64; dim];
-    for (_, vec) in &entries {
-        for (s, v) in mean.iter_mut().zip(vec.iter()) {
-            *s += f64::from(*v);
-        }
-    }
-    let mut mean: Vec<f32> = mean
-        .into_iter()
-        .map(|v| (v / entries.len() as f64) as f32)
-        .collect();
-    if kernel.is_cosine() {
-        mean = match kernel.normalize_centroid(&mean) {
-            Ok(normed) => normed.into_vec(),
-            Err(_) => entries[0].1.to_vec(),
-        };
+    let mut flat_vecs = Vec::with_capacity(n.saturating_mul(dim));
+    for (_, vec) in entries {
+        flat_vecs.extend_from_slice(&vec);
     }
 
-    let mut seeds: Vec<Box<[f32]>> = Vec::with_capacity(k);
-    let mut min_dists = vec![f64::INFINITY; entries.len()];
+    let center: Box<[f32]> = match mean(kernel, flat_vecs.chunks_exact(dim), 2) {
+        Ok(centroid) => Box::from(centroid.components()),
+        Err(_) if kernel.is_cosine() => Box::from(&flat_vecs[..dim]),
+        Err(err) => return Err(err),
+    };
+
+    let mut flat_seeds = Vec::with_capacity(k.saturating_mul(dim));
+    let mut min_dists = vec![f64::INFINITY; n];
     for seed_idx in 0..k {
         if seed_idx.is_multiple_of(16) {
             check()?;
@@ -827,11 +751,11 @@ pub(crate) fn train_centers(
         let mut farthest = 0;
         let mut max_d = f64::NEG_INFINITY;
         let prev = if seed_idx == 0 {
-            &mean[..]
+            &center[..]
         } else {
-            &seeds[seed_idx - 1][..]
+            &flat_seeds[(seed_idx - 1) * dim..seed_idx * dim]
         };
-        for (i, (_, vec)) in entries.iter().enumerate() {
+        for (i, vec) in flat_vecs.chunks_exact(dim).enumerate() {
             if i.is_multiple_of(4096) {
                 check()?;
             }
@@ -846,53 +770,90 @@ pub(crate) fn train_centers(
                 farthest = i;
             }
         }
-        seeds.push(entries[farthest].1.clone());
+        flat_seeds.extend_from_slice(&flat_vecs[farthest * dim..(farthest + 1) * dim]);
     }
 
-    let mut previous = vec![usize::MAX; entries.len()];
+    let assign_workers = if n.saturating_mul(k).saturating_mul(dim) >= PARALLEL_ASSIGN_MIN_OPS {
+        parallelism.max(1).min((n / 64).max(1))
+    } else {
+        1
+    };
+
+    let mut labels = vec![0_usize; n];
+    let mut previous = vec![usize::MAX; n];
     let mut sums = vec![vec![0.0_f64; dim]; k];
-    let mut counts = vec![0_u64; k];
+    let mut counts = vec![0_usize; k];
     for _ in 0..max_iters {
         check()?;
+        let assign_slice =
+            |row_base: usize, dst_slice: &mut [usize], seeds: &[f32]| -> Result<()> {
+                let vecs = &flat_vecs[row_base * dim..(row_base + dst_slice.len()) * dim];
+                for (offset, (dst, vec)) in
+                    dst_slice.iter_mut().zip(vecs.chunks_exact(dim)).enumerate()
+                {
+                    if offset.is_multiple_of(256) {
+                        check()?;
+                    }
+                    *dst = nearest_iter(kernel, vec, seeds.chunks_exact(dim).take(k).enumerate());
+                }
+                Ok(())
+            };
+        if assign_workers <= 1 {
+            assign_slice(0, &mut labels, &flat_seeds)?;
+        } else {
+            let chunk_rows = n.div_ceil(assign_workers).max(1);
+            let seeds_ref = &flat_seeds;
+            std::thread::scope(|scope| -> Result<()> {
+                let mut chunks = labels.chunks_mut(chunk_rows).enumerate();
+                let (_, first_chunk) = chunks.next().expect("non-empty");
+                let handles: Vec<_> = chunks
+                    .map(|(idx, slice)| {
+                        scope.spawn(move || assign_slice(idx * chunk_rows, slice, seeds_ref))
+                    })
+                    .collect();
+                let mut first_err = assign_slice(0, first_chunk, seeds_ref).err();
+                for handle in handles {
+                    let res = handle.join().map_err(|_| Error::new(ErrorKind::Other))?;
+                    if first_err.is_none() {
+                        first_err = res.err();
+                    }
+                }
+                first_err.map_or(Ok(()), Err)
+            })?;
+        }
+
         for sum in &mut sums {
             sum.fill(0.0);
         }
         counts.fill(0);
         let mut changed = false;
-        for (i, (_, vec)) in entries.iter().enumerate() {
-            if i.is_multiple_of(256) {
-                check()?;
-            }
-            let label = nearest_center(kernel, vec, &seeds);
+        for (i, &label) in labels.iter().enumerate() {
             changed |= previous[i] != label;
             previous[i] = label;
             counts[label] += 1;
-            for (s, v) in sums[label].iter_mut().zip(vec.iter()) {
-                *s += f64::from(*v);
-            }
+            add_to_sum(&mut sums[label], &flat_vecs[i * dim..(i + 1) * dim]);
         }
         if !changed {
             break;
         }
         for (label, sum) in sums.iter().enumerate() {
             if counts[label] != 0 {
-                let m: Vec<f32> = sum
-                    .iter()
-                    .map(|v| (v / counts[label] as f64) as f32)
-                    .collect();
-                seeds[label] = kernel.normalize_centroid(&m)?;
+                let centroid = finish_mean(kernel, sum, counts[label], 2)?;
+                flat_seeds[label * dim..(label + 1) * dim].copy_from_slice(centroid.components());
             }
         }
     }
-    Ok(seeds)
+
+    Ok(flat_seeds.chunks_exact(dim).map(Box::from).collect())
 }
 
 fn build_super_index(
     kernel: &VectorKernel,
     centers: &[Box<[f32]>],
+    parallelism: usize,
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<SuperIndex> {
-    if centers.len() < 32 {
+    if centers.len() < SUPER_INDEX_MIN_CENTERS {
         return Ok((Vec::new(), Vec::new()));
     }
     let super_k = (centers.len() as f64).sqrt().ceil() as usize;
@@ -901,7 +862,8 @@ fn build_super_index(
         .enumerate()
         .map(|(i, c)| (Bytes::copy_from_slice(&(i as u32).to_be_bytes()), c.clone()))
         .collect();
-    let super_centers = train_centers_hierarchical(kernel, entries, super_k, 8, check)?;
+    let super_centers =
+        train_centers_hierarchical(kernel, entries, super_k, 8, parallelism, check)?;
     let mut super_children = vec![Vec::new(); super_centers.len()];
     for (idx, c) in centers.iter().enumerate() {
         if idx.is_multiple_of(256) {
@@ -931,4 +893,327 @@ fn build_super_index(
         }
     }
     Ok((super_centers, super_children))
+}
+
+struct HeavyCandidate<T> {
+    tree_key: TreeKey,
+    samples: T,
+    est_rows: u64,
+    shards: usize,
+}
+
+fn desired_shards(rows: u64, target_rows: usize) -> usize {
+    rows.max(1)
+        .div_ceil(target_rows as u64)
+        .clamp(1, MAX_TOTAL_SHARDS as u64) as usize
+}
+
+/// Allocates coarse shard budgets across heavy trees and the shared light pool in one pass,
+/// guaranteeing `sum(heavy.shards) + light_shards <= MAX_TOTAL_SHARDS` and preserving at least
+/// one light shard whenever `has_tree_fields || heavy.is_empty()`.
+fn allocate_shard_budgets<T>(
+    heavy: &mut Vec<HeavyCandidate<T>>,
+    total_items: u64,
+    target_shard_rows: usize,
+    has_tree_fields: bool,
+) -> usize {
+    let needs_light = has_tree_fields || heavy.is_empty();
+    if heavy.is_empty() {
+        return desired_shards(total_items, target_shard_rows);
+    }
+
+    let raw_heavy_est = heavy
+        .iter()
+        .fold(0_u64, |acc, c| acc.saturating_add(c.est_rows));
+    let raw_light_want = if needs_light {
+        desired_shards(total_items.saturating_sub(raw_heavy_est), target_shard_rows)
+    } else {
+        0
+    };
+    let heavy_want: usize = heavy.iter().map(|c| c.shards).sum();
+    if heavy_want.saturating_add(raw_light_want) <= MAX_TOTAL_SHARDS {
+        return raw_light_want;
+    }
+
+    let light_floor = if needs_light {
+        let total_want = (heavy_want as u128).saturating_add(raw_light_want as u128);
+        ((raw_light_want as u128 * MAX_TOTAL_SHARDS as u128) / total_want)
+            .clamp(1, (MAX_TOTAL_SHARDS - 2) as u128) as usize
+    } else {
+        0
+    };
+    let heavy_budget = MAX_TOTAL_SHARDS - light_floor;
+    if heavy.len() * 2 > heavy_budget {
+        heavy.sort_by(|a, b| {
+            b.est_rows
+                .cmp(&a.est_rows)
+                .then_with(|| a.tree_key.as_bytes().cmp(b.tree_key.as_bytes()))
+        });
+        heavy.truncate(heavy_budget / 2);
+        heavy.sort_by(|a, b| a.tree_key.as_bytes().cmp(b.tree_key.as_bytes()));
+    }
+    let remaining_want: usize = heavy.iter().map(|c| c.shards).sum();
+    if remaining_want > heavy_budget {
+        let base = heavy.len() * 2;
+        let extra_budget = heavy_budget.saturating_sub(base) as u128;
+        let extra_want = remaining_want.saturating_sub(base).max(1) as u128;
+        for cand in heavy.iter_mut() {
+            let over = cand.shards.saturating_sub(2) as u128;
+            cand.shards = 2 + ((over * extra_budget) / extra_want) as usize;
+        }
+    }
+    if !needs_light {
+        return 0;
+    }
+    let used_heavy: usize = heavy.iter().map(|c| c.shards).sum();
+    let kept_heavy_est = heavy
+        .iter()
+        .fold(0_u64, |acc, c| acc.saturating_add(c.est_rows));
+    desired_shards(
+        total_items.saturating_sub(kept_heavy_est),
+        target_shard_rows,
+    )
+    .min(MAX_TOTAL_SHARDS - used_heavy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::{DataType, Metric, Value};
+
+    fn test_manifest(dim: usize, metric: Metric, seed: u8) -> IndexManifest {
+        IndexManifest::new(
+            crate::storage::values::IndexLifecycle::Building,
+            crate::api::LogicalIndexId::new(1).unwrap(),
+            crate::api::IndexConfig::new(dim, metric).unwrap(),
+            [seed; 32],
+            Vec::new(),
+        )
+        .unwrap()
+    }
+
+    fn heavy_plan(
+        centers: Vec<Box<[f32]>>,
+        super_centers: Vec<Box<[f32]>>,
+        super_children: Vec<Vec<u32>>,
+        max_halo_leaves: usize,
+    ) -> ShardPlan {
+        let n = centers.len() as u32;
+        ShardPlan {
+            id_bounds: vec![Bytes::from_static(b"m")],
+            heavy_trees: vec![HeavyTreePlan {
+                tree_key: TreeKey::encode(&[], &[]).unwrap(),
+                shard_start: 0,
+                shard_count: n,
+                centers,
+                super_centers,
+                super_children,
+            }],
+            light_shard_start: n,
+            light_shard_count: 0,
+            total_shards: n,
+            target_shard_rows: 128,
+            max_halo_leaves,
+        }
+    }
+
+    #[test]
+    fn allocate_shard_budgets_respects_ceiling_and_light_pool_invariants() {
+        let mut empty: Vec<HeavyCandidate<()>> = Vec::new();
+        assert_eq!(allocate_shard_budgets(&mut empty, 1_000, 100, false), 10);
+
+        let mut single = vec![HeavyCandidate {
+            tree_key: TreeKey::encode(&[], &[]).unwrap(),
+            samples: (),
+            est_rows: 10_000,
+            shards: 10,
+        }];
+        assert_eq!(allocate_shard_budgets(&mut single, 10_000, 1_000, false), 0);
+        assert_eq!(single[0].shards, 10);
+
+        for (n_trees, est_rows, shards, total) in [
+            (40_000_i64, 100_u64, 2_usize, 1_000_000_000_u64),
+            (10, 10_000_000, 10_000, 100_000_000),
+        ] {
+            let mut cands: Vec<HeavyCandidate<()>> = (0..n_trees)
+                .map(|i| HeavyCandidate {
+                    tree_key: TreeKey::encode(&[DataType::I64], &[Value::I64(i)]).unwrap(),
+                    samples: (),
+                    est_rows: est_rows.saturating_mul(i as u64 + 1),
+                    shards,
+                })
+                .collect();
+            let light = allocate_shard_budgets(&mut cands, total, 1_000, true);
+            let heavy_sum: usize = cands.iter().map(|c| c.shards).sum();
+            assert!(light >= 1 && heavy_sum + light <= MAX_TOTAL_SHARDS);
+            assert!(cands.iter().all(|c| c.shards >= 2));
+            assert!(
+                cands
+                    .windows(2)
+                    .all(|w| w[0].tree_key.as_bytes() < w[1].tree_key.as_bytes())
+            );
+        }
+    }
+
+    #[test]
+    fn plan_codec_race_bounds_and_super_index_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest2 = test_manifest(2, Metric::L2, 3);
+        let plan = heavy_plan(
+            vec![Box::from([0.0_f32, 1.0]), Box::from([1.0_f32, 0.0])],
+            Vec::new(),
+            Vec::new(),
+            37,
+        );
+        let path = dir.path().join("plan-race.bin");
+        let barrier = std::sync::Barrier::new(4);
+        let outcomes: Vec<(bool, usize, usize)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4_usize)
+                .map(|idx| {
+                    let mut p = plan.clone();
+                    (p.target_shard_rows, p.max_halo_leaves) = (64 + idx * 32, 10 + idx * 5);
+                    let (rp, mf, br) = (&path, &manifest2, &barrier);
+                    scope.spawn(move || {
+                        let q = ScratchQuota::new(1024 * 1024);
+                        br.wait();
+                        let won = p.save_if_absent(rp, &q, &|| Ok(())).unwrap();
+                        let eff = if won {
+                            assert!(q.written() > 0);
+                            p
+                        } else {
+                            assert_eq!(q.written(), 0);
+                            q.ensure_headroom(1024 * 1024, &[]).unwrap();
+                            ShardPlan::load(rp, mf, 100, &|| Ok(())).unwrap()
+                        };
+                        (won, eff.target_shard_rows, eff.max_halo_leaves)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(outcomes.iter().filter(|(won, _, _)| *won).count(), 1);
+        assert!(
+            outcomes
+                .iter()
+                .all(|&(_, r, h)| (r, h) == (outcomes[0].1, outcomes[0].2))
+        );
+
+        let mut raw = std::fs::read(&path).unwrap();
+        let body_len = raw.len() - 8;
+        for invalid in [0_u32, (MAX_HALO_LEAVES_CAP as u32) + 1] {
+            raw[16..20].copy_from_slice(&invalid.to_be_bytes());
+            let csum = xxh3_64(&raw[..body_len]);
+            raw[body_len..].copy_from_slice(&csum.to_be_bytes());
+            std::fs::write(&path, &raw).unwrap();
+            assert_eq!(
+                ShardPlan::load(&path, &manifest2, 100, &|| Ok(()))
+                    .err()
+                    .unwrap()
+                    .kind(),
+                ErrorKind::Corruption
+            );
+        }
+
+        let manifest4 = test_manifest(4, Metric::L2, 5);
+        let kernel = kernel_for(&manifest4).unwrap();
+        let centers: Vec<Box<[f32]>> = (0..40_usize)
+            .map(|i| Box::from([i as f32, (i * 3 % 11) as f32, (i % 5) as f32, 1.0]))
+            .collect();
+        let (sc, children) = build_super_index(&kernel, &centers, 2, &|| Ok(())).unwrap();
+        let super_plan = heavy_plan(centers.clone(), sc.clone(), children.clone(), 64);
+        let super_path = dir.path().join("plan-super.bin");
+        assert!(
+            super_plan
+                .save_if_absent(&super_path, &ScratchQuota::new(4 << 20), &|| Ok(()))
+                .unwrap()
+        );
+        let loaded = ShardPlan::load(&super_path, &manifest4, 10_000, &|| Ok(())).unwrap();
+        assert_eq!(
+            (
+                &loaded.heavy_trees[0].super_centers,
+                &loaded.heavy_trees[0].super_children
+            ),
+            (&sc, &children)
+        );
+
+        type Mutator<'a> = (&'static str, &'a dyn Fn(&mut ShardPlan));
+        let n_centers = centers.len() as u32;
+        let cases: [Mutator<'_>; 6] = [
+            ("oob", &|b| {
+                b.heavy_trees[0].super_children[0].push(n_centers)
+            }),
+            ("empty", &|b| b.heavy_trees[0].super_children[0].clear()),
+            ("dup", &|b| {
+                let first = b.heavy_trees[0].super_children[0][0];
+                b.heavy_trees[0].super_children[0].insert(0, first);
+            }),
+            ("uncovered", &|b| {
+                for ch in &mut b.heavy_trees[0].super_children {
+                    ch.retain(|&c| c != n_centers - 1);
+                    if ch.is_empty() {
+                        ch.push(0);
+                    }
+                }
+            }),
+            ("missing", &|b| {
+                b.heavy_trees[0].super_centers.clear();
+                b.heavy_trees[0].super_children.clear();
+            }),
+            ("small", &|b| {
+                b.heavy_trees[0].centers.truncate(4);
+                (
+                    b.heavy_trees[0].shard_count,
+                    b.light_shard_start,
+                    b.total_shards,
+                ) = (4, 4, 4);
+                b.heavy_trees[0].super_centers.truncate(1);
+                b.heavy_trees[0].super_children = vec![vec![0, 1, 2, 3]];
+            }),
+        ];
+        for (name, mutate) in cases {
+            let mut bad = super_plan.clone();
+            mutate(&mut bad);
+            let p = dir.path().join(name);
+            let mut full = bad.encode_bytes(false).unwrap();
+            full.extend_from_slice(&xxh3_64(&full).to_be_bytes());
+            std::fs::write(&p, full).unwrap();
+            assert_eq!(
+                ShardPlan::load(&p, &manifest4, 10_000, &|| Ok(()))
+                    .err()
+                    .unwrap()
+                    .kind(),
+                ErrorKind::Corruption
+            );
+        }
+    }
+
+    #[test]
+    fn train_centers_parallel_assignment_is_bit_identical_to_sequential() {
+        let (dim, n, k) = (64_usize, 512_usize, 8_usize);
+        assert!(n * k * dim >= PARALLEL_ASSIGN_MIN_OPS);
+        for metric in [Metric::L2, Metric::Cosine] {
+            let kernel = kernel_for(&test_manifest(dim, metric, 11)).unwrap();
+            let entries: Vec<(Bytes, Box<[f32]>)> = (0..n)
+                .map(|i| {
+                    let raw: Vec<f32> = (0..dim)
+                        .map(|d| ((((i % 128) as f32) * 13.0 + d as f32 * 7.0) % 29.0) + 1.0)
+                        .collect();
+                    (
+                        Bytes::copy_from_slice(&(i as u32).to_be_bytes()),
+                        kernel.preprocess(&raw).unwrap(),
+                    )
+                })
+                .collect();
+            let seq = train_centers(&kernel, entries.clone(), k, 8, 1, &|| Ok(())).unwrap();
+            for p in [2, 4, 8] {
+                let par = train_centers(&kernel, entries.clone(), k, 8, p, &|| Ok(())).unwrap();
+                assert_eq!(seq.len(), par.len());
+                assert!(seq.iter().zip(&par).all(|(a, b)| {
+                    a.iter()
+                        .zip(b.iter())
+                        .all(|(x, y)| x.to_bits() == y.to_bits())
+                }));
+            }
+        }
+    }
 }

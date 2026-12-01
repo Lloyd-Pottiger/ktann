@@ -961,10 +961,10 @@ fn reopened_manifest_reproduces_identical_index_value_bytes() {
 }
 
 #[test]
-fn building_manifest_and_request_descriptor_have_canonical_bytes() {
+fn building_manifest_and_reserved_build_state_have_canonical_bytes() {
     use ktann::api::BulkBuildOptions;
     use ktann::bulk::InputManifest;
-    use ktann::storage::values::BuildDescriptor;
+    use ktann::storage::values::{BuildDescriptor, BuildState};
     let codec = ValueCodec::bootstrap();
     let building = minimal_manifest().with_lifecycle(IndexLifecycle::Building);
     let bytes = codec
@@ -980,13 +980,10 @@ fn building_manifest_and_request_descriptor_have_canonical_bytes() {
     input_bytes[..9].copy_from_slice(b"KTANNBF\x00\x01");
     input_bytes[50..58].copy_from_slice(&46_u64.to_be_bytes());
     let input = InputManifest::decode(&input_bytes).unwrap();
-    let options = BulkBuildOptions {
-        sample_items: 8,
-        refinement_rounds: None,
-    };
+    let options = BulkBuildOptions::new().with_sample_items(8).unwrap();
     let descriptor = BuildDescriptor::new("/source".into(), input, options).unwrap();
-    let value = PersistentValue::BuildDescriptor(descriptor);
-    let key = LogicalKey::BuildDescriptor(id(1));
+    let value = PersistentValue::BuildState(BuildState::reserved(descriptor));
+    let key = LogicalKey::BuildState(id(1));
     let bytes = codec.encode(&value).unwrap();
     let mut expected = vec![0x0d];
     expected.extend_from_slice(&7_u32.to_be_bytes());
@@ -995,6 +992,15 @@ fn building_manifest_and_request_descriptor_have_canonical_bytes() {
     expected.extend_from_slice(&input_bytes);
     expected.extend_from_slice(&8_u64.to_be_bytes());
     expected.push(0); // refinement omitted
+    expected.push(0); // phase = Preparing
+    expected.extend_from_slice(&0_u64.to_be_bytes()); // epoch = 0 (reserved)
+    expected.extend_from_slice(&[0_u8; 32]); // writer_token = zero
+    expected.push(0); // failure = None
+    for n in [0_u64, 0, 0, 0] {
+        expected.extend_from_slice(&n.to_be_bytes());
+    }
+    expected.push(0); // expected_kv_lthash = None
+    expected.extend_from_slice(&0_u16.to_be_bytes()); // 0 split keys
     assert_eq!(bytes.as_slice(), expected.as_slice());
     assert_eq!(decode(codec, &key, &bytes).unwrap(), value);
     for end in 0..bytes.len() {
@@ -1004,8 +1010,14 @@ fn building_manifest_and_request_descriptor_have_canonical_bytes() {
     trailing.push(0);
     assert_corrupt(decode(codec, &key, &trailing));
     let mut invalid = bytes.to_vec();
-    invalid[5] = b'x';
+    invalid[5] = b'x'; // relative path must fail closed
     assert_corrupt(decode(codec, &key, &invalid));
+    // Reserved state (epoch = 0) with Some(expected_kv_lthash) must fail closed.
+    let mut reserved_with_lthash = expected[..expected.len() - 3].to_vec();
+    reserved_with_lthash.push(1);
+    reserved_with_lthash.extend_from_slice(&[0_u8; 64]);
+    reserved_with_lthash.extend_from_slice(&0_u16.to_be_bytes());
+    assert_corrupt(decode(codec, &key, &reserved_with_lthash));
     for kind in [1, 2, 3] {
         input_bytes[9] = kind;
         assert!(InputManifest::decode(&input_bytes).is_err());
@@ -1018,21 +1030,10 @@ fn bulk_workspace_golden_and_malformed_ownership() {
     let key = LogicalKey::BuildWorkspace(id(1));
     let mut golden = vec![0x0f, 0, 0, 0, 5];
     golden.extend_from_slice(b"/bulk");
-    // parallelism=1, distributed_workers=1, unit_lease=(0s, 10_000_000ns), memory=1, graph_mem=1,
-    // scratch=1, load.max_mutations=2, load.max_bytes=1, hard_limits=(1, 1)
-    for n in [1_u64, 1, 0] {
-        golden.extend_from_slice(&n.to_be_bytes());
-    }
-    let nanos_offset = golden.len();
-    golden.extend_from_slice(&10_000_000_u32.to_be_bytes());
-    for n in [1_u64, 1, 1, 2, 1, 1, 1] {
-        golden.extend_from_slice(&n.to_be_bytes());
-    }
     let token_offset = golden.len();
     golden.extend_from_slice(&[1; 32]);
-    golden.extend_from_slice(&[2; 32]); // writer_token
-    golden.extend_from_slice(&1_u64.to_be_bytes());
-    golden.push(0);
+    let collab_offset = golden.len();
+    golden.push(1); // collaborative = true
     let value = codec.decode(&key, Bytes::from(golden.clone())).unwrap();
     assert_eq!(codec.encode(&value).unwrap(), golden);
     for length in 0..golden.len() {
@@ -1042,79 +1043,158 @@ fn bulk_workspace_golden_and_malformed_ownership() {
                 .is_err()
         );
     }
-    let mut bad_nanos = golden.clone();
-    bad_nanos[nanos_offset..nanos_offset + 4].copy_from_slice(&1_000_000_000_u32.to_be_bytes());
-    assert!(codec.decode(&key, Bytes::from(bad_nanos)).is_err());
-    for (offset, replacement) in [(5, b'x'), (golden.len() - 1, 255)] {
-        let mut malformed = golden.clone();
-        malformed[offset] = replacement;
-        assert!(codec.decode(&key, Bytes::from(malformed)).is_err());
-    }
+    let mut bad_root = golden.clone();
+    bad_root[5] = b'x'; // relative path must fail closed
+    assert!(codec.decode(&key, Bytes::from(bad_root)).is_err());
     let mut zero_token = golden.clone();
     zero_token[token_offset..token_offset + 32].fill(0);
     assert!(codec.decode(&key, Bytes::from(zero_token)).is_err());
+    let mut bad_collab = golden.clone();
+    bad_collab[collab_offset] = 2; // noncanonical bool tag
+    assert!(codec.decode(&key, Bytes::from(bad_collab)).is_err());
     let mut trailing = golden;
     trailing.push(0);
     assert!(codec.decode(&key, Bytes::from(trailing)).is_err());
 }
 
 #[test]
-fn bulk_progress_and_unit_golden_and_malformed_values() {
+fn bulk_state_and_compact_unit_golden_and_malformed_values() {
     let codec = ValueCodec::bootstrap();
-    let pkey = LogicalKey::BuildProgress(id(1));
-    let mut p_golden = vec![0x0e, 2]; // Loaded
-    for n in [1_u64, 19, 42, 42, 1, 3] {
-        p_golden.extend_from_slice(&n.to_be_bytes());
+    let skey = LogicalKey::BuildState(id(1));
+    let mut input_bytes = [0; 90];
+    input_bytes[..9].copy_from_slice(b"KTANNBF\x00\x01");
+    input_bytes[50..58].copy_from_slice(&46_u64.to_be_bytes());
+    let mut s_golden = vec![0x0d];
+    s_golden.extend_from_slice(&7_u32.to_be_bytes());
+    s_golden.extend_from_slice(b"/source");
+    s_golden.extend_from_slice(&90_u32.to_be_bytes());
+    s_golden.extend_from_slice(&input_bytes);
+    s_golden.extend_from_slice(&8_u64.to_be_bytes());
+    s_golden.push(0); // refinement omitted
+    let phase_offset = s_golden.len();
+    s_golden.push(2); // Loaded
+    let epoch_offset = s_golden.len();
+    s_golden.extend_from_slice(&1_u64.to_be_bytes()); // epoch
+    let writer_token_offset = s_golden.len();
+    s_golden.extend_from_slice(&[2_u8; 32]); // writer_token
+    let failure_offset = s_golden.len();
+    s_golden.push(0); // failure = None
+    for n in [19_u64, 42, 1, 3] {
+        s_golden.extend_from_slice(&n.to_be_bytes());
     }
-    p_golden.extend_from_slice(&[7_u8; 64]); // expected_kv_lthash
-    p_golden.extend_from_slice(&1_u16.to_be_bytes());
-    p_golden.extend_from_slice(&3_u32.to_be_bytes());
-    p_golden.extend_from_slice(b"\x01\x00\x01");
-    let pvalue = codec.decode(&pkey, Bytes::from(p_golden.clone())).unwrap();
-    assert_eq!(codec.encode(&pvalue).unwrap(), p_golden);
-    for length in 0..p_golden.len() {
+    let lthash_tag_offset = s_golden.len();
+    s_golden.push(1); // expected_kv_lthash = Some(...)
+    s_golden.extend_from_slice(&[7_u8; 64]); // expected_kv_lthash
+    s_golden.extend_from_slice(&1_u16.to_be_bytes());
+    s_golden.extend_from_slice(&3_u32.to_be_bytes());
+    s_golden.extend_from_slice(b"\x01\x00\x01");
+    let svalue = codec.decode(&skey, Bytes::from(s_golden.clone())).unwrap();
+    assert_eq!(codec.encode(&svalue).unwrap(), s_golden);
+    for length in 0..s_golden.len() {
         assert!(
             codec
-                .decode(&pkey, Bytes::copy_from_slice(&p_golden[..length]))
+                .decode(&skey, Bytes::copy_from_slice(&s_golden[..length]))
                 .is_err()
         );
     }
-    let mut bad_phase = p_golden.clone();
-    bad_phase[1] = 4; // Removed ReadyToPublish discriminator must fail closed
-    assert!(codec.decode(&pkey, Bytes::from(bad_phase)).is_err());
-    let mut zero_epoch = p_golden.clone();
-    zero_epoch[2..10].fill(0);
-    assert!(codec.decode(&pkey, Bytes::from(zero_epoch)).is_err());
-    let mut mismatched_loaded = p_golden.clone();
-    mismatched_loaded[18..26].copy_from_slice(&41_u64.to_be_bytes());
-    assert!(codec.decode(&pkey, Bytes::from(mismatched_loaded)).is_err());
-    p_golden.push(0);
-    assert!(codec.decode(&pkey, Bytes::from(p_golden)).is_err());
+    // Loaded BuildState with expected_kv_lthash = None (tag 0) round-trips canonically.
+    let mut loaded_without_lthash = s_golden[..lthash_tag_offset].to_vec();
+    loaded_without_lthash.push(0);
+    loaded_without_lthash.extend_from_slice(&0_u16.to_be_bytes());
+    let loaded_none = codec
+        .decode(&skey, Bytes::from(loaded_without_lthash.clone()))
+        .unwrap();
+    assert_eq!(codec.encode(&loaded_none).unwrap(), loaded_without_lthash);
+    // Validating BuildState with zero writer_token but missing expected_kv_lthash must fail closed.
+    let mut validating_without_lthash = loaded_without_lthash;
+    validating_without_lthash[phase_offset] = 3;
+    validating_without_lthash[writer_token_offset..writer_token_offset + 32].fill(0);
+    assert!(
+        codec
+            .decode(&skey, Bytes::from(validating_without_lthash))
+            .is_err()
+    );
+    // Noncanonical expected_kv_lthash tag (>= 2) must fail closed.
+    let mut bad_lthash_tag = s_golden.clone();
+    bad_lthash_tag[lthash_tag_offset] = 2;
+    assert!(codec.decode(&skey, Bytes::from(bad_lthash_tag)).is_err());
+    let mut bad_phase = s_golden.clone();
+    bad_phase[phase_offset] = 4; // Unknown phase discriminator must fail closed
+    assert!(codec.decode(&skey, Bytes::from(bad_phase)).is_err());
+    let mut zero_epoch_loaded = s_golden.clone();
+    zero_epoch_loaded[epoch_offset..epoch_offset + 8].fill(0);
+    assert!(codec.decode(&skey, Bytes::from(zero_epoch_loaded)).is_err());
+    let mut zero_writer_when_loaded = s_golden.clone();
+    zero_writer_when_loaded[writer_token_offset..writer_token_offset + 32].fill(0);
+    assert!(
+        codec
+            .decode(&skey, Bytes::from(zero_writer_when_loaded))
+            .is_err()
+    );
+    let mut nonzero_writer_when_validating = s_golden.clone();
+    nonzero_writer_when_validating[phase_offset] = 3; // Validating must have zero writer_token
+    assert!(
+        codec
+            .decode(&skey, Bytes::from(nonzero_writer_when_validating))
+            .is_err()
+    );
+    let mut bad_failure = s_golden.clone();
+    bad_failure[failure_offset] = 255;
+    assert!(codec.decode(&skey, Bytes::from(bad_failure)).is_err());
+    s_golden.push(0);
+    assert!(codec.decode(&skey, Bytes::from(s_golden)).is_err());
 
     let ukey = LogicalKey::BuildUnit {
         index: id(1),
         stage: 40,
         unit: 0,
     };
-    let skey = LogicalKey::BuildScheduleSlot {
-        index: id(1),
-        slot: 2,
-    };
-    let mut u_golden = vec![0x10];
+    // Compact tagged BuildUnit::Leased (tag 0): 1 + 1 + 8 + 32 + 8 = 50 bytes.
+    let mut leased_golden = vec![0x10, 0x00];
+    leased_golden.extend_from_slice(&1_u64.to_be_bytes());
+    leased_golden.extend_from_slice(&[2_u8; 32]);
+    leased_golden.extend_from_slice(&100_u64.to_be_bytes());
+    assert_eq!(leased_golden.len(), 50);
+    let leased_val = codec
+        .decode(&ukey, Bytes::from(leased_golden.clone()))
+        .unwrap();
+    assert_eq!(codec.encode(&leased_val).unwrap(), leased_golden);
+    for length in 0..leased_golden.len() {
+        assert!(
+            codec
+                .decode(&ukey, Bytes::copy_from_slice(&leased_golden[..length]))
+                .is_err()
+        );
+    }
+    let mut zero_owner = leased_golden.clone();
+    zero_owner[10..42].fill(0);
+    assert!(codec.decode(&ukey, Bytes::from(zero_owner)).is_err());
+    let mut zero_expires = leased_golden.clone();
+    zero_expires[42..50].fill(0);
+    assert!(codec.decode(&ukey, Bytes::from(zero_expires)).is_err());
+    let mut zero_epoch = leased_golden.clone();
+    zero_epoch[2..10].fill(0);
+    assert!(codec.decode(&ukey, Bytes::from(zero_epoch)).is_err());
+    let mut bad_tag = leased_golden.clone();
+    bad_tag[1] = 2;
+    assert!(codec.decode(&ukey, Bytes::from(bad_tag)).is_err());
+    leased_golden.push(0);
+    assert!(codec.decode(&ukey, Bytes::from(leased_golden)).is_err());
+
+    // Compact tagged BuildUnit::Complete (tag 1): 266 bytes.
+    let mut u_golden = vec![0x10, 0x01];
     u_golden.extend_from_slice(&1_u64.to_be_bytes());
     u_golden.extend_from_slice(&[2_u8; 32]);
     u_golden.extend_from_slice(&100_u64.to_be_bytes());
-    u_golden.push(1);
     for n in [5_u64, 12, 1] {
         u_golden.extend_from_slice(&n.to_be_bytes());
     }
     u_golden.extend_from_slice(&[3_u8; 64]);
     u_golden.extend_from_slice(&[4_u8; 64]);
     u_golden.extend_from_slice(&[5_u8; 64]);
-    for key in [&ukey, &skey] {
-        let uvalue = codec.decode(key, Bytes::from(u_golden.clone())).unwrap();
-        assert_eq!(codec.encode(&uvalue).unwrap(), u_golden);
-    }
+    assert_eq!(u_golden.len(), 266);
+    let uvalue = codec.decode(&ukey, Bytes::from(u_golden.clone())).unwrap();
+    assert_eq!(codec.encode(&uvalue).unwrap(), u_golden);
     for length in 0..u_golden.len() {
         assert!(
             codec
@@ -1122,41 +1202,8 @@ fn bulk_progress_and_unit_golden_and_malformed_values() {
                 .is_err()
         );
     }
-    let mut bad_complete = u_golden.clone();
-    bad_complete[49] = 2;
-    assert!(codec.decode(&ukey, Bytes::from(bad_complete)).is_err());
     u_golden.push(0);
     assert!(codec.decode(&ukey, Bytes::from(u_golden)).is_err());
-}
-
-#[test]
-fn build_schedule_golden_and_malformed_lease() {
-    let codec = ValueCodec::bootstrap();
-    let key = LogicalKey::BuildSchedule(id(1));
-    let mut golden = vec![0x11, 0, 0, 0, 1, b'x', 0, 0, 0, 5];
-    golden.extend_from_slice(b"/bulk");
-    for n in [1_u64, 1, 0] {
-        golden.extend_from_slice(&n.to_be_bytes());
-    }
-    golden.extend_from_slice(&10_000_000_u32.to_be_bytes());
-    for n in [1_u64, 1, 1, 2, 1] {
-        golden.extend_from_slice(&n.to_be_bytes());
-    }
-    let value = codec.decode(&key, Bytes::from(golden.clone())).unwrap();
-    assert_eq!(codec.encode(&value).unwrap(), golden);
-    for length in 0..golden.len() {
-        assert!(
-            codec
-                .decode(&key, Bytes::copy_from_slice(&golden[..length]))
-                .is_err()
-        );
-    }
-    let mut invalid = golden.clone();
-    let length = invalid.len();
-    invalid[length - 8..].fill(0);
-    assert!(codec.decode(&key, Bytes::from(invalid)).is_err());
-    golden.push(0);
-    assert!(codec.decode(&key, Bytes::from(golden)).is_err());
 }
 
 #[test]

@@ -72,8 +72,9 @@ search options. For initial datasets, see [Bulk Build](docs/design/bulk-build.md
   RocksDB for embedded persistence, or FoundationDB for distributed transactional
   storage, through the same index API and logical transaction contract.
 - **Load existing datasets with resumable builds.** Bulk Build prepares an index
-  from an immutable input snapshot, checkpoints progress, and publishes the index
-  after loading and validation. Interrupted work can resume.
+  from an immutable input snapshot, verifies internal exact-membership and
+  tree-closure conservation digests, and publishes the index atomically (with
+  optional pre-activation frozen backend validation). Interrupted work can resume.
 
 ## Architecture
 
@@ -88,7 +89,8 @@ writes update them atomically; background maintenance splits and merges partitio
 without making committed data unsearchable. Queries use one consistent snapshot
 and do not perform structure maintenance. Bulk Build constructs and loads a
 hidden Logical Index directly from a segmented immutable Input Snapshot,
-validates frozen backend serving bytes, and atomically publishes it as Active.
+verifies internal conservation digests (with optional pre-activation frozen
+backend validation), and atomically publishes it as Active.
 
 See the [architecture overview](docs/design/overview.md) for component ownership
 and the [runtime design](docs/design/runtime-operations.md) for execution and

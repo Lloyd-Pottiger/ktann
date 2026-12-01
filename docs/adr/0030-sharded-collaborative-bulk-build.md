@@ -1,84 +1,72 @@
 # ADR 0030: Sharded, direct-loading, and collaborative Bulk Build
 
-Status: Accepted; supersedes the monolithic `ForestArtifact`/`ServingArtifact`
-files and single-lane sequential load/validation cursors in
-[ADR 0027](0027-bulk-workspace-and-publication.md), and extends
-[ADR 0028](0028-automatic-bulk-scheduling.md) with multi-worker collaboration
-within a single Bulk Build job.
+Status: Accepted. Supersedes monolithic offline artifacts, single-lane
+loading/validation cursors, and retained post-activation build records in
+[ADR 0027](0027-bulk-workspace-and-publication.md), and supersedes built-in KV
+scheduling in [ADR 0028](0028-automatic-bulk-scheduling.md). Authoritative API,
+pipeline, and wire details live in [Public API](../design/api.md#72-bulk-build),
+[Bulk Build](../design/bulk-build.md), and
+[Storage](../design/storage.md#63-build-metadata-and-bulk-file-formats).
 
 ## Context
 
-The initial Bulk Build implementation (ADRs 0026–0028) serialized every dataset
-through two whole-index offline files (`ForestArtifact` and `ServingArtifact`),
-held an entire tree's leaf centroids and candidate HNSW graph in memory during
-refinement, re-decoded and re-encoded partition bodies when building local HNSW
-graphs, loaded serving KVs sequentially through a single `1 MiB` checkpointed
-cursor (`~54,000` serial write transactions on Cohere 1M), and re-read the
-entire serving artifact sequentially against backend pages before activation.
-On Cohere 1M (`768D`), this required `431 s` of optimize time, `17.25 GiB` of
-local scratch writes plus a `3.45 GiB` serving artifact, and `> 9.5 GiB` of
-admitted refinement memory, while preventing multiple workers from collaborating
-on one large build (`10M–10B` vectors).
+Monolithic offline files (`ForestArtifact`, `ServingArtifact`), whole-tree
+resident refinement, and single-lane sequential loading/validation cursors
+created prohibitive disk amplification, peak memory, and serial KV transaction
+bottlenecks, while preventing multiple workers from collaborating on one large
+index build (`10M–10B` vectors).
 
 ## Decision
 
-1. **Remove public monolithic offline artifacts (`ForestArtifact`, `ServingArtifact`,
-   `load_serving`) and segment `InputSnapshot`.** `InputSnapshotWriter` rolls
-   immutable checksummed segment files (`seg-{i:08x}.bin`, `16,384` items or
-   `64 MiB`) indexed by `segments.bin` and sealed by the 90-byte `InputManifest`.
-   `storage::FORMAT_VERSION` remains `1` (KTANN has no prior stable release).
-2. **Partition work with a deterministic `ShardPlan`.** A bounded uniform strided
-   full-segment sample (scaling up to `131,072` items within working memory)
-   defines quantile Record-ID buckets (`<= 4,096`) and Coarse Shards (`<= 65,536`,
-   with a two-level super-centroid index and 3-nearest candidate lists when a
-   heavy tree has `>= 32` coarse shards).
-3. **Execute a single sharded pipeline over a typed `StageStore`
-   (`Memory` vs `Disk`) and collaborative `BuildUnit`s.** One unified stage graph
-   (`Plan -> Scatter -> Dedup -> Leaves -> [Halo Refine] -> Emit`) handles both
-   resident and out-of-core execution with identical layout semantics:
-   single-worker builds that fit in `memory_bytes` keep native intermediate
-   structures in `StageStore::Memory` (`0` workspace scratch bytes and no
-   intermediate codec round-trips), while constrained-memory and multi-worker
-   builds (`distributed_workers > 1`) persist checksummed per-unit files
-   (`shard-*`, `centers-*`, `loc-*`, `ids-*`, `idref-*`, `prop-*`, `out-*`) via
-   `StageStore::Disk` and coordinate `LogicalKey::BuildUnit` /
-   `BuildScheduleSlot` leases in the KV backend. Both modes emit serving KVs in
-   ascending keyspace order (`[0x01 RecordGroup] -> [0x03/0x04]`).
-4. **Bound refinement neighborhoods (`max_halo_leaves <= 32,768`) and defer
-   `RaBitQ7` quantization to leaf emission.** No worker holds whole-tree leaf
-   metadata above `32,768` leaves (`~100 MiB`), cross-shard outbound moves are
-   sliced per recipient so donor shards are read once, and scatter/refinement
-   buffers avoid carrying `RaBitQ7` codes. Upper-tree internal partitions build
-   local HNSW graphs directly from in-memory `&[ChildEntry]` slices.
-5. **Load across up to 8 pipelined writer tasks per worker fenced on
-   `BuildWorkspace.writer_token` and validate frozen slices across the full
-   `index_range` in parallel with 512-bit SHA-512 `LtHash` + full `ValueCodec`
-   decoding.** Serving writes batch up to `4 MiB` / `5,000` mutations (capped at
-   `8 MiB` estimated FoundationDB affected bytes) across up to 8 concurrent
-   writer tasks per worker when `distributed_workers > 1` or when the backend
-   supports `transactional_clear_range` (and 1 lane for single-worker builds on
-   Memory/RocksDB), with read-conflict-protected `BuildWorkspace.writer_token`
-   fencing that conflicts only when epoch ownership changes or validation freezes
-   writers.
-   Three 512-bit homomorphic multiset equations verify global ID uniqueness,
-   `RecordLocation == LeafEntry` equality, and `Centroid == ChildEntry` closure;
-   `publish` freezes writers by clearing `BuildWorkspace.writer_token`, scans
-   `1..=256` disjoint slices spanning `index_range(id)` collaboratively via
-   short-lived `ReadTxn`s, decodes every index key/value through `ValueCodec`,
-   and checks exact serving count and `expected_kv_lthash` before flipping
-   `Building -> Active` and reclaiming transient `[0x07..0x08)` build unit
-   metadata.
+1. **Segment immutable `InputSnapshot` files and emit serving KVs directly.**
+   `InputSnapshotWriter` rolls bounded checksummed segment files sealed by
+   `segments.bin` and `InputManifest` so workers sample and ingest segments in
+   parallel. Bulk Build emits canonical serving KVs directly into the hidden
+   `Building` index with no intermediate whole-index topology or serving files.
+2. **Partition work with a deterministic `ShardPlan`.** A bounded uniform
+   strided full-segment sample defines quantile Record-ID buckets for global
+   deduplication and Coarse Shards (with two-level super-centroid routing for
+   large heavy trees) plus a layout-binding halo leaf cap (`max_halo_leaves`).
+   Collaborative workers share the plan via `plan.bin` in the workspace so local
+   worker budgets need not match across peers.
+3. **Run one unified sharded pipeline in resident (`Memory`) or workspace
+   (`Disk`) mode.** Single-worker builds that fit in `memory_bytes` keep native
+   shard state in memory with zero workspace filesystem I/O and no
+   `BuildWorkspace` KV record (`BulkWorkerOptions::workspace` defaults to
+   `None`). Constrained-memory and multi-worker builds spill checksummed
+   coarse-shard files into a token-owned workspace backed by a minimal
+   namespace `BuildWorkspace` ledger.
+4. **Coordinate multi-worker builds through caller-driven `open_bulk_build` +
+   `complete` and compact `BuildUnit` leases.** One index-scoped `BuildState`
+   embeds the immutable request identity alongside execution phase, attempt
+   epoch, writer fence token, counts, and optional validation digest. Absent
+   `BuildUnit` keys are implicitly unclaimed; workers claim compact `Leased`
+   rows with renewable leases, take over expired leases cleanly, and commit
+   `Complete` digests without a built-in scheduler daemon.
+5. **Bound refinement neighborhoods and defer `RaBitQ7` quantization to leaf
+   emission.** Halo refinement caps per-shard neighborhood residency and slices
+   cross-shard outbound moves by recipient; upper-tree internal partitions build
+   local HNSW graphs directly from in-memory child slices under a worker-wide
+   `graph_memory_bytes` ceiling.
+6. **Load across fenced pipelined writer lanes and verify with homomorphic
+   multiset digests (`LtHash`).** Serving emission pipelines strictly key-sorted
+   batches across up to 8 concurrent commit lanes per worker fenced on
+   `(IndexManifest, BuildState.writer_token)`. Internal 512-bit `LtHash`
+   conservation equations prove global ID uniqueness, exact `RecordLocation ==
+   LeafEntry` membership, and exact `Centroid == ChildEntry` closure before
+   sealing `Loaded`. By default, publication activates `Loaded -> Active`
+   atomically (deleting `BuildState` and reclaiming `BuildUnit` keys inline when
+   supported); callers may opt into pre-activation frozen backend slice
+   validation (`validate_before_activate = true`) verified against a
+   cryptographic SHA-512 `LtHash::from_kv` digest.
 
 ## Consequences
 
-- Single-machine ample-memory builds eliminate workspace disk I/O and cut KV
-  write transactions by `~50x`; `512 MiB` constrained builds complete Cohere 1M
-  within bounded RSS and `< 3.6 GiB` scratch writes while producing bit-identical
-  layouts when `ShardPlan` selects the same shard count.
-- Multiple threads and multiple `Runtime` processes (`distributed_workers > 1`)
-  collaborate on one `BulkBuildJob` and recover from worker crashes via `unit_lease`
-  takeover without a central coordinator.
-- Exact membership, tree closure, fail-closed frozen validation (`Corruption` on
-  any missing, extra, or altered backend byte), atomic visibility, and
-  namespace-owned workspace reclamation are preserved across Memory, RocksDB,
-  and FoundationDB.
+- Ample-memory single-machine builds perform zero workspace disk I/O and load
+  across pipelined multi-lane batches; tight-memory builds stay within bounded
+  RSS and produce bit-identical layouts for identical shard plans.
+- Multiple processes collaborate on one build and recover from crashes via
+  renewable `BuildUnit` leases without a central coordinator or daemon.
+- Exact membership, tree closure, fail-closed integrity, atomic `Active`
+  visibility, and exclusive-lock workspace cleanup (guarded against active
+  collaborative leases) hold across Memory, RocksDB, and FoundationDB.

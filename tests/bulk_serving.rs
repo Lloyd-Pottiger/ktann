@@ -70,10 +70,7 @@ fn record(id: u64) -> Record {
 }
 
 fn construction_options() -> BulkBuildOptions {
-    BulkBuildOptions {
-        sample_items: 8,
-        refinement_rounds: None,
-    }
+    BulkBuildOptions::new().with_sample_items(8).unwrap()
 }
 
 fn runtime(backend: MemoryBackend) -> Runtime<MemoryBackend> {
@@ -154,9 +151,7 @@ async fn bulk_emits_record_groups_in_canonical_escaped_id_order() {
         .start_bulk_build("escaped", &input, construction_options())
         .await
         .unwrap();
-    let work = directory.path().join("work");
-    fs::create_dir(&work).unwrap();
-    let index = job.complete(BulkWorkerOptions::new(work)).await.unwrap();
+    let index = job.complete(BulkWorkerOptions::new()).await.unwrap();
     let report = index.verify(VerifyOptions::default()).await.unwrap();
     assert!(report.complete && report.issues.is_empty());
 
@@ -209,7 +204,7 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
             )
             .unwrap();
 
-            // Build 1: zero-disk in-memory mode.
+            // Build 1: zero-disk in-memory mode with workspace supplied (still zero disk I/O).
             let job_mem = rt
                 .start_bulk_build("bulk-mem", &input, construction_options())
                 .await
@@ -217,11 +212,20 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
             let work_mem = directory.path().join("work-mem");
             fs::create_dir(&work_mem).unwrap();
             let (idx_mem, rep_mem) = job_mem
-                .complete_with_report(BulkWorkerOptions::new(work_mem), Default::default())
+                .complete_with_report(
+                    BulkWorkerOptions::new()
+                        .with_workspace(work_mem.clone())
+                        .unwrap(),
+                    Default::default(),
+                )
                 .await
                 .unwrap();
-            assert!(rep_mem.in_memory_mode);
-            assert_eq!(rep_mem.scratch_written_bytes, 0);
+            assert!(rep_mem.in_memory_mode());
+            assert_eq!(rep_mem.scratch_written_bytes(), 0);
+            assert!(
+                fs::read_dir(&work_mem).unwrap().next().is_none(),
+                "zero-disk in_memory_mode must not create workspace files or lock files"
+            );
 
             // Build 2: constrained disk BuildUnit mode (`memory_bytes` forces disk spill).
             let job_disk = rt
@@ -230,38 +234,44 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
                 .unwrap();
             let work_disk = directory.path().join("work-disk");
             fs::create_dir(&work_disk).unwrap();
-            let mut disk_opts = BulkWorkerOptions::new(work_disk);
-            disk_opts.memory_bytes = 8 * 1024; // < needed resident footprint, >= 16 rows
+            let disk_opts = BulkWorkerOptions::new()
+                .with_workspace(work_disk)
+                .unwrap()
+                .with_memory_bytes(8 * 1024) // < needed resident footprint, >= 16 rows
+                .unwrap();
             let (idx_disk, rep_disk) = job_disk
                 .complete_with_report(disk_opts, Default::default())
                 .await
                 .unwrap();
-            assert!(!rep_disk.in_memory_mode);
-            assert!(rep_disk.scratch_written_bytes > 0);
+            assert!(!rep_disk.in_memory_mode());
+            assert!(rep_disk.scratch_written_bytes() > 0);
 
             // Build 3: disk BuildUnit mode with multi-round refinement (heavy + light shards).
             let job_disk_ref = rt
                 .start_bulk_build(
                     "bulk-disk-ref",
                     &input,
-                    BulkBuildOptions {
-                        refinement_rounds: Some(2),
-                        ..construction_options()
-                    },
+                    construction_options()
+                        .with_refinement_rounds(Some(2))
+                        .unwrap(),
                 )
                 .await
                 .unwrap();
             let work_disk_ref = directory.path().join("work-disk-ref");
             fs::create_dir(&work_disk_ref).unwrap();
-            let mut disk_ref_opts = BulkWorkerOptions::new(work_disk_ref);
-            disk_ref_opts.distributed_workers = 2;
-            disk_ref_opts.memory_bytes = 256 * 1024;
+            let disk_ref_opts = BulkWorkerOptions::new()
+                .with_workspace(work_disk_ref)
+                .unwrap()
+                .with_distributed_workers(2)
+                .unwrap()
+                .with_memory_bytes(256 * 1024)
+                .unwrap();
             let (idx_disk_ref, rep_disk_ref) = job_disk_ref
                 .complete_with_report(disk_ref_opts, Default::default())
                 .await
                 .unwrap();
-            assert!(!rep_disk_ref.in_memory_mode);
-            assert!(rep_disk_ref.scratch_written_bytes > 0);
+            assert!(!rep_disk_ref.in_memory_mode());
+            assert!(rep_disk_ref.scratch_written_bytes() > 0);
             assert_eq!(
                 job_disk_ref.status().await.unwrap(),
                 BulkBuildStatus::Published
@@ -288,8 +298,8 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
                     });
                     assert_eq!(actual.payload(), &payload);
                 }
-                // Post-publication cleanup reclaims BuildWorkspace and transient BuildUnits
-                // while keeping compact BuildDescriptor and BuildProgress for idempotent status/reports.
+                // Post-publication activation + cleanup reclaims all transient build metadata
+                // (`BuildWorkspace`, `BuildState`, and `BuildUnit`s).
                 let lid = idx.logical_index_id();
                 let mut rtxn = ReadLogicalTxn::bootstrap(backend.begin_read().await.unwrap());
                 assert!(
@@ -298,18 +308,11 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
                         .unwrap()
                         .is_none()
                 );
-                match rtxn.get(LogicalKey::BuildProgress(lid)).await.unwrap() {
-                    Some(PersistentValue::BuildProgress(p)) => {
-                        assert!(p.total_entries() > 0);
-                        assert_eq!(p.validation_slices(), 1);
-                    }
-                    other => panic!("expected compact BuildProgress, got {other:?}"),
-                }
                 assert!(
-                    rtxn.get(LogicalKey::BuildDescriptor(lid))
+                    rtxn.get(LogicalKey::BuildState(lid))
                         .await
                         .unwrap()
-                        .is_some()
+                        .is_none()
                 );
                 drop(rtxn);
                 let mut raw_rtxn = backend.begin_read().await.unwrap();
@@ -328,17 +331,15 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
                 assert!(leftover_units.items().is_empty());
             }
 
-            // Idempotent `complete_with_report` after publication + cleanup still reports exact counts.
-            let idempotent_work = directory.path().join("work-idempotent");
-            fs::create_dir(&idempotent_work).unwrap();
-            let (_, rep_again) = job_mem
-                .complete_with_report(BulkWorkerOptions::new(idempotent_work), Default::default())
+            // Idempotent `complete_with_report` after publication returns the Active index
+            // without reading reclaimed `BuildState` counts.
+            let (idx_again, rep_again) = job_mem
+                .complete_with_report(BulkWorkerOptions::new(), Default::default())
                 .await
                 .unwrap();
-            assert_eq!(rep_again.records, 73);
-            assert!(rep_again.trees > 0);
-            assert!(rep_again.partitions > 0);
-            assert!(rep_again.entries > 0);
+            assert_eq!(idx_again.logical_index_id(), idx_mem.logical_index_id());
+            assert_eq!(rep_again.records(), 0);
+            assert_eq!(rep_again.rotation_seed(), rep_mem.rotation_seed());
 
             // Compare LeafEntry encoding bit-for-bit against online inserts sharing rotation_seed.
             let mut rtxn = ReadLogicalTxn::bootstrap(backend.begin_read().await.unwrap());
@@ -405,15 +406,62 @@ async fn cross_segment_duplicate_ids_fail_with_record_already_exists() {
         .start_bulk_build("dup", &input, construction_options())
         .await
         .unwrap();
-    let work = dir.path().join("work");
-    fs::create_dir(&work).unwrap();
     assert_eq!(
-        job.complete(BulkWorkerOptions::new(work))
+        job.complete(BulkWorkerOptions::new())
             .await
             .unwrap_err()
             .kind(),
         ErrorKind::RecordAlreadyExists
     );
+    rt.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn optional_workspace_runs_resident_and_rejects_spill_or_collab_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = runtime(MemoryBackend::new());
+    let cfg = config(Metric::L2, false);
+    let input = InputSnapshot::create(
+        &dir.path().join("source"),
+        cfg,
+        1 << 20,
+        (0..40).map(|id| Ok(record(id))),
+    )
+    .unwrap();
+    let job = rt
+        .start_bulk_build("no-ws", &input, construction_options())
+        .await
+        .unwrap();
+
+    // Multi-worker collaboration without a workspace fails validation cleanly.
+    let collab_no_ws = BulkWorkerOptions::new()
+        .with_distributed_workers(2)
+        .unwrap();
+    assert_eq!(
+        job.complete(collab_no_ws).await.unwrap_err().kind(),
+        ErrorKind::InvalidArgument
+    );
+
+    // Constrained memory requiring spill without a workspace fails cleanly before claiming.
+    let spill_no_ws = BulkWorkerOptions::new()
+        .with_memory_bytes(8 * 1024)
+        .unwrap();
+    assert_eq!(
+        job.complete(spill_no_ws).await.unwrap_err().kind(),
+        ErrorKind::LimitExceeded
+    );
+    assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Preparing);
+
+    // Ample memory with `workspace = None` completes with zero disk I/O.
+    let (idx, rep) = job
+        .complete_with_report(BulkWorkerOptions::new(), Default::default())
+        .await
+        .unwrap();
+    assert!(rep.in_memory_mode());
+    assert_eq!(rep.scratch_written_bytes(), 0);
+    assert_eq!(rep.records(), 40);
+    let verified = idx.verify(VerifyOptions::default()).await.unwrap();
+    assert!(verified.complete && verified.issues.is_empty());
     rt.shutdown().await.unwrap();
 }
 
@@ -447,16 +495,15 @@ async fn resident_mode_does_not_pin_large_payload_frames_in_memory() {
         .start_bulk_build("payload-unpinned", &input, construction_options())
         .await
         .unwrap();
-    let work = dir.path().join("work");
-    fs::create_dir(&work).unwrap();
-    let mut opts = BulkWorkerOptions::new(work);
-    opts.memory_bytes = 8 * 1024 * 1024;
+    let opts = BulkWorkerOptions::new()
+        .with_memory_bytes(8 * 1024 * 1024)
+        .unwrap();
     let (idx, rep) = job
         .complete_with_report(opts, Default::default())
         .await
         .unwrap();
-    assert!(rep.in_memory_mode);
-    assert_eq!(rep.records, 200);
+    assert!(rep.in_memory_mode());
+    assert_eq!(rep.records(), 200);
     let sample = idx
         .get(
             Bytes::copy_from_slice(&137_u64.to_be_bytes()),

@@ -111,8 +111,9 @@ asynchronous adapter shutdown. RocksDB does not advertise transactional range cl
 
 A Backend Namespace contains name mappings and never-reused Logical Index IDs.
 Create reserves an ID and atomically inserts the name mapping and Active
-Manifest. Bulk Build instead reserves a hidden Building Manifest and an immutable
-Build Descriptor; [publication](bulk-build.md#4-homomorphic-multiset-verification-and-publication)
+Manifest. Bulk Build instead reserves a hidden Building Manifest and an initial
+`BuildState` (`0x05`) embedding the immutable source identity and construction
+options; [publication](bulk-build.md#4-homomorphic-multiset-verification-and-publication)
 transitions it to Active after exact validation. ID gaps are valid. Drop
 transitions the Manifest to Dropping before
 deleting data. Each drop binds the first resolved Logical Index ID across all
@@ -143,8 +144,8 @@ the lifecycle records.
 The core defines one logical namespace for:
 
 - allocator and Index Name mapping;
-- namespace-owned Build Workspace, Build Schedule, and Build Schedule Slot;
-- Index Manifest, Build Descriptor, Build Progress, and Build Unit;
+- namespace-owned Build Workspace (minimal disk-scratch ledger persisted only for disk or multi-worker builds);
+- Index Manifest, Build State, and Build Unit;
 - Vector Record, Opaque Payload, and Record Location;
 - Tree Manifest directory entries;
 - Partition Header, serving-immutable Centroid, Synopsis, transition State, and
@@ -261,49 +262,76 @@ Codec golden vectors fix these constants and steps. Processes and restarts
 must produce equivalent summaries and codes; implementation-defined randomness
 or hashing is not permitted.
 
-### 6.3 Build metadata
+### 6.3 Build metadata and bulk file formats
 
-Bulk Build persists six logical key families:
+Bulk Build persists three logical key families:
 
-- **Build Descriptor** (`0x05`, value `0x0d`) binds the segmented source locator
-  and `InputManifest`, construction options, and optional refinement semantics to
-  the Building index. It remains attached after publication so post-publication
-  status and job recovery stay idempotent until index drop.
-- **Build Progress** (`0x06`, value `0x0e`) records the authoritative `BuildPhase`
-  (`Preparing`, `Loading`, `Loaded`, `Validating`), attempt epoch, topology and
-  entry counts, expected 512-bit homomorphic serving KV digest (`LtHash`), and
-  parallel validation split keys (`0..=255` splitters defining `1..=256` slices).
-- **Build Workspace** (namespace `[0,2] || id`, value `0x0f`) binds worker
-  options, adapter key/value limits, workspace directory token, active
-  writer-fence token (`[0; 32]` once frozen for validation), attempt epoch, and
-  terminal failure. Its namespace scope lets cleanup survive index deletion.
-- **Build Unit** (`0x07`, value `0x10`, keyed by `(index, stage, unit)`) records
-  disk stage work units (`stage = 1..32`, including `Propose = 10+3r`,
-  `Extract = 11+3r`, and `Apply = 12+3r`) and parallel validation slices
-  (`stage = 40`), carrying the build epoch, renewable worker owner token/expiry,
-  completion flag, counts, and 512-bit `LtHash` digests. Post-publication
-  cleanup reclaims `[0x07..0x08)` (`BuildUnit`s) while compact
-  `BuildDescriptor` (`0x05`) and `BuildProgress` (`0x06`, with
-  `validation_split_keys` cleared on activation) remain attached for idempotent
-  status and report counts until index drop.
-- **Build Schedule** (namespace `[0,3] || id`, value `0x11`) records the queued
-  index name and automatic execution options (including `distributed_workers`).
-- **Build Schedule Slot** (namespace `[0,4] || id || slot`, value `0x10`) records
-  renewable worker slot leases (`slot = 0..distributed_workers`) for both
-  single-worker and collaborative scheduled or peer builds outside the index
-  prefix so a committed token change fences superseded writers and index drop or
-  post-publication cleanup never leaves orphaned scheduler or worker slot keys.
+- **Build State** (index key kind `0x05`, value tag `0x0d`) is the unified
+  authoritative state record for one `Building` index. It embeds the immutable
+  request descriptor (absolute segmented source path, 90-byte `InputManifest`,
+  and `BulkBuildOptions`) together with mutable execution state: `BuildPhase`
+  (`0 = Preparing`, `1 = Loading`, `2 = Loaded`, `3 = Validating`), attempt
+  `epoch` (`0` when freshly reserved, `>= 1` once claimed), active
+  `writer_token` (`[0; 32]` when reserved or frozen in `Validating`, non-zero
+  otherwise), optional terminal `failure` (`ErrorKind` tag), counts
+  (`total_records`, `total_entries`, `trees`, `partitions`), optional expected
+  serving KV digest (`expected_kv_lthash: Option<LtHash>`, encoded as `0` for
+  `None` or `1` followed by 64 big-endian bytes for `Some`; tags `>= 2` are
+  `Corruption`; required `None` when `epoch == 0` and required `Some` when
+  `phase == Validating`), and `0..=255` strictly ascending validation split keys
+  inside `serving_data_range(id)` (`[0x01..0x05)`). Deleted atomically on
+  activation, abort, or drop.
+- **Build Workspace** (namespace key `[0x00, 0x02] || id`, value tag `0x0f`) is
+  a minimal disk-scratch ledger `{ root, token, collaborative }`, persisted only
+  when a build spills to disk or collaborates across multiple workers. The
+  random non-zero 32-byte `token` names `{root}/{token}`; `collaborative`
+  records whether multi-worker lease checks apply. Local worker budgets are not
+  stored here. Its namespace scope lets exclusive-lock directory reclamation
+  survive index deletion.
+- **Build Unit** (index key kind `0x06 || stage: u8 || unit: u32 BE`, value tag
+  `0x10`) tracks stage work units (`stage = 1..32`, including halo refinement
+  stages `10+3r`, `11+3r`, `12+3r`) and opt-in validation slices (`stage = 40`).
+  Absent keys are implicitly unclaimed. Persisted values use a fail-closed
+  tagged enum: `0 = Leased` (`epoch >= 1`, non-zero `owner`, `expires_ms > 0`;
+  ~50 bytes) or `1 = Complete` (appending `records`, `kv_count`, `aux_count`,
+  and three 64-byte `LtHash` digests; ~266 bytes).
+
+Bulk Build binary files use `storage::FORMAT_VERSION = 1`:
+
+- **Input Snapshot** (caller-owned directory):
+  - Segment files (`seg-{i:08x}.bin`, active unsealed `data.partial`) roll at
+    `16,384` items or `64 MiB` of framed data. Each file starts with `KTANNBF`,
+    big-endian `FORMAT_VERSION`, kind byte `2`, and a 32-byte schema binding
+    over dimension and ordered field schemas. Each frame encodes a big-endian
+    `u32` payload length, canonical source bytes, and an 8-byte big-endian
+    `xxh3_64` per-frame checksum.
+  - `segments.bin` (kind byte `1`) binds every segment's item count, byte
+    length, and whole-segment SHA-256 digest.
+  - `manifest.bin` (`InputManifest`, 90 bytes, kind byte `0`) binds the schema
+    hash, total item count, total byte length, and SHA-256 of `segments.bin`.
+    Version mismatch returns `UnsupportedFormat`; unknown kinds, checksum
+    mismatches, truncation, or trailing bytes return `Corruption`.
+- **Shard Plan** (`plan-e{epoch}.bin` in collaborative workspaces): starts with
+  magic `KTANNPL3` and binds `id_bounds`, heavy-tree coarse centers and optional
+  two-level `super_index` (`super_centers` and `super_children` when
+  `centers.len() >= 32`, validated fail-closed on load), light shard bounds,
+  `target_shard_rows`, and `max_halo_leaves`.
+- **Homomorphic multiset digest (`LtHash`)**: 64 bytes encoded as eight
+  big-endian `u64` lanes combined by wrapping lane-wise addition over
+  `(Z / 2^64 Z)^8`. `LtHash::from_kv` uses domain-separated cryptographic
+  SHA-512 over length-prefixed `(key, value)` bytes; internal conservation
+  digests (`from_membership`, `from_edge`) use four seeded `xxh3_128`
+  evaluations over canonical domain-separated bytes.
 
 Build metadata Debug output redacts source/workspace locators, validation split
-keys, worker options, and ownership tokens.
-
-Canonical layouts and validation belong to
+keys, worker options, and ownership tokens. Canonical codecs belong to
 [`build.rs`](../../src/storage/values/build.rs),
-[`progress.rs`](../../src/storage/values/progress.rs),
 [`workspace.rs`](../../src/storage/values/workspace.rs),
-[`unit.rs`](../../src/storage/values/unit.rs), and
-[`schedule.rs`](../../src/storage/values/schedule.rs).
-[Bulk Build](bulk-build.md) defines recovery and publication.
+[`unit.rs`](../../src/storage/values/unit.rs),
+[`files.rs`](../../src/bulk/files.rs),
+[`plan.rs`](../../src/bulk/plan.rs), and
+[`digest.rs`](../../src/bulk/digest.rs).
+[Bulk Build](bulk-build.md) defines execution, recovery, and publication.
 
 ## 7. Typed atomic operations
 
@@ -315,6 +343,10 @@ Only this module may compose raw logical keys. It exposes typed operations for:
 - atomically changing record membership and exact metadata;
 - installing and advancing split/merge states;
 - fencing source graph bodies and composing atomic graph replacements;
+- applying pre-encoded, strictly key-sorted Bulk Build serving KV batches via
+  `WriteLogicalTxn::apply_sorted_blind_puts`, enforcing strict ascending key
+  order, uniqueness, hard limits, mutation/byte and affected-bytes budgets, and
+  overlapping read-cache invalidation;
 - bounded deletion of one partition prefix or full index range.
 
 Algorithm modules do not hand-build keys or partially update counts/synopses.
@@ -340,10 +372,9 @@ graph staging namespace or maintenance record.
 
 Initial graph records are emitted directly during Bulk Build upper-tree encoding.
 Building isolation allows bounded concurrent loading across fenced writer lanes;
-`Loaded` seals writer lanes and frozen parallel slice validation decodes and
-verifies all graph descriptors, chunks, Child Entries, and multiset digests
-before activation. After activation, graph indexes use ordinary write admission
-and atomic replacement.
+publication verifies internal conservation digests (and runs opt-in frozen
+backend byte verification when enabled) before atomic activation. After
+activation, graph indexes use ordinary write admission and atomic replacement.
 
 ## 8. Partition deletion
 

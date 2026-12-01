@@ -786,10 +786,9 @@ fn index_handle_is_send_and_sync() {
 }
 
 fn bulk_options() -> ktann::api::BulkBuildOptions {
-    ktann::api::BulkBuildOptions {
-        sample_items: 8,
-        refinement_rounds: None,
-    }
+    ktann::api::BulkBuildOptions::new()
+        .with_sample_items(8)
+        .unwrap()
 }
 
 /// Owns the source directory for as long as its artifact is used.
@@ -835,8 +834,9 @@ async fn bulk_reservation_reopens_blocks_serving_and_never_retargets_abort() {
             .await
             .unwrap();
         assert_eq!(job.logical_index_id(), repeated.logical_index_id());
-        let mut other = options;
-        other.sample_items += 1;
+        let other = options
+            .with_sample_items(options.sample_items() + 1)
+            .unwrap();
         assert_eq!(
             runtime
                 .start_bulk_build("bulk", &input, other)
@@ -885,14 +885,12 @@ async fn bulk_reservation_commit_recovery_and_validation_are_atomic() {
         let runtime = make_runtime(shared.clone());
         let (_source, input) = bulk_source();
         let options = bulk_options();
-        let mut invalid = options;
-        invalid.sample_items = 1;
         assert_eq!(
-            runtime
-                .start_bulk_build("bulk", &input, invalid)
-                .await
-                .unwrap_err()
-                .kind(),
+            options.with_sample_items(1).unwrap_err().kind(),
+            ErrorKind::InvalidArgument
+        );
+        assert_eq!(
+            options.with_refinement_rounds(Some(6)).unwrap_err().kind(),
             ErrorKind::InvalidArgument
         );
         assert_eq!(read_allocator(&shared).await, 0);

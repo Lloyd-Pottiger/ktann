@@ -540,17 +540,19 @@ async fn process_item<B: Backend>(
         ) => {
             topology.absorb_child_entry(cx, tree_key, *partition, *child);
         }
-        // Graph integrity was checked by the graph ledger. Build metadata
-        // may survive publication and has no serving membership role.
+        // Graph integrity was checked by the graph ledger.
         (LogicalKey::GraphDescriptor { .. }, PersistentValue::GraphDescriptor(_))
-        | (LogicalKey::GraphChunk { .. }, PersistentValue::GraphChunk(_))
-        | (LogicalKey::BuildDescriptor(_), PersistentValue::BuildDescriptor(_))
-        | (LogicalKey::BuildProgress(_), PersistentValue::BuildProgress(_))
-        | (LogicalKey::BuildUnit { .. }, PersistentValue::BuildUnit(_)) => {}
+        | (LogicalKey::GraphChunk { .. }, PersistentValue::GraphChunk(_)) => {}
         // The Manifest was validated before the scan; namespace keys cannot
         // sort inside the index-owned range, and a successful typed decode
-        // always yields the key's value family.
+        // always yields the key's value family. `BuildState` (`0x05`) is always
+        // deleted atomically on activation, while `BuildUnit` (`0x06`) keys may
+        // remain transiently on backends without `transactional_clear_range`
+        // until post-activation `cleanup()` reclaims them (e.g. collaborative
+        // builds, direct `publish()`, or a crash/tight-budget boundary between
+        // activation and cleanup).
         (LogicalKey::Manifest(_), _)
+        | (LogicalKey::BuildUnit { .. }, _)
         | (LogicalKey::IndexIdAllocator, _)
         | (LogicalKey::IndexNameDirectory(_), _) => {}
         _ => {

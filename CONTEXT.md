@@ -142,10 +142,10 @@ A bounded read-only audit of one Logical Index's persistent invariants that eith
 _Avoid_: Search-time validation, automatic repair
 
 **Input Snapshot**:
-A finite, immutable, caller-owned directory of segmented canonical source Records (`seg-{i:08x}.bin`) and an **Input Manifest**, bound to an Index Configuration and per-segment SHA-256 digests for Bulk Build preparation. It is not a backend transaction snapshot or a serving Logical Index.
+A finite, immutable, caller-owned directory of segmented canonical source Records and an **Input Manifest**, bound to an Index Configuration and segment integrity digests for Bulk Build preparation. It is not a backend transaction snapshot or a serving Logical Index.
 
 **Coarse Shard**:
-A deterministic build-time partition of routing work produced by `ShardPlan` from a bounded uniform strided full-segment sample (scaling up to `131,072` records within `memory_bytes`). Heavy Tree Keys split across multiple vector-space coarse centers; light Tree Keys hash into shared coarse shards. Coarse Shards exist only during Bulk Build and are not serving partitions.
+A deterministic build-time partition of routing work produced from a bounded full-snapshot sample. Heavy Tree Keys split across multiple vector-space coarse centers; light Tree Keys hash into shared coarse shards. Coarse Shards exist only during Bulk Build and are not serving partitions.
 _Avoid_: Leaf Partition, Tree Key
 
 **Offline Refinement**:
@@ -206,29 +206,18 @@ _Avoid_: Partition count, convergence state
 
 ## Bulk Build coordination
 
-- An **Input Snapshot** is a finite, immutable, caller-owned segmented directory of full Vector Records in receipt order, bound to an Index Configuration via an **Input Manifest** containing segment counts, byte lengths, and SHA-256 digests. The caller retains the trusted expected `InputManifest`.
-- Bulk Build emits canonical serving KV records directly into the hidden `Building` Logical Index without intermediate whole-index topology or serving files. In ample memory, coarse shards remain resident with zero workspace scratch writes; under tight memory budgets or multi-worker collaboration, workers exchange bounded indexed coarse-shard files in the Build Workspace.
+- An **Input Snapshot** is a finite, immutable, caller-owned segmented directory of full Vector Records in receipt order, bound to an Index Configuration via an **Input Manifest** retained by the caller.
+- Bulk Build emits canonical serving KV records directly into the hidden `Building` Logical Index without intermediate whole-index topology or serving files. Ample-memory single-worker builds keep coarse shards resident with zero workspace filesystem I/O; tight-memory or multi-worker builds exchange bounded coarse-shard files through a **Build Workspace**.
 
 ### Bulk Build Reservation
 
-A durable name and Logical Index ID held by a Building Manifest, with a separate
-immutable Build Descriptor identifying the caller-owned Input Snapshot and
-construction parameters. Ordinary operations reject Building. Job handles bind
-the never-reused ID; abort cannot follow a reused name or remove a published index.
-Reservation itself launches no work. `complete` drives sharded construction, loading,
-validation, activation, and owned-file reclamation. Scheduled jobs execute the
-same phases under renewable single-worker or collaborative multi-slot ownership.
+A durable name and never-reused Logical Index ID held by a Building Manifest, paired with an index-scoped **Build State** that embeds the immutable source identity and construction options alongside mutable execution state. Ordinary operations reject Building. Job handles bind the Logical Index ID; abort cannot follow a reused name or remove a published index. Reservation launches no work; callers drive completion explicitly, either in one process or collaboratively across processes through renewable **Build Unit** leases. Before atomic publication transitions the index to Active and deletes Build State, Bulk Build verifies exact record inventory, leaf membership, and tree closure via homomorphic multiset digests, with optional pre-activation frozen backend validation.
 
-**Build Progress**: The index-scoped authoritative state record (`LogicalKey::BuildProgress`) for one `Building` Logical Index. It tracks the current `BuildPhase` (`Preparing`, `Loading`, `Loaded`, `Validating`), attempt epoch, topology counts, expected 512-bit homomorphic multiset digest (`LtHash`, wrapping `8 x u64` SHA-512 words), and parallel validation split keys.
+**Build State**:
+The index-scoped authoritative state record for one `Building` Logical Index, combining its immutable request identity and construction options with the current execution phase, attempt epoch, writer fence token, optional terminal failure, topology counts, and optional validation digest and splitters. Deleted atomically on publication.
 
-**Build Unit**: One stage-scoped unit of collaborative work or validation slice (`LogicalKey::BuildUnit { index, stage, unit }`). Each unit binds the build epoch, a renewable worker owner token and expiry, completion status, item counts, and 512-bit `LtHash` multiset digests for Record ID deduplication, exact `Location == LeafEntry` membership, `ChildEntry == Centroid` closure, and emitted serving KV inventory.
+**Build Unit**:
+One stage-scoped unit of collaborative Bulk Build work or validation slice. Absent units are implicitly unclaimed; persisted units record either an active renewable worker lease or immutable completion counts and homomorphic conservation digests.
 
-**Build Workspace**: Namespace-scoped durable ownership of one job's token-named
-preparation directory, worker options, active writer-fence token, epoch, and terminal failure.
-It survives removal of the index prefix until exclusive-lock cleanup completes.
-
-**Build Schedule**: Namespace-scoped durable request for automatic execution of
-one Bulk Build Job. It fixes worker options (including `distributed_workers`) and the original name/ID, while worker ownership leases live in `LogicalKey::BuildScheduleSlot` (`slot = 0..distributed_workers`). A committed token change
-fences superseded writers; time alone is not write authority. It is separate
-from scratch-directory ownership in Build Workspace and retires after workspace reclamation
-or a persisted terminal job failure.
+**Build Workspace**:
+A namespace-scoped durable disk-scratch ledger naming one job's token-owned scratch directory and collaboration mode, persisted only when a build spills to disk or collaborates across multiple workers. It survives removal of the index prefix until exclusive-lock cleanup verifies no unexpired Build Unit leases remain and deletes both directory and ledger.

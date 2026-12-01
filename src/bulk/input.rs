@@ -107,16 +107,16 @@ impl InputSnapshot {
 
     /// Creates a bounded `O(1)`-FD reader for monotonic `(seg_idx, frame_offset)` accesses.
     #[must_use]
-    pub(crate) fn frame_reader(&self) -> SegmentFileReader<'_> {
+    pub(crate) fn frame_reader(&self) -> SegmentFileReader {
         SegmentFileReader::new(
-            &self.directory,
+            self.directory.clone(),
             schema_binding(&self.config),
-            &self.segments,
-            &self.verified_segments,
+            Arc::clone(&self.segments),
+            Arc::clone(&self.verified_segments),
         )
     }
 
-    /// Opens one segment's raw encoded frame reader for parallel ingestion.
+    /// Opens one segment's raw encoded frame reader for parallel ingestion or strided sampling.
     pub(crate) fn encoded_segment(&self, index: usize) -> Result<SegmentReader> {
         let meta = *self
             .segments
@@ -132,21 +132,6 @@ impl InputSnapshot {
         )
     }
 
-    /// Opens one segment's raw encoded frame reader with a compact buffer for strided sampling.
-    pub(crate) fn encoded_segment_strided(&self, index: usize) -> Result<SegmentReader> {
-        let meta = *self
-            .segments
-            .get(index)
-            .ok_or_else(Error::invalid_argument)?;
-        SegmentReader::open_strided(
-            &self.directory,
-            index,
-            schema_binding(&self.config),
-            meta,
-            MAX_VALUE_BYTES,
-        )
-    }
-
     /// Opens a sequential checksumming record stream across all segments.
     ///
     /// Exhausting the reader verifies every segment's frame and whole-segment
@@ -154,10 +139,8 @@ impl InputSnapshot {
     ///
     /// # Errors
     ///
-    /// Returns I/O or corruption errors if the snapshot directory, manifest,
-    /// segment index, or first segment is missing or invalid.
+    /// Returns I/O or corruption errors if the first segment is missing or invalid.
     pub fn reader(&self) -> Result<InputReader> {
-        open_segments(&self.directory, &self.manifest)?;
         let mut reader = InputReader {
             snapshot: self.clone(),
             next_segment: 0,
@@ -168,12 +151,14 @@ impl InputSnapshot {
         Ok(reader)
     }
 
-    /// Verifies every segment, frame, canonical record body, and segment hash.
+    /// Verifies the on-disk manifest, segment index, and every segment's frames,
+    /// canonical record bodies, and whole-segment SHA-256 digest.
     ///
     /// # Errors
     ///
     /// Returns [`crate::api::ErrorKind::Corruption`] or I/O errors on invalid data.
     pub fn verify(&self) -> Result<()> {
+        open_segments(&self.directory, &self.manifest)?;
         for record in self.reader()? {
             record?;
         }

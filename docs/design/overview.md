@@ -99,7 +99,7 @@ CI both follow stable. Production code uses no nightly features.
 | Module design | Sole owner of |
 | --- | --- |
 | [Public API](api.md) | caller-visible types, validation, configuration, errors, lifecycle calls |
-| [Bulk Build](bulk-build.md) | segmented input snapshots, coarse-shard planning, halo refinement, direct KV loading, collaborative Build Units, exact publication, scheduling, cleanup |
+| [Bulk Build](bulk-build.md) | segmented input snapshots, coarse-shard planning, halo refinement, direct KV loading, collaborative Build Units, exact publication, cleanup |
 | [Storage](storage.md) | backend transaction contract, logical keys/codecs, typed atomic operations, manifests |
 | [Filtering](filtering.md) | predicate semantics, Tree Key range planning, synopsis classification |
 | [Partition-local HNSW](partition-local-hnsw.md) | local graph model, source binding, candidate contract and atomic graph maintenance |
@@ -189,16 +189,20 @@ common Backend API does not invent a long-lived snapshot facility.
 ### 6.7 Bulk Build
 
 [Bulk Build](bulk-build.md) constructs a new Logical Index from an immutable
-segmented Input Snapshot. Reservation hides it in Building state. Manual
-completion or an opt-in automatic scheduler partitions work into deterministic
-Coarse Shards and Record-ID buckets, performs halo-bounded refinement without
-whole-tree residency, emits canonical serving KV records directly across
-fenced writer lanes, and validates frozen backend bytes plus 512-bit homomorphic
-multiset digests (`LtHash`) before atomically publishing the original identity
-as Active. Ample-memory single-worker builds execute with zero workspace disk
-writes; constrained-memory and multi-worker builds coordinate resumable
-`BuildUnit`s with renewable KV leases. It does not replace an existing Active
-index.
+segmented Input Snapshot. Reservation hides it in Building state with an
+index-scoped Build State. Caller-driven single-worker or multi-worker
+completion partitions work into deterministic Coarse Shards and Record-ID
+buckets, performs optional halo-bounded refinement without whole-tree
+residency, emits canonical serving KV records directly across fenced pipelined
+writer lanes, verifies exact-membership and tree-closure homomorphic multiset
+digests, and atomically publishes the original identity as Active (with opt-in
+pre-activation frozen backend validation). Ample-memory single-worker builds
+execute with zero workspace filesystem I/O; constrained-memory and multi-worker
+builds coordinate through Build State, renewable Build Unit leases, and a
+namespace-scoped Build Workspace ledger. Public options and methods live in
+[Public API](api.md#72-bulk-build) and persistent layouts in
+[Storage](storage.md#63-build-metadata-and-bulk-file-formats). Bulk Build does
+not replace an existing Active index.
 
 ## 7. Performance and operational constraints
 

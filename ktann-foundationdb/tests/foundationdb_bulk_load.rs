@@ -1,4 +1,4 @@
-//! Complete Bulk Build durability and automatic publication against FoundationDB.
+//! Complete Bulk Build durability and publication against FoundationDB.
 use foundationdb::Database;
 use ktann_foundationdb::{BackendNamespace, FoundationDbBackend};
 mod support;

@@ -8,7 +8,7 @@ use ktann::api::{
 fn worker(dir: &tempfile::TempDir) -> BulkWorkerOptions {
     let root = dir.path().join("work");
     fs::create_dir(&root).unwrap();
-    BulkWorkerOptions::new(root)
+    BulkWorkerOptions::new().with_workspace(root).unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -35,10 +35,9 @@ async fn graph_publication_preserves_membership_and_supports_mutations() {
                     (0..count).map(|id| Ok(record(id))),
                 )
                 .unwrap();
-                let request = BulkBuildOptions {
-                    refinement_rounds: rounds,
-                    ..construction_options()
-                };
+                let request = construction_options()
+                    .with_refinement_rounds(rounds)
+                    .unwrap();
                 let job = runtime
                     .start_bulk_build("graph", &input, request)
                     .await
@@ -184,30 +183,25 @@ async fn graph_preparation_failure_is_terminal_hidden_and_identity_bound() {
             (0..73).map(|id| Ok(record(id))),
         )
         .unwrap();
-        let request = BulkBuildOptions {
-            refinement_rounds: refinement.then_some(2),
-            ..construction_options()
-        };
+        let request = construction_options()
+            .with_refinement_rounds(refinement.then_some(2))
+            .unwrap();
         let job = runtime
             .start_bulk_build("graph", &input, request)
             .await
             .unwrap();
-        let different = BulkBuildOptions {
-            refinement_rounds: Some(0),
-            ..request
-        };
+        let different = request.with_refinement_rounds(Some(0)).unwrap();
         assert!(
             runtime
                 .start_bulk_build("graph", &input, different)
                 .await
                 .is_err()
         );
-        let mut options = worker(&dir);
-        if refinement {
-            options.memory_bytes = 1;
+        let options = if refinement {
+            worker(&dir).with_memory_bytes(1).unwrap()
         } else {
-            options.graph_memory_bytes = 1;
-        }
+            worker(&dir).with_graph_memory_bytes(1).unwrap()
+        };
         assert_eq!(
             job.run_worker(options.clone()).await.unwrap_err().kind(),
             ErrorKind::LimitExceeded
@@ -249,15 +243,14 @@ async fn missing_graph_chunk_in_sealed_backend_fails_closed_before_publish() {
         .start_bulk_build(
             "graph",
             &input,
-            BulkBuildOptions {
-                refinement_rounds: Some(0),
-                ..construction_options()
-            },
+            construction_options()
+                .with_refinement_rounds(Some(0))
+                .unwrap(),
         )
         .await
         .unwrap();
-    let options = worker(&dir);
-    job.run_worker(options).await.unwrap();
+    let options = worker(&dir).with_validate_before_activate(true);
+    job.run_worker(options.clone()).await.unwrap();
     let mut txn = memory.begin_write().await.unwrap();
     let tree = ktann::storage::keys::TreeKey::encode(&[], &[]).unwrap();
     txn.delete(Bytes::from(keys::graph_chunk_key(
@@ -270,7 +263,7 @@ async fn missing_graph_chunk_in_sealed_backend_fails_closed_before_publish() {
     .unwrap();
     txn.commit().await.unwrap();
     assert_eq!(
-        job.publish().await.unwrap_err().kind(),
+        job.complete(options).await.unwrap_err().kind(),
         ErrorKind::Corruption
     );
     assert_eq!(
@@ -323,17 +316,17 @@ async fn high_parallelism_single_tree_graph_build_uses_full_worker_budget() {
         .start_bulk_build(
             "single_tree_graph_budget",
             &input,
-            BulkBuildOptions {
-                sample_items: 1024,
-                refinement_rounds: None,
-            },
+            BulkBuildOptions::new().with_sample_items(1024).unwrap(),
         )
         .await
         .unwrap();
-    let mut options = worker(&dir);
-    options.parallelism = 16;
-    options.graph_memory_bytes = 32 * 1024 * 1024;
-    options.memory_bytes = 512 * 1024 * 1024;
+    let options = worker(&dir)
+        .with_parallelism(16)
+        .unwrap()
+        .with_graph_memory_bytes(32 * 1024 * 1024)
+        .unwrap()
+        .with_memory_bytes(512 * 1024 * 1024)
+        .unwrap();
     let index = job.complete(options).await.unwrap();
     let verification = index.verify(VerifyOptions::default()).await.unwrap();
     assert!(

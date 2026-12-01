@@ -145,9 +145,10 @@ maintenance state, not a missing-graph fallback.
 [Bulk Build](bulk-build.md) finalizes leaf membership and centroids across Coarse
 Shards before constructing upper-tree internal partitions and their local HNSW
 graphs directly from the final in-memory `ChildEntry` slices. No membership or
-centroid edits follow graph construction. All serving graph descriptors and
-chunks are loaded under writer-lane fences and decoded/verified during frozen
-parallel slice validation before atomic `Active` publication.
+centroid edits follow graph construction. Serving graph descriptors and chunks
+are loaded under writer-lane fences and verified via internal conservation
+digests (plus opt-in pre-activation frozen backend validation when enabled)
+before atomic `Active` publication.
 
 ## Query execution and cache
 
@@ -262,8 +263,9 @@ SLA for every accepted configuration.
 
 [Public verification](runtime-operations.md#6-verification) audits graph/source
 agreement independently of the search cache and ordinary membership/topology
-checks. [Bulk publication](bulk-build.md#4-homomorphic-multiset-verification-and-publication) requires
-the completed-load byte comparison rather than public verification alone.
+checks. [Bulk publication](bulk-build.md#4-homomorphic-multiset-verification-and-publication)
+enforces internal conservation digests (and opt-in frozen byte verification)
+rather than relying on offline verification alone.
 
 Wider internal partitions can reduce upper-tree routing work but increase graph
 loading, cache eviction and update units. A parent's centroid payload alone is

@@ -35,6 +35,9 @@ pub struct Experiment {
     pub build_memory_bytes: usize,
     /// Per-worker scratch and artifact byte ceiling.
     pub build_scratch_bytes: u64,
+    /// Optional Bulk Build pre-activation validation toggle (defaults to `false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validate_before_activate: Option<bool>,
 }
 
 impl Default for Experiment {
@@ -49,6 +52,7 @@ impl Default for Experiment {
             sample_items: 1024,
             build_memory_bytes: 1 << 30,
             build_scratch_bytes: 64 << 30,
+            validate_before_activate: None,
         }
     }
 }
@@ -70,19 +74,21 @@ impl Experiment {
 
     /// Resolves semantic Bulk Build options for the native runner and bridge.
     pub fn bulk_options(&self, refinement_rounds: Option<u8>) -> ktann::api::BulkBuildOptions {
-        ktann::api::BulkBuildOptions {
-            sample_items: self.sample_items,
-            refinement_rounds,
-        }
+        ktann::api::BulkBuildOptions::new()
+            .with_sample_items(self.sample_items)
+            .and_then(|opts| opts.with_refinement_rounds(refinement_rounds))
+            .expect("validated routing experiment bulk options")
     }
 
-    /// Applies explicit memory/scratch ceilings at their Bulk Build owner.
+    /// Applies explicit memory/scratch ceilings and validation toggle at their Bulk Build owner.
     pub fn worker(&self, workspace: std::path::PathBuf) -> ktann::api::BulkWorkerOptions {
-        let mut worker = ktann::api::BulkWorkerOptions::new(workspace);
-        worker.memory_bytes = self.build_memory_bytes;
-        worker.graph_memory_bytes = self.build_memory_bytes;
-        worker.scratch_bytes = self.build_scratch_bytes;
-        worker
+        ktann::api::BulkWorkerOptions::new()
+            .with_workspace(workspace)
+            .and_then(|w| w.with_memory_bytes(self.build_memory_bytes))
+            .and_then(|w| w.with_graph_memory_bytes(self.build_memory_bytes))
+            .and_then(|w| w.with_scratch_bytes(self.build_scratch_bytes))
+            .expect("validated routing experiment worker options")
+            .with_validate_before_activate(self.validate_before_activate.unwrap_or(false))
     }
 
     /// Persistent graph parameters, identical across routing policies.
@@ -100,5 +106,39 @@ impl Experiment {
             },
             Mode::Exact => RoutingMode::Exact,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_before_activate_defaults_false_and_forwards_override() {
+        let default_exp: Experiment = serde_json::from_str("{}").unwrap();
+        assert_eq!(default_exp.validate_before_activate, None);
+        assert!(
+            !default_exp
+                .worker(std::path::PathBuf::from("/tmp/ws"))
+                .validate_before_activate()
+        );
+
+        let enabled: Experiment =
+            serde_json::from_str(r#"{"validate_before_activate": true}"#).unwrap();
+        assert_eq!(enabled.validate_before_activate, Some(true));
+        assert!(
+            enabled
+                .worker(std::path::PathBuf::from("/tmp/ws"))
+                .validate_before_activate()
+        );
+
+        let disabled: Experiment =
+            serde_json::from_str(r#"{"validate_before_activate": false}"#).unwrap();
+        assert_eq!(disabled.validate_before_activate, Some(false));
+        assert!(
+            !disabled
+                .worker(std::path::PathBuf::from("/tmp/ws"))
+                .validate_before_activate()
+        );
     }
 }

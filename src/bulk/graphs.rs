@@ -4,14 +4,21 @@ use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
+
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
 use crate::search::local_hnsw::{
     Centroids,
     persistence::{GraphSource, build_records},
 };
 use crate::search::numeric::VectorKernel;
+use crate::storage::backend::HardLimits;
 use crate::storage::keys::{LogicalKey, TreeKey};
-use crate::storage::values::{ChildEntry, IndexManifest, PartitionHeader, PersistentValue};
+use crate::storage::values::{
+    ChildEntry, IndexManifest, PartitionHeader, PersistentValue, ValueCodec,
+};
+
+use super::sharded::encode_kv;
 
 /// Worker-wide dynamic memory budget governing concurrent local HNSW builds.
 ///
@@ -132,15 +139,17 @@ fn internal_graph_bounds(
     Ok((min_need, reserve_need))
 }
 
-/// Builds and encodes one internal partition's local HNSW graph when configured.
+/// Builds and streams one internal partition's local HNSW graph directly into encoded
+/// `(key, value)` KV bytes when configured.
 ///
 /// Operates directly on the final sorted [`ChildEntry`] slice in memory without
-/// serializing and re-decoding intermediate partition KV bytes, reserving working
-/// memory dynamically from `budget` so total concurrent graph memory across worker
+/// serializing and re-decoding intermediate partition KV bytes or allocating an
+/// intermediate `Vec<(LogicalKey, PersistentValue)>`, reserving working memory
+/// dynamically from `budget` so total concurrent graph memory across worker
 /// threads stays within `graph_memory_bytes`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal graph construction takes manifest, kernel, partition identity, children, shared budget, and cancellation check"
+    reason = "internal graph construction takes manifest, kernel, partition identity, children, shared budget, limits, cancellation check, and KV sink"
 )]
 pub(crate) fn build_internal_graph(
     index: &IndexManifest,
@@ -150,13 +159,15 @@ pub(crate) fn build_internal_graph(
     header: PartitionHeader,
     children: &[ChildEntry],
     budget: &GraphMemoryBudget,
+    hard_limits: HardLimits,
     check: &(dyn Fn() -> Result<()> + Sync),
-) -> Result<Vec<(LogicalKey, PersistentValue)>> {
+    mut emit: impl FnMut((Bytes, Bytes)),
+) -> Result<()> {
     let Some(local_graph) = index.config().local_graph() else {
-        return Ok(Vec::new());
+        return Ok(());
     };
     if header.level() <= 1 || children.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
     if children.len() != header.entry_count() as usize {
         return Err(Error::new(ErrorKind::Corruption));
@@ -192,18 +203,22 @@ pub(crate) fn build_internal_graph(
     ::metrics::counter!("ktann.routing.stored_graph_bytes").increment(records.descriptor.bytes);
 
     let index_id = index.logical_index_id();
-    let mut out = Vec::with_capacity(1 + records.descriptor.chunks() as usize);
-    out.push((
+    let codec = ValueCodec::for_index(index);
+    emit(encode_kv(
+        codec,
+        hard_limits,
         LogicalKey::GraphDescriptor {
             index: index_id,
             tree_key: tree_key.clone(),
             partition,
         },
         PersistentValue::GraphDescriptor(records.descriptor.clone()),
-    ));
+    )?);
     for (chunk, value) in records.chunks() {
         check()?;
-        out.push((
+        emit(encode_kv(
+            codec,
+            hard_limits,
             LogicalKey::GraphChunk {
                 index: index_id,
                 tree_key: tree_key.clone(),
@@ -211,9 +226,9 @@ pub(crate) fn build_internal_graph(
                 chunk,
             },
             PersistentValue::GraphChunk(value),
-        ));
+        )?);
     }
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(test)]

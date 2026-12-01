@@ -5,6 +5,7 @@
 
 mod hnsw;
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use crate::api::{IndexConfig, PartitionKey, Result};
@@ -40,9 +41,27 @@ pub(crate) trait LeafCenter {
     fn center(&self) -> &[f32];
 }
 
+/// Leaf partition state refined in place by [`refine_leaves`].
+pub(crate) trait RefineLeaf: LeafCenter {
+    fn members(&self) -> &[usize];
+
+    fn set_refined(&mut self, centroid: PartitionCentroid, members: Vec<usize>);
+}
+
 impl LeafCenter for Part {
     fn center(&self) -> &[f32] {
         self.centroid.components()
+    }
+}
+
+impl RefineLeaf for Part {
+    fn members(&self) -> &[usize] {
+        &self.members
+    }
+
+    fn set_refined(&mut self, centroid: PartitionCentroid, members: Vec<usize>) {
+        self.centroid = centroid;
+        self.members = members;
     }
 }
 
@@ -268,21 +287,27 @@ pub(crate) fn best_move(
     (best.1 != source).then_some((old - best.0, best.1))
 }
 
-/// Applies the global gain order, breaking ties by canonical record ordinal.
-pub(crate) fn accept_moves(
-    mut moves: Vec<(f64, usize, usize, usize)>,
+/// Applies the global `(gain DESC, tie_cmp ASC)` order under `[minimum, maximum]` leaf bounds.
+pub(crate) fn accept_moves<T>(
+    mut moves: Vec<(f64, T, usize, usize)>,
     counts: &mut [usize],
     minimum: usize,
     maximum: usize,
-    mut accept: impl FnMut(usize, usize, usize),
+    mut cmp_tie: impl FnMut(&T, &T) -> Ordering,
+    mut accept: impl FnMut(T, usize, usize),
 ) -> usize {
-    moves.sort_unstable_by(|left, right| right.0.total_cmp(&left.0).then(left.1.cmp(&right.1)));
+    moves.sort_unstable_by(|left, right| {
+        right
+            .0
+            .total_cmp(&left.0)
+            .then_with(|| cmp_tie(&left.1, &right.1))
+    });
     let mut accepted = 0;
-    for (_, position, source, target) in moves {
+    for (_, item, source, target) in moves {
         if counts[source] > minimum && counts[target] < maximum {
             counts[source] -= 1;
             counts[target] += 1;
-            accept(position, source, target);
+            accept(item, source, target);
             accepted += 1;
         }
     }
@@ -291,11 +316,89 @@ pub(crate) fn accept_moves(
 }
 
 /// Greedy positive-gain moves use fixed centroids during one round, then
-/// recompute spherical means. Exact counts constrain every accepted move.
-/// The only root leaf is exempt from the ordinary nonroot minimum.
-/// Only online planning retains accepted moves for later persistence; artifact
-/// preparation needs only the final membership and centroids. Callers discard
-/// their private planning state if any round fails.
+/// recompute spherical means for leaves whose membership changed. Exact counts
+/// constrain every accepted move.
+///
+/// Shared by both Offline Refinement (resident `Part` leaves) and Bulk Build
+/// light-shard refinement (`ShardLeaf`). Callers discard private planning state
+/// if any round fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "numerical inputs, occupancy bounds, vector/order projections, and move observation are independent"
+)]
+pub(crate) fn refine_leaves<'a, L: RefineLeaf>(
+    checkpoint: &impl Fn() -> Result<()>,
+    kernel: &VectorKernel,
+    leaves: &mut [L],
+    minimum: usize,
+    maximum: usize,
+    rounds: usize,
+    vector_of: impl Fn(usize) -> &'a [f32],
+    cmp_member: impl Fn(&usize, &usize) -> Ordering,
+    mut on_move: impl FnMut(usize, usize, &L, &L),
+) -> Result<()> {
+    // Callers preprocess vectors and compute leaf centers with `mean`.
+    // Each later round also uses `mean`, which validates and normalizes centers.
+    // These finite, fixed-dimension inputs need no per-distance validation.
+    if leaves.len() < 2 {
+        return Ok(());
+    }
+    for round in 0..rounds {
+        checkpoint()?;
+        let neighbors = leaf_neighbors(checkpoint, kernel, leaves)?;
+        let mut moves = Vec::new();
+        for (source, leaf) in leaves.iter().enumerate() {
+            checkpoint()?;
+            for &member in leaf.members() {
+                if let Some((gain, target)) = best_move(
+                    kernel,
+                    leaves,
+                    source,
+                    vector_of(member),
+                    &neighbors[source],
+                ) {
+                    moves.push((gain, member, source, target));
+                }
+            }
+        }
+        drop(neighbors);
+        let mut counts: Vec<_> = leaves.iter().map(|leaf| leaf.members().len()).collect();
+        let mut targets = BTreeMap::new();
+        let mut dirty = vec![false; leaves.len()];
+        accept_moves(
+            moves,
+            &mut counts,
+            minimum,
+            maximum,
+            &cmp_member,
+            |member, source, target| {
+                on_move(round, member, &leaves[source], &leaves[target]);
+                targets.insert(member, target);
+                dirty[source] = true;
+                dirty[target] = true;
+            },
+        );
+        if targets.is_empty() {
+            break;
+        }
+        let mut next_members = vec![Vec::new(); leaves.len()];
+        for (source, leaf) in leaves.iter().enumerate() {
+            for &member in leaf.members() {
+                next_members[targets.get(&member).copied().unwrap_or(source)].push(member);
+            }
+        }
+        for ((leaf, mut members), changed) in leaves.iter_mut().zip(next_members).zip(dirty) {
+            if !changed {
+                continue;
+            }
+            members.sort_unstable_by(&cmp_member);
+            let centroid = mean(kernel, members.iter().map(|&m| vector_of(m)), 1)?;
+            leaf.set_refined(centroid, members);
+        }
+    }
+    Ok(())
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "numerical inputs, occupancy bounds, and move observation are independent"
@@ -310,60 +413,17 @@ fn refine(
     rounds: usize,
     mut on_move: impl FnMut(usize, usize, PartitionKey, PartitionKey),
 ) -> Result<()> {
-    // The planner preprocesses vectors and computes leaf centers with `mean`.
-    // Each later round also uses `mean`, which validates and normalizes centers.
-    // These finite, fixed-dimension inputs need no per-distance validation.
-    if leaves.len() < 2 {
-        return Ok(());
-    }
-    for round in 0..rounds {
-        checkpoint()?;
-        let neighbors = leaf_neighbors(checkpoint, kernel, leaves)?;
-        let mut moves = Vec::new();
-        for (source, leaf) in leaves.iter().enumerate() {
-            checkpoint()?;
-            for &position in &leaf.members {
-                let vector = &vectors[position];
-                if let Some((gain, target)) =
-                    best_move(kernel, leaves, source, vector, &neighbors[source])
-                {
-                    moves.push((gain, position, source, target));
-                }
-            }
-        }
-        drop(neighbors);
-        let mut counts: Vec<_> = leaves.iter().map(|leaf| leaf.members.len()).collect();
-        let mut targets = BTreeMap::new();
-        accept_moves(
-            moves,
-            &mut counts,
-            minimum,
-            maximum,
-            |position, source, target| {
-                on_move(round, position, leaves[source].key, leaves[target].key);
-                targets.insert(position, target);
-            },
-        );
-        if targets.is_empty() {
-            break;
-        }
-        let mut members = vec![Vec::new(); leaves.len()];
-        for (source, leaf) in leaves.iter().enumerate() {
-            for &position in &leaf.members {
-                members[targets.get(&position).copied().unwrap_or(source)].push(position);
-            }
-        }
-        for (leaf, mut members) in leaves.iter_mut().zip(members) {
-            members.sort_unstable();
-            leaf.centroid = mean(
-                kernel,
-                members.iter().map(|&position| vectors[position].as_ref()),
-                leaf.level,
-            )?;
-            leaf.members = members;
-        }
-    }
-    Ok(())
+    refine_leaves(
+        checkpoint,
+        kernel,
+        leaves,
+        minimum,
+        maximum,
+        rounds,
+        |position| vectors[position].as_ref(),
+        usize::cmp,
+        |round, position, source, target| on_move(round, position, source.key, target.key),
+    )
 }
 
 #[cfg(test)]

@@ -19,9 +19,9 @@
 //! # Value layout
 //!
 //! `u16`, `u32`, `u64`, `i64`, `f32`, and `f64` below are fixed-width
-//! big-endian values. `bytes32` is exactly 32 bytes. `sizedN<T>` is an unsigned
-//! `N`-bit element count followed by that many `T` values; bare `sized<T>` uses
-//! a `u32` count. Every row starts with `[tag: u8]`:
+//! big-endian values. `bytes32` and `bytes64` are fixed 32- and 64-byte arrays.
+//! `sizedN<T>` is an unsigned `N`-bit element count followed by that many `T`
+//! values; bare `sized<T>` uses a `u32` count. Every row starts with `[tag: u8]`:
 //!
 //! ```text
 //! 00 IndexIdAllocator   u64 high_water
@@ -29,7 +29,9 @@
 //! 02 IndexManifest      u16 format, u8 lifecycle,
 //!                       u64 id, u32 dimension, u8 metric,
 //!                       sized16<FieldSchema>, sized16<u16 tree_field>,
-//!                       u32 min_entries, u32 max_entries, bytes32 seed
+//!                       u32 leaf_min, u32 leaf_max,
+//!                       u32 internal_min, u32 internal_max,
+//!                       optional LocalGraphConfig, bytes32 seed
 //! 03 TreeManifest       u64 root, u64 partition_key_high_water
 //! 04 VectorRecord       sized16<u8 record_id>, sized<VectorComponent>,
 //!                       sized16<TypedValue>
@@ -43,6 +45,22 @@
 //! 0b PartitionSynopsis  sized16<FieldSynopsis>
 //! 0c PartitionState     u8 state, u64 started_at_unix_millis,
 //!                       state-specific u64 keys
+//! 0d BuildState         sized<u8 source>, sized<u8 input_manifest>,
+//!                       u64 sample_items, u8 refinement_rounds_tag,
+//!                       u8 phase, u64 epoch, bytes32 writer_token,
+//!                       u8 failure, u64 total_records,
+//!                       u64 total_entries, u64 trees, u64 partitions,
+//!                       u8 expected_kv_lthash_tag (0=None, 1=Some),
+//!                       [bytes64 expected_kv_lthash],
+//!                       sized16<sized<u8 split_key>>
+//! 0f BuildWorkspace     sized<u8 root>, bytes32 token, u8 collaborative
+//! 10 BuildUnit          u8 state (0=Leased, 1=Complete), u64 epoch,
+//!                       bytes32 owner, u64 expires_ms [, u64 records,
+//!                       u64 kv_count, u64 aux_count, bytes64 kv_lthash,
+//!                       bytes64 aux_lthash, bytes64 aux2_lthash]
+//! 12 GraphDescriptor    u8 encoding, u32 nodes, u64 epoch, u64 bytes,
+//!                       bytes32 binding, bytes32 sha256
+//! 13 GraphChunk         sized<u8>
 //! 14 DrainHeader        u32 count, u64 epoch
 //! ```
 //!
@@ -68,9 +86,7 @@ mod data;
 mod entry;
 mod graph;
 mod manifest;
-mod progress;
 mod record;
-mod schedule;
 pub(crate) mod source;
 mod synopsis;
 mod unit;
@@ -83,19 +99,17 @@ pub use authority::{
     DrainHeader, PartitionCentroid, PartitionHeader, PartitionState, PartitionTransition,
     TreeManifest,
 };
+pub(crate) use build::MAX_SPLIT_KEYS;
 #[doc(inline)]
-pub use build::BuildDescriptor;
+pub use build::{BuildDescriptor, BuildPhase, BuildState};
 #[doc(inline)]
 pub use entry::{ChildEntry, LeafEntry};
 #[doc(inline)]
 pub use manifest::{
     BloomParameters, IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry,
 };
-pub(crate) use progress::MAX_SPLIT_KEYS;
-pub use progress::{BuildPhase, BuildProgress};
 #[doc(inline)]
 pub use record::{OpaquePayload, RecordLocation, VectorRecord};
-pub use schedule::BuildSchedule;
 #[doc(inline)]
 pub use synopsis::{FieldSynopsis, PartitionSynopsis};
 pub use unit::BuildUnit;
@@ -148,11 +162,9 @@ const TAG_CHILD_ENTRY: u8 = 0x09;
 const TAG_LEAF_ENTRY: u8 = 0x0a;
 const TAG_PARTITION_SYNOPSIS: u8 = 0x0b;
 const TAG_PARTITION_STATE: u8 = 0x0c;
-const TAG_BUILD_DESCRIPTOR: u8 = 0x0d;
-const TAG_BUILD_PROGRESS: u8 = 0x0e;
+const TAG_BUILD_STATE: u8 = 0x0d;
 const TAG_BUILD_WORKSPACE: u8 = 0x0f;
 const TAG_BUILD_UNIT: u8 = 0x10;
-const TAG_BUILD_SCHEDULE: u8 = 0x11;
 const TAG_GRAPH_DESCRIPTOR: u8 = 0x12;
 const TAG_GRAPH_CHUNK: u8 = 0x13;
 const TAG_DRAIN_HEADER: u8 = 0x14;
@@ -165,16 +177,12 @@ pub enum ValueKind {
     GraphDescriptor,
     /// Local graph topology chunk.
     GraphChunk,
-    /// Immutable Bulk Build input and construction parameters.
-    BuildDescriptor,
-    /// Bulk Build workspace ownership and failure metadata.
+    /// Unified Bulk Build request identity, phase, fence, and sealed inventory.
+    BuildState,
+    /// Bulk Build workspace ownership metadata.
     BuildWorkspace,
-    /// Distributed scheduler lease.
-    BuildSchedule,
     /// Per-unit Bulk Build lease and digest record.
     BuildUnit,
-    /// Bulk Build stage and sealed inventory progress.
-    BuildProgress,
     /// The namespace Logical Index ID allocator.
     IndexIdAllocator,
     /// An Index Name to Logical Index ID mapping.
@@ -210,11 +218,9 @@ impl ValueKind {
         match self {
             Self::GraphDescriptor => TAG_GRAPH_DESCRIPTOR,
             Self::GraphChunk => TAG_GRAPH_CHUNK,
-            Self::BuildDescriptor => TAG_BUILD_DESCRIPTOR,
+            Self::BuildState => TAG_BUILD_STATE,
             Self::BuildWorkspace => TAG_BUILD_WORKSPACE,
-            Self::BuildSchedule => TAG_BUILD_SCHEDULE,
             Self::BuildUnit => TAG_BUILD_UNIT,
-            Self::BuildProgress => TAG_BUILD_PROGRESS,
             Self::IndexIdAllocator => TAG_INDEX_ID_ALLOCATOR,
             Self::IndexNameEntry => TAG_INDEX_NAME_ENTRY,
             Self::IndexManifest => TAG_INDEX_MANIFEST,
@@ -241,16 +247,12 @@ pub enum PersistentValue {
     GraphDescriptor(GraphDescriptor),
     /// Local graph topology chunk.
     GraphChunk(GraphChunk),
-    /// Immutable Bulk Build input and construction parameters.
-    BuildDescriptor(BuildDescriptor),
-    /// Bulk Build workspace ownership and failure metadata.
+    /// Unified Bulk Build request identity, phase, fence, and sealed inventory.
+    BuildState(BuildState),
+    /// Bulk Build workspace ownership metadata.
     BuildWorkspace(BuildWorkspace),
-    /// Durable automatic scheduling request.
-    BuildSchedule(BuildSchedule),
     /// Per-unit Bulk Build lease and digest record.
     BuildUnit(BuildUnit),
-    /// Bulk Build stage and sealed inventory progress.
-    BuildProgress(BuildProgress),
     /// The namespace Logical Index ID allocator.
     IndexIdAllocator(IndexIdAllocator),
     /// An Index Name directory mapping.
@@ -288,11 +290,9 @@ impl PersistentValue {
         match self {
             Self::GraphDescriptor(_) => ValueKind::GraphDescriptor,
             Self::GraphChunk(_) => ValueKind::GraphChunk,
-            Self::BuildDescriptor(_) => ValueKind::BuildDescriptor,
+            Self::BuildState(_) => ValueKind::BuildState,
             Self::BuildWorkspace(_) => ValueKind::BuildWorkspace,
-            Self::BuildSchedule(_) => ValueKind::BuildSchedule,
             Self::BuildUnit(_) => ValueKind::BuildUnit,
-            Self::BuildProgress(_) => ValueKind::BuildProgress,
             Self::IndexIdAllocator(_) => ValueKind::IndexIdAllocator,
             Self::IndexNameEntry(_) => ValueKind::IndexNameEntry,
             Self::IndexManifest(_) => ValueKind::IndexManifest,
@@ -382,11 +382,9 @@ impl<'a> ValueCodec<'a> {
                 graph::encode_descriptor(&mut encoder, value)?
             }
             PersistentValue::GraphChunk(value) => graph::encode_chunk(&mut encoder, value)?,
-            PersistentValue::BuildDescriptor(value) => build::encode(&mut encoder, value)?,
+            PersistentValue::BuildState(value) => build::encode(&mut encoder, value)?,
             PersistentValue::BuildWorkspace(value) => workspace::encode(&mut encoder, value)?,
-            PersistentValue::BuildSchedule(value) => schedule::encode(&mut encoder, value)?,
             PersistentValue::BuildUnit(value) => unit::encode(&mut encoder, value)?,
-            PersistentValue::BuildProgress(value) => progress::encode(&mut encoder, value)?,
             PersistentValue::IndexIdAllocator(value) => {
                 manifest::encode_index_id_allocator(&mut encoder, *value);
             }
@@ -468,24 +466,16 @@ impl<'a> ValueCodec<'a> {
         }
         let mut decoder = Decoder::framed(expected, bytes)?;
         let value = match expected {
-            ValueKind::BuildSchedule => {
-                PersistentValue::BuildSchedule(schedule::decode(&mut decoder)?)
-            }
+            ValueKind::BuildState => PersistentValue::BuildState(build::decode(&mut decoder)?),
             ValueKind::BuildWorkspace => {
                 PersistentValue::BuildWorkspace(workspace::decode(&mut decoder)?)
             }
             ValueKind::BuildUnit => PersistentValue::BuildUnit(unit::decode(&mut decoder)?),
-            ValueKind::BuildProgress => {
-                PersistentValue::BuildProgress(progress::decode(&mut decoder)?)
-            }
             ValueKind::GraphDescriptor => {
                 PersistentValue::GraphDescriptor(graph::decode_descriptor(&mut decoder)?)
             }
             ValueKind::GraphChunk => {
                 PersistentValue::GraphChunk(graph::decode_chunk(&mut decoder)?)
-            }
-            ValueKind::BuildDescriptor => {
-                PersistentValue::BuildDescriptor(build::decode(&mut decoder)?)
             }
             ValueKind::IndexIdAllocator => PersistentValue::IndexIdAllocator(
                 manifest::decode_index_id_allocator(&mut decoder)?,
@@ -555,11 +545,9 @@ const fn value_kind_for_key(key: &LogicalKey) -> ValueKind {
         LogicalKey::IndexIdAllocator => ValueKind::IndexIdAllocator,
         LogicalKey::IndexNameDirectory(_) => ValueKind::IndexNameEntry,
         LogicalKey::Manifest(_) => ValueKind::IndexManifest,
-        LogicalKey::BuildDescriptor(_) => ValueKind::BuildDescriptor,
+        LogicalKey::BuildState(_) => ValueKind::BuildState,
         LogicalKey::BuildWorkspace(_) => ValueKind::BuildWorkspace,
-        LogicalKey::BuildSchedule(_) => ValueKind::BuildSchedule,
-        LogicalKey::BuildScheduleSlot { .. } | LogicalKey::BuildUnit { .. } => ValueKind::BuildUnit,
-        LogicalKey::BuildProgress(_) => ValueKind::BuildProgress,
+        LogicalKey::BuildUnit { .. } => ValueKind::BuildUnit,
         LogicalKey::Record { .. } => ValueKind::VectorRecord,
         LogicalKey::Location { .. } => ValueKind::RecordLocation,
         LogicalKey::Payload { .. } => ValueKind::OpaquePayload,

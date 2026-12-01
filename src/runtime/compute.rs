@@ -1,21 +1,29 @@
 //! Cancellation and admission ownership for bounded foreground CPU tasks.
 
+use tokio_util::sync::DropGuard;
+
 use super::{CancellationToken, check_control};
-use crate::api::{Error, ErrorKind, Result};
+use crate::api::{Error, ErrorKind, OperationOptions, Result};
+
+/// Binds a drop-triggered child cancellation token to `base` so dropping the
+/// owning async future immediately cancels synchronous CPU/disk loops.
+pub(crate) fn drop_guarded_options(base: &OperationOptions) -> (OperationOptions, DropGuard) {
+    let token = match base.cancellation() {
+        Some(parent) => parent.child_token(),
+        None => CancellationToken::new(),
+    };
+    let guard = token.clone().drop_guard();
+    (base.clone().with_cancellation(token), guard)
+}
 
 /// Keeps heavy CPU work off Tokio and cancels it when its owning future drops.
 /// Existing foreground admission bounds the number of these owned tasks.
 pub(super) async fn controlled_compute<T: Send + 'static>(
-    options: crate::api::OperationOptions,
+    options: OperationOptions,
     keep_alive: impl Send + 'static,
-    work: impl FnOnce(&crate::api::OperationOptions) -> Result<T> + Send + 'static,
+    work: impl FnOnce(&OperationOptions) -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    let cancellation = options
-        .cancellation()
-        .map(CancellationToken::child_token)
-        .unwrap_or_default();
-    let _guard = cancellation.clone().drop_guard();
-    let options = options.with_cancellation(cancellation);
+    let (options, _guard) = drop_guarded_options(&options);
     tokio::task::spawn_blocking(move || {
         // Retain admission even after the owning async future is cancelled.
         let _keep_alive = keep_alive;

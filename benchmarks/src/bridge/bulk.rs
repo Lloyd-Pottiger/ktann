@@ -42,19 +42,20 @@ impl<B: Backend> Build<B> {
         }
         fs::create_dir(&root).map_err(io)?;
         fs::create_dir(root.join("workspace")).map_err(io)?;
-        let mut worker = BulkWorkerOptions::new(root.join("workspace"));
-        worker.scratch_bytes = DISK_LIMIT;
-        let mut options = BulkBuildOptions {
-            sample_items: 1024,
-            refinement_rounds: Some(rounds),
-        };
+        let mut worker = BulkWorkerOptions::new()
+            .with_workspace(root.join("workspace"))?
+            .with_scratch_bytes(DISK_LIMIT)?;
+        let mut options = BulkBuildOptions::new()
+            .with_sample_items(1024)?
+            .with_refinement_rounds(Some(rounds))?;
         if let Some(experiment) = experiment {
             options = experiment.bulk_options(Some(rounds));
             worker = experiment.worker(root.join("workspace"));
         }
         // Reset owns the worker memory ceiling across both routing modes.
-        worker.memory_bytes = refinement_memory_bytes;
-        let writer = InputSnapshotWriter::new(&root.join("source"), config, worker.scratch_bytes)?;
+        worker = worker.with_memory_bytes(refinement_memory_bytes)?;
+        let writer =
+            InputSnapshotWriter::new(&root.join("source"), config, worker.scratch_bytes())?;
         let mut report = Value::Object(crate::report::bulk_build_settings(&options, &worker));
         report["refinement_rounds"] = json!(rounds);
         Ok(Self {
@@ -130,23 +131,23 @@ impl<B: Backend> Build<B> {
 
 /// Core stage timings describe only the successful completion call, including reused stages.
 fn completion_report(stages: BulkBuildReport, elapsed: Duration) -> serde_json::Map<String, Value> {
-    let publish_seconds = stages.publish.as_secs_f64();
+    let publish_seconds = stages.publish().as_secs_f64();
     let report = json!({
-        "in_memory_mode": stages.in_memory_mode,
-        "records": stages.records,
-        "trees": stages.trees,
-        "partitions": stages.partitions,
-        "entries": stages.entries,
-        "scratch_written_bytes": stages.scratch_written_bytes,
-        "peak_scratch_bytes": stages.peak_scratch_bytes,
-        "plan_seconds": stages.plan.as_secs_f64(),
-        "ingest_seconds": stages.ingest.as_secs_f64(),
-        "construct_seconds": stages.construct.as_secs_f64(),
-        "refine_seconds": stages.refine.as_secs_f64(),
-        "emit_seconds": stages.emit.as_secs_f64(),
+        "in_memory_mode": stages.in_memory_mode(),
+        "records": stages.records(),
+        "trees": stages.trees(),
+        "partitions": stages.partitions(),
+        "entries": stages.entries(),
+        "scratch_written_bytes": stages.scratch_written_bytes(),
+        "peak_scratch_bytes": stages.peak_scratch_bytes(),
+        "plan_seconds": stages.plan().as_secs_f64(),
+        "ingest_seconds": stages.ingest().as_secs_f64(),
+        "construct_seconds": stages.construct().as_secs_f64(),
+        "refine_seconds": stages.refine().as_secs_f64(),
+        "emit_seconds": stages.emit().as_secs_f64(),
         "prepare_load_seconds": (elapsed.as_secs_f64() - publish_seconds).max(0.0),
         "validate_publish_cleanup_seconds": publish_seconds,
-        "rotation_seed": stages.rotation_seed,
+        "rotation_seed": stages.rotation_seed(),
     });
     report
         .as_object()

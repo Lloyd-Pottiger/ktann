@@ -8,7 +8,7 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use super::*;
-use ktann::api::{BulkBuildJob, BulkBuildStatus, BulkLoadOptions, OperationOptions, Result};
+use ktann::api::{BulkBuildJob, BulkBuildStatus, OperationOptions, Result};
 use ktann::storage::backend::{
     AdmissionBudget, Capabilities, CommitStart, HardLimits, InsertOutcome, Mutation as RawMutation,
     ScanLimits, ScanPage,
@@ -17,12 +17,8 @@ use ktann::storage::keys::KeyRange;
 use ktann_memory::test_support::{CommitFault, CommitOutcome, TestConfig};
 use ktann_memory::{MemoryReadTxn, MemoryWriteTxn};
 
-pub(super) fn load_options() -> BulkLoadOptions {
-    BulkLoadOptions {
-        max_mutations: 7,
-        max_bytes: 2048,
-    }
-}
+pub(super) const TEST_MAX_TXN_MUTATIONS: usize = 7;
+pub(super) const TEST_MAX_TXN_BYTES: usize = 2048;
 
 pub(super) async fn reservation<B: Backend>(
     runtime: &Runtime<B>,
@@ -78,6 +74,16 @@ impl Gate {
             .await
             .unwrap();
     }
+
+    async fn pause(&self) {
+        // Register the release waiter before signaling `reached` so an immediate
+        // `release.notify_waiters()` or `release.notify_one()` cannot lose the wakeup.
+        let release = self.release.notified();
+        tokio::pin!(release);
+        release.as_mut().enable();
+        self.reached.notify_one();
+        release.await;
+    }
 }
 
 #[derive(Clone)]
@@ -115,8 +121,7 @@ impl Backend for Gated {
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
             == Ok(1)
         {
-            self.gate.reached.notify_one();
-            self.gate.release.notified().await;
+            self.gate.pause().await;
         }
         self.memory.begin_read().await
     }
@@ -196,8 +201,7 @@ impl WriteTxn for GatedTxn<'_> {
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
             == Ok(1)
         {
-            self.gate.reached.notify_one();
-            self.gate.release.notified().await;
+            self.gate.pause().await;
         }
         self.inner.commit_with(start).await
     }
@@ -221,12 +225,13 @@ async fn claims_and_chunks_respect_budgets_and_recover_unknown_outcomes() {
             let (job, _) = reservation(&rt, &dir, 19).await;
             let work = dir.path().join("work");
             fs::create_dir(&work).unwrap();
-            let mut opts = BulkWorkerOptions::new(work);
-            opts.parallelism = 1;
-            opts.load = BulkLoadOptions {
-                max_mutations: 24,
-                max_bytes: 4096,
-            };
+            let opts = BulkWorkerOptions::new()
+                .with_workspace(work)
+                .unwrap()
+                .with_parallelism(1)
+                .unwrap()
+                .with_txn_limits(24, 4096)
+                .unwrap();
 
             let mut faults = vec![];
             if !at_claim {
@@ -252,14 +257,14 @@ async fn claims_and_chunks_respect_budgets_and_recover_unknown_outcomes() {
             job.run_worker(opts.clone()).await.unwrap();
             assert_eq!(before, memory.history().len());
 
-            // Every committed transaction respects `opts.load` mutation and byte bounds.
+            // Every committed transaction respects the configured mutation and byte bounds.
             for h in memory
                 .history()
                 .iter()
                 .filter(|h| h.outcome == CommitOutcome::Committed)
             {
-                assert!(h.mutations <= opts.load.max_mutations);
-                assert!(h.mutation_bytes <= opts.load.max_bytes);
+                assert!(h.mutations <= opts.max_txn_mutations());
+                assert!(h.mutation_bytes <= opts.max_txn_bytes());
             }
             let index = job.publish().await.unwrap();
             let verified = index.verify(VerifyOptions::default()).await.unwrap();
@@ -286,9 +291,13 @@ async fn cancellation_mid_load_recovers_cleanly_on_reopen() {
     let (job, _) = reservation(&rt, &dir, 19).await;
     let work = dir.path().join("work");
     fs::create_dir(&work).unwrap();
-    let mut opts = BulkWorkerOptions::new(work);
-    opts.parallelism = 1;
-    opts.load = load_options();
+    let opts = BulkWorkerOptions::new()
+        .with_workspace(work)
+        .unwrap()
+        .with_parallelism(1)
+        .unwrap()
+        .with_txn_limits(TEST_MAX_TXN_MUTATIONS, TEST_MAX_TXN_BYTES)
+        .unwrap();
 
     gate.arm(3);
     let cancel = CancellationToken::new();
@@ -327,7 +336,7 @@ async fn corrupt_input_segment_fails_closed_before_publication() {
 
     let work = dir.path().join("work");
     fs::create_dir(&work).unwrap();
-    let opts = BulkWorkerOptions::new(work);
+    let opts = BulkWorkerOptions::new().with_workspace(work).unwrap();
     assert_eq!(
         job.run_worker(opts).await.unwrap_err().kind(),
         ErrorKind::Corruption
@@ -353,14 +362,17 @@ async fn sub_millisecond_unit_lease_and_tight_load_options_round_trip_across_col
 
     let work = dir.path().join("work");
     fs::create_dir(&work).unwrap();
-    let mut opts = BulkWorkerOptions::new(work);
-    opts.distributed_workers = 2;
-    opts.parallelism = 2;
-    opts.unit_lease = Duration::from_micros(50_500);
-    opts.load = BulkLoadOptions {
-        max_mutations: 6,
-        max_bytes: 2048,
-    };
+    let opts = BulkWorkerOptions::new()
+        .with_workspace(work)
+        .unwrap()
+        .with_distributed_workers(2)
+        .unwrap()
+        .with_parallelism(2)
+        .unwrap()
+        .with_unit_lease(Duration::from_micros(50_500))
+        .unwrap()
+        .with_txn_limits(6, 2048)
+        .unwrap();
 
     let (r1, r2) = tokio::join!(job1.run_worker(opts.clone()), job2.run_worker(opts.clone()));
     r1.unwrap();
@@ -372,8 +384,8 @@ async fn sub_millisecond_unit_lease_and_tight_load_options_round_trip_across_col
         .iter()
         .filter(|h| h.outcome == CommitOutcome::Committed)
     {
-        assert!(h.mutations <= opts.load.max_mutations);
-        assert!(h.mutation_bytes <= opts.load.max_bytes);
+        assert!(h.mutations <= opts.max_txn_mutations());
+        assert!(h.mutation_bytes <= opts.max_txn_bytes());
     }
 
     let index = job1.publish().await.unwrap();
@@ -385,15 +397,19 @@ async fn sub_millisecond_unit_lease_and_tight_load_options_round_trip_across_col
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn publish_rejects_stray_keys_outside_serving_range_fail_closed() {
-    for stray_suffix in [&[0x00_u8, 0x99][..], &[0x09_u8][..]] {
+async fn publish_rejects_stray_keys_in_serving_range_fail_closed() {
+    for stray_suffix in [&[0x02_u8][..], &[0x01_u8, 0x99][..]] {
         let dir = tempfile::tempdir().unwrap();
         let memory = MemoryBackend::new();
         let rt = runtime(memory.clone());
         let (job, _) = reservation(&rt, &dir, 12).await;
         let work = dir.path().join("work");
         fs::create_dir(&work).unwrap();
-        job.run_worker(BulkWorkerOptions::new(work)).await.unwrap();
+        let opts = BulkWorkerOptions::new()
+            .with_workspace(work)
+            .unwrap()
+            .with_validate_before_activate(true);
+        job.run_worker(opts.clone()).await.unwrap();
 
         let mut raw_key = vec![0x01];
         raw_key.extend_from_slice(&job.logical_index_id().get().to_be_bytes());
@@ -406,7 +422,7 @@ async fn publish_rejects_stray_keys_outside_serving_range_fail_closed() {
         txn.commit().await.unwrap();
 
         assert_eq!(
-            job.publish().await.unwrap_err().kind(),
+            job.complete(opts).await.unwrap_err().kind(),
             ErrorKind::Corruption
         );
         assert_eq!(
@@ -426,57 +442,80 @@ async fn publish_rejects_stray_keys_outside_serving_range_fail_closed() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropping_in_flight_worker_future_cancels_background_execution() {
-    let dir = tempfile::tempdir().unwrap();
-    let memory = MemoryBackend::with_test_config(TestConfig::default());
-    let gate = Arc::new(Gate::default());
-    let rt = Runtime::new(
-        Gated {
-            memory: memory.clone(),
-            gate: gate.clone(),
-        },
-        RuntimeConfig::default().with_maintenance(0, 1).unwrap(),
-    )
-    .unwrap();
-    let (job, _) = reservation(&rt, &dir, 40).await;
-    let work = dir.path().join("work");
-    fs::create_dir(&work).unwrap();
-    let mut opts = BulkWorkerOptions::new(work);
-    opts.parallelism = 1;
-    opts.load = load_options();
-
-    // Pause on commit #3 (after `claim` already committed and consumed `CancelBeforeCommit`).
-    gate.arm(3);
-    let fut_job = job.clone();
-    let fut_opts = opts.clone();
-    let mut worker_fut = Box::pin(async move { fut_job.run_worker(fut_opts).await });
-    tokio::select! {
-        res = &mut worker_fut => panic!("unexpected early completion: {res:?}"),
-        () = gate.wait() => {}
-    }
-    drop(worker_fut);
-    gate.release.notify_waiters();
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    // Background execution must have stopped rather than sealing `Loaded`.
-    assert!(matches!(
-        job.status().await.unwrap(),
-        BulkBuildStatus::Loading { .. } | BulkBuildStatus::Preparing
-    ));
-    let index = job.complete(opts).await.unwrap();
-    assert_eq!(
-        index
-            .verify(VerifyOptions::default())
-            .await
+    for parallelism in [1, 2] {
+        let dir = tempfile::tempdir().unwrap();
+        let memory = MemoryBackend::with_test_config(TestConfig::default());
+        let gate = Arc::new(Gate::default());
+        let rt = Runtime::new(
+            Gated {
+                memory: memory.clone(),
+                gate: gate.clone(),
+            },
+            RuntimeConfig::default().with_maintenance(0, 1).unwrap(),
+        )
+        .unwrap();
+        let (job, _) = reservation(&rt, &dir, 40).await;
+        let work = dir.path().join("work");
+        fs::create_dir(&work).unwrap();
+        let opts = BulkWorkerOptions::new()
+            .with_workspace(work)
             .unwrap()
-            .objects
-            .vector_records,
-        40
-    );
-    rt.shutdown().await.unwrap();
+            .with_parallelism(parallelism)
+            .unwrap()
+            .with_txn_limits(TEST_MAX_TXN_MUTATIONS, TEST_MAX_TXN_BYTES)
+            .unwrap();
+
+        // Pause on commit #3 (after `claim` already committed and consumed `CancelBeforeCommit`).
+        gate.arm(3);
+        let fut_job = job.clone();
+        let fut_opts = opts.clone();
+        let mut worker_fut = Box::pin(async move { fut_job.run_worker(fut_opts).await });
+        tokio::select! {
+            res = &mut worker_fut => panic!("unexpected early completion: {res:?}"),
+            () = gate.wait() => {}
+        }
+        drop(worker_fut);
+        gate.release.notify_one();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Background execution must have stopped rather than sealing `Loaded`.
+        assert!(matches!(
+            job.status().await.unwrap(),
+            BulkBuildStatus::Loading | BulkBuildStatus::Preparing
+        ));
+        let index = job.complete(opts).await.unwrap();
+        assert_eq!(
+            index
+                .verify(VerifyOptions::default())
+                .await
+                .unwrap()
+                .objects
+                .vector_records,
+            40
+        );
+        tokio::time::timeout(Duration::from_secs(10), rt.shutdown())
+            .await
+            .expect("runtime shutdown must drain cancelled background worker")
+            .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gate_pause_does_not_lose_immediate_notify_waiters_wakeup() {
+    let gate = Arc::new(Gate::default());
+    for _ in 0..64 {
+        let gate_c = Arc::clone(&gate);
+        let paused = tokio::spawn(async move {
+            gate_c.pause().await;
+        });
+        gate.wait().await;
+        gate.release.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(5), paused)
+            .await
+            .expect("notify_waiters must not lose wakeup after gate.wait()")
+            .unwrap();
+    }
 }
 
 #[path = "complete.rs"]
 mod complete;
-
-#[path = "scheduler.rs"]
-mod scheduler;
