@@ -328,38 +328,79 @@ there is no session completion or whole-load atomicity contract.
 
 ### 7.2 Bulk Build
 
-`Runtime::start_bulk_build` reserves a hidden Building index from an immutable
-Input Snapshot using `BulkBuildOptions::new()` (`with_sample_items`,
-`with_refinement_rounds`); `open_bulk_build` recovers an in-flight `Building`
-index's identity-bound `BulkBuildJob` (rejecting already-`Active` indexes with
-`InvalidArgument`). Call `job.complete` (or `complete_with_control` /
-`complete_with_report`) with `BulkWorkerOptions::new()` to execute construction,
-loading, optional pre-activation frozen validation, publication, and cleanup.
-`BulkWorkerOptions::workspace()` is `Option<&Path>` and defaults to `None`
-(resident-only zero-disk execution, failing with `LimitExceeded` if spill is
-required or `InvalidArgument` if `distributed_workers > 1`);
-`with_workspace(dir)` enables disk spill and multi-worker collaboration, and
-`with_txn_limits(max_mutations, max_bytes)` bounds per-transaction write size.
-`BulkWorkerOptions::with_validate_before_activate(bool)` (getter
-`validate_before_activate()`, default `false`) opts into pre-activation frozen
-backend scan validation (`STAGE_VALIDATE`): when `false`, `complete` verifies
-internal exact-membership and tree-closure conservation digests, skips
-`LtHash::from_kv` hashing, and transitions `Loaded -> Active` directly; when
-`true`, emission computes cryptographic SHA-512 `expected_kv_lthash` and
-publication verifies frozen backend slices across `serving_data_range` before
-activation (requesting `validate_before_activate = true` on a `Loaded` build
-loaded without `expected_kv_lthash`, or joining a non-validating collaborative
-epoch with `validate_before_activate = true`, fails closed with
-`InvalidArgument` without poisoning `BuildState.failure`). Multiple processes
-collaborate on one build by opening the same job and calling `complete` with
-`distributed_workers > 1` over a shared workspace. `job.status()` reports
-`BulkBuildStatus` (where `Loading` is a unit variant without fabricated entry
-estimates, while `Loaded` and `Validating` report exact sealed/verified serving
-entry counts). Publication returns an ordinary Active `Index`; incomplete builds
-are not available to serving operations.
+Bulk Build reserves and constructs a new hidden `Building` Logical Index from a
+caller-owned immutable `InputSnapshot` and atomically publishes it as an
+ordinary Active `Index`:
 
-The [Bulk Build contract](bulk-build.md) defines segmented input capture,
-collaborative worker options, status, recovery, cancellation, and cleanup.
+```rust
+impl<B: Backend> Runtime<B> {
+    pub async fn start_bulk_build(
+        &self,
+        name: &str,
+        input: &InputSnapshot,
+        options: BulkBuildOptions,
+    ) -> Result<BulkBuildJob<B>>;
+    pub async fn open_bulk_build(&self, name: &str) -> Result<BulkBuildJob<B>>;
+    pub async fn cleanup_bulk_builds(
+        &self,
+        maximum: usize,
+        after: Option<LogicalIndexId>,
+    ) -> Result<BulkCleanupPage>;
+}
+
+impl<B: Backend> BulkBuildJob<B> {
+    pub fn name(&self) -> &IndexName;
+    pub fn logical_index_id(&self) -> LogicalIndexId;
+    pub async fn status(&self) -> Result<BulkBuildStatus>;
+    pub async fn complete(&self, options: BulkWorkerOptions) -> Result<Index<B>>;
+    pub async fn complete_with_report(
+        &self,
+        options: BulkWorkerOptions,
+        control: OperationOptions,
+    ) -> Result<(Index<B>, BulkBuildReport)>;
+    pub async fn cleanup(&self) -> Result<()>;
+    pub async fn abort(&self) -> Result<()>;
+}
+```
+
+`start_bulk_build`, `open_bulk_build`, `status`, `complete`, `cleanup`, and
+`abort` also expose `_with_control` variants accepting `OperationOptions`.
+Repeating an identical `start_bulk_build` recovers the reservation;
+`open_bulk_build` recovers an in-flight `Building` job without source I/O and
+rejects already-`Active` indexes with `InvalidArgument`. Incomplete builds are
+rejected by ordinary serving calls with `IndexBuilding`.
+
+- **`BulkBuildOptions`** (`new()` / `Default`): immutable preparation options
+  persisted with the reservation — `with_sample_items` (default `1,024`,
+  `>= 2`) and `with_refinement_rounds` (default `None`, `0..=5`, where `None`
+  and `Some(0)` both skip halo refinement).
+- **`BulkWorkerOptions`** (`new()` / `Default`): per-worker execution bounds
+  with validated consuming builders and read-only getters:
+
+| Setting | Default | Validation / contract |
+| --- | --- | --- |
+| `workspace` (`with_workspace`) | `None` | `None` enforces zero-disk resident execution (`LimitExceeded` if spill is needed, `InvalidArgument` if `distributed_workers > 1`). `Some(dir)` supplies an existing absolute directory (`<= 3,900` UTF-8 bytes) for disk spill and multi-worker collaboration |
+| `parallelism` (`with_parallelism`) | `available_parallelism.clamp(1, 32)` | `1..=256`; per-worker CPU and backend-write concurrency |
+| `distributed_workers` (`with_distributed_workers`) | `1` | `1..=256`; `> 1` requires `with_workspace` and shares one job across processes via `open_bulk_build` + `complete` |
+| `unit_lease` (`with_unit_lease`) | `30 s` | `10 ms ..= 365 days`; renewable lease duration per collaborative `BuildUnit` |
+| `memory_bytes` (`with_memory_bytes`) | `512 MiB` | `> 0`; per-worker construction and refinement memory budget |
+| `graph_memory_bytes` (`with_graph_memory_bytes`) | `256 MiB` | `> 0`; worker-wide concurrent local HNSW construction ceiling |
+| `scratch_bytes` (`with_scratch_bytes`) | `64 GiB` | `> 0`; workspace disk-scratch ceiling |
+| `max_txn_mutations` / `max_txn_bytes` (`with_txn_limits`) | `5,000` / `4 MiB` | `max_mutations >= 2`, `max_bytes > 0`; capped by adapter admission budgets |
+| `validate_before_activate` (`with_validate_before_activate`) | `false` | Enables opt-in pre-activation frozen backend validation before `Loaded -> Active`; requesting `true` on a build loaded without `expected_kv_lthash` or joining a non-validating collaborative epoch fails closed with `InvalidArgument` |
+
+- **`BulkBuildStatus`**: `Preparing`, `Loading` (unit variant),
+  `Loaded { entries }`, `Validating { verified_entries, total_entries }`,
+  `Failed { kind }`, `Published`, `Dropping`, and `Aborted`.
+- **`BulkBuildReport`** exposes per-phase durations (`plan`, `ingest`,
+  `construct`, `refine`, `emit`, `publish`), emitted counts (`records`,
+  `trees`, `partitions`, `entries`), scratch bytes (`scratch_written_bytes`,
+  `peak_scratch_bytes`), `in_memory_mode`, and `rotation_seed`.
+- **`BulkCleanupPage`** exposes `reclaimed`, `pending`, and continuation cursor
+  `next`.
+
+The [Bulk Build design](bulk-build.md) defines segmented snapshot capture,
+pipeline stages, collaborative coordination, failure recovery, and cleanup.
 
 ### 7.3 Offline refinement
 

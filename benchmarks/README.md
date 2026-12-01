@@ -338,9 +338,8 @@ bridge policy.
 ### Lifecycle and controls
 
 Insert requests capture bounded batches through `InputSnapshotWriter`, which
-writes segmented canonical source frames (`seg-{i:08x}.bin`,
-`KIND_SEGMENT_DATA = 2`, 8-byte `xxh3_64` per-frame checksums) and whole-segment
-SHA-256 digests (`segments.bin`).
+writes segmented canonical source frames and whole-segment SHA-256 digests (see
+[bulk file formats](../docs/design/storage.md#63-build-metadata-and-bulk-file-formats)).
 A successful insert acknowledges capture, not per-batch durability or
 publication. No `batch_mutate` path is used. Duplicate IDs are detected globally
 across segments when Optimize builds the index rather than when a batch is
@@ -349,8 +348,8 @@ received; unknown inserts must not be replayed automatically.
 Optimize checks the expected record count and seals the segmented Input Snapshot.
 All routing modes run sharded construction and optional halo-bounded refinement
 before direct serving KV emission, pipelined multi-lane loading, optional
-pre-activation frozen parallel slice validation (`validate_before_activate`,
-default `false`), and atomic publication. Global modes then prepare their in-process
+pre-activation frozen validation (`validate_before_activate`, default `false`),
+and atomic publication. Global modes then prepare their in-process
 router. Core validation owns topology correctness; the bridge admits search
 after query preparation. Repeated successful Optimize returns the existing
 result without rebuilding or refining.
@@ -511,23 +510,21 @@ not interchangeable baselines for this import-and-refine path.
 
 Use the bridge's companion report for input staging, shard planning, segment
 ingestion, leaf construction, halo refinement, direct serving KV emission/loading,
-and publication/cleanup (plus optional frozen validation) timings. Reports
-include `in_memory_mode`, `validate_before_activate`, the rotation seed,
-workspace scratch written and peak simultaneous bytes, and emitted
-record/tree/partition/KV-entry counts. VectorDBBench supplies query
+and publication/cleanup timings. Reports include `in_memory_mode`, the rotation
+seed, workspace scratch written and peak simultaneous bytes, and emitted
+record/tree/partition/KV-entry counts. Routing experiment reports also record
+`validate_before_activate`. VectorDBBench supplies query
 latency and recall measurements for the selected corpus and workload.
 `ready_peak_rss_bytes` captures the bridge process's resident-memory high-water
 mark after successful publication, cleanup, and router preparation, before queries.
 The whole-run peak remains separate and may include later query cache growth.
 
 Core and benchmark SHA-256/SHA-512 use `sha2` 0.11's default runtime CPU
-detection, including AArch64 SHA-2 instructions with a software fallback.
-`InputSnapshot` segments (`KIND_SEGMENT_DATA = 2`) use 8-byte `xxh3_64`
-per-frame checksums backed by whole-segment SHA-256 digests, while optional
-`STAGE_VALIDATE` (`validate_before_activate = true`) uses cryptographic SHA-512
-`LtHash::from_kv`. Performance comparisons must record the CPU architecture and
-resolved dependency versions; the gain from hardware hashing is platform
-dependent.
+detection, including AArch64 SHA-2 instructions with a software fallback (see
+[bulk file formats](../docs/design/storage.md#63-build-metadata-and-bulk-file-formats)
+for segment framing and validation digests). Performance comparisons must record
+the CPU architecture and resolved dependency versions; the gain from hardware
+hashing is platform dependent.
 
 The four capacity overrides are independent. Unspecified values retain the
 profile's configured values (the large profile uses IndexConfig defaults).
@@ -595,7 +592,7 @@ The experiment JSON accepts:
 | `sample_items` | 1024 | Existing construction training sample control |
 | `build_memory_bytes` | 1073741824 | Each existing construction/sort/serving/graph/refinement worker bound |
 | `build_scratch_bytes` | 68719476736 | Existing scratch and per-artifact bound |
-| `validate_before_activate` | `false` (`None`) | Optional bool enabling opt-in pre-activation frozen backend validation (`BulkWorkerOptions::with_validate_before_activate`) |
+| `validate_before_activate` | `false` | Optional bool enabling pre-activation frozen backend validation |
 
 Existing independent `--min-leaf-partition-entries`, `--max-leaf-partition-entries`,
 `--min-internal-partition-entries`, `--max-internal-partition-entries`, beam,

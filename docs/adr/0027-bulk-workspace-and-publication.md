@@ -1,12 +1,12 @@
 # ADR 0027: Durable workspace ownership and exact Bulk Build publication
 
-Status: Accepted; amended 2026-11-30 and 2026-12-01. Monolithic offline
-`ForestArtifact`/`ServingArtifact` files and single-lane sequential loading/proof
-cursors are superseded by [ADR 0030](0030-sharded-collaborative-bulk-build.md)
-(whose 2026-12-01 amendment also made pre-activation frozen backend validation
-opt-in via `BulkWorkerOptions::with_validate_before_activate(bool)`, default
-`false`); [ADR 0028](0028-automatic-bulk-scheduling.md) (built-in KV scheduling)
-was subsequently superseded in favor of caller-driven collaboration.
+Status: Accepted (partially superseded). Monolithic offline
+`ForestArtifact`/`ServingArtifact` files, single-lane loading/proof cursors, and
+retained post-activation build metadata are superseded by
+[ADR 0030](0030-sharded-collaborative-bulk-build.md). Current wire layouts,
+APIs, and publication contracts are authoritative in
+[Bulk Build](../design/bulk-build.md) and
+[Storage](../design/storage.md#63-build-metadata-and-bulk-file-formats).
 
 ## Context
 
@@ -51,41 +51,3 @@ unchanged Manifest/Load writes add no guarantee. The manual complete operation
 uses publication's phase checks and starts a worker only when publication is not
 ready. Loading and validation keep separate checkpoints because they describe
 distinct progress and terminal evidence.
-
-## Amendment (2026-11-30)
-
-- **Zero-disk `in_memory_mode` and optional workspace**: `BulkWorkerOptions`
-  uses `#[non_exhaustive]` private fields, validated `with_*` builders, and
-  `workspace: Option<PathBuf>` defaulting to `None` (resident-only zero-disk
-  execution; `LimitExceeded` if spill is required, `InvalidArgument` if
-  `distributed_workers > 1`). Single-worker builds that fit in `memory_bytes`
-  never touch the workspace filesystem — no `.ktann-build-lock`, no
-  `{root}/{token}` directory creation or `fsync`, and no namespace
-  `BuildWorkspace` KV record.
-- **Unified `BuildState` (`0x05`) and minimal `BuildWorkspace`**: `BuildDescriptor`
-  and `BuildProgress` collapsed into one index-scoped `LogicalKey::BuildState`
-  (`0x05`, value `0x0d`) embedding the immutable request descriptor alongside
-  mutable `BuildPhase`, attempt `epoch` (`0` when reserved, `>= 1` once claimed),
-  active `writer_token`, terminal `failure`, topology/entry counts, expected
-  `LtHash`, and validation splitters. `BuildWorkspace` (`[0x00, 0x02] || id`,
-  value `0x0f`) is slimmed to the minimal disk-scratch ledger
-  `{ root, token, collaborative }`, persisted only when disk scratch is created;
-  local `memory_bytes` and worker tuning budgets are no longer persisted or
-  equality-gated on `BuildWorkspace` now that `target_shard_rows` and
-  `max_halo_leaves` are bound in `plan.bin`.
-- **Compact tagged `BuildUnit` (`0x06`) and activation reclamation**:
-  `BuildUnit` shifted to key kind `0x06` as a compact fail-closed tagged enum
-  (`Leased` ~50 B / `Complete` ~266 B). `activate()` atomically deletes
-  `BuildState` (`0x05`) alongside the `Building -> Active` Manifest transition,
-  and reclaims `BuildUnit` (`0x06`) keys inline (via `clear_range` or
-  exact-budget point deletes on single-worker non-`clear_range` backends) or
-  defers remaining `0x06` reclamation to `cleanup()`. Post-activation
-  `BulkBuildJob::status` and `complete` retries resolve `Active` from
-  `IndexManifest` alone, and `Runtime::open_bulk_build` rejects an already-`Active`
-  index with `InvalidArgument`.
-- **Shared-filesystem cleanup guard**: Under the exclusive root lock,
-  `cleanup()` runs a read-only ownership pre-check verifying non-`Building`
-  Manifest, (for `collaborative` builds) no unexpired `BuildUnit` lease in
-  `[0x06..0x07)`, and matching `BuildWorkspace`, deletes `{root}/{token}`
-  outside KV transactions, then removes `BuildWorkspace` in a single write
-  transaction.

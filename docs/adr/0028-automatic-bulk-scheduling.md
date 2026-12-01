@@ -1,14 +1,10 @@
 # ADR 0028: Renewable automatic Bulk Build scheduling
 
-Status: **Superseded** (2026-11-30). The built-in KV scheduler daemon
-(`Runtime::run_bulk_scheduler`, `BulkBuildJob::schedule`), `BuildSchedule`,
-`BuildScheduleSlot`, and `BulkSchedulerOptions` were removed. Multi-worker
-collaboration uses caller-driven `Runtime::open_bulk_build` +
-`BulkBuildJob::complete` (or `complete_with_control` / `complete_with_report`)
+Status: Superseded. Automatic KV scheduling was retired in favor of
+caller-driven `Runtime::open_bulk_build` and `BulkBuildJob::complete`
 coordinated through renewable `BuildUnit` leases
-([ADR 0030](0030-sharded-collaborative-bulk-build.md)), and shared-filesystem
-cleanup verifies that no `BuildUnit` in `[0x06..0x07)` holds an unexpired lease
-before removing `{root}/{token}`.
+([ADR 0030](0030-sharded-collaborative-bulk-build.md)). Current coordination and
+cleanup contracts live in [Bulk Build](../design/bulk-build.md).
 
 ## Context
 

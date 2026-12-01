@@ -189,21 +189,20 @@ common Backend API does not invent a long-lived snapshot facility.
 ### 6.7 Bulk Build
 
 [Bulk Build](bulk-build.md) constructs a new Logical Index from an immutable
-segmented Input Snapshot. Reservation hides it in Building state with a unified
-`BuildState` (`0x05`). Caller-driven single-worker or multi-worker completion
-(`open_bulk_build` + `complete`) partitions work into deterministic Coarse
-Shards and Record-ID buckets, performs optional halo-bounded refinement without
-whole-tree residency, emits canonical serving KV records directly across fenced
-pipelined writer lanes, verifies internal exact-membership and tree-closure
-multiset digests (`LtHash`), and atomically publishes the original identity as
-Active and reclaims build metadata (with opt-in pre-activation frozen backend
-validation via `BulkWorkerOptions::with_validate_before_activate`). Ample-memory
-single-worker builds (including the default `workspace = None` zero-disk mode)
-execute with zero workspace filesystem I/O or `BuildWorkspace` KV writes;
-constrained-memory and multi-worker builds coordinate through `BuildState`
-(`0x05`), compact tagged `BuildUnit` (`0x06`) renewable KV leases, and a minimal
-`BuildWorkspace` disk-scratch ledger. It does not replace an existing Active
-index.
+segmented Input Snapshot. Reservation hides it in Building state with an
+index-scoped Build State. Caller-driven single-worker or multi-worker
+completion partitions work into deterministic Coarse Shards and Record-ID
+buckets, performs optional halo-bounded refinement without whole-tree
+residency, emits canonical serving KV records directly across fenced pipelined
+writer lanes, verifies exact-membership and tree-closure homomorphic multiset
+digests, and atomically publishes the original identity as Active (with opt-in
+pre-activation frozen backend validation). Ample-memory single-worker builds
+execute with zero workspace filesystem I/O; constrained-memory and multi-worker
+builds coordinate through Build State, renewable Build Unit leases, and a
+namespace-scoped Build Workspace ledger. Public options and methods live in
+[Public API](api.md#72-bulk-build) and persistent layouts in
+[Storage](storage.md#63-build-metadata-and-bulk-file-formats). Bulk Build does
+not replace an existing Active index.
 
 ## 7. Performance and operational constraints
 

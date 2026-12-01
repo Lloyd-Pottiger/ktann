@@ -142,10 +142,10 @@ A bounded read-only audit of one Logical Index's persistent invariants that eith
 _Avoid_: Search-time validation, automatic repair
 
 **Input Snapshot**:
-A finite, immutable, caller-owned directory of segmented canonical source Records (`seg-{i:08x}.bin`, `KIND_SEGMENT_DATA = 2`, 8-byte `xxh3_64` per-frame checksums) and an **Input Manifest**, bound to an Index Configuration and whole-segment SHA-256 digests (`segments.bin`) for Bulk Build preparation. It is not a backend transaction snapshot or a serving Logical Index.
+A finite, immutable, caller-owned directory of segmented canonical source Records and an **Input Manifest**, bound to an Index Configuration and segment integrity digests for Bulk Build preparation. It is not a backend transaction snapshot or a serving Logical Index.
 
 **Coarse Shard**:
-A deterministic build-time partition of routing work produced by `ShardPlan` from a bounded uniform strided full-segment sample (scaling up to `131,072` records within `memory_bytes`). Heavy Tree Keys split across multiple vector-space coarse centers; light Tree Keys hash into shared coarse shards. Coarse Shards exist only during Bulk Build and are not serving partitions.
+A deterministic build-time partition of routing work produced from a bounded full-snapshot sample. Heavy Tree Keys split across multiple vector-space coarse centers; light Tree Keys hash into shared coarse shards. Coarse Shards exist only during Bulk Build and are not serving partitions.
 _Avoid_: Leaf Partition, Tree Key
 
 **Offline Refinement**:
@@ -206,43 +206,18 @@ _Avoid_: Partition count, convergence state
 
 ## Bulk Build coordination
 
-- An **Input Snapshot** is a finite, immutable, caller-owned segmented directory of full Vector Records in receipt order, bound to an Index Configuration via an **Input Manifest** containing segment counts, byte lengths, and whole-segment SHA-256 digests (with 8-byte `xxh3_64` per-frame checksums inside `KIND_SEGMENT_DATA = 2` segment files). The caller retains the trusted expected `InputManifest`.
-- Bulk Build emits canonical serving KV records directly into the hidden `Building` Logical Index without intermediate whole-index topology or serving files. In ample memory (`in_memory_mode`), single-worker builds keep coarse shards resident with zero workspace filesystem I/O (no `.ktann-build-lock`, no directory creation or `fsync`, and no `BuildWorkspace` KV record), and `BulkWorkerOptions` defaults to `workspace = None` (resident-only, zero disk); under tight memory budgets or multi-worker collaboration (`distributed_workers > 1`), workers exchange bounded indexed coarse-shard files in the Build Workspace (single-worker disk spills skip per-file scratch `fsync` because prior epoch scratch is wiped on restart, whereas collaborative multi-worker builds keep durable scratch `fsync`).
+- An **Input Snapshot** is a finite, immutable, caller-owned segmented directory of full Vector Records in receipt order, bound to an Index Configuration via an **Input Manifest** retained by the caller.
+- Bulk Build emits canonical serving KV records directly into the hidden `Building` Logical Index without intermediate whole-index topology or serving files. Ample-memory single-worker builds keep coarse shards resident with zero workspace filesystem I/O; tight-memory or multi-worker builds exchange bounded coarse-shard files through a **Build Workspace**.
 
 ### Bulk Build Reservation
 
-A durable name and Logical Index ID held by a Building Manifest, paired with an
-index-scoped **Build State** (`LogicalKey::BuildState`, `0x05`) embedding the
-immutable request descriptor (caller-owned Input Snapshot and construction
-parameters) alongside mutable execution state. Ordinary operations reject
-Building. Job handles bind the never-reused ID; abort cannot follow a reused
-name or remove a published index. Reservation itself launches no work.
-`complete` drives sharded construction, loading, optional pre-activation frozen
-validation (`BulkWorkerOptions::with_validate_before_activate`, default
-`false`), activation, and owned-file reclamation. When `validate_before_activate`
-is `false`, `complete` skips `LtHash::from_kv` hashing and transitions
-`Loaded -> Active` directly after verifying internal exact-membership and
-tree-closure conservation digests; when `true`, it computes SHA-512
-`expected_kv_lthash` and runs parallel frozen `STAGE_VALIDATE` scans across
-`serving_data_range` before activation. Multiple processes collaborate on one
-job by calling `open_bulk_build` and `complete` with `distributed_workers > 1`
-over a shared workspace, coordinating through renewable `BuildUnit` leases.
-Atomic activation deletes `BuildState` alongside the `Building -> Active`
-Manifest transition; `open_bulk_build` rejects an already-`Active` index
-(`InvalidArgument`), while an existing `BulkBuildJob` handle resolves
-`Published` from the `Active` Manifest alone.
+A durable name and never-reused Logical Index ID held by a Building Manifest, paired with an index-scoped **Build State** that embeds the immutable source identity and construction options alongside mutable execution state. Ordinary operations reject Building. Job handles bind the Logical Index ID; abort cannot follow a reused name or remove a published index. Reservation launches no work; callers drive completion explicitly, either in one process or collaboratively across processes through renewable **Build Unit** leases. Before atomic publication transitions the index to Active and deletes Build State, Bulk Build verifies exact record inventory, leaf membership, and tree closure via homomorphic multiset digests, with optional pre-activation frozen backend validation.
 
-**Build State**: The unified index-scoped authoritative state record (`LogicalKey::BuildState`, key kind `0x05`) for one `Building` Logical Index. It embeds the immutable request descriptor (absolute source path, `InputManifest`, and `BulkBuildOptions`) together with the current `BuildPhase` (`Preparing`, `Loading`, `Loaded`, `Validating`), attempt epoch (`0` when freshly reserved, `>= 1` once claimed), active `writer_token` (non-zero while writers for `epoch >= 1` are authorized; `[0; 32]` when reserved or frozen in `Validating`), optional terminal `failure` (`ErrorKind`), topology and entry counts, optional expected 512-bit cryptographic SHA-512 homomorphic serving KV digest (`Option<LtHash>`, `None` when reserved or loaded with `validate_before_activate = false`, required `Some` in `Validating`), and compact parallel validation split keys strictly inside `serving_data_range` (`[0x01..0x05)`). Deleted atomically on activation.
+**Build State**:
+The index-scoped authoritative state record for one `Building` Logical Index, combining its immutable request identity and construction options with the current execution phase, attempt epoch, writer fence token, optional terminal failure, topology counts, and optional validation digest and splitters. Deleted atomically on publication.
 
-**Build Unit**: One stage-scoped unit of collaborative work or validation slice (`LogicalKey::BuildUnit { index, stage, unit }`, key kind `0x06`). Absent keys are implicitly unclaimed (no upfront pre-materialization). Persisted rows use a compact tagged enum: `Leased` (~50 bytes: build epoch, non-zero renewable worker owner token, and positive expiry) or `Complete` (~266 bytes: appending item counts and three 512-bit `LtHash` multiset digests — seeded `xxh3_128` for internal `Location == LeafEntry` membership and `ChildEntry == Centroid` closure, and cryptographic SHA-512 for emitted serving KV inventory when `validate_before_activate` is enabled). Reclaimed inline on activation when backend range-clear or single-worker transaction budget permits, or otherwise during `cleanup`.
+**Build Unit**:
+One stage-scoped unit of collaborative Bulk Build work or validation slice. Absent units are implicitly unclaimed; persisted units record either an active renewable worker lease or immutable completion counts and homomorphic conservation digests.
 
-**Build Workspace**: Minimal namespace-scoped durable disk-scratch ledger
-(`[0x00, 0x02] || LogicalIndexId`, `{ root, token, collaborative }`), persisted
-only when a build spills to disk or uses `distributed_workers > 1`. The random
-32-byte token names the owned scratch directory (`{root}/{token}`), and
-`collaborative` records whether multi-worker lease coordination applies. Local
-worker budgets (such as `memory_bytes`, `parallelism`, or transaction limits)
-are not persisted or equality-gated on `BuildWorkspace` because layout-determining
-plan parameters (`target_shard_rows`, `max_halo_leaves`) are bound in `plan.bin`.
-It survives removal of the index prefix until exclusive-lock cleanup verifies no
-unexpired `BuildUnit` leases remain and deletes the directory and record.
+**Build Workspace**:
+A namespace-scoped durable disk-scratch ledger naming one job's token-owned scratch directory and collaboration mode, persisted only when a build spills to disk or collaborates across multiple workers. It survives removal of the index prefix until exclusive-lock cleanup verifies no unexpired Build Unit leases remain and deletes both directory and ledger.
