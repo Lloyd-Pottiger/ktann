@@ -1,10 +1,12 @@
 # ADR 0027: Durable workspace ownership and exact Bulk Build publication
 
-Status: Accepted; amended 2026-11-30. Monolithic offline
+Status: Accepted; amended 2026-11-30 and 2026-12-01. Monolithic offline
 `ForestArtifact`/`ServingArtifact` files and single-lane sequential loading/proof
-cursors are superseded by [ADR 0030](0030-sharded-collaborative-bulk-build.md);
-[ADR 0028](0028-automatic-bulk-scheduling.md) (built-in KV scheduling) was
-subsequently superseded in favor of caller-driven collaboration.
+cursors are superseded by [ADR 0030](0030-sharded-collaborative-bulk-build.md)
+(whose 2026-12-01 amendment also made pre-activation frozen backend validation
+opt-in via `BulkWorkerOptions::with_validate_before_activate(bool)`, default
+`false`); [ADR 0028](0028-automatic-bulk-scheduling.md) (built-in KV scheduling)
+was subsequently superseded in favor of caller-driven collaboration.
 
 ## Context
 

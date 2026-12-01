@@ -1,6 +1,6 @@
 # ADR 0030: Sharded, direct-loading, and collaborative Bulk Build
 
-Status: Accepted; amended 2026-11-30. Supersedes the monolithic
+Status: Accepted; amended 2026-11-30 and 2026-12-01. Supersedes the monolithic
 `ForestArtifact`/`ServingArtifact` files and single-lane sequential
 load/validation cursors in [ADR 0027](0027-bulk-workspace-and-publication.md).
 Multi-worker collaboration runs directly via caller-driven `open_bulk_build` +
@@ -145,3 +145,58 @@ on one large build (`10M–10B` vectors).
   `open_bulk_build` rejects `Active` indexes (`InvalidArgument`), and low-level
   phase hooks (`run_worker*`, `publish*`, `index_manifest`, `descriptor`) are
   gated to tests/`test-support`.
+
+## Amendment (2026-12-01)
+
+- **Opt-in pre-activation frozen validation (`validate_before_activate`,
+  default `false`)**: Added
+  `BulkWorkerOptions::with_validate_before_activate(bool)` (default `false`).
+  When `false`, emission skips `LtHash::from_kv` SHA-512 hashing (persisting
+  `BuildState.expected_kv_lthash = None`), and publication transitions
+  `Loaded -> Active` directly via `activate_direct` (atomically deleting
+  `BuildState` `0x05`, flipping `Manifest -> Active` to fence late writers, and
+  clearing `BuildUnit` `0x06` when supported; falling through seamlessly if a
+  concurrent publisher already froze `Validating`). When `true`, emission
+  computes cryptographic SHA-512 `expected_kv_lthash` (`Option<LtHash>` tagged
+  `0`/`1` + 64 bytes on `BuildState`, required `None` at `epoch == 0` and
+  required `Some` in `Validating`; requesting `validate_before_activate = true`
+  on a `Loaded` build without it or joining a non-validating collaborative
+  epoch fails closed with `ErrorKind::InvalidArgument` without poisoning
+  `BuildState.failure`), and `STAGE_VALIDATE` scans `serving_data_range(id)`
+  (`[0x01..0x05)`) using `LeafPlan`-exact `minimal_separator_prefix` split
+  keys, `4 MiB` / `2 s` frozen snapshot rotation, and 12-variant serving-key
+  whitelisting + `LtHash::from_kv` without redundant serving-value `ValueCodec`
+  decoding.
+- **`InputSnapshot` segment framing (`KIND_SEGMENT_DATA = 2`) and `LtHash`
+  trust-boundary split**: Updated immutable segment files to kind byte `2` with
+  8-byte big-endian `xxh3_64` per-frame checksums (rejecting legacy kind `0`
+  fail-closed), still backed by whole-segment SHA-256 in `segments.bin` and
+  `InputManifest` (kind `0`). `STAGE_EMIT_RECORDS` uses a persistent LRU
+  `SegmentFileReader` with `with_verify_segments(false)` so whole-segment
+  SHA-256 is not re-hashed after `STAGE_SCATTER` while per-frame `xxh3_64`
+  still validates every read. Split `LtHash` so `from_kv` retains cryptographic
+  SHA-512 when validation is enabled, whereas internal stage conservation
+  (`from_membership`, `from_edge`) uses four seeded `xxh3_128` evaluations (512
+  bits, 512-byte stack fast-path).
+- **Planning, clustering, scratch I/O, and pipelined KV writes**:
+  - Updated `plan.bin` to `KTANNPL3`, persisting each heavy tree's two-level
+    `super_index` (`super_centers` and `super_children`, validated fail-closed
+    on load) so collaborative peers skip rebuilding it; added parallel center
+    training (`train_centers_with_parallelism`), deterministic margin-based
+    cluster rebalancing (`rebalance_by_margin`, preserving `[min, n - ceil(n/4)]`
+    with permutation-invariant `(margin ASC, dst ASC, cmp_tie ASC)` ordering),
+    parallel recursive partitioning (`build_shard_leaves_with_parallelism`,
+    `plan_upper_tree_with_parallelism`) with dynamic work-stealing
+    `parallel_chunks`, packed `CompactMeta` fields, and zero-clone moves.
+  - Added `ScratchQuota::with_fsync(collaborative)` so single-worker disk-spill
+    builds skip per-file `sync_all` and parent-directory `fsync` (prior epoch
+    scratch is wiped on restart), while collaborative builds retain durable
+    `fsync`, and wired a thread-safe LRU `IndexedFileCache` into `DiskStore`
+    (invalidated on scratch reclamation).
+  - Replaced `BTreeMap`/dead-`read_cache` emission writes with
+    `WriteLogicalTxn::apply_sorted_blind_puts` fed by a bounded
+    `ChunkCommitPipeline` across `parallelism.clamp(1, 8)` commit lanes on all
+    backends (including single-worker RocksDB and Memory), and upgraded
+    collaborative stage driving to continuous `drive_collaborative_stage` with
+    targeted `batch_get` refreshes of peer-held units and full deadline /
+    cancellation responsiveness.

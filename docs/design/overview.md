@@ -194,14 +194,16 @@ segmented Input Snapshot. Reservation hides it in Building state with a unified
 (`open_bulk_build` + `complete`) partitions work into deterministic Coarse
 Shards and Record-ID buckets, performs optional halo-bounded refinement without
 whole-tree residency, emits canonical serving KV records directly across fenced
-writer lanes, and validates frozen backend bytes plus 512-bit homomorphic
-multiset digests (`LtHash`) before atomically publishing the original identity
-as Active and reclaiming build metadata. Ample-memory single-worker builds
-(including the default `workspace = None` zero-disk mode) execute with zero
-workspace filesystem I/O or `BuildWorkspace` KV writes; constrained-memory and
-multi-worker builds coordinate through `BuildState` (`0x05`), compact tagged
-`BuildUnit` (`0x06`) renewable KV leases, and a minimal `BuildWorkspace`
-disk-scratch ledger. It does not replace an existing Active index.
+pipelined writer lanes, verifies internal exact-membership and tree-closure
+multiset digests (`LtHash`), and atomically publishes the original identity as
+Active and reclaims build metadata (with opt-in pre-activation frozen backend
+validation via `BulkWorkerOptions::with_validate_before_activate`). Ample-memory
+single-worker builds (including the default `workspace = None` zero-disk mode)
+execute with zero workspace filesystem I/O or `BuildWorkspace` KV writes;
+constrained-memory and multi-worker builds coordinate through `BuildState`
+(`0x05`), compact tagged `BuildUnit` (`0x06`) renewable KV leases, and a minimal
+`BuildWorkspace` disk-scratch ledger. It does not replace an existing Active
+index.
 
 ## 7. Performance and operational constraints
 

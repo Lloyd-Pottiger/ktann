@@ -334,18 +334,29 @@ Input Snapshot using `BulkBuildOptions::new()` (`with_sample_items`,
 index's identity-bound `BulkBuildJob` (rejecting already-`Active` indexes with
 `InvalidArgument`). Call `job.complete` (or `complete_with_control` /
 `complete_with_report`) with `BulkWorkerOptions::new()` to execute construction,
-loading, validation, publication, and cleanup. `BulkWorkerOptions::workspace()`
-is `Option<&Path>` and defaults to `None` (resident-only zero-disk execution,
-failing with `LimitExceeded` if spill is required or `InvalidArgument` if
-`distributed_workers > 1`); `with_workspace(dir)` enables disk spill and
-multi-worker collaboration, and `with_txn_limits(max_mutations, max_bytes)`
-bounds per-transaction write size. Multiple processes collaborate on one build
-by opening the same job and calling `complete` with `distributed_workers > 1`
-over a shared workspace. `job.status()` reports `BulkBuildStatus` (where
-`Loading` is a unit variant without fabricated entry estimates, while `Loaded`
-and `Validating` report exact sealed/verified serving entry counts). Publication
-returns an ordinary Active `Index`; incomplete builds are not available to
-serving operations.
+loading, optional pre-activation frozen validation, publication, and cleanup.
+`BulkWorkerOptions::workspace()` is `Option<&Path>` and defaults to `None`
+(resident-only zero-disk execution, failing with `LimitExceeded` if spill is
+required or `InvalidArgument` if `distributed_workers > 1`);
+`with_workspace(dir)` enables disk spill and multi-worker collaboration, and
+`with_txn_limits(max_mutations, max_bytes)` bounds per-transaction write size.
+`BulkWorkerOptions::with_validate_before_activate(bool)` (getter
+`validate_before_activate()`, default `false`) opts into pre-activation frozen
+backend scan validation (`STAGE_VALIDATE`): when `false`, `complete` verifies
+internal exact-membership and tree-closure conservation digests, skips
+`LtHash::from_kv` hashing, and transitions `Loaded -> Active` directly; when
+`true`, emission computes cryptographic SHA-512 `expected_kv_lthash` and
+publication verifies frozen backend slices across `serving_data_range` before
+activation (requesting `validate_before_activate = true` on a `Loaded` build
+loaded without `expected_kv_lthash`, or joining a non-validating collaborative
+epoch with `validate_before_activate = true`, fails closed with
+`InvalidArgument` without poisoning `BuildState.failure`). Multiple processes
+collaborate on one build by opening the same job and calling `complete` with
+`distributed_workers > 1` over a shared workspace. `job.status()` reports
+`BulkBuildStatus` (where `Loading` is a unit variant without fabricated entry
+estimates, while `Loaded` and `Validating` report exact sealed/verified serving
+entry counts). Publication returns an ordinary Active `Index`; incomplete builds
+are not available to serving operations.
 
 The [Bulk Build contract](bulk-build.md) defines segmented input capture,
 collaborative worker options, status, recovery, cancellation, and cleanup.

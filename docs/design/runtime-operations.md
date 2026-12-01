@@ -130,8 +130,10 @@ cooperatively cancellable, and retains foreground admission until CPU work ends.
 Apply uses ordinary bounded write attempts; cancellation or an unknown commit
 outcome can leave a valid, partially refined index.
 
-Bulk Build creates a new hidden index and publishes it only after exact
-validation. It shares the runtime's unified `controlled_compute` /
+Bulk Build creates a new hidden index, verifies exact-membership and
+tree-closure conservation digests, and publishes it atomically (with opt-in
+pre-activation frozen backend validation via `validate_before_activate`). It
+shares the runtime's unified `controlled_compute` /
 `drop_guarded_options` blocking-CPU boundary (retaining typed `CpuAdmission<B>`
 until blocking tasks exit even if the awaiting future drops), the shared
 `prepare_range_clear_step` helper used by index drop (with `LimitExceeded`

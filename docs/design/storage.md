@@ -274,10 +274,15 @@ Bulk Build persists three logical key families:
   reserved, `>= 1` once claimed), active `writer_token` (`[0; 32]` when
   reserved or frozen in `Validating`, non-zero otherwise), optional terminal
   `failure` (`ErrorKind`), topology and entry counts (`total_records`,
-  `total_entries`, `trees`, `partitions`), expected 512-bit homomorphic serving
-  KV digest (`LtHash`), and parallel validation split keys (`0..=255` splitters
-  defining `1..=256` slices). Deleted atomically on activation (and on
-  abort/drop).
+  `total_entries`, `trees`, `partitions`), optional expected 512-bit
+  cryptographic SHA-512 homomorphic serving KV digest
+  (`expected_kv_lthash: Option<LtHash>`, wire-encoded with a 1-byte tag: `0` for
+  `None`, `1` followed by 64 big-endian bytes for `Some(LtHash)`, rejecting tags
+  `>= 2` as `Corruption`; required `None` when `epoch == 0` and required `Some`
+  when `phase == Validating`), and parallel validation split keys (`0..=255`
+  strictly ascending compact minimal-separator prefixes strictly inside
+  `serving_data_range(id)` `[0x01..0x05)` defining `1..=256` slices). Deleted
+  atomically on activation (and on abort/drop).
 - **Build Workspace** (namespace `[0x00, 0x02] || id`, value `0x0f`) is a
   minimal disk-scratch ledger persisted only when a build spills to disk or
   collaborates across multiple workers (`distributed_workers > 1`); zero-disk
@@ -292,15 +297,18 @@ Bulk Build persists three logical key families:
 - **Build Unit** (`0x06`, value `0x10`, keyed by `(index, stage, unit)`) uses a
   compact fail-closed tagged enum (`0 = Leased`, `1 = Complete`) for claimed or
   completed disk stage work units (`stage = 1..32`, including
-  `Propose = 10+3r`, `Extract = 11+3r`, and `Apply = 12+3r`) and parallel
+  `Propose = 10+3r`, `Extract = 11+3r`, and `Apply = 12+3r`) and opt-in parallel
   validation slices (`stage = 40`). Absent keys are implicitly unclaimed (no
   upfront pre-materialization). `Leased` encodes only `(epoch, owner, expires_ms)`
   (~50 bytes on the wire, requiring `epoch >= 1`, `owner != [0; 32]`, and
   `expires_ms > 0`); `Complete` appends item counts (`records`, `kv_count`,
-  `aux_count`) and three 512-bit `LtHash` digests (~266 bytes). Activation
-  reclaims `[0x06..0x07)` inline via `clear_range` (or exact-budget point
-  deletes for single-worker non-`clear_range` builds); any deferred `BuildUnit`
-  keys are reclaimed by post-activation `cleanup()`.
+  `aux_count`) and three 512-bit `LtHash` digests (~266 bytes: seeded `xxh3_128`
+  digests for internal membership/edge conservation, and cryptographic SHA-512
+  `LtHash::from_kv` when `validate_before_activate` is enabled, or
+  `LtHash::ZERO` when disabled). Activation reclaims `[0x06..0x07)` inline via
+  `clear_range` (or exact-budget point deletes for single-worker
+  non-`clear_range` builds); any deferred `BuildUnit` keys are reclaimed by
+  post-activation `cleanup()`.
 
 Build metadata Debug output redacts source/workspace locators, validation split
 keys, worker options, and ownership tokens.
@@ -321,6 +329,11 @@ Only this module may compose raw logical keys. It exposes typed operations for:
 - atomically changing record membership and exact metadata;
 - installing and advancing split/merge states;
 - fencing source graph bodies and composing atomic graph replacements;
+- applying pre-encoded, strictly key-sorted Bulk Build serving KV batches via
+  `WriteLogicalTxn::apply_sorted_blind_puts` (enforcing strict ascending key
+  order, uniqueness, hard limits, mutation/byte and affected-bytes budgets, and
+  overlapping `read_cache` invalidation without rebuilding a `BTreeMap` or
+  populating dead `read_cache` entries);
 - bounded deletion of one partition prefix or full index range.
 
 Algorithm modules do not hand-build keys or partially update counts/synopses.
