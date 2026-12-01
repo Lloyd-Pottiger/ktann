@@ -742,7 +742,6 @@ impl<B: Backend> BulkBuildJob<B> {
         let name = self.name.clone();
         let id = self.logical_index_id();
         let retry = lifecycle::RetryPolicy::from_config(self.runtime.inner.config());
-        let cleanup_options = options.clone();
         self.runtime
             .inner
             .run_foreground(
@@ -750,14 +749,14 @@ impl<B: Backend> BulkBuildJob<B> {
                 Some(id),
                 options,
                 move |mut context| async move {
-                    lifecycle::drop_index_bound(&mut context, name, retry, Some(id)).await
+                    lifecycle::drop_index_bound(&mut context, name, retry, Some(id)).await?;
+                    match crate::runtime::bulk_worker::cleanup(&mut context, id, retry).await {
+                        Err(e) if e.kind() == ErrorKind::BulkBuildBusy => Ok(()),
+                        result => result,
+                    }
                 },
             )
-            .await?;
-        match self.cleanup_with_control(cleanup_options).await {
-            Err(e) if e.kind() == ErrorKind::BulkBuildBusy => Ok(()),
-            result => result,
-        }
+            .await
     }
 }
 

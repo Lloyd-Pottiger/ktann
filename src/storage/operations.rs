@@ -993,13 +993,6 @@ impl<'manifest> MutationBuilder<'manifest> {
         self.queue(encoded_key, Some(encoded_value))
     }
 
-    /// Queues bytes already validated against this builder's Manifest. Internal
-    /// artifact readers own canonical codec and index-identity validation; this
-    /// method still enforces adapter hard limits and physical admission budgets.
-    pub(crate) fn put_encoded(&mut self, key: Bytes, value: Bytes) -> Result<()> {
-        self.queue(key, Some(value))
-    }
-
     /// Queues a typed delete, superseding an earlier mutation to the same key.
     pub fn delete(&mut self, key: LogicalKey) -> Result<()> {
         let encoded_key = encode_input_key(&self.binding, &key)?;
@@ -1123,6 +1116,26 @@ impl<T> WriteLogicalTxn<'static, T> {
             affected_bytes: 0,
             read_cache: BTreeMap::new(),
         }
+    }
+
+    /// Rebinds a bootstrap write transaction to one Dropping Manifest transition,
+    /// preserving already-established read conflicts, cached reads, and budget accounting.
+    pub(crate) fn rebind_for_drop<'manifest>(
+        self,
+        manifest: &'manifest IndexManifest,
+    ) -> Result<WriteLogicalTxn<'manifest, T>> {
+        if manifest.lifecycle() != IndexLifecycle::Dropping {
+            return Err(Error::invalid_argument());
+        }
+        Ok(WriteLogicalTxn {
+            raw: self.raw,
+            binding: LogicalBinding::for_drop(manifest),
+            hard_limits: self.hard_limits,
+            budget: self.budget,
+            size: self.size,
+            affected_bytes: self.affected_bytes,
+            read_cache: self.read_cache,
+        })
     }
 }
 
@@ -1539,6 +1552,68 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         Ok(())
     }
 
+    /// Applies a pre-encoded, strictly key-sorted batch of blind puts directly
+    /// to the backend write batch without rebuilding a `BTreeMap` or populating
+    /// `read_cache` for keys that will not be read again before `commit`.
+    ///
+    /// Rejects unsorted or duplicate keys with [`ErrorKind::InvalidArgument`],
+    /// enforces adapter hard limits, mutation/byte budgets, and affected-data
+    /// accounting identically to [`Self::apply`], and invalidates any overlapping
+    /// `read_cache` entries so read-your-writes stays exact if the transaction
+    /// performs subsequent reads before committing.
+    pub(crate) async fn apply_sorted_blind_puts(&mut self, kvs: Vec<(Bytes, Bytes)>) -> Result<()> {
+        if kvs.is_empty() {
+            return Ok(());
+        }
+        let mut total_bytes = 0_usize;
+        let mut total_affected = 0_usize;
+        let mut prev_key: Option<&Bytes> = None;
+        for (key, value) in &kvs {
+            if prev_key.is_some_and(|prev| prev >= key) {
+                return Err(Error::invalid_argument());
+            }
+            prev_key = Some(key);
+            check_hard_limits(self.hard_limits, key, Some(value))?;
+            total_bytes = total_bytes
+                .checked_add(mutation_bytes(key, Some(value))?)
+                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+            let key_bytes = key
+                .len()
+                .checked_add(self.budget.mutation_key_overhead_bytes)
+                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+            let item_affected = key_bytes
+                .checked_mul(3)
+                .and_then(|n| n.checked_add(value.len()))
+                .and_then(|n| n.checked_add(64))
+                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+            total_affected = total_affected
+                .checked_add(item_affected)
+                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+        }
+        let next = self.size.with_charge(kvs.len(), total_bytes, self.budget)?;
+        let next_affected = self.add_affected(total_affected)?;
+        let overlap_keys: Vec<Bytes> = if self.read_cache.is_empty() {
+            Vec::new()
+        } else {
+            self.read_cache
+                .keys()
+                .filter(|cached_key| kvs.binary_search_by(|(k, _)| k.cmp(cached_key)).is_ok())
+                .cloned()
+                .collect()
+        };
+        let mutations = kvs
+            .into_iter()
+            .map(|(key, value)| Mutation::Put { key, value })
+            .collect();
+        self.raw.batch_mutate(mutations).await?;
+        for key in overlap_keys {
+            self.read_cache.remove(&key);
+        }
+        self.size = next;
+        self.affected_bytes = next_affected;
+        Ok(())
+    }
+
     /// Records this transaction's own write in the read cache.
     ///
     /// A later read must observe exactly these bytes through the backend
@@ -1759,5 +1834,149 @@ mod tests {
                 )),
             ]
         );
+    }
+
+    #[derive(Default)]
+    struct RecordingWriteTxn {
+        batches: Vec<Vec<Mutation>>,
+    }
+
+    impl ReadOps for RecordingWriteTxn {
+        async fn get(&mut self, _key: Bytes) -> Result<Option<Bytes>> {
+            Ok(None)
+        }
+
+        async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
+            Ok(vec![None; keys.len()])
+        }
+
+        async fn scan(&mut self, _range: &KeyRange, _limits: ScanLimits) -> Result<ScanPage> {
+            Err(Error::new(ErrorKind::Backend))
+        }
+
+        async fn batch_scan(
+            &mut self,
+            _ranges: &[KeyRange],
+            _limits: ScanLimits,
+        ) -> Result<Vec<ScanPage>> {
+            Err(Error::new(ErrorKind::Backend))
+        }
+    }
+
+    impl WriteTxn for RecordingWriteTxn {
+        async fn get_for_update(&mut self, _key: Bytes) -> Result<Option<Bytes>> {
+            Ok(None)
+        }
+
+        async fn batch_get_for_update(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
+            Ok(vec![None; keys.len()])
+        }
+
+        async fn put(&mut self, key: Bytes, value: Bytes) -> Result<()> {
+            self.batches.push(vec![Mutation::Put { key, value }]);
+            Ok(())
+        }
+
+        async fn insert(&mut self, key: Bytes, value: Bytes) -> Result<InsertOutcome> {
+            self.batches.push(vec![Mutation::Put { key, value }]);
+            Ok(InsertOutcome::Inserted)
+        }
+
+        async fn delete(&mut self, key: Bytes) -> Result<()> {
+            self.batches.push(vec![Mutation::Delete { key }]);
+            Ok(())
+        }
+
+        async fn batch_mutate(&mut self, mutations: Vec<Mutation>) -> Result<()> {
+            self.batches.push(mutations);
+            Ok(())
+        }
+
+        async fn clear_range(&mut self, _range: &KeyRange) -> Result<()> {
+            Ok(())
+        }
+
+        async fn commit_with(self, _start: CommitStart) -> Result<()> {
+            Ok(())
+        }
+
+        async fn rollback(self) {}
+    }
+
+    #[tokio::test]
+    async fn apply_sorted_blind_puts_validates_order_limits_and_skips_read_cache() {
+        let limits = HardLimits {
+            max_key_bytes: 16,
+            max_value_bytes: 16,
+        };
+        let budget = AdmissionBudget {
+            max_mutations: 3,
+            max_mutation_bytes: 64,
+            mutation_key_overhead_bytes: 4,
+        };
+        let mut txn = WriteLogicalTxn::bootstrap(RecordingWriteTxn::default(), limits, budget);
+
+        // Pre-populate read_cache with one disjoint key and one overlapping key.
+        txn.read_cache.insert(
+            Bytes::from_static(b"0_fence"),
+            ReadCacheEntry {
+                value: Some(Bytes::from_static(b"keep")),
+                update_protected: true,
+            },
+        );
+        txn.read_cache.insert(
+            Bytes::from_static(b"b"),
+            ReadCacheEntry {
+                value: Some(Bytes::from_static(b"old")),
+                update_protected: true,
+            },
+        );
+
+        // Unsorted or duplicate keys fail closed with InvalidArgument without mutating state.
+        let unsorted = txn
+            .apply_sorted_blind_puts(vec![
+                (Bytes::from_static(b"b"), Bytes::from_static(b"1")),
+                (Bytes::from_static(b"a"), Bytes::from_static(b"2")),
+            ])
+            .await;
+        assert_eq!(unsorted.unwrap_err().kind(), ErrorKind::InvalidArgument);
+
+        let dup = txn
+            .apply_sorted_blind_puts(vec![
+                (Bytes::from_static(b"a"), Bytes::from_static(b"1")),
+                (Bytes::from_static(b"a"), Bytes::from_static(b"2")),
+            ])
+            .await;
+        assert_eq!(dup.unwrap_err().kind(), ErrorKind::InvalidArgument);
+
+        // Over-budget batch fails closed with LimitExceeded.
+        let over_muts = txn
+            .apply_sorted_blind_puts(vec![
+                (Bytes::from_static(b"a"), Bytes::from_static(b"1")),
+                (Bytes::from_static(b"b"), Bytes::from_static(b"2")),
+                (Bytes::from_static(b"c"), Bytes::from_static(b"3")),
+                (Bytes::from_static(b"d"), Bytes::from_static(b"4")),
+            ])
+            .await;
+        assert_eq!(over_muts.unwrap_err().kind(), ErrorKind::LimitExceeded);
+        assert!(txn.raw.batches.is_empty());
+
+        // Valid sorted blind puts write directly, invalidate overlapping cache entry, and do not
+        // populate read_cache with newly written blind keys.
+        txn.apply_sorted_blind_puts(vec![
+            (Bytes::from_static(b"a"), Bytes::from_static(b"v1")),
+            (Bytes::from_static(b"b"), Bytes::from_static(b"v2")),
+        ])
+        .await
+        .expect("sorted blind puts");
+
+        assert_eq!(txn.raw.batches.len(), 1);
+        assert_eq!(txn.raw.batches[0].len(), 2);
+        assert_eq!(txn.size().mutations, 2);
+        assert_eq!(txn.size().bytes, 6);
+        assert!(txn.affected_bytes() > 0);
+        assert!(txn.read_cache.contains_key(&Bytes::from_static(b"0_fence")));
+        assert!(!txn.read_cache.contains_key(&Bytes::from_static(b"a")));
+        assert!(!txn.read_cache.contains_key(&Bytes::from_static(b"b")));
     }
 }

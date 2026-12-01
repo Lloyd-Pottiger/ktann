@@ -1265,7 +1265,7 @@ pub(crate) async fn clear_stale_serving_data<B: Backend>(
 }
 
 pub(super) fn split_into_chunks(
-    kvs: &[(Bytes, Bytes)],
+    kvs: Vec<(Bytes, Bytes)>,
     budget: AdmissionBudget,
 ) -> Result<Vec<Vec<(Bytes, Bytes)>>> {
     let max_muts = budget.max_mutations;
@@ -1319,7 +1319,7 @@ pub(super) fn split_into_chunks(
         }
         cur_bytes += item_bytes;
         cur_affected += item_affected;
-        cur.push((k.clone(), v.clone()));
+        cur.push((k, v));
     }
     if !cur.is_empty() {
         chunks.push(cur);

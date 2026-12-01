@@ -452,7 +452,7 @@ pub(crate) async fn drop_index_bound<B: Backend>(
             if build_id.is_some() && manifest.lifecycle() == IndexLifecycle::Active {
                 return Err(Error::invalid_argument());
             }
-            let step = match manifest.lifecycle() {
+            let (txn, step) = match manifest.lifecycle() {
                 IndexLifecycle::Active | IndexLifecycle::Building => {
                     let dropping = manifest.with_lifecycle(IndexLifecycle::Dropping);
                     txn.put(
@@ -460,39 +460,25 @@ pub(crate) async fn drop_index_bound<B: Backend>(
                         PersistentValue::IndexManifest(dropping),
                     )
                     .await?;
-                    DropStep::Commit {
-                        cursor: None,
-                        complete: false,
-                    }
+                    (
+                        txn,
+                        DropStep::Commit {
+                            cursor: None,
+                            complete: false,
+                        },
+                    )
                 }
                 IndexLifecycle::Dropping => {
-                    let raw = txn.into_raw();
-                    txn = WriteLogicalTxn::for_drop(raw, &manifest, hard_limits, budget)?;
-
-                    let Some(existing) = txn.get_for_update(name_key.clone()).await? else {
-                        txn.rollback().await;
-                        return Ok(DropAttempt::Complete);
-                    };
-                    let PersistentValue::IndexNameEntry(entry) = existing else {
-                        return Err(Error::new(ErrorKind::Corruption));
-                    };
-                    let current =
-                        read_manifest_for_update(&mut txn, entry.logical_index_id()).await?;
-                    if current.lifecycle() != IndexLifecycle::Dropping {
-                        return Err(Error::new(ErrorKind::Corruption));
-                    }
-                    if current.logical_index_id() != manifest.logical_index_id() {
-                        return Err(Error::new(ErrorKind::Corruption));
-                    }
-
-                    prepare_delete_step(
+                    let mut txn = txn.rebind_for_drop(&manifest)?;
+                    let step = prepare_delete_step(
                         &mut txn,
                         &name_key,
-                        &current,
+                        &manifest,
                         capabilities,
                         cursor.as_ref(),
                     )
-                    .await?
+                    .await?;
+                    (txn, step)
                 }
             };
             match step {

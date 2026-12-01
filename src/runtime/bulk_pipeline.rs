@@ -314,11 +314,7 @@ impl<B: Backend> StageEnv<B> {
                             _ => return Err(Error::new(ErrorKind::BulkBuildSuperseded)),
                         }
                     }
-                    let mut batch = txn.mutations();
-                    for (k, v) in chunk_ref {
-                        batch.put_encoded(k.clone(), v.clone())?;
-                    }
-                    txn.apply(batch).await?;
+                    txn.apply_sorted_blind_puts(chunk_ref.to_vec()).await?;
                     Ok((Some(txn), ()))
                 }
                 .await;
@@ -336,7 +332,7 @@ impl<B: Backend> StageEnv<B> {
         if kvs.is_empty() {
             return Ok(());
         }
-        let chunks = super::split_into_chunks(&kvs, self.budget)?;
+        let chunks = super::split_into_chunks(kvs, self.budget)?;
         let fanout = self
             .writer_lanes
             .clamp(1, MAX_WRITER_LANES)
@@ -368,6 +364,118 @@ impl<B: Backend> StageEnv<B> {
             res.map_err(|e| Error::with_source(ErrorKind::Other, e))??;
         }
         Ok(())
+    }
+}
+
+/// Bounded producer handle pushing pre-sorted KV chunks into a [`ChunkCommitPipeline`].
+#[derive(Clone)]
+struct ChunkCommitSender {
+    tx: tokio::sync::mpsc::Sender<Vec<(Bytes, Bytes)>>,
+    budget: AdmissionBudget,
+    failed: Arc<AtomicBool>,
+}
+
+impl ChunkCommitSender {
+    /// Splits `kvs` by value into budget-bounded chunks and enqueues them asynchronously.
+    ///
+    /// Returns `Ok(false)` once a consumer lane has already failed so the producer can stop
+    /// early and let [`ChunkCommitPipeline::finish`] return the underlying backend error.
+    async fn send_kvs(&self, kvs: Vec<(Bytes, Bytes)>) -> Result<bool> {
+        if kvs.is_empty() {
+            return Ok(!self.failed.load(Ordering::Acquire));
+        }
+        let chunks = super::split_into_chunks(kvs, self.budget)?;
+        for chunk in chunks {
+            if self.failed.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+            if self.tx.send(chunk).await.is_err() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Bounded multi-lane commit pipeline overlapping CPU KV encoding with backend commit RTTs.
+struct ChunkCommitPipeline {
+    sender: Option<ChunkCommitSender>,
+    workers: tokio::task::JoinSet<Result<()>>,
+}
+
+impl ChunkCommitPipeline {
+    fn new<B: Backend>(env: &StageEnv<B>, lease: Option<UnitLease>) -> Self {
+        let lanes = env.writer_lanes.clamp(1, MAX_WRITER_LANES);
+        let capacity = lanes.saturating_mul(2).max(2);
+        let (tx, rx) = tokio::sync::mpsc::channel::<Vec<(Bytes, Bytes)>>(capacity);
+        let rx = Arc::new(tokio::sync::Mutex::new(rx));
+        let failed = Arc::new(AtomicBool::new(false));
+        let mut workers = tokio::task::JoinSet::<Result<()>>::new();
+        for _ in 0..lanes {
+            let rx_c = Arc::clone(&rx);
+            let env_c = env.clone();
+            let lease_c = lease.clone();
+            let failed_c = Arc::clone(&failed);
+            workers.spawn(async move {
+                loop {
+                    if failed_c.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    if let Err(e) = crate::runtime::check_control(&env_c.control) {
+                        failed_c.store(true, Ordering::Release);
+                        rx_c.lock().await.close();
+                        return Err(e);
+                    }
+                    let chunk = {
+                        let mut guard = rx_c.lock().await;
+                        guard.recv().await
+                    };
+                    let Some(chunk) = chunk else {
+                        return Ok(());
+                    };
+                    if let Err(e) = env_c.commit_chunk(lease_c.as_ref(), chunk).await {
+                        failed_c.store(true, Ordering::Release);
+                        rx_c.lock().await.close();
+                        return Err(e);
+                    }
+                }
+            });
+        }
+        Self {
+            sender: Some(ChunkCommitSender {
+                tx,
+                budget: env.budget,
+                failed,
+            }),
+            workers,
+        }
+    }
+
+    fn sender(&self) -> ChunkCommitSender {
+        self.sender
+            .as_ref()
+            .expect("ChunkCommitPipeline sender used before finish")
+            .clone()
+    }
+
+    /// Closes the channel and awaits every commit lane, surfacing the first backend error.
+    async fn finish(mut self) -> Result<()> {
+        self.sender.take();
+        let mut first_err: Option<Error> = None;
+        while let Some(res) = self.workers.join_next().await {
+            match res.map_err(|e| Error::with_source(ErrorKind::Other, e)) {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) | Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 }
 
@@ -1765,6 +1873,9 @@ impl<B: Backend> PipelineContext<B> {
 
         let ctx = Arc::clone(self);
         let lp = Arc::clone(leaf_plan);
+        let stage_pipeline =
+            (!self.env.persists_units()).then(|| ChunkCommitPipeline::new(&self.env, None));
+        let stage_sender = stage_pipeline.as_ref().map(ChunkCommitPipeline::sender);
         let done = drive_stage_owned(
             &self.env,
             STAGE_EMIT_RECORDS,
@@ -1773,14 +1884,18 @@ impl<B: Backend> PipelineContext<B> {
             move |b, lease| {
                 let ctx_u = Arc::clone(&ctx);
                 let lp_u = Arc::clone(&lp);
+                let sender_u = stage_sender.clone();
                 async move {
                     ctx_u
-                        .emit_record_bucket(b, lease, lp_u, max_records_per_subbatch)
+                        .emit_record_bucket(b, lease, sender_u, lp_u, max_records_per_subbatch)
                         .await
                 }
             },
         )
         .await?;
+        if let Some(pipeline) = stage_pipeline {
+            pipeline.finish().await?;
+        }
 
         self.reclaim(
             ReclaimStage::EmitRecords {
@@ -1797,6 +1912,7 @@ impl<B: Backend> PipelineContext<B> {
         self: &Arc<Self>,
         bucket: u32,
         lease: Option<UnitLease>,
+        stage_sender: Option<ChunkCommitSender>,
         leaf_plan: Arc<LeafPlan>,
         max_records_per_subbatch: usize,
     ) -> Result<UnitOutput> {
@@ -1823,6 +1939,15 @@ impl<B: Backend> PipelineContext<B> {
             records: locs.len() as u64,
             ..UnitOutput::default()
         };
+        let unit_pipeline = stage_sender
+            .is_none()
+            .then(|| ChunkCommitPipeline::new(&self.env, lease));
+        let sender = stage_sender.unwrap_or_else(|| {
+            unit_pipeline
+                .as_ref()
+                .expect("unit pipeline created when stage_sender is None")
+                .sender()
+        });
         while !id_refs.is_empty() {
             let take_n = id_refs.len().min(max_records_per_subbatch);
             let sub_refs: Vec<_> = id_refs.drain(..take_n).collect();
@@ -1845,7 +1970,13 @@ impl<B: Backend> PipelineContext<B> {
             total.kv_count += kvs.len() as u64;
             total.kv_lthash.add_assign(kv_lt);
             total.aux_lthash.add_assign(loc_lt);
-            self.env.commit_unit_kvs(lease.as_ref(), kvs).await?;
+            if !sender.send_kvs(kvs).await? {
+                break;
+            }
+        }
+        drop(sender);
+        if let Some(pipeline) = unit_pipeline {
+            pipeline.finish().await?;
         }
         Ok(total)
     }
@@ -1862,6 +1993,9 @@ impl<B: Backend> PipelineContext<B> {
 
         let ctx = Arc::clone(self);
         let lp = Arc::clone(leaf_plan);
+        let stage_pipeline =
+            (!self.env.persists_units()).then(|| ChunkCommitPipeline::new(&self.env, None));
+        let stage_sender = stage_pipeline.as_ref().map(ChunkCommitPipeline::sender);
         let done = drive_stage_owned(
             &self.env,
             STAGE_EMIT_TREES,
@@ -1871,14 +2005,18 @@ impl<B: Backend> PipelineContext<B> {
                 let ctx_u = Arc::clone(&ctx);
                 let lp_u = Arc::clone(&lp);
                 let gb_u = Arc::clone(&graph_budget);
+                let sender_u = stage_sender.clone();
                 async move {
                     ctx_u
-                        .emit_tree_bucket(tb, lease, lp_u, gb_u, graph_threads)
+                        .emit_tree_bucket(tb, lease, sender_u, lp_u, gb_u, graph_threads)
                         .await
                 }
             },
         )
         .await?;
+        if let Some(pipeline) = stage_pipeline {
+            pipeline.finish().await?;
+        }
         Ok(done.outputs)
     }
 
@@ -1886,6 +2024,7 @@ impl<B: Backend> PipelineContext<B> {
         self: &Arc<Self>,
         tb: u32,
         lease: Option<UnitLease>,
+        stage_sender: Option<ChunkCommitSender>,
         leaf_plan: Arc<LeafPlan>,
         graph_budget: Arc<GraphMemoryBudget>,
         graph_threads: usize,
@@ -1906,6 +2045,15 @@ impl<B: Backend> PipelineContext<B> {
             records: bucket_trees.len() as u64,
             ..UnitOutput::default()
         };
+        let unit_pipeline = stage_sender
+            .is_none()
+            .then(|| ChunkCommitPipeline::new(&self.env, lease));
+        let sender = stage_sender.unwrap_or_else(|| {
+            unit_pipeline
+                .as_ref()
+                .expect("unit pipeline created when stage_sender is None")
+                .sender()
+        });
         while !bucket_trees.is_empty() {
             let mut wave_leaves = 0_u64;
             let mut take_trees = 0_usize;
@@ -1918,12 +2066,12 @@ impl<B: Backend> PipelineContext<B> {
             }
             let mut wave: Vec<UpperTreeBucket> = bucket_trees.drain(..take_trees).collect();
 
-            let delta = if wave.len() == 1
+            let (delta, keep_going) = if wave.len() == 1
                 && wave[0].1 > 8_192
                 && let Some((tk, total_l, children)) = wave.pop()
             {
                 self.emit_large_upper_tree(
-                    lease.as_ref(),
+                    &sender,
                     tk,
                     total_l,
                     children,
@@ -1932,10 +2080,17 @@ impl<B: Backend> PipelineContext<B> {
                 )
                 .await?
             } else {
-                self.emit_upper_tree_wave(lease.as_ref(), wave, &graph_budget, graph_threads)
+                self.emit_upper_tree_wave(&sender, wave, &graph_budget, graph_threads)
                     .await?
             };
             total.accumulate(delta);
+            if !keep_going {
+                break;
+            }
+        }
+        drop(sender);
+        if let Some(pipeline) = unit_pipeline {
+            pipeline.finish().await?;
         }
         Ok(total)
     }
@@ -1993,13 +2148,13 @@ impl<B: Backend> PipelineContext<B> {
 
     async fn emit_large_upper_tree(
         self: &Arc<Self>,
-        lease: Option<&UnitLease>,
+        sender: &ChunkCommitSender,
         tk: TreeKey,
         total_l: u64,
         children: Vec<(PartitionKey, PartitionCentroid)>,
         graph_budget: &Arc<GraphMemoryBudget>,
         graph_threads: usize,
-    ) -> Result<UnitOutput> {
+    ) -> Result<(UnitOutput, bool)> {
         let ctx_p = Arc::clone(self);
         let tk_p = tk.clone();
         let planned = self
@@ -2022,11 +2177,18 @@ impl<B: Backend> PipelineContext<B> {
             kv_lthash: LtHash::from_kv(&planned.tree_manifest_kv.0, &planned.tree_manifest_kv.1),
             ..UnitOutput::default()
         };
-        self.env
-            .commit_unit_kvs(lease, vec![planned.tree_manifest_kv])
-            .await?;
+        let mut pending_manifest = Some(planned.tree_manifest_kv);
 
         let mut nodes = planned.internal_nodes;
+        if nodes.is_empty() {
+            let keep_going = if let Some(tm_kv) = pending_manifest.take() {
+                sender.send_kvs(vec![tm_kv]).await?
+            } else {
+                true
+            };
+            return Ok((out, keep_going));
+        }
+
         while !nodes.is_empty() {
             let n_take = nodes.len().min(64);
             let node_batch: Vec<_> = nodes.drain(..n_take).collect();
@@ -2052,18 +2214,30 @@ impl<B: Backend> PipelineContext<B> {
             out.kv_lthash.add_assign(enc.kv_lthash);
             out.aux_lthash.add_assign(enc.edge_def_lthash);
             out.aux2_lthash.add_assign(enc.edge_ref_lthash);
-            self.env.commit_unit_kvs(lease, enc.kvs).await?;
+            let kvs = if let Some(tm_kv) = pending_manifest.take() {
+                // `TreeManifest` (`0x03`) sorts strictly before all `Partition` (`0x04`) keys,
+                // so bundling it at index 0 preserves strict ascending order without sorting.
+                let mut combined = Vec::with_capacity(enc.kvs.len() + 1);
+                combined.push(tm_kv);
+                combined.extend(enc.kvs);
+                combined
+            } else {
+                enc.kvs
+            };
+            if !sender.send_kvs(kvs).await? {
+                return Ok((out, false));
+            }
         }
-        Ok(out)
+        Ok((out, true))
     }
 
     async fn emit_upper_tree_wave(
         self: &Arc<Self>,
-        lease: Option<&UnitLease>,
+        sender: &ChunkCommitSender,
         wave: Vec<UpperTreeBucket>,
         graph_budget: &Arc<GraphMemoryBudget>,
         graph_threads: usize,
-    ) -> Result<UnitOutput> {
+    ) -> Result<(UnitOutput, bool)> {
         let ctx_w = Arc::clone(self);
         let budget_w = Arc::clone(graph_budget);
         let (out, kvs) = self
@@ -2108,8 +2282,8 @@ impl<B: Backend> PipelineContext<B> {
                 Ok((out, kvs))
             })
             .await?;
-        self.env.commit_unit_kvs(lease, kvs).await?;
-        Ok(out)
+        let keep_going = sender.send_kvs(kvs).await?;
+        Ok((out, keep_going))
     }
 
     /// Stage 32: Emits `[0x04 Leaf Partitions]` and reclaims final shard state.
@@ -2120,6 +2294,9 @@ impl<B: Backend> PipelineContext<B> {
         let coarse_shards = self.plan.total_shards;
         let ctx = Arc::clone(self);
         let lp = Arc::clone(leaf_plan);
+        let stage_pipeline =
+            (!self.env.persists_units()).then(|| ChunkCommitPipeline::new(&self.env, None));
+        let stage_sender = stage_pipeline.as_ref().map(ChunkCommitPipeline::sender);
         let done = drive_stage_owned(
             &self.env,
             STAGE_EMIT_LEAVES,
@@ -2128,10 +2305,14 @@ impl<B: Backend> PipelineContext<B> {
             move |s, lease| {
                 let ctx_u = Arc::clone(&ctx);
                 let lp_u = Arc::clone(&lp);
-                async move { ctx_u.emit_leaf_shard(s, lease, lp_u).await }
+                let sender_u = stage_sender.clone();
+                async move { ctx_u.emit_leaf_shard(s, lease, sender_u, lp_u).await }
             },
         )
         .await?;
+        if let Some(pipeline) = stage_pipeline {
+            pipeline.finish().await?;
+        }
 
         self.reclaim(
             ReclaimStage::FinalShards {
@@ -2147,6 +2328,7 @@ impl<B: Backend> PipelineContext<B> {
         self: &Arc<Self>,
         s: u32,
         lease: Option<UnitLease>,
+        stage_sender: Option<ChunkCommitSender>,
         leaf_plan: Arc<LeafPlan>,
     ) -> Result<UnitOutput> {
         let ctx_enc = Arc::clone(self);
@@ -2178,7 +2360,11 @@ impl<B: Backend> PipelineContext<B> {
             return Ok(UnitOutput::default());
         };
         let kv_count = enc.kvs.len() as u64;
-        self.env.commit_unit_kvs(lease.as_ref(), enc.kvs).await?;
+        if let Some(sender) = stage_sender {
+            let _ = sender.send_kvs(enc.kvs).await?;
+        } else {
+            self.env.commit_unit_kvs(lease.as_ref(), enc.kvs).await?;
+        }
         Ok(UnitOutput {
             records: enc.records,
             kv_count,
@@ -2401,13 +2587,7 @@ pub(crate) async fn run_pipeline<B: Backend>(
     }
 
     let parallelism = options.parallelism.max(1);
-    let writer_lanes = if options.distributed_workers > 1
-        || bulk.backend().capabilities().transactional_clear_range
-    {
-        parallelism.clamp(1, MAX_WRITER_LANES)
-    } else {
-        1
-    };
+    let writer_lanes = parallelism.clamp(1, MAX_WRITER_LANES);
     let env = StageEnv {
         backend: bulk.backend(),
         control: bulk.options().clone(),
