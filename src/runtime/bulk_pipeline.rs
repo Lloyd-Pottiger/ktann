@@ -8,7 +8,7 @@
 //! and coordinates collaborative `BuildUnit` leases with deterministic single-owner
 //! post-barrier reclamation when `distributed_workers > 1`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -390,6 +390,26 @@ impl ChunkCommitSender {
                 return Ok(false);
             }
             if self.tx.send(chunk).await.is_err() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Splits `kvs` by value into budget-bounded chunks and enqueues them from a blocking
+    /// CPU/disk thread.
+    ///
+    /// Returns `Ok(false)` once a consumer lane has already failed or closed the channel.
+    fn send_kvs_blocking(&self, kvs: Vec<(Bytes, Bytes)>) -> Result<bool> {
+        if kvs.is_empty() {
+            return Ok(!self.failed.load(Ordering::Acquire));
+        }
+        let chunks = super::split_into_chunks(kvs, self.budget)?;
+        for chunk in chunks {
+            if self.failed.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+            if self.tx.blocking_send(chunk).is_err() {
                 return Ok(false);
             }
         }
@@ -1271,6 +1291,78 @@ struct PipelineContext<B: Backend> {
     emit_conc: usize,
 }
 
+/// Plans `(scatter_conc, segs_per_run, scatter_units)` coherently within `effective_mem`.
+///
+/// Under tight memory budgets with many input segments (for example 512 MiB / 768D / 100k
+/// segments), greedily giving all memory slots to `scatter_conc` would collapse
+/// `segs_per_run` to `1` and explode the number of `ids-*`/`vec-*` run files opened in
+/// `STAGE_DEDUP` and `STAGE_LEAVES`.
+///
+/// In collaborative mode (`collaborative == true`), `(segs_per_run, scatter_units)` is
+/// derived strictly from shared build parameters (`seg_count`, `target_shard_rows`) so
+/// heterogeneous peers with different local `(memory_bytes, parallelism)` agree identically
+/// on every `STAGE_SCATTER` unit's segment range while adapting only local `scatter_conc`.
+fn plan_scatter_layout(
+    seg_count: usize,
+    dim: usize,
+    target_shard_rows: usize,
+    effective_mem: usize,
+    parallelism: usize,
+    in_memory: bool,
+    collaborative: bool,
+) -> Result<(usize, usize, u32)> {
+    if seg_count == 0 {
+        return Ok((1, 1, 0));
+    }
+    let max_conc = if in_memory {
+        parallelism.clamp(1, 16)
+    } else {
+        parallelism.clamp(1, 8)
+    };
+    let (scatter_conc, segs_per_run) = if in_memory {
+        let spr = seg_count.div_ceil(2_048).clamp(1, 32);
+        let units = seg_count.div_ceil(spr);
+        (max_conc.min(units).max(1), spr)
+    } else {
+        let seg_mem_est = (16_384_usize)
+            .saturating_mul(dim.saturating_mul(4).saturating_add(256))
+            .max(1);
+        let total_seg_slots = (effective_mem / seg_mem_est).max(1);
+        let desired_segs = seg_count.div_ceil(2_048).clamp(1, 32);
+        if collaborative {
+            // Shared across all peers: derive `segs_per_run` strictly from `seg_count` and
+            // `plan.target_shard_rows` (bound in `plan.bin`), never local memory or parallelism.
+            let spr = if desired_segs == 1 {
+                1
+            } else {
+                let shared_cap = (target_shard_rows.saturating_mul(2) / 16_384).clamp(2, 32);
+                desired_segs.min(shared_cap)
+            };
+            let units = seg_count.div_ceil(spr);
+            let conc = (total_seg_slots / spr).clamp(1, max_conc).min(units).max(1);
+            (conc, spr)
+        } else if desired_segs == 1 {
+            let conc = total_seg_slots.clamp(1, max_conc).min(seg_count).max(1);
+            (conc, 1)
+        } else {
+            let min_conc = if total_seg_slots >= 4 {
+                2.min(max_conc)
+            } else {
+                1
+            };
+            let conc = (total_seg_slots / desired_segs)
+                .clamp(min_conc, max_conc)
+                .max(1);
+            let spr = (total_seg_slots / conc).clamp(1, desired_segs);
+            let units = seg_count.div_ceil(spr);
+            (conc.min(units).max(1), spr)
+        }
+    };
+    let scatter_units = u32::try_from(seg_count.div_ceil(segs_per_run))
+        .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
+    Ok((scatter_conc, segs_per_run, scatter_units))
+}
+
 impl<B: Backend> PipelineContext<B> {
     #[expect(
         clippy::too_many_arguments,
@@ -1291,18 +1383,15 @@ impl<B: Backend> PipelineContext<B> {
         let effective_mem = options.memory_bytes;
         let refinement_rounds = descriptor.refinement_rounds().unwrap_or(0);
         let seg_count = snapshot.segments().len();
-        let seg_mem_est = (16_384_usize)
-            .saturating_mul(env.manifest.config().dimension() * 4 + 256)
-            .max(1);
-        let scatter_conc = if in_memory {
-            parallelism.min(16)
-        } else {
-            (effective_mem / seg_mem_est).clamp(1, parallelism.min(8))
-        };
-        let max_segs_by_mem = (effective_mem / scatter_conc.max(1) / seg_mem_est).clamp(1, 32);
-        let segs_per_run = seg_count.div_ceil(2_048).max(1).min(max_segs_by_mem);
-        let scatter_units = u32::try_from(seg_count.div_ceil(segs_per_run))
-            .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
+        let (scatter_conc, segs_per_run, scatter_units) = plan_scatter_layout(
+            seg_count,
+            env.manifest.config().dimension(),
+            plan.target_shard_rows,
+            effective_mem,
+            parallelism,
+            in_memory,
+            options.distributed_workers > 1,
+        )?;
         let leaf_conc = (effective_mem / (96 * 1024 * 1024))
             .clamp(1, parallelism.min(8))
             .min(plan.total_shards.max(1) as usize);
@@ -1871,31 +1960,78 @@ impl<B: Backend> PipelineContext<B> {
             },
         );
 
-        let ctx = Arc::clone(self);
-        let lp = Arc::clone(leaf_plan);
-        let stage_pipeline =
-            (!self.env.persists_units()).then(|| ChunkCommitPipeline::new(&self.env, None));
-        let stage_sender = stage_pipeline.as_ref().map(ChunkCommitPipeline::sender);
-        let done = drive_stage_owned(
-            &self.env,
-            STAGE_EMIT_RECORDS,
-            id_buckets,
-            self.emit_conc,
-            move |b, lease| {
-                let ctx_u = Arc::clone(&ctx);
-                let lp_u = Arc::clone(&lp);
-                let sender_u = stage_sender.clone();
-                async move {
-                    ctx_u
-                        .emit_record_bucket(b, lease, sender_u, lp_u, max_records_per_subbatch)
+        let done = if !self.env.persists_units() && id_buckets > 0 {
+            let stage_pipeline = ChunkCommitPipeline::new(&self.env, None);
+            let workers = self.emit_conc.max(1).min(id_buckets as usize);
+            let next_bucket = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let mut tasks = tokio::task::JoinSet::<Result<Vec<(u32, UnitOutput)>>>::new();
+            for _ in 0..workers {
+                let ctx_w = Arc::clone(self);
+                let lp_w = Arc::clone(leaf_plan);
+                let counter = Arc::clone(&next_bucket);
+                let sender_w = stage_pipeline.sender();
+                tasks.spawn(async move {
+                    ctx_w
+                        .clone()
+                        .spawn_cpu(move |ctrl| {
+                            let check = || crate::runtime::check_control(ctrl);
+                            // Persist one `SegmentFileReader` (and its 32-FD cache) across all
+                            // subbatches and buckets handled by this worker.
+                            let mut seg_reader = ctx_w.snapshot.frame_reader();
+                            let mut local_done = Vec::new();
+                            loop {
+                                check()?;
+                                let b = counter.fetch_add(1, Ordering::SeqCst);
+                                if b >= id_buckets {
+                                    return Ok(local_done);
+                                }
+                                let (out, keep_going) = ctx_w.encode_and_send_record_bucket(
+                                    b,
+                                    &lp_w,
+                                    max_records_per_subbatch,
+                                    &mut seg_reader,
+                                    &sender_w,
+                                    &check,
+                                )?;
+                                local_done.push((b, out));
+                                if !keep_going {
+                                    return Ok(local_done);
+                                }
+                            }
+                        })
                         .await
-                }
-            },
-        )
-        .await?;
-        if let Some(pipeline) = stage_pipeline {
-            pipeline.finish().await?;
-        }
+                });
+            }
+            let mut results = Vec::with_capacity(id_buckets as usize);
+            while let Some(res) = tasks.join_next().await {
+                results.extend(res.map_err(|e| Error::with_source(ErrorKind::Other, e))??);
+            }
+            stage_pipeline.finish().await?;
+            results.sort_unstable_by_key(|(b, _)| *b);
+            StageOutcome {
+                outputs: results.into_iter().map(|(_, uo)| uo).collect(),
+                owns_reclaim: true,
+            }
+        } else {
+            let ctx = Arc::clone(self);
+            let lp = Arc::clone(leaf_plan);
+            drive_stage_owned(
+                &self.env,
+                STAGE_EMIT_RECORDS,
+                id_buckets,
+                self.emit_conc,
+                move |b, lease| {
+                    let ctx_u = Arc::clone(&ctx);
+                    let lp_u = Arc::clone(&lp);
+                    async move {
+                        ctx_u
+                            .emit_record_bucket(b, lease, lp_u, max_records_per_subbatch)
+                            .await
+                    }
+                },
+            )
+            .await?
+        };
 
         self.reclaim(
             ReclaimStage::EmitRecords {
@@ -1908,76 +2044,80 @@ impl<B: Backend> PipelineContext<B> {
         Ok(done.outputs)
     }
 
-    async fn emit_record_bucket(
-        self: &Arc<Self>,
+    fn encode_and_send_record_bucket(
+        &self,
         bucket: u32,
-        lease: Option<UnitLease>,
-        stage_sender: Option<ChunkCommitSender>,
-        leaf_plan: Arc<LeafPlan>,
+        leaf_plan: &LeafPlan,
         max_records_per_subbatch: usize,
-    ) -> Result<UnitOutput> {
-        let ctx_load = Arc::clone(self);
-        let (mut id_refs, mut locs) = self
-            .spawn_cpu(move |ctrl| {
-                let check = || crate::runtime::check_control(ctrl);
-                let id_refs = ctx_load.store.take_id_refs(bucket)?;
-                let mut locs = ctx_load.store.load_bucket_locations(
-                    bucket,
-                    &leaf_plan,
-                    &ctx_load.plan,
-                    &check,
-                )?;
-                if id_refs.len() != locs.len() {
-                    return Err(corrupt());
-                }
-                locs.sort_unstable_by(|x, y| x.0.cmp(&y.0));
-                Ok((id_refs, locs))
-            })
-            .await?;
+        seg_reader: &mut crate::bulk::files::SegmentFileReader<'_>,
+        sender: &ChunkCommitSender,
+        check: &(dyn Fn() -> Result<()> + Sync),
+    ) -> Result<(UnitOutput, bool)> {
+        let id_refs = self.store.take_id_refs(bucket)?;
+        let mut locs = self
+            .store
+            .load_bucket_locations(bucket, leaf_plan, &self.plan, check)?;
+        if id_refs.len() != locs.len() {
+            return Err(corrupt());
+        }
+        locs.sort_unstable_by(|x, y| x.0.cmp(&y.0));
 
         let mut total = UnitOutput {
             records: locs.len() as u64,
             ..UnitOutput::default()
         };
-        let unit_pipeline = stage_sender
-            .is_none()
-            .then(|| ChunkCommitPipeline::new(&self.env, lease));
-        let sender = stage_sender.unwrap_or_else(|| {
-            unit_pipeline
-                .as_ref()
-                .expect("unit pipeline created when stage_sender is None")
-                .sender()
-        });
-        while !id_refs.is_empty() {
-            let take_n = id_refs.len().min(max_records_per_subbatch);
-            let sub_refs: Vec<_> = id_refs.drain(..take_n).collect();
-            let sub_locs: Vec<_> = locs.drain(..take_n).collect();
-            let ctx_sub = Arc::clone(self);
-            let (kvs, kv_lt, loc_lt) = self
-                .spawn_cpu(move |ctrl| {
-                    let check = || crate::runtime::check_control(ctrl);
-                    let mut seg_reader = ctx_sub.snapshot.frame_reader();
-                    encode_record_group_bucket(
-                        &ctx_sub.env.manifest,
-                        &mut seg_reader,
-                        sub_refs,
-                        sub_locs,
-                        ctx_sub.hard_limits,
-                        &check,
-                    )
-                })
-                .await?;
+        let mut id_iter = id_refs.into_iter();
+        let mut loc_iter = locs.into_iter();
+        loop {
+            let sub_refs: Vec<_> = id_iter.by_ref().take(max_records_per_subbatch).collect();
+            if sub_refs.is_empty() {
+                break;
+            }
+            let sub_locs: Vec<_> = loc_iter.by_ref().take(sub_refs.len()).collect();
+            let (kvs, kv_lt, loc_lt) = encode_record_group_bucket(
+                &self.env.manifest,
+                seg_reader,
+                sub_refs,
+                sub_locs,
+                self.hard_limits,
+                check,
+            )?;
             total.kv_count += kvs.len() as u64;
             total.kv_lthash.add_assign(kv_lt);
             total.aux_lthash.add_assign(loc_lt);
-            if !sender.send_kvs(kvs).await? {
-                break;
+            if !sender.send_kvs_blocking(kvs)? {
+                return Ok((total, false));
             }
         }
-        drop(sender);
-        if let Some(pipeline) = unit_pipeline {
-            pipeline.finish().await?;
-        }
+        Ok((total, true))
+    }
+
+    async fn emit_record_bucket(
+        self: &Arc<Self>,
+        bucket: u32,
+        lease: Option<UnitLease>,
+        leaf_plan: Arc<LeafPlan>,
+        max_records_per_subbatch: usize,
+    ) -> Result<UnitOutput> {
+        let unit_pipeline = ChunkCommitPipeline::new(&self.env, lease);
+        let sender = unit_pipeline.sender();
+        let ctx_sub = Arc::clone(self);
+        let (total, _) = self
+            .spawn_cpu(move |ctrl| {
+                let check = || crate::runtime::check_control(ctrl);
+                // Persist one `SegmentFileReader` (and its 32-FD cache) across all subbatches.
+                let mut seg_reader = ctx_sub.snapshot.frame_reader();
+                ctx_sub.encode_and_send_record_bucket(
+                    bucket,
+                    &leaf_plan,
+                    max_records_per_subbatch,
+                    &mut seg_reader,
+                    &sender,
+                    &check,
+                )
+            })
+            .await?;
+        unit_pipeline.finish().await?;
         Ok(total)
     }
 
@@ -2676,8 +2816,12 @@ fn compute_non_empty_runs_by_shard(
     memory_budget_bytes: usize,
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<RemappedSources> {
+    // Keep buffered `(run, orig_shard)` pairs plus the transposed `by_dst` matrix
+    // strictly within `memory_bytes / 4` so each `vec-*` index table is read once.
+    let pair_budget_bytes = (memory_budget_bytes / 4).max(64 * 1024);
+    let max_pairs = pair_budget_bytes / (2 * std::mem::size_of::<(u32, u32)>());
     let mut totals = vec![0_u64; coarse_shards as usize];
-    let mut total_non_empty_pairs = 0_usize;
+    let mut non_empty_pairs: Option<Vec<(u32, u32)>> = Some(Vec::new());
     for run in 0..scatter_units {
         if run.is_multiple_of(64) {
             check()?;
@@ -2686,7 +2830,13 @@ fn compute_non_empty_runs_by_shard(
         for (orig, v) in c.into_iter().enumerate() {
             if v > 0 {
                 totals[orig] = totals[orig].checked_add(v).ok_or_else(corrupt)?;
-                total_non_empty_pairs = total_non_empty_pairs.saturating_add(1);
+                if let Some(pairs) = non_empty_pairs.as_mut() {
+                    if pairs.len() < max_pairs {
+                        pairs.push((run, orig as u32));
+                    } else {
+                        non_empty_pairs = None;
+                    }
+                }
             }
         }
     }
@@ -2699,12 +2849,7 @@ fn compute_non_empty_runs_by_shard(
         u64::from(manifest.config().max_leaf_partition_entries()),
     );
 
-    // Keep the sparse `(run, orig_shard)` index bounded within `memory_bytes / 4`
-    // (8 bytes per pair). Fall back to $O(\text{coarse\_shards})$ on-demand scanning
-    // if `scatter_units` is very large so `STAGE_LEAVES` never exceeds working memory.
-    let pair_budget_bytes = (memory_budget_bytes / 4).max(64 * 1024);
-    let pair_bytes = total_non_empty_pairs.saturating_mul(std::mem::size_of::<(u32, u32)>());
-    if pair_bytes > pair_budget_bytes {
+    let Some(pairs) = non_empty_pairs else {
         let mut src_shards_by_dst: Vec<Vec<u32>> = vec![Vec::new(); coarse_shards as usize];
         for (orig, &dst) in remap.iter().enumerate() {
             if totals[orig] > 0 {
@@ -2715,20 +2860,15 @@ fn compute_non_empty_runs_by_shard(
             scatter_units,
             src_shards_by_dst,
         });
-    }
+    };
 
-    let mut by_dst: Vec<Vec<(u32, u32)>> = vec![Vec::new(); coarse_shards as usize];
-    for run in 0..scatter_units {
-        if run.is_multiple_of(64) {
-            check()?;
-        }
-        let c = store.read_scatter_counts(run, coarse_shards as usize)?;
-        for (orig, v) in c.into_iter().enumerate() {
-            if v > 0 {
-                let dst = remap[orig] as usize;
-                by_dst[dst].push((run, orig as u32));
-            }
-        }
+    let mut dst_counts = vec![0_usize; coarse_shards as usize];
+    for &(_, orig) in &pairs {
+        dst_counts[remap[orig as usize] as usize] += 1;
+    }
+    let mut by_dst: Vec<Vec<(u32, u32)>> = dst_counts.into_iter().map(Vec::with_capacity).collect();
+    for (run, orig) in pairs {
+        by_dst[remap[orig as usize] as usize].push((run, orig));
     }
     Ok(RemappedSources::Indexed(by_dst))
 }
@@ -3019,101 +3159,380 @@ where
         });
     }
 
-    let mut completed: Vec<Option<UnitOutput>> = vec![None; unit_count as usize];
-    let mut prefix_done = 0_u32;
-    let wave_cap = (worker_conc * 4).max(8);
-    let completed_unit_zero = Arc::new(AtomicBool::new(false));
+    drive_collaborative_stage(env, stage, unit_count, worker_conc, work).await
+}
 
-    loop {
-        crate::runtime::check_control(&env.control)?;
-        let claimable =
-            scan_stage_status(env, stage, unit_count, &mut prefix_done, &mut completed).await?;
-        if prefix_done == unit_count {
-            let outputs = completed
-                .into_iter()
-                .map(|u| u.ok_or_else(corrupt))
-                .collect::<Result<Vec<_>>>()?;
-            return Ok(StageOutcome {
-                outputs,
-                owns_reclaim: completed_unit_zero.load(Ordering::Relaxed),
-            });
-        }
-        if claimable.is_empty() {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            continue;
-        }
+const INITIAL_STRAGGLER_BACKOFF_MS: u64 = 25;
+const MAX_STRAGGLER_BACKOFF_MS: u64 = 250;
+const REFRESH_BATCH_SIZE: usize = 256;
 
-        let mut jitter = [0_u8; 4];
-        let _ = getrandom::fill(&mut jitter);
-        let offset = (u32::from_le_bytes(jitter) as usize) % claimable.len();
-        let mut ordered = Vec::with_capacity(claimable.len().min(wave_cap));
-        for &u in claimable[offset..].iter().chain(&claimable[..offset]) {
-            ordered.push(u);
-            if ordered.len() == wave_cap {
-                break;
+/// Shared local progress state for continuous collaborative `drive_stage_owned` workers.
+struct StageWorkState {
+    completed: Vec<Option<UnitOutput>>,
+    remaining: BTreeSet<u32>,
+    claimable: VecDeque<u32>,
+    in_flight: BTreeSet<u32>,
+    all_done: bool,
+    completed_unit_zero: bool,
+}
+
+impl StageWorkState {
+    fn new(
+        unit_count: u32,
+        initial_done: Vec<(u32, UnitOutput)>,
+        initial_claimable: Vec<u32>,
+    ) -> Self {
+        let mut completed = vec![None; unit_count as usize];
+        let mut remaining: BTreeSet<u32> = (0..unit_count).collect();
+        for (unit, uo) in initial_done {
+            if let Some(slot) = completed.get_mut(unit as usize) {
+                *slot = Some(uo);
             }
+            remaining.remove(&unit);
         }
+        let all_done = remaining.is_empty();
+        let mut state = Self {
+            completed,
+            remaining,
+            claimable: VecDeque::new(),
+            in_flight: BTreeSet::new(),
+            all_done,
+            completed_unit_zero: false,
+        };
+        state.enqueue_claimable(initial_claimable);
+        state
+    }
 
-        let claimable_len = ordered.len();
-        let queue = Arc::new(Mutex::new(ordered.into_iter()));
-        let mut tasks = tokio::task::JoinSet::<Result<()>>::new();
-        for _ in 0..worker_conc.min(claimable_len) {
-            let q = Arc::clone(&queue);
-            let env_c = env.clone();
-            let work_c = Arc::clone(&work);
-            let unit_zero_flag = Arc::clone(&completed_unit_zero);
-            tasks.spawn(async move {
-                let task_token = non_zero_token()?;
-                loop {
-                    crate::runtime::check_control(&env_c.control)?;
-                    let Some(unit) = lock_mutex(&q).next() else {
-                        return Ok(());
-                    };
-                    let Some(initial_exp) = try_claim_unit(&env_c, stage, unit, task_token).await?
-                    else {
-                        continue;
-                    };
-                    let unit_lease = UnitLease {
-                        stage,
-                        unit,
-                        owner: task_token,
-                        lock: Arc::new(tokio::sync::RwLock::new(())),
-                    };
-                    let outcome = async {
-                        let out = run_with_unit_heartbeat(
-                            &env_c,
-                            &unit_lease,
-                            initial_exp,
-                            work_c(unit, Some(unit_lease.clone())),
-                        )
-                        .await?;
-                        complete_unit(&env_c, &unit_lease, out, true).await
-                    }
-                    .await;
-                    match outcome {
-                        Ok(won_completion) => {
-                            if unit == 0 && won_completion {
-                                unit_zero_flag.store(true, Ordering::Relaxed);
-                            }
-                        }
-                        Err(e) if e.kind() == ErrorKind::Corruption => return Err(e),
-                        Err(e) if e.kind() == ErrorKind::BulkBuildSuperseded => {
-                            let _ = read_completed_unit(&env_c, stage, unit).await?;
-                        }
-                        Err(e) => {
-                            if read_completed_unit(&env_c, stage, unit).await?.is_some() {
-                                continue;
-                            }
-                            return Err(e);
-                        }
-                    }
-                }
-            });
+    fn mark_completed(&mut self, unit: u32, out: UnitOutput, won_unit_zero: bool) {
+        self.in_flight.remove(&unit);
+        if let Some(slot) = self.completed.get_mut(unit as usize)
+            && slot.is_none()
+        {
+            *slot = Some(out);
         }
-        while let Some(res) = tasks.join_next().await {
-            res.map_err(|e| Error::with_source(ErrorKind::Other, e))??;
+        self.remaining.remove(&unit);
+        if unit == 0 && won_unit_zero {
+            self.completed_unit_zero = true;
+        }
+        if self.remaining.is_empty() {
+            self.all_done = true;
         }
     }
+
+    fn pop_claimable(&mut self) -> Option<u32> {
+        while let Some(u) = self.claimable.pop_front() {
+            if self.remaining.contains(&u) && !self.in_flight.contains(&u) {
+                self.in_flight.insert(u);
+                return Some(u);
+            }
+        }
+        None
+    }
+
+    fn external_remaining(&self) -> Vec<u32> {
+        self.remaining
+            .iter()
+            .copied()
+            .filter(|u| !self.in_flight.contains(u))
+            .collect()
+    }
+
+    fn enqueue_claimable(&mut self, units: Vec<u32>) {
+        if units.is_empty() {
+            return;
+        }
+        let mut jitter = [0_u8; 4];
+        let _ = getrandom::fill(&mut jitter);
+        let offset = (u32::from_le_bytes(jitter) as usize) % units.len();
+        for &u in units[offset..].iter().chain(&units[..offset]) {
+            if self.remaining.contains(&u) && !self.in_flight.contains(&u) {
+                self.claimable.push_back(u);
+            }
+        }
+    }
+}
+
+enum ClaimUnitResult {
+    Claimed(u64),
+    AlreadyComplete(Box<UnitOutput>),
+    LeasedByPeer,
+}
+
+fn jittered_straggler_backoff(current_ms: u64, unit_lease: Duration) -> (Duration, u64) {
+    let lease_half_ms = u64::try_from(unit_lease.as_millis() / 2)
+        .unwrap_or(MAX_STRAGGLER_BACKOFF_MS)
+        .max(5);
+    let max_ms = lease_half_ms.clamp(5, MAX_STRAGGLER_BACKOFF_MS);
+    let base_ms = current_ms.min(max_ms).max(5);
+    let mut byte = [0_u8; 1];
+    let _ = getrandom::fill(&mut byte);
+    // Jitter in [75%, 125%] of `base_ms` to prevent synchronized straggler polling.
+    let factor = 75_u64 + (u64::from(byte[0]) % 51);
+    let sleep_ms = (base_ms.saturating_mul(factor) / 100).max(5);
+    let next_ms = base_ms.saturating_mul(2).min(max_ms);
+    (Duration::from_millis(sleep_ms), next_ms)
+}
+
+async fn wait_notified_or_cancelled(
+    notified: std::pin::Pin<&mut tokio::sync::futures::Notified<'_>>,
+    control: &OperationOptions,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<()> {
+    let op_deadline = control.deadline().map(tokio::time::Instant::from_std);
+    let effective_deadline = match (deadline, op_deadline) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    match (effective_deadline, control.cancellation()) {
+        (Some(until), Some(tok)) => {
+            tokio::select! {
+                _ = tokio::time::timeout_at(until, notified) => {}
+                () = tok.cancelled() => return Err(Error::new(ErrorKind::Cancelled)),
+            }
+        }
+        (Some(until), None) => {
+            let _ = tokio::time::timeout_at(until, notified).await;
+        }
+        (None, Some(tok)) => {
+            tokio::select! {
+                () = notified => {}
+                () = tok.cancelled() => return Err(Error::new(ErrorKind::Cancelled)),
+            }
+        }
+        (None, None) => {
+            notified.await;
+        }
+    }
+    crate::runtime::check_control(control)
+}
+
+async fn drive_collaborative_stage<B, F, Fut>(
+    env: &StageEnv<B>,
+    stage: u8,
+    unit_count: u32,
+    worker_conc: usize,
+    work: Arc<F>,
+) -> Result<StageOutcome>
+where
+    B: Backend,
+    F: Fn(u32, Option<UnitLease>) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<UnitOutput>> + Send + 'static,
+{
+    crate::runtime::check_control(&env.control)?;
+    let (initial_done, initial_claimable) = scan_stage_initial(env, stage, unit_count).await?;
+    let initial_state = StageWorkState::new(unit_count, initial_done, initial_claimable);
+    if initial_state.all_done {
+        let outputs = initial_state
+            .completed
+            .into_iter()
+            .map(|u| u.ok_or_else(corrupt))
+            .collect::<Result<Vec<_>>>()?;
+        return Ok(StageOutcome {
+            outputs,
+            owns_reclaim: false,
+        });
+    }
+
+    let shared = Arc::new(Mutex::new(initial_state));
+    let work_notify = Arc::new(tokio::sync::Notify::new());
+    let refresh_gate = Arc::new(tokio::sync::Mutex::new(()));
+    let mut tasks = tokio::task::JoinSet::<Result<()>>::new();
+    for _ in 0..worker_conc {
+        let shared_c = Arc::clone(&shared);
+        let notify_c = Arc::clone(&work_notify);
+        let refresh_c = Arc::clone(&refresh_gate);
+        let env_c = env.clone();
+        let work_c = Arc::clone(&work);
+        tasks.spawn(async move {
+            let task_token = non_zero_token()?;
+            let mut backoff_ms = INITIAL_STRAGGLER_BACKOFF_MS;
+            loop {
+                crate::runtime::check_control(&env_c.control)?;
+                let maybe_unit = {
+                    let mut st = lock_mutex(&shared_c);
+                    if st.all_done {
+                        return Ok(());
+                    }
+                    st.pop_claimable()
+                };
+
+                if let Some(unit) = maybe_unit {
+                    backoff_ms = INITIAL_STRAGGLER_BACKOFF_MS;
+                    match try_claim_unit(&env_c, stage, unit, task_token).await? {
+                        ClaimUnitResult::AlreadyComplete(done) => {
+                            lock_mutex(&shared_c).mark_completed(unit, *done, false);
+                            notify_c.notify_waiters();
+                            continue;
+                        }
+                        ClaimUnitResult::LeasedByPeer => {
+                            lock_mutex(&shared_c).in_flight.remove(&unit);
+                            notify_c.notify_waiters();
+                            continue;
+                        }
+                        ClaimUnitResult::Claimed(initial_exp) => {
+                            let unit_lease = UnitLease {
+                                stage,
+                                unit,
+                                owner: task_token,
+                                lock: Arc::new(tokio::sync::RwLock::new(())),
+                            };
+                            let outcome = async {
+                                let out = run_with_unit_heartbeat(
+                                    &env_c,
+                                    &unit_lease,
+                                    initial_exp,
+                                    work_c(unit, Some(unit_lease.clone())),
+                                )
+                                .await?;
+                                complete_unit(&env_c, &unit_lease, out, true).await
+                            }
+                            .await;
+                            match outcome {
+                                Ok((final_out, won_completion)) => {
+                                    lock_mutex(&shared_c).mark_completed(
+                                        unit,
+                                        final_out,
+                                        won_completion,
+                                    );
+                                    notify_c.notify_waiters();
+                                }
+                                Err(e) if e.kind() == ErrorKind::Corruption => {
+                                    lock_mutex(&shared_c).in_flight.remove(&unit);
+                                    return Err(e);
+                                }
+                                Err(e) if e.kind() == ErrorKind::BulkBuildSuperseded => {
+                                    let done = read_completed_unit(&env_c, stage, unit).await?;
+                                    {
+                                        let mut st = lock_mutex(&shared_c);
+                                        if let Some(uo) = done {
+                                            st.mark_completed(unit, uo, false);
+                                        } else {
+                                            st.in_flight.remove(&unit);
+                                        }
+                                    }
+                                    notify_c.notify_waiters();
+                                }
+                                Err(e) => {
+                                    if let Some(uo) =
+                                        read_completed_unit(&env_c, stage, unit).await?
+                                    {
+                                        lock_mutex(&shared_c).mark_completed(unit, uo, false);
+                                        notify_c.notify_waiters();
+                                        continue;
+                                    }
+                                    lock_mutex(&shared_c).in_flight.remove(&unit);
+                                    return Err(e);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                // No claimable units are queued locally. Either serialize a targeted `batch_get`
+                // refresh of remaining peer-held units, or wait passively for local siblings.
+                let Ok(_refresh_guard) = refresh_c.try_lock() else {
+                    let notified = notify_c.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    {
+                        let st = lock_mutex(&shared_c);
+                        if st.all_done || !st.claimable.is_empty() {
+                            continue;
+                        }
+                    }
+                    wait_notified_or_cancelled(notified.as_mut(), &env_c.control, None).await?;
+                    continue;
+                };
+
+                let targets = {
+                    let st = lock_mutex(&shared_c);
+                    if st.all_done {
+                        return Ok(());
+                    }
+                    if !st.claimable.is_empty() {
+                        continue;
+                    }
+                    st.external_remaining()
+                };
+
+                if targets.is_empty() {
+                    // Every remaining unit is running locally in this worker pool; wait without RPCs.
+                    drop(_refresh_guard);
+                    let notified = notify_c.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    {
+                        let st = lock_mutex(&shared_c);
+                        if st.all_done
+                            || !st.claimable.is_empty()
+                            || !st.external_remaining().is_empty()
+                        {
+                            continue;
+                        }
+                    }
+                    wait_notified_or_cancelled(notified.as_mut(), &env_c.control, None).await?;
+                    continue;
+                }
+
+                let (newly_done, newly_claimable) =
+                    refresh_remaining_units(&env_c, stage, &targets).await?;
+                let had_done = !newly_done.is_empty();
+                let made_progress = {
+                    let mut st = lock_mutex(&shared_c);
+                    for (u, uo) in newly_done {
+                        st.mark_completed(u, uo, false);
+                    }
+                    let has_claimable = !newly_claimable.is_empty();
+                    if has_claimable {
+                        st.enqueue_claimable(newly_claimable);
+                    }
+                    st.all_done || has_claimable || had_done
+                };
+                if made_progress {
+                    backoff_ms = INITIAL_STRAGGLER_BACKOFF_MS;
+                    notify_c.notify_waiters();
+                    continue;
+                }
+
+                let (sleep_dur, next_ms) = jittered_straggler_backoff(backoff_ms, env_c.unit_lease);
+                backoff_ms = next_ms;
+                let deadline = tokio::time::Instant::now() + sleep_dur;
+                loop {
+                    let notified = notify_c.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    {
+                        let st = lock_mutex(&shared_c);
+                        if st.all_done || !st.claimable.is_empty() {
+                            break;
+                        }
+                    }
+                    wait_notified_or_cancelled(notified.as_mut(), &env_c.control, Some(deadline))
+                        .await?;
+                    if tokio::time::Instant::now() >= deadline {
+                        break;
+                    }
+                }
+            }
+        });
+    }
+    while let Some(res) = tasks.join_next().await {
+        res.map_err(|e| Error::with_source(ErrorKind::Other, e))??;
+    }
+
+    let final_state = lock_mutex(&shared);
+    let outputs = final_state
+        .completed
+        .iter()
+        .map(|u| u.ok_or_else(corrupt))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(StageOutcome {
+        outputs,
+        owns_reclaim: final_state.completed_unit_zero,
+    })
 }
 
 async fn read_completed_unit<B: Backend>(
@@ -3147,91 +3566,134 @@ async fn read_completed_unit<B: Backend>(
     .await
 }
 
-async fn scan_stage_status<B: Backend>(
+/// Performs one initial bounded stage scan to discover completed and claimable units.
+/// Subsequent straggler refreshes use targeted `batch_get` over locally tracked remaining IDs.
+async fn scan_stage_initial<B: Backend>(
     env: &StageEnv<B>,
     stage: u8,
     unit_count: u32,
-    prefix_done: &mut u32,
-    completed: &mut [Option<UnitOutput>],
-) -> Result<Vec<u32>> {
+) -> Result<(Vec<(u32, UnitOutput)>, Vec<u32>)> {
     let id = env.manifest.logical_index_id();
     let epoch = env.fence.epoch();
-    let from_unit = *prefix_done;
-    if from_unit >= unit_count {
-        return Ok(Vec::new());
+    let range = LogicalRange::build_units(id, stage);
+    retry_read(&env.control, env.fence.operation(), env.retry, || {
+        let range_ref = &range;
+        async move {
+            let now = now_ms()?;
+            let mut rtxn = open_stage_read_txn(env).await?;
+            let mut cursor = None;
+            let mut next_expected = 0_u32;
+            let mut newly_done: Vec<(u32, UnitOutput)> = Vec::new();
+            let mut claimable = Vec::new();
+            let mut pages_on_txn = 0_usize;
+            loop {
+                if pages_on_txn >= 8 {
+                    rtxn = open_stage_read_txn(env).await?;
+                    pages_on_txn = 0;
+                }
+                let page = rtxn
+                    .scan(
+                        range_ref,
+                        cursor.as_ref(),
+                        ScanLimits {
+                            item_limit: 1024,
+                            byte_limit: 512 * 1024,
+                        },
+                    )
+                    .await?;
+                pages_on_txn += 1;
+                for item in page.items() {
+                    let LogicalKey::BuildUnit { unit, .. } = *item.key() else {
+                        return Err(corrupt());
+                    };
+                    if unit < next_expected || unit >= unit_count {
+                        return Err(corrupt());
+                    }
+                    // Absent BuildUnit keys in `[0..unit_count)` are implicitly unclaimed.
+                    claimable.extend(next_expected..unit);
+                    let PersistentValue::BuildUnit(u) = item.value() else {
+                        return Err(corrupt());
+                    };
+                    if u.epoch() != epoch {
+                        return Err(Error::new(ErrorKind::BulkBuildSuperseded));
+                    }
+                    if let Some(done) = UnitOutput::from_completed(u) {
+                        newly_done.push((unit, done));
+                    } else if !u.is_active_lease(now) {
+                        claimable.push(unit);
+                    }
+                    next_expected = unit + 1;
+                }
+                cursor = page.into_next_cursor();
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            claimable.extend(next_expected..unit_count);
+            Ok((newly_done, claimable))
+        }
+    })
+    .await
+}
+
+/// Refreshes only the remaining incomplete unit IDs via chunked `batch_get` point reads,
+/// avoiding `O(N)` full-stage `BuildUnit` scans when waiting on peer stragglers.
+async fn refresh_remaining_units<B: Backend>(
+    env: &StageEnv<B>,
+    stage: u8,
+    targets: &[u32],
+) -> Result<(Vec<(u32, UnitOutput)>, Vec<u32>)> {
+    if targets.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
     }
-    let range = LogicalRange::build_units_from(id, stage, from_unit);
-    let (newly_done, claimable) =
-        retry_read(&env.control, env.fence.operation(), env.retry, || {
-            let range_ref = &range;
-            async move {
-                let now = now_ms()?;
-                let mut rtxn = open_stage_read_txn(env).await?;
-                let mut cursor = None;
-                let mut next_expected = from_unit;
-                let mut newly_done: Vec<(u32, UnitOutput)> = Vec::new();
-                let mut claimable = Vec::new();
-                let mut pages_on_txn = 0_usize;
-                loop {
-                    if pages_on_txn >= 8 {
-                        rtxn = open_stage_read_txn(env).await?;
-                        pages_on_txn = 0;
-                    }
-                    let page = rtxn
-                        .scan(
-                            range_ref,
-                            cursor.as_ref(),
-                            ScanLimits {
-                                item_limit: 1024,
-                                byte_limit: 512 * 1024,
-                            },
-                        )
-                        .await?;
-                    pages_on_txn += 1;
-                    for item in page.items() {
-                        let LogicalKey::BuildUnit { unit, .. } = *item.key() else {
-                            return Err(corrupt());
-                        };
-                        if unit < next_expected || unit >= unit_count {
-                            return Err(corrupt());
+    let id = env.manifest.logical_index_id();
+    let epoch = env.fence.epoch();
+    retry_read(
+        &env.control,
+        env.fence.operation(),
+        env.retry,
+        || async move {
+            let now = now_ms()?;
+            let mut rtxn = open_stage_read_txn(env).await?;
+            let mut newly_done = Vec::new();
+            let mut claimable = Vec::new();
+            for (batch_idx, chunk) in targets.chunks(REFRESH_BATCH_SIZE).enumerate() {
+                if batch_idx > 0 && batch_idx.is_multiple_of(8) {
+                    rtxn = open_stage_read_txn(env).await?;
+                }
+                let keys: Vec<LogicalKey> = chunk
+                    .iter()
+                    .map(|&unit| LogicalKey::BuildUnit {
+                        index: id,
+                        stage,
+                        unit,
+                    })
+                    .collect();
+                let fetched = rtxn.batch_get(keys).await?;
+                if fetched.len() != chunk.len() {
+                    return Err(Error::new(ErrorKind::Backend));
+                }
+                for (&unit, value) in chunk.iter().zip(fetched) {
+                    match value {
+                        None => claimable.push(unit),
+                        Some(PersistentValue::BuildUnit(u)) => {
+                            if u.epoch() != epoch {
+                                return Err(Error::new(ErrorKind::BulkBuildSuperseded));
+                            }
+                            if let Some(done) = UnitOutput::from_completed(&u) {
+                                newly_done.push((unit, done));
+                            } else if !u.is_active_lease(now) {
+                                claimable.push(unit);
+                            }
                         }
-                        // Absent BuildUnit keys in `[0..unit_count)` are implicitly unclaimed.
-                        claimable.extend(next_expected..unit);
-                        let PersistentValue::BuildUnit(u) = item.value() else {
-                            return Err(corrupt());
-                        };
-                        if u.epoch() != epoch {
-                            return Err(Error::new(ErrorKind::BulkBuildSuperseded));
-                        }
-                        if let Some(done) = UnitOutput::from_completed(u) {
-                            newly_done.push((unit, done));
-                        } else if !u.is_active_lease(now) {
-                            claimable.push(unit);
-                        }
-                        next_expected = unit + 1;
-                    }
-                    cursor = page.into_next_cursor();
-                    if cursor.is_none() {
-                        break;
+                        Some(_) => return Err(corrupt()),
                     }
                 }
-                claimable.extend(next_expected..unit_count);
-                Ok((newly_done, claimable))
             }
-        })
-        .await?;
-
-    for (unit, uo) in newly_done {
-        if let Some(slot) = completed.get_mut(unit as usize)
-            && slot.is_none()
-        {
-            *slot = Some(uo);
-        }
-    }
-    while (*prefix_done as usize) < completed.len() && completed[*prefix_done as usize].is_some() {
-        *prefix_done += 1;
-    }
-    Ok(claimable)
+            Ok((newly_done, claimable))
+        },
+    )
+    .await
 }
 
 async fn try_claim_unit<B: Backend>(
@@ -3239,7 +3701,7 @@ async fn try_claim_unit<B: Backend>(
     stage: u8,
     unit: u32,
     owner: [u8; 32],
-) -> Result<Option<u64>> {
+) -> Result<ClaimUnitResult> {
     let id = env.manifest.logical_index_id();
     let epoch = env.fence.epoch();
     let op = env.fence.operation();
@@ -3261,9 +3723,10 @@ async fn try_claim_unit<B: Backend>(
                     Some(PersistentValue::BuildUnit(u)) if u.epoch() != epoch => {
                         return Err(Error::new(ErrorKind::BulkBuildSuperseded));
                     }
-                    Some(PersistentValue::BuildUnit(BuildUnit::Complete { .. })) => {
+                    Some(PersistentValue::BuildUnit(u @ BuildUnit::Complete { .. })) => {
+                        let done = UnitOutput::from_completed(&u).ok_or_else(corrupt)?;
                         txn.rollback().await;
-                        return Ok((None, None));
+                        return Ok((None, ClaimUnitResult::AlreadyComplete(Box::new(done))));
                     }
                     Some(PersistentValue::BuildUnit(BuildUnit::Leased {
                         owner: cur_owner,
@@ -3272,11 +3735,11 @@ async fn try_claim_unit<B: Backend>(
                     })) => {
                         if cur_owner == owner {
                             txn.rollback().await;
-                            return Ok((None, Some(expires_ms)));
+                            return Ok((None, ClaimUnitResult::Claimed(expires_ms)));
                         }
                         if expires_ms > now {
                             txn.rollback().await;
-                            return Ok((None, None));
+                            return Ok((None, ClaimUnitResult::LeasedByPeer));
                         }
                     }
                     _ => return Err(corrupt()),
@@ -3288,7 +3751,7 @@ async fn try_claim_unit<B: Backend>(
                     expires_ms: exp,
                 };
                 txn.put(ukey, PersistentValue::BuildUnit(leased)).await?;
-                Ok((Some(txn), Some(exp)))
+                Ok((Some(txn), ClaimUnitResult::Claimed(exp)))
             }
             .await;
             commit_raw_prepared(prepared).await
@@ -3296,8 +3759,8 @@ async fn try_claim_unit<B: Backend>(
     })
     .await;
     match res {
-        Ok(exp_opt) => Ok(exp_opt),
-        Err(e) if e.kind() == ErrorKind::ContentionExhausted => Ok(None),
+        Ok(outcome) => Ok(outcome),
+        Err(e) if e.kind() == ErrorKind::ContentionExhausted => Ok(ClaimUnitResult::LeasedByPeer),
         Err(e) => Err(e),
     }
 }
@@ -3400,7 +3863,7 @@ async fn complete_unit<B: Backend>(
     lease: &UnitLease,
     out: UnitOutput,
     require_owner: bool,
-) -> Result<bool> {
+) -> Result<(UnitOutput, bool)> {
     let id = env.manifest.logical_index_id();
     let epoch = env.fence.epoch();
     let ukey = LogicalKey::BuildUnit {
@@ -3416,14 +3879,17 @@ async fn complete_unit<B: Backend>(
                 .await?;
 
             match txn.get_for_update(ukey.clone()).await? {
-                Some(PersistentValue::BuildUnit(BuildUnit::Complete {
-                    epoch: u_epoch,
-                    owner,
-                    ..
-                })) if u_epoch == epoch => {
+                Some(PersistentValue::BuildUnit(
+                    existing @ BuildUnit::Complete {
+                        epoch: u_epoch,
+                        owner,
+                        ..
+                    },
+                )) if u_epoch == epoch => {
+                    let done = UnitOutput::from_completed(&existing).ok_or_else(corrupt)?;
                     txn.rollback().await;
                     // Return true on idempotent retry if this task's token won completion.
-                    return Ok((None, owner == lease.owner));
+                    return Ok((None, (done, owner == lease.owner)));
                 }
                 Some(PersistentValue::BuildUnit(BuildUnit::Leased {
                     epoch: u_epoch,
@@ -3444,7 +3910,7 @@ async fn complete_unit<B: Backend>(
                 }
                 _ => return Err(corrupt()),
             }
-            Ok((Some(txn), true))
+            Ok((Some(txn), (out, true)))
         }
         .await;
         commit_raw_prepared(prepared).await
@@ -3604,5 +4070,557 @@ mod tests {
         let err =
             remove_scratch_files(dir.path(), &quota, &["not-a-file.bin".to_string()]).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Backend);
+    }
+
+    #[test]
+    fn plan_scatter_layout_avoids_segs_per_run_collapse_at_512mib_768d_100k_segments() {
+        let target_shard_rows = 41_943;
+        let (conc, segs_per_run, units) = plan_scatter_layout(
+            100_000,
+            768,
+            target_shard_rows,
+            512 * 1024 * 1024,
+            8,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(
+            segs_per_run > 1,
+            "segs_per_run must not collapse to 1 at 512 MiB / 768D / 100k segments"
+        );
+        assert_eq!(conc, 2);
+        assert_eq!(segs_per_run, 4);
+        assert_eq!(units, 25_000);
+        let seg_mem_est = 16_384 * (768 * 4 + 256);
+        assert!(conc * segs_per_run * seg_mem_est <= 512 * 1024 * 1024);
+
+        // Tighter 128 MiB / 768D / 100k segments still groups 2 segments per run.
+        let (conc_tight, spr_tight, units_tight) = plan_scatter_layout(
+            100_000,
+            768,
+            target_shard_rows,
+            128 * 1024 * 1024,
+            8,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(conc_tight, 1);
+        assert_eq!(spr_tight, 2);
+        assert_eq!(units_tight, 50_000);
+
+        // Small segment counts preserve full available concurrency.
+        let (conc_small, spr_small, units_small) = plan_scatter_layout(
+            4,
+            768,
+            target_shard_rows,
+            128 * 1024 * 1024,
+            8,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(conc_small, 2);
+        assert_eq!(spr_small, 1);
+        assert_eq!(units_small, 4);
+
+        // Medium segment counts (5,000) hit the <= 2,048 run target cleanly.
+        let (conc_med, spr_med, units_med) = plan_scatter_layout(
+            5_000,
+            768,
+            target_shard_rows,
+            512 * 1024 * 1024,
+            8,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(conc_med, 3);
+        assert_eq!(spr_med, 3);
+        assert!(units_med <= 2_048);
+
+        assert_eq!(
+            plan_scatter_layout(
+                0,
+                768,
+                target_shard_rows,
+                512 * 1024 * 1024,
+                8,
+                false,
+                false
+            )
+            .unwrap(),
+            (1, 1, 0)
+        );
+
+        // Collaborative peers with heterogeneous local `(memory_bytes, parallelism)` must agree
+        // identically on `(segs_per_run, scatter_units)` while adapting only local `scatter_conc`,
+        // and must not collapse `segs_per_run` to 1 at 768D / 100k segments.
+        let (conc_a, spr_a, units_a) = plan_scatter_layout(
+            100_000,
+            768,
+            target_shard_rows,
+            512 * 1024 * 1024,
+            2,
+            false,
+            true,
+        )
+        .unwrap();
+        let (conc_b, spr_b, units_b) = plan_scatter_layout(
+            100_000,
+            768,
+            target_shard_rows,
+            2 * 1024 * 1024 * 1024,
+            8,
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(spr_a > 1);
+        assert_eq!(spr_a, spr_b);
+        assert_eq!(units_a, units_b);
+        assert_eq!(conc_a, 1);
+        assert!(conc_b > conc_a);
+    }
+
+    #[derive(Clone, Default)]
+    struct StageCountingBackend {
+        data: Arc<Mutex<BTreeMap<Bytes, Bytes>>>,
+        unit_scans: Arc<std::sync::atomic::AtomicUsize>,
+        unit_batch_get_keys: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    struct StageCountingReadTxn {
+        snapshot: BTreeMap<Bytes, Bytes>,
+        unit_scans: Arc<std::sync::atomic::AtomicUsize>,
+        unit_batch_get_keys: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    struct StageCountingWriteTxn {
+        data: Arc<Mutex<BTreeMap<Bytes, Bytes>>>,
+        snapshot: BTreeMap<Bytes, Bytes>,
+        writes: BTreeMap<Bytes, Option<Bytes>>,
+    }
+
+    impl StageCountingReadTxn {
+        fn scan_map(
+            map: &BTreeMap<Bytes, Bytes>,
+            range: &crate::storage::keys::KeyRange,
+            limits: ScanLimits,
+        ) -> Result<crate::storage::backend::ScanPage> {
+            use std::ops::Bound;
+            let mut builder = crate::storage::backend::ScanPageBuilder::new(limits)?;
+            let start = Bytes::copy_from_slice(range.start());
+            let end = Bytes::copy_from_slice(range.end());
+            for (k, v) in map.range((Bound::Included(start), Bound::Excluded(end))) {
+                if !builder.try_push(k.clone(), v.clone())? {
+                    return builder.continued(4096);
+                }
+            }
+            Ok(builder.terminal())
+        }
+    }
+
+    impl crate::storage::backend::ReadOps for StageCountingReadTxn {
+        async fn get(&mut self, key: Bytes) -> Result<Option<Bytes>> {
+            Ok(self.snapshot.get(&key).cloned())
+        }
+
+        async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
+            let unit_keys = keys
+                .iter()
+                .filter(|k| k.len() >= 10 && k[0] == 0x01 && k[9] == 0x06)
+                .count();
+            if unit_keys > 0 {
+                self.unit_batch_get_keys
+                    .fetch_add(unit_keys, Ordering::SeqCst);
+            }
+            Ok(keys
+                .into_iter()
+                .map(|k| self.snapshot.get(&k).cloned())
+                .collect())
+        }
+
+        async fn scan(
+            &mut self,
+            range: &crate::storage::keys::KeyRange,
+            limits: ScanLimits,
+        ) -> Result<crate::storage::backend::ScanPage> {
+            if range.start().len() >= 10 && range.start()[0] == 0x01 && range.start()[9] == 0x06 {
+                self.unit_scans.fetch_add(1, Ordering::SeqCst);
+            }
+            Self::scan_map(&self.snapshot, range, limits)
+        }
+
+        async fn batch_scan(
+            &mut self,
+            ranges: &[crate::storage::keys::KeyRange],
+            limits: ScanLimits,
+        ) -> Result<Vec<crate::storage::backend::ScanPage>> {
+            ranges
+                .iter()
+                .map(|r| Self::scan_map(&self.snapshot, r, limits))
+                .collect()
+        }
+    }
+
+    impl crate::storage::backend::ReadTxn for StageCountingReadTxn {}
+
+    impl StageCountingWriteTxn {
+        fn merged_get(&self, key: &Bytes) -> Option<Bytes> {
+            match self.writes.get(key) {
+                Some(v) => v.clone(),
+                None => self.snapshot.get(key).cloned(),
+            }
+        }
+    }
+
+    impl crate::storage::backend::ReadOps for StageCountingWriteTxn {
+        async fn get(&mut self, key: Bytes) -> Result<Option<Bytes>> {
+            Ok(self.merged_get(&key))
+        }
+
+        async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
+            Ok(keys.iter().map(|k| self.merged_get(k)).collect())
+        }
+
+        async fn scan(
+            &mut self,
+            range: &crate::storage::keys::KeyRange,
+            limits: ScanLimits,
+        ) -> Result<crate::storage::backend::ScanPage> {
+            let mut merged = self.snapshot.clone();
+            for (k, v) in &self.writes {
+                match v {
+                    Some(val) => {
+                        merged.insert(k.clone(), val.clone());
+                    }
+                    None => {
+                        merged.remove(k);
+                    }
+                }
+            }
+            StageCountingReadTxn::scan_map(&merged, range, limits)
+        }
+
+        async fn batch_scan(
+            &mut self,
+            ranges: &[crate::storage::keys::KeyRange],
+            limits: ScanLimits,
+        ) -> Result<Vec<crate::storage::backend::ScanPage>> {
+            let mut out = Vec::with_capacity(ranges.len());
+            for r in ranges {
+                out.push(self.scan(r, limits).await?);
+            }
+            Ok(out)
+        }
+    }
+
+    impl crate::storage::backend::WriteTxn for StageCountingWriteTxn {
+        async fn get_for_update(&mut self, key: Bytes) -> Result<Option<Bytes>> {
+            Ok(self.merged_get(&key))
+        }
+
+        async fn batch_get_for_update(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
+            Ok(keys.iter().map(|k| self.merged_get(k)).collect())
+        }
+
+        async fn put(&mut self, key: Bytes, value: Bytes) -> Result<()> {
+            self.writes.insert(key, Some(value));
+            Ok(())
+        }
+
+        async fn insert(
+            &mut self,
+            key: Bytes,
+            value: Bytes,
+        ) -> Result<crate::storage::backend::InsertOutcome> {
+            if self.merged_get(&key).is_some() {
+                return Ok(crate::storage::backend::InsertOutcome::AlreadyExists);
+            }
+            self.writes.insert(key, Some(value));
+            Ok(crate::storage::backend::InsertOutcome::Inserted)
+        }
+
+        async fn delete(&mut self, key: Bytes) -> Result<()> {
+            self.writes.insert(key, None);
+            Ok(())
+        }
+
+        async fn batch_mutate(
+            &mut self,
+            mutations: Vec<crate::storage::backend::Mutation>,
+        ) -> Result<()> {
+            for m in mutations {
+                match m {
+                    crate::storage::backend::Mutation::Put { key, value } => {
+                        self.writes.insert(key, Some(value));
+                    }
+                    crate::storage::backend::Mutation::Delete { key } => {
+                        self.writes.insert(key, None);
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        async fn clear_range(&mut self, _range: &crate::storage::keys::KeyRange) -> Result<()> {
+            Err(Error::new(ErrorKind::Backend))
+        }
+
+        async fn commit_with(self, _start: crate::storage::backend::CommitStart) -> Result<()> {
+            let mut guard = lock_mutex(&self.data);
+            for (k, v) in self.writes {
+                match v {
+                    Some(val) => {
+                        guard.insert(k, val);
+                    }
+                    None => {
+                        guard.remove(&k);
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        async fn rollback(self) {}
+    }
+
+    impl Backend for StageCountingBackend {
+        type ReadTxn<'a> = StageCountingReadTxn;
+        type WriteTxn<'a> = StageCountingWriteTxn;
+
+        fn hard_limits(&self) -> HardLimits {
+            HardLimits {
+                max_key_bytes: 4096,
+                max_value_bytes: 100 * 1024,
+            }
+        }
+
+        fn admission_budget(&self) -> AdmissionBudget {
+            AdmissionBudget {
+                max_mutations: 5_000,
+                max_mutation_bytes: 4 * 1024 * 1024,
+                mutation_key_overhead_bytes: 16,
+            }
+        }
+
+        fn capabilities(&self) -> crate::storage::backend::Capabilities {
+            crate::storage::backend::Capabilities {
+                transactional_clear_range: false,
+            }
+        }
+
+        async fn begin_read(&self) -> Result<StageCountingReadTxn> {
+            Ok(StageCountingReadTxn {
+                snapshot: lock_mutex(&self.data).clone(),
+                unit_scans: Arc::clone(&self.unit_scans),
+                unit_batch_get_keys: Arc::clone(&self.unit_batch_get_keys),
+            })
+        }
+
+        async fn begin_write(&self) -> Result<StageCountingWriteTxn> {
+            Ok(StageCountingWriteTxn {
+                data: Arc::clone(&self.data),
+                snapshot: lock_mutex(&self.data).clone(),
+                writes: BTreeMap::new(),
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn collaborative_drive_stage_runs_continuously_and_uses_targeted_straggler_batch_get() {
+        use crate::storage::keys;
+        use crate::storage::values::{BuildState, ValueCodec};
+        use std::sync::atomic::AtomicUsize;
+
+        let backend = StageCountingBackend::default();
+        let unit_scans = Arc::clone(&backend.unit_scans);
+        let unit_batch_get_keys = Arc::clone(&backend.unit_batch_get_keys);
+        let manifest = test_manifest();
+        let id = manifest.logical_index_id();
+        let dir = tempfile::tempdir().unwrap();
+        let snap = InputSnapshot::create(
+            &dir.path().join("src"),
+            manifest.config().clone(),
+            1 << 20,
+            std::iter::empty(),
+        )
+        .unwrap();
+        let desc = BuildDescriptor::new(
+            dir.path().join("src"),
+            snap.manifest().clone(),
+            crate::api::BulkBuildOptions::new(),
+        )
+        .unwrap();
+        let fence = WriteFence {
+            epoch: 1,
+            owner: [7; 32],
+        };
+        let mut state = BuildState::reserved(desc);
+        state.epoch = fence.epoch;
+        state.writer_token = fence.owner;
+
+        // Seed Manifest, BuildState, and an active peer lease on straggler unit 0.
+        let stage = STAGE_DEDUP;
+        let unit_count = 32_u32;
+        let peer_owner = [9; 32];
+        let codec = ValueCodec::bootstrap();
+        {
+            let mut map = lock_mutex(&backend.data);
+            map.insert(
+                Bytes::from(keys::manifest_key(id)),
+                Bytes::from(
+                    codec
+                        .encode(&PersistentValue::IndexManifest(manifest.clone()))
+                        .unwrap(),
+                ),
+            );
+            map.insert(
+                Bytes::from(keys::build_state_key(id)),
+                Bytes::from(codec.encode(&PersistentValue::BuildState(state)).unwrap()),
+            );
+            map.insert(
+                Bytes::from(keys::build_unit_key(id, stage, 0)),
+                Bytes::from(
+                    codec
+                        .encode(&PersistentValue::BuildUnit(BuildUnit::Leased {
+                            epoch: fence.epoch,
+                            owner: peer_owner,
+                            expires_ms: expiry(Duration::from_secs(30)).unwrap(),
+                        }))
+                        .unwrap(),
+                ),
+            );
+        }
+
+        // Background peer completes straggler unit 0 after 120ms.
+        let peer_data = Arc::clone(&backend.data);
+        let peer_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let completed = UnitOutput {
+                records: 100,
+                ..UnitOutput::default()
+            }
+            .into_completed(fence.epoch, peer_owner, 0);
+            lock_mutex(&peer_data).insert(
+                Bytes::from(keys::build_unit_key(id, stage, 0)),
+                Bytes::from(
+                    ValueCodec::bootstrap()
+                        .encode(&PersistentValue::BuildUnit(completed))
+                        .unwrap(),
+                ),
+            );
+        });
+
+        let rt = crate::runtime::Runtime::new(
+            backend.clone(),
+            crate::api::RuntimeConfig::default()
+                .with_maintenance(0, 1)
+                .unwrap(),
+        )
+        .unwrap();
+        let admission = rt
+            .handle
+            .inner
+            .run_foreground(
+                Operation::RunBulkBuild,
+                Some(id),
+                OperationOptions::default(),
+                |ctx| async move { Ok(ctx.cpu_admission()) },
+            )
+            .await
+            .unwrap();
+
+        let env = StageEnv {
+            backend: Arc::new(backend.clone()),
+            control: OperationOptions::default(),
+            distributed_workers: 2,
+            writer_lanes: 2,
+            commit_sem: Arc::new(Semaphore::new(2)),
+            admission,
+            manifest: manifest.clone(),
+            fence: StageFence::Write(fence),
+            unit_lease: Duration::from_secs(30),
+            budget: backend.admission_budget(),
+            retry: RetryPolicy::from_config(rt.handle.inner.config()),
+        };
+
+        // Unit 1 is an artificial local slow unit (60ms). Under a continuous worker pool with
+        // concurrency 4, all 30 fast units (2..32) must complete while unit 1 is still running.
+        let fast_done_before_slow = Arc::new(AtomicUsize::new(0));
+        let fast_counter = Arc::clone(&fast_done_before_slow);
+        let slow_finished = Arc::new(AtomicBool::new(false));
+        let slow_flag = Arc::clone(&slow_finished);
+
+        let outcome = drive_stage_owned(&env, stage, unit_count, 4, move |u, _lease| {
+            let fast_c = Arc::clone(&fast_counter);
+            let slow_f = Arc::clone(&slow_flag);
+            async move {
+                if u == 1 {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    slow_f.store(true, Ordering::SeqCst);
+                } else if !slow_f.load(Ordering::SeqCst) {
+                    fast_c.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(UnitOutput {
+                    records: u64::from(u),
+                    ..UnitOutput::default()
+                })
+            }
+        })
+        .await
+        .unwrap();
+        peer_task.await.unwrap();
+
+        assert_eq!(outcome.outputs.len(), unit_count as usize);
+        assert_eq!(outcome.outputs[0].records, 100);
+        for u in 1..unit_count {
+            assert_eq!(outcome.outputs[u as usize].records, u64::from(u));
+        }
+        assert!(
+            !outcome.owns_reclaim,
+            "peer won unit 0 so local worker must not own reclaim"
+        );
+        // Continuous pool: fast units must not stall behind slow unit 1.
+        assert!(
+            fast_done_before_slow.load(Ordering::SeqCst) >= 20,
+            "expected continuous pool to finish fast units without waiting on slow unit 1, got {}",
+            fast_done_before_slow.load(Ordering::SeqCst)
+        );
+        // Exactly 1 initial stage scan; zero full-stage rescans during the 120ms straggler wait!
+        assert_eq!(
+            unit_scans.load(Ordering::SeqCst),
+            1,
+            "straggler wait must use targeted batch_get rather than full-stage scans"
+        );
+        // Targeted batch_get refreshes only unit 0 with exponential backoff (very few keys read).
+        let refreshed_keys = unit_batch_get_keys.load(Ordering::SeqCst);
+        assert!(
+            (1..=10).contains(&refreshed_keys),
+            "expected a small number of targeted 1-key batch_get refreshes, got {refreshed_keys}"
+        );
+        drop(env);
+        rt.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn parked_collaborative_worker_wakes_promptly_on_operation_deadline() {
+        let notify = tokio::sync::Notify::new();
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let control =
+            OperationOptions::default().with_deadline(Instant::now() + Duration::from_millis(30));
+        let started = Instant::now();
+        let err = wait_notified_or_cancelled(notified.as_mut(), &control, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DeadlineExceeded);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "parked worker must wake promptly on OperationOptions::deadline()"
+        );
     }
 }
