@@ -39,7 +39,7 @@ pub mod bulk;
 pub mod maintenance;
 mod observe;
 pub mod runtime;
-pub mod search;
+mod search;
 pub mod storage;
 
 /// Internal controls for adapter and fault-injection tests.

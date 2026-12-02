@@ -6,7 +6,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use crate::api::{Error, PartitionKey, Result, Value};
-use crate::search::rabitq::RaBitQ7;
+use crate::search::rabitq::{RaBitQ7, ValidatedRaBitQ7};
 use crate::storage::keys::MAX_RECORD_ID_BYTES;
 
 use super::authority::{PartitionCentroid, decode_partition_centroid, encode_partition_centroid};
@@ -86,6 +86,36 @@ impl fmt::Debug for ChildEntry {
     }
 }
 
+/// Internal representation of a Leaf Entry's RaBitQ7 payload, distinguishing
+/// already-validated crate producers from untrusted external callers.
+#[derive(Clone)]
+enum LeafRaBitQ7 {
+    Unvalidated(Bytes),
+    Validated(ValidatedRaBitQ7),
+}
+
+impl LeafRaBitQ7 {
+    const fn as_bytes(&self) -> &Bytes {
+        match self {
+            Self::Unvalidated(bytes) => bytes,
+            Self::Validated(validated) => validated.as_bytes(),
+        }
+    }
+
+    fn into_bytes(self) -> Bytes {
+        match self {
+            Self::Unvalidated(bytes) => bytes,
+            Self::Validated(validated) => validated.into_bytes(),
+        }
+    }
+}
+
+impl PartialEq for LeafRaBitQ7 {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
 /// A leaf-partition entry envelope.
 ///
 /// The RaBitQ7 bytes have their exact dimension-derived length checked here;
@@ -94,17 +124,33 @@ impl fmt::Debug for ChildEntry {
 pub struct LeafEntry {
     record_id: Bytes,
     fields: Box<[Value]>,
-    rabitq7: Bytes,
+    rabitq7: LeafRaBitQ7,
 }
 
 impl LeafEntry {
-    /// Creates a Leaf Entry envelope.
+    /// Creates a Leaf Entry envelope from untrusted RaBitQ7 bytes that will be
+    /// validated against the target Index Manifest on encode.
     #[must_use]
     pub fn new(record_id: Bytes, fields: impl Into<Box<[Value]>>, rabitq7: Bytes) -> Self {
         Self {
             record_id,
             fields: fields.into(),
-            rabitq7,
+            rabitq7: LeafRaBitQ7::Unvalidated(rabitq7),
+        }
+    }
+
+    /// Creates a Leaf Entry envelope from canonical RaBitQ7 bytes already
+    /// produced or validated by the RaBitQ7 codec for a known dimension.
+    #[must_use]
+    pub(crate) fn new_validated(
+        record_id: Bytes,
+        fields: impl Into<Box<[Value]>>,
+        rabitq7: ValidatedRaBitQ7,
+    ) -> Self {
+        Self {
+            record_id,
+            fields: fields.into(),
+            rabitq7: LeafRaBitQ7::Validated(rabitq7),
         }
     }
 
@@ -123,14 +169,14 @@ impl LeafEntry {
     /// Returns the absolute RaBitQ7 bytes.
     #[must_use]
     pub const fn rabitq7(&self) -> &Bytes {
-        &self.rabitq7
+        self.rabitq7.as_bytes()
     }
 
     /// Consumes the entry and returns its Record ID, filter projection, and
     /// RaBitQ7 bytes without copying.
     #[must_use]
     pub fn into_parts(self) -> (Bytes, Box<[Value]>, Bytes) {
-        (self.record_id, self.fields, self.rabitq7)
+        (self.record_id, self.fields, self.rabitq7.into_bytes())
     }
 
     /// Returns the canonical encoded typed-fields slice inside a `ValueCodec`-encoded `LeafEntry`.
@@ -192,10 +238,22 @@ pub(super) fn encode_leaf_entry(
 ) -> Result<()> {
     encode_record_id(encoder, &entry.record_id)?;
     encode_fields(encoder, manifest.config().fields(), &entry.fields)?;
-    let expected = RaBitQ7::encoded_len(manifest.config().dimension())?;
-    RaBitQ7::validate(&entry.rabitq7, manifest.config().dimension())
-        .map_err(|_| Error::invalid_argument())?;
-    encoder.sized_bytes(&entry.rabitq7, expected)
+    let dimension = manifest.config().dimension();
+    let expected = RaBitQ7::encoded_len(dimension)?;
+    let rabitq7 = match &entry.rabitq7 {
+        LeafRaBitQ7::Validated(validated) => {
+            if validated.dimension() != dimension {
+                return Err(Error::invalid_argument());
+            }
+            validated.as_bytes()
+        }
+        LeafRaBitQ7::Unvalidated(bytes) => {
+            RaBitQ7::validate(bytes, dimension).map_err(|_| Error::invalid_argument())?;
+            bytes
+        }
+    };
+    debug_assert_eq!(rabitq7.len(), expected);
+    encoder.sized_bytes(rabitq7, expected)
 }
 
 /// Returns the exact maximum encoded Leaf Entry length for one Manifest.
@@ -224,10 +282,11 @@ pub(super) fn decode_leaf_entry(
 ) -> Result<LeafEntry> {
     let record_id = decode_record_id(decoder)?;
     let fields = decode_fields(decoder, manifest.config().fields())?;
-    let expected = RaBitQ7::encoded_len(manifest.config().dimension()).map_err(|_| corrupt())?;
+    let dimension = manifest.config().dimension();
+    let expected = RaBitQ7::encoded_len(dimension).map_err(|_| corrupt())?;
     let rabitq7 = decoder.sized_bytes(expected)?;
-    RaBitQ7::validate(&rabitq7, manifest.config().dimension())?;
-    Ok(LeafEntry::new(record_id, fields, rabitq7))
+    let validated = RaBitQ7::validate_bytes(rabitq7, dimension)?;
+    Ok(LeafEntry::new_validated(record_id, fields, validated))
 }
 
 #[cfg(test)]
@@ -303,6 +362,58 @@ mod tests {
                 .unwrap_err()
                 .kind(),
             ErrorKind::Corruption
+        );
+    }
+
+    #[test]
+    fn validated_rabitq7_encodes_identically_and_rejects_dimension_mismatch() {
+        let manifest = IndexManifest::new(
+            IndexLifecycle::Active,
+            LogicalIndexId::new(1).unwrap(),
+            IndexConfig::new(4, Metric::L2).unwrap(),
+            [3; 32],
+            Vec::new(),
+        )
+        .unwrap();
+        let codec = ValueCodec::for_index(&manifest);
+        let validated = RaBitQ7::quantize_validated(&[1.0, 2.0, 3.0, 4.0]).unwrap();
+        let raw_entry = LeafEntry::new(
+            Bytes::from_static(b"rec-1"),
+            Vec::<Value>::new(),
+            validated.as_bytes().clone(),
+        );
+        let trusted_entry =
+            LeafEntry::new_validated(Bytes::from_static(b"rec-1"), Vec::<Value>::new(), validated);
+        assert_eq!(raw_entry, trusted_entry);
+
+        let raw_bytes = codec
+            .encode(&PersistentValue::LeafEntry(raw_entry.clone()))
+            .unwrap();
+        let trusted_bytes = codec
+            .encode(&PersistentValue::LeafEntry(trusted_entry))
+            .unwrap();
+        assert_eq!(raw_bytes, trusted_bytes);
+
+        let mut decoder =
+            Decoder::framed(ValueKind::LeafEntry, Bytes::from(trusted_bytes)).unwrap();
+        let decoded = decode_leaf_entry(&mut decoder, &manifest).unwrap();
+        decoder.finish().unwrap();
+        assert_eq!(decoded, raw_entry);
+        assert!(matches!(decoded.rabitq7, LeafRaBitQ7::Validated(_)));
+        assert_eq!(
+            codec.encode(&PersistentValue::LeafEntry(decoded)).unwrap(),
+            raw_bytes
+        );
+
+        let wrong_dim = RaBitQ7::quantize_validated(&[1.0, 2.0, 3.0]).unwrap();
+        let mismatched =
+            LeafEntry::new_validated(Bytes::from_static(b"rec-1"), Vec::<Value>::new(), wrong_dim);
+        assert_eq!(
+            codec
+                .encode(&PersistentValue::LeafEntry(mismatched))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidArgument
         );
     }
 }

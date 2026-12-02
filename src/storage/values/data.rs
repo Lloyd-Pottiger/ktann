@@ -143,13 +143,13 @@ pub(super) fn decode_typed_value(
         0 if nullable => Ok(Value::Null),
         1 if data_type == DataType::Bool => Ok(Value::Bool(decoder.bool()?)),
         2 if data_type == DataType::I64 => Ok(Value::I64(decoder.i64()?)),
-        3 if data_type == DataType::F64 => {
-            Value::f64(decoder.canonical_f64()?).map_err(|_| corrupt())
-        }
+        // `canonical_f64` already enforces finiteness and rejects `-0.0`.
+        3 if data_type == DataType::F64 => Ok(Value::F64(decoder.canonical_f64()?)),
+        // `sized_slice` already enforces `len <= MAX_STRING_BYTES` without `Bytes` refcount churn.
         4 if data_type == DataType::String => {
-            let bytes = decoder.sized_bytes(MAX_STRING_BYTES)?;
-            let value = std::str::from_utf8(&bytes).map_err(|_| corrupt())?;
-            Value::string(value).map_err(|_| corrupt())
+            let bytes = decoder.sized_slice(MAX_STRING_BYTES)?;
+            let value = std::str::from_utf8(bytes).map_err(|_| corrupt())?;
+            Ok(Value::String(value.to_owned()))
         }
         _ => Err(corrupt()),
     }
@@ -172,8 +172,8 @@ pub(super) fn validate_fields(decoder: &mut Decoder, schema: &[FieldSchema]) -> 
                 let _ = decoder.canonical_f64()?;
             }
             4 if field.data_type() == DataType::String => {
-                let bytes = decoder.sized_bytes(MAX_STRING_BYTES)?;
-                std::str::from_utf8(&bytes).map_err(|_| corrupt())?;
+                let bytes = decoder.sized_slice(MAX_STRING_BYTES)?;
+                std::str::from_utf8(bytes).map_err(|_| corrupt())?;
             }
             _ => return Err(corrupt()),
         }

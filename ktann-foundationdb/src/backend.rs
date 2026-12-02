@@ -540,9 +540,12 @@ async fn scan(
     let mut batches = transaction.get_ranges(options, true);
 
     while let Some(batch) = batches.try_next().await.map_err(map_operation_error)? {
-        for value in &batch {
-            let logical_key = prefix.decode_key(value.key())?;
-            if !page.try_push(logical_key, value.value())? {
+        for row in batch {
+            // Detach the short logical key so long-lived keys (such as cached
+            // Tree Keys) never pin the native range buffer, while transferring
+            // the value zero-copy via `Bytes::from_owner`.
+            let logical_key = Bytes::copy_from_slice(prefix.decode_key(row.key())?);
+            if !page.try_push(logical_key, Bytes::from_owner(RangeValue(row)))? {
                 return page.continued(prefix.max_logical_key_bytes());
             }
         }

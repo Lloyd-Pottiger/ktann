@@ -16,9 +16,50 @@ use std::fmt;
 
 use bytes::Bytes;
 
-use crate::api::Result;
+use crate::api::{Error, ErrorKind, MAX_DIMENSION, Result};
 
 pub(crate) use interval::{IntervalParams, RaBitQQuery, RoughScore, score_rough_batch4};
+
+// ValidatedRaBitQ7 packs the proven vector dimension in a compact u16.
+const _: () = assert!(MAX_DIMENSION <= u16::MAX as usize);
+
+/// Canonical RaBitQ7 bytes already proven valid for one vector dimension.
+///
+/// Values can only be minted inside this module by [`RaBitQ7::quantize_validated`]
+/// or after full wire validation via [`RaBitQ7::validate_bytes`], letting trusted
+/// `LeafEntry` producers avoid re-decoding bytes they just quantized or decoded.
+#[derive(Clone, Eq, PartialEq)]
+pub(crate) struct ValidatedRaBitQ7 {
+    dimension: u16,
+    bytes: Bytes,
+}
+
+impl ValidatedRaBitQ7 {
+    /// Returns the dimension for which these RaBitQ7 bytes are canonically valid.
+    pub(crate) const fn dimension(&self) -> usize {
+        self.dimension as usize
+    }
+
+    /// Borrows the canonical RaBitQ7 bytes.
+    pub(crate) const fn as_bytes(&self) -> &Bytes {
+        &self.bytes
+    }
+
+    /// Consumes the wrapper and returns the canonical RaBitQ7 bytes.
+    pub(crate) fn into_bytes(self) -> Bytes {
+        self.bytes
+    }
+}
+
+impl fmt::Debug for ValidatedRaBitQ7 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ValidatedRaBitQ7")
+            .field("dimension", &self.dimension)
+            .field("bytes", &"[REDACTED]")
+            .finish()
+    }
+}
 
 /// One borrowed canonical absolute RaBitQ7 payload.
 pub(crate) struct RaBitQ7<'a> {
@@ -108,7 +149,15 @@ impl<'a> RaBitQ7<'a> {
 
     /// Quantizes one finite, metric-preprocessed, rotated vector.
     pub(crate) fn quantize(vector: &[f32]) -> Result<Bytes> {
-        codec::quantize(vector)
+        Self::quantize_validated(vector).map(ValidatedRaBitQ7::into_bytes)
+    }
+
+    /// Quantizes one finite, metric-preprocessed, rotated vector and tags the
+    /// resulting canonical payload with its validated dimension.
+    pub(crate) fn quantize_validated(vector: &[f32]) -> Result<ValidatedRaBitQ7> {
+        let bytes = codec::quantize(vector)?;
+        let dimension = u16::try_from(vector.len()).map_err(|_| Error::invalid_argument())?;
+        Ok(ValidatedRaBitQ7 { dimension, bytes })
     }
 
     /// Borrows and validates one persistent payload without expanding its codes.
@@ -119,6 +168,17 @@ impl<'a> RaBitQ7<'a> {
     /// Validates a persistent payload without allocating or retaining a view.
     pub(crate) fn validate(encoded: &'a [u8], dimension: usize) -> Result<()> {
         Self::decode(encoded, dimension).map(|_| ())
+    }
+
+    /// Validates an owned persistent payload for `dimension` and wraps it as
+    /// canonically valid for trusted re-encoding.
+    pub(crate) fn validate_bytes(encoded: Bytes, dimension: usize) -> Result<ValidatedRaBitQ7> {
+        codec::decode(&encoded, dimension)?;
+        let dimension = u16::try_from(dimension).map_err(|_| Error::new(ErrorKind::Corruption))?;
+        Ok(ValidatedRaBitQ7 {
+            dimension,
+            bytes: encoded,
+        })
     }
 
     /// Borrows bytes validated by the Leaf Entry decoder for this Manifest dimension.

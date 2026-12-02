@@ -2,7 +2,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use ktann::api::{Error, ErrorKind, Result};
 use ktann::storage::TransactionSize;
 use ktann::storage::backend::{
@@ -792,15 +792,50 @@ fn scan<D: DBAccess>(
     let mut iterator = snapshot.raw_iterator_opt(read_options);
     iterator.seek(&range.start);
 
+    // Pack all admitted key/value pairs for this page into one contiguous
+    // BytesMut slab while uniquely owned, then freeze and split zero-copy
+    // instead of allocating twice per scanned KV pair.
+    let mut slab = BytesMut::new();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut total_bytes = 0_usize;
+    let mut continued = false;
     while let Some((physical_key, value)) = iterator.item() {
         let logical_key = prefix.decode_key(physical_key)?;
-        if !page.try_push(logical_key, value)? {
-            return page.continued(prefix.max_logical_key_bytes());
+        if spans.len() >= limits.item_limit {
+            continued = true;
+            break;
         }
+        let next_bytes = total_bytes
+            .checked_add(logical_key.len())
+            .and_then(|n| n.checked_add(value.len()))
+            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+        if !spans.is_empty() && next_bytes > byte_limit {
+            continued = true;
+            break;
+        }
+        slab.reserve(next_bytes - total_bytes);
+        slab.extend_from_slice(logical_key);
+        slab.extend_from_slice(value);
+        spans.push((logical_key.len(), value.len()));
+        total_bytes = next_bytes;
         iterator.next();
     }
-    iterator.status().map_err(map_operation_error)?;
-    Ok(page.terminal())
+    if !continued {
+        iterator.status().map_err(map_operation_error)?;
+    }
+    let mut frozen = slab.freeze();
+    for (key_len, value_len) in spans {
+        let key = frozen.split_to(key_len);
+        let value = frozen.split_to(value_len);
+        if !page.try_push(key, value)? {
+            return Err(Error::new(ErrorKind::Backend));
+        }
+    }
+    if continued {
+        page.continued(prefix.max_logical_key_bytes())
+    } else {
+        Ok(page.terminal())
+    }
 }
 
 /// Serves every range of one batched scan in the single actor round trip,
@@ -937,5 +972,52 @@ mod tests {
         assert!(started.try_start());
         drop(cancellation);
         assert!(started.0.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn scan_packs_page_items_into_one_contiguous_slab() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = OptimisticTransactionDB::open_default(dir.path()).expect("open rocksdb");
+        let namespace = BackendNamespace::new("slab-test").expect("namespace");
+        let backend = RocksDbBackend::new(db, namespace);
+
+        let mut writer = backend.begin_write().await.expect("begin write");
+        for idx in 0_u8..4 {
+            writer
+                .put(
+                    Bytes::from(format!("key-{idx:02}")),
+                    Bytes::from(format!("val-{idx:02}-payload")),
+                )
+                .await
+                .expect("put");
+        }
+        writer.commit().await.expect("commit");
+
+        let mut reader = backend.begin_read().await.expect("begin read");
+        let page = reader
+            .scan(
+                &KeyRange::new(b"key-".to_vec(), b"key.".to_vec()),
+                ScanLimits {
+                    item_limit: 16,
+                    byte_limit: 4096,
+                },
+            )
+            .await
+            .expect("scan");
+        assert!(page.is_terminal());
+        assert_eq!(page.items().len(), 4);
+
+        let mut expected_addr = page.items()[0].key().as_ptr() as usize;
+        for (idx, item) in page.items().iter().enumerate() {
+            assert_eq!(item.key().as_ref(), format!("key-{idx:02}").as_bytes());
+            assert_eq!(
+                item.value().as_ref(),
+                format!("val-{idx:02}-payload").as_bytes()
+            );
+            assert_eq!(item.key().as_ptr() as usize, expected_addr);
+            expected_addr += item.key().len();
+            assert_eq!(item.value().as_ptr() as usize, expected_addr);
+            expected_addr += item.value().len();
+        }
     }
 }

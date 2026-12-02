@@ -5,9 +5,7 @@ use ktann::api::ErrorKind;
 use ktann::storage::LogicalRange;
 use ktann::storage::backend::{Backend, ScanLimits, WriteTxn};
 use ktann::storage::keys::{self, LogicalKey, TreeKey};
-use ktann::storage::tree_manifest::{
-    self, DEFAULT_PARTITION_KEY_RESERVATION, PartitionKeyReservation, TreeCreation,
-};
+use ktann::storage::tree_manifest::{self, PartitionKeyReservation, TreeCreation};
 use ktann::storage::values::{
     IndexManifest, PartitionHeader, PartitionState, PartitionSynopsis, PartitionTransition,
     PersistentValue, TreeManifest,
@@ -211,7 +209,6 @@ async fn reservations_are_monotonic_disjoint_and_persistent() {
             .expect("read")
             .expect("manifest exists");
     assert_eq!(manifest_after.partition_key_high_water(), pk(6));
-    assert_eq!(DEFAULT_PARTITION_KEY_RESERVATION, 1_024);
 }
 
 #[tokio::test]
@@ -466,52 +463,4 @@ async fn a_wrong_value_kind_at_the_directory_key_is_corruption() {
         .await
         .expect_err("wrong value kind");
     assert_eq!(error.kind(), ErrorKind::Corruption);
-}
-
-#[tokio::test]
-async fn read_tree_manifest_for_update_establishes_conflicts() {
-    let backend = MemoryBackend::new();
-    let manifest = manifest();
-    let key = tree_key(1);
-
-    {
-        let mut txn = write_txn(&backend, &manifest).await;
-        tree_manifest::create_tree(&mut txn, &key, 0)
-            .await
-            .expect("create");
-        txn.commit().await.expect("commit");
-    }
-
-    // Two transactions update-protect the same manifest; only one commit may
-    // succeed with an intervening write.
-    let first = async {
-        let mut txn = write_txn(&backend, &manifest).await;
-        let manifest_value = tree_manifest::read_tree_manifest_for_update(&mut txn, &key)
-            .await
-            .expect("update-protected read");
-        assert!(manifest_value.is_some());
-        txn.put(
-            LogicalKey::TreeManifest {
-                index: id(7),
-                tree_key: key.clone(),
-            },
-            PersistentValue::TreeManifest(
-                TreeManifest::new(pk(1), pk(10)).expect("advanced manifest"),
-            ),
-        )
-        .await
-        .expect("put");
-        txn.commit().await.expect("first commit");
-    };
-    first.await;
-
-    let mut txn = write_txn(&backend, &manifest).await;
-    let manifest_value = tree_manifest::read_tree_manifest_for_update(&mut txn, &key)
-        .await
-        .expect("update-protected read");
-    assert_eq!(
-        manifest_value,
-        Some(TreeManifest::new(pk(1), pk(10)).expect("advanced manifest"))
-    );
-    txn.rollback().await;
 }

@@ -13,9 +13,6 @@ use crate::storage::values::{
 };
 use crate::storage::{ReadLogicalTxn, WriteLogicalTxn};
 
-/// The default number of Partition Keys reserved in one transaction.
-pub const DEFAULT_PARTITION_KEY_RESERVATION: u32 = 1_024;
-
 /// The outcome of lazily creating one Tree Key's tree.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
@@ -64,15 +61,6 @@ pub async fn read_tree_manifest<T: ReadOps>(
 ) -> Result<Option<TreeManifest>> {
     let key = tree_manifest_key_for(txn.require_manifest()?, tree_key);
     expect_tree_manifest(txn.get(key).await?)
-}
-
-/// Reads one Tree Manifest and establishes a conflict on its key.
-pub async fn read_tree_manifest_for_update<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    tree_key: &TreeKey,
-) -> Result<Option<TreeManifest>> {
-    let key = tree_manifest_key_for(txn.require_manifest()?, tree_key);
-    expect_tree_manifest(txn.get_for_update(key).await?)
 }
 
 /// Lazily creates the tree for one Tree Key.

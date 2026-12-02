@@ -230,6 +230,16 @@ impl Decoder {
         Ok(value)
     }
 
+    /// Borrows a `u32`-length-prefixed slice without slicing `Bytes` or bumping
+    /// its atomic reference count.
+    pub(super) fn sized_slice(&mut self, maximum: usize) -> Result<&[u8]> {
+        let length = usize::try_from(self.u32()?).map_err(|_| corrupt())?;
+        if length > maximum {
+            return Err(corrupt());
+        }
+        self.take(length)
+    }
+
     pub(super) fn sized_bytes(&mut self, maximum: usize) -> Result<Bytes> {
         let length = usize::try_from(self.u32()?).map_err(|_| corrupt())?;
         if length > maximum {
