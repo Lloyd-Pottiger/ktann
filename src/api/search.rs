@@ -342,6 +342,16 @@ impl SearchHit {
         Ok(Self { id, distance })
     }
 
+    /// Creates a hit from a Record ID already validated by persistent decoding
+    /// and a finite exact distance.
+    pub(crate) fn from_validated(id: Bytes, distance: f64) -> Result<Self> {
+        debug_assert!(validate_id(&id).is_ok());
+        if !distance.is_finite() {
+            return Err(Error::invalid_argument());
+        }
+        Ok(Self { id, distance })
+    }
+
     /// Returns the opaque Record ID.
     #[must_use]
     pub const fn id(&self) -> &Bytes {

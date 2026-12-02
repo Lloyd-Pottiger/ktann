@@ -533,6 +533,27 @@ impl<'a> ValueCodec<'a> {
         Ok(value)
     }
 
+    /// Decodes a canonical `VectorRecord` into caller-provided `vector_out`,
+    /// validating its frame, embedded Record ID against `expected_id`,
+    /// canonical vector components, trailing filter fields, and exact byte
+    /// exhaustion without allocating a `VectorRecord` or filter values.
+    pub(crate) fn decode_vector_record_into(
+        self,
+        expected_id: &[u8],
+        bytes: Bytes,
+        vector_out: &mut [f32],
+    ) -> Result<()> {
+        let manifest = self.require_manifest()?;
+        let mut decoder = Decoder::framed(ValueKind::VectorRecord, bytes)?;
+        let record_id = record::decode_record_id(&mut decoder)?;
+        if record_id.as_ref() != expected_id {
+            return Err(corrupt());
+        }
+        data::decode_vector_into(&mut decoder, manifest.config().dimension(), vector_out)?;
+        data::validate_fields(&mut decoder, manifest.config().fields())?;
+        decoder.finish()
+    }
+
     fn require_manifest(self) -> Result<&'a IndexManifest> {
         self.manifest.ok_or_else(Error::invalid_argument)
     }

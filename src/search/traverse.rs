@@ -22,7 +22,7 @@ use crate::api::{Error, ErrorKind, PartitionKey, Result, SearchBudgets};
 use crate::storage::ReadLogicalTxn;
 use crate::storage::backend::ReadOps;
 use crate::storage::keys::{LogicalKey, TreeKey};
-use crate::storage::values::{IndexManifest, RecordLocation, expect_header, expect_synopsis};
+use crate::storage::values::{IndexManifest, expect_header, expect_synopsis};
 
 use super::CoopBudget;
 use super::cache::graph::RoutingExecution;
@@ -240,11 +240,7 @@ pub(crate) async fn traverse<T: ReadOps>(
     };
     let capacity = usize::try_from(context.request.budgets.exact_rerank_candidates())
         .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-    let mut state = Traversal::seed(
-        context.request.trees,
-        capacity,
-        manifest.config().local_graph().is_some() || filtered_exact,
-    )?;
+    let mut state = Traversal::seed(context.request.trees, capacity)?;
     if filtered_exact {
         state.frontier.enable_continuation(
             context.request.leaf_beam,
@@ -256,11 +252,7 @@ pub(crate) async fn traverse<T: ReadOps>(
             .check_retained(&context, 0, state.candidates.heap_bytes()?, 0)?;
     }
     state.run(txn, &context, coop).await?;
-    state
-        .finish(context.request.budgets.visited_partitions(), coop, &|| {
-            execution.checkpoint()
-        })
-        .await
+    Ok(state.finish(context.request.budgets.visited_partitions()))
 }
 
 /// The manifest-bound inputs shared by every partition visit.
@@ -284,11 +276,11 @@ struct Traversal {
 
 impl Traversal {
     /// Seeds all eligible roots without charging visits before metadata is read.
-    fn seed(trees: &[EnumeratedTree], capacity: usize, account_memory: bool) -> Result<Self> {
+    fn seed(trees: &[EnumeratedTree], capacity: usize) -> Result<Self> {
         Ok(Self {
             frontier: Frontier::seed(trees)?,
             partitions: PartitionReader::default(),
-            candidates: GlobalCandidatePool::new(capacity, account_memory),
+            candidates: GlobalCandidatePool::new(capacity),
             visited_leaf_entries: 0,
         })
     }
@@ -557,7 +549,6 @@ impl Traversal {
             self.scan_leaf(
                 context,
                 visit.entry.tree,
-                context.request.trees[visit.entry.tree as usize].tree_key(),
                 visit.entry.partition,
                 body,
                 visit.predicate,
@@ -570,20 +561,16 @@ impl Traversal {
     /// Considers every entry of an admitted Leaf Partition, filters exactly,
     /// and admits scores to the global bounded candidate heap. The snapshot-validated cache
     /// supplies the whole decoded body; scanning has no independent entry cap.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "leaf metadata, decoded body, optional predicate, and cooperative budget"
-    )]
     async fn scan_leaf(
         &mut self,
         context: &VisitContext<'_, impl RoutingExecution>,
         tree: u32,
-        tree_key: &TreeKey,
         partition: PartitionKey,
         body: &CachedBody,
         predicate: Option<&CompiledPredicate>,
         coop: &mut CoopBudget,
     ) -> Result<()> {
+        let _ = partition;
         let BodyEntries::Leaf { entries, codes } = body.entries() else {
             return Err(Error::new(ErrorKind::Corruption));
         };
@@ -638,16 +625,14 @@ impl Traversal {
             self.frontier.check_retained(
                 context,
                 0,
-                self.candidates.heap_bytes()?,
-                self.candidates
-                    .leaf_growth_bytes(count, body.heap_bytes())?,
+                self.candidates.projected_heap_bytes(count)?,
+                0,
             )?;
         }
         self.candidates
             .push_leaf(
                 entries,
                 codes,
-                RecordLocation::new(tree_key.clone(), partition),
                 context.query,
                 eligible.as_deref(),
                 coop,
@@ -657,15 +642,9 @@ impl Traversal {
         Ok(())
     }
 
-    /// Reports the bounded candidate pool after membership validation.
-    async fn finish(
-        mut self,
-        partition_budget: u32,
-        coop: &mut CoopBudget,
-        check: &(impl Fn() -> Result<()> + Sync),
-    ) -> Result<TraversalOutcome> {
-        self.candidates.validate_membership(coop, check).await?;
-        Ok(TraversalOutcome {
+    /// Reports the bounded candidate pool and traversal accounting.
+    fn finish(self, partition_budget: u32) -> TraversalOutcome {
+        TraversalOutcome {
             candidates: self.candidates,
             visited_partitions: self.partitions.visited_partitions(),
             visited_leaf_entries: self.visited_leaf_entries,
@@ -673,7 +652,7 @@ impl Traversal {
             partition_budget_exhausted: self.partitions.visited_partitions() == partition_budget
                 && self.frontier.has_pending(),
             maintenance: self.partitions.into_maintenance(),
-        })
+        }
     }
 }
 

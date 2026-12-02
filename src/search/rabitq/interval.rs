@@ -34,12 +34,6 @@ impl RoughScore {
     pub(crate) const fn rough(self) -> f64 {
         self.rough
     }
-
-    /// Constructs a rough score for candidate pool unit tests.
-    #[cfg(test)]
-    pub(crate) const fn from_test_rough(rough: f64) -> Self {
-        Self { rough, dot: 0.0 }
-    }
 }
 
 /// One validated, metric-specific query prepared once per Search.

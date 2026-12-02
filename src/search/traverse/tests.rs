@@ -240,7 +240,7 @@ async fn mixed_depth_graph_prefetch_enforces_working_resource_admission() {
             let mut execution = fixture.execution(mode, warm).await;
             execution.working_bytes = 1;
             // Start after the roots so their admission cannot mask a bypass at the mixed frontier.
-            let mut state = super::Traversal::seed(&[], 10, true).unwrap();
+            let mut state = super::Traversal::seed(&[], 10).unwrap();
             // Equal distances still order the leaf before the internal partition by tree.
             for (tree, level) in [(0, 1), (1, 2)] {
                 state.frontier.inject(tree, pk(2), level).unwrap();
@@ -1570,12 +1570,24 @@ async fn duplicate_record_ids_across_leaves_are_corruption() {
     fixture.synopsis(&second, 2, 1, &[0]);
     fixture.entry(&second, 2, 1, "dup", 0, [2.0, 0.0]);
 
-    assert_corrupt(
+    let outcome = run(
         fixture.items,
         &manifest,
         &[tree_ref(&first), tree_ref(&second)],
+        None,
+        budgets(16, 64),
+        DEFAULT_LEAF_BEAM,
     )
-    .await;
+    .await
+    .expect("traversal succeeds before candidate selection");
+    assert_eq!(
+        outcome
+            .into_candidates()
+            .select(1)
+            .err()
+            .map(|error| error.kind()),
+        Some(ErrorKind::Corruption)
+    );
 }
 
 /// Exercises the production policy directly, without benchmark features.

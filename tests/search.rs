@@ -13,7 +13,7 @@ use bytes::Bytes;
 use ktann::api::{
     CompareOp, DataType, ErrorKind, FieldId, FieldSchema, Index, IndexConfig, Metric,
     OperationOptions, Predicate, Record, SearchBudgets, SearchOptions, SearchOutcome,
-    SearchRequest, Value,
+    SearchRequest, Value, VerifyOptions,
 };
 use ktann::runtime::Runtime;
 use ktann::storage::backend::{Backend, ScanLimits, WriteTxn};
@@ -818,8 +818,9 @@ async fn inconsistent_persistent_state_fails_closed() {
     assert_eq!(error.kind(), ErrorKind::Corruption);
     runtime.shutdown().await.expect("shutdown");
 
-    // A Record Location that disagrees with the candidate's leaf is
-    // Corruption, never a silent deduplication or skip.
+    // Per ADR 0019, normal search does not add synthetic Record Location reads;
+    // Record–Location–Leaf divergence is audited by Index::verify, while a
+    // missing or malformed Vector Record encountered by rerank fails closed.
     let (backend, runtime, index) = setup().await;
     insert_all(&index, &rows).await;
     let manifest = support::read_manifest(&backend, index.logical_index_id()).await;
@@ -843,10 +844,30 @@ async fn inconsistent_persistent_state_fails_closed() {
         .expect("write divergent location");
         txn.commit().await.expect("commit divergence");
     }
+    let outcome = index
+        .search(search_request(4))
+        .await
+        .expect("search reads only VectorRecord per ADR 0019");
+    assert_eq!(outcome.hits.len(), 2);
+    let report = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify runs");
+    assert!(
+        !report.issues.is_empty(),
+        "Index::verify must report Record–Location–Leaf divergence"
+    );
+    let mut txn = backend.begin_write().await.expect("begin write");
+    txn.delete(Bytes::from(
+        keys::record_key(iid, &Bytes::from_static(b"a")).expect("record key"),
+    ))
+    .await
+    .expect("delete record");
+    txn.commit().await.expect("commit missing record");
     let error = index
         .search(search_request(4))
         .await
-        .expect_err("location divergence is corruption");
+        .expect_err("missing VectorRecord is corruption");
     assert_eq!(error.kind(), ErrorKind::Corruption);
     runtime.shutdown().await.expect("shutdown");
 
@@ -1122,9 +1143,9 @@ async fn backend_limits_paginate_scans_and_bound_batches() {
     runtime.shutdown().await.expect("shutdown");
 
     // A backend batch ceiling that admits every mutation batch (at most 9
-    // keys for the tree-creating first insert) but is below the rerank
-    // batch's 16 keys (8 candidates, 2 keys each) surfaces LimitExceeded
-    // rather than a partial result.
+    // keys for the tree-creating first insert) and an 8-candidate Record-only
+    // rerank batch (8 keys), but is below a 13-candidate rerank batch (13
+    // keys), surfaces LimitExceeded rather than a partial result.
     let backend = shared_backend(TestConfig {
         max_batch_size: 12,
         ..TestConfig::default()
@@ -1135,11 +1156,20 @@ async fn backend_limits_paginate_scans_and_bound_batches() {
         .await
         .expect("create index");
     let rows: Vec<Row> = (0..8_u8)
-        .map(|i| (format!("r{i}").into_bytes(), 1.0, 1, None))
+        .map(|i| (format!("r{i:02}").into_bytes(), 1.0, 1, None))
         .collect();
     insert_all(&index, &rows).await;
-    let error = index
+    let outcome = index
         .search(search_request(8))
+        .await
+        .expect("8 Record-only rerank keys fit max_batch_size=12");
+    assert_eq!(outcome.usage.exact_rerank_candidates, 8);
+    let extra_rows: Vec<Row> = (8..13_u8)
+        .map(|i| (format!("r{i:02}").into_bytes(), 1.0, 1, None))
+        .collect();
+    insert_all(&index, &extra_rows).await;
+    let error = index
+        .search(search_request(13))
         .await
         .expect_err("rerank batch exceeds the backend ceiling");
     assert_eq!(error.kind(), ErrorKind::LimitExceeded);

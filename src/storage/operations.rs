@@ -1,12 +1,12 @@
 //! Typed logical operations over backend transactions and canonical codecs.
 
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::{BTreeMap, HashSet, btree_map::Entry};
 use std::fmt;
 use std::future::Future;
 
 use bytes::Bytes;
 
-use crate::api::{DataType, Error, ErrorKind, LogicalIndexId, MAX_FIELDS, Result, Value};
+use crate::api::{DataType, Error, ErrorKind, LogicalIndexId, MAX_FIELDS, Result};
 
 use super::backend::{
     AdmissionBudget, CommitStart, HardLimits, InsertOutcome, Mutation, ReadOps, ScanLimits,
@@ -164,16 +164,6 @@ impl LogicalRange {
             manifest,
             keys::tree_manifest_range(manifest.logical_index_id()),
         )
-    }
-
-    /// Selects Tree Manifests matching leading Tree Key field values.
-    pub fn tree_manifests_with_prefix(manifest: &IndexManifest, prefix: &[Value]) -> Result<Self> {
-        let raw = keys::tree_manifest_prefix_range(
-            manifest.logical_index_id(),
-            TreeKeySchema::for_index(manifest).types(),
-            prefix,
-        )?;
-        Ok(Self::bind(manifest, raw))
     }
 
     /// Selects Tree Manifests within one planned raw directory range.
@@ -430,7 +420,7 @@ impl<'manifest> LogicalBinding<'manifest> {
         }
     }
 
-    fn validate_input_key(&self, key: &LogicalKey) -> Result<()> {
+    fn validate_input_key_scope(&self, key: &LogicalKey) -> Result<()> {
         let valid = match (self.manifest, key.index()) {
             (None, None) => true,
             (None, Some(_)) => matches!(
@@ -446,6 +436,11 @@ impl<'manifest> LogicalBinding<'manifest> {
         if !valid {
             return Err(Error::invalid_argument());
         }
+        Ok(())
+    }
+
+    fn validate_input_key(&self, key: &LogicalKey) -> Result<()> {
+        self.validate_input_key_scope(key)?;
         if let Some(tree_key) = key.tree_key() {
             self.validate_tree_key(tree_key)?;
         }
@@ -488,6 +483,48 @@ fn encode_input_key(binding: &LogicalBinding<'_>, key: &LogicalKey) -> Result<By
     keys::encode_key(key).map(Bytes::from)
 }
 
+/// Validates and encodes a batch of logical keys, running `TreeKey::validate`
+/// once per distinct `TreeKey` while still checking scope on every key.
+fn encode_input_keys(binding: &LogicalBinding<'_>, keys: &[LogicalKey]) -> Result<Vec<Bytes>> {
+    let mut encoded = Vec::with_capacity(keys.len());
+    let mut last_tree_key: Option<&[u8]> = None;
+    let mut validated_tree_keys: Option<HashSet<&[u8]>> = None;
+    for key in keys {
+        binding.validate_input_key_scope(key)?;
+        if let Some(tree_key) = key.tree_key() {
+            let raw = tree_key.as_bytes();
+            let already_validated = match last_tree_key {
+                Some(prev) if prev == raw => true,
+                Some(prev) => {
+                    let seen = match &mut validated_tree_keys {
+                        Some(seen) => seen,
+                        None => {
+                            let mut set = HashSet::new();
+                            set.try_reserve(2)
+                                .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
+                            set.insert(prev);
+                            validated_tree_keys.insert(set)
+                        }
+                    };
+                    seen.contains(raw)
+                }
+                None => false,
+            };
+            if !already_validated {
+                binding.validate_tree_key(tree_key)?;
+                if let Some(seen) = &mut validated_tree_keys {
+                    seen.try_reserve(1)
+                        .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
+                    seen.insert(raw);
+                }
+            }
+            last_tree_key = Some(raw);
+        }
+        encoded.push(Bytes::from(keys::encode_key(key)?));
+    }
+    Ok(encoded)
+}
+
 fn decode_value(
     binding: &LogicalBinding<'_>,
     key: &LogicalKey,
@@ -527,10 +564,7 @@ async fn batch_get_logical<T: ReadOps>(
     binding: &LogicalBinding<'_>,
     keys: Vec<LogicalKey>,
 ) -> Result<Vec<Option<PersistentValue>>> {
-    let encoded = keys
-        .iter()
-        .map(|key| encode_input_key(binding, key))
-        .collect::<Result<Vec<_>>>()?;
+    let encoded = encode_input_keys(binding, &keys)?;
     let values = raw.batch_get(encoded).await?;
     decode_batch(binding, &keys, values)
 }
@@ -745,6 +779,43 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
         keys: Vec<LogicalKey>,
     ) -> Result<Vec<Option<PersistentValue>>> {
         batch_get_logical(&mut self.raw, &self.binding, keys).await
+    }
+
+    /// Reads raw `VectorRecord` value bytes for `ids` in input order from this
+    /// transaction's snapshot, without reading `RecordLocation` or allocating
+    /// decoded `LogicalKey`/`PersistentValue` wrappers.
+    ///
+    /// Returns one `Option<Bytes>` per input ID, preserving input order and
+    /// duplicates. Rejects bootstrap bindings and invalid Record IDs with
+    /// `InvalidArgument`, and rejects a mismatched backend batch length with
+    /// `Backend`.
+    pub(crate) async fn batch_get_raw_records<'a>(
+        &mut self,
+        ids: impl ExactSizeIterator<Item = &'a Bytes>,
+    ) -> Result<Vec<Option<Bytes>>> {
+        let index = match self.binding.manifest {
+            Some(manifest) => manifest.logical_index_id(),
+            None => return Err(Error::invalid_argument()),
+        };
+        let count = ids.len();
+        let mut encoded = Vec::new();
+        encoded
+            .try_reserve_exact(count)
+            .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
+        let mut total_bytes = 0_usize;
+        for id in ids {
+            let key = Bytes::from(keys::record_key(index, id)?);
+            total_bytes = total_bytes
+                .checked_add(key.len())
+                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+            encoded.push(key);
+        }
+        let expected_len = encoded.len();
+        let values = self.raw.batch_get(encoded).await?;
+        if values.len() != expected_len {
+            return Err(Error::new(ErrorKind::Backend));
+        }
+        Ok(values)
     }
 
     /// Reads one Vector Record group from this transaction's snapshot.
@@ -1296,10 +1367,7 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         &mut self,
         keys: Vec<LogicalKey>,
     ) -> Result<Vec<Option<PersistentValue>>> {
-        let encoded = keys
-            .iter()
-            .map(|key| encode_input_key(&self.binding, key))
-            .collect::<Result<Vec<_>>>()?;
+        let encoded = encode_input_keys(&self.binding, &keys)?;
         let values = self.batch_get_raw(encoded, false).await?;
         decode_batch(&self.binding, &keys, values)
     }
@@ -1320,10 +1388,7 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         &mut self,
         keys: Vec<LogicalKey>,
     ) -> Result<Vec<Option<PersistentValue>>> {
-        let encoded = keys
-            .iter()
-            .map(|key| encode_input_key(&self.binding, key))
-            .collect::<Result<Vec<_>>>()?;
+        let encoded = encode_input_keys(&self.binding, &keys)?;
         let values = self.batch_get_raw(encoded, true).await?;
         decode_batch(&self.binding, &keys, values)
     }
@@ -1351,10 +1416,7 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
     }
 
     async fn warm_raw(&mut self, keys: Vec<LogicalKey>, for_update: bool) -> Result<()> {
-        let encoded = keys
-            .iter()
-            .map(|key| encode_input_key(&self.binding, key))
-            .collect::<Result<Vec<_>>>()?;
+        let encoded = encode_input_keys(&self.binding, &keys)?;
         self.batch_get_raw(encoded, for_update).await?;
         Ok(())
     }
@@ -1965,5 +2027,141 @@ mod tests {
         assert!(!txn.read_cache.contains_key(&b(b"b")));
         assert_eq!(txn.raw.get(b(b"b")).await.unwrap(), Some(b(b"v2")));
         txn.commit().await.unwrap();
+    }
+
+    #[test]
+    fn encode_input_keys_dedups_repeated_tree_keys_and_rejects_invalid_ones() {
+        use crate::api::{FieldId, FieldSchema, IndexConfig, Metric, Value};
+        use crate::storage::test_support::{id, pk};
+        use crate::storage::values::BloomParameters;
+
+        let fields = vec![FieldSchema::new("tenant", DataType::I64).expect("field")];
+        let bloom = vec![BloomParameters::derive(fields[0].synopsis()).expect("bloom")];
+        let config = IndexConfig::new(2, Metric::L2)
+            .expect("config")
+            .with_fields(fields)
+            .expect("fields")
+            .with_tree_key_fields(vec![FieldId(0)])
+            .expect("tree key");
+        let manifest =
+            IndexManifest::new(IndexLifecycle::Active, id(1), config, [1; 32], bloom).unwrap();
+        let binding = LogicalBinding::for_index(&manifest);
+        let tk1 = TreeKey::encode(&[DataType::I64], &[Value::I64(1)]).unwrap();
+        let tk2 = TreeKey::encode(&[DataType::I64], &[Value::I64(2)]).unwrap();
+        let invalid = TreeKey::encode(&[], &[]).unwrap();
+
+        // Single-tree and interleaved multi-tree batches encode identically to single-key encoding.
+        let keys = vec![
+            LogicalKey::Header {
+                index: id(1),
+                tree_key: tk1.clone(),
+                partition: pk(1),
+            },
+            LogicalKey::Synopsis {
+                index: id(1),
+                tree_key: tk1.clone(),
+                partition: pk(1),
+            },
+            LogicalKey::Header {
+                index: id(1),
+                tree_key: tk2.clone(),
+                partition: pk(2),
+            },
+            LogicalKey::Header {
+                index: id(1),
+                tree_key: tk1.clone(),
+                partition: pk(3),
+            },
+            LogicalKey::Synopsis {
+                index: id(1),
+                tree_key: tk2.clone(),
+                partition: pk(2),
+            },
+        ];
+        let batch = encode_input_keys(&binding, &keys).expect("valid batch");
+        let individual: Vec<Bytes> = keys
+            .iter()
+            .map(|key| encode_input_key(&binding, key).expect("valid key"))
+            .collect();
+        assert_eq!(batch, individual);
+
+        // An invalid TreeKey is rejected regardless of position in the batch.
+        for pos in 0..=2 {
+            let mut bad_keys = vec![
+                LogicalKey::Header {
+                    index: id(1),
+                    tree_key: tk1.clone(),
+                    partition: pk(1),
+                },
+                LogicalKey::Header {
+                    index: id(1),
+                    tree_key: tk2.clone(),
+                    partition: pk(2),
+                },
+            ];
+            bad_keys.insert(
+                pos,
+                LogicalKey::Header {
+                    index: id(1),
+                    tree_key: invalid.clone(),
+                    partition: pk(3),
+                },
+            );
+            assert_eq!(
+                encode_input_keys(&binding, &bad_keys).unwrap_err().kind(),
+                ErrorKind::InvalidArgument
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_get_raw_records_reads_only_record_keys_and_validates_contract() {
+        use crate::api::{IndexConfig, Metric};
+        use crate::storage::test_support::{MockReadTxn, id};
+
+        let config = IndexConfig::new(2, Metric::L2).expect("config");
+        let manifest =
+            IndexManifest::new(IndexLifecycle::Active, id(1), config, [2; 32], vec![]).unwrap();
+        let id_a = Bytes::from_static(b"a");
+        let id_b = Bytes::from_static(b"b");
+        let key_a = keys::record_key(id(1), &id_a).unwrap();
+        let val_a = b"raw-record-a".to_vec();
+        let mock = MockReadTxn::new(vec![(key_a, val_a.clone())]).with_failing_scans();
+        let mut txn = ReadLogicalTxn::for_index(mock, &manifest);
+
+        let ids = [id_a.clone(), id_b.clone(), id_a.clone()];
+        let fetched = txn
+            .batch_get_raw_records(ids.iter())
+            .await
+            .expect("raw record batch");
+        assert_eq!(
+            fetched,
+            vec![
+                Some(Bytes::from(val_a.clone())),
+                None,
+                Some(Bytes::from(val_a)),
+            ]
+        );
+        assert_eq!(txn.raw.batch_sizes, vec![3]);
+        assert_eq!(txn.raw.gets, 0);
+
+        // Rejects empty Record IDs and bootstrap bindings.
+        let empty = [Bytes::new()];
+        assert_eq!(
+            txn.batch_get_raw_records(empty.iter())
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidArgument
+        );
+        let mut bootstrap = ReadLogicalTxn::bootstrap(MockReadTxn::new(vec![]));
+        assert_eq!(
+            bootstrap
+                .batch_get_raw_records([id_a].iter())
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidArgument
+        );
     }
 }

@@ -136,11 +136,14 @@ quantization. Final Search Hit distances still use original vectors.
 
 Each eligible entry is scored once. A full heap rejects a rough score strictly
 greater than its current worst rough score before constructing its interval.
-Equality remains eligible for Record ID tie-breaking. Successful admissions can
-only improve the cutoff; the next entry uses the updated value. This admission
-rule is exactly the same rough-score top-budget policy as full scoring and
-sorting, without a second dot, separate screening bound, or batch scratch.
-Every eligible identity is still registered for duplicate-membership detection.
+Equality remains eligible for Record ID tie-breaking (and an identical Record
+ID colliding with the full heap root fails closed as Corruption). Successful
+admissions can only improve the cutoff; the next entry uses the updated value.
+This admission rule is exactly the same rough-score top-budget policy as full
+scoring and sorting, without a second dot, separate screening bound, or batch
+scratch. Per [ADR 0019](../adr/0019-fail-closed-and-verify-offline.md),
+screened, rejected, and evicted entries are not retained for whole-scan
+membership auditing.
 
 ## 4. Tree Key enumeration
 
@@ -255,8 +258,8 @@ body at a time; a complete body passes count validation before cache publication
 This bounds temporary prefetching independently of complete partition size.
 
 Ordinary search cooperatively yields between scan pages and bounded CPU batches
-(filtering, leaf scoring, exact internal routing, membership validation, and
-reranking), including when cache or Memory reads complete immediately. A small
+(filtering, leaf scoring, exact internal routing, and reranking), including when
+cache or Memory reads complete immediately. A small
 first batch may finish inline; further visits and batches yield, so a wide beam
 of small cached bodies also remains cooperative. Operation control is checked around yields; cancellation fails the whole query and cannot
 publish an incomplete body. These scheduling boundaries do not truncate an
@@ -267,35 +270,35 @@ execution choices, not public budgets or a real-time cancellation guarantee.
 
 Every predicate-eligible entry of every visited leaf is scored. One global max
 heap owns the exact-rerank capacity and retains at most that many entries, ordered by rough distance
-and then unsigned Record ID bytes. There is no per-leaf quota. Before reranking, the retained pool's kth-smallest
-upper endpoint excludes candidates whose lower endpoint is greater; with fewer
-than k candidates no interval exclusion is applied. This bounded final pass avoids
-loading clearly noncompetitive vectors, especially for small or selective queries.
-Rejected or evicted heap candidates set exact-rerank budget exhaustion. This is an approximate ranking policy:
+and then unsigned Record ID bytes. There is no per-leaf quota. Before interval
+exclusion and reranking, the pool checks that all `<= capacity` surviving
+candidates have distinct Record IDs, failing closed with Corruption if a
+duplicate naturally appears among survivors (or collides with the full heap
+root). Intra-leaf uniqueness is already enforced by strictly monotonic scan
+keys; per [ADR 0019](../adr/0019-fail-closed-and-verify-offline.md), normal
+search does not retain screened, rejected, or evicted Record IDs merely to
+audit whole-index membership, which belongs to `Index::verify`. Next, the
+retained pool's kth-smallest upper endpoint excludes candidates whose lower
+endpoint is greater; with fewer than k candidates no interval exclusion is
+applied. This bounded final pass avoids loading clearly noncompetitive vectors,
+especially for small or selective queries. Rejected or evicted heap candidates
+set exact-rerank budget exhaustion. This is an approximate ranking policy:
 fixed-capacity retention does not guarantee exact top-k recall. The exact-rerank
 stage loads every admitted candidate; it does not apply a second capacity limit.
 
-Only admitted candidates acquire a shared reference to the leaf's immutable entry
-array and their original entry ordinal. Filter fields are never copied. The final
-rerank stage reads these original projections to verify them and the source Record
-Location against authoritative records from the same snapshot. Expanded RaBitQ
-codes are not retained by candidate references. Eviction immediately releases a
-source array when its last candidate leaves the heap.
-
-The pool scores eligible entries individually and admits them directly,
-without per-leaf candidate or screened-ID buffers. Every eligible Record ID is
-registered once in a separate compact list, including screened, rejected, and
-evicted entries. IDs of at most 16 bytes are copied inline in that list, avoiding
-shared cache reference-count traffic. Longer IDs retain their existing shared
-allocation rather than copying the payload. Identity equality and hashing use
-all ID bytes regardless of the storage form.
-After traversal, one borrowed-ID set is reserved from the actual list length to
-validate duplicate membership before exact reads. Both the list and set are
-released immediately after successful validation. Thus candidate count and projection ownership are bounded by the rerank
-budget, while corruption-detection identity storage grows with the number of
-predicate-eligible entries visited. List capacity (including inline ID bytes),
-shared ID payloads, and transient duplicate-table space are charged to routing working memory;
-shared source arrays are charged once, including on cache misses or eviction.
+Admitted candidates retain only their Record ID, rough score, and conservative
+interval bounds; decoded leaf entry arrays, expanded RaBitQ codes, filter
+projections, and `RecordLocation` values are never pinned across leaf visits.
+Per [ADR 0019](../adr/0019-fail-closed-and-verify-offline.md), exact reranking
+trusts atomically maintained projections and batch-reads only `LogicalKey::Record`
+from the same snapshot (never adding `RecordLocation` reads or cross-projection
+field comparisons). Each returned `VectorRecord` is stream-decoded into one
+reusable vector buffer while validating its frame, embedded Record ID, canonical
+vector components, and trailing filter fields fail-closed without materializing
+filter values; missing records, embedded Record ID mismatches, and malformed
+record bytes remain Corruption. Candidate heap storage, retained Record IDs, and
+transient selection scratch are bounded by the exact-rerank capacity and charged
+to routing working memory.
 
 ### 6.4 Intermediate topology
 
@@ -312,8 +315,10 @@ Two distinct incoming Child Entries for one non-root partition are Corruption.
 
 During split/merge, traversal follows every reference named by the persistent
 state. Exact Record Location/Leaf Entry ownership prevents duplicate result
-membership; defensive duplicate Record IDs encountered in one snapshot are
-Corruption rather than silently deduplicated.
+membership; duplicate Record IDs naturally encountered among surviving
+candidates in one snapshot are Corruption rather than silently deduplicated,
+while full cross-leaf and `Record`–`Location`–`Leaf` auditing belongs to
+`Index::verify` ([ADR 0019](../adr/0019-fail-closed-and-verify-offline.md)).
 
 ## 7. Search budgets and response
 
@@ -400,9 +405,9 @@ epochs. Eviction does not invalidate handles still held by queries.
 filtered-Exact routing state as well as graph work, independently of cache capacity.
 Before adding a parent's children, admission includes reference hash growth,
 active and pending frontier capacities, tree counters, query inputs and retained
-candidate state. Before candidate admission from a leaf, it conservatively adds
-identity-array/duplicate-check growth and potential leaf projection retention,
-using the decoded body's precomputed size. This is not a process RSS limit or an
+candidate state. Before candidate admission from a leaf, it conservatively bounds candidate-pool
+growth up to the exact-rerank capacity and retained Record IDs, without pinning
+decoded leaf bodies. This is not a process RSS limit or an
 ordinary body-read buffer limit; body decoding/prefetch retain their existing
 codec and batch bounds. Exceeding the byte ceiling fails explicitly with
 LimitExceeded.
