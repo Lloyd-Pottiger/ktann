@@ -1,4 +1,4 @@
-//! Snapshot-bound graph bodies shared by exact and graph routing.
+//! Snapshot-bound internal graph bodies for local HNSW routing and shared SoA projections.
 
 use super::*;
 use crate::search::local_hnsw::{
@@ -10,9 +10,6 @@ use crate::search::local_hnsw::{
 use crate::search::numeric::MetricKernel;
 use crate::storage::keys::LogicalKey;
 use crate::storage::values::{GRAPH_CHUNK_BYTES, GraphDescriptor, PersistentValue};
-
-/// All observed incoming partition references, keyed by query-local tree ordinal.
-pub(crate) type PartitionReferences = std::collections::HashSet<(u32, PartitionKey)>;
 
 /// Query-owned reusable native HNSW workspace shared across internal visits.
 ///
@@ -44,39 +41,19 @@ impl QueryWorkspace {
     }
 }
 
-/// Inputs for one snapshot-bound internal graph routing step.
+/// Inputs for one snapshot-bound internal HNSW routing step.
 pub(crate) struct GraphRoutingRequest<'a> {
     pub(crate) body: BodyRequest<'a>,
     pub(crate) retained_bytes: usize,
     pub(crate) query: Arc<[f32]>,
     pub(crate) beam: usize,
-    pub(crate) mode: crate::api::RoutingMode,
-    pub(crate) tree: u32,
+    pub(crate) ef_search: usize,
 }
 
-/// Candidates and returned query-owned state from one internal graph visit.
+/// Candidates and returned query-owned scratch from one internal graph visit.
 pub(crate) struct GraphRoutingOutput {
     pub(crate) candidates: Vec<(PartitionKey, f64)>,
-    pub(crate) references: PartitionReferences,
     pub(crate) workspace: QueryWorkspace,
-}
-
-/// Runtime execution boundary: one snapshot, bounded owned CPU work and control.
-/// Traversal owns candidate selection; the runtime owns admission and dispatch.
-pub(crate) trait RoutingExecution: Sync {
-    /// Per-query ceiling for retained routing state and graph work.
-    fn working_byte_limit(&self) -> usize;
-
-    fn checkpoint(&self) -> Result<()>;
-
-    async fn route_graph<T: ReadOps>(
-        &self,
-        txn: &mut ReadLogicalTxn<'_, T>,
-        manifest: &IndexManifest,
-        request: GraphRoutingRequest<'_>,
-        references: PartitionReferences,
-        workspace: QueryWorkspace,
-    ) -> Result<GraphRoutingOutput>;
 }
 
 /// An admitted complete snapshot read, ready for CPU restoration outside the executor.
@@ -109,28 +86,6 @@ pub(crate) struct RoutingGraph {
 }
 
 impl RoutingGraph {
-    /// Validates every exposed edge, including children omitted by local top-B.
-    /// The caller transfers the query's reference set into admitted CPU work so
-    /// wide bodies do not occupy the async executor or require per-batch dispatch.
-    pub(crate) fn validate_references(
-        &self,
-        tree: u32,
-        references: &mut PartitionReferences,
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<()> {
-        let keys = self.children().keys();
-        references.try_reserve(keys.len()).map_err(|_| limit())?;
-        for (ordinal, &child) in keys.iter().enumerate() {
-            if ordinal % 64 == 0 {
-                check()?;
-            }
-            if !references.insert((tree, child)) {
-                return Err(corrupt());
-            }
-        }
-        check()
-    }
-
     /// Complete SoA children, including those the local algorithm will not select.
     pub(crate) fn children(&self) -> &InternalBody {
         self.partition().body()
@@ -141,19 +96,6 @@ impl RoutingGraph {
             unreachable!("validated internal graph body")
         };
         partition
-    }
-
-    /// Exact routing still requires the validated graph body, but ignores adjacency.
-    pub(crate) fn exact(
-        self,
-        query: &[f32],
-        beam: usize,
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<Vec<(PartitionKey, f64)>> {
-        let hits = self
-            .partition()
-            .exact(query, beam, self.working_bytes, check)?;
-        self.map_candidates(hits, check)
     }
 
     /// Maps core ordinals without changing their scores or ordering.
@@ -187,7 +129,8 @@ impl RoutingGraph {
     ) -> Result<(Vec<(PartitionKey, f64)>, ktann_usearch::Stats)> {
         check()?;
         let entries = self.children();
-        ::metrics::histogram!("ktann.routing.effective_ef")
+        #[cfg(feature = "benchmark")]
+        ::metrics::histogram!("ktann.routing.search_effective_ef")
             .record(ef.max(beam).min(entries.len()) as f64);
         let graph = self.partition();
         if beam >= entries.len() {
@@ -239,7 +182,8 @@ impl RoutingGraph {
         scratch: &mut Workspace,
         check: &(dyn Fn() -> Result<()> + Sync),
     ) -> Result<(Vec<(PartitionKey, f64)>, ktann_usearch::Stats)> {
-        ::metrics::histogram!("ktann.routing.effective_ef")
+        #[cfg(feature = "benchmark")]
+        ::metrics::histogram!("ktann.routing.write_effective_ef")
             .record(64.max(beam).min(self.children().len()) as f64);
         let (hits, stats) =
             self.partition()
@@ -269,6 +213,7 @@ impl GraphLoad {
             restore_bytes,
         } = *self;
         let started = std::time::Instant::now();
+        #[cfg(feature = "benchmark")]
         let encoded_bytes = descriptor.bytes;
         let n = children.len();
         let d = kernel.dimension();
@@ -293,8 +238,11 @@ impl GraphLoad {
             .checked_add(graph.additional_bytes() as u64)
             .ok_or_else(limit)?;
         metrics::routing_graph_restored(started.elapsed());
-        ::metrics::counter!("ktann.routing.graph_encoded_bytes").increment(encoded_bytes);
-        ::metrics::counter!("ktann.routing.graph_decoded_bytes").increment(bytes);
+        #[cfg(feature = "benchmark")]
+        {
+            ::metrics::counter!("ktann.routing.graph_encoded_bytes").increment(encoded_bytes);
+            ::metrics::counter!("ktann.routing.graph_decoded_bytes").increment(bytes);
+        }
         let model = GraphMemoryModel::new(n, d, parameters.m)?;
         let bytes_usize = usize::try_from(bytes).map_err(|_| limit())?;
         if model.warm_query_bytes(bytes_usize, tree_bytes)? > working_bytes {
@@ -316,6 +264,7 @@ impl GraphLoad {
 
     /// Finishes validation and only then installs the complete body. This consumes
     /// the encoded buffer; no encoding buffer survives in a cache entry.
+    #[cfg(test)]
     pub(crate) fn restore(
         self: Box<Self>,
         cache: &PartitionCache,

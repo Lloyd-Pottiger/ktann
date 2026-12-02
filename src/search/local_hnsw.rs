@@ -8,7 +8,9 @@ pub(crate) mod body;
 pub(crate) mod persistence;
 
 use std::cell::Cell;
+#[cfg(test)]
 use std::cmp::Ordering;
+#[cfg(test)]
 use std::collections::BinaryHeap;
 use std::fmt;
 use std::mem::size_of;
@@ -415,12 +417,8 @@ impl<'a> Centroids<'a> {
     /// Applies the query-only cosine leaf dispersion penalty for `index`.
     #[inline]
     fn leaf_routing_score(self, distance: f64, index: usize) -> f64 {
-        let dispersion = self.dispersion(index);
-        if self.kernel.metric() == Metric::Cosine && dispersion > 0.0 {
-            distance + 0.1 * dispersion
-        } else {
-            distance
-        }
+        self.kernel
+            .leaf_routing_score(distance, self.dispersion(index))
     }
 
     /// Maps a result ordinal to the authoritative child Partition Key.
@@ -432,6 +430,7 @@ impl<'a> Centroids<'a> {
     /// Exact local top-k baseline, independent of graph construction.
     ///
     /// Uses O(min(n, beam)) retained candidates, including the exhaustive case.
+    #[cfg(test)]
     pub(crate) fn exact(
         self,
         query: &[f32],
@@ -864,27 +863,32 @@ fn admit(
 }
 
 /// A max-heap entry using the same finite-distance/key ordering as traversal.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 struct Ranked(Candidate);
 
+#[cfg(test)]
 impl Ord for Ranked {
     fn cmp(&self, other: &Self) -> Ordering {
         compare_finite(self.0.distance, other.0.distance).then(self.0.node.cmp(&other.0.node))
     }
 }
 
+#[cfg(test)]
 impl PartialOrd for Ranked {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
+#[cfg(test)]
 impl PartialEq for Ranked {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other) == Ordering::Equal
     }
 }
 
+#[cfg(test)]
 impl Eq for Ranked {}
 
 #[cfg(test)]

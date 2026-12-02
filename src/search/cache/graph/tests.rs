@@ -10,54 +10,6 @@ use crate::storage::values::{GraphChunk, IndexLifecycle, PartitionState, ValueCo
 
 const W: usize = 16 * 1024 * 1024;
 
-#[tokio::test]
-async fn graph_reference_validation_checks_unselected_edges_and_control() {
-    let fixture = Fixture::with_size(Metric::L2, 1, 1, 128, 4);
-    let graph = fixture.load(&PartitionCache::new(W as u64)).await;
-    let hits = graph.search(&[0.3, 0.1, 0.2], 7, 12, &|| Ok(())).unwrap().0;
-    let excluded = *graph
-        .children()
-        .keys()
-        .iter()
-        .find(|child| !hits.iter().any(|(key, _)| *key == **child))
-        .unwrap();
-    let mut references = PartitionReferences::from([(3, excluded)]);
-    assert_eq!(
-        graph
-            .validate_references(3, &mut references, &|| Ok(()))
-            .unwrap_err()
-            .kind(),
-        ErrorKind::Corruption
-    );
-
-    // Partition Keys are scoped by Tree Key, represented here by its query ordinal.
-    let mut references = PartitionReferences::from([(2, excluded)]);
-    graph
-        .validate_references(3, &mut references, &|| Ok(()))
-        .unwrap();
-    assert_eq!(references.len(), 129);
-
-    let checks = std::cell::Cell::new(0);
-    let mut references = PartitionReferences::new();
-    let result = graph.validate_references(3, &mut references, &|| {
-        checks.set(checks.get() + 1);
-        if checks.get() == 2 {
-            Err(Error::new(ErrorKind::Cancelled))
-        } else {
-            Ok(())
-        }
-    });
-    assert_eq!(result.unwrap_err().kind(), ErrorKind::Cancelled);
-    assert!(
-        !references.is_empty(),
-        "validation made progress before cancellation"
-    );
-    assert!(
-        references.len() < graph.children().len(),
-        "cancellation stopped validation early"
-    );
-}
-
 impl GraphRead {
     /// Unit tests execute pure restoration inline; the runtime test covers CPU dispatch.
     fn restore(
@@ -80,12 +32,15 @@ pub(crate) async fn exercise_runtime<B: crate::storage::backend::Backend>(
 ) -> Result<()> {
     let fixture = Fixture::new(Metric::L2, 1, 1);
     let query: Arc<[f32]> = Arc::from([0.3_f32, 0.1, 0.2]);
+    let execution = context.search_execution();
+    let cache = context.partition_cache();
     let mut expected = None;
     let mut workspace = QueryWorkspace::default();
     for _ in 0..2 {
-        let output = context
+        let output = execution
             .route_graph(
                 &mut fixture.txn(),
+                &cache,
                 &fixture.manifest,
                 GraphRoutingRequest {
                     body: BodyRequest {
@@ -96,15 +51,13 @@ pub(crate) async fn exercise_runtime<B: crate::storage::backend::Backend>(
                     retained_bytes: 1024,
                     query: Arc::clone(&query),
                     beam: 7,
-                    mode: crate::api::RoutingMode::PartitionLocalHnsw { ef_search: 12 },
-                    tree: 0,
+                    ef_search: 12,
                 },
-                PartitionReferences::new(),
                 workspace,
             )
             .await?;
         workspace = output.workspace;
-        let hits = (output.candidates, output.references);
+        let hits = output.candidates;
         if let Some(expected) = &expected {
             assert_eq!(&hits, expected);
         }
@@ -859,14 +812,24 @@ async fn query_workspace_reuses_and_grows_across_graphs_and_skips_exhaustive() {
         workspace.inner.is_none(),
         "exhaustive beam >= n must not allocate a native Workspace"
     );
-    assert_eq!(
-        exhaustive,
-        medium
-            .load(&cache)
-            .await
-            .exact(&query, 64, &|| Ok(()))
-            .unwrap()
-    );
+    let exact_expected: Vec<_> = Centroids::from_soa(
+        MetricKernel::new(3, Metric::L2).unwrap(),
+        medium_graph.children(),
+        medium_graph.children().len(),
+        &|| Ok(()),
+    )
+    .unwrap()
+    .exact(&query, 64, W, &|| Ok(()))
+    .unwrap()
+    .into_iter()
+    .map(|hit| {
+        (
+            medium_graph.children().keys()[hit.node as usize],
+            hit.distance,
+        )
+    })
+    .collect();
+    assert_eq!(exhaustive, exact_expected);
 
     // First non-exhaustive visit allocates one workspace; subsequent equal/smaller
     // visits reuse it with zero reallocations.

@@ -1576,10 +1576,10 @@ async fn pure_tree_key_filters_use_point_reads_and_skip_leaf_synopses() {
     assert_eq!(in_outcome.usage.scanned_tree_keys, 2);
     let in_counts = backend.operation_counts();
     assert_eq!(in_counts.scan, 0, "IN Tree Keys must not scan directory");
-    // 1 Manifest get + 2 root Header gets (0 Synopsis gets!).
-    assert_eq!(in_counts.get, 3);
-    // 1 TreeManifest batch_get + 1 exact rerank batch_get.
-    assert_eq!(in_counts.batch_get, 2);
+    // 1 Manifest get; both funded root Headers coalesce into one batch_get (0 Synopsis reads!).
+    assert_eq!(in_counts.get, 1);
+    // 1 TreeManifest batch_get + 1 funded root Header batch_get + 1 exact rerank batch_get.
+    assert_eq!(in_counts.batch_get, 3);
 
     runtime.shutdown().await.expect("shutdown");
 }

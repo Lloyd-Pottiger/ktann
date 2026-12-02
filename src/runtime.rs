@@ -26,7 +26,7 @@ use self::fixup::FixupQueue;
 pub(crate) mod compute;
 pub(crate) mod graph_maintenance;
 pub use graph_maintenance::GraphMaintenance;
-mod routing_graph;
+pub(crate) mod routing_graph;
 
 pub(crate) mod bulk_publish;
 pub(crate) mod bulk_worker;

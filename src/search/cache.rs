@@ -20,7 +20,7 @@ use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, OnceLock, RwLock, RwLockWriteGuard};
+use std::sync::{Arc, RwLock, RwLockWriteGuard};
 
 use bytes::Bytes;
 
@@ -282,37 +282,12 @@ impl CachedLeafEntry {
 /// (`keys.len() * dimension`), and exact `f64` training-time cosine dispersions
 /// in three contiguous allocations instead of per-child `Arc<[f32]>` heap
 /// allocations.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct InternalBody {
     dimension: usize,
     keys: Box<[PartitionKey]>,
     centroids: Box<[f32]>,
     dispersions: Box<[f64]>,
-    /// Transitional `&[ChildEntry]` bridge for `frontier::visit_internal`
-    /// until Wave 2C migrates it to SoA slices directly. Never populated by
-    /// SoA callers (`maintenance::routing`, `cache::graph`, `graph_transitions`).
-    legacy_children: OnceLock<Box<[ChildEntry]>>,
-}
-
-impl Clone for InternalBody {
-    fn clone(&self) -> Self {
-        Self {
-            dimension: self.dimension,
-            keys: self.keys.clone(),
-            centroids: self.centroids.clone(),
-            dispersions: self.dispersions.clone(),
-            legacy_children: OnceLock::new(),
-        }
-    }
-}
-
-impl PartialEq for InternalBody {
-    fn eq(&self, other: &Self) -> bool {
-        self.dimension == other.dimension
-            && self.keys == other.keys
-            && self.centroids == other.centroids
-            && self.dispersions == other.dispersions
-    }
 }
 
 impl InternalBody {
@@ -330,7 +305,6 @@ impl InternalBody {
             keys: keys.into_boxed_slice(),
             centroids: centroids.into_boxed_slice(),
             dispersions: dispersions.into_boxed_slice(),
-            legacy_children: OnceLock::new(),
         }
     }
 
@@ -413,14 +387,6 @@ impl InternalBody {
             entries.push(entry);
         }
         entries
-    }
-
-    /// Transitional `&[ChildEntry]` chunk view for `frontier::visit_internal`
-    /// prior to Wave 2C's direct SoA migration.
-    pub(crate) fn chunks(&self, chunk_size: usize) -> std::slice::Chunks<'_, ChildEntry> {
-        self.legacy_children
-            .get_or_init(|| self.to_child_entries().into_boxed_slice())
-            .chunks(chunk_size)
     }
 }
 
@@ -2464,10 +2430,6 @@ mod tests {
                 assert_eq!(entries.centroid(1), &[3.0]);
                 assert_eq!(entries.dispersion(0), 0.0);
                 assert_eq!(entries.dispersion(1), 0.375);
-                // Legacy chunk bridge matches SoA identically.
-                let bridged: Vec<_> = entries.chunks(4).flatten().collect();
-                assert_eq!(bridged.len(), 2);
-                assert_eq!(bridged[1].model().dispersion(), 0.375);
             }
             BodyEntries::Leaf { .. } | BodyEntries::InternalGraph(_) => {
                 panic!("expected an internal body")

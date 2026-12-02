@@ -225,12 +225,13 @@ pub(crate) async fn search_with_observer<B: Backend, O: SearchObserver>(
     .with_tree_predicates(tree_predicates)
     .with_prefetched_root_header(prefetched_root_header)
     .with_routing_mode(routing_mode);
+    let execution = context.search_execution();
     let mut traversal = traverse_with_leaf_observer(
         &mut txn,
         cache,
         prepared.kernel,
         traversal_request,
-        context,
+        &execution,
         &mut coop,
         &mut |partition| observer.on_leaf(partition),
     )

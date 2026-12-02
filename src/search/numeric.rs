@@ -96,13 +96,10 @@ impl MetricKernel {
 
     /// Query-only leaf preference, not a distance bound for pruning or reranking.
     /// The fixed cosine weight penalizes diffuse leaves; build and write distances stay geometric.
-    pub(crate) fn leaf_routing_score(
-        self,
-        distance: f64,
-        child: &crate::storage::values::ChildEntry,
-    ) -> f64 {
-        if self.is_cosine() && child.model().dispersion() > 0.0 {
-            distance + 0.1 * child.model().dispersion()
+    #[inline]
+    pub(crate) fn leaf_routing_score(self, distance: f64, dispersion: f64) -> f64 {
+        if self.is_cosine() && dispersion > 0.0 {
+            distance + 0.1 * dispersion
         } else {
             distance
         }
@@ -123,6 +120,7 @@ impl MetricKernel {
 
     /// Computes the deterministic routing distance from a preprocessed routing
     /// vector to a persistent routing centroid; smaller is nearer.
+    #[cfg(test)]
     pub(crate) fn routing_distance(self, routing: &[f32], centroid: &[f32]) -> Result<f64> {
         validate_vector(routing, self.dimension, VectorSource::Caller)?;
         validate_vector(centroid, self.dimension, VectorSource::Persistent)?;
@@ -132,6 +130,7 @@ impl MetricKernel {
 
     /// Scores independent persistent centroids against one query, preserving
     /// the routing kernel's accumulation order and exact bits.
+    #[cfg(test)]
     pub(crate) fn routing_centroid_distances<const N: usize>(
         self,
         routing: &[f32],

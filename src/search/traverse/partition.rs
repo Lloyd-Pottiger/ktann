@@ -5,18 +5,24 @@
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
 use crate::maintenance::fixup;
-use crate::search::cache::graph::RoutingExecution;
 use crate::search::predicate::{CompiledPredicate, SynopsisClassification};
 use crate::storage::ReadLogicalTxn;
 use crate::storage::backend::ReadOps;
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
-    IndexManifest, PartitionHeader, PartitionState, PartitionSynopsis, PartitionTransition,
-    PersistentValue, expect_drain_header, expect_header, expect_synopsis,
+    DrainHeader, IndexManifest, PartitionHeader, PartitionState, PartitionSynopsis,
+    PartitionTransition, PersistentValue, expect_drain_header, expect_header, expect_synopsis,
 };
 
 use super::VisitContext;
 use super::frontier::{Frontier, FrontierEntry};
+
+/// Snapshot-consistent metadata prefetched in a batch for one funded visit.
+pub(super) struct PrefetchedMetadata {
+    pub(super) header: PartitionHeader,
+    pub(super) synopsis: Option<PartitionSynopsis>,
+    pub(super) drain: Option<(DrainHeader, Option<PartitionSynopsis>)>,
+}
 
 /// A funded, metadata-validated visit whose body survived Synopsis pruning.
 pub(super) struct PreparedVisit<'a> {
@@ -45,10 +51,10 @@ impl PartitionReader {
     pub(super) async fn prepare<'a, T: ReadOps>(
         &mut self,
         txn: &mut ReadLogicalTxn<'_, T>,
-        context: &VisitContext<'a, impl RoutingExecution>,
+        context: &VisitContext<'a>,
         frontier: &mut Frontier,
         entry: FrontierEntry,
-        prefetched_metadata: Option<(PartitionHeader, Option<PartitionSynopsis>)>,
+        prefetched_metadata: Option<PrefetchedMetadata>,
     ) -> Result<Option<PreparedVisit<'a>>> {
         self.visited_partitions = self
             .visited_partitions
@@ -59,15 +65,15 @@ impl PartitionReader {
 
         // Single-partition visits also pair the Synopsis with its Header when
         // the referencing edge proves a leaf and the request needs a predicate.
-        let (header, synopsis) = if let Some(metadata) = prefetched_metadata {
-            metadata
+        let (header, synopsis, prefetched_drain) = if let Some(metadata) = prefetched_metadata {
+            (metadata.header, metadata.synopsis, metadata.drain)
         } else {
             let header_key = LogicalKey::Header {
                 index,
                 tree_key: tree_key.clone(),
                 partition: entry.partition,
             };
-            if context.request.predicate.is_some() && entry.expected_level == Some(1) {
+            if context.request.predicate.is_some() && entry.is_leaf() {
                 let mut values = txn
                     .batch_get(vec![
                         header_key,
@@ -82,11 +88,11 @@ impl PartitionReader {
                     .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
                 let header = expect_header(values.pop().flatten())?
                     .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-                (header, Some(synopsis))
+                (header, Some(synopsis), None)
             } else {
                 let header = expect_header(txn.get(header_key).await?)?
                     .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-                (header, None)
+                (header, None, None)
             }
         };
 
@@ -94,7 +100,7 @@ impl PartitionReader {
         // partition's Header must agree with the level its edge established;
         // the same check rejects cycles before they can repeat a partition.
         if let Some(expected) = entry.expected_level
-            && header.level() != expected
+            && header.level() != expected.get()
         {
             return Err(Error::new(ErrorKind::Corruption));
         }
@@ -104,16 +110,13 @@ impl PartitionReader {
             self.maintenance.push((tree_key.clone(), entry.partition));
         }
 
-        if entry.expected_level.is_none() {
+        if entry.is_root() {
             Self::apply_root_state(txn, frontier, index, tree_key, entry, &header).await?;
         }
 
         // Root split targets have already been injected above. The exact count
-        // proves an empty internal body has no graph or routing candidates.
-        if level > 1
-            && header.entry_count() == 0
-            && context.manifest.config().local_graph().is_some()
-        {
+        // authoritatively proves an empty internal body has no Child Entries.
+        if level > 1 && header.entry_count() == 0 {
             return Ok(None);
         }
 
@@ -121,16 +124,27 @@ impl PartitionReader {
             (header, None)
         } else {
             let (header, synopsis) = if header.has_drain_sidecar() {
-                Self::apply_drain_sidecar(
-                    txn,
-                    context.manifest,
-                    tree_key,
-                    entry.partition,
-                    header,
-                    synopsis,
-                    context.request.predicate.is_some(),
-                )
-                .await?
+                if let Some((drain_header, drain_synopsis)) = prefetched_drain {
+                    Self::merge_prefetched_drain(
+                        context.manifest,
+                        header,
+                        synopsis,
+                        drain_header,
+                        drain_synopsis,
+                        context.request.predicate.is_some(),
+                    )?
+                } else {
+                    Self::apply_drain_sidecar(
+                        txn,
+                        context.manifest,
+                        tree_key,
+                        entry.partition,
+                        header,
+                        synopsis,
+                        context.request.predicate.is_some(),
+                    )
+                    .await?
+                }
             } else {
                 (header, synopsis)
             };
@@ -175,6 +189,27 @@ impl PartitionReader {
             header,
             predicate,
         }))
+    }
+
+    /// Combines a prefetched `DrainHeader` (and `DrainSynopsis` when filtering)
+    /// with a `ReceivingSplit` leaf's primary metadata without extra KV reads.
+    fn merge_prefetched_drain(
+        manifest: &IndexManifest,
+        header: PartitionHeader,
+        synopsis: Option<PartitionSynopsis>,
+        drain_header: DrainHeader,
+        drain_synopsis: Option<PartitionSynopsis>,
+        need_synopsis: bool,
+    ) -> Result<(PartitionHeader, Option<PartitionSynopsis>)> {
+        let combined = header.with_drain(drain_header)?;
+        if !need_synopsis {
+            return Ok((combined, synopsis));
+        }
+        let mut base = synopsis.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+        let drain = drain_synopsis.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+        base.merge(manifest, &drain)
+            .map_err(|_| Error::new(ErrorKind::Corruption))?;
+        Ok((combined, Some(base)))
     }
 
     /// Combines a level-1 `ReceivingSplit` leaf's `DrainHeader` (and

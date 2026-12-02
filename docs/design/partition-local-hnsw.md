@@ -143,8 +143,13 @@ match. A checksum is not a substitute for structural validation. Loading perform
 no construction, repair or distance computation.
 
 Missing mandatory graph records or malformed/mismatched persisted data are
-`Corruption`. Selecting Exact routing does not bypass graph-body validation.
-Empty internal bodies must have neither a descriptor nor chunks; this is a valid
+`Corruption` for `PartitionLocalHnsw` queries and `Index::verify`; there is no
+silent fallback to Exact routing. Per
+[ADR 0019](../adr/0019-fail-closed-and-verify-offline.md), `RoutingMode::Exact`
+(explicit or automatic filtered Exact) routes directly over SoA Child
+Entries—reusing cached `InternalGraph` projections on warm hits without reading
+`GraphDescriptor` or `GraphChunk` records or restoring native topology. Empty
+internal bodies must have neither a descriptor nor chunks; this is a valid
 maintenance state, not a missing-graph fallback.
 
 ## Initial construction
@@ -167,11 +172,13 @@ still must be valid. Graph exploration deduplicates ordinals without consuming
 logical partition visits; selected child bodies consume visits when traversed.
 
 [Search traversal](search.md#61-snapshot-and-traversal-order) owns the shared
-snapshot, global candidate merge, child ownership checks and budget charging.
-[Graph index bodies](search.md#graph-index-bodies) owns graph loading, descriptor
-validation on cache hits, epoch-based reuse and working-set admission. Cache
-warmth does not guarantee detection of out-of-band corruption without an epoch
-change.
+snapshot, global candidate merge, selected-edge uniqueness checks and budget
+charging. [Graph index bodies](search.md#graph-index-bodies) owns graph loading,
+snapshot-Header epoch validation on cache hits (reading `GraphDescriptor` only
+on cache misses and projections-only upgrades per
+[ADR 0019](../adr/0019-fail-closed-and-verify-offline.md)), epoch-based reuse
+and working-set admission. Cache warmth does not guarantee detection of
+out-of-band corruption without an epoch change.
 
 ## Local graph transitions
 

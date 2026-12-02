@@ -221,15 +221,23 @@ Without a predicate, traversal retains level-scaled top-B selection. Explicit
 PartitionLocalHnsw also retains its existing policy: each parent contributes up
 to the full next-level B, followed by per-tree/per-level top-B merging. HNSW's
 bounded candidate set is not silently converted to Exact routing or claimed to
-provide complete continuation. Graph-backed indexes using Exact score all children and supply
-the nearest min(V, parent size) for filtered continuation, while loading and validating the same
-mandatory graph body. Indexes without graphs still reject HNSW routing.
+provide complete continuation. Per [ADR 0019](../adr/0019-fail-closed-and-verify-offline.md),
+`RoutingMode::Exact` on graph-enabled indexes (both explicit Exact and automatic
+filtered Exact) routes directly over the partition's SoA Child Entries—reusing
+warm cached `InternalGraph` projections without reading `GraphDescriptor` or
+`GraphChunk` records or restoring native HNSW topology; persisted graph
+integrity is audited by `Index::verify` and `PartitionLocalHnsw` queries.
+Indexes without graphs still reject `PartitionLocalHnsw` routing.
 
 Ties remain distance, Tree Key ordinal, and Partition Key; candidates use Record
-ID as their final tie-break. Every exposed Child Entry participates in duplicate
-incoming-reference checks, including children omitted by HNSW. All work shares
-one snapshot and candidate pool, with one final exact rerank. This is bounded ANN
-search, not a promise of equal recall across filters or of returning k hits.
+ID as their final tie-break. Per [ADR 0019](../adr/0019-fail-closed-and-verify-offline.md),
+incoming-edge uniqueness and cycle detection run fail-closed on partitions
+actually selected and pushed into the active frontier (roots, injected
+root-split targets, and promoted beam/continuation children) without scanning
+unvisited siblings; whole-index DAG and parent-uniqueness auditing belongs to
+`Index::verify`. All work shares one snapshot and candidate pool, with one final
+exact rerank. This is bounded ANN search, not a promise of equal recall across
+filters or of returning k hits.
 
 ### 6.2 Bounded IO and prefetching
 
@@ -237,26 +245,31 @@ Traversal batches snapshot Header reads for a funded prefix of up to 1024
 non-root partitions, including leaves. Filtered leaf visits include their
 Synopses in the same batch, with at most 2048 logical keys per request; adapters
 chunk requests at their own point-read ceilings. Steady-state `Ready` leaves
-require no further metadata reads; only a level-1 `ReceivingSplit` leaf
-additionally reads its `DrainHeader` (and `DrainSynopsis` when a predicate is
-present) in the same snapshot to derive its exact combined entry count
-(`header.entry_count + drain.entry_count`), strictly monotonic cache-validation
-epoch (`header.cache_epoch + drain.cache_epoch`), and conservative unioned
-Synopsis. Visits, body loads,
-candidate selection, and budget accounting retain their original order. Roots
-are read individually because their transition state can inject split targets
-ahead of the queued work. Batching changes backend scheduling, not the selected
-partitions or recall policy. On Local Graph Indexes the prefetched prefix contains
-only leaves and stops before the first internal partition, including when trees
-of different heights share the frontier. Internal graph visits remain serial.
+require no further metadata reads; level-1 `ReceivingSplit` leaves in a batched
+beam wave coalesce their `DrainHeader` (and `DrainSynopsis` when a predicate is
+present) sidecar reads into a single follow-up `batch_get` per wave in the same
+snapshot to derive exact combined entry counts (`header.entry_count +
+drain.entry_count`), strictly monotonic cache-validation epochs
+(`header.cache_epoch + drain.cache_epoch`), and conservative unioned Synopses.
+Visits, body loads, candidate selection, and budget accounting retain their
+original order. During multi-tree fan-out, traversal batches root `Header` (plus
+speculative `Synopsis` when a tree's specialized filter is a residual
+expression) for up to `min(remaining_roots, remaining_visits / 3)` roots per
+request—guaranteed funded even if every earlier root is `DrainingSplit`—while
+still visiting roots and any injected root-split targets in exact deterministic
+order. Batching changes backend scheduling, not the selected partitions or
+recall policy. Only `RoutingMode::PartitionLocalHnsw` restricts the prefetched
+prefix to leaves and visits internal graph bodies serially (including when trees
+of different heights share the frontier); `RoutingMode::Exact` batches non-root
+internal headers and body scans identically on graph-enabled and graphless
+indexes.
 
-For graph-enabled internal bodies, duplicate-reference validation and local
-candidate selection share one admitted CPU task. Traversal transfers its observed
-reference set into that task and receives it back with the candidates. Every
-Child Entry is still checked, including those excluded by local top-B. The task
-checks operation control at bounded intervals; wide bodies do not require an
-async yield for every validation batch. Failure aborts the search, and detached
-CPU work retains admission until it exits.
+For `PartitionLocalHnsw` internal bodies, local candidate selection runs through
+the runtime's admitted blocking pool (running small warm parents inline and
+fusing cold restoration with HNSW search into one blocking task) without
+transferring the query's observed-reference set across `spawn_blocking`. The
+task checks operation control at bounded intervals; failure aborts the search,
+and detached CPU work retains admission until it exits.
 
 Within that funded prefix, traversal validates metadata and applies Synopsis
 pruning before prefetching body pages. At most four first pages of cache misses
@@ -387,63 +400,74 @@ Corruption is never cached.
 ### Graph index bodies
 
 The graph reader uses the complete query's existing validated logical
-transaction and the snapshot Header already read by traversal. It reads the
-Graph Descriptor on every access, including hits. Internal kind, exact count, epoch, configured capacity and
-the descriptor's source binding must agree. Missing or mismatched graphs are
-Corruption; there is no exact fallback. Ordinary indexes do not request graph
-records. Both routing modes on graph-enabled indexes validate complete
-nonempty graph bodies. Graph indexes
-allow every legal searchable state and skip graph loading for an exactly empty
-internal body after applying root split traversal.
+transaction and the snapshot Header already read by traversal. Per
+[ADR 0019](../adr/0019-fail-closed-and-verify-offline.md) and
+[ADR 0029](../adr/0029-atomic-local-graph-updates.md), it probes
+`PartitionCache` by `(index, tree, partition, Internal, cache_epoch)` first and
+validates Header level, entry count, and epoch on warm `InternalGraph` hits
+without issuing a `GraphDescriptor` KV read. On cache misses and projections-only
+upgrades, it reads and validates `GraphDescriptor` and contiguous `GraphChunk`s
+fail-closed; internal kind, exact count, epoch, configured capacity, and the
+descriptor's source binding must agree. Missing or mismatched graphs are
+Corruption; there is no exact fallback for `PartitionLocalHnsw` queries.
+Ordinary indexes and `RoutingMode::Exact` queries do not request graph records.
+Both graph-enabled and graphless indexes allow every legal searchable state and
+skip body loading for an exactly empty internal body (`header.entry_count == 0`)
+after applying root split traversal.
 
 On a miss, the reader scans complete Child Entries and contiguous graph chunks
 from that same transaction, then restores the persisted native graph. It never
 builds a graph or changes its seed, construction parameters, adjacency or query
 distances. A graph internal body owns its Child Entries, native graph, source
 binding, and numeric kernel together. An internal cache entry may contain ordinary
-projections or the complete graph body. Foreground exact routing reuses
-projections from either representation. When it populated ordinary projections
-first, the graph reader upgrades that same-epoch body after loading and validating
-the persisted graph. A late same-epoch projections-only fill cannot downgrade a
-complete graph body; a newer epoch may replace it normally.
+SoA projections or the complete graph body. Both foreground exact write routing
+and `RoutingMode::Exact` query routing reuse SoA projections from either
+representation. When projections were populated first, the graph reader upgrades
+that same-epoch body after loading and validating the persisted graph. A late
+same-epoch projections-only fill cannot downgrade a complete graph body; a newer
+epoch may replace it normally.
 Cold reads retain unpublished entries and chunks until restoration succeeds,
 then publish one complete shared body. Older snapshots cannot replace newer cached
 epochs. Eviction does not invalidate handles still held by queries.
 
 `RuntimeConfig::routing_working_bytes` (default 256 MiB) bounds one query's retained
-filtered-Exact routing state as well as graph work, independently of cache capacity.
-Before adding a parent's children, admission includes reference hash growth,
-active and pending frontier capacities, tree counters, query inputs and retained
-candidate state. Before candidate admission from a leaf, it conservatively bounds candidate-pool
-growth up to the exact-rerank capacity and retained Record IDs, without pinning
-decoded leaf bodies. This is not a process RSS limit or an
-ordinary body-read buffer limit; body decoding/prefetch retain their existing
-codec and batch bounds. Exceeding the byte ceiling fails explicitly with
-LimitExceeded.
+routing state as well as graph work, independently of cache capacity.
+Before adding a parent's children, admission includes selected-edge reference
+hash growth, active and unified pending frontier capacities, tree counters,
+query inputs and retained candidate state. Before candidate admission from a
+filtered-Exact leaf, it conservatively bounds candidate-pool growth up to the
+exact-rerank capacity and retained Record IDs, without pinning decoded leaf
+bodies. This is not a process RSS limit or an ordinary body-read buffer limit;
+body decoding/prefetch retain their existing codec and batch bounds. Exceeding
+the byte ceiling fails explicitly with LimitExceeded.
 
 For graph bodies, before loading entries or
 chunks, the reader admits checked bounds for the complete body, kernel creation,
 chunk and assembly buffers, native validation/restoration, private query scratch,
 and candidate output. The caller reserves other retained query state, including
-global candidate merging and observed-child identities. Admission uses the same
-bound on warm and cold reads. Zero/insufficient cache capacity disables retention,
-not graph use; work exceeding the routing ceiling returns LimitExceeded.
+global candidate merging and frontier-admitted identities. Warm hits charge only
+resident body, query workspace, and output overhead without cold decode scratch.
+Zero/insufficient cache capacity disables retention, not graph use; work
+exceeding the routing ceiling returns LimitExceeded.
 
 Each parent handle is consumed before loading the next. Restore and query work
-run on the blocking pool, retain foreground admission through actual task exit,
-and honor cancellation/deadlines. Scratch is private to each query; native graphs
-are immutable and shared. Snapshot expiry propagates to complete-query retry;
-neither graph reads nor CPU restoration open a new transaction. Traversal passes
-its already-read snapshot Header into the reader, avoiding a duplicate Header
-read. Graph internal bodies are consumed serially; leaf
-visits retain bounded metadata/body prefetch. Exact on a graph index loads and
-validates the same mandatory graph body, then ignores adjacency; corruption
-never triggers a routing fallback. All children still participate in the
-query-wide incoming-edge integrity check. Its hash storage, live frontiers,
+run on the blocking pool (with tiny warm parents executed inline and cold
+restore + search fused into one blocking task), retain foreground admission
+through actual task exit, and honor cancellation/deadlines. Scratch is private
+to each query and reused across internal visits; native graphs are immutable and
+shared. Snapshot expiry propagates to complete-query retry; neither graph reads
+nor CPU restoration open a new transaction. Traversal passes its already-read
+snapshot Header into the reader, avoiding a duplicate Header read.
+`PartitionLocalHnsw` internal bodies are consumed serially while leaf visits
+retain bounded metadata/body prefetch; `RoutingMode::Exact` consumes internal
+SoA projections directly (reusing warm `InternalGraph` bodies) without reading
+graph records, while `PartitionLocalHnsw` corruption never triggers a routing
+fallback. Incoming-edge uniqueness and cycle detection run fail-closed on
+frontier-admitted children; unvisited multi-parent DAG edges and persisted graph
+consistency are audited offline by `Index::verify`. Retained routing state,
 query inputs, and any leaf candidates retained by shallower trees are charged
-before admitting the next graph. These checks and native scratch admission are
-independent of cache warmth. Graph exploration consumes no logical partition
-visits; each visited child body consumes its ordinary visit.
+before admitting the next internal parent. Graph exploration consumes no logical
+partition visits; each visited child body consumes its ordinary visit.
 
 ## 9. Validation
 

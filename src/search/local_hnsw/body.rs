@@ -164,17 +164,6 @@ impl InternalGraphBody {
         Centroids::from_validated_soa(self.kernel, &self.children, self.centroid_bytes)
     }
 
-    /// Exact baseline over the same validated centroid allocation.
-    pub(crate) fn exact(
-        &self,
-        query: &[f32],
-        beam: usize,
-        working_bytes: usize,
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<Vec<Candidate>> {
-        self.centroids().exact(query, beam, working_bytes, check)
-    }
-
     /// Exhaustive query scoring when `beam >= children.len()`, skipping workspace allocation.
     pub(crate) fn search_exhaustive(
         &self,
