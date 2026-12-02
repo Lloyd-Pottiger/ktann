@@ -30,6 +30,22 @@ pub(crate) mod names {
     pub(crate) const SEARCH_BUDGET_USAGE: &str = "ktann.search.budget.usage";
     pub(crate) const SEARCH_BUDGET_EXHAUSTED: &str = "ktann.search.budget.exhausted";
     pub(crate) const SEARCH_STAGE_DURATION: &str = "ktann.search.stage.duration";
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Wave 2B migrates src/search/cache/graph.rs onto routing_graph_restored"
+        )
+    )]
+    pub(crate) const ROUTING_GRAPH_LOADS: &str = "ktann.routing.graph_loads";
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Wave 2B migrates src/search/cache/graph.rs onto routing_graph_restored"
+        )
+    )]
+    pub(crate) const ROUTING_RESTORE_SECONDS: &str = "ktann.routing.restore_seconds";
     pub(crate) const MUTATION_STAGE_DURATION: &str = "ktann.mutation.stage.duration";
     pub(crate) const CACHE_LOOKUP: &str = "ktann.cache.lookup";
     pub(crate) const CACHE_INSTALL: &str = "ktann.cache.install";
@@ -62,6 +78,19 @@ pub(crate) fn search_stage_finished(stage: SearchStage, duration: Duration) {
         key::STAGE => stage.as_str(),
     )
     .record(duration.as_secs_f64());
+}
+
+/// Records one cold partition-local HNSW graph restoration and its latency.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Wave 2B migrates src/search/cache/graph.rs onto this helper"
+    )
+)]
+pub(crate) fn routing_graph_restored(duration: Duration) {
+    metrics::counter!(names::ROUTING_GRAPH_LOADS).increment(1);
+    metrics::histogram!(names::ROUTING_RESTORE_SECONDS).record(duration.as_secs_f64());
 }
 
 /// Records one finished foreground operation's outcome and latency.
@@ -392,6 +421,7 @@ mod tests {
                 },
             );
             search_stage_finished(SearchStage::ApproximateSelection, Duration::from_millis(1));
+            routing_graph_restored(Duration::from_millis(2));
             drop(mutation_stage_started(MutationStage::Routing));
             cache_lookup(PartitionKind::Leaf, CacheLookupResult::Hit);
             cache_install(PartitionKind::Internal, CacheInstallResult::SkippedStale);
@@ -442,6 +472,8 @@ mod tests {
             names::SEARCH_BUDGET_USAGE,
             names::SEARCH_BUDGET_EXHAUSTED,
             names::SEARCH_STAGE_DURATION,
+            names::ROUTING_GRAPH_LOADS,
+            names::ROUTING_RESTORE_SECONDS,
             names::MUTATION_STAGE_DURATION,
             names::CACHE_LOOKUP,
             names::CACHE_INSTALL,

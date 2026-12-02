@@ -246,7 +246,6 @@ pub(crate) enum BudgetDimension {
     ScannedTreeKeys,
     /// Distinct partition bodies logically visited.
     VisitedPartitions,
-    /// Leaf Entries read and considered under the exact Filter Predicate.
     /// Vector Records read and exactly reranked.
     ExactRerankCandidates,
 }
@@ -517,6 +516,7 @@ mod tests {
             error_kind(ErrorKind::IndexAlreadyExists),
             error_kind(ErrorKind::IndexBuilding),
             error_kind(ErrorKind::BulkBuildSuperseded),
+            error_kind(ErrorKind::BulkBuildBusy),
             error_kind(ErrorKind::IndexNotFound),
             error_kind(ErrorKind::IndexDropping),
             error_kind(ErrorKind::RecordAlreadyExists),
