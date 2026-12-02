@@ -13,7 +13,6 @@ use ktann::storage::keys::{
     decode_key, drain_header_key, drain_synopsis_key, header_key, index_id_allocator_key,
     index_range, leaf_entry_key, location_key, manifest_key, name_directory_key, partition_range,
     payload_key, record_key, state_key, synopsis_key, tree_manifest_key,
-    tree_manifest_prefix_range, tree_manifest_range,
 };
 
 fn id(value: u64) -> LogicalIndexId {
@@ -616,31 +615,6 @@ fn index_and_partition_ranges_are_contiguous() {
     assert!(contains(&leaf));
 }
 
-#[test]
-fn tree_manifest_prefix_range_contains_matching_keys() {
-    let types = [DataType::String];
-    let index = id(1);
-
-    let a = TreeKey::encode(&types, &[Value::string("a").expect("short")]).expect("canonical");
-    let b = TreeKey::encode(&types, &[Value::string("b").expect("short")]).expect("canonical");
-
-    let range = tree_manifest_prefix_range(index, &types, &[Value::string("a").expect("short")])
-        .expect("valid prefix");
-    let contains = |key: &[u8]| key >= range.start() && key < range.end();
-    assert!(contains(&tree_manifest_key(index, &a)));
-    assert!(!contains(&tree_manifest_key(index, &b)));
-}
-
-#[test]
-fn tree_manifest_empty_prefix_matches_full_directory() {
-    let index = id(1);
-    let types: [DataType; 0] = [];
-    let full = tree_manifest_range(index);
-    let by_prefix = tree_manifest_prefix_range(index, &types, &[]).expect("empty prefix");
-    assert_eq!(by_prefix.start(), full.start());
-    assert_eq!(by_prefix.end(), full.end());
-}
-
 // ---------------------------------------------------------------------------
 // Fail-closed decoding.
 // ---------------------------------------------------------------------------
@@ -882,14 +856,6 @@ fn encode_rejects_invalid_input() {
             .kind(),
         ErrorKind::InvalidArgument
     );
-
-    // Prefix naming more fields than the schema has.
-    assert_eq!(
-        tree_manifest_prefix_range(id(1), &types_f64, &[Value::F64(0.0), Value::F64(0.0)])
-            .expect_err("overlong prefix")
-            .kind(),
-        ErrorKind::InvalidArgument
-    );
 }
 
 #[test]
@@ -1036,15 +1002,12 @@ fn string_terminator_delimits_partition_suffix_and_exact_field_prefix() {
                 partition: pk(u64::MAX),
             }
         );
-        let range = tree_manifest_prefix_range(id(1), &types, &[value]).unwrap();
+        let exact_prefix = tree_manifest_key(id(1), &tree);
         for (suffix, included) in [("", true), ("\0", false), ("b", false)] {
             let other =
                 TreeKey::encode(&types, &[Value::String(format!("{string}{suffix}"))]).unwrap();
             let key = tree_manifest_key(id(1), &other);
-            assert_eq!(
-                range.start() <= key.as_slice() && key.as_slice() < range.end(),
-                included
-            );
+            assert_eq!(key.starts_with(&exact_prefix), included);
         }
     }
 }

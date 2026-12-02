@@ -62,9 +62,7 @@ use std::ops::Bound;
 
 use bytes::Bytes;
 
-use crate::api::{
-    DataType, Error, ErrorKind, IndexName, LogicalIndexId, PartitionKey, Result, Value,
-};
+use crate::api::{DataType, Error, ErrorKind, IndexName, LogicalIndexId, PartitionKey, Result};
 
 #[doc(inline)]
 pub use super::tree_key::{MAX_STRING_BYTES, MAX_TREE_KEY_BYTES, TreeKey};
@@ -1165,25 +1163,6 @@ pub(crate) fn child_entry_range(
     partition_subkind_range(index, tree_key, partition, SUB_CHILD_ENTRY)
 }
 
-/// The Tree Manifest directory range matching a Tree Key field prefix.
-///
-/// `prefix` holds the leading field values that select the trees to enumerate;
-/// an empty prefix selects every tree. It must not name more fields than
-/// `types`.
-pub fn tree_manifest_prefix_range(
-    index: LogicalIndexId,
-    types: &[DataType],
-    prefix: &[Value],
-) -> Result<KeyRange> {
-    if prefix.len() > types.len() {
-        return Err(Error::invalid_argument());
-    }
-    let mut start = index_prefix(index);
-    start.push(KIND_TREE_MANIFEST);
-    TreeKey::append_fields(&types[..prefix.len()], prefix, &mut start)?;
-    Ok(KeyRange::for_prefix(start))
-}
-
 /// The Tree Manifest directory range for one planned field expansion.
 ///
 /// `prefix` carries the already encoded leading exact field values and `lower`
@@ -1231,6 +1210,7 @@ pub(crate) fn tree_manifest_plan_range(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::Value;
 
     #[test]
     fn successor_increments_the_last_non_ff_byte() {

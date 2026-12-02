@@ -1071,9 +1071,13 @@ mod tests {
             1_024,
         )
         .expect("plan");
-        let expected =
-            keys::tree_manifest_prefix_range(id(1), &[DataType::String], &[string_value("x")])
-                .expect("prefix range");
+        let expected = expected_range(
+            id(1),
+            &[DataType::String],
+            &[string_value("x")],
+            Bound::Unbounded,
+            Bound::Unbounded,
+        );
         assert_eq!(plan.ranges(), &[expected]);
         assert_ordered_and_disjoint(&plan);
         for (value, accepted) in [
@@ -1252,8 +1256,13 @@ mod tests {
             Predicate::IsNull(FieldId(1)),
         ]);
         let plan = plan_tree_keys(&manifest, Some(&predicate), 1_024).expect("plan");
-        let expected = keys::tree_manifest_prefix_range(id(1), &[DataType::I64], &[i64_value(5)])
-            .expect("prefix range");
+        let expected = expected_range(
+            id(1),
+            &[DataType::I64],
+            &[i64_value(5)],
+            Bound::Unbounded,
+            Bound::Unbounded,
+        );
         assert_eq!(plan.ranges(), &[expected]);
     }
 
@@ -1411,9 +1420,13 @@ mod tests {
         .expect("plan");
         // The equality point becomes a complete prefix range over the
         // memcomparable encoding of 1.0.
-        let expected =
-            keys::tree_manifest_prefix_range(id(1), &[DataType::F64], &[Value::F64(1.0)])
-                .expect("prefix range");
+        let expected = expected_range(
+            id(1),
+            &[DataType::F64],
+            &[Value::F64(1.0)],
+            Bound::Unbounded,
+            Bound::Unbounded,
+        );
         assert_eq!(plan.ranges(), &[expected]);
         let tree_key =
             TreeKey::encode(&[DataType::F64], &[Value::F64(1.0)]).expect("canonical key");
@@ -1486,12 +1499,13 @@ mod tests {
             compare(1, CompareOp::Eq, i64_value(2)),
         ]);
         let plan = plan_tree_keys(&manifest, Some(&predicate), 1_024).expect("plan");
-        let expected = keys::tree_manifest_prefix_range(
+        let expected = expected_range(
             id(1),
             &[DataType::I64, DataType::I64],
             &[i64_value(1), i64_value(2)],
-        )
-        .expect("prefix range");
+            Bound::Unbounded,
+            Bound::Unbounded,
+        );
         assert_eq!(plan.ranges(), &[expected]);
         for (key, accepted) in [([1, 2], true), ([1, 3], false), ([2, 2], false)] {
             let values = key.map(i64_value).to_vec();
@@ -1517,12 +1531,13 @@ mod tests {
             compare(1, CompareOp::Eq, i64_value(5)),
         ]);
         let plan = plan_tree_keys(&manifest, Some(&predicate), 1_024).expect("plan");
-        let expected = keys::tree_manifest_prefix_range(
+        let expected = expected_range(
             id(1),
             &[DataType::I64, DataType::I64],
             &[i64_value(i64::MAX), i64_value(5)],
-        )
-        .expect("prefix range");
+            Bound::Unbounded,
+            Bound::Unbounded,
+        );
         assert_eq!(plan.ranges(), &[expected]);
 
         // `a != i64::MAX` drops the empty upper piece `(Excluded(i64::MAX), Unbounded)`.
@@ -1714,12 +1729,20 @@ mod tests {
             compare(1, CompareOp::Eq, string_value("us")),
         ]);
         let eq_plan = plan_tree_keys(&manifest, Some(&eq_pred), 1_024).expect("plan");
-        let expected_1 =
-            keys::tree_manifest_prefix_range(id(1), &types, &[i64_value(1), string_value("us")])
-                .expect("prefix 1");
-        let expected_2 =
-            keys::tree_manifest_prefix_range(id(1), &types, &[i64_value(2), string_value("us")])
-                .expect("prefix 2");
+        let expected_1 = expected_range(
+            id(1),
+            &types,
+            &[i64_value(1), string_value("us")],
+            Bound::Unbounded,
+            Bound::Unbounded,
+        );
+        let expected_2 = expected_range(
+            id(1),
+            &types,
+            &[i64_value(2), string_value("us")],
+            Bound::Unbounded,
+            Bound::Unbounded,
+        );
         assert_eq!(eq_plan.ranges(), &[expected_1, expected_2]);
 
         // `tenant IN (1, 2) AND region >= "m" AND region < "p"` narrows both prefixes.
