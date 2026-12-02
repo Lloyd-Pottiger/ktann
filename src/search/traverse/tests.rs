@@ -240,7 +240,7 @@ async fn mixed_depth_graph_prefetch_enforces_working_resource_admission() {
             let mut execution = fixture.execution(mode, warm).await;
             execution.working_bytes = 1;
             // Start after the roots so their admission cannot mask a bypass at the mixed frontier.
-            let mut state = super::Traversal::seed(&[], 10).unwrap();
+            let mut state = super::Traversal::seed(&[], 10, None).unwrap();
             // Equal distances still order the leaf before the internal partition by tree.
             for (tree, level) in [(0, 1), (1, 2)] {
                 state.frontier.inject(tree, pk(2), level).unwrap();
@@ -271,7 +271,7 @@ async fn mixed_depth_graph_prefetch_enforces_working_resource_admission() {
             let mut coop = super::CoopBudget::new();
             assert_eq!(
                 state
-                    .run(&mut txn, &context, &mut coop)
+                    .run(&mut txn, &context, &mut coop, &mut |_| {})
                     .await
                     .unwrap_err()
                     .kind(),
@@ -334,7 +334,7 @@ use super::super::cache::PartitionCache;
 use super::super::cache::graph::PartitionReferences;
 use super::super::numeric::VectorKernel;
 use super::super::plan::EnumeratedTree;
-use super::super::predicate::CompiledPredicate;
+use super::super::predicate::{CompiledFilter, CompiledPredicate};
 use super::super::rabitq::RaBitQ7;
 use super::{
     DEFAULT_LEAF_BEAM, ReadOps, RoutingExecution, RoutingMode, TraversalOutcome, TraversalRequest,
@@ -532,6 +532,15 @@ impl<'a> Fixture<'a> {
     }
 }
 
+fn compile_expr(predicate: Predicate, manifest: &IndexManifest) -> CompiledPredicate {
+    match CompiledFilter::compile(predicate, manifest).expect("compile predicate") {
+        CompiledFilter::Expr(compiled) => compiled,
+        CompiledFilter::MatchAll | CompiledFilter::Unsatisfiable => {
+            panic!("expected residual expression predicate")
+        }
+    }
+}
+
 async fn run(
     items: Vec<(Vec<u8>, Vec<u8>)>,
     manifest: &IndexManifest,
@@ -542,10 +551,7 @@ async fn run(
 ) -> Result<TraversalOutcome> {
     let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(items), manifest);
     let kernel = VectorKernel::new(DIMENSION, Metric::L2, SEED).expect("valid kernel");
-    let compiled = predicate
-        .map(|predicate| CompiledPredicate::compile(predicate, manifest.config().fields()))
-        .transpose()
-        .expect("compile predicate");
+    let compiled = predicate.map(|predicate| compile_expr(predicate, manifest));
     let cache = PartitionCache::new(1 << 20);
     traverse(
         &mut txn,
@@ -663,15 +669,14 @@ async fn traversal_reads_each_header_once_across_cache_modes() {
 async fn metadata_batches_are_bounded_and_read_each_key_once() {
     let manifest = manifest();
     let children = super::PARTITION_METADATA_BATCH as u32 + 6;
-    let predicate = CompiledPredicate::compile(
+    let predicate = compile_expr(
         Predicate::Compare {
             field: FieldId(1),
             op: CompareOp::Eq,
             value: Value::I64(1),
         },
-        manifest.config().fields(),
-    )
-    .expect("predicate");
+        &manifest,
+    );
     for (level, predicate) in [(2, None), (1, None), (1, Some(&predicate))] {
         let mut fixture = Fixture::new(&manifest);
         let tree = fixture.tree(1);
@@ -1602,15 +1607,14 @@ async fn filtered_search(
     let mut txn =
         ReadLogicalTxn::for_index(MockReadTxn::new(fixture.items.clone()), fixture.manifest);
     let kernel = VectorKernel::new(DIMENSION, Metric::L2, SEED).unwrap();
-    let predicate = CompiledPredicate::compile(
+    let predicate = compile_expr(
         Predicate::Compare {
             field: FieldId(1),
             op: CompareOp::Eq,
             value: Value::I64(100),
         },
-        fixture.manifest.config().fields(),
-    )
-    .unwrap();
+        fixture.manifest,
+    );
     let execution = GraphExecution {
         cache: PartitionCache::new(1 << 20),
         working_bytes,
@@ -1947,5 +1951,110 @@ mod filtered_tests {
         let limited = search(&fixture, &tree, 2, 1).await.unwrap();
         assert_eq!(limited.candidates().len(), 1);
         assert!(limited.partition_budget_exhausted());
+    }
+
+    #[tokio::test]
+    async fn per_tree_predicates_skip_synopsis_reads_on_match_all_trees() {
+        let manifest = manifest();
+        let mut fixture = Fixture::new(&manifest);
+        let a = fixture.tree(1);
+        let b = fixture.tree(2);
+        // Tree A collapses to MatchAll: deliberately omit leaf Synopsis so any
+        // Synopsis read on Tree A fails closed with Corruption.
+        fixture.header(&a, 1, 2, 1, PartitionState::Ready);
+        fixture.child(&a, 1, 2, [1.0, 0.0]);
+        fixture.header(&a, 2, 1, 1, PartitionState::Ready);
+        fixture.entry(&a, 1, 2, "a1", 5, [1.0, 0.0]);
+        // Tree B carries a residual filter `x = 100` requiring Synopsis lookup.
+        fixture.header(&b, 1, 2, 1, PartitionState::Ready);
+        fixture.child(&b, 1, 2, [2.0, 0.0]);
+        fixture.header(&b, 2, 1, 1, PartitionState::Ready);
+        fixture.synopsis(&b, 2, 2, &[100]);
+        fixture.entry(&b, 2, 2, "b1", 100, [2.0, 0.0]);
+
+        let trees = [tree_ref(&a), tree_ref(&b)];
+        let residual = compile_expr(
+            Predicate::Compare {
+                field: FieldId(1),
+                op: CompareOp::Eq,
+                value: Value::I64(100),
+            },
+            &manifest,
+        );
+        let per_tree = [None, Some(residual)];
+        let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(fixture.items.clone()), &manifest);
+        let kernel = VectorKernel::new(DIMENSION, Metric::L2, SEED).expect("valid kernel");
+        let cache = PartitionCache::new(1 << 20);
+        let outcome = traverse(
+            &mut txn,
+            &cache,
+            &kernel,
+            TraversalRequest::new(
+                std::sync::Arc::from(QUERY),
+                &trees,
+                None,
+                budgets(16, 16),
+                DEFAULT_LEAF_BEAM,
+            )
+            .expect("valid request")
+            .with_tree_predicates(Some(&per_tree)),
+        )
+        .await
+        .expect("per-tree traversal succeeds without reading MatchAll synopsis");
+        assert_eq!(
+            candidate_ids(&outcome),
+            vec![b"a1".as_slice(), b"b1".as_slice()]
+        );
+        // 2 roots (2 gets) + 1 beam batch containing 2 headers + 1 synopsis for tree B only.
+        let raw = txn.into_raw();
+        assert_eq!(raw.gets, 2);
+        assert_eq!(raw.batch_sizes, vec![3]);
+    }
+
+    #[tokio::test]
+    async fn prefetched_root_header_skips_root_header_kv_read() {
+        let manifest = manifest();
+        let mut fixture = Fixture::new(&manifest);
+        let tree = fixture.tree(1);
+        let root_header = PartitionHeader::new(2, 2, 0, PartitionState::Ready).expect("header");
+        // Omit root Header from KV storage: traversal must consume the prefetched header.
+        fixture.child(&tree, 1, 2, [1.0, 0.0]);
+        fixture.child(&tree, 1, 3, [2.0, 0.0]);
+        fixture.header(&tree, 2, 1, 1, PartitionState::Ready);
+        fixture.entry(&tree, 1, 2, "a", 1, [1.0, 0.0]);
+        fixture.header(&tree, 3, 1, 1, PartitionState::Ready);
+        fixture.entry(&tree, 1, 3, "b", 1, [2.0, 0.0]);
+
+        let trees = [tree_ref(&tree)];
+        let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(fixture.items.clone()), &manifest);
+        let kernel = VectorKernel::new(DIMENSION, Metric::L2, SEED).expect("valid kernel");
+        let cache = PartitionCache::new(1 << 20);
+        let outcome = traverse(
+            &mut txn,
+            &cache,
+            &kernel,
+            TraversalRequest::new(
+                std::sync::Arc::from(QUERY),
+                &trees,
+                None,
+                budgets(8, 8),
+                DEFAULT_LEAF_BEAM,
+            )
+            .expect("valid request")
+            .with_prefetched_root_header(Some(root_header)),
+        )
+        .await
+        .expect("traversal uses prefetched root header");
+        assert_eq!(
+            candidate_ids(&outcome),
+            vec![b"a".as_slice(), b"b".as_slice()]
+        );
+        let raw = txn.into_raw();
+        assert_eq!(raw.gets, 0, "root Header should not trigger a point get");
+        assert_eq!(
+            raw.batch_sizes,
+            vec![2],
+            "only the two leaf Headers are fetched"
+        );
     }
 }

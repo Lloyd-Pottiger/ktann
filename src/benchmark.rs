@@ -1,16 +1,220 @@
 //! Untimed benchmark diagnostics, excluded from production builds.
+//!
+//! All helpers run outside core search hot loops and without shared locks or
+//! feature-gated fields on production search types.
 
-/// Resolves truth membership in one snapshot of a caller-frozen graph fixture.
+use std::collections::{BTreeMap, HashSet};
+
+use bytes::Bytes;
+use sha2::{Digest, Sha256};
+
+use crate::api::{
+    Error, ErrorKind, Index, LogicalIndexId, OperationOptions, PartitionKey, Result, SearchOutcome,
+    SearchRequest,
+};
+use crate::observe::labels::Operation;
+use crate::runtime::search::{SearchObserver, search_with_observer};
+use crate::search::candidates::LeafCandidate;
+use crate::storage::backend::{Backend, ReadOps, ScanLimits};
+use crate::storage::keys::{self, KeyRange, LogicalKey, TreeKey};
+use crate::storage::values::{PersistentValue, ValueCodec};
+
+/// Bounded point-read chunk size for untimed diagnostic lookups.
+const DIAGNOSTIC_BATCH: usize = 256;
+
+/// Untimed quality diagnostics for one graph-index query.
+///
+/// Retains only scanned leaf identities and aggregate truth-neighbor counts,
+/// never a second copy of the candidate pool or a shared mutex.
+#[derive(Clone, Debug)]
+pub struct SearchDiagnostics {
+    /// True neighbors present in scanned leaf bodies before RaBitQ selection.
+    pub neighbors_in_leaves: usize,
+    /// True neighbors retained in the global bounded rough-distance pool.
+    pub neighbors_in_global_pool: usize,
+    /// True neighbors admitted to exact reranking.
+    pub neighbors_reranked: usize,
+    /// Actual scanned leaf identities in deterministic traversal order.
+    pub leaves: Vec<PartitionKey>,
+}
+
+/// Plain local observer that collects per-stage truth coverage without locks.
+struct DiagnosticObserver {
+    truth: HashSet<Bytes>,
+    leaves: Vec<PartitionKey>,
+    neighbors_in_global_pool: usize,
+    neighbors_reranked: usize,
+}
+
+impl DiagnosticObserver {
+    fn new(truth: Vec<Bytes>) -> Self {
+        Self {
+            truth: truth.into_iter().collect(),
+            leaves: Vec::new(),
+            neighbors_in_global_pool: 0,
+            neighbors_reranked: 0,
+        }
+    }
+}
+
+impl SearchObserver for DiagnosticObserver {
+    fn on_leaf(&mut self, partition: PartitionKey) {
+        self.leaves.push(partition);
+    }
+
+    fn on_global_candidates(&mut self, candidates: &[LeafCandidate]) {
+        self.neighbors_in_global_pool = candidates
+            .iter()
+            .filter(|candidate| self.truth.contains(candidate.record_id()))
+            .count();
+    }
+
+    fn on_rerank_candidates(&mut self, candidates: &[LeafCandidate]) {
+        self.neighbors_reranked = candidates
+            .iter()
+            .filter(|candidate| self.truth.contains(candidate.record_id()))
+            .count();
+    }
+}
+
+/// Executes production search with untimed truth-coverage diagnostics on a
+/// caller-frozen single-tree graph fixture.
+pub async fn search_diagnostics<B: Backend>(
+    index: &Index<B>,
+    request: SearchRequest,
+    truth: Vec<Bytes>,
+) -> Result<(SearchOutcome, SearchDiagnostics)> {
+    if index.config().local_graph().is_none()
+        || !index.config().tree_key_fields().is_empty()
+        || truth.len() > request.k()
+    {
+        return Err(Error::invalid_argument());
+    }
+    let prepared = index.prepare_search(request)?;
+    let manifest = index.manifest_arc();
+    let cache = index.partition_cache();
+    let (outcome, diagnostics, maintenance) = index
+        .run_foreground(
+            Operation::Search,
+            OperationOptions::default(),
+            move |mut context| async move {
+                let mut observer = DiagnosticObserver::new(truth);
+                let (outcome, maintenance) =
+                    search_with_observer(&mut context, &cache, &manifest, prepared, &mut observer)
+                        .await?;
+                let scanned_leaves: HashSet<PartitionKey> =
+                    observer.leaves.iter().copied().collect();
+                let neighbors_in_leaves = count_truth_in_leaves(
+                    context.backend().as_ref(),
+                    &manifest,
+                    &observer.truth,
+                    &scanned_leaves,
+                )
+                .await?;
+                let diagnostics = SearchDiagnostics {
+                    neighbors_in_leaves,
+                    neighbors_in_global_pool: observer.neighbors_in_global_pool,
+                    neighbors_reranked: observer.neighbors_reranked,
+                    leaves: observer.leaves,
+                };
+                Ok((outcome, diagnostics, maintenance))
+            },
+        )
+        .await?;
+    index.offer_fixups(maintenance);
+    Ok((outcome, diagnostics))
+}
+
+/// Resolves truth memberships in one snapshot of a caller-frozen graph fixture.
 /// This bounded, untimed diagnostic is deliberately outside ordinary search.
-pub(crate) async fn truth_leaves<B: crate::storage::backend::Backend>(
+pub async fn truth_leaves<B: Backend>(
+    index: &Index<B>,
+    ids: Vec<Bytes>,
+) -> Result<Vec<(PartitionKey, u64)>> {
+    let id = index.logical_index_id();
+    index
+        .run_foreground(
+            Operation::Search,
+            OperationOptions::default(),
+            move |context| async move {
+                truth_leaves_from_backend(context.backend().as_ref(), id, &ids).await
+            },
+        )
+        .await
+}
+
+/// Streams a canonical leaf-membership/centroid fingerprint for benchmark
+/// comparability checks.
+///
+/// Partition identities and raw membership bytes are included; internal
+/// grouping and graph parameters are deliberately excluded.
+pub async fn leaf_layout_fingerprint<B: Backend>(index: &Index<B>) -> Result<[u8; 32]> {
+    let id = index.logical_index_id();
+    index
+        .run_foreground(
+            Operation::Search,
+            OperationOptions::default(),
+            move |context| async move {
+                leaf_layout_fingerprint_from_backend(context.backend().as_ref(), id).await
+            },
+        )
+        .await
+}
+
+/// Counts how many unique truth Record IDs live in `scanned_leaves` using
+/// bounded batched `RecordLocation` lookups.
+async fn count_truth_in_leaves<B: Backend>(
     backend: &B,
-    index: crate::api::LogicalIndexId,
-    ids: &[bytes::Bytes],
-) -> crate::api::Result<Vec<(crate::api::PartitionKey, u64)>> {
-    use crate::api::{Error, ErrorKind};
-    use crate::storage::backend::ReadOps;
-    use crate::storage::keys::{self, LogicalKey};
-    use crate::storage::values::{PersistentValue, ValueCodec};
+    manifest: &crate::storage::values::IndexManifest,
+    truth: &HashSet<Bytes>,
+    scanned_leaves: &HashSet<PartitionKey>,
+) -> Result<usize> {
+    if truth.is_empty() || scanned_leaves.is_empty() {
+        return Ok(0);
+    }
+    let index = manifest.logical_index_id();
+    let codec = ValueCodec::for_index(manifest);
+    let ids: Vec<Bytes> = truth.iter().cloned().collect();
+    let mut txn = backend.begin_read().await?;
+    let mut count = 0_usize;
+    for chunk in ids.chunks(DIAGNOSTIC_BATCH) {
+        let mut keys = Vec::with_capacity(chunk.len());
+        for id in chunk {
+            keys.push(keys::location_key(index, id)?.into());
+        }
+        let values = txn.batch_get(keys).await?;
+        if values.len() != chunk.len() {
+            return Err(Error::new(ErrorKind::Backend));
+        }
+        for (id, raw) in chunk.iter().zip(values) {
+            let Some(raw) = raw else {
+                continue;
+            };
+            let PersistentValue::RecordLocation(location) = codec.decode(
+                &LogicalKey::Location {
+                    index,
+                    id: id.clone(),
+                },
+                raw,
+            )?
+            else {
+                return Err(Error::new(ErrorKind::Corruption));
+            };
+            if scanned_leaves.contains(&location.leaf()) {
+                count += 1;
+            }
+        }
+    }
+    Ok(count)
+}
+
+/// Resolves truth leaf memberships and exact leaf entry counts using bounded
+/// batched reads.
+async fn truth_leaves_from_backend<B: Backend>(
+    backend: &B,
+    index: LogicalIndexId,
+    ids: &[Bytes],
+) -> Result<Vec<(PartitionKey, u64)>> {
     if ids.len() > 65_536 {
         return Err(Error::new(ErrorKind::LimitExceeded));
     }
@@ -30,36 +234,59 @@ pub(crate) async fn truth_leaves<B: crate::storage::backend::Backend>(
         return Err(Error::invalid_argument());
     }
     let codec = ValueCodec::for_index(&manifest);
-    let mut counts = std::collections::BTreeMap::new();
-    let mut result = Vec::with_capacity(ids.len());
-    for id in ids {
-        let raw = txn
-            .get(keys::location_key(index, id)?.into())
-            .await?
-            .ok_or_else(corrupt)?;
-        let PersistentValue::RecordLocation(location) = codec.decode(
-            &LogicalKey::Location {
-                index,
-                id: id.clone(),
-            },
-            raw,
-        )?
-        else {
-            return Err(corrupt());
-        };
-        let leaf = location.leaf();
-        let count = if let Some(count) = counts.get(&leaf) {
-            *count
-        } else {
-            let raw = txn
-                .get(keys::header_key(index, location.tree_key(), leaf).into())
-                .await?
-                .ok_or_else(corrupt)?;
+
+    // Batch-resolve every truth Record ID to its `(TreeKey, leaf)`.
+    let mut located: Vec<(TreeKey, PartitionKey)> = Vec::with_capacity(ids.len());
+    let mut unique_leaves: BTreeMap<PartitionKey, TreeKey> = BTreeMap::new();
+    for chunk in ids.chunks(DIAGNOSTIC_BATCH) {
+        let mut keys = Vec::with_capacity(chunk.len());
+        for id in chunk {
+            keys.push(keys::location_key(index, id)?.into());
+        }
+        let values = txn.batch_get(keys).await?;
+        if values.len() != chunk.len() {
+            return Err(Error::new(ErrorKind::Backend));
+        }
+        for (id, raw) in chunk.iter().zip(values) {
+            let raw = raw.ok_or_else(corrupt)?;
+            let PersistentValue::RecordLocation(location) = codec.decode(
+                &LogicalKey::Location {
+                    index,
+                    id: id.clone(),
+                },
+                raw,
+            )?
+            else {
+                return Err(corrupt());
+            };
+            let leaf = location.leaf();
+            let tree_key = location.tree_key().clone();
+            unique_leaves
+                .entry(leaf)
+                .or_insert_with(|| tree_key.clone());
+            located.push((tree_key, leaf));
+        }
+    }
+
+    // Batch-fetch each unique leaf's Header once to obtain its exact count.
+    let leaf_list: Vec<(PartitionKey, TreeKey)> = unique_leaves.into_iter().collect();
+    let mut counts: BTreeMap<PartitionKey, u32> = BTreeMap::new();
+    for chunk in leaf_list.chunks(DIAGNOSTIC_BATCH) {
+        let mut keys = Vec::with_capacity(chunk.len());
+        for (leaf, tree_key) in chunk {
+            keys.push(keys::header_key(index, tree_key, *leaf).into());
+        }
+        let values = txn.batch_get(keys).await?;
+        if values.len() != chunk.len() {
+            return Err(Error::new(ErrorKind::Backend));
+        }
+        for ((leaf, tree_key), raw) in chunk.iter().zip(values) {
+            let raw = raw.ok_or_else(corrupt)?;
             let PersistentValue::PartitionHeader(header) = codec.decode(
                 &LogicalKey::Header {
                     index,
-                    tree_key: location.tree_key().clone(),
-                    partition: leaf,
+                    tree_key: tree_key.clone(),
+                    partition: *leaf,
                 },
                 raw,
             )?
@@ -69,53 +296,24 @@ pub(crate) async fn truth_leaves<B: crate::storage::backend::Backend>(
             if header.level() != 1 {
                 return Err(corrupt());
             }
-            counts.insert(leaf, header.entry_count());
-            header.entry_count()
-        };
+            counts.insert(*leaf, header.entry_count());
+        }
+    }
+
+    let mut result = Vec::with_capacity(located.len());
+    for (_, leaf) in located {
+        let count = *counts.get(&leaf).ok_or_else(corrupt)?;
         result.push((leaf, u64::from(count)));
     }
     Ok(result)
 }
 
-/// Untimed quality diagnostics for one graph-index query. Retains only truth IDs
-/// and selected leaf identities, never a second copy of the candidate pool.
-#[derive(Clone, Debug)]
-pub struct SearchDiagnostics {
-    pub(crate) truth: std::collections::HashSet<bytes::Bytes>,
-    /// True neighbors present in scanned leaf bodies before RaBitQ selection.
-    pub neighbors_in_leaves: usize,
-    /// True neighbors retained in the global bounded rough-distance pool.
-    pub neighbors_in_global_pool: usize,
-    /// True neighbors admitted to exact reranking.
-    pub neighbors_reranked: usize,
-    /// Actual scanned leaf identities for truth-neighbor coverage diagnostics.
-    pub leaves: Vec<crate::api::PartitionKey>,
-}
-
-impl SearchDiagnostics {
-    pub(crate) fn new(truth: Vec<bytes::Bytes>) -> Self {
-        Self {
-            truth: truth.into_iter().collect(),
-            neighbors_in_leaves: 0,
-            neighbors_in_global_pool: 0,
-            neighbors_reranked: 0,
-            leaves: Vec::new(),
-        }
-    }
-}
-
-/// Streams a canonical leaf-membership/centroid fingerprint.
-/// Partition identities and raw membership bytes are included;
-/// internal grouping and graph parameters are deliberately excluded.
-pub(crate) async fn leaf_layout_fingerprint<B: crate::storage::backend::Backend>(
+/// Streams a canonical leaf-membership/centroid fingerprint using bounded
+/// batched header and centroid reads while preserving exact hash byte order.
+async fn leaf_layout_fingerprint_from_backend<B: Backend>(
     backend: &B,
-    index: crate::api::LogicalIndexId,
-) -> crate::api::Result<[u8; 32]> {
-    use crate::api::{Error, ErrorKind, PartitionKey};
-    use crate::storage::backend::{ReadOps, ScanLimits};
-    use crate::storage::keys::{self, KeyRange, LogicalKey, TreeKey};
-    use crate::storage::values::{PersistentValue, ValueCodec};
-    use sha2::{Digest, Sha256};
+    index: LogicalIndexId,
+) -> Result<[u8; 32]> {
     let corrupt = || Error::new(ErrorKind::Corruption);
     let mut txn = backend.begin_read().await?;
     let raw = txn
@@ -147,66 +345,97 @@ pub(crate) async fn leaf_layout_fingerprint<B: crate::storage::backend::Backend>
     else {
         return Err(corrupt());
     };
-    if tree.partition_key_high_water().get() > 262_144 {
+    let high_water = tree.partition_key_high_water().get();
+    if high_water > 262_144 {
         return Err(Error::new(ErrorKind::LimitExceeded));
     }
+
     let mut hash = Sha256::new();
     hash.update(b"ktann-benchmark-leaf-layout-v1");
-    for id in 1..=tree.partition_key_high_water().get() {
-        let partition = PartitionKey::new(id)?;
-        let Some(raw) = txn
-            .get(keys::header_key(index, &tree_key, partition).into())
-            .await?
-        else {
-            continue;
-        };
-        let PersistentValue::PartitionHeader(header) = codec.decode(
-            &LogicalKey::Header {
-                index,
-                tree_key: tree_key.clone(),
-                partition,
-            },
-            raw,
-        )?
-        else {
-            return Err(corrupt());
-        };
-        if header.level() != 1 {
-            continue;
+    let mut start = 1_u64;
+    while start <= high_water {
+        let end = start
+            .saturating_add(DIAGNOSTIC_BATCH as u64 - 1)
+            .min(high_water);
+        let chunk_len =
+            usize::try_from(end - start + 1).map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
+        let mut header_keys = Vec::with_capacity(chunk_len);
+        let mut partitions = Vec::with_capacity(chunk_len);
+        for id in start..=end {
+            let partition = PartitionKey::new(id)?;
+            partitions.push(partition);
+            header_keys.push(keys::header_key(index, &tree_key, partition).into());
         }
-        hash.update(id.to_le_bytes());
-        hash.update(header.entry_count().to_le_bytes());
-        let centroid = txn
-            .get(keys::centroid_key(index, &tree_key, partition).into())
-            .await?
-            .ok_or_else(corrupt)?;
-        hash.update((centroid.len() as u64).to_le_bytes());
-        hash.update(centroid);
-        let mut range = keys::leaf_entry_range(index, &tree_key, partition);
-        loop {
-            let page = txn
-                .scan(
-                    &range,
-                    ScanLimits {
-                        item_limit: 256,
-                        byte_limit: 1 << 20,
-                    },
-                )
-                .await?;
-            for item in page.items() {
-                let LogicalKey::LeafEntry { id, .. } = keys::decode_key(&[], item.key())? else {
-                    return Err(corrupt());
-                };
-                hash.update((id.len() as u64).to_le_bytes());
-                hash.update(id);
-                hash.update((item.value().len() as u64).to_le_bytes());
-                hash.update(item.value());
-            }
-            let Some(next) = page.next_start() else {
-                break;
+        let header_values = txn.batch_get(header_keys).await?;
+        if header_values.len() != partitions.len() {
+            return Err(Error::new(ErrorKind::Backend));
+        }
+
+        let mut leaves: Vec<(PartitionKey, u32)> = Vec::new();
+        for (partition, raw) in partitions.into_iter().zip(header_values) {
+            let Some(raw) = raw else {
+                continue;
             };
-            range = KeyRange::new(next.to_vec(), range.end().to_vec());
+            let PersistentValue::PartitionHeader(header) = codec.decode(
+                &LogicalKey::Header {
+                    index,
+                    tree_key: tree_key.clone(),
+                    partition,
+                },
+                raw,
+            )?
+            else {
+                return Err(corrupt());
+            };
+            if header.level() == 1 {
+                leaves.push((partition, header.entry_count()));
+            }
         }
+
+        if !leaves.is_empty() {
+            let centroid_keys: Vec<Bytes> = leaves
+                .iter()
+                .map(|(partition, _)| keys::centroid_key(index, &tree_key, *partition).into())
+                .collect();
+            let centroid_values = txn.batch_get(centroid_keys).await?;
+            if centroid_values.len() != leaves.len() {
+                return Err(Error::new(ErrorKind::Backend));
+            }
+            for ((partition, entry_count), centroid) in leaves.into_iter().zip(centroid_values) {
+                let centroid = centroid.ok_or_else(corrupt)?;
+                hash.update(partition.get().to_le_bytes());
+                hash.update(entry_count.to_le_bytes());
+                hash.update((centroid.len() as u64).to_le_bytes());
+                hash.update(centroid);
+                let mut range = keys::leaf_entry_range(index, &tree_key, partition);
+                loop {
+                    let page = txn
+                        .scan(
+                            &range,
+                            ScanLimits {
+                                item_limit: 256,
+                                byte_limit: 1 << 20,
+                            },
+                        )
+                        .await?;
+                    for item in page.items() {
+                        let LogicalKey::LeafEntry { id, .. } = keys::decode_key(&[], item.key())?
+                        else {
+                            return Err(corrupt());
+                        };
+                        hash.update((id.len() as u64).to_le_bytes());
+                        hash.update(id);
+                        hash.update((item.value().len() as u64).to_le_bytes());
+                        hash.update(item.value());
+                    }
+                    let Some(next) = page.next_start() else {
+                        break;
+                    };
+                    range = KeyRange::new(next.to_vec(), range.end().to_vec());
+                }
+            }
+        }
+        start = end.saturating_add(1);
     }
     Ok(hash.finalize().into())
 }

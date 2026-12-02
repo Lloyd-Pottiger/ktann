@@ -147,11 +147,16 @@ membership auditing.
 
 ## 4. Tree Key enumeration
 
-[Filtering](filtering.md#4-conservative-tree-key-planning) derives conservative
-Tree Key ranges. Search enumerates forward directory pages in canonical order,
-counting every decoded/checked Tree Key against one global budget. At most the
-budgeted eligible keys are materialized, and enumeration finishes before
-partition traversal. Empty trees and their Tree Manifests remain until index drop.
+[Filtering](filtering.md#4-conservative-tree-key-planning) derives exact Tree Key
+sets or conservative directory ranges. For zero-Tree-Key indexes, search batches
+`Manifest`, empty `TreeManifest`, and speculative root `Header` in one `batch_get`
+while still validating the `Manifest` first. When planning yields exact complete
+Tree Keys, enumeration fetches their `TreeManifest`s via point `get` or bounded
+`batch_get`; otherwise it enumerates forward directory pages in canonical order,
+counting every present decoded Tree Key against one global budget. At most the
+budgeted eligible keys are materialized, per-tree predicate specialization folds
+Tree Key fields away, and enumeration finishes before partition traversal. Empty
+trees and their Tree Manifests remain until index drop.
 
 ## 5. Filter integration
 
@@ -182,9 +187,13 @@ and validated, and every Leaf Entry is counted before exact predicate filtering
 and RaBitQ scoring. Rejected entries consume no scoring work; predicate rejection
 cannot hide malformed entries in a loaded body.
 
-`SearchOptions::routing_mode` defaults to PartitionLocalHnsw with ef_search=64.
-With a predicate, explicitly selected Exact search uses the leaf beam (default
-384) as an effective-leaf target **per Tree Key**.
+`SearchOptions::routing_mode` defaults to `None` (automatic policy): graphless
+indexes resolve to `RoutingMode::Exact`; graph-enabled indexes resolve to
+`RoutingMode::PartitionLocalHnsw { ef_search: 64 }` when traversal has no
+residual leaf predicate (including pure Tree Key filters that specialize to
+`MatchAll`), and to `RoutingMode::Exact` when a residual leaf predicate remains.
+With a residual predicate and Exact routing (automatic or explicit), search uses
+the leaf beam (default 384) as an effective-leaf target **per Tree Key**.
 A leaf counts when at least one entry passes the exact predicate, before rough
 candidate pruning. NoMatch and MayMatch with zero true entries consume visits
 but no effective-leaf allowance. All trees share the existing partition budget.

@@ -22,7 +22,9 @@ use crate::api::{Error, ErrorKind, PartitionKey, Result, SearchBudgets};
 use crate::storage::ReadLogicalTxn;
 use crate::storage::backend::ReadOps;
 use crate::storage::keys::{LogicalKey, TreeKey};
-use crate::storage::values::{IndexManifest, expect_header, expect_synopsis};
+use crate::storage::values::{
+    IndexManifest, PartitionHeader, PartitionSynopsis, expect_header, expect_synopsis,
+};
 
 use super::CoopBudget;
 use super::cache::graph::RoutingExecution;
@@ -72,24 +74,34 @@ pub(crate) struct TraversalRequest<'a> {
     routing: Arc<[f32]>,
     trees: &'a [EnumeratedTree],
     predicate: Option<&'a CompiledPredicate>,
+    tree_predicates: Option<&'a [Option<CompiledPredicate>]>,
+    prefetched_root_header: Option<PartitionHeader>,
     budgets: SearchBudgets,
     leaf_beam: u32,
     routing_mode: RoutingMode,
-    #[cfg(feature = "benchmark")]
-    diagnostics: Option<&'a std::sync::Mutex<crate::benchmark::SearchDiagnostics>>,
 }
 
 impl<'a> TraversalRequest<'a> {
-    #[cfg(feature = "benchmark")]
-    pub(crate) fn with_diagnostics(
+    /// Attaches per-tree specialized residual predicates aligned with `trees`.
+    ///
+    /// Trees whose slot is `None` collapsed to `MatchAll` during specialization
+    /// and skip leaf `Synopsis` reads and per-entry predicate checks.
+    pub(crate) fn with_tree_predicates(
         mut self,
-        diagnostics: Option<&'a std::sync::Mutex<crate::benchmark::SearchDiagnostics>>,
+        tree_predicates: Option<&'a [Option<CompiledPredicate>]>,
     ) -> Self {
-        self.diagnostics = diagnostics;
+        self.tree_predicates = tree_predicates;
         self
     }
 
-    /// Uses the already validated public routing choice.
+    /// Supplies a snapshot-consistent root Header prefetched during startup
+    /// for tree ordinal `0` so the root visit avoids a second point read.
+    pub(crate) fn with_prefetched_root_header(mut self, header: Option<PartitionHeader>) -> Self {
+        self.prefetched_root_header = header;
+        self
+    }
+
+    /// Uses the already validated and resolved internal routing mode.
     pub(crate) fn with_routing_mode(mut self, mode: RoutingMode) -> Self {
         self.routing_mode = mode;
         self
@@ -110,11 +122,11 @@ impl<'a> TraversalRequest<'a> {
             routing,
             trees,
             predicate,
+            tree_predicates: None,
+            prefetched_root_header: None,
             budgets,
             leaf_beam,
             routing_mode: RoutingMode::Exact,
-            #[cfg(feature = "benchmark")]
-            diagnostics: None,
         })
     }
 }
@@ -198,6 +210,10 @@ impl fmt::Debug for TraversalOutcome {
 /// scans, validates, and publishes the body from `txn`'s snapshot. The result
 /// is a deterministic function of the snapshot, the request, and the budgets,
 /// independent of cache warmth.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by tests and callers without observation")
+)]
 pub(crate) async fn traverse<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     cache: &PartitionCache,
@@ -206,10 +222,41 @@ pub(crate) async fn traverse<T: ReadOps>(
     execution: &impl RoutingExecution,
     coop: &mut CoopBudget,
 ) -> Result<TraversalOutcome> {
+    traverse_with_leaf_observer(txn, cache, kernel, request, execution, coop, &mut |_| {}).await
+}
+
+/// Traverses every requested tree under one consistent snapshot, notifying
+/// `on_leaf` after each admitted Leaf Partition is scanned.
+///
+/// Production search passes an inline no-op closure so zero observation overhead
+/// remains in the hot loop; untimed diagnostics observe visited leaves without
+/// feature-gated fields or mutexes inside traversal.
+pub(crate) async fn traverse_with_leaf_observer<T: ReadOps>(
+    txn: &mut ReadLogicalTxn<'_, T>,
+    cache: &PartitionCache,
+    kernel: impl Into<MetricKernel>,
+    mut request: TraversalRequest<'_>,
+    execution: &impl RoutingExecution,
+    coop: &mut CoopBudget,
+    on_leaf: &mut impl FnMut(PartitionKey),
+) -> Result<TraversalOutcome> {
+    if request.predicate.is_some() && request.tree_predicates.is_some() {
+        return Err(Error::invalid_argument());
+    }
+    if let Some(per_tree) = request.tree_predicates
+        && per_tree.len() != request.trees.len()
+    {
+        return Err(Error::invalid_argument());
+    }
+    let prefetched_root_header = request.prefetched_root_header.take();
     let kernel = kernel.into();
     let manifest = txn.require_manifest()?;
-    let query = RaBitQQuery::new(&request.routing, manifest.config().metric())?;
-    let filtered_exact = request.predicate.is_some() && request.routing_mode == RoutingMode::Exact;
+    let query = RaBitQQuery::from_validated(&request.routing, manifest.config().metric());
+    let has_predicate = request.predicate.is_some()
+        || request
+            .tree_predicates
+            .is_some_and(|predicates| predicates.iter().any(Option::is_some));
+    let filtered_exact = has_predicate && request.routing_mode == RoutingMode::Exact;
     let input_bytes = if manifest.config().local_graph().is_some() || filtered_exact {
         request.trees.iter().try_fold(
             request
@@ -240,7 +287,7 @@ pub(crate) async fn traverse<T: ReadOps>(
     };
     let capacity = usize::try_from(context.request.budgets.exact_rerank_candidates())
         .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-    let mut state = Traversal::seed(context.request.trees, capacity)?;
+    let mut state = Traversal::seed(context.request.trees, capacity, prefetched_root_header)?;
     if filtered_exact {
         state.frontier.enable_continuation(
             context.request.leaf_beam,
@@ -251,7 +298,7 @@ pub(crate) async fn traverse<T: ReadOps>(
             .frontier
             .check_retained(&context, 0, state.candidates.heap_bytes()?, 0)?;
     }
-    state.run(txn, &context, coop).await?;
+    state.run(txn, &context, coop, on_leaf).await?;
     Ok(state.finish(context.request.budgets.visited_partitions()))
 }
 
@@ -266,22 +313,62 @@ struct VisitContext<'a, R> {
     request: TraversalRequest<'a>,
 }
 
+impl<'a, R> VisitContext<'a, R> {
+    /// Returns the residual predicate active for `tree`, if any.
+    fn predicate_for_tree(&self, tree: u32) -> Option<&'a CompiledPredicate> {
+        match self.request.tree_predicates {
+            Some(per_tree) => per_tree
+                .get(tree as usize)
+                .and_then(|predicate| predicate.as_ref()),
+            None => self.request.predicate,
+        }
+    }
+
+    /// Builds a tree-specialized context view for `partition.rs::prepare`.
+    fn for_tree(&self, tree: u32) -> Self {
+        Self {
+            input_bytes: self.input_bytes,
+            execution: self.execution,
+            manifest: self.manifest,
+            cache: self.cache,
+            kernel: self.kernel,
+            query: self.query,
+            request: TraversalRequest {
+                routing: Arc::clone(&self.request.routing),
+                trees: self.request.trees,
+                predicate: self.predicate_for_tree(tree),
+                tree_predicates: None,
+                prefetched_root_header: None,
+                budgets: self.request.budgets,
+                leaf_beam: self.request.leaf_beam,
+                routing_mode: self.request.routing_mode,
+            },
+        }
+    }
+}
+
 /// Coordinates snapshot reads, internal routing and complete leaf scans.
 struct Traversal {
     frontier: Frontier,
     partitions: PartitionReader,
     candidates: GlobalCandidatePool,
     visited_leaf_entries: u64,
+    prefetched_root_header: Option<PartitionHeader>,
 }
 
 impl Traversal {
     /// Seeds all eligible roots without charging visits before metadata is read.
-    fn seed(trees: &[EnumeratedTree], capacity: usize) -> Result<Self> {
+    fn seed(
+        trees: &[EnumeratedTree],
+        capacity: usize,
+        prefetched_root_header: Option<PartitionHeader>,
+    ) -> Result<Self> {
         Ok(Self {
             frontier: Frontier::seed(trees)?,
             partitions: PartitionReader::default(),
             candidates: GlobalCandidatePool::new(capacity),
             visited_leaf_entries: 0,
+            prefetched_root_header,
         })
     }
 
@@ -291,6 +378,7 @@ impl Traversal {
         txn: &mut ReadLogicalTxn<'_, T>,
         context: &VisitContext<'_, impl RoutingExecution>,
         coop: &mut CoopBudget,
+        on_leaf: &mut impl FnMut(PartitionKey),
     ) -> Result<()> {
         while let Some(batch) = self.frontier.next_batch(
             context.request.budgets.visited_partitions() - self.partitions.visited_partitions(),
@@ -304,17 +392,50 @@ impl Traversal {
             }
             match batch {
                 VisitBatch::Single(entry) => {
-                    self.visit_partition(txn, context, entry, coop).await?
+                    self.visit_partition(txn, context, entry, coop, on_leaf)
+                        .await?
                 }
                 VisitBatch::Prefetch(entries) => {
-                    self.visit_beam(txn, context, &entries, coop).await?
+                    self.visit_beam(txn, context, &entries, coop, on_leaf)
+                        .await?
                 }
             }
         }
         Ok(())
     }
 
+    /// Prepares one partition visit, dispatching any per-tree specialized
+    /// predicate without cloning the context on the single-predicate fast path.
+    async fn prepare_entry<'a, T: ReadOps>(
+        &mut self,
+        txn: &mut ReadLogicalTxn<'_, T>,
+        context: &VisitContext<'a, impl RoutingExecution>,
+        entry: FrontierEntry,
+        prefetched_metadata: Option<(PartitionHeader, Option<PartitionSynopsis>)>,
+    ) -> Result<Option<PreparedVisit<'a>>> {
+        if context.request.tree_predicates.is_some() {
+            let tree_context = context.for_tree(entry.tree);
+            self.partitions
+                .prepare(
+                    txn,
+                    &tree_context,
+                    &mut self.frontier,
+                    entry,
+                    prefetched_metadata,
+                )
+                .await
+        } else {
+            self.partitions
+                .prepare(txn, context, &mut self.frontier, entry, prefetched_metadata)
+                .await
+        }
+    }
+
     /// Flushes a hit-resolved, miss-batched wave in exact deterministic order.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper carries mutable wave buffers and leaf observer without bundling allocations"
+    )]
     async fn flush_wave<'a, T: ReadOps>(
         &mut self,
         txn: &mut ReadLogicalTxn<'_, T>,
@@ -323,6 +444,7 @@ impl Traversal {
         misses: &mut Vec<BodyScan>,
         miss_bytes: &mut usize,
         coop: &mut CoopBudget,
+        on_leaf: &mut impl FnMut(PartitionKey),
     ) -> Result<()> {
         if wave.is_empty() {
             return Ok(());
@@ -347,7 +469,8 @@ impl Traversal {
                     .take()
                     .ok_or_else(|| Error::new(ErrorKind::Backend))?,
             };
-            self.visit_body(context, &visit, &body, coop).await?;
+            self.visit_body(context, &visit, &body, coop, on_leaf)
+                .await?;
         }
         Ok(())
     }
@@ -365,6 +488,7 @@ impl Traversal {
         context: &VisitContext<'_, impl RoutingExecution>,
         entries: &[FrontierEntry],
         coop: &mut CoopBudget,
+        on_leaf: &mut impl FnMut(PartitionKey),
     ) -> Result<()> {
         let mut keys = Vec::with_capacity(entries.len() * 2);
         for entry in entries {
@@ -375,7 +499,7 @@ impl Traversal {
                 tree_key: tree_key.clone(),
                 partition: entry.partition,
             });
-            if context.request.predicate.is_some() && entry.expected_level == Some(1) {
+            if context.predicate_for_tree(entry.tree).is_some() && entry.expected_level == Some(1) {
                 keys.push(LogicalKey::Synopsis {
                     index,
                     tree_key: tree_key.clone(),
@@ -395,7 +519,8 @@ impl Traversal {
                 .await?;
             let header = expect_header(values.next().flatten())?
                 .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-            let synopsis = if context.request.predicate.is_some() && entry.expected_level == Some(1)
+            let synopsis = if context.predicate_for_tree(entry.tree).is_some()
+                && entry.expected_level == Some(1)
             {
                 Some(
                     expect_synopsis(values.next().flatten())?
@@ -405,14 +530,7 @@ impl Traversal {
                 None
             };
             let Some(visit) = self
-                .partitions
-                .prepare(
-                    txn,
-                    context,
-                    &mut self.frontier,
-                    entry,
-                    Some((header, synopsis)),
-                )
+                .prepare_entry(txn, context, entry, Some((header, synopsis)))
                 .await?
             else {
                 continue;
@@ -425,7 +543,8 @@ impl Traversal {
             match BodyRead::start(context.cache, context.manifest, &request)? {
                 BodyRead::Cached(body) => {
                     if wave.is_empty() {
-                        self.visit_body(context, &visit, &body, coop).await?;
+                        self.visit_body(context, &visit, &body, coop, on_leaf)
+                            .await?;
                     } else {
                         wave.push((visit, WaveEntry::Hit(body)));
                         if wave.len() >= WAVE_MAX_ENTRIES {
@@ -436,6 +555,7 @@ impl Traversal {
                                 &mut misses,
                                 &mut miss_bytes,
                                 coop,
+                                on_leaf,
                             )
                             .await?;
                         }
@@ -454,6 +574,7 @@ impl Traversal {
                             &mut misses,
                             &mut miss_bytes,
                             coop,
+                            on_leaf,
                         )
                         .await?;
                     }
@@ -469,14 +590,23 @@ impl Traversal {
                             &mut misses,
                             &mut miss_bytes,
                             coop,
+                            on_leaf,
                         )
                         .await?;
                     }
                 }
             }
         }
-        self.flush_wave(txn, context, &mut wave, &mut misses, &mut miss_bytes, coop)
-            .await
+        self.flush_wave(
+            txn,
+            context,
+            &mut wave,
+            &mut misses,
+            &mut miss_bytes,
+            coop,
+            on_leaf,
+        )
+        .await
     }
 
     /// Loads a single visit when roots or budget boundaries prevent batching.
@@ -486,12 +616,16 @@ impl Traversal {
         context: &VisitContext<'_, impl RoutingExecution>,
         entry: FrontierEntry,
         coop: &mut CoopBudget,
+        on_leaf: &mut impl FnMut(PartitionKey),
     ) -> Result<()> {
-        let Some(visit) = self
-            .partitions
-            .prepare(txn, context, &mut self.frontier, entry, None)
-            .await?
-        else {
+        let prefetched = if entry.expected_level.is_none() && entry.tree == 0 {
+            self.prefetched_root_header
+                .take()
+                .map(|header| (header, None))
+        } else {
+            None
+        };
+        let Some(visit) = self.prepare_entry(txn, context, entry, prefetched).await? else {
             return Ok(());
         };
         let tree_key = context.request.trees[entry.tree as usize].tree_key();
@@ -518,7 +652,7 @@ impl Traversal {
             &|| context.execution.checkpoint(),
         )
         .await?;
-        self.visit_body(context, &visit, &body, coop).await
+        self.visit_body(context, &visit, &body, coop, on_leaf).await
     }
 
     /// Consumes complete bodies in the original deterministic traversal order.
@@ -528,6 +662,7 @@ impl Traversal {
         visit: &PreparedVisit<'_>,
         body: &CachedBody,
         coop: &mut CoopBudget,
+        on_leaf: &mut impl FnMut(PartitionKey),
     ) -> Result<()> {
         if visit.header.level() > 1 {
             let candidate_bytes = if self.frontier.retains_branches() {
@@ -546,15 +681,10 @@ impl Traversal {
                 )
                 .await
         } else {
-            self.scan_leaf(
-                context,
-                visit.entry.tree,
-                visit.entry.partition,
-                body,
-                visit.predicate,
-                coop,
-            )
-            .await
+            self.scan_leaf(context, visit.entry.tree, body, visit.predicate, coop)
+                .await?;
+            on_leaf(visit.entry.partition);
+            Ok(())
         }
     }
 
@@ -565,26 +695,13 @@ impl Traversal {
         &mut self,
         context: &VisitContext<'_, impl RoutingExecution>,
         tree: u32,
-        partition: PartitionKey,
         body: &CachedBody,
         predicate: Option<&CompiledPredicate>,
         coop: &mut CoopBudget,
     ) -> Result<()> {
-        let _ = partition;
         let BodyEntries::Leaf { entries, codes } = body.entries() else {
             return Err(Error::new(ErrorKind::Corruption));
         };
-        #[cfg(feature = "benchmark")]
-        if let Some(diagnostics) = context.request.diagnostics {
-            let mut diagnostics = diagnostics
-                .lock()
-                .map_err(|_| Error::new(ErrorKind::Other))?;
-            diagnostics.leaves.push(partition);
-            diagnostics.neighbors_in_leaves += entries
-                .iter()
-                .filter(|entry| diagnostics.truth.contains(entry.record_id()))
-                .count();
-        }
         self.visited_leaf_entries = self
             .visited_leaf_entries
             .checked_add(entries.len() as u64)

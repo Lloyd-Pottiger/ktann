@@ -72,19 +72,27 @@ impl RaBitQQuery {
     }
 
     /// Quantizes a rotated query and bounds its norm and quantization error.
+    #[cfg(test)]
     pub(crate) fn new(components: &[f32], metric: Metric) -> Result<Self> {
-        if !(1..=MAX_DIMENSION).contains(&components.len()) {
+        if !(1..=MAX_DIMENSION).contains(&components.len())
+            || components.iter().any(|component| !component.is_finite())
+        {
             return Err(Error::invalid_argument());
         }
+        Ok(Self::from_validated(components, metric))
+    }
+
+    /// Quantizes a rotated query whose dimension and finiteness were already
+    /// established during search preprocessing.
+    pub(crate) fn from_validated(components: &[f32], metric: Metric) -> Self {
+        debug_assert!((1..=MAX_DIMENSION).contains(&components.len()));
+        debug_assert!(components.iter().all(|component| component.is_finite()));
 
         let mut norm_squared = 0.0_f64;
         let mut norm_squared_lower = 0.0_f64;
         let mut norm_squared_upper = 0.0_f64;
         let mut max_component = 0.0_f64;
         for &component in components {
-            if !component.is_finite() {
-                return Err(Error::invalid_argument());
-            }
             let component = f64::from(component);
             max_component = max_component.max(component.abs());
             norm_squared += component * component;
@@ -113,7 +121,7 @@ impl RaBitQQuery {
                 add_up(quantization_error_squared, multiply_up(error, error));
         }
         let quantization_error = sqrt_up(quantization_error_squared);
-        Ok(Self {
+        Self {
             components: quantized_components,
             metric,
             norm_squared,
@@ -125,7 +133,7 @@ impl RaBitQQuery {
                 quantization_error,
                 multiply_up(2.0 * f64::EPSILON, add_up(norm_upper, quantization_error)),
             ),
-        })
+        }
     }
 }
 

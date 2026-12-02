@@ -110,6 +110,7 @@ pub use manifest::{
 };
 #[doc(inline)]
 pub use record::{OpaquePayload, RecordLocation, VectorRecord};
+pub(crate) use synopsis::bloom_probe;
 #[doc(inline)]
 pub use synopsis::{FieldSynopsis, PartitionSynopsis};
 pub use unit::BuildUnit;

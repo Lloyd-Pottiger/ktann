@@ -17,7 +17,9 @@ use crate::storage::values::ValueCodec;
 
 use super::CoopBudget;
 use super::candidates::LeafCandidate;
-use super::numeric::{ExactDistance, MetricKernel, compare_finite};
+#[cfg(test)]
+use super::numeric::MetricKernel;
+use super::numeric::{ExactDistance, ExactQuery, compare_finite};
 
 /// The number of Vector Records loaded per backend batch.
 ///
@@ -53,12 +55,14 @@ impl ExactRerankOutcome {
     }
 }
 
-/// Loads original Vector Records and exactly reranks the selected candidates.
+/// Loads original Vector Records and exactly reranks the selected candidates
+/// using an [`ExactQuery`] already validated and normalized during search
+/// preparation.
 ///
 /// `candidates` are the filtered, globally selected candidates in deterministic
-/// rough order (rough distance, then Record ID); `query` is the original
-/// unrotated caller vector. Every load reads only `LogicalKey::Record` from
-/// `txn`'s one consistent snapshot in bounded batches.
+/// rough order (rough distance, then Record ID); `exact_query` borrows the
+/// original unrotated caller vector. Every load reads only `LogicalKey::Record`
+/// from `txn`'s one consistent snapshot in bounded batches.
 ///
 /// Global candidate admission has already bounded this work by the rerank
 /// budget. Every supplied candidate is loaded exactly once.
@@ -73,10 +77,9 @@ impl ExactRerankOutcome {
 /// lexicographic Record ID bytes, sorts those `<= k` winners, and builds Search
 /// Hits carrying the caller-visible exact f64 distance. The result is
 /// deterministic for identical inputs.
-pub(crate) async fn exact_rerank<T: ReadOps>(
+pub(crate) async fn exact_rerank_validated<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
-    kernel: MetricKernel,
-    query: &[f32],
+    exact_query: ExactQuery<'_>,
     mut candidates: Vec<LeafCandidate>,
     k: usize,
     coop: &mut CoopBudget,
@@ -91,13 +94,9 @@ pub(crate) async fn exact_rerank<T: ReadOps>(
     if load_count != 0 {
         let manifest = txn.require_manifest()?;
         let dimension = manifest.config().dimension();
-        if dimension != query.len() {
-            return Err(Error::invalid_argument());
-        }
         let codec = ValueCodec::for_index(manifest);
-        let exact_query = kernel.prepare_exact_query(query)?;
         let mut vec_buf = vec![0.0_f32; dimension];
-        let record_work = 64 + query.len().saturating_mul(2);
+        let record_work = 64 + dimension.saturating_mul(2);
         for (batch_index, batch) in candidates.chunks_mut(RECORD_LOAD_BATCH).enumerate() {
             check()?;
             if batch_index > 0 {
@@ -151,6 +150,24 @@ pub(crate) async fn exact_rerank<T: ReadOps>(
     })
 }
 
+/// Validates `query` and runs exact reranking over `candidates`.
+#[cfg(test)]
+pub(crate) async fn exact_rerank<T: ReadOps>(
+    txn: &mut ReadLogicalTxn<'_, T>,
+    kernel: MetricKernel,
+    query: &[f32],
+    candidates: Vec<LeafCandidate>,
+    k: usize,
+    coop: &mut CoopBudget,
+    check: &(impl Fn() -> Result<()> + Sync),
+) -> Result<ExactRerankOutcome> {
+    if k == 0 {
+        return Err(Error::invalid_argument());
+    }
+    let exact_query = kernel.prepare_exact_query(query)?;
+    exact_rerank_validated(txn, exact_query, candidates, k, coop, check).await
+}
+
 #[cfg(test)]
 mod tests {
     use std::cmp::Ordering;
@@ -171,7 +188,7 @@ mod tests {
 
     use super::super::CoopBudget;
     use super::super::numeric::MetricKernel;
-    use super::super::predicate::CompiledPredicate;
+    use super::super::predicate::CompiledFilter;
     use super::super::rabitq::test_approximate_distance;
     use super::{ExactRerankOutcome, LeafCandidate, exact_rerank};
 
@@ -429,8 +446,7 @@ mod tests {
             let manifest = manifest(metric);
             for (predicate, oracle) in &predicates {
                 let compiled =
-                    CompiledPredicate::compile(predicate.clone(), manifest.config().fields())
-                        .expect("compile");
+                    CompiledFilter::compile(predicate.clone(), &manifest).expect("compile");
                 let filtered: Vec<_> = records
                     .iter()
                     .enumerate()
@@ -537,8 +553,7 @@ mod tests {
         ];
 
         for (predicate, expected) in cases {
-            let compiled =
-                CompiledPredicate::compile(predicate, manifest.config().fields()).expect("compile");
+            let compiled = CompiledFilter::compile(predicate, &manifest).expect("compile");
             let admitted: Vec<&[u8]> = records
                 .iter()
                 .filter(|record| compiled.matches(&record.fields()).expect("filter"))

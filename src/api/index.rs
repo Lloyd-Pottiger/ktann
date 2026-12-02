@@ -233,75 +233,36 @@ impl<B: Backend> Index<B> {
             .await
     }
 
-    /// Resolves truth memberships for untimed diagnostics on an immutable fixture.
-    #[cfg(feature = "benchmark")]
-    pub async fn benchmark_truth_leaves(
-        &self,
-        ids: Vec<bytes::Bytes>,
-    ) -> Result<Vec<(crate::api::PartitionKey, u64)>> {
-        let id = self.logical_index_id();
-        self.run_foreground(
-            Operation::Search,
-            OperationOptions::default(),
-            move |context| async move {
-                crate::benchmark::truth_leaves(context.backend().as_ref(), id, &ids).await
-            },
-        )
-        .await
-    }
-
-    /// Streams the final leaf layout identity for benchmark comparability checks.
-    #[cfg(feature = "benchmark")]
-    pub async fn leaf_layout_fingerprint(&self) -> Result<[u8; 32]> {
-        let id = self.logical_index_id();
-        self.run_foreground(
-            Operation::Search,
-            OperationOptions::default(),
-            move |context| async move {
-                crate::benchmark::leaf_layout_fingerprint(context.backend().as_ref(), id).await
-            },
-        )
-        .await
-    }
-
-    /// Executes production search with untimed truth-coverage diagnostics.
-    #[cfg(feature = "benchmark")]
-    pub async fn benchmark_search(
-        &self,
-        request: SearchRequest,
-        truth: Vec<Bytes>,
-    ) -> Result<(SearchOutcome, crate::benchmark::SearchDiagnostics)> {
-        if self.config().local_graph().is_none()
-            || !self.config().tree_key_fields().is_empty()
-            || truth.len() > request.k()
-        {
-            return Err(Error::invalid_argument());
-        }
-        let mut prepared = self.prepare_search(request)?;
-        let diagnostics = Arc::new(std::sync::Mutex::new(
-            crate::benchmark::SearchDiagnostics::new(truth),
-        ));
-        prepared.diagnostics = Some(Arc::clone(&diagnostics));
-        let outcome = self
-            .execute_search(prepared, OperationOptions::default())
-            .await?;
-        let diagnostics = diagnostics
-            .lock()
-            .map_err(|_| Error::new(ErrorKind::Other))?
-            .clone();
-        Ok((outcome, diagnostics))
-    }
-
-    /// Shares validation and preprocessing across production and benchmark calls.
-    fn prepare_search(&self, request: SearchRequest) -> Result<search::PreparedSearch> {
+    /// Shares validation and preprocessing across production and diagnostic
+    /// search entry points.
+    pub(crate) fn prepare_search(&self, request: SearchRequest) -> Result<search::PreparedSearch> {
         let config = self.runtime.inner.config();
         search::PreparedSearch::new(
             &self.manifest,
             &self.kernel,
             config.default_search_budgets(),
-            config.tree_key_scan_ranges(),
             request,
         )
+    }
+
+    /// Returns a cloned handle to this index's immutable opened Manifest.
+    pub(crate) fn manifest_arc(&self) -> Arc<IndexManifest> {
+        Arc::clone(&self.manifest)
+    }
+
+    /// Returns a cloned handle to the owning Runtime's Partition Cache.
+    pub(crate) fn partition_cache(&self) -> Arc<crate::search::cache::PartitionCache> {
+        self.runtime.inner.partition_cache()
+    }
+
+    /// Offers best-effort maintenance discoveries to the owning Runtime.
+    pub(crate) fn offer_fixups(
+        &self,
+        maintenance: Vec<(crate::storage::keys::TreeKey, crate::api::PartitionKey)>,
+    ) {
+        if !maintenance.is_empty() {
+            self.runtime.inner.offer_fixups(&self.manifest, maintenance);
+        }
     }
 
     async fn execute_search(
@@ -309,8 +270,8 @@ impl<B: Backend> Index<B> {
         prepared: search::PreparedSearch,
         operation_options: OperationOptions,
     ) -> Result<SearchOutcome> {
-        let manifest = Arc::clone(&self.manifest);
-        let cache = self.runtime.inner.partition_cache();
+        let manifest = self.manifest_arc();
+        let cache = self.partition_cache();
         let (outcome, maintenance) = self
             .run_foreground(
                 Operation::Search,
@@ -322,9 +283,7 @@ impl<B: Backend> Index<B> {
             .await?;
         // The search is the relevant access that rediscovers cold split and
         // merge states; offering them is best-effort and loss-safe.
-        if !maintenance.is_empty() {
-            self.runtime.inner.offer_fixups(&self.manifest, maintenance);
-        }
+        self.offer_fixups(maintenance);
         Ok(outcome)
     }
 

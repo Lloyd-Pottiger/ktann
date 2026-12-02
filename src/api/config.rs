@@ -24,7 +24,6 @@ const DEFAULT_FIXUP_QUEUE_CAPACITY: usize = 1_024;
 const DEFAULT_FOREGROUND_OPERATION_LIMIT: usize = 1_024;
 const MAX_FOREGROUND_OPERATION_LIMIT: usize = 65_536;
 const DEFAULT_ATTEMPTS: u32 = 8;
-const DEFAULT_TREE_KEY_SCAN_RANGES: u32 = 1_024;
 const DEFAULT_WRITE_BEAM_SIZE: u32 = 4;
 const MAX_WRITE_BEAM_SIZE: u32 = 16_384;
 
@@ -111,12 +110,14 @@ impl IndexConfig {
         self
     }
 
-    /// Disables local graphs. Searches on this index must select Exact routing.
+    /// Disables local graphs. Default searches automatically use Exact routing;
+    /// explicit `RoutingMode::PartitionLocalHnsw` requests return `InvalidArgument`.
     ///
     /// ```
-    /// use ktann::api::{IndexConfig, Metric, RoutingMode, SearchOptions};
+    /// use ktann::api::{IndexConfig, Metric, SearchOptions};
     /// let config = IndexConfig::new(3, Metric::L2)?.without_local_graph();
-    /// let search = SearchOptions::default().with_routing_mode(RoutingMode::Exact)?;
+    /// let search = SearchOptions::default();
+    /// # let _ = (config, search);
     /// # Ok::<(), ktann::api::Error>(())
     /// ```
     #[must_use]
@@ -378,7 +379,6 @@ pub struct RuntimeConfig {
     partition_cache_bytes: u64,
     routing_working_bytes: usize,
     default_search_budgets: SearchBudgets,
-    tree_key_scan_ranges: u32,
     write_beam_size: u32,
     stalled_timeout: Option<Duration>,
     retry_initial_backoff: Duration,
@@ -401,7 +401,6 @@ impl Default for RuntimeConfig {
             partition_cache_bytes,
             routing_working_bytes: 256 * 1024 * 1024,
             default_search_budgets: SearchBudgets::default(),
-            tree_key_scan_ranges: DEFAULT_TREE_KEY_SCAN_RANGES,
             write_beam_size: DEFAULT_WRITE_BEAM_SIZE,
             stalled_timeout: None,
             retry_initial_backoff: Duration::from_millis(1),
@@ -489,15 +488,6 @@ impl RuntimeConfig {
         Ok(self)
     }
 
-    /// Sets the bounded Tree Key range plan limit.
-    pub fn with_tree_key_scan_ranges(mut self, ranges: u32) -> Result<Self> {
-        if ranges == 0 {
-            return Err(Error::invalid_argument());
-        }
-        self.tree_key_scan_ranges = ranges;
-        Ok(self)
-    }
-
     /// Sets the per-level beam used when routing inserted and upserted
     /// records. A record is still committed to exactly one leaf; a wider beam
     /// only keeps more candidate paths alive before that final choice.
@@ -529,7 +519,6 @@ impl RuntimeConfig {
             || self.foreground_attempts == 0
             || usize::try_from(self.partition_cache_bytes).is_err()
             || self.routing_working_bytes == 0
-            || self.tree_key_scan_ranges == 0
             || self.write_beam_size == 0
             || self.write_beam_size > MAX_WRITE_BEAM_SIZE
             || self.retry_initial_backoff.is_zero()
@@ -581,12 +570,6 @@ impl RuntimeConfig {
     #[must_use]
     pub const fn default_search_budgets(&self) -> SearchBudgets {
         self.default_search_budgets
-    }
-
-    /// Returns the bounded Tree Key range plan limit.
-    #[must_use]
-    pub const fn tree_key_scan_ranges(&self) -> u32 {
-        self.tree_key_scan_ranges
     }
 
     /// Returns the per-level beam used by foreground insert and upsert

@@ -343,10 +343,11 @@ async fn packed_search_preserves_results_and_budgets_across_cache_modes() {
                     control = Some(outcome);
                 }
             }
-            // The cold search scans the directory and the one leaf body. A
-            // retained body removes exactly that body scan on the rerun;
+            // Zero-Tree-Key startup batches Manifest + TreeManifest + root Header
+            // without a directory scan, so the cold search scans only the one
+            // leaf body. A retained body removes that body scan on the rerun;
             // disabled and oversized caches must read it again.
-            assert!(scans[0] >= 2);
+            assert_eq!(scans[0], 1);
             assert_eq!(scans[1], scans[0] - usize::from(capacity > 1));
             runtime.shutdown().await.expect("shutdown");
         }
@@ -1287,9 +1288,11 @@ async fn active_search_yields_and_cancels_with_ready_only_storage() {
                 );
                 let counts = backend.operation_counts();
                 if if warm {
-                    counts.batch_get > 0
+                    // Zero-Tree-Key startup performs 1 batch_get before rerank;
+                    // `> 1` proves exact reranking has started.
+                    counts.batch_get > 1
                 } else {
-                    counts.scan >= 2
+                    counts.scan >= 1
                 } {
                     if warm {
                         assert!(
@@ -1298,7 +1301,7 @@ async fn active_search_yields_and_cancels_with_ready_only_storage() {
                         );
                     } else {
                         assert_eq!(
-                            counts.batch_get, 0,
+                            counts.batch_get, 1,
                             "observer must run during the cold body scan, before reranking"
                         );
                     }
@@ -1479,4 +1482,272 @@ async fn receiving_split_leaf_merges_drain_sidecars_for_search_and_cache() {
     assert_eq!(final_filtered.hits.len(), 1);
     assert_eq!(final_filtered.hits[0].id().as_ref(), b"a");
     runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unsatisfiable_predicate_performs_zero_kv_reads() {
+    let (backend, runtime, index) = setup().await;
+    insert_all(&index, &fanout_rows()).await;
+
+    let cases = [
+        Predicate::In {
+            field: FieldId(0),
+            values: vec![],
+        },
+        Predicate::IsNull(FieldId(0)),
+        Predicate::And(vec![
+            Predicate::Compare {
+                field: FieldId(0),
+                op: CompareOp::Eq,
+                value: Value::I64(1),
+            },
+            Predicate::Compare {
+                field: FieldId(0),
+                op: CompareOp::Eq,
+                value: Value::I64(2),
+            },
+        ]),
+    ];
+
+    for predicate in cases {
+        backend.reset_operation_counts();
+        let outcome = index
+            .search(search_request(4).with_predicate(predicate))
+            .await
+            .expect("unsatisfiable search succeeds");
+        assert!(outcome.hits.is_empty());
+        assert_eq!(outcome.usage.scanned_tree_keys, 0);
+        assert_eq!(outcome.usage.visited_partitions, 0);
+        assert_eq!(outcome.usage.visited_leaf_entries, 0);
+        assert_eq!(outcome.usage.exact_rerank_candidates, 0);
+        assert_no_budget_exhaustion(&outcome);
+        let counts = backend.operation_counts();
+        assert_eq!(counts.get, 0, "expected zero point gets");
+        assert_eq!(counts.batch_get, 0, "expected zero batch_gets");
+        assert_eq!(counts.scan, 0, "expected zero scans");
+        assert_eq!(counts.batch_scan, 0, "expected zero batch_scans");
+    }
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pure_tree_key_filters_use_point_reads_and_skip_leaf_synopses() {
+    let (backend, runtime, index) = setup().await;
+    let rows = fanout_rows();
+    insert_all(&index, &rows).await;
+
+    // Warm the Partition Cache once so subsequent reads isolate metadata I/O.
+    let _ = index.search(search_request(8)).await.expect("warm cache");
+
+    // Single exact Tree Key uses point `get` for TreeManifest and 0 Synopsis reads.
+    backend.reset_operation_counts();
+    let eq_outcome = index
+        .search(search_request(4).with_predicate(Predicate::Compare {
+            field: FieldId(0),
+            op: CompareOp::Eq,
+            value: Value::I64(1),
+        }))
+        .await
+        .expect("exact tree key search");
+    assert_eq!(
+        hit_parts(&eq_outcome),
+        brute_force(&rows, 0.0, 4, |row| row.2 == 1)
+    );
+    assert_eq!(eq_outcome.usage.scanned_tree_keys, 1);
+    let eq_counts = backend.operation_counts();
+    assert_eq!(eq_counts.scan, 0, "exact Tree Key must not scan directory");
+    // 1 Manifest get + 1 TreeManifest get + 1 root Header get (0 Synopsis gets!).
+    assert_eq!(eq_counts.get, 3);
+    assert_eq!(eq_counts.batch_get, 1, "only exact rerank batch_get");
+
+    // Multi-tenant IN uses `batch_get` for TreeManifests and 0 Synopsis reads.
+    backend.reset_operation_counts();
+    let in_outcome = index
+        .search(search_request(8).with_predicate(Predicate::In {
+            field: FieldId(0),
+            values: vec![Value::I64(1), Value::I64(3)],
+        }))
+        .await
+        .expect("multi-tenant IN search");
+    assert_eq!(
+        hit_parts(&in_outcome),
+        brute_force(&rows, 0.0, 8, |row| row.2 == 1 || row.2 == 3)
+    );
+    assert_eq!(in_outcome.usage.scanned_tree_keys, 2);
+    let in_counts = backend.operation_counts();
+    assert_eq!(in_counts.scan, 0, "IN Tree Keys must not scan directory");
+    // 1 Manifest get + 2 root Header gets (0 Synopsis gets!).
+    assert_eq!(in_counts.get, 3);
+    // 1 TreeManifest batch_get + 1 exact rerank batch_get.
+    assert_eq!(in_counts.batch_get, 2);
+
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_field_tree_key_disjunction_and_negated_or_match_oracle() {
+    let backend = shared_backend(TestConfig::default());
+    let runtime = make_runtime(backend.clone());
+    let cfg = IndexConfig::new(1, Metric::L2)
+        .expect("valid config")
+        .with_fields(vec![
+            FieldSchema::new("tenant", DataType::I64).expect("tenant"),
+            FieldSchema::new("region", DataType::String).expect("region"),
+            FieldSchema::new("score", DataType::I64)
+                .expect("score")
+                .nullable(),
+        ])
+        .expect("fields")
+        .with_tree_key_fields(vec![FieldId(0), FieldId(1)])
+        .expect("tree keys");
+    let index = runtime
+        .create_index("cross-field-tk", cfg)
+        .await
+        .expect("create index");
+
+    let fixtures = [
+        ("t1-us", 1.0_f32, 1_i64, "us", Some(10_i64)),
+        ("t1-eu", 2.0_f32, 1_i64, "eu", Some(20_i64)),
+        ("t2-us", 3.0_f32, 2_i64, "us", Some(30_i64)),
+        ("t2-eu", 4.0_f32, 2_i64, "eu", Some(40_i64)),
+        ("t3-us", 5.0_f32, 3_i64, "us", Some(50_i64)),
+    ];
+    for (id, x, tenant, region, score) in fixtures {
+        let rec = Record::new(
+            Bytes::copy_from_slice(id.as_bytes()),
+            Arc::from([x]),
+            vec![
+                Value::I64(tenant),
+                Value::String(region.to_owned()),
+                score.map(Value::I64).unwrap_or(Value::Null),
+            ],
+        )
+        .expect("valid record");
+        index.insert(rec).await.expect("insert");
+    }
+
+    // Warm the cache.
+    let _ = index.search(search_request(8)).await.expect("warm");
+
+    // Cross-field disjunction: must visit ONLY (1, "us") and (2, "eu").
+    backend.reset_operation_counts();
+    let cross = Predicate::Or(vec![
+        Predicate::And(vec![
+            Predicate::Compare {
+                field: FieldId(0),
+                op: CompareOp::Eq,
+                value: Value::I64(1),
+            },
+            Predicate::Compare {
+                field: FieldId(1),
+                op: CompareOp::Eq,
+                value: Value::String("us".to_owned()),
+            },
+        ]),
+        Predicate::And(vec![
+            Predicate::Compare {
+                field: FieldId(0),
+                op: CompareOp::Eq,
+                value: Value::I64(2),
+            },
+            Predicate::Compare {
+                field: FieldId(1),
+                op: CompareOp::Eq,
+                value: Value::String("eu".to_owned()),
+            },
+        ]),
+    ]);
+    let outcome = index
+        .search(search_request(8).with_predicate(cross))
+        .await
+        .expect("cross-field search");
+    let ids: Vec<&[u8]> = outcome.hits.iter().map(|h| h.id().as_ref()).collect();
+    assert_eq!(ids, vec![b"t1-us".as_slice(), b"t2-eu".as_slice()]);
+    assert_eq!(
+        outcome.usage.scanned_tree_keys, 2,
+        "must not touch cross-product trees (1, eu) or (2, us)"
+    );
+    assert_eq!(
+        backend.operation_counts().scan,
+        0,
+        "exact cross-field pairs use batch_get"
+    );
+
+    // Negated OR on Tree Key field: NOT(tenant = 1 OR tenant = 2) selects tenant 3.
+    let negated_or = Predicate::Not(Box::new(Predicate::Or(vec![
+        Predicate::Compare {
+            field: FieldId(0),
+            op: CompareOp::Eq,
+            value: Value::I64(1),
+        },
+        Predicate::Compare {
+            field: FieldId(0),
+            op: CompareOp::Eq,
+            value: Value::I64(2),
+        },
+    ])));
+    let outcome = index
+        .search(search_request(8).with_predicate(negated_or))
+        .await
+        .expect("negated OR search");
+    let ids: Vec<&[u8]> = outcome.hits.iter().map(|h| h.id().as_ref()).collect();
+    assert_eq!(ids, vec![b"t3-us".as_slice()]);
+    assert_eq!(outcome.usage.scanned_tree_keys, 1);
+
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn zero_tree_key_startup_batches_reads_and_fails_closed_when_dropped() {
+    let backend = shared_backend(TestConfig::default());
+    let runtime = make_runtime(backend.clone());
+    let cfg = IndexConfig::new(2, Metric::L2)
+        .expect("valid config")
+        .without_local_graph();
+    let index = runtime
+        .create_index("zero-tk-startup", cfg)
+        .await
+        .expect("create");
+    for (id, v) in [("a", [1.0_f32, 0.0]), ("b", [0.0, 2.0])] {
+        index
+            .insert(
+                Record::new(Bytes::copy_from_slice(id.as_bytes()), Arc::from(v), vec![]).unwrap(),
+            )
+            .await
+            .expect("insert");
+    }
+
+    // Graphless index works seamlessly with SearchOptions::default() (auto Exact).
+    let warm = index
+        .search(SearchRequest::new(Arc::from([1.0_f32, 0.0]), 2).unwrap())
+        .await
+        .expect("default options on graphless index");
+    assert_eq!(warm.hits.len(), 2);
+
+    // Warm rerun uses 1 startup batch_get (Manifest + TreeManifest + Root Header)
+    // + 1 exact rerank batch_get, with 0 point gets and 0 scans.
+    backend.reset_operation_counts();
+    let rerun = index
+        .search(SearchRequest::new(Arc::from([1.0_f32, 0.0]), 2).unwrap())
+        .await
+        .expect("warm rerun");
+    assert_eq!(rerun.hits.len(), 2);
+    let counts = backend.operation_counts();
+    assert_eq!(counts.get, 0, "startup must not issue individual gets");
+    assert_eq!(counts.scan, 0, "warm zero-Tree-Key search issues 0 scans");
+    assert_eq!(
+        counts.batch_get, 2,
+        "1 startup batch_get + 1 rerank batch_get"
+    );
+
+    // Dropping the index must still fail closed with IndexNotFound on the
+    // batched startup path (Manifest validated first).
+    runtime.drop_index("zero-tk-startup").await.expect("drop");
+    let err = index
+        .search(SearchRequest::new(Arc::from([1.0_f32, 0.0]), 2).unwrap())
+        .await
+        .expect_err("dropped index must fail");
+    assert_eq!(err.kind(), ErrorKind::IndexNotFound);
+
+    runtime.shutdown().await.expect("shutdown");
 }

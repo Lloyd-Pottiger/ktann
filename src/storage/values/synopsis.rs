@@ -479,6 +479,17 @@ fn bloom_bit(value: &Value, data_type: DataType, parameters: BloomParameters) ->
     usize::try_from(bit).expect("Bloom bit index fits usize")
 }
 
+/// Computes the precomputed `(byte_index, bit_mask)` v1 Bloom probe for one
+/// validated non-NULL value.
+pub(crate) fn bloom_probe(
+    value: &Value,
+    data_type: DataType,
+    parameters: BloomParameters,
+) -> (usize, u8) {
+    let bit = bloom_bit(value, data_type, parameters);
+    (bit / 8, 1_u8 << (bit % 8))
+}
+
 /// Checks null presence, typed bounds, and Bloom shape against the configured synopsis policy.
 fn validate_field_synopsis(
     synopsis: &FieldSynopsis,

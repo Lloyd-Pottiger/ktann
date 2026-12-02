@@ -227,7 +227,26 @@ impl MetricKernel {
         reduce_f64_8(sums).sqrt()
     }
 
+    /// Constructs an [`ExactQuery`] from a caller vector whose finiteness,
+    /// dimension, and Cosine norm were already validated during search
+    /// preparation.
+    pub(crate) fn exact_query_from_validated<'a>(
+        self,
+        query: &'a [f32],
+        norm: f64,
+    ) -> ExactQuery<'a> {
+        debug_assert_eq!(query.len(), self.dimension);
+        debug_assert!(query.iter().all(|component| component.is_finite()));
+        debug_assert!(self.metric != Metric::Cosine || (norm.is_finite() && norm > 0.0));
+        ExactQuery {
+            components: query,
+            metric: self.metric,
+            norm,
+        }
+    }
+
     /// Validates one caller query and prepares its invariant exact-score data.
+    #[cfg(test)]
     pub(crate) fn prepare_exact_query<'a>(self, query: &'a [f32]) -> Result<ExactQuery<'a>> {
         validate_vector(query, self.dimension, VectorSource::Caller)?;
         let norm = if self.metric == Metric::Cosine {
@@ -386,6 +405,43 @@ impl VectorKernel {
         let mut processed = vec![0.0_f32; self.dimension()];
         self.preprocess_into(vector, &mut processed)?;
         Ok(processed.into_boxed_slice())
+    }
+
+    /// Metric-preprocesses and rotates a caller query whose finiteness and
+    /// exact dimension were already validated, returning both the rotated
+    /// routing vector and the Cosine `f64` norm reused by exact reranking.
+    ///
+    /// Query vectors are never persisted, so Cosine computes the deterministic
+    /// eight-chain `f64` norm once and shares it between routing normalization
+    /// and exact reranking without a second pass or redundant finiteness scan.
+    pub(crate) fn preprocess_validated_query(&self, vector: &[f32]) -> Result<(Box<[f32]>, f64)> {
+        let dimension = self.dimension();
+        debug_assert_eq!(vector.len(), dimension);
+        debug_assert!(vector.iter().all(|component| component.is_finite()));
+        let mut out = vec![0.0_f32; dimension];
+        let norm = match self.metric() {
+            Metric::Cosine => {
+                let norm = self.metric.norm_validated(vector);
+                if !norm.is_finite() || norm == 0.0 {
+                    return Err(vector_error(VectorSource::Caller));
+                }
+                for (dst, &component) in out.iter_mut().zip(vector) {
+                    let normalized = (f64::from(component) / norm) as f32;
+                    if !normalized.is_finite() {
+                        return Err(vector_error(VectorSource::Caller));
+                    }
+                    *dst = normalized;
+                }
+                norm
+            }
+            Metric::L2 | Metric::InnerProduct => {
+                out.copy_from_slice(vector);
+                0.0
+            }
+        };
+        self.rotation
+            .apply_in_place(&mut out, VectorSource::Caller)?;
+        Ok((out.into_boxed_slice(), norm))
     }
 
     /// Computes the deterministic routing distance from a preprocessed routing

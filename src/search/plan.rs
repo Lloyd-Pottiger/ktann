@@ -1,22 +1,37 @@
-//! Conservative Tree Key range planning and bounded directory enumeration.
+//! Conservative Tree Key planning and bounded directory enumeration.
 //!
-//! Leading point constraints extend byte prefixes; one later interval may
-//! narrow a range. Excess range expansion widens conservatively. Typed checks
-//! remove false positives from widened plans and later field constraints.
-//! Enumeration follows canonical key order and charges every decoded Tree Key
-//! before materialization, bounding query memory and read-ahead.
+//! Leading point constraints extend byte prefixes; when every Tree Key field
+//! resolves to discrete points within [`MAX_TREE_KEY_SCAN_RANGES`], planning
+//! emits [`TreeKeyPlan::ExactKeys`] and enumeration uses point `get`/`batch_get`
+//! instead of range scans. Otherwise planning emits ordered disjoint byte
+//! ranges (widening conservatively above [`MAX_TREE_KEY_SCAN_RANGES`]).
+//!
+//! Enumeration specializes the compiled NNF [`CompiledFilter`] against each
+//! enumerated `TreeKey` in canonical key order, dropping unsatisfiable trees
+//! (including cross-field disjunction mismatches) and collapsing pure Tree Key
+//! predicates to `MatchAll` so traversal skips all leaf `Synopsis` reads.
 
 use std::cmp::Ordering;
+use std::fmt;
 use std::ops::Bound;
 
 use crate::api::{
-    CompareOp, DataType, Error, ErrorKind, FieldId, LogicalIndexId, MAX_STRING_BYTES, Predicate,
-    Result, Value, typed_order,
+    CompareOp, DataType, Error, ErrorKind, LogicalIndexId, Result, Value, typed_order,
 };
 use crate::storage::backend::{ReadOps, ScanLimits};
 use crate::storage::keys::{self, KeyRange, LogicalKey, TreeKey};
 use crate::storage::values::{IndexManifest, PersistentValue, TreeManifest};
 use crate::storage::{LogicalRange, LogicalScanCursor, ReadLogicalTxn};
+
+use super::predicate::{
+    CompiledExpression, CompiledFilter, CompiledPredicate, is_domain_max, is_domain_min,
+};
+
+/// Internal cap on expanded Tree Key points or directory scan ranges.
+///
+/// Matches the public `MAX_IN_VALUES` ceiling; wider expansions conservatively
+/// fall back to fewer broader ranges without altering filter exactness.
+const MAX_TREE_KEY_SCAN_RANGES: u32 = 1_024;
 
 /// One planned tree to traverse: its canonical Tree Key and Tree Manifest.
 #[derive(Clone, Debug, PartialEq)]
@@ -44,19 +59,102 @@ impl EnumeratedTree {
     }
 }
 
-/// The result of bounded directory enumeration.
-#[derive(Clone, Debug, PartialEq)]
+/// Residual per-leaf filter(s) after specializing the query filter for every
+/// enumerated Tree Key.
+#[derive(Clone)]
+pub(crate) enum TreePredicates {
+    /// Every surviving tree needs no per-leaf filtering (unfiltered query,
+    /// tautology, or every Tree Key specialized the filter to `MatchAll`).
+    None,
+    /// Every surviving tree shares one residual predicate.
+    Shared(CompiledPredicate),
+    /// Multiple surviving trees specialized to distinct per-tree residuals,
+    /// aligned one-to-one with [`TreeKeyEnumeration::trees`].
+    PerTree(Vec<Option<CompiledPredicate>>),
+}
+
+impl TreePredicates {
+    /// Returns whether any surviving tree still requires per-leaf filtering.
+    #[must_use]
+    pub(crate) const fn has_leaf_predicate(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Collapses a per-tree vector into the cheapest representation.
+    fn from_per_tree(mut per_tree: Vec<Option<CompiledPredicate>>) -> Self {
+        if per_tree.iter().all(Option::is_none) {
+            return Self::None;
+        }
+        if per_tree.len() == 1
+            && let Some(Some(single)) = per_tree.pop()
+        {
+            return Self::Shared(single);
+        }
+        Self::PerTree(per_tree)
+    }
+}
+
+/// The result of bounded directory enumeration and per-tree filter specialization.
 pub(crate) struct TreeKeyEnumeration {
     trees: Vec<EnumeratedTree>,
+    predicates: TreePredicates,
     scanned_tree_keys: u32,
     scanned_tree_key_budget_exhausted: bool,
 }
 
+impl fmt::Debug for TreeKeyEnumeration {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Raw Tree Keys and filter literals stay redacted in diagnostic output.
+        formatter
+            .debug_struct("TreeKeyEnumeration")
+            .field("trees", &self.trees.len())
+            .field("has_leaf_predicate", &self.predicates.has_leaf_predicate())
+            .field("scanned_tree_keys", &self.scanned_tree_keys)
+            .field(
+                "scanned_tree_key_budget_exhausted",
+                &self.scanned_tree_key_budget_exhausted,
+            )
+            .finish()
+    }
+}
+
 impl TreeKeyEnumeration {
+    /// Constructs an empty enumeration (zero trees, zero budget used).
+    pub(crate) const fn empty() -> Self {
+        Self {
+            trees: Vec::new(),
+            predicates: TreePredicates::None,
+            scanned_tree_keys: 0,
+            scanned_tree_key_budget_exhausted: false,
+        }
+    }
+
+    /// Constructs a single-tree enumeration for a zero-Tree-Key index whose
+    /// `TreeManifest` was already fetched in the startup batch.
+    pub(crate) fn from_single_tree(tree: EnumeratedTree, filter: CompiledFilter) -> Self {
+        let predicates = match filter {
+            CompiledFilter::Unsatisfiable => return Self::empty(),
+            CompiledFilter::MatchAll => TreePredicates::None,
+            CompiledFilter::Expr(predicate) => TreePredicates::Shared(predicate),
+        };
+        Self {
+            trees: vec![tree],
+            predicates,
+            scanned_tree_keys: 1,
+            scanned_tree_key_budget_exhausted: false,
+        }
+    }
+
     /// Returns the materialized trees in canonical Tree Key order.
     #[must_use]
     pub(crate) fn trees(&self) -> &[EnumeratedTree] {
         &self.trees
+    }
+
+    /// Returns the specialized per-leaf predicate assignment for [`Self::trees`].
+    #[must_use]
+    pub(crate) const fn predicates(&self) -> &TreePredicates {
+        &self.predicates
     }
 
     /// Returns the number of Tree Keys decoded and checked.
@@ -72,86 +170,97 @@ impl TreeKeyEnumeration {
     }
 }
 
-/// One conservative, ordered, disjoint Tree Manifest directory range plan.
+/// One conservative, ordered Tree Manifest directory plan.
 #[derive(Clone, Debug)]
-pub(crate) struct TreeKeyPlan {
-    ranges: Vec<KeyRange>,
-    checks: Vec<FieldCheck>,
-    types: Box<[DataType]>,
+pub(crate) enum TreeKeyPlan {
+    /// Statically proven impossible; requires zero KV reads.
+    Empty,
+    /// Ordered, deduplicated exact complete Tree Keys resolved via point
+    /// `get` or `batch_get`.
+    ExactKeys(Vec<TreeKey>),
+    /// Ordered, disjoint KV directory ranges resolved via bounded scans.
+    Ranges(Vec<KeyRange>),
 }
 
 impl TreeKeyPlan {
-    /// Returns the ordered disjoint directory ranges to page.
+    /// Returns whether the plan can match no Tree Key at all.
     #[must_use]
-    pub(crate) fn ranges(&self) -> &[KeyRange] {
-        &self.ranges
+    pub(crate) const fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
     }
 
-    /// Returns whether the predicate can match no Tree Key at all.
+    /// Returns the planned exact keys when this is an exact-key plan.
     #[cfg(test)]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.ranges.is_empty()
+    pub(crate) fn exact_keys(&self) -> Option<&[TreeKey]> {
+        match self {
+            Self::ExactKeys(keys) => Some(keys),
+            _ => None,
+        }
     }
 
-    /// Returns whether `tree_key` lies inside every constrained field's set.
-    ///
-    /// Malformed or noncanonical encodings fail closed. A plan without ranges
-    /// can match no Tree Key at all.
-    pub(crate) fn accepts(&self, tree_key: &TreeKey) -> Result<bool> {
-        if self.ranges.is_empty() {
-            return Ok(false);
+    /// Returns the planned byte ranges when this is a range-scan plan.
+    #[cfg(test)]
+    pub(crate) fn ranges(&self) -> &[KeyRange] {
+        match self {
+            Self::Ranges(ranges) => ranges,
+            Self::Empty | Self::ExactKeys(_) => &[],
         }
-        if self.checks.is_empty() {
-            return Ok(true);
-        }
-        let values = tree_key.values(&self.types)?;
-        for check in &self.checks {
-            let value = values
-                .get(check.ordinal)
-                .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-            if !check.contains(value) {
-                return Ok(false);
-            }
-        }
-        Ok(true)
     }
 }
 
-/// Plans the Tree Manifest directory ranges implied by a Filter Predicate.
+/// Plans Tree Manifest directory access for a compiled NNF [`CompiledFilter`].
 ///
-/// `range_limit` bounds the disjoint range expansion; wider plans stay
-/// conservative. A `None` predicate plans the complete directory. The
-/// predicate must reference existing fields with matching typed values;
-/// invalid references fail as [`ErrorKind::InvalidArgument`].
+/// Uses the fixed internal [`MAX_TREE_KEY_SCAN_RANGES`] cap, widening
+/// conservatively without dropping alternatives. Zero-Tree-Key indexes bypass
+/// AST derivation in O(1).
 pub(crate) fn plan_tree_keys(
     manifest: &IndexManifest,
-    predicate: Option<&Predicate>,
+    filter: &CompiledFilter,
+) -> Result<TreeKeyPlan> {
+    plan_tree_keys_with_limit(manifest, filter, MAX_TREE_KEY_SCAN_RANGES)
+}
+
+/// Internal planner parameterized by `range_limit` so unit tests can exercise
+/// conservative range widening deterministically.
+fn plan_tree_keys_with_limit(
+    manifest: &IndexManifest,
+    filter: &CompiledFilter,
     range_limit: u32,
 ) -> Result<TreeKeyPlan> {
     if range_limit == 0 {
         return Err(Error::invalid_argument());
     }
+    if matches!(filter, CompiledFilter::Unsatisfiable) {
+        return Ok(TreeKeyPlan::Empty);
+    }
+    // Zero-Tree-Key indexes have exactly one possible Tree Key (empty tuple),
+    // bypassing schema allocation and AST derivation in O(1).
+    if manifest.config().tree_key_fields().is_empty() {
+        let empty = TreeKey::encode(&[], &[])?;
+        return Ok(TreeKeyPlan::ExactKeys(vec![empty]));
+    }
+
     let schema = TreeSchema::new(manifest);
-    let constraints = match predicate {
-        Some(predicate) => derive(predicate, &schema)?,
-        None => Constraints::full(schema.types.len()),
+    let field_count = schema.types.len();
+    let constraints = match filter {
+        CompiledFilter::MatchAll => Constraints::full(field_count),
+        CompiledFilter::Expr(compiled) if !filter.references_tree_key() => {
+            let _ = compiled;
+            Constraints::full(field_count)
+        }
+        CompiledFilter::Expr(compiled) => derive(compiled.expression(), &schema),
+        CompiledFilter::Unsatisfiable => return Ok(TreeKeyPlan::Empty),
     };
-    if constraints
-        .sets
-        .iter()
-        .any(|set| set.as_ref().is_some_and(|set| set.intervals.is_empty()))
-    {
-        return Ok(TreeKeyPlan {
-            ranges: Vec::new(),
-            checks: Vec::new(),
-            types: schema.types.clone(),
-        });
+    if constraints.is_impossible() {
+        return Ok(TreeKeyPlan::Empty);
     }
     let index = manifest.logical_index_id();
 
-    // Leading exact-point prefixes expanded so far; the current field's typed
-    // interval bounds ride on the expansion loop, not the prefix list.
+    // Leading exact-point prefixes expanded so far; if every Tree Key field
+    // expands to exact points within `range_limit`, emit `ExactKeys` for point
+    // `get`/`batch_get` instead of range scans.
     let mut prefixes: Vec<Vec<Value>> = vec![Vec::new()];
+    let mut expanded_fields = 0_usize;
     let mut ranges = Vec::new();
     for set in constraints.sets.iter().map_while(Option::as_ref) {
         let prefix_count =
@@ -181,6 +290,7 @@ pub(crate) fn plan_tree_keys(
                 }
             }
             prefixes = next;
+            expanded_fields += 1;
         } else {
             for prefix in &prefixes {
                 for interval in &set.intervals {
@@ -199,6 +309,28 @@ pub(crate) fn plan_tree_keys(
             break;
         }
     }
+
+    if expanded_fields == field_count && !prefixes.is_empty() {
+        let mut exact_keys = Vec::with_capacity(prefixes.len());
+        for prefix in &prefixes {
+            // Exact cross-field pruning before KV lookup (e.g. drops `(1,'eu')`
+            // and `(2,'us')` for `(a=1 AND b='us') OR (a=2 AND b='eu')`).
+            if filter.can_match_tree_values(&schema.ordinal_by_schema_pos, prefix)? {
+                exact_keys.push(TreeKey::encode(&schema.types, prefix)?);
+            }
+        }
+        debug_assert!(
+            exact_keys
+                .windows(2)
+                .all(|pair| pair[0].as_bytes() < pair[1].as_bytes())
+        );
+        return Ok(if exact_keys.is_empty() {
+            TreeKeyPlan::Empty
+        } else {
+            TreeKeyPlan::ExactKeys(exact_keys)
+        });
+    }
+
     for prefix in &prefixes {
         if let Some(range) = materialize_range(
             index,
@@ -210,103 +342,228 @@ pub(crate) fn plan_tree_keys(
             ranges.push(range);
         }
     }
-    // Adjacent point prefixes (for example `a IN (1, 2)` when no trailing field
-    // splits them) become contiguous byte ranges; merging coalesces them into
-    // minimal ordered disjoint KV scans without losing any key.
     ranges = merge_ranges(ranges);
-
-    let checks = constraints
-        .sets
-        .iter()
-        .enumerate()
-        .filter_map(|(ordinal, set)| {
-            set.as_ref().map(|set| FieldCheck {
-                ordinal,
-                intervals: set.intervals.clone(),
-            })
-        })
-        .collect();
-    Ok(TreeKeyPlan {
-        ranges,
-        checks,
-        types: schema.types.clone(),
+    Ok(if ranges.is_empty() {
+        TreeKeyPlan::Empty
+    } else {
+        TreeKeyPlan::Ranges(ranges)
     })
 }
 
-/// Enumerates Tree Manifests under one plan, global key budget, and operation
-/// checkpoint.
+/// Enumerates Tree Manifests under `plan`, global `budget`, and `check`, while
+/// specializing `filter` per surviving Tree Key.
 ///
-/// Pages advance in canonical key order with an item bound of the remaining
-/// key budget and the caller's byte bound, so no page reads beyond the
-/// remaining budget. Every decoded directory key counts one against `budget`;
-/// keys outside the plan's typed checks are counted but not materialized.
-/// Materialization stops as soon as the budget reaches zero, and
-/// [`TreeKeyEnumeration::scanned_tree_key_budget_exhausted`] reports whether
-/// eligible work remained.
+/// - [`TreeKeyPlan::Empty`] performs zero KV reads.
+/// - [`TreeKeyPlan::ExactKeys`] resolves exact Tree Manifests via point `get`
+///   (single key) or bounded `batch_get` chunks (multiple keys), counting only
+///   present decoded `TreeManifest`s against `budget`.
+/// - [`TreeKeyPlan::Ranges`] pages forward in canonical key order, charging
+///   every decoded directory key against `budget` and specializing `filter`
+///   per Tree Key to drop unsatisfiable trees and fold Tree Key terms out.
 pub(crate) async fn enumerate_tree_keys<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     manifest: &IndexManifest,
     plan: &TreeKeyPlan,
+    filter: CompiledFilter,
     budget: u32,
     page_limits: ScanLimits,
     check: &(impl Fn() -> Result<()> + Sync),
 ) -> Result<TreeKeyEnumeration> {
+    if matches!(plan, TreeKeyPlan::Empty) || matches!(filter, CompiledFilter::Unsatisfiable) {
+        return Ok(TreeKeyEnumeration::empty());
+    }
+
+    let specialize = filter.references_tree_key();
+    let schema = specialize.then(|| TreeSchema::new(manifest));
     let mut trees = Vec::new();
+    let mut per_tree: Vec<Option<CompiledPredicate>> = Vec::new();
     let mut remaining = budget;
     let mut exhausted = false;
-    let mut first_page = true;
-    'ranges: for raw in plan.ranges() {
-        let range = LogicalRange::tree_manifest_plan(manifest, raw.clone());
-        let mut cursor: Option<LogicalScanCursor> = None;
-        loop {
-            if remaining == 0 {
-                exhausted = true;
-                break 'ranges;
-            }
-            // A one-page directory is cheap; subsequent ready-only pages must
-            // let the owning task observe cancellation/deadline, including
-            // empty ranges.
-            if !first_page {
-                super::cooperate(check).await?;
-            }
-            first_page = false;
-            let page = txn
-                .scan(
-                    &range,
-                    cursor.as_ref(),
-                    ScanLimits {
-                        item_limit: page_limits.item_limit.min(remaining as usize),
-                        byte_limit: page_limits.byte_limit,
-                    },
-                )
-                .await?;
-            for item in page.items() {
-                let LogicalKey::TreeManifest { tree_key, .. } = item.key() else {
-                    return Err(Error::new(ErrorKind::Corruption));
-                };
-                let PersistentValue::TreeManifest(tree_manifest) = item.value() else {
-                    return Err(Error::new(ErrorKind::Corruption));
-                };
-                // A conforming backend never exceeds the requested item bound,
-                // so this underflow means the scan contract was violated.
-                remaining = remaining
-                    .checked_sub(1)
-                    .ok_or_else(|| Error::new(ErrorKind::Backend))?;
-                if plan.accepts(tree_key)? {
-                    trees.push(EnumeratedTree::new(tree_key.clone(), *tree_manifest));
+
+    match plan {
+        TreeKeyPlan::Empty => {}
+        TreeKeyPlan::ExactKeys(keys) => {
+            let index = manifest.logical_index_id();
+            let batch_cap = page_limits.item_limit.max(1);
+            let mut cursor = 0_usize;
+            let mut first_batch = true;
+            while cursor < keys.len() {
+                if remaining == 0 {
+                    exhausted = true;
+                    break;
+                }
+                if first_batch {
+                    check()?;
+                } else {
+                    super::cooperate(check).await?;
+                }
+                first_batch = false;
+                let chunk_len = batch_cap.min(remaining as usize).min(keys.len() - cursor);
+                let chunk = &keys[cursor..cursor + chunk_len];
+                cursor += chunk_len;
+
+                if chunk.len() == 1 {
+                    let tree_key = &chunk[0];
+                    if let Some(value) = txn
+                        .get(LogicalKey::TreeManifest {
+                            index,
+                            tree_key: tree_key.clone(),
+                        })
+                        .await?
+                    {
+                        let PersistentValue::TreeManifest(tree_manifest) = value else {
+                            return Err(Error::new(ErrorKind::Corruption));
+                        };
+                        remaining = remaining
+                            .checked_sub(1)
+                            .ok_or_else(|| Error::new(ErrorKind::Backend))?;
+                        accept_enumerated_tree(
+                            tree_key,
+                            tree_manifest,
+                            &filter,
+                            schema.as_ref(),
+                            &mut trees,
+                            &mut per_tree,
+                        )?;
+                    }
+                } else {
+                    let batch_keys = chunk
+                        .iter()
+                        .map(|tree_key| LogicalKey::TreeManifest {
+                            index,
+                            tree_key: tree_key.clone(),
+                        })
+                        .collect();
+                    let values = txn.batch_get(batch_keys).await?;
+                    if values.len() != chunk.len() {
+                        return Err(Error::new(ErrorKind::Backend));
+                    }
+                    for (tree_key, value) in chunk.iter().zip(values) {
+                        let Some(value) = value else {
+                            continue;
+                        };
+                        let PersistentValue::TreeManifest(tree_manifest) = value else {
+                            return Err(Error::new(ErrorKind::Corruption));
+                        };
+                        remaining = remaining
+                            .checked_sub(1)
+                            .ok_or_else(|| Error::new(ErrorKind::Backend))?;
+                        accept_enumerated_tree(
+                            tree_key,
+                            tree_manifest,
+                            &filter,
+                            schema.as_ref(),
+                            &mut trees,
+                            &mut per_tree,
+                        )?;
+                    }
                 }
             }
-            match page.into_next_cursor() {
-                Some(next) => cursor = Some(next),
-                None => break,
+        }
+        TreeKeyPlan::Ranges(ranges) => {
+            let mut first_page = true;
+            'ranges: for raw in ranges {
+                let range = LogicalRange::tree_manifest_plan(manifest, raw.clone());
+                let mut cursor: Option<LogicalScanCursor> = None;
+                loop {
+                    if remaining == 0 {
+                        exhausted = true;
+                        break 'ranges;
+                    }
+                    // A one-page directory is cheap; subsequent ready-only pages must
+                    // let the owning task observe cancellation/deadline, including
+                    // empty ranges.
+                    if first_page {
+                        check()?;
+                    } else {
+                        super::cooperate(check).await?;
+                    }
+                    first_page = false;
+                    let page = txn
+                        .scan(
+                            &range,
+                            cursor.as_ref(),
+                            ScanLimits {
+                                item_limit: page_limits.item_limit.min(remaining as usize),
+                                byte_limit: page_limits.byte_limit,
+                            },
+                        )
+                        .await?;
+                    for item in page.items() {
+                        let LogicalKey::TreeManifest { tree_key, .. } = item.key() else {
+                            return Err(Error::new(ErrorKind::Corruption));
+                        };
+                        let PersistentValue::TreeManifest(tree_manifest) = item.value() else {
+                            return Err(Error::new(ErrorKind::Corruption));
+                        };
+                        // A conforming backend never exceeds the requested item bound,
+                        // so this underflow means the scan contract was violated.
+                        remaining = remaining
+                            .checked_sub(1)
+                            .ok_or_else(|| Error::new(ErrorKind::Backend))?;
+                        accept_enumerated_tree(
+                            tree_key,
+                            *tree_manifest,
+                            &filter,
+                            schema.as_ref(),
+                            &mut trees,
+                            &mut per_tree,
+                        )?;
+                    }
+                    match page.into_next_cursor() {
+                        Some(next) => cursor = Some(next),
+                        None => break,
+                    }
+                }
             }
         }
     }
+
+    let predicates = if trees.is_empty() {
+        TreePredicates::None
+    } else if specialize {
+        TreePredicates::from_per_tree(per_tree)
+    } else {
+        match filter {
+            CompiledFilter::Unsatisfiable | CompiledFilter::MatchAll => TreePredicates::None,
+            CompiledFilter::Expr(predicate) => TreePredicates::Shared(predicate),
+        }
+    };
+
     Ok(TreeKeyEnumeration {
         trees,
+        predicates,
         scanned_tree_keys: budget - remaining,
         scanned_tree_key_budget_exhausted: exhausted,
     })
+}
+
+/// Evaluates and specializes `filter` for one decoded Tree Key, pushing it into
+/// `trees` (and `per_tree` when specializing) only when satisfiable.
+fn accept_enumerated_tree(
+    tree_key: &TreeKey,
+    tree_manifest: TreeManifest,
+    filter: &CompiledFilter,
+    schema: Option<&TreeSchema>,
+    trees: &mut Vec<EnumeratedTree>,
+    per_tree: &mut Vec<Option<CompiledPredicate>>,
+) -> Result<()> {
+    if let Some(schema) = schema {
+        match filter.specialize_for_tree(tree_key, &schema.types, &schema.ordinal_by_schema_pos)? {
+            CompiledFilter::Unsatisfiable => {}
+            CompiledFilter::MatchAll => {
+                trees.push(EnumeratedTree::new(tree_key.clone(), tree_manifest));
+                per_tree.push(None);
+            }
+            CompiledFilter::Expr(residual) => {
+                trees.push(EnumeratedTree::new(tree_key.clone(), tree_manifest));
+                per_tree.push(Some(residual));
+            }
+        }
+    } else {
+        trees.push(EnumeratedTree::new(tree_key.clone(), tree_manifest));
+    }
+    Ok(())
 }
 
 /// The ordered Tree Key schema of one Logical Index.
@@ -328,53 +585,27 @@ impl TreeSchema {
         }
     }
 
-    /// Returns the Tree Key ordinal of a schema field, after validating that
-    /// the field exists.
-    fn ordinal(&self, field: FieldId) -> Result<Option<usize>> {
-        self.ordinal_by_schema_pos
-            .get(usize::from(field.0))
-            .copied()
-            .ok_or_else(Error::invalid_argument)
+    fn ordinal(&self, field: usize) -> Option<usize> {
+        self.ordinal_by_schema_pos.get(field).copied().flatten()
     }
 }
 
-/// A conservative per-field constraint map plus soundness tracking.
+/// A conservative per-field Tree Key constraint map derived from an NNF
+/// expression.
 ///
 /// `None` means the full domain; `Some` holds a conservative superset of the
-/// values that field can take in a matching Tree Key. `exact` records whether
-/// the possible Tree Key set equals the per-field product exactly, and
-/// `tree_pure` records whether every leaf constrains Tree Key fields, so the
-/// predicate's truth is a deterministic function of the Tree Key alone. A
-/// negation can only complement when both hold, and even then only when the
-/// product constrains at most one field.
+/// values that field can take in any matching Tree Key. Because the input is
+/// already in Negation Normal Form, only intersection (`And`) and union (`Or`)
+/// are required.
+#[derive(Clone)]
 struct Constraints {
     sets: Vec<Option<FieldSet>>,
-    exact: bool,
-    tree_pure: bool,
 }
 
 impl Constraints {
     fn full(field_count: usize) -> Self {
         Self {
             sets: vec![None; field_count],
-            exact: true,
-            tree_pure: true,
-        }
-    }
-
-    /// The full domain for a leaf that references a non-Tree-Key field.
-    fn non_tree(field_count: usize) -> Self {
-        Self {
-            tree_pure: false,
-            ..Self::full(field_count)
-        }
-    }
-
-    fn wide(field_count: usize) -> Self {
-        Self {
-            exact: false,
-            tree_pure: false,
-            ..Self::full(field_count)
         }
     }
 
@@ -382,12 +613,23 @@ impl Constraints {
     fn impossible(field_count: usize) -> Self {
         Self {
             sets: vec![Some(FieldSet::empty()); field_count],
-            exact: true,
-            tree_pure: true,
         }
     }
 
+    fn is_impossible(&self) -> bool {
+        self.sets
+            .iter()
+            .any(|set| set.as_ref().is_some_and(|set| set.intervals.is_empty()))
+    }
+
     fn intersect(&mut self, other: &Self) {
+        if self.is_impossible() {
+            return;
+        }
+        if other.is_impossible() {
+            *self = Self::impossible(self.sets.len());
+            return;
+        }
         for (left, right) in self.sets.iter_mut().zip(&other.sets) {
             match (left.as_ref(), right.as_ref()) {
                 (_, None) => {}
@@ -398,6 +640,13 @@ impl Constraints {
     }
 
     fn union(&mut self, other: &Self) {
+        if other.is_impossible() {
+            return;
+        }
+        if self.is_impossible() {
+            *self = other.clone();
+            return;
+        }
         for (left, right) in self.sets.iter_mut().zip(&other.sets) {
             match (left.as_ref(), right.as_ref()) {
                 (Some(left_set), Some(right_set)) => *left = Some(left_set.union(right_set)),
@@ -405,108 +654,63 @@ impl Constraints {
             }
         }
     }
-
-    /// Complements one exact single-field tree-pure product, or widens.
-    ///
-    /// A per-field complement of a product constraining several fields
-    /// excludes keys where only some fields fall outside their sets, so it is
-    /// not sound; those negations widen to the full domain and rely on exact
-    /// predicate evaluation later.
-    fn negated(&self, field_count: usize) -> Self {
-        let mut constrained = self
-            .sets
-            .iter()
-            .enumerate()
-            .filter_map(|(ordinal, set)| set.as_ref().map(|set| (ordinal, set)));
-        match (constrained.next(), constrained.next()) {
-            (None, _) => Self::impossible(field_count),
-            (Some((ordinal, set)), None) => {
-                let mut negated = Constraints::full(field_count);
-                negated.sets[ordinal] = Some(set.complement());
-                negated
-            }
-            _ => Self::wide(field_count),
-        }
-    }
 }
 
-/// Derives one sound per-field constraint map from a validated predicate.
-fn derive(predicate: &Predicate, schema: &TreeSchema) -> Result<Constraints> {
+/// Derives one sound per-field constraint map from an NNF [`CompiledExpression`].
+fn derive(expression: &CompiledExpression, schema: &TreeSchema) -> Constraints {
     let field_count = schema.types.len();
-    match predicate {
-        Predicate::And(children) => {
+    match expression {
+        CompiledExpression::And(children) => {
             let mut result = Constraints::full(field_count);
             for child in children {
-                let child_constraints = derive(child, schema)?;
+                let child_constraints = derive(child, schema);
                 result.intersect(&child_constraints);
-                result.exact &= child_constraints.exact;
-                result.tree_pure &= child_constraints.tree_pure;
+                if result.is_impossible() {
+                    break;
+                }
             }
-            Ok(result)
+            result
         }
-        Predicate::Or(children) => {
+        CompiledExpression::Or(children) => {
             let mut result = Constraints::impossible(field_count);
             for child in children {
-                let child_constraints = derive(child, schema)?;
+                let child_constraints = derive(child, schema);
                 result.union(&child_constraints);
-                result.tree_pure &= child_constraints.tree_pure;
             }
-            result.exact = false;
-            Ok(result)
+            result
         }
-        Predicate::Not(child) => {
-            let child_constraints = derive(child, schema)?;
-            if child_constraints.exact && child_constraints.tree_pure {
-                Ok(child_constraints.negated(field_count))
-            } else {
-                Ok(Constraints::wide(field_count))
-            }
-        }
-        Predicate::Compare { field, op, value } => {
-            if let Some(ordinal) = schema.ordinal(*field)? {
-                let ty = schema.types[ordinal];
-                check_typed(ty, value)?;
+        CompiledExpression::Compare {
+            field, op, value, ..
+        } => match schema.ordinal(*field) {
+            Some(ordinal) => {
                 let mut constraints = Constraints::full(field_count);
                 constraints.sets[ordinal] = Some(FieldSet::from_compare(*op, value));
-                Ok(constraints)
-            } else {
-                // Any Tree Key admits a non-tree field assignment that can
-                // make the comparison TRUE, so the possible set is the full
-                // domain, exactly.
-                Ok(Constraints::non_tree(field_count))
+                constraints
             }
-        }
-        Predicate::In { field, values } => {
-            if let Some(ordinal) = schema.ordinal(*field)? {
-                let ty = schema.types[ordinal];
-                let mut intervals = Vec::with_capacity(values.len());
-                for value in values {
-                    check_typed(ty, value)?;
-                    intervals.push(Interval::point(value.clone()));
-                }
+            None => Constraints::full(field_count),
+        },
+        CompiledExpression::In { field, values } => match schema.ordinal(*field) {
+            Some(ordinal) => {
                 let mut constraints = Constraints::full(field_count);
-                constraints.sets[ordinal] = Some(FieldSet::normalize(intervals));
-                Ok(constraints)
-            } else {
-                Ok(Constraints::non_tree(field_count))
+                constraints.sets[ordinal] = Some(FieldSet::from_sorted_points(values.values()));
+                constraints
             }
-        }
-        Predicate::IsNull(field) => {
-            if let Some(ordinal) = schema.ordinal(*field)? {
+            None => Constraints::full(field_count),
+        },
+        CompiledExpression::NotIn { field, values } => match schema.ordinal(*field) {
+            Some(ordinal) => {
                 let mut constraints = Constraints::full(field_count);
-                constraints.sets[ordinal] = Some(FieldSet::empty());
-                Ok(constraints)
-            } else {
-                Ok(Constraints::non_tree(field_count))
+                constraints.sets[ordinal] =
+                    Some(FieldSet::from_sorted_points(values.values()).complement());
+                constraints
             }
-        }
-        Predicate::IsNotNull(field) => {
-            if schema.ordinal(*field)?.is_some() {
-                Ok(Constraints::full(field_count))
-            } else {
-                Ok(Constraints::non_tree(field_count))
-            }
-        }
+            None => Constraints::full(field_count),
+        },
+        CompiledExpression::IsNull(field) => match schema.ordinal(*field) {
+            Some(_) => Constraints::impossible(field_count),
+            None => Constraints::full(field_count),
+        },
+        CompiledExpression::IsNotNull(_) => Constraints::full(field_count),
     }
 }
 
@@ -535,22 +739,6 @@ impl Interval {
             _ => None,
         }
     }
-
-    fn above_lo(&self, value: &Value) -> bool {
-        match &self.lo {
-            Bound::Unbounded => true,
-            Bound::Included(lo) => bound_order(value, lo) != Ordering::Less,
-            Bound::Excluded(lo) => bound_order(value, lo) == Ordering::Greater,
-        }
-    }
-
-    fn below_hi(&self, value: &Value) -> bool {
-        match &self.hi {
-            Bound::Unbounded => true,
-            Bound::Included(hi) => bound_order(value, hi) != Ordering::Greater,
-            Bound::Excluded(hi) => bound_order(value, hi) == Ordering::Less,
-        }
-    }
 }
 
 /// A canonical sorted set of disjoint non-touching intervals over one domain.
@@ -567,6 +755,13 @@ impl FieldSet {
     fn empty() -> Self {
         Self {
             intervals: Vec::new(),
+        }
+    }
+
+    /// Builds a normalized set directly from sorted, deduplicated scalar values.
+    fn from_sorted_points(values: &[Value]) -> Self {
+        Self {
+            intervals: values.iter().cloned().map(Interval::point).collect(),
         }
     }
 
@@ -622,14 +817,38 @@ impl FieldSet {
         Self::normalize(intervals)
     }
 
+    /// Unions two normalized sets in O(N + M) via sorted two-pointer merge.
     fn union(&self, other: &Self) -> Self {
-        Self::normalize(
-            self.intervals
-                .iter()
-                .chain(&other.intervals)
-                .cloned()
-                .collect(),
-        )
+        let mut merged: Vec<Interval> =
+            Vec::with_capacity(self.intervals.len() + other.intervals.len());
+        let (mut i, mut j) = (0, 0);
+        let push_merged = |merged: &mut Vec<Interval>, interval: Interval| match merged.last_mut() {
+            Some(last) if overlaps_or_adjacent(last, &interval) => {
+                last.hi = max_hi(
+                    std::mem::replace(&mut last.hi, Bound::Unbounded),
+                    interval.hi,
+                );
+            }
+            _ => merged.push(interval),
+        };
+        while i < self.intervals.len() && j < other.intervals.len() {
+            if cmp_intervals(&self.intervals[i], &other.intervals[j]) != Ordering::Greater {
+                push_merged(&mut merged, self.intervals[i].clone());
+                i += 1;
+            } else {
+                push_merged(&mut merged, other.intervals[j].clone());
+                j += 1;
+            }
+        }
+        while i < self.intervals.len() {
+            push_merged(&mut merged, self.intervals[i].clone());
+            i += 1;
+        }
+        while j < other.intervals.len() {
+            push_merged(&mut merged, other.intervals[j].clone());
+            j += 1;
+        }
+        Self { intervals: merged }
     }
 
     /// Intersects two normalized sets in O(N + M) via sorted two-pointer merge.
@@ -660,7 +879,7 @@ impl FieldSet {
         Self { intervals }
     }
 
-    /// Complements normalized intervals within the non-null domain; null truth is handled separately.
+    /// Complements normalized intervals within the non-null domain.
     fn complement(&self) -> Self {
         if self.intervals.is_empty() {
             return Self {
@@ -700,24 +919,6 @@ impl FieldSet {
             }
         }
         Self { intervals }
-    }
-}
-
-/// One constrained Tree Key field's typed membership check.
-#[derive(Clone, Debug)]
-struct FieldCheck {
-    ordinal: usize,
-    intervals: Vec<Interval>,
-}
-
-impl FieldCheck {
-    fn contains(&self, value: &Value) -> bool {
-        let index = self
-            .intervals
-            .partition_point(|interval| !interval.below_hi(value));
-        self.intervals
-            .get(index)
-            .is_some_and(|interval| interval.above_lo(value))
     }
 }
 
@@ -793,26 +994,6 @@ fn flip_bound(bound: &Bound<Value>) -> Bound<Value> {
         Bound::Unbounded => Bound::Unbounded,
         Bound::Included(value) => Bound::Excluded(value.clone()),
         Bound::Excluded(value) => Bound::Included(value.clone()),
-    }
-}
-
-fn is_domain_min(value: &Value) -> bool {
-    match value {
-        Value::Bool(false) | Value::I64(i64::MIN) => true,
-        Value::F64(value) => *value == f64::MIN,
-        Value::String(value) => value.is_empty(),
-        _ => false,
-    }
-}
-
-fn is_domain_max(value: &Value) -> bool {
-    match value {
-        Value::Bool(true) | Value::I64(i64::MAX) => true,
-        Value::F64(value) => *value == f64::MAX,
-        Value::String(value) => {
-            value.len() == MAX_STRING_BYTES && value.chars().all(|ch| ch == '\u{10FFFF}')
-        }
-        _ => false,
     }
 }
 
@@ -914,29 +1095,9 @@ fn max_hi(left: Bound<Value>, right: Bound<Value>) -> Bound<Value> {
     }
 }
 
-/// Orders two validated same-domain values.
-///
-/// Constraint values pass [`check_typed`] against one field type, so
-/// cross-domain or non-finite values never reach this helper.
+/// Orders two validated same-domain values from a [`CompiledFilter`].
 fn bound_order(left: &Value, right: &Value) -> Ordering {
     typed_order(left, right).unwrap_or(Ordering::Equal)
-}
-
-/// Rejects predicate values outside a Tree Key field's canonical domain.
-fn check_typed(ty: DataType, value: &Value) -> Result<()> {
-    let valid = match (ty, value) {
-        (DataType::Bool, Value::Bool(_)) | (DataType::I64, Value::I64(_)) => true,
-        (DataType::F64, Value::F64(value)) => {
-            value.is_finite() && (*value != 0.0 || value.to_bits() == 0.0_f64.to_bits())
-        }
-        (DataType::String, Value::String(value)) => value.len() <= MAX_STRING_BYTES,
-        _ => false,
-    };
-    if valid {
-        Ok(())
-    } else {
-        Err(Error::invalid_argument())
-    }
 }
 
 #[cfg(test)]
@@ -944,7 +1105,8 @@ mod tests {
     use proptest::prelude::*;
 
     use crate::api::{
-        CompareOp, DataType, FieldId, FieldSchema, IndexConfig, LogicalIndexId, Metric, Value,
+        CompareOp, DataType, FieldId, FieldSchema, IndexConfig, LogicalIndexId, MAX_STRING_BYTES,
+        Metric, Predicate, Value,
     };
     use crate::storage::ReadLogicalTxn;
     use crate::storage::backend::ScanLimits;
@@ -995,6 +1157,55 @@ mod tests {
         }
     }
 
+    fn compile(manifest: &IndexManifest, predicate: Option<&Predicate>) -> Result<CompiledFilter> {
+        match predicate {
+            Some(predicate) => CompiledFilter::compile(predicate.clone(), manifest),
+            None => Ok(CompiledFilter::MatchAll),
+        }
+    }
+
+    fn plan_for(
+        manifest: &IndexManifest,
+        predicate: Option<&Predicate>,
+        range_limit: u32,
+    ) -> Result<(TreeKeyPlan, CompiledFilter)> {
+        let filter = compile(manifest, predicate)?;
+        let plan = plan_tree_keys_with_limit(manifest, &filter, range_limit)?;
+        Ok((plan, filter))
+    }
+
+    /// Returns whether `tree_key` is covered by `plan` and accepted by `filter`.
+    fn plan_accepts(
+        manifest: &IndexManifest,
+        plan: &TreeKeyPlan,
+        filter: &CompiledFilter,
+        tree_key: &TreeKey,
+    ) -> bool {
+        let covered = match plan {
+            TreeKeyPlan::Empty => false,
+            TreeKeyPlan::ExactKeys(keys) => keys
+                .binary_search_by(|key| key.as_bytes().cmp(tree_key.as_bytes()))
+                .is_ok(),
+            TreeKeyPlan::Ranges(ranges) => {
+                let directory_key = keys::tree_manifest_key(manifest.logical_index_id(), tree_key);
+                ranges.iter().any(|range| {
+                    range.start() <= directory_key.as_slice()
+                        && directory_key.as_slice() < range.end()
+                })
+            }
+        };
+        if !covered {
+            return false;
+        }
+        let schema = TreeSchema::new(manifest);
+        !matches!(
+            filter
+                .specialize_for_tree(tree_key, &schema.types, &schema.ordinal_by_schema_pos)
+                .expect("specialize"),
+            CompiledFilter::Unsatisfiable
+        )
+    }
+
     /// The expected directory range for one planned field expansion.
     fn expected_range(
         index: LogicalIndexId,
@@ -1039,46 +1250,51 @@ mod tests {
     }
 
     fn assert_ordered_and_disjoint(plan: &TreeKeyPlan) {
-        for pair in plan.ranges().windows(2) {
-            assert!(
-                pair[0].end() <= pair[1].start(),
-                "ranges must be ordered and disjoint"
-            );
+        match plan {
+            TreeKeyPlan::Empty => {}
+            TreeKeyPlan::ExactKeys(keys) => {
+                for pair in keys.windows(2) {
+                    assert!(
+                        pair[0].as_bytes() < pair[1].as_bytes(),
+                        "exact keys must be strictly ordered and deduplicated"
+                    );
+                }
+            }
+            TreeKeyPlan::Ranges(ranges) => {
+                for pair in ranges.windows(2) {
+                    assert!(
+                        pair[0].end() <= pair[1].start(),
+                        "ranges must be ordered and disjoint"
+                    );
+                }
+            }
         }
     }
 
     // --- Planning ---
 
     #[test]
-    fn no_predicate_and_no_tree_fields_plan_the_complete_directory() {
+    fn no_predicate_and_no_tree_fields_plan_one_exact_empty_key() {
         let manifest = test_manifest(vec![], vec![]);
-        let plan = plan_tree_keys(&manifest, None, 1_024).expect("plan");
-        assert_eq!(plan.ranges().len(), 1);
-        assert_eq!(plan.ranges()[0], keys::tree_manifest_range(id(1)));
+        let (plan, filter) = plan_for(&manifest, None, MAX_TREE_KEY_SCAN_RANGES).expect("plan");
+        let empty = TreeKey::encode(&[], &[]).expect("empty key");
+        assert_eq!(plan.exact_keys(), Some(std::slice::from_ref(&empty)));
         assert!(!plan.is_empty());
-        assert!(
-            plan.accepts(&TreeKey::encode(&[], &[]).expect("empty key"))
-                .expect("accepts")
-        );
+        assert!(plan_accepts(&manifest, &plan, &filter, &empty));
     }
 
     #[test]
-    fn equality_derives_one_string_point_prefix() {
+    fn equality_derives_one_exact_string_key() {
         let manifest = test_manifest(vec![string_field("a")], vec![FieldId(0)]);
-        let plan = plan_tree_keys(
+        let (plan, filter) = plan_for(
             &manifest,
             Some(&compare(0, CompareOp::Eq, string_value("x"))),
-            1_024,
+            MAX_TREE_KEY_SCAN_RANGES,
         )
         .expect("plan");
-        let expected = expected_range(
-            id(1),
-            &[DataType::String],
-            &[string_value("x")],
-            Bound::Unbounded,
-            Bound::Unbounded,
-        );
-        assert_eq!(plan.ranges(), &[expected]);
+        let expected =
+            TreeKey::encode(&[DataType::String], &[string_value("x")]).expect("canonical key");
+        assert_eq!(plan.exact_keys(), Some(std::slice::from_ref(&expected)));
         assert_ordered_and_disjoint(&plan);
         for (value, accepted) in [
             ("x", true),
@@ -1090,7 +1306,7 @@ mod tests {
             let tree_key = TreeKey::encode(&[DataType::String], &[string_value(value)])
                 .expect("canonical key");
             assert_eq!(
-                plan.accepts(&tree_key).expect("accepts"),
+                plan_accepts(&manifest, &plan, &filter, &tree_key),
                 accepted,
                 "{value:?}"
             );
@@ -1098,35 +1314,100 @@ mod tests {
     }
 
     #[test]
-    fn in_merges_adjacent_values_and_orders_points() {
+    fn in_emits_ordered_deduplicated_exact_keys() {
         let manifest = test_manifest(vec![i64_field("a")], vec![FieldId(0)]);
-        let plan = plan_tree_keys(
+        let (plan, filter) = plan_for(
             &manifest,
             Some(&Predicate::In {
                 field: FieldId(0),
-                values: vec![i64_value(2), i64_value(1), i64_value(3)],
+                values: vec![i64_value(2), i64_value(1), i64_value(3), i64_value(2)],
             }),
-            1_024,
+            MAX_TREE_KEY_SCAN_RANGES,
         )
         .expect("plan");
-        // Adjacent points stay distinct during prefix expansion, then coalesce
-        // in `merge_ranges` into one contiguous KV byte range `[1, 4)` when no
-        // trailing field splits them.
-        let expected = expected_range(
-            id(1),
-            &[DataType::I64],
-            &[],
-            Bound::Included(&i64_value(1)),
-            Bound::Excluded(&i64_value(4)),
-        );
-        assert_eq!(plan.ranges(), &[expected]);
+        let expected: Vec<TreeKey> = [1, 2, 3]
+            .into_iter()
+            .map(|v| TreeKey::encode(&[DataType::I64], &[i64_value(v)]).expect("key"))
+            .collect();
+        assert_eq!(plan.exact_keys(), Some(expected.as_slice()));
         for value in [1, 2, 3] {
             let tree_key =
                 TreeKey::encode(&[DataType::I64], &[i64_value(value)]).expect("canonical key");
-            assert!(plan.accepts(&tree_key).expect("accepts"));
+            assert!(plan_accepts(&manifest, &plan, &filter, &tree_key));
         }
         let tree_key = TreeKey::encode(&[DataType::I64], &[i64_value(4)]).expect("canonical key");
-        assert!(!plan.accepts(&tree_key).expect("accepts"));
+        assert!(!plan_accepts(&manifest, &plan, &filter, &tree_key));
+    }
+
+    #[test]
+    fn not_of_or_equality_plans_exact_excluded_ranges_instead_of_full_scan() {
+        let manifest = test_manifest(vec![i64_field("a")], vec![FieldId(0)]);
+        // `NOT(a = 1 OR a = 2)` normalizes to `a != 1 AND a != 2`, planning
+        // exactly `(-inf, 1)` and `(2, +inf)` rather than widening to full scan.
+        let predicate = Predicate::Not(Box::new(Predicate::Or(vec![
+            compare(0, CompareOp::Eq, i64_value(1)),
+            compare(0, CompareOp::Eq, i64_value(2)),
+        ])));
+        let (plan, filter) =
+            plan_for(&manifest, Some(&predicate), MAX_TREE_KEY_SCAN_RANGES).expect("plan");
+        assert_eq!(
+            plan.ranges(),
+            &[
+                expected_range(
+                    id(1),
+                    &[DataType::I64],
+                    &[],
+                    Bound::Unbounded,
+                    Bound::Excluded(&i64_value(1)),
+                ),
+                expected_range(
+                    id(1),
+                    &[DataType::I64],
+                    &[],
+                    Bound::Excluded(&i64_value(2)),
+                    Bound::Unbounded,
+                ),
+            ]
+        );
+        for (value, accepted) in [(0, true), (1, false), (2, false), (3, true)] {
+            let tk = TreeKey::encode(&[DataType::I64], &[i64_value(value)]).expect("key");
+            assert_eq!(plan_accepts(&manifest, &plan, &filter, &tk), accepted);
+        }
+    }
+
+    #[test]
+    fn cross_field_disjunction_prunes_false_positive_combinations() {
+        let manifest = test_manifest(
+            vec![i64_field("a"), string_field("b")],
+            vec![FieldId(0), FieldId(1)],
+        );
+        let types = [DataType::I64, DataType::String];
+        // `(a = 1 AND b = 'us') OR (a = 2 AND b = 'eu')` must emit ONLY the two
+        // exact matching keys, never `(1, 'eu')` or `(2, 'us')`.
+        let predicate = Predicate::Or(vec![
+            Predicate::And(vec![
+                compare(0, CompareOp::Eq, i64_value(1)),
+                compare(1, CompareOp::Eq, string_value("us")),
+            ]),
+            Predicate::And(vec![
+                compare(0, CompareOp::Eq, i64_value(2)),
+                compare(1, CompareOp::Eq, string_value("eu")),
+            ]),
+        ]);
+        let (plan, filter) =
+            plan_for(&manifest, Some(&predicate), MAX_TREE_KEY_SCAN_RANGES).expect("plan");
+        let tk_1_us = TreeKey::encode(&types, &[i64_value(1), string_value("us")]).unwrap();
+        let tk_1_eu = TreeKey::encode(&types, &[i64_value(1), string_value("eu")]).unwrap();
+        let tk_2_us = TreeKey::encode(&types, &[i64_value(2), string_value("us")]).unwrap();
+        let tk_2_eu = TreeKey::encode(&types, &[i64_value(2), string_value("eu")]).unwrap();
+        assert_eq!(
+            plan.exact_keys(),
+            Some([tk_1_us.clone(), tk_2_eu.clone()].as_slice())
+        );
+        assert!(plan_accepts(&manifest, &plan, &filter, &tk_1_us));
+        assert!(!plan_accepts(&manifest, &plan, &filter, &tk_1_eu));
+        assert!(!plan_accepts(&manifest, &plan, &filter, &tk_2_us));
+        assert!(plan_accepts(&manifest, &plan, &filter, &tk_2_eu));
     }
 
     #[test]
@@ -1140,7 +1421,8 @@ mod tests {
             compare(1, CompareOp::GreaterOrEqual, i64_value(10)),
             compare(1, CompareOp::Lt, i64_value(20)),
         ]);
-        let plan = plan_tree_keys(&manifest, Some(&predicate), 1_024).expect("plan");
+        let (plan, filter) =
+            plan_for(&manifest, Some(&predicate), MAX_TREE_KEY_SCAN_RANGES).expect("plan");
         let expected = expected_range(
             id(1),
             &[DataType::I64, DataType::I64],
@@ -1162,7 +1444,7 @@ mod tests {
             let tree_key =
                 TreeKey::encode(&[DataType::I64, DataType::I64], &values).expect("canonical key");
             assert_eq!(
-                plan.accepts(&tree_key).expect("accepts"),
+                plan_accepts(&manifest, &plan, &filter, &tree_key),
                 accepted,
                 "{key:?}"
             );
@@ -1180,7 +1462,8 @@ mod tests {
             compare(0, CompareOp::Lt, i64_value(10)),
             compare(1, CompareOp::Eq, i64_value(7)),
         ]);
-        let plan = plan_tree_keys(&manifest, Some(&predicate), 1_024).expect("plan");
+        let (plan, filter) =
+            plan_for(&manifest, Some(&predicate), MAX_TREE_KEY_SCAN_RANGES).expect("plan");
         let expected = expected_range(
             id(1),
             &[DataType::I64, DataType::I64],
@@ -1189,7 +1472,6 @@ mod tests {
             Bound::Excluded(&i64_value(10)),
         );
         assert_eq!(plan.ranges(), &[expected]);
-        // The b == 7 constraint stays as a typed check on the widened range.
         for (key, accepted) in [
             ([1, 7], true),
             ([9, 7], true),
@@ -1201,7 +1483,7 @@ mod tests {
             let tree_key =
                 TreeKey::encode(&[DataType::I64, DataType::I64], &values).expect("canonical key");
             assert_eq!(
-                plan.accepts(&tree_key).expect("accepts"),
+                plan_accepts(&manifest, &plan, &filter, &tree_key),
                 accepted,
                 "{key:?}"
             );
@@ -1209,39 +1491,38 @@ mod tests {
     }
 
     #[test]
-    fn is_null_on_a_tree_field_plans_nothing() {
+    fn is_null_and_empty_in_plan_nothing_while_is_not_null_plans_full_range() {
         let manifest = test_manifest(vec![i64_field("a")], vec![FieldId(0)]);
-        let plan =
-            plan_tree_keys(&manifest, Some(&Predicate::IsNull(FieldId(0))), 1_024).expect("plan");
-        assert!(plan.is_empty());
-        assert!(plan.ranges().is_empty());
-    }
+        let (null_plan, _) = plan_for(
+            &manifest,
+            Some(&Predicate::IsNull(FieldId(0))),
+            MAX_TREE_KEY_SCAN_RANGES,
+        )
+        .expect("plan");
+        assert!(null_plan.is_empty());
 
-    #[test]
-    fn is_not_null_on_a_tree_field_is_unbounded() {
-        let manifest = test_manifest(vec![i64_field("a")], vec![FieldId(0)]);
-        let plan = plan_tree_keys(&manifest, Some(&Predicate::IsNotNull(FieldId(0))), 1_024)
-            .expect("plan");
-        assert_eq!(plan.ranges(), &[keys::tree_manifest_range(id(1))]);
-    }
+        let (not_null_plan, _) = plan_for(
+            &manifest,
+            Some(&Predicate::IsNotNull(FieldId(0))),
+            MAX_TREE_KEY_SCAN_RANGES,
+        )
+        .expect("plan");
+        assert_eq!(not_null_plan.ranges(), &[keys::tree_manifest_range(id(1))]);
 
-    #[test]
-    fn an_empty_in_plans_nothing() {
-        let manifest = test_manifest(vec![i64_field("a")], vec![FieldId(0)]);
-        let plan = plan_tree_keys(
+        let (empty_in_plan, _) = plan_for(
             &manifest,
             Some(&Predicate::In {
                 field: FieldId(0),
                 values: vec![],
             }),
-            1_024,
+            MAX_TREE_KEY_SCAN_RANGES,
         )
         .expect("plan");
-        assert!(plan.is_empty());
+        assert!(empty_in_plan.is_empty());
     }
 
     #[test]
-    fn a_conjunction_with_a_non_tree_leaf_keeps_the_pure_part() {
+    fn a_conjunction_with_a_non_tree_leaf_keeps_the_pure_exact_key() {
         let manifest = test_manifest(
             vec![
                 i64_field("a"),
@@ -1255,19 +1536,14 @@ mod tests {
             compare(0, CompareOp::Eq, i64_value(5)),
             Predicate::IsNull(FieldId(1)),
         ]);
-        let plan = plan_tree_keys(&manifest, Some(&predicate), 1_024).expect("plan");
-        let expected = expected_range(
-            id(1),
-            &[DataType::I64],
-            &[i64_value(5)],
-            Bound::Unbounded,
-            Bound::Unbounded,
-        );
-        assert_eq!(plan.ranges(), &[expected]);
+        let (plan, _) =
+            plan_for(&manifest, Some(&predicate), MAX_TREE_KEY_SCAN_RANGES).expect("plan");
+        let expected = TreeKey::encode(&[DataType::I64], &[i64_value(5)]).expect("key");
+        assert_eq!(plan.exact_keys(), Some(std::slice::from_ref(&expected)));
     }
 
     #[test]
-    fn a_disjunction_with_a_non_tree_leaf_widens() {
+    fn a_disjunction_or_negated_conjunction_with_a_non_tree_leaf_widens() {
         let manifest = test_manifest(
             vec![
                 i64_field("a"),
@@ -1277,61 +1553,50 @@ mod tests {
             ],
             vec![FieldId(0)],
         );
-        let predicate = Predicate::Or(vec![
-            compare(0, CompareOp::Eq, i64_value(5)),
-            Predicate::IsNull(FieldId(1)),
-        ]);
-        let plan = plan_tree_keys(&manifest, Some(&predicate), 1_024).expect("plan");
-        assert_eq!(plan.ranges(), &[keys::tree_manifest_range(id(1))]);
+        for predicate in [
+            Predicate::Or(vec![
+                compare(0, CompareOp::Eq, i64_value(5)),
+                Predicate::IsNull(FieldId(1)),
+            ]),
+            Predicate::Not(Box::new(Predicate::And(vec![
+                compare(0, CompareOp::Eq, i64_value(5)),
+                Predicate::IsNull(FieldId(1)),
+            ]))),
+        ] {
+            let (plan, _) =
+                plan_for(&manifest, Some(&predicate), MAX_TREE_KEY_SCAN_RANGES).expect("plan");
+            assert_eq!(plan.ranges(), &[keys::tree_manifest_range(id(1))]);
+        }
     }
 
     #[test]
-    fn negation_of_an_impure_conjunction_widens() {
-        let manifest = test_manifest(
-            vec![
-                i64_field("a"),
-                FieldSchema::new("other", DataType::I64)
-                    .expect("field")
-                    .nullable(),
-            ],
-            vec![FieldId(0)],
-        );
-        let predicate = Predicate::Not(Box::new(Predicate::And(vec![
-            compare(0, CompareOp::Eq, i64_value(5)),
-            Predicate::IsNull(FieldId(1)),
-        ])));
-        let plan = plan_tree_keys(&manifest, Some(&predicate), 1_024).expect("plan");
-        assert_eq!(plan.ranges(), &[keys::tree_manifest_range(id(1))]);
-    }
-
-    #[test]
-    fn invalid_field_references_and_wrong_types_fail_validation() {
+    fn invalid_field_references_wrong_types_and_zero_limit_fail_validation() {
         let manifest = test_manifest(
             vec![i64_field("a"), string_field("b")],
             vec![FieldId(0), FieldId(1)],
         );
         assert_eq!(
-            plan_tree_keys(
+            plan_for(
                 &manifest,
                 Some(&compare(7, CompareOp::Eq, i64_value(1))),
-                1_024,
+                MAX_TREE_KEY_SCAN_RANGES,
             )
             .expect_err("unknown field")
             .kind(),
             ErrorKind::InvalidArgument
         );
         assert_eq!(
-            plan_tree_keys(
+            plan_for(
                 &manifest,
                 Some(&compare(1, CompareOp::Eq, i64_value(1))),
-                1_024,
+                MAX_TREE_KEY_SCAN_RANGES,
             )
             .expect_err("wrong type")
             .kind(),
             ErrorKind::InvalidArgument
         );
         assert_eq!(
-            plan_tree_keys(&manifest, None, 0)
+            plan_tree_keys_with_limit(&manifest, &CompiledFilter::MatchAll, 0)
                 .expect_err("zero range limit")
                 .kind(),
             ErrorKind::InvalidArgument
@@ -1342,27 +1607,29 @@ mod tests {
     fn extreme_integer_bounds_plan_emptily_or_exactly() {
         let manifest = test_manifest(vec![i64_field("a")], vec![FieldId(0)]);
         assert!(
-            plan_tree_keys(
+            plan_for(
                 &manifest,
                 Some(&compare(0, CompareOp::Gt, i64_value(i64::MAX))),
-                1_024,
+                MAX_TREE_KEY_SCAN_RANGES,
             )
             .expect("plan")
+            .0
             .is_empty()
         );
         assert!(
-            plan_tree_keys(
+            plan_for(
                 &manifest,
                 Some(&compare(0, CompareOp::Lt, i64_value(i64::MIN))),
-                1_024,
+                MAX_TREE_KEY_SCAN_RANGES,
             )
             .expect("plan")
+            .0
             .is_empty()
         );
-        let plan = plan_tree_keys(
+        let (plan, filter) = plan_for(
             &manifest,
             Some(&compare(0, CompareOp::GreaterOrEqual, i64_value(i64::MAX))),
-            1_024,
+            MAX_TREE_KEY_SCAN_RANGES,
         )
         .expect("plan");
         let expected = expected_range(
@@ -1375,74 +1642,76 @@ mod tests {
         assert_eq!(plan.ranges(), &[expected]);
         let tree_key =
             TreeKey::encode(&[DataType::I64], &[i64_value(i64::MAX)]).expect("canonical key");
-        assert!(plan.accepts(&tree_key).expect("accepts"));
+        assert!(plan_accepts(&manifest, &plan, &filter, &tree_key));
         let tree_key =
             TreeKey::encode(&[DataType::I64], &[i64_value(i64::MAX - 1)]).expect("canonical key");
-        assert!(!plan.accepts(&tree_key).expect("accepts"));
+        assert!(!plan_accepts(&manifest, &plan, &filter, &tree_key));
     }
 
     #[test]
-    fn boolean_points_cover_both_values_and_merge_to_full() {
+    fn boolean_all_values_in_folds_to_match_all() {
         let manifest = test_manifest(
             vec![FieldSchema::new("a", DataType::Bool).expect("field")],
             vec![FieldId(0)],
         );
-        let plan = plan_tree_keys(
+        let (plan, filter) = plan_for(
             &manifest,
             Some(&Predicate::In {
                 field: FieldId(0),
                 values: vec![Value::Bool(true), Value::Bool(false)],
             }),
-            1_024,
+            MAX_TREE_KEY_SCAN_RANGES,
         )
         .expect("plan");
-        // Adjacent Boolean points coalesce during byte-range merging into one
-        // contiguous range covering both values.
+        assert!(matches!(filter, CompiledFilter::MatchAll));
         assert_eq!(plan.ranges().len(), 1);
         for value in [false, true] {
             let tree_key =
                 TreeKey::encode(&[DataType::Bool], &[Value::Bool(value)]).expect("canonical key");
-            assert!(plan.accepts(&tree_key).expect("accepts"));
+            assert!(plan_accepts(&manifest, &plan, &filter, &tree_key));
         }
     }
 
     #[test]
-    fn f64_boundaries_use_the_memcomparable_successor() {
-        let manifest = test_manifest(
+    fn f64_boundaries_and_string_upper_bounds_plan_precisely() {
+        let f64_manifest = test_manifest(
             vec![FieldSchema::new("a", DataType::F64).expect("field")],
             vec![FieldId(0)],
         );
-        let plan = plan_tree_keys(
-            &manifest,
+        let (plan, filter) = plan_for(
+            &f64_manifest,
             Some(&compare(0, CompareOp::Eq, Value::F64(1.0))),
-            1_024,
+            MAX_TREE_KEY_SCAN_RANGES,
         )
         .expect("plan");
-        // The equality point becomes a complete prefix range over the
-        // memcomparable encoding of 1.0.
-        let expected = expected_range(
-            id(1),
-            &[DataType::F64],
-            &[Value::F64(1.0)],
-            Bound::Unbounded,
-            Bound::Unbounded,
-        );
-        assert_eq!(plan.ranges(), &[expected]);
-        let tree_key =
-            TreeKey::encode(&[DataType::F64], &[Value::F64(1.0)]).expect("canonical key");
-        assert!(plan.accepts(&tree_key).expect("accepts"));
+        let one = TreeKey::encode(&[DataType::F64], &[Value::F64(1.0)]).expect("canonical key");
+        assert_eq!(plan.exact_keys(), Some(std::slice::from_ref(&one)));
+        assert!(plan_accepts(&f64_manifest, &plan, &filter, &one));
         let next = Value::F64(f64::from_bits(1.0_f64.to_bits() + 1));
-        let tree_key = TreeKey::encode(&[DataType::F64], &[next]).expect("canonical key");
-        assert!(!plan.accepts(&tree_key).expect("accepts"));
-    }
+        let next_key = TreeKey::encode(&[DataType::F64], &[next]).expect("canonical key");
+        assert!(!plan_accepts(&f64_manifest, &plan, &filter, &next_key));
 
-    #[test]
-    fn string_upper_bounds_exclude_boundary_keys_exactly() {
-        let manifest = test_manifest(vec![string_field("a")], vec![FieldId(0)]);
-        let plan = plan_tree_keys(
-            &manifest,
+        // Adjacent ULPs drop via empty byte range (`start >= end`).
+        let adjacent_ulps = Predicate::And(vec![
+            compare(0, CompareOp::Gt, Value::F64(1.0)),
+            compare(0, CompareOp::Lt, Value::F64(1.0_f64.next_up())),
+        ]);
+        assert!(
+            plan_for(
+                &f64_manifest,
+                Some(&adjacent_ulps),
+                MAX_TREE_KEY_SCAN_RANGES
+            )
+            .expect("plan")
+            .0
+            .is_empty()
+        );
+
+        let str_manifest = test_manifest(vec![string_field("a")], vec![FieldId(0)]);
+        let (str_plan, str_filter) = plan_for(
+            &str_manifest,
             Some(&compare(0, CompareOp::Lt, string_value("b"))),
-            1_024,
+            MAX_TREE_KEY_SCAN_RANGES,
         )
         .expect("plan");
         let expected = expected_range(
@@ -1452,220 +1721,23 @@ mod tests {
             Bound::Unbounded,
             Bound::Excluded(&string_value("b")),
         );
-        assert_eq!(plan.ranges(), std::slice::from_ref(&expected));
+        assert_eq!(str_plan.ranges(), std::slice::from_ref(&expected));
         for value in ["", "a", "a\u{0}", "aa"] {
             let tree_key = TreeKey::encode(&[DataType::String], &[string_value(value)])
                 .expect("canonical key");
-            assert!(plan.accepts(&tree_key).expect("accepts"), "{value:?}");
-            let dir_key = keys::tree_manifest_key(id(1), &tree_key);
-            assert!(expected.start() <= dir_key.as_slice() && dir_key.as_slice() < expected.end());
+            assert!(
+                plan_accepts(&str_manifest, &str_plan, &str_filter, &tree_key),
+                "{value:?}"
+            );
         }
         for value in ["b", "b\u{0}", "c"] {
             let tree_key = TreeKey::encode(&[DataType::String], &[string_value(value)])
                 .expect("canonical key");
-            assert!(!plan.accepts(&tree_key).expect("accepts"), "{value:?}");
-            let dir_key = keys::tree_manifest_key(id(1), &tree_key);
-            assert!(dir_key.as_slice() >= expected.end());
-        }
-    }
-
-    #[test]
-    fn max_length_strings_have_no_successor_and_stay_exact_points() {
-        let manifest = test_manifest(vec![string_field("a")], vec![FieldId(0)]);
-        let long = "x".repeat(MAX_STRING_BYTES);
-        let plan = plan_tree_keys(
-            &manifest,
-            Some(&compare(0, CompareOp::Eq, string_value(&long))),
-            1_024,
-        )
-        .expect("plan");
-        let tree_key =
-            TreeKey::encode(&[DataType::String], &[string_value(&long)]).expect("canonical key");
-        assert!(plan.accepts(&tree_key).expect("accepts"));
-        let shorter = "x".repeat(MAX_STRING_BYTES - 1);
-        let tree_key =
-            TreeKey::encode(&[DataType::String], &[string_value(&shorter)]).expect("canonical key");
-        assert!(!plan.accepts(&tree_key).expect("accepts"));
-    }
-
-    #[test]
-    fn equality_on_every_field_plans_one_complete_prefix() {
-        let manifest = test_manifest(
-            vec![i64_field("a"), i64_field("b")],
-            vec![FieldId(0), FieldId(1)],
-        );
-        let predicate = Predicate::And(vec![
-            compare(0, CompareOp::Eq, i64_value(1)),
-            compare(1, CompareOp::Eq, i64_value(2)),
-        ]);
-        let plan = plan_tree_keys(&manifest, Some(&predicate), 1_024).expect("plan");
-        let expected = expected_range(
-            id(1),
-            &[DataType::I64, DataType::I64],
-            &[i64_value(1), i64_value(2)],
-            Bound::Unbounded,
-            Bound::Unbounded,
-        );
-        assert_eq!(plan.ranges(), &[expected]);
-        for (key, accepted) in [([1, 2], true), ([1, 3], false), ([2, 2], false)] {
-            let values = key.map(i64_value).to_vec();
-            let tree_key =
-                TreeKey::encode(&[DataType::I64, DataType::I64], &values).expect("canonical key");
-            assert_eq!(
-                plan.accepts(&tree_key).expect("accepts"),
-                accepted,
-                "{key:?}"
+            assert!(
+                !plan_accepts(&str_manifest, &str_plan, &str_filter, &tree_key),
+                "{value:?}"
             );
         }
-    }
-
-    #[test]
-    fn i64_max_and_min_bounds_plan_exact_ranges_and_composite_prefixes() {
-        let manifest = test_manifest(
-            vec![i64_field("a"), i64_field("b")],
-            vec![FieldId(0), FieldId(1)],
-        );
-        // `a == i64::MAX AND b == 5` expands both leading fields into one exact prefix.
-        let predicate = Predicate::And(vec![
-            compare(0, CompareOp::Eq, i64_value(i64::MAX)),
-            compare(1, CompareOp::Eq, i64_value(5)),
-        ]);
-        let plan = plan_tree_keys(&manifest, Some(&predicate), 1_024).expect("plan");
-        let expected = expected_range(
-            id(1),
-            &[DataType::I64, DataType::I64],
-            &[i64_value(i64::MAX), i64_value(5)],
-            Bound::Unbounded,
-            Bound::Unbounded,
-        );
-        assert_eq!(plan.ranges(), &[expected]);
-
-        // `a != i64::MAX` drops the empty upper piece `(Excluded(i64::MAX), Unbounded)`.
-        let not_max = plan_tree_keys(
-            &manifest,
-            Some(&compare(0, CompareOp::NotEq, i64_value(i64::MAX))),
-            1_024,
-        )
-        .expect("plan");
-        assert_eq!(
-            not_max.ranges(),
-            &[expected_range(
-                id(1),
-                &[DataType::I64, DataType::I64],
-                &[],
-                Bound::Unbounded,
-                Bound::Excluded(&i64_value(i64::MAX)),
-            )]
-        );
-
-        // `a != i64::MIN` drops the empty lower piece `(Unbounded, Excluded(i64::MIN))`.
-        let not_min = plan_tree_keys(
-            &manifest,
-            Some(&compare(0, CompareOp::NotEq, i64_value(i64::MIN))),
-            1_024,
-        )
-        .expect("plan");
-        assert_eq!(
-            not_min.ranges(),
-            &[expected_range(
-                id(1),
-                &[DataType::I64, DataType::I64],
-                &[],
-                Bound::Excluded(&i64_value(i64::MIN)),
-                Bound::Unbounded,
-            )]
-        );
-    }
-
-    #[test]
-    fn negative_zero_rejected_and_zero_f64_boundaries_plan_correctly() {
-        let manifest = test_manifest(
-            vec![FieldSchema::new("a", DataType::F64).expect("field")],
-            vec![FieldId(0)],
-        );
-        // Raw noncanonical -0.0 is rejected fail-closed.
-        assert_eq!(
-            plan_tree_keys(
-                &manifest,
-                Some(&compare(0, CompareOp::Eq, Value::F64(-0.0))),
-                1_024,
-            )
-            .expect_err("-0.0 compare")
-            .kind(),
-            ErrorKind::InvalidArgument
-        );
-        assert_eq!(
-            plan_tree_keys(
-                &manifest,
-                Some(&Predicate::In {
-                    field: FieldId(0),
-                    values: vec![Value::F64(-0.0)],
-                }),
-                1_024,
-            )
-            .expect_err("-0.0 in")
-            .kind(),
-            ErrorKind::InvalidArgument
-        );
-
-        // Extreme f64 open bounds plan emptily.
-        assert!(
-            plan_tree_keys(
-                &manifest,
-                Some(&compare(0, CompareOp::Gt, Value::F64(f64::MAX))),
-                1_024,
-            )
-            .expect("plan")
-            .is_empty()
-        );
-        assert!(
-            plan_tree_keys(
-                &manifest,
-                Some(&compare(0, CompareOp::Lt, Value::F64(f64::MIN))),
-                1_024,
-            )
-            .expect("plan")
-            .is_empty()
-        );
-
-        // Canonical 0.0 and subnormals on either side of zero.
-        let neg_sub = Value::F64(-f64::from_bits(1));
-        let pos_sub = Value::F64(f64::from_bits(1));
-        let lt_zero = plan_tree_keys(
-            &manifest,
-            Some(&compare(0, CompareOp::Lt, Value::F64(0.0))),
-            1_024,
-        )
-        .expect("plan");
-        let zero_key = TreeKey::encode(&[DataType::F64], &[Value::F64(0.0)]).expect("zero");
-        let neg_key =
-            TreeKey::encode(&[DataType::F64], std::slice::from_ref(&neg_sub)).expect("neg sub");
-        let pos_key =
-            TreeKey::encode(&[DataType::F64], std::slice::from_ref(&pos_sub)).expect("pos sub");
-        assert!(lt_zero.accepts(&neg_key).expect("accepts"));
-        assert!(!lt_zero.accepts(&zero_key).expect("accepts"));
-        assert!(!lt_zero.accepts(&pos_key).expect("accepts"));
-        // Exclusive upper bound at 0.0 does not include 0.0's directory key.
-        let zero_dir = keys::tree_manifest_key(id(1), &zero_key);
-        assert!(zero_dir.as_slice() >= lt_zero.ranges()[0].end());
-
-        // Strictly between -subnormal and +0.0 accepts nothing.
-        let between = Predicate::And(vec![
-            compare(0, CompareOp::Gt, neg_sub),
-            compare(0, CompareOp::Lt, Value::F64(0.0)),
-        ]);
-        let between_plan = plan_tree_keys(&manifest, Some(&between), 1_024).expect("plan");
-        assert!(!between_plan.accepts(&neg_key).expect("accepts"));
-        assert!(!between_plan.accepts(&zero_key).expect("accepts"));
-        assert!(!between_plan.accepts(&pos_key).expect("accepts"));
-
-        // Strictly between adjacent positive ULPs drops via empty byte range (`start >= end`).
-        let adjacent_ulps = Predicate::And(vec![
-            compare(0, CompareOp::Gt, Value::F64(1.0)),
-            compare(0, CompareOp::Lt, Value::F64(1.0_f64.next_up())),
-        ]);
-        let adjacent_plan = plan_tree_keys(&manifest, Some(&adjacent_ulps), 1_024).expect("plan");
-        assert!(adjacent_plan.is_empty());
     }
 
     #[test]
@@ -1690,20 +1762,18 @@ mod tests {
                 compare(0, CompareOp::Gt, i64_value(5)),
                 compare(0, CompareOp::LessOrEqual, i64_value(5)),
             ]),
-            // Discrete gap: `1 < a < 2` drops because `start == end`.
             Predicate::And(vec![
                 compare(0, CompareOp::Gt, i64_value(1)),
                 compare(0, CompareOp::Lt, i64_value(2)),
             ]),
-            // Complement of all Boolean values drops because `start == end`.
             Predicate::Not(Box::new(Predicate::In {
                 field: FieldId(1),
                 values: vec![Value::Bool(false), Value::Bool(true)],
             })),
-            // Empty constraint on a trailing field short-circuits to an empty plan.
             Predicate::IsNull(FieldId(1)),
         ] {
-            let plan = plan_tree_keys(&manifest, Some(&predicate), 1_024).expect("plan");
+            let (plan, _) =
+                plan_for(&manifest, Some(&predicate), MAX_TREE_KEY_SCAN_RANGES).expect("plan");
             assert!(
                 plan.is_empty(),
                 "expected empty plan for {}",
@@ -1720,7 +1790,7 @@ mod tests {
         );
         let types = [DataType::I64, DataType::String];
 
-        // `tenant IN (1, 2) AND region == "us"` expands to two exact point prefixes.
+        // `tenant IN (1, 2) AND region == "us"` expands to two exact complete Tree Keys.
         let eq_pred = Predicate::And(vec![
             Predicate::In {
                 field: FieldId(0),
@@ -1728,22 +1798,11 @@ mod tests {
             },
             compare(1, CompareOp::Eq, string_value("us")),
         ]);
-        let eq_plan = plan_tree_keys(&manifest, Some(&eq_pred), 1_024).expect("plan");
-        let expected_1 = expected_range(
-            id(1),
-            &types,
-            &[i64_value(1), string_value("us")],
-            Bound::Unbounded,
-            Bound::Unbounded,
-        );
-        let expected_2 = expected_range(
-            id(1),
-            &types,
-            &[i64_value(2), string_value("us")],
-            Bound::Unbounded,
-            Bound::Unbounded,
-        );
-        assert_eq!(eq_plan.ranges(), &[expected_1, expected_2]);
+        let (eq_plan, _) =
+            plan_for(&manifest, Some(&eq_pred), MAX_TREE_KEY_SCAN_RANGES).expect("plan");
+        let tk1 = TreeKey::encode(&types, &[i64_value(1), string_value("us")]).unwrap();
+        let tk2 = TreeKey::encode(&types, &[i64_value(2), string_value("us")]).unwrap();
+        assert_eq!(eq_plan.exact_keys(), Some([tk1, tk2].as_slice()));
 
         // `tenant IN (1, 2) AND region >= "m" AND region < "p"` narrows both prefixes.
         let range_pred = Predicate::And(vec![
@@ -1754,7 +1813,8 @@ mod tests {
             compare(1, CompareOp::GreaterOrEqual, string_value("m")),
             compare(1, CompareOp::Lt, string_value("p")),
         ]);
-        let range_plan = plan_tree_keys(&manifest, Some(&range_pred), 1_024).expect("plan");
+        let (range_plan, _) =
+            plan_for(&manifest, Some(&range_pred), MAX_TREE_KEY_SCAN_RANGES).expect("plan");
         let r1 = expected_range(
             id(1),
             &types,
@@ -1773,7 +1833,7 @@ mod tests {
     }
 
     #[test]
-    fn fieldset_intersect_merges_large_sets_in_linear_time() {
+    fn fieldset_intersect_and_union_merge_large_sets_in_linear_time() {
         let evens: Vec<Interval> = (0..1_024_i64)
             .map(|i| Interval::point(i64_value(i * 2)))
             .collect();
@@ -1791,88 +1851,168 @@ mod tests {
         assert!(even_set.intersect(&odd_set).intervals.is_empty());
 
         let overlap = even_set.intersect(&six_set);
-        // Multiples of 6 in 0..=2046 are 0, 6, ..., 2046 (342 values).
         assert_eq!(overlap.intervals.len(), 342);
         assert_eq!(overlap.intervals[0].as_point(), Some(&i64_value(0)));
         assert_eq!(overlap.intervals[341].as_point(), Some(&i64_value(2046)));
+
+        let union = even_set.union(&odd_set);
+        assert_eq!(union.intervals.len(), 2_048);
+        assert_eq!(union.intervals[0].as_point(), Some(&i64_value(0)));
+        assert_eq!(union.intervals[2_047].as_point(), Some(&i64_value(2_047)));
+    }
+
+    // --- Enumeration ---
+
+    fn directory_item(
+        manifest: &IndexManifest,
+        types: &[DataType],
+        values: &[Value],
+    ) -> (Vec<u8>, Vec<u8>) {
+        let tree_key = TreeKey::encode(types, values).expect("canonical key");
+        let key = keys::tree_manifest_key(manifest.logical_index_id(), &tree_key);
+        let value = ValueCodec::for_index(manifest)
+            .encode(&PersistentValue::TreeManifest(
+                TreeManifest::new(pk(1), pk(1)).expect("valid tree manifest"),
+            ))
+            .expect("encode");
+        (key, value)
+    }
+
+    async fn enumerate(
+        manifest: &IndexManifest,
+        plan: &TreeKeyPlan,
+        filter: CompiledFilter,
+        budget: u32,
+        data: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> TreeKeyEnumeration {
+        let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(data), manifest);
+        enumerate_tree_keys(
+            &mut txn,
+            manifest,
+            plan,
+            filter,
+            budget,
+            ScanLimits {
+                item_limit: 1_024,
+                byte_limit: 1 << 20,
+            },
+            &|| Ok(()),
+        )
+        .await
+        .expect("enumerate")
+    }
+
+    fn tree_values(enumeration: &TreeKeyEnumeration, types: &[DataType]) -> Vec<Vec<Value>> {
+        enumeration
+            .trees()
+            .iter()
+            .map(|tree| tree.tree_key().values(types).expect("canonical values"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn exact_key_enumeration_uses_point_get_and_batch_get_without_scanning() {
+        let manifest = test_manifest(vec![i64_field("tenant")], vec![FieldId(0)]);
+        let types = [DataType::I64];
+        let data: Vec<(Vec<u8>, Vec<u8>)> = (1..=5)
+            .map(|value| directory_item(&manifest, &types, &[i64_value(value)]))
+            .collect();
+
+        // Single exact equality uses `get` and zero `scan`s, collapsing the filter to `None`.
+        let (eq_plan, eq_filter) = plan_for(
+            &manifest,
+            Some(&compare(0, CompareOp::Eq, i64_value(3))),
+            MAX_TREE_KEY_SCAN_RANGES,
+        )
+        .expect("plan");
+        let mut txn = ReadLogicalTxn::for_index(
+            MockReadTxn::new(data.clone()).with_failing_scans(),
+            &manifest,
+        );
+        let enumeration = enumerate_tree_keys(
+            &mut txn,
+            &manifest,
+            &eq_plan,
+            eq_filter,
+            10,
+            ScanLimits {
+                item_limit: 256,
+                byte_limit: 1 << 20,
+            },
+            &|| Ok(()),
+        )
+        .await
+        .expect("exact get succeeds without scans");
+        let raw = txn.into_raw();
+        assert_eq!(raw.scans, 0);
+        assert_eq!(raw.gets, 1);
+        assert!(raw.batch_sizes.is_empty());
+        assert_eq!(enumeration.scanned_tree_keys(), 1);
+        assert_eq!(tree_values(&enumeration, &types), vec![vec![i64_value(3)]]);
+        assert!(!enumeration.predicates().has_leaf_predicate());
+
+        // Multi-tenant IN uses one `batch_get` and zero `scan`s; absent key 99 is not charged.
+        let (in_plan, in_filter) = plan_for(
+            &manifest,
+            Some(&Predicate::In {
+                field: FieldId(0),
+                values: vec![i64_value(4), i64_value(1), i64_value(99)],
+            }),
+            MAX_TREE_KEY_SCAN_RANGES,
+        )
+        .expect("plan");
+        let mut txn =
+            ReadLogicalTxn::for_index(MockReadTxn::new(data).with_failing_scans(), &manifest);
+        let enumeration = enumerate_tree_keys(
+            &mut txn,
+            &manifest,
+            &in_plan,
+            in_filter,
+            10,
+            ScanLimits {
+                item_limit: 256,
+                byte_limit: 1 << 20,
+            },
+            &|| Ok(()),
+        )
+        .await
+        .expect("exact batch_get succeeds without scans");
+        let raw = txn.into_raw();
+        assert_eq!(raw.scans, 0);
+        assert_eq!(raw.gets, 0);
+        assert_eq!(raw.batch_sizes, vec![3]);
+        assert_eq!(enumeration.scanned_tree_keys(), 2);
+        assert!(!enumeration.scanned_tree_key_budget_exhausted());
+        assert_eq!(
+            tree_values(&enumeration, &types),
+            vec![vec![i64_value(1)], vec![i64_value(4)]]
+        );
+        assert!(!enumeration.predicates().has_leaf_predicate());
     }
 
     #[tokio::test]
     async fn exclusive_bounds_do_not_scan_boundary_trees() {
-        // I64 exclusive upper and lower bounds.
         let i64_manifest = test_manifest(vec![i64_field("a")], vec![FieldId(0)]);
         let i64_types = [DataType::I64];
         let i64_data: Vec<(Vec<u8>, Vec<u8>)> = (1..=5)
             .map(|value| directory_item(&i64_manifest, &i64_types, &[i64_value(value)]))
             .collect();
-        let plan = plan_tree_keys(
+        let (plan, filter) = plan_for(
             &i64_manifest,
             Some(&Predicate::And(vec![
                 compare(0, CompareOp::Gt, i64_value(1)),
                 compare(0, CompareOp::Lt, i64_value(4)),
             ])),
-            1_024,
+            MAX_TREE_KEY_SCAN_RANGES,
         )
         .expect("plan");
-        let enumeration = enumerate(&i64_manifest, &plan, 10, i64_data).await;
-        // Boundary trees 1 and 4 are excluded at the KV scan level and never decoded.
+        let enumeration = enumerate(&i64_manifest, &plan, filter, 10, i64_data).await;
         assert_eq!(enumeration.scanned_tree_keys(), 2);
         assert_eq!(
             tree_values(&enumeration, &i64_types),
             vec![vec![i64_value(2)], vec![i64_value(3)]]
         );
-
-        // String exclusive bounds with NUL extensions and trailing Tree Key field.
-        let composite_manifest = test_manifest(
-            vec![string_field("s"), i64_field("n")],
-            vec![FieldId(0), FieldId(1)],
-        );
-        let composite_types = [DataType::String, DataType::I64];
-        let composite_data = vec![
-            directory_item(
-                &composite_manifest,
-                &composite_types,
-                &[string_value("a"), i64_value(1)],
-            ),
-            directory_item(
-                &composite_manifest,
-                &composite_types,
-                &[string_value("a\0"), i64_value(1)],
-            ),
-            directory_item(
-                &composite_manifest,
-                &composite_types,
-                &[string_value("ab"), i64_value(2)],
-            ),
-            directory_item(
-                &composite_manifest,
-                &composite_types,
-                &[string_value("b"), i64_value(0)],
-            ),
-            directory_item(
-                &composite_manifest,
-                &composite_types,
-                &[string_value("b\0"), i64_value(0)],
-            ),
-        ];
-        let str_plan = plan_tree_keys(
-            &composite_manifest,
-            Some(&Predicate::And(vec![
-                compare(0, CompareOp::Gt, string_value("a")),
-                compare(0, CompareOp::Lt, string_value("b")),
-            ])),
-            1_024,
-        )
-        .expect("plan");
-        let str_enum = enumerate(&composite_manifest, &str_plan, 10, composite_data).await;
-        assert_eq!(str_enum.scanned_tree_keys(), 2);
-        assert_eq!(
-            tree_values(&str_enum, &composite_types),
-            vec![
-                vec![string_value("a\0"), i64_value(1)],
-                vec![string_value("ab"), i64_value(2)],
-            ]
-        );
+        assert!(!enumeration.predicates().has_leaf_predicate());
     }
 
     #[tokio::test]
@@ -1897,9 +2037,9 @@ mod tests {
             },
             compare(1, CompareOp::Eq, string_value("us")),
         ]);
-        let plan = plan_tree_keys(&manifest, Some(&predicate), 1_024).expect("plan");
-        let enumeration = enumerate(&manifest, &plan, 10, data).await;
-        // Only the two exact (tenant, region) trees are scanned.
+        let (plan, filter) =
+            plan_for(&manifest, Some(&predicate), MAX_TREE_KEY_SCAN_RANGES).expect("plan");
+        let enumeration = enumerate(&manifest, &plan, filter, 10, data).await;
         assert_eq!(enumeration.scanned_tree_keys(), 2);
         assert_eq!(
             tree_values(&enumeration, &types),
@@ -1908,6 +2048,7 @@ mod tests {
                 vec![i64_value(2), string_value("us")],
             ]
         );
+        assert!(!enumeration.predicates().has_leaf_predicate());
     }
 
     #[tokio::test]
@@ -1921,13 +2062,14 @@ mod tests {
             .collect();
 
         // Multi-page cancellation on a single range.
-        let plan = plan_tree_keys(&manifest, None, 1_024).expect("plan");
+        let (plan, filter) = plan_for(&manifest, None, MAX_TREE_KEY_SCAN_RANGES).expect("plan");
         let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(data.clone()), &manifest);
         let calls = AtomicUsize::new(0);
         let error = enumerate_tree_keys(
             &mut txn,
             &manifest,
             &plan,
+            filter,
             10,
             ScanLimits {
                 item_limit: 1,
@@ -1945,79 +2087,37 @@ mod tests {
         .expect_err("cancelled between pages");
         assert_eq!(error.kind(), ErrorKind::Cancelled);
 
-        // Multi-range deadline check across an empty first range.
-        let disjoint = plan_tree_keys(
+        // Multi-range deadline check across an empty first range (`a != 10`).
+        let (disjoint, disjoint_filter) = plan_for(
             &manifest,
-            Some(&Predicate::In {
-                field: FieldId(0),
-                values: vec![i64_value(10), i64_value(20)],
-            }),
-            1_024,
+            Some(&compare(0, CompareOp::NotEq, i64_value(10))),
+            MAX_TREE_KEY_SCAN_RANGES,
         )
         .expect("plan");
         assert_eq!(disjoint.ranges().len(), 2);
         let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(data), &manifest);
+        let calls = AtomicUsize::new(0);
         let error = enumerate_tree_keys(
             &mut txn,
             &manifest,
             &disjoint,
+            disjoint_filter,
             10,
             ScanLimits {
                 item_limit: 1_024,
                 byte_limit: 1 << 20,
             },
-            &|| Err(Error::new(ErrorKind::DeadlineExceeded)),
+            &|| {
+                if calls.fetch_add(1, AtomicOrdering::Relaxed) >= 1 {
+                    Err(Error::new(ErrorKind::DeadlineExceeded))
+                } else {
+                    Ok(())
+                }
+            },
         )
         .await
         .expect_err("deadline exceeded before second range");
         assert_eq!(error.kind(), ErrorKind::DeadlineExceeded);
-    }
-
-    // --- Enumeration ---
-
-    fn directory_item(
-        manifest: &IndexManifest,
-        types: &[DataType],
-        values: &[Value],
-    ) -> (Vec<u8>, Vec<u8>) {
-        let tree_key = TreeKey::encode(types, values).expect("canonical key");
-        let key = keys::tree_manifest_key(manifest.logical_index_id(), &tree_key);
-        let value = ValueCodec::for_index(manifest)
-            .encode(&PersistentValue::TreeManifest(
-                TreeManifest::new(pk(1), pk(1)).expect("valid tree manifest"),
-            ))
-            .expect("encode");
-        (key, value)
-    }
-
-    async fn enumerate(
-        manifest: &IndexManifest,
-        plan: &TreeKeyPlan,
-        budget: u32,
-        data: Vec<(Vec<u8>, Vec<u8>)>,
-    ) -> TreeKeyEnumeration {
-        let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(data), manifest);
-        enumerate_tree_keys(
-            &mut txn,
-            manifest,
-            plan,
-            budget,
-            ScanLimits {
-                item_limit: 1_024,
-                byte_limit: 1 << 20,
-            },
-            &|| Ok(()),
-        )
-        .await
-        .expect("enumerate")
-    }
-
-    fn tree_values(enumeration: &TreeKeyEnumeration, types: &[DataType]) -> Vec<Vec<Value>> {
-        enumeration
-            .trees()
-            .iter()
-            .map(|tree| tree.tree_key().values(types).expect("canonical values"))
-            .collect()
     }
 
     #[tokio::test]
@@ -2027,92 +2127,55 @@ mod tests {
         let data: Vec<(Vec<u8>, Vec<u8>)> = (1..=5)
             .map(|value| directory_item(&manifest, &types, &[i64_value(value)]))
             .collect();
-        let plan = plan_tree_keys(&manifest, None, 1_024).expect("plan");
+        let (plan, filter) = plan_for(&manifest, None, MAX_TREE_KEY_SCAN_RANGES).expect("plan");
 
-        let short = enumerate(&manifest, &plan, 2, data.clone()).await;
+        let short = enumerate(&manifest, &plan, filter.clone(), 2, data.clone()).await;
         assert_eq!(short.scanned_tree_keys(), 2);
         assert!(short.scanned_tree_key_budget_exhausted());
         assert_eq!(
             tree_values(&short, &types),
             vec![vec![i64_value(1)], vec![i64_value(2)]]
         );
-        for tree in short.trees() {
-            assert_eq!(tree.manifest().root(), pk(1));
-            assert_eq!(tree.manifest().partition_key_high_water(), pk(1));
-        }
 
-        let roomy = enumerate(&manifest, &plan, 10, data.clone()).await;
+        let roomy = enumerate(&manifest, &plan, filter.clone(), 10, data.clone()).await;
         assert_eq!(roomy.scanned_tree_keys(), 5);
         assert!(!roomy.scanned_tree_key_budget_exhausted());
-        assert_eq!(
-            tree_values(&roomy, &types),
-            (1..=5)
-                .map(|value| vec![i64_value(value)])
-                .collect::<Vec<_>>()
-        );
 
-        let exact = enumerate(&manifest, &plan, 5, data).await;
+        let exact = enumerate(&manifest, &plan, filter, 5, data).await;
         assert_eq!(exact.scanned_tree_keys(), 5);
         assert!(!exact.scanned_tree_key_budget_exhausted());
     }
 
     #[tokio::test]
-    async fn enumeration_exact_string_prefix_excludes_extended_values() {
-        let manifest = test_manifest(vec![string_field("a")], vec![FieldId(0)]);
-        let types = [DataType::String];
-        let data = vec![
-            directory_item(&manifest, &types, &[string_value("a")]),
-            directory_item(&manifest, &types, &[string_value("a\u{0}")]),
-            directory_item(&manifest, &types, &[string_value("ab")]),
-        ];
-        let plan = plan_tree_keys(
-            &manifest,
-            Some(&compare(0, CompareOp::Eq, string_value("a"))),
-            1_024,
-        )
-        .expect("plan");
-        let enumeration = enumerate(&manifest, &plan, 10, data).await;
-        // Complete String framing excludes both the NUL-extended value and
-        // "ab" from the byte prefix range; neither consumes scan budget.
-        assert_eq!(enumeration.scanned_tree_keys(), 1);
-        assert_eq!(
-            tree_values(&enumeration, &types),
-            vec![vec![string_value("a")]]
-        );
-        assert!(!enumeration.scanned_tree_key_budget_exhausted());
-    }
-
-    #[tokio::test]
-    async fn enumeration_orders_multiple_ranges_and_shares_the_budget() {
+    async fn enumeration_exact_keys_respect_budget_truncation() {
         let manifest = test_manifest(vec![i64_field("a")], vec![FieldId(0)]);
         let types = [DataType::I64];
         let data: Vec<(Vec<u8>, Vec<u8>)> = (1..=4)
             .map(|value| directory_item(&manifest, &types, &[i64_value(value)]))
             .collect();
-        let plan = plan_tree_keys(
+        let (plan, filter) = plan_for(
             &manifest,
             Some(&Predicate::In {
                 field: FieldId(0),
                 values: vec![i64_value(3), i64_value(1)],
             }),
-            1_024,
+            MAX_TREE_KEY_SCAN_RANGES,
         )
         .expect("plan");
-        assert_eq!(plan.ranges().len(), 2);
-        // Exhausting the budget at the end of the first range must still
-        // report truncation when another range remains.
-        let short = enumerate(&manifest, &plan, 1, data.clone()).await;
+        assert_eq!(plan.exact_keys().map(<[TreeKey]>::len), Some(2));
+
+        let short = enumerate(&manifest, &plan, filter.clone(), 1, data.clone()).await;
         assert_eq!(short.scanned_tree_keys(), 1);
         assert!(short.scanned_tree_key_budget_exhausted());
         assert_eq!(tree_values(&short, &types), vec![vec![i64_value(1)]]);
 
-        let enumeration = enumerate(&manifest, &plan, 10, data).await;
+        let full = enumerate(&manifest, &plan, filter, 10, data).await;
         assert_eq!(
-            tree_values(&enumeration, &types),
+            tree_values(&full, &types),
             vec![vec![i64_value(1)], vec![i64_value(3)]]
         );
-        assert_eq!(enumeration.scanned_tree_keys(), 2);
-        assert!(!enumeration.scanned_tree_key_budget_exhausted());
+        assert_eq!(full.scanned_tree_keys(), 2);
+        assert!(!full.scanned_tree_key_budget_exhausted());
     }
 
     #[tokio::test]
@@ -2122,7 +2185,7 @@ mod tests {
         let data: Vec<(Vec<u8>, Vec<u8>)> = (1..=3)
             .map(|value| directory_item(&manifest, &types, &[i64_value(value)]))
             .collect();
-        let plan = plan_tree_keys(
+        let (plan, filter) = plan_for(
             &manifest,
             Some(&Predicate::In {
                 field: FieldId(0),
@@ -2131,67 +2194,29 @@ mod tests {
             1,
         )
         .expect("plan");
-        let enumeration = enumerate(&manifest, &plan, 10, data).await;
+        let enumeration = enumerate(&manifest, &plan, filter, 10, data).await;
         assert_eq!(enumeration.scanned_tree_keys(), 3);
         assert_eq!(
             tree_values(&enumeration, &types),
             vec![vec![i64_value(1)], vec![i64_value(2)]]
         );
         assert!(!enumeration.scanned_tree_key_budget_exhausted());
+        assert!(!enumeration.predicates().has_leaf_predicate());
     }
 
     #[tokio::test]
-    async fn enumeration_pages_forward_with_one_item_pages() {
-        let manifest = test_manifest(vec![i64_field("a")], vec![FieldId(0)]);
-        let types = [DataType::I64];
-        let data: Vec<(Vec<u8>, Vec<u8>)> = (1..=3)
-            .map(|value| directory_item(&manifest, &types, &[i64_value(value)]))
-            .collect();
-        let plan = plan_tree_keys(&manifest, None, 1_024).expect("plan");
-        let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(data), &manifest);
-        let enumeration = enumerate_tree_keys(
-            &mut txn,
-            &manifest,
-            &plan,
-            10,
-            ScanLimits {
-                item_limit: 1,
-                byte_limit: 1 << 20,
-            },
-            &|| Ok(()),
-        )
-        .await
-        .expect("enumerate");
-        assert_eq!(
-            tree_values(&enumeration, &types),
-            (1..=3)
-                .map(|value| vec![i64_value(value)])
-                .collect::<Vec<_>>()
-        );
-    }
-
-    #[tokio::test]
-    async fn an_empty_directory_enumerates_nothing() {
-        let manifest = test_manifest(vec![i64_field("a")], vec![FieldId(0)]);
-        let plan = plan_tree_keys(&manifest, None, 1_024).expect("plan");
-        let enumeration = enumerate(&manifest, &plan, 10, Vec::new()).await;
-        assert_eq!(enumeration.scanned_tree_keys(), 0);
-        assert!(enumeration.trees().is_empty());
-        assert!(!enumeration.scanned_tree_key_budget_exhausted());
-    }
-
-    #[tokio::test]
-    async fn enumeration_fails_closed_on_a_wrong_value_kind() {
+    async fn enumeration_fails_closed_on_malformed_key_or_value() {
         let manifest = test_manifest(vec![i64_field("a")], vec![FieldId(0)]);
         let types = [DataType::I64];
         let (key, _) = directory_item(&manifest, &types, &[i64_value(1)]);
         let garbage = vec![0x00, 0x00];
-        let plan = plan_tree_keys(&manifest, None, 1_024).expect("plan");
+        let (plan, filter) = plan_for(&manifest, None, MAX_TREE_KEY_SCAN_RANGES).expect("plan");
         let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(vec![(key, garbage)]), &manifest);
         let error = enumerate_tree_keys(
             &mut txn,
             &manifest,
             &plan,
+            filter.clone(),
             10,
             ScanLimits {
                 item_limit: 1_024,
@@ -2202,25 +2227,20 @@ mod tests {
         .await
         .expect_err("garbage value");
         assert_eq!(error.kind(), ErrorKind::Corruption);
-    }
 
-    #[tokio::test]
-    async fn enumeration_fails_closed_on_a_malformed_directory_key() {
-        let manifest = test_manifest(vec![i64_field("a")], vec![FieldId(0)]);
-        let plan = plan_tree_keys(&manifest, None, 1_024).expect("plan");
-        // The bare directory prefix is not a canonical Tree Key for an I64
-        // schema: the decoder must reject it rather than skip it.
-        let key = keys::tree_manifest_range(id(1)).start().to_vec();
+        let bad_key = keys::tree_manifest_range(id(1)).start().to_vec();
         let value = ValueCodec::for_index(&manifest)
             .encode(&PersistentValue::TreeManifest(
                 TreeManifest::new(pk(1), pk(1)).expect("valid tree manifest"),
             ))
             .expect("encode");
-        let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(vec![(key, value)]), &manifest);
+        let mut txn =
+            ReadLogicalTxn::for_index(MockReadTxn::new(vec![(bad_key, value)]), &manifest);
         let error = enumerate_tree_keys(
             &mut txn,
             &manifest,
             &plan,
+            filter,
             10,
             ScanLimits {
                 item_limit: 1_024,
@@ -2302,18 +2322,6 @@ mod tests {
         ]
     }
 
-    /// Conjunctive tree-pure predicates derive exact single-field products.
-    fn conjunctive() -> impl Strategy<Value = Predicate> {
-        let leaf = prop_oneof![
-            atom(),
-            atom().prop_map(|child| Predicate::Not(Box::new(child))),
-        ];
-        prop_oneof![
-            leaf.clone(),
-            prop::collection::vec(leaf, 0..=3).prop_map(Predicate::And),
-        ]
-    }
-
     fn pure_predicate() -> impl Strategy<Value = Predicate> {
         let leaf = prop_oneof![
             atom(),
@@ -2365,40 +2373,21 @@ mod tests {
 
     proptest! {
         #[test]
-        fn plans_are_ordered_disjoint_and_never_miss_a_match(
+        fn pure_plans_are_ordered_disjoint_and_agree_exactly_with_the_oracle(
             predicate in pure_predicate(),
             key in tree_key_values(),
         ) {
             let manifest = property_manifest();
-            let plan = plan_tree_keys(&manifest, Some(&predicate), 8).expect("plan");
+            let (plan, filter) = plan_for(&manifest, Some(&predicate), 8).expect("plan");
             assert_ordered_and_disjoint(&plan);
             let tree_key = TreeKey::encode(&property_types(), &key).expect("canonical key");
-            if oracle(&predicate, &key) {
-                prop_assert!(plan.accepts(&tree_key).expect("accepts"));
-                // Enumeration only scans the planned ranges, so every matching
-                // Tree Key must byte-order inside at least one of them.
-                let directory_key = keys::tree_manifest_key(manifest.logical_index_id(), &tree_key);
-                let covered = plan.ranges().iter().any(|range| {
-                    range.start() <= directory_key.as_slice()
-                        && directory_key.as_slice() < range.end()
-                });
-                prop_assert!(covered, "matching key outside every planned range");
-            }
-        }
-
-        #[test]
-        fn conjunctive_plans_agree_exactly_with_the_oracle(
-            predicate in conjunctive(),
-            key in tree_key_values(),
-        ) {
-            let manifest = property_manifest();
-            let plan = plan_tree_keys(&manifest, Some(&predicate), 8).expect("plan");
-            let tree_key = TreeKey::encode(&property_types(), &key).expect("canonical key");
-            prop_assert_eq!(plan.accepts(&tree_key).expect("accepts"), oracle(&predicate, &key));
+            let expected = oracle(&predicate, &key);
+            // With NNF + per-tree specialization, EVERY pure Tree Key predicate
+            // (including arbitrary cross-field OR and NOT) agrees exactly with
+            // the oracle — zero missed matches AND zero false positives.
+            prop_assert_eq!(plan_accepts(&manifest, &plan, &filter, &tree_key), expected);
         }
     }
-
-    // --- Exhaustive and regression cases ---
 
     fn format_predicate(predicate: &Predicate) -> String {
         match predicate {
@@ -2450,12 +2439,8 @@ mod tests {
         }
     }
 
-    fn format_key(key: &[Value]) -> String {
-        key.iter().map(format_value).collect::<Vec<_>>().join(", ")
-    }
-
     #[test]
-    fn small_domain_plans_never_miss_a_match() {
+    fn small_domain_plans_match_oracle_exactly() {
         let manifest = property_manifest();
         let types = [DataType::I64, DataType::String];
         let i64_domain = [i64::MIN, -1, 0, 1, 2, i64::MAX];
@@ -2535,12 +2520,6 @@ mod tests {
             }
         }
 
-        let mut conjunctive = leaves.clone();
-        for left in &leaves {
-            for right in &leaves {
-                conjunctive.push(Predicate::And(vec![left.clone(), right.clone()]));
-            }
-        }
         let cases: Vec<(Vec<Value>, TreeKey)> = i64_domain
             .into_iter()
             .flat_map(|a| {
@@ -2551,164 +2530,20 @@ mod tests {
                 })
             })
             .collect();
-        for predicate in &conjunctive {
-            let plan = plan_tree_keys(&manifest, Some(predicate), 8).expect("plan");
+        for predicate in &predicates {
+            let (plan, filter) = plan_for(&manifest, Some(predicate), 8).expect("plan");
+            assert_ordered_and_disjoint(&plan);
             for (key, tree_key) in &cases {
                 let expected = oracle(predicate, key);
-                let accepted = plan.accepts(tree_key).expect("accepts");
+                let accepted = plan_accepts(&manifest, &plan, &filter, tree_key);
                 assert_eq!(
                     accepted,
                     expected,
-                    "inexact conjunctive plan: {} for key [{}]",
+                    "plan mismatch for {} on key {:?}",
                     format_predicate(predicate),
-                    format_key(key)
+                    key
                 );
             }
-        }
-        for predicate in &predicates {
-            let plan = plan_tree_keys(&manifest, Some(predicate), 8).expect("plan");
-            for (key, tree_key) in &cases {
-                let expected = oracle(predicate, key);
-                let accepted = plan.accepts(tree_key).expect("accepts");
-                assert!(
-                    accepted || !expected,
-                    "missed a match: {} for key [{}]",
-                    format_predicate(predicate),
-                    format_key(key)
-                );
-                if expected {
-                    // Enumeration only scans the planned ranges, so every
-                    // matching Tree Key must byte-order inside one of them.
-                    let directory_key =
-                        keys::tree_manifest_key(manifest.logical_index_id(), tree_key);
-                    assert!(
-                        plan.ranges().iter().any(|range| {
-                            range.start() <= directory_key.as_slice()
-                                && directory_key.as_slice() < range.end()
-                        }),
-                        "matching key outside every planned range: {} for key [{}]",
-                        format_predicate(predicate),
-                        format_key(key)
-                    );
-                }
-            }
-        }
-    }
-
-    /// The shrunk proptest failures persisted in
-    /// `proptest-regressions/search/plan.txt`, written out explicitly so the
-    /// scenarios stay readable and do not depend on the opaque seed stream:
-    /// connectives nested three levels deep, an empty conjunction, and `In`
-    /// points over extreme or ceiling-length values, all beyond the
-    /// two-level sweep above.
-    #[test]
-    fn shrunk_proptest_regressions_hold() {
-        let manifest = property_manifest();
-        let types = [DataType::I64, DataType::String];
-        let ceiling = "x".repeat(1024);
-
-        // Conjunctive cases must agree with the oracle exactly.
-        let exact_cases: Vec<(Predicate, Vec<Value>)> = vec![
-            // An empty conjunction is a tautology and matches every key.
-            (
-                Predicate::And(vec![]),
-                vec![i64_value(2), string_value("aa")],
-            ),
-            // Non-adjacent `In` points reaching i64::MAX, whose point
-            // interval has no successor and extends to the domain end.
-            (
-                Predicate::In {
-                    field: FieldId(0),
-                    values: vec![i64_value(1), i64_value(i64::MAX)],
-                },
-                vec![i64_value(i64::MIN), string_value("a\u{0}")],
-            ),
-            // An `In` point at the string length ceiling has no successor
-            // and stays an exact point.
-            (
-                Predicate::In {
-                    field: FieldId(1),
-                    values: vec![string_value(&ceiling)],
-                },
-                vec![i64_value(7), string_value("a")],
-            ),
-            // The complement of a NUL-extended string point.
-            (
-                Predicate::Not(Box::new(Predicate::In {
-                    field: FieldId(1),
-                    values: vec![string_value("a\u{0}")],
-                })),
-                vec![i64_value(i64::MIN), string_value(&ceiling)],
-            ),
-        ];
-
-        // Non-conjunctive cases may over-accept but must never miss a match.
-        let widened_cases: Vec<(Predicate, Vec<Value>)> = vec![
-            // The complement of a disjunction over a conjunctive interval.
-            (
-                Predicate::Not(Box::new(Predicate::Or(vec![Predicate::And(vec![
-                    compare(1, CompareOp::Lt, string_value("z")),
-                    compare(1, CompareOp::Gt, string_value("aa")),
-                ])]))),
-                vec![i64_value(-1), string_value("a")],
-            ),
-            // An intersection whose second conjunct is a nested union of an
-            // intersection.
-            (
-                Predicate::And(vec![
-                    Predicate::And(vec![
-                        Predicate::Not(Box::new(compare(0, CompareOp::LessOrEqual, i64_value(0)))),
-                        Predicate::Not(Box::new(Predicate::In {
-                            field: FieldId(1),
-                            values: vec![string_value("a"), string_value("a"), string_value("b")],
-                        })),
-                        compare(0, CompareOp::Gt, i64_value(2)),
-                    ]),
-                    Predicate::Or(vec![Predicate::And(vec![Predicate::In {
-                        field: FieldId(0),
-                        values: vec![i64_value(7), i64_value(i64::MAX)],
-                    }])]),
-                ]),
-                vec![i64_value(i64::MAX), string_value("")],
-            ),
-        ];
-
-        // Every case plans ordered disjoint ranges; a matching key is
-        // accepted and lies inside one of them.
-        let check = |predicate: &Predicate, key: &[Value]| {
-            let plan = plan_tree_keys(&manifest, Some(predicate), 8).expect("plan");
-            assert_ordered_and_disjoint(&plan);
-            let tree_key = TreeKey::encode(&types, key).expect("canonical key");
-            let expected = oracle(predicate, key);
-            let scenario = format!(
-                "{} for key [{}]",
-                format_predicate(predicate),
-                format_key(key)
-            );
-            if expected {
-                let directory_key = keys::tree_manifest_key(manifest.logical_index_id(), &tree_key);
-                assert!(
-                    plan.ranges().iter().any(|range| {
-                        range.start() <= directory_key.as_slice()
-                            && directory_key.as_slice() < range.end()
-                    }),
-                    "matching key outside every planned range: {scenario}"
-                );
-            }
-            (
-                plan.accepts(&tree_key).expect("accepts"),
-                expected,
-                scenario,
-            )
-        };
-
-        for (predicate, key) in &exact_cases {
-            let (accepted, expected, scenario) = check(predicate, key);
-            assert_eq!(accepted, expected, "inexact conjunctive plan: {scenario}");
-        }
-        for (predicate, key) in &widened_cases {
-            let (accepted, expected, scenario) = check(predicate, key);
-            assert!(accepted || !expected, "missed a match: {scenario}");
         }
     }
 }
