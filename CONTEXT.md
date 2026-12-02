@@ -98,7 +98,7 @@ Empty internal bodies have no graph; nonempty bodies in every searchable
 topology state have one snapshot-bound graph.
 
 **Child Entry**:
-An internal-partition entry containing one child Partition Key and its centroid projection. Replacing the projection updates the child centroid atomically, together with the parent graph when configured.
+An internal-partition entry containing one child Partition Key and its immutable centroid projection.
 _Avoid_: Parent pointer, Leaf Entry
 
 **Filter Predicate**:
@@ -147,10 +147,6 @@ A finite, immutable, caller-owned directory of segmented canonical source Record
 **Coarse Shard**:
 A deterministic build-time partition of routing work produced from a bounded full-snapshot sample. Heavy Tree Keys split across multiple vector-space coarse centers; light Tree Keys hash into shared coarse shards. Coarse Shards exist only during Bulk Build and are not serving partitions.
 _Avoid_: Leaf Partition, Tree Key
-
-**Offline Refinement**:
-A caller-exclusive preparation operation on a settled Active Logical Index before serving. It improves leaf assignments and centroids under capacity constraints while preserving Partition Keys, topology and exact membership. Errors can leave a valid, partially refined index.
-_Avoid_: Bulk Construction, Building Index, atomic whole-operation refinement
 
 **Fixup Backlog**:
 The process-local count of pending plus running actionable Fixups used to observe bounded Structure Maintenance work.

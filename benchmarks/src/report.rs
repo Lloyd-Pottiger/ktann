@@ -233,12 +233,8 @@ pub struct Configuration {
     pub search_budgets: SearchBudgetConfiguration,
     /// Per-level beam used while importing records into the tree.
     pub write_beam_size: u32,
-    /// Local refinement rounds, or None for ordinary import.
+    /// Bulk Build intra-shard refinement rounds override, or None for BulkBuildOptions default.
     pub refinement_rounds: Option<usize>,
-    /// Resolved offline refinement centroid neighbor count.
-    pub refinement_neighbor_centroids: Option<usize>,
-    /// Resolved refinement input byte limit, excluding numerical workspace.
-    pub refinement_input_limit_bytes: Option<u64>,
     /// Per-request leaf-level base beam override, when present.
     pub leaf_beam_size_override: Option<u32>,
     /// Ordered leaf-beam values for a single-variable quality sweep.
@@ -411,11 +407,7 @@ pub struct QualitySweepMeasurements {
 pub struct ConstructionMeasurements {
     /// Bulk Build stage timings and immutable source binding, when applicable.
     pub bulk: Option<serde_json::Value>,
-    /// Completed offline relocation rounds (zero when refinement is skipped).
-    pub refinement_rounds: Option<u64>,
-    /// Accepted positive-gain moves across completed local rounds.
-    pub refinement_moves: Option<u64>,
-    /// Continuous elapsed time from import start through convergence and refinement.
+    /// Continuous elapsed time from construction start through convergence.
     pub wall_seconds: f64,
     /// Process CPU across the same complete construction interval.
     pub cpu_seconds: Option<f64>,
@@ -996,10 +988,10 @@ pub(crate) fn bulk_build_settings(
     use serde_json::json;
     [
         ("sample_items", json!(options.sample_items())),
+        ("refinement_rounds", json!(options.refinement_rounds())),
         ("parallelism", json!(worker.parallelism())),
         ("distributed_workers", json!(worker.distributed_workers())),
         ("worker_memory_bytes", json!(worker.memory_bytes())),
-        ("refinement_memory_bytes", json!(worker.memory_bytes())),
         ("graph_memory_bytes", json!(worker.graph_memory_bytes())),
         ("scratch_bytes", json!(worker.scratch_bytes())),
         ("load_max_mutations", json!(worker.max_txn_mutations())),

@@ -33,7 +33,6 @@ pub(crate) mod bulk_worker;
 pub(crate) mod fixup;
 pub(crate) mod lifecycle;
 pub(crate) mod reads;
-pub(crate) mod refine;
 pub(crate) mod search;
 pub(crate) mod verify;
 pub(crate) mod writes;
@@ -202,11 +201,12 @@ impl<B: Backend> Runtime<B> {
         maximum: usize,
         after: Option<crate::api::LogicalIndexId>,
     ) -> Result<crate::api::BulkCleanupPage> {
+        let (options, _drop_guard) = compute::drop_guarded_options(&OperationOptions::default());
         let retry = lifecycle::RetryPolicy::from_config(self.config());
         self.run_foreground(
             Operation::CleanupBulkBuild,
             None,
-            OperationOptions::default(),
+            options,
             move |mut context| async move {
                 bulk_worker::cleanup_pending(&mut context, maximum, after, retry).await
             },
@@ -304,6 +304,7 @@ impl<B: Backend> Runtime<B> {
         options: OperationOptions,
     ) -> Result<()> {
         let name = IndexName::new(name)?;
+        let (options, _drop_guard) = compute::drop_guarded_options(&options);
         let retry = lifecycle::RetryPolicy::from_config(self.config());
         self.run_foreground(
             Operation::DropIndex,
@@ -595,12 +596,11 @@ impl<B: Backend> RuntimeInner<B> {
             }
         };
         // Ordinary operations retain direct admission without an allocation.
-        // Search and bulk/refinement operations share admission with CPU work.
+        // Search, verify, and bulk operations share admission with CPU work.
         let admission = if matches!(
             operation,
             Operation::Search
                 | Operation::Verify
-                | Operation::Refine
                 | Operation::RunBulkBuild
                 | Operation::PublishBulkBuild
                 | Operation::CleanupBulkBuild

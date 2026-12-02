@@ -251,9 +251,7 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
                 .start_bulk_build(
                     "bulk-disk-ref",
                     &input,
-                    construction_options()
-                        .with_refinement_rounds(Some(2))
-                        .unwrap(),
+                    construction_options().with_refinement_rounds(2).unwrap(),
                 )
                 .await
                 .unwrap();
@@ -527,3 +525,6 @@ mod routing;
 
 #[path = "bulk_serving/filtered.rs"]
 mod filtered;
+
+#[path = "bulk_serving/mips.rs"]
+mod mips;

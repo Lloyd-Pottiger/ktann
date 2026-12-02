@@ -707,3 +707,198 @@ fn source_identity_has_golden_bytes_across_coordinate_blocks() {
         }
     }
 }
+
+#[test]
+fn inner_product_updates_handle_in_ball_insert_norm_growth_rebuild_and_max_norm_delete() {
+    let dim = 8_usize;
+    let shells = [0.5_f32, 1.0, 2.0, 4.0];
+    let mut rng = 0x517c_c1b7_2722_0a95_u64;
+    let kernel = VectorKernel::new(dim, Metric::InnerProduct, [9; 32]).unwrap();
+    let initial_n = 128_usize;
+    let mut rows: Vec<ChildEntry> = (0..initial_n)
+        .map(|i| {
+            let v = shell_vector(&mut rng, dim, shells[i % shells.len()]);
+            ChildEntry::new(
+                key((i as u64 + 1) * 10),
+                kernel.preprocess(&v).unwrap().into_vec(),
+            )
+        })
+        .collect();
+    let params = Parameters {
+        m: 12,
+        ef_construction: 128,
+        seed: [7; 32],
+    };
+    let tree = tree();
+    let make_source = |n: usize, epoch: u64| GraphSource {
+        index: index(),
+        tree: &tree,
+        parent: key(1),
+        header: PartitionHeader::new(2, n as u32, epoch, PartitionState::Ready).unwrap(),
+        parameters: params,
+    };
+
+    let base = build(&kernel, &rows, params);
+    let base_records = base
+        .persist(index(), make_source(rows.len(), 10).header, MEMORY, &|| {
+            Ok(())
+        })
+        .unwrap();
+
+    // 1. Insert within existing M_p (norm 2.0 <= 4.0): incremental path succeeds and keeps recall.
+    let mut in_ball = rows.clone();
+    let in_ball_vec = kernel
+        .preprocess(&shell_vector(&mut rng, dim, 2.0))
+        .unwrap()
+        .into_vec();
+    in_ball.push(ChildEntry::new(key(2000), in_ball_vec));
+    let in_ball_view = Centroids::new(&kernel, &in_ball, 4096, &|| Ok(())).unwrap();
+    let in_ball_header =
+        PartitionHeader::new(2, in_ball.len() as u32, 11, PartitionState::Ready).unwrap();
+    let in_ball_updated = super::super::persistence::update_records(
+        base.centroids,
+        in_ball_view,
+        make_source(rows.len(), 10),
+        &base_records.descriptor,
+        base_records.chunks(),
+        in_ball_header,
+        MEMORY,
+        &|| Ok(()),
+    )
+    .unwrap()
+    .records;
+    let in_ball_restored = TestGraph::restore(
+        in_ball_view,
+        make_source(in_ball.len(), 11),
+        &in_ball_updated.descriptor,
+        in_ball_updated.chunks(),
+        MEMORY,
+        &|| Ok(()),
+    )
+    .unwrap();
+    let mut scratch = Workspace::new(in_ball.len() + 8, params.m, MEMORY).unwrap();
+    for _ in 0..8 {
+        let q = kernel
+            .preprocess(&shell_vector(&mut rng, dim, 1.0))
+            .unwrap();
+        let exact = in_ball_view.exact(&q, 8, MEMORY, &|| Ok(())).unwrap();
+        let (actual, _) = in_ball_restored
+            .search(&q, 8, in_ball.len(), MEMORY, &mut scratch, &|| Ok(()))
+            .unwrap();
+        assert_eq!(actual, exact);
+    }
+
+    // 2. Insert at 10x initial M_p (norm 40.0 > 4.0): must fall back to full single-parent
+    // `build_graph`, matching a fresh build bit-for-bit and achieving > 95% MIPS recall.
+    let mut grown = rows.clone();
+    for extra in 0..8_u64 {
+        let v = kernel
+            .preprocess(&shell_vector(&mut rng, dim, 40.0))
+            .unwrap()
+            .into_vec();
+        grown.push(ChildEntry::new(key(3000 + extra), v));
+    }
+    let grown_view = Centroids::new(&kernel, &grown, 4096, &|| Ok(())).unwrap();
+    let grown_header =
+        PartitionHeader::new(2, grown.len() as u32, 12, PartitionState::Ready).unwrap();
+    let grown_updated = super::super::persistence::update_records(
+        base.centroids,
+        grown_view,
+        make_source(rows.len(), 10),
+        &base_records.descriptor,
+        base_records.chunks(),
+        grown_header,
+        MEMORY,
+        &|| Ok(()),
+    )
+    .unwrap()
+    .records;
+    let fresh_grown = build(&kernel, &grown, params);
+    let fresh_records = fresh_grown
+        .persist(index(), grown_header, MEMORY, &|| Ok(()))
+        .unwrap();
+    assert_eq!(
+        grown_updated.descriptor, fresh_records.descriptor,
+        "M_p growth must fall back cleanly to build_graph"
+    );
+    assert_eq!(
+        grown_updated.chunks().collect::<Vec<_>>(),
+        fresh_records.chunks().collect::<Vec<_>>()
+    );
+    let grown_restored = TestGraph::restore(
+        grown_view,
+        make_source(grown.len(), 12),
+        &grown_updated.descriptor,
+        grown_updated.chunks(),
+        MEMORY,
+        &|| Ok(()),
+    )
+    .unwrap();
+    let mut hits_ok = 0_usize;
+    let queries = 24_usize;
+    for _ in 0..queries {
+        let q = kernel
+            .preprocess(&shell_vector(&mut rng, dim, 1.0))
+            .unwrap();
+        let exact = grown_view.exact(&q, 8, MEMORY, &|| Ok(())).unwrap();
+        let (actual, _) = grown_restored
+            .search(&q, 8, 64, MEMORY, &mut scratch, &|| Ok(()))
+            .unwrap();
+        for hit in &actual {
+            hits_ok += usize::from(exact.iter().any(|e| e.node == hit.node));
+        }
+    }
+    let recall = hits_ok as f64 / (queries * 8) as f64;
+    assert!(
+        recall > 0.95,
+        "rebuilt M_p-grown IP graph must maintain >95% MIPS recall, got {recall:.4}"
+    );
+
+    // 3. Delete all 10x-norm children via `retain`: succeeds and stays exact at full ef.
+    rows.pop();
+    let shrunk_view = Centroids::new(&kernel, &rows, 4096, &|| Ok(())).unwrap();
+    let shrunk_header =
+        PartitionHeader::new(2, rows.len() as u32, 13, PartitionState::Ready).unwrap();
+    let shrunk_updated = super::super::persistence::update_records(
+        grown_view,
+        shrunk_view,
+        make_source(grown.len(), 12),
+        &grown_updated.descriptor,
+        grown_updated.chunks(),
+        shrunk_header,
+        MEMORY,
+        &|| Ok(()),
+    )
+    .unwrap()
+    .records;
+    let shrunk_restored = TestGraph::restore(
+        shrunk_view,
+        make_source(rows.len(), 13),
+        &shrunk_updated.descriptor,
+        shrunk_updated.chunks(),
+        MEMORY,
+        &|| Ok(()),
+    )
+    .unwrap();
+    let q = kernel
+        .preprocess(&shell_vector(&mut rng, dim, 1.0))
+        .unwrap();
+    assert_eq!(
+        shrunk_restored
+            .search(&q, 8, rows.len(), MEMORY, &mut scratch, &|| Ok(()))
+            .unwrap()
+            .0,
+        shrunk_view.exact(&q, 8, MEMORY, &|| Ok(())).unwrap()
+    );
+
+    // 4. Extreme finite coordinates (`f32::MAX`) never overflow `BuildGeometry` in `f64`.
+    let extreme_kernel = VectorKernel::new(4, Metric::InnerProduct, [0; 32]).unwrap();
+    let extreme_rows = children(vec![
+        vec![f32::MAX, 0.0, 0.0, 0.0],
+        vec![0.0, f32::MAX, 0.0, 0.0],
+        vec![1.0, 0.0, 0.0, 0.0],
+        vec![0.0, 0.0, 0.0, 0.0],
+    ]);
+    let extreme_graph = build(&extreme_kernel, &extreme_rows, params);
+    validated_encoding(&extreme_graph, params.m);
+}

@@ -1,8 +1,8 @@
-//! Sharded segment ingestion, leaf construction, bounded halo refinement,
+//! Sharded segment ingestion, leaf construction, intra-shard flat balanced Lloyd,
 //! direct serving KV encoding, and checksummed scratch codecs.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -14,11 +14,7 @@ use xxhash_rust::xxh3::{xxh3_64, xxh3_128_with_seed};
 
 use crate::api::{DataType, Error, ErrorKind, MAX_RECORD_ID_BYTES, PartitionKey, Result, Value};
 use crate::maintenance::routing::kernel_for;
-use crate::refinement::{
-    LeafCenter, LeafNeighbors, RefineLeaf, accept_moves, best_move, candidate_scratch_bytes,
-    leaf_neighbors, mean, refine_leaves,
-};
-use crate::search::numeric::VectorKernel;
+use crate::search::numeric::{VectorKernel, compare_finite, compare_finite_f32, max_abs_finite};
 use crate::search::rabitq::RaBitQ7;
 use crate::storage::backend::HardLimits;
 use crate::storage::keys::{self, LogicalKey, MAX_TREE_KEY_BYTES, TreeKey};
@@ -35,11 +31,17 @@ use super::files::{
 };
 use super::graphs::{GraphMemoryBudget, build_internal_graph};
 use super::input::InputSnapshot;
-use super::plan::{MAX_TOTAL_SHARDS, SAMPLE_SEED, ShardPlan, nearest_center, train_centers};
+use super::plan::{
+    CenterSeeding, MAX_TOTAL_SHARDS, SAMPLE_SEED, ShardPlan, train_centers_flat,
+    train_centers_flat_with_seeding,
+};
 
-pub(crate) const MAX_HALO_LEAVES_CAP: usize = 32_768;
 pub(crate) const INDEX_ENTRY_BYTES: u64 = 32; // `(offset: u64, len: u64, xxh3_64: u64, count: u64)`
 const PARALLEL_PARTITION_MIN_ITEMS: usize = 1_024;
+const ROUTE_BATCH_ROWS: usize = 64;
+const FLAT_LLOYD_EXACT_ALL_MAX_LEAVES: usize = 64;
+const FLAT_LLOYD_EXACT_NBR_MAX_LEAVES: usize = 4_096;
+const FLAT_LLOYD_K_NBR: usize = 48;
 
 fn run_scoped_workers<R: Send>(
     workers: usize,
@@ -404,12 +406,100 @@ pub(crate) fn ingest_segment_range(
     } else {
         None
     };
+    let empty_heavy_idx = empty_tree_key
+        .as_ref()
+        .and_then(|tk| plan.heavy_tree_index(tk));
 
     let mut rows_by_shard: Vec<ShardRows> = (0..num_shards).map(|_| ShardRows::new(dim)).collect();
     let mut ids_by_bucket = vec![Vec::new(); num_buckets];
     let mut records = 0_u64;
     let mut vec_buf = vec![0.0_f32; dim];
-    let mut rot_buf = vec![0.0_f32; dim];
+
+    let mut batch_meta: Vec<(TreeKey, Bytes, Bytes, Option<usize>)> =
+        Vec::with_capacity(ROUTE_BATCH_ROWS);
+    let mut batch_vecs: Vec<f32> = Vec::with_capacity(ROUTE_BATCH_ROWS.saturating_mul(dim));
+    let mut batch_shards = [0_u32; ROUTE_BATCH_ROWS];
+    let mut sub_vecs: Vec<f32> = Vec::new();
+    let mut sub_pos: Vec<usize> = Vec::new();
+    let mut sub_shards: Vec<u32> = Vec::new();
+
+    let flush_batch = |batch_meta: &mut Vec<(TreeKey, Bytes, Bytes, Option<usize>)>,
+                       batch_vecs: &mut Vec<f32>,
+                       batch_shards: &mut [u32; ROUTE_BATCH_ROWS],
+                       sub_vecs: &mut Vec<f32>,
+                       sub_pos: &mut Vec<usize>,
+                       sub_shards: &mut Vec<u32>,
+                       rows_by_shard: &mut [ShardRows]| {
+        let n = batch_meta.len();
+        if n == 0 {
+            return;
+        }
+        if n == 1 {
+            let (tree_key, id, packed_fields, heavy_idx) =
+                batch_meta.pop().expect("single buffered row");
+            let shard = match heavy_idx {
+                Some(h_idx) => {
+                    let mut out = [0_u32; 1];
+                    plan.route_heavy_batch(&kernel, h_idx, &batch_vecs[..dim], &mut out);
+                    out[0]
+                }
+                None => plan.route_light_shard(&tree_key),
+            } as usize;
+            rows_by_shard[shard].push_packed(tree_key, id, packed_fields, &batch_vecs[..dim]);
+            batch_vecs.clear();
+            return;
+        }
+        let first_heavy = batch_meta[0].3;
+        if batch_meta.iter().all(|m| m.3 == first_heavy) {
+            if let Some(h_idx) = first_heavy {
+                plan.route_heavy_batch(&kernel, h_idx, batch_vecs, &mut batch_shards[..n]);
+            } else {
+                for (i, (tk, _, _, _)) in batch_meta.iter().enumerate() {
+                    batch_shards[i] = plan.route_light_shard(tk);
+                }
+            }
+        } else {
+            let mut routed = [false; ROUTE_BATCH_ROWS];
+            for (i, (tk, _, _, heavy_idx)) in batch_meta.iter().enumerate() {
+                if heavy_idx.is_none() {
+                    batch_shards[i] = plan.route_light_shard(tk);
+                    routed[i] = true;
+                }
+            }
+            for i in 0..n {
+                if routed[i] {
+                    continue;
+                }
+                let Some(h_idx) = batch_meta[i].3 else {
+                    continue;
+                };
+                sub_vecs.clear();
+                sub_pos.clear();
+                for j in i..n {
+                    if !routed[j] && batch_meta[j].3 == Some(h_idx) {
+                        routed[j] = true;
+                        sub_pos.push(j);
+                        sub_vecs.extend_from_slice(&batch_vecs[j * dim..(j + 1) * dim]);
+                    }
+                }
+                sub_shards.resize(sub_pos.len(), 0);
+                plan.route_heavy_batch(&kernel, h_idx, sub_vecs, sub_shards);
+                for (&pos, &s) in sub_pos.iter().zip(sub_shards.iter()) {
+                    batch_shards[pos] = s;
+                }
+            }
+        }
+        for (i, (tree_key, id, packed_fields, _)) in batch_meta.drain(..).enumerate() {
+            let shard = batch_shards[i] as usize;
+            rows_by_shard[shard].push_packed(
+                tree_key,
+                id,
+                packed_fields,
+                &batch_vecs[i * dim..(i + 1) * dim],
+            );
+        }
+        batch_vecs.clear();
+    };
 
     for seg_idx in seg_range {
         let seg_u32 = u32::try_from(seg_idx).map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
@@ -439,9 +529,13 @@ pub(crate) fn ingest_segment_range(
                 check_limit(plen.saturating_add(5), keys::payload_key)?;
             }
 
-            let tree_key = match &empty_tree_key {
-                Some(tk) => tk.clone(),
-                None => source::project_tree_key(manifest, &fields)?,
+            let (tree_key, heavy_idx) = match &empty_tree_key {
+                Some(tk) => (tk.clone(), empty_heavy_idx),
+                None => {
+                    let tk = source::project_tree_key(manifest, &fields)?;
+                    let h = plan.heavy_tree_index(&tk);
+                    (tk, h)
+                }
             };
 
             ids_by_bucket[plan.id_bucket(&id) as usize].push((
@@ -459,14 +553,35 @@ pub(crate) fn ingest_segment_range(
                 Bytes::from(source::encode_row_meta(config, &id, &fields)?)
             };
 
-            kernel.preprocess_into(&vec_buf, &mut rot_buf)?;
-            let shard = plan.route_shard(&kernel, &tree_key, &rot_buf) as usize;
-            rows_by_shard[shard].push_packed(tree_key, id, packed_fields, &rot_buf);
+            let vec_start = batch_vecs.len();
+            batch_vecs.resize(vec_start + dim, 0.0);
+            kernel.preprocess_into(&vec_buf, &mut batch_vecs[vec_start..vec_start + dim])?;
+            batch_meta.push((tree_key, id, packed_fields, heavy_idx));
+            if batch_meta.len() == ROUTE_BATCH_ROWS {
+                flush_batch(
+                    &mut batch_meta,
+                    &mut batch_vecs,
+                    &mut batch_shards,
+                    &mut sub_vecs,
+                    &mut sub_pos,
+                    &mut sub_shards,
+                    &mut rows_by_shard,
+                );
+            }
             records = records
                 .checked_add(1)
                 .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
         }
     }
+    flush_batch(
+        &mut batch_meta,
+        &mut batch_vecs,
+        &mut batch_shards,
+        &mut sub_vecs,
+        &mut sub_pos,
+        &mut sub_shards,
+        &mut rows_by_shard,
+    );
     Ok(SegmentIngest {
         records,
         ids_by_bucket,
@@ -509,12 +624,12 @@ pub(crate) fn compute_shard_remap(
             continue;
         }
         while let Some(under) = active.iter().position(|&c| c > 0 && c < min_leaf) {
-            let origin = &heavy.centers[under];
+            let origin = heavy.center(under);
             let best_target = (0..active.len())
                 .filter(|&other| other != under && active[other] > 0)
                 .min_by(|&a, &b| {
-                    let da = kernel.routing_distances_validated([&heavy.centers[a]], origin)[0];
-                    let db = kernel.routing_distances_validated([&heavy.centers[b]], origin)[0];
+                    let da = kernel.placement_distances_validated([heavy.center(a)], origin)[0];
+                    let db = kernel.placement_distances_validated([heavy.center(b)], origin)[0];
                     da.total_cmp(&db).then_with(|| a.cmp(&b))
                 });
             let Some(target) = best_target else {
@@ -541,23 +656,6 @@ pub(crate) struct ShardLeaf {
     pub centroid: PartitionCentroid,
     /// Indices into the owning `ShardState::rows`, strictly sorted by `Record ID`.
     pub members: Vec<usize>,
-}
-
-impl LeafCenter for ShardLeaf {
-    fn center(&self) -> &[f32] {
-        self.centroid.components()
-    }
-}
-
-impl RefineLeaf for ShardLeaf {
-    fn members(&self) -> &[usize] {
-        &self.members
-    }
-
-    fn set_refined(&mut self, centroid: PartitionCentroid, members: Vec<usize>) {
-        self.centroid = centroid;
-        self.members = members;
-    }
 }
 
 /// Complete leaf state of one Coarse Shard.
@@ -644,11 +742,13 @@ where
     }
 
     check()?;
+    let dim = kernel.dimension();
     let cap = sample_items.max(2);
-    let sample: Vec<(Bytes, Box<[f32]>)> = if items.len() <= cap {
+    let mut sample_pairs: Vec<(Bytes, usize)> = if items.len() <= cap {
         items
             .iter()
-            .map(|(_, it)| (it.sample_key(), Box::from(it.vec())))
+            .enumerate()
+            .map(|(pos, (_, it))| (it.sample_key(), pos))
             .collect()
     } else {
         let mut heap = BinaryHeap::with_capacity(cap + 1);
@@ -663,22 +763,68 @@ where
             }
         }
         heap.into_iter()
-            .map(|(_, id_bytes, pos)| (id_bytes, Box::from(items[pos].1.vec())))
+            .map(|(_, id_bytes, pos)| (id_bytes, pos))
             .collect()
     };
+    sample_pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+    let sample_len = sample_pairs.len();
+    let mut sample_flat = Vec::with_capacity(sample_len.saturating_mul(dim));
+    for (_, pos) in sample_pairs {
+        sample_flat.extend_from_slice(items[pos].1.vec());
+    }
 
     let desired = (items.len() as u64).div_ceil(max_cap as u64).min(8) as usize;
     let max_feasible_k = (items.len() / (min_cap.max(1) as usize)).max(2);
-    let k = sample.len().min(desired).min(max_feasible_k).max(2);
-    let centers = train_centers(kernel, sample, k, 10, parallelism, check)?;
+    let k = sample_len.min(desired).min(max_feasible_k).max(2);
+    let centers = train_centers_flat_with_seeding(
+        kernel,
+        &sample_flat,
+        k,
+        10,
+        parallelism,
+        CenterSeeding::FarthestFirst,
+        check,
+    )?;
+    let centers_count = centers.len() / dim;
 
-    let mut counts = vec![0_usize; centers.len()];
-    for (label, it) in items.iter_mut() {
-        *label = nearest_center(kernel, it.vec(), &centers);
+    let mut items_max_abs = 0.0_f32;
+    for (_, it) in items.iter() {
+        let m = max_abs_finite(it.vec());
+        if m > items_max_abs {
+            items_max_abs = m;
+        }
+    }
+    let use_f32 = kernel.safe_for_f32_pair(items_max_abs, max_abs_finite(&centers));
+
+    let mut counts = vec![0_usize; centers_count];
+    let (chunks, tail) = items.as_chunks_mut::<4>();
+    for chunk in chunks {
+        let vecs = [
+            chunk[0].1.vec(),
+            chunk[1].1.vec(),
+            chunk[2].1.vec(),
+            chunk[3].1.vec(),
+        ];
+        let labels = kernel.nearest_centers_rows_4(vecs, &centers, use_f32);
+        for (slot, label) in chunk.iter_mut().zip(labels) {
+            slot.0 = label;
+            counts[label] += 1;
+        }
+    }
+    for (label, it) in tail {
+        *label = kernel.nearest_center_flat(it.vec(), &centers, use_f32);
         counts[*label] += 1;
     }
 
-    rebalance_by_margin(kernel, &centers, items, &mut counts, min_cap as usize);
+    rebalance_by_margin(
+        kernel,
+        &centers,
+        use_f32,
+        items,
+        &mut counts,
+        min_cap as usize,
+    );
     items.sort_unstable_by_key(|(label, _)| *label);
 
     let total_items = items.len();
@@ -758,11 +904,16 @@ where
     )
 }
 
-/// Constructs initial leaves for one Coarse Shard with explicit intra-shard parallelism.
+/// Constructs and optionally refines leaves for one Coarse Shard with explicit
+/// intra-shard parallelism.
+///
+/// When `refinement_rounds > 0`, runs flat intra-shard balanced Lloyd passes over
+/// each Tree Key's leaves inside this shard (covering both heavy and light shards).
 pub(crate) fn build_shard_leaves_with_parallelism(
     manifest: &IndexManifest,
     sample_items: usize,
     rows: ShardRows,
+    refinement_rounds: u8,
     parallelism: usize,
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<ShardState> {
@@ -784,6 +935,16 @@ pub(crate) fn build_shard_leaves_with_parallelism(
     let mut leaves = Vec::new();
     {
         let rows_ref = &rows;
+        let mut owner = if refinement_rounds > 0 {
+            vec![u32::MAX; rows_ref.rows.len()]
+        } else {
+            Vec::new()
+        };
+        let rows_max_abs = if refinement_rounds > 0 {
+            max_abs_finite(&rows_ref.vectors)
+        } else {
+            0.0
+        };
         for (_, (tree_key, indices)) in by_tree {
             check()?;
             // Global `STAGE_DEDUP` already guarantees unique Record IDs across all segments and
@@ -791,7 +952,7 @@ pub(crate) fn build_shard_leaves_with_parallelism(
             // tie and orders every emitted leaf canonically by Record ID.
             debug_assert!(
                 {
-                    let mut seen = HashSet::with_capacity(indices.len());
+                    let mut seen = std::collections::HashSet::with_capacity(indices.len());
                     indices.iter().all(|&i| seen.insert(&rows_ref.rows[i].id))
                 },
                 "STAGE_DEDUP must guarantee unique Record IDs before STAGE_LEAVES"
@@ -808,7 +969,7 @@ pub(crate) fn build_shard_leaves_with_parallelism(
                     )
                 })
                 .collect();
-            let tree_leaves = partition_recursively(
+            let mut tree_leaves = partition_recursively(
                 &kernel,
                 sample_items,
                 min_leaf,
@@ -826,6 +987,20 @@ pub(crate) fn build_shard_leaves_with_parallelism(
                 },
                 check,
             )?;
+            if refinement_rounds > 0 && tree_leaves.len() >= 2 {
+                refine_tree_leaves_flat(
+                    &kernel,
+                    rows_ref,
+                    rows_max_abs,
+                    &mut tree_leaves,
+                    &mut owner,
+                    min_leaf as usize,
+                    max_leaf,
+                    refinement_rounds,
+                    parallelism,
+                    check,
+                )?;
+            }
             leaves.extend(tree_leaves);
         }
     }
@@ -837,8 +1012,7 @@ pub(crate) fn compute_leaf_centroid(
     rows: &ShardRows,
     members: &[usize],
 ) -> Result<PartitionCentroid> {
-    mean(
-        kernel,
+    kernel.centroid_mean(
         members
             .iter()
             .map(|&idx| rows.vector(rows.rows[idx].vec_slot)),
@@ -848,12 +1022,15 @@ pub(crate) fn compute_leaf_centroid(
 
 fn migrate_boundary_points<T: PartitionItem>(
     kernel: &VectorKernel,
-    centers: &[Box<[f32]>],
+    centers: &[f32],
+    use_f32: bool,
     items: &mut [(usize, T)],
     counts: &mut [usize],
     can_donate: impl Fn(usize, &[usize]) -> bool,
     can_receive: impl Fn(usize, &[usize]) -> bool,
 ) -> bool {
+    let dim = kernel.dimension();
+    let k = centers.len() / dim;
     let mut cands: Vec<(f64, usize, usize)> = Vec::new();
     for (pos, (label, it)) in items.iter().enumerate() {
         let src = *label;
@@ -861,14 +1038,24 @@ fn migrate_boundary_points<T: PartitionItem>(
             continue;
         }
         let vec = it.vec();
-        let d_src = kernel.routing_distances_validated([&centers[src]], vec)[0];
+        let src_center = &centers[src * dim..(src + 1) * dim];
+        let d_src = if use_f32 {
+            f64::from(kernel.placement_distance_f32(vec, src_center))
+        } else {
+            kernel.placement_distances_validated([src_center], vec)[0]
+        };
         let mut best = (f64::INFINITY, usize::MAX);
-        for (c, center) in centers.iter().enumerate() {
+        for c in 0..k {
             if c == src || !can_receive(c, counts) {
                 continue;
             }
-            let d = kernel.routing_distances_validated([center], vec)[0];
-            let ord = d.total_cmp(&best.0);
+            let center = &centers[c * dim..(c + 1) * dim];
+            let d = if use_f32 {
+                f64::from(kernel.placement_distance_f32(vec, center))
+            } else {
+                kernel.placement_distances_validated([center], vec)[0]
+            };
+            let ord = compare_finite(d, best.0);
             if ord.is_lt() || (ord.is_eq() && c < best.1) {
                 best = (d, c);
             }
@@ -899,7 +1086,8 @@ fn migrate_boundary_points<T: PartitionItem>(
 /// by migrating boundary points in ascending relative distance margin (`d(x, c_alt) - d(x, c_cur)`).
 fn rebalance_by_margin<T: PartitionItem>(
     kernel: &VectorKernel,
-    centers: &[Box<[f32]>],
+    centers: &[f32],
+    use_f32: bool,
     items: &mut [(usize, T)],
     counts: &mut [usize],
     min: usize,
@@ -913,6 +1101,7 @@ fn rebalance_by_margin<T: PartitionItem>(
         if !migrate_boundary_points(
             kernel,
             centers,
+            use_f32,
             items,
             counts,
             |c, cts| c == src && cts[c] > max,
@@ -925,6 +1114,7 @@ fn rebalance_by_margin<T: PartitionItem>(
         if !migrate_boundary_points(
             kernel,
             centers,
+            use_f32,
             items,
             counts,
             |c, cts| cts[c] > min,
@@ -937,398 +1127,1121 @@ fn rebalance_by_margin<T: PartitionItem>(
     debug_assert!(counts.iter().all(|&c| c >= min && c <= max));
 }
 
-#[derive(Clone)]
-struct CentroidRef {
-    centroid: PartitionCentroid,
+/// Candidate intra-shard relocation with exact `f64`-verified primary gain `g1`
+/// and optional fallback target `d2` (also verified to have positive exact gain).
+#[derive(Clone, Copy)]
+struct LocalMove {
+    g1: f64,
+    row_idx: u32,
+    src: u32,
+    d1: u32,
+    d2: u32,
 }
 
-impl LeafCenter for CentroidRef {
-    fn center(&self) -> &[f32] {
-        self.centroid.components()
-    }
+/// Capacity-blocked move recorded in Pass 1 for capacity-neutral 2-way mutual swaps in Pass 2.
+#[derive(Clone, Copy)]
+struct BlockedMove {
+    gain: f64,
+    pair_lo: u32,
+    pair_hi: u32,
+    row_idx: u32,
+    forward: bool,
 }
 
-/// One positive-gain move proposal emitted during parallel halo scoring.
-#[derive(Clone)]
-pub(crate) struct MoveProposal {
-    pub gain: f64,
-    pub id: Bytes,
-    pub src_shard: u32,
-    pub src_local_leaf: u32,
-    pub src_row_idx: u32,
-    pub dst_shard: u32,
-    pub dst_local_leaf: u32,
+/// Intra-shard leaf candidate neighborhoods for Stage 3 flat balanced Lloyd.
+enum IntraShardNeighbors {
+    /// `L_s <= 64`: every leaf scores all other `L_s - 1` leaves.
+    All(usize),
+    /// `L_s > 64`: flat `L_s * k_nbr` neighbor leaf ordinals (`u32::MAX` for unused slots).
+    Lists { k_nbr: usize, flat: Vec<u32> },
 }
 
-/// Per-leaf byte reservation during refinement candidate scoring.
-pub(crate) const fn refinement_per_leaf_bytes(dim: usize) -> usize {
-    dim.saturating_mul(4)
-        .saturating_add(64)
-        .saturating_add(std::mem::size_of::<LeafNeighbors>())
-}
-
-/// Total working bytes required to score a halo neighborhood of `leaves` leaves.
-pub(crate) fn halo_needed_bytes(leaves: usize, per_leaf: usize) -> Option<usize> {
-    leaves
-        .checked_mul(per_leaf)?
-        .checked_add(candidate_scratch_bytes(leaves, 1).ok()?)
-}
-
-/// Deterministically derives the layout-binding `max_halo_leaves` cap from dimension
-/// and planner `worker_memory_bytes` so persisted `plan.bin` fixes halo admission across
-/// collaborative peers regardless of each worker's local `memory_bytes`.
-pub(crate) fn compute_max_halo_leaves(dim: usize, worker_memory_bytes: usize) -> usize {
-    let per_leaf = refinement_per_leaf_bytes(dim);
-    let halo_unit_budget = (worker_memory_bytes / 2)
-        .max(per_leaf.saturating_mul(2))
-        .min(worker_memory_bytes);
-    let upper = (halo_unit_budget / per_leaf.max(1)).clamp(1, MAX_HALO_LEAVES_CAP);
-    let mut lo = 1_usize;
-    let mut hi = upper;
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        if halo_needed_bytes(mid, per_leaf).is_some_and(|b| b <= halo_unit_budget) {
-            lo = mid;
-        } else {
-            hi = mid - 1;
+impl IntraShardNeighbors {
+    fn fill_for_leaf(&self, src: usize, out: &mut Vec<u32>) {
+        out.clear();
+        match self {
+            Self::All(n) => {
+                out.reserve(n.saturating_sub(1));
+                for idx in 0..*n {
+                    if idx != src {
+                        out.push(idx as u32);
+                    }
+                }
+            }
+            Self::Lists { k_nbr, flat } => {
+                let slice = &flat[src * k_nbr..(src + 1) * k_nbr];
+                out.extend(slice.iter().copied().filter(|&n| n != u32::MAX));
+            }
         }
     }
-    lo
+
+    fn any_dirty(&self, src: usize, prev_dirty: &[bool]) -> bool {
+        match self {
+            Self::All(_) => prev_dirty.iter().any(|&d| d),
+            Self::Lists { k_nbr, flat } => flat[src * k_nbr..(src + 1) * k_nbr]
+                .iter()
+                .any(|&n| n != u32::MAX && prev_dirty[n as usize]),
+        }
+    }
 }
 
-/// Refines one light-tree Coarse Shard independently.
-pub(crate) fn refine_single_light_shard(
-    manifest: &IndexManifest,
-    shard: &mut ShardState,
-    rounds: u8,
-    memory_budget_bytes: usize,
+#[inline]
+fn retain_top_k_f32(list: &mut [(f32, u32); FLAT_LLOYD_K_NBR], k_nbr: usize, d: f32, target: u32) {
+    let last = k_nbr - 1;
+    let worst = list[last];
+    if compare_finite_f32(d, worst.0)
+        .then_with(|| target.cmp(&worst.1))
+        .is_ge()
+    {
+        return;
+    }
+    let pos = list[..k_nbr].partition_point(|&(prev_d, prev_t)| {
+        compare_finite_f32(prev_d, d)
+            .then_with(|| prev_t.cmp(&target))
+            .is_lt()
+    });
+    list.copy_within(pos..last, pos + 1);
+    list[pos] = (d, target);
+}
+
+#[inline]
+fn retain_top_k_f64(list: &mut [(f64, u32); FLAT_LLOYD_K_NBR], k_nbr: usize, d: f64, target: u32) {
+    let last = k_nbr - 1;
+    let worst = list[last];
+    if compare_finite(d, worst.0)
+        .then_with(|| target.cmp(&worst.1))
+        .is_ge()
+    {
+        return;
+    }
+    let pos = list[..k_nbr].partition_point(|&(prev_d, prev_t)| {
+        compare_finite(prev_d, d)
+            .then_with(|| prev_t.cmp(&target))
+            .is_lt()
+    });
+    list.copy_within(pos..last, pos + 1);
+    list[pos] = (d, target);
+}
+
+/// Discovers intra-shard neighbor leaves without native HNSW:
+/// - `L_s <= 64`: score all other leaves directly.
+/// - `64 < L_s <= 4,096`: exact tiled `f32` pairwise top-48 (`f64` fallback if out of range).
+/// - `L_s > 4,096`: pure-Rust 2-level coarse bucketing + tiled `f32` scoring.
+fn compute_intra_shard_neighbors(
+    kernel: &VectorKernel,
+    flat_centers: &[f32],
+    use_f32: bool,
+    parallelism: usize,
+    check: &(dyn Fn() -> Result<()> + Sync),
+) -> Result<IntraShardNeighbors> {
+    let dim = kernel.dimension();
+    let num_leaves = flat_centers.len() / dim;
+    if num_leaves <= FLAT_LLOYD_EXACT_ALL_MAX_LEAVES {
+        return Ok(IntraShardNeighbors::All(num_leaves));
+    }
+    if num_leaves <= FLAT_LLOYD_EXACT_NBR_MAX_LEAVES {
+        return exact_top_k_neighbors(kernel, flat_centers, use_f32, parallelism, check);
+    }
+    bucketed_top_k_neighbors(kernel, flat_centers, use_f32, parallelism, check)
+}
+
+fn exact_top_k_neighbors(
+    kernel: &VectorKernel,
+    flat_centers: &[f32],
+    use_f32: bool,
+    parallelism: usize,
+    check: &(dyn Fn() -> Result<()> + Sync),
+) -> Result<IntraShardNeighbors> {
+    let dim = kernel.dimension();
+    let n = flat_centers.len() / dim;
+    let k_nbr = FLAT_LLOYD_K_NBR.min(n - 1);
+
+    if parallelism <= 1 {
+        const TILE: usize = 32;
+        let mut flat = vec![u32::MAX; n * k_nbr];
+        if use_f32 {
+            let mut top = vec![[(f32::INFINITY, u32::MAX); FLAT_LLOYD_K_NBR]; n];
+            for r_start in (0..n).step_by(TILE) {
+                let r_end = (r_start + TILE).min(n);
+                for c_start in (r_start..n).step_by(TILE) {
+                    check()?;
+                    let c_end = (c_start + TILE).min(n);
+                    if c_start == r_start {
+                        // Diagonal block: score each upper-triangle pair `(i < j)` once.
+                        for i in r_start..r_end {
+                            let ci = &flat_centers[i * dim..(i + 1) * dim];
+                            let mut j = i + 1;
+                            while j + 1 < c_end {
+                                let pair = kernel.placement_distances_1x2_f32(
+                                    ci,
+                                    [
+                                        &flat_centers[j * dim..(j + 1) * dim],
+                                        &flat_centers[(j + 1) * dim..(j + 2) * dim],
+                                    ],
+                                );
+                                retain_top_k_f32(&mut top[i], k_nbr, pair[0], j as u32);
+                                retain_top_k_f32(&mut top[j], k_nbr, pair[0], i as u32);
+                                retain_top_k_f32(&mut top[i], k_nbr, pair[1], (j + 1) as u32);
+                                retain_top_k_f32(&mut top[j + 1], k_nbr, pair[1], i as u32);
+                                j += 2;
+                            }
+                            if j < c_end {
+                                let d = kernel.placement_distance_f32(
+                                    ci,
+                                    &flat_centers[j * dim..(j + 1) * dim],
+                                );
+                                retain_top_k_f32(&mut top[i], k_nbr, d, j as u32);
+                                retain_top_k_f32(&mut top[j], k_nbr, d, i as u32);
+                            }
+                        }
+                    } else {
+                        // Off-diagonal block (`c_start >= r_end`): every `(i, j)` has `i < j`.
+                        let mut i = r_start;
+                        while i + 4 <= r_end {
+                            let rows = [
+                                &flat_centers[i * dim..(i + 1) * dim],
+                                &flat_centers[(i + 1) * dim..(i + 2) * dim],
+                                &flat_centers[(i + 2) * dim..(i + 3) * dim],
+                                &flat_centers[(i + 3) * dim..(i + 4) * dim],
+                            ];
+                            let mut j = c_start;
+                            while j + 1 < c_end {
+                                let d = kernel.placement_distances_4x2_f32(
+                                    rows,
+                                    [
+                                        &flat_centers[j * dim..(j + 1) * dim],
+                                        &flat_centers[(j + 1) * dim..(j + 2) * dim],
+                                    ],
+                                );
+                                for (lane, &[d0, d1]) in d.iter().enumerate() {
+                                    let row_id = i + lane;
+                                    retain_top_k_f32(&mut top[row_id], k_nbr, d0, j as u32);
+                                    retain_top_k_f32(&mut top[j], k_nbr, d0, row_id as u32);
+                                    retain_top_k_f32(&mut top[row_id], k_nbr, d1, (j + 1) as u32);
+                                    retain_top_k_f32(&mut top[j + 1], k_nbr, d1, row_id as u32);
+                                }
+                                j += 2;
+                            }
+                            if j < c_end {
+                                let d = kernel.placement_distances_4x1_f32(
+                                    rows,
+                                    &flat_centers[j * dim..(j + 1) * dim],
+                                );
+                                for (lane, &dist) in d.iter().enumerate() {
+                                    let row_id = i + lane;
+                                    retain_top_k_f32(&mut top[row_id], k_nbr, dist, j as u32);
+                                    retain_top_k_f32(&mut top[j], k_nbr, dist, row_id as u32);
+                                }
+                            }
+                            i += 4;
+                        }
+                        while i < r_end {
+                            let ci = &flat_centers[i * dim..(i + 1) * dim];
+                            let mut j = c_start;
+                            while j + 1 < c_end {
+                                let pair = kernel.placement_distances_1x2_f32(
+                                    ci,
+                                    [
+                                        &flat_centers[j * dim..(j + 1) * dim],
+                                        &flat_centers[(j + 1) * dim..(j + 2) * dim],
+                                    ],
+                                );
+                                retain_top_k_f32(&mut top[i], k_nbr, pair[0], j as u32);
+                                retain_top_k_f32(&mut top[j], k_nbr, pair[0], i as u32);
+                                retain_top_k_f32(&mut top[i], k_nbr, pair[1], (j + 1) as u32);
+                                retain_top_k_f32(&mut top[j + 1], k_nbr, pair[1], i as u32);
+                                j += 2;
+                            }
+                            if j < c_end {
+                                let d = kernel.placement_distance_f32(
+                                    ci,
+                                    &flat_centers[j * dim..(j + 1) * dim],
+                                );
+                                retain_top_k_f32(&mut top[i], k_nbr, d, j as u32);
+                                retain_top_k_f32(&mut top[j], k_nbr, d, i as u32);
+                            }
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            for (i, list) in top.iter().enumerate() {
+                for (slot, &(_, idx)) in list[..k_nbr].iter().enumerate() {
+                    flat[i * k_nbr + slot] = idx;
+                }
+            }
+        } else {
+            let mut top = vec![[(f64::INFINITY, u32::MAX); FLAT_LLOYD_K_NBR]; n];
+            for r_start in (0..n).step_by(TILE) {
+                let r_end = (r_start + TILE).min(n);
+                for c_start in (r_start..n).step_by(TILE) {
+                    check()?;
+                    let c_end = (c_start + TILE).min(n);
+                    for i in r_start..r_end {
+                        let ci = &flat_centers[i * dim..(i + 1) * dim];
+                        let j_start = (i + 1).max(c_start);
+                        for j in j_start..c_end {
+                            let d = kernel.placement_distances_validated(
+                                [ci],
+                                &flat_centers[j * dim..(j + 1) * dim],
+                            )[0];
+                            retain_top_k_f64(&mut top[i], k_nbr, d, j as u32);
+                            retain_top_k_f64(&mut top[j], k_nbr, d, i as u32);
+                        }
+                    }
+                }
+            }
+            for (i, list) in top.iter().enumerate() {
+                for (slot, &(_, idx)) in list[..k_nbr].iter().enumerate() {
+                    flat[i * k_nbr + slot] = idx;
+                }
+            }
+        }
+        return Ok(IntraShardNeighbors::Lists { k_nbr, flat });
+    }
+
+    // Parallel row-chunked asymmetric pass (bit-identical to symmetric upper-triangle because
+    // both `f32` and `f64` kernels are bitwise symmetric in their two operands).
+    let leaf_ids: Vec<u32> = (0..n as u32).collect();
+    let chunks = parallel_chunks(&leaf_ids, parallelism, |base, chunk| {
+        let mut out = vec![u32::MAX; chunk.len() * k_nbr];
+        score_rows_against_candidates(
+            kernel,
+            &flat_centers[base * dim..(base + chunk.len()) * dim],
+            chunk,
+            flat_centers,
+            &leaf_ids,
+            k_nbr,
+            use_f32,
+            &mut out,
+            check,
+        )?;
+        Ok(out)
+    })?;
+    let mut flat = Vec::with_capacity(n * k_nbr);
+    for chunk in chunks {
+        flat.extend_from_slice(&chunk);
+    }
+    Ok(IntraShardNeighbors::Lists { k_nbr, flat })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "tiled top-k scorer binds kernel, source/candidate matrices and IDs, neighbor cap, f32 dispatch flag, output buffer, and cancellation"
+)]
+fn score_rows_against_candidates(
+    kernel: &VectorKernel,
+    src_flat: &[f32],
+    src_ids: &[u32],
+    cand_flat: &[f32],
+    cand_ids: &[u32],
+    k_nbr: usize,
+    use_f32: bool,
+    out_flat: &mut [u32],
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<()> {
-    if rounds == 0 || shard.leaves.is_empty() {
-        return Ok(());
-    }
-    let config = manifest.config();
-    let dim = config.dimension();
-    let per_leaf = refinement_per_leaf_bytes(dim);
-    if memory_budget_bytes < per_leaf.saturating_mul(2) {
-        return Err(Error::new(ErrorKind::LimitExceeded));
-    }
-    let kernel = kernel_for(manifest)?;
-    let min_leaf = config.min_leaf_partition_entries() as usize;
-    let max_leaf = config.max_leaf_partition_entries() as usize;
+    let dim = kernel.dimension();
+    let n_src = src_ids.len();
+    let n_cand = cand_ids.len();
+    const COL_TILE: usize = 32;
 
-    let mut tree_ranges: Vec<std::ops::Range<usize>> = Vec::new();
-    let mut start = 0;
-    while start < shard.leaves.len() {
-        let tk = shard.leaves[start].tree_key.as_bytes();
-        let mut end = start + 1;
-        while end < shard.leaves.len() && shard.leaves[end].tree_key.as_bytes() == tk {
-            end += 1;
+    if use_f32 {
+        let mut r = 0_usize;
+        while r + 4 <= n_src {
+            if r.is_multiple_of(32) {
+                check()?;
+            }
+            let ids = [src_ids[r], src_ids[r + 1], src_ids[r + 2], src_ids[r + 3]];
+            let rows = [
+                &src_flat[r * dim..(r + 1) * dim],
+                &src_flat[(r + 1) * dim..(r + 2) * dim],
+                &src_flat[(r + 2) * dim..(r + 3) * dim],
+                &src_flat[(r + 3) * dim..(r + 4) * dim],
+            ];
+            let mut top = [[(f32::INFINITY, u32::MAX); FLAT_LLOYD_K_NBR]; 4];
+            for c_start in (0..n_cand).step_by(COL_TILE) {
+                let c_end = (c_start + COL_TILE).min(n_cand);
+                let mut c = c_start;
+                while c + 1 < c_end {
+                    let d = kernel.placement_distances_4x2_f32(
+                        rows,
+                        [
+                            &cand_flat[c * dim..(c + 1) * dim],
+                            &cand_flat[(c + 1) * dim..(c + 2) * dim],
+                        ],
+                    );
+                    let cid0 = cand_ids[c];
+                    let cid1 = cand_ids[c + 1];
+                    for lane in 0..4 {
+                        if cid0 != ids[lane] {
+                            retain_top_k_f32(&mut top[lane], k_nbr, d[lane][0], cid0);
+                        }
+                        if cid1 != ids[lane] {
+                            retain_top_k_f32(&mut top[lane], k_nbr, d[lane][1], cid1);
+                        }
+                    }
+                    c += 2;
+                }
+                if c < c_end {
+                    let d = kernel
+                        .placement_distances_4x1_f32(rows, &cand_flat[c * dim..(c + 1) * dim]);
+                    let cid = cand_ids[c];
+                    for lane in 0..4 {
+                        if cid != ids[lane] {
+                            retain_top_k_f32(&mut top[lane], k_nbr, d[lane], cid);
+                        }
+                    }
+                }
+            }
+            for (lane, row_top) in top.iter().enumerate() {
+                let base = (r + lane) * k_nbr;
+                for (slot, &(_, idx)) in row_top[..k_nbr].iter().enumerate() {
+                    out_flat[base + slot] = idx;
+                }
+            }
+            r += 4;
         }
-        tree_ranges.push(start..end);
-        start = end;
-    }
-
-    for range in tree_ranges {
-        let leaves = &mut shard.leaves[range];
-        let count = leaves.len();
-        let needed = count
-            .checked_mul(per_leaf)
-            .and_then(|b| b.checked_add(candidate_scratch_bytes(count, rounds as usize).ok()?))
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-        if needed > memory_budget_bytes {
-            return Err(Error::new(ErrorKind::LimitExceeded));
+        while r < n_src {
+            check()?;
+            let id = src_ids[r];
+            let row = &src_flat[r * dim..(r + 1) * dim];
+            let mut top = [(f32::INFINITY, u32::MAX); FLAT_LLOYD_K_NBR];
+            let mut c = 0_usize;
+            while c + 1 < n_cand {
+                let d = kernel.placement_distances_1x2_f32(
+                    row,
+                    [
+                        &cand_flat[c * dim..(c + 1) * dim],
+                        &cand_flat[(c + 1) * dim..(c + 2) * dim],
+                    ],
+                );
+                if cand_ids[c] != id {
+                    retain_top_k_f32(&mut top, k_nbr, d[0], cand_ids[c]);
+                }
+                if cand_ids[c + 1] != id {
+                    retain_top_k_f32(&mut top, k_nbr, d[1], cand_ids[c + 1]);
+                }
+                c += 2;
+            }
+            if c < n_cand && cand_ids[c] != id {
+                let d = kernel.placement_distance_f32(row, &cand_flat[c * dim..(c + 1) * dim]);
+                retain_top_k_f32(&mut top, k_nbr, d, cand_ids[c]);
+            }
+            let base = r * k_nbr;
+            for (slot, &(_, idx)) in top[..k_nbr].iter().enumerate() {
+                out_flat[base + slot] = idx;
+            }
+            r += 1;
         }
-        if count < 2 {
-            continue;
+    } else {
+        for r in 0..n_src {
+            if r.is_multiple_of(32) {
+                check()?;
+            }
+            let id = src_ids[r];
+            let row = &src_flat[r * dim..(r + 1) * dim];
+            let mut top = [(f64::INFINITY, u32::MAX); FLAT_LLOYD_K_NBR];
+            for (c, &cid) in cand_ids.iter().enumerate() {
+                if cid == id {
+                    continue;
+                }
+                let d = kernel
+                    .placement_distances_validated([&cand_flat[c * dim..(c + 1) * dim]], row)[0];
+                retain_top_k_f64(&mut top, k_nbr, d, cid);
+            }
+            let base = r * k_nbr;
+            for (slot, &(_, idx)) in top[..k_nbr].iter().enumerate() {
+                out_flat[base + slot] = idx;
+            }
         }
-        refine_leaves(
-            &check,
-            &kernel,
-            leaves,
-            min_leaf,
-            max_leaf,
-            rounds as usize,
-            |row_idx| shard.rows.vector(shard.rows.rows[row_idx].vec_slot),
-            |&a, &b| shard.rows.rows[a].id.cmp(&shard.rows.rows[b].id),
-            |_, _, _, _| {},
-        )?;
     }
     Ok(())
 }
 
-/// Bounded-halo neighborhood admission, canonical shard ordering, and move-proposal scoring.
+/// Pure-Rust 2-level coarse bucketing for shards with `L_s > 4,096` leaves (zero HNSW).
+fn bucketed_top_k_neighbors(
+    kernel: &VectorKernel,
+    flat_centers: &[f32],
+    use_f32: bool,
+    parallelism: usize,
+    check: &(dyn Fn() -> Result<()> + Sync),
+) -> Result<IntraShardNeighbors> {
+    let dim = kernel.dimension();
+    let n = flat_centers.len() / dim;
+    let k_nbr = FLAT_LLOYD_K_NBR.min(n - 1);
+    let num_buckets = (n as f64).sqrt().ceil().clamp(64.0, 256.0) as usize;
+    let sample_n = (num_buckets * 16).min(n);
+    let stride = (n / sample_n.max(1)).max(1);
+    let mut sample_vecs = Vec::with_capacity(n.div_ceil(stride).saturating_mul(dim));
+    for i in (0..n).step_by(stride) {
+        sample_vecs.extend_from_slice(&flat_centers[i * dim..(i + 1) * dim]);
+    }
+    let coarse = train_centers_flat(kernel, &sample_vecs, num_buckets, 4, parallelism, check)?;
+    let coarse_k = coarse.len() / dim;
+    let use_f32_coarse =
+        kernel.safe_for_f32_pair(max_abs_finite(flat_centers), max_abs_finite(&coarse));
+    let mut bucket_of = vec![0_usize; n];
+    kernel.nearest_centers_flat(flat_centers, &coarse, use_f32_coarse, &mut bucket_of);
+
+    let mut raw_buckets: Vec<Vec<u32>> = vec![Vec::new(); coarse_k];
+    for (leaf_idx, &b) in bucket_of.iter().enumerate() {
+        raw_buckets[b].push(leaf_idx as u32);
+    }
+    let mut buckets: Vec<Vec<u32>> = Vec::with_capacity(coarse_k);
+    let mut bucket_centers = Vec::with_capacity(coarse.len());
+    for (b_idx, list) in raw_buckets.into_iter().enumerate() {
+        if !list.is_empty() {
+            buckets.push(list);
+            bucket_centers.extend_from_slice(&coarse[b_idx * dim..(b_idx + 1) * dim]);
+        }
+    }
+
+    let b_count = buckets.len();
+    let target_cands = (k_nbr * 12).max(512).min(n);
+    let bucket_ids: Vec<usize> = (0..b_count).collect();
+    let bucket_outputs = parallel_chunks(&bucket_ids, parallelism, |_, chunk| {
+        let mut results = Vec::new();
+        let mut ranked_buckets: Vec<(f64, usize)> = Vec::with_capacity(b_count);
+        let mut cand_ids: Vec<u32> = Vec::with_capacity(target_cands + 256);
+        let mut cand_mat: Vec<f32> = Vec::new();
+        let mut src_mat: Vec<f32> = Vec::new();
+        let mut out_buf: Vec<u32> = Vec::new();
+
+        for &g in chunk {
+            check()?;
+            let origin = &bucket_centers[g * dim..(g + 1) * dim];
+            ranked_buckets.clear();
+            for h in 0..b_count {
+                if h == g {
+                    continue;
+                }
+                let hc = &bucket_centers[h * dim..(h + 1) * dim];
+                let d = if use_f32_coarse {
+                    f64::from(kernel.placement_distance_f32(origin, hc))
+                } else {
+                    kernel.placement_distances_validated([hc], origin)[0]
+                };
+                ranked_buckets.push((d, h));
+            }
+            ranked_buckets
+                .sort_unstable_by(|a, b| compare_finite(a.0, b.0).then_with(|| a.1.cmp(&b.1)));
+
+            cand_ids.clear();
+            cand_ids.extend_from_slice(&buckets[g]);
+            for &(_, h) in &ranked_buckets {
+                if cand_ids.len() >= target_cands {
+                    break;
+                }
+                cand_ids.extend_from_slice(&buckets[h]);
+            }
+
+            cand_mat.clear();
+            cand_mat.reserve(cand_ids.len().saturating_mul(dim));
+            for &cid in &cand_ids {
+                cand_mat
+                    .extend_from_slice(&flat_centers[cid as usize * dim..(cid as usize + 1) * dim]);
+            }
+
+            let src_ids = &buckets[g];
+            src_mat.clear();
+            src_mat.reserve(src_ids.len().saturating_mul(dim));
+            for &sid in src_ids {
+                src_mat
+                    .extend_from_slice(&flat_centers[sid as usize * dim..(sid as usize + 1) * dim]);
+            }
+
+            out_buf.resize(src_ids.len() * k_nbr, u32::MAX);
+            score_rows_against_candidates(
+                kernel,
+                &src_mat,
+                src_ids,
+                &cand_mat,
+                &cand_ids,
+                k_nbr,
+                use_f32,
+                &mut out_buf,
+                check,
+            )?;
+            for (local_i, &sid) in src_ids.iter().enumerate() {
+                let mut row_nbrs = [u32::MAX; FLAT_LLOYD_K_NBR];
+                row_nbrs[..k_nbr].copy_from_slice(&out_buf[local_i * k_nbr..(local_i + 1) * k_nbr]);
+                results.push((sid, row_nbrs));
+            }
+        }
+        Ok(results)
+    })?;
+
+    let mut flat = vec![u32::MAX; n * k_nbr];
+    for batch in bucket_outputs {
+        for (sid, row_nbrs) in batch {
+            let base = sid as usize * k_nbr;
+            flat[base..base + k_nbr].copy_from_slice(&row_nbrs[..k_nbr]);
+        }
+    }
+    Ok(IntraShardNeighbors::Lists { k_nbr, flat })
+}
+
+#[inline(always)]
+fn update_top2_f32(
+    d_src: f32,
+    cand_d: f32,
+    cand_leaf: u32,
+    best1_d: &mut f32,
+    best1_leaf: &mut u32,
+    best2_d: &mut f32,
+    best2_leaf: &mut u32,
+) {
+    if cand_d >= d_src {
+        return;
+    }
+    if cand_d < *best1_d || (cand_d == *best1_d && cand_leaf < *best1_leaf) {
+        *best2_d = *best1_d;
+        *best2_leaf = *best1_leaf;
+        *best1_d = cand_d;
+        *best1_leaf = cand_leaf;
+    } else if cand_d < *best2_d || (cand_d == *best2_d && cand_leaf < *best2_leaf) {
+        *best2_d = cand_d;
+        *best2_leaf = cand_leaf;
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "halo scorer binds kernel, plan, source shard state, leaf/memory bounds, cancellation, and neighbor loader"
+    reason = "exact f64 mover verification binds kernel, flat centers, dimension, source leaf/row, vector slice, top-2 candidate ordinals, and output vector"
 )]
-pub(crate) fn score_halo_shard(
+fn push_verified_move(
     kernel: &VectorKernel,
-    plan: &ShardPlan,
-    src_shard: u32,
-    src_state: &ShardState,
-    max_halo_leaves: usize,
-    per_leaf: usize,
-    per_worker_budget: usize,
-    check: &(dyn Fn() -> Result<()> + Sync),
-    mut load_nbr_centers: impl FnMut(u32) -> Result<Vec<PartitionCentroid>>,
-) -> Result<Vec<MoveProposal>> {
-    check()?;
-    if src_state.leaves.is_empty() {
-        return Ok(Vec::new());
-    }
-    let src_leaves = src_state.leaves.len();
-    let src_needed = halo_needed_bytes(src_leaves, per_leaf)
-        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-    if src_needed > per_worker_budget {
-        return Err(Error::new(ErrorKind::LimitExceeded));
-    }
-
-    // Neighbor admission is governed solely by `plan.max_halo_leaves` so peers with
-    // different local `memory_bytes` build identical halo neighborhoods; workers whose
-    // local budget cannot hold the admitted halo fail closed with `LimitExceeded`.
-    let ranked_nbrs = plan.halo_shards(kernel, src_shard);
-    let src_centers: Vec<PartitionCentroid> = src_state
-        .leaves
-        .iter()
-        .map(|l| l.centroid.clone())
-        .collect();
-    let mut chosen_leaves = src_leaves;
-    let mut chosen_shards = vec![(src_shard, src_centers)];
-
-    for &nbr_shard in ranked_nbrs.iter().skip(1) {
-        if chosen_leaves >= max_halo_leaves {
-            break;
-        }
-        check()?;
-        let nbr_centers = load_nbr_centers(nbr_shard)?;
-        if nbr_centers.is_empty() {
-            continue;
-        }
-        let next_leaves = chosen_leaves + nbr_centers.len();
-        if next_leaves > max_halo_leaves {
-            break;
-        }
-        chosen_shards.push((nbr_shard, nbr_centers));
-        chosen_leaves = next_leaves;
-    }
-
-    if halo_needed_bytes(chosen_leaves, per_leaf).is_none_or(|b| b > per_worker_budget) {
-        return Err(Error::new(ErrorKind::LimitExceeded));
-    }
-
-    chosen_shards.sort_unstable_by_key(|(s, _)| *s);
-
-    let mut halo_centers = Vec::with_capacity(chosen_leaves);
-    let mut halo_map = Vec::with_capacity(chosen_leaves);
-    let mut src_leaf_base = 0_usize;
-    for (s_id, centers) in chosen_shards {
-        if s_id == src_shard {
-            src_leaf_base = halo_centers.len();
-        }
-        for (ll, centroid) in centers.into_iter().enumerate() {
-            halo_centers.push(CentroidRef { centroid });
-            halo_map.push((s_id, ll as u32));
+    flat_centers: &[f32],
+    dim: usize,
+    src: u32,
+    row_idx: u32,
+    vec: &[f32],
+    d1: u32,
+    d2: u32,
+    out: &mut Vec<LocalMove>,
+) {
+    let src_c = &flat_centers[src as usize * dim..(src as usize + 1) * dim];
+    let d1_c = &flat_centers[d1 as usize * dim..(d1 as usize + 1) * dim];
+    let d_src = kernel.placement_distances_validated([vec], src_c)[0];
+    let dist1 = kernel.placement_distances_validated([vec], d1_c)[0];
+    let mut g1 = d_src - dist1;
+    let mut target1 = d1;
+    let mut g2 = 0.0_f64;
+    let mut target2 = u32::MAX;
+    if d2 != u32::MAX {
+        let d2_c = &flat_centers[d2 as usize * dim..(d2 as usize + 1) * dim];
+        let dist2 = kernel.placement_distances_validated([vec], d2_c)[0];
+        let cand_g2 = d_src - dist2;
+        if cand_g2 > 0.0 {
+            g2 = cand_g2;
+            target2 = d2;
         }
     }
-    if halo_centers.len() < 2 {
-        return Ok(Vec::new());
+    if g1 <= 0.0 {
+        if target2 != u32::MAX {
+            g1 = g2;
+            target1 = target2;
+            target2 = u32::MAX;
+        } else {
+            return;
+        }
+    } else if target2 != u32::MAX && (g2 > g1 || (g2 == g1 && target2 < target1)) {
+        g1 = g2;
+        std::mem::swap(&mut target1, &mut target2);
     }
+    out.push(LocalMove {
+        g1,
+        row_idx,
+        src,
+        d1: target1,
+        d2: target2,
+    });
+}
 
-    let neighbors = leaf_neighbors(&check, kernel, &halo_centers)?;
-    let mut out = Vec::new();
-    for (local_l, leaf) in src_state.leaves.iter().enumerate() {
-        check()?;
-        let g_src = src_leaf_base + local_l;
-        for &row_idx in &leaf.members {
-            let vec = src_state.rows.vector(src_state.rows.rows[row_idx].vec_slot);
-            if let Some((gain, g_dst)) =
-                best_move(kernel, &halo_centers, g_src, vec, &neighbors[g_src])
-            {
-                let (dst_shard, dst_local_leaf) = halo_map[g_dst];
-                out.push(MoveProposal {
-                    gain,
-                    id: src_state.rows.rows[row_idx].id.clone(),
-                    src_shard,
-                    src_local_leaf: local_l as u32,
-                    src_row_idx: row_idx as u32,
-                    dst_shard,
-                    dst_local_leaf,
-                });
+/// Scores every member of `src` against packed `[src_center, nbr_centers...]` in `4x2` `f32`
+/// tiles, keeping top-2 strictly improving targets verified in exact `f64`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "per-leaf scorer binds kernel, rows, flat centers, leaf slice, neighbor buffers, f32 dispatch flag, and move output"
+)]
+fn score_leaf_members(
+    kernel: &VectorKernel,
+    rows: &ShardRows,
+    flat_centers: &[f32],
+    src: usize,
+    members: &[usize],
+    neighbors: &IntraShardNeighbors,
+    use_f32: bool,
+    nbr_buf: &mut Vec<u32>,
+    packed_centers: &mut Vec<f32>,
+    out: &mut Vec<LocalMove>,
+) {
+    if members.is_empty() {
+        return;
+    }
+    neighbors.fill_for_leaf(src, nbr_buf);
+    let k_cand = nbr_buf.len();
+    if k_cand == 0 {
+        return;
+    }
+    let dim = kernel.dimension();
+    packed_centers.clear();
+    packed_centers.reserve((1 + k_cand).saturating_mul(dim));
+    packed_centers.extend_from_slice(&flat_centers[src * dim..(src + 1) * dim]);
+    for &nbr in nbr_buf.iter() {
+        let base = nbr as usize * dim;
+        packed_centers.extend_from_slice(&flat_centers[base..base + dim]);
+    }
+    let c_src = &packed_centers[..dim];
+
+    if use_f32 {
+        let c_nbr0 = &packed_centers[dim..2 * dim];
+        let (m_chunks, m_tail) = members.as_chunks::<4>();
+        for chunk in m_chunks {
+            let vecs = [
+                rows.vector(rows.rows[chunk[0]].vec_slot),
+                rows.vector(rows.rows[chunk[1]].vec_slot),
+                rows.vector(rows.rows[chunk[2]].vec_slot),
+                rows.vector(rows.rows[chunk[3]].vec_slot),
+            ];
+            let first = kernel.placement_distances_4x2_f32(vecs, [c_src, c_nbr0]);
+            let mut d_src = [0.0_f32; 4];
+            let mut b1_d = [0.0_f32; 4];
+            let mut b1_l = [u32::MAX; 4];
+            let mut b2_d = [0.0_f32; 4];
+            let mut b2_l = [u32::MAX; 4];
+            let nbr0 = nbr_buf[0];
+            for lane in 0..4 {
+                d_src[lane] = first[lane][0];
+                b1_d[lane] = d_src[lane];
+                b2_d[lane] = d_src[lane];
+                update_top2_f32(
+                    d_src[lane],
+                    first[lane][1],
+                    nbr0,
+                    &mut b1_d[lane],
+                    &mut b1_l[lane],
+                    &mut b2_d[lane],
+                    &mut b2_l[lane],
+                );
+            }
+
+            let mut j = 1_usize;
+            while j + 1 < k_cand {
+                let c_a = &packed_centers[(1 + j) * dim..(2 + j) * dim];
+                let c_b = &packed_centers[(2 + j) * dim..(3 + j) * dim];
+                let pair = kernel.placement_distances_4x2_f32(vecs, [c_a, c_b]);
+                let na = nbr_buf[j];
+                let nb = nbr_buf[j + 1];
+                for lane in 0..4 {
+                    update_top2_f32(
+                        d_src[lane],
+                        pair[lane][0],
+                        na,
+                        &mut b1_d[lane],
+                        &mut b1_l[lane],
+                        &mut b2_d[lane],
+                        &mut b2_l[lane],
+                    );
+                    update_top2_f32(
+                        d_src[lane],
+                        pair[lane][1],
+                        nb,
+                        &mut b1_d[lane],
+                        &mut b1_l[lane],
+                        &mut b2_d[lane],
+                        &mut b2_l[lane],
+                    );
+                }
+                j += 2;
+            }
+            if j < k_cand {
+                let c_last = &packed_centers[(1 + j) * dim..(2 + j) * dim];
+                let last = kernel.placement_distances_4x1_f32(vecs, c_last);
+                let nl = nbr_buf[j];
+                for lane in 0..4 {
+                    update_top2_f32(
+                        d_src[lane],
+                        last[lane],
+                        nl,
+                        &mut b1_d[lane],
+                        &mut b1_l[lane],
+                        &mut b2_d[lane],
+                        &mut b2_l[lane],
+                    );
+                }
+            }
+            for lane in 0..4 {
+                if b1_l[lane] != u32::MAX {
+                    push_verified_move(
+                        kernel,
+                        flat_centers,
+                        dim,
+                        src as u32,
+                        chunk[lane] as u32,
+                        vecs[lane],
+                        b1_l[lane],
+                        b2_l[lane],
+                        out,
+                    );
+                }
+            }
+        }
+        for &row_idx in m_tail {
+            let vec = rows.vector(rows.rows[row_idx].vec_slot);
+            let first = kernel.placement_distances_1x2_f32(vec, [c_src, c_nbr0]);
+            let d_src = first[0];
+            let mut b1_d = d_src;
+            let mut b1_l = u32::MAX;
+            let mut b2_d = d_src;
+            let mut b2_l = u32::MAX;
+            update_top2_f32(
+                d_src, first[1], nbr_buf[0], &mut b1_d, &mut b1_l, &mut b2_d, &mut b2_l,
+            );
+            let mut j = 1_usize;
+            while j + 1 < k_cand {
+                let c_a = &packed_centers[(1 + j) * dim..(2 + j) * dim];
+                let c_b = &packed_centers[(2 + j) * dim..(3 + j) * dim];
+                let pair = kernel.placement_distances_1x2_f32(vec, [c_a, c_b]);
+                update_top2_f32(
+                    d_src, pair[0], nbr_buf[j], &mut b1_d, &mut b1_l, &mut b2_d, &mut b2_l,
+                );
+                update_top2_f32(
+                    d_src,
+                    pair[1],
+                    nbr_buf[j + 1],
+                    &mut b1_d,
+                    &mut b1_l,
+                    &mut b2_d,
+                    &mut b2_l,
+                );
+                j += 2;
+            }
+            if j < k_cand {
+                let c_last = &packed_centers[(1 + j) * dim..(2 + j) * dim];
+                let d_last = kernel.placement_distance_f32(vec, c_last);
+                update_top2_f32(
+                    d_src, d_last, nbr_buf[j], &mut b1_d, &mut b1_l, &mut b2_d, &mut b2_l,
+                );
+            }
+            if b1_l != u32::MAX {
+                push_verified_move(
+                    kernel,
+                    flat_centers,
+                    dim,
+                    src as u32,
+                    row_idx as u32,
+                    vec,
+                    b1_l,
+                    b2_l,
+                    out,
+                );
+            }
+        }
+    } else {
+        for &row_idx in members {
+            let vec = rows.vector(rows.rows[row_idx].vec_slot);
+            let d_src = kernel.placement_distances_validated([vec], c_src)[0];
+            let mut b1 = (d_src, u32::MAX);
+            let mut b2 = (d_src, u32::MAX);
+            for (j, &nbr) in nbr_buf.iter().enumerate() {
+                let c = &packed_centers[(1 + j) * dim..(2 + j) * dim];
+                let d = kernel.placement_distances_validated([vec], c)[0];
+                if !compare_finite(d, d_src).is_lt() {
+                    continue;
+                }
+                let ord1 = compare_finite(d, b1.0);
+                if ord1.is_lt() || (ord1.is_eq() && nbr < b1.1) {
+                    b2 = b1;
+                    b1 = (d, nbr);
+                } else {
+                    let ord2 = compare_finite(d, b2.0);
+                    if ord2.is_lt() || (ord2.is_eq() && nbr < b2.1) {
+                        b2 = (d, nbr);
+                    }
+                }
+            }
+            if b1.1 != u32::MAX {
+                let g1 = d_src - b1.0;
+                if g1 > 0.0 {
+                    let d2 = if b2.1 != u32::MAX && d_src - b2.0 > 0.0 {
+                        b2.1
+                    } else {
+                        u32::MAX
+                    };
+                    out.push(LocalMove {
+                        g1,
+                        row_idx: row_idx as u32,
+                        src: src as u32,
+                        d1: b1.1,
+                        d2,
+                    });
+                }
             }
         }
     }
-    Ok(out)
 }
 
-/// Compact accepted relocation produced by [`arbitrate_tree_proposals`].
-#[derive(Clone, Copy)]
-pub(crate) struct AcceptedMove {
-    pub src_shard: u32,
-    pub src_row_idx: u32,
-    pub dst_shard: u32,
-    pub dst_local_leaf: u32,
-}
-
-/// Arbitrates all `MoveProposal`s for one heavy tree (`[shard_start, shard_start + shard_count)`),
-/// accepting capacity-safe moves in deterministic `(gain DESC, id ASC)` order via [`accept_moves`].
-pub(crate) fn arbitrate_tree_proposals(
-    shard_start: u32,
-    shard_leaf_member_counts: &[Vec<usize>],
-    proposals: Vec<MoveProposal>,
+/// Runs flat intra-shard balanced Lloyd passes over one Tree Key's leaves inside a Coarse Shard.
+///
+/// Each round discovers intra-shard neighbors via tiled `f32`, scores active leaves in `4x2`
+/// `f32` tiles with exact `f64` gain verification, applies capacity-safe Pass 1 (with top-2
+/// fallback) plus capacity-neutral Pass 2 mutual swaps, updates `owner[row_idx]` in place,
+/// recomputes dirty `f64` centroids, skips clean leaves in `round >= 1`, and stops early once
+/// moved fraction falls below `0.1%`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "intra-shard balanced Lloyd binds kernel, shard rows, precomputed max_abs, mutable leaves and owner array, occupancy bounds, round cap, parallelism, and cancellation"
+)]
+fn refine_tree_leaves_flat(
+    kernel: &VectorKernel,
+    rows: &ShardRows,
+    rows_max_abs: f32,
+    leaves: &mut [ShardLeaf],
+    owner: &mut [u32],
     min_leaf: usize,
     max_leaf: usize,
-) -> Result<Vec<AcceptedMove>> {
-    let shard_count = shard_leaf_member_counts.len() as u32;
-    let end_shard = shard_start.checked_add(shard_count).ok_or_else(corrupt)?;
-    let mut leaf_offsets = Vec::with_capacity(shard_leaf_member_counts.len() + 1);
-    let mut counts = Vec::new();
-    leaf_offsets.push(0_usize);
-    for shard_counts in shard_leaf_member_counts {
-        counts.extend_from_slice(shard_counts);
-        leaf_offsets.push(counts.len());
-    }
-    if proposals.is_empty() || counts.len() < 2 {
-        return Ok(Vec::new());
-    }
-
-    let mut seen_src_rows = HashSet::with_capacity(proposals.len());
-    let mut candidates = Vec::with_capacity(proposals.len());
-    for p in proposals {
-        if p.src_shard < shard_start
-            || p.src_shard >= end_shard
-            || p.dst_shard < shard_start
-            || p.dst_shard >= end_shard
-            || !seen_src_rows.insert((p.src_shard, p.src_row_idx))
-        {
-            return Err(corrupt());
-        }
-        let local_src = (p.src_shard - shard_start) as usize;
-        let local_dst = (p.dst_shard - shard_start) as usize;
-        if (p.src_local_leaf as usize) >= shard_leaf_member_counts[local_src].len()
-            || (p.dst_local_leaf as usize) >= shard_leaf_member_counts[local_dst].len()
-        {
-            return Err(corrupt());
-        }
-        let g_src = leaf_offsets[local_src] + p.src_local_leaf as usize;
-        let g_dst = leaf_offsets[local_dst] + p.dst_local_leaf as usize;
-        candidates.push((p.gain, p, g_src, g_dst));
-    }
-
-    let mut accepted = Vec::new();
-    accept_moves(
-        candidates,
-        &mut counts,
-        min_leaf,
-        max_leaf,
-        |left, right| left.id.cmp(&right.id),
-        |p, _, _| {
-            accepted.push(AcceptedMove {
-                src_shard: p.src_shard,
-                src_row_idx: p.src_row_idx,
-                dst_shard: p.dst_shard,
-                dst_local_leaf: p.dst_local_leaf,
-            });
-        },
-    );
-    Ok(accepted)
-}
-
-/// Applies accepted intra-shard and inbound cross-shard moves to `shard`, moving surviving
-/// rows into compacted storage without deep-cloning metadata and recomputing dirty leaf centroids.
-pub(crate) fn apply_moves_to_shard(
-    kernel: &VectorKernel,
-    shard_id: u32,
-    shard: &mut ShardState,
-    moved_out: &BTreeMap<usize, (u32, u32)>,
-    moved_in: Vec<(u32, CompactMeta, Vec<f32>)>,
+    rounds: u8,
+    parallelism: usize,
+    check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<()> {
-    if moved_out.is_empty() && moved_in.is_empty() {
+    let num_leaves = leaves.len();
+    if rounds == 0 || num_leaves < 2 {
         return Ok(());
     }
-    let mut next_members = vec![Vec::new(); shard.leaves.len()];
-    let mut dirty = vec![false; shard.leaves.len()];
-    for (local_l, leaf) in shard.leaves.iter().enumerate() {
+    let dim = kernel.dimension();
+    let mut total_records = 0_usize;
+    let mut counts = Vec::with_capacity(num_leaves);
+    let mut flat_centers = Vec::with_capacity(num_leaves.saturating_mul(dim));
+    for (l, leaf) in leaves.iter().enumerate() {
+        counts.push(leaf.members.len());
+        total_records += leaf.members.len();
+        flat_centers.extend_from_slice(leaf.centroid.components());
         for &row_idx in &leaf.members {
-            if let Some(&(dst_s, dst_l)) = moved_out.get(&row_idx) {
-                dirty[local_l] = true;
-                if dst_s == shard_id {
-                    next_members
-                        .get_mut(dst_l as usize)
-                        .ok_or_else(corrupt)?
-                        .push(row_idx);
-                    *dirty.get_mut(dst_l as usize).ok_or_else(corrupt)? = true;
-                }
-            } else {
-                next_members[local_l].push(row_idx);
-            }
+            owner[row_idx] = l as u32;
         }
     }
-
-    let old_base = shard.rows.rows.len();
-    for (in_idx, (dst_l, _, _)) in moved_in.iter().enumerate() {
-        next_members
-            .get_mut(*dst_l as usize)
-            .ok_or_else(corrupt)?
-            .push(old_base + in_idx);
-        *dirty.get_mut(*dst_l as usize).ok_or_else(corrupt)? = true;
+    if total_records == 0 {
+        return Ok(());
     }
 
-    let active_total = next_members.iter().map(Vec::len).sum::<usize>();
-    let dim = shard.rows.dim;
-    let mut compacted = ShardRows {
-        dim,
-        rows: Vec::with_capacity(active_total),
-        vectors: Vec::with_capacity(active_total * dim),
-    };
-    let mut old_rows: Vec<Option<CompactMeta>> = std::mem::take(&mut shard.rows.rows)
-        .into_iter()
-        .map(Some)
-        .collect();
-    let old_vectors = std::mem::take(&mut shard.rows.vectors);
-    let mut moved_in_slots: Vec<Option<(CompactMeta, Vec<f32>)>> =
-        moved_in.into_iter().map(|(_, r, v)| Some((r, v))).collect();
+    let mut prev_dirty = vec![true; num_leaves];
+    let mut dirty = vec![false; num_leaves];
+    let mut dirty_slot = vec![usize::MAX; num_leaves];
+    let mut blocked: Vec<BlockedMove> = Vec::new();
+    let mut active_leaves: Vec<usize> = Vec::with_capacity(num_leaves);
 
-    for ((leaf, mut mem), changed) in shard.leaves.iter_mut().zip(next_members).zip(dirty) {
-        if changed {
-            let row_id = |idx: usize| -> &Bytes {
-                if idx < old_base {
-                    &old_rows[idx].as_ref().expect("active row").id
-                } else {
-                    &moved_in_slots[idx - old_base]
-                        .as_ref()
-                        .expect("inbound row")
-                        .0
-                        .id
+    for round in 0..rounds {
+        check()?;
+        let use_f32 = kernel.safe_for_f32_pair(rows_max_abs, max_abs_finite(&flat_centers));
+        let neighbors =
+            compute_intra_shard_neighbors(kernel, &flat_centers, use_f32, parallelism, check)?;
+
+        active_leaves.clear();
+        if round == 0 {
+            active_leaves.extend(0..num_leaves);
+        } else {
+            for src in 0..num_leaves {
+                if prev_dirty[src] || neighbors.any_dirty(src, &prev_dirty) {
+                    active_leaves.push(src);
                 }
+            }
+        }
+        if active_leaves.is_empty() {
+            break;
+        }
+
+        let mut moves: Vec<LocalMove> = if parallelism > 1 && active_leaves.len() >= 4 {
+            let batches = parallel_chunks(&active_leaves, parallelism, |_, chunk| {
+                let mut local_moves = Vec::new();
+                let mut nbr_buf = Vec::new();
+                let mut packed = Vec::new();
+                for &src in chunk {
+                    check()?;
+                    score_leaf_members(
+                        kernel,
+                        rows,
+                        &flat_centers,
+                        src,
+                        &leaves[src].members,
+                        &neighbors,
+                        use_f32,
+                        &mut nbr_buf,
+                        &mut packed,
+                        &mut local_moves,
+                    );
+                }
+                Ok(local_moves)
+            })?;
+            let total_cap: usize = batches.iter().map(Vec::len).sum();
+            let mut merged = Vec::with_capacity(total_cap);
+            for batch in batches {
+                merged.extend_from_slice(&batch);
+            }
+            merged
+        } else {
+            let mut local_moves = Vec::new();
+            let mut nbr_buf = Vec::new();
+            let mut packed = Vec::new();
+            for &src in &active_leaves {
+                check()?;
+                score_leaf_members(
+                    kernel,
+                    rows,
+                    &flat_centers,
+                    src,
+                    &leaves[src].members,
+                    &neighbors,
+                    use_f32,
+                    &mut nbr_buf,
+                    &mut packed,
+                    &mut local_moves,
+                );
+            }
+            local_moves
+        };
+        drop(neighbors);
+
+        if moves.is_empty() {
+            break;
+        }
+
+        moves.sort_unstable_by(|a, b| {
+            b.g1.total_cmp(&a.g1).then_with(|| {
+                rows.rows[a.row_idx as usize]
+                    .id
+                    .cmp(&rows.rows[b.row_idx as usize].id)
+            })
+        });
+
+        dirty.fill(false);
+        blocked.clear();
+        let mut total_moved = 0_usize;
+
+        // Pass 1: capacity-safe greedy moves (try `d1`, fall back to `d2`).
+        for m in moves {
+            let src = m.src as usize;
+            let d1 = m.d1 as usize;
+            if counts[src] > min_leaf && counts[d1] < max_leaf {
+                counts[src] -= 1;
+                counts[d1] += 1;
+                owner[m.row_idx as usize] = m.d1;
+                dirty[src] = true;
+                dirty[d1] = true;
+                total_moved += 1;
+                continue;
+            }
+            if m.d2 != u32::MAX {
+                let d2 = m.d2 as usize;
+                if counts[src] > min_leaf && counts[d2] < max_leaf {
+                    counts[src] -= 1;
+                    counts[d2] += 1;
+                    owner[m.row_idx as usize] = m.d2;
+                    dirty[src] = true;
+                    dirty[d2] = true;
+                    total_moved += 1;
+                    continue;
+                }
+            }
+            let (pair_lo, pair_hi, forward) = if m.src < m.d1 {
+                (m.src, m.d1, true)
+            } else {
+                (m.d1, m.src, false)
             };
-            mem.sort_unstable_by(|&a, &b| row_id(a).cmp(row_id(b)));
+            blocked.push(BlockedMove {
+                gain: m.g1,
+                pair_lo,
+                pair_hi,
+                row_idx: m.row_idx,
+                forward,
+            });
         }
-        let mut remapped = Vec::with_capacity(mem.len());
-        for old_idx in mem {
-            let new_idx = compacted.rows.len();
-            if old_idx < old_base {
-                let r = old_rows
-                    .get_mut(old_idx)
-                    .and_then(Option::take)
-                    .ok_or_else(corrupt)?;
-                let start = r.vec_slot * dim;
-                let v = &old_vectors[start..start + dim];
-                compacted.push_packed(r.tree_key, r.id, r.fields, v);
-            } else {
-                let (r, v) = moved_in_slots[old_idx - old_base]
-                    .take()
-                    .ok_or_else(corrupt)?;
-                compacted.push_packed(r.tree_key, r.id, r.fields, &v);
+
+        // Pass 2: capacity-neutral 2-way mutual swaps `u <-> v` with `g_a + g_b > 0`.
+        if blocked.len() >= 2 {
+            blocked.sort_unstable_by(|a, b| {
+                a.pair_lo
+                    .cmp(&b.pair_lo)
+                    .then_with(|| a.pair_hi.cmp(&b.pair_hi))
+                    .then_with(|| a.forward.cmp(&b.forward))
+                    .then_with(|| b.gain.total_cmp(&a.gain))
+                    .then_with(|| {
+                        rows.rows[a.row_idx as usize]
+                            .id
+                            .cmp(&rows.rows[b.row_idx as usize].id)
+                    })
+            });
+            let mut pos = 0_usize;
+            while pos < blocked.len() {
+                let lo = blocked[pos].pair_lo;
+                let hi = blocked[pos].pair_hi;
+                let mut end = pos + 1;
+                while end < blocked.len()
+                    && blocked[end].pair_lo == lo
+                    && blocked[end].pair_hi == hi
+                {
+                    end += 1;
+                }
+                let group = &blocked[pos..end];
+                let split = group.partition_point(|b| !b.forward);
+                let (hi_to_lo, lo_to_hi) = group.split_at(split);
+                for (a, b) in hi_to_lo.iter().zip(lo_to_hi.iter()) {
+                    if a.gain + b.gain > 0.0 {
+                        owner[a.row_idx as usize] = lo;
+                        owner[b.row_idx as usize] = hi;
+                        dirty[lo as usize] = true;
+                        dirty[hi as usize] = true;
+                        total_moved += 2;
+                    }
+                }
+                pos = end;
             }
-            remapped.push(new_idx);
         }
-        if changed {
-            leaf.centroid = compute_leaf_centroid(kernel, &compacted, &remapped)?;
+
+        if total_moved == 0 {
+            break;
         }
-        leaf.members = remapped;
+
+        // Rebuild only dirty leaves from in-place `owner[row_idx]` and recompute `f64` centroids.
+        let mut dirty_leaves = Vec::new();
+        for (l, &is_dirty) in dirty.iter().enumerate() {
+            if is_dirty {
+                dirty_slot[l] = dirty_leaves.len();
+                dirty_leaves.push(l);
+            }
+        }
+        let mut next_members: Vec<Vec<usize>> = dirty_leaves
+            .iter()
+            .map(|&l| Vec::with_capacity(counts[l]))
+            .collect();
+        for &l in &dirty_leaves {
+            for &row_idx in &leaves[l].members {
+                let dst = owner[row_idx] as usize;
+                next_members[dirty_slot[dst]].push(row_idx);
+            }
+        }
+        for (idx, (&l, mut members)) in dirty_leaves.iter().zip(next_members).enumerate() {
+            if idx.is_multiple_of(32) {
+                check()?;
+            }
+            debug_assert_eq!(members.len(), counts[l]);
+            members.sort_unstable_by(|&a, &b| rows.rows[a].id.cmp(&rows.rows[b].id));
+            let centroid = compute_leaf_centroid(kernel, rows, &members)?;
+            flat_centers[l * dim..(l + 1) * dim].copy_from_slice(centroid.components());
+            leaves[l].centroid = centroid;
+            leaves[l].members = members;
+        }
+        std::mem::swap(&mut prev_dirty, &mut dirty);
+
+        if total_moved.saturating_mul(1_000) < total_records {
+            break;
+        }
     }
-    shard.rows = compacted;
+
+    debug_assert_eq!(
+        leaves.iter().map(|l| l.members.len()).sum::<usize>(),
+        total_records
+    );
     Ok(())
 }
 
@@ -1352,7 +2265,6 @@ pub(crate) struct AssignedLeafKey {
 #[derive(Clone)]
 pub(crate) struct LeafPlan {
     pub scatter_records: u64,
-    pub final_round: u8,
     pub tree_buckets: u32,
     pub assigned: Vec<Vec<AssignedLeafKey>>,
     pub trees: Vec<TreePlanEntry>,
@@ -1747,7 +2659,7 @@ pub(crate) fn plan_upper_tree_with_parallelism(
     loop {
         check()?;
         if children.len() <= max_internal {
-            let centroid = mean(&kernel, children.iter().map(|(_, c)| c.components()), 2)?;
+            let centroid = kernel.centroid_mean(children.iter().map(|(_, c)| c.components()), 2)?;
             internal_nodes.push((PartitionKey::new(1)?, level, centroid, children));
             break;
         }
@@ -1762,7 +2674,8 @@ pub(crate) fn plan_upper_tree_with_parallelism(
             &mut tagged,
             &|group| {
                 let owned: Vec<_> = group.iter().map(|(_, item)| item.clone()).collect();
-                let centroid = mean(&kernel, owned.iter().map(|(_, c)| c.components()), 2)?;
+                let centroid =
+                    kernel.centroid_mean(owned.iter().map(|(_, c)| c.components()), 2)?;
                 Ok((centroid, owned))
             },
             check,
@@ -2706,95 +3619,6 @@ pub(crate) fn decode_locations_slice(
     r.finish()
 }
 
-pub(crate) type DonorRow = (u32, CompactMeta, Vec<f32>);
-
-pub(crate) fn encode_outbound_slices(
-    manifest: &IndexManifest,
-    slices: &[Vec<DonorRow>],
-) -> Result<(Vec<Vec<u8>>, Vec<u64>)> {
-    let has_fields = !manifest.config().fields().is_empty();
-    encode_counted_slices(slices, Vec::len, |rows, w| {
-        for (dst_local_leaf, meta, vec) in rows {
-            w.u32(*dst_local_leaf);
-            w.compact_row(has_fields, meta, vec)?;
-        }
-        Ok(())
-    })
-}
-
-pub(crate) fn decode_outbound_slice(
-    raw: &[u8],
-    manifest: &IndexManifest,
-    out: &mut Vec<DonorRow>,
-) -> Result<()> {
-    let mut r = ScratchCursor::new(raw);
-    let count = r.u32()? as usize;
-    let (has_fields, dim, min_item_bytes) = row_codec_params(manifest, 16)?;
-    if count == 0 {
-        return Err(corrupt());
-    }
-    r.check_min_items(count, min_item_bytes)?;
-    let (types, type_count) = manifest.tree_key_types();
-    out.reserve(count.min(65_536));
-    let mut vec_f32 = vec![0.0_f32; dim];
-    for _ in 0..count {
-        let dst_local_leaf = r.u32()?;
-        let (tree_key, id, fields) =
-            r.compact_row(has_fields, &types[..type_count], &mut vec_f32)?;
-        out.push((
-            dst_local_leaf,
-            CompactMeta {
-                tree_key,
-                id,
-                fields,
-                vec_slot: 0,
-            },
-            vec_f32.clone(),
-        ));
-    }
-    r.finish()
-}
-
-pub(crate) fn encode_proposals(proposals: &[MoveProposal]) -> Result<Vec<u8>> {
-    let mut w = ScratchWriter::with_capacity(4 + proposals.len() * 40);
-    w.len_u32(proposals.len())?;
-    for p in proposals {
-        w.canonical_f64(p.gain)?;
-        w.sized(&p.id)?;
-        w.u32(p.src_shard);
-        w.u32(p.src_local_leaf);
-        w.u32(p.src_row_idx);
-        w.u32(p.dst_shard);
-        w.u32(p.dst_local_leaf);
-    }
-    Ok(w.into_bytes())
-}
-
-pub(crate) fn decode_proposals(raw: &[u8]) -> Result<Vec<MoveProposal>> {
-    let mut r = ScratchCursor::new(raw);
-    let count = r.u32()? as usize;
-    r.check_min_items(count, 33)?;
-    let mut out = Vec::with_capacity(count.min(65_536));
-    for _ in 0..count {
-        let gain = r.canonical_f64()?;
-        if gain <= 0.0 {
-            return Err(corrupt());
-        }
-        let id = r.bytes(1, MAX_RECORD_ID_BYTES)?;
-        out.push(MoveProposal {
-            gain,
-            id,
-            src_shard: r.u32()?,
-            src_local_leaf: r.u32()?,
-            src_row_idx: r.u32()?,
-            dst_shard: r.u32()?,
-            dst_local_leaf: r.u32()?,
-        });
-    }
-    r.finish()?;
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2831,7 +3655,7 @@ mod tests {
     #[test]
     fn margin_rebalance_migrates_boundary_points_and_preserves_bounds() {
         let kernel = VectorKernel::new(2, Metric::L2, [1; 32]).unwrap();
-        let centers = vec![Box::from([0.0_f32, 0.0]), Box::from([10.0_f32, 0.0])];
+        let centers = vec![0.0_f32, 0.0, 10.0_f32, 0.0];
         let base: Vec<TestPoint> = [
             (&b"a_b1"[..], 4.8_f32),
             (b"b_b2", 4.5),
@@ -2848,7 +3672,7 @@ mod tests {
         let run = |pts: Vec<TestPoint>| {
             let mut items: Vec<_> = pts.into_iter().map(|p| (0, p)).collect();
             let mut counts = vec![items.len(), 0];
-            rebalance_by_margin(&kernel, &centers, &mut items, &mut counts, 2);
+            rebalance_by_margin(&kernel, &centers, true, &mut items, &mut counts, 2);
             assert_eq!(counts, vec![6, 2]);
             let mut moved: Vec<Bytes> = items
                 .into_iter()
@@ -2869,7 +3693,7 @@ mod tests {
         for k in 2..=6_usize {
             let (min, n) = (2_usize, k * 4 + 1);
             let max = n - n.div_ceil(4);
-            let kc: Vec<Box<[f32]>> = (0..k).map(|c| Box::from([(c * 10) as f32, 0.0])).collect();
+            let kc: Vec<f32> = (0..k).flat_map(|c| [(c * 10) as f32, 0.0]).collect();
             let mut items: Vec<_> = (0..n)
                 .map(|i| {
                     (
@@ -2883,7 +3707,7 @@ mod tests {
                 .collect();
             let mut counts = vec![0; k];
             counts[0] = n;
-            rebalance_by_margin(&kernel, &kc, &mut items, &mut counts, min);
+            rebalance_by_margin(&kernel, &kc, true, &mut items, &mut counts, min);
             assert_eq!(counts.iter().sum::<usize>(), n);
             assert!(counts.iter().all(|&c| c >= min && c <= max));
         }
@@ -2912,20 +3736,45 @@ mod tests {
                 .collect();
             rows.push_packed(tk.clone(), id, packed, &kernel.preprocess(&raw).unwrap());
         }
-        let seq = build_shard_leaves_with_parallelism(&manifest, 256, rows.clone(), 1, &|| Ok(()))
+        let mut last_seq = None;
+        for rounds in [0_u8, 2] {
+            let seq = build_shard_leaves_with_parallelism(
+                &manifest,
+                256,
+                rows.clone(),
+                rounds,
+                1,
+                &|| Ok(()),
+            )
             .unwrap();
-        for p in [2, 4] {
-            let par =
-                build_shard_leaves_with_parallelism(&manifest, 256, rows.clone(), p, &|| Ok(()))
-                    .unwrap();
-            assert_eq!(seq.leaves.len(), par.leaves.len());
-            assert!(
-                seq.leaves
-                    .iter()
-                    .zip(&par.leaves)
-                    .all(|(a, b)| a.members == b.members && a.centroid == b.centroid)
-            );
+            assert_eq!(seq.leaves.iter().map(|l| l.members.len()).sum::<usize>(), n);
+            assert!(seq.leaves.iter().all(|l| {
+                (8..=24).contains(&l.members.len())
+                    && l.members
+                        .windows(2)
+                        .all(|w| seq.rows.rows[w[0]].id < seq.rows.rows[w[1]].id)
+            }));
+            for p in [2, 4] {
+                let par = build_shard_leaves_with_parallelism(
+                    &manifest,
+                    256,
+                    rows.clone(),
+                    rounds,
+                    p,
+                    &|| Ok(()),
+                )
+                .unwrap();
+                assert_eq!(seq.leaves.len(), par.leaves.len());
+                assert!(
+                    seq.leaves
+                        .iter()
+                        .zip(&par.leaves)
+                        .all(|(a, b)| a.members == b.members && a.centroid == b.centroid)
+                );
+            }
+            last_seq = Some(seq);
         }
+        let seq = last_seq.unwrap();
 
         let (assigned, _, _) = assign_leaf_partition_keys(&[seq.leaves.as_slice()], |l| {
             l.iter().map(|leaf| &leaf.tree_key)
@@ -2994,7 +3843,6 @@ mod tests {
             light_shard_count: 1,
             total_shards: 1,
             target_shard_rows: 16,
-            max_halo_leaves: 64,
         };
         let (centers_raw, _) = encode_shard_state(&m2, &plan, &st).unwrap();
         for (offset, patch) in [
@@ -3014,6 +3862,167 @@ mod tests {
                 ErrorKind::Corruption
             );
         }
+    }
+
+    #[test]
+    fn flat_lloyd_handles_mutual_swaps_top2_fallback_and_exact_neighbors() {
+        let tk = TreeKey::encode(&[], &[]).unwrap();
+
+        // 1. Capacity-neutral Pass 2 mutual swap unlocks pinned `[min == max]` leaves.
+        let kernel1 = VectorKernel::new(1, Metric::L2, [2; 32]).unwrap();
+        let mut rows = ShardRows::new(1);
+        for (id, x) in [(0_u32, 0.0_f32), (1, 1.0), (2, 9.0), (3, 10.0)] {
+            rows.push_packed(
+                tk.clone(),
+                Bytes::copy_from_slice(&id.to_be_bytes()),
+                Bytes::new(),
+                &[x],
+            );
+        }
+        let mut leaves = vec![
+            ShardLeaf {
+                tree_key: tk.clone(),
+                centroid: PartitionCentroid::new(vec![4.5]),
+                members: vec![0, 2],
+            },
+            ShardLeaf {
+                tree_key: tk.clone(),
+                centroid: PartitionCentroid::new(vec![5.5]),
+                members: vec![1, 3],
+            },
+        ];
+        let mut owner = vec![u32::MAX; rows.rows.len()];
+        refine_tree_leaves_flat(
+            &kernel1,
+            &rows,
+            max_abs_finite(&rows.vectors),
+            &mut leaves,
+            &mut owner,
+            2,
+            2,
+            2,
+            1,
+            &|| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(leaves[0].members, vec![0, 1]);
+        assert_eq!(leaves[1].members, vec![2, 3]);
+        assert_eq!(leaves[0].centroid.components(), &[0.5]);
+        assert_eq!(leaves[1].centroid.components(), &[9.5]);
+
+        // 2. Pass 1 top-2 fallback moves to `d2` when `d1` is full, and `f64` fallback works
+        //    on extreme magnitudes (`1e20`) exceeding `safe_for_f32`.
+        let scale = 1.0e20_f32;
+        let mut rows_big = ShardRows::new(1);
+        for (id, x) in [
+            (0_u32, 0.0_f32),
+            (1, 0.1 * scale),
+            (2, 4.9 * scale),
+            (3, 5.0 * scale),
+            (4, 5.1 * scale),
+            (5, 3.0 * scale),
+        ] {
+            rows_big.push_packed(
+                tk.clone(),
+                Bytes::copy_from_slice(&id.to_be_bytes()),
+                Bytes::new(),
+                &[x],
+            );
+        }
+        let mut leaves_big = vec![
+            ShardLeaf {
+                tree_key: tk.clone(),
+                centroid: PartitionCentroid::new(vec![0.0]),
+                members: vec![0, 1, 2],
+            },
+            ShardLeaf {
+                tree_key: tk.clone(),
+                centroid: PartitionCentroid::new(vec![5.0 * scale]),
+                members: vec![3, 4], // Full at `max_leaf = 2`.
+            },
+            ShardLeaf {
+                tree_key: tk,
+                centroid: PartitionCentroid::new(vec![3.0 * scale]),
+                members: vec![5], // Open fallback target (`d2`).
+            },
+        ];
+        let mut owner_big = vec![u32::MAX; rows_big.rows.len()];
+        refine_tree_leaves_flat(
+            &kernel1,
+            &rows_big,
+            max_abs_finite(&rows_big.vectors),
+            &mut leaves_big,
+            &mut owner_big,
+            1,
+            2,
+            1,
+            1,
+            &|| Ok(()),
+        )
+        .unwrap();
+        // Row 2 (`4.9 * scale`) wants leaf 1 (`d1`, full) and falls back to leaf 2 (`d2`).
+        assert_eq!(leaves_big[0].members, vec![0, 1]);
+        assert_eq!(leaves_big[1].members, vec![3, 4]);
+        assert_eq!(leaves_big[2].members, vec![2, 5]);
+
+        // 3. Exact top-48 intra-shard neighbor discovery (`L_s = 80 > 64`) matches exhaustive
+        //    ranking and is bit-identical across sequential and parallel execution.
+        let dim = 12;
+        let n_leaves = 80;
+        let kernel12 = VectorKernel::new(dim, Metric::Cosine, [5; 32]).unwrap();
+        let mut flat_centers = Vec::with_capacity(n_leaves * dim);
+        for i in 0..n_leaves {
+            let raw: Vec<f32> = (0..dim)
+                .map(|d| (((i * 23 + d * 17) % 31) as f32) - 15.0 + 0.25)
+                .collect();
+            flat_centers.extend_from_slice(&kernel12.preprocess(&raw).unwrap());
+        }
+        let seq_nbrs =
+            exact_top_k_neighbors(&kernel12, &flat_centers, true, 1, &|| Ok(())).unwrap();
+        let par_nbrs =
+            exact_top_k_neighbors(&kernel12, &flat_centers, true, 4, &|| Ok(())).unwrap();
+        let (
+            IntraShardNeighbors::Lists {
+                k_nbr: ks,
+                flat: fs,
+            },
+            IntraShardNeighbors::Lists {
+                k_nbr: kp,
+                flat: fp,
+            },
+        ) = (seq_nbrs, par_nbrs)
+        else {
+            panic!("expected Lists");
+        };
+        assert_eq!((ks, kp), (FLAT_LLOYD_K_NBR, FLAT_LLOYD_K_NBR));
+        assert_eq!(fs, fp);
+        for src in 0..n_leaves {
+            let c_src = &flat_centers[src * dim..(src + 1) * dim];
+            let mut expected: Vec<(f32, u32)> = (0..n_leaves)
+                .filter(|&j| j != src)
+                .map(|j| {
+                    let cj = &flat_centers[j * dim..(j + 1) * dim];
+                    (kernel12.placement_distance_f32(c_src, cj), j as u32)
+                })
+                .collect();
+            expected.sort_by(|a, b| compare_finite_f32(a.0, b.0).then_with(|| a.1.cmp(&b.1)));
+            expected.truncate(FLAT_LLOYD_K_NBR);
+            let exp_ids: Vec<u32> = expected.into_iter().map(|(_, j)| j).collect();
+            assert_eq!(&fs[src * ks..(src + 1) * ks], exp_ids.as_slice());
+        }
+
+        // 4. Verify 2-level bucketed neighbor discovery (`L_s > 4,096` path) directly.
+        let bucketed =
+            bucketed_top_k_neighbors(&kernel12, &flat_centers, true, 2, &|| Ok(())).unwrap();
+        let IntraShardNeighbors::Lists {
+            k_nbr: kb,
+            flat: fb,
+        } = bucketed
+        else {
+            panic!("expected Lists");
+        };
+        assert_eq!(kb, FLAT_LLOYD_K_NBR);
+        assert_eq!(fb, fs);
     }
 
     #[test]

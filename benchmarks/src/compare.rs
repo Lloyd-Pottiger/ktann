@@ -1228,8 +1228,6 @@ mod tests {
                 },
                 write_beam_size: 8,
                 refinement_rounds: None,
-                refinement_neighbor_centroids: None,
-                refinement_input_limit_bytes: None,
                 leaf_beam_size_override: None,
                 leaf_beam_sweep: Vec::new(),
                 query_concurrency_sweep: Vec::new(),
@@ -1419,8 +1417,6 @@ mod tests {
         };
         let construction = crate::report::ConstructionMeasurements {
             bulk: None,
-            refinement_rounds: Some(0),
-            refinement_moves: Some(0),
             wall_seconds: 10.0,
             ..Default::default()
         };

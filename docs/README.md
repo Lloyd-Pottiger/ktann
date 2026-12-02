@@ -15,7 +15,7 @@ requirements.
 | Question | Document |
 | --- | --- |
 | What does the system guarantee, and which module owns each concern? | [Overview](design/overview.md) |
-| How do callers configure, read, mutate, search, refine, and verify an index? | [Public API](design/api.md) |
+| How do callers configure, read, mutate, search, and verify an index? | [Public API](design/api.md) |
 | How do transactions, codecs, persistent identities, and deletion work? | [Storage](design/storage.md) |
 | How do typed predicates, NULLs, Tree Key planning, and synopsis pruning work? | [Filtering](design/filtering.md) |
 | How do traversal, ranking, budgets, and caches work? | [Search](design/search.md) |
@@ -60,6 +60,7 @@ provide the consolidated current contract.
 | 0028 | [Renewable automatic Bulk Build scheduling](adr/0028-automatic-bulk-scheduling.md) (superseded) |
 | 0029 | [Publish bounded local graph replacements atomically](adr/0029-atomic-local-graph-updates.md) |
 | 0030 | [Sharded, direct-loading, and collaborative Bulk Build](adr/0030-sharded-collaborative-bulk-build.md) |
+| 0031 | [Intra-shard Bulk Build refinement and fixed-order f32 clustering](adr/0031-intra-shard-bulk-refinement-and-fixed-f32-clustering.md) |
 
 ## Development and validation
 

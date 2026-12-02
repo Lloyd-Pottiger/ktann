@@ -12,10 +12,11 @@ pre-activation frozen backend scan).
 Public types, builders, defaults, and job methods belong to
 [Public API](api.md#72-bulk-build). Persistent KV keys, value codecs, and binary
 file formats belong to
-[Storage](storage.md#63-build-metadata-and-bulk-file-formats). Architectural
-rationale is recorded in [ADR 0026](../adr/0026-building-reservations.md),
-[ADR 0027](../adr/0027-bulk-workspace-and-publication.md), and
-[ADR 0030](../adr/0030-sharded-collaborative-bulk-build.md).
+[Storage](storage.md#63-build-metadata-and-bulk-file-formats). Architectural rationale is recorded in
+[ADR 0026](../adr/0026-building-reservations.md),
+[ADR 0027](../adr/0027-bulk-workspace-and-publication.md),
+[ADR 0030](../adr/0030-sharded-collaborative-bulk-build.md), and
+[ADR 0031](../adr/0031-intra-shard-bulk-refinement-and-fixed-f32-clustering.md).
 
 ## 1. Input snapshot lifecycle
 
@@ -69,7 +70,7 @@ pipeline operating in two storage modes:
 ### 3.1 Deterministic `ShardPlan`
 
 From a uniform strided full-segment sample across all segments (at least
-`sample_items`, scaled with desired shard count up to `131,072` rows within
+`max(sample_items, desired_shards * 32)`, capped at `131,072` rows and
 `memory_bytes / 2`, selected deterministically by hashed ID order), `ShardPlan`
 computes:
 
@@ -77,44 +78,60 @@ computes:
   for global duplicate detection and key-sorted record emission.
 - **Coarse Shards** (`<= 65,536`, targeting `16,384` rows/shard or fewer under
   tight `memory_bytes`):
-  - *Heavy Tree Keys* split across `k >= 2` deterministic K-means coarse centers
-    in serving routing space (trained in parallel with bit-identical output).
-    When `k >= 32`, a two-level super-centroid index (`ceil(sqrt(k))`
-    super-centers with 3-nearest candidate lists) keeps per-vector routing at
-    $O(\sqrt{k} \cdot D)$.
+  - *Heavy Tree Keys* split across `k >= 2` coarse centers in serving routing
+    space under [`VectorKernel::clustering_metric`](../../src/search/numeric.rs)
+    (squared Euclidean `L2` for both `L2` and `InnerProduct`, negated dot
+    product for `Cosine`) using deterministic K-means++ seeding (medoid closest
+    to global `f64` mean followed by `xxh3_64` $D^2$-weighted draws) and
+    fixed-order non-FMA `f32` `4x2` tiled Lloyd passes with exact `f64`
+    centroid updates (unnormalized arithmetic means for `L2`/`InnerProduct`,
+    unit-normalized for `Cosine`, plus two global Lloyd passes when `k > 64`,
+    failing closed to `f64` if inputs exceed safe `f32` bounds). When `k < 256`, scatter scores all coarse centers
+    directly in 64-row batches; when `k >= 256`, a two-level super-centroid
+    index (`ceil(sqrt(k))` super-centers with 3-nearest candidate lists,
+    probing the top 2 super-centers at scatter time) keeps per-vector routing
+    at $O(\sqrt{k} \cdot D)$.
   - *Light Tree Keys* hash into shared light Coarse Shards so each light tree
     resides in one shard without creating one file per tenant.
-- **Halo leaf cap (`max_halo_leaves <= 32,768`)**: derived deterministically
-  from the planner's `memory_bytes` and bound into the plan.
 
-In collaborative mode, `plan-e{epoch}.bin` (including each heavy tree's
-two-level `super_index`) is published create-if-absent in the shared workspace so
-all peers share bit-identical bucket, shard, and `max_halo_leaves` boundaries
-regardless of local `memory_bytes`.
+In collaborative mode, `plan-e{epoch}.bin` (magic `KTANNPL4`, including each
+heavy tree's optional two-level `super_index`) is published create-if-absent in
+the shared workspace so all peers share bit-identical bucket and shard
+boundaries regardless of local `memory_bytes`.
 
 ### 3.2 Stages
 
 1. **Scatter (`stage = 1`)**: reads immutable segments (verifying whole-segment
-   SHA-256 and per-frame checksums), validates adapter key/value limits, projects
-   Tree Keys, routes rotated vectors to Coarse Shards, and partitions
-   `(id, frame_ref)` offsets into Record-ID buckets.
+   SHA-256 and per-frame checksums), validates adapter key/value limits,
+   projects Tree Keys, batches rotated vectors (64 rows/batch) through
+   `ShardPlan` into Coarse Shards, and partitions `(id, frame_ref)` offsets
+   into Record-ID buckets.
 2. **Dedup (`stage = 2`)**: sorts each Record-ID bucket by canonical escaped ID,
    rejects any duplicate across segments or Tree Keys with
    `RecordAlreadyExists`, and reclaims scatter ID runs at the stage barrier.
 3. **Leaves (`stage = 3`)**: deterministically remaps underfull heavy-tree
-   shards (`0 < rows < min_leaf`) into their nearest sibling center, builds
-   recursive multi-center leaves in parallel (using deterministic margin-based
-   cluster rebalancing over ascending relative distance margins to enforce
-   capacity bounds), locally refines light-tree shards, and reclaims scatter
-   vector runs at the stage barrier.
-4. **Optional Halo Refinement (`stages 10+3r, 11+3r, 12+3r`)**: skipped when
-   `refinement_rounds` is `None` or `Some(0)`. For `1..=5` rounds on heavy
-   trees, each shard proposes positive-gain capacity-safe moves within its
-   bounded halo neighborhood (`<= max_halo_leaves`), deterministic arbitration
-   selects moves by `(gain DESC, id ASC)`, outbound cross-shard rows are sliced
-   by recipient so donor shards are read once, and recipients apply moves and
-   recompute dirty `f64` centroids before barrier-gated reclamation of round `r`.
-5. **Serving KV Emission (`stages 30 -> 31 -> 32`)**: derives deterministic
+   shards (`0 < rows < min_leaf`) into their nearest sibling center (in `f64`
+   under `clustering_metric`),
+   builds recursive multi-center leaves in parallel (farthest-first seeding
+   with fixed-order `f32` `4x2` tiled Lloyd and deterministic margin-based
+   rebalancing to preserve balanced leaf fill and capacity bounds), runs
+   `refinement_rounds` (`0..=5`, default `4`) rounds of **intra-shard flat
+   balanced Lloyd** for every shard (both heavy and light) under
+   `clustering_metric` (keeping unnormalized arithmetic mean centroids for
+   `InnerProduct` MIPS queries), and reclaims scatter vector runs at the stage
+   barrier.
+   - Intra-shard neighbor discovery runs in pure safe Rust with no native HNSW:
+     exhaustive for `L_s <= 64`, exact tiled `f32` top-48 for `64 < L_s <= 4,096`,
+     and pure-Rust 2-level coarse bucketing for `L_s > 4,096`.
+   - Each round scores active leaves against packed `[src, neighbors...]`
+     centers in `4x2` `f32` tiles (falling back to `f64` when magnitudes exceed
+     safe `f32` bounds), verifies positive exact `f64` gain on candidate movers,
+     applies Pass 1 capacity-safe greedy moves (trying best target `d1`, then
+     fallback `d2`) followed by Pass 2 capacity-neutral 2-way mutual swaps
+     (`g_a + g_b > 0`), updates in-place ownership and dirty `f64` centroids,
+     skips clean leaves in `round >= 1`, and stops early if moved fraction falls
+     below `0.1%`.
+4. **Serving KV Emission (`stages 30 -> 31 -> 32`)**: derives deterministic
    `PartitionKey`s directly in memory from leaf center summaries, transitions
    `BuildState` once from `Preparing` to `Loading`, and streams strictly
    key-sorted serving KV batches:
@@ -237,9 +254,9 @@ filter field, cosine metric, local HNSW enabled):
 | --- | --- | --- |
 | **Input Snapshot** | `610,352` segments (`16,384` rows, `~49 MiB` each); `segments.bin` = `29.3 MiB` | `~30.1 TiB` immutable segments; `O(1)`-FD reads |
 | **`ShardPlan`** | Uniform strided sample up to `131,072` rows; `65,536` Coarse Shards (`~152,588` rows/shard) with `256` super-centers (`3` candidate lists) + `4,096` ID buckets | `~410 MiB` max sample RAM; `plan.bin` = `201 MiB` |
-| **Per-worker RAM** | Scatter/Leaves/Emit hold at most `P` shards (`~488 MiB`/shard); sparse run maps fall back to `O(shards)` scanning if `> memory_bytes / 4`; halo caps at `32,768` leaves (`~105 MiB` + `1` active shard). *Current limit*: single-tree halo arbitration fits one heavy tree's proposals in `memory_bytes`, so `10B` single-tree builds use `refinement_rounds = None` (or `Some(0)`). | `2–4 GiB` RAM/worker (`O(1)` in $N$) for Scatter/Leaves/Emit |
-| **Workspace scratch** | Scatter (`~31.4 TiB`) consolidated into `65,536` shard/center/outbound/location files with immediate post-stage reclamation | `~32–34 TiB` peak shared scratch (`~1.05x–1.15x` raw vectors) |
-| **Coordination KV** | Zero inter-worker RPCs; lazily created `BuildUnit` claims (`~1.14M` units for `R = 2`, `< 330 MiB` transient metadata) | `< 350` claim/lease txns/sec across `64` workers (`30 s` lease) |
+| **Per-worker RAM** | Scatter/Leaves/Emit hold at most `P` shards (`~488 MiB`/shard); sparse run maps fall back to `O(shards)` scanning if `> memory_bytes / 4`; Stage 3 intra-shard flat balanced Lloyd operates strictly within each active shard (`~12 MiB`/shard scratch for `~152k` rows, zero cross-shard halo or arbitration state) | `2–4 GiB` RAM/worker (`O(1)` in $N$) across all stages including default `refinement_rounds = 4` |
+| **Workspace scratch** | Scatter (`~31.4 TiB`) consolidated into `65,536` shard/center/location files with immediate post-stage reclamation (no cross-shard refinement scratch) | `~32–33 TiB` peak shared scratch (`~1.05x–1.10x` raw vectors) |
+| **Coordination KV** | Zero inter-worker RPCs; lazily created `BuildUnit` claims across Scatter, Dedup, Leaves, and Emit (`~750k` units total, independent of `refinement_rounds`, `< 220 MiB` transient metadata) | `< 250` claim/lease txns/sec across `64` workers (`30 s` lease) |
 | **Serving writes** | `~2.08 x 10^10` KVs (`~64 TiB`) batched at `4 MiB` / `5,000` mutations across up to `8` commit lanes/worker | `~1.6 x 10^7` write txns (`~250k`/worker across `64` workers) |
 | **Upper trees & HNSW** | `~1.0 x 10^8` leaf centroids across `64` tree buckets; each internal node (`~6.4k–15.6k` children) builds HNSW in `< 64 MiB` | Parallelized across buckets without global graph residency |
 

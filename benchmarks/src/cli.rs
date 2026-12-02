@@ -525,8 +525,19 @@ fn run_worker(options: WorkerOptions) -> Result<(), String> {
         scenario.leaf_beam_sweep = vec![beam];
     }
     if let Some(rounds) = options.execution.refinement_rounds {
-        if rounds > 5 || scenario.leaf_beam_sweep.is_empty() {
-            return Err("--refinement-rounds requires a quality sweep and 0..=5 rounds".to_owned());
+        let valid_rounds = u8::try_from(rounds).ok().is_some_and(|r| {
+            ktann::api::BulkBuildOptions::new()
+                .with_refinement_rounds(r)
+                .is_ok()
+        });
+        if !valid_rounds
+            || scenario.leaf_beam_sweep.is_empty()
+            || scenario.routing_experiment.is_none()
+        {
+            return Err(
+                "--refinement-rounds requires --routing-experiment on a quality sweep and valid rounds"
+                    .to_owned(),
+            );
         }
         scenario.refinement_rounds = Some(rounds);
     }
@@ -1036,7 +1047,7 @@ mod tests {
     }
 
     #[test]
-    fn offline_refinement_option_accepts_zero_rounds() {
+    fn refinement_rounds_option_accepts_zero_rounds() {
         let arguments = [
             "--backend",
             "rocksdb",
@@ -1046,7 +1057,7 @@ mod tests {
             "0",
         ]
         .map(std::ffi::OsString::from);
-        let options = parse_run_options(&arguments).expect("offline refinement option");
+        let options = parse_run_options(&arguments).expect("refinement rounds option");
         assert_eq!(options.execution.refinement_rounds, Some(0));
         let mut invalid = arguments;
         invalid[5] = "-1".into();

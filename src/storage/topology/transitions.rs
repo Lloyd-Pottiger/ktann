@@ -1,10 +1,10 @@
-//! Atomic split/merge state transitions and centroid projection updates.
+//! Atomic split and merge state transitions.
 //! Each operation leaves committed topology searchable and rolls back on error.
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
 use crate::storage::backend::{Capabilities, WriteTxn};
 use crate::storage::keys::{LogicalKey, TreeKey};
-use crate::storage::membership::{added_entry, removed_entry, touched_entry};
+use crate::storage::membership::{added_entry, removed_entry};
 use crate::storage::tree_manifest::reserve_partition_keys;
 use crate::storage::values::{
     ChildEntry, DrainHeader, IndexManifest, PartitionCentroid, PartitionHeader, PartitionState,
@@ -444,106 +444,6 @@ pub(crate) async fn expose_split_targets_with_parent<T: WriteTxn>(
     )?;
     txn.apply(mutations).await?;
     Ok(SplitExposure::Exposed)
-}
-
-/// Updates one nonroot centroid and its parent's routing projection atomically.
-///
-/// Both partitions must be Ready, with a matching existing child edge and
-/// centroid. A changed projection advances only the parent's cache epoch;
-/// membership counts, states, and leaf encodings remain unchanged.
-/// Callers must roll back the transaction on error.
-pub(crate) async fn update_centroid<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    tree_key: &TreeKey,
-    partition: PartitionKey,
-    parent: PartitionKey,
-    centroid: PartitionCentroid,
-) -> Result<()> {
-    if partition == root_partition() || partition == parent {
-        return Err(corrupt());
-    }
-    let index = txn.require_manifest()?.logical_index_id();
-    let child_header_key = LogicalKey::Header {
-        index,
-        tree_key: tree_key.clone(),
-        partition,
-    };
-    let parent_header_key = LogicalKey::Header {
-        index,
-        tree_key: tree_key.clone(),
-        partition: parent,
-    };
-    let centroid_key = LogicalKey::Centroid {
-        index,
-        tree_key: tree_key.clone(),
-        partition,
-    };
-    let edge_key = LogicalKey::ChildEntry {
-        index,
-        tree_key: tree_key.clone(),
-        partition: parent,
-        child: partition,
-    };
-    let mut values = txn
-        .batch_get_for_update(vec![
-            child_header_key,
-            parent_header_key.clone(),
-            centroid_key.clone(),
-            edge_key.clone(),
-        ])
-        .await?
-        .into_iter();
-    let child_header = expect_header(
-        values
-            .next()
-            .ok_or_else(|| Error::new(ErrorKind::Backend))?,
-    )?
-    .ok_or_else(corrupt)?;
-    let parent_header = expect_header(
-        values
-            .next()
-            .ok_or_else(|| Error::new(ErrorKind::Backend))?,
-    )?
-    .ok_or_else(corrupt)?;
-    let old_centroid = expect_centroid(
-        values
-            .next()
-            .ok_or_else(|| Error::new(ErrorKind::Backend))?,
-    )?
-    .ok_or_else(corrupt)?;
-    let edge = expect_child_entry(
-        values
-            .next()
-            .ok_or_else(|| Error::new(ErrorKind::Backend))?,
-    )?
-    .ok_or_else(corrupt)?;
-    if child_header.state() != PartitionState::Ready
-        || parent_header.state() != PartitionState::Ready
-        || child_header.level().checked_add(1) != Some(parent_header.level())
-        || edge.child() != partition
-        || edge.model() != &old_centroid
-    {
-        return Err(corrupt());
-    }
-    if centroid == old_centroid {
-        return Ok(());
-    }
-    let parent_header = touched_entry(parent_header)?;
-    let mut mutations = txn.mutations();
-    mutations.put(
-        centroid_key,
-        PersistentValue::PartitionCentroid(centroid.clone()),
-    )?;
-    mutations.put(
-        edge_key,
-        PersistentValue::ChildEntry(ChildEntry::from_centroid(partition, centroid)),
-    )?;
-    mutations.put(
-        parent_header_key,
-        PersistentValue::PartitionHeader(parent_header),
-    )?;
-    txn.apply(mutations).await?;
-    Ok(())
 }
 
 /// How [`finalize_split`] removes a drained non-root source's prefix.

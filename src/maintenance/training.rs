@@ -47,7 +47,7 @@ use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
 use crate::maintenance::routing::kernel_for;
-use crate::search::numeric::{VectorKernel, compare_finite};
+use crate::search::numeric::{VectorKernel, centroid_mean_raw, compare_finite};
 use crate::storage::backend::{ReadOps, ScanLimits};
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{IndexManifest, PartitionCentroid, PersistentValue};
@@ -298,14 +298,15 @@ fn train<I: Ord>(
 
     // Every input is persistent training data validated above, so the
     // kernel's caller-versus-persistent error distinction collapses to
-    // Corruption here.
+    // Corruption here. Split training uses the clustering metric (`L2` for
+    // InnerProduct) while keeping unnormalized arithmetic means for MIPS.
     let distance = |vector: &[f32], centroid: &[f32]| -> Result<f64> {
         kernel
-            .routing_distance(vector, centroid)
+            .placement_distance(vector, centroid)
             .map_err(|_| Error::new(ErrorKind::Corruption))
     };
 
-    let source = mean(kernel.dimension(), entries.iter().map(|entry| &*entry.1))?;
+    let source = centroid_mean_raw(kernel.dimension(), entries.iter().map(|entry| &*entry.1))?;
     let left_seed = farthest(&entries, &source, &distance)?;
     let right_seed = farthest(&entries, &entries[left_seed].1, &distance)?;
 
@@ -361,10 +362,10 @@ fn assign<I>(
     for chunk in chunks {
         let vectors = chunk.each_ref().map(|entry| &*entry.1);
         let left = kernel
-            .routing_distances(vectors, left)
+            .placement_distances(vectors, left)
             .map_err(|_| Error::new(ErrorKind::Corruption))?;
         let right = kernel
-            .routing_distances(vectors, right)
+            .placement_distances(vectors, right)
             .map_err(|_| Error::new(ErrorKind::Corruption))?;
         differences.extend(
             left.into_iter()
@@ -374,7 +375,7 @@ fn assign<I>(
     }
     for (_, vector) in remainder {
         let [left, right] = kernel
-            .routing_centroid_distances(vector, [left, right])
+            .placement_centroid_distances(vector, [left, right])
             .map_err(|_| Error::new(ErrorKind::Corruption))?;
         differences.push(left - right);
     }
@@ -423,50 +424,14 @@ fn cluster_mean<I>(
     assignment: &[bool],
     left: bool,
 ) -> Result<PartitionCentroid> {
-    let centroid = mean(
-        kernel.dimension(),
+    kernel.centroid_mean(
         entries
             .iter()
             .zip(assignment)
             .filter(move |(_, member)| **member == left)
             .map(|(entry, _)| &*entry.1),
-    )?;
-    if kernel.is_cosine() {
-        let dispersion = if level == 1 {
-            kernel.leaf_dispersion(&centroid)
-        } else {
-            0.0
-        };
-        PartitionCentroid::with_dispersion(kernel.normalize_centroid(&centroid)?, dispersion)
-    } else {
-        Ok(PartitionCentroid::new(centroid))
-    }
-}
-
-/// Computes the component-wise mean of the members with f64 accumulation,
-/// converting to finite f32.
-///
-/// The mean of finite components lies within their range, so the conversion
-/// cannot overflow; a non-finite component — including one produced by an
-/// impossible empty cluster — is Corruption.
-fn mean<'a>(dimension: usize, members: impl Iterator<Item = &'a [f32]>) -> Result<Box<[f32]>> {
-    let mut sums = vec![0.0_f64; dimension];
-    let mut count = 0_usize;
-    for vector in members {
-        count += 1;
-        for (sum, &component) in sums.iter_mut().zip(vector.iter()) {
-            *sum += f64::from(component);
-        }
-    }
-    let mut centroid = Vec::with_capacity(dimension);
-    for sum in sums {
-        let component = (sum / count as f64) as f32;
-        if !component.is_finite() {
-            return Err(Error::new(ErrorKind::Corruption));
-        }
-        centroid.push(component);
-    }
-    Ok(centroid.into_boxed_slice())
+        level,
+    )
 }
 
 #[cfg(test)]
@@ -589,6 +554,37 @@ mod tests {
                 if level == 1 { 0.5_f64.sqrt() } else { 0.0 }
             );
         }
+    }
+
+    #[test]
+    fn inner_product_training_separates_norm_shells_with_unnormalized_means() {
+        // Two parallel norm shells along +e_0: under Euclidean L2 placement,
+        // split training separates r~1 from r~10 while preserving unnormalized
+        // arithmetic mean centroids (dispersion = 0) for unbiased MIPS routing.
+        let trained = train(
+            &kernel(4, Metric::InnerProduct),
+            1,
+            entries(&[
+                &[0.9, 0.0, 0.0, 0.0],
+                &[1.0, 0.0, 0.0, 0.0],
+                &[1.0, 0.0, 0.0, 0.0],
+                &[1.1, 0.0, 0.0, 0.0],
+                &[9.9, 0.0, 0.0, 0.0],
+                &[10.0, 0.0, 0.0, 0.0],
+                &[10.0, 0.0, 0.0, 0.0],
+                &[10.1, 0.0, 0.0, 0.0],
+            ]),
+        )
+        .expect("trained");
+        let mut norms = [trained.left.components()[0], trained.right.components()[0]];
+        norms.sort_by(f32::total_cmp);
+        assert!((norms[0] - 1.0).abs() < 1e-5, "inner shell mean: {norms:?}");
+        assert!(
+            (norms[1] - 10.0).abs() < 1e-5,
+            "outer shell mean: {norms:?}"
+        );
+        assert_eq!(trained.left.dispersion(), 0.0);
+        assert_eq!(trained.right.dispersion(), 0.0);
     }
 
     #[test]
@@ -718,11 +714,11 @@ mod tests {
         // Corruption here.
         let distance = |vector: &[f32], centroid: &[f32]| -> Result<f64> {
             kernel
-                .routing_distance(vector, centroid)
+                .placement_distance(vector, centroid)
                 .map_err(|_| Error::new(ErrorKind::Corruption))
         };
 
-        let source = mean(kernel.dimension(), entries.iter().map(|entry| &*entry.1))?;
+        let source = centroid_mean_raw(kernel.dimension(), entries.iter().map(|entry| &*entry.1))?;
         let left_seed = farthest(&entries, &source, &distance)?;
         let right_seed = farthest(&entries, &entries[left_seed].1, &distance)?;
 

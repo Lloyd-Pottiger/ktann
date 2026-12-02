@@ -33,3 +33,59 @@ pub(super) async fn controlled_compute<T: Send + 'static>(
     .await
     .map_err(|error| Error::with_source(ErrorKind::Other, error))?
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropped_planning_cancels_only_its_child_and_retains_admission() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+
+        struct Held(Arc<AtomicBool>);
+
+        impl Drop for Held {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let released = Arc::new(AtomicBool::new(false));
+        let held = Held(released.clone());
+        let caller = CancellationToken::new();
+        let options = OperationOptions::default().with_cancellation(caller.clone());
+        let (started_send, started) = tokio::sync::oneshot::channel();
+        let (resume, wait) = mpsc::channel();
+        let (finished_send, finished) = tokio::sync::oneshot::channel();
+        let owner = tokio::spawn(async move {
+            controlled_compute(options, held, move |control| {
+                started_send.send(()).unwrap();
+                wait.recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap();
+                finished_send
+                    .send(check_control(control).unwrap_err().kind())
+                    .unwrap();
+                Ok(())
+            })
+            .await
+        });
+        started.await.unwrap();
+        owner.abort();
+        assert!(owner.await.unwrap_err().is_cancelled());
+        assert!(!released.load(Ordering::SeqCst));
+        resume.send(()).unwrap();
+        assert_eq!(finished.await.unwrap(), ErrorKind::Cancelled);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !released.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!caller.is_cancelled());
+    }
+}

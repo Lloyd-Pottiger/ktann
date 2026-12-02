@@ -346,13 +346,13 @@ across segments when Optimize builds the index rather than when a batch is
 received; unknown inserts must not be replayed automatically.
 
 Optimize checks the expected record count and seals the segmented Input Snapshot.
-All routing modes run sharded construction and optional halo-bounded refinement
-before direct serving KV emission, pipelined multi-lane loading, optional
-pre-activation frozen validation (`validate_before_activate`, default `false`),
-and atomic publication. Global modes then prepare their in-process
-router. Core validation owns topology correctness; the bridge admits search
-after query preparation. Repeated successful Optimize returns the existing
-result without rebuilding or refining.
+All routing modes run sharded leaf construction with Stage 3 intra-shard flat
+balanced Lloyd refinement before direct serving KV emission, pipelined
+multi-lane loading, optional pre-activation frozen validation
+(`validate_before_activate`, default `false`), and atomic publication. Core
+validation owns topology correctness; the bridge admits search after query
+preparation. Repeated successful Optimize returns the existing result without
+rebuilding or refining.
 
 The bridge retains sealed input and the same core Bulk Build job for retries.
 Cancellation and transient build failures resume that job; terminal preparation
@@ -362,14 +362,16 @@ never implies that no index exists. Search stays closed until all preparation
 succeeds. Shutdown cancels at operation checkpoints and waits for admitted work
 before dropping the index; socket timeouts do not release exclusive access.
 
-Reset requires `refinement_rounds` (0..5) and `refinement_memory_bytes` (positive).
-The Python client defaults to two rounds and 32 GiB. Zero rounds refreshes
-centroids without moving records. `refinement_memory_bytes` configures the Bulk
+Reset requires `refinement_rounds` (0..=5) and `refinement_memory_bytes` (positive).
+Core `BulkBuildOptions` defaults to four rounds; the Python client passes its
+configured round count and 32 GiB. Zero rounds disables Stage 3 intra-shard
+refinement. `refinement_memory_bytes` configures the Bulk
 Build worker's working-memory budget (`BulkWorkerOptions::memory_bytes`):
 ample budgets (`>= ~4 GiB` on Cohere 1M) run the zero-disk resident fast path,
 while smaller budgets (e.g., `512 MiB`) automatically spill bounded Coarse Shards
 to the temporary workspace directory. Reports record the effective
-`bulk_build.refinement_rounds` and `bulk_build.refinement_memory_bytes`.
+`bulk_build.refinement_rounds`, `bulk_build.worker_memory_bytes`, and
+`bulk_build.refinement_memory_bytes`.
 
 Construction uses IndexConfig defaults (leaf 16/128, internal 64/16384,
 local HNSW graphs with M=16, ef_construction=200, seed=7), a sample
@@ -419,8 +421,9 @@ vectordbbench ktann --socket-path /tmp/ktann-bench.sock \
   --refinement-rounds 2 --refinement-memory-bytes 12884901888
 ```
 
-With Coarse-Shard planning and halo-bounded refinement, Cohere 1M builds in
-resident mode above `~4 GiB` and in bounded disk-spill mode down to `512 MiB`.
+With Coarse-Shard planning and Stage 3 intra-shard balanced Lloyd refinement,
+Cohere 1M builds in resident mode above `~4 GiB` and in bounded disk-spill mode
+down to `512 MiB`.
 
 This queries `labels == "label_1p"` against
 `neighbors_labels_label_1p.parquet`, with labels loaded from
@@ -465,7 +468,7 @@ refinement and router preparation; canonical total load time includes both phase
 Native reports identify `build_mode: bulk`, effective refinement controls,
 `phases.input_staging_seconds`, total `phases.optimize_seconds`, and detailed Bulk
 Build stages (`plan_seconds`, `ingest_seconds`, `construct_seconds`,
-`refine_seconds`, `emit_seconds`, `prepare_load_seconds`, and
+`emit_seconds`, `prepare_load_seconds`, and
 `validate_publish_cleanup_seconds`). Core stage timings describe
 the successful completion call (reused stages have zero duration); Optimize timers
 accumulate failed attempts as well as successful ones. Successful repeated
@@ -486,31 +489,11 @@ Keep local reports under `.benchmark-data/results/` with source revision, binary
 hash, settings, dataset identity and raw evidence. These checks do not establish
 large-dataset throughput, recall, peak memory or multi-host filesystem behavior.
 
-### Offline refinement after import
-
-Quality sweeps without `--routing-experiment` accept `--refinement-rounds 0..5`.
-Omit the flag for the ordinary
-import baseline; `0` recomputes centroids without relocation rounds, and `2` or
-`5` requests bounded local refinement. These runs use ordinary import and settle
-topology until maintenance is drained before refinement. The runner issues no
-other index operations during refinement and starts measured queries afterward.
-The existing tree's partition IDs and topology remain fixed.
-
-Reports record the requested rounds, 32 neighbor centroids, the 32 GiB refinement
-input limit, completed rounds and moves. The input limit covers loaded vectors,
-IDs, centroids and topology representation; numerical workspace and move lists
-add memory. Construction wall time, CPU and backend work include import,
-maintenance convergence and refinement. The convergence phase includes refinement.
-Compare the ordinary baseline and each refinement setting on identical import
-and search parameters; zero rounds is a centroid-recomputation control.
-Routing experiments use the Bulk Build artifact path described below and are
-not interchangeable baselines for this import-and-refine path.
-
 ### Bulk Build measurements
 
 Use the bridge's companion report for input staging, shard planning, segment
-ingestion, leaf construction, halo refinement, direct serving KV emission/loading,
-and publication/cleanup timings. Reports include `in_memory_mode`, the rotation
+ingestion, leaf construction and intra-shard refinement, direct serving KV
+emission/loading, and publication/cleanup timings. Reports include `in_memory_mode`, the rotation
 seed, workspace scratch written and peak simultaneous bytes, and emitted
 record/tree/partition/KV-entry counts. Routing experiment reports also record
 `validate_before_activate`. VectorDBBench supplies query
@@ -545,7 +528,8 @@ The graph indexes they build support writes after publication; the frozen worklo
 is an experimental control, not an index capability.
 
 `ktann-bench run --routing-experiment JSON` uses production Bulk Build and
-publication, including optional artifact refinement **before** graphs are built.
+publication, including Stage 3 intra-shard balanced Lloyd refinement **before**
+graphs are built.
 It is supported by `large` quality scenarios and `quality-routing-smoke`. The
 ordinary online scenarios retain their existing import path. JSON rejects unknown
 fields; reports retain every resolved experiment setting. For example:
@@ -590,8 +574,8 @@ The experiment JSON accepts:
 | `ef_search` | 200 | Requested expansion; actual per-parent effective values are recorded |
 | `routing_working_bytes` | 268435456 | Production per-operation routing admission |
 | `sample_items` | 1024 | Existing construction training sample control |
-| `build_memory_bytes` | 1073741824 | Each existing construction/sort/serving/graph/refinement worker bound |
-| `build_scratch_bytes` | 68719476736 | Existing scratch and per-artifact bound |
+| `build_memory_bytes` | 1073741824 | Per-worker Bulk Build memory budget (construction, refinement, and local graphs) |
+| `build_scratch_bytes` | 68719476736 | Bulk Build workspace disk-scratch ceiling |
 | `validate_before_activate` | `false` | Optional bool enabling pre-activation frozen backend validation |
 
 Existing independent `--min-leaf-partition-entries`, `--max-leaf-partition-entries`,
@@ -625,9 +609,7 @@ candidate coverage, rerank candidate coverage, and final recall. Per-truth
 `truth_leaves` rows also record the persisted leaf identity and occupancy, whether
 the leaf was scanned and the neighbor returned. These diagnostics require an
 immutable fixture and run outside timing. These are distinct quantities. Timed queries
-also retain individual recall values in completion order. Offline-refinement move
-and completed-round counts are null when the artifact API does not expose them;
-requested rounds remain in configuration. Setup and diagnostics are never called
+also retain individual recall values in completion order. Setup and diagnostics are never called
 cold-cache measurements. In particular, zero warmup does not flush RocksDB/OS
 caches, and later beam points can inherit the worker's Partition Cache. Use fresh
 workers and cache capacities (including zero) to measure loading and turnover;
@@ -645,8 +627,8 @@ Select matched final recall rows (including the >90% target) before comparing
 capacity/performance.
 
 The VectorDBBench bridge accepts the same `--routing-experiment JSON` at startup;
-the Python client/protocol is unchanged. Its requested refinement runs in artifact
-preparation before initial graph construction. The native runner owns the detailed per-query oracle
+the Python client/protocol is unchanged. Its requested refinement runs during Bulk
+Build before initial graph construction. The native runner owns the detailed per-query oracle
 and routing metrics; bridge reports remain companion metrics, with VectorDBBench
 owning canonical recall. Use native runner controls for cache matrices.
 

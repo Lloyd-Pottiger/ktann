@@ -15,13 +15,15 @@ use super::{Error, ErrorKind, IndexName, LogicalIndexId, OperationOptions, Resul
 const DEFAULT_MAX_TXN_MUTATIONS: usize = 5_000;
 const DEFAULT_MAX_TXN_BYTES: usize = 4 * 1024 * 1024;
 const MAX_WORKSPACE_PATH_BYTES: usize = 3900;
+const DEFAULT_REFINEMENT_ROUNDS: u8 = 4;
+const MAX_REFINEMENT_ROUNDS: u8 = 5;
 
 /// Immutable Bulk Build preparation semantics, persisted with the source identity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct BulkBuildOptions {
     pub(crate) sample_items: usize,
-    pub(crate) refinement_rounds: Option<u8>,
+    pub(crate) refinement_rounds: u8,
 }
 
 impl Default for BulkBuildOptions {
@@ -31,12 +33,13 @@ impl Default for BulkBuildOptions {
 }
 
 impl BulkBuildOptions {
-    /// Creates default Bulk Build options (`sample_items = 1,024`, no refinement).
+    /// Creates default Bulk Build options (`sample_items = 1,024`,
+    /// `refinement_rounds = 4`).
     #[must_use]
     pub const fn new() -> Self {
         Self {
             sample_items: 1_024,
-            refinement_rounds: None,
+            refinement_rounds: DEFAULT_REFINEMENT_ROUNDS,
         }
     }
 
@@ -48,8 +51,9 @@ impl BulkBuildOptions {
         Ok(self)
     }
 
-    /// Sets the optional number of post-construction refinement rounds (`0..=5`).
-    pub fn with_refinement_rounds(mut self, refinement_rounds: Option<u8>) -> Result<Self> {
+    /// Sets the number of Stage 3 intra-shard flat balanced Lloyd refinement
+    /// rounds (`0..=5`, default `4`; `0` disables refinement).
+    pub fn with_refinement_rounds(mut self, refinement_rounds: u8) -> Result<Self> {
         self.refinement_rounds = refinement_rounds;
         self.validate()?;
         Ok(self)
@@ -57,11 +61,7 @@ impl BulkBuildOptions {
 
     /// Validates semantic construction and refinement options before persisting a reservation.
     pub fn validate(self) -> Result<()> {
-        if self.sample_items < 2
-            || self
-                .refinement_rounds
-                .is_some_and(|rounds| usize::from(rounds) > super::MAX_REFINEMENT_ROUNDS)
-        {
+        if self.sample_items < 2 || self.refinement_rounds > MAX_REFINEMENT_ROUNDS {
             return Err(Error::invalid_argument());
         }
         Ok(())
@@ -73,9 +73,9 @@ impl BulkBuildOptions {
         self.sample_items
     }
 
-    /// Returns the configured optional refinement round count.
+    /// Returns the configured intra-shard refinement round count (`0..=5`).
     #[must_use]
-    pub const fn refinement_rounds(self) -> Option<u8> {
+    pub const fn refinement_rounds(self) -> u8 {
         self.refinement_rounds
     }
 }
@@ -150,7 +150,6 @@ pub struct BulkBuildReport {
     pub(crate) plan: Duration,
     pub(crate) ingest: Duration,
     pub(crate) construct: Duration,
-    pub(crate) refine: Duration,
     pub(crate) emit: Duration,
     pub(crate) publish: Duration,
     pub(crate) records: u64,
@@ -176,16 +175,10 @@ impl BulkBuildReport {
         self.ingest
     }
 
-    /// Shard deduplication and bottom-up leaf construction duration.
+    /// Shard deduplication, leaf construction, and intra-shard flat balanced Lloyd refinement duration.
     #[must_use]
     pub const fn construct(&self) -> Duration {
         self.construct
-    }
-
-    /// Bounded halo refinement duration.
-    #[must_use]
-    pub const fn refine(&self) -> Duration {
-        self.refine
     }
 
     /// RaBitQ7 quantization and serving Record, Location, Tree Manifest, and Partition emission duration.
@@ -688,6 +681,7 @@ impl<B: Backend> BulkBuildJob<B> {
 
     /// Reclaims owned scratch files with explicit cancellation and deadline control.
     pub async fn cleanup_with_control(&self, options: OperationOptions) -> Result<()> {
+        let (options, _drop_guard) = crate::runtime::compute::drop_guarded_options(&options);
         let (id, retry) = (self.logical_index_id(), self.retry_policy());
         self.run_op(
             Operation::CleanupBulkBuild,
@@ -709,6 +703,7 @@ impl<B: Backend> BulkBuildJob<B> {
 
     /// Aborts with explicit cancellation and deadline control.
     pub async fn abort_with_control(&self, options: OperationOptions) -> Result<()> {
+        let (options, _drop_guard) = crate::runtime::compute::drop_guarded_options(&options);
         let (name, id, retry) = (
             self.name.clone(),
             self.logical_index_id(),

@@ -37,15 +37,13 @@ impl<B: Backend> Index<B> {
         -> Result<Vec<Option<StoredRecord>>>;
     pub async fn search(&self, request: SearchRequest) -> Result<SearchOutcome>;
     pub async fn verify(&self, options: VerifyOptions) -> Result<VerifyReport>;
-    pub async fn refine(&self, options: RefineOptions) -> Result<()>;
 }
 ```
 
 Create, open, drop, record reads/mutations, and search have companion
 `_with_control` forms accepting `OperationOptions`; their simple forms use
-default operation control. `shutdown` has no control variant. For `verify` and
-`refine`, deadline and cancellation control are part of `VerifyOptions` and
-`RefineOptions`.
+default operation control. `shutdown` has no control variant. For `verify`,
+deadline and cancellation control are part of `VerifyOptions`.
 
 Runtime construction requires an active Tokio multi-thread runtime, validates
 all process configuration, and
@@ -372,8 +370,8 @@ rejected by ordinary serving calls with `IndexBuilding`.
 
 - **`BulkBuildOptions`** (`new()` / `Default`): immutable preparation options
   persisted with the reservation — `with_sample_items` (default `1,024`,
-  `>= 2`) and `with_refinement_rounds` (default `None`, `0..=5`, where `None`
-  and `Some(0)` both skip halo refinement).
+  `>= 2`) and `with_refinement_rounds` (`u8`, default `4`, range `0..=5`, where
+  `0` disables Stage 3 intra-shard balanced Lloyd refinement).
 - **`BulkWorkerOptions`** (`new()` / `Default`): per-worker execution bounds
   with validated consuming builders and read-only getters:
 
@@ -393,7 +391,7 @@ rejected by ordinary serving calls with `IndexBuilding`.
   `Loaded { entries }`, `Validating { verified_entries, total_entries }`,
   `Failed { kind }`, `Published`, `Dropping`, and `Aborted`.
 - **`BulkBuildReport`** exposes per-phase durations (`plan`, `ingest`,
-  `construct`, `refine`, `emit`, `publish`), emitted counts (`records`,
+  `construct`, `emit`, `publish`), emitted counts (`records`,
   `trees`, `partitions`, `entries`), scratch bytes (`scratch_written_bytes`,
   `peak_scratch_bytes`), `in_memory_mode`, and `rotation_seed`.
 - **`BulkCleanupPage`** exposes `reclaimed`, `pending`, and continuation cursor
@@ -402,40 +400,7 @@ rejected by ordinary serving calls with `IndexBuilding`.
 The [Bulk Build design](bulk-build.md) defines segmented snapshot capture,
 pipeline stages, collaborative coordination, failure recovery, and cleanup.
 
-### 7.3 Offline refinement
-
-`Index::refine(options)` prepares an existing Active index after ordinary import
-and settled Ready topology, before serving. The caller must exclude all other
-index operations, including maintenance from other runtimes, until it returns.
-Local queued or running fixups and non-Ready topology are rejected; idle Runtime
-workers may remain running.
-
-Graph-enabled indexes support the same operation. Refinement prepares a replacement
-graph outside the write transaction for a bounded batch of sibling centroid changes.
-The transaction protects the source Header/descriptor, then publishes stored child
-centroids, parent projections, the parent epoch and graph records atomically. Only
-known commits may seed the partition cache. Definite aborts retry; unknown outcomes
-are returned without replay, with each committed graph/body pair still consistent.
-Graph preparation uses `RuntimeConfig::routing_working_bytes` in addition to the
-refinement input limit. Transaction admission can reduce the sibling batch size;
-an inadmissible single graph fails rather than falling back to graph-free storage.
-
-`RefineOptions::new(input_bytes)` requires a positive input byte limit and defaults
-to two rounds. Builders accept `with_refinement_rounds(0..=5)` and
-`with_operation_options(OperationOptions)`. The limit covers loaded vectors, IDs,
-centroids, topology and the largest transient candidate graph. Trees execute
-sequentially and reuse that reserve; other numerical workspace and move lists
-require additional memory. Zero rounds refreshes centroids without relocating
-records.
-
-Refinement preserves Partition Keys and topology. Bounded atomic transactions
-relocate records within capacity constraints and update centroids with their
-incoming parent projections and parent Header cache epochs. Every commit preserves
-exact membership and searchable projections. Cancellation, errors or unknown
-commit outcomes can leave a valid, partially refined index. There is no
-whole-operation rollback or resume protocol; the caller may drop and rebuild it.
-
-### 7.4 Verification
+### 7.3 Verification
 
 Verify returns a bounded report with `complete`, coarse issue kinds, safe
 identifiers, and logical-object counts. Options bound issues, objects, memory,

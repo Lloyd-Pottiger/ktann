@@ -31,7 +31,7 @@ graph work retains the separate owned CPU-task boundary described below.
 Retained filtered-Exact traversal and graph routing have a per-query working-byte ceiling configured by
 `RuntimeConfig::with_routing_working_bytes`; its accounting contract belongs to
 [Search](search.md#graph-index-bodies). Native restore and query tasks, including offline graph verification, use
-the same cooperative CPU-task boundary as refinement. Foreground admission remains
+the cooperative blocking-CPU admission boundary. Foreground admission remains
 owned until those tasks actually exit, including when an awaiting future is
 dropped. Cache retention capacity does not bound such in-flight ownership.
 
@@ -115,20 +115,13 @@ The timestamp measures time in the state, rather than time since the last
 progress: this is an assistance threshold, not task expiry or a lease.
 Later relevant access rediscovers deferred work; no timer schedules it.
 
-## 4. Online loading and refinement
+## 4. Online loading and Bulk Build
 
 Callers load records with ordinary `Index::batch_mutate` operations and bound
 concurrency explicitly. Repository consumers use sequential submission. Every
 batch retains ordinary admission, atomicity, bounded retry, cancellation, and
 unknown-commit behavior. There is no session-level scheduling, token, completion
 barrier, or Fixup Backlog gate.
-
-Offline `Index::refine` requires caller-exclusive access and settled Ready topology
-as specified in [the API contract](api.md#73-offline-refinement). Admission rejects local queued or
-running fixups. Numerical planning runs off the async executor, remains
-cooperatively cancellable, and retains foreground admission until CPU work ends.
-Apply uses ordinary bounded write attempts; cancellation or an unknown commit
-outcome can leave a valid, partially refined index.
 
 Bulk Build creates a new hidden index, verifies exact-membership and
 tree-closure conservation digests (with opt-in pre-activation frozen backend

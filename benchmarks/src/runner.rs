@@ -168,12 +168,6 @@ pub async fn run_scenario<B: Backend>(
             search_budgets,
             write_beam_size: spec.write_beam_size,
             refinement_rounds: spec.refinement_rounds,
-            refinement_neighbor_centroids: spec.refinement_rounds.map(|_| 32),
-            refinement_input_limit_bytes: spec.refinement_rounds.map(|_| {
-                spec.routing_experiment
-                    .as_ref()
-                    .map_or(32 << 30, |e| e.build_memory_bytes as u64)
-            }),
             leaf_beam_size_override: spec.search_options.leaf_beam_size(),
             leaf_beam_sweep: spec.leaf_beam_sweep.clone(),
             query_concurrency_sweep: spec.query_concurrency_sweep.clone(),

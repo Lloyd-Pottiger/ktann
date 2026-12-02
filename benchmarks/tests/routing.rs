@@ -71,13 +71,10 @@ fn all_routes_share_layout_and_keep_diagnostics_out_of_measurement() {
         assert_eq!(sweep["construction"].is_null(), ordinal > 0);
         if ordinal == 0 {
             let settings = &sweep["construction"]["bulk"];
-            for field in [
-                "worker_memory_bytes",
-                "graph_memory_bytes",
-                "refinement_memory_bytes",
-            ] {
+            for field in ["worker_memory_bytes", "graph_memory_bytes"] {
                 assert_eq!(settings[field], 33554432, "{field}: {settings}");
             }
+            assert_eq!(settings["refinement_rounds"], 0, "{settings}");
         }
         let point = &sweep["points"][0]["measurements"];
         assert_eq!(point["per_query_recall"].as_array().unwrap().len(), 32);
@@ -129,6 +126,7 @@ fn rejects_invalid_experiment_before_backend_setup() {
     for config in [
         r#"{"mode":"typo"}"#,
         r#"{"ef_search":0}"#,
+        r#"{"sample_items":1}"#,
         r#"{"m":0}"#,
         r#"{"unknown":1}"#,
     ] {

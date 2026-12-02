@@ -1,10 +1,14 @@
 # ADR 0030: Sharded, direct-loading, and collaborative Bulk Build
 
-Status: Accepted. Supersedes monolithic offline artifacts, single-lane
-loading/validation cursors, and retained post-activation build records in
-[ADR 0027](0027-bulk-workspace-and-publication.md), and supersedes built-in KV
-scheduling in [ADR 0028](0028-automatic-bulk-scheduling.md). Authoritative API,
-pipeline, and wire details live in [Public API](../design/api.md#72-bulk-build),
+Status: Accepted (partially superseded). Supersedes monolithic offline
+artifacts, single-lane loading/validation cursors, and retained post-activation
+build records in [ADR 0027](0027-bulk-workspace-and-publication.md), and
+supersedes built-in KV scheduling in
+[ADR 0028](0028-automatic-bulk-scheduling.md). Cross-shard halo refinement and
+`max_halo_leaves` in items 2 and 5 are superseded by
+[ADR 0031](0031-intra-shard-bulk-refinement-and-fixed-f32-clustering.md).
+Authoritative API, pipeline, and wire details live in
+[Public API](../design/api.md#72-bulk-build),
 [Bulk Build](../design/bulk-build.md), and
 [Storage](../design/storage.md#63-build-metadata-and-bulk-file-formats).
 

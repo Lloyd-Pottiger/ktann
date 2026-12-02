@@ -47,7 +47,7 @@ impl<B: Backend> Build<B> {
             .with_scratch_bytes(DISK_LIMIT)?;
         let mut options = BulkBuildOptions::new()
             .with_sample_items(1024)?
-            .with_refinement_rounds(Some(rounds))?;
+            .with_refinement_rounds(rounds)?;
         if let Some(experiment) = experiment {
             options = experiment.bulk_options(Some(rounds));
             worker = experiment.worker(root.join("workspace"));
@@ -57,7 +57,7 @@ impl<B: Backend> Build<B> {
         let writer =
             InputSnapshotWriter::new(&root.join("source"), config, worker.scratch_bytes())?;
         let mut report = Value::Object(crate::report::bulk_build_settings(&options, &worker));
-        report["refinement_rounds"] = json!(rounds);
+        report["refinement_memory_bytes"] = json!(refinement_memory_bytes);
         Ok(Self {
             root,
             options,
@@ -143,7 +143,6 @@ fn completion_report(stages: BulkBuildReport, elapsed: Duration) -> serde_json::
         "plan_seconds": stages.plan().as_secs_f64(),
         "ingest_seconds": stages.ingest().as_secs_f64(),
         "construct_seconds": stages.construct().as_secs_f64(),
-        "refine_seconds": stages.refine().as_secs_f64(),
         "emit_seconds": stages.emit().as_secs_f64(),
         "prepare_load_seconds": (elapsed.as_secs_f64() - publish_seconds).max(0.0),
         "validate_publish_cleanup_seconds": publish_seconds,

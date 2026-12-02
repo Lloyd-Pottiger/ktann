@@ -698,9 +698,7 @@ async fn collaborative_workers_execute_disjoint_units_and_reclaim_crashed_leases
         .start_bulk_build(
             "collab",
             &input,
-            construction_options()
-                .with_refinement_rounds(Some(1))
-                .unwrap(),
+            construction_options().with_refinement_rounds(1).unwrap(),
         )
         .await
         .unwrap();
@@ -792,7 +790,7 @@ async fn unkeyed_build_reports_real_stage_metrics_and_reuses_published_index() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn collaborative_halo_heterogeneous_memory_and_corrupt_plan_fail_closed() {
+async fn collaborative_heterogeneous_memory_and_corrupt_plan_fail_closed() {
     let dir = tempfile::tempdir().unwrap();
     let memory = MemoryBackend::new();
     let rt1 = runtime(memory.clone());
@@ -808,17 +806,17 @@ async fn collaborative_halo_heterogeneous_memory_and_corrupt_plan_fail_closed() 
     // 1. Peers with diverging `memory_bytes` converge on one elected `plan-e1.bin`.
     let job1 = rt1
         .start_bulk_build(
-            "halo-conv",
+            "collab-conv",
             &input,
             BulkBuildOptions::new()
                 .with_sample_items(16)
                 .unwrap()
-                .with_refinement_rounds(Some(4))
+                .with_refinement_rounds(4)
                 .unwrap(),
         )
         .await
         .unwrap();
-    let job2 = rt2.open_bulk_build("halo-conv").await.unwrap();
+    let job2 = rt2.open_bulk_build("collab-conv").await.unwrap();
     let base = worker_options(&dir)
         .with_distributed_workers(2)
         .unwrap()
@@ -881,9 +879,8 @@ async fn collaborative_halo_heterogeneous_memory_and_corrupt_plan_fail_closed() 
         let entry = entry.unwrap();
         if entry.file_type().unwrap().is_dir() {
             let mut body = Vec::new();
-            body.extend_from_slice(b"KTANNPL3");
+            body.extend_from_slice(b"KTANNPL4");
             body.extend_from_slice(&16_384_u64.to_be_bytes());
-            body.extend_from_slice(&32_u32.to_be_bytes());
             body.extend_from_slice(&[0_u8; 20]); // 5 zero u32 fields -> total_shards=0 for 120 items
             body.extend_from_slice(&xxhash_rust::xxh3::xxh3_64(&body).to_be_bytes());
             fs::write(entry.path().join("plan-e1.bin"), body).unwrap();

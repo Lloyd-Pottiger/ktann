@@ -46,9 +46,9 @@ impl BuildDescriptor {
         })
     }
 
-    /// Requested bounded refinement rounds, before serving emission.
+    /// Requested Stage 3 intra-shard refinement rounds (`0..=5`), before serving emission.
     #[must_use]
-    pub const fn refinement_rounds(&self) -> Option<u8> {
+    pub const fn refinement_rounds(&self) -> u8 {
         self.options.refinement_rounds
     }
 
@@ -235,7 +235,7 @@ pub(super) fn encode(encoder: &mut Encoder, state: &BuildState) -> Result<()> {
     )?;
     encoder.sized_bytes(&desc.input.encode(), INPUT_MANIFEST_BYTES)?;
     encoder.u64(desc.options.sample_items as u64);
-    encoder.u8(desc.options.refinement_rounds.map_or(0, |r| r + 1));
+    encoder.u8(desc.options.refinement_rounds);
 
     encoder.u8(state.phase.to_u8());
     encoder.u64(state.epoch);
@@ -271,11 +271,7 @@ pub(super) fn decode(decoder: &mut Decoder) -> Result<BuildState> {
     let source = PathBuf::from(std::str::from_utf8(&path).map_err(|_| corrupt())?);
     let input = InputManifest::decode(&decoder.sized_bytes(INPUT_MANIFEST_BYTES)?)?;
     let sample_items = usize::try_from(decoder.u64()?).map_err(|_| corrupt())?;
-    let refinement_rounds = match decoder.u8()? {
-        0 => None,
-        tag @ 1..=6 => Some(tag - 1),
-        _ => return Err(corrupt()),
-    };
+    let refinement_rounds = decoder.u8()?;
     let descriptor = BuildDescriptor::new(
         source,
         input,

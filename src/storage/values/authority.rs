@@ -232,9 +232,6 @@ impl DrainHeader {
 }
 
 /// An immutable routing model: full-f32 centroid and training-time leaf dispersion.
-///
-/// Caller-exclusive offline refinement may replace a nonroot centroid and
-/// its parent Child Entry projection in one transaction.
 #[derive(Clone, PartialEq)]
 pub struct PartitionCentroid {
     components: Arc<[f32]>,
@@ -252,7 +249,7 @@ impl PartitionCentroid {
     }
 
     /// Creates a cosine leaf model from a training snapshot's centroid and dispersion.
-    /// The statistic is immutable until the centroid is retrained, not a live membership aggregate.
+    /// The statistic is immutable after partition creation, not a live membership aggregate.
     pub fn with_dispersion(components: impl Into<Arc<[f32]>>, dispersion: f64) -> Result<Self> {
         if !dispersion.is_finite() || !(0.0..=1.0).contains(&dispersion) {
             return Err(Error::invalid_argument());

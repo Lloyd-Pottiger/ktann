@@ -46,7 +46,7 @@
 //! 0c PartitionState     u8 state, u64 started_at_unix_millis,
 //!                       state-specific u64 keys
 //! 0d BuildState         sized<u8 source>, sized<u8 input_manifest>,
-//!                       u64 sample_items, u8 refinement_rounds_tag,
+//!                       u64 sample_items, u8 refinement_rounds,
 //!                       u8 phase, u64 epoch, bytes32 writer_token,
 //!                       u8 failure, u64 total_records,
 //!                       u64 total_entries, u64 trees, u64 partitions,

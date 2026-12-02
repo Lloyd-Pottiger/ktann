@@ -10,10 +10,10 @@ use crate::storage::backend::{AdmissionBudget, WriteTxn};
 use crate::storage::keys::{self, LogicalKey, TreeKey};
 use crate::storage::membership::{added_entry, removed_entry};
 use crate::storage::values::{
-    ChildEntry, IndexManifest, LeafEntry, PartitionHeader, PartitionState, PartitionTransition,
-    PersistentValue, RecordLocation, VectorRecord, expect_child_entry, expect_drain_header,
-    expect_header, expect_leaf_entry, expect_location, expect_record, expect_state,
-    expect_synopsis, leaf_relocation_value_sizes,
+    ChildEntry, IndexManifest, LeafEntry, PartitionState, PartitionTransition, PersistentValue,
+    RecordLocation, VectorRecord, expect_child_entry, expect_drain_header, expect_header,
+    expect_leaf_entry, expect_location, expect_record, expect_state, expect_synopsis,
+    leaf_relocation_value_sizes,
 };
 use crate::storage::{MutationBuilder, WriteLogicalTxn};
 
@@ -148,8 +148,6 @@ pub enum Movement {
     /// A `Merging` source draining into per-batch reselected `Ready` targets
     /// (ADR 0008).
     Merge,
-    /// Caller-exclusive refinement between existing `Ready` leaves.
-    Refine,
 }
 
 impl Movement {
@@ -158,7 +156,6 @@ impl Movement {
         match self {
             Self::Split => PartitionState::DrainingSplit,
             Self::Merge => PartitionState::Merging,
-            Self::Refine => PartitionState::Ready,
         }
     }
 
@@ -166,7 +163,7 @@ impl Movement {
     fn target_state(self) -> PartitionState {
         match self {
             Self::Split => PartitionState::ReceivingSplit,
-            Self::Merge | Self::Refine => PartitionState::Ready,
+            Self::Merge => PartitionState::Ready,
         }
     }
 }
@@ -176,7 +173,7 @@ impl Movement {
 /// The bound charges exact codec sizes for the current Manifest and Tree Key,
 /// the Backend adapter's per-key physical overhead, and the worst target
 /// distribution for the movement protocol. A split may touch both persisted
-/// targets; a merge or refinement may route every entry to a different Ready target.
+/// targets; a merge may route every entry to a different Ready target.
 pub(crate) fn leaf_relocation_batch_limit(
     manifest: &IndexManifest,
     tree_key: &TreeKey,
@@ -252,7 +249,7 @@ impl LeafRelocationCharge {
     fn size(&self, entries: usize, movement: Movement) -> Option<(usize, usize)> {
         let (targets, target_bytes) = match movement {
             Movement::Split => (entries.min(2), self.split_target),
-            Movement::Merge | Movement::Refine => (entries, self.ready_target),
+            Movement::Merge => (entries, self.ready_target),
         };
         let mutations = entries
             .checked_mul(3)
@@ -335,9 +332,8 @@ fn stage_leaf_move(
 /// moves update their `DrainHeader` and `DrainSynopsis` sidecar keys while
 /// validating target state via `State` alone — avoiding conflicts with
 /// concurrent foreground writes on the primary `Header` and `Synopsis`. Under
-/// [`Movement::Merge`] and [`Movement::Refine`], targets are `Ready` leaves
-/// and moves update their primary `Header` and `Synopsis` directly. Returns
-/// the number of moved entries.
+/// [`Movement::Merge`], targets are `Ready` leaves and moves update their
+/// primary `Header` and `Synopsis` directly. Returns the number of moved entries.
 pub async fn relocate_leaf_entries<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_key: &TreeKey,
@@ -365,9 +361,9 @@ pub async fn relocate_leaf_entries<T: WriteTxn>(
             .await;
     }
 
-    // Source and target roles can overlap in refinement. Read each Header,
-    // target Synopsis, and target Leaf Entry absence check in one batched
-    // update-protected read, then apply all changes in one batch.
+    // Read each source and target Header, target Synopsis, and target Leaf
+    // Entry absence check in one batched update-protected read, then apply all
+    // changes in one batch.
     let partitions: Vec<_> = sources.union(&targets).copied().collect();
     let mut read_keys = Vec::with_capacity(partitions.len() + targets.len() + moves.len());
     for &partition in &partitions {
@@ -421,7 +417,6 @@ pub async fn relocate_leaf_entries<T: WriteTxn>(
 
     let moved = moves.len();
     let mut mutations = txn.mutations();
-    // Preserve move order even when a partition receives and then sends entries.
     for (drain, target) in moves {
         let source_header = headers
             .get_mut(&drain.source)
@@ -698,8 +693,8 @@ pub async fn relocate_child_entries<T: WriteTxn>(
         });
     }
     let mut values = txn.batch_get_for_update(read_keys).await?.into_iter();
-    let mut target_headers: Vec<(PartitionKey, PartitionHeader)> = Vec::new();
-    for target in &targets {
+    let mut target_headers = BTreeMap::new();
+    for &target in &targets {
         let Some(value) = values.next() else {
             return Err(Error::new(ErrorKind::Backend));
         };
@@ -707,7 +702,7 @@ pub async fn relocate_child_entries<T: WriteTxn>(
         if header.state() != movement.target_state() {
             return Err(corrupt());
         }
-        target_headers.push((*target, header));
+        target_headers.insert(target, header);
     }
     let Some(source_value) = values.next() else {
         return Err(Error::new(ErrorKind::Backend));
@@ -718,7 +713,7 @@ pub async fn relocate_child_entries<T: WriteTxn>(
     if source_header.state() != movement.source_state() {
         return Err(corrupt());
     }
-    for (_, target_header) in &target_headers {
+    for target_header in target_headers.values() {
         if target_header.level() != source_header.level() {
             return Err(corrupt());
         }
@@ -732,12 +727,15 @@ pub async fn relocate_child_entries<T: WriteTxn>(
         let ceiling = manifest.config().max_internal_partition_entries() + 2;
         let source_limit = match movement {
             Movement::Merge => manifest.config().min_internal_partition_entries() - 1,
-            _ => ceiling,
+            Movement::Split => ceiling,
         };
         if target_headers.len() != 1 || source_header.entry_count() > source_limit {
             return Err(Error::new(ErrorKind::LimitExceeded));
         }
-        let target_count = target_headers[0].1.entry_count();
+        let Some(&target_header) = target_headers.values().next() else {
+            return Err(Error::new(ErrorKind::LimitExceeded));
+        };
+        let target_count = target_header.entry_count();
         if u64::from(target_count) + moves.len() as u64 > u64::from(ceiling)
             || (movement == Movement::Split
                 && u64::from(source_header.entry_count()) + u64::from(target_count)
@@ -749,23 +747,26 @@ pub async fn relocate_child_entries<T: WriteTxn>(
     let moved = moves.len();
     let mut mutations = txn.mutations();
     let mut source_header = source_header;
-    for (entry, target) in &moves {
+    for (entry, target) in moves {
+        let child = entry.child();
         mutations.put(
             LogicalKey::ChildEntry {
                 index,
                 tree_key: tree_key.clone(),
-                partition: *target,
-                child: entry.child(),
+                partition: target,
+                child,
             },
-            PersistentValue::ChildEntry(entry.clone()),
+            PersistentValue::ChildEntry(entry),
         )?;
         mutations.delete(LogicalKey::ChildEntry {
             index,
             tree_key: tree_key.clone(),
             partition: source,
-            child: entry.child(),
+            child,
         })?;
         source_header = removed_entry(source_header)?;
+        let target_header = target_headers.get_mut(&target).ok_or_else(corrupt)?;
+        *target_header = added_entry(*target_header)?;
     }
 
     mutations.put(
@@ -776,12 +777,7 @@ pub async fn relocate_child_entries<T: WriteTxn>(
         },
         PersistentValue::PartitionHeader(source_header),
     )?;
-    for (target, mut header) in target_headers {
-        for (_, move_target) in &moves {
-            if move_target == &target {
-                header = added_entry(header)?;
-            }
-        }
+    for (target, header) in target_headers {
         mutations.put(
             LogicalKey::Header {
                 index,
@@ -850,7 +846,7 @@ mod tests {
         let manifest = manifest();
         let tree_key = tree_key();
         let overhead = 17;
-        for movement in [Movement::Split, Movement::Merge, Movement::Refine] {
+        for movement in [Movement::Split, Movement::Merge] {
             let charge = LeafRelocationCharge::new(&manifest, &tree_key, overhead).expect("charge");
             let (mutations, bytes) = charge.size(1, movement).expect("one move fits usize");
             assert_eq!(
@@ -890,7 +886,7 @@ mod tests {
         let tree_key = tree_key();
         let overhead = 23;
         let entries = 37;
-        for movement in [Movement::Split, Movement::Merge, Movement::Refine] {
+        for movement in [Movement::Split, Movement::Merge] {
             let charge = LeafRelocationCharge::new(&manifest, &tree_key, overhead).expect("charge");
             let (mutations, bytes) = charge
                 .size(entries, movement)
@@ -943,7 +939,7 @@ mod tests {
         let manifest = manifest();
         let tree_key = tree_key();
         let budget = budget(10_000, 1 << 20, 263);
-        for movement in [Movement::Split, Movement::Merge, Movement::Refine] {
+        for movement in [Movement::Split, Movement::Merge] {
             let limit = leaf_relocation_batch_limit(&manifest, &tree_key, movement, budget)
                 .expect("production-sized budget admits a move");
             let charge =

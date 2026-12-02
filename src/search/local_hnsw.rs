@@ -15,11 +15,99 @@ use std::mem::size_of;
 
 use sha2::{Digest, Sha256};
 
-use crate::api::{Error, ErrorKind, PartitionKey, Result};
+use crate::api::{Error, ErrorKind, Metric, PartitionKey, Result};
 use crate::storage::keys::TreeKey;
 use crate::storage::values::ChildEntry;
 
 use super::numeric::{VectorKernel, compare_finite};
+
+/// Scoring and traversal policy for local graph search.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SearchMode {
+    /// Serving query routing: uses the index metric (`-dot` for `InnerProduct`)
+    /// and Cosine leaf dispersion penalty.
+    Query,
+    /// Foreground write placement: uses the clustering metric (`L2` for
+    /// `InnerProduct`), no dispersion penalty, and batched 2..=4 neighbor scoring.
+    Write,
+}
+
+/// Per-parent geometry used during HNSW graph construction and incremental updates.
+///
+/// For `Metric::InnerProduct`, maps each child centroid `c_i` onto the upper
+/// hemisphere of radius `M_p = max_i ||c_i||_2` via `phi(c_i) = (c_i, z_i)` where
+/// `z_i = sqrt(max(0.0, (M_p - ||c_i||) * (M_p + ||c_i||)))`. The induced metric
+/// `||c_a - c_b||^2 + (z_a - z_b)^2` is genuine Euclidean squared distance in
+/// `R^(d+1)` with every centroid on the convex hull, preventing `-dot` hub
+/// pruning and interior norm-shell shadowing while staying strictly rank-identical
+/// to `-dot(q, c)` for any lifted query `(q, 0)` without persisting `M_p`.
+pub(super) enum BuildGeometry {
+    Direct,
+    InnerProductAugL2 { z: Vec<f64> },
+}
+
+impl BuildGeometry {
+    /// Working-memory charge for per-parent norm augmentation scratch.
+    pub(super) fn bytes(centroids: Centroids<'_>) -> Result<usize> {
+        if centroids.kernel.metric() == Metric::InnerProduct {
+            centroids
+                .children
+                .len()
+                .checked_mul(size_of::<f64>())
+                .ok_or_else(limit)
+        } else {
+            Ok(0)
+        }
+    }
+
+    /// Computes per-parent augmentation coordinates in `f64` for `InnerProduct`.
+    pub(super) fn prepare(
+        centroids: Centroids<'_>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Self> {
+        if centroids.kernel.metric() != Metric::InnerProduct {
+            return Ok(Self::Direct);
+        }
+        let n = centroids.children.len();
+        let mut z = Vec::new();
+        z.try_reserve_exact(n).map_err(|_| limit())?;
+        let mut max_norm = 0.0_f64;
+        for (idx, child) in centroids.children.iter().enumerate() {
+            if idx % 64 == 0 {
+                check()?;
+            }
+            let norm = centroids.kernel.norm_validated(child.centroid());
+            if norm > max_norm {
+                max_norm = norm;
+            }
+            z.push(norm);
+        }
+        for (idx, norm) in z.iter_mut().enumerate() {
+            if idx % 64 == 0 {
+                check()?;
+            }
+            let r = *norm;
+            // Cancellation-free `(M_p - r) * (M_p + r)` with `max(0.0)` guard for ULP rounding.
+            *norm = ((max_norm - r) * (max_norm + r)).max(0.0).sqrt();
+        }
+        Ok(Self::InnerProductAugL2 { z })
+    }
+
+    /// Evaluates the symmetric graph-construction distance between child ordinals `a` and `b`.
+    #[inline]
+    pub(super) fn distance(&self, centroids: Centroids<'_>, a: usize, b: usize) -> f64 {
+        let ca = centroids.children[a].centroid();
+        let cb = centroids.children[b].centroid();
+        match self {
+            Self::Direct => centroids.distance(ca, cb),
+            Self::InnerProductAugL2 { z } => {
+                let l2 = centroids.kernel.placement_distances_validated([ca], cb)[0];
+                let dz = z[a] - z[b];
+                l2 + dz * dz
+            }
+        }
+    }
+}
 
 /// An ordinal into the canonical Child Entries and its retained routing score.
 pub(crate) use ktann_usearch::Hit as Candidate;
@@ -169,33 +257,31 @@ pub(crate) fn build_graph(
     if parameters.ef_construction < parameters.m {
         return Err(Error::invalid_argument());
     }
+    let aug_bytes = BuildGeometry::bytes(centroids)?;
     let bound =
         ktann_usearch::build_bound(centroids.children.len(), parameters.m).map_err(native_error)?;
-    if centroids
-        .bytes
+    let overhead = centroids.bytes.checked_add(aug_bytes).ok_or_else(limit)?;
+    if overhead
         .checked_add(bound)
         .is_none_or(|bytes| bytes > working_bytes)
     {
         return Err(limit());
     }
+    let geometry = BuildGeometry::prepare(centroids, check)?;
     let seed = partition_seed(parameters.seed, tree, parent);
-    let distance = |a: u32, b: u32| {
-        centroids.distance(
-            centroids.children[a as usize].centroid(),
-            centroids.children[b as usize].centroid(),
-        )
-    };
+    let distance = |a: u32, b: u32| geometry.distance(centroids, a as usize, b as usize);
     let graph = controlled(check, |proceed| {
         ktann_usearch::Graph::build(
             centroids.children.len(),
             parameters.m,
             parameters.ef_construction,
             seed,
-            working_bytes - centroids.bytes,
+            working_bytes - overhead,
             &distance,
             proceed,
         )
     })?;
+    drop(geometry);
     let identity = persistence::identity(centroids, parameters, tree, parent, check)?;
     Ok((graph, identity))
 }
@@ -224,11 +310,11 @@ pub(crate) fn search_graph(
         working_bytes,
         scratch,
         check,
-        false,
+        SearchMode::Query,
     )
 }
 
-/// Shares traversal admission between scalar queries and batched write routing.
+/// Shares traversal admission between serving queries and foreground write routing.
 #[expect(
     clippy::too_many_arguments,
     reason = "graph search inputs with caller-owned workspace and scoring mode"
@@ -242,7 +328,7 @@ pub(crate) fn search_graph_scoring(
     working_bytes: usize,
     scratch: &mut Workspace,
     check: &dyn Fn() -> Result<()>,
-    batched: bool,
+    mode: SearchMode,
 ) -> Result<(Vec<Candidate>, ktann_usearch::Stats)> {
     centroids.validate_query(query, beam)?;
     if ef == 0 {
@@ -264,22 +350,25 @@ pub(crate) fn search_graph_scoring(
     hits.resize(beam, Candidate::default());
     let distance = |_: u32, node: u32| {
         let child = &centroids.children[node as usize];
-        let raw = centroids.distance(query, child.centroid());
-        if batched {
-            raw
-        } else {
-            centroids.kernel.leaf_routing_score(raw, child)
+        match mode {
+            SearchMode::Query => {
+                let raw = centroids.distance(query, child.centroid());
+                centroids.kernel.leaf_routing_score(raw, child)
+            }
+            SearchMode::Write => centroids
+                .kernel
+                .placement_distances_validated([query], child.centroid())[0],
         }
     };
     let distance_four = |_: u32, nodes: &[u32], output: &mut [f64]| match *nodes {
-        [a, b] => output.copy_from_slice(&centroids.kernel.routing_distances_validated(
+        [a, b] => output.copy_from_slice(&centroids.kernel.placement_distances_validated(
             [
                 centroids.children[a as usize].centroid(),
                 centroids.children[b as usize].centroid(),
             ],
             query,
         )),
-        [a, b, c] => output.copy_from_slice(&centroids.kernel.routing_distances_validated(
+        [a, b, c] => output.copy_from_slice(&centroids.kernel.placement_distances_validated(
             [
                 centroids.children[a as usize].centroid(),
                 centroids.children[b as usize].centroid(),
@@ -287,7 +376,7 @@ pub(crate) fn search_graph_scoring(
             ],
             query,
         )),
-        [a, b, c, d] => output.copy_from_slice(&centroids.kernel.routing_distances_validated(
+        [a, b, c, d] => output.copy_from_slice(&centroids.kernel.placement_distances_validated(
             [
                 centroids.children[a as usize].centroid(),
                 centroids.children[b as usize].centroid(),
@@ -298,12 +387,11 @@ pub(crate) fn search_graph_scoring(
         )),
         _ => unreachable!("native distance batch width"),
     };
-    let stats = controlled(check, |proceed| {
-        if batched {
+    let stats = controlled(check, |proceed| match mode {
+        SearchMode::Write => {
             graph.search_batched(ef, &distance, &distance_four, proceed, scratch, &mut hits)
-        } else {
-            graph.search(ef, &distance, proceed, scratch, &mut hits)
         }
+        SearchMode::Query => graph.search(ef, &distance, proceed, scratch, &mut hits),
     })?;
     Ok((hits, stats))
 }

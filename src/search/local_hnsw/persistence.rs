@@ -261,15 +261,16 @@ fn apply_graph_update(
             }
             survivors.push(slot as u32);
         }
-        let available = working_bytes
-            .checked_sub(old.bytes + next.bytes + mapping_bytes)
+        let aug_bytes = BuildGeometry::bytes(next)?;
+        let retained = old
+            .bytes
+            .checked_add(next.bytes)
+            .and_then(|v| v.checked_add(mapping_bytes))
+            .and_then(|v| v.checked_add(aug_bytes))
             .ok_or_else(limit)?;
-        let distance = |a: u32, b: u32| {
-            next.distance(
-                next.children[a as usize].centroid(),
-                next.children[b as usize].centroid(),
-            )
-        };
+        let available = working_bytes.checked_sub(retained).ok_or_else(limit)?;
+        let geometry = BuildGeometry::prepare(next, check)?;
+        let distance = |a: u32, b: u32| geometry.distance(next, a as usize, b as usize);
         let graph = controlled(check, |proceed| {
             graph.retain(
                 &survivors,
@@ -279,6 +280,7 @@ fn apply_graph_update(
                 proceed,
             )
         })?;
+        drop(geometry);
         let identity = identity(next, source.parameters, source.tree, source.parent, check)?;
         return finish_records(
             next,
@@ -317,13 +319,70 @@ fn apply_graph_update(
             mapping.push(target as u32);
         }
     }
-    let available = working_bytes
-        .checked_sub(old.bytes + next.bytes + mapping_bytes)
+    // For InnerProduct, incremental `insert` relies on the existing parent's
+    // Local-M_p sphere radius. If any newly inserted child exceeds old M_p,
+    // rebuild this single parent partition cleanly at the new M_p.
+    if next.kernel.metric() == Metric::InnerProduct {
+        let mut old_max_norm = 0.0_f64;
+        for (idx, child) in old.children.iter().enumerate() {
+            if idx % 64 == 0 {
+                check()?;
+            }
+            let norm = next.kernel.norm_validated(child.centroid());
+            if norm > old_max_norm {
+                old_max_norm = norm;
+            }
+        }
+        let mut max_norm_grew = false;
+        for (idx, &target) in mapping[old.children.len()..].iter().enumerate() {
+            if idx % 64 == 0 {
+                check()?;
+            }
+            let norm = next
+                .kernel
+                .norm_validated(next.children[target as usize].centroid());
+            if norm > old_max_norm {
+                max_norm_grew = true;
+                break;
+            }
+        }
+        if max_norm_grew {
+            drop(graph);
+            drop(mapping);
+            let build_budget = working_bytes.checked_sub(old.bytes).ok_or_else(limit)?;
+            let (graph, identity) = build_graph(
+                next,
+                source.parameters,
+                source.tree,
+                source.parent,
+                build_budget,
+                check,
+            )?;
+            return finish_records(
+                next,
+                graph,
+                identity,
+                source.index,
+                next_header,
+                build_budget,
+                check,
+            );
+        }
+    }
+    let aug_bytes = BuildGeometry::bytes(next)?;
+    let retained = old
+        .bytes
+        .checked_add(next.bytes)
+        .and_then(|v| v.checked_add(mapping_bytes))
+        .and_then(|v| v.checked_add(aug_bytes))
         .ok_or_else(limit)?;
+    let available = working_bytes.checked_sub(retained).ok_or_else(limit)?;
+    let geometry = BuildGeometry::prepare(next, check)?;
     let distance = |a: u32, b: u32| {
-        next.distance(
-            next.children[mapping[a as usize] as usize].centroid(),
-            next.children[mapping[b as usize] as usize].centroid(),
+        geometry.distance(
+            next,
+            mapping[a as usize] as usize,
+            mapping[b as usize] as usize,
         )
     };
     let graph = controlled(check, |proceed| {
@@ -337,6 +396,7 @@ fn apply_graph_update(
             proceed,
         )
     })?;
+    drop(geometry);
     let identity = identity(next, source.parameters, source.tree, source.parent, check)?;
     finish_records(
         next,

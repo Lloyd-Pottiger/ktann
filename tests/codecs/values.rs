@@ -981,7 +981,7 @@ fn building_manifest_and_reserved_build_state_have_canonical_bytes() {
     input_bytes[50..58].copy_from_slice(&46_u64.to_be_bytes());
     let input = InputManifest::decode(&input_bytes).unwrap();
     let options = BulkBuildOptions::new().with_sample_items(8).unwrap();
-    let descriptor = BuildDescriptor::new("/source".into(), input, options).unwrap();
+    let descriptor = BuildDescriptor::new("/source".into(), input.clone(), options).unwrap();
     let value = PersistentValue::BuildState(BuildState::reserved(descriptor));
     let key = LogicalKey::BuildState(id(1));
     let bytes = codec.encode(&value).unwrap();
@@ -991,7 +991,7 @@ fn building_manifest_and_reserved_build_state_have_canonical_bytes() {
     expected.extend_from_slice(&90_u32.to_be_bytes());
     expected.extend_from_slice(&input_bytes);
     expected.extend_from_slice(&8_u64.to_be_bytes());
-    expected.push(0); // refinement omitted
+    expected.push(4); // default refinement_rounds = 4
     expected.push(0); // phase = Preparing
     expected.extend_from_slice(&0_u64.to_be_bytes()); // epoch = 0 (reserved)
     expected.extend_from_slice(&[0_u8; 32]); // writer_token = zero
@@ -1018,6 +1018,24 @@ fn building_manifest_and_reserved_build_state_have_canonical_bytes() {
     reserved_with_lthash.extend_from_slice(&[0_u8; 64]);
     reserved_with_lthash.extend_from_slice(&0_u16.to_be_bytes());
     assert_corrupt(decode(codec, &key, &reserved_with_lthash));
+    // All valid refinement_rounds (0..=5) round-trip canonically; >= 6 fails closed as Corruption.
+    for rounds in 0..=5_u8 {
+        let opts = BulkBuildOptions::new()
+            .with_sample_items(8)
+            .unwrap()
+            .with_refinement_rounds(rounds)
+            .unwrap();
+        let desc = BuildDescriptor::new("/source".into(), input.clone(), opts).unwrap();
+        let state_val = PersistentValue::BuildState(BuildState::reserved(desc));
+        let enc = codec.encode(&state_val).unwrap();
+        assert_eq!(enc[1 + 4 + 7 + 4 + 90 + 8], rounds);
+        assert_eq!(decode(codec, &key, &enc).unwrap(), state_val);
+    }
+    for invalid_rounds in [6_u8, 7, 255] {
+        let mut bad_rounds = bytes.to_vec();
+        bad_rounds[1 + 4 + 7 + 4 + 90 + 8] = invalid_rounds;
+        assert_corrupt(decode(codec, &key, &bad_rounds));
+    }
     for kind in [1, 2, 3] {
         input_bytes[9] = kind;
         assert!(InputManifest::decode(&input_bytes).is_err());
@@ -1070,7 +1088,7 @@ fn bulk_state_and_compact_unit_golden_and_malformed_values() {
     s_golden.extend_from_slice(&90_u32.to_be_bytes());
     s_golden.extend_from_slice(&input_bytes);
     s_golden.extend_from_slice(&8_u64.to_be_bytes());
-    s_golden.push(0); // refinement omitted
+    s_golden.push(0); // refinement_rounds = 0 (disabled)
     let phase_offset = s_golden.len();
     s_golden.push(2); // Loaded
     let epoch_offset = s_golden.len();

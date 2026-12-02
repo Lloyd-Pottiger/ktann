@@ -12,21 +12,30 @@ defined by [Filtering](filtering.md).
 Stored and query vectors contain finite f32 components and have the Manifest
 dimension. Routing preprocessing validates the vector, normalizes cosine in f64
 and converts it to finite f32, leaves L2/inner-product unnormalized, then applies
-the persisted rotation. Internal centroids are full-f32 routing vectors. Routing
-ranks a partition's Child Entries by the f64 routing distance between the
-preprocessed vector and each persisted centroid: squared Euclidean distance for
-L2, negated dot product for inner product, and negated dot product for cosine.
-For cosine leaf selection, both Exact and HNSW query routing add
-`0.1 * sigma` to the negated dot product. HNSW uses this score during navigation,
-not as a second candidate rerank. `sigma = sqrt(clamp(1 - ||mean(unit members)||²,
-0, 1))` is computed before normalizing a leaf centroid. Other metrics, internal
-partition models, graph construction, and foreground write routing use the
-uncorrected geometric distance. Exact record reranking is unchanged. Search beam
-width remains caller-controlled; no workload-specific beam reduction is implicit.
+the persisted rotation. Internal centroids are full-f32 routing vectors. Query routing ranks a
+partition's Child Entries by the f64 routing distance between the preprocessed
+query and each persisted centroid: squared Euclidean distance for L2, negated
+dot product for inner product, and negated dot product for cosine. For cosine
+leaf selection, both Exact and HNSW query routing add `0.1 * sigma` to the
+negated dot product. HNSW uses this score during navigation, not as a second
+candidate rerank. `sigma = sqrt(clamp(1 - ||mean(unit members)||², 0, 1))` is
+computed before normalizing a leaf centroid. Other metrics, internal partition
+models, graph construction, and foreground write routing use the uncorrected
+geometric distance. Exact record reranking is unchanged. Search beam width
+remains caller-controlled; no workload-specific beam reduction is implicit.
 
-The scalar is a training-snapshot model, not a live aggregate. Bulk construction,
-split training and offline refinement compute it from the same members as the
-centroid. Ordinary insert/delete/relocation can make both stale; no per-record
+Clustering and placement use [`VectorKernel::clustering_metric`](../../src/search/numeric.rs):
+squared Euclidean distance (`||x - c||^2`) over unnormalized routing vectors
+for both L2 and inner product, and negated dot product for cosine. For inner
+product, minimizing Euclidean distortion with unnormalized arithmetic mean
+centroids maximizes within-partition inner product without `-dot` hub collapse,
+separates norm shells cleanly across Bulk Build, split training, foreground
+write routing, draining, and merging, and preserves unnormalized means as exact
+unbiased `-dot` estimators for query routing, RaBitQ7 screening, and exact
+reranking.
+
+The scalar is a training-snapshot model, not a live aggregate. Bulk Build and
+split training compute it from the same members as the centroid. Ordinary insert/delete/relocation can make both stale; no per-record
 aggregate writes or extra query IO are introduced. A zero scalar preserves the
 original distance bits, including signed zero.
 

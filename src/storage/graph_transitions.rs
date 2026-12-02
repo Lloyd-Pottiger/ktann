@@ -11,7 +11,7 @@ use super::backend::{ReadOps, ScanLimits, WriteTxn};
 use super::keys::{LogicalKey, TreeKey};
 use super::values::{
     ChildEntry, GraphChunk, GraphDescriptor, IndexLifecycle, IndexManifest, PartitionHeader,
-    PartitionState, PersistentValue,
+    PersistentValue,
 };
 use super::{LogicalRange, MutationBuilder, ReadLogicalTxn, WriteLogicalTxn};
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
@@ -420,48 +420,6 @@ impl GraphTransitionSource {
         working_bytes: usize,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<PreparedGraphTransition> {
-        self.prepare_inner(next_header, next, working_bytes, check, false)
-    }
-
-    /// Publishes new routing models after validating the old persisted graph.
-    /// Coordinate changes rebuild topology; scalar-only changes rebind the existing
-    /// geometric graph to the new parent epoch without retraining its edges.
-    /// The caller admits the update copies and replacement Child Entries before allocation.
-    pub(crate) fn prepare_centroid_update(
-        self,
-        updates: Vec<(PartitionKey, crate::storage::values::PartitionCentroid)>,
-        working_bytes: usize,
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<PreparedGraphTransition> {
-        check()?;
-        let mut header = self.header.ok_or_else(corrupt)?;
-        if header.state() != PartitionState::Ready {
-            return Err(Error::invalid_argument());
-        }
-        let mut next = self.children().to_vec();
-        let mut geometry_changed = false;
-        for (child, center) in updates {
-            check()?;
-            let position = next
-                .binary_search_by_key(&child, ChildEntry::child)
-                .map_err(|_| corrupt())?;
-            if next[position].model() != &center {
-                geometry_changed |= next[position].centroid() != center.components();
-                header = super::membership::touched_entry(header)?;
-                next[position] = ChildEntry::from_centroid(child, center);
-            }
-        }
-        self.prepare_inner(Some(header), next, working_bytes, check, geometry_changed)
-    }
-
-    fn prepare_inner(
-        self,
-        next_header: Option<PartitionHeader>,
-        next: Vec<ChildEntry>,
-        working_bytes: usize,
-        check: &dyn Fn() -> Result<()>,
-        refresh_centroids: bool,
-    ) -> Result<PreparedGraphTransition> {
         check()?;
         let old_bytes = self.projection_bytes(self.children().len())?;
         let target_bytes = self.projection_bytes(next.len())?;
@@ -539,7 +497,6 @@ impl GraphTransitionSource {
             };
             if target_count > 0
                 && !unchanged
-                && !refresh_centroids
                 && next_header.is_some_and(|header| header.level() == source.header.level())
             {
                 let next_header = next_header.ok_or_else(corrupt)?;

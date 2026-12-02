@@ -24,9 +24,8 @@ A graph's validity depends on agreement with its Child Entries, including legal
 non-Ready topology states. [API configuration](api.md#4-immutable-and-runtime-configuration)
 owns immutable graph parameters and capacities; [search](search.md#6-search-algorithm)
 owns per-query routing selection. Graph indexes support ordinary creation, Bulk
-Build, writes and offline `Index::refine`. Bulk Build refinement runs before initial
-graph construction; Active-index refinement atomically refreshes each changed
-parent graph with its Child Entries and partition centroids.
+Build, and online writes. Bulk Build refinement runs before initial graph
+construction.
 
 ### Query leaf scoring
 
@@ -34,20 +33,24 @@ Cosine leaf queries use `-dot(q, centroid) + 0.1 * dispersion` throughout HNSW
 navigation and Exact selection. The immutable scalar travels with each Child
 Entry and its partition-cache epoch. Geometric graph construction and its source
 identity depend only on centroid coordinates; the snapshot binding includes the
-parent epoch, so publication still binds model updates to the complete body.
-Scalar-only refinement reuses and rebinds the geometric graph; coordinate changes
-rebuild it.
+parent epoch.
 Foreground write routing never uses the query correction. See [Search](search.md)
 for the training statistic and quality scope.
 
 ### Foreground write routing
 
 Foreground writes use exact scoring for internal bodies with fewer than 1024
-nodes and HNSW for bodies with at least 1024 nodes. The snapshot Header count
-selects the path independently for each body. Both selectors retain the configured
-write beam and feed the same deterministic global candidate merge; HNSW uses
-`max(64, beam)` search effort bounded by the body size. Indexes without local graphs
-retain exact write routing. Public query routing and budgets are independent.
+nodes and HNSW for bodies with at least 1024 nodes. Both exact and HNSW write
+routing score each Child Entry with the clustering/placement metric
+(`L2` squared Euclidean distance for `L2` and `InnerProduct`, negated dot
+product for `Cosine`, with no leaf dispersion correction) so online writes land
+in the same Euclidean norm-shell regions trained by Bulk Build and online
+splits while preserving cross-parent score comparability. The snapshot Header
+count selects the path independently for each body. Both selectors retain the
+configured write beam and feed the same deterministic global candidate merge;
+HNSW uses `max(64, beam)` search effort bounded by the body size. Indexes
+without local graphs retain exact write routing. Public query routing and
+budgets are independent.
 
 Cohere lifecycle measurements found exact scoring cheaper for small bodies, while
 mature topology benefited from graph traversal. The 1024-node threshold is a
@@ -59,22 +62,26 @@ measurements covering maintenance, cache and storage costs.
 
 ## Local graph algorithm
 
-Caller-exclusive offline refinement rebuilds a parent's graph when centroid
-coordinates change; incremental insert/retain updates continue to require immutable
-surviving centroids. Refinement groups sibling updates into bounded transactions,
-child levels before parent levels. It validates the old graph before preparing a
-replacement and uses the existing source fences, authority envelope and atomic
-graph publication. No committed snapshot exposes new projections with the old graph.
-An unknown outcome stops the operation without replay; the caller keeps the index
-offline under the ordinary refinement failure contract.
-
 The graph core uses USearch's generic C++ graph through the private
 [`ktann-usearch`](../../ktann-usearch/README.md) bridge. It borrows KTANN's
 already-preprocessed centroids and calls the existing Rust `VectorKernel` for
-f64 routing scores. This preserves KTANN's numeric range, metric semantics and
+f64 scores. This preserves KTANN's numeric range, metric semantics and
 cross-parent score comparability without storing another vector copy or
 recomputing returned candidate distances. The upstream dense interface's f32
 scores and normalization behavior do not satisfy that contract.
+
+For `Metric::InnerProduct`, graph construction and incremental updates use
+per-parent Local-$M_p$ norm-augmented Euclidean squared distance over the
+parent's in-memory Child Entries:
+`M_p = max_i ||c_i||_2` in `f64`,
+`z_i = sqrt(max(0.0, (M_p - ||c_i||_2) * (M_p + ||c_i||_2)))`, and
+`d_aug^2(a, b) = ||c_a - c_b||^2 + (z_a - z_b)^2`.
+Lifting every child onto the radius-`M_p` upper hemisphere puts all centroids
+on the convex hull, preventing `-dot` hub pruning and interior norm-shell
+shadowing without persisting `M_p` or changing the on-disk format. Because
+`||(q, 0) - (c_i, z_i)||^2 = ||q||^2 + M_p^2 - 2 * dot(q, c_i)` is strictly
+rank-identical to `-dot(q, c_i)`, query-time HNSW navigation continues scoring
+`-dot(q, c_i)` directly with zero extra stored bytes.
 
 The algorithm has the following constraints:
 
@@ -180,7 +187,10 @@ when the target removes the graph, so deletion cannot hide corruption.
 Topology maintenance changes child sets without changing surviving centroids:
 
 - Insertion preserves every old child and centroid, inserts new native nodes,
-  then restores canonical child ordinals.
+  then restores canonical child ordinals. For `Metric::InnerProduct`, if any
+  newly inserted child has `||c||_2 > old M_p`, preparation falls back cleanly
+  to a full single-parent `build_graph` at the new `M_p`; otherwise it runs
+  incremental insertion under the existing `M_p` augmented L2 geometry.
 - Pure deletion requires a strict subset with unchanged surviving centroids. It
   physically removes native nodes, compacts slots, refreshes surviving
   neighborhoods incident to removed nodes, and audits directed reachability
@@ -234,7 +244,8 @@ affected-data accounting. These bounds admit supported transitions; they do not
 make an arbitrary topology plan or wider keyspace fit.
 
 Construction, restoration and update preparation admit their full working set:
-source and proposed centroids, kernel, native graph and scratch, validation,
+source and proposed centroids, per-parent `InnerProduct` norm-augmentation
+scratch (`8 * n` bytes), kernel, native graph and scratch, validation,
 encoding buffers, and retained results for other affected partitions. Search
 charges graph bodies, decode buffers, query workspace, result/merge buffers and
 query-wide ownership tracking. An evicted but still referenced body remains part
@@ -277,18 +288,3 @@ design.
 Choose operating points from end-to-end recall, latency and resource measurements,
 not local graph speed alone. The [benchmark guide](../../benchmarks/README.md)
 owns experiment commands, fixed-rerank comparison methods and measurement limits.
-
-## Graph capacity versus partition capacity
-
-The generic native bridge accepts graph counts in its u32 ordinal domain, subject
-to explicit allocation admission. This does not enlarge a KTANN partition:
-configuration, local centroid preparation, and stored Graph Descriptor validation
-retain the 65,536-entry format ceiling (and existing stricter configuration limits).
-Refinement's transient graph instead spans leaf centroids of an entire tree.
-
-The fixed hierarchy envelope remains `floor(log_M(2^16))`, independent of node
-capacity. It bounds layers and preserves existing graph bytes and RNG consumption;
-it is not a 65,536-node limit. The native degree ceiling remains 32,768 independently
-of node count. Larger graphs require workload-specific quality/performance evidence.
-Native decode reserves u64 duplicate-edge stamps so up to 17 layers per u32-domain
-node cannot overflow the validation epoch. Size admission uses checked arithmetic.

@@ -42,7 +42,7 @@ pub enum BuildUnit {
         records: u64,
         /// Serving key-value entry count.
         kv_count: u64,
-        /// Auxiliary count (internal partitions or refinement proposals).
+        /// Auxiliary count (internal partitions or leaves).
         aux_count: u64,
         /// 512-bit homomorphic digest of emitted or validated serving KVs.
         kv_lthash: LtHash,

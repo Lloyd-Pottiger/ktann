@@ -205,9 +205,36 @@ pub fn workspace_bound(n: usize, m: usize) -> Result<usize, Error> {
 /// Conservative graph-plus-build-scratch bound; excludes caller-owned vectors.
 pub fn build_bound(n: usize, m: usize) -> Result<usize, Error> {
     let scratch = workspace_bound(n, m)?;
-    let node = 17 * (4 + 4 * m) + 4 * m + 192;
+    // Base layer 0 reserves 2*M slots plus a u32 count; each upper layer up to
+    // `max_level(m)` reserves M slots plus a u32 count. Account for node headers,
+    // allocator rounding/headers, `nodes_` plus remap/repair scratch, `top_for_refine`,
+    // and up to two concurrent `striped_locks_gt` arrays during `insert` growth
+    // (`ceil2(max(8*m, 256))` stripes of 128 bytes each).
+    let layers = max_level(m) as usize + 1;
+    let node = layers
+        .checked_mul(4 + 4 * m)
+        .and_then(|v| v.checked_add(4 * m + 256))
+        .ok_or(Error::LimitExceeded)?;
+    let stripes = m
+        .checked_mul(8)
+        .map(|v| v.max(256))
+        .and_then(usize::checked_next_power_of_two)
+        .ok_or(Error::LimitExceeded)?;
+    let locks = stripes
+        .checked_add(1)
+        .and_then(|v| v.checked_mul(256))
+        .ok_or(Error::LimitExceeded)?;
+    let top_refine = m
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(1))
+        .and_then(usize::checked_next_power_of_two)
+        .map(|v| v.max(16))
+        .and_then(|v| v.checked_mul(16))
+        .ok_or(Error::LimitExceeded)?;
     n.checked_mul(node)
-        .and_then(|v| v.checked_add(1024 * m + 32768))
+        .and_then(|v| v.checked_add(locks))
+        .and_then(|v| v.checked_add(top_refine))
+        .and_then(|v| v.checked_add(32_768))
         .and_then(|v| v.checked_add(scratch))
         .ok_or(Error::LimitExceeded)
 }
@@ -577,7 +604,15 @@ mod tests {
 
     #[test]
     fn admission_bounds_cover_small_sparse_and_large_degree_allocations() {
-        for (n, m) in [(0, 2), (1, 2), (9, 3), (128, 12), (16, 129), (1, 32768)] {
+        for (n, m) in [
+            (0, 2),
+            (1, 2),
+            (9, 3),
+            (128, 12),
+            (1, 129),
+            (16, 129),
+            (1, 32768),
+        ] {
             let bound = build_bound(n, m).unwrap();
             let entered_native = std::cell::Cell::new(false);
             assert!(matches!(

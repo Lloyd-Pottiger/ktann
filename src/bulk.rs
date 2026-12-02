@@ -1,7 +1,8 @@
 //! Segmented input snapshots, deterministic shard planning, and bounded bulk construction.
 //!
 //! Input snapshots remain caller owned. Bulk Build execution streams input segments
-//! directly into sharded leaf construction, bounded halo refinement, and backend KV batches.
+//! directly into sharded leaf construction, intra-shard flat balanced Lloyd refinement,
+//! and backend KV batches.
 
 pub(crate) mod digest;
 pub(crate) mod files;
