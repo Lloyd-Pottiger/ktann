@@ -233,20 +233,6 @@ pub(crate) fn plan_tree_keys(
     })
 }
 
-/// Enumerates Tree Manifests under one plan and one global key budget.
-///
-/// Forwards to [`enumerate_tree_keys_checked`] with a no-op checkpoint until
-/// integration wires `runtime::search` directly to the checked entry point.
-pub(crate) async fn enumerate_tree_keys<T: ReadOps>(
-    txn: &mut ReadLogicalTxn<'_, T>,
-    manifest: &IndexManifest,
-    plan: &TreeKeyPlan,
-    budget: u32,
-    page_limits: ScanLimits,
-) -> Result<TreeKeyEnumeration> {
-    enumerate_tree_keys_checked(txn, manifest, plan, budget, page_limits, &|| Ok(())).await
-}
-
 /// Enumerates Tree Manifests under one plan, global key budget, and operation
 /// checkpoint.
 ///
@@ -257,7 +243,7 @@ pub(crate) async fn enumerate_tree_keys<T: ReadOps>(
 /// Materialization stops as soon as the budget reaches zero, and
 /// [`TreeKeyEnumeration::scanned_tree_key_budget_exhausted`] reports whether
 /// eligible work remained.
-pub(crate) async fn enumerate_tree_keys_checked<T: ReadOps>(
+pub(crate) async fn enumerate_tree_keys<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     manifest: &IndexManifest,
     plan: &TreeKeyPlan,
@@ -1915,7 +1901,7 @@ mod tests {
         let plan = plan_tree_keys(&manifest, None, 1_024).expect("plan");
         let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(data.clone()), &manifest);
         let calls = AtomicUsize::new(0);
-        let error = enumerate_tree_keys_checked(
+        let error = enumerate_tree_keys(
             &mut txn,
             &manifest,
             &plan,
@@ -1948,7 +1934,7 @@ mod tests {
         .expect("plan");
         assert_eq!(disjoint.ranges().len(), 2);
         let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(data), &manifest);
-        let error = enumerate_tree_keys_checked(
+        let error = enumerate_tree_keys(
             &mut txn,
             &manifest,
             &disjoint,
@@ -1997,6 +1983,7 @@ mod tests {
                 item_limit: 1_024,
                 byte_limit: 1 << 20,
             },
+            &|| Ok(()),
         )
         .await
         .expect("enumerate")
@@ -2148,6 +2135,7 @@ mod tests {
                 item_limit: 1,
                 byte_limit: 1 << 20,
             },
+            &|| Ok(()),
         )
         .await
         .expect("enumerate");
@@ -2186,6 +2174,7 @@ mod tests {
                 item_limit: 1_024,
                 byte_limit: 1 << 20,
             },
+            &|| Ok(()),
         )
         .await
         .expect_err("garbage value");
@@ -2214,6 +2203,7 @@ mod tests {
                 item_limit: 1_024,
                 byte_limit: 1 << 20,
             },
+            &|| Ok(()),
         )
         .await
         .expect_err("malformed key");

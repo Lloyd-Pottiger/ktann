@@ -142,6 +142,7 @@ pub(crate) async fn search<B: Backend>(
         &prepared.plan,
         prepared.budgets.scanned_tree_keys(),
         DIRECTORY_SCAN_LIMITS,
+        &|| context.checkpoint(),
     )
     .await?;
     context.checkpoint()?;
