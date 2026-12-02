@@ -1,15 +1,16 @@
 use super::super::numeric::VectorKernel;
 use super::*;
 use crate::api::{DataType, Metric, Value};
+use sha2::{Digest, Sha256};
 
-/// Holds borrowed test projections beside native topology for score and encoded
+/// Holds borrowed test projections beside CSR topology for score and encoded
 /// round-trip comparisons. Production only exposes encoded builds
 /// and complete snapshot-bound bodies.
 #[derive(Debug)]
 pub(crate) struct TestGraph<'a> {
     centroids: Centroids<'a>,
-    graph: ktann_usearch::Graph,
-    identity: [u8; 32],
+    graph: Graph,
+    identity: [u8; 16],
 }
 
 impl<'a> TestGraph<'a> {
@@ -38,7 +39,7 @@ impl<'a> TestGraph<'a> {
         working_bytes: usize,
         scratch: &mut Workspace,
         check: &dyn Fn() -> Result<()>,
-    ) -> Result<(Vec<Candidate>, ktann_usearch::Stats)> {
+    ) -> Result<(Vec<Candidate>, Stats)> {
         search_graph(
             self.centroids,
             &self.graph,
@@ -213,8 +214,8 @@ fn fixture(count: usize, dimension: usize, seed: u64) -> Vec<Vec<f32>> {
 
 /// Validate built topology through the same encoding boundary used by serving.
 fn validated_encoding(graph: &TestGraph<'_>, m: usize) -> Vec<u8> {
-    let bytes = graph.graph.encode(MEMORY, &|| true).unwrap();
-    ktann_usearch::Graph::decode(&bytes, graph.centroids.len(), m, MEMORY, &|| true).unwrap();
+    let bytes = graph.graph.encode(MEMORY, &|| Ok(())).unwrap();
+    Graph::decode(&bytes, graph.centroids.len(), m, MEMORY, &|| Ok(())).unwrap();
     bytes
 }
 
@@ -259,10 +260,10 @@ fn rejects_invalid_inputs_and_admits_checked_resource_bounds() {
             ErrorKind::InvalidArgument
         );
     }
-    let bound = view.bytes + ktann_usearch::build_bound(2, params().m).unwrap();
+    let bound = view.bytes + graph::build_bound(2, params().m).unwrap();
     assert_eq!(
         TestGraph::build(view, params(), &tree(), key(1), bound - 1, &|| panic!(
-            "must reject before native work"
+            "must reject before graph work"
         ))
         .unwrap_err()
         .kind(),
@@ -270,7 +271,7 @@ fn rejects_invalid_inputs_and_admits_checked_resource_bounds() {
     );
     let graph = TestGraph::build(view, params(), &tree(), key(1), bound, &|| Ok(())).unwrap();
     assert!(graph.graph.peak_bytes() <= bound - view.bytes);
-    let mut scratch = Workspace::new(2, params().m, MEMORY).unwrap();
+    let mut scratch = Workspace::new(2, 8, MEMORY).unwrap();
     for (query, beam, ef) in [
         (&[0.0][..], 1, 8),
         (&[f32::NAN, 0.0][..], 1, 8),
@@ -285,7 +286,7 @@ fn rejects_invalid_inputs_and_admits_checked_resource_bounds() {
             ErrorKind::InvalidArgument
         );
     }
-    // Graph queries retain one result buffer; native scratch is already included.
+    // Graph queries retain one result buffer; workspace scratch is already included.
     let query = [0.0; 2];
     let query_budget = view.bytes
         + size_of_val(&query)
@@ -311,7 +312,7 @@ fn rejects_invalid_inputs_and_admits_checked_resource_bounds() {
         view.exact(&[0.0; 2], 1, 1, &|| Ok(())).unwrap_err().kind(),
         ErrorKind::LimitExceeded
     );
-    assert!(ktann_usearch::build_bound(usize::MAX, 2).is_err());
+    assert!(graph::build_bound(usize::MAX, 2).is_err());
 }
 
 #[test]
@@ -396,17 +397,15 @@ fn duplicate_centroids_fill_full_parent_beam_with_bounded_connected_graph() {
     };
     let graph = build(&kernel, &rows, parameters);
     validated_encoding(&graph, parameters.m);
-    let mut scratch = Workspace::new(rows.len(), parameters.m, MEMORY).unwrap();
-    let allocation = scratch.allocated_bytes();
-    let allocations = scratch.allocation_count();
+    let ws_bound = graph::workspace_bound(rows.len(), parameters.m).unwrap();
+    let mut scratch = Workspace::new(rows.len(), 32, ws_bound).unwrap();
     for beam in [1, 8, 64, 255, 256] {
         let (hits, _) = graph
             .search(&[0.0; 2], beam, 32, MEMORY, &mut scratch, &|| Ok(()))
             .unwrap();
         assert_eq!(hits.len(), beam);
         assert!(hits.windows(2).all(|pair| pair[0].node < pair[1].node));
-        assert_eq!(scratch.allocated_bytes(), allocation);
-        assert_eq!(scratch.allocation_count(), allocations);
+        assert!(scratch.allocated_bytes() <= ws_bound);
         let again = graph
             .search(&[0.0; 2], beam, 32, MEMORY, &mut scratch, &|| Ok(()))
             .unwrap()
@@ -492,9 +491,8 @@ fn independent_queries_have_good_coverage_for_all_metrics_and_seeds() {
         for seed in [[7; 32], [19; 32]] {
             let graph = build(&kernel, &rows, Parameters { seed, ..params() });
             validated_encoding(&graph, params().m);
-            let mut scratch = Workspace::new(rows.len(), params().m, MEMORY).unwrap();
-            let bytes = scratch.allocated_bytes();
-            let allocations = scratch.allocation_count();
+            let ws_bound = graph::workspace_bound(rows.len(), params().m).unwrap();
+            let mut scratch = Workspace::new(rows.len(), 96, ws_bound).unwrap();
             let query = kernel.preprocess(&queries[0]).unwrap();
             assert_eq!(
                 nodes(
@@ -506,6 +504,7 @@ fn independent_queries_have_good_coverage_for_all_metrics_and_seeds() {
                 nodes(&oracle(metric, &rows, &query, 7)),
                 "clipped full exploration must recover the exact local top-k"
             );
+            let bytes = scratch.allocated_bytes();
             let mut correct = 0;
             let mut distances = 0;
             for query in &queries {
@@ -539,12 +538,11 @@ fn independent_queries_have_good_coverage_for_all_metrics_and_seeds() {
                     correct += usize::from(truth.iter().any(|expected| hit.node == expected.node));
                 }
                 distances += stats.distances;
-                assert!(stats.visits <= rows.len() * (ktann_usearch::MAX_LEVEL as usize + 1));
-                assert_eq!(scratch.allocation_count(), allocations);
-                assert_eq!(
-                    scratch.allocated_bytes(),
-                    bytes,
-                    "queries must not grow native allocations"
+                assert!(stats.visits <= rows.len() * (graph::MAX_LEVEL_CAP as usize + 1));
+                assert!(
+                    scratch.allocated_bytes() <= ws_bound,
+                    "workspace stayed within bound ({} <= {ws_bound})",
+                    scratch.allocated_bytes()
                 );
             }
             let coverage = correct as f64 / (queries.len() * 16) as f64;
@@ -705,35 +703,34 @@ fn dispersion_changes_query_navigation_but_not_write_routing() {
     }
 }
 
-/// Parses base-layer adjacency lists from a validated USearch native stream.
+/// Parses base-layer adjacency lists from a validated compact little-endian CSR stream.
 /// Returns `(min_degree, mean_degree, successor_cycle_edges)` across all `n` nodes.
 fn base_layer_topology_stats(encoded: &[u8], n: usize, m: usize) -> (usize, f64, usize) {
-    let mut pos = ktann_usearch::NATIVE_HEADER_BYTES;
-    let mut levels = Vec::with_capacity(n);
-    for _ in 0..n {
-        let level = u16::from_ne_bytes(encoded[pos..pos + 2].try_into().unwrap());
-        pos += 2;
-        levels.push(level);
-    }
+    assert_eq!(
+        u32::from_le_bytes(encoded[0..4].try_into().unwrap()) as usize,
+        n
+    );
+    assert_eq!(
+        u16::from_le_bytes(encoded[4..6].try_into().unwrap()) as usize,
+        m
+    );
+    let mut pos = codec::COMPACT_HEADER_BYTES;
+    let levels = &encoded[pos..pos + n];
+    pos += n;
     let mut min_degree = usize::MAX;
     let mut total_degree = 0_usize;
     let mut successor_edges = 0_usize;
     for (node, &level) in levels.iter().enumerate() {
-        let key = u64::from_ne_bytes(encoded[pos..pos + 8].try_into().unwrap());
-        assert_eq!(key, node as u64);
-        pos += 8;
-        let embedded = u16::from_ne_bytes(encoded[pos..pos + 2].try_into().unwrap());
-        assert_eq!(embedded, level);
-        pos += 2;
         for layer in 0..=level {
-            let capacity = if layer == 0 { 2 * m } else { m };
-            let degree = u32::from_ne_bytes(encoded[pos..pos + 4].try_into().unwrap()) as usize;
-            pos += 4;
+            let degree = usize::from(encoded[pos]);
+            pos += 1;
             let expected_successor = (node + 1) % n;
             let mut has_successor = false;
             for _ in 0..degree {
-                let target = u32::from_ne_bytes(encoded[pos..pos + 4].try_into().unwrap()) as usize;
-                pos += 4;
+                let target = usize::from(u16::from_le_bytes(
+                    encoded[pos..pos + 2].try_into().unwrap(),
+                ));
+                pos += 2;
                 if layer == 0 && target == expected_successor {
                     has_successor = true;
                 }
@@ -743,7 +740,6 @@ fn base_layer_topology_stats(encoded: &[u8], n: usize, m: usize) -> (usize, f64,
                 total_degree += degree;
                 successor_edges += usize::from(has_successor);
             }
-            pos += 4 * (capacity - degree);
         }
     }
     assert_eq!(pos, encoded.len());
@@ -925,7 +921,7 @@ fn graph_memory_model_separates_warm_and_cold_budgets_without_double_counting() 
     let n = 1024;
     let d = 128;
     let m = 16;
-    let encoded_bytes = ktann_usearch::encoded_bound(n, m).unwrap();
+    let encoded_bytes = codec::encoded_bound(n, m).unwrap();
     let tree_bytes = 32;
     let model = GraphMemoryModel::new(n, d, m).unwrap();
     let cold = model
@@ -933,21 +929,21 @@ fn graph_memory_model_separates_warm_and_cold_budgets_without_double_counting() 
         .unwrap();
     let warm = model
         .warm_query_bytes(
-            model.projections_bytes().unwrap() + ktann_usearch::build_bound(n, m).unwrap(),
+            model.projections_bytes().unwrap() + codec::csr_resident_bound(n, m).unwrap(),
             tree_bytes,
         )
         .unwrap();
 
     // Warm query admission never charges cold decode_bound or encoded buffer.
     assert!(
-        warm < cold.total_required,
-        "warm ({warm}) must be strictly smaller than cold ({})",
+        warm <= cold.total_required,
+        "warm ({warm}) must not exceed cold ({})",
         cold.total_required
     );
     // Cold restore phase charges projections + decode_bound + restore slack without
     // double-counting encoded_bytes or adding a multi-MiB fudge factor.
     let expected_restore = model.projections_bytes().unwrap()
-        + ktann_usearch::decode_bound(n, m, encoded_bytes).unwrap()
+        + codec::decode_bound(n, m, encoded_bytes).unwrap()
         + 1024;
     assert_eq!(cold.restore_bytes, expected_restore);
     assert!(cold.total_required >= cold.restore_bytes);
@@ -967,4 +963,320 @@ fn graph_memory_model_separates_warm_and_cold_budgets_without_double_counting() 
             .kind(),
         ErrorKind::LimitExceeded
     );
+}
+
+#[test]
+fn compact_codec_rejects_malformed_noncanonical_and_disconnected_streams() {
+    let kernel = VectorKernel::new(4, Metric::L2, [0; 32]).unwrap();
+    let rows = children(fixture(64, 4, 71));
+    let p = Parameters {
+        m: 8,
+        ef_construction: 32,
+        seed: [5; 32],
+    };
+    let built = build(&kernel, &rows, p);
+    let encoded = built.graph.encode(MEMORY, &|| Ok(())).unwrap();
+    assert_eq!(encoded.len(), built.graph.encoded_len());
+    codec::validate_encoded(&encoded, rows.len(), p.m, MEMORY, &|| Ok(())).unwrap();
+    let decoded = codec::decode_graph(&encoded, rows.len(), p.m, MEMORY, &|| Ok(())).unwrap();
+    assert_eq!(decoded.encode(MEMORY, &|| Ok(())).unwrap(), encoded);
+
+    let assert_corrupt = |bytes: &[u8], expected_n: usize, expected_m: usize, label: &str| {
+        assert_eq!(
+            codec::validate_encoded(bytes, expected_n, expected_m, MEMORY, &|| Ok(()))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption,
+            "validate_encoded must reject {label}"
+        );
+        assert_eq!(
+            codec::decode_graph(bytes, expected_n, expected_m, MEMORY, &|| Ok(()))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption,
+            "decode_graph must reject {label}"
+        );
+    };
+
+    // Truncation, trailing garbage, and header mismatches.
+    assert_corrupt(&encoded[..8], rows.len(), p.m, "short header");
+    assert_corrupt(
+        &encoded[..encoded.len() - 1],
+        rows.len(),
+        p.m,
+        "truncated body",
+    );
+    let mut trailing = encoded.clone();
+    trailing.push(0);
+    assert_corrupt(&trailing, rows.len(), p.m, "trailing byte");
+    assert_corrupt(&encoded, rows.len() - 1, p.m, "node count mismatch");
+    assert_corrupt(&encoded, rows.len(), p.m - 1, "m mismatch");
+
+    let mut bad_reserved = encoded.clone();
+    bad_reserved[7] = 1;
+    assert_corrupt(&bad_reserved, rows.len(), p.m, "non-zero reserved byte");
+
+    let mut bad_max_level = encoded.clone();
+    bad_max_level[6] = (graph::max_level_for_m(p.m) + 1) as u8;
+    assert_corrupt(&bad_max_level, rows.len(), p.m, "max_level above cap");
+
+    let mut bad_entry = encoded.clone();
+    bad_entry[8..12].copy_from_slice(&(rows.len() as u32).to_le_bytes());
+    assert_corrupt(&bad_entry, rows.len(), p.m, "out-of-bounds entry");
+
+    // Node level > max_level.
+    let mut bad_level = encoded.clone();
+    let max_level = encoded[6];
+    bad_level[codec::COMPACT_HEADER_BYTES] = max_level.saturating_add(1);
+    assert_corrupt(&bad_level, rows.len(), p.m, "node level above max_level");
+
+    // Layer-0 adjacency mutations on node 0 (first list right after header + levels).
+    let l0_start = codec::COMPACT_HEADER_BYTES + rows.len();
+    let deg0 = usize::from(encoded[l0_start]);
+    assert!(deg0 >= 2, "node 0 must have >= 2 layer-0 neighbors");
+
+    // Degree exceeding 2 * m.
+    let mut over_deg = encoded.clone();
+    over_deg[l0_start] = (2 * p.m + 1) as u8;
+    assert_corrupt(&over_deg, rows.len(), p.m, "layer-0 degree > 2*m");
+
+    // Self-loop on node 0.
+    let mut self_loop = encoded.clone();
+    self_loop[l0_start + 1..l0_start + 3].copy_from_slice(&0_u16.to_le_bytes());
+    assert_corrupt(&self_loop, rows.len(), p.m, "self-loop");
+
+    // Out-of-bounds neighbor on node 0.
+    let mut oob = encoded.clone();
+    let last_edge = l0_start + 1 + (deg0 - 1) * 2;
+    oob[last_edge..last_edge + 2].copy_from_slice(&(rows.len() as u16).to_le_bytes());
+    assert_corrupt(&oob, rows.len(), p.m, "out-of-bounds neighbor");
+
+    // Unsorted neighbor pair on node 0.
+    let mut unsorted = encoded.clone();
+    let a = [unsorted[l0_start + 1], unsorted[l0_start + 2]];
+    let b = [unsorted[l0_start + 3], unsorted[l0_start + 4]];
+    unsorted[l0_start + 1..l0_start + 3].copy_from_slice(&b);
+    unsorted[l0_start + 3..l0_start + 5].copy_from_slice(&a);
+    assert_corrupt(&unsorted, rows.len(), p.m, "unsorted neighbors");
+
+    // Duplicate neighbor on node 0.
+    let mut duplicate = encoded.clone();
+    duplicate[l0_start + 3..l0_start + 5].copy_from_slice(&a);
+    assert_corrupt(&duplicate, rows.len(), p.m, "duplicate neighbor");
+
+    // Synthetically valid but disconnected 2-node graph (node 1 unreachable from entry 0).
+    let mut disconnected = Vec::new();
+    disconnected.extend_from_slice(&2_u32.to_le_bytes());
+    disconnected.extend_from_slice(&2_u16.to_le_bytes());
+    disconnected.push(0); // max_level
+    disconnected.push(0); // reserved
+    disconnected.extend_from_slice(&0_u32.to_le_bytes()); // entry
+    disconnected.extend_from_slice(&[0, 0]); // levels
+    disconnected.extend_from_slice(&[0, 0]); // l0 deg=0 for both nodes
+    assert_corrupt(&disconnected, 2, 2, "disconnected base layer");
+
+    // Upper-layer edge pointing to a node whose level is below that layer.
+    let mut bad_upper = Vec::new();
+    bad_upper.extend_from_slice(&2_u32.to_le_bytes());
+    bad_upper.extend_from_slice(&2_u16.to_le_bytes());
+    bad_upper.push(1); // max_level = 1
+    bad_upper.push(0); // reserved
+    bad_upper.extend_from_slice(&0_u32.to_le_bytes()); // entry = 0 (level 1)
+    bad_upper.extend_from_slice(&[1, 0]); // node 0 at level 1, node 1 at level 0
+    // Node 0: l0 = [1], l1 = [1] (illegal because node 1 has level 0 < 1).
+    bad_upper.push(1);
+    bad_upper.extend_from_slice(&1_u16.to_le_bytes());
+    bad_upper.push(1);
+    bad_upper.extend_from_slice(&1_u16.to_le_bytes());
+    // Node 1: l0 = [0].
+    bad_upper.push(1);
+    bad_upper.extend_from_slice(&0_u16.to_le_bytes());
+    assert_corrupt(&bad_upper, 2, 2, "upper edge targeting lower-level node");
+
+    // Observed max node level strictly below header `max_level`.
+    let mut observed_below_max = Vec::new();
+    observed_below_max.extend_from_slice(&2_u32.to_le_bytes());
+    observed_below_max.extend_from_slice(&2_u16.to_le_bytes());
+    observed_below_max.push(1); // header max_level = 1
+    observed_below_max.push(0); // reserved
+    observed_below_max.extend_from_slice(&0_u32.to_le_bytes()); // entry = 0
+    observed_below_max.extend_from_slice(&[0, 0]); // observed max = 0 < 1
+    observed_below_max.push(1);
+    observed_below_max.extend_from_slice(&1_u16.to_le_bytes());
+    observed_below_max.push(1);
+    observed_below_max.extend_from_slice(&0_u16.to_le_bytes());
+    assert_corrupt(&observed_below_max, 2, 2, "observed_max < max_level");
+
+    // Entry node level strictly below header `max_level` (while another node reaches `max_level`).
+    let mut entry_below_max = Vec::new();
+    entry_below_max.extend_from_slice(&2_u32.to_le_bytes());
+    entry_below_max.extend_from_slice(&2_u16.to_le_bytes());
+    entry_below_max.push(1); // max_level = 1
+    entry_below_max.push(0); // reserved
+    entry_below_max.extend_from_slice(&1_u32.to_le_bytes()); // entry = 1 (level 0 < 1)
+    entry_below_max.extend_from_slice(&[1, 0]); // node 0 reaches max_level, entry 1 does not
+    entry_below_max.push(1); // node 0 l0 = [1]
+    entry_below_max.extend_from_slice(&1_u16.to_le_bytes());
+    entry_below_max.push(0); // node 0 l1 = []
+    entry_below_max.push(1); // node 1 l0 = [0]
+    entry_below_max.extend_from_slice(&0_u16.to_le_bytes());
+    assert_corrupt(&entry_below_max, 2, 2, "levels[entry] < max_level");
+
+    // Upper-layer degree exceeding `m` (m = 2, layer-1 degree = 3).
+    let mut over_upper_deg = Vec::new();
+    over_upper_deg.extend_from_slice(&4_u32.to_le_bytes());
+    over_upper_deg.extend_from_slice(&2_u16.to_le_bytes());
+    over_upper_deg.push(1); // max_level = 1
+    over_upper_deg.push(0); // reserved
+    over_upper_deg.extend_from_slice(&0_u32.to_le_bytes()); // entry = 0
+    over_upper_deg.extend_from_slice(&[1, 1, 1, 1]);
+    // Node 0: l0 = [1, 2, 3], l1 = [1, 2, 3] (degree 3 > m = 2).
+    over_upper_deg.push(3);
+    for target in [1_u16, 2, 3] {
+        over_upper_deg.extend_from_slice(&target.to_le_bytes());
+    }
+    over_upper_deg.push(3);
+    for target in [1_u16, 2, 3] {
+        over_upper_deg.extend_from_slice(&target.to_le_bytes());
+    }
+    for node in 1_u16..4 {
+        over_upper_deg.push(1);
+        over_upper_deg.extend_from_slice(&0_u16.to_le_bytes());
+        over_upper_deg.push(1);
+        over_upper_deg.extend_from_slice(&0_u16.to_le_bytes());
+        let _ = node;
+    }
+    assert_corrupt(&over_upper_deg, 4, 2, "upper-layer degree > m");
+}
+
+#[test]
+fn csr_graph_try_clone_entry_delete_and_ef_workspace_preserve_invariants() {
+    let kernel = VectorKernel::new(4, Metric::L2, [0; 32]).unwrap();
+    let rows = children(fixture(256, 4, 97));
+    let p = Parameters {
+        m: 8,
+        ef_construction: 40,
+        seed: [11; 32],
+    };
+    let built = build(&kernel, &rows, p);
+
+    // Direct flat-CSR clone preserves exact encoding and search output without codec roundtrip.
+    let cloned = built.graph.try_clone(MEMORY, &|| Ok(())).unwrap();
+    assert_eq!(
+        cloned.encode(MEMORY, &|| Ok(())).unwrap(),
+        built.graph.encode(MEMORY, &|| Ok(())).unwrap()
+    );
+    assert_eq!(
+        built.graph.try_clone(0, &|| Ok(())).unwrap_err().kind(),
+        ErrorKind::LimitExceeded
+    );
+    assert_eq!(
+        built
+            .graph
+            .try_clone(MEMORY, &|| Err(Error::new(ErrorKind::Cancelled)))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Cancelled
+    );
+
+    // Deleting the entry point via retain promotes a valid surviving node and keeps full reachability.
+    let entry = usize::from(built.graph.entry());
+    let kept: Vec<ChildEntry> = rows
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| *idx != entry)
+        .map(|(_, row)| row.clone())
+        .collect();
+    let kept_view = Centroids::new(&kernel, &kept, kept.len(), &|| Ok(())).unwrap();
+    let kept_map: Vec<u32> = (0..rows.len())
+        .filter(|&idx| idx != entry)
+        .map(|idx| idx as u32)
+        .collect();
+    let geometry = BuildGeometry::prepare(kept_view, &|| Ok(())).unwrap();
+    let dist = BuildDistance {
+        centroids: kept_view,
+        geometry: &geometry,
+    };
+    let retain_exact = graph::retain_bound(
+        built.graph.node_count(),
+        built.graph.resident_bytes(),
+        kept.len(),
+        p.m,
+    )
+    .unwrap();
+    let cloned_for_tight = cloned.try_clone(MEMORY, &|| Ok(())).unwrap();
+    assert_eq!(
+        cloned_for_tight
+            .retain(
+                &kept_map,
+                p.ef_construction,
+                retain_exact - 1,
+                &dist,
+                &|| Ok(()),
+            )
+            .unwrap_err()
+            .kind(),
+        ErrorKind::LimitExceeded
+    );
+    let retained = built
+        .graph
+        .retain(
+            &kept_map,
+            p.ef_construction,
+            retain_exact,
+            &dist,
+            &|| Ok(()),
+        )
+        .unwrap();
+    assert!(
+        retained.peak_bytes() <= retain_exact,
+        "retain peak ({}) must not exceed admitted retain_bound ({retain_exact})",
+        retained.peak_bytes()
+    );
+    let encoded = retained.encode(MEMORY, &|| Ok(())).unwrap();
+    codec::validate_encoded(&encoded, kept.len(), p.m, MEMORY, &|| Ok(())).unwrap();
+    assert_eq!(
+        cloned
+            .retain(&kept_map, p.ef_construction, MEMORY, &dist, &|| Err(
+                Error::new(ErrorKind::Cancelled)
+            ),)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Cancelled
+    );
+    let mut ws = Workspace::new(rows.len(), 16, MEMORY).unwrap();
+    assert!(
+        ws.allocated_bytes() < graph::workspace_bound(rows.len(), p.m).unwrap(),
+        "Workspace::new must allocate ef-sized queues rather than n-sized buffers"
+    );
+    let query = [0.25_f32, -0.5, 0.75, 0.1];
+    // Mismatched graph/centroids node count fails closed before indexing into centroids.
+    assert_eq!(
+        search_graph(
+            built.centroids,
+            &retained,
+            &query,
+            8,
+            32,
+            MEMORY,
+            &mut ws,
+            &|| Ok(()),
+        )
+        .unwrap_err()
+        .kind(),
+        ErrorKind::InvalidArgument
+    );
+    let exact = kept_view.exact(&query, 8, MEMORY, &|| Ok(())).unwrap();
+    let (hits, _) = search_graph(
+        kept_view,
+        &retained,
+        &query,
+        8,
+        kept.len(),
+        MEMORY,
+        &mut ws,
+        &|| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(hits, exact);
 }

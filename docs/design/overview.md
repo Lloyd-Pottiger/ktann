@@ -80,15 +80,13 @@ their physical keyspaces are neither portable nor mutually compatible.
 
 ## 5. Architecture and ownership
 
-The serving implementation spans the core, three storage adapters and a private
-native graph bridge:
+The serving implementation spans the core and three storage adapters:
 
 ```text
-ktann/                  public API, algorithms, logical storage and codecs
+ktann/                  public API, algorithms (including pure-Rust local HNSW), logical storage and codecs
 ktann-memory/          ephemeral in-process transactional adapter
 ktann-foundationdb/     FoundationDB transaction and physical-key adapter
 ktann-rocksdb/          RocksDB OptimisticTransactionDB adapter
-ktann-usearch/         private USearch topology bridge; KTANN owns vector scoring
 ```
 
 Rust Edition 2024 and the latest stable toolchain are required. Development and

@@ -86,7 +86,7 @@ fn records(graph: &TestGraph<'_>) -> GraphRecords {
 #[test]
 fn topology_states_preserve_graph_binding_and_batched_body_epochs() {
     let kernel = VectorKernel::new(3, Metric::L2, [0; 32]).unwrap();
-    let rows = children(fixture(17, 3, 33));
+    let rows = children(fixture(68, 3, 33));
     let graph = build(&kernel, &rows, parameters());
     let encoded = records(&graph);
     let tree = tree();
@@ -149,9 +149,9 @@ fn ordinary_updates_preserve_metric_scores_canonical_children_and_source_integri
         let kernel = VectorKernel::new(8, metric, [0; 32]).unwrap();
         for duplicate in [false, true] {
             let rows = children(if duplicate {
-                vec![vec![0.0; 8]; 65]
+                vec![vec![0.0; 8]; 84]
             } else {
-                fixture(65, 8, 91)
+                fixture(84, 8, 91)
             });
             let graph = build(&kernel, &rows, parameters());
             let encoded = records(&graph);
@@ -220,7 +220,7 @@ fn ordinary_updates_preserve_metric_scores_canonical_children_and_source_integri
                     ErrorKind::LimitExceeded
                 );
                 let mut corrupted = encoded.descriptor.clone();
-                corrupted.sha256[0] ^= 1;
+                corrupted.checksum[0] ^= 1;
                 assert_eq!(
                     super::super::persistence::update_records(
                         graph.centroids,
@@ -244,7 +244,7 @@ fn ordinary_updates_preserve_metric_scores_canonical_children_and_source_integri
 #[test]
 fn snapshot_roundtrip_preserves_topology_scores_and_queries() {
     for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
-        for n in [1, 2, 257] {
+        for n in [64, 65, 257] {
             let kernel = VectorKernel::new(4, metric, [0; 32]).unwrap();
             let rows = children(fixture(n, 4, 33));
             let graph = build(&kernel, &rows, parameters());
@@ -259,8 +259,8 @@ fn snapshot_roundtrip_preserves_topology_scores_and_queries() {
             )
             .unwrap();
             assert_eq!(
-                restored.graph.encode(MEMORY, &|| true).unwrap(),
-                graph.graph.encode(MEMORY, &|| true).unwrap()
+                restored.graph.encode(MEMORY, &|| Ok(())).unwrap(),
+                graph.graph.encode(MEMORY, &|| Ok(())).unwrap()
             );
             let rebuilt = build(&kernel, &rows, parameters());
             assert_eq!(
@@ -288,7 +288,7 @@ fn snapshot_roundtrip_preserves_topology_scores_and_queries() {
 #[test]
 fn source_binding_covers_identity_header_configuration_and_centroids() {
     let kernel = VectorKernel::new(3, Metric::L2, [0; 32]).unwrap();
-    let rows = children(fixture(17, 3, 33));
+    let rows = children(fixture(64, 3, 33));
     let graph = build(&kernel, &rows, parameters());
     let encoded = records(&graph);
     let tree = tree();
@@ -309,10 +309,11 @@ fn source_binding_covers_identity_header_configuration_and_centroids() {
         },
     ];
     for h in [
-        PartitionHeader::new(3, 17, 42, PartitionState::Ready).unwrap(),
-        PartitionHeader::new(2, 17, 43, PartitionState::Ready).unwrap(),
-        header(16),
-        PartitionHeader::new(1, 17, 42, PartitionState::Ready).unwrap(),
+        PartitionHeader::new(3, 64, 42, PartitionState::Ready).unwrap(),
+        PartitionHeader::new(2, 64, 43, PartitionState::Ready).unwrap(),
+        header(63),
+        header(65),
+        PartitionHeader::new(1, 64, 42, PartitionState::Ready).unwrap(),
     ] {
         cases.push(GraphSource {
             header: h,
@@ -359,7 +360,7 @@ fn source_binding_covers_identity_header_configuration_and_centroids() {
     ] {
         let mut changed = rows.clone();
         changed[0] = replacement;
-        let view = Centroids::new(&kernel, &changed, 32, &|| Ok(())).unwrap();
+        let view = Centroids::new(&kernel, &changed, 64, &|| Ok(())).unwrap();
         assert_eq!(
             TestGraph::restore(
                 view,
@@ -375,7 +376,7 @@ fn source_binding_covers_identity_header_configuration_and_centroids() {
         );
     }
     let other = VectorKernel::new(3, Metric::InnerProduct, [0; 32]).unwrap();
-    let view = Centroids::new(&other, &rows, 32, &|| Ok(())).unwrap();
+    let view = Centroids::new(&other, &rows, 64, &|| Ok(())).unwrap();
     assert_eq!(
         TestGraph::restore(
             view,
@@ -394,7 +395,7 @@ fn source_binding_covers_identity_header_configuration_and_centroids() {
 #[test]
 fn numbered_chunks_are_bounded_complete_and_integrity_checked() {
     let kernel = VectorKernel::new(4, Metric::L2, [0; 32]).unwrap();
-    let rows = children(fixture(2048, 4, 33));
+    let rows = children(fixture(6000, 4, 33));
     let graph = build(&kernel, &rows, parameters());
     let encoded = records(&graph);
     let chunks: Vec<_> = encoded.chunks().collect();
@@ -636,44 +637,79 @@ async fn typed_snapshot_scan_restores_a_usable_body() {
 
 #[test]
 fn snapshot_binding_has_golden_bytes_and_canonical_zero() {
+    use xxhash_rust::xxh3::xxh3_128_with_seed;
+
     let kernel = VectorKernel::new(3, Metric::L2, [0; 32]).unwrap();
-    // Golden digest was independently calculated from the documented field order.
-    let expected = [
-        242, 140, 220, 18, 212, 63, 167, 14, 154, 97, 249, 42, 213, 18, 143, 222, 50, 143, 213, 19,
-        88, 141, 95, 9, 98, 203, 188, 147, 118, 113, 24, 55,
-    ];
+    let tree_key = tree();
+    let mut source_buf = Vec::new();
+    source_buf.extend_from_slice(b"ktann/local-hnsw/source/v2\0");
+    source_buf.extend_from_slice(&(tree_key.as_bytes().len() as u64).to_be_bytes());
+    source_buf.extend_from_slice(tree_key.as_bytes());
+    source_buf.extend_from_slice(&key(1).get().to_be_bytes());
+    source_buf.extend_from_slice(&(parameters().m as u64).to_be_bytes());
+    source_buf.extend_from_slice(&(parameters().ef_construction as u64).to_be_bytes());
+    source_buf.extend_from_slice(&parameters().seed);
+    source_buf.push(0); // Metric::L2
+    source_buf.extend_from_slice(&3_u64.to_be_bytes());
+    source_buf.extend_from_slice(&1_u64.to_be_bytes());
+    source_buf.extend_from_slice(&key(10).get().to_be_bytes());
+    for coord in [1.0_f32, 0.0_f32, -2.0_f32] {
+        source_buf.extend_from_slice(&coord.to_bits().to_le_bytes());
+    }
+    let expected_identity = xxh3_128_with_seed(&source_buf, 0x4b54_414e_4e02_6701).to_le_bytes();
+
+    let hdr = header(64);
+    let mut binding_buf = Vec::new();
+    binding_buf.extend_from_slice(b"ktann/local-hnsw/snapshot/v2\0");
+    binding_buf.extend_from_slice(&expected_identity);
+    binding_buf.extend_from_slice(&index().get().to_be_bytes());
+    binding_buf.extend_from_slice(&hdr.level().to_be_bytes());
+    binding_buf.extend_from_slice(&hdr.entry_count().to_be_bytes());
+    binding_buf.extend_from_slice(&hdr.cache_epoch().to_be_bytes());
+    let expected_binding = xxh3_128_with_seed(&binding_buf, 0x4b54_414e_4e02_6702).to_le_bytes();
+
     for zero in [0.0, -0.0] {
         let rows = children(vec![vec![1.0, zero, -2.0]]);
+        let view = Centroids::new(&kernel, &rows, 1, &|| Ok(())).unwrap();
+        let id =
+            super::super::persistence::identity(view, parameters(), &tree_key, key(1), &|| Ok(()))
+                .unwrap();
+        assert_eq!(id, expected_identity);
         assert_eq!(
-            records(&build(&kernel, &rows, parameters()))
-                .descriptor
-                .binding,
-            expected
+            super::super::persistence::binding(id, index(), hdr),
+            expected_binding
         );
     }
 }
 
 #[test]
 fn source_identity_has_golden_bytes_across_coordinate_blocks() {
-    // Independently encoded SHA-256 digests cover a partial and multiple full blocks.
-    let cases = [
-        (
-            257,
-            [
-                224, 4, 218, 42, 13, 226, 225, 94, 16, 65, 28, 45, 236, 192, 122, 146, 45, 53, 53,
-                192, 253, 49, 7, 180, 112, 99, 155, 51, 251, 241, 27, 33,
-            ],
-        ),
-        (
-            768,
-            [
-                17, 2, 3, 97, 185, 132, 136, 23, 240, 165, 134, 47, 16, 109, 27, 200, 131, 168, 6,
-                51, 160, 221, 220, 97, 6, 231, 60, 5, 100, 172, 209, 16,
-            ],
-        ),
-    ];
-    for (dimension, expected) in cases {
+    use xxhash_rust::xxh3::xxh3_128_with_seed;
+
+    let tree_key = tree();
+    for dimension in [257_usize, 768_usize] {
         let kernel = VectorKernel::new(dimension, Metric::L2, [0; 32]).unwrap();
+        let mut expected_buf = Vec::new();
+        expected_buf.extend_from_slice(b"ktann/local-hnsw/source/v2\0");
+        expected_buf.extend_from_slice(&(tree_key.as_bytes().len() as u64).to_be_bytes());
+        expected_buf.extend_from_slice(tree_key.as_bytes());
+        expected_buf.extend_from_slice(&key(1).get().to_be_bytes());
+        expected_buf.extend_from_slice(&(parameters().m as u64).to_be_bytes());
+        expected_buf.extend_from_slice(&(parameters().ef_construction as u64).to_be_bytes());
+        expected_buf.extend_from_slice(&parameters().seed);
+        expected_buf.push(0); // Metric::L2
+        expected_buf.extend_from_slice(&(dimension as u64).to_be_bytes());
+        expected_buf.extend_from_slice(&2_u64.to_be_bytes());
+        for row in 0..2 {
+            expected_buf.extend_from_slice(&key(row as u64 * 3 + 10).get().to_be_bytes());
+            for i in 0..dimension {
+                let value = ((row * dimension + i) % 17) as f32 - 8.0;
+                let bits = if value == 0.0 { 0_u32 } else { value.to_bits() };
+                expected_buf.extend_from_slice(&bits.to_le_bytes());
+            }
+        }
+        let expected = xxh3_128_with_seed(&expected_buf, 0x4b54_414e_4e02_6701).to_le_bytes();
+
         for zero in [0.0, -0.0] {
             let rows = children(
                 (0..2)
@@ -689,18 +725,40 @@ fn source_identity_has_golden_bytes_across_coordinate_blocks() {
             );
             let view = Centroids::new(&kernel, &rows, rows.len(), &|| Ok(())).unwrap();
             assert_eq!(
-                super::super::persistence::identity(
-                    view,
-                    parameters(),
-                    &tree(),
-                    key(1),
-                    &|| Ok(())
-                )
+                super::super::persistence::identity(view, parameters(), &tree_key, key(1), &|| Ok(
+                    ()
+                ))
                 .unwrap(),
                 expected
             );
         }
     }
+}
+
+#[test]
+fn below_graph_min_nodes_is_rejected_by_persistence_and_validation() {
+    let kernel = VectorKernel::new(4, Metric::L2, [0; 32]).unwrap();
+    let count = crate::storage::values::GRAPH_MIN_NODES as usize - 1;
+    let rows = children(fixture(count, 4, 33));
+    let graph = build(&kernel, &rows, parameters());
+    assert_eq!(
+        graph
+            .persist(index(), header(count), MEMORY, &|| Ok(()))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidArgument
+    );
+    assert_eq!(
+        super::super::persistence::build_records(
+            graph.centroids,
+            source(&tree(), count),
+            MEMORY,
+            &|| Ok(()),
+        )
+        .unwrap_err()
+        .kind(),
+        ErrorKind::InvalidArgument
+    );
 }
 
 #[test]
@@ -908,15 +966,15 @@ fn pure_rust_validate_encoded_checks_integrity_without_native_restore_budget() {
     let src = source(&tree, rows.len());
     let length = usize::try_from(encoded.descriptor.bytes).unwrap();
 
-    // Exact pure-Rust validation budget excludes native `build_bound`.
+    // Exact pure-Rust validation budget excludes CSR decode allocation.
     let validate_exact = graph.centroids.bytes
         + length
         + 1024
-        + ktann_usearch::validate_bound(rows.len(), parameters().m, length).unwrap();
+        + super::super::codec::validate_bound(rows.len(), parameters().m, length).unwrap();
     let restore_exact = graph.centroids.bytes
         + length
         + 1024
-        + ktann_usearch::decode_bound(rows.len(), parameters().m, length).unwrap();
+        + super::super::codec::decode_bound(rows.len(), parameters().m, length).unwrap();
     assert!(validate_exact < restore_exact);
 
     // Pure-Rust validation succeeds where native restore hits LimitExceeded.

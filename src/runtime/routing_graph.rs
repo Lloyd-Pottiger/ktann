@@ -1,4 +1,4 @@
-//! Foreground-owned graph loading and native HNSW query execution for traversal.
+//! Foreground-owned graph loading and flat-CSR HNSW query execution for traversal.
 
 use std::any::Any;
 use std::sync::Arc;
@@ -129,7 +129,7 @@ impl SearchExecution {
             }
             GraphRead::Load(load) => {
                 // Drop any prior parent's workspace before cold restoration so peak
-                // native memory stays strictly within `working_byte_limit`.
+                // scratch memory stays strictly within `working_byte_limit`.
                 drop(workspace);
                 let (key, body, output) = if !self.offload {
                     let check = || self.checkpoint();

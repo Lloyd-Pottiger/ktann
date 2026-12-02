@@ -54,6 +54,45 @@ async fn build(
     runtime
 }
 
+async fn build_graph_bearing(
+    backend: MemoryBackend,
+    metric: Metric,
+    count: u64,
+    min_internal: u32,
+    max_internal: u32,
+) -> Runtime<MemoryBackend> {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime(backend);
+    let cfg = IndexConfig::new(3, metric)
+        .unwrap()
+        .with_leaf_partition_entries(1, 2)
+        .and_then(|c| c.with_internal_partition_entries(min_internal, max_internal))
+        .unwrap()
+        .with_fields(vec![
+            FieldSchema::new("bucket", DataType::I64).unwrap(),
+            FieldSchema::new("name", DataType::String).unwrap(),
+        ])
+        .unwrap()
+        .with_local_graph(LocalGraphConfig::new(4, 32, [41; 32]).unwrap());
+    let input = InputSnapshot::create(
+        &dir.path().join("input"),
+        cfg,
+        1 << 20,
+        (0..count).map(|id| Ok(row(id))),
+    )
+    .unwrap();
+    let job = runtime
+        .start_bulk_build("routing", &input, construction_options())
+        .await
+        .unwrap();
+    let worker = BulkWorkerOptions::new();
+    job.run_worker(worker.clone()).await.unwrap();
+    let index = job.complete(worker).await.unwrap();
+    let report = index.verify(VerifyOptions::default()).await.unwrap();
+    assert!(report.complete && report.issues.is_empty(), "{report:?}");
+    runtime
+}
+
 fn request(mode: RoutingMode, beam: u32, filtered: bool) -> SearchRequest {
     let request = SearchRequest::new(vec![1.0, 2.0, 3.0], 9)
         .unwrap()
@@ -341,7 +380,7 @@ impl Backend for SnapshotCut {
 async fn public_search_graph_reads_share_snapshot_and_missing_graph_is_corruption() {
     for mode in [RoutingMode::Exact, HNSW] {
         let memory = MemoryBackend::new();
-        let builder = build(memory.clone(), Metric::L2, false, 73).await;
+        let builder = build_graph_bearing(memory.clone(), Metric::L2, 160, 64, 128).await;
         let delete = std::sync::Arc::new(std::sync::Mutex::new(None));
         let runtime = Runtime::new(
             SnapshotCut {
@@ -527,7 +566,7 @@ async fn public_shared_beam_preserves_concentrated_parent_candidates() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn warm_public_routing_reuses_bodies_without_changing_logical_work() {
     let memory = MemoryBackend::new();
-    let builder = build(memory.clone(), Metric::L2, false, 129).await;
+    let builder = build_graph_bearing(memory.clone(), Metric::L2, 160, 64, 128).await;
     for mode in [RoutingMode::Exact, HNSW] {
         let runtime = Runtime::new(
             memory.clone(),
@@ -555,7 +594,7 @@ async fn warm_public_routing_reuses_bodies_without_changing_logical_work() {
         match mode {
             RoutingMode::PartitionLocalHnsw { .. } => {
                 assert!(
-                    warm_reads.get > 0 && warm_reads.get < cold_reads.get,
+                    warm_reads.batch_get > 0 && warm_reads.get < cold_reads.get,
                     "ADR 0019 warm graph hits keep Header/Manifest authority while skipping GraphDescriptor KV reads"
                 );
                 assert_eq!(warm_reads.scan + warm_reads.batch_scan, 0);

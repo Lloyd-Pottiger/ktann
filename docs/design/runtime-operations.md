@@ -166,15 +166,18 @@ deadline, and cancellation bounds:
 - allocator high-water marks and ownership ranges;
 - absence of leftover Build State keys on an Active index (while tolerating
   deferred transient Build Unit keys until cleanup completes);
-- for graph-enabled indexes, every nonempty internal partition's complete graph and
-  every non-root centroid's agreement with its incoming Child Entry.
+- for graph-enabled indexes, every internal partition with at least
+  `GRAPH_MIN_NODES` (64) Child Entries has a valid complete graph, every
+  internal partition below 64 entries has no stray graph records, and every
+  non-root centroid agrees with its incoming Child Entry.
 
 Graph-body verification consumes the same ordered scan, independently of search
-routing and cache contents. It restores one graph at a time through the existing
-graph-body decoder: Header/source binding, child ordinals, chunk coverage and
-checksum, native topology, and local reachability are checked together. Leaf or
-ownerless graphs, and graphs in indexes without graph configuration, are invalid.
-Empty internal bodies have no graph; legal non-Ready states remain verifiable.
+routing and cache contents. It validates one graph at a time through the
+zero-allocation pure-Rust CSR slice validator: Header/source binding, child
+ordinals, chunk coverage and XXH3-128 checksum, canonical topology, and local
+reachability are checked together. Leaf, below-threshold internal (`< 64`
+entries), or ownerless graphs, and graphs in indexes without graph
+configuration, are invalid. Legal non-Ready states remain verifiable.
 The root needs no stored centroid because it has no incoming projection.
 
 All retained children, chunks, projection joins, kernel construction, and native

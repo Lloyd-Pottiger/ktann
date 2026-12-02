@@ -16,7 +16,7 @@ struct MixedDepthGraph {
 
 const GRAPH_ROUTING_MODES: [RoutingMode; 2] = [
     RoutingMode::Exact,
-    RoutingMode::PartitionLocalHnsw { ef_search: 8 },
+    RoutingMode::PartitionLocalHnsw { ef_search: 32 },
 ];
 
 impl MixedDepthGraph {
@@ -26,6 +26,7 @@ impl MixedDepthGraph {
             Centroids,
             persistence::{GraphSource, build_records},
         };
+        use crate::storage::values::GRAPH_MIN_NODES;
 
         let base = manifest();
         let manifest = IndexManifest::new(
@@ -33,7 +34,7 @@ impl MixedDepthGraph {
             id(1),
             base.config()
                 .clone()
-                .with_local_graph(LocalGraphConfig::new(2, 8, SEED).unwrap()),
+                .with_local_graph(LocalGraphConfig::new(4, 32, SEED).unwrap()),
             SEED,
             base.bloom_parameters().to_vec(),
         )
@@ -42,16 +43,26 @@ impl MixedDepthGraph {
         let mut fixture = Fixture::new(&manifest);
         let a = fixture.tree(0);
         let b = fixture.tree(1);
+        let node_count = GRAPH_MIN_NODES;
         // After both roots, the shallow leaf sorts ahead of B's internal body.
+        // Each internal partition carries GRAPH_MIN_NODES children so persisted
+        // HNSW graphs are mandatory; 63 distant siblings stay outside beam=1.
         for (tree, parent, level, child, distance) in
             [(&a, 1, 2, 2, 0.0), (&b, 1, 3, 2, 10.0), (&b, 2, 2, 3, 1.0)]
         {
-            let header = PartitionHeader::new(level, 1, 0, PartitionState::Ready).unwrap();
-            fixture.header(tree, parent, level, 1, PartitionState::Ready);
-            let children = vec![ChildEntry::new(pk(child), vec![distance, 0.0])];
+            let header = PartitionHeader::new(level, node_count, 0, PartitionState::Ready).unwrap();
+            fixture.header(tree, parent, level, node_count, PartitionState::Ready);
+            let mut children = Vec::with_capacity(node_count as usize);
+            children.push(ChildEntry::new(pk(child), vec![distance, 0.0]));
             fixture.child(tree, parent, child, [distance, 0.0]);
+            for extra in 1..u64::from(node_count) {
+                let sibling_pk = 100 + extra;
+                let sibling_dist = 1_000.0 + extra as f32;
+                children.push(ChildEntry::new(pk(sibling_pk), vec![sibling_dist, 0.0]));
+                fixture.child(tree, parent, sibling_pk, [sibling_dist, 0.0]);
+            }
             let records = build_records(
-                Centroids::new(&kernel, &children, 1, &|| Ok(())).unwrap(),
+                Centroids::new(&kernel, &children, node_count as usize, &|| Ok(())).unwrap(),
                 GraphSource {
                     index: id(1),
                     tree,
@@ -122,7 +133,7 @@ impl MixedDepthGraph {
                 trees,
                 None,
                 budgets(partition_budget, 10),
-                128,
+                1,
             )
             .unwrap()
             .with_routing_mode(mode),
@@ -178,7 +189,7 @@ async fn mixed_depth_graph_prefetch_preserves_routing_and_budgets() {
             &fixture.trees[1..],
             None,
             budgets(10, 10),
-            128,
+            1,
         )
         .unwrap()
         .with_routing_mode(RoutingMode::Exact),
@@ -240,7 +251,13 @@ async fn mixed_depth_graph_prefetch_rejects_missing_descriptor() {
         let codec = ValueCodec::for_index(&warm_fixture.manifest);
         let bumped = codec
             .encode(&PersistentValue::PartitionHeader(
-                PartitionHeader::new(2, 1, 1, PartitionState::Ready).unwrap(),
+                PartitionHeader::new(
+                    2,
+                    crate::storage::values::GRAPH_MIN_NODES,
+                    1,
+                    PartitionState::Ready,
+                )
+                .unwrap(),
             ))
             .unwrap();
         for (key, value) in &mut warm_fixture.items {
@@ -1715,13 +1732,15 @@ async fn graph_exact_filtering_retains_children_for_replacement() {
         Centroids,
         persistence::{GraphSource, build_records},
     };
+    use crate::storage::values::GRAPH_MIN_NODES;
+
     let base = manifest();
     let manifest = IndexManifest::new(
         IndexLifecycle::Active,
         id(1),
         base.config()
             .clone()
-            .with_local_graph(LocalGraphConfig::new(2, 8, SEED).unwrap()),
+            .with_local_graph(LocalGraphConfig::new(4, 32, SEED).unwrap()),
         SEED,
         base.bloom_parameters().to_vec(),
     )
@@ -1729,20 +1748,27 @@ async fn graph_exact_filtering_retains_children_for_replacement() {
     let kernel = VectorKernel::new(DIMENSION, Metric::L2, SEED).unwrap();
     let mut fixture = Fixture::new(&manifest);
     let tree = fixture.tree(1);
-    let header = PartitionHeader::new(2, 2, 0, PartitionState::Ready).unwrap();
-    fixture.header(&tree, 1, 2, 2, PartitionState::Ready);
-    let children = vec![
-        ChildEntry::new(pk(2), vec![1.0, 0.0]),
-        ChildEntry::new(pk(3), vec![10.0, 0.0]),
-    ];
+    let node_count = GRAPH_MIN_NODES;
+    let header = PartitionHeader::new(2, node_count, 0, PartitionState::Ready).unwrap();
+    fixture.header(&tree, 1, 2, node_count, PartitionState::Ready);
+    let mut children = Vec::with_capacity(node_count as usize);
     for (leaf, value, distance) in [(2, 0, 1.0), (3, 100, 10.0)] {
+        children.push(ChildEntry::new(pk(leaf), vec![distance, 0.0]));
         fixture.child(&tree, 1, leaf, [distance, 0.0]);
         fixture.header(&tree, leaf, 1, 1, PartitionState::Ready);
         fixture.synopsis(&tree, 1, leaf, &[value]);
         fixture.entry(&tree, 1, leaf, &format!("r{leaf}"), value, [distance, 0.0]);
     }
+    for extra in 4..(2 + u64::from(node_count)) {
+        let distance = 100.0 + extra as f32;
+        children.push(ChildEntry::new(pk(extra), vec![distance, 0.0]));
+        fixture.child(&tree, 1, extra, [distance, 0.0]);
+        fixture.header(&tree, extra, 1, 1, PartitionState::Ready);
+        fixture.synopsis(&tree, 1, extra, &[0]);
+        fixture.entry(&tree, 1, extra, &format!("r{extra}"), 0, [distance, 0.0]);
+    }
     let records = build_records(
-        Centroids::new(&kernel, &children, 2, &|| Ok(())).unwrap(),
+        Centroids::new(&kernel, &children, node_count as usize, &|| Ok(())).unwrap(),
         GraphSource {
             index: id(1),
             tree: &tree,
@@ -1785,12 +1811,75 @@ async fn graph_exact_filtering_retains_children_for_replacement() {
         3,
         1,
         16 << 20,
-        RoutingMode::PartitionLocalHnsw { ef_search: 8 },
+        RoutingMode::PartitionLocalHnsw { ef_search: 32 },
     )
     .await
     .unwrap();
     assert!(graph.candidates().is_empty());
     assert_eq!(graph.visited_partitions(), 2);
+}
+
+#[tokio::test]
+async fn below_graph_min_nodes_routes_via_exact_scan_without_graph_descriptor() {
+    use crate::api::LocalGraphConfig;
+    use crate::storage::values::GRAPH_MIN_NODES;
+
+    let base = manifest();
+    let manifest = IndexManifest::new(
+        IndexLifecycle::Active,
+        id(1),
+        base.config()
+            .clone()
+            .with_local_graph(LocalGraphConfig::new(4, 32, SEED).unwrap()),
+        SEED,
+        base.bloom_parameters().to_vec(),
+    )
+    .unwrap();
+    let kernel = VectorKernel::new(DIMENSION, Metric::L2, SEED).unwrap();
+    let mut fixture = Fixture::new(&manifest);
+    let tree = fixture.tree(1);
+    let count = GRAPH_MIN_NODES - 1;
+    fixture.header(&tree, 1, 2, count, PartitionState::Ready);
+    for offset in 0..u64::from(count) {
+        let leaf = offset + 2;
+        let distance = (offset + 1) as f32;
+        fixture.child(&tree, 1, leaf, [distance, 0.0]);
+        fixture.header(&tree, leaf, 1, 1, PartitionState::Ready);
+        fixture.entry(&tree, 1, leaf, &format!("r{leaf}"), 0, [distance, 0.0]);
+    }
+    let execution = GraphExecution {
+        cache: PartitionCache::new(1 << 20),
+        execution: SearchExecution::inline_for_tests(16 << 20),
+    };
+    let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(fixture.items.clone()), &manifest);
+    let mut coop = super::CoopBudget::new();
+    let outcome = super::traverse(
+        &mut txn,
+        &execution.cache,
+        &kernel,
+        TraversalRequest::new(
+            std::sync::Arc::from(QUERY),
+            &[tree_ref(&tree)],
+            None,
+            budgets(10, 10),
+            2,
+        )
+        .unwrap()
+        .with_routing_mode(RoutingMode::PartitionLocalHnsw { ef_search: 32 }),
+        &execution.execution,
+        &mut coop,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        candidate_ids(&outcome),
+        vec![b"r2".as_slice(), b"r3".as_slice()]
+    );
+    assert_eq!(
+        execution.execution.graph_visits(),
+        0,
+        "internal partitions below GRAPH_MIN_NODES must route via exact scan"
+    );
 }
 
 mod filtered_tests {

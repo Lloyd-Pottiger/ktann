@@ -1,12 +1,12 @@
 # Share one persistent format version across index storage and bulk artifacts
 
-Status: Accepted; amended 2026-11-03 to unify bulk and index format ownership.
+Status: Accepted; amended 2026-11-03 to unify bulk and index format ownership and bumped to Format v2 for compact flat-CSR local graphs and XXH3-128 descriptor digests.
 
 The Persistent Format defines the encoding of Logical Keys, stored values,
 adapter physical keys, and algorithms that determine persisted bytes, including
 RaBitQ7 payloads and bulk source, forest, and serving artifacts. Its version is
 stored as a big-endian u16 in the Index Manifest and in bulk manifests and file
-headers. The supported version is 1 (`storage::FORMAT_VERSION`). Bulk artifacts
+headers. The supported version is 2 (`storage::FORMAT_VERSION`). Bulk artifacts
 reuse index value encodings, so both formats change under this shared version. An index is opened through the
 adapter that owns its Backend Namespace.
 

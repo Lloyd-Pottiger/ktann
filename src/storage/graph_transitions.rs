@@ -1,7 +1,7 @@
 //! Snapshot preparation and atomic graph publication for topology changes.
 //!
 //! The topology owner protects every source before editing headers or membership,
-//! then includes graph records in the same commit. Native work runs only in
+//! then includes graph records in the same commit. Graph CPU work runs only in
 //! `prepare`, outside the transaction and under the caller's retained admission.
 
 use std::fmt;
@@ -11,7 +11,7 @@ use super::backend::{ReadOps, ScanLimits, WriteTxn};
 use super::keys::{LogicalKey, TreeKey};
 use super::values::{
     ChildEntry, GraphChunk, GraphDescriptor, IndexLifecycle, IndexManifest, PartitionHeader,
-    PersistentValue,
+    PersistentValue, requires_persisted_graph,
 };
 use super::{LogicalRange, MutationBuilder, ReadLogicalTxn, WriteLogicalTxn};
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
@@ -199,8 +199,10 @@ impl GraphTransitionSource {
         let count = header
             .filter(|h| h.level() > 1)
             .map_or(0, |h| h.entry_count());
+        let expect_graph =
+            header.is_some_and(|h| requires_persisted_graph(h.level(), h.entry_count()));
         if count > manifest.config().max_internal_partition_entries() + 2
-            || (count > 0) != descriptor.is_some()
+            || expect_graph != descriptor.is_some()
         {
             return Err(corrupt());
         }
@@ -224,66 +226,92 @@ impl GraphTransitionSource {
             && let Some(cache) = cache
         {
             let header_val = header.ok_or_else(corrupt)?;
-            let descriptor_val = descriptor.as_ref().ok_or_else(corrupt)?;
-            let parameters = manifest
-                .config()
-                .local_graph()
-                .ok_or_else(corrupt)?
-                .parameters();
-            let source = GraphSource {
-                index,
-                tree,
-                parent: partition,
-                header: header_val,
-                parameters,
-            };
-            validate_descriptor_envelope(source, count as usize, descriptor_val)?;
             let key = CacheKeyRef::new(index, tree, partition, PartitionKind::Internal);
             if let Some(cached) = cache.lookup_ref(key, header_val.cache_epoch()) {
-                match cached.entries() {
-                    BodyEntries::InternalGraph(graph) => {
-                        if graph.body().len() != count as usize
-                            || !graph.matches(source, descriptor_val)
-                        {
+                if expect_graph {
+                    let descriptor_val = descriptor.as_ref().ok_or_else(corrupt)?;
+                    let parameters = manifest
+                        .config()
+                        .local_graph()
+                        .ok_or_else(corrupt)?
+                        .parameters();
+                    let source = GraphSource {
+                        index,
+                        tree,
+                        parent: partition,
+                        header: header_val,
+                        parameters,
+                    };
+                    validate_descriptor_envelope(source, count as usize, descriptor_val)?;
+                    match cached.entries() {
+                        BodyEntries::InternalGraph(graph) => {
+                            if graph.body().len() != count as usize
+                                || !graph.matches(source, descriptor_val)
+                            {
+                                return Err(corrupt());
+                            }
+                            let children = graph.body().to_child_entries();
+                            return Ok(Self {
+                                manifest,
+                                tree: tree.clone(),
+                                partition,
+                                header,
+                                descriptor,
+                                body: SourceBody::Cached {
+                                    body: cached,
+                                    children,
+                                },
+                            });
+                        }
+                        BodyEntries::Internal(cached_body) => {
+                            if cached_body.len() != count as usize {
+                                return Err(corrupt());
+                            }
+                            let children = cached_body.to_child_entries();
+                            let chunks = scan_graph_chunks(
+                                txn,
+                                &manifest,
+                                tree,
+                                partition,
+                                descriptor_val.chunks(),
+                                check,
+                            )
+                            .await?;
+                            return Ok(Self {
+                                manifest,
+                                tree: tree.clone(),
+                                partition,
+                                header,
+                                descriptor,
+                                body: SourceBody::Loaded { children, chunks },
+                            });
+                        }
+                        BodyEntries::Leaf { .. } => return Err(corrupt()),
+                    }
+                } else {
+                    match cached.entries() {
+                        BodyEntries::Internal(cached_body) => {
+                            if cached_body.len() != count as usize {
+                                return Err(corrupt());
+                            }
+                            let children = cached_body.to_child_entries();
+                            // Fail closed on any stray GraphChunk keys below GRAPH_MIN_NODES.
+                            let chunks =
+                                scan_graph_chunks(txn, &manifest, tree, partition, 0, check)
+                                    .await?;
+                            return Ok(Self {
+                                manifest,
+                                tree: tree.clone(),
+                                partition,
+                                header,
+                                descriptor,
+                                body: SourceBody::Loaded { children, chunks },
+                            });
+                        }
+                        BodyEntries::InternalGraph(_) | BodyEntries::Leaf { .. } => {
                             return Err(corrupt());
                         }
-                        let children = graph.body().to_child_entries();
-                        return Ok(Self {
-                            manifest,
-                            tree: tree.clone(),
-                            partition,
-                            header,
-                            descriptor,
-                            body: SourceBody::Cached {
-                                body: cached,
-                                children,
-                            },
-                        });
                     }
-                    BodyEntries::Internal(cached_body) => {
-                        if cached_body.len() != count as usize {
-                            return Err(corrupt());
-                        }
-                        let children = cached_body.to_child_entries();
-                        let chunks = scan_graph_chunks(
-                            txn,
-                            &manifest,
-                            tree,
-                            partition,
-                            descriptor_val.chunks(),
-                            check,
-                        )
-                        .await?;
-                        return Ok(Self {
-                            manifest,
-                            tree: tree.clone(),
-                            partition,
-                            header,
-                            descriptor,
-                            body: SourceBody::Loaded { children, chunks },
-                        });
-                    }
-                    BodyEntries::Leaf { .. } => return Err(corrupt()),
                 }
             }
         }
@@ -451,13 +479,15 @@ impl GraphTransitionSource {
                     + METADATA_BYTES,
             )
             .ok_or_else(limit)?;
-        let old = Centroids::new(kernel, old_children, capacity, check).map_err(|e| {
-            if e.kind() == ErrorKind::InvalidArgument {
-                corrupt()
-            } else {
-                e
-            }
-        })?;
+        let old = Centroids::from_canonical_slice(kernel, old_children, capacity, check).map_err(
+            |e| {
+                if e.kind() == ErrorKind::InvalidArgument {
+                    corrupt()
+                } else {
+                    e
+                }
+            },
+        )?;
         let target_count = next_header
             .filter(|h| h.level() > 1)
             .map_or(0, |h| h.entry_count()) as usize;
@@ -469,6 +499,8 @@ impl GraphTransitionSource {
             return Err(Error::invalid_argument());
         }
         let target = Centroids::new(kernel, &next, capacity, check)?;
+        let target_needs_graph =
+            next_header.is_some_and(|h| requires_persisted_graph(h.level(), h.entry_count()));
         let parameters = config.local_graph().ok_or_else(corrupt)?.parameters();
         let unchanged = header
             .zip(next_header)
@@ -489,7 +521,7 @@ impl GraphTransitionSource {
                 header: header.ok_or_else(corrupt)?,
                 parameters,
             };
-            if target_count > 0
+            if target_needs_graph
                 && !unchanged
                 && next_header.is_some_and(|header| header.level() == source.header.level())
             {
@@ -541,7 +573,7 @@ impl GraphTransitionSource {
                         )?;
                     }
                 }
-                if target_count > 0 && !unchanged {
+                if target_needs_graph && !unchanged {
                     Some(build_records(
                         target,
                         GraphSource {
@@ -555,7 +587,7 @@ impl GraphTransitionSource {
                     None
                 }
             }
-        } else if target_count > 0 {
+        } else if target_needs_graph {
             Some(build_records(
                 target,
                 GraphSource {
@@ -843,7 +875,7 @@ mod tests {
                 LogicalIndexId::new(1).unwrap(),
                 IndexConfig::new(2, Metric::L2)
                     .unwrap()
-                    .with_internal_partition_entries(2, 16)
+                    .with_internal_partition_entries(2, 128)
                     .unwrap()
                     .with_local_graph(LocalGraphConfig::new(4, 16, [3; 32]).unwrap()),
                 [0; 32],
@@ -869,18 +901,33 @@ mod tests {
         PartitionHeader::new(2, count, epoch, state).unwrap()
     }
 
-    fn rows() -> Vec<ChildEntry> {
-        (2..6)
-            .map(|n| ChildEntry::new(PartitionKey::new(n).unwrap(), vec![n as f32, 1.0]))
+    fn rows_n(count: usize) -> Vec<ChildEntry> {
+        (0..count)
+            .map(|i| {
+                let n = i as u64 + 2;
+                ChildEntry::new(
+                    PartitionKey::new(n).unwrap(),
+                    vec![n as f32, ((n * 7) % 13) as f32],
+                )
+            })
             .collect()
+    }
+
+    fn rows() -> Vec<ChildEntry> {
+        rows_n(super::super::values::GRAPH_MIN_NODES as usize)
     }
 
     fn populated() -> GraphTransitionSource {
         let old = source();
         let next = rows();
+        let count = next.len() as u32;
         let prepared = old
             .prepare(
-                Some(header(4, 5, super::super::values::PartitionState::Ready)),
+                Some(header(
+                    count,
+                    5,
+                    super::super::values::PartitionState::Ready,
+                )),
                 next.clone(),
                 MEMORY,
                 &|| Ok(()),
@@ -918,10 +965,11 @@ mod tests {
             parent,
             PartitionKind::Internal,
         );
+        let count = rows().len() as u32;
         let prepare = |epoch| {
             source()
                 .prepare(
-                    Some(header(4, epoch, PartitionState::Ready)),
+                    Some(header(count, epoch, PartitionState::Ready)),
                     rows(),
                     MEMORY,
                     &|| Ok(()),
@@ -941,7 +989,7 @@ mod tests {
                 index: manifest.logical_index_id(),
                 tree: &tree,
                 parent,
-                header: header(4, 9, PartitionState::Ready),
+                header: header(count, 9, PartitionState::Ready),
                 parameters: manifest.config().local_graph().unwrap().parameters(),
             },
             records.descriptor.clone(),
@@ -958,12 +1006,14 @@ mod tests {
         prepared.cache_committed(&cache);
         let body = cache.lookup(&key, 9).unwrap();
         let BodyEntries::InternalGraph(graph) = body.entries() else {
-            panic!("expected prepared native topology")
+            panic!("expected prepared CSR topology")
         };
         assert_eq!(graph.body(), restored.body());
         for query in [[2.0, 1.0], [7.0, 3.0]] {
-            let mut a = ktann_usearch::Workspace::new(4, 4, MEMORY).unwrap();
-            let mut b = ktann_usearch::Workspace::new(4, 4, MEMORY).unwrap();
+            let mut a =
+                crate::search::local_hnsw::Workspace::new(count as usize, 4, MEMORY).unwrap();
+            let mut b =
+                crate::search::local_hnsw::Workspace::new(count as usize, 4, MEMORY).unwrap();
             let (a, sa) = graph
                 .search_batched(&query, 2, 4, MEMORY, &mut a, &|| Ok(()))
                 .unwrap();
@@ -985,9 +1035,14 @@ mod tests {
     fn creates_advances_many_epochs_and_removes_empty_graph() {
         let old = populated();
         let next = rows();
+        let count = next.len() as u32;
         let update = old
             .prepare(
-                Some(header(4, 9, super::super::values::PartitionState::Ready)),
+                Some(header(
+                    count,
+                    9,
+                    super::super::values::PartitionState::Ready,
+                )),
                 next,
                 MEMORY,
                 &|| Ok(()),
@@ -1027,10 +1082,11 @@ mod tests {
     #[test]
     fn state_only_change_preserves_exact_graph_body() {
         let old = populated();
+        let count = rows().len() as u32;
         let update = old
             .prepare(
                 Some(header(
-                    4,
+                    count,
                     5,
                     super::super::values::PartitionState::DrainingSplit,
                 )),
@@ -1117,8 +1173,9 @@ mod tests {
         let base = source();
         let codec = ValueCodec::for_index(&base.manifest);
         let index = base.manifest.logical_index_id();
-        let initial_rows = rows();
-        let initial_header = header(4, 5, PartitionState::Ready);
+        let initial_rows = rows_n(super::super::values::GRAPH_MIN_NODES as usize + 1);
+        let initial_count = initial_rows.len() as u32;
+        let initial_header = header(initial_count, 5, PartitionState::Ready);
         let initial = source()
             .prepare(Some(initial_header), initial_rows.clone(), MEMORY, &|| {
                 Ok(())
@@ -1187,19 +1244,22 @@ mod tests {
         // and produces identical insertion and deletion outputs as cold reads.
         let mut added = initial_rows.clone();
         added.push(ChildEntry::new(
-            PartitionKey::new(6).unwrap(),
-            vec![6.0, 1.0],
+            PartitionKey::new(200).unwrap(),
+            vec![200.0, 1.0],
         ));
         added.push(ChildEntry::new(
-            PartitionKey::new(7).unwrap(),
-            vec![7.0, 1.0],
+            PartitionKey::new(201).unwrap(),
+            vec![201.0, 1.0],
         ));
         let mut removed = initial_rows.clone();
         removed.remove(1);
 
         for (next_header, next_children) in [
-            (header(6, 6, PartitionState::Ready), added),
-            (header(3, 6, PartitionState::Ready), removed),
+            (header(added.len() as u32, 6, PartitionState::Ready), added),
+            (
+                header(removed.len() as u32, 6, PartitionState::Ready),
+                removed,
+            ),
         ] {
             let mut warm_txn = ReadLogicalTxn::for_index(
                 MockReadTxn::new(encoded_rows.clone()).with_failing_scans(),
@@ -1351,6 +1411,254 @@ mod tests {
             GraphTransitionSource::read_cached(
                 &mut bad_txn,
                 Some(&cache),
+                &base.tree,
+                base.partition,
+                MEMORY,
+                &|| Ok(()),
+            )
+            .await
+            .unwrap_err()
+            .kind(),
+            ErrorKind::Corruption
+        );
+    }
+
+    #[test]
+    fn threshold_crossing_transitions_create_remove_and_preserve_absent_graphs() {
+        use super::super::values::{GRAPH_MIN_NODES, PartitionState};
+
+        let below = GRAPH_MIN_NODES - 1;
+        let at = GRAPH_MIN_NODES;
+
+        // 0 -> 63 (< GRAPH_MIN_NODES): no graph persisted.
+        let small = source()
+            .prepare(
+                Some(header(below, 2, PartitionState::Ready)),
+                rows_n(below as usize),
+                MEMORY,
+                &|| Ok(()),
+            )
+            .unwrap();
+        assert!(matches!(small.publication, GraphPublication::Remove { .. }));
+        assert!(small.source_descriptor.is_none());
+
+        // 63 -> 63 state-only: preserved without creating a graph.
+        let below_source = GraphTransitionSource {
+            header: Some(header(below, 2, PartitionState::Ready)),
+            descriptor: None,
+            body: SourceBody::Loaded {
+                children: rows_n(below as usize),
+                chunks: vec![],
+            },
+            ..source()
+        };
+        let state_only = below_source
+            .prepare(
+                Some(header(below, 2, PartitionState::DrainingSplit)),
+                rows_n(below as usize),
+                MEMORY,
+                &|| Ok(()),
+            )
+            .unwrap();
+        assert!(matches!(
+            state_only.publication,
+            GraphPublication::Preserve { .. }
+        ));
+
+        // 63 -> 64 (crosses GRAPH_MIN_NODES upward): builds and publishes a graph.
+        let below_source = GraphTransitionSource {
+            header: Some(header(below, 2, PartitionState::Ready)),
+            descriptor: None,
+            body: SourceBody::Loaded {
+                children: rows_n(below as usize),
+                chunks: vec![],
+            },
+            ..source()
+        };
+        let crossed_up = below_source
+            .prepare(
+                Some(header(at, 3, PartitionState::Ready)),
+                rows_n(at as usize),
+                MEMORY,
+                &|| Ok(()),
+            )
+            .unwrap();
+        let GraphPublication::Replace { records, .. } = &crossed_up.publication else {
+            panic!("crossing GRAPH_MIN_NODES upward must create a persisted graph");
+        };
+        assert_eq!(records.descriptor.nodes, at);
+
+        // 64 -> 63 (crosses GRAPH_MIN_NODES downward): validates old graph and removes it.
+        let crossed_down = populated()
+            .prepare(
+                Some(header(below, 6, PartitionState::Ready)),
+                rows_n(below as usize),
+                MEMORY,
+                &|| Ok(()),
+            )
+            .unwrap();
+        assert!(matches!(
+            crossed_down.publication,
+            GraphPublication::Remove { .. }
+        ));
+        assert!(crossed_down.source_descriptor.is_some());
+
+        // Corrupt source graph cannot be silently dropped when crossing downward.
+        let mut corrupt_old = populated();
+        let SourceBody::Loaded { chunks, .. } = &mut corrupt_old.body else {
+            panic!("expected loaded chunks");
+        };
+        chunks[0].1 = GraphChunk(bytes::Bytes::from_static(b"corrupt"));
+        assert_eq!(
+            corrupt_old
+                .prepare(
+                    Some(header(below, 6, PartitionState::Ready)),
+                    rows_n(below as usize),
+                    MEMORY,
+                    &|| Ok(()),
+                )
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
+    }
+
+    #[tokio::test]
+    async fn below_threshold_stray_descriptor_or_chunks_fail_closed() {
+        use super::super::keys::encode_key;
+        use super::super::test_support::MockReadTxn;
+        use super::super::values::{GRAPH_MIN_NODES, PartitionState, ValueCodec};
+
+        let base = source();
+        let codec = ValueCodec::for_index(&base.manifest);
+        let index = base.manifest.logical_index_id();
+        let below = GRAPH_MIN_NODES - 1;
+        let below_rows = rows_n(below as usize);
+        let below_header = header(below, 4, PartitionState::Ready);
+
+        let mut clean_rows = vec![
+            (
+                LogicalKey::Manifest(index),
+                PersistentValue::IndexManifest(base.manifest.clone()),
+            ),
+            (
+                LogicalKey::Header {
+                    index,
+                    tree_key: base.tree.clone(),
+                    partition: base.partition,
+                },
+                PersistentValue::PartitionHeader(below_header),
+            ),
+        ];
+        for child in &below_rows {
+            clean_rows.push((
+                LogicalKey::ChildEntry {
+                    index,
+                    tree_key: base.tree.clone(),
+                    partition: base.partition,
+                    child: child.child(),
+                },
+                PersistentValue::ChildEntry(child.clone()),
+            ));
+        }
+        let encode = |items: &[(LogicalKey, PersistentValue)]| {
+            items
+                .iter()
+                .map(|(k, v)| (encode_key(k).unwrap(), codec.encode_for_key(k, v).unwrap()))
+                .collect::<Vec<_>>()
+        };
+
+        // Clean below-threshold partition reads cleanly without descriptor or chunks.
+        let mut clean_txn =
+            ReadLogicalTxn::for_index(MockReadTxn::new(encode(&clean_rows)), &base.manifest);
+        let loaded = GraphTransitionSource::read_cached(
+            &mut clean_txn,
+            None,
+            &base.tree,
+            base.partition,
+            MEMORY,
+            &|| Ok(()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(loaded.children(), below_rows.as_slice());
+        assert!(loaded.descriptor.is_none());
+
+        // Stray GraphChunk fails closed both uncached and with warm Internal projections cache.
+        let mut with_stray_chunk = clean_rows.clone();
+        with_stray_chunk.push((
+            LogicalKey::GraphChunk {
+                index,
+                tree_key: base.tree.clone(),
+                partition: base.partition,
+                chunk: 0,
+            },
+            PersistentValue::GraphChunk(GraphChunk(bytes::Bytes::from_static(b"stray"))),
+        ));
+        let encoded_stray_chunk = encode(&with_stray_chunk);
+        let mut uncached_txn = ReadLogicalTxn::for_index(
+            MockReadTxn::new(encoded_stray_chunk.clone()),
+            &base.manifest,
+        );
+        assert_eq!(
+            GraphTransitionSource::read_cached(
+                &mut uncached_txn,
+                None,
+                &base.tree,
+                base.partition,
+                MEMORY,
+                &|| Ok(()),
+            )
+            .await
+            .unwrap_err()
+            .kind(),
+            ErrorKind::Corruption
+        );
+
+        let proj_cache = PartitionCache::new(MEMORY as u64);
+        proj_cache.install(
+            crate::search::cache::CacheKey::new(
+                index,
+                base.tree.clone(),
+                base.partition,
+                PartitionKind::Internal,
+            ),
+            Arc::new(CachedBody::internal(4, below_rows.clone())),
+        );
+        let mut cached_txn =
+            ReadLogicalTxn::for_index(MockReadTxn::new(encoded_stray_chunk), &base.manifest);
+        assert_eq!(
+            GraphTransitionSource::read_cached(
+                &mut cached_txn,
+                Some(&proj_cache),
+                &base.tree,
+                base.partition,
+                MEMORY,
+                &|| Ok(()),
+            )
+            .await
+            .unwrap_err()
+            .kind(),
+            ErrorKind::Corruption
+        );
+
+        // Stray GraphDescriptor below GRAPH_MIN_NODES also fails closed.
+        let valid_descriptor = populated().descriptor.unwrap();
+        let mut with_stray_desc = clean_rows;
+        with_stray_desc.push((
+            LogicalKey::GraphDescriptor {
+                index,
+                tree_key: base.tree.clone(),
+                partition: base.partition,
+            },
+            PersistentValue::GraphDescriptor(valid_descriptor),
+        ));
+        let mut desc_txn =
+            ReadLogicalTxn::for_index(MockReadTxn::new(encode(&with_stray_desc)), &base.manifest);
+        assert_eq!(
+            GraphTransitionSource::read_cached(
+                &mut desc_txn,
+                Some(&proj_cache),
                 &base.tree,
                 base.partition,
                 MEMORY,

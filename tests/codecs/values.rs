@@ -235,7 +235,7 @@ fn namespace_and_manifest_golden_bytes() {
         b"\x01\x00\x00\x00\x00\x00\x00\x00\x01"
     );
 
-    let mut expected = vec![0x02, 0x00, 0x01, 0x00];
+    let mut expected = vec![0x02, 0x00, 0x02, 0x00];
     expected.extend_from_slice(&1_u64.to_be_bytes());
     expected.extend_from_slice(&1_u32.to_be_bytes());
     expected.push(0x00);
@@ -580,7 +580,7 @@ fn unsupported_manifest_formats_fail_closed() {
     let bootstrap = ValueCodec::bootstrap();
     let value = PersistentValue::IndexManifest(minimal_manifest());
     let key = key_for_value(id(1), &value);
-    for format in [0_u16, 2, 3, 4, u16::MAX] {
+    for format in [0_u16, 1, 3, 4, u16::MAX] {
         let mut bytes = bootstrap.encode(&value).expect("encode Manifest");
         bytes[1..3].copy_from_slice(&format.to_be_bytes());
         assert_eq!(
@@ -970,14 +970,14 @@ fn building_manifest_and_reserved_build_state_have_canonical_bytes() {
     let bytes = codec
         .encode(&PersistentValue::IndexManifest(building.clone()))
         .unwrap();
-    assert_eq!(&bytes[..4], &[2, 0, 1, 2]);
+    assert_eq!(&bytes[..4], &[2, 0, 2, 2]);
     assert_eq!(
         decode(codec, &LogicalKey::Manifest(id(1)), &bytes).unwrap(),
         PersistentValue::IndexManifest(building)
     );
 
     let mut input_bytes = [0; 90];
-    input_bytes[..9].copy_from_slice(b"KTANNBF\x00\x01");
+    input_bytes[..9].copy_from_slice(b"KTANNBF\x00\x02");
     input_bytes[50..58].copy_from_slice(&46_u64.to_be_bytes());
     let input = InputManifest::decode(&input_bytes).unwrap();
     let options = BulkBuildOptions::new().with_sample_items(8).unwrap();
@@ -1080,7 +1080,7 @@ fn bulk_state_and_compact_unit_golden_and_malformed_values() {
     let codec = ValueCodec::bootstrap();
     let skey = LogicalKey::BuildState(id(1));
     let mut input_bytes = [0; 90];
-    input_bytes[..9].copy_from_slice(b"KTANNBF\x00\x01");
+    input_bytes[..9].copy_from_slice(b"KTANNBF\x00\x02");
     input_bytes[50..58].copy_from_slice(&46_u64.to_be_bytes());
     let mut s_golden = vec![0x0d];
     s_golden.extend_from_slice(&7_u32.to_be_bytes());
@@ -1226,7 +1226,9 @@ fn bulk_state_and_compact_unit_golden_and_malformed_values() {
 
 #[test]
 fn graph_envelope_golden_bounds_and_malformed_values() {
-    use ktann::storage::values::{GRAPH_CHUNK_BYTES, GraphChunk, MAX_GRAPH_VALUE_BYTES};
+    use ktann::storage::values::{
+        GRAPH_CHUNK_BYTES, GRAPH_MIN_NODES, GraphChunk, MAX_GRAPH_NODES, MAX_GRAPH_VALUE_BYTES,
+    };
     let codec = ValueCodec::bootstrap();
     let tree_key = TreeKey::encode(&[], &[]).unwrap();
     let descriptor_key = LogicalKey::GraphDescriptor {
@@ -1240,12 +1242,13 @@ fn graph_envelope_golden_bounds_and_malformed_values() {
         partition: pk(2),
         chunk: 0,
     };
-    let mut golden = vec![0x12, ktann_usearch::NATIVE_ENCODING];
-    golden.extend_from_slice(&1_u32.to_be_bytes());
+    // Format v2 compact LE encoding tag = 3, XXH3-128 binding & checksum (16 bytes each).
+    let mut golden = vec![0x12, 3];
+    golden.extend_from_slice(&GRAPH_MIN_NODES.to_be_bytes());
     golden.extend_from_slice(&42_u64.to_be_bytes());
-    golden.extend_from_slice(&72_u64.to_be_bytes());
-    golden.extend_from_slice(&[7; 32]);
-    golden.extend_from_slice(&[8; 32]);
+    golden.extend_from_slice(&128_u64.to_be_bytes());
+    golden.extend_from_slice(&[7; 16]);
+    golden.extend_from_slice(&[8; 16]);
     let descriptor = codec
         .decode(&descriptor_key, Bytes::from(golden.clone()))
         .unwrap();
@@ -1253,11 +1256,27 @@ fn graph_envelope_golden_bounds_and_malformed_values() {
     for length in 0..golden.len() {
         assert_corrupt(codec.decode(&descriptor_key, Bytes::copy_from_slice(&golden[..length])));
     }
-    for (offset, value) in [(0, 0x13), (1, 0), (5, 0), (21, 39), (2, 255), (14, 255)] {
+    // Reject wrong value tag, legacy/unknown encoding tags (0, 1, 2, 4),
+    // nodes < GRAPH_MIN_NODES (0, 63), nodes > MAX_GRAPH_NODES, and bytes < 12 or > bound.
+    for (offset, value) in [
+        (0, 0x13),
+        (1, 0),
+        (1, 1),
+        (1, 2),
+        (1, 4),
+        (5, 0),
+        (5, (GRAPH_MIN_NODES - 1) as u8),
+        (21, 11),
+        (2, 255),
+        (14, 255),
+    ] {
         let mut bad = golden.clone();
         bad[offset] = value;
         assert_corrupt(codec.decode(&descriptor_key, bad.into()));
     }
+    let mut above_max = golden.clone();
+    above_max[2..6].copy_from_slice(&(MAX_GRAPH_NODES + 1).to_be_bytes());
+    assert_corrupt(codec.decode(&descriptor_key, above_max.into()));
     let mut trailing = golden.clone();
     trailing.push(0);
     assert_corrupt(codec.decode(&descriptor_key, trailing.into()));

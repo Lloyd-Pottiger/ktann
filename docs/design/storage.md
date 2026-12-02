@@ -164,7 +164,7 @@ tags, duplicate fields, noncanonical values, nonzero padding, and trailing bytes
 ### 6.1 Manifests and serving values
 
 Index storage and bulk artifacts use one persistent format version,
-`storage::FORMAT_VERSION = 1`, encoded as a big-endian u16 at each format boundary.
+`storage::FORMAT_VERSION = 2`, encoded as a big-endian u16 at each format boundary.
 The Index Manifest stores this version,
 lifecycle state, immutable configuration, Logical Index ID, RaBitQ rotation
 seed, and exact Bloom parameters. The configuration encodes four big-endian
@@ -212,12 +212,18 @@ centroid model.
 
 Graph Descriptor and Graph Chunk values use tags `0x12` and `0x13`; their
 partition subkeys are `0x06` and `0x07`. Chunk keys end in a big-endian u32
-ordinal. Every complete graph value is at most 100,000 bytes. The descriptor binds
-one immutable topology to its source Header and canonical Child Entries;
-structural and digest validation precede native allocation. The
+ordinal. Every complete graph value is at most 100,000 bytes. In Format v2, the
+descriptor encodes the portable compact little-endian tag (`3`), node count in
+`64..=16_386` (`GRAPH_MIN_NODES..=MAX_GRAPH_NODES`), source Header epoch,
+payload byte length, and 16-byte domain-separated XXH3-128 source binding and
+payload checksum digests; structural and digest validation precede graph
+allocation. Internal partitions with fewer than `GRAPH_MIN_NODES` (64) Child
+Entries must have neither a Graph Descriptor nor Graph Chunks; stray graph keys
+are `Corruption`. The
 [graph codec](../../src/storage/values/graph.rs) defines the envelopes, and the
-[native stream validator](../../ktann-usearch/src/persistence.rs) defines the
-supported topology layout. Source binding and loading constraints belong to
+[pure-Rust CSR stream codec](../../src/search/local_hnsw/codec.rs) defines the
+canonical little-endian active-edges-only topology layout. Source binding and
+loading constraints belong to
 [the local graph design](partition-local-hnsw.md#persistence-and-snapshot-binding).
 Generic typed transactions support both families; `LogicalRange::graph_chunks`
 scans the complete chunk range with ordinary snapshot pagination. Producing
@@ -289,7 +295,7 @@ Bulk Build persists three logical key families:
   ~50 bytes) or `1 = Complete` (appending `records`, `kv_count`, `aux_count`,
   and three 64-byte `LtHash` digests; ~266 bytes).
 
-Bulk Build binary files use `storage::FORMAT_VERSION = 1`:
+Bulk Build binary files use `storage::FORMAT_VERSION = 2`:
 
 - **Input Snapshot** (caller-owned directory):
   - Segment files (`seg-{i:08x}.bin`, active unsealed `data.partial`) roll at

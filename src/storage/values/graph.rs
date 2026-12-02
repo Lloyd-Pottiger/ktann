@@ -1,30 +1,61 @@
 //! Partition-local graph envelopes. Topology and source validation are performed
-//! when the complete, ordered graph body is assembled by local_hnsw.
+//! when the complete, ordered graph body is assembled by `local_hnsw`.
 
 use super::{
     corrupt,
     wire::{Decoder, Encoder},
 };
 use crate::api::{Error, Result};
+use crate::search::local_hnsw::codec::{COMPACT_HEADER_BYTES, COMPACT_LE_ENCODING, encoded_bound};
+use crate::search::local_hnsw::graph::MAX_CONNECTIVITY;
 use bytes::Bytes;
 
 /// Maximum complete graph value, including its type tag and length prefix.
 pub const MAX_GRAPH_VALUE_BYTES: usize = 100_000;
+
 /// Fixed payload width of every nonfinal chunk.
 pub const GRAPH_CHUNK_BYTES: usize = MAX_GRAPH_VALUE_BYTES - 5;
+
+/// Minimum Child Entry count for an internal partition to persist a local HNSW
+/// graph.
+///
+/// For a Local Graph Index, internal partitions with `entry_count < GRAPH_MIN_NODES`
+/// must have no persisted `GraphDescriptor` or `GraphChunk` records and route via
+/// exact scan; internal partitions with `entry_count >= GRAPH_MIN_NODES` must have
+/// exactly one snapshot-bound persisted graph.
+pub const GRAPH_MIN_NODES: u32 = 64;
+
+/// Maximum Child Entry count permitted in one persisted partition-local HNSW graph
+/// (`max_internal_partition_entries <= 16_384` plus two transient split-exposure
+/// entries).
+pub const MAX_GRAPH_NODES: u32 = 16_386;
+
+/// Returns whether a partition at `level` with `entry_count` entries must persist
+/// a partition-local HNSW graph in a Local Graph Index.
+#[must_use]
+pub const fn requires_persisted_graph(level: u32, entry_count: u32) -> bool {
+    level > 1 && entry_count >= GRAPH_MIN_NODES
+}
+
+/// Returns the worst-case compact encoded byte bound for a persisted graph with
+/// `nodes` nodes and upper-layer connectivity `m`.
+pub fn graph_encoded_bound(nodes: usize, m: usize) -> Result<usize> {
+    encoded_bound(nodes, m)
+}
 
 /// Integrity envelope for one internal partition's immutable topology.
 ///
 /// The Header epoch remains the body-version authority. Entry, levels, and
-/// adjacency exist only in the topology payload; centroid projections remain
-/// exclusively in Child Entries.
+/// adjacency exist only in the compact little-endian topology payload; centroid
+/// projections remain exclusively in Child Entries. Both `binding` and `checksum`
+/// use domain-separated 128-bit XXH3 digests.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GraphDescriptor {
     pub(crate) nodes: u32,
     pub(crate) epoch: u64,
     pub(crate) bytes: u64,
-    pub(crate) binding: [u8; 32],
-    pub(crate) sha256: [u8; 32],
+    pub(crate) binding: [u8; 16],
+    pub(crate) checksum: [u8; 16],
 }
 
 impl GraphDescriptor {
@@ -34,12 +65,12 @@ impl GraphDescriptor {
     }
 
     fn validate(&self) -> Result<()> {
-        if self.nodes == 0
-            || self.nodes > crate::api::MAX_PARTITION_ENTRIES
-            || self.bytes < ktann_usearch::NATIVE_HEADER_BYTES as u64
+        if self.nodes < GRAPH_MIN_NODES
+            || self.nodes > MAX_GRAPH_NODES
+            || self.bytes < COMPACT_HEADER_BYTES as u64
             || self.bytes
-                > ktann_usearch::encoded_bound(self.nodes as usize, ktann_usearch::MAX_CONNECTIVITY)
-                    .map_err(|_| corrupt())? as u64
+                > encoded_bound(self.nodes as usize, MAX_CONNECTIVITY).map_err(|_| corrupt())?
+                    as u64
         {
             return Err(corrupt());
         }
@@ -69,17 +100,17 @@ impl GraphChunk {
 
 pub(super) fn encode_descriptor(encoder: &mut Encoder, value: &GraphDescriptor) -> Result<()> {
     value.validate().map_err(|_| Error::invalid_argument())?;
-    encoder.u8(ktann_usearch::NATIVE_ENCODING);
+    encoder.u8(COMPACT_LE_ENCODING);
     encoder.u32(value.nodes);
     encoder.u64(value.epoch);
     encoder.u64(value.bytes);
     encoder.bytes(&value.binding);
-    encoder.bytes(&value.sha256);
+    encoder.bytes(&value.checksum);
     Ok(())
 }
 
 pub(super) fn decode_descriptor(decoder: &mut Decoder) -> Result<GraphDescriptor> {
-    if decoder.u8()? != ktann_usearch::NATIVE_ENCODING {
+    if decoder.u8()? != COMPACT_LE_ENCODING {
         return Err(corrupt());
     }
     let value = GraphDescriptor {
@@ -87,7 +118,7 @@ pub(super) fn decode_descriptor(decoder: &mut Decoder) -> Result<GraphDescriptor
         epoch: decoder.u64()?,
         bytes: decoder.u64()?,
         binding: decoder.array()?,
-        sha256: decoder.array()?,
+        checksum: decoder.array()?,
     };
     value.validate()?;
     Ok(value)
@@ -114,17 +145,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn persisted_graph_still_obeys_partition_capacity() {
+    fn persisted_graph_obeys_threshold_and_internal_capacity_bounds() {
         let mut descriptor = GraphDescriptor {
-            nodes: crate::api::MAX_PARTITION_ENTRIES,
+            nodes: GRAPH_MIN_NODES,
             epoch: 0,
-            bytes: ktann_usearch::NATIVE_HEADER_BYTES as u64,
-            binding: [0; 32],
-            sha256: [0; 32],
+            bytes: COMPACT_HEADER_BYTES as u64,
+            binding: [0; 16],
+            checksum: [0; 16],
         };
         descriptor.validate().unwrap();
-        descriptor.nodes += 1;
-        assert!(ktann_usearch::build_bound(descriptor.nodes as usize, 8).is_ok());
+
+        descriptor.nodes = GRAPH_MIN_NODES - 1;
+        assert_eq!(
+            descriptor.validate().unwrap_err().kind(),
+            crate::api::ErrorKind::Corruption
+        );
+
+        descriptor.nodes = MAX_GRAPH_NODES;
+        descriptor.validate().unwrap();
+
+        descriptor.nodes = MAX_GRAPH_NODES + 1;
         assert_eq!(
             descriptor.validate().unwrap_err().kind(),
             crate::api::ErrorKind::Corruption

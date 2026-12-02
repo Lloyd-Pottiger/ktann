@@ -2,11 +2,12 @@
 
 Partition-local HNSW reduces the centroid-selection work within wide internal
 partitions while retaining KTANN's tree as the storage and ownership structure.
-Each nonempty internal partition has a graph over its own Child Entries. The
-partition is the unit of graph loading and maintenance; no global centroid graph
-must remain resident.
+Each internal partition with at least `GRAPH_MIN_NODES` (64) Child Entries has
+one snapshot-bound graph over its own Child Entries; smaller internal
+partitions persist no graph and route via exact scan. The partition is the unit
+of graph loading and maintenance; no global centroid graph must remain resident.
 
-This document owns the graph algorithm, source binding, native update policy and
+This document owns the graph algorithm, source binding, update policy and
 combined resource bounds. Traversal and cache behavior belong to
 [Search](search.md), atomic publication to [Storage](storage.md), topology
 execution to [Maintenance](maintenance.md), and lifecycle operations to
@@ -17,8 +18,11 @@ execution to [Maintenance](maintenance.md), and lifecycle operations to
 The graph is a derived routing structure. Headers, Child Entries, Partition
 Centroids and record membership remain authoritative. A valid graph contains
 exactly one node per Child Entry in its owning partition. Edges never cross
-partition boundaries. Leaf partitions and empty internal partitions have no
-graph records.
+partition boundaries. Leaf partitions and internal partitions with fewer than
+`GRAPH_MIN_NODES` (64) Child Entries have no graph records; stray graph keys on
+those partitions are `Corruption`. Internal partitions with at least 64 Child
+Entries in every searchable topology state have exactly one snapshot-bound
+graph.
 
 A graph's validity depends on agreement with its Child Entries, including legal
 non-Ready topology states. [API configuration](api.md#4-immutable-and-runtime-configuration)
@@ -62,13 +66,16 @@ measurements covering maintenance, cache and storage costs.
 
 ## Local graph algorithm
 
-The graph core uses USearch's generic C++ graph through the private
-[`ktann-usearch`](../../ktann-usearch/README.md) bridge. It borrows KTANN's
-already-preprocessed centroids and calls the existing Rust `VectorKernel` for
-f64 scores. This preserves KTANN's numeric range, metric semantics and
-cross-parent score comparability without storing another vector copy or
-recomputing returned candidate distances. The upstream dense interface's f32
-scores and normalization behavior do not satisfy that contract.
+The graph core is a pure-Rust flat-CSR HNSW engine inside
+[`src/search/local_hnsw/graph.rs`](../../src/search/local_hnsw/graph.rs) with
+zero `unsafe` code and zero C++ dependencies. Immutable topologies store node
+levels and strictly ascending `u16` neighbor ordinals in contiguous flat boxed
+slices with no per-node heap allocations and no runtime locks, supporting direct
+flat-slice cloning without codec round-trips. Monomorphized distance evaluation
+borrows KTANN's already-preprocessed centroids and invokes the inlined 4-way
+batched `f64` kernels in `MetricKernel` directly. This preserves KTANN's numeric
+range, metric semantics, and cross-parent score comparability without copying
+vectors or recomputing returned candidate distances.
 
 For `Metric::InnerProduct`, graph construction and incremental updates use
 per-parent Local-$M_p$ norm-augmented Euclidean squared distance over the
@@ -85,40 +92,44 @@ rank-identical to `-dot(q, c_i)`, query-time HNSW navigation continues scoring
 
 The algorithm has the following constraints:
 
-- Child Entries are in strictly increasing Partition Key order. Dense ordinals
-  follow that order; distance ties use Partition Key order.
+- Child Entries are in strictly increasing Partition Key order. Dense `u16`
+  ordinals follow that order; distance ties use Partition Key order.
 - `2 <= M <= 16` and `ef_construction >= M`. Base-layer degree is at most `2*M`,
-  upper-layer degree at most `M`, and neither exceeds the available neighbors.
-- Serial construction and a seed derived from the configured seed, Tree Key and
-  owning Partition Key produce deterministic output for the same inputs on the
-  same build and host. Level sampling uses a fixed integer random stream and
-  caps levels at `floor(log_M(65536))`. The cap also bounds serialization and
-  restoration allocations.
-- USearch owns insertion, neighborhood selection, pruning and graph search.
-  KTANN checks directed base-layer reachability from the entry point. If needed,
-  a deterministic successor-cycle repair replaces at most one outgoing edge per
-  node without exceeding the degree bound. Repair happens during preparation,
-  never during query loading.
-- The native graph retains topology only. Query scratch is separate and bounded;
-  concurrent queries use separate workspaces. No borrowed Rust reference or
-  distance callback survives a native call.
-- Visited membership uses a bitmap over dense local ordinals. Preparation reserves
-  the whole ordinal domain before a walk; the bitmap is cleared between walks.
-  This changes scratch representation, not expansion order or distance scoring.
+  upper-layer degree at most `M`, and neither exceeds `n - 1`. Every adjacency
+  list is canonicalized in strictly ascending `u16` ordinal order.
+- Serial construction and an XXH3-derived seed from the configured seed, Tree
+  Key and owning Partition Key produce deterministic output. Level sampling uses
+  a fixed SplitMix64 integer random stream and caps levels at
+  `floor(log_M(65536))` (`<= 4` for `M = 16`). The cap also bounds serialization
+  and restoration allocations.
+- Relative Neighborhood Graph (RNG) heuristic neighbor selection, incremental
+  insertion, physical node retention/refresh, and 4-way batched layer-0 beam
+  search all run in pure Rust with cooperative cancellation checkpoints.
+  Construction and maintenance check directed base-layer reachability from the
+  entry point; if needed, a deterministic successor-cycle repair replaces at
+  most one outgoing edge per node without exceeding the degree bound. Repair
+  happens during preparation, never during query loading.
+- The flat-CSR graph retains topology only. Query `Workspace` scratch is
+  separate, lock-free, reusable across parent visits, and initially sized to
+  `(n_bitset, effective_ef)` rather than reserving `n`-sized candidate heaps
+  upfront; concurrent queries use separate workspaces.
+- Visited membership uses a dense `u64` bitmap (`ceil(n / 64)` words) cleared
+  between walks.
 
 The [core implementation](../../src/search/local_hnsw.rs) owns input validation,
-metric integration and seed derivation. The native bridge's README owns dependency
-provenance and patch maintenance; its
-[stream validator](../../ktann-usearch/src/persistence.rs) defines the supported
-native layout. Native bytes and floating-point reconstruction are not promised
-to be portable across builds or host byte orders.
+metric integration and seed derivation, while the
+[compact stream codec](../../src/search/local_hnsw/codec.rs) defines the
+canonical portable little-endian wire layout and zero-graph-allocation slice
+validator.
 
 ## Persistence and snapshot binding
 
 Graph Descriptor and Graph Chunk records live under the owning
 `(Logical Index ID, Tree Key, Partition Key)` prefix. The descriptor records the
-encoding, node count, source epoch, payload size, source binding and payload
-digest. Chunks contain native topology with local ordinals; they contain no
+compact little-endian encoding tag (`3`), node count (`64..=16_386`), source
+epoch, payload size, and 16-byte domain-separated XXH3-128 source binding and
+payload checksum digests. Chunks contain canonical little-endian active-edges-only
+topology with local `u16` ordinals and no reserved-slot padding; they contain no
 independent centroid projections. The query's Child Entries supply the vectors.
 
 The source binding covers the owning index/tree/partition, graph construction
@@ -128,29 +139,32 @@ body-version authority. A body change advances it and publishes the correspondin
 graph in the same transaction. State-only transitions preserve the epoch and graph
 bytes when the body is unchanged.
 
-The [graph value codec](../../src/storage/values/graph.rs) defines KV envelopes and
-canonical chunk sizes. The
+The [graph value codec](../../src/storage/values/graph.rs) defines KV envelopes
+and canonical chunk sizes. The
 [persistence integration](../../src/search/local_hnsw/persistence.rs) defines
-source hashing, graph validation and encoding. Each complete graph value is at
-most 100,000 bytes. Chunk ordinals are contiguous; complete-range reads detect
-extra chunks as well as missing ones. Reserved native adjacency capacity counts
-toward encoded size even when its slots are unused.
+domain-separated XXH3-128 source hashing, graph validation, and encoding. Each
+complete graph value is at most 100,000 bytes (99,995 payload bytes per full
+chunk). Chunk ordinals are contiguous; complete-range reads detect extra chunks
+as well as missing ones. Only active edges are serialized, cutting persisted
+graph payloads roughly in half compared to fixed-slot encodings.
 
-Before native restoration, validate sizes and byte order, canonical node identity,
-levels, entry point, degree limits, edge targets, duplicate/self edges and directed
-reachability. Descriptor counts, source epoch/binding and payload digest must
-match. A checksum is not a substitute for structural validation. Loading performs
-no construction, repair or distance computation.
+Before CSR restoration, validate header sizes and reserved bytes, canonical node
+count and `M`, levels, entry point, degree limits, strictly ascending in-bounds
+loop-free edge targets, upper-layer target level membership, and directed
+base-layer reachability. Descriptor counts, source epoch/binding and payload
+XXH3-128 checksum must match. A checksum is not a substitute for structural
+validation. Loading performs no construction, repair or distance computation.
 
-Missing mandatory graph records or malformed/mismatched persisted data are
-`Corruption` for `PartitionLocalHnsw` queries and `Index::verify`; there is no
-silent fallback to Exact routing. Per
+Missing mandatory graph records (for internal partitions with `>= 64` entries)
+or malformed/mismatched persisted data are `Corruption` for `PartitionLocalHnsw`
+queries and `Index::verify`; there is no silent fallback to Exact routing. Per
 [ADR 0019](../adr/0019-fail-closed-and-verify-offline.md), `RoutingMode::Exact`
 (explicit or automatic filtered Exact) routes directly over SoA Child
 Entries—reusing cached `InternalGraph` projections on warm hits without reading
-`GraphDescriptor` or `GraphChunk` records or restoring native topology. Empty
-internal bodies must have neither a descriptor nor chunks; this is a valid
-maintenance state, not a missing-graph fallback.
+`GraphDescriptor` or `GraphChunk` records or restoring CSR topology. Internal
+partitions with fewer than `GRAPH_MIN_NODES` (64) entries must have neither a
+descriptor nor chunks and route via exact scan; stray graph keys on those
+partitions are `Corruption`.
 
 ## Initial construction
 
@@ -184,32 +198,38 @@ out-of-band corruption without an epoch change.
 
 [`storage::graph_transitions`](../../src/storage/graph_transitions.rs) prepares
 replacements from complete source bodies and exact proposed Headers and Child
-Entries. Absent and empty bodies are valid creation sources. When the planning
-snapshot's Header epoch and `GraphDescriptor` binding match an already-validated
-cached `InternalGraphBody`, private preparation clones that validated native
-topology under the same `decode_bound` admission instead of rescanning and
-re-decoding persisted chunks. Uncached existing graph bytes are validated even
-when the target removes the graph, so deletion cannot hide corruption.
+Entries. Absent, empty, and below-threshold (`< GRAPH_MIN_NODES`) bodies are
+valid creation sources; crossing `GRAPH_MIN_NODES` upward builds and publishes a
+new graph, while dropping below `GRAPH_MIN_NODES` validates the existing graph
+and deletes its descriptor and chunks atomically. When the planning snapshot's
+Header epoch and `GraphDescriptor` binding match an already-validated cached
+`InternalGraphBody`, private preparation clones that validated flat-CSR topology
+directly without rescanning or re-decoding persisted chunks. Uncached existing
+graph bytes are validated even when the target removes the graph, so deletion
+cannot hide corruption.
 
 Topology maintenance changes child sets without changing surviving centroids:
 
-- Insertion preserves every old child and centroid, inserts new native nodes,
-  then restores canonical child ordinals. For `Metric::InnerProduct`, if any
-  newly inserted child has `||c||_2 > old M_p`, preparation falls back cleanly
-  to a full single-parent `build_graph` at the new `M_p`; otherwise it runs
-  incremental insertion under the existing `M_p` augmented L2 geometry.
+- Insertion preserves every old child and centroid, inserts new nodes into the
+  mutable flat graph, and freezes back to canonical child ordinals. For
+  `Metric::InnerProduct`, if any newly inserted child has `||c||_2 > old M_p`,
+  preparation falls back cleanly to a full single-parent `build_graph` at the
+  new `M_p`; otherwise it runs incremental insertion under the existing `M_p`
+  augmented L2 geometry.
 - Pure deletion requires a strict subset with unchanged surviving centroids. It
-  physically removes native nodes, compacts slots, refreshes surviving
-  neighborhoods incident to removed nodes, and audits directed reachability
-  before and after neighborhood repair. Surviving levels are retained and a
-  highest-level entry is selected.
-- An unchanged body preserves topology; an empty result removes graph records.
-- Creation and root level conversion build a complete graph for the resulting
-  internal body.
+  physically removes deleted nodes, compacts ordinals, refreshes surviving
+  neighborhoods incident to removed nodes, and repairs directed reachability
+  if needed. Surviving levels are retained and a highest-level entry is
+  selected.
+- An unchanged body preserves topology; a result below `GRAPH_MIN_NODES` (64)
+  removes graph records.
+- Creation, threshold upward crossing, and root level conversion build a
+  complete graph for the resulting internal body when its count is at least
+  `GRAPH_MIN_NODES`.
 
 Mixed child replacement and surviving centroid changes are unsupported.
 Ordinary leaf membership changes do not refresh parent centroids or rebuild
-parent graphs. Native nodes have no persistent tombstones or slot directory.
+parent graphs. CSR nodes have no persistent tombstones or slot directory.
 
 [Graph-aware maintenance](maintenance.md#7-graph-aware-topology) owns participant
 discovery, split/merge ordering, body ownership and stale-plan rediscovery.
@@ -235,16 +255,17 @@ backend's complete transaction admission and native commit limits. FoundationDB
 counts conflict ranges as well as mutation bytes; fitting each chunk under the
 value limit is insufficient.
 
-The [native encoding bound](../../ktann-usearch/src/persistence.rs) is
-`40 + n * (12 + 4 * (h + 1) + 4 * (2*M + h*M))` bytes, where
+The [compact encoding bound](../../src/search/local_hnsw/codec.rs) is
+`12 + n * (1 + (h + 1) + 2 * (2*M + h*M))` bytes, where
 `h = floor(log_M(65536))`. Across the supported `2 <= M <= 16`, the maximum is
-`40 + 416*n` at `M=16`, `h=4`. A split drain keeps the source/receiver combined
+`12 + 198*n` at `M=16`, `h=4`. A split drain keeps the source/receiver combined
 count at most 16,386. A merge drain can combine a source below minimum occupancy
 (at most 127 nodes) and a receiver up to 16,386 nodes. The latter bounds both
-replacement streams by `2*40 + (127 + 16386)*416 = 6,869,488` native payload bytes.
-At 99,995 payload bytes per complete 100,000-byte chunk value this uses at most
-70 chunks, including both streams. Graph metadata and obsolete tail deletes
-remain inside the shared authority envelope.
+replacement streams by `2*12 + (127 + 16386)*198 = 3,269,598` compact payload
+bytes. At 99,995 payload bytes per complete 100,000-byte chunk value this uses
+at most 34 chunks across both streams (at most 1 chunk for the source and 33 for
+the receiver). Graph metadata and obsolete tail deletes remain inside the shared
+authority envelope.
 
 The [backend transaction contract](storage.md#2-transaction-sizing-and-retry) owns
 affected-data accounting. These bounds admit supported transitions; they do not
@@ -252,25 +273,25 @@ make an arbitrary topology plan or wider keyspace fit.
 
 Construction, restoration and update preparation admit their full working set:
 source and proposed centroids, per-parent `InnerProduct` norm-augmentation
-scratch (`8 * n` bytes), kernel, native graph and scratch, validation,
+scratch (`8 * n` bytes), kernel, flat-CSR graph and scratch, validation,
 encoding buffers, and retained results for other affected partitions. Search
 charges graph bodies, decode buffers, query workspace, result/merge buffers and
 query-wide ownership tracking. An evicted but still referenced body remains part
 of the query's working set. Cache capacity alone therefore does not bound routing
 memory, and these charged-byte bounds are not process RSS bounds.
 
-[`GraphMaintenance`](../../src/runtime/graph_maintenance.rs) bounds native
-preparations and holds admission until native CPU work actually exits, even if its
-async waiter is dropped. Runtime workers also bound waiting plans. Low-level
+[`GraphMaintenance`](../../src/runtime/graph_maintenance.rs) bounds graph
+preparations and holds admission until blocking CPU work actually exits, even if
+its async waiter is dropped. Runtime workers also bound waiting plans. Low-level
 callers must reuse an admission owner and bound their concurrent drivers.
 The [maintenance ownership protocol](maintenance.md#7-graph-aware-topology)
 serializes only overlapping graph bodies; independent bodies remain concurrent.
 Split draining also owns the sibling whose Header guides balancing. The lock
 registry retains weak references, so it does not grow with historical partition
-count. Cancellation retains body ownership until detached native work exits;
+count. Cancellation retains body ownership until detached blocking work exits;
 storage source fencing remains the write authority across runtimes.
 
-Operation control is checked within validation, native work and serialization;
+Operation control is checked within validation, graph work and serialization;
 limits never reduce `M`, construction ef or requested query width to obtain success.
 
 [Operation control and errors](api.md#6-operation-control-and-errors) owns error

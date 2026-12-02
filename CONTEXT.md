@@ -91,11 +91,12 @@ _Avoid_: Vector Record, search result
 
 **Local Graph Index**:
 A Logical Index with partition-local HNSW graphs maintained atomically with
-internal membership changes. Foreground writes score internal bodies below 1024
-nodes exactly and use local HNSW at or above 1024 nodes, retaining the configured
-write beam and exact membership/fencing guarantees.
-Empty internal bodies have no graph; nonempty bodies in every searchable
-topology state have one snapshot-bound graph.
+internal membership changes. Internal partitions with fewer than 64 Child
+Entries (`GRAPH_MIN_NODES`) have no persisted graph and route via exact scan;
+internal partitions with at least 64 Child Entries in every searchable topology
+state have one snapshot-bound graph. Foreground writes score internal bodies
+below 1024 nodes exactly and use local HNSW at or above 1024 nodes, retaining
+the configured write beam and exact membership/fencing guarantees.
 
 **Child Entry**:
 An internal-partition entry containing one child Partition Key and its immutable centroid projection.

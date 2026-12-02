@@ -151,10 +151,12 @@ fn prepare(
     }
 }
 
-async fn query<B: Backend>(index: &Index<B>) -> Vec<(bytes::Bytes, f64)> {
+async fn query<B: Backend>(index: &Index<B>, dim: usize) -> Vec<(bytes::Bytes, f64)> {
+    let mut vector = vec![0.0_f32; dim];
+    vector[1] = 1.0;
     let result = index
         .search(
-            ktann::api::SearchRequest::new(vec![0.0, 1.0], 8)
+            ktann::api::SearchRequest::new(vector, 8)
                 .unwrap()
                 .with_options(
                     ktann::api::SearchOptions::default()
@@ -256,12 +258,14 @@ pub async fn exercise<B: Backend>(
         "fixture must exercise multi-chunk atomic replacement"
     );
 
-    let expected_hits = query(index).await;
+    let dim = manifest.config().dimension();
+    let expected_hits = query(index, dim).await;
     // A shorter replacement removes stale tail chunks inside the atomic write.
     // Roll back this deliberately uncomposed topology change before publication.
+    let drop_count = (original.len() / 2).min(900);
     let mut smaller = prepare(
         source(backend, &manifest, &tree).await,
-        original[..original.len() / 2].to_vec(),
+        original[..original.len() - drop_count].to_vec(),
         &manifest,
         &tree,
     );
@@ -329,7 +333,7 @@ pub async fn exercise<B: Backend>(
         ErrorKind::RetryableAbort
     );
     txn.rollback().await;
-    assert_eq!(query(index).await, expected_hits);
+    assert_eq!(query(index, dim).await, expected_hits);
     assert_eq!(
         concurrent.commit().await.unwrap_err().kind(),
         ErrorKind::RetryableAbort
@@ -413,7 +417,7 @@ pub async fn exercise<B: Backend>(
         }
         assert!(attempt < 31);
     }
-    assert_eq!(query(index).await, expected_hits);
+    assert_eq!(query(index, dim).await, expected_hits);
 
     // Preparation has no durable state. Dropping an unused preparation leaves
     // nothing to cancel or reclaim; the same result can be published later.

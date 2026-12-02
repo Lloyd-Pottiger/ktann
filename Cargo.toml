@@ -1,5 +1,5 @@
 [workspace]
-members = ["benchmarks", "ktann-foundationdb", "ktann-memory", "ktann-rocksdb", "ktann-usearch"]
+members = ["benchmarks", "ktann-foundationdb", "ktann-memory", "ktann-rocksdb"]
 resolver = "3"
 
 [workspace.package]
@@ -31,7 +31,6 @@ test-support = []
 benchmark = []
 
 [dependencies]
-ktann-usearch = { path = "ktann-usearch" }
 bytes = "1"
 sha2 = "0.11"
 getrandom = { version = "0.3", features = ["std"] }

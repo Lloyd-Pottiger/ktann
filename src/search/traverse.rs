@@ -27,7 +27,7 @@ use crate::storage::backend::ReadOps;
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
     IndexManifest, PartitionHeader, PersistentValue, expect_drain_header, expect_header,
-    expect_synopsis,
+    expect_synopsis, requires_persisted_graph,
 };
 
 use super::CoopBudget;
@@ -818,7 +818,7 @@ impl Traversal {
             return Ok(());
         };
         let tree_key = context.request.trees[entry.tree as usize].tree_key();
-        if visit.header.level() > 1
+        if requires_persisted_graph(visit.header.level(), visit.header.entry_count())
             && let RoutingMode::PartitionLocalHnsw { ef_search } = context.request.routing_mode
         {
             return self

@@ -466,6 +466,7 @@ struct PendingBeamMember {
 
 // Select per internal body's snapshot-authoritative node count, not index records.
 const WRITE_HNSW_MIN_NODES: u32 = 1024;
+const _: () = assert!(WRITE_HNSW_MIN_NODES >= crate::storage::values::GRAPH_MIN_NODES);
 
 /// Descends from `root` with the whole group, reading each visited partition
 /// once, retaining several candidate paths per vector, and returning one Route
@@ -906,7 +907,12 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
                                     (Some((key, cached_body)), graph)
                                 }
                             };
-                            let mut scratch = graph.write_workspace()?;
+                            let max_beam = member_specs
+                                .iter()
+                                .map(|&(_, _, beam)| beam)
+                                .max()
+                                .unwrap_or(1);
+                            let mut scratch = graph.write_workspace(max_beam)?;
                             let mut all_hits = Vec::new();
                             all_hits
                                 .try_reserve_exact(member_specs.len())

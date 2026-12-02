@@ -2,41 +2,44 @@
 
 use super::*;
 use crate::search::local_hnsw::{
-    Candidate, GraphMemoryModel, Parameters, Workspace,
+    Candidate, GraphMemoryModel, Parameters, Stats, Workspace,
     body::InternalGraphBody,
-    native_error,
     persistence::{GraphSource, validate_descriptor_envelope},
 };
 use crate::search::numeric::MetricKernel;
 use crate::storage::keys::LogicalKey;
-use crate::storage::values::{GRAPH_CHUNK_BYTES, GraphDescriptor, PersistentValue};
+use crate::storage::values::{
+    GRAPH_CHUNK_BYTES, GraphDescriptor, PersistentValue, requires_persisted_graph,
+};
 
-/// Query-owned reusable native HNSW workspace shared across internal visits.
+/// Query-owned reusable `ef`-sized HNSW workspace shared across internal visits.
 ///
 /// Owned exclusively by one traversal and moved across blocking execution
 /// boundaries without locks; reallocated only when a subsequent parent needs
-/// a larger `(n, m)` capacity or a tighter memory ceiling.
+/// a larger node bitset or a tighter memory ceiling.
 #[derive(Default)]
 pub(crate) struct QueryWorkspace {
-    inner: Option<(Workspace, usize, usize)>,
+    inner: Option<Workspace>,
 }
 
 impl QueryWorkspace {
-    /// Returns a workspace meeting `(n, m)` within `available` bytes, reusing
+    /// Returns a workspace meeting `(n, ef)` within `available` bytes, reusing
     /// the existing allocation whenever it already fits.
-    fn get_or_alloc(&mut self, n: usize, m: usize, available: usize) -> Result<&mut Workspace> {
-        let reusable = self.inner.as_ref().is_some_and(|(ws, cap_n, cap_m)| {
-            *cap_n >= n && *cap_m >= m && ws.allocated_bytes() <= available
-        });
+    fn get_or_alloc(&mut self, n: usize, ef: usize, available: usize) -> Result<&mut Workspace> {
+        let reusable = self
+            .inner
+            .as_ref()
+            .is_some_and(|ws| ws.max_nodes() >= n && ws.allocated_bytes() <= available);
         if !reusable {
-            // Drop any old workspace before allocating so peak native memory stays bounded.
+            // Drop any old workspace before allocating so peak scratch stays bounded.
             self.inner = None;
-            let ws = Workspace::new(n, m, available).map_err(native_error)?;
-            return Ok(&mut self.inner.insert((ws, n, m)).0);
+            let ws = Workspace::new(n, ef, available)?;
+            return Ok(self.inner.insert(ws));
         }
-        let Some((ws, _, _)) = self.inner.as_mut() else {
+        let Some(ws) = self.inner.as_mut() else {
             unreachable!("reusable check guarantees an initialized workspace")
         };
+        ws.set_limit(available)?;
         Ok(ws)
     }
 }
@@ -81,7 +84,6 @@ pub(crate) struct GraphLoad {
 /// by the caller through `retained_bytes`, including candidate and identity sets.
 pub(crate) struct RoutingGraph {
     body: Arc<CachedBody>,
-    m: usize,
     working_bytes: usize,
 }
 
@@ -117,8 +119,8 @@ impl RoutingGraph {
         Ok(output)
     }
 
-    /// Native query work; reuses `workspace` across internal visits and short-circuits
-    /// `beam >= entries.len()` in pure Rust without allocating native scratch.
+    /// Pure-Rust CSR query work; reuses `workspace` across internal visits and
+    /// short-circuits `beam >= entries.len()` without allocating scratch.
     pub(crate) fn search_with_workspace(
         &self,
         query: &[f32],
@@ -126,12 +128,12 @@ impl RoutingGraph {
         ef: usize,
         workspace: &mut QueryWorkspace,
         check: &(dyn Fn() -> Result<()> + Sync),
-    ) -> Result<(Vec<(PartitionKey, f64)>, ktann_usearch::Stats)> {
+    ) -> Result<(Vec<(PartitionKey, f64)>, Stats)> {
         check()?;
         let entries = self.children();
+        let effective_ef = ef.max(beam).min(entries.len());
         #[cfg(feature = "benchmark")]
-        ::metrics::histogram!("ktann.routing.search_effective_ef")
-            .record(ef.max(beam).min(entries.len()) as f64);
+        ::metrics::histogram!("ktann.routing.search_effective_ef").record(effective_ef as f64);
         let graph = self.partition();
         if beam >= entries.len() {
             let (hits, stats) =
@@ -143,8 +145,11 @@ impl RoutingGraph {
             .working_bytes
             .checked_sub(self.body.bytes as usize)
             .ok_or_else(limit)?;
-        let scratch =
-            workspace.get_or_alloc(entries.len(), self.m, available.min(admit_ceiling))?;
+        let scratch = workspace.get_or_alloc(
+            entries.len(),
+            effective_ef.max(1),
+            available.min(admit_ceiling),
+        )?;
         let (hits, stats) = graph.search(query, beam, ef, self.working_bytes, scratch, check)?;
         Ok((self.map_candidates(hits, check)?, stats))
     }
@@ -157,21 +162,22 @@ impl RoutingGraph {
         beam: usize,
         ef: usize,
         check: &(dyn Fn() -> Result<()> + Sync),
-    ) -> Result<(Vec<(PartitionKey, f64)>, ktann_usearch::Stats)> {
+    ) -> Result<(Vec<(PartitionKey, f64)>, Stats)> {
         let mut workspace = QueryWorkspace::default();
         self.search_with_workspace(query, beam, ef, &mut workspace, check)
     }
 
-    /// Reusable private scratch for one foreground routing batch.
-    pub(crate) fn write_workspace(&self) -> Result<Workspace> {
+    /// Reusable private `ef`-sized scratch for one foreground routing batch.
+    pub(crate) fn write_workspace(&self, beam: usize) -> Result<Workspace> {
+        let n = self.children().len();
+        let ef = 64_usize.max(beam).min(n).max(1);
         Workspace::new(
-            self.children().len(),
-            self.m,
+            n,
+            ef,
             self.working_bytes
                 .checked_sub(self.body.bytes as usize)
                 .ok_or_else(limit)?,
         )
-        .map_err(native_error)
     }
 
     /// Write routing scores two to four neighbors using caller-owned scratch.
@@ -181,7 +187,7 @@ impl RoutingGraph {
         beam: usize,
         scratch: &mut Workspace,
         check: &(dyn Fn() -> Result<()> + Sync),
-    ) -> Result<(Vec<(PartitionKey, f64)>, ktann_usearch::Stats)> {
+    ) -> Result<(Vec<(PartitionKey, f64)>, Stats)> {
         #[cfg(feature = "benchmark")]
         ::metrics::histogram!("ktann.routing.write_effective_ef")
             .record(64.max(beam).min(self.children().len()) as f64);
@@ -256,7 +262,6 @@ impl GraphLoad {
         check()?;
         let routing = RoutingGraph {
             body: Arc::clone(&body),
-            m: parameters.m,
             working_bytes,
         };
         Ok((key, body, routing))
@@ -306,8 +311,7 @@ pub(crate) async fn read_graph<T: LogicalReader>(
         header,
     } = request;
     let header = *header;
-    if header.level() <= 1
-        || header.entry_count() == 0
+    if !requires_persisted_graph(header.level(), header.entry_count())
         || header.entry_count() > manifest.config().max_internal_partition_entries() + 2
     {
         return Err(corrupt());
@@ -336,7 +340,6 @@ pub(crate) async fn read_graph<T: LogicalReader>(
                 }
                 return Ok(GraphRead::Cached(RoutingGraph {
                     body,
-                    m: parameters.m,
                     working_bytes,
                 }));
             }

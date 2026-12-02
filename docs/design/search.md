@@ -225,7 +225,7 @@ provide complete continuation. Per [ADR 0019](../adr/0019-fail-closed-and-verify
 `RoutingMode::Exact` on graph-enabled indexes (both explicit Exact and automatic
 filtered Exact) routes directly over the partition's SoA Child Entries—reusing
 warm cached `InternalGraph` projections without reading `GraphDescriptor` or
-`GraphChunk` records or restoring native HNSW topology; persisted graph
+`GraphChunk` records or restoring flat-CSR HNSW topology; persisted graph
 integrity is audited by `Index::verify` and `PartitionLocalHnsw` queries.
 Indexes without graphs still reject `PartitionLocalHnsw` routing.
 
@@ -411,21 +411,24 @@ fail-closed; internal kind, exact count, epoch, configured capacity, and the
 descriptor's source binding must agree. Missing or mismatched graphs are
 Corruption; there is no exact fallback for `PartitionLocalHnsw` queries.
 Ordinary indexes and `RoutingMode::Exact` queries do not request graph records.
-Both graph-enabled and graphless indexes allow every legal searchable state and
-skip body loading for an exactly empty internal body (`header.entry_count == 0`)
+On Local Graph Indexes, internal partitions with fewer than `GRAPH_MIN_NODES`
+(64) Child Entries have no persisted graph and route via exact scan over SoA
+Child Entries under both `RoutingMode::Exact` and `PartitionLocalHnsw`. Both
+graph-enabled and graphless indexes allow every legal searchable state and skip
+body loading for an exactly empty internal body (`header.entry_count == 0`)
 after applying root split traversal.
 
 On a miss, the reader scans complete Child Entries and contiguous graph chunks
-from that same transaction, then restores the persisted native graph. It never
+from that same transaction, then restores the persisted flat-CSR graph. It never
 builds a graph or changes its seed, construction parameters, adjacency or query
-distances. A graph internal body owns its Child Entries, native graph, source
-binding, and numeric kernel together. An internal cache entry may contain ordinary
-SoA projections or the complete graph body. Both foreground exact write routing
-and `RoutingMode::Exact` query routing reuse SoA projections from either
-representation. When projections were populated first, the graph reader upgrades
-that same-epoch body after loading and validating the persisted graph. A late
-same-epoch projections-only fill cannot downgrade a complete graph body; a newer
-epoch may replace it normally.
+distances. A graph internal body owns its Child Entries, immutable flat-CSR
+graph, source binding, and numeric kernel together. An internal cache entry may
+contain ordinary SoA projections or the complete graph body. Both foreground
+exact write routing and `RoutingMode::Exact` query routing reuse SoA
+projections from either representation. When projections were populated first,
+the graph reader upgrades that same-epoch body after loading and validating the
+persisted graph. A late same-epoch projections-only fill cannot downgrade a
+complete graph body; a newer epoch may replace it normally.
 Cold reads retain unpublished entries and chunks until restoration succeeds,
 then publish one complete shared body. Older snapshots cannot replace newer cached
 epochs. Eviction does not invalidate handles still held by queries.
@@ -443,7 +446,7 @@ the byte ceiling fails explicitly with LimitExceeded.
 
 For graph bodies, before loading entries or
 chunks, the reader admits checked bounds for the complete body, kernel creation,
-chunk and assembly buffers, native validation/restoration, private query scratch,
+chunk and assembly buffers, CSR validation/restoration, private query scratch,
 and candidate output. The caller reserves other retained query state, including
 global candidate merging and frontier-admitted identities. Warm hits charge only
 resident body, query workspace, and output overhead without cold decode scratch.
@@ -454,10 +457,10 @@ Each parent handle is consumed before loading the next. Restore and query work
 run on the blocking pool (with tiny warm parents executed inline and cold
 restore + search fused into one blocking task), retain foreground admission
 through actual task exit, and honor cancellation/deadlines. Scratch is private
-to each query and reused across internal visits; native graphs are immutable and
-shared. Snapshot expiry propagates to complete-query retry; neither graph reads
-nor CPU restoration open a new transaction. Traversal passes its already-read
-snapshot Header into the reader, avoiding a duplicate Header read.
+to each query and reused across internal visits; flat-CSR graphs are immutable
+and shared. Snapshot expiry propagates to complete-query retry; neither graph
+reads nor CPU restoration open a new transaction. Traversal passes its
+already-read snapshot Header into the reader, avoiding a duplicate Header read.
 `PartitionLocalHnsw` internal bodies are consumed serially while leaf visits
 retain bounded metadata/body prefetch; `RoutingMode::Exact` consumes internal
 SoA projections directly (reusing warm `InternalGraph` bodies) without reading

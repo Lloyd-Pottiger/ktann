@@ -59,7 +59,7 @@
 //!                       u64 kv_count, u64 aux_count, bytes64 kv_lthash,
 //!                       bytes64 aux_lthash, bytes64 aux2_lthash]
 //! 12 GraphDescriptor    u8 encoding, u32 nodes, u64 epoch, u64 bytes,
-//!                       bytes32 binding, bytes32 sha256
+//!                       bytes16 binding, bytes16 checksum
 //! 13 GraphChunk         sized<u8>
 //! 14 DrainHeader        u32 count, u64 epoch
 //! ```
@@ -91,7 +91,10 @@ pub(crate) mod source;
 mod synopsis;
 mod unit;
 mod wire;
-pub use graph::{GRAPH_CHUNK_BYTES, GraphChunk, GraphDescriptor, MAX_GRAPH_VALUE_BYTES};
+pub use graph::{
+    GRAPH_CHUNK_BYTES, GRAPH_MIN_NODES, GraphChunk, GraphDescriptor, MAX_GRAPH_NODES,
+    MAX_GRAPH_VALUE_BYTES, graph_encoded_bound, requires_persisted_graph,
+};
 mod workspace;
 
 #[doc(inline)]
