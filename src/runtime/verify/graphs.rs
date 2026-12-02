@@ -8,9 +8,12 @@ use bytes::Bytes;
 use sha2::{Digest, Sha256};
 
 use super::Context;
-use crate::api::{ErrorKind, PartitionKey, Result, VerifyIssueKind};
+use crate::api::{Error, ErrorKind, PartitionKey, Result, VerifyIssueKind};
 use crate::runtime::{OperationContext, check_control, compute::controlled_compute};
-use crate::search::local_hnsw::{body::InternalGraphBody, persistence::GraphSource};
+use crate::search::local_hnsw::{
+    Centroids,
+    persistence::{GraphSource, validate_encoded},
+};
 use crate::search::numeric::MetricKernel;
 use crate::storage::backend::Backend;
 use crate::storage::keys::{LogicalKey, TreeKey};
@@ -154,9 +157,10 @@ impl GraphLedger {
         }
     }
 
-    /// Reuse the serving reader's complete native validation, including source
-    /// binding, digest, ordinal coverage, adjacency and reachability. Admission
-    /// uses only the audit's remaining memory, with retained input still charged.
+    /// Validate the persisted graph stream in pure Rust without allocating a
+    /// native USearch instance, checking source binding, digest, ordinal
+    /// coverage, native layout, adjacency, and reachability. Admission uses
+    /// only the audit's remaining memory, with retained input still charged.
     async fn close_body<B: Backend>(
         &mut self,
         cx: &mut Context<'_>,
@@ -201,9 +205,22 @@ impl GraphLedger {
                                 .clone()
                                 .expect("verification admission"),
                             move |options| {
-                                InternalGraphBody::restore(
-                                    body.children.into_boxed_slice(),
+                                let check = || check_control(options);
+                                let centroids = Centroids::new(
                                     MetricKernel::new(dimension, metric)?,
+                                    &body.children,
+                                    body.children.len(),
+                                    &check,
+                                )
+                                .map_err(|error| {
+                                    if error.kind() == ErrorKind::InvalidArgument {
+                                        Error::new(ErrorKind::Corruption)
+                                    } else {
+                                        error
+                                    }
+                                })?;
+                                validate_encoded(
+                                    centroids,
                                     GraphSource {
                                         index,
                                         tree: &tree_owned,
@@ -211,10 +228,10 @@ impl GraphLedger {
                                         header,
                                         parameters,
                                     },
-                                    descriptor,
+                                    &descriptor,
                                     body.chunks,
                                     working_bytes,
-                                    &|| check_control(options),
+                                    &check,
                                 )
                                 .map(|_| ())
                             },

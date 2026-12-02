@@ -1,19 +1,21 @@
 //! Complete snapshot-bound internal graph partitions, shared as one cached body.
 
-use super::persistence::{GraphSource, binding, restore_graph};
+use super::persistence::{GraphSource, binding, restore_graph_from_bytes};
 use super::*;
-use crate::storage::values::{GraphChunk, GraphDescriptor};
+use crate::search::cache::InternalBody;
+use crate::storage::values::{GraphDescriptor, PartitionHeader};
 
-/// One internal graph body: authoritative child projections, metric kernel,
-/// validated topology and source identity have a single owner.
+/// One internal graph body: authoritative SoA child projections, metric kernel,
+/// validated topology, and source identity have a single owner.
 /// No self-reference or native vector copy is needed. Each query owns its scratch.
 #[derive(Debug)]
 pub(crate) struct InternalGraphBody {
-    children: Box<[ChildEntry]>,
+    children: InternalBody,
     kernel: MetricKernel,
     graph: ktann_usearch::Graph,
     identity: [u8; 32],
     descriptor: GraphDescriptor,
+    level: u32,
     centroid_bytes: usize,
 }
 
@@ -25,14 +27,17 @@ impl InternalGraphBody {
         graph: ktann_usearch::Graph,
         identity: [u8; 32],
         descriptor: GraphDescriptor,
-        centroid_bytes: usize,
+        level: u32,
     ) -> Self {
+        let children = InternalBody::from_child_entries(&children, kernel.dimension());
+        let centroid_bytes = children.heap_bytes();
         Self {
-            children: children.into_boxed_slice(),
+            children,
             kernel,
             graph,
             identity,
             descriptor,
+            level,
             centroid_bytes,
         }
     }
@@ -42,18 +47,19 @@ impl InternalGraphBody {
         self.centroid_bytes + self.additional_bytes()
     }
 
-    /// Restores persisted topology without invoking construction or changing quality parameters.
-    pub(crate) fn restore(
-        children: Box<[ChildEntry]>,
+    /// Restores persisted topology directly from an assembled encoded buffer and
+    /// SoA child projections without copying centroids or chunks.
+    pub(crate) fn restore_from_bytes(
+        children: InternalBody,
         kernel: MetricKernel,
         source: GraphSource<'_>,
         descriptor: GraphDescriptor,
-        chunks: Vec<(u32, GraphChunk)>,
+        encoded: &[u8],
         working_bytes: usize,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Self> {
         let centroids =
-            Centroids::new(kernel, &children, children.len(), check).map_err(|error| {
+            Centroids::from_soa(kernel, &children, children.len(), check).map_err(|error| {
                 if error.kind() == ErrorKind::InvalidArgument {
                     corrupt()
                 } else {
@@ -61,20 +67,66 @@ impl InternalGraphBody {
                 }
             })?;
         let centroid_bytes = centroids.bytes;
-        let (graph, identity) =
-            restore_graph(centroids, source, &descriptor, chunks, working_bytes, check)?;
+        let (graph, identity) = restore_graph_from_bytes(
+            centroids,
+            source,
+            &descriptor,
+            encoded,
+            working_bytes,
+            check,
+        )?;
         Ok(Self {
             children,
             kernel,
             graph,
             identity,
             descriptor,
+            level: source.header.level(),
             centroid_bytes,
         })
     }
 
-    /// Authoritative projections used by both routing modes and edge validation.
-    pub(crate) fn children(&self) -> &[ChildEntry] {
+    /// Restores persisted topology from `ChildEntry` values and chunks in tests.
+    #[cfg(test)]
+    pub(crate) fn restore(
+        children: Box<[ChildEntry]>,
+        kernel: MetricKernel,
+        source: GraphSource<'_>,
+        descriptor: GraphDescriptor,
+        chunks: Vec<(u32, crate::storage::values::GraphChunk)>,
+        working_bytes: usize,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Self> {
+        let body = InternalBody::from_child_entries(&children, kernel.dimension());
+        let centroids = Centroids::from_soa(kernel, &body, body.len(), check).map_err(|error| {
+            if error.kind() == ErrorKind::InvalidArgument {
+                corrupt()
+            } else {
+                error
+            }
+        })?;
+        let centroid_bytes = centroids.bytes;
+        let (graph, identity) = persistence::restore_graph(
+            centroids,
+            source,
+            &descriptor,
+            chunks,
+            working_bytes,
+            check,
+        )?;
+        Ok(Self {
+            children: body,
+            kernel,
+            graph,
+            identity,
+            descriptor,
+            level: source.header.level(),
+            centroid_bytes,
+        })
+    }
+
+    /// Authoritative SoA child projections used by routing and edge validation.
+    pub(crate) const fn body(&self) -> &InternalBody {
         &self.children
     }
 
@@ -83,16 +135,33 @@ impl InternalGraphBody {
         &self.graph
     }
 
-    /// Validates the snapshot envelope even on a warm read. Identity includes index,
-    /// tree, parent, configuration, metric, canonical children and centroids.
+    /// Fast warm-hit header consistency check under ADR 0019 / ADR 0029:
+    /// `PartitionCache` already matched `(index, tree, partition, kind, epoch)`.
+    pub(crate) fn matches_header(&self, header: PartitionHeader) -> bool {
+        self.level == header.level()
+            && self.children.len() == header.entry_count() as usize
+            && self.descriptor.nodes == header.entry_count()
+            && self.descriptor.epoch == header.cache_epoch()
+    }
+
+    /// Validates the full snapshot descriptor binding for maintenance transitions
+    /// that already read `GraphDescriptor` for fencing.
     pub(crate) fn matches(&self, source: GraphSource<'_>, descriptor: &GraphDescriptor) -> bool {
-        self.descriptor == *descriptor
+        self.level == source.header.level()
+            && self.descriptor == *descriptor
             && descriptor.binding == binding(self.identity, source.index, source.header)
     }
 
-    /// Resident ownership in addition to the entries already charged by the reader.
+    /// Resident ownership in addition to the SoA entries already charged by the reader.
     pub(crate) fn additional_bytes(&self) -> usize {
-        size_of::<Self>() + 32 + self.graph.resident_bytes()
+        size_of::<Self>()
+            .saturating_sub(size_of::<InternalBody>())
+            .saturating_add(32)
+            .saturating_add(self.graph.resident_bytes())
+    }
+
+    fn centroids(&self) -> Centroids<'_> {
+        Centroids::from_validated_soa(self.kernel, &self.children, self.centroid_bytes)
     }
 
     /// Exact baseline over the same validated centroid allocation.
@@ -103,12 +172,7 @@ impl InternalGraphBody {
         working_bytes: usize,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Vec<Candidate>> {
-        Centroids {
-            kernel: self.kernel,
-            children: &self.children,
-            bytes: self.centroid_bytes,
-        }
-        .exact(query, beam, working_bytes, check)
+        self.centroids().exact(query, beam, working_bytes, check)
     }
 
     /// Exhaustive query scoring when `beam >= children.len()`, skipping workspace allocation.
@@ -120,11 +184,7 @@ impl InternalGraphBody {
         working_bytes: usize,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<(Vec<Candidate>, ktann_usearch::Stats)> {
-        let centroids = Centroids {
-            kernel: self.kernel,
-            children: &self.children,
-            bytes: self.centroid_bytes,
-        };
+        let centroids = self.centroids();
         centroids.validate_query(query, beam)?;
         if ef == 0 {
             return Err(Error::invalid_argument());
@@ -147,11 +207,7 @@ impl InternalGraphBody {
         ef: usize,
         working_bytes: usize,
     ) -> Result<usize> {
-        let centroids = Centroids {
-            kernel: self.kernel,
-            children: &self.children,
-            bytes: self.centroid_bytes,
-        };
+        let centroids = self.centroids();
         centroids.validate_query(query, beam)?;
         if ef == 0 {
             return Err(Error::invalid_argument());
@@ -178,11 +234,7 @@ impl InternalGraphBody {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<(Vec<Candidate>, ktann_usearch::Stats)> {
         search_graph(
-            Centroids {
-                kernel: self.kernel,
-                children: &self.children,
-                bytes: self.centroid_bytes,
-            },
+            self.centroids(),
             &self.graph,
             query,
             beam,
@@ -205,11 +257,7 @@ impl InternalGraphBody {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<(Vec<Candidate>, ktann_usearch::Stats)> {
         super::search_graph_scoring(
-            Centroids {
-                kernel: self.kernel,
-                children: &self.children,
-                bytes: self.centroid_bytes,
-            },
+            self.centroids(),
             &self.graph,
             query,
             beam,

@@ -363,6 +363,12 @@ impl ValueCodec<'static> {
     }
 }
 
+/// Decoded filter fields and slab-indexed RaBitQ7 metadata for one Leaf Entry.
+pub(crate) type DecodedLeafParts = (
+    Box<[crate::api::Value]>,
+    crate::search::rabitq::DecodedRaBitQ7<std::ops::Range<usize>>,
+);
+
 impl<'a> ValueCodec<'a> {
     /// Creates a codec bound to a supported Index Manifest.
     #[must_use]
@@ -553,6 +559,76 @@ impl<'a> ValueCodec<'a> {
         data::decode_vector_into(&mut decoder, manifest.config().dimension(), vector_out)?;
         data::validate_fields(&mut decoder, manifest.config().fields())?;
         decoder.finish()
+    }
+
+    /// Decodes a canonical `ChildEntry` into caller-provided `centroid_out`,
+    /// validating its frame, embedded child Partition Key against
+    /// `expected_child`, canonical centroid components, canonical dispersion,
+    /// and exact byte exhaustion without allocating a `ChildEntry` or `Arc<[f32]>`.
+    pub(crate) fn decode_child_entry_into(
+        self,
+        expected_child: crate::api::PartitionKey,
+        bytes: Bytes,
+        centroid_out: &mut [f32],
+    ) -> Result<f64> {
+        let manifest = self.require_manifest()?;
+        let mut decoder = Decoder::framed(ValueKind::ChildEntry, bytes)?;
+        let child = decoder.partition_key()?;
+        if child != expected_child {
+            return Err(corrupt());
+        }
+        data::decode_vector_into(&mut decoder, manifest.config().dimension(), centroid_out)?;
+        let bits = decoder.u64()?;
+        if bits == (-0.0_f64).to_bits() {
+            return Err(corrupt());
+        }
+        let dispersion = f64::from_bits(bits);
+        if !dispersion.is_finite() || !(0.0..=1.0).contains(&dispersion) {
+            return Err(corrupt());
+        }
+        decoder.finish()?;
+        Ok(if dispersion == 0.0 { 0.0 } else { dispersion })
+    }
+
+    /// Decodes a canonical `LeafEntry` directly into `codes_out`, validating
+    /// its frame, embedded Record ID against `expected_id`, typed filter
+    /// fields, canonical RaBitQ7 bytes, and exact byte exhaustion without
+    /// allocating an intermediate `LeafEntry` or detaching per-entry `Bytes`.
+    pub(crate) fn decode_leaf_entry_into(
+        self,
+        expected_id: &[u8],
+        bytes: Bytes,
+        codes_out: &mut Vec<i8>,
+    ) -> Result<DecodedLeafParts> {
+        let manifest = self.require_manifest()?;
+        let total_len = bytes.len();
+        let mut decoder = Decoder::framed(ValueKind::LeafEntry, bytes)?;
+        let id_len = usize::from(decoder.u16()?);
+        if id_len == 0 || id_len > super::keys::MAX_RECORD_ID_BYTES {
+            return Err(corrupt());
+        }
+        let record_id = decoder.take(id_len)?;
+        if record_id != expected_id {
+            return Err(corrupt());
+        }
+        let fields = data::decode_fields(&mut decoder, manifest.config().fields())?;
+        let dimension = manifest.config().dimension();
+        let expected_len =
+            crate::search::rabitq::RaBitQ7::encoded_len(dimension).map_err(|_| corrupt())?;
+        let rabitq_len = usize::try_from(decoder.u32()?).map_err(|_| corrupt())?;
+        if rabitq_len != expected_len {
+            return Err(corrupt());
+        }
+        if decoder.position().checked_add(rabitq_len) != Some(total_len) {
+            return Err(corrupt());
+        }
+        let packed = decoder.take(rabitq_len)?;
+        crate::search::rabitq::RaBitQ7::validate(packed, dimension)?;
+        let code = crate::search::rabitq::DecodedRaBitQ7::append_validated_leaf_bytes(
+            packed, dimension, codes_out,
+        );
+        decoder.finish()?;
+        Ok((fields, code))
     }
 
     fn require_manifest(self) -> Result<&'a IndexManifest> {

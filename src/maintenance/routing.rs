@@ -67,22 +67,22 @@
 //!   vectors are InvalidArgument.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
 use crate::search::beam_width;
-use crate::search::cache::{BodyEntries, CacheKey, CachedBody, PartitionCache, PartitionKind};
+use crate::search::cache::{PartitionCache, visit_internal_bodies};
 use crate::search::numeric::{VectorKernel, compare_finite};
-use crate::storage::backend::{ReadOps, ScanLimits, WriteTxn};
+#[cfg(any(test, feature = "test-support"))]
+use crate::storage::ReadLogicalTxn;
+#[cfg(any(test, feature = "test-support"))]
+use crate::storage::backend::ReadOps;
+use crate::storage::backend::{ScanLimits, WriteTxn};
 use crate::storage::keys::{LogicalKey, MAX_TREE_KEY_BYTES, TreeKey};
 use crate::storage::values::{
-    ChildEntry, IndexManifest, PartitionCentroid, PartitionHeader, PartitionState,
-    PartitionTransition, PersistentValue, TreeManifest, expect_centroid, expect_header,
+    IndexManifest, PartitionCentroid, PartitionHeader, PartitionState, PartitionTransition,
+    PersistentValue, TreeManifest, expect_centroid, expect_header,
 };
-use crate::storage::{
-    LogicalRange, LogicalReader, LogicalScanCursor, ReadLogicalTxn, WriteLogicalTxn, topology,
-    tree_manifest,
-};
+use crate::storage::{LogicalReader, WriteLogicalTxn, topology, tree_manifest};
 
 /// The number of Child Entry candidates scanned per page during descent.
 const CHILD_SCAN_PAGE: usize = 64;
@@ -164,6 +164,7 @@ impl Route {
 /// `Merging` partition fails with `ContentionExhausted` when no `Ready`
 /// same-level target exists — the single-vector shape has no retry layer,
 /// unlike the grouped write path.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn route_leaf<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     tree_key: &TreeKey,
@@ -193,6 +194,7 @@ pub async fn route_leaf<T: ReadOps>(
 ///
 /// `started_at_unix_millis` seeds the persisted state-start time when this
 /// route creates the tree; it is unused when the tree already exists.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn route_leaf_for_write<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_key: &TreeKey,
@@ -208,6 +210,7 @@ pub async fn route_leaf_for_write<T: WriteTxn>(
 /// and chooses the nearest terminal leaf among those paths. The vector is
 /// still assigned to one leaf, and the same observed Header and incoming-edge
 /// validation as [`route_leaf_for_write`] applies.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn route_leaf_for_write_with_beam<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_key: &TreeKey,
@@ -418,6 +421,7 @@ fn check_root_state(
 /// streaming argmin that never materializes a Child Entry.
 /// Adapts one exact low-level route to the shared grouped descent. Runtime
 /// writes supply cache and control directly to that same engine.
+#[cfg(any(test, feature = "test-support"))]
 async fn descend_one<R: LogicalReader>(
     reader: &mut R,
     manifest: &IndexManifest,
@@ -815,11 +819,10 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
                 // Charge borrowed query vectors and wave bookkeeping in addition
                 // to the one graph body/scratch admitted by read_graph.
                 let limit = || Error::new(ErrorKind::LimitExceeded);
+                let dimension = manifest.config().dimension();
                 let query_bytes = routings
                     .len()
-                    .checked_mul(
-                        manifest.config().dimension() * 4 + write_beam_size as usize * 128 + 256,
-                    )
+                    .checked_mul(dimension * 4 + write_beam_size as usize * 128 + 256)
                     .ok_or_else(limit)?;
                 let query_bytes = query_bytes
                     .checked_add(
@@ -844,13 +847,14 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
                     if header.entry_count() == 0 {
                         // Empty split-family bodies still require the original
                         // exact count check; a stray entry is corruption.
-                        scan_bodies(
+                        visit_internal_bodies(
                             reader,
                             manifest,
                             tree_key,
                             &[(*body, *header)],
                             None,
-                            &mut |_, _| Err(Error::new(ErrorKind::Corruption)),
+                            child_scan_limits(dimension)?,
+                            &mut |_, _, _| Err(Error::new(ErrorKind::Corruption)),
                         )
                         .await?;
                         continue;
@@ -876,49 +880,81 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
                         &check,
                     )
                     .await?;
-                    let graph = match input {
-                        GraphRead::Cached(graph) => graph,
-                        GraphRead::Load(load) => {
-                            tokio::task::block_in_place(|| load.restore(cache, &check))?
-                        }
-                    };
-                    for entry in graph.children() {
+                    // Pack query vectors for this body's members once so restore
+                    // and batched HNSW search execute in one admitted blocking
+                    // task off the Tokio executor.
+                    let members = &body_members[index];
+                    let mut packed_queries = Vec::new();
+                    packed_queries
+                        .try_reserve_exact(members.len().checked_mul(dimension).ok_or_else(limit)?)
+                        .map_err(|_| limit())?;
+                    let mut member_specs = Vec::new();
+                    member_specs
+                        .try_reserve_exact(members.len())
+                        .map_err(|_| limit())?;
+                    for &(member, repetitions) in members {
+                        packed_queries.extend_from_slice(routings[member]);
+                        member_specs.push((member, repetitions, nearest[member].beam));
+                    }
+                    let (installed, graph, search_hits) = control
+                        .compute(move |check| {
+                            let (installed, graph) = match input {
+                                GraphRead::Cached(graph) => (None, graph),
+                                GraphRead::Load(load) => {
+                                    let (key, cached_body, graph) =
+                                        load.restore_uninstalled(check)?;
+                                    (Some((key, cached_body)), graph)
+                                }
+                            };
+                            let mut scratch = graph.write_workspace()?;
+                            let mut all_hits = Vec::new();
+                            all_hits
+                                .try_reserve_exact(member_specs.len())
+                                .map_err(|_| limit())?;
+                            for (slot, &(member, repetitions, beam)) in
+                                member_specs.iter().enumerate()
+                            {
+                                let start = slot * dimension;
+                                let query = &packed_queries[start..start + dimension];
+                                let (hits, _stats) =
+                                    graph.write_search(query, beam, &mut scratch, check)?;
+                                all_hits.push((member, repetitions, hits));
+                            }
+                            Ok((installed, graph, all_hits))
+                        })
+                        .await?;
+                    if let Some((key, cached_body)) = installed {
+                        check()?;
+                        cache.install(key, cached_body);
+                    }
+                    for &child in graph.children().keys() {
                         check()?;
                         if incoming_owners
-                            .insert(entry.child(), *body)
+                            .insert(child, *body)
                             .is_some_and(|owner| owner != *body)
                         {
                             return Err(Error::new(ErrorKind::Corruption));
                         }
                     }
-                    tokio::task::block_in_place(|| -> Result<()> {
-                        let mut scratch = graph.write_workspace()?;
-                        for &(member, repetitions) in &body_members[index] {
-                            let (hits, _stats) = graph.write_search(
-                                routings[member],
-                                nearest[member].beam,
-                                &mut scratch,
-                                &check,
-                            )?;
-                            for (child, distance) in hits {
-                                for _ in 0..repetitions {
-                                    nearest[member].consider(distance, child, *body);
-                                }
+                    for (member, repetitions, hits) in search_hits {
+                        for (child, distance) in hits {
+                            for _ in 0..repetitions {
+                                nearest[member].consider(distance, child, *body);
                             }
                         }
-                        Ok(())
-                    })?;
+                    }
                 }
             }
             let scan = exact_bodies.as_deref().unwrap_or(&bodies);
             if !scan.is_empty() {
-                scan_bodies(
+                visit_internal_bodies(
                     reader,
                     manifest,
                     tree_key,
                     scan,
                     cache,
-                    &mut |index, entry| {
+                    child_scan_limits(manifest.config().dimension())?,
+                    &mut |index, child, centroid| {
                         // Cache hits can score the whole small body without an
                         // await; retain operation control in the hybrid arm.
                         if let Some(control) = control {
@@ -929,7 +965,7 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
                             .map_or(index, |indices| indices[index]);
                         let (body, _) = bodies[index];
                         if incoming_owners
-                            .insert(entry.child(), body)
+                            .insert(child, body)
                             .is_some_and(|owner| owner != body)
                         {
                             return Err(Error::new(ErrorKind::Corruption));
@@ -942,21 +978,18 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
                         for group in groups {
                             let vectors =
                                 std::array::from_fn::<_, 4, _>(|lane| routings[group[lane].0]);
-                            let distances =
-                                kernel.placement_distances_validated(vectors, entry.centroid());
+                            let distances = kernel.placement_distances_validated(vectors, centroid);
                             for (&(member, repetitions), distance) in group.iter().zip(distances) {
                                 for _ in 0..repetitions {
-                                    nearest[member].consider(distance, entry.child(), body);
+                                    nearest[member].consider(distance, child, body);
                                 }
                             }
                         }
                         for &(member, repetitions) in remainder {
-                            let [distance] = kernel.placement_distances_validated(
-                                [routings[member]],
-                                entry.centroid(),
-                            );
+                            let [distance] =
+                                kernel.placement_distances_validated([routings[member]], centroid);
                             for _ in 0..repetitions {
-                                nearest[member].consider(distance, entry.child(), body);
+                                nearest[member].consider(distance, child, body);
                             }
                         }
                         Ok(())
@@ -1360,142 +1393,6 @@ async fn split_family_bodies<R: LogicalReader>(
         bodies.push((target, header));
     }
     Ok(bodies)
-}
-
-/// Scans every listed body's complete Child Entry set in batched lockstep
-/// rounds, visiting each entry by reference with its body's index in `bodies`.
-///
-/// One round reads the current page of every unfinished body in a single
-/// `batch_scan`, so a group of bodies costs the largest body's page count in
-/// backend round trips instead of the sum of every body's pages. The Header
-/// count is exact in every committed state, so each body's scan must see
-/// precisely that many Child Entries; any mismatch is Corruption. An empty
-/// result is legal only for a not-yet-filled split target or a fully drained
-/// source.
-async fn scan_bodies<R: LogicalReader>(
-    reader: &mut R,
-    manifest: &IndexManifest,
-    tree_key: &TreeKey,
-    bodies: &[(PartitionKey, PartitionHeader)],
-    cache: Option<&PartitionCache>,
-    visit: &mut impl FnMut(usize, &ChildEntry) -> Result<()>,
-) -> Result<()> {
-    /// One body's in-progress scan: its exact range, continuation, and the
-    /// number of Child Entries seen so far.
-    struct BodyScan {
-        range: LogicalRange,
-        cursor: Option<LogicalScanCursor>,
-        seen: usize,
-        done: bool,
-        entries: Option<Vec<ChildEntry>>,
-    }
-
-    let limits = child_scan_limits(manifest.config().dimension())?;
-    let cache = cache.filter(|cache| cache.capacity_bytes() > 0);
-    // Bound all in-flight fill buffers together, including a wave of misses.
-    let mut fill_bytes = cache.map_or(0, PartitionCache::capacity_bytes);
-    let mut scans = bodies
-        .iter()
-        .enumerate()
-        .map(|(index, (partition, header))| {
-            let cached = cache.and_then(|cache| {
-                let key = CacheKey::new(
-                    manifest.logical_index_id(),
-                    tree_key.clone(),
-                    *partition,
-                    PartitionKind::Internal,
-                );
-                cache.lookup(&key, header.cache_epoch())
-            });
-            if let Some(body) = &cached {
-                let entries = match body.entries() {
-                    BodyEntries::Internal(entries) => entries.as_ref(),
-                    BodyEntries::InternalGraph(graph) => graph.children(),
-                    BodyEntries::Leaf { .. } => return Err(Error::new(ErrorKind::Corruption)),
-                };
-                for entry in entries {
-                    visit(index, entry)?;
-                }
-            }
-            let body_bytes =
-                CachedBody::internal_bytes(header.entry_count(), manifest.config().dimension());
-            let entries = if cached.is_none() && body_bytes <= fill_bytes {
-                fill_bytes -= body_bytes;
-                Some(Vec::with_capacity(header.entry_count() as usize))
-            } else {
-                None
-            };
-            Ok(BodyScan {
-                range: LogicalRange::child_entries(manifest, tree_key, *partition)?,
-                cursor: None,
-                seen: if cached.is_some() {
-                    header.entry_count() as usize
-                } else {
-                    0
-                },
-                done: cached.is_some(),
-                entries,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    loop {
-        let mut legs = Vec::new();
-        for scan in &scans {
-            if !scan.done {
-                legs.push((&scan.range, scan.cursor.as_ref()));
-            }
-        }
-        if legs.is_empty() {
-            break;
-        }
-        let mut pages = reader.batch_scan(&legs, limits).await?.into_iter();
-        for (index, scan) in scans.iter_mut().enumerate() {
-            if scan.done {
-                continue;
-            }
-            let Some(page) = pages.next() else {
-                // The typed batch scan returns exactly one page per leg.
-                return Err(Error::new(ErrorKind::Backend));
-            };
-            scan.cursor = page.next_cursor().cloned();
-            for item in page.into_items() {
-                let PersistentValue::ChildEntry(entry) = item.into_value() else {
-                    return Err(Error::new(ErrorKind::Corruption));
-                };
-                if scan.seen >= bodies[index].1.entry_count() as usize {
-                    return Err(Error::new(ErrorKind::Corruption));
-                }
-                visit(index, &entry)?;
-                if let Some(entries) = &mut scan.entries {
-                    entries.push(entry);
-                }
-                scan.seen += 1;
-            }
-            scan.done = scan.cursor.is_none();
-        }
-    }
-    for (scan, (_, header)) in scans.iter().zip(bodies) {
-        if scan.seen != header.entry_count() as usize {
-            return Err(Error::new(ErrorKind::Corruption));
-        }
-    }
-    if let Some(cache) = cache {
-        for (scan, (partition, header)) in scans.into_iter().zip(bodies) {
-            if let Some(entries) = scan.entries {
-                let key = CacheKey::new(
-                    manifest.logical_index_id(),
-                    tree_key.clone(),
-                    *partition,
-                    PartitionKind::Internal,
-                );
-                cache.install(
-                    key,
-                    Arc::new(CachedBody::internal(header.cache_epoch(), entries)),
-                );
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Whether `(distance, child)` displaces the current best under the canonical

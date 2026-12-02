@@ -79,12 +79,7 @@ fn source(tree: &TreeKey, n: usize) -> GraphSource<'_> {
 
 fn records(graph: &TestGraph<'_>) -> GraphRecords {
     graph
-        .persist(
-            index(),
-            header(graph.centroids.children.len()),
-            MEMORY,
-            &|| Ok(()),
-        )
+        .persist(index(), header(graph.centroids.len()), MEMORY, &|| Ok(()))
         .unwrap()
 }
 
@@ -901,4 +896,111 @@ fn inner_product_updates_handle_in_ball_insert_norm_growth_rebuild_and_max_norm_
     ]);
     let extreme_graph = build(&extreme_kernel, &extreme_rows, params);
     validated_encoding(&extreme_graph, params.m);
+}
+
+#[test]
+fn pure_rust_validate_encoded_checks_integrity_without_native_restore_budget() {
+    let kernel = VectorKernel::new(4, Metric::L2, [0; 32]).unwrap();
+    let rows = children(fixture(256, 4, 33));
+    let graph = build(&kernel, &rows, parameters());
+    let encoded = records(&graph);
+    let tree = tree();
+    let src = source(&tree, rows.len());
+    let length = usize::try_from(encoded.descriptor.bytes).unwrap();
+
+    // Exact pure-Rust validation budget excludes native `build_bound`.
+    let validate_exact = graph.centroids.bytes
+        + length
+        + 1024
+        + ktann_usearch::validate_bound(rows.len(), parameters().m, length).unwrap();
+    let restore_exact = graph.centroids.bytes
+        + length
+        + 1024
+        + ktann_usearch::decode_bound(rows.len(), parameters().m, length).unwrap();
+    assert!(validate_exact < restore_exact);
+
+    // Pure-Rust validation succeeds where native restore hits LimitExceeded.
+    let id = super::super::persistence::validate_encoded(
+        graph.centroids,
+        src,
+        &encoded.descriptor,
+        encoded.chunks(),
+        validate_exact,
+        &|| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(id, graph.identity);
+    assert_eq!(
+        TestGraph::restore(
+            graph.centroids,
+            src,
+            &encoded.descriptor,
+            encoded.chunks(),
+            validate_exact,
+            &|| Ok(()),
+        )
+        .unwrap_err()
+        .kind(),
+        ErrorKind::LimitExceeded
+    );
+    assert_eq!(
+        super::super::persistence::validate_encoded(
+            graph.centroids,
+            src,
+            &encoded.descriptor,
+            encoded.chunks(),
+            validate_exact - 1,
+            &|| Ok(()),
+        )
+        .unwrap_err()
+        .kind(),
+        ErrorKind::LimitExceeded
+    );
+
+    // Corruption and cancellation fail closed identically to restore_graph.
+    let mut bad_desc = encoded.descriptor.clone();
+    bad_desc.binding[0] ^= 1;
+    assert_eq!(
+        super::super::persistence::validate_encoded(
+            graph.centroids,
+            src,
+            &bad_desc,
+            encoded.chunks(),
+            MEMORY,
+            &|| Ok(()),
+        )
+        .unwrap_err()
+        .kind(),
+        ErrorKind::Corruption
+    );
+    let mut bad_chunks: Vec<_> = encoded.chunks().collect();
+    let mut bytes = bad_chunks[0].1.bytes().to_vec();
+    bytes[0] ^= 1;
+    bad_chunks[0].1 = GraphChunk::new(bytes.into()).unwrap();
+    assert_eq!(
+        super::super::persistence::validate_encoded(
+            graph.centroids,
+            src,
+            &encoded.descriptor,
+            bad_chunks,
+            MEMORY,
+            &|| Ok(()),
+        )
+        .unwrap_err()
+        .kind(),
+        ErrorKind::Corruption
+    );
+    assert_eq!(
+        super::super::persistence::validate_encoded(
+            graph.centroids,
+            src,
+            &encoded.descriptor,
+            encoded.chunks(),
+            MEMORY,
+            &|| Err(Error::new(ErrorKind::Cancelled)),
+        )
+        .unwrap_err()
+        .kind(),
+        ErrorKind::Cancelled
+    );
 }

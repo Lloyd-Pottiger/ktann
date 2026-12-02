@@ -8,7 +8,10 @@ use std::fmt;
 mod persistence;
 #[cfg(test)]
 mod updates_tests;
-pub use persistence::{NATIVE_ENCODING, NATIVE_HEADER_BYTES, decode_bound, encoded_bound};
+pub use persistence::{
+    NATIVE_ENCODING, NATIVE_HEADER_BYTES, decode_bound, encoded_bound, validate_bound,
+    validate_encoded,
+};
 
 #[allow(unsafe_code)] // CXX checks signatures; raw pointers stay inside its generated bridge.
 #[cxx::bridge(namespace = "ktann_usearch")]

@@ -535,8 +535,12 @@ async fn warm_public_routing_reuses_bodies_without_changing_logical_work() {
         assert_eq!(cold.usage, warm.usage);
         assert!(cold_reads.scan + cold_reads.batch_scan > warm_reads.scan + warm_reads.batch_scan);
         assert_eq!(
-            cold_reads.get, warm_reads.get,
-            "cache warmth never skips Header/descriptor authority"
+            cold_reads.batch_get, warm_reads.batch_get,
+            "cache warmth never skips snapshot Header or record authority"
+        );
+        assert!(
+            warm_reads.get > 0 && warm_reads.get < cold_reads.get,
+            "ADR 0019 warm graph hits keep Header/Manifest authority while skipping GraphDescriptor KV reads"
         );
         eprintln!(
             "{mode:?}: cold={cold_reads:?}, warm={warm_reads:?}, logical={:?}",

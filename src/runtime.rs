@@ -394,18 +394,35 @@ impl<B: Backend> Drop for RuntimeHandle<B> {
     }
 }
 
-/// Control and per-operation memory envelope for adaptive write graph routing.
-/// Synchronous block_in_place work stays inside its admitted foreground task;
-/// it cannot outlive that task's admission or borrow transaction state elsewhere.
+/// Control, foreground admission, and per-operation memory envelope for
+/// adaptive write graph routing.
+///
+/// Off-executor compute tasks retain the owning foreground admission handle
+/// until the blocking task finishes and observe cancellation on drop.
 #[derive(Clone)]
 pub(crate) struct WriteRoutingControl {
     options: OperationOptions,
+    keep_alive: Option<Arc<dyn std::any::Any + Send + Sync>>,
     pub(crate) working_bytes: usize,
 }
 
 impl WriteRoutingControl {
     pub(crate) fn checkpoint(&self) -> Result<()> {
         check_control(&self.options)
+    }
+
+    /// Runs bounded synchronous graph work off the Tokio executor while
+    /// retaining foreground admission and cancelling if the caller drops.
+    pub(crate) async fn compute<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&(dyn Fn() -> Result<()> + Sync)) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.checkpoint()?;
+        compute::controlled_compute(self.options.clone(), self.keep_alive.clone(), |options| {
+            let check = || check_control(options);
+            work(&check)
+        })
+        .await
     }
 }
 
@@ -446,6 +463,10 @@ impl<B: Backend> OperationContext<B> {
     pub(crate) fn write_routing_control(&self) -> WriteRoutingControl {
         WriteRoutingControl {
             options: self.options.clone(),
+            keep_alive: self
+                .cpu_admission
+                .clone()
+                .map(|admission| admission as Arc<dyn std::any::Any + Send + Sync>),
             working_bytes: self.routing_working_bytes,
         }
     }

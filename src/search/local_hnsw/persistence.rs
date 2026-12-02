@@ -64,16 +64,16 @@ pub(super) fn identity(
         Metric::InnerProduct => 2,
     }]);
     hash.update((centroids.kernel.dimension() as u64).to_be_bytes());
-    hash.update((centroids.children.len() as u64).to_be_bytes());
+    hash.update((centroids.len() as u64).to_be_bytes());
     // Topology depends only on geometric coordinates. Query dispersion is carried
     // by the authoritative body and its cache epoch, not by geometric edge construction.
     // Batch canonical coordinates without retaining a second centroid body.
     let mut coordinates = [0_u8; 1024];
-    for child in centroids.children {
+    for idx in 0..centroids.len() {
         check()?;
-        hash.update(child.child().get().to_be_bytes());
-        for chunk in child
-            .centroid()
+        hash.update(centroids.child_key(idx).get().to_be_bytes());
+        for chunk in centroids
+            .centroid(idx)
             .chunks(coordinates.len() / size_of::<f32>())
         {
             for (value, encoded) in chunk.iter().zip(coordinates.as_chunks_mut::<4>().0) {
@@ -213,12 +213,11 @@ fn prepare_update_budget(
 ) -> Result<(usize, usize)> {
     if next_header.level() != source.header.level()
         || source.header.cache_epoch() >= next_header.cache_epoch()
-        || !header_matches(next_header, next.children.len())
+        || !header_matches(next_header, next.len())
     {
         return Err(Error::invalid_argument());
     }
     let mapping_bytes = next
-        .children
         .len()
         .checked_mul(4)
         .and_then(|bytes| bytes.checked_add(128))
@@ -245,18 +244,17 @@ fn apply_graph_update(
 ) -> Result<PreparedGraphRecords> {
     // Maintenance removes old child edges without changing surviving centroids.
     // Keep this common path inside the private graph preparation boundary.
-    if next.children.len() < old.children.len() {
+    if next.len() < old.len() {
         let mut survivors = Vec::new();
         survivors
-            .try_reserve_exact(next.children.len())
+            .try_reserve_exact(next.len())
             .map_err(|_| limit())?;
-        for child in next.children {
+        for idx in 0..next.len() {
             check()?;
             let slot = old
-                .children
-                .binary_search_by_key(&child.child(), ChildEntry::child)
+                .binary_search_child(next.child_key(idx))
                 .map_err(|_| Error::invalid_argument())?;
-            if old.children[slot].centroid() != child.centroid() {
+            if old.centroid(slot) != next.centroid(idx) {
                 return Err(Error::invalid_argument());
             }
             survivors.push(slot as u32);
@@ -295,27 +293,20 @@ fn apply_graph_update(
         );
     }
     let mut mapping = Vec::new();
-    mapping
-        .try_reserve_exact(next.children.len())
-        .map_err(|_| limit())?;
-    for child in old.children {
+    mapping.try_reserve_exact(next.len()).map_err(|_| limit())?;
+    for idx in 0..old.len() {
         check()?;
         let target = next
-            .children
-            .binary_search_by_key(&child.child(), ChildEntry::child)
+            .binary_search_child(old.child_key(idx))
             .map_err(|_| Error::invalid_argument())?;
-        if child.centroid() != next.children[target].centroid() {
+        if old.centroid(idx) != next.centroid(target) {
             return Err(Error::invalid_argument());
         }
         mapping.push(target as u32);
     }
-    for (target, child) in next.children.iter().enumerate() {
+    for target in 0..next.len() {
         check()?;
-        if old
-            .children
-            .binary_search_by_key(&child.child(), ChildEntry::child)
-            .is_err()
-        {
+        if old.binary_search_child(next.child_key(target)).is_err() {
             mapping.push(target as u32);
         }
     }
@@ -324,23 +315,21 @@ fn apply_graph_update(
     // rebuild this single parent partition cleanly at the new M_p.
     if next.kernel.metric() == Metric::InnerProduct {
         let mut old_max_norm = 0.0_f64;
-        for (idx, child) in old.children.iter().enumerate() {
+        for idx in 0..old.len() {
             if idx % 64 == 0 {
                 check()?;
             }
-            let norm = next.kernel.norm_validated(child.centroid());
+            let norm = next.kernel.norm_validated(old.centroid(idx));
             if norm > old_max_norm {
                 old_max_norm = norm;
             }
         }
         let mut max_norm_grew = false;
-        for (idx, &target) in mapping[old.children.len()..].iter().enumerate() {
+        for (idx, &target) in mapping[old.len()..].iter().enumerate() {
             if idx % 64 == 0 {
                 check()?;
             }
-            let norm = next
-                .kernel
-                .norm_validated(next.children[target as usize].centroid());
+            let norm = next.kernel.norm_validated(next.centroid(target as usize));
             if norm > old_max_norm {
                 max_norm_grew = true;
                 break;
@@ -446,7 +435,7 @@ pub(super) fn persist_graph(
     working_bytes: usize,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<GraphRecords> {
-    if !header_matches(header, centroids.children.len()) {
+    if !header_matches(header, centroids.len()) {
         return Err(Error::invalid_argument());
     }
     let available = working_bytes
@@ -461,7 +450,7 @@ pub(super) fn persist_graph(
         hash.update(chunk);
     }
     let descriptor = GraphDescriptor {
-        nodes: centroids.children.len() as u32,
+        nodes: centroids.len() as u32,
         epoch: header.cache_epoch(),
         bytes: body.len() as u64,
         binding: binding(identity, index, header),
@@ -498,13 +487,40 @@ fn admit_restore_budget(
     source: GraphSource<'_>,
     descriptor: &GraphDescriptor,
     working_bytes: usize,
+    charge_input_copy: bool,
 ) -> Result<(usize, usize)> {
-    let length = validate_descriptor_envelope(source, centroids.children.len(), descriptor)?;
+    let length = validate_descriptor_envelope(source, centroids.len(), descriptor)?;
+    let extra = if charge_input_copy {
+        length.checked_add(1024).ok_or_else(limit)?
+    } else {
+        1024
+    };
     let available = working_bytes
         .checked_sub(centroids.bytes)
-        .and_then(|v| v.checked_sub(length + 1024))
+        .and_then(|v| v.checked_sub(extra))
         .ok_or_else(limit)?;
-    if ktann_usearch::decode_bound(centroids.children.len(), source.parameters.m, length)
+    if ktann_usearch::decode_bound(centroids.len(), source.parameters.m, length)
+        .map_err(native_error)?
+        > available
+    {
+        return Err(limit());
+    }
+    Ok((length, available))
+}
+
+fn admit_validate_budget(
+    centroids: Centroids<'_>,
+    source: GraphSource<'_>,
+    descriptor: &GraphDescriptor,
+    working_bytes: usize,
+) -> Result<(usize, usize)> {
+    let length = validate_descriptor_envelope(source, centroids.len(), descriptor)?;
+    let extra = length.checked_add(1024).ok_or_else(limit)?;
+    let available = working_bytes
+        .checked_sub(centroids.bytes)
+        .and_then(|v| v.checked_sub(extra))
+        .ok_or_else(limit)?;
+    if ktann_usearch::validate_bound(centroids.len(), source.parameters.m, length)
         .map_err(native_error)?
         > available
     {
@@ -527,36 +543,36 @@ pub(crate) fn admit_cached_source(
     if !body.matches(source, descriptor) {
         return Err(corrupt());
     }
-    Ok(admit_restore_budget(centroids, source, descriptor, working_bytes)?.1)
+    Ok(admit_restore_budget(centroids, source, descriptor, working_bytes, true)?.1)
 }
 
-/// Loads a complete ordered chunk stream. The caller must use the same
-/// snapshot for Header, Child Entries, descriptor, and chunks, and scan the
-/// entire chunk range so extra keys cannot be hidden by a point-read list.
-///
-/// Budget charges both retained chunk input and the assembled buffer, child
-/// projections, validation scratch, and native restore allocations. Encoding
-/// corruption is never repaired or routed through an exact fallback.
-pub(crate) fn restore_graph(
+/// Validates snapshot metadata, descriptor binding, and pure-Rust validation
+/// admission for an already-validated cached internal graph body when no native
+/// clone or restore is needed (e.g. graph removal or full rebuild).
+pub(crate) fn admit_cached_validation(
     centroids: Centroids<'_>,
     source: GraphSource<'_>,
     descriptor: &GraphDescriptor,
-    chunks: impl IntoIterator<Item = (u32, GraphChunk)>,
+    body: &super::body::InternalGraphBody,
     working_bytes: usize,
     check: &dyn Fn() -> Result<()>,
-) -> Result<(ktann_usearch::Graph, [u8; 32])> {
+) -> Result<()> {
     check()?;
-    let (length, available) = admit_restore_budget(centroids, source, descriptor, working_bytes)?;
-    let identity = identity(
-        centroids,
-        source.parameters,
-        source.tree,
-        source.parent,
-        check,
-    )?;
-    if descriptor.binding != binding(identity, source.index, source.header) {
+    if !body.matches(source, descriptor) {
         return Err(corrupt());
     }
+    let _ = admit_validate_budget(centroids, source, descriptor, working_bytes)?;
+    Ok(())
+}
+
+/// Assembles ordered graph chunks, verifying ordinals, chunk lengths, exact
+/// total length, and SHA-256 digest against `descriptor`.
+fn assemble_verified_chunks(
+    descriptor: &GraphDescriptor,
+    length: usize,
+    chunks: impl IntoIterator<Item = (u32, GraphChunk)>,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Vec<u8>> {
     let mut body = Vec::new();
     body.try_reserve_exact(length).map_err(|_| limit())?;
     let mut hash = Sha256::new();
@@ -575,10 +591,128 @@ pub(crate) fn restore_graph(
     if body.len() != length || <[u8; 32]>::from(hash.finalize()) != descriptor.sha256 {
         return Err(corrupt());
     }
+    Ok(body)
+}
+
+/// Validates persisted graph bytes completely in pure Rust without allocating a
+/// native USearch graph instance.
+///
+/// Enforces the exact same source identity, snapshot binding, chunk ordinal and
+/// length coverage, SHA-256 digest, native layout, adjacency invariants, and
+/// reachability checks as [`restore_graph`], under the smaller pure-Rust
+/// validation memory bound.
+pub(crate) fn validate_encoded(
+    centroids: Centroids<'_>,
+    source: GraphSource<'_>,
+    descriptor: &GraphDescriptor,
+    chunks: impl IntoIterator<Item = (u32, GraphChunk)>,
+    working_bytes: usize,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<[u8; 32]> {
+    check()?;
+    let (length, available) = admit_validate_budget(centroids, source, descriptor, working_bytes)?;
+    let identity = identity(
+        centroids,
+        source.parameters,
+        source.tree,
+        source.parent,
+        check,
+    )?;
+    if descriptor.binding != binding(identity, source.index, source.header) {
+        return Err(corrupt());
+    }
+    let body = assemble_verified_chunks(descriptor, length, chunks, check)?;
+    controlled(check, |proceed| {
+        ktann_usearch::validate_encoded(
+            &body,
+            centroids.len(),
+            source.parameters.m,
+            available,
+            proceed,
+        )
+    })?;
+    Ok(identity)
+}
+
+/// Restores a complete graph directly from an already-assembled encoded buffer
+/// without duplicating chunk storage or double-counting `encoded.len()`.
+pub(crate) fn restore_graph_from_bytes(
+    centroids: Centroids<'_>,
+    source: GraphSource<'_>,
+    descriptor: &GraphDescriptor,
+    encoded: &[u8],
+    working_bytes: usize,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<(ktann_usearch::Graph, [u8; 32])> {
+    check()?;
+    let (length, available) =
+        admit_restore_budget(centroids, source, descriptor, working_bytes, false)?;
+    if encoded.len() != length {
+        return Err(corrupt());
+    }
+    let identity = identity(
+        centroids,
+        source.parameters,
+        source.tree,
+        source.parent,
+        check,
+    )?;
+    if descriptor.binding != binding(identity, source.index, source.header) {
+        return Err(corrupt());
+    }
+    let mut hash = Sha256::new();
+    for chunk in encoded.chunks(GRAPH_CHUNK_BYTES) {
+        check()?;
+        hash.update(chunk);
+    }
+    if <[u8; 32]>::from(hash.finalize()) != descriptor.sha256 {
+        return Err(corrupt());
+    }
+    let graph = controlled(check, |proceed| {
+        ktann_usearch::Graph::decode(
+            encoded,
+            centroids.len(),
+            source.parameters.m,
+            available,
+            proceed,
+        )
+    })?;
+    Ok((graph, identity))
+}
+
+/// Loads a complete ordered chunk stream. The caller must use the same
+/// snapshot for Header, Child Entries, descriptor, and chunks, and scan the
+/// entire chunk range so extra keys cannot be hidden by a point-read list.
+///
+/// Budget charges both retained chunk input and the assembled buffer, child
+/// projections, validation scratch, and native restore allocations. Encoding
+/// corruption is never repaired or routed through an exact fallback.
+pub(crate) fn restore_graph(
+    centroids: Centroids<'_>,
+    source: GraphSource<'_>,
+    descriptor: &GraphDescriptor,
+    chunks: impl IntoIterator<Item = (u32, GraphChunk)>,
+    working_bytes: usize,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<(ktann_usearch::Graph, [u8; 32])> {
+    check()?;
+    let (length, available) =
+        admit_restore_budget(centroids, source, descriptor, working_bytes, true)?;
+    let identity = identity(
+        centroids,
+        source.parameters,
+        source.tree,
+        source.parent,
+        check,
+    )?;
+    if descriptor.binding != binding(identity, source.index, source.header) {
+        return Err(corrupt());
+    }
+    let body = assemble_verified_chunks(descriptor, length, chunks, check)?;
     let graph = controlled(check, |proceed| {
         ktann_usearch::Graph::decode(
             &body,
-            centroids.children.len(),
+            centroids.len(),
             source.parameters.m,
             available,
             proceed,

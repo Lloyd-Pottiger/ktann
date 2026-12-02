@@ -255,6 +255,13 @@ impl LogicalRange {
             .map_err(|_| Error::invalid_argument())?;
         Ok(Self::bind(manifest, raw))
     }
+
+    /// Returns the inclusive start prefix of this logical range for in-place
+    /// raw-key validation on prefix-scoped body scans.
+    #[must_use]
+    pub(crate) fn prefix(&self) -> &[u8] {
+        self.raw.start()
+    }
 }
 
 impl fmt::Debug for LogicalRange {
@@ -628,6 +635,79 @@ fn decode_scan_page(
     Ok(LogicalScanPage { items, next_cursor })
 }
 
+/// One validated raw key/value scan page and optional continuation cursor.
+pub(crate) type RawScanPage = (Vec<(Bytes, Bytes)>, Option<LogicalScanCursor>);
+
+/// Validates one raw page against its effective range and logical range
+/// without decoding `LogicalKey` or `PersistentValue` wrappers.
+fn validate_raw_scan_page(
+    range: &LogicalRange,
+    raw_range: &KeyRange,
+    raw_page: ScanPage,
+) -> Result<RawScanPage> {
+    let mut items = Vec::with_capacity(raw_page.items().len());
+    let mut previous: Option<&Bytes> = None;
+    for item in raw_page.items() {
+        if item.key().as_ref() < raw_range.start()
+            || item.key().as_ref() >= raw_range.end()
+            || previous.is_some_and(|prev| prev >= item.key())
+        {
+            return Err(Error::new(ErrorKind::Backend));
+        }
+        previous = Some(item.key());
+        items.push((item.key().clone(), item.value().clone()));
+    }
+    let next_cursor = match raw_page.next_start() {
+        Some(next_start)
+            if previous.is_some_and(|last| next_start > last)
+                && next_start.as_ref() < range.raw.end() =>
+        {
+            Some(LogicalScanCursor {
+                range: range.clone(),
+                next_start: next_start.clone(),
+            })
+        }
+        Some(_) => return Err(Error::new(ErrorKind::Backend)),
+        None => None,
+    };
+    Ok((items, next_cursor))
+}
+
+async fn scan_raw_validated_logical<T: ReadOps>(
+    raw: &mut T,
+    binding: &LogicalBinding<'_>,
+    range: &LogicalRange,
+    cursor: Option<&LogicalScanCursor>,
+    limits: ScanLimits,
+) -> Result<RawScanPage> {
+    let raw_range = scan_raw_range(binding, range, cursor)?;
+    let raw_page = raw.scan(&raw_range, limits).await?;
+    validate_raw_scan_page(range, &raw_range, raw_page)
+}
+
+async fn batch_scan_raw_validated_logical<T: ReadOps>(
+    raw: &mut T,
+    binding: &LogicalBinding<'_>,
+    legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
+    limits: ScanLimits,
+) -> Result<Vec<RawScanPage>> {
+    let mut raw_ranges = Vec::with_capacity(legs.len());
+    for (range, cursor) in legs {
+        raw_ranges.push(scan_raw_range(binding, range, *cursor)?);
+    }
+    let raw_pages = raw.batch_scan(&raw_ranges, limits).await?;
+    if raw_pages.len() != legs.len() {
+        return Err(Error::new(ErrorKind::Backend));
+    }
+    legs.iter()
+        .zip(&raw_ranges)
+        .zip(raw_pages)
+        .map(|((&(range, _), raw_range), raw_page)| {
+            validate_raw_scan_page(range, raw_range, raw_page)
+        })
+        .collect()
+}
+
 async fn scan_logical<T: ReadOps>(
     raw: &mut T,
     binding: &LogicalBinding<'_>,
@@ -936,45 +1016,6 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
         scan_logical(&mut self.raw, &self.binding, range, cursor, limits).await
     }
 
-    /// Scans one bounded raw page from `range`, enforcing `decode_scan_page`'s exact
-    /// range-bound, strict-monotonicity, and advancing-cursor checks while returning raw
-    /// `(key, value)` pairs for parallel off-thread codec + `LtHash` verification.
-    pub(crate) async fn scan_raw_validated(
-        &mut self,
-        range: &LogicalRange,
-        cursor: Option<&LogicalScanCursor>,
-        limits: ScanLimits,
-    ) -> Result<(Vec<(Bytes, Bytes)>, Option<LogicalScanCursor>)> {
-        let raw_range = scan_raw_range(&self.binding, range, cursor)?;
-        let raw_page = self.raw.scan(&raw_range, limits).await?;
-        let mut items = Vec::with_capacity(raw_page.items().len());
-        let mut previous: Option<&Bytes> = None;
-        for item in raw_page.items() {
-            if item.key().as_ref() < raw_range.start()
-                || item.key().as_ref() >= raw_range.end()
-                || previous.is_some_and(|prev| prev >= item.key())
-            {
-                return Err(Error::new(ErrorKind::Backend));
-            }
-            previous = Some(item.key());
-            items.push((item.key().clone(), item.value().clone()));
-        }
-        let next_cursor = match raw_page.next_start() {
-            Some(next_start)
-                if previous.is_some_and(|last| next_start > last)
-                    && next_start.as_ref() < range.raw.end() =>
-            {
-                Some(LogicalScanCursor {
-                    range: range.clone(),
-                    next_start: next_start.clone(),
-                })
-            }
-            Some(_) => return Err(Error::new(ErrorKind::Backend)),
-            None => None,
-        };
-        Ok((items, next_cursor))
-    }
-
     /// Scans one bounded typed page from each leg, preserving input order.
     ///
     /// Every `(range, cursor)` leg is read exactly like [`Self::scan`]: the
@@ -987,6 +1028,29 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
         limits: ScanLimits,
     ) -> Result<Vec<LogicalScanPage>> {
         batch_scan_logical(&mut self.raw, &self.binding, legs, limits).await
+    }
+
+    /// Scans one bounded raw page from `range`, enforcing range-bound,
+    /// strict-monotonicity, and advancing-cursor checks without allocating
+    /// `LogicalKey` or `PersistentValue` wrappers.
+    pub(crate) async fn scan_raw_validated(
+        &mut self,
+        range: &LogicalRange,
+        cursor: Option<&LogicalScanCursor>,
+        limits: ScanLimits,
+    ) -> Result<RawScanPage> {
+        scan_raw_validated_logical(&mut self.raw, &self.binding, range, cursor, limits).await
+    }
+
+    /// Scans one bounded raw page from each `(range, cursor)` leg in input order,
+    /// enforcing range-bound, strict-monotonicity, and advancing-cursor checks
+    /// without allocating `LogicalKey` or `PersistentValue` wrappers.
+    pub(crate) async fn batch_scan_raw_validated(
+        &mut self,
+        legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
+        limits: ScanLimits,
+    ) -> Result<Vec<RawScanPage>> {
+        batch_scan_raw_validated_logical(&mut self.raw, &self.binding, legs, limits).await
     }
 }
 
@@ -1542,6 +1606,29 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         batch_scan_logical(&mut self.raw, &self.binding, legs, limits).await
     }
 
+    /// Scans one bounded raw page from `range`, enforcing range-bound,
+    /// strict-monotonicity, and advancing-cursor checks without allocating
+    /// `LogicalKey` or `PersistentValue` wrappers.
+    pub(crate) async fn scan_raw_validated(
+        &mut self,
+        range: &LogicalRange,
+        cursor: Option<&LogicalScanCursor>,
+        limits: ScanLimits,
+    ) -> Result<RawScanPage> {
+        scan_raw_validated_logical(&mut self.raw, &self.binding, range, cursor, limits).await
+    }
+
+    /// Scans one bounded raw page from each `(range, cursor)` leg in input order,
+    /// enforcing range-bound, strict-monotonicity, and advancing-cursor checks
+    /// without allocating `LogicalKey` or `PersistentValue` wrappers.
+    pub(crate) async fn batch_scan_raw_validated(
+        &mut self,
+        legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
+        limits: ScanLimits,
+    ) -> Result<Vec<RawScanPage>> {
+        batch_scan_raw_validated_logical(&mut self.raw, &self.binding, legs, limits).await
+    }
+
     /// Applies one typed put and charges its exact encoded size.
     pub async fn put(&mut self, key: LogicalKey, value: PersistentValue) -> Result<()> {
         let mut mutations = self.mutations();
@@ -1779,6 +1866,22 @@ pub(crate) trait LogicalReader {
         legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
         limits: ScanLimits,
     ) -> impl Future<Output = Result<Vec<LogicalScanPage>>> + Send;
+
+    /// Scans one bounded raw page without allocating decoded key/value wrappers.
+    fn scan_raw_validated(
+        &mut self,
+        range: &LogicalRange,
+        cursor: Option<&LogicalScanCursor>,
+        limits: ScanLimits,
+    ) -> impl Future<Output = Result<RawScanPage>> + Send;
+
+    /// Scans one bounded raw page from each `(range, cursor)` leg in input order
+    /// without allocating decoded key/value wrappers.
+    fn batch_scan_raw_validated(
+        &mut self,
+        legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
+        limits: ScanLimits,
+    ) -> impl Future<Output = Result<Vec<RawScanPage>>> + Send;
 }
 
 impl<T: ReadOps> LogicalReader for ReadLogicalTxn<'_, T> {
@@ -1812,6 +1915,23 @@ impl<T: ReadOps> LogicalReader for ReadLogicalTxn<'_, T> {
     ) -> impl Future<Output = Result<Vec<LogicalScanPage>>> + Send {
         ReadLogicalTxn::batch_scan(self, legs, limits)
     }
+
+    fn scan_raw_validated(
+        &mut self,
+        range: &LogicalRange,
+        cursor: Option<&LogicalScanCursor>,
+        limits: ScanLimits,
+    ) -> impl Future<Output = Result<RawScanPage>> + Send {
+        ReadLogicalTxn::scan_raw_validated(self, range, cursor, limits)
+    }
+
+    fn batch_scan_raw_validated(
+        &mut self,
+        legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
+        limits: ScanLimits,
+    ) -> impl Future<Output = Result<Vec<RawScanPage>>> + Send {
+        ReadLogicalTxn::batch_scan_raw_validated(self, legs, limits)
+    }
 }
 
 impl<T: WriteTxn> LogicalReader for WriteLogicalTxn<'_, T> {
@@ -1844,6 +1964,23 @@ impl<T: WriteTxn> LogicalReader for WriteLogicalTxn<'_, T> {
         limits: ScanLimits,
     ) -> impl Future<Output = Result<Vec<LogicalScanPage>>> + Send {
         WriteLogicalTxn::batch_scan(self, legs, limits)
+    }
+
+    fn scan_raw_validated(
+        &mut self,
+        range: &LogicalRange,
+        cursor: Option<&LogicalScanCursor>,
+        limits: ScanLimits,
+    ) -> impl Future<Output = Result<RawScanPage>> + Send {
+        WriteLogicalTxn::scan_raw_validated(self, range, cursor, limits)
+    }
+
+    fn batch_scan_raw_validated(
+        &mut self,
+        legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
+        limits: ScanLimits,
+    ) -> impl Future<Output = Result<Vec<RawScanPage>>> + Send {
+        WriteLogicalTxn::batch_scan_raw_validated(self, legs, limits)
     }
 }
 

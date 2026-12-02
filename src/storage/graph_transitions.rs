@@ -15,12 +15,12 @@ use super::values::{
 };
 use super::{LogicalRange, MutationBuilder, ReadLogicalTxn, WriteLogicalTxn};
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
-use crate::search::cache::{BodyEntries, CacheKey, CachedBody, PartitionCache, PartitionKind};
+use crate::search::cache::{BodyEntries, CacheKeyRef, CachedBody, PartitionCache, PartitionKind};
 use crate::search::local_hnsw::{
     Centroids,
     persistence::{
-        GraphRecords, GraphSource, admit_cached_source, build_records, restore_graph,
-        update_cached_records, update_records, validate_descriptor_envelope,
+        GraphRecords, GraphSource, admit_cached_validation, build_records, update_cached_records,
+        update_records, validate_descriptor_envelope, validate_encoded,
     },
 };
 use crate::search::numeric::MetricKernel;
@@ -46,24 +46,23 @@ enum SourceBody {
         children: Vec<ChildEntry>,
         chunks: Vec<(u32, GraphChunk)>,
     },
-    Cached(Arc<CachedBody>),
+    Cached {
+        body: Arc<CachedBody>,
+        children: Vec<ChildEntry>,
+    },
 }
 
 impl SourceBody {
     fn children(&self) -> &[ChildEntry] {
         match self {
-            Self::Loaded { children, .. } => children,
-            Self::Cached(body) => match body.entries() {
-                BodyEntries::InternalGraph(graph) => graph.children(),
-                _ => unreachable!("validated internal graph cache entry"),
-            },
+            Self::Loaded { children, .. } | Self::Cached { children, .. } => children,
         }
     }
 
     fn chunk_count(&self, descriptor: Option<&GraphDescriptor>) -> usize {
         match self {
             Self::Loaded { chunks, .. } => chunks.len(),
-            Self::Cached(_) => descriptor.map_or(0, GraphDescriptor::chunks) as usize,
+            Self::Cached { .. } => descriptor.map_or(0, GraphDescriptor::chunks) as usize,
         }
     }
 }
@@ -76,9 +75,9 @@ impl fmt::Debug for SourceBody {
                 .field("children", &children.len())
                 .field("chunks", &chunks.len())
                 .finish(),
-            Self::Cached(body) => formatter
+            Self::Cached { body, children } => formatter
                 .debug_struct("Cached")
-                .field("children", &self.children().len())
+                .field("children", &children.len())
                 .field("heap_bytes", &body.heap_bytes())
                 .finish(),
         }
@@ -239,33 +238,33 @@ impl GraphTransitionSource {
                 parameters,
             };
             validate_descriptor_envelope(source, count as usize, descriptor_val)?;
-            let key = CacheKey::new(index, tree.clone(), partition, PartitionKind::Internal);
-            if let Some(cached) = cache.lookup(&key, header_val.cache_epoch()) {
+            let key = CacheKeyRef::new(index, tree, partition, PartitionKind::Internal);
+            if let Some(cached) = cache.lookup_ref(key, header_val.cache_epoch()) {
                 match cached.entries() {
                     BodyEntries::InternalGraph(graph) => {
-                        if graph.children().len() != count as usize
+                        if graph.body().len() != count as usize
                             || !graph.matches(source, descriptor_val)
                         {
                             return Err(corrupt());
                         }
+                        let children = graph.body().to_child_entries();
                         return Ok(Self {
                             manifest,
                             tree: tree.clone(),
                             partition,
                             header,
                             descriptor,
-                            body: SourceBody::Cached(cached),
+                            body: SourceBody::Cached {
+                                body: cached,
+                                children,
+                            },
                         });
                     }
-                    BodyEntries::Internal(cached_children) => {
-                        if cached_children.len() != count as usize {
+                    BodyEntries::Internal(cached_body) => {
+                        if cached_body.len() != count as usize {
                             return Err(corrupt());
                         }
-                        let mut children = Vec::new();
-                        children
-                            .try_reserve_exact(cached_children.len())
-                            .map_err(|_| limit())?;
-                        children.extend_from_slice(cached_children);
+                        let children = cached_body.to_child_entries();
                         let chunks = scan_graph_chunks(
                             txn,
                             &manifest,
@@ -434,14 +433,14 @@ impl GraphTransitionSource {
         } = self;
         let (loaded_children, loaded_chunks, cached_body) = match body {
             SourceBody::Loaded { children, chunks } => (children, chunks, None),
-            SourceBody::Cached(cached) => (Vec::new(), Vec::new(), Some(cached)),
+            SourceBody::Cached { body, children } => (children, Vec::new(), Some(body)),
         };
         let cached_graph = match cached_body.as_ref().map(|body| body.entries()) {
             Some(BodyEntries::InternalGraph(graph)) => Some(graph),
             Some(_) => unreachable!("validated internal graph cache entry"),
             None => None,
         };
-        let old_children = cached_graph.map_or(loaded_children.as_slice(), |g| g.children());
+        let old_children = loaded_children.as_slice();
         let config = manifest.config();
         let capacity = config.max_internal_partition_entries() as usize + 2;
         let kernel = MetricKernel::new(config.dimension(), config.metric())?;
@@ -522,17 +521,24 @@ impl GraphTransitionSource {
                 let verify_budget = available.checked_sub(target_bytes).ok_or_else(limit)?;
                 match cached_graph {
                     Some(graph) => {
-                        admit_cached_source(old, source, descriptor, graph, verify_budget, check)?;
+                        admit_cached_validation(
+                            old,
+                            source,
+                            descriptor,
+                            graph,
+                            verify_budget,
+                            check,
+                        )?;
                     }
                     None => {
-                        drop(restore_graph(
+                        let _ = validate_encoded(
                             old,
                             source,
                             descriptor,
                             loaded_chunks,
                             verify_budget,
                             check,
-                        )?);
+                        )?;
                     }
                 }
                 if target_count > 0 && !unchanged {
@@ -566,16 +572,17 @@ impl GraphTransitionSource {
             None
         };
         let publication = if let Some(prepared) = prepared {
+            let next_header = next_header.ok_or_else(corrupt)?;
             let body = crate::search::local_hnsw::body::InternalGraphBody::prepared(
                 next,
                 kernel,
                 prepared.graph,
                 prepared.identity,
                 prepared.records.descriptor.clone(),
-                target_bytes,
+                next_header.level(),
             );
             GraphPublication::Replace {
-                header: next_header.ok_or_else(corrupt)?,
+                header: next_header,
                 records: prepared.records,
                 body,
             }
@@ -953,7 +960,7 @@ mod tests {
         let BodyEntries::InternalGraph(graph) = body.entries() else {
             panic!("expected prepared native topology")
         };
-        assert_eq!(graph.children(), restored.children());
+        assert_eq!(graph.body(), restored.body());
         for query in [[2.0, 1.0], [7.0, 3.0]] {
             let mut a = ktann_usearch::Workspace::new(4, 4, MEMORY).unwrap();
             let mut b = ktann_usearch::Workspace::new(4, 4, MEMORY).unwrap();
@@ -1308,7 +1315,7 @@ mod tests {
         // Projections-only `Internal` cache hit skips ChildEntry scan and scans only GraphChunks.
         let projections_cache = PartitionCache::new(MEMORY as u64);
         projections_cache.install(
-            CacheKey::new(
+            crate::search::cache::CacheKey::new(
                 index,
                 base.tree.clone(),
                 base.partition,

@@ -217,18 +217,50 @@ async fn mixed_depth_graph_prefetch_preserves_routing_and_budgets() {
 #[tokio::test]
 async fn mixed_depth_graph_prefetch_rejects_missing_descriptor() {
     for mode in GRAPH_ROUTING_MODES {
-        for warm in [false, true] {
-            let mut fixture = MixedDepthGraph::new();
-            let execution = fixture.execution(mode, warm).await;
-            // Remove authority after warming: cache hits must still read the descriptor.
-            let descriptor = keys::graph_descriptor_key(id(1), fixture.trees[1].tree_key(), pk(2));
-            fixture.items.retain(|(key, _)| *key != descriptor);
-            let error = fixture
-                .search(&execution, &fixture.trees, mode, 10)
-                .await
-                .unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::Corruption);
+        // Cold miss must reject a missing GraphDescriptor with Corruption.
+        let mut cold_fixture = MixedDepthGraph::new();
+        let cold_execution = cold_fixture.execution(mode, false).await;
+        let descriptor = keys::graph_descriptor_key(id(1), cold_fixture.trees[1].tree_key(), pk(2));
+        cold_fixture.items.retain(|(key, _)| *key != descriptor);
+        let error = cold_fixture
+            .search(&cold_execution, &cold_fixture.trees, mode, 10)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Corruption);
+
+        // Per ADR 0019, a warm InternalGraph hit validated by the snapshot
+        // Header's cache_epoch skips the GraphDescriptor KV read. Advancing the
+        // Header epoch forces a cache miss that rejects the missing descriptor.
+        let mut warm_fixture = MixedDepthGraph::new();
+        let warm_execution = warm_fixture.execution(mode, true).await;
+        let descriptor = keys::graph_descriptor_key(id(1), warm_fixture.trees[1].tree_key(), pk(2));
+        warm_fixture.items.retain(|(key, _)| *key != descriptor);
+        let outcome = warm_fixture
+            .search(&warm_execution, &warm_fixture.trees, mode, 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            candidate_ids(&outcome),
+            vec![b"a".as_slice(), b"b".as_slice()]
+        );
+
+        let header_key = keys::header_key(id(1), warm_fixture.trees[1].tree_key(), pk(2));
+        let codec = ValueCodec::for_index(&warm_fixture.manifest);
+        let bumped = codec
+            .encode(&PersistentValue::PartitionHeader(
+                PartitionHeader::new(2, 1, 1, PartitionState::Ready).unwrap(),
+            ))
+            .unwrap();
+        for (key, value) in &mut warm_fixture.items {
+            if *key == header_key {
+                *value = bumped.clone();
+            }
         }
+        let error = warm_fixture
+            .search(&warm_execution, &warm_fixture.trees, mode, 10)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Corruption);
     }
 }
 

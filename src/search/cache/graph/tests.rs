@@ -6,7 +6,7 @@ use crate::search::local_hnsw::{Centroids, persistence::build_records, tests::Te
 use crate::storage::keys;
 use crate::storage::test_support::{MockReadTxn, pk};
 use crate::storage::values::expect_header;
-use crate::storage::values::{IndexLifecycle, PartitionState, ValueCodec};
+use crate::storage::values::{GraphChunk, IndexLifecycle, PartitionState, ValueCodec};
 
 const W: usize = 16 * 1024 * 1024;
 
@@ -15,12 +15,12 @@ async fn graph_reference_validation_checks_unselected_edges_and_control() {
     let fixture = Fixture::with_size(Metric::L2, 1, 1, 128, 4);
     let graph = fixture.load(&PartitionCache::new(W as u64)).await;
     let hits = graph.search(&[0.3, 0.1, 0.2], 7, 12, &|| Ok(())).unwrap().0;
-    let excluded = graph
+    let excluded = *graph
         .children()
+        .keys()
         .iter()
-        .find(|child| !hits.iter().any(|(key, _)| *key == child.child()))
-        .unwrap()
-        .child();
+        .find(|child| !hits.iter().any(|(key, _)| *key == **child))
+        .unwrap();
     let mut references = PartitionReferences::from([(3, excluded)]);
     assert_eq!(
         graph
@@ -466,8 +466,8 @@ async fn restored_queries_match_native_search_for_all_metrics() {
         assert!(matches!(warm, GraphRead::Cached(_)));
         let raw = txn.into_raw();
         assert_eq!(
-            raw.gets, 1,
-            "warm graph reads validate the descriptor using the caller's snapshot Header"
+            raw.gets, 0,
+            "ADR 0019 #2d warm graph hit skips GraphDescriptor KV read on matching snapshot Header epoch"
         );
         assert_eq!(raw.scans, 0);
         let warm = warm.restore(&cache, &|| Ok(())).unwrap();
@@ -478,39 +478,51 @@ async fn restored_queries_match_native_search_for_all_metrics() {
 }
 
 #[tokio::test]
-async fn admission_is_identical_on_cold_warm_disabled_and_evicted_paths() {
+async fn admission_charges_distinct_cold_and_warm_memory_models() {
     let fixture = Fixture::new(Metric::L2, 1, 1);
-    let cache = PartitionCache::new(W as u64);
-    let mut low = 1;
+    let cold_cache = PartitionCache::new(0);
+    let mut cold_low = 1;
     let mut high = W;
-    while low < high {
-        let middle = (low + high) / 2;
-        match fixture.read(&cache, middle, 0).await {
+    while cold_low < high {
+        let middle = (cold_low + high) / 2;
+        match fixture.read(&cold_cache, middle, 0).await {
             Ok(_) => high = middle,
             Err(error) => {
                 assert_eq!(error.kind(), ErrorKind::LimitExceeded);
-                low = middle + 1;
+                cold_low = middle + 1;
             }
         }
     }
     for capacity in [0, 1, W as u64] {
         let cache = PartitionCache::new(capacity);
         let held = fixture
-            .read(&cache, low, 0)
+            .read(&cache, cold_low, 0)
             .await
             .unwrap()
             .restore(&cache, &|| Ok(()))
             .unwrap();
         assert_eq!(cache.len(), usize::from(capacity == W as u64));
-        assert_eq!(
-            fixture.read(&cache, low - 1, 0).await.err().unwrap().kind(),
-            ErrorKind::LimitExceeded
-        );
-        assert_eq!(
-            fixture.read(&cache, low, 1).await.err().unwrap().kind(),
-            ErrorKind::LimitExceeded
-        );
-        fixture.read(&cache, low + 100, 100).await.unwrap();
+        if capacity != W as u64 {
+            assert_eq!(
+                fixture
+                    .read(&cache, cold_low - 1, 0)
+                    .await
+                    .err()
+                    .unwrap()
+                    .kind(),
+                ErrorKind::LimitExceeded
+            );
+            assert_eq!(
+                fixture
+                    .read(&cache, cold_low, 1)
+                    .await
+                    .err()
+                    .unwrap()
+                    .kind(),
+                ErrorKind::LimitExceeded
+            );
+            fixture.read(&cache, cold_low + 100, 100).await.unwrap();
+        }
         assert!(
             !held
                 .search(&[0.3, 0.1, 0.2], 32, 32, &|| Ok(()))
@@ -519,7 +531,63 @@ async fn admission_is_identical_on_cold_warm_disabled_and_evicted_paths() {
                 .is_empty()
         );
     }
-    let held = fixture.load(&cache).await;
+
+    // Warm hits must charge only resident body + query workspace/overhead,
+    // strictly below the cold decode/restore bound.
+    let warm_cache = PartitionCache::new(W as u64);
+    let held = fixture.load(&warm_cache).await;
+    let mut warm_low = 1;
+    let mut warm_high = cold_low;
+    while warm_low < warm_high {
+        let middle = (warm_low + warm_high) / 2;
+        match fixture.read(&warm_cache, middle, 0).await {
+            Ok(_) => warm_high = middle,
+            Err(error) => {
+                assert_eq!(error.kind(), ErrorKind::LimitExceeded);
+                warm_low = middle + 1;
+            }
+        }
+    }
+    assert!(
+        warm_low < cold_low,
+        "warm admission ({warm_low}) must be strictly smaller than cold restore admission ({cold_low})"
+    );
+    let warm_read = fixture.read(&warm_cache, warm_low, 0).await.unwrap();
+    assert!(matches!(warm_read, GraphRead::Cached(_)));
+    let warm_graph = warm_read.restore(&warm_cache, &|| Ok(())).unwrap();
+    assert!(
+        !warm_graph
+            .search(&[0.3, 0.1, 0.2], 32, 32, &|| Ok(()))
+            .unwrap()
+            .0
+            .is_empty()
+    );
+    assert_eq!(
+        fixture
+            .read(&warm_cache, warm_low - 1, 0)
+            .await
+            .err()
+            .unwrap()
+            .kind(),
+        ErrorKind::LimitExceeded
+    );
+    assert_eq!(
+        fixture
+            .read(&warm_cache, warm_low, 1)
+            .await
+            .err()
+            .unwrap()
+            .kind(),
+        ErrorKind::LimitExceeded
+    );
+    assert!(matches!(
+        fixture
+            .read(&warm_cache, warm_low + 100, 100)
+            .await
+            .unwrap(),
+        GraphRead::Cached(_)
+    ));
+
     let bytes = held.body.bytes;
     let exact_capacity = PartitionCache::new(bytes);
     fixture.load(&exact_capacity).await;
@@ -628,10 +696,59 @@ async fn corrupt_or_cancelled_inputs_never_publish_partial_bodies() {
 }
 
 #[tokio::test]
-async fn warm_validation_rejects_changed_binding() {
+async fn warm_hit_skips_descriptor_while_header_mismatch_and_cold_binding_fail_closed() {
     let mut fixture = Fixture::new(Metric::L2, 1, 1);
     let cache = PartitionCache::new(W as u64);
-    fixture.load(&cache).await;
+    let loaded = fixture.load(&cache).await;
+
+    // Warm hit validates against snapshot Header without issuing a GraphDescriptor read.
+    let mut warm_txn = fixture.txn();
+    let warm = read_graph(
+        &mut warm_txn,
+        &cache,
+        &fixture.manifest,
+        BodyRequest {
+            tree_key: &fixture.tree,
+            partition: pk(1),
+            header: &fixture.header,
+        },
+        W,
+        0,
+        &|| Ok(()),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(warm, GraphRead::Cached(_)));
+    let raw = warm_txn.into_raw();
+    assert_eq!(raw.gets, 0);
+    assert_eq!(raw.scans, 0);
+
+    // Same-epoch snapshot Header disagreement on count or level still fails closed.
+    for bad_header in [
+        PartitionHeader::new(2, 31, 1, PartitionState::Ready).unwrap(),
+        PartitionHeader::new(3, 32, 1, PartitionState::Ready).unwrap(),
+    ] {
+        let mut txn = fixture.txn();
+        let error = read_graph(
+            &mut txn,
+            &cache,
+            &fixture.manifest,
+            BodyRequest {
+                tree_key: &fixture.tree,
+                partition: pk(1),
+                header: &bad_header,
+            },
+            W,
+            0,
+            &|| Ok(()),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(error.kind(), ErrorKind::Corruption);
+    }
+
+    // Tampered GraphDescriptor binding fails closed on cold loads and projections upgrades.
     let descriptor_key = keys::graph_descriptor_key(fixture.index(), &fixture.tree, pk(1));
     let codec = ValueCodec::for_index(&fixture.manifest);
     let PersistentValue::GraphDescriptor(mut descriptor) = codec
@@ -649,10 +766,33 @@ async fn warm_validation_rejects_changed_binding() {
     };
     descriptor.binding[0] ^= 1;
     fixture.put(descriptor_key, PersistentValue::GraphDescriptor(descriptor));
-    assert_eq!(
-        fixture.read(&cache, W, 0).await.err().unwrap().kind(),
-        ErrorKind::Corruption
+
+    let cold_cache = PartitionCache::new(W as u64);
+    let cold_err = match fixture.read(&cold_cache, W, 0).await {
+        Ok(input) => input.restore(&cold_cache, &|| Ok(())).err().unwrap(),
+        Err(error) => error,
+    };
+    assert_eq!(cold_err.kind(), ErrorKind::Corruption);
+    assert_eq!(cold_cache.len(), 0);
+
+    let upgrade_cache = PartitionCache::new(W as u64);
+    upgrade_cache.install(
+        CacheKey::new(
+            fixture.index(),
+            fixture.tree.clone(),
+            pk(1),
+            PartitionKind::Internal,
+        ),
+        Arc::new(CachedBody::from_internal_body(
+            fixture.header.cache_epoch(),
+            loaded.children().clone(),
+        )),
     );
+    let upgrade_err = match fixture.read(&upgrade_cache, W, 0).await {
+        Ok(input) => input.restore(&upgrade_cache, &|| Ok(())).err().unwrap(),
+        Err(error) => error,
+    };
+    assert_eq!(upgrade_err.kind(), ErrorKind::Corruption);
 }
 
 #[tokio::test]
@@ -666,9 +806,9 @@ async fn projection_cache_upgrades_to_graph_and_ignores_same_epoch_projection_fi
         pk(1),
         PartitionKind::Internal,
     );
-    let projections = Arc::new(CachedBody::internal(
+    let projections = Arc::new(CachedBody::from_internal_body(
         fixture.header.cache_epoch(),
-        graph.children().to_vec(),
+        graph.children().clone(),
     ));
     let cache = PartitionCache::new(W as u64);
     cache.install(key.clone(), Arc::clone(&projections));
@@ -688,7 +828,10 @@ async fn projection_cache_upgrades_to_graph_and_ignores_same_epoch_projection_fi
     let next_epoch = fixture.header.cache_epoch() + 1;
     cache.install(
         key.clone(),
-        Arc::new(CachedBody::internal(next_epoch, graph.children().to_vec())),
+        Arc::new(CachedBody::from_internal_body(
+            next_epoch,
+            graph.children().clone(),
+        )),
     );
     let newer = cache.lookup(&key, next_epoch).unwrap();
     assert!(matches!(&newer.entries, BodyEntries::Internal(_)));

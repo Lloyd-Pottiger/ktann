@@ -129,7 +129,7 @@ impl Decoder {
         Ok((start, end))
     }
 
-    fn take(&mut self, length: usize) -> Result<&[u8]> {
+    pub(super) fn take(&mut self, length: usize) -> Result<&[u8]> {
         let (start, end) = self.take_range(length)?;
         Ok(&self.bytes[start..end])
     }

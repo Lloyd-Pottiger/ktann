@@ -27,17 +27,21 @@ pub fn encoded_bound(n: usize, m: usize) -> Result<usize, Error> {
         .ok_or(Error::LimitExceeded)
 }
 
-/// Admission includes input bytes, native load allocations, and validation scratch.
-pub fn decode_bound(n: usize, m: usize, bytes: usize) -> Result<usize, Error> {
-    let build = build_bound(n, m)?;
+/// Pure-Rust validation admission bound: encoded bytes plus traversal/layout scratch.
+pub fn validate_bound(n: usize, m: usize, bytes: usize) -> Result<usize, Error> {
+    validate(n, m)?;
     let scratch = n
         .checked_mul(2 * size_of::<usize>() + 10)
         .and_then(|v| v.checked_add(1024))
         .ok_or(Error::LimitExceeded)?;
-    build
-        .checked_add(bytes)
-        .and_then(|v| v.checked_add(scratch))
-        .ok_or(Error::LimitExceeded)
+    bytes.checked_add(scratch).ok_or(Error::LimitExceeded)
+}
+
+/// Admission includes input bytes, native load allocations, and validation scratch.
+pub fn decode_bound(n: usize, m: usize, bytes: usize) -> Result<usize, Error> {
+    let build = build_bound(n, m)?;
+    let validation = validate_bound(n, m, bytes)?;
+    build.checked_add(validation).ok_or(Error::LimitExceeded)
 }
 
 /// Checked native-endian field reads. No untrusted integer becomes a pointer.
@@ -85,6 +89,130 @@ fn reserved<T>(count: usize) -> Result<Vec<T>, Error> {
         .try_reserve_exact(count)
         .map_err(|_| Error::LimitExceeded)?;
     Ok(values)
+}
+
+/// Validates the entire pinned native layout in pure Rust without allocating a
+/// native USearch graph. Checks both copies of levels, ordinal keys, capacities,
+/// degrees, target layers, duplicate/self edges, maximal entry, reachability,
+/// and exact byte length.
+pub fn validate_encoded(
+    bytes: &[u8],
+    n: usize,
+    m: usize,
+    limit: usize,
+    check: &dyn Fn() -> bool,
+) -> Result<(), Error> {
+    validate_encoded_with_bound(bytes, n, m, false, limit, check)
+}
+
+fn validate_encoded_with_bound(
+    bytes: &[u8],
+    n: usize,
+    m: usize,
+    include_native: bool,
+    limit: usize,
+    check: &dyn Fn() -> bool,
+) -> Result<(), Error> {
+    checkpoint(check)?;
+    if bytes.len() > encoded_bound(n, m)? {
+        return Err(Error::InvalidEncoding);
+    }
+    let mut cursor = Cursor { bytes, position: 0 };
+    if cursor.wide()? != n as u64 || cursor.wide()? != m as u64 || cursor.wide()? != (2 * m) as u64
+    {
+        return Err(Error::InvalidEncoding);
+    }
+    let max_level = cursor.wide()?;
+    let entry = cursor.wide()?;
+    if (n == 0 && (max_level != u64::MAX || entry != 0))
+        || (n != 0 && (max_level > u64::from(crate::max_level(m)) || entry >= n as u64))
+    {
+        return Err(Error::InvalidEncoding);
+    }
+    let required_limit = if include_native {
+        decode_bound(n, m, bytes.len())?
+    } else {
+        validate_bound(n, m, bytes.len())?
+    };
+    if required_limit > limit {
+        return Err(Error::LimitExceeded);
+    }
+    let entry = entry as usize;
+    let mut levels = reserved(n)?;
+    let mut offsets = reserved(n)?;
+    for _ in 0..n {
+        checkpoint(check)?;
+        let level = cursor.level()?;
+        if u32::from(level) > crate::max_level(m) {
+            return Err(Error::InvalidEncoding);
+        }
+        levels.push(level);
+    }
+    let mut seen = reserved(n)?;
+    seen.resize(n, 0_u64);
+    let mut stamp = 0_u64;
+    // The level table is complete, so validate both layout and active edges
+    // in one pass. An embedded level must equal its allocation's level.
+    for (node, &level) in levels.iter().enumerate() {
+        checkpoint(check)?;
+        if cursor.wide()? != node as u64 || cursor.level()? != level {
+            return Err(Error::InvalidEncoding);
+        }
+        offsets.push(cursor.position);
+        for layer in 0..=level {
+            stamp += 1; // A u32 node domain times at most 17 layers fits u64.
+            let capacity = if layer == 0 { 2 * m } else { m };
+            let degree = cursor.word()? as usize;
+            if degree > capacity.min(n.saturating_sub(1)) {
+                return Err(Error::InvalidEncoding);
+            }
+            for edge in 0..degree {
+                if edge % 64 == 0 {
+                    checkpoint(check)?;
+                }
+                let target = cursor.word()? as usize;
+                if target >= n || target == node || levels[target] < layer || seen[target] == stamp
+                {
+                    return Err(Error::InvalidEncoding);
+                }
+                seen[target] = stamp;
+            }
+            cursor.skip(4 * (capacity - degree))?;
+        }
+    }
+    if cursor.position != bytes.len()
+        || (n != 0
+            && (u64::from(levels[entry]) != max_level
+                || Some(&levels[entry]) != levels.iter().max()))
+    {
+        return Err(Error::InvalidEncoding);
+    }
+    seen.fill(0);
+    let mut pending = reserved(n)?;
+    if n != 0 {
+        pending.push(entry);
+        seen[entry] = 1;
+    }
+    let mut reached = 0;
+    while let Some(node) = pending.pop() {
+        checkpoint(check)?;
+        reached += 1;
+        cursor.position = offsets[node];
+        for edge in 0..cursor.word()? {
+            if edge % 64 == 0 {
+                checkpoint(check)?;
+            }
+            let target = cursor.word()? as usize;
+            if seen[target] == 0 {
+                seen[target] = 1;
+                pending.push(target);
+            }
+        }
+    }
+    if reached != n {
+        return Err(Error::InvalidEncoding);
+    }
+    Ok(())
 }
 
 impl Graph {
@@ -148,106 +276,7 @@ impl Graph {
         limit: usize,
         check: &dyn Fn() -> bool,
     ) -> Result<Self, Error> {
-        checkpoint(check)?;
-        if bytes.len() > encoded_bound(n, m)? {
-            return Err(Error::InvalidEncoding);
-        }
-        let mut cursor = Cursor { bytes, position: 0 };
-        if cursor.wide()? != n as u64
-            || cursor.wide()? != m as u64
-            || cursor.wide()? != (2 * m) as u64
-        {
-            return Err(Error::InvalidEncoding);
-        }
-        let max_level = cursor.wide()?;
-        let entry = cursor.wide()?;
-        if (n == 0 && (max_level != u64::MAX || entry != 0))
-            || (n != 0 && (max_level > u64::from(crate::max_level(m)) || entry >= n as u64))
-        {
-            return Err(Error::InvalidEncoding);
-        }
-        if decode_bound(n, m, bytes.len())? > limit {
-            return Err(Error::LimitExceeded);
-        }
-        let entry = entry as usize;
-        let mut levels = reserved(n)?;
-        let mut offsets = reserved(n)?;
-        for _ in 0..n {
-            checkpoint(check)?;
-            let level = cursor.level()?;
-            if u32::from(level) > crate::max_level(m) {
-                return Err(Error::InvalidEncoding);
-            }
-            levels.push(level);
-        }
-        let mut seen = reserved(n)?;
-        seen.resize(n, 0_u64);
-        let mut stamp = 0_u64;
-        // The level table is complete, so validate both layout and active edges
-        // in one pass. An embedded level must equal its allocation's level.
-        for (node, &level) in levels.iter().enumerate() {
-            checkpoint(check)?;
-            if cursor.wide()? != node as u64 || cursor.level()? != level {
-                return Err(Error::InvalidEncoding);
-            }
-            offsets.push(cursor.position);
-            for layer in 0..=level {
-                stamp += 1; // A u32 node domain times at most 17 layers fits u64.
-                let capacity = if layer == 0 { 2 * m } else { m };
-                let degree = cursor.word()? as usize;
-                if degree > capacity.min(n.saturating_sub(1)) {
-                    return Err(Error::InvalidEncoding);
-                }
-                for edge in 0..degree {
-                    if edge % 64 == 0 {
-                        checkpoint(check)?;
-                    }
-                    let target = cursor.word()? as usize;
-                    if target >= n
-                        || target == node
-                        || levels[target] < layer
-                        || seen[target] == stamp
-                    {
-                        return Err(Error::InvalidEncoding);
-                    }
-                    seen[target] = stamp;
-                }
-                cursor.skip(4 * (capacity - degree))?;
-            }
-        }
-        if cursor.position != bytes.len()
-            || (n != 0
-                && (u64::from(levels[entry]) != max_level
-                    || Some(&levels[entry]) != levels.iter().max()))
-        {
-            return Err(Error::InvalidEncoding);
-        }
-        seen.fill(0);
-        let mut pending = reserved(n)?;
-        if n != 0 {
-            pending.push(entry);
-            seen[entry] = 1;
-        }
-        let mut reached = 0;
-        while let Some(node) = pending.pop() {
-            checkpoint(check)?;
-            reached += 1;
-            cursor.position = offsets[node];
-            for edge in 0..cursor.word()? {
-                if edge % 64 == 0 {
-                    checkpoint(check)?;
-                }
-                let target = cursor.word()? as usize;
-                if seen[target] == 0 {
-                    seen[target] = 1;
-                    pending.push(target);
-                }
-            }
-        }
-        if reached != n {
-            return Err(Error::InvalidEncoding);
-        }
-        drop((levels, offsets, seen, pending));
+        validate_encoded_with_bound(bytes, n, m, true, limit, check)?;
         let context = MetricContext {
             batch: None,
             distance: &|_, _| unreachable!(),
@@ -506,5 +535,32 @@ mod tests {
             Graph::decode(&topology(), 3, 2, LIMIT, &|| false).unwrap_err(),
             Error::Cancelled
         );
+    }
+
+    #[test]
+    fn validate_encoded_matches_decode_without_native_build_bound() {
+        let bytes = topology();
+        let pure_bound = validate_bound(3, 2, bytes.len()).unwrap();
+        let full_bound = decode_bound(3, 2, bytes.len()).unwrap();
+        assert!(pure_bound < full_bound);
+        validate_encoded(&bytes, 3, 2, pure_bound, &|| true).unwrap();
+        assert_eq!(
+            validate_encoded(&bytes, 3, 2, pure_bound - 1, &|| true).unwrap_err(),
+            Error::LimitExceeded
+        );
+        assert_eq!(
+            Graph::decode(&bytes, 3, 2, pure_bound, &|| true).unwrap_err(),
+            Error::LimitExceeded
+        );
+        assert_eq!(
+            validate_encoded(&bytes, 3, 2, pure_bound, &|| false).unwrap_err(),
+            Error::Cancelled
+        );
+        for length in 0..bytes.len() {
+            assert_eq!(
+                validate_encoded(&bytes[..length], 3, 2, LIMIT, &|| true).unwrap_err(),
+                Error::InvalidEncoding
+            );
+        }
     }
 }

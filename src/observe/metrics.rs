@@ -30,21 +30,7 @@ pub(crate) mod names {
     pub(crate) const SEARCH_BUDGET_USAGE: &str = "ktann.search.budget.usage";
     pub(crate) const SEARCH_BUDGET_EXHAUSTED: &str = "ktann.search.budget.exhausted";
     pub(crate) const SEARCH_STAGE_DURATION: &str = "ktann.search.stage.duration";
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Wave 2B migrates src/search/cache/graph.rs onto routing_graph_restored"
-        )
-    )]
     pub(crate) const ROUTING_GRAPH_LOADS: &str = "ktann.routing.graph_loads";
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Wave 2B migrates src/search/cache/graph.rs onto routing_graph_restored"
-        )
-    )]
     pub(crate) const ROUTING_RESTORE_SECONDS: &str = "ktann.routing.restore_seconds";
     pub(crate) const MUTATION_STAGE_DURATION: &str = "ktann.mutation.stage.duration";
     pub(crate) const CACHE_LOOKUP: &str = "ktann.cache.lookup";
@@ -81,13 +67,6 @@ pub(crate) fn search_stage_finished(stage: SearchStage, duration: Duration) {
 }
 
 /// Records one cold partition-local HNSW graph restoration and its latency.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Wave 2B migrates src/search/cache/graph.rs onto this helper"
-    )
-)]
 pub(crate) fn routing_graph_restored(duration: Duration) {
     metrics::counter!(names::ROUTING_GRAPH_LOADS).increment(1);
     metrics::histogram!(names::ROUTING_RESTORE_SECONDS).record(duration.as_secs_f64());

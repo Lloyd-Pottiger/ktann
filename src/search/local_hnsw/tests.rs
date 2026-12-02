@@ -214,8 +214,7 @@ fn fixture(count: usize, dimension: usize, seed: u64) -> Vec<Vec<f32>> {
 /// Validate built topology through the same encoding boundary used by serving.
 fn validated_encoding(graph: &TestGraph<'_>, m: usize) -> Vec<u8> {
     let bytes = graph.graph.encode(MEMORY, &|| true).unwrap();
-    ktann_usearch::Graph::decode(&bytes, graph.centroids.children.len(), m, MEMORY, &|| true)
-        .unwrap();
+    ktann_usearch::Graph::decode(&bytes, graph.centroids.len(), m, MEMORY, &|| true).unwrap();
     bytes
 }
 
@@ -918,5 +917,54 @@ fn multi_shell_inner_product_hnsw_avoids_repair_collapse_and_preserves_query_and
     assert!(
         overall_topk >= 0.90,
         "write-routing L2 recall@{write_beam} on multi-shell IP HNSW too low: {overall_topk:.4}"
+    );
+}
+
+#[test]
+fn graph_memory_model_separates_warm_and_cold_budgets_without_double_counting() {
+    let n = 1024;
+    let d = 128;
+    let m = 16;
+    let encoded_bytes = ktann_usearch::encoded_bound(n, m).unwrap();
+    let tree_bytes = 32;
+    let model = GraphMemoryModel::new(n, d, m).unwrap();
+    let cold = model
+        .cold_restore_admission(encoded_bytes, tree_bytes)
+        .unwrap();
+    let warm = model
+        .warm_query_bytes(
+            model.projections_bytes().unwrap() + ktann_usearch::build_bound(n, m).unwrap(),
+            tree_bytes,
+        )
+        .unwrap();
+
+    // Warm query admission never charges cold decode_bound or encoded buffer.
+    assert!(
+        warm < cold.total_required,
+        "warm ({warm}) must be strictly smaller than cold ({})",
+        cold.total_required
+    );
+    // Cold restore phase charges projections + decode_bound + restore slack without
+    // double-counting encoded_bytes or adding a multi-MiB fudge factor.
+    let expected_restore = model.projections_bytes().unwrap()
+        + ktann_usearch::decode_bound(n, m, encoded_bytes).unwrap()
+        + 1024;
+    assert_eq!(cold.restore_bytes, expected_restore);
+    assert!(cold.total_required >= cold.restore_bytes);
+    assert!(cold.total_required >= model.cold_scan_preflight_bytes(tree_bytes).unwrap());
+
+    // Out-of-range node counts fail closed with InvalidArgument, and overflowing
+    // projection sizes fail closed with LimitExceeded.
+    assert_eq!(
+        GraphMemoryModel::new(usize::MAX, d, m).unwrap_err().kind(),
+        ErrorKind::InvalidArgument
+    );
+    assert_eq!(
+        GraphMemoryModel::new(n, usize::MAX / 2, m)
+            .unwrap()
+            .projections_bytes()
+            .unwrap_err()
+            .kind(),
+        ErrorKind::LimitExceeded
     );
 }
