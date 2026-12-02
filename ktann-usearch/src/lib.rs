@@ -493,7 +493,8 @@ impl Workspace {
     reason = "immutable native graph ownership is transferable"
 )]
 unsafe impl Send for Graph {}
-// SAFETY: searches mutate only caller-exclusive scratch and native atomic locks.
+// SAFETY: published graphs are marked immutable and release node lock stripes;
+// searches only read graph topology and mutate caller-exclusive scratch.
 #[expect(
     unsafe_code,
     reason = "immutable native graph with external query scratch"
@@ -846,5 +847,189 @@ mod quartet_tests {
         graph
             .search_batched(64, &distance, &four, &|| true, &mut scratch, &mut output)
             .unwrap();
+    }
+
+    struct Rendezvous {
+        target: usize,
+        arrived: std::sync::Mutex<usize>,
+        ready: std::sync::Condvar,
+    }
+
+    impl Rendezvous {
+        fn new(target: usize) -> Self {
+            Self {
+                target,
+                arrived: std::sync::Mutex::new(0),
+                ready: std::sync::Condvar::new(),
+            }
+        }
+
+        fn arrive(&self) -> bool {
+            use std::time::{Duration, Instant};
+
+            let mut count = self.arrived.lock().unwrap_or_else(|e| e.into_inner());
+            *count += 1;
+            if *count >= self.target {
+                self.ready.notify_all();
+                return true;
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while *count < self.target {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return false;
+                };
+                let (guard, timeout) = self
+                    .ready
+                    .wait_timeout(count, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+                count = guard;
+                if timeout.timed_out() && *count < self.target {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+
+    /// Concurrent readers must traverse upper layers without serializing on `entry_slot_`.
+    #[test]
+    fn concurrent_readers_search_built_restored_and_updated_graphs_without_lock_contention() {
+        use std::sync::Arc;
+        use std::thread;
+
+        const THREADS: usize = 4;
+        const M: usize = 4;
+        const EF: usize = 32;
+        const BEAM: usize = 8;
+        const LIMIT: usize = 64 * 1024 * 1024;
+
+        let n = 128;
+        let distance = |a: u32, b: u32| (f64::from(a) - f64::from(b)).powi(2);
+
+        let built = Graph::build(n, M, EF, 7, LIMIT, &distance, &|| true).unwrap();
+        let encoded = built.encode(LIMIT, &|| true).unwrap();
+        let max_level = u64::from_ne_bytes(encoded[24..32].try_into().unwrap());
+        assert!(
+            max_level >= 1,
+            "fixture must exercise upper-layer traversal"
+        );
+        let restored = Graph::decode(&encoded, n, M, LIMIT, &|| true).unwrap();
+
+        let insert_mapping: Vec<u32> = (0..(n + 4) as u32).collect();
+        let inserted = Graph::decode(&encoded, n, M, LIMIT, &|| true)
+            .unwrap()
+            .insert(&insert_mapping, EF, 19, LIMIT, &distance, &|| true)
+            .unwrap();
+
+        let survivors: Vec<u32> = (0..n as u32).filter(|&i| i % 5 != 0).collect();
+        let retained = Graph::decode(&encoded, n, M, LIMIT, &|| true)
+            .unwrap()
+            .retain(&survivors, EF, LIMIT, &distance, &|| true)
+            .unwrap();
+
+        for (label, graph, nodes) in [
+            ("built", Arc::new(built), n),
+            ("restored", Arc::new(restored), n),
+            ("inserted", Arc::new(inserted), n + 4),
+            ("retained", Arc::new(retained), survivors.len()),
+        ] {
+            let encoded_variant = graph.encode(LIMIT, &|| true).unwrap();
+            let variant_max_level = u64::from_ne_bytes(encoded_variant[24..32].try_into().unwrap());
+            assert!(
+                variant_max_level >= 1,
+                "{label} fixture must retain upper-layer traversal"
+            );
+
+            for batched in [false, true] {
+                let mut ref_scratch =
+                    Workspace::new(nodes, M, workspace_bound(nodes, M).unwrap()).unwrap();
+                let queries: Vec<u32> = (0..THREADS)
+                    .map(|idx| ((idx * 29 + 7) % nodes) as u32)
+                    .collect();
+                let expected: Vec<(Vec<Hit>, usize, usize)> = queries
+                    .iter()
+                    .map(|&query| {
+                        let mut hits = vec![Hit::default(); BEAM];
+                        let stats = graph
+                            .search(
+                                EF,
+                                &|_, node| distance(query, node),
+                                &|| true,
+                                &mut ref_scratch,
+                                &mut hits,
+                            )
+                            .unwrap();
+                        (hits, stats.distances, stats.visits)
+                    })
+                    .collect();
+
+                let rendezvous = Arc::new(Rendezvous::new(THREADS));
+                thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(THREADS);
+                    for (idx, &query) in queries.iter().enumerate() {
+                        let graph = Arc::clone(&graph);
+                        let rendezvous = Arc::clone(&rendezvous);
+                        handles.push(scope.spawn(move || {
+                            let mut scratch =
+                                Workspace::new(nodes, M, workspace_bound(nodes, M).unwrap())
+                                    .unwrap();
+                            let calls = Cell::new(0_usize);
+                            let entered = Cell::new(None);
+                            let arrive_once = || {
+                                if entered.get().is_none() {
+                                    entered.set(Some(rendezvous.arrive()));
+                                }
+                            };
+                            let scalar = |_, node| {
+                                let step = calls.get();
+                                calls.set(step + 1);
+                                // Call 0 measures `entry_slot_` before upper-layer descent;
+                                // call 1 runs inside `search_for_one_` where `entry_slot_`
+                                // would be spin-locked if `is_immutable()` were false.
+                                if step == 1 {
+                                    arrive_once();
+                                }
+                                distance(query, node)
+                            };
+                            let four = |_, batch_nodes: &[u32], output: &mut [f64]| {
+                                arrive_once();
+                                for (&node, slot) in batch_nodes.iter().zip(output) {
+                                    *slot = distance(query, node);
+                                }
+                            };
+                            let mut hits = vec![Hit::default(); BEAM];
+                            let stats = if batched {
+                                graph
+                                    .search_batched(
+                                        EF,
+                                        &scalar,
+                                        &four,
+                                        &|| true,
+                                        &mut scratch,
+                                        &mut hits,
+                                    )
+                                    .unwrap()
+                            } else {
+                                graph
+                                    .search(EF, &scalar, &|| true, &mut scratch, &mut hits)
+                                    .unwrap()
+                            };
+                            assert_eq!(
+                                entered.get(),
+                                Some(true),
+                                "{label} (batched={batched}) thread {idx}: readers serialized on entry_slot_"
+                            );
+                            (hits, stats.distances, stats.visits)
+                        }));
+                    }
+                    for (idx, handle) in handles.into_iter().enumerate() {
+                        let (hits, distances, visits) = handle.join().expect("reader thread");
+                        assert_eq!(hits, expected[idx].0, "{label} thread {idx} hits");
+                        assert_eq!(distances, expected[idx].1, "{label} thread {idx} distances");
+                        assert_eq!(visits, expected[idx].2, "{label} thread {idx} visits");
+                    }
+                });
+            }
+        }
     }
 }

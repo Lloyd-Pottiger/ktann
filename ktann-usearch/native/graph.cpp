@@ -1,10 +1,5 @@
 #include "ktann-usearch/src/lib.rs.h"
 #include "native/graph.h"
-// Upstream gates exception-enabled call frames on NDEBUG. Cancellation must
-// unwind these frames in every profile, including builds setting CXXFLAGS.
-#ifdef NDEBUG
-#undef NDEBUG
-#endif
 #if defined(__clang__) || defined(__GNUC__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-parameter"
@@ -280,8 +275,8 @@ std::unique_ptr<NativeGraph> build(std::uint32_t n, std::uint32_t m, std::uint32
         }
 
         repair(engine, n, context);
-        engine.release_build_context();
     }
+    engine.release_build_context();
     checkpoint(context);
     return std::make_unique<NativeGraph>(std::move(state));
 }

@@ -113,10 +113,18 @@ async fn rocksdb_adapter_preserves_the_backend_contract() {
             Some(key(b"isolated")),
         );
 
-        // Adapter-specific: a scan page is capped at the adapter's 80 KiB byte
-        // ceiling even when the caller requests an unbounded byte limit.
+        // Adapter-specific: pages above the previous 80 KiB ceiling fit in one
+        // page while a scan page is capped at the adapter's 1 MiB byte ceiling
+        // even when the caller requests an unbounded byte limit.
         let mut seed = primary.begin_write().await.expect("begin scan seed");
-        let large_value = Bytes::from(vec![7; 50_000]);
+        let medium_value = Bytes::from(vec![5; 60_000]);
+        seed.put(key(b"med/a"), medium_value.clone())
+            .await
+            .expect("seed med a");
+        seed.put(key(b"med/b"), medium_value)
+            .await
+            .expect("seed med b");
+        let large_value = Bytes::from(vec![7; 600_000]);
         seed.put(key(b"large/a"), large_value.clone())
             .await
             .expect("seed large a");
@@ -125,6 +133,19 @@ async fn rocksdb_adapter_preserves_the_backend_contract() {
             .expect("seed large b");
         seed.commit().await.expect("commit scan seed");
         let mut scan = primary.begin_read().await.expect("begin scan");
+        let medium_page = scan
+            .scan(
+                &range(b"med/", b"med0"),
+                ScanLimits {
+                    item_limit: 10,
+                    byte_limit: usize::MAX,
+                },
+            )
+            .await
+            .expect("medium scan fits in 1 MiB");
+        assert_eq!(medium_page.items().len(), 2);
+        assert!(medium_page.is_terminal());
+
         let capped_page = scan
             .scan(
                 &range(b"large/", b"large0"),
@@ -331,27 +352,220 @@ async fn blocking_resource_limit_waits_for_a_live_transaction_slot() {
         seed.commit().await.expect("commit seed");
     }
 
-    let mut holder = backend.begin_read().await.expect("first slot");
-    // The one native actor slot is held, so the next open must wait
-    // asynchronously instead of failing or overtaking the live transaction.
+    let mut holder = backend.begin_write().await.expect("first write slot");
+    // The one native actor slot is held by the live write transaction, so the
+    // next admission must wait asynchronously instead of failing or overtaking
+    // the live transaction.
     assert!(
-        tokio::time::timeout(Duration::from_millis(100), backend.begin_read())
+        tokio::time::timeout(Duration::from_millis(100), backend.begin_write())
             .await
             .is_err(),
-        "second open must wait while the only slot is held",
+        "second write open must wait while the only slot is held",
     );
     assert_eq!(
         holder.get(key(b"seed")).await.expect("holder get"),
         Some(key(b"1")),
-        "the live transaction keeps making progress while another open waits",
+        "the live write transaction keeps making progress while another open waits",
     );
 
-    drop(holder);
-    let successor = tokio::time::timeout(Duration::from_secs(1), backend.begin_read())
+    holder.rollback().await;
+    let successor = tokio::time::timeout(Duration::from_secs(1), backend.begin_write())
         .await
         .expect("native cleanup releases the slot")
         .expect("successor admits after release");
-    drop(successor);
+    successor.rollback().await;
+    backend.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_snapshots_do_not_pin_blocking_slots_across_awaits() {
+    let directory = tempfile::tempdir().expect("temporary database directory");
+    let namespace = BackendNamespace::new("ktann-decoupled-reads").expect("namespace");
+    let config = RocksDbConfig::default()
+        .with_blocking_resource_limit(1)
+        .expect("blocking limit");
+    let backend = RocksDbBackend::with_config(open_database(directory.path()), namespace, config);
+
+    {
+        let mut seed = backend.begin_write().await.expect("begin seed");
+        seed.put(key(b"k"), key(b"v1")).await.expect("seed put");
+        seed.commit().await.expect("commit seed");
+    }
+
+    // Multiple open read snapshots must coexist under a single blocking slot.
+    let mut readers = Vec::new();
+    for _ in 0..4 {
+        readers.push(
+            tokio::time::timeout(Duration::from_secs(1), backend.begin_read())
+                .await
+                .expect("read open must not block on idle snapshots")
+                .expect("begin read"),
+        );
+    }
+
+    // Idle read snapshots must not starve concurrent writes.
+    {
+        let mut write = tokio::time::timeout(Duration::from_secs(1), backend.begin_write())
+            .await
+            .expect("write open must not block on idle read snapshots")
+            .expect("begin write");
+        write.put(key(b"k"), key(b"v2")).await.expect("write put");
+        write.commit().await.expect("commit write");
+    }
+
+    // Every pre-commit snapshot keeps observing its original snapshot state.
+    for reader in &mut readers {
+        assert_eq!(
+            reader.get(key(b"k")).await.expect("snapshot get"),
+            Some(key(b"v1")),
+        );
+    }
+    let mut after = backend.begin_read().await.expect("post-commit read");
+    assert_eq!(
+        after.get(key(b"k")).await.expect("post-commit get"),
+        Some(key(b"v2")),
+    );
+    drop(readers);
+    drop(after);
+    backend.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn current_thread_runtime_supports_reads_and_writes_without_panicking() {
+    let directory = tempfile::tempdir().expect("temporary database directory");
+    let namespace = BackendNamespace::new("ktann-current-thread").expect("namespace");
+    let backend = RocksDbBackend::new(open_database(directory.path()), namespace);
+
+    let mut write = backend.begin_write().await.expect("begin write");
+    write.put(key(b"ct/a"), key(b"1")).await.expect("put a");
+    write.put(key(b"ct/b"), key(b"2")).await.expect("put b");
+    write.commit().await.expect("commit");
+
+    let mut read = backend.begin_read().await.expect("begin read");
+    assert_eq!(read.get(key(b"ct/a")).await.expect("get"), Some(key(b"1")));
+    assert_eq!(
+        read.batch_get(vec![key(b"ct/b"), key(b"ct/a"), key(b"ct/b"), key(b"ct/x")])
+            .await
+            .expect("batch get"),
+        vec![Some(key(b"2")), Some(key(b"1")), Some(key(b"2")), None],
+    );
+    let page = read
+        .scan(
+            &range(b"ct/", b"ct0"),
+            ScanLimits {
+                item_limit: 10,
+                byte_limit: 1_024,
+            },
+        )
+        .await
+        .expect("scan");
+    assert_eq!(page.items().len(), 2);
+    let pages = read
+        .batch_scan(
+            &[range(b"ct/a", b"ct/b"), range(b"ct/b", b"ct0")],
+            ScanLimits {
+                item_limit: 10,
+                byte_limit: 1_024,
+            },
+        )
+        .await
+        .expect("batch scan");
+    assert_eq!(pages.len(), 2);
+    assert_eq!(pages[0].items().len(), 1);
+    assert_eq!(pages[1].items().len(), 1);
+
+    drop(read);
+    backend.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batch_get_preserves_unsorted_order_duplicates_missing_and_chunks() {
+    let directory = tempfile::tempdir().expect("temporary database directory");
+    let namespace = BackendNamespace::new("ktann-sorted-batch-get").expect("namespace");
+    let backend = RocksDbBackend::new(open_database(directory.path()), namespace);
+
+    const COUNT: usize = 1_100;
+    {
+        let mut seed = backend.begin_write().await.expect("begin seed");
+        for i in 0..COUNT {
+            seed.put(
+                Bytes::from(format!("k/{i:04}")),
+                Bytes::from(format!("v/{i:04}")),
+            )
+            .await
+            .expect("seed put");
+        }
+        seed.commit().await.expect("commit seed");
+    }
+
+    // Build an unsorted request spanning > MAX_BATCH_POINT_READS (1,024) keys
+    // with duplicates and missing keys interspersed throughout.
+    let mut requested = Vec::with_capacity(COUNT + 128);
+    let mut expected = Vec::with_capacity(COUNT + 128);
+    for step in 0..COUNT {
+        let index = (step * 73 + 19) % COUNT;
+        requested.push(Bytes::from(format!("k/{index:04}")));
+        expected.push(Some(Bytes::from(format!("v/{index:04}"))));
+        if step % 17 == 0 {
+            requested.push(Bytes::from(format!("k/{index:04}")));
+            expected.push(Some(Bytes::from(format!("v/{index:04}"))));
+        }
+        if step % 23 == 0 {
+            requested.push(Bytes::from(format!("missing/{step:04}")));
+            expected.push(None);
+        }
+    }
+    assert!(requested.len() > 1_024);
+
+    let mut read = backend.begin_read().await.expect("begin read");
+    assert!(
+        read.batch_get(Vec::new())
+            .await
+            .expect("empty batch_get")
+            .is_empty()
+    );
+    assert_eq!(
+        read.batch_get(vec![Bytes::from_static(b"k/0042")])
+            .await
+            .expect("single batch_get"),
+        vec![Some(Bytes::from_static(b"v/0042"))],
+    );
+    let got = read.batch_get(requested.clone()).await.expect("batch_get");
+    assert_eq!(got, expected);
+    drop(read);
+
+    // Write transactions share the sorted batch_get path and must still observe
+    // uncommitted mutations in caller order.
+    let mut write = backend.begin_write().await.expect("begin write");
+    write
+        .put(Bytes::from_static(b"k/0019"), Bytes::from_static(b"staged"))
+        .await
+        .expect("staged put");
+    write
+        .delete(Bytes::from_static(b"k/0092"))
+        .await
+        .expect("staged delete");
+    let got_write = write
+        .batch_get(vec![
+            Bytes::from_static(b"k/0092"),
+            Bytes::from_static(b"k/0019"),
+            Bytes::from_static(b"k/0000"),
+            Bytes::from_static(b"k/0019"),
+            Bytes::from_static(b"missing/x"),
+        ])
+        .await
+        .expect("write batch_get");
+    assert_eq!(
+        got_write,
+        vec![
+            None,
+            Some(Bytes::from_static(b"staged")),
+            Some(Bytes::from_static(b"v/0000")),
+            Some(Bytes::from_static(b"staged")),
+            None,
+        ],
+    );
+    write.rollback().await;
     backend.shutdown().await;
 }
 

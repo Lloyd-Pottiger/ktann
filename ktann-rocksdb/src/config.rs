@@ -5,9 +5,11 @@ use tokio::sync::Semaphore;
 
 /// Process-local resource limits for one RocksDB adapter.
 ///
-/// The blocking resource limit bounds live RocksDB transactions. Each
-/// transaction occupies one pool slot, and its native calls and cleanup run
-/// serially on one of that many reusable pooled native threads.
+/// The blocking resource limit bounds concurrent native RocksDB work: live
+/// write transactions (each occupying one pooled native actor thread through
+/// cleanup) plus in-flight blocking read calls (each acquiring one permit only
+/// for the duration of the native call, without holding a thread across
+/// `.await` points).
 ///
 /// # Examples
 ///
@@ -33,14 +35,14 @@ impl Default for RocksDbConfig {
 }
 
 impl RocksDbConfig {
-    /// Sets the maximum number of live RocksDB transactions.
+    /// Sets the maximum number of concurrent native RocksDB write actors and
+    /// in-flight blocking read calls.
     ///
-    /// Each read snapshot or write transaction reserves one slot of the
-    /// adapter's native worker pool through native cleanup. Existing
-    /// transactions never reacquire admission for their calls, so retaining
-    /// `limit` transactions cannot prevent them from making progress; only
-    /// another transaction open waits. Dropping a handle closes its bounded
-    /// command channel without waiting synchronously.
+    /// Each write transaction reserves one slot of the adapter's native worker
+    /// pool through native cleanup and never reacquires admission for its own
+    /// calls. Read transactions own their snapshot directly and acquire one
+    /// permit only for the duration of each native read call without pinning a
+    /// worker thread across `.await` points.
     ///
     /// # Errors
     ///
@@ -54,7 +56,7 @@ impl RocksDbConfig {
         Ok(self)
     }
 
-    /// Returns the maximum number of live RocksDB transactions.
+    /// Returns the maximum number of concurrent native blocking slots.
     #[must_use]
     pub const fn blocking_resource_limit(&self) -> usize {
         self.blocking_resource_limit

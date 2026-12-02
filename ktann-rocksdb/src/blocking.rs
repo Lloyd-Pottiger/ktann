@@ -4,7 +4,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 use ktann::api::{Error, ErrorKind, Result};
-use tokio::runtime::Handle;
+use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 use crate::observe;
@@ -82,14 +82,13 @@ impl JobQueue {
     }
 }
 
-/// A bounded pool of reusable native worker threads running transaction actors.
+/// A bounded pool of reusable native worker threads and blocking permits.
 ///
-/// One admitted transaction occupies one permit from `start` through native
-/// cleanup, and its whole actor lifecycle runs as one job on one pooled
-/// thread, preserving serialized native access without a thread spawn per
-/// transaction. Workers spawn lazily as transactions arrive, up to the
-/// configured limit, so an idle adapter holds no native threads; they exit
-/// when the pool is dropped.
+/// Write transactions reserve one permit from `start` through native cleanup
+/// and run their serialized actor lifecycle on one lazily spawned pooled thread.
+/// Read operations instead acquire a short-lived [`BlockingPermit`] via
+/// [`BlockingPool::acquire`] only for the duration of each native call, without
+/// spawning or pinning a worker thread across `.await` points.
 #[derive(Debug)]
 pub(crate) struct BlockingPool {
     state: Arc<AdmissionState>,
@@ -204,7 +203,32 @@ impl BlockingPool {
         Ok(NativeWorker { commands })
     }
 
-    /// Asynchronously waits until every admitted actor has finished cleanup.
+    /// Waits asynchronously for one blocking permit without spawning a worker thread.
+    ///
+    /// The returned [`BlockingPermit`] bounds one short native call executed via
+    /// [`BlockingPermit::run`] and is never retained across `.await` points.
+    pub(crate) async fn acquire(&self) -> Result<BlockingPermit> {
+        let handle = Handle::try_current()
+            .map_err(|source| Error::with_source(ErrorKind::InvalidArgument, source))?;
+        let wait_started = Instant::now();
+        let permit = Arc::clone(&self.state.permits)
+            .acquire_owned()
+            .await
+            .map_err(|source| Error::with_source(ErrorKind::Backend, source))?;
+        observe::blocking_wait(wait_started.elapsed());
+        self.state.active.fetch_add(1, Ordering::AcqRel);
+        let active = ActivePermit {
+            _permit: permit,
+            state: Arc::clone(&self.state),
+            admitted_at: Instant::now(),
+        };
+        Ok(BlockingPermit {
+            active,
+            flavor: handle.runtime_flavor(),
+        })
+    }
+
+    /// Asynchronously waits until every admitted actor or blocking call finishes.
     pub(crate) async fn wait_for_idle(&self) {
         while self.state.active.load(Ordering::Acquire) != 0 {
             self.state.idle.notified().await;
@@ -240,6 +264,31 @@ impl Drop for ActivePermit {
         observe::blocking_held(self.admitted_at.elapsed());
         if self.state.active.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.state.idle.notify_one();
+        }
+    }
+}
+
+/// A short-lived blocking permit for executing one synchronous native call.
+///
+/// Dropping or finishing [`BlockingPermit::run`] releases the underlying
+/// semaphore permit, records held duration, and wakes idle waiters.
+pub(crate) struct BlockingPermit {
+    active: ActivePermit,
+    flavor: RuntimeFlavor,
+}
+
+impl BlockingPermit {
+    /// Runs `operation` under this permit, releasing it when the call returns.
+    ///
+    /// Multi-threaded Tokio runtimes run through [`tokio::task::block_in_place`]
+    /// so sibling async tasks can move to another worker thread. Single-threaded
+    /// (`current_thread`) runtimes execute inline because `block_in_place` panics
+    /// there.
+    pub(crate) fn run<T>(self, operation: impl FnOnce() -> T) -> T {
+        let _active = self.active;
+        match self.flavor {
+            RuntimeFlavor::MultiThread => tokio::task::block_in_place(operation),
+            _ => operation(),
         }
     }
 }
@@ -621,5 +670,74 @@ mod tests {
             drop(worker);
         }
         assert_eq!(thread_ids[0], thread_ids[1], "the pool reuses its worker");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocking_permit_runs_without_spawning_workers_and_releases_on_panic() {
+        let pool = BlockingPool::new(1);
+        let permit = pool.acquire().await.expect("acquire permit");
+        let value = permit.run(|| 42_usize);
+        assert_eq!(value, 42);
+        assert_eq!(pool.spawned.load(Ordering::Acquire), 0);
+        assert_eq!(pool.state.permits.available_permits(), 1);
+        assert_eq!(pool.state.active.load(Ordering::Acquire), 0);
+
+        // Panicking inside `run` must still release the permit and active count.
+        let permit = pool.acquire().await.expect("acquire permit before panic");
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            permit.run(|| panic!("probe panic"));
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(pool.state.permits.available_permits(), 1);
+        assert_eq!(pool.state.active.load(Ordering::Acquire), 0);
+
+        let next = tokio::time::timeout(Duration::from_secs(1), pool.acquire())
+            .await
+            .expect("permit released after panic")
+            .expect("reacquire succeeds");
+        assert_eq!(next.run(|| 7_usize), 7);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn current_thread_runtime_runs_blocking_permit_inline() {
+        let pool = BlockingPool::new(1);
+        let permit = pool.acquire().await.expect("acquire permit");
+        assert_eq!(permit.run(|| 99_usize), 99);
+        assert_eq!(pool.state.permits.available_permits(), 1);
+        assert_eq!(pool.state.active.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn multi_thread_blocking_permit_allows_sibling_tasks_to_run() {
+        let pool = Arc::new(BlockingPool::new(1));
+        let gate = Arc::new(Gate::default());
+        let (started_tx, started_rx) = oneshot::channel();
+        let blocker_pool = Arc::clone(&pool);
+        let blocker_gate = Arc::clone(&gate);
+        let blocker = tokio::spawn(async move {
+            let permit = blocker_pool.acquire().await.expect("acquire permit");
+            permit.run(move || {
+                let _ = started_tx.send(());
+                blocker_gate.wait();
+                11_usize
+            })
+        });
+
+        started_rx.await.expect("blocking call started");
+        // Even with worker_threads = 1, block_in_place lets a sibling task run
+        // on the runtime while the blocking call waits on `gate`.
+        let sibling = tokio::spawn(async { 22_usize });
+        let sibling_value = tokio::time::timeout(Duration::from_secs(1), sibling)
+            .await
+            .expect("sibling task runs while block_in_place is active")
+            .expect("sibling task joins");
+        assert_eq!(sibling_value, 22);
+
+        gate.open();
+        let blocker_value = tokio::time::timeout(Duration::from_secs(1), blocker)
+            .await
+            .expect("blocker finishes after gate opens")
+            .expect("blocker joins");
+        assert_eq!(blocker_value, 11);
     }
 }

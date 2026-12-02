@@ -51,9 +51,11 @@ propagate metric cancellation through the native update search helper.
 Update the patched header and patch together. Verify the source hash when
 rebasing, regenerate the delta against the pinned original, and rerun the graph
 tests in both debug and release: native exception handling must work in release.
-The native translation unit enables USearch assertions even if the build sets
-`NDEBUG`; metric callback failures and cancellation unwind C++ frames, never
-Rust frames. Do not enable fast-math for this integration.
+The patch removes `noexcept` from USearch search/update frames unconditionally so
+metric callback failures and cancellation unwind C++ frames even when release
+builds define `NDEBUG` (which compiles out `usearch_assert_m` debug checks);
+exceptions never unwind through Rust frames. Do not enable fast-math for this
+integration.
 
 ## Allocation and concurrency boundary
 

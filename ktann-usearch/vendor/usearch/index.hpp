@@ -148,14 +148,14 @@
 // Debugging
 #if defined(NDEBUG)
 #define usearch_assert_m(must_be_true, message)
-#define usearch_noexcept_m noexcept
 #else
 #define usearch_assert_m(must_be_true, message)                                                                        \
     if (!(must_be_true)) {                                                                                             \
         usearch_raise_runtime_error(message);                                                                          \
     }
-#define usearch_noexcept_m
 #endif
+// KTANN: Metric/cancellation callbacks throw across USearch frames even under NDEBUG.
+#define usearch_noexcept_m
 
 extern "C" {
 /// @brief  Helper function to simplify debugging - trace just one symbol - `usearch_raise_runtime_error`.
@@ -2556,6 +2556,7 @@ private:
 
     precomputed_constants_t pre_{};
     memory_mapped_file_t viewed_file_{};
+    bool immutable_{false};
 
     /// @brief  Controls access to `max_level_` and `entry_slot_`.
     ///         If any thread is updating those values, no other threads can `add()` or `search()`.
@@ -2592,6 +2593,8 @@ private:
     context_t& build_context() { return contexts_[0]; }
     void release_build_context() {
         contexts_ = {};
+        nodes_mutexes_ = {};
+        immutable_ = true;
         limits_.threads_add = 0;
         limits_.threads_search = 0;
     }
@@ -2682,7 +2685,7 @@ private:
     std::size_t max_level() const noexcept { return nodes_count_ ? static_cast<std::size_t>(max_level_) : 0; }
     index_config_t const& config() const noexcept { return config_; }
     index_limits_t const& limits() const noexcept { return limits_; }
-    bool is_immutable() const noexcept { return bool(viewed_file_); }
+    bool is_immutable() const noexcept { return immutable_ || bool(viewed_file_); }
     explicit operator bool() const noexcept { return config_.is_valid(); }
 
     /**
@@ -2957,6 +2960,7 @@ private:
         limits_ = index_limits_t{0, 0};
         nodes_capacity_ = 0;
         viewed_file_ = memory_mapped_file_t{};
+        immutable_ = false;
         tape_allocator_ = {};
     }
 
@@ -2970,6 +2974,7 @@ private:
         std::swap(tape_allocator_, other.tape_allocator_);
         std::swap(pre_, other.pre_);
         std::swap(viewed_file_, other.viewed_file_);
+        std::swap(immutable_, other.immutable_);
         std::swap(max_level_, other.max_level_);
         std::swap(entry_slot_, other.entry_slot_);
         std::swap(nodes_, other.nodes_);
@@ -3022,6 +3027,7 @@ private:
         nodes_ = std::move(new_nodes);
         contexts_ = std::move(new_contexts);
         nodes_mutexes_ = std::move(new_mutexes);
+        immutable_ = false;
         return true;
     }
 
@@ -3424,8 +3430,9 @@ private:
         if (!config.expansion)
             config.expansion = default_expansion_add();
 
-        usearch_assert_m(!is_immutable(), "Can't add to an immutable index");
         add_result_t result;
+        if (is_immutable())
+            return result.failed("Can't update an immutable index");
         compressed_slot_t updated_slot = iterator.slot_;
 
         // Make sure we have enough local memory to perform this request

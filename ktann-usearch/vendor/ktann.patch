@@ -1,5 +1,22 @@
 --- a/include/usearch/index.hpp
 +++ b/include/usearch/index.hpp
+@@ -148,14 +148,14 @@
+ // Debugging
+ #if defined(NDEBUG)
+ #define usearch_assert_m(must_be_true, message)
+-#define usearch_noexcept_m noexcept
+ #else
+ #define usearch_assert_m(must_be_true, message)                                                                        \
+     if (!(must_be_true)) {                                                                                             \
+         usearch_raise_runtime_error(message);                                                                          \
+     }
+-#define usearch_noexcept_m
+ #endif
++// KTANN: Metric/cancellation callbacks throw across USearch frames even under NDEBUG.
++#define usearch_noexcept_m
+
+ extern "C" {
+ /// @brief  Helper function to simplify debugging - trace just one symbol - `usearch_raise_runtime_error`.
 @@ -2267,7 +2267,8 @@
            typename key_at = default_key_t,                        //
            typename compressed_slot_at = default_slot_t,           //
@@ -91,13 +108,23 @@
      /// @brief  Number of "slots" available for `node_t` objects. Equals to @b `limits_.members`.
      mutable std::atomic<std::size_t> nodes_capacity_{};
 
-@@ -2581,6 +2589,93 @@
+@@ -2548,6 +2556,7 @@
+
+     precomputed_constants_t pre_{};
+     memory_mapped_file_t viewed_file_{};
++    bool immutable_{false};
+
+     /// @brief  Controls access to `max_level_` and `entry_slot_`.
+     ///         If any thread is updating those values, no other threads can `add()` or `search()`.
+@@ -2581,13 +2590,102 @@
      }
 
    public:
 +    context_t& build_context() { return contexts_[0]; }
 +    void release_build_context() {
 +        contexts_ = {};
++        nodes_mutexes_ = {};
++        immutable_ = true;
 +        limits_.threads_add = 0;
 +        limits_.threads_search = 0;
 +    }
@@ -185,7 +212,50 @@
      std::size_t connectivity() const noexcept { return config_.connectivity; }
      std::size_t capacity() const noexcept { return nodes_capacity_; }
      std::size_t size() const noexcept { return nodes_count_; }
-@@ -3431,7 +3526,8 @@
+     std::size_t max_level() const noexcept { return nodes_count_ ? static_cast<std::size_t>(max_level_) : 0; }
+     index_config_t const& config() const noexcept { return config_; }
+     index_limits_t const& limits() const noexcept { return limits_; }
+-    bool is_immutable() const noexcept { return bool(viewed_file_); }
++    bool is_immutable() const noexcept { return immutable_ || bool(viewed_file_); }
+     explicit operator bool() const noexcept { return config_.is_valid(); }
+
+     /**
+@@ -2862,6 +2960,7 @@
+         limits_ = index_limits_t{0, 0};
+         nodes_capacity_ = 0;
+         viewed_file_ = memory_mapped_file_t{};
++        immutable_ = false;
+         tape_allocator_ = {};
+     }
+
+@@ -2875,6 +2974,7 @@
+         std::swap(tape_allocator_, other.tape_allocator_);
+         std::swap(pre_, other.pre_);
+         std::swap(viewed_file_, other.viewed_file_);
++        std::swap(immutable_, other.immutable_);
+         std::swap(max_level_, other.max_level_);
+         std::swap(entry_slot_, other.entry_slot_);
+         std::swap(nodes_, other.nodes_);
+@@ -2927,6 +3027,7 @@
+         nodes_ = std::move(new_nodes);
+         contexts_ = std::move(new_contexts);
+         nodes_mutexes_ = std::move(new_mutexes);
++        immutable_ = false;
+         return true;
+     }
+
+@@ -3329,8 +3430,9 @@
+         if (!config.expansion)
+             config.expansion = default_expansion_add();
+
+-        usearch_assert_m(!is_immutable(), "Can't add to an immutable index");
+         add_result_t result;
++        if (is_immutable())
++            return result.failed("Can't update an immutable index");
+         compressed_slot_t updated_slot = iterator.slot_;
+
+         // Make sure we have enough local memory to perform this request
+@@ -3431,7 +3533,8 @@
          metric_at&& metric,                        //
          index_search_config_t config = {},         //
          predicate_at&& predicate = predicate_at{}, //
@@ -195,7 +265,7 @@
 
          // Someone is gonna fuzz this, so let's make sure we cover the basics
          if (!wanted)
-@@ -3442,13 +3538,14 @@
+@@ -3442,13 +3545,14 @@
              config.expansion = default_expansion_search();
 
          // Using references is cleaner, but would result in UBSan false positives
@@ -212,7 +282,7 @@
          context_t& context = *context_ptr;
          top_candidates_t& top = *top_ptr;
          // Go down the level, tracking only the closest match
-@@ -3789,18 +3886,27 @@
+@@ -3789,18 +3893,27 @@
              reset();
              return result.failed("Out of memory");
          }
@@ -241,7 +311,7 @@
              if (!progress(i + 1, header_size.value))
                  return result.failed("Terminated by user");
          }
-@@ -4366,10 +4472,24 @@
+@@ -4366,10 +4479,25 @@
          }
      }
 
@@ -249,13 +319,14 @@
 -        std::uniform_real_distribution<double> distribution(0.0, 1.0);
 -        double r = -std::log(distribution(level_generator)) * pre_.inverse_log_connectivity;
 -        return (level_t)r;
-+    // KTANN: geometric levels stop when their expected population at 65536 nodes is below one.
++    // KTANN: layer caps use a fixed 2^16 reference population, not a node capacity limit.
++    // Keep RNG consumption and degree-specific layer caps stable for persisted graphs.
 +    level_t choose_random_level_(std::uint64_t& state) const noexcept {
 +        std::uint64_t threshold = UINT64_MAX / config_.connectivity;
 +        threshold += UINT64_MAX % config_.connectivity == config_.connectivity - 1;
 +        level_t level = 0;
 +        level_t highest = 0;
-+        for (std::size_t population = 65536; population >= config_.connectivity;
++        for (std::size_t population = std::size_t(1) << 16; population >= config_.connectivity;
 +             population /= config_.connectivity) ++highest;
 +        while (level != 16) {
 +            std::uint64_t word = (state += UINT64_C(0x9e3779b97f4a7c15));
@@ -270,7 +341,7 @@
      }
 
      struct candidates_range_t;
-@@ -4378,7 +4498,7 @@
+@@ -4378,7 +4506,7 @@
 
          index_gt const& index_;
          neighbors_ref_t neighbors_;
@@ -279,7 +350,7 @@
          std::size_t current_;
 
          candidates_iterator_t& skip_missing() noexcept {
-@@ -4403,7 +4523,7 @@
+@@ -4403,7 +4531,7 @@
          using reference = misaligned_ref_gt<element_t>;
 
          value_type operator*() const noexcept { return neighbors_[current_]; }
@@ -288,7 +359,7 @@
                                std::size_t progress) noexcept
              : index_(index), neighbors_(neighbors), visits_(visits), current_(progress) {}
          candidates_iterator_t operator++(int) noexcept {
-@@ -4428,7 +4548,7 @@
+@@ -4428,7 +4556,7 @@
      struct candidates_range_t {
          index_gt const& index;
          neighbors_ref_t neighbors;
@@ -297,7 +368,7 @@
 
          candidates_iterator_t begin() const noexcept {
              return candidates_iterator_t{index, neighbors, visits, 0}.skip_missing();
-@@ -4439,9 +4559,9 @@
+@@ -4439,9 +4567,9 @@
      template <typename value_at, typename metric_at, typename prefetch_at = dummy_prefetch_t>
      compressed_slot_t search_for_one_(                                //
          value_at&& query, metric_at&& metric, prefetch_at&& prefetch, //
@@ -309,7 +380,7 @@
          visits.clear();
 
          // Optional prefetching
-@@ -4464,14 +4584,16 @@
+@@ -4464,14 +4592,16 @@
                  }
 
                  // Actual traversal
@@ -334,7 +405,7 @@
 
                  context.iteration_cycles++;
              } while (changed);
-@@ -4487,9 +4609,9 @@
+@@ -4487,9 +4617,9 @@
      template <typename value_at, typename metric_at, typename prefetch_at = dummy_prefetch_t>
      bool search_to_insert_(                                           //
          value_at&& query, metric_at&& metric, prefetch_at&& prefetch, //
@@ -346,7 +417,7 @@
          next_candidates_t& next = context.next_candidates; // pop min, push
          top_candidates_t& top = context.top_candidates;    // pop max, push
 
-@@ -4547,7 +4669,8 @@
+@@ -4547,7 +4677,8 @@
                  // so we don't have to lock it.
                  // node_lock_t successor_lock = node_lock_(successor_slot);
                  distance_t successor_dist = context.measure(query, citerator_at(successor_slot), metric);
@@ -356,7 +427,7 @@
                      // This can substantially grow our priority queue:
                      next.insert({-successor_dist, successor_slot});
                      // This will automatically evict poor matches:
-@@ -4568,9 +4691,9 @@
+@@ -4568,9 +4699,9 @@
      bool search_to_update_(                                           //
          value_at&& query, metric_at&& metric, prefetch_at&& prefetch, //
          compressed_slot_t start_slot, compressed_slot_t updated_slot, level_t level, std::size_t top_limit,
@@ -368,7 +439,7 @@
          next_candidates_t& next = context.next_candidates; // pop min, push
          top_candidates_t& top = context.top_candidates;    // pop max, push
 
-@@ -4663,7 +4786,7 @@
+@@ -4663,7 +4794,7 @@
          value_at&& query, metric_at&& metric, predicate_at&& predicate, prefetch_at&& prefetch, //
          compressed_slot_t start_slot, std::size_t expansion, context_t& context) const usearch_noexcept_m {
 
@@ -377,7 +448,7 @@
          next_candidates_t& next = context.next_candidates; // pop min, push
          top_candidates_t& top = context.top_candidates;    // pop max, push
          std::size_t const top_limit = expansion;
-@@ -4711,12 +4834,12 @@
+@@ -4711,12 +4842,12 @@
              if (!visits.reserve(visits.size() + candidate_neighbors.size()))
                  return false;
 
@@ -396,7 +467,7 @@
                      // This can substantially grow our priority queue:
                      next.insert({-successor_dist, successor_slot});
                      if (is_dummy<predicate_at>() ||
-@@ -4725,7 +4848,7 @@
+@@ -4725,7 +4856,7 @@
                          radius = top.top().distance;
                      }
                  }
@@ -405,7 +476,7 @@
          }
 
          return true;
-@@ -4761,7 +4884,7 @@
+@@ -4761,7 +4892,7 @@
      distance_t inter_neighbor_distance_(                                   //
          candidate_t const& candidate, candidate_t const& submitted,        //
          compressed_slot_t override_slot, override_value_at override_value, //
@@ -414,7 +485,7 @@
          if (candidate.slot == override_slot)
              return context.measure(override_value, citerator_at(submitted.slot), metric);
          else if (submitted.slot == override_slot)
-@@ -4774,7 +4897,7 @@
+@@ -4774,7 +4905,7 @@
      distance_t inter_neighbor_distance_(                            //
          candidate_t const& candidate, candidate_t const& submitted, //
          compressed_slot_t, std::nullptr_t,                          //
@@ -423,7 +494,7 @@
          return context.measure(citerator_at(candidate.slot), citerator_at(submitted.slot), metric);
      }
 
-@@ -4796,7 +4919,7 @@
+@@ -4796,7 +4927,7 @@
          std::size_t needed, top_candidates_t& top, context_t& context, //
          std::size_t& refines_counter,                                  //
          compressed_slot_t override_slot = ((std::numeric_limits<compressed_slot_t>::max))(),
