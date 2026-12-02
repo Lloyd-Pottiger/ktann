@@ -1,40 +1,80 @@
 //! Snapshot-bound graph bodies shared by exact and graph routing.
 
 use super::*;
-use crate::api::Metric;
 use crate::search::local_hnsw::{
     Candidate, Parameters, Workspace, body::InternalGraphBody, native_error,
     persistence::GraphSource,
 };
-use crate::search::numeric::VectorKernel;
+use crate::search::numeric::MetricKernel;
 use crate::storage::keys::LogicalKey;
 use crate::storage::values::{GRAPH_CHUNK_BYTES, GraphChunk, GraphDescriptor};
 
 /// All observed incoming partition references, keyed by query-local tree ordinal.
 pub(crate) type PartitionReferences = std::collections::HashSet<(u32, PartitionKey)>;
 
+/// Query-owned reusable native HNSW workspace shared across internal visits.
+///
+/// Owned exclusively by one traversal and moved across blocking execution
+/// boundaries without locks; reallocated only when a subsequent parent needs
+/// a larger `(n, m)` capacity or a tighter memory ceiling.
+#[derive(Default)]
+pub(crate) struct QueryWorkspace {
+    inner: Option<(Workspace, usize, usize)>,
+}
+
+impl QueryWorkspace {
+    /// Returns a workspace meeting `(n, m)` within `available` bytes, reusing
+    /// the existing allocation whenever it already fits.
+    fn get_or_alloc(&mut self, n: usize, m: usize, available: usize) -> Result<&mut Workspace> {
+        let reusable = self.inner.as_ref().is_some_and(|(ws, cap_n, cap_m)| {
+            *cap_n >= n && *cap_m >= m && ws.allocated_bytes() <= available
+        });
+        if !reusable {
+            // Drop any old workspace before allocating so peak native memory stays bounded.
+            self.inner = None;
+            let ws = Workspace::new(n, m, available).map_err(native_error)?;
+            return Ok(&mut self.inner.insert((ws, n, m)).0);
+        }
+        let Some((ws, _, _)) = self.inner.as_mut() else {
+            unreachable!("reusable check guarantees an initialized workspace")
+        };
+        Ok(ws)
+    }
+}
+
+/// Inputs for one snapshot-bound internal graph routing step.
+pub(crate) struct GraphRoutingRequest<'a> {
+    pub(crate) body: BodyRequest<'a>,
+    pub(crate) retained_bytes: usize,
+    pub(crate) query: Arc<[f32]>,
+    pub(crate) beam: usize,
+    pub(crate) mode: crate::api::RoutingMode,
+    pub(crate) tree: u32,
+}
+
+/// Candidates and returned query-owned state from one internal graph visit.
+pub(crate) struct GraphRoutingOutput {
+    pub(crate) candidates: Vec<(PartitionKey, f64)>,
+    pub(crate) references: PartitionReferences,
+    pub(crate) workspace: QueryWorkspace,
+}
+
 /// Runtime execution boundary: one snapshot, bounded owned CPU work and control.
 /// Traversal owns candidate selection; the runtime owns admission and dispatch.
 pub(crate) trait RoutingExecution: Sync {
     /// Per-query ceiling for retained routing state and graph work.
     fn working_byte_limit(&self) -> usize;
+
     fn checkpoint(&self) -> Result<()>;
-    async fn read<T: ReadOps>(
+
+    async fn route_graph<T: ReadOps>(
         &self,
         txn: &mut ReadLogicalTxn<'_, T>,
         manifest: &IndexManifest,
-        request: BodyRequest<'_>,
-        retained_bytes: usize,
-    ) -> Result<RoutingGraph>;
-    async fn candidates(
-        &self,
-        graph: RoutingGraph,
-        query: Vec<f32>,
-        beam: usize,
-        mode: crate::api::RoutingMode,
-        tree: u32,
+        request: GraphRoutingRequest<'_>,
         references: PartitionReferences,
-    ) -> Result<(Vec<(PartitionKey, f64)>, PartitionReferences)>;
+        workspace: QueryWorkspace,
+    ) -> Result<GraphRoutingOutput>;
 }
 
 /// An admitted complete snapshot read, ready for CPU restoration outside the executor.
@@ -48,9 +88,7 @@ pub(crate) struct GraphLoad {
     key: CacheKey,
     header: PartitionHeader,
     parameters: Parameters,
-    dimension: usize,
-    metric: Metric,
-    rotation_seed: [u8; 32],
+    kernel: MetricKernel,
     children: Box<[ChildEntry]>,
     body_bytes: u64,
     descriptor: GraphDescriptor,
@@ -136,13 +174,14 @@ impl RoutingGraph {
         Ok(output)
     }
 
-    /// Native query work; invoke only inside an admitted blocking task. Scratch is
-    /// private to this query, while all concurrent queries share immutable topology.
-    pub(crate) fn search(
+    /// Native query work; reuses `workspace` across internal visits and short-circuits
+    /// `beam >= entries.len()` in pure Rust without allocating native scratch.
+    pub(crate) fn search_with_workspace(
         &self,
         query: &[f32],
         beam: usize,
         ef: usize,
+        workspace: &mut QueryWorkspace,
         check: &(dyn Fn() -> Result<()> + Sync),
     ) -> Result<(Vec<(PartitionKey, f64)>, ktann_usearch::Stats)> {
         check()?;
@@ -150,14 +189,33 @@ impl RoutingGraph {
         ::metrics::histogram!("ktann.routing.effective_ef")
             .record(ef.max(beam).min(entries.len()) as f64);
         let graph = self.partition();
+        if beam >= entries.len() {
+            let (hits, stats) =
+                graph.search_exhaustive(query, beam, ef, self.working_bytes, check)?;
+            return Ok((self.map_candidates(hits, check)?, stats));
+        }
+        let admit_ceiling = graph.search_scratch_ceiling(query, beam, ef, self.working_bytes)?;
         let available = self
             .working_bytes
             .checked_sub(self.body.bytes as usize)
             .ok_or_else(limit)?;
-        let mut scratch = Workspace::new(entries.len(), self.m, available).map_err(native_error)?;
-        let (hits, stats) =
-            graph.search(query, beam, ef, self.working_bytes, &mut scratch, check)?;
+        let scratch =
+            workspace.get_or_alloc(entries.len(), self.m, available.min(admit_ceiling))?;
+        let (hits, stats) = graph.search(query, beam, ef, self.working_bytes, scratch, check)?;
         Ok((self.map_candidates(hits, check)?, stats))
+    }
+
+    /// Convenience search with a fresh workspace for isolated graph unit tests.
+    #[cfg(test)]
+    pub(crate) fn search(
+        &self,
+        query: &[f32],
+        beam: usize,
+        ef: usize,
+        check: &(dyn Fn() -> Result<()> + Sync),
+    ) -> Result<(Vec<(PartitionKey, f64)>, ktann_usearch::Stats)> {
+        let mut workspace = QueryWorkspace::default();
+        self.search_with_workspace(query, beam, ef, &mut workspace, check)
     }
 
     /// Reusable private scratch for one foreground routing batch.
@@ -202,9 +260,7 @@ impl GraphLoad {
             key,
             header,
             parameters,
-            dimension,
-            metric,
-            rotation_seed,
+            kernel,
             children,
             body_bytes,
             descriptor,
@@ -214,7 +270,6 @@ impl GraphLoad {
         } = *self;
         let started = std::time::Instant::now();
         let encoded_bytes = descriptor.bytes;
-        let kernel = VectorKernel::new(dimension, metric, rotation_seed)?;
         let graph = InternalGraphBody::restore(
             children,
             kernel,
@@ -288,18 +343,18 @@ pub(crate) async fn read_graph<T: crate::storage::LogicalReader>(
     }
     let n = header.entry_count() as usize;
     let d = manifest.config().dimension();
+    let kernel = MetricKernel::new(d, manifest.config().metric())?;
     let working_bytes = working_bytes
         .checked_sub(retained_bytes)
         .ok_or_else(limit)?;
-    // Includes child allocations and conversion to shared storage, kernel construction,
+    // Includes child allocations and conversion to shared storage,
     // private query scratch and both ordinal/mapped output arrays. Page buffers remain
     // bounded separately from complete bodies; no multi-graph prefetch is performed.
     let centroids = n
         .checked_mul(size_of::<ChildEntry>() + d * 4 + 64)
         .ok_or_else(limit)?;
-    let overhead = VectorKernel::allocation_bound(d)
-        .ok_or_else(limit)?
-        .checked_add(n * (2 * size_of::<ChildEntry>() + 2 * size_of::<Candidate>()))
+    let overhead = n
+        .checked_mul(2 * size_of::<ChildEntry>() + 2 * size_of::<Candidate>())
         .and_then(|v| v.checked_add(ktann_usearch::workspace_bound(n, parameters.m).ok()?))
         .and_then(|v| v.checked_add(2 * 1024 * 1024 + tree.as_bytes().len() * 4 + 4096 + d * 4))
         .ok_or_else(limit)?;
@@ -432,9 +487,7 @@ pub(crate) async fn read_graph<T: crate::storage::LogicalReader>(
         key: CacheKey::new(index, tree.clone(), parent, PartitionKind::Internal),
         header,
         parameters,
-        dimension: d,
-        metric: manifest.config().metric(),
-        rotation_seed: *manifest.rotation_seed(),
+        kernel,
         children,
         body_bytes,
         descriptor,

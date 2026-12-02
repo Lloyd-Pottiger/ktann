@@ -23,7 +23,7 @@ use crate::search::local_hnsw::{
         update_cached_records, update_records, validate_descriptor_envelope,
     },
 };
-use crate::search::numeric::VectorKernel;
+use crate::search::numeric::MetricKernel;
 
 fn corrupt() -> Error {
     Error::new(ErrorKind::Corruption)
@@ -444,20 +444,15 @@ impl GraphTransitionSource {
         let old_children = cached_graph.map_or(loaded_children.as_slice(), |g| g.children());
         let config = manifest.config();
         let capacity = config.max_internal_partition_entries() as usize + 2;
-        let kernel = VectorKernel::new(
-            config.dimension(),
-            config.metric(),
-            *manifest.rotation_seed(),
-        )?;
+        let kernel = MetricKernel::new(config.dimension(), config.metric())?;
         let available = working_bytes
             .checked_sub(
-                kernel.heap_bytes()
-                    + tree.as_bytes().len()
+                tree.as_bytes().len()
                     + chunk_count * std::mem::size_of::<(u32, GraphChunk)>()
                     + METADATA_BYTES,
             )
             .ok_or_else(limit)?;
-        let old = Centroids::new(&kernel, old_children, capacity, check).map_err(|e| {
+        let old = Centroids::new(kernel, old_children, capacity, check).map_err(|e| {
             if e.kind() == ErrorKind::InvalidArgument {
                 corrupt()
             } else {
@@ -474,7 +469,7 @@ impl GraphTransitionSource {
         {
             return Err(Error::invalid_argument());
         }
-        let target = Centroids::new(&kernel, &next, capacity, check)?;
+        let target = Centroids::new(kernel, &next, capacity, check)?;
         let parameters = config.local_graph().ok_or_else(corrupt)?.parameters();
         let unchanged = header
             .zip(next_header)
@@ -931,8 +926,7 @@ mod tests {
             panic!("expected graph replacement");
         };
         assert!(prepared.retained_bytes().unwrap() >= body.retained_bytes());
-        let kernel =
-            VectorKernel::new(2, manifest.config().metric(), *manifest.rotation_seed()).unwrap();
+        let kernel = MetricKernel::new(2, manifest.config().metric()).unwrap();
         let restored = InternalGraphBody::restore(
             rows().into_boxed_slice(),
             kernel,

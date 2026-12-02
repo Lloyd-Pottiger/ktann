@@ -4,13 +4,13 @@ use super::persistence::{GraphSource, binding, restore_graph};
 use super::*;
 use crate::storage::values::{GraphChunk, GraphDescriptor};
 
-/// One internal graph body: authoritative child projections, numeric kernel,
+/// One internal graph body: authoritative child projections, metric kernel,
 /// validated topology and source identity have a single owner.
 /// No self-reference or native vector copy is needed. Each query owns its scratch.
 #[derive(Debug)]
 pub(crate) struct InternalGraphBody {
     children: Box<[ChildEntry]>,
-    kernel: VectorKernel,
+    kernel: MetricKernel,
     graph: ktann_usearch::Graph,
     identity: [u8; 32],
     descriptor: GraphDescriptor,
@@ -21,7 +21,7 @@ impl InternalGraphBody {
     /// Takes the exact native topology and projections already validated by preparation.
     pub(crate) fn prepared(
         children: Vec<ChildEntry>,
-        kernel: VectorKernel,
+        kernel: MetricKernel,
         graph: ktann_usearch::Graph,
         identity: [u8; 32],
         descriptor: GraphDescriptor,
@@ -45,7 +45,7 @@ impl InternalGraphBody {
     /// Restores persisted topology without invoking construction or changing quality parameters.
     pub(crate) fn restore(
         children: Box<[ChildEntry]>,
-        kernel: VectorKernel,
+        kernel: MetricKernel,
         source: GraphSource<'_>,
         descriptor: GraphDescriptor,
         chunks: Vec<(u32, GraphChunk)>,
@@ -53,7 +53,7 @@ impl InternalGraphBody {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Self> {
         let centroids =
-            Centroids::new(&kernel, &children, children.len(), check).map_err(|error| {
+            Centroids::new(kernel, &children, children.len(), check).map_err(|error| {
                 if error.kind() == ErrorKind::InvalidArgument {
                     corrupt()
                 } else {
@@ -92,7 +92,7 @@ impl InternalGraphBody {
 
     /// Resident ownership in addition to the entries already charged by the reader.
     pub(crate) fn additional_bytes(&self) -> usize {
-        size_of::<Self>() + 32 + self.kernel.heap_bytes() + self.graph.resident_bytes()
+        size_of::<Self>() + 32 + self.graph.resident_bytes()
     }
 
     /// Exact baseline over the same validated centroid allocation.
@@ -104,14 +104,70 @@ impl InternalGraphBody {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Vec<Candidate>> {
         Centroids {
-            kernel: &self.kernel,
+            kernel: self.kernel,
             children: &self.children,
             bytes: self.centroid_bytes,
         }
         .exact(query, beam, working_bytes, check)
     }
 
-    /// Admission by the owning reader includes the kernel, body and all query state.
+    /// Exhaustive query scoring when `beam >= children.len()`, skipping workspace allocation.
+    pub(crate) fn search_exhaustive(
+        &self,
+        query: &[f32],
+        beam: usize,
+        ef: usize,
+        working_bytes: usize,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<(Vec<Candidate>, ktann_usearch::Stats)> {
+        let centroids = Centroids {
+            kernel: self.kernel,
+            children: &self.children,
+            bytes: self.centroid_bytes,
+        };
+        centroids.validate_query(query, beam)?;
+        if ef == 0 {
+            return Err(Error::invalid_argument());
+        }
+        admit(
+            self.centroid_bytes,
+            query.len() * 4,
+            self.children.len(),
+            self.graph.resident_bytes(),
+            working_bytes,
+        )?;
+        super::search_exhaustive_scoring(centroids, query, super::SearchMode::Query, check)
+    }
+
+    /// Maximum native workspace bytes that [`Self::search`] admits under `working_bytes`.
+    pub(crate) fn search_scratch_ceiling(
+        &self,
+        query: &[f32],
+        beam: usize,
+        ef: usize,
+        working_bytes: usize,
+    ) -> Result<usize> {
+        let centroids = Centroids {
+            kernel: self.kernel,
+            children: &self.children,
+            bytes: self.centroid_bytes,
+        };
+        centroids.validate_query(query, beam)?;
+        if ef == 0 {
+            return Err(Error::invalid_argument());
+        }
+        let fixed = beam
+            .min(self.children.len())
+            .checked_mul(size_of::<Candidate>())
+            .and_then(|bytes| bytes.checked_add(self.centroid_bytes))
+            .and_then(|bytes| bytes.checked_add(query.len().checked_mul(size_of::<f32>())?))
+            .and_then(|bytes| bytes.checked_add(self.graph.resident_bytes()))
+            .and_then(|bytes| bytes.checked_add(1024))
+            .ok_or_else(limit)?;
+        working_bytes.checked_sub(fixed).ok_or_else(limit)
+    }
+
+    /// Admission by the owning reader includes the body and all query state.
     pub(crate) fn search(
         &self,
         query: &[f32],
@@ -123,7 +179,7 @@ impl InternalGraphBody {
     ) -> Result<(Vec<Candidate>, ktann_usearch::Stats)> {
         search_graph(
             Centroids {
-                kernel: &self.kernel,
+                kernel: self.kernel,
                 children: &self.children,
                 bytes: self.centroid_bytes,
             },
@@ -150,7 +206,7 @@ impl InternalGraphBody {
     ) -> Result<(Vec<Candidate>, ktann_usearch::Stats)> {
         super::search_graph_scoring(
             Centroids {
-                kernel: &self.kernel,
+                kernel: self.kernel,
                 children: &self.children,
                 bytes: self.centroid_bytes,
             },

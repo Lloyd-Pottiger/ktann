@@ -16,6 +16,7 @@
 
 #[cfg(feature = "benchmark")]
 use crate::api::ErrorKind;
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::api::{
@@ -24,8 +25,9 @@ use crate::api::{
 };
 use crate::observe::labels::SearchStage;
 use crate::observe::metrics;
+use crate::search::CoopBudget;
 use crate::search::cache::PartitionCache;
-use crate::search::numeric::VectorKernel;
+use crate::search::numeric::{MetricKernel, VectorKernel};
 use crate::search::plan::{TreeKeyPlan, enumerate_tree_keys, plan_tree_keys};
 use crate::search::predicate::CompiledPredicate;
 use crate::search::rerank::exact_rerank;
@@ -58,8 +60,8 @@ pub(crate) struct PreparedSearch {
     request: SearchRequest,
     budgets: SearchBudgets,
     leaf_beam: u32,
-    kernel: VectorKernel,
-    routing: Box<[f32]>,
+    kernel: MetricKernel,
+    routing: Arc<[f32]>,
     predicate: Option<CompiledPredicate>,
     plan: TreeKeyPlan,
     #[cfg(feature = "benchmark")]
@@ -68,9 +70,10 @@ pub(crate) struct PreparedSearch {
 }
 
 impl PreparedSearch {
-    /// Validates and compiles one search request for `manifest`.
+    /// Validates and compiles one search request for `manifest` using the cached `kernel`.
     pub(crate) fn new(
         manifest: &IndexManifest,
+        kernel: &VectorKernel,
         defaults: SearchBudgets,
         range_limit: u32,
         mut request: SearchRequest,
@@ -85,12 +88,7 @@ impl PreparedSearch {
             return Err(Error::invalid_argument());
         }
         let leaf_beam = request.options().resolved_leaf_beam_size();
-        let kernel = VectorKernel::new(
-            config.dimension(),
-            config.metric(),
-            *manifest.rotation_seed(),
-        )?;
-        let routing = kernel.preprocess(request.vector())?;
+        let routing = Arc::from(kernel.preprocess(request.vector())?);
         let predicate = request
             .predicate()
             .cloned()
@@ -101,7 +99,7 @@ impl PreparedSearch {
             request,
             budgets,
             leaf_beam,
-            kernel,
+            kernel: kernel.metric_kernel(),
             routing,
             predicate,
             plan,
@@ -148,8 +146,9 @@ pub(crate) async fn search<B: Backend>(
     .await?;
     context.checkpoint()?;
 
+    let mut coop = CoopBudget::new();
     let traversal_request = TraversalRequest::new(
-        &prepared.routing,
+        Arc::clone(&prepared.routing),
         enumeration.trees(),
         prepared.predicate.as_ref(),
         prepared.budgets,
@@ -161,9 +160,10 @@ pub(crate) async fn search<B: Backend>(
     let mut traversal = traverse(
         &mut txn,
         cache,
-        &prepared.kernel,
+        prepared.kernel,
         traversal_request,
         context,
+        &mut coop,
     )
     .await?;
     context.checkpoint()?;
@@ -208,10 +208,11 @@ pub(crate) async fn search<B: Backend>(
     let reranking_started = Instant::now();
     let rerank = exact_rerank(
         &mut txn,
-        &prepared.kernel,
+        prepared.kernel,
         prepared.request.vector(),
         selected,
         prepared.request.k(),
+        &mut coop,
         &|| context.checkpoint(),
     )
     .await?;

@@ -4,7 +4,6 @@ use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, MAX_DIMENSION, Result};
 
-use super::rounding::{next_down, next_up};
 use super::{CodeHeader, RaBitQ7};
 
 const HEADER_BYTES: usize = 12;
@@ -226,9 +225,9 @@ fn difference_bounds(component: f64, reconstruction: f64) -> (f64, f64) {
     let difference = component - reconstruction;
     let roundoff = two_sum_roundoff(component, -reconstruction, difference);
     if roundoff > 0.0 {
-        (difference, next_up(difference))
+        (difference, difference.next_up())
     } else if roundoff < 0.0 {
-        (next_down(difference), difference)
+        (difference.next_down(), difference)
     } else {
         (difference, difference)
     }
@@ -238,7 +237,7 @@ fn nonnegative_product_upper(left: f64, right: f64) -> f64 {
     let product = left * right;
     let roundoff = left.mul_add(right, -product);
     if roundoff > 0.0 {
-        next_up(product)
+        product.next_up()
     } else {
         product
     }
@@ -247,7 +246,7 @@ fn nonnegative_product_upper(left: f64, right: f64) -> f64 {
 fn nonnegative_sum_upper(left: f64, right: f64) -> f64 {
     let sum = left + right;
     let roundoff = two_sum_roundoff(left, right, sum);
-    if roundoff > 0.0 { next_up(sum) } else { sum }
+    if roundoff > 0.0 { sum.next_up() } else { sum }
 }
 
 fn two_sum_roundoff(left: f64, right: f64, sum: f64) -> f64 {

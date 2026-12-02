@@ -10,8 +10,9 @@ use crate::api::{Error, ErrorKind, Result, SearchHit};
 use crate::storage::ReadLogicalTxn;
 use crate::storage::backend::ReadOps;
 
+use super::CoopBudget;
 use super::candidates::LeafCandidate;
-use super::numeric::{ExactDistance, VectorKernel, compare_finite};
+use super::numeric::{ExactDistance, MetricKernel, compare_finite};
 
 /// The number of Vector Records loaded per backend batch.
 ///
@@ -69,10 +70,11 @@ impl ExactRerankOutcome {
 /// for identical inputs.
 pub(crate) async fn exact_rerank<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
-    kernel: &VectorKernel,
+    kernel: MetricKernel,
     query: &[f32],
     candidates: Vec<LeafCandidate>,
     k: usize,
+    coop: &mut CoopBudget,
     check: &(impl Fn() -> Result<()> + Sync),
 ) -> Result<ExactRerankOutcome> {
     if k == 0 {
@@ -83,19 +85,22 @@ pub(crate) async fn exact_rerank<T: ReadOps>(
     let mut scored: Vec<(Bytes, ExactDistance)> = Vec::with_capacity(load_count);
     if load_count != 0 {
         let exact_query = kernel.prepare_exact_query(query)?;
+        let record_work = 64 + query.len().saturating_mul(2);
         for (batch_index, batch) in candidates.chunks(RECORD_LOAD_BATCH).enumerate() {
             check()?;
             if batch_index > 0 {
-                super::cooperate(check).await?;
+                coop.yield_now(check).await?;
             }
             let ids = batch
                 .iter()
                 .map(|candidate| candidate.record_id().clone())
                 .collect();
             let groups = txn.read_record_groups(ids, false).await?;
-            for (ordinal, (candidate, group)) in batch.iter().zip(groups).enumerate() {
-                if ordinal > 0 && ordinal % 32 == 0 {
-                    super::cooperate(check).await?;
+            let mut uncharged = 0_usize;
+            for (candidate, group) in batch.iter().zip(groups) {
+                if uncharged >= 32 {
+                    coop.consume(uncharged * record_work, check).await?;
+                    uncharged = 0;
                 }
                 let group = group.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
                 let record = group.record();
@@ -107,6 +112,10 @@ pub(crate) async fn exact_rerank<T: ReadOps>(
                 }
                 let distance = exact_query.distance_validated(record.vector())?;
                 scored.push((candidate.record_id().clone(), distance));
+                uncharged += 1;
+            }
+            if uncharged > 0 {
+                coop.consume(uncharged * record_work, check).await?;
             }
         }
     }
@@ -152,7 +161,8 @@ mod tests {
         ValueCodec, VectorRecord,
     };
 
-    use super::super::numeric::VectorKernel;
+    use super::super::CoopBudget;
+    use super::super::numeric::MetricKernel;
     use super::super::predicate::CompiledPredicate;
     use super::super::rabitq::test_approximate_distance;
     use super::{ExactRerankOutcome, LeafCandidate, exact_rerank};
@@ -314,8 +324,12 @@ mod tests {
     ) -> Result<ExactRerankOutcome> {
         let mut txn = ReadLogicalTxn::for_index(txn, manifest);
         let kernel =
-            VectorKernel::new(DIMENSION, manifest.config().metric(), SEED).expect("valid kernel");
-        exact_rerank(&mut txn, &kernel, &QUERY, candidates, k, &|| Ok(())).await
+            MetricKernel::new(DIMENSION, manifest.config().metric()).expect("valid kernel");
+        let mut coop = CoopBudget::new();
+        exact_rerank(&mut txn, kernel, &QUERY, candidates, k, &mut coop, &|| {
+            Ok(())
+        })
+        .await
     }
 
     fn compare(left: f64, right: f64) -> Ordering {

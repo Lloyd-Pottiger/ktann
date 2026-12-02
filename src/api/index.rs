@@ -9,6 +9,7 @@ use crate::maintenance::mutation;
 use crate::observe::labels::Operation;
 use crate::runtime::{OperationContext, RuntimeHandle};
 use crate::runtime::{lifecycle, reads, search, verify};
+use crate::search::numeric::VectorKernel;
 use crate::storage::backend::Backend;
 use crate::storage::values::{IndexLifecycle, IndexManifest};
 
@@ -28,6 +29,7 @@ pub struct Index<B: Backend> {
     runtime: Arc<RuntimeHandle<B>>,
     name: IndexName,
     manifest: Arc<IndexManifest>,
+    kernel: Arc<VectorKernel>,
 }
 
 impl<B: Backend> Index<B> {
@@ -41,10 +43,17 @@ impl<B: Backend> Index<B> {
             IndexLifecycle::Building => return Err(Error::new(ErrorKind::IndexBuilding)),
             IndexLifecycle::Dropping => return Err(Error::new(ErrorKind::IndexDropping)),
         }
+        let config = manifest.config();
+        let kernel = Arc::new(VectorKernel::new(
+            config.dimension(),
+            config.metric(),
+            *manifest.rotation_seed(),
+        )?);
         Ok(Self {
             runtime,
             name,
             manifest: Arc::new(manifest),
+            kernel,
         })
     }
 
@@ -288,6 +297,7 @@ impl<B: Backend> Index<B> {
         let config = self.runtime.inner.config();
         search::PreparedSearch::new(
             &self.manifest,
+            &self.kernel,
             config.default_search_budgets(),
             config.tree_key_scan_ranges(),
             request,
@@ -510,6 +520,7 @@ impl<B: Backend> Clone for Index<B> {
             runtime: Arc::clone(&self.runtime),
             name: self.name.clone(),
             manifest: Arc::clone(&self.manifest),
+            kernel: Arc::clone(&self.kernel),
         }
     }
 }

@@ -6,13 +6,16 @@
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
-use crate::search::beam_width;
-use crate::search::cache::graph::{PartitionReferences, RoutingExecution};
+use crate::search::cache::graph::{
+    GraphRoutingRequest, PartitionReferences, QueryWorkspace, RoutingExecution,
+};
 use crate::search::cache::{BodyEntries, BodyRequest, CachedBody};
 use crate::search::numeric::compare_finite;
 use crate::search::plan::EnumeratedTree;
+use crate::search::{CoopBudget, beam_width};
 use crate::storage::ReadLogicalTxn;
 use crate::storage::backend::ReadOps;
 use crate::storage::values::PartitionHeader;
@@ -77,6 +80,8 @@ pub(super) struct Frontier {
     /// targets, and discovered Child Entries. A second reference to one body is
     /// Corruption.
     referenced: PartitionReferences,
+    /// Query-owned reusable native HNSW scratch shared across internal visits.
+    workspace: QueryWorkspace,
 }
 
 impl Frontier {
@@ -87,6 +92,7 @@ impl Frontier {
             frontier: BinaryHeap::new(),
             next_frontier: HashMap::new(),
             referenced: HashSet::new(),
+            workspace: QueryWorkspace::default(),
         };
         for (ordinal, tree) in trees.iter().enumerate() {
             let ordinal =
@@ -245,6 +251,7 @@ impl Frontier {
         entry: FrontierEntry,
         header: &PartitionHeader,
         candidate_bytes: usize,
+        coop: &mut CoopBudget,
     ) -> Result<()> {
         let level = header.level() - 1;
         let beam = if self.continuation.is_some() {
@@ -259,42 +266,39 @@ impl Frontier {
             .checked_add(candidate_bytes)
             .and_then(|bytes| bytes.checked_add(context.input_bytes))
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-        let graph = context
+        let output = context
             .execution
-            .read(
+            .route_graph(
                 txn,
                 context.manifest,
-                BodyRequest {
-                    tree_key: context.request.trees[entry.tree as usize].tree_key(),
-                    partition: entry.partition,
-                    header,
+                GraphRoutingRequest {
+                    body: BodyRequest {
+                        tree_key: context.request.trees[entry.tree as usize].tree_key(),
+                        partition: entry.partition,
+                        header,
+                    },
+                    retained_bytes: retained,
+                    query: Arc::clone(&context.request.routing),
+                    beam,
+                    mode: context.request.routing_mode,
+                    tree: entry.tree,
                 },
-                retained,
-            )
-            .await?;
-        let mut query = Vec::new();
-        query
-            .try_reserve_exact(context.request.routing.len())
-            .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-        query.extend_from_slice(context.request.routing);
-        let (candidates, references) = context
-            .execution
-            .candidates(
-                graph,
-                query,
-                beam,
-                context.request.routing_mode,
-                entry.tree,
                 std::mem::take(&mut self.referenced),
+                std::mem::take(&mut self.workspace),
             )
             .await?;
-        self.referenced = references;
+        self.referenced = output.references;
+        self.workspace = output.workspace;
+        let candidates = output.candidates;
         ::metrics::counter!("ktann.routing.parent_visits", "level" => routing_level_label(header.level())).increment(1);
         ::metrics::counter!("ktann.routing.merge_candidates").increment(candidates.len() as u64);
         let merge_started = std::time::Instant::now();
-        for (ordinal, (child, distance)) in candidates.into_iter().enumerate() {
-            if ordinal > 0 && ordinal % 64 == 0 {
-                crate::search::cooperate(&|| context.execution.checkpoint()).await?;
+        let mut uncharged = 0_usize;
+        for (child, distance) in candidates {
+            if uncharged >= 64 {
+                coop.consume(uncharged * 64, &|| context.execution.checkpoint())
+                    .await?;
+                uncharged = 0;
             }
             self.merge_child(
                 entry.tree,
@@ -303,6 +307,11 @@ impl Frontier {
                 distance,
                 context.request.leaf_beam,
             )?;
+            uncharged += 1;
+        }
+        if uncharged > 0 {
+            coop.consume(uncharged * 64, &|| context.execution.checkpoint())
+                .await?;
         }
         ::metrics::histogram!("ktann.routing.merge_seconds")
             .record(merge_started.elapsed().as_secs_f64());
@@ -410,19 +419,24 @@ impl Frontier {
         header: &PartitionHeader,
         body: &CachedBody,
         candidate_bytes: usize,
+        coop: &mut CoopBudget,
     ) -> Result<()> {
         let level = header.level();
         let BodyEntries::Internal(entries) = body.entries() else {
             return Err(Error::new(ErrorKind::Corruption));
         };
         self.check_retained(context, entries.len(), candidate_bytes, 0)?;
-        for (batch, children) in entries.chunks(4).enumerate() {
-            if batch > 0 && batch % 16 == 0 {
-                crate::search::cooperate(&|| context.execution.checkpoint()).await?;
+        let child_work = 64 + context.kernel.dimension().saturating_mul(2);
+        let mut uncharged = 0_usize;
+        for children in entries.chunks(4) {
+            if uncharged >= 64 {
+                coop.consume(uncharged * child_work, &|| context.execution.checkpoint())
+                    .await?;
+                uncharged = 0;
             }
             let distances = if children.len() == 4 {
                 context.kernel.routing_centroid_distances(
-                    context.request.routing,
+                    &context.request.routing,
                     std::array::from_fn::<_, 4, _>(|lane| children[lane].centroid()),
                 )?
             } else {
@@ -430,7 +444,7 @@ impl Frontier {
                 for (child, distance) in children.iter().zip(&mut distances) {
                     *distance = context
                         .kernel
-                        .routing_distance(context.request.routing, child.centroid())?;
+                        .routing_distance(&context.request.routing, child.centroid())?;
                 }
                 distances
             };
@@ -447,6 +461,11 @@ impl Frontier {
                     context.request.leaf_beam,
                 )?;
             }
+            uncharged += children.len();
+        }
+        if uncharged > 0 {
+            coop.consume(uncharged * child_work, &|| context.execution.checkpoint())
+                .await?;
         }
         Ok(())
     }

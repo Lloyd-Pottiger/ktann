@@ -13,17 +13,22 @@ use bytes::Bytes;
 use crate::api::{Error, ErrorKind, Result, Value};
 use crate::storage::values::RecordLocation;
 
+use super::CoopBudget;
 use super::cache::{CachedLeafEntry, leaf_entry_bytes};
 use super::numeric::compare_finite;
-use super::rabitq::{ApproximateDistance, RaBitQQuery};
+use super::rabitq::{
+    ApproximateDistance, IntervalParams, RaBitQQuery, RoughScore, score_rough_batch4,
+};
 
 /// One globally retained candidate with its original snapshot projection.
 ///
-/// The pool constructs candidates from Leaf Entries: the Record ID, the exact
-/// typed filter projection, the rough distance with its conservative interval,
-/// and the source location the authoritative Record Location must match.
+/// The pool retains only the lightweight rough score and scaled dot during
+/// leaf scanning; conservative `[lower, upper]` bounds are deferred until
+/// `GlobalCandidatePool::select` runs over the `<= capacity` survivors.
 pub(crate) struct LeafCandidate {
-    distance: ApproximateDistance,
+    rough: RoughScore,
+    #[cfg(test)]
+    override_interval: Option<ApproximateDistance>,
     projection: LeafProjection,
 }
 
@@ -57,8 +62,29 @@ impl LeafCandidate {
         }
     }
 
-    pub(crate) fn distance(&self) -> ApproximateDistance {
-        self.distance
+    /// Returns the rough ranking distance used for heap admission and final sort.
+    pub(crate) const fn rough(&self) -> f64 {
+        self.rough.rough()
+    }
+
+    /// Resolves conservative `[lower, upper]` interval bounds for selection.
+    fn interval(&self, params: Option<&IntervalParams>) -> Result<ApproximateDistance> {
+        #[cfg(test)]
+        if let Some(distance) = self.override_interval {
+            return Ok(distance);
+        }
+        match &self.projection {
+            LeafProjection::Shared { source, entry } => {
+                let params = params.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+                source.entries[*entry]
+                    .finish_interval(params, self.rough)
+                    .map_err(|_| Error::new(ErrorKind::Corruption))
+            }
+            #[cfg(test)]
+            LeafProjection::Owned { .. } => {
+                unreachable!("owned test candidates always supply override_interval")
+            }
+        }
     }
 
     /// Constructs a standalone projection for rerank contract tests.
@@ -70,7 +96,8 @@ impl LeafCandidate {
         location: RecordLocation,
     ) -> Self {
         Self {
-            distance,
+            rough: RoughScore::from_test_rough(distance.rough()),
+            override_interval: Some(distance),
             projection: LeafProjection::Owned {
                 record_id,
                 fields,
@@ -160,6 +187,7 @@ impl std::hash::Hash for ObservedId {
 pub(crate) struct GlobalCandidatePool {
     capacity: usize,
     account_memory: bool,
+    interval_params: Option<IntervalParams>,
     candidates: Vec<LeafCandidate>,
     ids: Vec<ObservedId>,
     retained_bytes: usize,
@@ -169,8 +197,7 @@ pub(crate) struct GlobalCandidatePool {
 
 /// The worst candidate is the heap root; ties follow unsigned Record ID order.
 fn compare(a: &LeafCandidate, b: &LeafCandidate) -> Ordering {
-    compare_finite(a.distance().rough(), b.distance().rough())
-        .then_with(|| a.record_id().cmp(b.record_id()))
+    compare_finite(a.rough(), b.rough()).then_with(|| a.record_id().cmp(b.record_id()))
 }
 
 impl GlobalCandidatePool {
@@ -179,6 +206,7 @@ impl GlobalCandidatePool {
         Self {
             capacity,
             account_memory,
+            interval_params: None,
             candidates: Vec::new(),
             ids: Vec::new(),
             retained_bytes: 0,
@@ -193,18 +221,21 @@ impl GlobalCandidatePool {
     }
 
     /// An upper cutoff for screening; a partially filled pool cannot reject.
+    #[cfg(test)]
     fn rough_cutoff(&self) -> Option<f64> {
         if self.candidates.len() == self.capacity {
-            self.candidates
-                .first()
-                .map(|candidate| candidate.distance().rough())
+            self.candidates.first().map(LeafCandidate::rough)
         } else {
             None
         }
     }
 
-    /// Scores eligible ordinals and admits only globally competitive entries.
+    /// Scores eligible ordinals in 4-way batches and admits only globally competitive entries.
     /// None means the whole leaf; predicate matches preserve original ordinals.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "leaf projections, query, optional predicate ordinals, and cooperative control"
+    )]
     pub(crate) async fn push_leaf(
         &mut self,
         entries: &Arc<[CachedLeafEntry]>,
@@ -212,38 +243,93 @@ impl GlobalCandidatePool {
         location: RecordLocation,
         query: &RaBitQQuery,
         eligible: Option<&[usize]>,
+        coop: &mut CoopBudget,
         check: &(impl Fn() -> Result<()> + Sync),
     ) -> Result<()> {
         check()?;
+        self.interval_params = Some(query.interval_params());
         let len = eligible.map_or(entries.len(), <[usize]>::len);
         let entry_at = |i| eligible.map_or(i, |ordinals| ordinals[i]);
         self.ids
             .try_reserve(len)
             .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
+        let entry_work = 64 + query.dimension();
         let mut source = Weak::new();
-        for i in 0..len {
-            if i > 0 && i % 64 == 0 {
-                super::cooperate(check).await?;
+        let mut uncharged = 0_usize;
+        let mut i = 0;
+        while i < len {
+            if uncharged >= 64 {
+                coop.consume(uncharged * entry_work, check).await?;
+                uncharged = 0;
             }
-            let entry = entry_at(i);
-            let distance = entries[entry]
-                .code(components)
-                .score(query, self.rough_cutoff())
+            if i + 4 <= len {
+                let batch = [
+                    entry_at(i),
+                    entry_at(i + 1),
+                    entry_at(i + 2),
+                    entry_at(i + 3),
+                ];
+                let scores = score_rough_batch4(
+                    [
+                        entries[batch[0]].code(components),
+                        entries[batch[1]].code(components),
+                        entries[batch[2]].code(components),
+                        entries[batch[3]].code(components),
+                    ],
+                    query,
+                )
                 .map_err(|_| Error::new(ErrorKind::Corruption))?;
-            self.admit(entries, &location, &mut source, entry, distance)?;
+                for lane in 0..4 {
+                    self.admit_rough(entries, &location, &mut source, batch[lane], scores[lane])?;
+                }
+                i += 4;
+                uncharged += 4;
+            } else {
+                let entry = entry_at(i);
+                let score = entries[entry]
+                    .code(components)
+                    .score_rough(query)
+                    .map_err(|_| Error::new(ErrorKind::Corruption))?;
+                self.admit_rough(entries, &location, &mut source, entry, score)?;
+                i += 1;
+                uncharged += 1;
+            }
+        }
+        if uncharged > 0 {
+            coop.consume(uncharged * entry_work, check).await?;
         }
         Ok(())
     }
 
     /// Every eligible identity is retained for corruption detection, including
     /// screened or evicted entries. Projection ownership belongs only to the heap.
-    fn admit(
+    fn admit_rough(
         &mut self,
         entries: &Arc<[CachedLeafEntry]>,
         location: &RecordLocation,
         source: &mut Weak<CandidateLeaf>,
         entry: usize,
-        distance: Option<ApproximateDistance>,
+        rough: RoughScore,
+    ) -> Result<()> {
+        self.admit_candidate(
+            entries,
+            location,
+            source,
+            entry,
+            rough,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn admit_candidate(
+        &mut self,
+        entries: &Arc<[CachedLeafEntry]>,
+        location: &RecordLocation,
+        source: &mut Weak<CandidateLeaf>,
+        entry: usize,
+        rough: RoughScore,
+        #[cfg(test)] override_interval: Option<ApproximateDistance>,
     ) -> Result<()> {
         let id = entries[entry].record_id();
         let observed = ObservedId::new(id);
@@ -252,14 +338,10 @@ impl GlobalCandidatePool {
             .checked_add(observed.shared_bytes())
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
         self.ids.push(observed);
-        let Some(distance) = distance else {
-            self.truncated = true;
-            return Ok(());
-        };
         if self.candidates.len() == self.capacity {
             self.truncated = true;
             if self.capacity == 0
-                || compare_finite(distance.rough(), self.candidates[0].distance().rough())
+                || compare_finite(rough.rough(), self.candidates[0].rough())
                     .then_with(|| id.cmp(self.candidates[0].record_id()))
                     != Ordering::Less
             {
@@ -297,7 +379,9 @@ impl GlobalCandidatePool {
             }
         };
         let candidate = LeafCandidate {
-            distance,
+            rough,
+            #[cfg(test)]
+            override_interval,
             projection: LeafProjection::Shared { source, entry },
         };
         if self.candidates.len() < self.capacity {
@@ -352,19 +436,26 @@ impl GlobalCandidatePool {
     /// the scratch storage. Borrowed keys require no additional ID references.
     pub(crate) async fn validate_membership(
         &mut self,
+        coop: &mut CoopBudget,
         check: &(impl Fn() -> Result<()> + Sync),
     ) -> Result<()> {
         check()?;
         let mut seen = HashSet::new();
         seen.try_reserve(self.ids.len())
             .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-        for (ordinal, id) in self.ids.iter().enumerate() {
-            if ordinal > 0 && ordinal % 256 == 0 {
-                super::cooperate(check).await?;
+        let mut uncharged = 0_usize;
+        for id in &self.ids {
+            if uncharged >= 256 {
+                coop.consume(uncharged * 64, check).await?;
+                uncharged = 0;
             }
             if !seen.insert(id) {
                 return Err(Error::new(ErrorKind::Corruption));
             }
+            uncharged += 1;
+        }
+        if uncharged > 0 {
+            coop.consume(uncharged * 64, check).await?;
         }
         drop(seen);
         self.ids = Vec::new();
@@ -418,18 +509,34 @@ impl GlobalCandidatePool {
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))
     }
 
-    /// Excludes nonoverlapping retained candidates, then orders exact rerank work.
+    /// Computes conservative bounds for the `<= capacity` survivors, excludes
+    /// nonoverlapping candidates when at least `k` exist, then orders exact rerank work.
     pub(crate) fn select(mut self, k: usize) -> Result<(Vec<LeafCandidate>, bool)> {
         if k == 0 {
             return Err(Error::invalid_argument());
         }
         if self.candidates.len() >= k {
-            let (_, threshold, _) = self.candidates.select_nth_unstable_by(k - 1, |a, b| {
-                a.distance().upper().total_cmp(&b.distance().upper())
+            let mut lowers = Vec::new();
+            let mut uppers = Vec::new();
+            lowers
+                .try_reserve_exact(self.candidates.len())
+                .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
+            uppers
+                .try_reserve_exact(self.candidates.len())
+                .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
+            let params = self.interval_params.as_ref();
+            for candidate in &self.candidates {
+                let interval = candidate.interval(params)?;
+                lowers.push(interval.lower());
+                uppers.push(interval.upper());
+            }
+            let (_, &mut upper_threshold, _) = uppers.select_nth_unstable_by(k - 1, f64::total_cmp);
+            let mut ordinal = 0;
+            self.candidates.retain(|_| {
+                let keep = lowers[ordinal] <= upper_threshold;
+                ordinal += 1;
+                keep
             });
-            let upper = threshold.distance().upper();
-            self.candidates
-                .retain(|candidate| candidate.distance().lower() <= upper);
         }
         self.candidates.sort_unstable_by(compare);
         Ok((self.candidates, self.truncated))
@@ -480,7 +587,14 @@ mod tests {
             .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
         let mut source = Weak::new();
         for &(entry, distance) in scored {
-            pool.admit(entries, location, &mut source, entry, Some(distance))?;
+            pool.admit_candidate(
+                entries,
+                location,
+                &mut source,
+                entry,
+                RoughScore::from_test_rough(distance.rough()),
+                Some(distance),
+            )?;
         }
         Ok(())
     }
@@ -516,7 +630,9 @@ mod tests {
                 expected.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
                 let truncated = expected.len() > budget;
                 expected.truncate(budget);
-                pool.validate_membership(&|| Ok(())).await.unwrap();
+                pool.validate_membership(&mut CoopBudget::new(), &|| Ok(()))
+                    .await
+                    .unwrap();
                 let (actual, was_truncated) = pool.select(1000).unwrap();
                 assert_eq!(was_truncated, truncated);
                 for (actual, expected) in actual.iter().zip(&expected) {
@@ -560,7 +676,7 @@ mod tests {
         let (selected, truncated) = pool.select(3).unwrap();
         assert_eq!(selected.len(), 3);
         assert!(!truncated);
-        assert_eq!(selected[2].distance().rough(), 2.0);
+        assert_eq!(selected[2].rough(), 2.0);
     }
 
     /// Cancellation is checked during a leaf, including entries screened out
@@ -598,8 +714,9 @@ mod tests {
             }
         };
         let mut pool = GlobalCandidatePool::new(1, false);
+        let mut coop = CoopBudget::new();
         let error = pool
-            .push_leaf(&entries, &codes, location, &query, None, &check)
+            .push_leaf(&entries, &codes, location, &query, None, &mut coop, &check)
             .await
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Cancelled);
@@ -631,6 +748,7 @@ mod tests {
             PartitionKey::new(1).unwrap(),
         );
         let mut pool = GlobalCandidatePool::new(1, true);
+        let mut coop = CoopBudget::new();
         assert_eq!(pool.rough_cutoff(), None);
         pool.push_leaf(
             &entries,
@@ -638,6 +756,7 @@ mod tests {
             location.clone(),
             &query,
             Some(&[0]),
+            &mut coop,
             &|| Ok(()),
         )
         .await
@@ -657,6 +776,7 @@ mod tests {
             location,
             &query,
             Some(&[1, 2]),
+            &mut coop,
             &|| Ok(()),
         )
         .await
@@ -665,7 +785,7 @@ mod tests {
         assert_eq!(pool.ids.len(), 3);
         assert!(pool.heap_bytes().unwrap() > before);
         assert_eq!(
-            pool.validate_membership(&|| Ok(()))
+            pool.validate_membership(&mut coop, &|| Ok(()))
                 .await
                 .unwrap_err()
                 .kind(),
@@ -703,7 +823,11 @@ mod tests {
             &[(0, test_approximate_distance(10.0))],
         )
         .unwrap();
-        let error = pool.validate_membership(&|| Ok(())).await.err().unwrap();
+        let error = pool
+            .validate_membership(&mut CoopBudget::new(), &|| Ok(()))
+            .await
+            .err()
+            .unwrap();
         assert_eq!(error.kind(), ErrorKind::Corruption);
     }
 
@@ -715,7 +839,7 @@ mod tests {
             let scored = [0, 1, 0].map(|i| (i, test_approximate_distance(i as f64)));
             push_scored(&mut pool, &entries, &location, &scored).unwrap();
             assert_eq!(
-                pool.validate_membership(&|| Ok(()))
+                pool.validate_membership(&mut CoopBudget::new(), &|| Ok(()))
                     .await
                     .err()
                     .unwrap()
@@ -769,6 +893,7 @@ mod tests {
                     for filtered in [false, true] {
                         let mut reference = GlobalCandidatePool::new(budget, true);
                         let mut screened = GlobalCandidatePool::new(budget, true);
+                        let mut coop = CoopBudget::new();
                         for (leaf, (entries, codes)) in leaves.iter().enumerate() {
                             let indices: Vec<_> = (0..entries.len())
                                 .filter(|i| !filtered || i % 3 == 0)
@@ -793,16 +918,18 @@ mod tests {
                                     location,
                                     &query,
                                     if filtered { Some(&indices) } else { None },
+                                    &mut coop,
                                     &|| Ok(()),
                                 )
                                 .await
                                 .unwrap();
                             let ordered = |pool: &GlobalCandidatePool| {
+                                let params = pool.interval_params.as_ref();
                                 let mut values: Vec<_> = pool
                                     .candidates()
                                     .iter()
                                     .map(|candidate| {
-                                        let distance = candidate.distance();
+                                        let distance = candidate.interval(params).unwrap();
                                         (
                                             candidate.record_id().clone(),
                                             distance.rough().to_bits(),
@@ -821,8 +948,29 @@ mod tests {
                             );
                             assert_eq!(reference.truncated, screened.truncated);
                         }
-                        reference.validate_membership(&|| Ok(())).await.unwrap();
-                        screened.validate_membership(&|| Ok(())).await.unwrap();
+                        reference
+                            .validate_membership(&mut coop, &|| Ok(()))
+                            .await
+                            .unwrap();
+                        screened
+                            .validate_membership(&mut coop, &|| Ok(()))
+                            .await
+                            .unwrap();
+                        let k = budget.clamp(1, 5);
+                        let (ref_selected, ref_trunc) = reference.select(k).unwrap();
+                        let (scr_selected, scr_trunc) = screened.select(k).unwrap();
+                        assert_eq!(ref_trunc, scr_trunc);
+                        assert_eq!(
+                            ref_selected
+                                .iter()
+                                .map(|c| (c.record_id().clone(), c.rough().to_bits()))
+                                .collect::<Vec<_>>(),
+                            scr_selected
+                                .iter()
+                                .map(|c| (c.record_id().clone(), c.rough().to_bits()))
+                                .collect::<Vec<_>>(),
+                            "select({k}) mismatch dim={dimension}, metric={metric:?}, budget={budget}, filtered={filtered}"
+                        );
                     }
                 }
             }
@@ -870,7 +1018,9 @@ mod tests {
                 drop(entries);
                 assert!(released.upgrade().is_none());
             }
-            let result = pool.validate_membership(&|| Ok(())).await;
+            let result = pool
+                .validate_membership(&mut CoopBudget::new(), &|| Ok(()))
+                .await;
             if duplicate.is_some() {
                 assert_eq!(result.unwrap_err().kind(), ErrorKind::Corruption);
             } else {
@@ -920,12 +1070,70 @@ mod tests {
                     push_scored(&mut pool, entries, &location, &scored).unwrap();
                 }
                 peak_accounted = peak_accounted.max(pool.heap_bytes().unwrap());
-                pool.validate_membership(&|| Ok(())).await.unwrap();
+                pool.validate_membership(&mut CoopBudget::new(), &|| Ok(()))
+                    .await
+                    .unwrap();
                 assert!(pool.candidates.is_empty());
             }
             eprintln!(
                 "membership ids=32768 id_len={id_len} us_per_scan={:.3} accounted_bytes={peak_accounted}",
                 started.elapsed().as_secs_f64() * 1e6 / 64.0
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn push_leaf_and_validate_charge_exact_coop_work_on_chunk_multiples() {
+        let dim = 8_usize;
+        let entry_work = 64 + dim;
+        let query = RaBitQQuery::new(&[1.0; 8], Metric::L2).unwrap();
+        let location = RecordLocation::new(
+            TreeKey::encode(&[], &[]).unwrap(),
+            PartitionKey::new(1).unwrap(),
+        );
+        for len in [0_usize, 1, 63, 64, 65, 128, 129, 256] {
+            let mut codes = Vec::new();
+            let entries: Arc<[CachedLeafEntry]> = (0..len)
+                .map(|i| {
+                    CachedLeafEntry::from_leaf(
+                        LeafEntry::new(
+                            Bytes::copy_from_slice(&(i as u32).to_be_bytes()),
+                            vec![],
+                            RaBitQ7::quantize(&[i as f32 / 100.0; 8]).unwrap(),
+                        ),
+                        dim,
+                        &mut codes,
+                    )
+                })
+                .collect::<Vec<_>>()
+                .into();
+            let mut pool = GlobalCandidatePool::new(16, true);
+            let mut coop = CoopBudget::new();
+            pool.push_leaf(
+                &entries,
+                &codes,
+                location.clone(),
+                &query,
+                None,
+                &mut coop,
+                &|| Ok(()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                coop.work(),
+                len * entry_work,
+                "push_leaf must charge exact work for len={len}"
+            );
+
+            let mut validate_coop = CoopBudget::new();
+            pool.validate_membership(&mut validate_coop, &|| Ok(()))
+                .await
+                .unwrap();
+            assert_eq!(
+                validate_coop.work(),
+                len * 64,
+                "validate_membership must charge exact work for len={len}"
             );
         }
     }

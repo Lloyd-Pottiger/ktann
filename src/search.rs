@@ -17,6 +17,17 @@ pub(crate) mod traverse;
 #[cfg(test)]
 mod test_support;
 
+use std::time::{Duration, Instant};
+
+/// Target wall-clock slice between cooperative async yields in CPU-bound loops.
+const COOP_YIELD_INTERVAL: Duration = Duration::from_micros(350);
+
+/// Deterministic dimension-weighted work ceiling before forcing a cooperative yield.
+const COOP_WORK_BUDGET: usize = 1_000_000;
+
+/// Minimum accumulated work before polling the clock, avoiding per-item clock overhead.
+const COOP_TIME_CHECK_THRESHOLD: usize = 65_536;
+
 /// Returns the level-scaled beam width shared by search and foreground writes.
 /// The configured leaf-level width halves toward the root and never drops
 /// below one.
@@ -37,6 +48,61 @@ pub(crate) async fn cooperate(
     check()?;
     tokio::task::yield_now().await;
     check()
+}
+
+/// Work-budgeted cooperative yielder shared across search stages.
+///
+/// Checks cancellation and deadlines cheaply at every caller checkpoint, while
+/// yielding to the async executor only after enough dimension-weighted work or
+/// wall-clock time (~350 µs) has accumulated since the previous yield.
+pub(crate) struct CoopBudget {
+    work: usize,
+    last_yield: Instant,
+}
+
+impl CoopBudget {
+    /// Creates a fresh cooperative budget starting now.
+    pub(crate) fn new() -> Self {
+        Self {
+            work: 0,
+            last_yield: Instant::now(),
+        }
+    }
+
+    /// Charges `units` of CPU work, checks operation control, and yields when
+    /// either the work budget or wall-clock time slice is exhausted.
+    pub(crate) async fn consume(
+        &mut self,
+        units: usize,
+        check: &(impl Fn() -> crate::api::Result<()> + Sync),
+    ) -> crate::api::Result<()> {
+        check()?;
+        self.work = self.work.saturating_add(units);
+        if self.work >= COOP_WORK_BUDGET
+            || (self.work >= COOP_TIME_CHECK_THRESHOLD
+                && self.last_yield.elapsed() >= COOP_YIELD_INTERVAL)
+        {
+            self.yield_now(check).await?;
+        }
+        Ok(())
+    }
+
+    /// Explicitly yields to the async executor and resets the budget window.
+    pub(crate) async fn yield_now(
+        &mut self,
+        check: &(impl Fn() -> crate::api::Result<()> + Sync),
+    ) -> crate::api::Result<()> {
+        cooperate(check).await?;
+        self.work = 0;
+        self.last_yield = Instant::now();
+        Ok(())
+    }
+
+    /// Returns accumulated unyielded work units for unit tests.
+    #[cfg(test)]
+    pub(crate) const fn work(&self) -> usize {
+        self.work
+    }
 }
 
 #[cfg(test)]

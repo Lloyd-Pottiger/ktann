@@ -18,7 +18,7 @@ use bytes::Bytes;
 
 use crate::api::Result;
 
-pub(crate) use interval::RaBitQQuery;
+pub(crate) use interval::{IntervalParams, RaBitQQuery, RoughScore, score_rough_batch4};
 
 /// One borrowed canonical absolute RaBitQ7 payload.
 pub(crate) struct RaBitQ7<'a> {
@@ -72,16 +72,31 @@ impl DecodedRaBitQ7<std::ops::Range<usize>> {
             codes: &codes[self.codes.clone()],
         }
     }
+
+    /// Computes conservative interval bounds from a previously computed rough score.
+    pub(crate) fn finish_interval(
+        &self,
+        params: &IntervalParams,
+        score: RoughScore,
+    ) -> Result<ApproximateDistance> {
+        interval::finish_interval(&self.header, params, score)
+    }
 }
 
 impl DecodedRaBitQ7<&[i8]> {
     /// Scores one code, skipping interval construction above a full pool's cutoff.
+    #[cfg(test)]
     pub(crate) fn score(
         &self,
         query: &RaBitQQuery,
         cutoff: Option<f64>,
     ) -> Result<Option<ApproximateDistance>> {
         interval::score(self, query, cutoff)
+    }
+
+    /// Computes only the rough distance and scaled dot for deferred interval pruning.
+    pub(crate) fn score_rough(&self, query: &RaBitQQuery) -> Result<RoughScore> {
+        interval::score_rough(self, query)
     }
 }
 
@@ -144,6 +159,7 @@ impl ApproximateDistance {
     }
 
     /// Returns the rough ranking value.
+    #[cfg(test)]
     pub(crate) const fn rough(self) -> f64 {
         self.rough
     }

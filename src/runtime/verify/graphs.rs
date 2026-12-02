@@ -11,7 +11,7 @@ use super::Context;
 use crate::api::{ErrorKind, PartitionKey, Result, VerifyIssueKind};
 use crate::runtime::{OperationContext, check_control, compute::controlled_compute};
 use crate::search::local_hnsw::{body::InternalGraphBody, persistence::GraphSource};
-use crate::search::numeric::VectorKernel;
+use crate::search::numeric::MetricKernel;
 use crate::storage::backend::Backend;
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
@@ -186,15 +186,12 @@ impl GraphLedger {
             Some(header) if header.level() > 1 => {
                 if let Some(descriptor) = body.descriptor {
                     let dimension = cx.manifest.config().dimension();
-                    let kernel_bytes =
-                        VectorKernel::allocation_bound(dimension).unwrap_or(usize::MAX) as u64;
-                    let kernel_bytes = kernel_bytes.saturating_add(tree.as_bytes().len() as u64);
-                    cx.charge_memory(kernel_bytes);
+                    let tree_bytes = tree.as_bytes().len() as u64;
+                    cx.charge_memory(tree_bytes);
                     if !cx.truncated() {
                         let index = cx.index();
                         let tree_owned = tree.clone();
                         let metric = cx.manifest.config().metric();
-                        let seed = *cx.manifest.rotation_seed();
                         let parameters = cx.manifest.config().local_graph().unwrap().parameters();
                         let working_bytes = cx.limits.remaining_memory() as usize;
                         let result = controlled_compute(
@@ -206,7 +203,7 @@ impl GraphLedger {
                             move |options| {
                                 InternalGraphBody::restore(
                                     body.children.into_boxed_slice(),
-                                    VectorKernel::new(dimension, metric, seed)?,
+                                    MetricKernel::new(dimension, metric)?,
                                     GraphSource {
                                         index,
                                         tree: &tree_owned,
@@ -238,7 +235,7 @@ impl GraphLedger {
                             }
                             Err(error) => return Err(error),
                         }
-                        cx.release_memory(kernel_bytes);
+                        cx.release_memory(tree_bytes);
                     }
                 } else {
                     cx.issue(

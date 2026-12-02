@@ -3,112 +3,7 @@ use proptest::prelude::*;
 
 use crate::api::{ErrorKind, MAX_DIMENSION, Metric};
 
-use super::rounding::{next_down, next_up};
-
-use super::{ApproximateDistance, RaBitQ7, RaBitQQuery};
-
-#[test]
-fn adjacent_values_cover_ieee_boundaries() {
-    // Literal neighbors cover signed zeros, subnormal/normal transitions,
-    // ordinary positive/negative values, infinities, and unchanged NaN payloads.
-    let cases: [(u64, u64, u64); 18] = [
-        (
-            0x0000_0000_0000_0000,
-            0x0000_0000_0000_0001,
-            0x8000_0000_0000_0001,
-        ),
-        (
-            0x8000_0000_0000_0000,
-            0x0000_0000_0000_0001,
-            0x8000_0000_0000_0001,
-        ),
-        (
-            0x0000_0000_0000_0001,
-            0x0000_0000_0000_0002,
-            0x0000_0000_0000_0000,
-        ),
-        (
-            0x8000_0000_0000_0001,
-            0x8000_0000_0000_0000,
-            0x8000_0000_0000_0002,
-        ),
-        (
-            0x000f_ffff_ffff_ffff,
-            0x0010_0000_0000_0000,
-            0x000f_ffff_ffff_fffe,
-        ),
-        (
-            0x800f_ffff_ffff_ffff,
-            0x800f_ffff_ffff_fffe,
-            0x8010_0000_0000_0000,
-        ),
-        (
-            0x0010_0000_0000_0000,
-            0x0010_0000_0000_0001,
-            0x000f_ffff_ffff_ffff,
-        ),
-        (
-            0x8010_0000_0000_0000,
-            0x800f_ffff_ffff_ffff,
-            0x8010_0000_0000_0001,
-        ),
-        (
-            0x3ff0_0000_0000_0000,
-            0x3ff0_0000_0000_0001,
-            0x3fef_ffff_ffff_ffff,
-        ),
-        (
-            0xbff0_0000_0000_0000,
-            0xbfef_ffff_ffff_ffff,
-            0xbff0_0000_0000_0001,
-        ),
-        (
-            0x7fef_ffff_ffff_ffff,
-            0x7ff0_0000_0000_0000,
-            0x7fef_ffff_ffff_fffe,
-        ),
-        (
-            0xffef_ffff_ffff_ffff,
-            0xffef_ffff_ffff_fffe,
-            0xfff0_0000_0000_0000,
-        ),
-        (
-            0x7ff0_0000_0000_0000,
-            0x7ff0_0000_0000_0000,
-            0x7fef_ffff_ffff_ffff,
-        ),
-        (
-            0xfff0_0000_0000_0000,
-            0xffef_ffff_ffff_ffff,
-            0xfff0_0000_0000_0000,
-        ),
-        (
-            0x7ff0_0000_0000_0001,
-            0x7ff0_0000_0000_0001,
-            0x7ff0_0000_0000_0001,
-        ),
-        (
-            0xfff0_1234_5678_abcd,
-            0xfff0_1234_5678_abcd,
-            0xfff0_1234_5678_abcd,
-        ),
-        (
-            0x7ff8_1234_5678_abcd,
-            0x7ff8_1234_5678_abcd,
-            0x7ff8_1234_5678_abcd,
-        ),
-        (
-            0xfff8_0000_0000_0001,
-            0xfff8_0000_0000_0001,
-            0xfff8_0000_0000_0001,
-        ),
-    ];
-    for (bits, upper, lower) in cases {
-        let value = f64::from_bits(bits);
-        assert_eq!(next_up(value).to_bits(), upper, "input bits={bits:016x}");
-        assert_eq!(next_down(value).to_bits(), lower, "input bits={bits:016x}");
-    }
-}
+use super::{ApproximateDistance, RaBitQ7, RaBitQQuery, score_rough_batch4};
 
 #[test]
 fn zero_vector_has_the_canonical_all_zero_payload() {
@@ -427,13 +322,33 @@ fn decoded_scores_preserve_packed_bits_at_numeric_and_layout_boundaries() {
             )
         });
         assert_eq!(components_buffer.len(), 4 * dimension);
-        let decoded = decoded.each_ref().map(|code| code.view(&components_buffer));
+        let views = decoded.each_ref().map(|code| code.view(&components_buffer));
         for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
             let query = RaBitQQuery::new(&components, metric).unwrap();
-            for (code, decoded) in codes.iter().zip(&decoded) {
-                let distance = decoded.score(&query, None).unwrap().unwrap();
+            let params = query.interval_params();
+            let batch_rough = score_rough_batch4(
+                [
+                    decoded[0].view(&components_buffer),
+                    decoded[1].view(&components_buffer),
+                    decoded[2].view(&components_buffer),
+                    decoded[3].view(&components_buffer),
+                ],
+                &query,
+            )
+            .unwrap();
+            for (lane, (code, (entry, view))) in
+                codes.iter().zip(decoded.iter().zip(&views)).enumerate()
+            {
+                let distance = view.score(&query, None).unwrap().unwrap();
                 let packed = code.approximate_distance(&query).unwrap();
                 assert_distance_bits_equal(distance, packed);
+                let single_rough = view.score_rough(&query).unwrap();
+                assert_eq!(
+                    batch_rough[lane].rough().to_bits(),
+                    single_rough.rough().to_bits()
+                );
+                let deferred = entry.finish_interval(&params, batch_rough[lane]).unwrap();
+                assert_distance_bits_equal(deferred, packed);
             }
         }
     }
@@ -523,13 +438,6 @@ fn integer_screening_covers_full_accumulators_and_quantization_ties() {
 }
 
 proptest! {
-    #[test]
-    fn adjacent_values_match_floating_reference(bits in any::<u64>()) {
-        let value = f64::from_bits(bits);
-        prop_assert_eq!(next_up(value).to_bits(), floating_reference_next_up(value).to_bits());
-        prop_assert_eq!(next_down(value).to_bits(), floating_reference_next_down(value).to_bits());
-    }
-
     #[test]
     fn payloads_are_deterministic_and_intervals_cover_brute_force(
         pairs in prop::collection::vec((-10_000_i16..=10_000, -10_000_i16..=10_000), 1..65)
@@ -732,40 +640,6 @@ fn expanded_reference_rough(encoded: &[u8], components: &[f32], metric: Metric) 
         Metric::InnerProduct => -dot,
         Metric::Cosine => 1.0 - dot,
         Metric::L2 => (norm_squared + scale * scale * code_norm_squared - 2.0 * dot).max(0.0),
-    }
-}
-
-/// Floating comparisons independently select the upward neighbor for the bit oracle.
-fn floating_reference_next_up(value: f64) -> f64 {
-    if value.is_nan() || value == f64::INFINITY {
-        return value;
-    }
-    if value == 0.0 {
-        return f64::from_bits(1);
-    }
-
-    let bits = value.to_bits();
-    if value > 0.0 {
-        f64::from_bits(bits + 1)
-    } else {
-        f64::from_bits(bits - 1)
-    }
-}
-
-/// Floating comparisons independently select the downward neighbor for the bit oracle.
-fn floating_reference_next_down(value: f64) -> f64 {
-    if value.is_nan() || value == f64::NEG_INFINITY {
-        return value;
-    }
-    if value == 0.0 {
-        return -f64::from_bits(1);
-    }
-
-    let bits = value.to_bits();
-    if value > 0.0 {
-        f64::from_bits(bits - 1)
-    } else {
-        f64::from_bits(bits + 1)
     }
 }
 

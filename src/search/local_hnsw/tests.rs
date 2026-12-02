@@ -1,3 +1,4 @@
+use super::super::numeric::VectorKernel;
 use super::*;
 use crate::api::{DataType, Metric, Value};
 

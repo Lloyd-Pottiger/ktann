@@ -11,52 +11,53 @@ impl RoutingExecution for GraphExecution {
     fn working_byte_limit(&self) -> usize {
         self.working_bytes
     }
+
     fn checkpoint(&self) -> Result<()> {
         Ok(())
     }
 
-    async fn read<T: ReadOps>(
+    async fn route_graph<T: ReadOps>(
         &self,
         txn: &mut ReadLogicalTxn<'_, T>,
         manifest: &IndexManifest,
-        request: super::BodyRequest<'_>,
-        retained: usize,
-    ) -> Result<super::super::cache::graph::RoutingGraph> {
-        use super::super::cache::graph::{GraphRead, read_graph};
-        match read_graph(
+        request: super::super::cache::graph::GraphRoutingRequest<'_>,
+        mut references: PartitionReferences,
+        mut workspace: super::super::cache::graph::QueryWorkspace,
+    ) -> Result<super::super::cache::graph::GraphRoutingOutput> {
+        use super::super::cache::graph::{GraphRead, GraphRoutingOutput, read_graph};
+        let graph = match read_graph(
             txn,
             &self.cache,
             manifest,
-            request,
+            request.body,
             self.working_bytes,
-            retained,
+            request.retained_bytes,
             &|| Ok(()),
         )
         .await?
         {
-            GraphRead::Cached(graph) => Ok(graph),
-            GraphRead::Load(load) => load.restore(&self.cache, &|| Ok(())),
-        }
-    }
-
-    async fn candidates(
-        &self,
-        graph: super::super::cache::graph::RoutingGraph,
-        query: Vec<f32>,
-        beam: usize,
-        mode: RoutingMode,
-        tree: u32,
-        mut references: PartitionReferences,
-    ) -> Result<(Vec<(PartitionKey, f64)>, PartitionReferences)> {
-        graph.validate_references(tree, &mut references, &|| Ok(()))?;
-        self.modes.lock().unwrap().push(mode);
-        let candidates = match mode {
-            RoutingMode::Exact => graph.exact(&query, beam, &|| Ok(())),
-            RoutingMode::PartitionLocalHnsw { ef_search } => {
-                Ok(graph.search(&query, beam, ef_search, &|| Ok(()))?.0)
-            }
+            GraphRead::Cached(graph) => graph,
+            GraphRead::Load(load) => load.restore(&self.cache, &|| Ok(()))?,
+        };
+        graph.validate_references(request.tree, &mut references, &|| Ok(()))?;
+        self.modes.lock().unwrap().push(request.mode);
+        let candidates = match request.mode {
+            RoutingMode::Exact => graph.exact(&request.query, request.beam, &|| Ok(())),
+            RoutingMode::PartitionLocalHnsw { ef_search } => Ok(graph
+                .search_with_workspace(
+                    &request.query,
+                    request.beam,
+                    ef_search,
+                    &mut workspace,
+                    &|| Ok(()),
+                )?
+                .0),
         }?;
-        Ok((candidates, references))
+        Ok(GraphRoutingOutput {
+            candidates,
+            references,
+            workspace,
+        })
     }
 }
 
@@ -167,14 +168,22 @@ impl MixedDepthGraph {
     ) -> Result<TraversalOutcome> {
         let mut txn =
             ReadLogicalTxn::for_index(MockReadTxn::new(self.items.clone()), &self.manifest);
+        let mut coop = super::CoopBudget::new();
         super::traverse(
             &mut txn,
             &execution.cache,
             &self.kernel,
-            TraversalRequest::new(&QUERY, trees, None, budgets(partition_budget, 10), 128)
-                .unwrap()
-                .with_routing_mode(mode),
+            TraversalRequest::new(
+                std::sync::Arc::from(QUERY),
+                trees,
+                None,
+                budgets(partition_budget, 10),
+                128,
+            )
+            .unwrap()
+            .with_routing_mode(mode),
             execution,
+            &mut coop,
         )
         .await
     }
@@ -236,16 +245,22 @@ async fn mixed_depth_graph_prefetch_enforces_working_resource_admission() {
             for (tree, level) in [(0, 1), (1, 2)] {
                 state.frontier.inject(tree, pk(2), level).unwrap();
             }
-            let request = TraversalRequest::new(&QUERY, &fixture.trees, None, budgets(10, 10), 128)
-                .unwrap()
-                .with_routing_mode(mode);
+            let request = TraversalRequest::new(
+                std::sync::Arc::from(QUERY),
+                &fixture.trees,
+                None,
+                budgets(10, 10),
+                128,
+            )
+            .unwrap()
+            .with_routing_mode(mode);
             let query = super::RaBitQQuery::new(&QUERY, Metric::L2).unwrap();
             let context = super::VisitContext {
                 input_bytes: 0,
                 execution: &execution,
                 manifest: &fixture.manifest,
                 cache: &execution.cache,
-                kernel: &fixture.kernel,
+                kernel: fixture.kernel.metric_kernel(),
                 query: &query,
                 request,
             };
@@ -253,8 +268,13 @@ async fn mixed_depth_graph_prefetch_enforces_working_resource_admission() {
                 MockReadTxn::new(fixture.items.clone()),
                 &fixture.manifest,
             );
+            let mut coop = super::CoopBudget::new();
             assert_eq!(
-                state.run(&mut txn, &context).await.unwrap_err().kind(),
+                state
+                    .run(&mut txn, &context, &mut coop)
+                    .await
+                    .unwrap_err()
+                    .kind(),
                 ErrorKind::LimitExceeded
             );
             assert_eq!(state.visited_leaf_entries, 1);
@@ -268,27 +288,19 @@ impl RoutingExecution for ExactOnly {
     fn working_byte_limit(&self) -> usize {
         256 * 1024 * 1024
     }
+
     fn checkpoint(&self) -> Result<()> {
         Ok(())
     }
-    async fn read<T: ReadOps>(
+
+    async fn route_graph<T: ReadOps>(
         &self,
         _: &mut ReadLogicalTxn<'_, T>,
         _: &IndexManifest,
-        _: super::BodyRequest<'_>,
-        _: usize,
-    ) -> Result<super::super::cache::graph::RoutingGraph> {
-        unreachable!("mutable fixture")
-    }
-    async fn candidates(
-        &self,
-        _: super::super::cache::graph::RoutingGraph,
-        _: Vec<f32>,
-        _: usize,
-        _: RoutingMode,
-        _: u32,
+        _: super::super::cache::graph::GraphRoutingRequest<'_>,
         _: PartitionReferences,
-    ) -> Result<(Vec<(PartitionKey, f64)>, PartitionReferences)> {
+        _: super::super::cache::graph::QueryWorkspace,
+    ) -> Result<super::super::cache::graph::GraphRoutingOutput> {
         unreachable!("mutable fixture")
     }
 }
@@ -299,7 +311,8 @@ async fn traverse<T: ReadOps>(
     kernel: &VectorKernel,
     request: TraversalRequest<'_>,
 ) -> Result<TraversalOutcome> {
-    super::traverse(txn, cache, kernel, request, &ExactOnly).await
+    let mut coop = super::CoopBudget::new();
+    super::traverse(txn, cache, kernel, request, &ExactOnly, &mut coop).await
 }
 
 use bytes::Bytes;
@@ -324,8 +337,7 @@ use super::super::plan::EnumeratedTree;
 use super::super::predicate::CompiledPredicate;
 use super::super::rabitq::RaBitQ7;
 use super::{
-    DEFAULT_LEAF_BEAM, PartitionKey, ReadOps, RoutingExecution, RoutingMode, TraversalOutcome,
-    TraversalRequest,
+    DEFAULT_LEAF_BEAM, ReadOps, RoutingExecution, RoutingMode, TraversalOutcome, TraversalRequest,
 };
 
 const DIMENSION: usize = 2;
@@ -539,8 +551,14 @@ async fn run(
         &mut txn,
         &cache,
         &kernel,
-        TraversalRequest::new(&QUERY, trees, compiled.as_ref(), budgets, beam)
-            .expect("valid request"),
+        TraversalRequest::new(
+            std::sync::Arc::from(QUERY),
+            trees,
+            compiled.as_ref(),
+            budgets,
+            beam,
+        )
+        .expect("valid request"),
     )
     .await
 }
@@ -548,9 +566,8 @@ async fn run(
 fn candidate_ids(outcome: &TraversalOutcome) -> Vec<&[u8]> {
     let mut candidates: Vec<_> = outcome.candidates().iter().collect();
     candidates.sort_unstable_by(|a, b| {
-        a.distance()
-            .rough()
-            .total_cmp(&b.distance().rough())
+        a.rough()
+            .total_cmp(&b.rough())
             .then_with(|| a.record_id().cmp(b.record_id()))
     });
     candidates
@@ -609,8 +626,14 @@ async fn traversal_reads_each_header_once_across_cache_modes() {
                 &mut txn,
                 &cache,
                 &kernel,
-                TraversalRequest::new(&QUERY, &trees, None, budgets(8, 8), DEFAULT_LEAF_BEAM)
-                    .expect("valid request"),
+                TraversalRequest::new(
+                    std::sync::Arc::from(QUERY),
+                    &trees,
+                    None,
+                    budgets(8, 8),
+                    DEFAULT_LEAF_BEAM,
+                )
+                .expect("valid request"),
             )
             .await
             .expect("traverse");
@@ -672,7 +695,7 @@ async fn metadata_batches_are_bounded_and_read_each_key_once() {
                     &cache,
                     &kernel,
                     TraversalRequest::new(
-                        &QUERY,
+                        std::sync::Arc::from(QUERY),
                         &trees,
                         predicate,
                         budgets(children + 2, 8),
@@ -1581,14 +1604,22 @@ async fn filtered_search(
         working_bytes,
         modes: std::sync::Mutex::new(Vec::new()),
     };
+    let mut coop = super::CoopBudget::new();
     super::traverse(
         &mut txn,
         &execution.cache,
         &kernel,
-        TraversalRequest::new(&QUERY, trees, Some(&predicate), budgets(visits, 64), beam)
-            .unwrap()
-            .with_routing_mode(mode),
+        TraversalRequest::new(
+            std::sync::Arc::from(QUERY),
+            trees,
+            Some(&predicate),
+            budgets(visits, 64),
+            beam,
+        )
+        .unwrap()
+        .with_routing_mode(mode),
         &execution,
+        &mut coop,
     )
     .await
 }

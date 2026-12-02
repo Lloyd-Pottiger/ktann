@@ -128,6 +128,15 @@ impl CachedLeafEntry {
     pub(crate) fn code<'a>(&self, codes: &'a [i8]) -> super::rabitq::DecodedRaBitQ7<&'a [i8]> {
         self.code.view(codes)
     }
+
+    /// Computes conservative interval bounds from a deferred rough score.
+    pub(crate) fn finish_interval(
+        &self,
+        params: &super::rabitq::IntervalParams,
+        score: super::rabitq::RoughScore,
+    ) -> Result<super::rabitq::ApproximateDistance> {
+        self.code.finish_interval(params, score)
+    }
 }
 
 /// The decoded search body of one partition.
@@ -590,10 +599,22 @@ impl CacheInner {
     }
 }
 
-/// Maximum bodies whose first pages may be held by one traversal batch.
-/// At most four ordinary 1 MiB pages are buffered; subsequent pages stream
-/// through one body at a time under the existing scan limits.
-pub(super) const BODY_PREFETCH_BATCH: usize = 4;
+/// Maximum cache misses batched together in one lockstep `batch_scan` wave.
+pub(super) const BODY_PREFETCH_BATCH: usize = 32;
+
+/// Soft decoded-byte cap for multi-miss lockstep prefetch batches; a single
+/// larger partition always makes progress on its own.
+pub(super) const BODY_PREFETCH_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// Conservative decoded-size estimate used to bound in-flight prefetch waves.
+pub(super) fn estimated_body_bytes(header: &PartitionHeader, dimension: usize) -> usize {
+    if header.level() > 1 {
+        usize::try_from(CachedBody::internal_bytes(header.entry_count(), dimension))
+            .unwrap_or(usize::MAX)
+    } else {
+        (header.entry_count() as usize).saturating_mul(dimension.saturating_add(128))
+    }
+}
 
 /// The snapshot authority for a body read.
 pub(crate) struct BodyRequest<'a> {
@@ -619,7 +640,7 @@ pub(super) struct BodyScan {
 
 impl BodyRead {
     /// Validates the cache epoch before choosing a snapshot body scan.
-    fn start(
+    pub(super) fn start(
         cache: &PartitionCache,
         manifest: &IndexManifest,
         request: &BodyRequest<'_>,
@@ -676,94 +697,218 @@ impl BodyRead {
     }
 }
 
-impl BodyScan {
-    /// Decodes unpublished data. The caller owns validation and cache publication.
-    async fn read<T: crate::storage::LogicalReader>(
-        self: Box<Self>,
-        txn: &mut T,
-        manifest: &IndexManifest,
-        check: &(dyn Fn() -> Result<()> + Sync),
-    ) -> Result<(BodyEntries, u64)> {
-        let BodyScan {
-            key,
-            header,
-            range,
-            mut first_page,
-        } = *self;
-        let kind = key.kind;
-        let mut leaf_entries: Vec<CachedLeafEntry> = Vec::new();
+/// Incremental decoder shared by single-body scans and lockstep multi-miss batches.
+struct BodyDecoder {
+    key: CacheKey,
+    header: PartitionHeader,
+    range: LogicalRange,
+    cursor: Option<LogicalScanCursor>,
+    done: bool,
+    leaf_entries: Vec<CachedLeafEntry>,
+    codes: Vec<i8>,
+    child_entries: Vec<ChildEntry>,
+    bytes: u64,
+}
+
+impl BodyDecoder {
+    fn new(scan: BodyScan, dimension: usize) -> Self {
+        let kind = scan.key.kind;
         // Do not trust an unchecked Header to request an unbounded allocation.
         // Multi-page bodies grow only as actual validated entries arrive.
-        let mut codes = Vec::with_capacity(if kind == PartitionKind::Leaf {
-            (header.entry_count() as usize).min(BODY_SCAN_LIMITS.item_limit)
-                * manifest.config().dimension()
+        let initial_items = (scan.header.entry_count() as usize).min(BODY_SCAN_LIMITS.item_limit);
+        let leaf_entries = if kind == PartitionKind::Leaf {
+            Vec::with_capacity(initial_items)
         } else {
-            0
-        });
-        let mut child_entries: Vec<ChildEntry> = Vec::new();
-        let mut bytes = size_of::<CachedBody>() as u64
+            Vec::new()
+        };
+        let codes = if kind == PartitionKind::Leaf {
+            Vec::with_capacity(initial_items * dimension)
+        } else {
+            Vec::new()
+        };
+        let child_entries = if kind == PartitionKind::Internal {
+            Vec::with_capacity(initial_items)
+        } else {
+            Vec::new()
+        };
+        let bytes = size_of::<CachedBody>() as u64
             + if kind == PartitionKind::Internal {
                 64
             } else {
                 0
             };
-        let mut cursor: Option<LogicalScanCursor> = None;
-        loop {
-            super::cooperate(&check).await?;
-            let page = match first_page.take() {
-                Some(page) => page,
-                None => txn.scan(&range, cursor.as_ref(), BODY_SCAN_LIMITS).await?,
-            };
-            cursor = page.next_cursor().cloned();
-            for item in page.into_items() {
-                if leaf_entries.len() + child_entries.len() >= header.entry_count() as usize {
-                    return Err(Error::new(ErrorKind::Corruption));
-                }
-                match (kind, item.into_value()) {
-                    (PartitionKind::Leaf, PersistentValue::LeafEntry(entry)) => {
-                        let entry = CachedLeafEntry::from_leaf(
-                            entry,
-                            manifest.config().dimension(),
-                            &mut codes,
-                        );
-                        bytes = bytes.saturating_add(leaf_entry_bytes(&entry));
-                        leaf_entries.push(entry);
-                    }
-                    (PartitionKind::Internal, PersistentValue::ChildEntry(entry)) => {
-                        bytes = bytes.saturating_add(child_entry_bytes(&entry));
-                        child_entries.push(entry);
-                    }
-                    _ => return Err(Error::new(ErrorKind::Corruption)),
-                }
+        Self {
+            key: scan.key,
+            header: scan.header,
+            range: scan.range,
+            cursor: None,
+            done: false,
+            leaf_entries,
+            codes,
+            child_entries,
+            bytes,
+        }
+    }
+
+    fn push_page(&mut self, page: LogicalScanPage, dimension: usize) -> Result<()> {
+        let kind = self.key.kind;
+        self.cursor = page.next_cursor().cloned();
+        self.done = self.cursor.is_none();
+        for item in page.into_items() {
+            if self.leaf_entries.len() + self.child_entries.len()
+                >= self.header.entry_count() as usize
+            {
+                return Err(Error::new(ErrorKind::Corruption));
             }
-            if cursor.is_none() {
-                break;
+            match (kind, item.into_value()) {
+                (PartitionKind::Leaf, PersistentValue::LeafEntry(entry)) => {
+                    let entry = CachedLeafEntry::from_leaf(entry, dimension, &mut self.codes);
+                    self.bytes = self.bytes.saturating_add(leaf_entry_bytes(&entry));
+                    self.leaf_entries.push(entry);
+                }
+                (PartitionKind::Internal, PersistentValue::ChildEntry(entry)) => {
+                    self.bytes = self.bytes.saturating_add(child_entry_bytes(&entry));
+                    self.child_entries.push(entry);
+                }
+                _ => return Err(Error::new(ErrorKind::Corruption)),
             }
         }
-        let entry_count = leaf_entries.len() + child_entries.len();
-        if entry_count != header.entry_count() as usize {
+        Ok(())
+    }
+
+    fn finish_entries(mut self) -> Result<(CacheKey, u64, BodyEntries, u64)> {
+        let entry_count = self.leaf_entries.len() + self.child_entries.len();
+        if entry_count != self.header.entry_count() as usize {
             return Err(Error::new(ErrorKind::Corruption));
         }
 
         // Expanded components belong to the body, not to individual entries.
-        bytes = bytes.saturating_add(codes.len() as u64);
+        self.bytes = self.bytes.saturating_add(self.codes.len() as u64);
+        let kind = self.key.kind;
         if kind == PartitionKind::Leaf {
-            bytes = bytes.saturating_add(16); // Shared entry array reference counts.
+            self.bytes = self.bytes.saturating_add(16); // Shared entry array reference counts.
         }
         let entries = match kind {
             PartitionKind::Leaf => BodyEntries::Leaf {
-                entries: leaf_entries.into(),
-                codes: codes.into_boxed_slice(),
+                entries: self.leaf_entries.into(),
+                codes: self.codes.into_boxed_slice(),
             },
-            PartitionKind::Internal => BodyEntries::Internal(child_entries.into()),
+            PartitionKind::Internal => BodyEntries::Internal(self.child_entries.into()),
         };
+        Ok((self.key, self.header.cache_epoch(), entries, self.bytes))
+    }
+}
+
+impl BodyScan {
+    /// Decodes unpublished data. The caller owns validation and cache publication.
+    async fn read<T: crate::storage::LogicalReader>(
+        mut self: Box<Self>,
+        txn: &mut T,
+        manifest: &IndexManifest,
+        check: &(dyn Fn() -> Result<()> + Sync),
+    ) -> Result<(BodyEntries, u64)> {
+        let dimension = manifest.config().dimension();
+        let mut first_page = self.first_page.take();
+        let mut decoder = BodyDecoder::new(*self, dimension);
+        let mut first_round = true;
+        loop {
+            if first_round {
+                check()?;
+                first_round = false;
+            } else {
+                super::cooperate(&check).await?;
+            }
+            let page = match first_page.take() {
+                Some(page) => page,
+                None => {
+                    txn.scan(&decoder.range, decoder.cursor.as_ref(), BODY_SCAN_LIMITS)
+                        .await?
+                }
+            };
+            decoder.push_page(page, dimension)?;
+            if decoder.done {
+                break;
+            }
+        }
+        let (_, _, entries, bytes) = decoder.finish_entries()?;
         Ok((entries, bytes))
     }
 }
 
+/// Loads up to `BODY_PREFETCH_BATCH` cache misses in lockstep `batch_scan` rounds,
+/// validating every body's exact count before installing completed entries into `cache`.
+pub(super) async fn load_bodies_lockstep<T: ReadOps>(
+    txn: &mut ReadLogicalTxn<'_, T>,
+    cache: &PartitionCache,
+    manifest: &IndexManifest,
+    scans: Vec<BodyScan>,
+    coop: &mut super::CoopBudget,
+    check: &(impl Fn() -> Result<()> + Sync),
+) -> Result<Vec<Arc<CachedBody>>> {
+    if scans.is_empty() {
+        return Ok(Vec::new());
+    }
+    let dimension = manifest.config().dimension();
+    let mut decoders: Vec<BodyDecoder> = scans
+        .into_iter()
+        .map(|scan| BodyDecoder::new(scan, dimension))
+        .collect();
+    let mut active: Vec<usize> = (0..decoders.len()).collect();
+    let mut round = 0_usize;
+    while !active.is_empty() {
+        if round == 0 {
+            check()?;
+        } else {
+            coop.yield_now(check).await?;
+        }
+        let pages = if active.len() == 1 {
+            let decoder = &decoders[active[0]];
+            vec![
+                txn.scan(&decoder.range, decoder.cursor.as_ref(), BODY_SCAN_LIMITS)
+                    .await?,
+            ]
+        } else {
+            let legs: Vec<_> = active
+                .iter()
+                .map(|&idx| (&decoders[idx].range, decoders[idx].cursor.as_ref()))
+                .collect();
+            txn.batch_scan(&legs, BODY_SCAN_LIMITS).await?
+        };
+        if pages.len() != active.len() {
+            return Err(Error::new(ErrorKind::Backend));
+        }
+        let mut next_active = Vec::new();
+        for (&idx, page) in active.iter().zip(pages) {
+            decoders[idx].push_page(page, dimension)?;
+            if !decoders[idx].done {
+                next_active.push(idx);
+            }
+        }
+        active = next_active;
+        round += 1;
+    }
+
+    let mut bodies = Vec::with_capacity(decoders.len());
+    let mut completed = Vec::with_capacity(decoders.len());
+    for decoder in decoders {
+        let (key, epoch, entries, bytes) = decoder.finish_entries()?;
+        let body = Arc::new(CachedBody {
+            epoch,
+            bytes,
+            entries,
+        });
+        completed.push((key, Arc::clone(&body)));
+        bodies.push(body);
+    }
+    for (key, body) in completed {
+        cache.install(key, body);
+    }
+    Ok(bodies)
+}
+
 /// Prefetches only first pages of cache misses in an already-funded batch.
-/// Callers pass at most BODY_PREFETCH_BATCH requests, after Synopsis pruning.
-/// Cached bodies are shared; a miss retains one page until its ordered visit.
+/// Retained for direct first-page prefetch contract tests.
+#[cfg(test)]
 pub(super) async fn prefetch_bodies<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     cache: &PartitionCache,
@@ -1650,5 +1795,113 @@ mod tests {
                 vec![Bytes::from_static(b"new")]
             );
         }
+    }
+
+    #[tokio::test]
+    async fn lockstep_batch_coalesces_continuation_pages_and_caches_in_order() {
+        let manifest = manifest();
+        let cache = PartitionCache::new(1 << 20);
+        let mut data = BTreeMap::new();
+        let ids_a: Vec<_> = (0_u32..300).map(|id| id.to_be_bytes()).collect();
+        let ids_b: Vec<_> = (300_u32..600).map(|id| id.to_be_bytes()).collect();
+        for id in &ids_a {
+            let (key, value) = leaf_item(&manifest, 1, id);
+            data.insert(key, value);
+        }
+        for id in &ids_b {
+            let (key, value) = leaf_item(&manifest, 2, id);
+            data.insert(key, value);
+        }
+        let (key3, val3) = leaf_item(&manifest, 3, b"solo");
+        data.insert(key3, val3);
+
+        let headers = [300, 300, 1].map(|count| {
+            PartitionHeader::new(1, count, 11, PartitionState::Ready).expect("header")
+        });
+        let tree = tree_key();
+        let mut scans = Vec::new();
+        for (i, header) in headers.iter().enumerate() {
+            let req = super::BodyRequest {
+                tree_key: &tree,
+                partition: pk(i as u64 + 1),
+                header,
+            };
+            match super::BodyRead::start(&cache, &manifest, &req).expect("start") {
+                super::BodyRead::Scan(scan) => scans.push(*scan),
+                super::BodyRead::Cached(_) => panic!("expected miss"),
+            }
+        }
+        let mut txn = ReadLogicalTxn::for_index(mock_txn(data), &manifest);
+        let mut coop = super::super::CoopBudget::new();
+        let bodies =
+            super::load_bodies_lockstep(&mut txn, &cache, &manifest, scans, &mut coop, &|| Ok(()))
+                .await
+                .expect("lockstep load");
+        assert_eq!(bodies.len(), 3);
+        assert_eq!(
+            leaf_ids(&bodies[0]),
+            ids_a
+                .iter()
+                .map(|id| Bytes::copy_from_slice(id))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            leaf_ids(&bodies[1]),
+            ids_b
+                .iter()
+                .map(|id| Bytes::copy_from_slice(id))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(leaf_ids(&bodies[2]), vec![Bytes::from_static(b"solo")]);
+        assert_eq!(cache.len(), 3);
+        let raw = txn.into_raw();
+        assert_eq!(
+            raw.batch_scan_sizes,
+            vec![3, 2],
+            "round 0 scans all 3 misses; round 1 locksteps the 2 multi-page continuations"
+        );
+        assert_eq!(raw.scans, 5);
+    }
+
+    #[tokio::test]
+    async fn lockstep_corruption_in_continuation_page_fails_closed_and_caches_nothing() {
+        let manifest = manifest();
+        let cache = PartitionCache::new(1 << 20);
+        let mut data = BTreeMap::new();
+        for id in 0_u32..257 {
+            let (key, mut value) = leaf_item(&manifest, 1, &id.to_be_bytes());
+            if id == 256 {
+                value = vec![0xff];
+            }
+            data.insert(key, value);
+        }
+        let (key2, val2) = leaf_item(&manifest, 2, b"good");
+        data.insert(key2, val2);
+
+        let headers = [257, 1].map(|count| {
+            PartitionHeader::new(1, count, 11, PartitionState::Ready).expect("header")
+        });
+        let tree = tree_key();
+        let mut scans = Vec::new();
+        for (i, header) in headers.iter().enumerate() {
+            let req = super::BodyRequest {
+                tree_key: &tree,
+                partition: pk(i as u64 + 1),
+                header,
+            };
+            match super::BodyRead::start(&cache, &manifest, &req).expect("start") {
+                super::BodyRead::Scan(scan) => scans.push(*scan),
+                super::BodyRead::Cached(_) => panic!("expected miss"),
+            }
+        }
+        let mut txn = ReadLogicalTxn::for_index(mock_txn(data), &manifest);
+        let mut coop = super::super::CoopBudget::new();
+        let error =
+            super::load_bodies_lockstep(&mut txn, &cache, &manifest, scans, &mut coop, &|| Ok(()))
+                .await
+                .err()
+                .expect("corrupt continuation fails closed");
+        assert_eq!(error.kind(), ErrorKind::Corruption);
+        assert_eq!(cache.len(), 0);
     }
 }

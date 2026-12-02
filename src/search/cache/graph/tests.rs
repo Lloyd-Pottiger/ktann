@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use super::*;
-use crate::api::{IndexConfig, LocalGraphConfig, LogicalIndexId};
+use crate::api::{IndexConfig, LocalGraphConfig, LogicalIndexId, Metric};
 use crate::search::local_hnsw::{Centroids, persistence::build_records, tests::TestGraph};
 use crate::storage::keys;
 use crate::storage::test_support::{MockReadTxn, pk};
@@ -73,35 +73,38 @@ impl GraphRead {
     }
 }
 
-/// Exercises the real runtime CPU boundary with typed snapshot reads.
+/// Exercises the real runtime CPU boundary with typed snapshot reads, fused cold
+/// restore+search, inline warm search, and QueryWorkspace reuse.
 pub(crate) async fn exercise_runtime<B: crate::storage::backend::Backend>(
     context: &crate::runtime::OperationContext<B>,
 ) -> Result<()> {
     let fixture = Fixture::new(Metric::L2, 1, 1);
+    let query: Arc<[f32]> = Arc::from([0.3_f32, 0.1, 0.2]);
     let mut expected = None;
+    let mut workspace = QueryWorkspace::default();
     for _ in 0..2 {
-        let graph = context
-            .read(
+        let output = context
+            .route_graph(
                 &mut fixture.txn(),
                 &fixture.manifest,
-                BodyRequest {
-                    tree_key: &fixture.tree,
-                    partition: pk(1),
-                    header: &fixture.header,
+                GraphRoutingRequest {
+                    body: BodyRequest {
+                        tree_key: &fixture.tree,
+                        partition: pk(1),
+                        header: &fixture.header,
+                    },
+                    retained_bytes: 1024,
+                    query: Arc::clone(&query),
+                    beam: 7,
+                    mode: crate::api::RoutingMode::PartitionLocalHnsw { ef_search: 12 },
+                    tree: 0,
                 },
-                1024,
-            )
-            .await?;
-        let hits = context
-            .candidates(
-                graph,
-                vec![0.3, 0.1, 0.2],
-                7,
-                crate::api::RoutingMode::PartitionLocalHnsw { ef_search: 12 },
-                0,
                 PartitionReferences::new(),
+                workspace,
             )
             .await?;
+        workspace = output.workspace;
+        let hits = (output.candidates, output.references);
         if let Some(expected) = &expected {
             assert_eq!(&hits, expected);
         }
@@ -152,9 +155,9 @@ impl Fixture {
                 )
             })
             .collect();
-        let kernel = VectorKernel::new(3, metric, [7; 32]).unwrap();
+        let kernel = MetricKernel::new(3, metric).unwrap();
         let records = build_records(
-            Centroids::new(&kernel, &children, count as usize, &|| Ok(())).unwrap(),
+            Centroids::new(kernel, &children, count as usize, &|| Ok(())).unwrap(),
             GraphSource {
                 index: manifest.logical_index_id(),
                 tree: &tree,
@@ -414,7 +417,7 @@ async fn restored_queries_match_native_search_for_all_metrics() {
         let fixture = Fixture::new(metric, 1, 1);
         let cache = PartitionCache::new(W as u64);
         let loaded = fixture.load(&cache).await;
-        let kernel = VectorKernel::new(3, metric, [7; 32]).unwrap();
+        let kernel = MetricKernel::new(3, metric).unwrap();
         let parameters = fixture
             .manifest
             .config()
@@ -422,7 +425,7 @@ async fn restored_queries_match_native_search_for_all_metrics() {
             .unwrap()
             .parameters();
         let core = TestGraph::build(
-            Centroids::new(&kernel, &fixture.children, 32, &|| Ok(())).unwrap(),
+            Centroids::new(kernel, &fixture.children, 32, &|| Ok(())).unwrap(),
             parameters,
             &fixture.tree,
             pk(1),
@@ -689,4 +692,159 @@ async fn projection_cache_upgrades_to_graph_and_ignores_same_epoch_projection_fi
     );
     let newer = cache.lookup(&key, next_epoch).unwrap();
     assert!(matches!(&newer.entries, BodyEntries::Internal(_)));
+}
+
+#[tokio::test]
+async fn query_workspace_reuses_and_grows_across_graphs_and_skips_exhaustive() {
+    let small = Fixture::with_size(Metric::L2, 1, 1, 16, 4);
+    let medium = Fixture::with_size(Metric::L2, 2, 1, 32, 4);
+    let large = Fixture::with_size(Metric::L2, 3, 1, 64, 4);
+    let cache = PartitionCache::new(W as u64);
+    let small_graph = small.load(&cache).await;
+    let medium_graph = medium.load(&cache).await;
+    let large_graph = large.load(&cache).await;
+    let query = [0.3_f32, 0.1, 0.2];
+    let mut workspace = QueryWorkspace::default();
+
+    // `beam >= n` must short-circuit without allocating a native Workspace.
+    let (exhaustive, stats) = medium_graph
+        .search_with_workspace(&query, 64, 12, &mut workspace, &|| Ok(()))
+        .unwrap();
+    assert_eq!(stats.distances, 32);
+    assert_eq!(stats.visits, 0);
+    assert!(
+        workspace.inner.is_none(),
+        "exhaustive beam >= n must not allocate a native Workspace"
+    );
+    assert_eq!(
+        exhaustive,
+        medium
+            .load(&cache)
+            .await
+            .exact(&query, 64, &|| Ok(()))
+            .unwrap()
+    );
+
+    // First non-exhaustive visit allocates one workspace; subsequent equal/smaller
+    // visits reuse it with zero reallocations.
+    let (hits_med_1, _) = medium_graph
+        .search_with_workspace(&query, 7, 12, &mut workspace, &|| Ok(()))
+        .unwrap();
+    let (cap_n, cap_m, alloc_count, alloc_bytes) = {
+        let (ws, n, m) = workspace.inner.as_ref().expect("allocated workspace");
+        (*n, *m, ws.allocation_count(), ws.allocated_bytes())
+    };
+    assert_eq!(cap_n, 32);
+    assert_eq!(
+        hits_med_1,
+        medium_graph.search(&query, 7, 12, &|| Ok(())).unwrap().0
+    );
+
+    let (hits_small, _) = small_graph
+        .search_with_workspace(&query, 5, 10, &mut workspace, &|| Ok(()))
+        .unwrap();
+    assert_eq!(
+        hits_small,
+        small_graph.search(&query, 5, 10, &|| Ok(())).unwrap().0
+    );
+    {
+        let (ws, n, m) = workspace.inner.as_ref().expect("reused workspace");
+        assert_eq!((*n, *m), (cap_n, cap_m));
+        assert_eq!(ws.allocation_count(), alloc_count);
+        assert_eq!(ws.allocated_bytes(), alloc_bytes);
+    }
+
+    // A larger graph reallocates cleanly and matches fresh-workspace search.
+    let (hits_large, _) = large_graph
+        .search_with_workspace(&query, 7, 12, &mut workspace, &|| Ok(()))
+        .unwrap();
+    assert_eq!(
+        hits_large,
+        large_graph.search(&query, 7, 12, &|| Ok(())).unwrap().0
+    );
+    let (_, grown_n, _) = workspace.inner.as_ref().expect("grown workspace");
+    assert_eq!(*grown_n, 64);
+}
+
+#[tokio::test]
+async fn oversized_query_workspace_shrinks_cleanly_under_tight_admit_ceiling() {
+    let small = Fixture::with_size(Metric::L2, 1, 1, 32, 4);
+    let large = Fixture::with_size(Metric::L2, 2, 1, 1024, 4);
+    let cache = PartitionCache::new(W as u64);
+    let small_graph = small.load(&cache).await;
+    let large_graph = large.load(&cache).await;
+    let query = [0.3_f32, 0.1, 0.2];
+    let beam = 7;
+    let ef = 12;
+
+    let mut workspace = QueryWorkspace::default();
+    large_graph
+        .search_with_workspace(&query, beam, ef, &mut workspace, &|| Ok(()))
+        .unwrap();
+    let large_ws_bytes = workspace.inner.as_ref().unwrap().0.allocated_bytes();
+    let small_ws_bound = ktann_usearch::workspace_bound(32, 4).unwrap();
+    let fresh_small_ws_bytes = Workspace::new(32, 4, small_ws_bound)
+        .unwrap()
+        .allocated_bytes();
+    assert!(
+        large_ws_bytes > small_ws_bound,
+        "larger parent workspace ({large_ws_bytes}) must exceed small workspace_bound ({small_ws_bound})"
+    );
+
+    // Choose a `working_bytes` ceiling 1 byte too tight to reuse the 1024-node
+    // workspace in `admit()`, while still roomy enough for a fresh 32-node workspace
+    // (and roomy enough that `working_bytes - body.bytes` alone would falsely reuse it).
+    let small_fixed = W - small_graph
+        .partition()
+        .search_scratch_ceiling(&query, beam, ef, W)
+        .unwrap();
+    let tight_working_bytes = small_fixed + large_ws_bytes - 1;
+    assert!(
+        large_ws_bytes <= tight_working_bytes - small_graph.body.bytes as usize,
+        "body.bytes gap must reproduce the old false-reuse hazard"
+    );
+    let tight_small = RoutingGraph {
+        body: Arc::clone(&small_graph.body),
+        m: small_graph.m,
+        working_bytes: tight_working_bytes,
+    };
+
+    let (hits, _) = tight_small
+        .search_with_workspace(&query, beam, ef, &mut workspace, &|| Ok(()))
+        .unwrap();
+    assert_eq!(
+        hits,
+        small_graph.search(&query, beam, ef, &|| Ok(())).unwrap().0
+    );
+    let (shrunk_ws, cap_n, cap_m) = workspace.inner.as_ref().expect("shrunk workspace");
+    assert_eq!((*cap_n, *cap_m), (32, 4));
+    assert_eq!(shrunk_ws.allocated_bytes(), fresh_small_ws_bytes);
+
+    // Below `small_fixed + fresh_small_ws_bytes`, even the shrunk workspace fails closed.
+    let too_tight_reused = RoutingGraph {
+        body: Arc::clone(&small_graph.body),
+        m: small_graph.m,
+        working_bytes: small_fixed + fresh_small_ws_bytes - 1,
+    };
+    assert_eq!(
+        too_tight_reused
+            .search_with_workspace(&query, beam, ef, &mut workspace, &|| Ok(()))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::LimitExceeded
+    );
+
+    // Below `small_fixed + small_ws_bound`, a fresh workspace also fails closed.
+    let too_tight_fresh = RoutingGraph {
+        body: Arc::clone(&small_graph.body),
+        m: small_graph.m,
+        working_bytes: small_fixed + small_ws_bound - 1,
+    };
+    assert_eq!(
+        too_tight_fresh
+            .search_with_workspace(&query, beam, ef, &mut QueryWorkspace::default(), &|| Ok(()))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::LimitExceeded
+    );
 }
