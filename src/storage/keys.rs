@@ -58,6 +58,7 @@
 //! escaped form is not contiguous in the key, decodes into one owned buffer.
 
 use std::fmt;
+use std::ops::Bound;
 
 use bytes::Bytes;
 
@@ -1167,35 +1168,45 @@ pub fn tree_manifest_prefix_range(
 /// The Tree Manifest directory range for one planned field expansion.
 ///
 /// `prefix` carries the already encoded leading exact field values and `lower`
-/// and `upper` carry the already encoded bounds of the next field; `None`
-/// bounds are unbounded within that field. The exclusive end is the byte
-/// successor of the prefix plus upper bound when present, and the byte
-/// successor of the prefix alone otherwise, so the range always covers every
-/// directory key under the prefix whose bounded field value starts at or after
-/// `lower` and — for a string upper bound — a conservative superset of keys
-/// strictly before `upper`. Typed planning rejects those byte-superset
-/// artifacts during enumeration.
+/// and `upper` carry the already encoded bounds of the next field;
+/// [`Bound::Unbounded`] is unbounded within that field. Because Tree Key scalar
+/// encodings are strictly order-preserving and prefix-free:
+///
+/// - [`Bound::Included`] lower starts at `prefix || lo`;
+/// - [`Bound::Excluded`] lower starts at `successor(prefix || lo)`;
+/// - [`Bound::Included`] upper ends at `successor(prefix || hi)`;
+/// - [`Bound::Excluded`] upper ends at `prefix || hi`, excluding boundary keys
+///   equal to `hi`.
+///
+/// Returns `None` when the resulting half-open byte range is empty
+/// (`start >= end`).
 pub(crate) fn tree_manifest_plan_range(
     index: LogicalIndexId,
     prefix: &[u8],
-    lower: Option<&[u8]>,
-    upper: Option<&[u8]>,
-) -> KeyRange {
-    let start = {
-        let mut start = index_prefix(index);
-        start.push(KIND_TREE_MANIFEST);
-        start.extend_from_slice(prefix);
-        start.extend_from_slice(lower.unwrap_or_default());
-        start
+    lower: Bound<&[u8]>,
+    upper: Bound<&[u8]>,
+) -> Option<KeyRange> {
+    let mut base = index_prefix(index);
+    base.push(KIND_TREE_MANIFEST);
+    base.extend_from_slice(prefix);
+
+    let concat = |tail: &[u8]| {
+        let mut bytes = Vec::with_capacity(base.len() + tail.len());
+        bytes.extend_from_slice(&base);
+        bytes.extend_from_slice(tail);
+        bytes
     };
-    let mut end = index_prefix(index);
-    end.push(KIND_TREE_MANIFEST);
-    end.extend_from_slice(prefix);
-    if let Some(upper) = upper {
-        end.extend_from_slice(upper);
-    }
-    let end = successor(&end);
-    KeyRange { start, end }
+    let start = match lower {
+        Bound::Unbounded => base.clone(),
+        Bound::Included(lo) => concat(lo),
+        Bound::Excluded(lo) => successor(&concat(lo)),
+    };
+    let end = match upper {
+        Bound::Unbounded => successor(&base),
+        Bound::Included(hi) => successor(&concat(hi)),
+        Bound::Excluded(hi) => concat(hi),
+    };
+    (start < end).then_some(KeyRange { start, end })
 }
 
 #[cfg(test)]
@@ -1212,28 +1223,68 @@ mod tests {
     #[test]
     fn plan_range_without_bounds_is_the_directory_prefix() {
         let index = LogicalIndexId::new(7).expect("nonzero");
-        let range = tree_manifest_plan_range(index, b"", None, None);
+        let range = tree_manifest_plan_range(index, b"", Bound::Unbounded, Bound::Unbounded)
+            .expect("non-empty directory range");
         assert_eq!(range.start(), tree_manifest_range(index).start());
         assert_eq!(range.end(), tree_manifest_range(index).end());
     }
 
     #[test]
-    fn plan_range_upper_bound_is_the_byte_successor() {
+    fn plan_range_exclusive_upper_bound_excludes_boundary_keys() {
         let index = LogicalIndexId::new(7).expect("nonzero");
-        let range = tree_manifest_plan_range(index, b"\x01", None, Some(b"\x05\x00"));
+        let range = tree_manifest_plan_range(
+            index,
+            b"\x01",
+            Bound::Unbounded,
+            Bound::Excluded(b"\x05\x00"),
+        )
+        .expect("non-empty range");
         let mut expected_end = index_prefix(index);
         expected_end.push(KIND_TREE_MANIFEST);
         expected_end.extend_from_slice(b"\x01\x05\x00");
-        assert_eq!(range.end(), successor(&expected_end));
-        // The end is the successor of prefix + upper, so directory keys with a
-        // strictly greater encoded field value are still covered as artifacts.
-        assert!(range.end().len() >= expected_end.len());
+        // Exclusive upper bound stops directly at prefix || upper, so boundary
+        // keys starting with prefix || upper are excluded from the KV scan.
+        assert_eq!(range.end(), expected_end);
+    }
+
+    #[test]
+    fn plan_range_inclusive_upper_bound_uses_the_byte_successor() {
+        let index = LogicalIndexId::new(7).expect("nonzero");
+        let range = tree_manifest_plan_range(
+            index,
+            b"\x01",
+            Bound::Unbounded,
+            Bound::Included(b"\x05\x00"),
+        )
+        .expect("non-empty range");
+        let mut bound = index_prefix(index);
+        bound.push(KIND_TREE_MANIFEST);
+        bound.extend_from_slice(b"\x01\x05\x00");
+        assert_eq!(range.end(), successor(&bound));
+    }
+
+    #[test]
+    fn plan_range_exclusive_lower_bound_starts_at_byte_successor() {
+        let index = LogicalIndexId::new(7).expect("nonzero");
+        let range = tree_manifest_plan_range(
+            index,
+            b"\x01",
+            Bound::Excluded(b"\x05\x00"),
+            Bound::Unbounded,
+        )
+        .expect("non-empty range");
+        let mut bound = index_prefix(index);
+        bound.push(KIND_TREE_MANIFEST);
+        bound.extend_from_slice(b"\x01\x05\x00");
+        assert_eq!(range.start(), successor(&bound));
     }
 
     #[test]
     fn plan_range_with_only_a_lower_bound_ends_at_the_prefix_successor() {
         let index = LogicalIndexId::new(7).expect("nonzero");
-        let range = tree_manifest_plan_range(index, b"\x01", Some(b"\x05"), None);
+        let range =
+            tree_manifest_plan_range(index, b"\x01", Bound::Included(b"\x05"), Bound::Unbounded)
+                .expect("non-empty range");
         let mut expected_start = index_prefix(index);
         expected_start.push(KIND_TREE_MANIFEST);
         expected_start.extend_from_slice(b"\x01\x05");
@@ -1244,5 +1295,50 @@ mod tests {
         prefix.push(KIND_TREE_MANIFEST);
         prefix.extend_from_slice(b"\x01");
         assert_eq!(range.end(), successor(&prefix));
+    }
+
+    #[test]
+    fn plan_range_drops_empty_byte_ranges() {
+        let index = LogicalIndexId::new(7).expect("nonzero");
+        let one = TreeKey::encode(&[DataType::I64], &[Value::I64(1)]).expect("one");
+        let two = TreeKey::encode(&[DataType::I64], &[Value::I64(2)]).expect("two");
+        let max = TreeKey::encode(&[DataType::I64], &[Value::I64(i64::MAX)]).expect("max");
+
+        assert!(
+            tree_manifest_plan_range(
+                index,
+                b"",
+                Bound::Included(one.as_bytes()),
+                Bound::Excluded(one.as_bytes()),
+            )
+            .is_none()
+        );
+        assert!(
+            tree_manifest_plan_range(
+                index,
+                b"",
+                Bound::Excluded(one.as_bytes()),
+                Bound::Included(one.as_bytes()),
+            )
+            .is_none()
+        );
+        assert!(
+            tree_manifest_plan_range(
+                index,
+                b"",
+                Bound::Excluded(one.as_bytes()),
+                Bound::Excluded(two.as_bytes()),
+            )
+            .is_none()
+        );
+        assert!(
+            tree_manifest_plan_range(
+                index,
+                b"",
+                Bound::Excluded(max.as_bytes()),
+                Bound::Unbounded,
+            )
+            .is_none()
+        );
     }
 }

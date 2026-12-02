@@ -826,10 +826,7 @@ mod tests {
                 entry_count += 1;
             }
         }
-        assert_eq!(
-            saturated.fields()[0].bloom().map(bytes::Bytes::as_ref),
-            Some(&[0b11][..])
-        );
+        assert_eq!(saturated.fields()[0].bloom(), Some(&[0b11][..]));
         assert_eq!(
             CompiledPredicate::compile(predicate, &schema)
                 .unwrap()
