@@ -469,13 +469,9 @@ pub async fn install(
             index: iid,
             tree_key: tree_key.clone(),
         },
-        PersistentValue::TreeManifest(
-            TreeManifest::new(
-                root,
-                PartitionKey::new(high_water).expect("the high-water mark is nonzero"),
-            )
-            .expect("valid tree manifest"),
-        ),
+        PersistentValue::TreeManifest(TreeManifest::new(
+            PartitionKey::new(high_water).expect("the high-water mark is nonzero"),
+        )),
     )
     .await
     .expect("write tree manifest");
@@ -523,26 +519,30 @@ pub async fn install(
             .expect("write centroid");
         }
         if partition.level == 1 {
-            // Leaf synopses cover exactly the member entries placed here.
-            let mut synopsis = PartitionSynopsis::empty(&manifest);
-            for id in &partition.records {
-                let entry = entries.get(id).unwrap_or_else(|| {
-                    panic!("load-index at line {line}: fixture record missing from the root leaf")
-                });
-                synopsis
-                    .expand(&manifest, entry.fields())
-                    .expect("expand synopsis");
+            if manifest.has_synopsis() {
+                // Leaf synopses cover exactly the member entries placed here.
+                let mut synopsis = PartitionSynopsis::empty(&manifest);
+                for id in &partition.records {
+                    let entry = entries.get(id).unwrap_or_else(|| {
+                        panic!(
+                            "load-index at line {line}: fixture record missing from the root leaf"
+                        )
+                    });
+                    synopsis
+                        .expand(&manifest, entry.fields())
+                        .expect("expand synopsis");
+                }
+                txn.put(
+                    LogicalKey::Synopsis {
+                        index: iid,
+                        tree_key: tree_key.clone(),
+                        partition: key,
+                    },
+                    PersistentValue::PartitionSynopsis(synopsis),
+                )
+                .await
+                .expect("write synopsis");
             }
-            txn.put(
-                LogicalKey::Synopsis {
-                    index: iid,
-                    tree_key: tree_key.clone(),
-                    partition: key,
-                },
-                PersistentValue::PartitionSynopsis(synopsis),
-            )
-            .await
-            .expect("write synopsis");
             if transition.state() == PartitionState::ReceivingSplit {
                 txn.put(
                     LogicalKey::DrainHeader {
@@ -554,18 +554,20 @@ pub async fn install(
                 )
                 .await
                 .expect("write drain header");
-                txn.put(
-                    LogicalKey::DrainSynopsis {
-                        index: iid,
-                        tree_key: tree_key.clone(),
-                        partition: key,
-                    },
-                    PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(&manifest)),
-                )
-                .await
-                .expect("write drain synopsis");
+                if manifest.has_synopsis() {
+                    txn.put(
+                        LogicalKey::DrainSynopsis {
+                            index: iid,
+                            tree_key: tree_key.clone(),
+                            partition: key,
+                        },
+                        PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(&manifest)),
+                    )
+                    .await
+                    .expect("write drain synopsis");
+                }
             }
-        } else if key == root {
+        } else if key == root && manifest.has_synopsis() {
             // A root that becomes internal leaves its leaf-only Synopsis stale.
             txn.delete(LogicalKey::Synopsis {
                 index: iid,

@@ -52,7 +52,7 @@ provide the consolidated current contract.
 | 0018 | [Store the persistent format version in the Index Manifest](adr/0018-version-the-persistent-index-format.md) |
 | 0019 | [Fail closed and verify invariants outside hot paths](adr/0019-fail-closed-and-verify-offline.md) |
 | 0020 | [Use Tree Manifests as the forest directory](adr/0020-tree-manifest-directory.md) |
-| 0021 | [Use one-probe Bloom sizing for an explicit false-positive bound](adr/0021-one-probe-bloom-bound.md) |
+| 0021 | [Use one-probe Bloom sizing for an explicit false-positive bound](adr/0021-one-probe-bloom-bound.md) (superseded) |
 | 0023 | [Reuse committed internal bodies during foreground routing](adr/0023-committed-internal-routing-cache.md) |
 | 0024 | [Support an ephemeral production Memory adapter](adr/0024-production-memory-adapter.md) |
 | 0026 | [Reserve Bulk Builds through the Index lifecycle](adr/0026-building-reservations.md) |

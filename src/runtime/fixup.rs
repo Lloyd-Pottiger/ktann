@@ -607,7 +607,6 @@ mod tests {
                 LogicalIndexId::new(id).expect("nonzero"),
                 IndexConfig::new(1, Metric::L2).expect("valid config"),
                 [0_u8; 32],
-                vec![],
             )
             .expect("valid manifest"),
         )

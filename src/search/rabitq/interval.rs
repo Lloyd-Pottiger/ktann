@@ -5,12 +5,13 @@ use std::fmt;
 use crate::api::{Error, MAX_DIMENSION, Metric, Result};
 
 #[cfg(test)]
-use super::RaBitQ7;
+use super::RaBitQ;
 use super::rounding::{add_down, add_up, multiply_down, multiply_up, sqrt_up};
-use super::{ApproximateDistance, CodeHeader, DecodedRaBitQ7};
+use super::{ApproximateDistance, CodeHeader, DecodedRaBitQ};
 
-// Integer coarse dots remain exact over the public dimension limit.
-const _: () = assert!(MAX_DIMENSION <= i32::MAX as usize / 63);
+// Integer coarse dots remain exact over the public dimension limit for signed
+// codes in [-127, 127].
+const _: () = assert!(MAX_DIMENSION <= i32::MAX as usize / 127);
 
 /// Scalar query bounds retained for deferred conservative interval calculation.
 #[derive(Clone, Copy)]
@@ -100,9 +101,10 @@ impl RaBitQQuery {
             norm_squared_upper = add_up(norm_squared_upper, multiply_up(component, component));
         }
         let norm_upper = sqrt_up(norm_squared_upper);
-        // Use the most precise i16 query that keeps every partial sum in i32.
+        // Use the most precise i16 query that keeps every partial sum in i32
+        // for signed i8 codes in [-127, 127].
         let query_limit =
-            f64::from(i16::MAX).min((i32::MAX as usize / (63 * components.len())) as f64);
+            f64::from(i16::MAX).min((i32::MAX as usize / (127 * components.len())) as f64);
         let scale = if max_component == 0.0 {
             1.0
         } else {
@@ -145,10 +147,10 @@ impl fmt::Debug for RaBitQQuery {
 
 #[cfg(test)]
 pub(super) fn approximate_distance(
-    code: &RaBitQ7<'_>,
+    code: &RaBitQ<'_>,
     query: &RaBitQQuery,
 ) -> Result<ApproximateDistance> {
-    if query.components.len() != code.dimension {
+    if query.components.len() != code.codes.len() {
         return Err(Error::invalid_argument());
     }
 
@@ -171,7 +173,7 @@ pub(super) fn approximate_distance(
 /// Equality remains eligible so the candidate pool can break ties by Record ID.
 #[cfg(test)]
 pub(super) fn score(
-    code: &DecodedRaBitQ7<&[i8]>,
+    code: &DecodedRaBitQ<&[i8]>,
     query: &RaBitQQuery,
     cutoff: Option<f64>,
 ) -> Result<Option<ApproximateDistance>> {
@@ -183,7 +185,7 @@ pub(super) fn score(
 }
 
 /// Computes one rough score and raw scaled dot without building conservative bounds.
-pub(super) fn score_rough(code: &DecodedRaBitQ7<&[i8]>, query: &RaBitQQuery) -> Result<RoughScore> {
+pub(super) fn score_rough(code: &DecodedRaBitQ<&[i8]>, query: &RaBitQQuery) -> Result<RoughScore> {
     let dim = query.components.len();
     if code.codes.len() != dim {
         return Err(Error::invalid_argument());
@@ -199,7 +201,7 @@ pub(super) fn score_rough(code: &DecodedRaBitQ7<&[i8]>, query: &RaBitQQuery) -> 
 
 /// Scores four contiguous leaf codes together, loading each query chunk once.
 pub(crate) fn score_rough_batch4(
-    codes: [DecodedRaBitQ7<&[i8]>; 4],
+    codes: [DecodedRaBitQ<&[i8]>; 4],
     query: &RaBitQQuery,
 ) -> Result<[RoughScore; 4]> {
     let dim = query.components.len();

@@ -1463,7 +1463,6 @@ mod tests {
             crate::api::LogicalIndexId::new(1).unwrap(),
             crate::api::IndexConfig::new(dim, metric).unwrap(),
             [seed; 32],
-            Vec::new(),
         )
         .unwrap()
     }

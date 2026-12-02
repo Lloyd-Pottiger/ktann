@@ -162,7 +162,9 @@ deadline, and cancellation bounds:
 - exact Header counts and legal state references;
 - one Record Location and Leaf Entry per Vector Record and no dangling entries;
 - Leaf Entry field/code agreement with the Vector Record;
-- conservative synopsis contents recomputed from leaf entries;
+- conservative non-Tree-Key synopsis contents recomputed from leaf entries (and
+  absence of stray `Synopsis`/`DrainSynopsis` keys when the schema declares no
+  non-Tree-Key fields);
 - allocator high-water marks and ownership ranges;
 - absence of leftover Build State keys on an Active index (while tolerating
   deferred transient Build Unit keys until cleanup completes);

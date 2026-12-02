@@ -46,11 +46,12 @@ impl Encoder {
         self.bytes.extend_from_slice(&value.to_be_bytes());
     }
 
-    pub(super) fn f32(&mut self, value: f32) -> Result<()> {
+    pub(super) fn f32_le(&mut self, value: f32) -> Result<()> {
         if !value.is_finite() {
             return Err(Error::invalid_argument());
         }
-        self.u32(if value == 0.0 { 0 } else { value.to_bits() });
+        let bits = if value == 0.0 { 0_u32 } else { value.to_bits() };
+        self.bytes.extend_from_slice(&bits.to_le_bytes());
         Ok(())
     }
 
@@ -134,7 +135,7 @@ impl Decoder {
         Ok(&self.bytes[start..end])
     }
 
-    fn take_bytes(&mut self, length: usize) -> Result<Bytes> {
+    pub(super) fn take_bytes(&mut self, length: usize) -> Result<Bytes> {
         let (start, end) = self.take_range(length)?;
         Ok(self.bytes.slice(start..end))
     }
@@ -190,14 +191,15 @@ impl Decoder {
         Ok(values.into_boxed_slice())
     }
 
-    /// Decodes a contiguous vector into caller-provided storage and validates canonical bits.
+    /// Decodes a contiguous little-endian vector into caller-provided storage and validates canonical bits.
     pub(super) fn canonical_f32s_into(&mut self, dst: &mut [f32]) -> Result<()> {
         let byte_count = dst.len().checked_mul(4).ok_or_else(corrupt)?;
         let chunks = self.take(byte_count)?.as_chunks::<4>().0;
         let mut invalid = false;
         for (out, bytes) in dst.iter_mut().zip(chunks.iter()) {
-            let value = f32::from_be_bytes(*bytes);
-            invalid |= !value.is_finite() | (value.to_bits() == 0x8000_0000);
+            let bits = u32::from_le_bytes(*bytes);
+            let value = f32::from_bits(bits);
+            invalid |= !value.is_finite() | (bits == 0x8000_0000);
             *out = value;
         }
         if invalid {
@@ -206,12 +208,12 @@ impl Decoder {
         Ok(())
     }
 
-    /// Validates a contiguous vector's canonical finite bits in place without allocating.
+    /// Validates a contiguous little-endian vector's canonical finite bits in place without allocating.
     pub(super) fn validate_canonical_f32s(&mut self, count: usize) -> Result<()> {
         let byte_count = count.checked_mul(4).ok_or_else(corrupt)?;
         let chunks = self.take(byte_count)?.as_chunks::<4>().0;
         let invalid = chunks.iter().fold(false, |inv, bytes| {
-            let bits = u32::from_be_bytes(*bytes);
+            let bits = u32::from_le_bytes(*bytes);
             let value = f32::from_bits(bits);
             inv | !value.is_finite() | (bits == 0x8000_0000)
         });

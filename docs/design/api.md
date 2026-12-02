@@ -160,8 +160,11 @@ pub enum Predicate {
 
 `FieldSchema` has private fields and constructor/builders:
 `new(name, data_type)`, `nullable()`, and `with_synopsis(config)`. Its default is
-non-null `MinMax`. Every field, including every Tree Key field, maintains its
-configured leaf synopsis. Configuration, option, status, and report structs
+non-null `MinMax`. Non-Tree-Key fields maintain their configured leaf synopsis;
+`IndexConfig::validate` rejects `MinMaxBloom` on Tree Key fields, and schemas
+with no non-Tree-Key fields omit persisted leaf synopses altogether.
+`IndexConfig` validation and `IndexManifest` construction enforce the same
+64 KiB worst-case encoded `PartitionSynopsis` byte limit. Configuration, option, status, and report structs
 across the public API — including Bulk Build types (`BulkBuildOptions`,
 `BulkWorkerOptions`, `BulkBuildStatus`, `BulkCleanupPage`, `BulkBuildReport`) —
 use private fields, `#[non_exhaustive]`, `Default` where meaningful, validated
@@ -204,7 +207,7 @@ construction/refinement. Leaves default to 16/128 to bound member scans; interna
 partitions default to 64/16384 to support wide routing nodes. Enabling local
 graphs does not change these capacity pairs.
 
-RaBitQ7, online split arity, Lloyd rounds, rotation algorithm, logical codecs, and
+RaBitQ, online split arity, Lloyd rounds, rotation algorithm, logical codecs, and
 hard safety caps are defined by the Persistent Format.
 
 `IndexConfig::new` enables partition-local graphs with M=16, construction

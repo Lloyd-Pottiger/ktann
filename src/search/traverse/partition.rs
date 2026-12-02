@@ -61,7 +61,8 @@ impl PartitionReader {
             .checked_add(1)
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
         let index = context.manifest.logical_index_id();
-        let tree_key = context.request.trees[entry.tree as usize].tree_key();
+        let tree_key = &context.request.trees[entry.tree as usize];
+        let need_synopsis = context.manifest.has_synopsis() && context.request.predicate.is_some();
 
         // Single-partition visits also pair the Synopsis with its Header when
         // the referencing edge proves a leaf and the request needs a predicate.
@@ -73,7 +74,7 @@ impl PartitionReader {
                 tree_key: tree_key.clone(),
                 partition: entry.partition,
             };
-            if context.request.predicate.is_some() && entry.is_leaf() {
+            if need_synopsis && entry.is_leaf() {
                 let mut values = txn
                     .batch_get(vec![
                         header_key,
@@ -131,7 +132,7 @@ impl PartitionReader {
                         synopsis,
                         drain_header,
                         drain_synopsis,
-                        context.request.predicate.is_some(),
+                        need_synopsis,
                     )?
                 } else {
                     Self::apply_drain_sidecar(
@@ -141,7 +142,7 @@ impl PartitionReader {
                         entry.partition,
                         header,
                         synopsis,
-                        context.request.predicate.is_some(),
+                        need_synopsis,
                     )
                     .await?
                 }
@@ -150,7 +151,7 @@ impl PartitionReader {
             };
 
             let effective_predicate = match context.request.predicate {
-                Some(predicate) => {
+                Some(predicate) if context.manifest.has_synopsis() => {
                     let synopsis = match synopsis {
                         Some(synopsis) => synopsis,
                         None => {
@@ -175,6 +176,7 @@ impl PartitionReader {
                         SynopsisClassification::MayMatch => Some(predicate),
                     }
                 }
+                Some(predicate) => Some(predicate),
                 None => None,
             };
             // The exact Header count (plus DrainHeader on ReceivingSplit)

@@ -53,15 +53,9 @@ use crate::storage::WriteLogicalTxn;
 use crate::storage::backend::WriteTxn;
 use crate::storage::keys::LogicalKey;
 
-/// The stable root Partition Key of every tree.
-///
-/// The Tree Manifest constructor rejects any root other than Partition Key 1,
-/// so construction cannot fail.
-pub(crate) fn root_partition() -> PartitionKey {
-    match PartitionKey::new(1) {
-        Ok(root) => root,
-        Err(_) => unreachable!("Partition Key 1 is nonzero"),
-    }
+/// The stable root Partition Key (`PartitionKey(1)`) of every tree.
+pub(crate) const fn root_partition() -> PartitionKey {
+    PartitionKey::ROOT
 }
 
 /// Verifies that every key in `keys` is absent, establishing point conflicts

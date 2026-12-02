@@ -1139,7 +1139,6 @@ async fn case_graph_storage<H: BackendHarness>(harness: &H, ctx: &str) {
             .with_internal_partition_entries(128, 16384)
             .unwrap(),
         [0; 32],
-        vec![],
     )
     .unwrap();
     let key = LogicalKey::GraphDescriptor {

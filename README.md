@@ -66,7 +66,7 @@ search options. For initial datasets, see [Bulk Build](docs/design/bulk-build.md
 - **Combine partitioned storage with graph-accelerated routing.** Optional local
   HNSW graphs make wider internal partitions practical to search, letting more
   child centroids compete at each routing step while keeping the routing structure
-  partitioned. Compact RaBitQ7 representations rank leaf candidates before exact
+  partitioned. Compact contiguous `i8` RaBitQ representations rank leaf candidates before exact
   reranking. L2, cosine, and inner-product metrics are supported.
 - **Choose storage to fit the application.** Use Memory for ephemeral indexes,
   RocksDB for embedded persistence, or FoundationDB for distributed transactional

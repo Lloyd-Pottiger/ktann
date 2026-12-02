@@ -634,14 +634,14 @@ async fn create_open_and_drop_accept_tree_keys_and_bloom_synopses() {
     let config = IndexConfig::new(4, Metric::Cosine)
         .expect("valid config")
         .with_fields(vec![
-            FieldSchema::new("tenant", DataType::I64)
+            FieldSchema::new("tenant", DataType::I64).expect("valid field"),
+            FieldSchema::new("tag", DataType::String)
                 .expect("valid field")
                 .with_synopsis(SynopsisConfig::MinMaxBloom {
                     expected_distinct,
                     false_positive_rate: 0.01,
                 })
                 .expect("valid synopsis"),
-            FieldSchema::new("tag", DataType::String).expect("valid field"),
         ])
         .expect("valid fields")
         .with_tree_key_fields(vec![FieldId(0)])

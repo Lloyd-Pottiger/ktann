@@ -44,7 +44,7 @@ r000537: 1.0815
 r000149: 1.0835
 r001973: 1.1712
 r000233: 1.1783
-usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=500 exact_rerank_candidates=7
+usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=500 exact_rerank_candidates=5
 exhausted: exact_rerank_candidates
 
 # A scanned Tree Key budget below the fan-out truncates enumeration.

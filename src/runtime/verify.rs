@@ -38,7 +38,7 @@
 //! - [`VerifyIssueKind::CountMismatch`]: a stored exact count or high-water
 //!   mark disagrees with its logical contents.
 //! - [`VerifyIssueKind::RecordProjectionMismatch`]: a Leaf Entry's fields or
-//!   RaBitQ7 code disagree with its Vector Record.
+//!   RaBitQ code disagree with its Vector Record.
 //! - [`VerifyIssueKind::SynopsisNotConservative`]: a stored leaf Synopsis
 //!   does not cover the contents recomputed from the Leaf Entries.
 //!

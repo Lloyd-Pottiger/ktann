@@ -3,22 +3,38 @@
 use std::collections::{BTreeMap, BTreeSet, btree_map};
 
 use bytes::Bytes;
-use ktann::api::{ErrorKind, Value};
+use ktann::api::{DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, Metric, Value};
 use ktann::storage::backend::Backend;
 use ktann::storage::keys::{LogicalKey, TreeKey};
 use ktann::storage::membership::{self, DeleteOutcome};
 use ktann::storage::values::{
-    ChildEntry, IndexManifest, LeafEntry, OpaquePayload, PartitionHeader, PartitionState,
-    PartitionSynopsis, PersistentValue, RecordLocation, VectorRecord,
+    ChildEntry, IndexLifecycle, IndexManifest, LeafEntry, OpaquePayload, PartitionHeader,
+    PartitionState, PartitionSynopsis, PersistentValue, RecordLocation, VectorRecord,
 };
 use ktann::storage::{RecordGroupRead, WriteLogicalTxn};
 
-use support::builders::{create_committed_tree, id, manifest, pk, read_txn, tree_key, write_txn};
+use support::builders::{create_committed_tree, id, pk, read_txn, tree_key, write_txn};
 use support::topology_probe::{header_of, leaf_entry_of, leaf_member_ids, synopsis_of};
 use support::{CommitFault, CommitOutcome, MemoryBackend, Rng};
 
 #[allow(dead_code)]
 mod support;
+
+/// A one-dimensional L2 index with one Tree Key field (`k`) and one non-Tree-Key
+/// field (`a`) so Partition Synopsis monotonicity and expansion are exercised.
+fn manifest() -> IndexManifest {
+    let config = IndexConfig::new(1, Metric::L2)
+        .expect("valid config")
+        .without_local_graph()
+        .with_fields(vec![
+            FieldSchema::new("k", DataType::I64).expect("field"),
+            FieldSchema::new("a", DataType::I64).expect("field"),
+        ])
+        .expect("valid fields")
+        .with_tree_key_fields(vec![FieldId(0)])
+        .expect("valid tree key fields");
+    IndexManifest::new(IndexLifecycle::Active, id(7), config, [7; 32]).expect("valid manifest")
+}
 
 fn rid(value: u8) -> Bytes {
     Bytes::copy_from_slice(&[b'r', value])
@@ -28,17 +44,17 @@ fn record(rid: &[u8], field: i64) -> VectorRecord {
     VectorRecord::new(
         Bytes::copy_from_slice(rid),
         vec![1.0_f32],
-        vec![Value::I64(field)],
+        vec![Value::I64(1), Value::I64(field)],
     )
 }
 
-/// A legal dimension-1 Leaf Entry; the all-zero code is the canonical encoding
-/// of the zero vector, matching the established storage-operations fixture.
+/// A legal dimension-1 Leaf Entry; the all-zero code is the canonical Format v2
+/// encoding of the zero vector (`12 + 1 = 13` bytes).
 fn entry(rid: &[u8], field: i64) -> LeafEntry {
     LeafEntry::new(
         Bytes::copy_from_slice(rid),
-        vec![Value::I64(field)],
-        Bytes::from_static(&[0; 14]),
+        vec![Value::I64(1), Value::I64(field)],
+        Bytes::from_static(&[0; 13]),
     )
 }
 

@@ -20,7 +20,7 @@ use crate::api::{
 };
 use crate::storage::backend::{ReadOps, ScanLimits};
 use crate::storage::keys::{self, KeyRange, LogicalKey, TreeKey};
-use crate::storage::values::{IndexManifest, PersistentValue, TreeManifest};
+use crate::storage::values::{IndexManifest, PersistentValue};
 use crate::storage::{LogicalRange, LogicalScanCursor, ReadLogicalTxn};
 
 use super::predicate::{
@@ -32,32 +32,6 @@ use super::predicate::{
 /// Matches the public `MAX_IN_VALUES` ceiling; wider expansions conservatively
 /// fall back to fewer broader ranges without altering filter exactness.
 const MAX_TREE_KEY_SCAN_RANGES: u32 = 1_024;
-
-/// One planned tree to traverse: its canonical Tree Key and Tree Manifest.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct EnumeratedTree {
-    tree_key: TreeKey,
-    manifest: TreeManifest,
-}
-
-impl EnumeratedTree {
-    /// Creates one planned tree from its canonical Tree Key and Tree Manifest.
-    pub(crate) fn new(tree_key: TreeKey, manifest: TreeManifest) -> Self {
-        Self { tree_key, manifest }
-    }
-
-    /// Returns the canonical Tree Key.
-    #[must_use]
-    pub(crate) fn tree_key(&self) -> &TreeKey {
-        &self.tree_key
-    }
-
-    /// Returns the Tree Manifest directory entry.
-    #[must_use]
-    pub(crate) const fn manifest(&self) -> TreeManifest {
-        self.manifest
-    }
-}
 
 /// Residual per-leaf filter(s) after specializing the query filter for every
 /// enumerated Tree Key.
@@ -96,7 +70,7 @@ impl TreePredicates {
 
 /// The result of bounded directory enumeration and per-tree filter specialization.
 pub(crate) struct TreeKeyEnumeration {
-    trees: Vec<EnumeratedTree>,
+    trees: Vec<TreeKey>,
     predicates: TreePredicates,
     scanned_tree_keys: u32,
     scanned_tree_key_budget_exhausted: bool,
@@ -130,8 +104,8 @@ impl TreeKeyEnumeration {
     }
 
     /// Constructs a single-tree enumeration for a zero-Tree-Key index whose
-    /// `TreeManifest` was already fetched in the startup batch.
-    pub(crate) fn from_single_tree(tree: EnumeratedTree, filter: CompiledFilter) -> Self {
+    /// `TreeManifest` was already validated in the startup batch.
+    pub(crate) fn from_single_tree(tree: TreeKey, filter: CompiledFilter) -> Self {
         let predicates = match filter {
             CompiledFilter::Unsatisfiable => return Self::empty(),
             CompiledFilter::MatchAll => TreePredicates::None,
@@ -145,9 +119,9 @@ impl TreeKeyEnumeration {
         }
     }
 
-    /// Returns the materialized trees in canonical Tree Key order.
+    /// Returns the materialized Tree Keys in canonical order.
     #[must_use]
-    pub(crate) fn trees(&self) -> &[EnumeratedTree] {
+    pub(crate) fn trees(&self) -> &[TreeKey] {
         &self.trees
     }
 
@@ -411,7 +385,7 @@ pub(crate) async fn enumerate_tree_keys<T: ReadOps>(
                         })
                         .await?
                     {
-                        let PersistentValue::TreeManifest(tree_manifest) = value else {
+                        let PersistentValue::TreeManifest(_) = value else {
                             return Err(Error::new(ErrorKind::Corruption));
                         };
                         remaining = remaining
@@ -419,7 +393,6 @@ pub(crate) async fn enumerate_tree_keys<T: ReadOps>(
                             .ok_or_else(|| Error::new(ErrorKind::Backend))?;
                         accept_enumerated_tree(
                             tree_key,
-                            tree_manifest,
                             &filter,
                             schema.as_ref(),
                             &mut trees,
@@ -442,7 +415,7 @@ pub(crate) async fn enumerate_tree_keys<T: ReadOps>(
                         let Some(value) = value else {
                             continue;
                         };
-                        let PersistentValue::TreeManifest(tree_manifest) = value else {
+                        let PersistentValue::TreeManifest(_) = value else {
                             return Err(Error::new(ErrorKind::Corruption));
                         };
                         remaining = remaining
@@ -450,7 +423,6 @@ pub(crate) async fn enumerate_tree_keys<T: ReadOps>(
                             .ok_or_else(|| Error::new(ErrorKind::Backend))?;
                         accept_enumerated_tree(
                             tree_key,
-                            tree_manifest,
                             &filter,
                             schema.as_ref(),
                             &mut trees,
@@ -493,7 +465,7 @@ pub(crate) async fn enumerate_tree_keys<T: ReadOps>(
                         let LogicalKey::TreeManifest { tree_key, .. } = item.key() else {
                             return Err(Error::new(ErrorKind::Corruption));
                         };
-                        let PersistentValue::TreeManifest(tree_manifest) = item.value() else {
+                        let PersistentValue::TreeManifest(_) = item.value() else {
                             return Err(Error::new(ErrorKind::Corruption));
                         };
                         // A conforming backend never exceeds the requested item bound,
@@ -503,7 +475,6 @@ pub(crate) async fn enumerate_tree_keys<T: ReadOps>(
                             .ok_or_else(|| Error::new(ErrorKind::Backend))?;
                         accept_enumerated_tree(
                             tree_key,
-                            *tree_manifest,
                             &filter,
                             schema.as_ref(),
                             &mut trees,
@@ -542,26 +513,25 @@ pub(crate) async fn enumerate_tree_keys<T: ReadOps>(
 /// `trees` (and `per_tree` when specializing) only when satisfiable.
 fn accept_enumerated_tree(
     tree_key: &TreeKey,
-    tree_manifest: TreeManifest,
     filter: &CompiledFilter,
     schema: Option<&TreeSchema>,
-    trees: &mut Vec<EnumeratedTree>,
+    trees: &mut Vec<TreeKey>,
     per_tree: &mut Vec<Option<CompiledPredicate>>,
 ) -> Result<()> {
     if let Some(schema) = schema {
         match filter.specialize_for_tree(tree_key, &schema.types, &schema.ordinal_by_schema_pos)? {
             CompiledFilter::Unsatisfiable => {}
             CompiledFilter::MatchAll => {
-                trees.push(EnumeratedTree::new(tree_key.clone(), tree_manifest));
+                trees.push(tree_key.clone());
                 per_tree.push(None);
             }
             CompiledFilter::Expr(residual) => {
-                trees.push(EnumeratedTree::new(tree_key.clone(), tree_manifest));
+                trees.push(tree_key.clone());
                 per_tree.push(Some(residual));
             }
         }
     } else {
-        trees.push(EnumeratedTree::new(tree_key.clone(), tree_manifest));
+        trees.push(tree_key.clone());
     }
     Ok(())
 }
@@ -1113,24 +1083,19 @@ mod tests {
     use crate::storage::keys::{self, KeyRange, TreeKey};
     use crate::storage::test_support::{MockReadTxn, id, pk};
     use crate::storage::values::{
-        BloomParameters, IndexLifecycle, IndexManifest, PersistentValue, TreeManifest, ValueCodec,
+        IndexLifecycle, IndexManifest, PersistentValue, TreeManifest, ValueCodec,
     };
 
     use super::*;
 
     fn test_manifest(fields: Vec<FieldSchema>, tree_fields: Vec<FieldId>) -> IndexManifest {
-        let bloom = fields
-            .iter()
-            .map(|field| BloomParameters::derive(field.synopsis()).expect("valid synopsis"))
-            .collect();
         let config = IndexConfig::new(1, Metric::L2)
             .expect("valid config")
             .with_fields(fields)
             .expect("valid fields")
             .with_tree_key_fields(tree_fields)
             .expect("valid tree key fields");
-        IndexManifest::new(IndexLifecycle::Active, id(1), config, [0; 32], bloom)
-            .expect("valid manifest")
+        IndexManifest::new(IndexLifecycle::Active, id(1), config, [0; 32]).expect("valid manifest")
     }
 
     fn i64_field(name: &str) -> FieldSchema {
@@ -1871,9 +1836,7 @@ mod tests {
         let tree_key = TreeKey::encode(types, values).expect("canonical key");
         let key = keys::tree_manifest_key(manifest.logical_index_id(), &tree_key);
         let value = ValueCodec::for_index(manifest)
-            .encode(&PersistentValue::TreeManifest(
-                TreeManifest::new(pk(1), pk(1)).expect("valid tree manifest"),
-            ))
+            .encode(&PersistentValue::TreeManifest(TreeManifest::new(pk(1))))
             .expect("encode");
         (key, value)
     }
@@ -1906,7 +1869,7 @@ mod tests {
         enumeration
             .trees()
             .iter()
-            .map(|tree| tree.tree_key().values(types).expect("canonical values"))
+            .map(|tree_key| tree_key.values(types).expect("canonical values"))
             .collect()
     }
 
@@ -2230,9 +2193,7 @@ mod tests {
 
         let bad_key = keys::tree_manifest_range(id(1)).start().to_vec();
         let value = ValueCodec::for_index(&manifest)
-            .encode(&PersistentValue::TreeManifest(
-                TreeManifest::new(pk(1), pk(1)).expect("valid tree manifest"),
-            ))
+            .encode(&PersistentValue::TreeManifest(TreeManifest::new(pk(1))))
             .expect("encode");
         let mut txn =
             ReadLogicalTxn::for_index(MockReadTxn::new(vec![(bad_key, value)]), &manifest);

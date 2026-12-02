@@ -5,35 +5,21 @@ use crate::api::{DataType, Error, FieldSchema, MAX_STRING_BYTES, Result, Value};
 use super::corrupt;
 use super::wire::{Decoder, Encoder, canonical_f64_bits};
 
-/// Returns the exact maximum encoded length of one non-NULL typed value.
-pub(super) const fn maximum_typed_value_len(data_type: DataType) -> usize {
-    match data_type {
-        DataType::Bool => 2,
-        DataType::I64 | DataType::F64 => 9,
-        DataType::String => 1 + 4 + MAX_STRING_BYTES,
-    }
-}
-
 pub(super) fn encode_vector(encoder: &mut Encoder, dimension: usize, vector: &[f32]) -> Result<()> {
     if vector.len() != dimension {
         return Err(Error::invalid_argument());
     }
     let encoded_bytes = dimension
         .checked_mul(4)
-        .and_then(|bytes| bytes.checked_add(4))
         .ok_or_else(Error::invalid_argument)?;
     encoder.reserve(encoded_bytes);
-    encoder.u32(u32::try_from(dimension).map_err(|_| Error::invalid_argument())?);
-    for component in vector {
-        encoder.f32(*component)?;
+    for &component in vector {
+        encoder.f32_le(component)?;
     }
     Ok(())
 }
 
 pub(super) fn decode_vector(decoder: &mut Decoder, dimension: usize) -> Result<Box<[f32]>> {
-    if usize::try_from(decoder.u32()?).map_err(|_| corrupt())? != dimension {
-        return Err(corrupt());
-    }
     decoder.canonical_f32s(dimension)
 }
 
@@ -42,18 +28,13 @@ pub(super) fn decode_vector_into(
     dimension: usize,
     dst: &mut [f32],
 ) -> Result<()> {
-    if dst.len() != dimension
-        || usize::try_from(decoder.u32()?).map_err(|_| corrupt())? != dimension
-    {
+    if dst.len() != dimension {
         return Err(corrupt());
     }
     decoder.canonical_f32s_into(dst)
 }
 
 pub(super) fn validate_vector(decoder: &mut Decoder, dimension: usize) -> Result<()> {
-    if usize::try_from(decoder.u32()?).map_err(|_| corrupt())? != dimension {
-        return Err(corrupt());
-    }
     decoder.validate_canonical_f32s(dimension)
 }
 

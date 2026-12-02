@@ -45,7 +45,7 @@ async fn run_audit(backend: &MemoryBackend, manifest: &IndexManifest, records: &
                 id.clone(),
                 ModelRecord {
                     vector: Arc::from([*x]),
-                    fields: Box::from([Value::I64(1)]),
+                    fields: Box::from([Value::I64(1), Value::I64(i64::from(x.to_bits()))]),
                 },
             )
         })

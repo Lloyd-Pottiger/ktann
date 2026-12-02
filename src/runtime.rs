@@ -1325,7 +1325,6 @@ mod tests {
             LogicalIndexId::new(1).unwrap(),
             IndexConfig::new(2, crate::api::Metric::L2).unwrap(),
             [0; 32],
-            vec![],
         )
         .unwrap();
         let index = Index::new(

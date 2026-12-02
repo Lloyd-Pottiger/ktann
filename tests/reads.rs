@@ -521,7 +521,6 @@ async fn manifest_identity_mismatch_is_corruption() {
             .with_tree_key_fields(vec![FieldId(0)])
             .expect("valid tree key fields"),
         [4; 32],
-        vec![None],
     )
     .expect("valid manifest");
     put_manifest(&shared, different).await;

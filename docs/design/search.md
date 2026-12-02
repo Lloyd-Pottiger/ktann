@@ -1,8 +1,8 @@
 # Approximate Search and Partition Caching
 
-This module owns vector numeric semantics, persistent RaBitQ7 codes, budgeted
-Tree Key enumeration, bounded traversal, candidate selection, exact reranking,
-and cache correctness.
+This module owns vector numeric semantics, persistent contiguous `i8` RaBitQ
+codes, budgeted Tree Key enumeration, bounded traversal, candidate selection,
+exact reranking, and cache correctness.
 
 Filter semantics, Tree Key range planning, and synopsis classification are
 defined by [Filtering](filtering.md).
@@ -31,7 +31,7 @@ product, minimizing Euclidean distortion with unnormalized arithmetic mean
 centroids maximizes within-partition inner product without `-dot` hub collapse,
 separates norm shells cleanly across Bulk Build, split training, foreground
 write routing, draining, and merging, and preserves unnormalized means as exact
-unbiased `-dot` estimators for query routing, RaBitQ7 screening, and exact
+unbiased `-dot` estimators for query routing, RaBitQ screening, and exact
 reranking.
 
 The scalar is a training-snapshot model, not a live aggregate. Bulk Build and
@@ -55,52 +55,53 @@ Any non-finite result derived from caller input is `InvalidArgument`. Non-finite
 or inconsistent decoded persistent numeric state is Corruption. Exact hits sort
 by the ranking value above, then unsigned lexicographic Record ID bytes.
 
-## 2. Absolute RaBitQ7 format
+## 2. Absolute RaBitQ format
 
 Each Leaf Entry stores an absolute, centroid-independent code. A fixed seeded
 orthogonal Givens rotation is defined by the Persistent Format.
 The storage design fixes its exact ChaCha8 permutation and three-round pair
 protocol.
 
-For each rotated component `x_i`, encoding stores one sign bit and a six-bit
-magnitude `m_i` in `0..=63`. Define the signed integer code:
-
-```text
-c_i = -m_i  when the sign bit is negative
-c_i =  m_i  otherwise
-```
-
-Zero magnitude always has positive sign. Initial quantization uses
-`max_abs / 63`, nearest rounding with ties away from zero, and clamping to
-`0..=63`. With the integer codes fixed, f64 computes the nonnegative
-least-squares scale:
+For each rotated component `x_i`, Format v2 stores one contiguous signed two's-complement
+`i8` code `c_i` in `-127..=127` (1 byte per dimension). The value `-128` (`0x80`)
+is forbidden and rejected fail-closed on encode and decode so magnitudes remain
+symmetric (`0..=127`) and exact `i32` squared-norm and dot accumulation never
+overflow up to `MAX_DIMENSION = 16,384` (`127^2 * 16,384 = 264,257,536 < i32::MAX`).
+Initial quantization uses `max_abs / 127`, nearest rounding with ties away from
+zero, clamping magnitude to `0..=127`, and applying the component sign (zero
+magnitude encodes as `0`). With the integer codes fixed, f64 computes the
+nonnegative least-squares scale:
 
 ```text
 scale = max(0, sum(x_i * c_i) / sum(c_i * c_i))
 ```
 
 `code_norm_squared` is the exact integer denominator. Scale is rounded to finite
-f32 for storage; reconstruction is `x_hat_i = stored_scale * c_i`.
-Reconstruction error is then computed in f64 against that stored scale and
-stored as the least finite f32 not below the exact result. A zero vector has an
-all-zero header and streams.
+non-negative f32 (`+0.0` canonical) for storage; reconstruction is
+`x_hat_i = stored_scale * c_i`. Reconstruction error is then computed from a
+deterministic 8-lane `f64` sum of squared residuals
+`sse = sum((x_i - x_hat_i)^2)`, multiplied by the analytical safety factor
+`(1 + 1e-9)` (covering deterministic 8-lane `f64` rounding error by more than
+three orders of magnitude up to `MAX_DIMENSION = 16,384`), and stored via
+`ceil_sqrt_f32(sse * (1 + 1e-9))` as the least finite `f32` whose square is not
+below `sse * (1 + 1e-9)`. A zero vector has an all-zero header and zero code bytes.
 
-The payload is a 12-byte little-endian header (`scale: f32`,
-`code_norm_squared: u32`, `reconstruction_error_upper: f32`), followed by
-`ceil(dimension/8)` LSB-first sign bits and `ceil(6*dimension/8)` LSB-first
-magnitudes. Dimension comes from the Manifest. Wrong length, nonzero padding,
-inconsistent norm, negative/non-finite metadata, or noncanonical zero is
-Corruption.
+The payload is a fixed `12 + dimension` bytes: a 12-byte little-endian header
+(`scale: f32`, `code_norm_squared: u32`, `reconstruction_error_upper: f32`)
+followed directly by `dimension` contiguous `i8` code bytes. Dimension comes
+from the Manifest, so `LeafEntry` carries no redundant `u32` RaBitQ byte-length
+prefix. Wrong length, any `-128` (`0x80`) code byte, inconsistent norm,
+negative/non-finite metadata, or noncanonical zero is `Corruption`.
 
 ## 3. Conservative approximate intervals
 
 Production scores each stored code with one exact integer dot. The rotated
-query is quantized once per search: `L=min(32767, floor(i32::MAX/(63*n)))`,
+query is quantized once per search: `L=min(32767, floor(i32::MAX/(127*n)))`,
 `s=max(abs(q_i))/L` (or 1 for a zero query), and
 `a_i=clamp(round(q_i/s),-L,L)`, stored as i16. These components and scale
 are query scratch; the persistent vector codec and exact reranking are unchanged.
-For signed seven-bit stored components `c`, `S=sum(a_i*c_i)` is exact:
-`n*L*63 <= i32::MAX`. The dimension-dependent limit uses the highest
+For signed `i8` stored components `c` in `[-127, 127]`, `S=sum(a_i*c_i)` is exact:
+`n*L*127 <= i32::MAX`. The dimension-dependent limit uses the highest
 i16 precision compatible with exact i32 accumulation, avoiding a wider dot
 reduction. It uses one additional scratch byte per query dimension compared
 with i8 screening. The dot estimate
@@ -243,11 +244,13 @@ filters or of returning k hits.
 
 Traversal batches snapshot Header reads for a funded prefix of up to 1024
 non-root partitions, including leaves. Filtered leaf visits include their
-Synopses in the same batch, with at most 2048 logical keys per request; adapters
-chunk requests at their own point-read ceilings. Steady-state `Ready` leaves
+Synopses in the same batch when a residual non-Tree-Key predicate remains (with
+at most 2048 logical keys per request; pure-vector and Tree-Key-only schemas
+persist no synopses and perform zero synopsis reads); adapters chunk requests
+at their own point-read ceilings. Steady-state `Ready` leaves
 require no further metadata reads; level-1 `ReceivingSplit` leaves in a batched
-beam wave coalesce their `DrainHeader` (and `DrainSynopsis` when a predicate is
-present) sidecar reads into a single follow-up `batch_get` per wave in the same
+beam wave coalesce their `DrainHeader` (and `DrainSynopsis` when a residual
+non-Tree-Key predicate is present) sidecar reads into a single follow-up `batch_get` per wave in the same
 snapshot to derive exact combined entry counts (`header.entry_count +
 drain.entry_count`), strictly monotonic cache-validation epochs
 (`header.cache_epoch + drain.cache_epoch`), and conservative unioned Synopses.
@@ -379,8 +382,8 @@ Every entry contains Header cache epoch. Search reads the Header from its own
 snapshot and may reuse cached data only when epoch and kind match; otherwise it
 loads and decodes the partition from that snapshot.
 
-Leaf bodies retain validated RaBitQ7 components expanded to signed bytes and
-numeric headers. Complete body counts are validated before cache publication.
+Leaf bodies retain validated contiguous `i8` RaBitQ codes directly (zero
+bit-unpacking overhead) and numeric headers. Complete body counts are validated before cache publication.
 Cached Record IDs own their bytes; cache accounting charges shared allocations
 once at their body owner, in addition to entry-owned data and the body envelope.
 Scoring uses the integer dot and conservative intervals above.

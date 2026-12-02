@@ -17,27 +17,29 @@ use ktann::storage::values::{IndexLifecycle, IndexManifest, PersistentValue, Val
 use ktann_memory::MemoryBackend;
 
 fn config(metric: Metric, keyed: bool) -> IndexConfig {
+    let bloom = SynopsisConfig::MinMaxBloom {
+        expected_distinct: std::num::NonZeroU32::new(8).unwrap(),
+        false_positive_rate: 0.01,
+    };
+    let bucket = FieldSchema::new("bucket", DataType::I64).unwrap();
+    let name = FieldSchema::new("name", DataType::String).unwrap();
+    // Tree Key fields are exact-partitioned and forbid MinMaxBloom, so keyed
+    // configs exercise Tree-Key-only (zero-synopsis) Bulk Build while unkeyed
+    // configs exercise multi-probe Bloom synopses.
+    let fields = if keyed {
+        vec![bucket, name]
+    } else {
+        vec![
+            bucket.with_synopsis(bloom.clone()).unwrap(),
+            name.with_synopsis(bloom).unwrap(),
+        ]
+    };
     let config = IndexConfig::new(3, metric)
         .unwrap()
         .with_leaf_partition_entries(2, 4)
         .and_then(|config| config.with_internal_partition_entries(2, 4))
         .unwrap()
-        .with_fields(vec![
-            FieldSchema::new("bucket", DataType::I64)
-                .unwrap()
-                .with_synopsis(SynopsisConfig::MinMaxBloom {
-                    expected_distinct: std::num::NonZeroU32::new(8).unwrap(),
-                    false_positive_rate: 0.01,
-                })
-                .unwrap(),
-            FieldSchema::new("name", DataType::String)
-                .unwrap()
-                .with_synopsis(SynopsisConfig::MinMaxBloom {
-                    expected_distinct: std::num::NonZeroU32::new(8).unwrap(),
-                    false_positive_rate: 0.01,
-                })
-                .unwrap(),
-        ])
+        .with_fields(fields)
         .unwrap();
     if keyed {
         config
@@ -355,7 +357,6 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
                 online.logical_index_id(),
                 cfg,
                 *manifest.rotation_seed(),
-                manifest.bloom_parameters().to_vec(),
             )
             .unwrap();
             put_manifest(&backend, &online_manifest).await;

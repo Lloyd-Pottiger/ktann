@@ -85,7 +85,7 @@ pub async fn create_tree<T: WriteTxn>(
                 index,
                 tree_key: tree_key.clone(),
             },
-            PersistentValue::TreeManifest(TreeManifest::new(root, root)?),
+            PersistentValue::TreeManifest(TreeManifest::new(root)),
         )
         .await?;
     if outcome != InsertOutcome::Inserted {
@@ -100,15 +100,17 @@ pub async fn create_tree<T: WriteTxn>(
         PersistentValue::PartitionHeader(PartitionHeader::new(1, 0, 0, PartitionState::Ready)?),
     )
     .await?;
-    txn.put(
-        LogicalKey::Synopsis {
-            index,
-            tree_key: tree_key.clone(),
-            partition: root,
-        },
-        PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(manifest)),
-    )
-    .await?;
+    if manifest.has_synopsis() {
+        txn.put(
+            LogicalKey::Synopsis {
+                index,
+                tree_key: tree_key.clone(),
+                partition: root,
+            },
+            PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(manifest)),
+        )
+        .await?;
+    }
     txn.put(
         LogicalKey::State {
             index,
@@ -148,11 +150,8 @@ pub async fn reserve_partition_keys<T: WriteTxn>(
     }
     let next = high_water + 1;
     let last = partition_key(high_water.saturating_add(u64::from(count)))?;
-    txn.put(
-        key,
-        PersistentValue::TreeManifest(TreeManifest::new(manifest.root(), last)?),
-    )
-    .await?;
+    txn.put(key, PersistentValue::TreeManifest(TreeManifest::new(last)))
+        .await?;
     Ok(PartitionKeyReservation {
         next: partition_key(next)?,
         last,

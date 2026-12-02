@@ -181,6 +181,11 @@ async fn exercise_mode<B: Backend>(
     }
 
     let mut query_vec = vec![0.0_f32; dim];
+    // For InnerProduct over `[id, 1.0]`, `[0.0, 1.0]` ties all 128 vectors at -1.0;
+    // `[1.0, 1.0]` gives strictly distinct MIPS scores `-(id + 1.0)`.
+    if metric == Metric::InnerProduct && !updates {
+        query_vec[0] = 1.0;
+    }
     query_vec[1] = 1.0;
     let modes = if graph {
         vec![

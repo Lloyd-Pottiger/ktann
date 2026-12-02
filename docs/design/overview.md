@@ -13,7 +13,7 @@ searchable approximate-nearest-neighbor index atomically in a transactional KV
 backend. One Logical Index is a Tree-Key-sharded forest of incrementally
 maintained centroid-routing trees. Bulk Build uses bounded multi-center grouping
 at every level; online maintenance uses balanced binary splits. Search uses conservative predicate pruning,
-RaBitQ7 approximate ranking, and exact reranking over the original vectors.
+RaBitQ approximate ranking, and exact reranking over the original vectors.
 
 KTANN supports Memory, FoundationDB, and RocksDB through one logical
 storage contract. The adapters share Rust interfaces and logical codecs, but
@@ -67,8 +67,10 @@ their physical keyspaces are neither portable nor mutually compatible.
 6. Every committed Active topology state is searchable. A cold intermediate state may
    remain until a later relevant access rediscovers it.
 7. A Partition Synopsis is conservative. `NoMatch` proves no entry can satisfy
-   the predicate; `AllMatch` proves every entry does. Every schema field,
-   including a Tree Key field, maintains the configured leaf synopsis.
+   the predicate; `AllMatch` proves every entry does. Non-Tree-Key fields
+   maintain the configured leaf synopsis; Tree Key fields are folded away per
+   tree and cannot use `MinMaxBloom`, and schemas with no non-Tree-Key fields
+   persist no Partition Synopses.
 8. One search uses one backend snapshot for Manifest validation, Tree Key
    enumeration, traversal, filtering, Vector Record loading, and exact rerank.
 9. Persistent Logical Index IDs and Partition Keys are never reused. Gaps are
@@ -99,7 +101,7 @@ CI both follow stable. Production code uses no nightly features.
 | [Storage](storage.md) | backend transaction contract, logical keys/codecs, typed atomic operations, manifests |
 | [Filtering](filtering.md) | predicate semantics, Tree Key range planning, synopsis classification |
 | [Partition-local HNSW](partition-local-hnsw.md) | local graph model, source binding, candidate contract and atomic graph maintenance |
-| [Search](search.md) | numeric semantics, RaBitQ7, traversal, rerank, budgets, cache correctness |
+| [Search](search.md) | numeric semantics, RaBitQ, traversal, rerank, budgets, cache correctness |
 | [Maintenance](maintenance.md) | foreground routing and mutation protocol, tree shape, split/merge state machines |
 | [Runtime and operations](runtime-operations.md) | admission, retry scheduling, shutdown, observability, verification and validation |
 
@@ -142,7 +144,7 @@ atomicity.
 Search validates the request and opens one consistent read snapshot. It plans
 Tree Key ranges, enumerates at most the Tree Key budget, traverses candidate
 partitions with a global deterministic budget, and uses leaf synopses only for
-safe pruning. Exact typed evaluation precedes candidate admission. RaBitQ7
+safe pruning. Exact typed evaluation precedes candidate admission. RaBitQ
 selects a bounded candidate set; original vectors are loaded and reranked with
 f64 exact distance. Hits sort by exact ranking value and then Record ID; see
 [distance semantics](search.md#1-vector-and-distance-semantics).

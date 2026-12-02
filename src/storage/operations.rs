@@ -2170,18 +2170,15 @@ mod tests {
     fn encode_input_keys_dedups_repeated_tree_keys_and_rejects_invalid_ones() {
         use crate::api::{FieldId, FieldSchema, IndexConfig, Metric, Value};
         use crate::storage::test_support::{id, pk};
-        use crate::storage::values::BloomParameters;
 
         let fields = vec![FieldSchema::new("tenant", DataType::I64).expect("field")];
-        let bloom = vec![BloomParameters::derive(fields[0].synopsis()).expect("bloom")];
         let config = IndexConfig::new(2, Metric::L2)
             .expect("config")
             .with_fields(fields)
             .expect("fields")
             .with_tree_key_fields(vec![FieldId(0)])
             .expect("tree key");
-        let manifest =
-            IndexManifest::new(IndexLifecycle::Active, id(1), config, [1; 32], bloom).unwrap();
+        let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [1; 32]).unwrap();
         let binding = LogicalBinding::for_index(&manifest);
         let tk1 = TreeKey::encode(&[DataType::I64], &[Value::I64(1)]).unwrap();
         let tk2 = TreeKey::encode(&[DataType::I64], &[Value::I64(2)]).unwrap();
@@ -2257,8 +2254,7 @@ mod tests {
         use crate::storage::test_support::{MockReadTxn, id};
 
         let config = IndexConfig::new(2, Metric::L2).expect("config");
-        let manifest =
-            IndexManifest::new(IndexLifecycle::Active, id(1), config, [2; 32], vec![]).unwrap();
+        let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [2; 32]).unwrap();
         let id_a = Bytes::from_static(b"a");
         let id_b = Bytes::from_static(b"b");
         let key_a = keys::record_key(id(1), &id_a).unwrap();

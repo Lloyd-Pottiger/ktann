@@ -60,6 +60,9 @@ impl LogicalIndexId {
 pub struct PartitionKey(NonZeroU64);
 
 impl PartitionKey {
+    /// The fixed root Partition Key (`PartitionKey(1)`) of every tree.
+    pub(crate) const ROOT: Self = Self(NonZeroU64::MIN);
+
     /// Creates a nonzero Partition Key.
     pub fn new(value: u64) -> Result<Self> {
         NonZeroU64::new(value)

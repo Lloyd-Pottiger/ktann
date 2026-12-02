@@ -36,8 +36,7 @@ pub fn manifest() -> IndexManifest {
         .expect("valid fields")
         .with_tree_key_fields(vec![FieldId(0)])
         .expect("valid tree key fields");
-    IndexManifest::new(IndexLifecycle::Active, id(7), config, [7; 32], vec![None])
-        .expect("valid manifest")
+    IndexManifest::new(IndexLifecycle::Active, id(7), config, [7; 32]).expect("valid manifest")
 }
 
 /// The canonical Tree Key of one I64 field value.
@@ -91,8 +90,8 @@ pub async fn seed_named_index(
     lifecycle: IndexLifecycle,
     config: IndexConfig,
 ) -> IndexManifest {
-    let manifest = IndexManifest::new(lifecycle, logical_index_id, config, [3; 32], vec![None])
-        .expect("valid manifest");
+    let manifest =
+        IndexManifest::new(lifecycle, logical_index_id, config, [3; 32]).expect("valid manifest");
     for (key, value) in [
         (
             LogicalKey::IndexIdAllocator,

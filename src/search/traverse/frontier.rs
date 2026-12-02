@@ -15,10 +15,11 @@ use crate::api::{Error, ErrorKind, PartitionKey, Result};
 use crate::search::cache::graph::{GraphRoutingRequest, QueryWorkspace};
 use crate::search::cache::{BodyEntries, BodyRequest, CachedBody};
 use crate::search::numeric::compare_finite;
-use crate::search::plan::EnumeratedTree;
 use crate::search::{CoopBudget, beam_width};
 use crate::storage::ReadLogicalTxn;
 use crate::storage::backend::ReadOps;
+use crate::storage::keys::TreeKey;
+use crate::storage::topology;
 use crate::storage::values::PartitionHeader;
 
 use super::VisitContext;
@@ -107,18 +108,18 @@ pub(super) struct Frontier {
 }
 
 impl Frontier {
-    /// Seeds the frontier with every eligible tree's root.
-    pub(super) fn seed(trees: &[EnumeratedTree]) -> Result<Self> {
+    /// Seeds the frontier with every eligible tree's root (`PartitionKey::ROOT`).
+    pub(super) fn seed(trees: &[TreeKey]) -> Result<Self> {
         let mut state = Self {
             frontier: BinaryHeap::new(),
             pending: PendingLevels::top_b(),
             referenced: HashSet::new(),
             workspace: QueryWorkspace::default(),
         };
-        for (ordinal, tree) in trees.iter().enumerate() {
+        let root = topology::root_partition();
+        for ordinal in 0..trees.len() {
             let ordinal =
                 u32::try_from(ordinal).map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-            let root = tree.manifest().root();
             // Tree ordinals are unique within one enumeration, so the root
             // reference is always new.
             state.referenced.insert((ordinal, root));
@@ -291,7 +292,7 @@ impl Frontier {
                 context.manifest,
                 GraphRoutingRequest {
                     body: BodyRequest {
-                        tree_key: context.request.trees[entry.tree as usize].tree_key(),
+                        tree_key: &context.request.trees[entry.tree as usize],
                         partition: entry.partition,
                         header,
                     },

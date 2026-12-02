@@ -400,16 +400,18 @@ pub async fn exercise<B: Backend>(
             )
             .await
             .unwrap();
-            txn.put(
-                LogicalKey::Synopsis {
-                    index: id,
-                    tree_key: tree.clone(),
-                    partition: child,
-                },
-                PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(&manifest)),
-            )
-            .await
-            .unwrap();
+            if manifest.has_synopsis() {
+                txn.put(
+                    LogicalKey::Synopsis {
+                        index: id,
+                        tree_key: tree.clone(),
+                        partition: child,
+                    },
+                    PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(&manifest)),
+                )
+                .await
+                .unwrap();
+            }
             assert!(update.publish(&mut txn).await.unwrap());
         }
         if commit(txn, fault, "insert", attempt).await {
@@ -443,13 +445,17 @@ pub async fn exercise<B: Backend>(
                     tree_key: tree.clone(),
                     partition: child,
                 },
-                LogicalKey::Synopsis {
+            ] {
+                txn.delete(key).await.unwrap();
+            }
+            if manifest.has_synopsis() {
+                txn.delete(LogicalKey::Synopsis {
                     index: id,
                     tree_key: tree.clone(),
                     partition: child,
-                },
-            ] {
-                txn.delete(key).await.unwrap();
+                })
+                .await
+                .unwrap();
             }
         }
         if commit(txn, fault, "delete", attempt).await {

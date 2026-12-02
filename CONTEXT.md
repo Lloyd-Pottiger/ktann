@@ -119,7 +119,7 @@ A successful search response containing Search Hits, actual budget usage, and wh
 _Avoid_: Exact top-k result, timeout error
 
 **Partition Synopsis**:
-A conservative summary that propagates possible SQL truth values for a Filter Predicate and can prove that a Leaf Partition has no matches or that all its entries match.
+A conservative summary over non-Tree-Key fields that propagates possible SQL truth values for a Filter Predicate and can prove that a Leaf Partition has no matches or that all its entries match.
 _Avoid_: Exact filter, statistics hint
 
 **Partition Header**:
@@ -171,7 +171,7 @@ _Avoid_: Partition count, convergence state
 - A **Vector Record** belongs to exactly one tree selected by its **Tree Key**
 - A query may use **Tree Fan-out** without a separate tree-count limit, but Tree Key enumeration and tree search both consume one **Search Budget**
 - A **Search Outcome** contains zero or more **Search Hits** governed by one **Search Budget**
-- A **Leaf Partition** has zero or more **Partition Synopses**
+- A **Leaf Partition** persists a **Partition Synopsis** only when its **Logical Index** declares at least one non-Tree-Key field (plus a Drain Synopsis sidecar while in `ReceivingSplit`)
 - A **Leaf Partition** contains zero or more **Leaf Entries**
 - Every **Leaf Partition** is at tree level 1; partitions above level 1 contain **Child Entries**
 - Every non-root partition has exactly one corresponding **Child Entry** in one parent partition

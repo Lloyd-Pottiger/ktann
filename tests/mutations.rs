@@ -930,10 +930,14 @@ async fn seed_grown_tree(backend: &MemoryBackend, manifest: &IndexManifest, buck
         state_entry(index, &key, pk(3)),
         edge_entry(index, &key, pk(1), pk(2), 0.0),
         edge_entry(index, &key, pk(1), pk(3), 10.0),
-        synopsis_entry(manifest, &key, pk(2)),
-        synopsis_entry(manifest, &key, pk(3)),
     ] {
         txn.put(key, value).await.expect("seed topology");
+    }
+    if manifest.has_synopsis() {
+        for partition in [pk(2), pk(3)] {
+            let (k, v) = synopsis_entry(manifest, &key, partition);
+            txn.put(k, v).await.expect("seed synopsis");
+        }
     }
     txn.commit().await.expect("commit topology");
 }
@@ -944,32 +948,29 @@ async fn deepen_tree(backend: &MemoryBackend, manifest: &IndexManifest, bucket: 
     let key = tree_key(bucket);
     let index = manifest.logical_index_id();
     let pk = |value: u64| PartitionKey::new(value).expect("valid partition key");
-    seed_topology(
-        backend,
-        manifest,
-        [
-            header_entry(index, &key, pk(1), 3, 2),
-            header_entry(index, &key, pk(2), 2, 2),
-            header_entry(index, &key, pk(3), 2, 2),
-            header_entry(index, &key, pk(4), 1, 0),
-            header_entry(index, &key, pk(5), 1, 0),
-            header_entry(index, &key, pk(6), 1, 0),
-            header_entry(index, &key, pk(7), 1, 0),
-            state_entry(index, &key, pk(4)),
-            state_entry(index, &key, pk(5)),
-            state_entry(index, &key, pk(6)),
-            state_entry(index, &key, pk(7)),
-            synopsis_entry(manifest, &key, pk(4)),
-            synopsis_entry(manifest, &key, pk(5)),
-            synopsis_entry(manifest, &key, pk(6)),
-            synopsis_entry(manifest, &key, pk(7)),
-            edge_entry(index, &key, pk(2), pk(4), 0.0),
-            edge_entry(index, &key, pk(2), pk(5), 1.0),
-            edge_entry(index, &key, pk(3), pk(6), 10.0),
-            edge_entry(index, &key, pk(3), pk(7), 11.0),
-        ],
-    )
-    .await;
+    let mut entries = vec![
+        header_entry(index, &key, pk(1), 3, 2),
+        header_entry(index, &key, pk(2), 2, 2),
+        header_entry(index, &key, pk(3), 2, 2),
+        header_entry(index, &key, pk(4), 1, 0),
+        header_entry(index, &key, pk(5), 1, 0),
+        header_entry(index, &key, pk(6), 1, 0),
+        header_entry(index, &key, pk(7), 1, 0),
+        state_entry(index, &key, pk(4)),
+        state_entry(index, &key, pk(5)),
+        state_entry(index, &key, pk(6)),
+        state_entry(index, &key, pk(7)),
+        edge_entry(index, &key, pk(2), pk(4), 0.0),
+        edge_entry(index, &key, pk(2), pk(5), 1.0),
+        edge_entry(index, &key, pk(3), pk(6), 10.0),
+        edge_entry(index, &key, pk(3), pk(7), 11.0),
+    ];
+    if manifest.has_synopsis() {
+        for partition in [pk(4), pk(5), pk(6), pk(7)] {
+            entries.push(synopsis_entry(manifest, &key, partition));
+        }
+    }
+    seed_topology(backend, manifest, entries).await;
 }
 
 /// Widens the seeded three-level tree so each level-two body holds 130 Child
@@ -1006,7 +1007,9 @@ async fn widen_tree(backend: &MemoryBackend, manifest: &IndexManifest, bucket: i
         for leaf in [pk(100 + i), pk(300 + i)] {
             entries.push(header_entry(index, &key, leaf, 1, 0));
             entries.push(state_entry(index, &key, leaf));
-            entries.push(synopsis_entry(manifest, &key, leaf));
+            if manifest.has_synopsis() {
+                entries.push(synopsis_entry(manifest, &key, leaf));
+            }
         }
     }
     seed_topology(backend, manifest, entries).await;
@@ -1469,8 +1472,10 @@ async fn batched_routing_scans_each_split_family_body_once() {
                     edge_entry(id, &key, parent, child, 1_000.0 + offset as f32),
                     header_entry(id, &key, child, 1, 0),
                     state_entry(id, &key, child),
-                    synopsis_entry(&manifest, &key, child),
                 ]);
+                if manifest.has_synopsis() {
+                    entries.push(synopsis_entry(&manifest, &key, child));
+                }
             }
         }
         for chunk in entries.chunks(128) {
@@ -1566,27 +1571,25 @@ async fn write_routing_cache_reuses_only_matching_committed_bodies() {
         let key = tree_key(1);
         let id = manifest.logical_index_id();
         let pk = |value| PartitionKey::new(value).expect("partition");
-        seed_topology(
-            &backend,
-            &manifest,
-            [
-                (
-                    LogicalKey::Header {
-                        index: id,
-                        tree_key: key.clone(),
-                        partition: pk(1),
-                    },
-                    PersistentValue::PartitionHeader(
-                        PartitionHeader::new(2, 3, 1, PartitionState::Ready).expect("header"),
-                    ),
+        let mut update_entries = vec![
+            (
+                LogicalKey::Header {
+                    index: id,
+                    tree_key: key.clone(),
+                    partition: pk(1),
+                },
+                PersistentValue::PartitionHeader(
+                    PartitionHeader::new(2, 3, 1, PartitionState::Ready).expect("header"),
                 ),
-                header_entry(id, &key, pk(4), 1, 0),
-                state_entry(id, &key, pk(4)),
-                synopsis_entry(&manifest, &key, pk(4)),
-                edge_entry(id, &key, pk(1), pk(4), 20.0),
-            ],
-        )
-        .await;
+            ),
+            header_entry(id, &key, pk(4), 1, 0),
+            state_entry(id, &key, pk(4)),
+            edge_entry(id, &key, pk(1), pk(4), 20.0),
+        ];
+        if manifest.has_synopsis() {
+            update_entries.push(synopsis_entry(&manifest, &key, pk(4)));
+        }
+        seed_topology(&backend, &manifest, update_entries).await;
         backend.reset_operation_counts();
         index
             .insert(record_1d(b"c", 20.0, 1))

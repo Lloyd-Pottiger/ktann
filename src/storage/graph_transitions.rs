@@ -879,7 +879,6 @@ mod tests {
                     .unwrap()
                     .with_local_graph(LocalGraphConfig::new(4, 16, [3; 32]).unwrap()),
                 [0; 32],
-                vec![],
             )
             .unwrap(),
             tree: TreeKey::encode(&[], &[]).unwrap(),

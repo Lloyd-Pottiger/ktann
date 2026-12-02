@@ -10,7 +10,7 @@ struct GraphExecution {
 struct MixedDepthGraph {
     manifest: IndexManifest,
     kernel: VectorKernel,
-    trees: [EnumeratedTree; 2],
+    trees: [TreeKey; 2],
     items: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
@@ -36,7 +36,6 @@ impl MixedDepthGraph {
                 .clone()
                 .with_local_graph(LocalGraphConfig::new(4, 32, SEED).unwrap()),
             SEED,
-            base.bloom_parameters().to_vec(),
         )
         .unwrap();
         let kernel = VectorKernel::new(DIMENSION, Metric::L2, SEED).unwrap();
@@ -94,7 +93,7 @@ impl MixedDepthGraph {
         Self {
             manifest,
             kernel,
-            trees: [tree_ref(&a), tree_ref(&b)],
+            trees: [a, b],
             items,
         }
     }
@@ -117,7 +116,7 @@ impl MixedDepthGraph {
     async fn search(
         &self,
         execution: &GraphExecution,
-        trees: &[EnumeratedTree],
+        trees: &[TreeKey],
         mode: RoutingMode,
         partition_budget: u32,
     ) -> Result<TraversalOutcome> {
@@ -211,7 +210,7 @@ async fn mixed_depth_graph_prefetch_rejects_missing_descriptor() {
         // reading GraphDescriptor or restoring HNSW.
         let mut cold_fixture = MixedDepthGraph::new();
         let cold_execution = cold_fixture.execution(mode, false).await;
-        let descriptor = keys::graph_descriptor_key(id(1), cold_fixture.trees[1].tree_key(), pk(2));
+        let descriptor = keys::graph_descriptor_key(id(1), &cold_fixture.trees[1], pk(2));
         cold_fixture.items.retain(|(key, _)| *key != descriptor);
         let cold_result = cold_fixture
             .search(&cold_execution, &cold_fixture.trees, mode, 10)
@@ -236,7 +235,7 @@ async fn mixed_depth_graph_prefetch_rejects_missing_descriptor() {
         // Header epoch forces a cache miss that rejects the missing descriptor.
         let mut warm_fixture = MixedDepthGraph::new();
         let warm_execution = warm_fixture.execution(mode, true).await;
-        let descriptor = keys::graph_descriptor_key(id(1), warm_fixture.trees[1].tree_key(), pk(2));
+        let descriptor = keys::graph_descriptor_key(id(1), &warm_fixture.trees[1], pk(2));
         warm_fixture.items.retain(|(key, _)| *key != descriptor);
         let outcome = warm_fixture
             .search(&warm_execution, &warm_fixture.trees, mode, 10)
@@ -247,7 +246,7 @@ async fn mixed_depth_graph_prefetch_rejects_missing_descriptor() {
             vec![b"a".as_slice(), b"b".as_slice()]
         );
 
-        let header_key = keys::header_key(id(1), warm_fixture.trees[1].tree_key(), pk(2));
+        let header_key = keys::header_key(id(1), &warm_fixture.trees[1], pk(2));
         let codec = ValueCodec::for_index(&warm_fixture.manifest);
         let bumped = codec
             .encode(&PersistentValue::PartitionHeader(
@@ -344,16 +343,15 @@ use crate::storage::ReadLogicalTxn;
 use crate::storage::keys::{self, TreeKey};
 use crate::storage::test_support::{MockReadTxn, id, pk};
 use crate::storage::values::{
-    BloomParameters, ChildEntry, DrainHeader, IndexLifecycle, IndexManifest, LeafEntry,
-    PartitionHeader, PartitionState, PartitionSynopsis, PartitionTransition, PersistentValue,
-    TreeManifest, ValueCodec,
+    ChildEntry, DrainHeader, IndexLifecycle, IndexManifest, LeafEntry, PartitionHeader,
+    PartitionState, PartitionSynopsis, PartitionTransition, PersistentValue, TreeManifest,
+    ValueCodec,
 };
 
 use super::super::cache::PartitionCache;
 use super::super::numeric::VectorKernel;
-use super::super::plan::EnumeratedTree;
 use super::super::predicate::{CompiledFilter, CompiledPredicate};
-use super::super::rabitq::RaBitQ7;
+use super::super::rabitq::RaBitQ;
 use super::{
     DEFAULT_LEAF_BEAM, ReadOps, RoutingMode, SearchExecution, TraversalOutcome, TraversalRequest,
 };
@@ -370,10 +368,6 @@ fn manifest() -> IndexManifest {
         FieldSchema::new("k", DataType::I64).expect("valid field"),
         FieldSchema::new("x", DataType::I64).expect("valid field"),
     ];
-    let bloom = fields
-        .iter()
-        .map(|field| BloomParameters::derive(field.synopsis()).expect("valid synopsis"))
-        .collect();
     let config = IndexConfig::new(DIMENSION, Metric::L2)
         .expect("valid config")
         .without_local_graph()
@@ -381,21 +375,20 @@ fn manifest() -> IndexManifest {
         .expect("valid fields")
         .with_tree_key_fields(vec![FieldId(0)])
         .expect("valid tree key fields");
-    IndexManifest::new(IndexLifecycle::Active, id(1), config, SEED, bloom).expect("valid manifest")
+    IndexManifest::new(IndexLifecycle::Active, id(1), config, SEED).expect("valid manifest")
 }
 
 fn tree_key(value: i64) -> TreeKey {
     TreeKey::encode(&[DataType::I64], &[Value::I64(value)]).expect("canonical tree key")
 }
 
-/// The Tree Manifest every fixture tree uses: stable root pk1 with ample
-/// reserved Partition Keys.
+/// The Tree Manifest every fixture tree uses: ample reserved Partition Keys.
 fn test_tree_manifest() -> TreeManifest {
-    TreeManifest::new(pk(1), pk(1_000)).expect("valid tree manifest")
+    TreeManifest::new(pk(1_000))
 }
 
-fn tree_ref(key: &TreeKey) -> EnumeratedTree {
-    EnumeratedTree::new(key.clone(), test_tree_manifest())
+fn tree_ref(key: &TreeKey) -> TreeKey {
+    key.clone()
 }
 
 fn budgets(partitions: u32, rerank: u32) -> SearchBudgets {
@@ -455,10 +448,12 @@ impl<'a> Fixture<'a> {
                 keys::drain_header_key(self.manifest.logical_index_id(), tree, pk(partition)),
                 PersistentValue::DrainHeader(DrainHeader::empty()),
             );
-            self.push(
-                keys::drain_synopsis_key(self.manifest.logical_index_id(), tree, pk(partition)),
-                PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(self.manifest)),
-            );
+            if self.manifest.has_synopsis() {
+                self.push(
+                    keys::drain_synopsis_key(self.manifest.logical_index_id(), tree, pk(partition)),
+                    PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(self.manifest)),
+                );
+            }
         }
     }
 
@@ -493,7 +488,7 @@ impl<'a> Fixture<'a> {
         vector: [f32; DIMENSION],
     ) {
         let record_id = Bytes::copy_from_slice(record_id.as_bytes());
-        let code = RaBitQ7::quantize(&vector).expect("quantize");
+        let code = RaBitQ::quantize(&vector).expect("quantize");
         let entry = LeafEntry::new(
             record_id.clone(),
             vec![Value::I64(tree_value), Value::I64(x)],
@@ -562,7 +557,7 @@ fn compile_expr(predicate: Predicate, manifest: &IndexManifest) -> CompiledPredi
 async fn run(
     items: Vec<(Vec<u8>, Vec<u8>)>,
     manifest: &IndexManifest,
-    trees: &[EnumeratedTree],
+    trees: &[TreeKey],
     predicate: Option<Predicate>,
     budgets: SearchBudgets,
     beam: u32,
@@ -612,7 +607,7 @@ fn assert_corruption(result: Result<TraversalOutcome>) {
 async fn assert_corrupt(
     items: Vec<(Vec<u8>, Vec<u8>)>,
     manifest: &IndexManifest,
-    trees: &[EnumeratedTree],
+    trees: &[TreeKey],
 ) {
     assert_corruption(
         run(
@@ -1541,7 +1536,7 @@ async fn malformed_entry_values_are_corruption() {
         &PersistentValue::LeafEntry(LeafEntry::new(
             Bytes::from_static(b"x"),
             vec![Value::I64(1), Value::I64(0)],
-            RaBitQ7::quantize(&[1.0, 0.0]).expect("quantize"),
+            RaBitQ::quantize(&[1.0, 0.0]).expect("quantize"),
         )),
     );
     value.pop();
@@ -1616,7 +1611,7 @@ async fn duplicate_record_ids_across_leaves_are_corruption() {
 /// Exercises the production policy directly, without benchmark features.
 async fn filtered_search(
     fixture: &Fixture<'_>,
-    trees: &[EnumeratedTree],
+    trees: &[TreeKey],
     visits: u32,
     beam: u32,
     working_bytes: usize,
@@ -1742,7 +1737,6 @@ async fn graph_exact_filtering_retains_children_for_replacement() {
             .clone()
             .with_local_graph(LocalGraphConfig::new(4, 32, SEED).unwrap()),
         SEED,
-        base.bloom_parameters().to_vec(),
     )
     .unwrap();
     let kernel = VectorKernel::new(DIMENSION, Metric::L2, SEED).unwrap();
@@ -1832,7 +1826,6 @@ async fn below_graph_min_nodes_routes_via_exact_scan_without_graph_descriptor() 
             .clone()
             .with_local_graph(LocalGraphConfig::new(4, 32, SEED).unwrap()),
         SEED,
-        base.bloom_parameters().to_vec(),
     )
     .unwrap();
     let kernel = VectorKernel::new(DIMENSION, Metric::L2, SEED).unwrap();

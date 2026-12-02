@@ -57,7 +57,7 @@ use crate::observe::metrics;
 use crate::runtime::lifecycle::{RetryPolicy, now_unix_millis};
 use crate::runtime::{OperationContext, writes};
 use crate::search::numeric::VectorKernel;
-use crate::search::rabitq::RaBitQ7;
+use crate::search::rabitq::RaBitQ;
 use crate::storage::backend::{Backend, WriteTxn};
 use crate::storage::keys::TreeKey;
 use crate::storage::values::{
@@ -572,7 +572,7 @@ impl PreparedRecord {
     fn new(manifest: &IndexManifest, kernel: &VectorKernel, record: &Record) -> Result<Self> {
         let tree_key = source::project_tree_key(manifest, record.fields())?;
         let routing = kernel.preprocess(record.vector())?;
-        let rabitq7 = RaBitQ7::quantize_validated(&routing)?;
+        let rabitq = RaBitQ::quantize_validated(&routing)?;
         Ok(Self {
             tree_key,
             routing,
@@ -588,7 +588,7 @@ impl PreparedRecord {
             entry: LeafEntry::new_validated(
                 record.id().clone(),
                 Box::from(record.fields()),
-                rabitq7,
+                rabitq,
             ),
         })
     }

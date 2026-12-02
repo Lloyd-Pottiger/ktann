@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use sysinfo::{MemoryRefreshKind, System};
 
-use super::schema::{MAX_ENCODED_SYNOPSIS_BYTES, MAX_FIELDS, MAX_STRING_BYTES};
+use super::schema::{
+    MAX_ENCODED_SYNOPSIS_BYTES, MAX_FIELDS, MAX_STRING_BYTES, maximum_typed_value_len,
+};
 use super::{DataType, Error, FieldId, FieldSchema, Metric, Result, SearchBudgets, SynopsisConfig};
 
 pub(crate) const MAX_DIMENSION: usize = 16_384;
@@ -197,8 +199,8 @@ impl IndexConfig {
         {
             return Err(Error::invalid_argument());
         }
-        self.validate_schema()?;
         self.validate_tree_key_fields()?;
+        self.validate_schema()?;
         validate_partition_entries(
             self.min_leaf_partition_entries,
             self.max_leaf_partition_entries,
@@ -209,6 +211,53 @@ impl IndexConfig {
         )
     }
 
+    /// Returns whether the field at schema position `index` is a Tree Key field.
+    pub(crate) fn is_tree_key_field(&self, index: usize) -> bool {
+        self.tree_key_fields
+            .iter()
+            .any(|field_id| usize::from(field_id.0) == index)
+    }
+
+    /// Returns whether this schema has at least one non-Tree-Key field and
+    /// therefore persists `PartitionSynopsis` rows on Leaf Partitions.
+    pub(crate) fn has_synopsis(&self) -> bool {
+        (0..self.fields.len()).any(|index| !self.is_tree_key_field(index))
+    }
+
+    /// Returns the exact maximum encoded `PartitionSynopsis` byte length for
+    /// this configuration (`0` when no non-Tree-Key fields exist).
+    ///
+    /// Shared by `IndexConfig::validate_schema` and `IndexManifest` so config
+    /// validation and manifest creation enforce the exact same byte boundary.
+    pub(crate) fn maximum_synopsis_encoded_len(&self) -> Result<usize> {
+        if !self.has_synopsis() {
+            return Ok(0);
+        }
+        // ValueKind tag (1 byte) + non-Tree-Key field count (u16).
+        let mut size = 1_usize + 2;
+        for (index, field) in self.fields.iter().enumerate() {
+            if self.is_tree_key_field(index) {
+                continue;
+            }
+            let extrema_bytes = maximum_typed_value_len(field.data_type())
+                .checked_mul(2)
+                .ok_or_else(Error::invalid_argument)?;
+            let bloom_bytes = match field.synopsis() {
+                SynopsisConfig::MinMax => 0,
+                SynopsisConfig::MinMaxBloom { .. } => 4_usize
+                    .checked_add(field.synopsis().bloom_bytes()?)
+                    .ok_or_else(Error::invalid_argument)?,
+            };
+            // Flags byte (1) + min/max extrema + optional u32-prefixed Bloom bytes.
+            size = size
+                .checked_add(1)
+                .and_then(|bytes| bytes.checked_add(extrema_bytes))
+                .and_then(|bytes| bytes.checked_add(bloom_bytes))
+                .ok_or_else(Error::invalid_argument)?;
+        }
+        Ok(size)
+    }
+
     /// Validates the field inventory and index-wide limits before any storage work begins.
     fn validate_schema(&self) -> Result<()> {
         if self.fields.len() > MAX_FIELDS {
@@ -216,42 +265,25 @@ impl IndexConfig {
         }
         let mut names = HashSet::with_capacity(self.fields.len());
         let mut bloom_fields = 0_usize;
-        let mut encoded_synopsis_bytes = 0_usize;
         for field in &self.fields {
             if !names.insert(field.name()) {
                 return Err(Error::invalid_argument());
             }
+            field.synopsis().validate()?;
             if matches!(field.synopsis(), SynopsisConfig::MinMaxBloom { .. }) {
                 bloom_fields += 1;
             }
-            // One type tag, NULL flags, and two maximum encoded extrema are a
-            // conservative bound until the canonical value codec writes
-            // the exact length. Bloom bytes use the requested probability
-            // without weakening it.
-            let encoded_value_bytes = match field.data_type() {
-                DataType::String => MAX_STRING_BYTES + 5,
-                DataType::Bool => 2,
-                DataType::I64 | DataType::F64 => 9,
-            };
-            let extrema_bytes = encoded_value_bytes
-                .checked_mul(2)
-                .ok_or_else(Error::invalid_argument)?;
-            let bloom_bytes = field.synopsis().bloom_bytes()?;
-            let field_bytes = 2_usize
-                .checked_add(extrema_bytes)
-                .and_then(|bytes| bytes.checked_add(bloom_bytes))
-                .ok_or_else(Error::invalid_argument)?;
-            encoded_synopsis_bytes = encoded_synopsis_bytes
-                .checked_add(field_bytes)
-                .ok_or_else(Error::invalid_argument)?;
         }
-        if bloom_fields > MAX_BLOOM_FIELDS || encoded_synopsis_bytes > MAX_ENCODED_SYNOPSIS_BYTES {
+        if bloom_fields > MAX_BLOOM_FIELDS
+            || self.maximum_synopsis_encoded_len()? > MAX_ENCODED_SYNOPSIS_BYTES
+        {
             return Err(Error::invalid_argument());
         }
         Ok(())
     }
 
-    /// Checks that Tree Key field references are valid and unique within the configured schema.
+    /// Checks that Tree Key field references are valid, unique, non-nullable,
+    /// do not configure `MinMaxBloom`, and stay within `MAX_TREE_KEY_BYTES`.
     fn validate_tree_key_fields(&self) -> Result<()> {
         let mut tree_fields = HashSet::with_capacity(self.tree_key_fields.len());
         let mut worst_case_tree_key_bytes = 0_usize;
@@ -263,17 +295,16 @@ impl IndexConfig {
                 .fields
                 .get(usize::from(field_id.0))
                 .ok_or_else(Error::invalid_argument)?;
-            if field.is_nullable() {
+            if field.is_nullable() || matches!(field.synopsis(), SynopsisConfig::MinMaxBloom { .. })
+            {
                 return Err(Error::invalid_argument());
             }
-            // Every v1 scalar Tree Key value has at most the string value's
-            // 1 KiB input plus one byte of tuple-encoding overhead per byte,
-            // a type tag, and a terminator. This conservative schema-time bound
-            // is independent of the later canonical codec implementation.
+            // Exact maximum memcomparable Tree Key bytes per field:
+            // Bool = 1B, I64/F64 = 8B, String = 2 * MAX_STRING_BYTES + 2B terminator.
             let encoded_field_bytes = match field.data_type() {
                 DataType::String => 2 * MAX_STRING_BYTES + 2,
-                DataType::Bool => 3,
-                DataType::I64 | DataType::F64 => 10,
+                DataType::Bool => 1,
+                DataType::I64 | DataType::F64 => 8,
             };
             worst_case_tree_key_bytes = worst_case_tree_key_bytes
                 .checked_add(encoded_field_bytes)

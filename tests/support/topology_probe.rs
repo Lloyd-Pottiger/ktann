@@ -54,14 +54,16 @@ pub fn backend_with_clear() -> MemoryBackend {
     MemoryBackend::with_test_config(config)
 }
 
-/// A one-dimensional L2 index over one i64 tree-key field with the given
-/// partition entry bounds, so small fixtures trigger splits and merges.
+/// A one-dimensional L2 index over one i64 tree-key field and one non-tree-key
+/// i64 field with the given partition entry bounds, so small fixtures trigger
+/// splits, merges, and leaf synopsis transitions.
 pub fn config(minimum: u32, maximum: u32) -> IndexConfig {
     IndexConfig::new(1, Metric::L2)
         .expect("valid dimension")
         .without_local_graph()
         .with_fields(vec![
             FieldSchema::new("bucket", DataType::I64).expect("field"),
+            FieldSchema::new("score", DataType::I64).expect("field"),
         ])
         .expect("valid fields")
         .with_tree_key_fields(vec![FieldId(0)])
@@ -89,7 +91,7 @@ pub fn record(id: &[u8], x: f32, bucket: i64) -> Record {
     Record::new(
         Bytes::copy_from_slice(id),
         Arc::from([x]),
-        vec![Value::I64(bucket)],
+        vec![Value::I64(bucket), Value::I64(i64::from(x.to_bits()))],
     )
     .expect("valid record")
 }

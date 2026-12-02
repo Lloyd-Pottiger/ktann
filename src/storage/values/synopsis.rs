@@ -1,4 +1,12 @@
 //! Persistent Partition Synopsis values.
+//!
+//! `PartitionSynopsis` tracks ONLY non-Tree-Key fields in ascending schema
+//! order. Indexes with zero non-Tree-Key fields persist no `Synopsis` or
+//! `DrainSynopsis` KV rows; attempting to encode or decode a synopsis for such
+//! an index fails closed.
+//!
+//! Format v2 `MinMaxBloom` uses compact enhanced double-hashed multi-probe
+//! Bloom summaries over both 64-bit halves `(h1, h2)` of `XXH3-128`.
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -14,8 +22,11 @@ use super::data::{decode_typed_value, encode_typed_value, visit_typed_value_byte
 use super::manifest::{BloomParameters, IndexManifest};
 use super::wire::{Decoder, Encoder};
 
-/// Domain-separates v1 Bloom hashes from every other persistent hash.
-const BLOOM_XXH3_SEED_V1: u64 = 0x4b54_414e_4e01_b100;
+/// Domain-separates Bloom hashes from every other persistent hash.
+const BLOOM_XXH3_SEED: u64 = 0x4b54_414e_4e01_b100;
+
+// Every legal Bloom byte index fits in u16 (`0..MAX_SYNOPSIS_BYTES = 0..65536`).
+const _: () = assert!(MAX_SYNOPSIS_BYTES - 1 <= u16::MAX as usize);
 
 /// Fixed-size mutable Bloom bitset with an incrementally maintained popcount.
 #[derive(Clone, Eq, PartialEq)]
@@ -131,8 +142,8 @@ impl FieldSynopsis {
         let (Some(parameters), Some(bloom)) = (parameters, self.bloom.as_ref()) else {
             return true;
         };
-        let bit = bloom_bit(value, data_type, parameters);
-        bloom.bytes[bit / 8] & (1_u8 << (bit % 8)) != 0
+        bloom_bits(value, data_type, parameters)
+            .all(|bit| bloom.bytes[bit / 8] & (1_u8 << (bit % 8)) != 0)
     }
 }
 
@@ -142,7 +153,8 @@ impl fmt::Debug for FieldSynopsis {
     }
 }
 
-/// Conservative synopses aligned with the complete Vector Record schema.
+/// Conservative synopses aligned with the non-Tree-Key fields of an Index Manifest
+/// in ascending schema order.
 #[derive(Clone, PartialEq)]
 pub struct PartitionSynopsis(Box<[FieldSynopsis]>);
 
@@ -153,18 +165,20 @@ impl PartitionSynopsis {
         Self(fields.into())
     }
 
-    /// Creates the canonical empty synopsis for an Index Manifest.
+    /// Creates the canonical empty synopsis for an Index Manifest's non-Tree-Key fields.
     #[must_use]
     pub fn empty(manifest: &IndexManifest) -> Self {
+        let bloom_params = manifest.bloom_parameters();
         Self(
             manifest
-                .bloom_parameters()
+                .synopsis_field_indices()
                 .iter()
-                .map(|parameters| FieldSynopsis {
+                .map(|&schema_idx| FieldSynopsis {
                     has_null: false,
                     minimum: None,
                     maximum: None,
-                    bloom: parameters.map(|parameters| BloomBitset::empty(parameters.byte_count())),
+                    bloom: bloom_params[schema_idx]
+                        .map(|parameters| BloomBitset::empty(parameters.byte_count())),
                 })
                 .collect(),
         )
@@ -172,9 +186,12 @@ impl PartitionSynopsis {
 
     /// Monotonically expands this synopsis with one exact Leaf projection.
     ///
-    /// Delete and source-side movement deliberately do not call this method or
-    /// otherwise shrink historical state. A split or merge target starts empty
-    /// and calls this method once for each entry actually moved into it.
+    /// `projection` contains the complete Vector Record field slice in schema
+    /// order; Tree Key fields are validated against the schema and omitted from
+    /// the synopsis. Delete and source-side movement deliberately do not call
+    /// this method or otherwise shrink historical state. A split or merge target
+    /// starts empty and calls this method once for each entry actually moved
+    /// into it.
     ///
     /// # Errors
     ///
@@ -184,27 +201,32 @@ impl PartitionSynopsis {
     /// On success, returns whether the persisted Synopsis changed.
     pub fn expand(&mut self, manifest: &IndexManifest, projection: &[Value]) -> Result<bool> {
         validate_synopsis_shape(self, manifest)?;
-        validate_projection(projection, manifest.config().fields())?;
+        let fields = manifest.config().fields();
+        validate_projection(projection, fields)?;
+        let bloom_params = manifest.bloom_parameters();
 
         let mut changed = false;
-        for (((synopsis, value), field), parameters) in self
+        for (synopsis, &schema_idx) in self
             .0
             .iter_mut()
-            .zip(projection)
-            .zip(manifest.config().fields())
-            .zip(manifest.bloom_parameters())
+            .zip(manifest.synopsis_field_indices().iter())
         {
-            changed |= expand_field(synopsis, value, field.data_type(), *parameters);
+            changed |= expand_field(
+                synopsis,
+                &projection[schema_idx],
+                fields[schema_idx].data_type(),
+                bloom_params[schema_idx],
+            );
         }
         Ok(changed)
     }
 
     /// Monotonically merges `other` into this synopsis.
     ///
-    /// Computes the exact join-semilattice union per field: `has_null` OR,
-    /// typed minimum and maximum, and bitwise Bloom OR. Used to combine a
-    /// `ReceivingSplit` leaf's Drain Synopsis with its primary Synopsis on
-    /// search, verification, and split completion.
+    /// Computes the exact join-semilattice union per non-Tree-Key field:
+    /// `has_null` OR, typed minimum and maximum, and bitwise Bloom OR. Used to
+    /// combine a `ReceivingSplit` leaf's Drain Synopsis with its primary
+    /// Synopsis on search, verification, and split completion.
     ///
     /// # Errors
     ///
@@ -223,7 +245,7 @@ impl PartitionSynopsis {
         Ok(changed)
     }
 
-    /// Returns field synopses in schema order.
+    /// Returns non-Tree-Key field synopses in ascending schema order.
     #[must_use]
     pub fn fields(&self) -> &[FieldSynopsis] {
         &self.0
@@ -240,28 +262,30 @@ impl fmt::Debug for PartitionSynopsis {
     }
 }
 
-/// Validates a synopsis against its index configuration before encoding its ordered fields.
+/// Validates a synopsis against its index configuration before encoding its
+/// ordered non-Tree-Key fields. Rejects indexes with no non-Tree-Key fields.
 pub(super) fn encode_partition_synopsis(
     encoder: &mut Encoder,
     manifest: &IndexManifest,
     synopsis: &PartitionSynopsis,
 ) -> Result<()> {
+    if !manifest.has_synopsis() {
+        return Err(Error::invalid_argument());
+    }
     validate_synopsis(synopsis, manifest)?;
     let schema = manifest.config().fields();
-    encoder.u16(u16::try_from(schema.len()).map_err(|_| Error::invalid_argument())?);
-    for ((field_synopsis, field), bloom_parameters) in synopsis
-        .fields()
-        .iter()
-        .zip(schema)
-        .zip(manifest.bloom_parameters())
-    {
+    let bloom_params = manifest.bloom_parameters();
+    let synopsis_indices = manifest.synopsis_field_indices();
+    encoder.u16(u16::try_from(synopsis_indices.len()).map_err(|_| Error::invalid_argument())?);
+    for (field_synopsis, &schema_idx) in synopsis.fields().iter().zip(synopsis_indices) {
+        let field = &schema[schema_idx];
         let has_non_null = field_synopsis.minimum.is_some();
         encoder.u8(u8::from(field_synopsis.has_null) | (u8::from(has_non_null) << 1));
         if let (Some(minimum), Some(maximum)) = (&field_synopsis.minimum, &field_synopsis.maximum) {
             encode_typed_value(encoder, field.data_type(), field.is_nullable(), minimum)?;
             encode_typed_value(encoder, field.data_type(), field.is_nullable(), maximum)?;
         }
-        if let Some(parameters) = bloom_parameters {
+        if let Some(parameters) = bloom_params[schema_idx] {
             let bloom = field_synopsis
                 .bloom
                 .as_ref()
@@ -273,13 +297,12 @@ pub(super) fn encode_partition_synopsis(
         return Err(Error::invalid_argument());
     }
     // Saturation only weakens pruning; it never breaks the conservative
-    // contract (ADR 0021). Record fill ratio once per persisted non-empty
-    // Bloom filter instead of per row in `expand`, so read-only verify and
-    // Bulk Build per-row loops emit no metric samples.
-    for (field_synopsis, bloom_parameters) in
-        synopsis.fields().iter().zip(manifest.bloom_parameters())
-    {
-        if let (Some(parameters), Some(bloom)) = (bloom_parameters, field_synopsis.bloom.as_ref())
+    // contract. Record fill ratio once per persisted non-empty Bloom filter
+    // instead of per row in `expand`, so read-only verify and Bulk Build
+    // per-row loops emit no metric samples.
+    for (field_synopsis, &schema_idx) in synopsis.fields().iter().zip(synopsis_indices) {
+        if let (Some(parameters), Some(bloom)) =
+            (bloom_params[schema_idx], field_synopsis.bloom.as_ref())
             && bloom.set_bits > 0
         {
             metrics::bloom_fill_ratio(
@@ -290,17 +313,26 @@ pub(super) fn encode_partition_synopsis(
     Ok(())
 }
 
-/// Decodes configured synopsis fields and validates their shape and bounds before returning them.
+/// Decodes configured non-Tree-Key synopsis fields and validates their shape
+/// and bounds before returning them. Fails closed on indexes with no
+/// non-Tree-Key fields.
 pub(super) fn decode_partition_synopsis(
     decoder: &mut Decoder,
     manifest: &IndexManifest,
 ) -> Result<PartitionSynopsis> {
-    let schema = manifest.config().fields();
-    if usize::from(decoder.u16()?) != schema.len() {
+    if !manifest.has_synopsis() {
         return Err(corrupt());
     }
-    let mut fields = Vec::with_capacity(schema.len());
-    for (field, bloom_parameters) in schema.iter().zip(manifest.bloom_parameters()) {
+    let schema = manifest.config().fields();
+    let bloom_params = manifest.bloom_parameters();
+    let synopsis_indices = manifest.synopsis_field_indices();
+    if usize::from(decoder.u16()?) != synopsis_indices.len() {
+        return Err(corrupt());
+    }
+    let mut fields = Vec::with_capacity(synopsis_indices.len());
+    for &schema_idx in synopsis_indices {
+        let field = &schema[schema_idx];
+        let bloom_parameters = bloom_params[schema_idx];
         let flags = decoder.u8()?;
         if flags & !0b11 != 0 {
             return Err(corrupt());
@@ -328,26 +360,29 @@ pub(super) fn decode_partition_synopsis(
     Ok(synopsis)
 }
 
-/// Checks configured field shapes and that Bloom filters agree with their recorded extrema.
+/// Checks configured non-Tree-Key field shapes and that Bloom filters agree
+/// with their recorded extrema.
 fn validate_synopsis(synopsis: &PartitionSynopsis, manifest: &IndexManifest) -> Result<()> {
     validate_synopsis_shape(synopsis, manifest)?;
-    for ((synopsis, field), parameters) in synopsis
+    let schema = manifest.config().fields();
+    let bloom_params = manifest.bloom_parameters();
+    for (field_synopsis, &schema_idx) in synopsis
         .fields()
         .iter()
-        .zip(manifest.config().fields())
-        .zip(manifest.bloom_parameters())
+        .zip(manifest.synopsis_field_indices())
     {
-        if let (Some(bloom), Some(parameters)) = (&synopsis.bloom, parameters) {
-            if synopsis.minimum.is_none() && bloom.set_bits != 0 {
+        let field = &schema[schema_idx];
+        if let (Some(bloom), Some(parameters)) = (&field_synopsis.bloom, bloom_params[schema_idx]) {
+            if field_synopsis.minimum.is_none() && bloom.set_bits != 0 {
                 return Err(Error::invalid_argument());
             }
-            if synopsis.minimum.is_some() && bloom.set_bits == 0 {
+            if field_synopsis.minimum.is_some() && bloom.set_bits == 0 {
                 return Err(Error::invalid_argument());
             }
-            if synopsis.minimum.as_ref().is_some_and(|minimum| {
-                !synopsis.bloom_might_contain(minimum, field.data_type(), Some(*parameters))
-            }) || synopsis.maximum.as_ref().is_some_and(|maximum| {
-                !synopsis.bloom_might_contain(maximum, field.data_type(), Some(*parameters))
+            if field_synopsis.minimum.as_ref().is_some_and(|minimum| {
+                !field_synopsis.bloom_might_contain(minimum, field.data_type(), Some(parameters))
+            }) || field_synopsis.maximum.as_ref().is_some_and(|maximum| {
+                !field_synopsis.bloom_might_contain(maximum, field.data_type(), Some(parameters))
             }) {
                 return Err(Error::invalid_argument());
             }
@@ -357,17 +392,18 @@ fn validate_synopsis(synopsis: &PartitionSynopsis, manifest: &IndexManifest) -> 
 }
 
 fn validate_synopsis_shape(synopsis: &PartitionSynopsis, manifest: &IndexManifest) -> Result<()> {
-    let fields = manifest.config().fields();
-    if synopsis.fields().len() != fields.len() {
+    let schema = manifest.config().fields();
+    let bloom_params = manifest.bloom_parameters();
+    let synopsis_indices = manifest.synopsis_field_indices();
+    if synopsis.fields().len() != synopsis_indices.len() {
         return Err(Error::invalid_argument());
     }
-    for ((synopsis, field), parameters) in synopsis
-        .fields()
-        .iter()
-        .zip(fields)
-        .zip(manifest.bloom_parameters())
-    {
-        validate_field_synopsis(synopsis, field, *parameters)?;
+    for (field_synopsis, &schema_idx) in synopsis.fields().iter().zip(synopsis_indices) {
+        validate_field_synopsis(
+            field_synopsis,
+            &schema[schema_idx],
+            bloom_params[schema_idx],
+        )?;
     }
     Ok(())
 }
@@ -416,8 +452,9 @@ fn expand_field(
 
     let mut changed = replace_minimum || replace_maximum;
     if let (Some(parameters), Some(bloom)) = (bloom_parameters, synopsis.bloom.as_mut()) {
-        let bit = bloom_bit(value, data_type, parameters);
-        changed |= bloom.set_bit(bit);
+        for bit in bloom_bits(value, data_type, parameters) {
+            changed |= bloom.set_bit(bit);
+        }
     }
     changed
 }
@@ -466,28 +503,50 @@ fn value_order(left: &Value, right: &Value) -> Ordering {
 }
 
 fn bloom_hash(value: &Value, data_type: DataType) -> u128 {
-    let mut hasher = Xxh3::with_seed(BLOOM_XXH3_SEED_V1);
+    let mut hasher = Xxh3::with_seed(BLOOM_XXH3_SEED);
     visit_typed_value_bytes(data_type, false, value, |bytes| hasher.update(bytes))
         .expect("validated non-NULL synopsis value matches its scalar domain");
     hasher.digest128()
 }
 
-/// Selects the single persisted probe from the low half of the v1 hash.
-/// Manifest validation guarantees the one-probe shape (ADR 0021).
-fn bloom_bit(value: &Value, data_type: DataType, parameters: BloomParameters) -> usize {
-    let bit = (bloom_hash(value, data_type) as u64) % u64::from(parameters.bit_count());
-    usize::try_from(bit).expect("Bloom bit index fits usize")
-}
-
-/// Computes the precomputed `(byte_index, bit_mask)` v1 Bloom probe for one
-/// validated non-NULL value.
-pub(crate) fn bloom_probe(
+/// Yields the `parameters.hash_count()` bit indices using enhanced double
+/// hashing over both 64-bit halves `(h1, h2)` of `XXH3-128`:
+/// `probe(i) = (h1 + i * h2 + i * (i + 1) / 2) mod bit_count` in wrapping `u64`.
+fn bloom_bits(
     value: &Value,
     data_type: DataType,
     parameters: BloomParameters,
-) -> (usize, u8) {
-    let bit = bloom_bit(value, data_type, parameters);
-    (bit / 8, 1_u8 << (bit % 8))
+) -> impl Iterator<Item = usize> {
+    let digest = bloom_hash(value, data_type);
+    let h1 = digest as u64;
+    let h2 = (digest >> 64) as u64;
+    let bit_count = u64::from(parameters.bit_count());
+    let hash_count = u64::from(parameters.hash_count());
+    (0..hash_count).map(move |probe| {
+        let triangular = probe.wrapping_mul(probe + 1) / 2;
+        let combined = h1
+            .wrapping_add(probe.wrapping_mul(h2))
+            .wrapping_add(triangular);
+        let bit = combined % bit_count;
+        usize::try_from(bit).expect("Bloom bit index fits usize")
+    })
+}
+
+/// Appends the precomputed `(byte_index, bit_mask)` Format v2 multi-probe
+/// coordinates for one validated non-NULL value into `out`.
+pub(crate) fn append_bloom_probes(
+    value: &Value,
+    data_type: DataType,
+    parameters: BloomParameters,
+    out: &mut Vec<(u16, u8)>,
+) {
+    out.reserve(usize::from(parameters.hash_count()));
+    for bit in bloom_bits(value, data_type, parameters) {
+        let byte_idx = u16::try_from(bit / 8)
+            .expect("Bloom byte index bounded by MAX_SYNOPSIS_BYTES fits u16");
+        let mask = 1_u8 << (bit % 8);
+        out.push((byte_idx, mask));
+    }
 }
 
 /// Checks null presence, typed bounds, and Bloom shape against the configured synopsis policy.
@@ -558,13 +617,13 @@ mod tests {
     use std::num::NonZeroU32;
 
     use crate::api::{
-        DataType, ErrorKind, FieldSchema, IndexConfig, LogicalIndexId, Metric, SynopsisConfig,
-        Value,
+        DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, LogicalIndexId, Metric,
+        SynopsisConfig, Value,
     };
 
     use crate::storage::values::IndexLifecycle;
 
-    use super::{BloomParameters, IndexManifest, PartitionSynopsis};
+    use super::{BloomParameters, IndexManifest, PartitionSynopsis, append_bloom_probes};
 
     #[test]
     fn expansion_is_atomic_and_canonical() {
@@ -613,6 +672,52 @@ mod tests {
             ErrorKind::InvalidArgument
         );
         assert_eq!(synopsis, before);
+    }
+
+    #[test]
+    fn tree_key_fields_are_omitted_from_partition_synopsis() {
+        let fields = vec![
+            FieldSchema::new("tenant", DataType::String).unwrap(),
+            FieldSchema::new("score", DataType::I64)
+                .unwrap()
+                .with_synopsis(SynopsisConfig::MinMaxBloom {
+                    expected_distinct: NonZeroU32::new(16).unwrap(),
+                    false_positive_rate: 0.01,
+                })
+                .unwrap(),
+            FieldSchema::new("region", DataType::I64).unwrap(),
+        ];
+        let config = IndexConfig::new(2, Metric::L2)
+            .unwrap()
+            .with_fields(fields)
+            .unwrap()
+            .with_tree_key_fields(vec![FieldId(0), FieldId(2)])
+            .unwrap();
+        let manifest = IndexManifest::new(
+            IndexLifecycle::Active,
+            LogicalIndexId::new(1).unwrap(),
+            config,
+            [0; 32],
+        )
+        .unwrap();
+        assert!(manifest.has_synopsis());
+        assert_eq!(manifest.synopsis_field_indices(), &[1]);
+
+        let mut synopsis = PartitionSynopsis::empty(&manifest);
+        assert_eq!(synopsis.fields().len(), 1);
+        synopsis
+            .expand(
+                &manifest,
+                &[Value::String("t1".into()), Value::I64(42), Value::I64(7)],
+            )
+            .unwrap();
+        assert_eq!(synopsis.fields()[0].minimum(), Some(&Value::I64(42)));
+        assert_eq!(synopsis.fields()[0].maximum(), Some(&Value::I64(42)));
+        assert!(synopsis.fields()[0].bloom_might_contain(
+            &Value::I64(42),
+            DataType::I64,
+            manifest.bloom_parameters()[1],
+        ));
     }
 
     #[test]
@@ -668,6 +773,63 @@ mod tests {
                 .unwrap_err()
                 .kind(),
             ErrorKind::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn multi_probe_bloom_meets_empirical_fpr_and_matches_precomputed_probes() {
+        let fields = vec![
+            FieldSchema::new("tag", DataType::I64)
+                .unwrap()
+                .with_synopsis(SynopsisConfig::MinMaxBloom {
+                    expected_distinct: NonZeroU32::new(128).unwrap(),
+                    false_positive_rate: 0.01,
+                })
+                .unwrap(),
+        ];
+        let manifest = manifest(fields);
+        let params = manifest.bloom_parameters()[0].expect("bloom params");
+        // Compact multi-probe sizing: 1227 bits (154 bytes), 7 probes (vs 1,600 B 1-probe).
+        assert_eq!((params.bit_count(), params.hash_count()), (1_227, 7));
+
+        let mut synopsis = PartitionSynopsis::empty(&manifest);
+        for value in 0..128_i64 {
+            synopsis.expand(&manifest, &[Value::I64(value)]).unwrap();
+        }
+        // Every inserted value must match via both direct and precomputed probes.
+        let bloom_bytes = synopsis.fields()[0].bloom().expect("bloom bytes");
+        for value in 0..128_i64 {
+            let val = Value::I64(value);
+            assert!(synopsis.fields()[0].bloom_might_contain(&val, DataType::I64, Some(params)));
+            let mut probes = Vec::new();
+            append_bloom_probes(&val, DataType::I64, params, &mut probes);
+            assert_eq!(probes.len(), usize::from(params.hash_count()));
+            assert!(
+                probes
+                    .iter()
+                    .all(|&(byte_idx, mask)| bloom_bytes[usize::from(byte_idx)] & mask != 0)
+            );
+        }
+        // Measure empirical false-positive rate across 10,000 absent values.
+        let mut false_positives = 0_usize;
+        for absent in 1_000..11_000_i64 {
+            let val = Value::I64(absent);
+            let direct =
+                synopsis.fields()[0].bloom_might_contain(&val, DataType::I64, Some(params));
+            let mut probes = Vec::new();
+            append_bloom_probes(&val, DataType::I64, params, &mut probes);
+            let via_probes = probes
+                .iter()
+                .all(|&(byte_idx, mask)| bloom_bytes[usize::from(byte_idx)] & mask != 0);
+            assert_eq!(direct, via_probes);
+            if direct {
+                false_positives += 1;
+            }
+        }
+        // Expected ~100 false positives (1%); allow generous deterministic statistical headroom.
+        assert!(
+            false_positives <= 200,
+            "unexpectedly high false-positive count: {false_positives}/10000"
         );
     }
 
@@ -800,10 +962,13 @@ mod tests {
         let samples = encode_snapshotter.snapshot().into_vec();
         assert_eq!(samples.len(), 1);
         assert_eq!(samples[0].0.key().name(), "ktann.bloom.fill_ratio");
-        let expected_ratio = f64::from(tracked_bits(&left)) / f64::from(parameters.bit_count());
+        let DebugValue::Histogram(values) = &samples[0].3 else {
+            panic!("expected histogram sample");
+        };
+        assert_eq!(values.len(), 1);
         assert_eq!(
-            samples[0].3,
-            DebugValue::Histogram(vec![expected_ratio.into()])
+            values[0].into_inner(),
+            f64::from(exact_popcount(&left)) / f64::from(parameters.bit_count())
         );
 
         let mut decoder =
@@ -811,15 +976,11 @@ mod tests {
         let decoded = super::decode_partition_synopsis(&mut decoder, &manifest).unwrap();
         decoder.finish().unwrap();
         assert_eq!(decoded, left);
-        assert_eq!(tracked_bits(&decoded), exact_popcount(&decoded));
+        assert_eq!(tracked_bits(&decoded), exact_popcount(&left));
     }
 
     fn manifest(fields: Vec<FieldSchema>) -> IndexManifest {
-        let bloom_parameters = fields
-            .iter()
-            .map(|field| BloomParameters::derive(field.synopsis()).unwrap())
-            .collect();
-        let config = IndexConfig::new(1, Metric::L2)
+        let config = IndexConfig::new(2, Metric::L2)
             .unwrap()
             .with_fields(fields)
             .unwrap();
@@ -828,7 +989,6 @@ mod tests {
             LogicalIndexId::new(1).unwrap(),
             config,
             [0; 32],
-            bloom_parameters,
         )
         .unwrap()
     }

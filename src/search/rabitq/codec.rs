@@ -1,16 +1,37 @@
-//! Canonical absolute RaBitQ7 bitstream encoding.
+//! Canonical Format v2 absolute contiguous `i8` RaBitQ encoding.
+//!
+//! Layout:
+//! - bytes `0..4`: `scale` (`f32` little-endian, finite, non-negative, `+0.0` canonical)
+//! - bytes `4..8`: `code_norm_squared` (`u32` little-endian, exact `sum(c_i^2)`)
+//! - bytes `8..12`: `reconstruction_error_upper` (`f32` little-endian, finite, non-negative)
+//! - bytes `12..12 + dimension`: contiguous two's-complement `i8` codes in `[-127, 127]`
+//!
+//! Raw code byte `0x80` (`i8::MIN = -128`) is rejected fail-closed on decode,
+//! preserving symmetric signed magnitudes `0..=127` and overflow-free `i32`
+//! dot accumulation up to [`MAX_DIMENSION`].
 
 use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, MAX_DIMENSION, Result};
 
-use super::{CodeHeader, RaBitQ7};
+use super::{CodeHeader, RaBitQ};
 
 const HEADER_BYTES: usize = 12;
-const MAX_MAGNITUDE: u8 = 63;
-const MAGNITUDE_BITS: usize = 6;
+const MAX_MAGNITUDE: u8 = 127;
+const FORBIDDEN_CODE_BYTE: u8 = i8::MIN as u8;
+/// Analytical safety multiplier covering the deterministic 8-lane `f64` SSE
+/// rounding error (`<= 2053 * 2^-53 ≈ 2.28e-13` at `MAX_DIMENSION = 16,384`)
+/// by more than three orders of magnitude.
+const ERROR_SAFETY_MARGIN: f64 = 1.0 + 1e-9;
 
-/// Encodes a finite vector as canonical RaBitQ7 codes with scale and error bounds for distance evaluation.
+// Exact integer squared norm fits in both i32 and u32 up to MAX_DIMENSION = 16,384.
+// Even if a corrupt payload contained -128 in every slot, 128^2 * 16,384 = 268,435,456 < u32::MAX,
+// so the single-pass decode norm accumulation cannot overflow u32 before checking has_forbidden.
+const _: () = assert!(127_u64 * 127 * MAX_DIMENSION as u64 <= i32::MAX as u64);
+const _: () = assert!(128_u64 * 128 * MAX_DIMENSION as u64 <= u32::MAX as u64);
+
+/// Encodes a finite vector as canonical contiguous `i8` RaBitQ codes with scale
+/// and conservative reconstruction-error bounds.
 pub(super) fn quantize(vector: &[f32]) -> Result<Bytes> {
     let dimension = vector.len();
     let encoded_len = encoded_len(dimension)?;
@@ -51,10 +72,11 @@ pub(super) fn quantize(vector: &[f32]) -> Result<Bytes> {
     }
 
     let exact_scale = (numerator / f64::from(code_norm_squared)).max(0.0);
-    let scale = exact_scale as f32;
-    if !scale.is_finite() || scale.is_sign_negative() {
+    let raw_scale = exact_scale as f32;
+    if !raw_scale.is_finite() || raw_scale.is_sign_negative() {
         return Err(Error::invalid_argument());
     }
+    let scale = if raw_scale == 0.0 { 0.0 } else { raw_scale };
 
     let reconstruction_error_upper = reconstruction_error_upper(vector, &signed_codes, scale)?;
     encode_payload(
@@ -66,10 +88,11 @@ pub(super) fn quantize(vector: &[f32]) -> Result<Bytes> {
     )
 }
 
-/// Validates the complete RaBitQ7 encoding before exposing the decoded header and borrowed bitstream.
-pub(super) fn decode(encoded: &[u8], dimension: usize) -> Result<RaBitQ7<'_>> {
+/// Validates the complete contiguous `i8` RaBitQ encoding in a single
+/// auto-vectorizable pass before exposing the decoded header and borrowed codes.
+pub(super) fn decode(encoded: &[u8], dimension: usize) -> Result<RaBitQ<'_>> {
     let expected_len = encoded_len(dimension).map_err(|_| corrupt())?;
-    if encoded.len() != expected_len || !padding_is_zero(encoded, dimension) {
+    if encoded.len() != expected_len {
         return Err(corrupt());
     }
 
@@ -80,35 +103,27 @@ pub(super) fn decode(encoded: &[u8], dimension: usize) -> Result<RaBitQ7<'_>> {
         return Err(corrupt());
     }
 
+    // Validate every code byte is in [-127, 127] (rejecting -128 / 0x80) and
+    // verify the exact integer squared norm in one branchless chunked pass.
+    let mut has_forbidden = false;
     let mut actual_norm = 0_u32;
-    // A complete group shares three magnitude bytes and one sign nibble.
-    // Four six-bit squares fit in u32; only the running total can overflow.
-    for index in 0..dimension / 4 {
-        let block = code.code_block(index);
+    let (chunks, tail) = code.codes.as_chunks::<16>();
+    for chunk in chunks {
         let mut block_norm = 0_u32;
-        for component in 0..4 {
-            let magnitude =
-                (block.magnitudes >> (component * MAGNITUDE_BITS)) & u32::from(MAX_MAGNITUDE);
-            if magnitude == 0 && block.signs & (1 << component) != 0 {
-                return Err(corrupt());
-            }
-            block_norm += magnitude * magnitude;
+        for &byte in chunk {
+            has_forbidden |= byte == FORBIDDEN_CODE_BYTE;
+            let signed = i32::from(byte as i8);
+            block_norm += (signed * signed) as u32;
         }
-        actual_norm = actual_norm.checked_add(block_norm).ok_or_else(corrupt)?;
+        actual_norm += block_norm;
     }
-    for index in dimension / 4 * 4..dimension {
-        let negative =
-            code.signs[index / u8::BITS as usize] & (1_u8 << (index % u8::BITS as usize)) != 0;
-        let magnitude = decode_magnitude(code.magnitudes, index);
-        if magnitude == 0 && negative {
-            return Err(corrupt());
-        }
-        actual_norm = actual_norm
-            .checked_add(u32::from(magnitude).pow(2))
-            .ok_or_else(corrupt)?;
+    for &byte in tail {
+        has_forbidden |= byte == FORBIDDEN_CODE_BYTE;
+        let signed = i32::from(byte as i8);
+        actual_norm += (signed * signed) as u32;
     }
 
-    if actual_norm != code.header.code_norm_squared {
+    if has_forbidden || actual_norm != code.header.code_norm_squared {
         return Err(corrupt());
     }
     if code.header.code_norm_squared == 0
@@ -121,82 +136,34 @@ pub(super) fn decode(encoded: &[u8], dimension: usize) -> Result<RaBitQ7<'_>> {
     Ok(code)
 }
 
-/// Reads metadata and borrows streams after their layout has been established.
-pub(super) fn from_validated_bytes(encoded: &[u8], dimension: usize) -> RaBitQ7<'_> {
-    let magnitude_start = HEADER_BYTES + sign_bytes(dimension);
-    RaBitQ7 {
+/// Reads metadata and borrows contiguous code bytes after layout validation.
+pub(super) fn from_validated_bytes(encoded: &[u8], dimension: usize) -> RaBitQ<'_> {
+    debug_assert_eq!(encoded.len(), HEADER_BYTES + dimension);
+    RaBitQ {
         header: CodeHeader {
             scale: f32::from_bits(read_u32_le(encoded, 0)),
             code_norm_squared: read_u32_le(encoded, 4),
             reconstruction_error_upper: f32::from_bits(read_u32_le(encoded, 8)),
         },
-        dimension,
-        signs: &encoded[HEADER_BYTES..magnitude_start],
-        magnitudes: &encoded[magnitude_start..],
+        codes: &encoded[HEADER_BYTES..],
     }
 }
 
-impl RaBitQ7<'_> {
-    /// Expands one signed code at a time in scalar accumulation order.
+impl RaBitQ<'_> {
+    /// Iterates signed `i8` codes in dimension order.
     #[cfg(test)]
     pub(super) fn signed_codes(&self) -> impl ExactSizeIterator<Item = i8> + '_ {
-        (0..self.dimension).map(|index| self.signed_code(index))
-    }
-
-    /// Loads four complete components from three magnitude bytes and a sign nibble.
-    /// The caller only requests blocks wholly inside the validated dimension.
-    #[inline]
-    pub(super) fn code_block(&self, block: usize) -> CodeBlock {
-        let offset = block * 3;
-        let packed = u32::from(self.magnitudes[offset])
-            | (u32::from(self.magnitudes[offset + 1]) << 8)
-            | (u32::from(self.magnitudes[offset + 2]) << 16);
-        let signs = self.signs[block / 2] >> ((block % 2) * 4);
-        CodeBlock {
-            magnitudes: packed,
-            signs,
-        }
-    }
-
-    /// Decodes one component from the canonical packed streams.
-    pub(super) fn signed_code(&self, index: usize) -> i8 {
-        let negative =
-            self.signs[index / u8::BITS as usize] & (1_u8 << (index % u8::BITS as usize)) != 0;
-        let magnitude = decode_magnitude(self.magnitudes, index) as i8;
-        if negative { -magnitude } else { magnitude }
-    }
-}
-
-/// A complete four-component packed group, loaded once for decoding.
-pub(super) struct CodeBlock {
-    magnitudes: u32,
-    signs: u8,
-}
-
-impl CodeBlock {
-    /// Expands one of the four components directly from the loaded group.
-    pub(super) fn signed_code(&self, component: usize) -> i32 {
-        let magnitude =
-            ((self.magnitudes >> (component * MAGNITUDE_BITS)) & u32::from(MAX_MAGNITUDE)) as i32;
-        if self.signs & (1 << component) == 0 {
-            magnitude
-        } else {
-            -magnitude
-        }
+        self.codes.iter().map(|&byte| byte as i8)
     }
 }
 
 fn zero_code(encoded_len: usize) -> Result<Bytes> {
-    Ok(Bytes::from(zeroed_buffer(encoded_len)?))
-}
-
-fn zeroed_buffer(len: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     bytes
-        .try_reserve_exact(len)
+        .try_reserve_exact(encoded_len)
         .map_err(|error| Error::with_source(ErrorKind::LimitExceeded, error))?;
-    bytes.resize(len, 0);
-    Ok(bytes)
+    bytes.resize(encoded_len, 0);
+    Ok(Bytes::from(bytes))
 }
 
 fn allocate_codes(dimension: usize) -> Result<Vec<i8>> {
@@ -207,54 +174,45 @@ fn allocate_codes(dimension: usize) -> Result<Vec<i8>> {
     Ok(codes)
 }
 
+/// Computes a conservative `f32` upper bound on `||vector - scale * codes||_2`
+/// using deterministic 8-lane auto-vectorized `f64` accumulation and an
+/// analytical `(1 + 1e-9)` safety factor.
+///
+/// Because `scale` is `f32` (24-bit significand) and `|code| <= 127` (7 bits),
+/// `f64::from(scale) * f64::from(code)` is exact in `f64`. Every nonzero term
+/// `difference^2` is at least `2^-298` (well inside normal `f64` range) and the
+/// 8-lane sum depth is at most `2051` at `MAX_DIMENSION = 16,384`, so relative
+/// `f64` rounding error is strictly below `1e-12`. Scaling by `1 + 1e-9` and
+/// rounding `sqrt` upward to `f32` guarantees `stored^2 >= exact_sse` for every
+/// finite `f32` vector while preserving zero error on exact reconstructions.
 fn reconstruction_error_upper(vector: &[f32], codes: &[i8], scale: f32) -> Result<f32> {
     let scale = f64::from(scale);
-    let mut squared_error_upper = 0.0_f64;
-    for (&component, &code) in vector.iter().zip(codes) {
-        let reconstruction = scale * f64::from(code);
-        let component = f64::from(component);
-        let (difference_lower, difference_upper) = difference_bounds(component, reconstruction);
-        let magnitude_upper = difference_lower.abs().max(difference_upper.abs());
-        let square_upper = nonnegative_product_upper(magnitude_upper, magnitude_upper);
-        squared_error_upper = nonnegative_sum_upper(squared_error_upper, square_upper);
+    let mut sums = [0.0_f64; 8];
+    let (v_chunks, v_tail) = vector.as_chunks::<8>();
+    let (c_chunks, c_tail) = codes.as_chunks::<8>();
+    let blocks = v_chunks.len().min(c_chunks.len());
+    let tail = v_tail.len().min(c_tail.len());
+    let (v_chunks, c_chunks) = (&v_chunks[..blocks], &c_chunks[..blocks]);
+    let (v_tail, c_tail) = (&v_tail[..tail], &c_tail[..tail]);
+    for blk in 0..blocks {
+        let vb = &v_chunks[blk];
+        let cb = &c_chunks[blk];
+        for offset in 0..8 {
+            let difference = f64::from(vb[offset]) - scale * f64::from(cb[offset]);
+            sums[offset] += difference * difference;
+        }
     }
+    for offset in 0..tail {
+        let difference = f64::from(v_tail[offset]) - scale * f64::from(c_tail[offset]);
+        sums[offset] += difference * difference;
+    }
+    let squared_error =
+        ((sums[0] + sums[1]) + (sums[2] + sums[3])) + ((sums[4] + sums[5]) + (sums[6] + sums[7]));
+    if !squared_error.is_finite() || squared_error < 0.0 {
+        return Err(Error::invalid_argument());
+    }
+    let squared_error_upper = squared_error * ERROR_SAFETY_MARGIN;
     ceil_sqrt_f32(squared_error_upper).ok_or_else(Error::invalid_argument)
-}
-
-fn difference_bounds(component: f64, reconstruction: f64) -> (f64, f64) {
-    let difference = component - reconstruction;
-    let roundoff = two_sum_roundoff(component, -reconstruction, difference);
-    if roundoff > 0.0 {
-        (difference, difference.next_up())
-    } else if roundoff < 0.0 {
-        (difference.next_down(), difference)
-    } else {
-        (difference, difference)
-    }
-}
-
-fn nonnegative_product_upper(left: f64, right: f64) -> f64 {
-    let product = left * right;
-    let roundoff = left.mul_add(right, -product);
-    if roundoff > 0.0 {
-        product.next_up()
-    } else {
-        product
-    }
-}
-
-fn nonnegative_sum_upper(left: f64, right: f64) -> f64 {
-    let sum = left + right;
-    let roundoff = two_sum_roundoff(left, right, sum);
-    if roundoff > 0.0 { sum.next_up() } else { sum }
-}
-
-fn two_sum_roundoff(left: f64, right: f64, sum: f64) -> f64 {
-    let right_virtual = sum - left;
-    let left_virtual = sum - right_virtual;
-    let right_roundoff = right - right_virtual;
-    let left_roundoff = left - left_virtual;
-    left_roundoff + right_roundoff
 }
 
 fn ceil_sqrt_f32(squared_upper: f64) -> Option<f32> {
@@ -287,67 +245,15 @@ fn encode_payload(
     reconstruction_error_upper: f32,
     signed_codes: &[i8],
 ) -> Result<Bytes> {
-    let mut encoded = zeroed_buffer(encoded_len)?;
-    encoded[0..4].copy_from_slice(&scale.to_bits().to_le_bytes());
-    encoded[4..8].copy_from_slice(&code_norm_squared.to_le_bytes());
-    encoded[8..12].copy_from_slice(&reconstruction_error_upper.to_bits().to_le_bytes());
-
-    let sign_start = HEADER_BYTES;
-    let magnitude_start = sign_start + sign_bytes(signed_codes.len());
-    for (index, &code) in signed_codes.iter().enumerate() {
-        if code.is_negative() {
-            encoded[sign_start + index / u8::BITS as usize] |= 1_u8 << (index % u8::BITS as usize);
-        }
-        encode_magnitude(&mut encoded[magnitude_start..], index, code.unsigned_abs());
-    }
+    let mut encoded = Vec::new();
+    encoded
+        .try_reserve_exact(encoded_len)
+        .map_err(|error| Error::with_source(ErrorKind::LimitExceeded, error))?;
+    encoded.extend_from_slice(&scale.to_bits().to_le_bytes());
+    encoded.extend_from_slice(&code_norm_squared.to_le_bytes());
+    encoded.extend_from_slice(&reconstruction_error_upper.to_bits().to_le_bytes());
+    encoded.extend(signed_codes.iter().map(|&code| code as u8));
     Ok(Bytes::from(encoded))
-}
-
-fn encode_magnitude(bytes: &mut [u8], index: usize, magnitude: u8) {
-    let bit_offset = index * MAGNITUDE_BITS;
-    let byte_index = bit_offset / u8::BITS as usize;
-    let shift = bit_offset % u8::BITS as usize;
-    let shifted = u16::from(magnitude) << shift;
-    bytes[byte_index] |= shifted as u8;
-    if shift > u8::BITS as usize - MAGNITUDE_BITS {
-        bytes[byte_index + 1] |= (shifted >> u8::BITS) as u8;
-    }
-}
-
-fn decode_magnitude(bytes: &[u8], index: usize) -> u8 {
-    let bit_offset = index * MAGNITUDE_BITS;
-    let byte_index = bit_offset / u8::BITS as usize;
-    let shift = bit_offset % u8::BITS as usize;
-    let low = u16::from(bytes[byte_index]);
-    let high = bytes
-        .get(byte_index + 1)
-        .copied()
-        .map(u16::from)
-        .unwrap_or(0);
-    (((low | (high << u8::BITS)) >> shift) & u16::from(MAX_MAGNITUDE)) as u8
-}
-
-fn padding_is_zero(encoded: &[u8], dimension: usize) -> bool {
-    let sign_len = sign_bytes(dimension);
-    let sign_remainder = dimension % u8::BITS as usize;
-    if sign_remainder != 0 {
-        let used = (1_u8 << sign_remainder) - 1;
-        if encoded[HEADER_BYTES + sign_len - 1] & !used != 0 {
-            return false;
-        }
-    }
-
-    let magnitude_bits = dimension * MAGNITUDE_BITS;
-    let magnitude_remainder = magnitude_bits % u8::BITS as usize;
-    if magnitude_remainder != 0 {
-        let magnitude_start = HEADER_BYTES + sign_len;
-        let magnitude_len = magnitude_bytes(dimension);
-        let used = (1_u8 << magnitude_remainder) - 1;
-        if encoded[magnitude_start + magnitude_len - 1] & !used != 0 {
-            return false;
-        }
-    }
-    true
 }
 
 fn canonical_nonnegative(value: f32) -> bool {
@@ -368,17 +274,8 @@ pub(super) fn encoded_len(dimension: usize) -> Result<usize> {
         return Err(Error::invalid_argument());
     }
     HEADER_BYTES
-        .checked_add(sign_bytes(dimension))
-        .and_then(|length| length.checked_add(magnitude_bytes(dimension)))
+        .checked_add(dimension)
         .ok_or_else(Error::invalid_argument)
-}
-
-const fn sign_bytes(dimension: usize) -> usize {
-    dimension.div_ceil(u8::BITS as usize)
-}
-
-const fn magnitude_bytes(dimension: usize) -> usize {
-    (dimension * MAGNITUDE_BITS).div_ceil(u8::BITS as usize)
 }
 
 const fn corrupt() -> Error {

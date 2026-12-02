@@ -102,7 +102,6 @@ impl Fixture {
             LogicalIndexId::new(index).unwrap(),
             config,
             [7; 32],
-            vec![],
         )
         .unwrap();
         let tree = TreeKey::encode(&[], &[]).unwrap();

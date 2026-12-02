@@ -2783,13 +2783,13 @@ async fn concurrent_foreground_insert_and_split_drain_commit_without_conflict() 
     // directly into the same ReceivingSplit target pk(2).
     let new_id = rid(99);
     let new_vec = sample_vec;
-    let new_fields = vec![ktann::api::Value::I64(1)];
+    let new_fields = vec![ktann::api::Value::I64(1), ktann::api::Value::I64(99)];
     let new_record = ktann::storage::values::VectorRecord::new(
         new_id.clone(),
         new_vec.clone(),
         new_fields.clone(),
     );
-    let new_entry = LeafEntry::new(new_id.clone(), new_fields, sample_entry.rabitq7().clone());
+    let new_entry = LeafEntry::new(new_id.clone(), new_fields, sample_entry.rabitq().clone());
     let target_loc = ktann::storage::values::RecordLocation::new(key.clone(), pk(2));
     {
         let mut fg_txn = write_txn(&backend, &manifest).await;

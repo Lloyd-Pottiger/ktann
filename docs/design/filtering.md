@@ -60,7 +60,8 @@ it into exact SQL three-valued Negation Normal Form (pushing `Not` down via De
 Morgan's laws, operator inversion, `NOT(In(nonempty)) = NotIn`, `NOT(In([])) = TRUE`,
 and `NOT(IsNull) = IsNotNull`), constant-folds into `Unsatisfiable`, `MatchAll`,
 or a residual `Expr(CompiledPredicate)`, compiles membership lists into sorted
-deduplicated sets, and precomputes v1 Bloom probe coordinates. An `Unsatisfiable`
+deduplicated sets, and precomputes multi-probe `(byte_idx, mask)` Bloom probe
+coordinates for non-Tree-Key `MinMaxBloom` literals. An `Unsatisfiable`
 filter returns an empty `SearchOutcome` with zero storage reads. The public
 [API limits](api.md#3-schema-and-predicates) bound expression nodes, depth,
 list length, and literal sizes; invalid caller expressions return
@@ -118,10 +119,19 @@ deterministic budget accounting and bounded materialization.
 
 ## 5. Partition Synopsis classification
 
-Every field, including Tree Key fields, maintains its configured leaf synopsis:
+`PartitionSynopsis` tracks only non-Tree-Key fields in ascending schema order;
+Tree Key fields are folded away per tree by `CompiledFilter::specialize_for_tree`
+before leaf traversal and cannot configure `MinMaxBloom`. Indexes with zero
+non-Tree-Key fields persist neither `Synopsis` nor `DrainSynopsis` keys and
+incur zero synopsis reads, writes, or locks; stray synopsis keys on such an
+index fail closed as `Corruption`. Each non-Tree-Key field maintains its
+configured leaf synopsis:
 
 - MinMax holds conservative non-NULL extrema and NULL/non-NULL presence flags.
-- MinMaxBloom adds a fixed-size Bloom summary for equality and `In` pruning.
+- MinMaxBloom adds a compact fixed-size enhanced double-hashed multi-probe Bloom
+  summary for equality and `In` pruning (`m = ceil(-n * ln(p) / (ln 2)^2)` bits,
+  `k = round((m / n) * ln 2)` clamped to `1..=255` probes derived
+  deterministically from `IndexConfig`).
 
 The compiler propagates sets of possible truth values through the expression.
 Classification is `NoMatch` only when TRUE is impossible, `AllMatch` only when
@@ -178,4 +188,5 @@ uses an independent SQL truth oracle; synopsis properties prove that `NoMatch`
 never rejects a qualifying entry and `AllMatch` never admits a nonqualifying one.
 The rationale is recorded in [ADR 0004](../adr/0004-sharded-kmeans-forest.md),
 [ADR 0005](../adr/0005-strong-leaf-prefilter.md), and
-[ADR 0021](../adr/0021-one-probe-bloom-bound.md).
+[ADR 0021](../adr/0021-one-probe-bloom-bound.md) (superseded in Format v2 by
+compact multi-probe Bloom sizing).

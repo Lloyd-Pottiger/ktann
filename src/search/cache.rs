@@ -226,25 +226,25 @@ impl<'a> Borrow<dyn CacheKeyLike + 'a> for CacheKey {
     }
 }
 
-/// Search-only Leaf Entry metadata indexing its body-owned expanded components.
+/// Search-only Leaf Entry metadata indexing its body-owned `i8` code components.
 pub(crate) struct CachedLeafEntry {
     record_id: Bytes,
     fields: Box<[Value]>,
-    code: super::rabitq::DecodedRaBitQ7<std::ops::Range<usize>>,
+    code: super::rabitq::DecodedRaBitQ<std::ops::Range<usize>>,
 }
 
 impl CachedLeafEntry {
-    /// Consumes an already validated persistent entry and releases its packed code.
+    /// Consumes an already validated persistent entry and releases its raw wire buffer.
     #[cfg(test)]
     pub(super) fn from_leaf(entry: LeafEntry, dimension: usize, codes: &mut Vec<i8>) -> Self {
         let (record_id, fields, packed) = entry.into_parts();
-        // Persistent decoding slices the ID and packed code from one wire buffer.
-        // Detach the ID so the cache does not keep that packed buffer alive.
+        // Persistent decoding slices the ID and RaBitQ payload from one wire buffer.
+        // Detach the ID so the cache does not keep that wire buffer alive.
         let record_id = Bytes::copy_from_slice(&record_id);
         Self {
             record_id,
             fields,
-            code: super::rabitq::DecodedRaBitQ7::append_validated_leaf_bytes(
+            code: super::rabitq::DecodedRaBitQ::append_validated_leaf_bytes(
                 &packed, dimension, codes,
             ),
         }
@@ -260,8 +260,8 @@ impl CachedLeafEntry {
         &self.fields
     }
 
-    /// Returns the code expanded while loading this immutable body.
-    pub(crate) fn code<'a>(&self, codes: &'a [i8]) -> super::rabitq::DecodedRaBitQ7<&'a [i8]> {
+    /// Returns the code stored in this immutable body's `i8` slab.
+    pub(crate) fn code<'a>(&self, codes: &'a [i8]) -> super::rabitq::DecodedRaBitQ<&'a [i8]> {
         self.code.view(codes)
     }
 
@@ -1082,7 +1082,7 @@ struct PendingLeafEntry {
     id_start: u32,
     id_end: u32,
     fields: Box<[Value]>,
-    code: super::rabitq::DecodedRaBitQ7<std::ops::Range<usize>>,
+    code: super::rabitq::DecodedRaBitQ<std::ops::Range<usize>>,
 }
 
 /// Validates one raw Leaf Entry key against its range prefix, returning the
@@ -1660,7 +1660,7 @@ mod tests {
         PartitionState, PersistentValue, ValueCodec, expect_header,
     };
 
-    use super::super::rabitq::RaBitQ7;
+    use super::super::rabitq::RaBitQ;
     use super::{
         BodyEntries, CacheKey, CacheKeyRef, CachedBody, CachedLeafEntry, LEAF_ID_SLAB_CHUNK_BYTES,
         PartitionCache, PartitionKind, leaf_entry_bytes, load_body,
@@ -1676,7 +1676,6 @@ mod tests {
             index(),
             IndexConfig::new(1, Metric::L2).expect("valid config"),
             [7; 32],
-            vec![],
         )
         .expect("valid manifest")
     }
@@ -1693,13 +1692,13 @@ mod tests {
         LeafEntry::new(
             Bytes::copy_from_slice(id),
             Vec::new(),
-            RaBitQ7::quantize(&[1.0]).expect("valid vector"),
+            RaBitQ::quantize(&[1.0]).expect("valid vector"),
         )
     }
 
     #[test]
     fn expanded_leaf_does_not_retain_the_packed_wire_buffer() {
-        let packed = RaBitQ7::quantize(&[1.0; 768]).expect("valid code");
+        let packed = RaBitQ::quantize(&[1.0; 768]).expect("valid code");
         let mut wire = vec![b'i', b'd'];
         wire.extend_from_slice(&packed);
         let wire = Bytes::from(wire);

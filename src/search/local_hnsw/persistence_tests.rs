@@ -514,7 +514,6 @@ async fn typed_snapshot_scan_restores_a_usable_body() {
             .with_internal_partition_entries(128, 4096)
             .unwrap(),
         [0; 32],
-        vec![],
     )
     .unwrap();
     let codec = ValueCodec::for_index(&manifest);

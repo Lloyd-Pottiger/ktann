@@ -15,7 +15,7 @@ use xxhash_rust::xxh3::{xxh3_64, xxh3_128_with_seed};
 use crate::api::{DataType, Error, ErrorKind, MAX_RECORD_ID_BYTES, PartitionKey, Result, Value};
 use crate::maintenance::routing::kernel_for;
 use crate::search::numeric::{VectorKernel, compare_finite};
-use crate::search::rabitq::RaBitQ7;
+use crate::search::rabitq::RaBitQ;
 use crate::storage::backend::HardLimits;
 use crate::storage::keys::{self, LogicalKey, MAX_TREE_KEY_BYTES, TreeKey};
 use crate::storage::values::{
@@ -2392,6 +2392,7 @@ pub(crate) fn encode_leaf_shard(
     }
     let config = manifest.config();
     let has_fields = !config.fields().is_empty();
+    let has_synopsis = manifest.has_synopsis();
     let index_id = manifest.logical_index_id();
     let codec = ValueCodec::for_index(manifest);
     let mut records = 0_u64;
@@ -2406,7 +2407,7 @@ pub(crate) fn encode_leaf_shard(
             u32::try_from(leaf.members.len()).map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
         records += u64::from(count);
 
-        let mut synopsis = PartitionSynopsis::empty(manifest);
+        let mut synopsis = has_synopsis.then(|| PartitionSynopsis::empty(manifest));
         let mut leaf_entry_kvs = Vec::with_capacity(leaf.members.len());
         for &row_idx in &leaf.members {
             let row = &shard.rows.rows[row_idx];
@@ -2425,8 +2426,10 @@ pub(crate) fn encode_leaf_shard(
             } else {
                 return Err(corrupt());
             };
-            synopsis.expand(manifest, &fields)?;
-            let rabitq = RaBitQ7::quantize_validated(shard.rows.vector(row.vec_slot))?;
+            if let Some(syn) = synopsis.as_mut() {
+                syn.expand(manifest, &fields)?;
+            }
+            let rabitq = RaBitQ::quantize_validated(shard.rows.vector(row.vec_slot))?;
             let rabitq_len = rabitq.as_bytes().len();
             let kv = encode_kv(
                 codec,
@@ -2468,16 +2471,18 @@ pub(crate) fn encode_leaf_shard(
                 PartitionState::Ready,
             )?),
         )?;
-        acc.push_encoded(
-            codec,
-            hard_limits,
-            LogicalKey::Synopsis {
-                index: index_id,
-                tree_key: tk.clone(),
-                partition: pk,
-            },
-            PersistentValue::PartitionSynopsis(synopsis),
-        )?;
+        if let Some(synopsis) = synopsis {
+            acc.push_encoded(
+                codec,
+                hard_limits,
+                LogicalKey::Synopsis {
+                    index: index_id,
+                    tree_key: tk.clone(),
+                    partition: pk,
+                },
+                PersistentValue::PartitionSynopsis(synopsis),
+            )?;
+        }
         acc.push_encoded(
             codec,
             hard_limits,
@@ -2666,10 +2671,7 @@ pub(crate) fn plan_upper_tree_with_parallelism(
                 index: index_id,
                 tree_key: tree_key.clone(),
             },
-            PersistentValue::TreeManifest(TreeManifest::new(
-                PartitionKey::new(1)?,
-                PartitionKey::new(1)?,
-            )?),
+            PersistentValue::TreeManifest(TreeManifest::new(PartitionKey::new(1)?)),
         )?;
         return Ok(UpperTreePlan {
             tree_manifest_kv,
@@ -2734,10 +2736,7 @@ pub(crate) fn plan_upper_tree_with_parallelism(
             index: index_id,
             tree_key: tree_key.clone(),
         },
-        PersistentValue::TreeManifest(TreeManifest::new(
-            PartitionKey::new(1)?,
-            PartitionKey::new(high_water)?,
-        )?),
+        PersistentValue::TreeManifest(TreeManifest::new(PartitionKey::new(high_water)?)),
     )?;
     Ok(UpperTreePlan {
         tree_manifest_kv,
@@ -3655,13 +3654,12 @@ mod tests {
     use super::*;
     use crate::api::{FieldSchema, IndexConfig, Metric};
 
-    fn test_manifest(config: IndexConfig, seed: u8, blooms: usize) -> IndexManifest {
+    fn test_manifest(config: IndexConfig, seed: u8, _blooms: usize) -> IndexManifest {
         IndexManifest::new(
             crate::storage::values::IndexLifecycle::Building,
             crate::api::LogicalIndexId::new(1).unwrap(),
             config,
             [seed; 32],
-            vec![None; blooms],
         )
         .unwrap()
     }

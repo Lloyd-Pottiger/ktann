@@ -182,8 +182,7 @@ mod tests {
     use crate::storage::keys::{self, TreeKey};
     use crate::storage::test_support::MockReadTxn;
     use crate::storage::values::{
-        BloomParameters, IndexLifecycle, IndexManifest, PersistentValue, RecordLocation,
-        ValueCodec, VectorRecord,
+        IndexLifecycle, IndexManifest, PersistentValue, RecordLocation, ValueCodec, VectorRecord,
     };
 
     use super::super::CoopBudget;
@@ -226,10 +225,6 @@ mod tests {
                 .expect("valid field")
                 .nullable(),
         ];
-        let bloom = fields
-            .iter()
-            .map(|field| BloomParameters::derive(field.synopsis()).expect("valid synopsis"))
-            .collect();
         let config = IndexConfig::new(DIMENSION, metric)
             .expect("valid config")
             .with_fields(fields)
@@ -241,7 +236,6 @@ mod tests {
             LogicalIndexId::new(1).expect("valid id"),
             config,
             SEED,
-            bloom,
         )
         .expect("valid manifest")
     }
@@ -651,23 +645,23 @@ mod tests {
             score: Some(1.5),
         };
         let (key, valid) = record_item(&manifest, &record);
-        // Offset of first vector f32 component: tag(1) + id_len(2) + id(3) + dim(4) = 10.
-        let vec_offset = 1 + 2 + record.id.len() + 4;
-        // Offset of fields: vec_offset + DIMENSION * 4 = 22.
+        // Format v2: no u32 dimension prefix; LE f32 vector components start at tag(1) + id_len(2) + id(3) = 6.
+        let vec_offset = 1 + 2 + record.id.len();
+        // Offset of fields: vec_offset + DIMENSION * 4 = 18.
         let fields_offset = vec_offset + DIMENSION * 4;
 
         let mut wrong_tag = valid.clone();
         wrong_tag[0] = 0x05;
 
         let mut wrong_dim = valid.clone();
-        wrong_dim[vec_offset - 4..vec_offset].copy_from_slice(&4_u32.to_be_bytes());
+        wrong_dim.splice(vec_offset..vec_offset, 0.0_f32.to_le_bytes());
 
         let mut nan_vec = valid.clone();
-        nan_vec[vec_offset..vec_offset + 4].copy_from_slice(&f32::NAN.to_bits().to_be_bytes());
+        nan_vec[vec_offset..vec_offset + 4].copy_from_slice(&f32::NAN.to_bits().to_le_bytes());
 
         let mut neg_zero_vec = valid.clone();
         neg_zero_vec[vec_offset..vec_offset + 4]
-            .copy_from_slice(&(-0.0_f32).to_bits().to_be_bytes());
+            .copy_from_slice(&(-0.0_f32).to_bits().to_le_bytes());
 
         let mut bad_field_count = valid.clone();
         bad_field_count[fields_offset..fields_offset + 2].copy_from_slice(&2_u16.to_be_bytes());

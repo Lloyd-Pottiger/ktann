@@ -34,8 +34,7 @@ use crate::search::cache::PartitionCache;
 use crate::search::candidates::LeafCandidate;
 use crate::search::numeric::{MetricKernel, VectorKernel};
 use crate::search::plan::{
-    EnumeratedTree, TreeKeyEnumeration, TreeKeyPlan, TreePredicates, enumerate_tree_keys,
-    plan_tree_keys,
+    TreeKeyEnumeration, TreeKeyPlan, TreePredicates, enumerate_tree_keys, plan_tree_keys,
 };
 use crate::search::predicate::CompiledFilter;
 use crate::search::rerank::exact_rerank_validated;
@@ -310,7 +309,7 @@ async fn open_zero_tree_key_search<'b, 'm, B: Backend>(
     let mut raw = backend.begin_read().await?;
     let index = handle_manifest.logical_index_id();
     let tree_key = TreeKey::encode(&[], &[])?;
-    let root = PartitionKey::new(1)?;
+    let root = PartitionKey::ROOT;
     let keys = vec![
         keys::manifest_key(index).into(),
         keys::tree_manifest_key(index, &tree_key).into(),
@@ -339,34 +338,29 @@ async fn open_zero_tree_key_search<'b, 'm, B: Backend>(
     };
 
     let codec = ValueCodec::for_index(handle_manifest);
-    let tree_manifest = match codec.decode(
+    match codec.decode(
         &LogicalKey::TreeManifest {
             index,
             tree_key: tree_key.clone(),
         },
         tree_bytes,
     )? {
-        PersistentValue::TreeManifest(manifest) => manifest,
+        PersistentValue::TreeManifest(_) => {}
+        _ => return Err(Error::new(ErrorKind::Corruption)),
+    }
+    let header_bytes = header_raw.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+    let prefetched_root = match codec.decode(
+        &LogicalKey::Header {
+            index,
+            tree_key: tree_key.clone(),
+            partition: root,
+        },
+        header_bytes,
+    )? {
+        PersistentValue::PartitionHeader(header) => Some(header),
         _ => return Err(Error::new(ErrorKind::Corruption)),
     };
-    let prefetched_root = if tree_manifest.root() == root {
-        let header_bytes = header_raw.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-        match codec.decode(
-            &LogicalKey::Header {
-                index,
-                tree_key: tree_key.clone(),
-                partition: root,
-            },
-            header_bytes,
-        )? {
-            PersistentValue::PartitionHeader(header) => Some(header),
-            _ => return Err(Error::new(ErrorKind::Corruption)),
-        }
-    } else {
-        None
-    };
 
-    let enumeration =
-        TreeKeyEnumeration::from_single_tree(EnumeratedTree::new(tree_key, tree_manifest), filter);
+    let enumeration = TreeKeyEnumeration::from_single_tree(tree_key, filter);
     Ok((txn, enumeration, prefetched_root))
 }

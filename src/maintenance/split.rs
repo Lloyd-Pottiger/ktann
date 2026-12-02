@@ -405,6 +405,7 @@ async fn drain_attempt<T: WriteTxn>(
         tree_key: tree_key.clone(),
         partition: source,
     });
+    let has_synopsis = manifest.has_synopsis();
     match &plan.batch {
         DrainBatch::Leaf(candidates) => {
             for target in [plan.left, plan.right] {
@@ -418,11 +419,13 @@ async fn drain_attempt<T: WriteTxn>(
                     tree_key: tree_key.clone(),
                     partition: target,
                 });
-                warm_keys.push(LogicalKey::DrainSynopsis {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition: target,
-                });
+                if has_synopsis {
+                    warm_keys.push(LogicalKey::DrainSynopsis {
+                        index,
+                        tree_key: tree_key.clone(),
+                        partition: target,
+                    });
+                }
             }
             for (partition, id) in candidates {
                 warm_keys.push(LogicalKey::LeafEntry {

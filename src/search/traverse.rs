@@ -25,6 +25,7 @@ use crate::runtime::routing_graph::SearchExecution;
 use crate::storage::ReadLogicalTxn;
 use crate::storage::backend::ReadOps;
 use crate::storage::keys::{LogicalKey, TreeKey};
+use crate::storage::topology;
 use crate::storage::values::{
     IndexManifest, PartitionHeader, PersistentValue, expect_drain_header, expect_header,
     expect_synopsis, requires_persisted_graph,
@@ -39,7 +40,6 @@ use super::candidates::GlobalCandidatePool;
 #[cfg(test)]
 use super::candidates::LeafCandidate;
 use super::numeric::MetricKernel;
-use super::plan::EnumeratedTree;
 use super::predicate::CompiledPredicate;
 use super::rabitq::RaBitQQuery;
 
@@ -83,7 +83,7 @@ struct PrefetchedRoot {
 /// the leaf-level base beam; [`DEFAULT_LEAF_BEAM`] is the production default.
 pub(crate) struct TraversalRequest<'a> {
     routing: Arc<[f32]>,
-    trees: &'a [EnumeratedTree],
+    trees: &'a [TreeKey],
     predicate: Option<&'a CompiledPredicate>,
     tree_predicates: Option<&'a [Option<CompiledPredicate>]>,
     prefetched_root_header: Option<PartitionHeader>,
@@ -121,7 +121,7 @@ impl<'a> TraversalRequest<'a> {
     /// Creates one traversal request, rejecting a zero beam.
     pub(crate) fn new(
         routing: Arc<[f32]>,
-        trees: &'a [EnumeratedTree],
+        trees: &'a [TreeKey],
         predicate: Option<&'a CompiledPredicate>,
         budgets: SearchBudgets,
         leaf_beam: u32,
@@ -276,11 +276,9 @@ pub(crate) async fn traverse_with_leaf_observer<T: ReadOps>(
             .checked_mul(size_of::<f32>())
             .and_then(|bytes| bytes.checked_add(query.heap_bytes()))
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?,
-        |bytes, tree| {
+        |bytes, tree_key| {
             bytes
-                .checked_add(
-                    2 * size_of::<EnumeratedTree>() + tree.tree_key().as_bytes().len() + 64,
-                )
+                .checked_add(2 * size_of::<TreeKey>() + tree_key.as_bytes().len() + 64)
                 .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))
         },
     )?;
@@ -368,7 +366,7 @@ struct Traversal {
 impl Traversal {
     /// Seeds all eligible roots without charging visits before metadata is read.
     fn seed(
-        trees: &[EnumeratedTree],
+        trees: &[TreeKey],
         capacity: usize,
         prefetched_root_header: Option<PartitionHeader>,
     ) -> Result<Self> {
@@ -507,15 +505,16 @@ impl Traversal {
         on_leaf: &mut impl FnMut(PartitionKey),
     ) -> Result<()> {
         let index = context.manifest.logical_index_id();
+        let has_synopsis = context.manifest.has_synopsis();
         let mut keys = Vec::with_capacity(entries.len() * 2);
         for &entry in entries {
-            let tree_key = context.request.trees[entry.tree as usize].tree_key();
+            let tree_key = &context.request.trees[entry.tree as usize];
             keys.push(LogicalKey::Header {
                 index,
                 tree_key: tree_key.clone(),
                 partition: entry.partition,
             });
-            if context.predicate_for_tree(entry.tree).is_some() && entry.is_leaf() {
+            if has_synopsis && context.predicate_for_tree(entry.tree).is_some() && entry.is_leaf() {
                 keys.push(LogicalKey::Synopsis {
                     index,
                     tree_key: tree_key.clone(),
@@ -530,7 +529,7 @@ impl Traversal {
         for (slot, &entry) in entries.iter().enumerate() {
             let header_val = values.next().flatten();
             let needs_synopsis =
-                context.predicate_for_tree(entry.tree).is_some() && entry.is_leaf();
+                has_synopsis && context.predicate_for_tree(entry.tree).is_some() && entry.is_leaf();
             let synopsis_val = if needs_synopsis {
                 Some(values.next().flatten())
             } else {
@@ -540,7 +539,7 @@ impl Traversal {
                 && entry.expected_level.map(NonZeroU32::get) == Some(header.level())
                 && header.has_drain_sidecar()
             {
-                let tree_key = context.request.trees[entry.tree as usize].tree_key();
+                let tree_key = &context.request.trees[entry.tree as usize];
                 drain_slots.push((slot, needs_synopsis));
                 drain_keys.push(LogicalKey::DrainHeader {
                     index,
@@ -628,7 +627,7 @@ impl Traversal {
                 continue;
             };
             let request = BodyRequest {
-                tree_key: context.request.trees[visit.entry.tree as usize].tree_key(),
+                tree_key: &context.request.trees[visit.entry.tree as usize],
                 partition: visit.entry.partition,
                 header: &visit.header,
             };
@@ -740,20 +739,21 @@ impl Traversal {
                 .min(PARTITION_METADATA_BATCH);
             if batch_len >= 2 {
                 let index = context.manifest.logical_index_id();
+                let has_synopsis = context.manifest.has_synopsis();
+                let root = topology::root_partition();
                 let mut keys = Vec::with_capacity(batch_len * 2);
                 for offset in 0..batch_len {
                     let tree = entry.tree + offset as u32;
-                    let tree_ref = &context.request.trees[tree as usize];
-                    let root = tree_ref.manifest().root();
+                    let tree_key = &context.request.trees[tree as usize];
                     keys.push(LogicalKey::Header {
                         index,
-                        tree_key: tree_ref.tree_key().clone(),
+                        tree_key: tree_key.clone(),
                         partition: root,
                     });
-                    if context.predicate_for_tree(tree).is_some() {
+                    if has_synopsis && context.predicate_for_tree(tree).is_some() {
                         keys.push(LogicalKey::Synopsis {
                             index,
-                            tree_key: tree_ref.tree_key().clone(),
+                            tree_key: tree_key.clone(),
                             partition: root,
                         });
                     }
@@ -762,11 +762,12 @@ impl Traversal {
                 for offset in 0..batch_len {
                     let tree = entry.tree + offset as u32;
                     let header = values.next().flatten();
-                    let speculative_synopsis = if context.predicate_for_tree(tree).is_some() {
-                        Some(values.next().flatten())
-                    } else {
-                        None
-                    };
+                    let speculative_synopsis =
+                        if has_synopsis && context.predicate_for_tree(tree).is_some() {
+                            Some(values.next().flatten())
+                        } else {
+                            None
+                        };
                     self.prefetched_roots.push_back(PrefetchedRoot {
                         tree,
                         header,
@@ -817,7 +818,7 @@ impl Traversal {
         let Some(visit) = self.prepare_entry(txn, context, entry, prefetched).await? else {
             return Ok(());
         };
-        let tree_key = context.request.trees[entry.tree as usize].tree_key();
+        let tree_key = &context.request.trees[entry.tree as usize];
         if requires_persisted_graph(visit.header.level(), visit.header.entry_count())
             && let RoutingMode::PartitionLocalHnsw { ef_search } = context.request.routing_mode
         {

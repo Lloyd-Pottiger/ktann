@@ -350,7 +350,7 @@ impl GlobalCandidatePool {
 mod tests {
     use std::sync::Arc;
 
-    use super::super::rabitq::{RaBitQ7, test_approximate_distance};
+    use super::super::rabitq::{RaBitQ, test_approximate_distance};
     use super::*;
     use crate::api::{Metric, Value};
     use crate::storage::values::LeafEntry;
@@ -363,7 +363,7 @@ mod tests {
                     LeafEntry::new(
                         Bytes::copy_from_slice(&[n, i]),
                         vec![Value::String(format!("{n}-{i}"))],
-                        RaBitQ7::quantize(&[f32::from(i); 4]).unwrap(),
+                        RaBitQ::quantize(&[f32::from(i); 4]).unwrap(),
                     ),
                     4,
                     &mut codes,
@@ -467,7 +467,7 @@ mod tests {
                     LeafEntry::new(
                         Bytes::copy_from_slice(&id.to_be_bytes()),
                         vec![],
-                        RaBitQ7::quantize(&[id as f32; 4]).unwrap(),
+                        RaBitQ::quantize(&[id as f32; 4]).unwrap(),
                     ),
                     4,
                     &mut codes,
@@ -505,7 +505,7 @@ mod tests {
                     LeafEntry::new(
                         Bytes::from(format!("r{i}")),
                         Vec::new(),
-                        RaBitQ7::quantize(&[value; 4]).unwrap(),
+                        RaBitQ::quantize(&[value; 4]).unwrap(),
                     ),
                     4,
                     &mut components,
@@ -574,7 +574,7 @@ mod tests {
                     LeafEntry::new(
                         Bytes::copy_from_slice(&ids[id]),
                         vec![],
-                        RaBitQ7::quantize(&[0.0; 4]).unwrap(),
+                        RaBitQ::quantize(&[0.0; 4]).unwrap(),
                     ),
                     4,
                     &mut codes,
@@ -638,7 +638,7 @@ mod tests {
                                             .to_vec(),
                                     ),
                                     Vec::new(),
-                                    RaBitQ7::quantize(&vector).unwrap(),
+                                    RaBitQ::quantize(&vector).unwrap(),
                                 ),
                                 dimension,
                                 &mut codes,
@@ -737,7 +737,7 @@ mod tests {
                         LeafEntry::new(
                             Bytes::copy_from_slice(&(i as u32).to_be_bytes()),
                             vec![],
-                            RaBitQ7::quantize(&[i as f32 / 100.0; 8]).unwrap(),
+                            RaBitQ::quantize(&[i as f32 / 100.0; 8]).unwrap(),
                         ),
                         dim,
                         &mut codes,

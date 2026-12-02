@@ -1062,7 +1062,7 @@ async fn grouped_write_routing_rejects_nonfinite_child_centroids() {
             .to_vec();
         let offset = encoded.len() - size_of::<f64>() - size_of::<f32>();
         encoded[offset..offset + size_of::<f32>()]
-            .copy_from_slice(&component.to_bits().to_be_bytes());
+            .copy_from_slice(&component.to_bits().to_le_bytes());
         raw.put(entry_key.clone(), Bytes::from(encoded))
             .await
             .expect("corrupt entry");
@@ -1099,9 +1099,7 @@ async fn allocation_exhaustion_is_stable_and_the_tree_stays_routable() {
                 index: id(7),
                 tree_key: key.clone(),
             },
-            PersistentValue::TreeManifest(
-                TreeManifest::new(pk(1), pk(u64::MAX)).expect("exhausted allocator"),
-            ),
+            PersistentValue::TreeManifest(TreeManifest::new(pk(u64::MAX))),
         )
         .await
         .expect("raise high water");

@@ -181,7 +181,7 @@ impl BulkBuildReport {
         self.construct
     }
 
-    /// RaBitQ7 quantization and serving Record, Location, Tree Manifest, and Partition emission duration.
+    /// RaBitQ quantization and serving Record, Location, Tree Manifest, and Partition emission duration.
     #[must_use]
     pub const fn emit(&self) -> Duration {
         self.emit
