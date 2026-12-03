@@ -44,7 +44,7 @@ impl BloomParameters {
         Ok(parameters)
     }
 
-    /// Derives the canonical Format v2 multi-probe Bloom shape for a synopsis configuration.
+    /// Derives the canonical multi-probe Bloom shape for a synopsis configuration.
     pub fn derive(config: &SynopsisConfig) -> Result<Option<Self>> {
         config
             .bloom_shape()?

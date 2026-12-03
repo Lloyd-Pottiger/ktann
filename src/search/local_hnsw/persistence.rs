@@ -12,13 +12,13 @@ use crate::storage::values::{
 };
 
 /// Domain seed for source identity (child keys, centroids, and graph parameters).
-const SOURCE_IDENTITY_SEED: u64 = 0x4b54_414e_4e02_6701;
+const SOURCE_IDENTITY_SEED: u64 = 0x4b54_414e_4e01_6701;
 
 /// Domain seed for snapshot-bound descriptor binding.
-const SNAPSHOT_BINDING_SEED: u64 = 0x4b54_414e_4e02_6702;
+const SNAPSHOT_BINDING_SEED: u64 = 0x4b54_414e_4e01_6702;
 
 /// Domain seed for chunked topology payload checksum.
-const PAYLOAD_CHECKSUM_SEED: u64 = 0x4b54_414e_4e02_6703;
+const PAYLOAD_CHECKSUM_SEED: u64 = 0x4b54_414e_4e01_6703;
 
 /// Snapshot source of a persisted internal body; parameters come from its Manifest.
 #[derive(Clone, Copy, Debug)]
@@ -66,7 +66,7 @@ pub(super) fn identity(
     check: &dyn Fn() -> Result<()>,
 ) -> Result<[u8; 16]> {
     let mut hash = Xxh3::with_seed(SOURCE_IDENTITY_SEED);
-    hash.update(b"ktann/local-hnsw/source/v2\0");
+    hash.update(b"ktann/local-hnsw/source/v1\0");
     hash.update(&(tree.as_bytes().len() as u64).to_be_bytes());
     hash.update(tree.as_bytes());
     hash.update(&parent.get().to_be_bytes());
@@ -108,7 +108,7 @@ pub(super) fn binding(
     header: PartitionHeader,
 ) -> [u8; 16] {
     let mut hash = Xxh3::with_seed(SNAPSHOT_BINDING_SEED);
-    hash.update(b"ktann/local-hnsw/snapshot/v2\0");
+    hash.update(b"ktann/local-hnsw/snapshot/v1\0");
     hash.update(&identity);
     hash.update(&index.get().to_be_bytes());
     hash.update(&header.level().to_be_bytes());

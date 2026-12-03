@@ -23,7 +23,7 @@ use crate::storage::values::{
 };
 
 /// Domain seed for per-tree centroid projection consistency fingerprints.
-const CENTROID_FINGERPRINT_SEED: u64 = 0x4b54_414e_4e02_6704;
+const CENTROID_FINGERPRINT_SEED: u64 = 0x4b54_414e_4e01_6704;
 
 /// Centroid facts retained until the tree boundary, independent of key order.
 #[derive(Default)]

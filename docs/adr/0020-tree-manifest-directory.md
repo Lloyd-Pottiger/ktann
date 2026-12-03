@@ -1,6 +1,6 @@
 # Use Tree Manifests as the forest directory
 
-Status: Accepted; amended in Format v2 to omit the constant `PartitionKey(1)`
+Status: Accepted; amended to omit the constant `PartitionKey(1)`
 root field from `TreeManifest` wire bytes (persisting only the 8-byte big-endian
 `partition_key_high_water`, 9 bytes total including the `0x03` value tag).
 

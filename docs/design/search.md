@@ -62,7 +62,7 @@ orthogonal Givens rotation is defined by the Persistent Format.
 The storage design fixes its exact ChaCha8 permutation and three-round pair
 protocol.
 
-For each rotated component `x_i`, Format v2 stores one contiguous signed two's-complement
+For each rotated component `x_i`, the codec stores one contiguous signed two's-complement
 `i8` code `c_i` in `-127..=127` (1 byte per dimension). The value `-128` (`0x80`)
 is forbidden and rejected fail-closed on encode and decode so magnitudes remain
 symmetric (`0..=127`) and exact `i32` squared-norm and dot accumulation never

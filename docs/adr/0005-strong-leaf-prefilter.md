@@ -1,15 +1,15 @@
 # Keep exact filter projections and strong leaf synopses
 
-Status: Amended in Format v2. `PartitionSynopsis` tracks only non-Tree-Key
+Status: Amended. `PartitionSynopsis` tracks only non-Tree-Key
 fields in ascending schema order; `IndexConfig::validate` rejects `MinMaxBloom`
 on Tree Key fields because per-tree predicate specialization folds Tree Key
 fields away before leaf traversal. Pure-vector and Tree-Key-only indexes (zero
 non-Tree-Key fields) persist neither `Synopsis` nor `DrainSynopsis` keys, and
-stray synopsis keys fail closed as `Corruption`. Format v2 derives multi-probe
-Bloom bit/hash counts deterministically from `IndexConfig` (without persisting
-them redundantly in `IndexManifest`), uses enhanced double hashing
+stray synopsis keys fail closed as `Corruption`. Multi-probe Bloom bit/hash
+counts are derived deterministically from `IndexConfig` (without persisting
+them redundantly in `IndexManifest`), using enhanced double hashing
 `probe(i) = (h1 + i*h2 + i*(i+1)/2) mod m` over both 64-bit halves of
-`XXH3-128`, and enforces one unified 64 KiB worst-case encoded synopsis cap
+`XXH3-128`, and one unified 64 KiB worst-case encoded synopsis cap is enforced
 across `IndexConfig` and `IndexManifest`; see
 [Filtering Design](../design/filtering.md#5-partition-synopsis-classification)
 and [Storage Design](../design/storage.md#62-deterministic-persistent-algorithms).

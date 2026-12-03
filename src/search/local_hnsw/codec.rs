@@ -24,10 +24,6 @@ use crate::api::{Error, ErrorKind, Result};
 
 use super::graph::{Graph, MAX_CONNECTIVITY, MAX_ENGINE_NODES, MIN_CONNECTIVITY, max_level_for_m};
 
-/// Portable little-endian compact flat-CSR graph encoding identifier persisted
-/// in `GraphDescriptor` (Format v2).
-pub(crate) const COMPACT_LE_ENCODING: u8 = 3;
-
 /// Fixed little-endian topology header length in bytes.
 pub(crate) const COMPACT_HEADER_BYTES: usize = 12;
 

@@ -581,7 +581,7 @@ fn assert_distance_bits_equal(actual: ApproximateDistance, expected: Approximate
     );
 }
 
-/// Independently writes the Format v2 contiguous `i8` payload.
+/// Independently writes the canonical contiguous `i8` payload.
 fn independently_encode_payload(codes: &[i8], scale: f32, error: f32) -> Vec<u8> {
     let mut encoded = Vec::with_capacity(12 + codes.len());
     let norm: u32 = codes

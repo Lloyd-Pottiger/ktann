@@ -59,7 +59,7 @@
 //!                       bytes32 owner, u64 expires_ms [, u64 records,
 //!                       u64 kv_count, u64 aux_count, bytes64 kv_lthash,
 //!                       bytes64 aux_lthash, bytes64 aux2_lthash]
-//! 12 GraphDescriptor    u8 encoding, u32 nodes, u64 epoch, u64 bytes,
+//! 12 GraphDescriptor    u32 nodes, u64 epoch, u64 bytes,
 //!                       bytes16 binding, bytes16 checksum
 //! 13 GraphChunk         sized<u8>
 //! 14 DrainHeader        u32 count, u64 epoch
@@ -77,7 +77,7 @@
 //! A Field Synopsis stores canonical NULL/non-NULL flags, optional typed
 //! extrema, and the schema-governed fixed-size multi-probe Bloom byte string
 //! for non-Tree-Key fields only; indexes with zero non-Tree-Key fields persist
-//! no `Synopsis` or `DrainSynopsis` keys. The nested Format v2 RaBitQ payload
+//! no `Synopsis` or `DrainSynopsis` keys. The nested RaBitQ payload
 //! is a 12-byte little-endian header followed by `dim` contiguous `i8` codes
 //! in `[-127, 127]` (`-128` is rejected fail-closed).
 
@@ -602,7 +602,7 @@ impl<'a> ValueCodec<'a> {
 
     /// Decodes a canonical `LeafEntry` directly into `codes_out`, validating
     /// its frame, embedded Record ID against `expected_id`, typed filter
-    /// fields, canonical Format v2 contiguous `i8` RaBitQ payload, and exact
+    /// fields, canonical contiguous `i8` RaBitQ payload, and exact
     /// byte exhaustion without allocating an intermediate `LeafEntry`.
     pub(crate) fn decode_leaf_entry_into(
         self,

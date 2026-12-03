@@ -188,5 +188,5 @@ uses an independent SQL truth oracle; synopsis properties prove that `NoMatch`
 never rejects a qualifying entry and `AllMatch` never admits a nonqualifying one.
 The rationale is recorded in [ADR 0004](../adr/0004-sharded-kmeans-forest.md),
 [ADR 0005](../adr/0005-strong-leaf-prefilter.md), and
-[ADR 0021](../adr/0021-one-probe-bloom-bound.md) (superseded in Format v2 by
+[ADR 0021](../adr/0021-one-probe-bloom-bound.md) (superseded by
 compact multi-probe Bloom sizing).

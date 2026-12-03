@@ -27,4 +27,4 @@ pub use operations::{
 pub(crate) use operations::{LogicalReader, mutation_affected_bytes};
 
 /// Shared format of index storage and bulk artifacts emitted and accepted by this build.
-pub const FORMAT_VERSION: u16 = 2;
+pub const FORMAT_VERSION: u16 = 1;

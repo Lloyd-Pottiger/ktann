@@ -126,7 +126,7 @@ validator.
 
 Graph Descriptor and Graph Chunk records live under the owning
 `(Logical Index ID, Tree Key, Partition Key)` prefix. The descriptor records the
-compact little-endian encoding tag (`3`), node count (`64..=16_386`), source
+node count (`64..=16_386`), source
 epoch, payload size, and 16-byte domain-separated XXH3-128 source binding and
 payload checksum digests. Chunks contain canonical little-endian active-edges-only
 topology with local `u16` ordinals and no reserved-slot padding; they contain no

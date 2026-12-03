@@ -645,7 +645,7 @@ mod tests {
             score: Some(1.5),
         };
         let (key, valid) = record_item(&manifest, &record);
-        // Format v2: no u32 dimension prefix; LE f32 vector components start at tag(1) + id_len(2) + id(3) = 6.
+        // VectorRecord has no u32 dimension prefix; LE f32 vector components start at tag(1) + id_len(2) + id(3) = 6.
         let vec_offset = 1 + 2 + record.id.len();
         // Offset of fields: vec_offset + DIMENSION * 4 = 18.
         let fields_offset = vec_offset + DIMENSION * 4;

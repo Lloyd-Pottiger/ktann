@@ -11,8 +11,8 @@ The scalar-f64 approximate-dot policy below is superseded by integer query/code
 scoring with conservative bounds for query quantization and final f64 scaling
 in [Search Design](../design/search.md#3-conservative-approximate-intervals).
 
-Format v2 revision: the bit-packed 7-bit sign/magnitude streams (`[-63, 63]`)
-described below are replaced in Format v2 by contiguous two's-complement `i8`
+Amended: the bit-packed 7-bit sign/magnitude streams (`[-63, 63]`)
+described below are replaced by contiguous two's-complement `i8`
 codes in `[-127, 127]` (`12 + dimension` bytes total, with no redundant `u32`
 length prefix on `LeafEntry`), rejecting `-128` (`0x80`) fail-closed on encode
 and decode. Initial quantization scales by `max_abs / 127`, integer query

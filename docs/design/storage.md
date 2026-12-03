@@ -164,7 +164,7 @@ tags, duplicate fields, noncanonical values, nonzero padding, and trailing bytes
 ### 6.1 Manifests and serving values
 
 Index storage and bulk artifacts use one persistent format version,
-`storage::FORMAT_VERSION = 2`, encoded as a big-endian u16 at each format boundary.
+`storage::FORMAT_VERSION = 1`, encoded as a big-endian u16 at each format boundary.
 The Index Manifest stores this version,
 lifecycle state, immutable configuration, Logical Index ID, and RaBitQ rotation
 seed; concrete multi-probe Bloom bit/hash counts and non-Tree-Key synopsis field
@@ -228,8 +228,8 @@ centroid model.
 
 Graph Descriptor and Graph Chunk values use tags `0x12` and `0x13`; their
 partition subkeys are `0x06` and `0x07`. Chunk keys end in a big-endian u32
-ordinal. Every complete graph value is at most 100,000 bytes. In Format v2, the
-descriptor encodes the portable compact little-endian tag (`3`), node count in
+ordinal. Every complete graph value is at most 100,000 bytes. The
+descriptor encodes the node count in
 `64..=16_386` (`GRAPH_MIN_NODES..=MAX_GRAPH_NODES`), source Header epoch,
 payload byte length, and 16-byte domain-separated XXH3-128 source binding and
 payload checksum digests; structural and digest validation precede graph
@@ -264,7 +264,7 @@ All persistent algorithms that affect bytes are format protocol:
   `h1` and the high 64 bits are `h2`; they drive enhanced double hashing
   `probe(i) = (h1 + i*h2 + i*(i+1)/2) mod m` (wrapping `u64` arithmetic for
   `0 <= i < k`) with LSB-first bit numbering inside each byte. For expected
-  distinct count `n` and target false-positive rate `p`, Format v2 derives
+  distinct count `n` and target false-positive rate `p`, the format derives
   `m = ceil(-n * ln(p) / (ln 2)^2)` bits (clamped to `1..=u32::MAX`) and
   `k = round((m / n) * ln 2)` probes (clamped to `1..=255`). Both `IndexConfig`
   validation and `IndexManifest` construction share one unified 64-KiB
@@ -312,7 +312,7 @@ Bulk Build persists three logical key families:
   ~50 bytes) or `1 = Complete` (appending `records`, `kv_count`, `aux_count`,
   and three 64-byte `LtHash` digests; ~266 bytes).
 
-Bulk Build binary files use `storage::FORMAT_VERSION = 2`:
+Bulk Build binary files use `storage::FORMAT_VERSION = 1`:
 
 - **Input Snapshot** (caller-owned directory):
   - Segment files (`seg-{i:08x}.bin`, active unsealed `data.partial`) roll at

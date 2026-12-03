@@ -641,7 +641,7 @@ fn snapshot_binding_has_golden_bytes_and_canonical_zero() {
     let kernel = VectorKernel::new(3, Metric::L2, [0; 32]).unwrap();
     let tree_key = tree();
     let mut source_buf = Vec::new();
-    source_buf.extend_from_slice(b"ktann/local-hnsw/source/v2\0");
+    source_buf.extend_from_slice(b"ktann/local-hnsw/source/v1\0");
     source_buf.extend_from_slice(&(tree_key.as_bytes().len() as u64).to_be_bytes());
     source_buf.extend_from_slice(tree_key.as_bytes());
     source_buf.extend_from_slice(&key(1).get().to_be_bytes());
@@ -655,17 +655,17 @@ fn snapshot_binding_has_golden_bytes_and_canonical_zero() {
     for coord in [1.0_f32, 0.0_f32, -2.0_f32] {
         source_buf.extend_from_slice(&coord.to_bits().to_le_bytes());
     }
-    let expected_identity = xxh3_128_with_seed(&source_buf, 0x4b54_414e_4e02_6701).to_le_bytes();
+    let expected_identity = xxh3_128_with_seed(&source_buf, 0x4b54_414e_4e01_6701).to_le_bytes();
 
     let hdr = header(64);
     let mut binding_buf = Vec::new();
-    binding_buf.extend_from_slice(b"ktann/local-hnsw/snapshot/v2\0");
+    binding_buf.extend_from_slice(b"ktann/local-hnsw/snapshot/v1\0");
     binding_buf.extend_from_slice(&expected_identity);
     binding_buf.extend_from_slice(&index().get().to_be_bytes());
     binding_buf.extend_from_slice(&hdr.level().to_be_bytes());
     binding_buf.extend_from_slice(&hdr.entry_count().to_be_bytes());
     binding_buf.extend_from_slice(&hdr.cache_epoch().to_be_bytes());
-    let expected_binding = xxh3_128_with_seed(&binding_buf, 0x4b54_414e_4e02_6702).to_le_bytes();
+    let expected_binding = xxh3_128_with_seed(&binding_buf, 0x4b54_414e_4e01_6702).to_le_bytes();
 
     for zero in [0.0, -0.0] {
         let rows = children(vec![vec![1.0, zero, -2.0]]);
@@ -689,7 +689,7 @@ fn source_identity_has_golden_bytes_across_coordinate_blocks() {
     for dimension in [257_usize, 768_usize] {
         let kernel = VectorKernel::new(dimension, Metric::L2, [0; 32]).unwrap();
         let mut expected_buf = Vec::new();
-        expected_buf.extend_from_slice(b"ktann/local-hnsw/source/v2\0");
+        expected_buf.extend_from_slice(b"ktann/local-hnsw/source/v1\0");
         expected_buf.extend_from_slice(&(tree_key.as_bytes().len() as u64).to_be_bytes());
         expected_buf.extend_from_slice(tree_key.as_bytes());
         expected_buf.extend_from_slice(&key(1).get().to_be_bytes());
@@ -707,7 +707,7 @@ fn source_identity_has_golden_bytes_across_coordinate_blocks() {
                 expected_buf.extend_from_slice(&bits.to_le_bytes());
             }
         }
-        let expected = xxh3_128_with_seed(&expected_buf, 0x4b54_414e_4e02_6701).to_le_bytes();
+        let expected = xxh3_128_with_seed(&expected_buf, 0x4b54_414e_4e01_6701).to_le_bytes();
 
         for zero in [0.0, -0.0] {
             let rows = children(

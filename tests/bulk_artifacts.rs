@@ -265,7 +265,7 @@ fn manifest_identity_and_version_are_checked_independently_of_data() {
     let version = ktann::storage::FORMAT_VERSION.to_be_bytes();
     assert_eq!(&encoded[7..9], &version);
     assert_eq!(&seg[7..9], &version);
-    for unsupported in [0_u16, 1, 3, 256, u16::MAX] {
+    for unsupported in [0_u16, 2, 3, 256, u16::MAX] {
         encoded[7..9].copy_from_slice(&unsupported.to_be_bytes());
         assert_eq!(
             InputManifest::decode(&encoded).unwrap_err().kind(),

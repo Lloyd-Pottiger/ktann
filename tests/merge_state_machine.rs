@@ -393,7 +393,7 @@ async fn non_root_leaf_merge_runs_end_to_end_and_stays_searchable() {
     assert_searchable(&backend, &manifest, &key, &records).await;
     run_audit(&backend, &manifest, &records).await;
 
-    // Snapshot the source entries to prove verbatim RaBitQ7 copies later.
+    // Snapshot the source entries to prove verbatim RaBitQ copies later.
     let before: BTreeMap<Bytes, LeafEntry> = scan_leaf_entries(&backend, &manifest, &key, source)
         .await
         .into_iter()
@@ -564,7 +564,7 @@ async fn non_root_leaf_merge_runs_end_to_end_and_stays_searchable() {
         assert_eq!(
             &entry,
             before.get(id).expect("snapshotted entry"),
-            "RaBitQ7 payload copied verbatim"
+            "RaBitQ payload copied verbatim"
         );
     }
     assert_searchable(&backend, &manifest, &key, &records).await;

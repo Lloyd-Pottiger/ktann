@@ -35,7 +35,7 @@ to a ReceivingSplit parent whose source is still draining.
 All participants share one 900,000-byte authority envelope for protected reads,
 topology changes, graph metadata and obsolete tail deletes. Graph payloads also
 pass the backend's complete transaction admission and native commit limits. With
-the pure-Rust flat-CSR active-edges-only compact encoding (Format v2), the
+the pure-Rust flat-CSR active-edges-only compact encoding, the
 supported maximum combined graph payload is 3,269,598 bytes (<= 34 chunks across
 both streams); the derivation and adapter verification are part of the
 [local graph resource contract](../design/partition-local-hnsw.md#resource-admission-and-failures).

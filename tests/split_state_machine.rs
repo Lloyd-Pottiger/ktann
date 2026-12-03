@@ -170,7 +170,7 @@ async fn root_leaf_split_runs_end_to_end_and_stays_searchable() {
     );
     assert_searchable(&backend, &manifest, &key, &records).await;
 
-    // Snapshot the source entries to prove verbatim RaBitQ7 copies later.
+    // Snapshot the source entries to prove verbatim RaBitQ copies later.
     let before: BTreeMap<Bytes, LeafEntry> = scan_leaf_entries(&backend, &manifest, &key, pk(1))
         .await
         .into_iter()
@@ -310,11 +310,11 @@ async fn root_leaf_split_runs_end_to_end_and_stays_searchable() {
             .await
             .expect("entry");
         // The upsert re-encoded r0's vector; every other entry moved with
-        // its absolute RaBitQ7 payload copied verbatim.
+        // its absolute RaBitQ payload copied verbatim.
         if id != &rid(0)
             && let Some(before_entry) = before.get(id)
         {
-            assert_eq!(&entry, before_entry, "RaBitQ7 payload copied verbatim");
+            assert_eq!(&entry, before_entry, "RaBitQ payload copied verbatim");
         }
     }
     // The drain moved every snapshotted source entry except the upsert's

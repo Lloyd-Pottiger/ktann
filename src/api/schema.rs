@@ -93,7 +93,7 @@ impl SynopsisConfig {
             .ok_or_else(Error::invalid_argument)
     }
 
-    /// Derives the canonical Format v2 compact multi-probe Bloom shape
+    /// Derives the canonical compact multi-probe Bloom shape
     /// `(bit_count, hash_count)` for expected distinct count `n` and target
     /// false-positive rate `p`:
     /// `m = ceil(-n * ln(p) / (ln 2)^2)` and `k = round((m / n) * ln 2)` clamped

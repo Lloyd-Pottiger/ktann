@@ -5,7 +5,7 @@
 //! `DrainSynopsis` KV rows; attempting to encode or decode a synopsis for such
 //! an index fails closed.
 //!
-//! Format v2 `MinMaxBloom` uses compact enhanced double-hashed multi-probe
+//! `MinMaxBloom` uses compact enhanced double-hashed multi-probe
 //! Bloom summaries over both 64-bit halves `(h1, h2)` of `XXH3-128`.
 
 use std::cmp::Ordering;
@@ -532,7 +532,7 @@ fn bloom_bits(
     })
 }
 
-/// Appends the precomputed `(byte_index, bit_mask)` Format v2 multi-probe
+/// Appends the precomputed `(byte_index, bit_mask)` multi-probe
 /// coordinates for one validated non-NULL value into `out`.
 pub(crate) fn append_bloom_probes(
     value: &Value,

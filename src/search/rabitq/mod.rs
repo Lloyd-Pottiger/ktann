@@ -1,6 +1,6 @@
 //! Canonical contiguous `i8` RaBitQ encoding, approximate scores, and conservative bounds.
 //!
-//! This module is the single seam for the persistent Format v2 signed `i8`
+//! This module is the single seam for the persistent signed `i8`
 //! (`[-127, 127]`) code, integer approximate scoring, and conservative
 //! intervals. Callers do not need to know the wire layout or the
 //! directed-rounding rules that keep its intervals conservative.
@@ -62,7 +62,7 @@ impl fmt::Debug for ValidatedRaBitQ {
     }
 }
 
-/// One borrowed canonical absolute Format v2 RaBitQ payload.
+/// One borrowed canonical absolute RaBitQ payload.
 ///
 /// Layout: 12-byte little-endian header (`scale: f32`, `code_norm_squared: u32`,
 /// `reconstruction_error_upper: f32`) followed by `dimension` contiguous signed
@@ -87,7 +87,7 @@ pub(crate) struct DecodedRaBitQ<C> {
 }
 
 impl DecodedRaBitQ<Range<usize>> {
-    /// Validates a persistent Format v2 payload and appends its signed `i8`
+    /// Validates a persistent RaBitQ payload and appends its signed `i8`
     /// components directly into `codes_out`.
     pub(crate) fn decode_and_append(
         encoded: &[u8],

@@ -48,7 +48,7 @@ fn record(rid: &[u8], field: i64) -> VectorRecord {
     )
 }
 
-/// A legal dimension-1 Leaf Entry; the all-zero code is the canonical Format v2
+/// A legal dimension-1 Leaf Entry; the all-zero code is the canonical
 /// encoding of the zero vector (`12 + 1 = 13` bytes).
 fn entry(rid: &[u8], field: i64) -> LeafEntry {
     LeafEntry::new(

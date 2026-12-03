@@ -26,7 +26,7 @@ use crate::storage::values::ChildEntry;
 use super::numeric::{MetricKernel, compare_finite};
 
 /// Domain seed for deterministic per-partition HNSW level-sampler derivation.
-const PARTITION_SEED_DOMAIN: u64 = 0x4b54_414e_4e02_6700;
+const PARTITION_SEED_DOMAIN: u64 = 0x4b54_414e_4e01_6700;
 
 /// An ordinal into the canonical Child Entries and its retained routing score.
 pub(crate) use graph::Candidate;
@@ -1089,7 +1089,7 @@ pub(crate) fn search_graph_scoring(
 /// Domain-separated seed framing uses the canonical Tree Key bytes and parent ID.
 fn partition_seed(seed: [u8; 32], tree: &TreeKey, parent: PartitionKey) -> u64 {
     let mut hash = Xxh3::with_seed(PARTITION_SEED_DOMAIN);
-    hash.update(b"ktann/local-hnsw/v2\0");
+    hash.update(b"ktann/local-hnsw/v1\0");
     hash.update(&seed);
     hash.update(&(tree.as_bytes().len() as u64).to_le_bytes());
     hash.update(tree.as_bytes());

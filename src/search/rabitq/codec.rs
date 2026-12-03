@@ -1,4 +1,4 @@
-//! Canonical Format v2 absolute contiguous `i8` RaBitQ encoding.
+//! Canonical absolute contiguous `i8` RaBitQ encoding.
 //!
 //! Layout:
 //! - bytes `0..4`: `scale` (`f32` little-endian, finite, non-negative, `+0.0` canonical)

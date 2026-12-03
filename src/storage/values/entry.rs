@@ -86,7 +86,7 @@ impl fmt::Debug for ChildEntry {
     }
 }
 
-/// Internal representation of a Leaf Entry's Format v2 RaBitQ payload,
+/// Internal representation of a Leaf Entry's RaBitQ payload,
 /// distinguishing already-validated crate producers from untrusted callers.
 #[derive(Clone)]
 enum LeafRaBitQ {
@@ -167,7 +167,7 @@ impl LeafEntry {
         &self.fields
     }
 
-    /// Returns the absolute Format v2 contiguous `i8` RaBitQ bytes.
+    /// Returns the absolute contiguous `i8` RaBitQ bytes.
     #[must_use]
     pub const fn rabitq(&self) -> &Bytes {
         self.rabitq.as_bytes()

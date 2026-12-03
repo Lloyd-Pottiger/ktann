@@ -6,7 +6,7 @@ use super::{
     wire::{Decoder, Encoder},
 };
 use crate::api::{Error, Result};
-use crate::search::local_hnsw::codec::{COMPACT_HEADER_BYTES, COMPACT_LE_ENCODING, encoded_bound};
+use crate::search::local_hnsw::codec::{COMPACT_HEADER_BYTES, encoded_bound};
 use crate::search::local_hnsw::graph::MAX_CONNECTIVITY;
 use bytes::Bytes;
 
@@ -100,7 +100,6 @@ impl GraphChunk {
 
 pub(super) fn encode_descriptor(encoder: &mut Encoder, value: &GraphDescriptor) -> Result<()> {
     value.validate().map_err(|_| Error::invalid_argument())?;
-    encoder.u8(COMPACT_LE_ENCODING);
     encoder.u32(value.nodes);
     encoder.u64(value.epoch);
     encoder.u64(value.bytes);
@@ -110,9 +109,6 @@ pub(super) fn encode_descriptor(encoder: &mut Encoder, value: &GraphDescriptor) 
 }
 
 pub(super) fn decode_descriptor(decoder: &mut Decoder) -> Result<GraphDescriptor> {
-    if decoder.u8()? != COMPACT_LE_ENCODING {
-        return Err(corrupt());
-    }
     let value = GraphDescriptor {
         nodes: decoder.u32()?,
         epoch: decoder.u64()?,

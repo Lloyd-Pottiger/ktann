@@ -235,7 +235,7 @@ fn namespace_and_manifest_golden_bytes() {
         b"\x01\x00\x00\x00\x00\x00\x00\x00\x01"
     );
 
-    let mut expected = vec![0x02, 0x00, 0x02, 0x00];
+    let mut expected = vec![0x02, 0x00, 0x01, 0x00];
     expected.extend_from_slice(&1_u64.to_be_bytes());
     expected.extend_from_slice(&1_u32.to_be_bytes());
     expected.push(0x00);
@@ -262,14 +262,14 @@ fn index_value_family_golden_bytes() {
     let codec = index_codec(&manifest);
     let empty_tree_key = TreeKey::encode(&[], &[]).expect("empty Tree Key");
 
-    // Format v2 TreeManifest: 1B tag + 8B high-water mark (root is fixed at PartitionKey(1)).
+    // TreeManifest: 1B tag + 8B high-water mark (root is fixed at PartitionKey(1)).
     assert_eq!(
         codec
             .encode(&PersistentValue::TreeManifest(TreeManifest::new(pk(1_024))))
             .expect("encode"),
         b"\x03\x00\x00\x00\x00\x00\x00\x04\x00"
     );
-    // Format v2 VectorRecord: no u32 dimension prefix; LE f32 components.
+    // VectorRecord: no u32 dimension prefix; LE f32 components.
     assert_eq!(
         codec
             .encode(&PersistentValue::VectorRecord(VectorRecord::new(
@@ -305,7 +305,7 @@ fn index_value_family_golden_bytes() {
             .expect("encode"),
         b"\x07\x00\x00\x00\x01\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00\x04\x00"
     );
-    // Format v2 PartitionCentroid: no u32 dimension prefix; LE f32 components + BE f64 dispersion.
+    // PartitionCentroid: no u32 dimension prefix; LE f32 components + BE f64 dispersion.
     assert_eq!(
         codec
             .encode(&PersistentValue::PartitionCentroid(PartitionCentroid::new(
@@ -314,7 +314,7 @@ fn index_value_family_golden_bytes() {
             .expect("encode"),
         b"\x08\x00\x00\x00\x40\x00\x00\x00\x00\x00\x00\x00\x00"
     );
-    // Format v2 ChildEntry: 8B child PK + LE f32 components (no u32 dim) + BE f64 dispersion.
+    // ChildEntry: 8B child PK + LE f32 components (no u32 dim) + BE f64 dispersion.
     assert_eq!(
         codec
             .encode(&PersistentValue::ChildEntry(ChildEntry::new(
@@ -325,7 +325,7 @@ fn index_value_family_golden_bytes() {
         b"\x09\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x40\x00\x00\x00\x00\x00\x00\x00\x00"
     );
 
-    // Format v2 LeafEntry: no u32 RaBitQ length prefix; 12 + dim = 13 bytes at dim=1.
+    // LeafEntry: no u32 RaBitQ length prefix; 12 + dim = 13 bytes at dim=1.
     let mut leaf = vec![0x0a, 0x00, 0x01, b'r', 0x00, 0x00];
     leaf.extend_from_slice(&[0; 13]);
     assert_eq!(
@@ -497,7 +497,7 @@ fn derived_bloom_shape_meets_the_configured_false_positive_bound() {
 fn synopsis_size_limit_is_unified_across_config_and_manifest() {
     // Tag (1), field count (2), flags (1), two Bool extrema (4), and Bloom length (4)
     // take 12 bytes, leaving 65_524 bytes (524_192 bits) for the Bloom bitset.
-    // Under Format v2 multi-probe sizing at fpr=0.5 (m = ceil(n / ln 2)):
+    // Under multi-probe sizing at fpr=0.5 (m = ceil(n / ln 2)):
     //   n = 363_342 -> m = 524_192 bits -> 65_524 bytes (exact 65_536-byte limit).
     //   n = 363_343 -> m = 524_194 bits -> 65_525 bytes (65_537 bytes, rejected!).
     for (expected_distinct, should_fit) in [(363_342_u32, true), (363_343_u32, false)] {
@@ -681,7 +681,7 @@ fn unsupported_manifest_formats_fail_closed() {
     let bootstrap = ValueCodec::bootstrap();
     let value = PersistentValue::IndexManifest(minimal_manifest());
     let key = key_for_value(id(1), &value);
-    for format in [0_u16, 1, 3, 4, u16::MAX] {
+    for format in [0_u16, 2, 3, 4, u16::MAX] {
         let mut bytes = bootstrap.encode(&value).expect("encode Manifest");
         bytes[1..3].copy_from_slice(&format.to_be_bytes());
         assert_eq!(
@@ -787,7 +787,7 @@ fn manifest_rejects_malformed_identity_configuration_and_discriminants() {
     bytes[16] = 0xff;
     assert_corrupt(decode_value(codec, id(1), &value, &bytes));
 
-    // Derived Bloom parameters are no longer persisted in Format v2; tampering
+    // Derived Bloom parameters are not persisted on wire; tampering
     // with the stored SynopsisConfig discriminant or FPR still fails closed.
     let rich = PersistentValue::IndexManifest(rich_manifest());
     let bytes = codec.encode(&rich).expect("encode rich Manifest");
@@ -816,19 +816,19 @@ fn dimensional_count_identity_and_size_invariants_fail_closed() {
     bytes[1..9].fill(0);
     assert_corrupt(decode_value(ValueCodec::bootstrap(), id(1), &name, &bytes));
 
-    // Format v2 TreeManifest is 9 bytes (1B tag + 8B nonzero high-water mark).
+    // TreeManifest is 9 bytes (1B tag + 8B nonzero high-water mark).
     let tree = PersistentValue::TreeManifest(TreeManifest::new(pk(2)));
     let bytes = codec.encode(&tree).expect("encode");
     assert_eq!(bytes.len(), 9);
     let mut zero_hw = bytes.clone();
     zero_hw[1..9].fill(0);
     assert_corrupt(decode_value(codec, id(1), &tree, &zero_hw));
-    // Legacy 17-byte payload (root + high-water) must fail closed.
-    let mut legacy_tree = bytes;
-    legacy_tree.extend_from_slice(&2_u64.to_be_bytes());
-    assert_corrupt(decode_value(codec, id(1), &tree, &legacy_tree));
+    // Oversized 17-byte payload must fail closed.
+    let mut oversized_tree = bytes;
+    oversized_tree.extend_from_slice(&2_u64.to_be_bytes());
+    assert_corrupt(decode_value(codec, id(1), &tree, &oversized_tree));
 
-    // Format v2 VectorRecord: no u32 dimension prefix; LE f32 component at bytes 4..8.
+    // VectorRecord: no u32 dimension prefix; LE f32 component at bytes 4..8.
     let vector = PersistentValue::VectorRecord(VectorRecord::new(
         Bytes::from_static(b"r"),
         vec![0.0_f32],
@@ -865,7 +865,7 @@ fn dimensional_count_identity_and_size_invariants_fail_closed() {
     bytes[1..5].fill(0);
     assert_corrupt(decode_value(codec, id(1), &header, &bytes));
 
-    // Format v2 PartitionCentroid: no u32 dimension prefix; LE f32 component at bytes 1..5.
+    // PartitionCentroid: no u32 dimension prefix; LE f32 component at bytes 1..5.
     let centroid = PersistentValue::PartitionCentroid(PartitionCentroid::new(vec![0.0_f32]));
     let mut bytes = codec.encode(&centroid).expect("encode");
     bytes[1..5].copy_from_slice(&f32::INFINITY.to_bits().to_le_bytes());
@@ -949,7 +949,7 @@ fn vector_components_preserve_bits_and_reject_noncanonical_lanes() {
                 0x7f80_0001,
             ] {
                 let mut malformed = bytes.clone();
-                // Format v2: only the 1-byte kind tag precedes the LE f32 components.
+                // Only the 1-byte kind tag precedes the LE f32 components.
                 let offset = 1 + 4 * component;
                 malformed[offset..offset + 4].copy_from_slice(&invalid.to_le_bytes());
                 assert_corrupt(decode_value(codec, id(1), &value, &malformed));
@@ -972,7 +972,7 @@ fn schema_and_synopsis_invariants_fail_closed() {
         ],
     ));
     let mut bytes = codec.encode(&record).expect("encode");
-    // Format v2: tag (1B) + Record ID framing (3B) + two LE f32 components (8B) = 12 bytes.
+    // Layout: tag (1B) + Record ID framing (3B) + two LE f32 components (8B) = 12 bytes.
     bytes[12..14].copy_from_slice(&1_u16.to_be_bytes());
     assert_corrupt(decode_value(codec, id(7), &record, &bytes));
 
@@ -1105,14 +1105,14 @@ fn building_manifest_and_reserved_build_state_have_canonical_bytes() {
     let bytes = codec
         .encode(&PersistentValue::IndexManifest(building.clone()))
         .unwrap();
-    assert_eq!(&bytes[..4], &[2, 0, 2, 2]);
+    assert_eq!(&bytes[..4], &[2, 0, 1, 2]);
     assert_eq!(
         decode(codec, &LogicalKey::Manifest(id(1)), &bytes).unwrap(),
         PersistentValue::IndexManifest(building)
     );
 
     let mut input_bytes = [0; 90];
-    input_bytes[..9].copy_from_slice(b"KTANNBF\x00\x02");
+    input_bytes[..9].copy_from_slice(b"KTANNBF\x00\x01");
     input_bytes[50..58].copy_from_slice(&46_u64.to_be_bytes());
     let input = InputManifest::decode(&input_bytes).unwrap();
     let options = BulkBuildOptions::new().with_sample_items(8).unwrap();
@@ -1215,7 +1215,7 @@ fn bulk_state_and_compact_unit_golden_and_malformed_values() {
     let codec = ValueCodec::bootstrap();
     let skey = LogicalKey::BuildState(id(1));
     let mut input_bytes = [0; 90];
-    input_bytes[..9].copy_from_slice(b"KTANNBF\x00\x02");
+    input_bytes[..9].copy_from_slice(b"KTANNBF\x00\x01");
     input_bytes[50..58].copy_from_slice(&46_u64.to_be_bytes());
     let mut s_golden = vec![0x0d];
     s_golden.extend_from_slice(&7_u32.to_be_bytes());
@@ -1377,13 +1377,15 @@ fn graph_envelope_golden_bounds_and_malformed_values() {
         partition: pk(2),
         chunk: 0,
     };
-    // Format v2 compact LE encoding tag = 3, XXH3-128 binding & checksum (16 bytes each).
-    let mut golden = vec![0x12, 3];
+    // Canonical GraphDescriptor: 1B tag (0x12) + 4B nodes + 8B epoch + 8B bytes +
+    // 16B XXH3-128 binding + 16B XXH3-128 checksum (53 bytes total).
+    let mut golden = vec![0x12];
     golden.extend_from_slice(&GRAPH_MIN_NODES.to_be_bytes());
     golden.extend_from_slice(&42_u64.to_be_bytes());
     golden.extend_from_slice(&128_u64.to_be_bytes());
     golden.extend_from_slice(&[7; 16]);
     golden.extend_from_slice(&[8; 16]);
+    assert_eq!(golden.len(), 53);
     let descriptor = codec
         .decode(&descriptor_key, Bytes::from(golden.clone()))
         .unwrap();
@@ -1391,26 +1393,22 @@ fn graph_envelope_golden_bounds_and_malformed_values() {
     for length in 0..golden.len() {
         assert_corrupt(codec.decode(&descriptor_key, Bytes::copy_from_slice(&golden[..length])));
     }
-    // Reject wrong value tag, legacy/unknown encoding tags (0, 1, 2, 4),
-    // nodes < GRAPH_MIN_NODES (0, 63), nodes > MAX_GRAPH_NODES, and bytes < 12 or > bound.
+    // Reject wrong value tag, nodes < GRAPH_MIN_NODES (0, 63), nodes > MAX_GRAPH_NODES,
+    // and bytes < COMPACT_HEADER_BYTES (12) or > encoded_bound.
     for (offset, value) in [
         (0, 0x13),
-        (1, 0),
-        (1, 1),
-        (1, 2),
-        (1, 4),
-        (5, 0),
-        (5, (GRAPH_MIN_NODES - 1) as u8),
-        (21, 11),
-        (2, 255),
-        (14, 255),
+        (4, 0),
+        (4, (GRAPH_MIN_NODES - 1) as u8),
+        (20, 11),
+        (1, 255),
+        (13, 255),
     ] {
         let mut bad = golden.clone();
         bad[offset] = value;
         assert_corrupt(codec.decode(&descriptor_key, bad.into()));
     }
     let mut above_max = golden.clone();
-    above_max[2..6].copy_from_slice(&(MAX_GRAPH_NODES + 1).to_be_bytes());
+    above_max[1..5].copy_from_slice(&(MAX_GRAPH_NODES + 1).to_be_bytes());
     assert_corrupt(codec.decode(&descriptor_key, above_max.into()));
     let mut trailing = golden.clone();
     trailing.push(0);

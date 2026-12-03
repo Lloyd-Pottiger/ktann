@@ -12,7 +12,7 @@
 //! `validate`, and `format-tree` directives all work on them afterwards.
 //!
 //! The install is insert-then-move: fixtures cannot encode Leaf Entries
-//! themselves (the RaBitQ7 quantization path is `pub(crate)`), so every
+//! themselves (the RaBitQ quantization path is `pub(crate)`), so every
 //! fixture record first commits through the public mutation API into the
 //! target tree's root leaf, the decoded envelopes are read back, and one
 //! write transaction then rewrites the topology and moves the entries into
@@ -452,7 +452,7 @@ pub async fn install(
     }
 
     // Phase 2: read the decoded Leaf Entry envelopes back from the root; the
-    // RaBitQ7 encoding is internal, so the install moves the committed
+    // RaBitQ encoding is internal, so the install moves the committed
     // envelopes rather than re-encoding vectors.
     let mut entries = read_root_entries(backend, &manifest, tree_key).await;
 

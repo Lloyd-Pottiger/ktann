@@ -2,7 +2,7 @@
 //!
 //! Public [`Predicate`] trees are validated once against an [`IndexManifest`],
 //! normalized into SQL three-valued Negation Normal Form (NNF), constant-folded
-//! into [`CompiledFilter`], and equipped with precomputed Format v2 multi-probe
+//! into [`CompiledFilter`], and equipped with precomputed multi-probe
 //! Bloom coordinates.
 //!
 //! Because `Predicate::validate` rejects `Value::Null` inside comparisons and
@@ -290,7 +290,7 @@ struct BloomBit {
     mask: u8,
 }
 
-/// Precomputed Format v2 multi-probe Bloom lookups for one scalar literal.
+/// Precomputed multi-probe Bloom lookups for one scalar literal.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct BloomProbes {
     bits: Box<[BloomBit]>,

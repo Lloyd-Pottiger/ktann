@@ -548,7 +548,7 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
     let manifest = support::read_manifest(&backend, iid).await;
     let key = tree_key(7);
 
-    // Read the committed root Leaf Entries back: the RaBitQ7 encoding is
+    // Read the committed root Leaf Entries back: the RaBitQ encoding is
     // internal, so the crafted state moves the decoded envelopes rather than
     // re-encoding vectors.
     let mut entries = {
@@ -914,7 +914,7 @@ async fn a_duplicate_record_id_across_partitions_fails_closed() {
     let manifest = support::read_manifest(&backend, iid).await;
     let key = tree_key(7);
 
-    // Read the committed root Leaf Entries back: the RaBitQ7 encoding is
+    // Read the committed root Leaf Entries back: the RaBitQ encoding is
     // internal, so the crafted state copies the decoded envelopes rather
     // than re-encoding vectors.
     let mut entries = {
