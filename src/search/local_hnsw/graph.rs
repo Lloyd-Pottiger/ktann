@@ -54,7 +54,7 @@ pub(crate) struct Stats {
 
 /// Inlined distance evaluation interface supporting scalar and 2..=4 batched scoring.
 ///
-/// Monomorphization allows `MetricKernel`'s 4-way interleaved `f64` kernels to
+/// Monomorphization allows `MetricKernel`'s eight-chain `f64` kernels to
 /// inline directly into HNSW traversal and construction loops.
 pub(crate) trait DistanceEval {
     /// Evaluates one finite distance between `a` (node ordinal or query sentinel)
@@ -1938,40 +1938,13 @@ fn refine_candidates<D: DistanceEval>(
         }
         let cand = candidates[cursor];
         let mut good = true;
-        let mut idx = 0_usize;
-        while idx < kept {
-            let chunk = (kept - idx).min(4);
-            if chunk >= 2 {
-                let mut nodes = [0_u32; 4];
-                let mut dists = [0.0_f64; 4];
-                for lane in 0..chunk {
-                    nodes[lane] = candidates[idx + lane].node;
-                }
-                eval_batch(
-                    distance,
-                    cand.node,
-                    &nodes[..chunk],
-                    &mut dists[..chunk],
-                    calls,
-                    check,
-                )?;
-                for &d in &dists[..chunk] {
-                    if d < cand.distance {
-                        good = false;
-                        break;
-                    }
-                }
-                if !good {
-                    break;
-                }
-                idx += chunk;
-            } else {
-                let d = eval_one(distance, cand.node, candidates[idx].node, calls, check)?;
-                if d < cand.distance {
-                    good = false;
-                    break;
-                }
-                idx += 1;
+        // Evaluate kept neighbors one at a time and exit on the first closer
+        // neighbor so redundant candidates avoid speculative distance work.
+        for chosen in &candidates[..kept] {
+            let d = eval_one(distance, cand.node, chosen.node, calls, check)?;
+            if d < cand.distance {
+                good = false;
+                break;
             }
         }
         if good {

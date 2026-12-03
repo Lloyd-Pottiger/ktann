@@ -493,6 +493,15 @@ fn reduce_f64_8(sums: [f64; 8]) -> f64 {
 }
 
 /// Scores validated finite vectors under `metric` with the fixed eight-chain `f64` reduction.
+///
+/// For `len >= 8`, evaluates one lane at a time via [`distance_validated`].
+/// Interleaving four 8-chain `f64` lanes simultaneously holds 32+ live
+/// accumulators plus the loaded centroid block (~40 FP registers), exceeding
+/// the 32 SIMD/FP registers on architectures like AArch64 (`v0..v31`),
+/// defeating LLVM's SLP vectorizer and causing heavy stack spilling. Shared
+/// centroids (e.g., 768D `f32` = 3 KiB) remain L1d-resident across lanes, so
+/// per-lane 8-chain evaluation keeps all accumulators in registers with full
+/// vectorization, zero spills, and bit-identical reduction order.
 fn distances_validated<const N: usize>(
     metric: Metric,
     routings: [&[f32]; N],
@@ -527,64 +536,42 @@ fn distances_validated<const N: usize>(
         return distances;
     }
 
-    let mut sums = [[0.0_f64; 8]; N];
-    let (centroid_blocks, centroid_tail) = centroid.as_chunks::<8>();
-    let routing_parts = routings.map(|routing| routing.as_chunks::<8>());
-    let mut blocks = centroid_blocks.len();
-    let mut tail = centroid_tail.len();
-    for &(rb, rt) in &routing_parts {
-        blocks = blocks.min(rb.len());
-        tail = tail.min(rt.len());
-    }
-    let centroid_blocks = &centroid_blocks[..blocks];
-    let centroid_tail = &centroid_tail[..tail];
-    let routing_blocks: [&[[f32; 8]]; N] =
-        std::array::from_fn(|lane| &routing_parts[lane].0[..blocks]);
-    let routing_tails: [&[f32]; N] = std::array::from_fn(|lane| &routing_parts[lane].1[..tail]);
+    routings.map(|routing| distance_validated(metric, routing, centroid))
+}
 
+/// Scores one validated pair under `metric` with a fixed eight-chain `f64` reduction.
+fn distance_validated(metric: Metric, routing: &[f32], centroid: &[f32]) -> f64 {
+    let mut sums = [0.0_f64; 8];
+    let (routing_blocks, routing_tail) = routing.as_chunks::<8>();
+    let (centroid_blocks, centroid_tail) = centroid.as_chunks::<8>();
     match metric {
         Metric::L2 => {
-            for blk in 0..blocks {
-                let c = &centroid_blocks[blk];
-                let cf: [f64; 8] = std::array::from_fn(|offset| f64::from(c[offset]));
-                for lane in 0..N {
-                    let r = &routing_blocks[lane][blk];
-                    let acc = &mut sums[lane];
-                    for offset in 0..8 {
-                        let difference = f64::from(r[offset]) - cf[offset];
-                        acc[offset] += difference * difference;
-                    }
+            for (a, b) in routing_blocks.iter().zip(centroid_blocks) {
+                for offset in 0..8 {
+                    let difference = f64::from(a[offset]) - f64::from(b[offset]);
+                    sums[offset] += difference * difference;
                 }
             }
-            for offset in 0..tail {
-                let cf = f64::from(centroid_tail[offset]);
-                for lane in 0..N {
-                    let difference = f64::from(routing_tails[lane][offset]) - cf;
-                    sums[lane][offset] += difference * difference;
-                }
+            for (offset, (&a, &b)) in routing_tail.iter().zip(centroid_tail).enumerate() {
+                let difference = f64::from(a) - f64::from(b);
+                sums[offset] += difference * difference;
             }
-            std::array::from_fn(|lane| reduce_f64_8(sums[lane]))
         }
         Metric::Cosine | Metric::InnerProduct => {
-            for blk in 0..blocks {
-                let c = &centroid_blocks[blk];
-                let cf: [f64; 8] = std::array::from_fn(|offset| f64::from(c[offset]));
-                for lane in 0..N {
-                    let r = &routing_blocks[lane][blk];
-                    let acc = &mut sums[lane];
-                    for offset in 0..8 {
-                        acc[offset] += f64::from(r[offset]) * cf[offset];
-                    }
+            for (a, b) in routing_blocks.iter().zip(centroid_blocks) {
+                for offset in 0..8 {
+                    sums[offset] += f64::from(a[offset]) * f64::from(b[offset]);
                 }
             }
-            for offset in 0..tail {
-                let cf = f64::from(centroid_tail[offset]);
-                for lane in 0..N {
-                    sums[lane][offset] += f64::from(routing_tails[lane][offset]) * cf;
-                }
+            for (offset, (&a, &b)) in routing_tail.iter().zip(centroid_tail).enumerate() {
+                sums[offset] += f64::from(a) * f64::from(b);
             }
-            std::array::from_fn(|lane| -reduce_f64_8(sums[lane]))
         }
+    }
+    let distance = reduce_f64_8(sums);
+    match metric {
+        Metric::L2 => distance,
+        Metric::Cosine | Metric::InnerProduct => -distance,
     }
 }
 
@@ -1491,40 +1478,52 @@ mod tests {
     }
 
     #[test]
-    fn metric_kernel_and_four_way_interleaved_f64_match_single_lane_bits() {
+    fn metric_kernel_and_batched_f64_match_single_lane_bits() {
         let mut state = 0x71ab_45cd_u32;
         let mut next = || {
             state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             ((state >> 8) as i32 % 4001 - 2000) as f32 / 128.0
         };
         for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
-            for dim in [1, 7, 8, 9, 15, 16, 17, 128, 768] {
-                let vk = VectorKernel::new(dim, metric, SEED).unwrap();
-                let mk = MetricKernel::new(dim, metric).unwrap();
-                assert_eq!(MetricKernel::from(&vk), mk);
-                assert_eq!(mk.dimension(), dim);
-                assert_eq!(mk.metric(), metric);
-
+            for dim in (0..=16).chain([17, 128, 768]) {
                 let shared: Vec<f32> = (0..dim).map(|_| next()).collect();
                 let lanes: [Vec<f32>; 4] =
                     std::array::from_fn(|_| (0..dim).map(|_| next()).collect());
                 let refs = lanes.each_ref().map(Vec::as_slice);
 
-                let d4 = mk.routing_distances_validated(refs, &shared);
-                let d3 = mk.routing_distances_validated([refs[0], refs[1], refs[2]], &shared);
-                let d2 = mk.routing_distances_validated([refs[0], refs[1]], &shared);
-                let p4 = mk.placement_distances_validated(refs, &shared);
+                let d4 = distances_validated(metric, refs, &shared);
+                let d3 = distances_validated(metric, [refs[0], refs[1], refs[2]], &shared);
+                let d2 = distances_validated(metric, [refs[0], refs[1]], &shared);
                 for lane in 0..4 {
-                    let d1 = mk.routing_distances_validated([refs[lane]], &shared)[0];
-                    let scalar = mk.routing_distance(refs[lane], &shared).unwrap();
+                    let d1 = distances_validated(metric, [refs[lane]], &shared)[0];
                     assert_eq!(d4[lane].to_bits(), d1.to_bits());
-                    assert_eq!(d4[lane].to_bits(), scalar.to_bits());
                     if lane < 3 {
                         assert_eq!(d3[lane].to_bits(), d1.to_bits());
                     }
                     if lane < 2 {
                         assert_eq!(d2[lane].to_bits(), d1.to_bits());
                     }
+                    if dim >= 8 {
+                        let single = distance_validated(metric, refs[lane], &shared);
+                        assert_eq!(d4[lane].to_bits(), single.to_bits());
+                    }
+                }
+                if dim == 0 {
+                    continue;
+                }
+
+                let vk = VectorKernel::new(dim, metric, SEED).unwrap();
+                let mk = MetricKernel::new(dim, metric).unwrap();
+                assert_eq!(MetricKernel::from(&vk), mk);
+                assert_eq!(mk.dimension(), dim);
+                assert_eq!(mk.metric(), metric);
+
+                let md4 = mk.routing_distances_validated(refs, &shared);
+                let p4 = mk.placement_distances_validated(refs, &shared);
+                for lane in 0..4 {
+                    let scalar = mk.routing_distance(refs[lane], &shared).unwrap();
+                    assert_eq!(md4[lane].to_bits(), d4[lane].to_bits());
+                    assert_eq!(md4[lane].to_bits(), scalar.to_bits());
                     let p1 = mk.placement_distances_validated([refs[lane]], &shared)[0];
                     assert_eq!(p4[lane].to_bits(), p1.to_bits());
                 }

@@ -246,7 +246,7 @@ impl BuildGeometry {
     }
 
     /// Evaluates `2..=4` symmetric graph-construction distances from `a` to `bs`
-    /// using 4-way interleaved `f64` distance kernels.
+    /// using batched eight-chain `f64` distance kernels.
     #[inline]
     pub(super) fn distance_batch(
         &self,
