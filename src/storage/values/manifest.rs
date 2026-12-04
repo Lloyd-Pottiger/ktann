@@ -80,6 +80,9 @@ impl BloomParameters {
 #[derive(Debug, PartialEq)]
 struct DerivedManifest {
     bloom_parameters: Box<[Option<BloomParameters>]>,
+    leaf_fields: Box<[usize]>,
+    leaf_field_schemas: Box<[FieldSchema]>,
+    leaf_field_ordinals: [Option<NonZeroU8>; MAX_FIELDS],
     synopsis_fields: Box<[usize]>,
     synopsis_ordinals: [Option<NonZeroU8>; MAX_FIELDS],
     tree_key_ordinals: [Option<NonZeroU8>; MAX_FIELDS],
@@ -136,6 +139,21 @@ impl IndexManifest {
                 *slot = NonZeroU8::new(ordinal as u8 + 1);
             }
         }
+        let leaf_fields = (0..config.fields().len())
+            .filter(|&index| tree_key_ordinals[index].is_none())
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let leaf_field_schemas = leaf_fields
+            .iter()
+            .map(|&index| config.fields()[index].clone())
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let mut leaf_field_ordinals = [None; MAX_FIELDS];
+        for (ordinal, &field_index) in leaf_fields.iter().enumerate() {
+            if let Some(slot) = leaf_field_ordinals.get_mut(field_index) {
+                *slot = NonZeroU8::new(ordinal as u8 + 1);
+            }
+        }
         let maximum_synopsis_encoded_len = config.maximum_synopsis_encoded_len()?;
         if maximum_synopsis_encoded_len > MAX_SYNOPSIS_BYTES {
             return Err(Error::invalid_argument());
@@ -153,6 +171,9 @@ impl IndexManifest {
         let expected_active_manifest_bytes = Bytes::from(active_encoder.finish()?);
         let derived = Arc::new(DerivedManifest {
             bloom_parameters,
+            leaf_fields,
+            leaf_field_schemas,
+            leaf_field_ordinals,
             synopsis_fields,
             synopsis_ordinals,
             tree_key_ordinals,
@@ -223,6 +244,49 @@ impl IndexManifest {
         !self.derived.synopsis_fields.is_empty()
     }
 
+    /// Returns the ascending schema positions of all non-Tree-Key fields stored
+    /// in persisted `LeafEntry` rows and cached `LeafBody` columns (including
+    /// fields configured with `SynopsisConfig::None`).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by leaf projection verification and tests")
+    )]
+    pub(crate) fn leaf_field_indices(&self) -> &[usize] {
+        &self.derived.leaf_fields
+    }
+
+    /// Returns the schemas of all non-Tree-Key fields in ascending schema order,
+    /// aligned one-to-one with persisted `LeafEntry` fields and `LeafColumns`.
+    pub(crate) fn leaf_field_schemas(&self) -> &[FieldSchema] {
+        &self.derived.leaf_field_schemas
+    }
+
+    /// Returns the 1-based dense leaf-column ordinal for each schema field
+    /// (`None` for Tree Key fields; `Some` for every non-Tree-Key field,
+    /// including `SynopsisConfig::None` fields).
+    pub(crate) fn leaf_field_ordinals(&self) -> [Option<NonZeroU8>; MAX_FIELDS] {
+        self.derived.leaf_field_ordinals
+    }
+
+    /// Projects all non-Tree-Key field values from a full schema-ordered
+    /// `VectorRecord` field slice in ascending schema order.
+    pub(crate) fn project_leaf_fields(
+        &self,
+        record_fields: &[crate::api::Value],
+    ) -> Result<Box<[crate::api::Value]>> {
+        if record_fields.len() != self.config.fields().len() {
+            return Err(Error::invalid_argument());
+        }
+        if self.derived.leaf_fields.is_empty() {
+            return Ok(Box::default());
+        }
+        let mut projected = Vec::with_capacity(self.derived.leaf_fields.len());
+        for &schema_idx in &self.derived.leaf_fields {
+            projected.push(record_fields[schema_idx].clone());
+        }
+        Ok(projected.into_boxed_slice())
+    }
+
     /// Returns the ascending schema positions tracked inside `PartitionSynopsis`
     /// (non-Tree-Key fields with `MinMax` or `MinMaxBloom` configured).
     pub(crate) fn synopsis_field_indices(&self) -> &[usize] {
@@ -242,16 +306,9 @@ impl IndexManifest {
     }
 
     /// Returns the precomputed canonical wire bytes of this index's `Active`
-    /// `IndexManifest` value for fast read-path snapshot validation.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired into snapshot manifest validation in Wave 2"
-        )
-    )]
-    pub(crate) fn expected_active_manifest_bytes(&self) -> Bytes {
-        self.derived.expected_active_manifest_bytes.clone()
+    /// `IndexManifest` value for zero-allocation read-path snapshot `memcmp`.
+    pub(crate) fn expected_active_manifest_bytes(&self) -> &[u8] {
+        &self.derived.expected_active_manifest_bytes
     }
 
     /// Returns the exact maximum encoded Synopsis length for this Manifest
@@ -570,7 +627,7 @@ mod tests {
             .expect("dropping manifest");
 
         let encoded_active = ValueCodec::bootstrap()
-            .encode(&PersistentValue::IndexManifest(active.clone()))
+            .encode(&PersistentValue::IndexManifest(Box::new(active.clone())))
             .expect("encode active");
         assert_eq!(active.expected_active_manifest_bytes(), encoded_active);
         assert_eq!(building.expected_active_manifest_bytes(), encoded_active);
@@ -580,7 +637,7 @@ mod tests {
             .decode(&LogicalKey::Manifest(id), Bytes::from(encoded_active))
             .expect("decode active")
         {
-            PersistentValue::IndexManifest(m) => m,
+            PersistentValue::IndexManifest(m) => *m,
             other => panic!("expected IndexManifest, got {other:?}"),
         };
         assert_eq!(decoded, active);
@@ -590,6 +647,15 @@ mod tests {
         expected_tk[3] = NonZeroU8::new(1);
         expected_tk[1] = NonZeroU8::new(2);
         assert_eq!(decoded.tree_key_ordinals(), expected_tk);
+
+        // Both `unindexed` (FieldId(0), SynopsisConfig::None) and `score`
+        // (FieldId(2), MinMaxBloom) are non-Tree-Key leaf fields.
+        assert_eq!(decoded.leaf_field_indices(), &[0, 2]);
+        assert_eq!(decoded.leaf_field_schemas().len(), 2);
+        let mut expected_leaf = [None; MAX_FIELDS];
+        expected_leaf[0] = NonZeroU8::new(1);
+        expected_leaf[2] = NonZeroU8::new(2);
+        assert_eq!(decoded.leaf_field_ordinals(), expected_leaf);
 
         // Only `score` (FieldId(2)) is synopsis-tracked; `unindexed` opted out via None.
         assert!(decoded.has_synopsis());
@@ -620,14 +686,15 @@ mod tests {
                 .expect("manifest");
         assert!(!manifest.has_synopsis());
         assert!(manifest.synopsis_field_indices().is_empty());
+        assert_eq!(manifest.leaf_field_indices(), &[1]);
         assert_eq!(manifest.maximum_synopsis_encoded_len(), 0);
 
         let bytes = ValueCodec::bootstrap()
-            .encode(&PersistentValue::IndexManifest(manifest.clone()))
+            .encode(&PersistentValue::IndexManifest(Box::new(manifest.clone())))
             .expect("encode");
         let decoded = ValueCodec::bootstrap()
             .decode(&LogicalKey::Manifest(id), Bytes::from(bytes))
             .expect("decode");
-        assert_eq!(decoded, PersistentValue::IndexManifest(manifest));
+        assert_eq!(decoded, PersistentValue::IndexManifest(Box::new(manifest)));
     }
 }

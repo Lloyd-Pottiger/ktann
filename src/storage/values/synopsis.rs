@@ -107,6 +107,25 @@ impl FieldSynopsis {
         self.bloom.as_deref()
     }
 
+    /// Accounted heap bytes owned by this field synopsis (including envelope,
+    /// string extrema payloads, and optional Bloom buffer).
+    #[must_use]
+    pub(crate) fn heap_bytes(&self) -> u64 {
+        let min_bytes = match self.minimum.as_ref() {
+            Some(Value::String(s)) => s.len(),
+            _ => 0,
+        };
+        let max_bytes = match self.maximum.as_ref() {
+            Some(Value::String(s)) => s.len(),
+            _ => 0,
+        };
+        let bloom_bytes = self.bloom.as_deref().map_or(0, <[u8]>::len);
+        (size_of::<Self>() as u64)
+            .saturating_add(min_bytes as u64)
+            .saturating_add(max_bytes as u64)
+            .saturating_add(bloom_bytes as u64)
+    }
+
     pub(crate) fn bloom_might_contain(
         &self,
         value: &Value,
@@ -158,14 +177,15 @@ impl PartitionSynopsis {
         )
     }
 
-    /// Monotonically expands this synopsis with one exact Leaf projection.
+    /// Monotonically expands this synopsis with one exact Leaf Entry projection.
     ///
-    /// `projection` contains the complete Vector Record field slice in schema
-    /// order; Tree Key fields are validated against the schema and omitted from
-    /// the synopsis. Delete and source-side movement deliberately do not call
-    /// this method or otherwise shrink historical state. A split or merge target
-    /// starts empty and calls this method once for each entry actually moved
-    /// into it.
+    /// `projection` contains the non-Tree-Key fields in ascending schema order
+    /// (matching [`IndexManifest::leaf_field_schemas`], including any
+    /// `SynopsisConfig::None` fields which are validated against the schema and
+    /// omitted from the synopsis). Delete and source-side movement deliberately
+    /// do not call this method or otherwise shrink historical state. A split or
+    /// merge target starts empty and calls this method once for each entry
+    /// actually moved into it.
     ///
     /// # Errors
     ///
@@ -175,9 +195,11 @@ impl PartitionSynopsis {
     /// On success, returns whether the persisted Synopsis changed.
     pub fn expand(&mut self, manifest: &IndexManifest, projection: &[Value]) -> Result<bool> {
         validate_synopsis_shape(self, manifest)?;
-        let fields = manifest.config().fields();
-        validate_projection(projection, fields)?;
+        let leaf_schemas = manifest.leaf_field_schemas();
+        validate_projection(projection, leaf_schemas)?;
+        let schema = manifest.config().fields();
         let bloom_params = manifest.bloom_parameters();
+        let leaf_ordinals = manifest.leaf_field_ordinals();
 
         let mut changed = false;
         for (synopsis, &schema_idx) in self
@@ -185,10 +207,16 @@ impl PartitionSynopsis {
             .iter_mut()
             .zip(manifest.synopsis_field_indices().iter())
         {
+            let leaf_idx = usize::from(
+                leaf_ordinals[schema_idx]
+                    .expect("synopsis-tracked field is always a non-Tree-Key field")
+                    .get()
+                    - 1,
+            );
             changed |= expand_field(
                 synopsis,
-                &projection[schema_idx],
-                fields[schema_idx].data_type(),
+                &projection[leaf_idx],
+                schema[schema_idx].data_type(),
                 bloom_params[schema_idx],
             );
         }
@@ -223,6 +251,14 @@ impl PartitionSynopsis {
     #[must_use]
     pub fn fields(&self) -> &[FieldSynopsis] {
         &self.0
+    }
+
+    /// Accounted heap bytes owned by this persisted `PartitionSynopsis`.
+    #[must_use]
+    pub(crate) fn heap_bytes(&self) -> u64 {
+        self.0.iter().fold(size_of::<Self>() as u64, |acc, field| {
+            acc.saturating_add(field.heap_bytes())
+        })
     }
 
     pub(crate) fn has_shape_for(&self, manifest: &IndexManifest) -> bool {
@@ -895,12 +931,11 @@ mod tests {
 
         let mut synopsis = PartitionSynopsis::empty(&manifest);
         assert_eq!(synopsis.fields().len(), 1);
-        synopsis
-            .expand(
-                &manifest,
-                &[Value::String("t1".into()), Value::I64(42), Value::I64(7)],
-            )
+        let leaf_fields = manifest
+            .project_leaf_fields(&[Value::String("t1".into()), Value::I64(42), Value::I64(7)])
             .unwrap();
+        assert_eq!(leaf_fields.as_ref(), &[Value::I64(42)]);
+        synopsis.expand(&manifest, &leaf_fields).unwrap();
         assert_eq!(synopsis.fields()[0].minimum(), Some(&Value::I64(42)));
         assert_eq!(synopsis.fields()[0].maximum(), Some(&Value::I64(42)));
         assert!(synopsis.fields()[0].bloom_might_contain(

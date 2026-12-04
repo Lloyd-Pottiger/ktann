@@ -298,7 +298,7 @@ async fn run_script(task: usize, script: Vec<Op>, index: Index<MemoryBackend>) -
                 // bound is stable.
                 let outcome = index
                     .search(
-                        SearchRequest::new(vector_arc(&vector), k)
+                        SearchRequest::new(vector.as_slice(), k)
                             .expect("valid search")
                             .with_options(
                                 ktann::api::SearchOptions::default()

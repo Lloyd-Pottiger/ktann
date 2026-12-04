@@ -24,16 +24,17 @@ use crate::search::numeric::VectorKernel;
 use crate::search::rabitq::RaBitQ;
 use crate::storage::keys::TreeKey;
 use crate::storage::values::{
-    IndexManifest, LeafEntry, PersistentValue, RecordLocation, VectorRecord,
+    IndexManifest, LeafEntry, PersistentValue, RecordLocation, VectorRecord, source,
 };
 
 use super::{Context, entry_fingerprint};
 
 /// The per-record join facts retained for the Leaf Entry cross-check.
 struct RecordFacts {
-    /// The canonical Leaf Entry fingerprint of the Vector Record; `None`
-    /// when the record cannot be re-quantized (already reported).
-    expected: Option<[u8; 16]>,
+    /// Expected `(leaf_entry_fingerprint, tree_key_fingerprint)` derived from
+    /// the Vector Record; `None` when the record cannot be re-projected
+    /// (already reported).
+    expected: Option<([u8; 16], [u8; 16])>,
     /// The authoritative location, when a Record Location exists.
     location: Option<(TreeKey, PartitionKey)>,
     has_record: bool,
@@ -137,7 +138,7 @@ impl RecordLedger {
         }
     }
 
-    /// The canonical fingerprint of the Leaf Entry the mutation path would
+    /// The canonical `(LeafEntry, TreeKey)` fingerprints the mutation path would
     /// have written for this record, recomputed from the stored body. Keep
     /// the projection formula in sync with `PreparedRecord::new`
     /// (`src/maintenance/mutation.rs`).
@@ -146,16 +147,19 @@ impl RecordLedger {
         cx: &mut Context<'_>,
         id: &Bytes,
         record: &VectorRecord,
-    ) -> Option<[u8; 16]> {
-        let expected = || -> Result<Vec<u8>> {
+    ) -> Option<([u8; 16], [u8; 16])> {
+        let expected = || -> Result<(Vec<u8>, [u8; 16])> {
+            let tree_key = source::project_tree_key(cx.manifest, record.fields())?;
+            let leaf_fields = cx.manifest.project_leaf_fields(record.fields())?;
             let routing = self.kernel.preprocess(record.vector())?;
             let rabitq = RaBitQ::quantize_validated(&routing)?;
-            let entry = LeafEntry::new_validated(id.clone(), record.fields().to_vec(), rabitq);
-            cx.codec.encode(&PersistentValue::LeafEntry(entry))
+            let entry = LeafEntry::new_validated(id.clone(), leaf_fields, rabitq);
+            let encoded = cx.codec.encode(&PersistentValue::LeafEntry(entry))?;
+            Ok((encoded, entry_fingerprint(tree_key.as_bytes())))
         }();
-        let canonical = match expected {
-            Ok(canonical) => canonical,
-            // A stored record that cannot be re-quantized could never have
+        let (canonical, tree_key_fingerprint) = match expected {
+            Ok(pair) => pair,
+            // A stored record that cannot be re-projected could never have
             // committed through the mutation path; no Leaf Entry can agree
             // with it.
             Err(_) => {
@@ -176,7 +180,7 @@ impl RecordLedger {
         }
         let fingerprint = entry_fingerprint(&canonical);
         cx.release_memory(bytes);
-        Some(fingerprint)
+        Some((fingerprint, tree_key_fingerprint))
     }
 
     /// Reports group-internal membership findings once the record-group key
@@ -249,10 +253,10 @@ impl RecordLedger {
             );
             return;
         }
-        if facts
-            .expected
-            .is_some_and(|expected| entry_fingerprint(raw_value) != expected)
-        {
+        if facts.expected.is_some_and(|(expected_entry, expected_tk)| {
+            entry_fingerprint(raw_value) != expected_entry
+                || entry_fingerprint(tree_key.as_bytes()) != expected_tk
+        }) {
             cx.issue(
                 VerifyIssueKind::RecordProjectionMismatch,
                 Some(tree_key),

@@ -48,7 +48,7 @@ pub async fn read_manifest(backend: &MemoryBackend, index: LogicalIndexId) -> In
         .await
         .expect("read manifest")
     {
-        Some(PersistentValue::IndexManifest(manifest)) => manifest,
+        Some(PersistentValue::IndexManifest(manifest)) => *manifest,
         _ => panic!("manifest must exist"),
     }
 }

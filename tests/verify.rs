@@ -616,7 +616,7 @@ async fn edited_leaf_projection_is_record_projection_mismatch() {
         },
         PersistentValue::LeafEntry(LeafEntry::new(
             rid(0),
-            vec![Value::I64(1), Value::I64(1)],
+            vec![Value::I64(1)],
             original.rabitq().clone(),
         )),
     )
@@ -1398,5 +1398,39 @@ async fn mixed_synopsis_none_and_minmax_searches_and_verifies_clean() {
         .await
         .expect("verify mixed");
     assert!(report.complete && report.issues.is_empty(), "{report:?}");
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mismatched_record_tree_key_field_is_record_projection_mismatch() {
+    let (backend, runtime, index, manifest) = two_record_setup().await;
+    // Rewrite r0's VectorRecord with a different Tree Key field (`bucket = 99`)
+    // while leaving its non-Tree-Key field (`score = 0`), vector, and LeafEntry
+    // (under `bucket = 1`) untouched. Even though LeafEntry omits Tree Key
+    // fields, verify must check the TreeKey from LogicalKey::LeafEntry against
+    // the VectorRecord and flag RecordProjectionMismatch.
+    typed_put(
+        &backend,
+        &manifest,
+        LogicalKey::Record {
+            index: index.logical_index_id(),
+            id: rid(0),
+        },
+        PersistentValue::VectorRecord(ktann::storage::values::VectorRecord::new(
+            rid(0),
+            vec![0.0_f32],
+            vec![Value::I64(99), Value::I64(0)],
+        )),
+    )
+    .await;
+    let report = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify");
+    assert_eq!(
+        kinds(&report),
+        vec![VerifyIssueKind::RecordProjectionMismatch]
+    );
+    assert_eq!(report.issues[0].record_id, Some(rid(0)));
     runtime.shutdown().await.expect("shutdown");
 }

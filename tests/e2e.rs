@@ -1070,7 +1070,7 @@ impl Harness {
         k: usize,
         vector: Arc<[f32]>,
     ) -> (SearchRequest, ModelFilter) {
-        let mut request = SearchRequest::new(vector, k).expect("valid search request");
+        let mut request = SearchRequest::new(vector.as_ref(), k).expect("valid search request");
         let (predicate, filter) = self.predicate(directive);
         if let Some(predicate) = predicate {
             request = request.with_predicate(predicate);

@@ -194,22 +194,38 @@ pub(crate) fn search_budget(usage: &SearchBudgetUsage, exhausted: &SearchBudgetE
 
 /// Counts one Partition Cache lookup by level and result.
 pub(crate) fn cache_lookup(level: PartitionKind, result: CacheLookupResult) {
+    cache_lookup_batch(level, result, 1);
+}
+
+/// Counts a batch of Partition Cache lookups by level and result.
+pub(crate) fn cache_lookup_batch(level: PartitionKind, result: CacheLookupResult, count: u64) {
+    if count == 0 {
+        return;
+    }
     metrics::counter!(
         names::CACHE_LOOKUP,
         key::LEVEL => cache_level(level),
         key::RESULT => result.as_str(),
     )
-    .increment(1);
+    .increment(count);
 }
 
 /// Counts one Partition Cache install by level and result.
 pub(crate) fn cache_install(level: PartitionKind, result: CacheInstallResult) {
+    cache_install_batch(level, result, 1);
+}
+
+/// Counts a batch of Partition Cache installs by level and result.
+pub(crate) fn cache_install_batch(level: PartitionKind, result: CacheInstallResult, count: u64) {
+    if count == 0 {
+        return;
+    }
     metrics::counter!(
         names::CACHE_INSTALL,
         key::LEVEL => cache_level(level),
         key::RESULT => result.as_str(),
     )
-    .increment(1);
+    .increment(count);
 }
 
 /// Publishes the currently accounted bytes of all cached bodies.

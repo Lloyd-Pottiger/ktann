@@ -1,7 +1,6 @@
 //! Bounded approximate-search requests and outcomes.
 
 use std::fmt;
-use std::sync::Arc;
 
 use bytes::Bytes;
 
@@ -253,7 +252,7 @@ fn validate_override(value: u32, maximum: u32) -> Result<()> {
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct SearchRequest {
-    vector: Arc<[f32]>,
+    vector: Vec<f32>,
     k: usize,
     predicate: Option<Predicate>,
     options: SearchOptions,
@@ -261,7 +260,7 @@ pub struct SearchRequest {
 
 impl SearchRequest {
     /// Creates a request with no Filter Predicate and Runtime Search Budgets.
-    pub fn new(vector: impl Into<Arc<[f32]>>, k: usize) -> Result<Self> {
+    pub fn new(vector: impl Into<Vec<f32>>, k: usize) -> Result<Self> {
         let vector = vector.into();
         if !(1..=MAX_K).contains(&k) || vector.iter().any(|value| !value.is_finite()) {
             return Err(Error::invalid_argument());
@@ -323,7 +322,7 @@ impl SearchRequest {
 
     /// Consumes this request into its raw owned fields so search preparation
     /// validates and compiles the predicate in one pass without cloning.
-    pub(crate) fn into_parts(self) -> (Arc<[f32]>, usize, Option<Predicate>, SearchOptions) {
+    pub(crate) fn into_parts(self) -> (Vec<f32>, usize, Option<Predicate>, SearchOptions) {
         (self.vector, self.k, self.predicate, self.options)
     }
 

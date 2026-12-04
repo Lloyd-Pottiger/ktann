@@ -210,7 +210,7 @@ fn assert_no_budget_exhaustion(outcome: &SearchOutcome) {
 }
 
 fn search_request(k: usize) -> SearchRequest {
-    SearchRequest::new(Arc::from([0.0_f32]), k).expect("valid request")
+    SearchRequest::new([0.0_f32], k).expect("valid request")
 }
 
 /// Four trees with two records each, ordered so the global top four are the
@@ -324,7 +324,7 @@ async fn packed_search_preserves_results_and_budgets_across_cache_modes() {
             let mut scans = [0; 2];
             for scan_count in &mut scans {
                 let options = SearchOptions::default();
-                let request = SearchRequest::new(Arc::from(vectors[0]), 2)
+                let request = SearchRequest::new(vectors[0], 2)
                     .expect("valid query")
                     .with_options(options);
                 backend.reset_operation_counts();
@@ -341,7 +341,7 @@ async fn packed_search_preserves_results_and_budgets_across_cache_modes() {
                     control = Some(outcome);
                 }
             }
-            // Zero-Tree-Key startup batches Manifest + TreeManifest + root Header
+            // Zero-Tree-Key startup batches Manifest + root Header
             // without a directory scan, so the cold search scans only the one
             // leaf body. A retained body removes that body scan on the rerun;
             // disabled and oversized caches must read it again.
@@ -602,13 +602,7 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
     let synopsis = |partition, row: &Row| {
         let mut synopsis = PartitionSynopsis::empty(&manifest);
         synopsis
-            .expand(
-                &manifest,
-                &[
-                    Value::I64(row.2),
-                    row.3.map(Value::I64).unwrap_or(Value::Null),
-                ],
-            )
+            .expand(&manifest, &[row.3.map(Value::I64).unwrap_or(Value::Null)])
             .expect("expand synopsis");
         (
             LogicalKey::Synopsis {
@@ -970,13 +964,7 @@ async fn a_duplicate_record_id_across_partitions_fails_closed() {
     let synopsis = |partition, row: &Row| {
         let mut synopsis = PartitionSynopsis::empty(&manifest);
         synopsis
-            .expand(
-                &manifest,
-                &[
-                    Value::I64(row.2),
-                    row.3.map(Value::I64).unwrap_or(Value::Null),
-                ],
-            )
+            .expand(&manifest, &[row.3.map(Value::I64).unwrap_or(Value::Null)])
             .expect("expand synopsis");
         (
             LogicalKey::Synopsis {
@@ -1181,7 +1169,9 @@ async fn a_dropping_or_dropped_index_fails_closed_for_search() {
         let mut txn = WriteLogicalTxn::bootstrap(raw, limits, budget);
         txn.put(
             LogicalKey::Manifest(manifest.logical_index_id()),
-            PersistentValue::IndexManifest(manifest.with_lifecycle(IndexLifecycle::Dropping)),
+            PersistentValue::IndexManifest(Box::new(
+                manifest.with_lifecycle(IndexLifecycle::Dropping),
+            )),
         )
         .await
         .expect("put dropping manifest");
@@ -1213,12 +1203,12 @@ async fn invalid_requests_fail_before_admission() {
     insert_all(&index, &fanout_rows()).await;
 
     // The query dimension must match the Manifest.
-    let request = SearchRequest::new(Arc::from([0.0_f32, 1.0]), 4).expect("valid request");
+    let request = SearchRequest::new([0.0_f32, 1.0], 4).expect("valid request");
     let error = index.search(request).await.expect_err("wrong dimension");
     assert_eq!(error.kind(), ErrorKind::InvalidArgument);
 
     // A zero-k request is rejected at construction.
-    assert!(SearchRequest::new(Arc::from([0.0_f32]), 0).is_err());
+    assert!(SearchRequest::new([0.0_f32], 0).is_err());
     runtime.shutdown().await.expect("shutdown");
 }
 
@@ -1725,16 +1715,16 @@ async fn zero_tree_key_startup_batches_reads_and_fails_closed_when_dropped() {
 
     // Graphless index works seamlessly with SearchOptions::default() (auto Exact).
     let warm = index
-        .search(SearchRequest::new(Arc::from([1.0_f32, 0.0]), 2).unwrap())
+        .search(SearchRequest::new([1.0_f32, 0.0], 2).unwrap())
         .await
         .expect("default options on graphless index");
     assert_eq!(warm.hits.len(), 2);
 
-    // Warm rerun uses 1 startup batch_get (Manifest + TreeManifest + Root Header)
+    // Warm rerun uses 1 startup batch_get (Manifest + Root Header)
     // + 1 exact rerank batch_get, with 0 point gets and 0 scans.
     backend.reset_operation_counts();
     let rerun = index
-        .search(SearchRequest::new(Arc::from([1.0_f32, 0.0]), 2).unwrap())
+        .search(SearchRequest::new([1.0_f32, 0.0], 2).unwrap())
         .await
         .expect("warm rerun");
     assert_eq!(rerun.hits.len(), 2);
@@ -1750,10 +1740,188 @@ async fn zero_tree_key_startup_batches_reads_and_fails_closed_when_dropped() {
     // batched startup path (Manifest validated first).
     runtime.drop_index("zero-tk-startup").await.expect("drop");
     let err = index
-        .search(SearchRequest::new(Arc::from([1.0_f32, 0.0]), 2).unwrap())
+        .search(SearchRequest::new([1.0_f32, 0.0], 2).unwrap())
         .await
         .expect_err("dropped index must fail");
     assert_eq!(err.kind(), ErrorKind::IndexNotFound);
+
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn leaf_body_preserves_synopsis_none_non_tree_key_fields_across_cold_and_warm_cache() {
+    use ktann::api::SynopsisConfig;
+
+    let backend = shared_backend(TestConfig::default());
+    let runtime = make_runtime(backend.clone());
+    let cfg = IndexConfig::new(2, Metric::L2)
+        .expect("config")
+        .without_local_graph()
+        .with_fields(vec![
+            FieldSchema::new("tenant", DataType::I64).expect("tenant"),
+            FieldSchema::new("note", DataType::String)
+                .expect("note")
+                .nullable()
+                .with_synopsis(SynopsisConfig::None)
+                .expect("none"),
+            FieldSchema::new("flag", DataType::Bool)
+                .expect("flag")
+                .nullable()
+                .with_synopsis(SynopsisConfig::None)
+                .expect("none"),
+            FieldSchema::new("score", DataType::F64)
+                .expect("score")
+                .nullable(),
+        ])
+        .expect("fields")
+        .with_tree_key_fields(vec![FieldId(0)])
+        .expect("tree key");
+    let index = runtime
+        .create_index("synopsis-none-leaf-cols", cfg)
+        .await
+        .expect("create");
+
+    for (id, vec, note, flag, score) in [
+        (
+            b"r1".as_slice(),
+            [1.0_f32, 0.0],
+            Some("alpha"),
+            Some(true),
+            Some(1.5),
+        ),
+        (
+            b"r2".as_slice(),
+            [1.1_f32, 0.0],
+            Some("beta"),
+            Some(false),
+            Some(2.5),
+        ),
+        (b"r3".as_slice(), [1.2_f32, 0.0], None, None, None),
+    ] {
+        index
+            .insert(
+                Record::new(
+                    Bytes::copy_from_slice(id),
+                    Arc::from(vec),
+                    vec![
+                        Value::I64(7),
+                        note.map(|s| Value::string(s).unwrap())
+                            .unwrap_or(Value::Null),
+                        flag.map(Value::Bool).unwrap_or(Value::Null),
+                        score.map(Value::F64).unwrap_or(Value::Null),
+                    ],
+                )
+                .expect("record"),
+            )
+            .await
+            .expect("insert");
+    }
+
+    // Verify persisted LeafEntry omits Tree Key field (field 0) and retains all
+    // 3 non-Tree-Key fields (including the two SynopsisConfig::None columns).
+    let manifest = support::read_manifest(&backend, index.logical_index_id()).await;
+    let raw = backend.begin_read().await.expect("begin read");
+    let mut txn = ReadLogicalTxn::for_index(raw, &manifest);
+    let range = LogicalRange::leaf_entries(&manifest, &tree_key(7), pk(1)).expect("range");
+    let page = txn
+        .scan(
+            &range,
+            None,
+            ScanLimits {
+                item_limit: 16,
+                byte_limit: 1 << 20,
+            },
+        )
+        .await
+        .expect("scan");
+    assert_eq!(page.items().len(), 3);
+    for item in page.items() {
+        let PersistentValue::LeafEntry(entry) = item.value() else {
+            panic!("expected leaf entry");
+        };
+        assert_eq!(
+            entry.fields().len(),
+            3,
+            "persisted LeafEntry omits Tree Key and keeps all non-Tree-Key fields"
+        );
+    }
+
+    // Run both cold (first search populates SoA LeafBody cache) and warm (second
+    // search hits cached LeafBody with 0 leaf scans) on predicates targeting every
+    // SynopsisConfig::None column plus nullable checks.
+    // Tuple: (predicate, expected IDs, expected warm TreeKey-directory scans).
+    let predicates: Vec<(Predicate, &[&[u8]], usize)> = vec![
+        (
+            Predicate::And(vec![
+                Predicate::Compare {
+                    field: FieldId(0),
+                    op: CompareOp::Eq,
+                    value: Value::I64(7),
+                },
+                Predicate::Compare {
+                    field: FieldId(1),
+                    op: CompareOp::Eq,
+                    value: Value::string("alpha").unwrap(),
+                },
+                Predicate::Compare {
+                    field: FieldId(2),
+                    op: CompareOp::Eq,
+                    value: Value::Bool(true),
+                },
+            ]),
+            &[b"r1"],
+            0,
+        ),
+        (Predicate::IsNull(FieldId(1)), &[b"r3"], 1),
+        (
+            Predicate::And(vec![
+                Predicate::Compare {
+                    field: FieldId(2),
+                    op: CompareOp::Eq,
+                    value: Value::Bool(false),
+                },
+                Predicate::Compare {
+                    field: FieldId(3),
+                    op: CompareOp::Gt,
+                    value: Value::F64(2.0),
+                },
+            ]),
+            &[b"r2"],
+            1,
+        ),
+    ];
+
+    for (predicate, expected, expected_warm_scans) in &predicates {
+        // Cold / first pass.
+        let first = index
+            .search(
+                SearchRequest::new([1.0_f32, 0.0], 5)
+                    .unwrap()
+                    .with_predicate(predicate.clone()),
+            )
+            .await
+            .expect("search first");
+        let ids: Vec<&[u8]> = first.hits.iter().map(|h| h.id().as_ref()).collect();
+        assert_eq!(ids, *expected);
+
+        // Warm pass must serve from cached LeafBody with zero leaf scans.
+        backend.reset_operation_counts();
+        let warm = index
+            .search(
+                SearchRequest::new([1.0_f32, 0.0], 5)
+                    .unwrap()
+                    .with_predicate(predicate.clone()),
+            )
+            .await
+            .expect("search warm");
+        let warm_ids: Vec<&[u8]> = warm.hits.iter().map(|h| h.id().as_ref()).collect();
+        assert_eq!(warm_ids, *expected);
+        assert_eq!(
+            backend.operation_counts().scan,
+            *expected_warm_scans,
+            "warm leaf filter must not rescan LeafEntry range"
+        );
+    }
 
     runtime.shutdown().await.expect("shutdown");
 }

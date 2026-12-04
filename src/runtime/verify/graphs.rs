@@ -209,10 +209,7 @@ impl GraphLedger {
                         let working_bytes = cx.limits.remaining_memory() as usize;
                         let result = controlled_compute(
                             context.options.clone(),
-                            context
-                                .cpu_admission
-                                .clone()
-                                .expect("verification admission"),
+                            context.cpu_admission(),
                             move |options| {
                                 let check = || check_control(options);
                                 let centroids = Centroids::from_canonical_slice(

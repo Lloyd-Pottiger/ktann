@@ -237,7 +237,7 @@ async fn operations_record_the_documented_series() {
     // of one that must report exhaustion.
     index
         .search(
-            SearchRequest::new(Arc::from([3.1_f32]), 1)
+            SearchRequest::new([3.1_f32], 1)
                 .expect("request")
                 .with_options(
                     SearchOptions::default()
@@ -249,7 +249,7 @@ async fn operations_record_the_documented_series() {
         .expect("search");
     let tight = index
         .search(
-            SearchRequest::new(Arc::from([3.1_f32]), 1)
+            SearchRequest::new([3.1_f32], 1)
                 .expect("request")
                 .with_options(
                     SearchOptions::default()

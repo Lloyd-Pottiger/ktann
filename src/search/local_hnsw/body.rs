@@ -27,19 +27,16 @@ pub(crate) struct InternalGraphBody {
 }
 
 impl InternalGraphBody {
-    /// Takes the exact topology and projections already validated by preparation.
-    pub(crate) fn prepared(
-        children: Vec<ChildEntry>,
+    /// Takes the exact topology and shared SoA projections already validated by
+    /// preparation without copying centroids.
+    pub(crate) fn prepared_from_body(
+        children: Arc<InternalBody>,
         kernel: MetricKernel,
         graph: Graph,
         identity: [u8; 16],
         descriptor: GraphDescriptor,
         level: u32,
     ) -> Self {
-        let children = Arc::new(InternalBody::from_child_entries(
-            &children,
-            kernel.dimension(),
-        ));
         let centroid_bytes = children.heap_bytes();
         let has_dispersion = has_nonzero_dispersion(kernel, &children);
         Self {
@@ -142,10 +139,6 @@ impl InternalGraphBody {
     }
 
     /// Shared `Arc<InternalBody>` handle for zero-copy cache upgrades and reuse.
-    #[expect(
-        dead_code,
-        reason = "prepared for Wave 2 zero-copy BodyEntries::Internal(Arc<InternalBody>) upgrades"
-    )]
     pub(crate) const fn body_arc(&self) -> &Arc<InternalBody> {
         &self.children
     }

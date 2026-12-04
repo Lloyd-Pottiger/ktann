@@ -8,7 +8,6 @@ use crate::api::{MAX_DIMENSION, Metric};
 
 #[cfg(test)]
 use super::RaBitQ;
-use super::{CodeHeader, DecodedRaBitQ};
 
 // Integer coarse dots remain exact over the public dimension limit for signed
 // codes in [-127, 127].
@@ -98,19 +97,20 @@ pub(super) fn approximate_distance(code: &RaBitQ<'_>, query: &RaBitQQuery) -> f6
         .map(|(&query, code)| i32::from(query) * i32::from(code))
         .sum();
     let dot = f64::from(sum) * query.scale * f64::from(code.header.scale);
-    rough_distance(&code.header, query, dot)
+    rough_distance(code.header.recon_norm_sq(), query, dot)
 }
 
-/// Computes one rough score for a validated code matching `query.dimension()`.
+/// Computes one rough score for a validated contiguous `i8` code matching
+/// `query.dimension()`.
 ///
 /// For any validated finite `f32` query and decoded `CodeHeader`, every
 /// intermediate product stays below `3.1e85 << f64::MAX`, so the result is
 /// guaranteed finite.
-pub(super) fn score_rough(code: &DecodedRaBitQ<&[i8]>, query: &RaBitQQuery) -> f64 {
-    debug_assert_eq!(code.codes.len(), query.components.len());
-    let sum = dot_i16_i8(&query.components, code.codes);
-    let dot = f64::from(sum) * query.scale * f64::from(code.header.scale);
-    rough_distance(&code.header, query, dot)
+pub(crate) fn score_rough(scale: f32, recon_norm_sq: f64, code: &[i8], query: &RaBitQQuery) -> f64 {
+    debug_assert_eq!(code.len(), query.components.len());
+    let sum = dot_i16_i8(&query.components, code);
+    let dot = f64::from(sum) * query.scale * f64::from(scale);
+    rough_distance(recon_norm_sq, query, dot)
 }
 
 /// Scores four contiguous leaf codes together, loading each query chunk once.
@@ -118,41 +118,30 @@ pub(super) fn score_rough(code: &DecodedRaBitQ<&[i8]>, query: &RaBitQQuery) -> f
 /// Callers must verify that every code slice matches `query.dimension()` before
 /// invoking this hot-path kernel.
 pub(crate) fn score_rough_batch4(
-    codes: [DecodedRaBitQ<&[i8]>; 4],
+    scales: [f32; 4],
+    recon_norm_sq: [f64; 4],
+    codes: [&[i8]; 4],
     query: &RaBitQQuery,
 ) -> [f64; 4] {
     debug_assert!(
         codes
             .iter()
-            .all(|code| code.codes.len() == query.components.len())
+            .all(|code| code.len() == query.components.len())
     );
-    let sums = dot_i16_i8_4(
-        &query.components,
-        [
-            codes[0].codes,
-            codes[1].codes,
-            codes[2].codes,
-            codes[3].codes,
-        ],
-    );
+    let sums = dot_i16_i8_4(&query.components, codes);
     let query_scale = query.scale;
     let dots = [
-        f64::from(sums[0]) * query_scale * f64::from(codes[0].header.scale),
-        f64::from(sums[1]) * query_scale * f64::from(codes[1].header.scale),
-        f64::from(sums[2]) * query_scale * f64::from(codes[2].header.scale),
-        f64::from(sums[3]) * query_scale * f64::from(codes[3].header.scale),
+        f64::from(sums[0]) * query_scale * f64::from(scales[0]),
+        f64::from(sums[1]) * query_scale * f64::from(scales[1]),
+        f64::from(sums[2]) * query_scale * f64::from(scales[2]),
+        f64::from(sums[3]) * query_scale * f64::from(scales[3]),
     ];
     match query.metric {
         Metric::InnerProduct => [-dots[0], -dots[1], -dots[2], -dots[3]],
         Metric::Cosine => [1.0 - dots[0], 1.0 - dots[1], 1.0 - dots[2], 1.0 - dots[3]],
         Metric::L2 => {
             let norm_sq = query.norm_squared;
-            std::array::from_fn(|lane| {
-                let scale = f64::from(codes[lane].header.scale);
-                (norm_sq + scale * scale * f64::from(codes[lane].header.code_norm_squared)
-                    - 2.0 * dots[lane])
-                    .max(0.0)
-            })
+            std::array::from_fn(|lane| (norm_sq + recon_norm_sq[lane] - 2.0 * dots[lane]).max(0.0))
         }
     }
 }
@@ -256,14 +245,11 @@ fn dot_i16_i8_4(query: &[i16], codes: [&[i8]; 4]) -> [i32; 4] {
 }
 
 /// Metric-specific rough score shared by single-code scoring and tests.
-fn rough_distance(header: &CodeHeader, query: &RaBitQQuery, dot: f64) -> f64 {
+#[inline]
+fn rough_distance(recon_norm_sq: f64, query: &RaBitQQuery, dot: f64) -> f64 {
     match query.metric {
         Metric::InnerProduct => -dot,
         Metric::Cosine => 1.0 - dot,
-        Metric::L2 => {
-            let scale = f64::from(header.scale);
-            (query.norm_squared + scale * scale * f64::from(header.code_norm_squared) - 2.0 * dot)
-                .max(0.0)
-        }
+        Metric::L2 => (query.norm_squared + recon_norm_sq - 2.0 * dot).max(0.0),
     }
 }

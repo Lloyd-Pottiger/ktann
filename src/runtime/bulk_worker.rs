@@ -371,7 +371,9 @@ pub(crate) async fn manifest<T: WriteTxn>(
         .get_for_update(LogicalKey::Manifest(expected.logical_index_id()))
         .await?
     {
-        Some(PersistentValue::IndexManifest(m)) if m.has_same_immutable_identity(expected) => Ok(m),
+        Some(PersistentValue::IndexManifest(m)) if m.has_same_immutable_identity(expected) => {
+            Ok(*m)
+        }
         None => Err(Error::new(ErrorKind::IndexNotFound)),
         _ => Err(corrupt()),
     }
@@ -462,7 +464,7 @@ async fn read_build_snapshot<B: Backend>(
                     Some(PersistentValue::IndexManifest(m))
                         if m.has_same_immutable_identity(expected) =>
                     {
-                        Ok(Some((m, state)))
+                        Ok(Some((*m, state)))
                     }
                     _ => Err(corrupt()),
                 }
@@ -589,7 +591,7 @@ async fn peer_completed_loading<B: Backend>(
             Some(PersistentValue::BuildState(s))
                 if matches!(s.phase, BuildPhase::Loaded | BuildPhase::Validating) =>
             {
-                Ok(Some(Some(s)))
+                Ok(Some(Some(*s)))
             }
             _ => Ok(None),
         },
@@ -797,7 +799,7 @@ async fn claim<B: Backend>(
                 IndexLifecycle::Active => return Err(Error::invalid_argument()),
             }
             let existing_state = match txn.get_for_update(LogicalKey::BuildState(id)).await? {
-                Some(PersistentValue::BuildState(s)) if s.descriptor == *descriptor => s,
+                Some(PersistentValue::BuildState(s)) if s.descriptor == *descriptor => *s,
                 _ => return Err(corrupt()),
             };
             if let Some(kind) = existing_state.failure {
@@ -880,7 +882,7 @@ async fn claim<B: Backend>(
                     };
                     txn.put(
                         LogicalKey::BuildState(id),
-                        PersistentValue::BuildState(state),
+                        PersistentValue::BuildState(Box::new(state)),
                     )
                     .await?;
                     mutated = true;
@@ -935,8 +937,11 @@ pub(crate) async fn mark_loading_phase<B: Backend>(
             let mut s = check_txn_fence(&mut txn, index, StageFence::Write(fence)).await?;
             if s.phase == BuildPhase::Preparing {
                 s.phase = BuildPhase::Loading;
-                txn.put(LogicalKey::BuildState(id), PersistentValue::BuildState(s))
-                    .await?;
+                txn.put(
+                    LogicalKey::BuildState(id),
+                    PersistentValue::BuildState(Box::new(s)),
+                )
+                .await?;
                 return Ok::<_, Error>((Some(txn), ()));
             }
             txn.rollback().await;
@@ -1406,7 +1411,7 @@ pub(crate) async fn seal_loaded<B: Backend>(
             };
             txn.put(
                 LogicalKey::BuildState(id),
-                PersistentValue::BuildState(next),
+                PersistentValue::BuildState(Box::new(next)),
             )
             .await?;
             Ok((Some(txn), ()))
@@ -1536,7 +1541,7 @@ fn check_non_building_manifest(
             if m.lifecycle() == IndexLifecycle::Building {
                 return Err(Error::invalid_argument());
             }
-            Ok((m.lifecycle() == IndexLifecycle::Active).then(|| m.clone()))
+            Ok((m.lifecycle() == IndexLifecycle::Active).then(|| m.as_ref().clone()))
         }
         _ => Err(corrupt()),
     }

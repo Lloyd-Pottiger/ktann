@@ -80,6 +80,68 @@ pub(super) fn quantize(vector: &[f32]) -> Result<Bytes> {
     Ok(Bytes::from(encoded))
 }
 
+/// Validates a persistent contiguous `i8` RaBitQ payload and appends its
+/// signed `i8` codes directly into `codes_out` in a single fused pass.
+///
+/// On corruption `codes_out` is truncated back to its original length so no
+/// partial or unvalidated codes remain.
+pub(super) fn decode_into(
+    encoded: &[u8],
+    dimension: usize,
+    codes_out: &mut Vec<i8>,
+) -> Result<CodeHeader> {
+    let expected_len = encoded_len(dimension).map_err(|_| corrupt())?;
+    if encoded.len() != expected_len {
+        return Err(corrupt());
+    }
+
+    let header = CodeHeader {
+        scale: f32::from_bits(read_u32_le(encoded, 0)),
+        code_norm_squared: read_u32_le(encoded, 4),
+    };
+    if !canonical_nonnegative(header.scale) {
+        return Err(corrupt());
+    }
+    if header.code_norm_squared == 0 && header.scale.to_bits() != 0 {
+        return Err(corrupt());
+    }
+
+    let raw_codes = &encoded[HEADER_BYTES..];
+    let start = codes_out.len();
+    codes_out.resize(start + dimension, 0);
+    let dst = &mut codes_out[start..start + dimension];
+
+    let mut forbidden = false;
+    let mut norm_acc = [0_i32; 8];
+    let (src_chunks, src_tail) = raw_codes.as_chunks::<8>();
+    let (dst_chunks, dst_tail) = dst.as_chunks_mut::<8>();
+    for (src_blk, dst_blk) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+        for k in 0..8 {
+            let byte = src_blk[k];
+            forbidden |= byte == FORBIDDEN_CODE_BYTE;
+            let signed = byte as i8;
+            dst_blk[k] = signed;
+            let widened = i32::from(signed);
+            norm_acc[k] += widened * widened;
+        }
+    }
+    let mut actual_norm = ((norm_acc[0] + norm_acc[1]) + (norm_acc[2] + norm_acc[3]))
+        + ((norm_acc[4] + norm_acc[5]) + (norm_acc[6] + norm_acc[7]));
+    for (&byte, dst_slot) in src_tail.iter().zip(dst_tail.iter_mut()) {
+        forbidden |= byte == FORBIDDEN_CODE_BYTE;
+        let signed = byte as i8;
+        *dst_slot = signed;
+        let widened = i32::from(signed);
+        actual_norm += widened * widened;
+    }
+
+    if forbidden || actual_norm as u32 != header.code_norm_squared {
+        codes_out.truncate(start);
+        return Err(corrupt());
+    }
+    Ok(header)
+}
+
 /// Validates the complete contiguous `i8` RaBitQ encoding using flat
 /// SIMD-friendly scans before exposing the decoded header and borrowed codes.
 pub(super) fn decode(encoded: &[u8], dimension: usize) -> Result<RaBitQ<'_>> {

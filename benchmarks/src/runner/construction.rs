@@ -230,7 +230,7 @@ async fn rediscover_topology_work<B: Backend>(
         4
     };
     for query in dataset.queries.iter().take(query_limit) {
-        let request = SearchRequest::new(Arc::clone(query), spec.k)
+        let request = SearchRequest::new(query.as_ref(), spec.k)
             .map(|request| request.with_options(spec.search_options))
             .map_err(|error| error_at("construct topology-settling search", error))?;
         index

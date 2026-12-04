@@ -11,13 +11,12 @@ mod score;
 mod tests;
 
 use std::fmt;
-use std::ops::Range;
 
 use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, MAX_DIMENSION, Result};
 
-pub(crate) use score::{RaBitQQuery, score_rough_batch4};
+pub(crate) use score::{RaBitQQuery, score_rough, score_rough_batch4};
 
 // ValidatedRaBitQ packs the proven vector dimension in a compact u16.
 const _: () = assert!(MAX_DIMENSION <= u16::MAX as usize);
@@ -71,70 +70,42 @@ pub(crate) struct RaBitQ<'a> {
 }
 
 /// Numeric metadata shared by persistent storage and the decoded cache form.
-#[derive(Clone, Copy)]
-struct CodeHeader {
-    scale: f32,
-    code_norm_squared: u32,
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CodeHeader {
+    pub(crate) scale: f32,
+    pub(crate) code_norm_squared: u32,
 }
 
-/// A validated code stored in an immutable cached leaf body's shared `i8` slab.
-pub(crate) struct DecodedRaBitQ<C> {
-    header: CodeHeader,
-    codes: C,
-}
-
-impl DecodedRaBitQ<Range<usize>> {
-    /// Validates a persistent RaBitQ payload and appends its signed `i8`
-    /// components directly into `codes_out`.
-    pub(crate) fn decode_and_append(
-        encoded: &[u8],
-        dimension: usize,
-        codes_out: &mut Vec<i8>,
-    ) -> Result<Self> {
-        let decoded = codec::decode(encoded, dimension)?;
-        let start = codes_out.len();
-        codes_out.extend(decoded.codes.iter().map(|&byte| byte as i8));
-        Ok(Self {
-            header: decoded.header,
-            codes: start..codes_out.len(),
-        })
-    }
-
-    /// Appends a payload already validated for `dimension` into `codes_out`.
-    #[cfg(test)]
-    pub(crate) fn append_validated_leaf_bytes(
-        encoded: &[u8],
-        dimension: usize,
-        codes_out: &mut Vec<i8>,
-    ) -> Self {
-        let decoded = RaBitQ::from_validated_leaf_bytes(encoded, dimension);
-        let start = codes_out.len();
-        codes_out.extend(decoded.codes.iter().map(|&byte| byte as i8));
-        Self {
-            header: decoded.header,
-            codes: start..codes_out.len(),
-        }
-    }
-
-    /// Borrows this entry's components from the owning immutable leaf body.
-    pub(crate) fn view<'a>(&self, codes: &'a [i8]) -> DecodedRaBitQ<&'a [i8]> {
-        DecodedRaBitQ {
-            header: self.header,
-            codes: &codes[self.codes.clone()],
-        }
+impl CodeHeader {
+    /// Precomputed `f64` reconstructed squared norm (`scale^2 * code_norm_squared`)
+    /// used by L2 rough scoring to avoid recomputing it per query.
+    #[inline]
+    pub(crate) fn recon_norm_sq(self) -> f64 {
+        let scale = f64::from(self.scale);
+        scale * scale * f64::from(self.code_norm_squared)
     }
 }
 
-impl DecodedRaBitQ<&[i8]> {
-    /// Returns the number of signed `i8` code components in this view.
-    pub(crate) const fn len(&self) -> usize {
-        self.codes.len()
-    }
+/// Validates a persistent RaBitQ payload and appends its signed `i8` codes
+/// directly into `codes_out` in a single fused pass.
+pub(crate) fn decode_into(
+    encoded: &[u8],
+    dimension: usize,
+    codes_out: &mut Vec<i8>,
+) -> Result<CodeHeader> {
+    codec::decode_into(encoded, dimension, codes_out)
+}
 
-    /// Computes the approximate rough distance for one validated code.
-    pub(crate) fn score_rough(&self, query: &RaBitQQuery) -> f64 {
-        score::score_rough(self, query)
-    }
+/// Appends a payload already validated for `dimension` into `codes_out`.
+#[cfg(test)]
+pub(crate) fn append_validated_leaf_bytes(
+    encoded: &[u8],
+    dimension: usize,
+    codes_out: &mut Vec<i8>,
+) -> CodeHeader {
+    let decoded = RaBitQ::from_validated_leaf_bytes(encoded, dimension);
+    codes_out.extend(decoded.codes.iter().map(|&byte| byte as i8));
+    decoded.header
 }
 
 impl<'a> RaBitQ<'a> {

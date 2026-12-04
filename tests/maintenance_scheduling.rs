@@ -181,7 +181,7 @@ async fn inserts_drive_splits_to_completion() {
 
     // A search over the converged index returns the exact nearest neighbor.
     let outcome = index
-        .search(SearchRequest::new(Arc::from([5.1_f32]), 3).expect("request"))
+        .search(SearchRequest::new([5.1_f32], 3).expect("request"))
         .await
         .expect("search");
     let first = outcome.hits.first().expect("a hit");
@@ -426,7 +426,7 @@ async fn lost_oversized_ready_offer_is_rediscovered_after_reopen() {
 
 /// Offers one rediscovery pass through a search.
 async fn drive_one_step(index: &Index<MemoryBackend>) {
-    let request = SearchRequest::new(Arc::from([0.0_f32]), 1).expect("valid request");
+    let request = SearchRequest::new([0.0_f32], 1).expect("valid request");
     let _ = index.search(request).await;
 }
 

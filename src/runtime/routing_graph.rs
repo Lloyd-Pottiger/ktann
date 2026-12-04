@@ -1,11 +1,9 @@
 //! Foreground-owned graph loading and flat-CSR HNSW query execution for traversal.
 
-use std::any::Any;
-use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::{OperationContext, check_control, compute::controlled_compute};
+use super::{KeepAliveProvider, OperationContext, check_control, compute::controlled_compute};
 use crate::api::{OperationOptions, Result};
 use crate::search::cache::PartitionCache;
 use crate::search::cache::graph::{
@@ -48,20 +46,20 @@ pub(crate) fn should_run_hnsw_inline(
 /// Concrete execution context for traversal control, working-memory admission,
 /// and off-executor local-graph HNSW work.
 ///
-/// Production search constructs this from [`OperationContext`], retaining the
-/// foreground admission handle through actual blocking-task exit. Unit tests
-/// use [`SearchExecution::inline_for_tests`] to execute the exact same routing
-/// logic inline without spawning a runtime.
-pub(crate) struct SearchExecution {
+/// Production search constructs this from [`OperationContext`], lazily promoting
+/// the foreground admission handle only when blocking compute is actually
+/// scheduled. Unit tests use [`SearchExecution::inline_for_tests`] to execute
+/// the exact same routing logic inline without spawning a runtime.
+pub(crate) struct SearchExecution<'a> {
     options: OperationOptions,
-    keep_alive: Option<Arc<dyn Any + Send + Sync>>,
+    keep_alive: Option<&'a (dyn KeepAliveProvider + Sync)>,
     working_bytes: usize,
     offload: bool,
     #[cfg(test)]
     graph_visits: AtomicUsize,
 }
 
-impl SearchExecution {
+impl SearchExecution<'static> {
     /// Constructs an inline test execution context with no blocking-pool hop.
     #[cfg(test)]
     pub(crate) fn inline_for_tests(working_bytes: usize) -> Self {
@@ -73,7 +71,9 @@ impl SearchExecution {
             graph_visits: AtomicUsize::new(0),
         }
     }
+}
 
+impl SearchExecution<'_> {
     /// Returns how many local-graph internal routing visits completed through
     /// this execution context.
     #[cfg(test)]
@@ -136,7 +136,7 @@ impl SearchExecution {
                 } else {
                     controlled_compute(
                         self.options.clone(),
-                        self.keep_alive.clone(),
+                        self.keep_alive.and_then(KeepAliveProvider::keep_alive),
                         move |options| {
                             execute_graph_routing(
                                 graph,
@@ -170,7 +170,7 @@ impl SearchExecution {
                 } else {
                     controlled_compute(
                         self.options.clone(),
-                        self.keep_alive.clone(),
+                        self.keep_alive.and_then(KeepAliveProvider::keep_alive),
                         move |options| {
                             let check = || check_control(options);
                             let (key, body, graph) = load.restore_uninstalled(&check)?;
@@ -199,15 +199,12 @@ impl SearchExecution {
 }
 
 impl<B: Backend> OperationContext<B> {
-    /// Builds a concrete traversal execution context sharing this operation's
-    /// control options, foreground admission keep-alive, and working-byte limit.
-    pub(crate) fn search_execution(&self) -> SearchExecution {
+    /// Builds a concrete traversal execution context borrowing this operation's
+    /// lazy admission keep-alive provider without allocating an `Arc`.
+    pub(crate) fn search_execution(&self) -> SearchExecution<'_> {
         SearchExecution {
             options: self.options.clone(),
-            keep_alive: self
-                .cpu_admission
-                .clone()
-                .map(|admission| admission as Arc<dyn Any + Send + Sync>),
+            keep_alive: Some(self),
             working_bytes: self.routing_working_bytes,
             offload: true,
             #[cfg(test)]

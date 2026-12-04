@@ -77,7 +77,7 @@ fn fixture() -> (IndexManifest, TreeKey, Vec<(LogicalKey, PersistentValue)>) {
     let index = manifest.logical_index_id();
     let mut rows = vec![(
         LogicalKey::Manifest(index),
-        PersistentValue::IndexManifest(manifest.clone()),
+        PersistentValue::IndexManifest(Box::new(manifest.clone())),
     )];
     for (key, level, count) in [(1, 3, 2), (2, 2, 1), (3, 2, 1)] {
         rows.push((

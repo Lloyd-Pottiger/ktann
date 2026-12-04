@@ -389,12 +389,13 @@ pub(crate) async fn read_graph<T: LogicalReader>(
                 }));
             }
             // Exact routing can populate SoA projections before the first
-            // graph query. Upgrade that complete body without another ChildEntry scan.
+            // graph query. Upgrade that complete body by sharing its Arc<InternalBody>
+            // with zero centroid copy and without another ChildEntry scan.
             BodyEntries::Internal(internal) => {
                 if internal.len() != n || internal.dimension() != d {
                     return Err(corrupt());
                 }
-                Some((Arc::new(internal.clone()), body.bytes))
+                Some((Arc::clone(internal), body.bytes))
             }
             BodyEntries::Leaf { .. } => return Err(corrupt()),
         },
@@ -464,7 +465,7 @@ pub(crate) async fn read_graph<T: LogicalReader>(
             let initial_items = n.min(BODY_SCAN_LIMITS.item_limit);
             let mut child_keys = Vec::with_capacity(initial_items);
             let mut child_centroids = Vec::with_capacity(initial_items.saturating_mul(d));
-            let mut child_dispersions = Vec::with_capacity(initial_items);
+            let mut child_dispersions = Vec::new();
             let mut child_cursor = None;
             let mut child_done = false;
             let mut chunk_cursor = None;
@@ -592,8 +593,9 @@ fn append_raw_children(
             raw_value,
             &mut centroids[start..start + dimension],
         )?;
+        let index = keys.len();
         keys.push(child);
-        dispersions.push(dispersion);
+        push_lazy_dispersion(dispersions, index, dispersion);
     }
     Ok(())
 }
@@ -639,8 +641,7 @@ pub(crate) fn install_prepared(
     header: PartitionHeader,
     graph: InternalGraphBody,
 ) {
-    let bytes = CachedBody::internal_bytes(header.entry_count(), manifest.config().dimension())
-        .saturating_add(graph.additional_bytes() as u64);
+    let bytes = (size_of::<CachedBody>() as u64).saturating_add(graph.retained_bytes() as u64);
     let key = CacheKey::new(
         manifest.logical_index_id(),
         tree,

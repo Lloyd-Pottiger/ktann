@@ -49,11 +49,12 @@ fn record(rid: &[u8], field: i64) -> VectorRecord {
 }
 
 /// A legal dimension-1 Leaf Entry; the all-zero code is the canonical
-/// encoding of the zero vector (`8 + 1 = 9` bytes).
+/// encoding of the zero vector (`8 + 1 = 9` bytes). Leaf Entries omit
+/// Tree Key fields (`k`) and store only non-Tree-Key fields (`a`).
 fn entry(rid: &[u8], field: i64) -> LeafEntry {
     LeafEntry::new(
         Bytes::copy_from_slice(rid),
-        vec![Value::I64(1), Value::I64(field)],
+        vec![Value::I64(field)],
         Bytes::from_static(&[0; 9]),
     )
 }

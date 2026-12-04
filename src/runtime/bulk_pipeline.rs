@@ -2641,38 +2641,40 @@ async fn try_claim_unit<B: Backend>(
                 let now = now_ms()?;
                 match txn.get_for_update(ukey.clone()).await? {
                     None => {}
-                    Some(PersistentValue::BuildUnit(u)) if u.epoch() != epoch => {
-                        return Err(Error::new(ErrorKind::BulkBuildSuperseded));
-                    }
-                    Some(PersistentValue::BuildUnit(u @ BuildUnit::Complete { .. })) => {
-                        let done = UnitOutput::from_completed(&u).ok_or_else(corrupt)?;
-                        txn.rollback().await;
-                        return Ok((None, ClaimUnitResult::AlreadyComplete(Box::new(done))));
-                    }
-                    Some(PersistentValue::BuildUnit(BuildUnit::Leased {
-                        owner: cur_owner,
-                        expires_ms,
-                        ..
-                    })) => {
-                        if cur_owner == owner {
-                            txn.rollback().await;
-                            return Ok((None, ClaimUnitResult::Claimed(expires_ms)));
+                    Some(PersistentValue::BuildUnit(u)) => match u.as_ref() {
+                        u if u.epoch() != epoch => {
+                            return Err(Error::new(ErrorKind::BulkBuildSuperseded));
                         }
-                        if expires_ms > now {
+                        u @ BuildUnit::Complete { .. } => {
+                            let done = UnitOutput::from_completed(u).ok_or_else(corrupt)?;
                             txn.rollback().await;
-                            return Ok((None, ClaimUnitResult::LeasedByPeer));
+                            return Ok((None, ClaimUnitResult::AlreadyComplete(Box::new(done))));
                         }
-                    }
+                        BuildUnit::Leased {
+                            owner: cur_owner,
+                            expires_ms,
+                            ..
+                        } => {
+                            if *cur_owner == owner {
+                                txn.rollback().await;
+                                return Ok((None, ClaimUnitResult::Claimed(*expires_ms)));
+                            }
+                            if *expires_ms > now {
+                                txn.rollback().await;
+                                return Ok((None, ClaimUnitResult::LeasedByPeer));
+                            }
+                        }
+                    },
                     _ => return Err(corrupt()),
                 }
                 let exp = expiry(env.unit_lease)?;
                 txn.put(
                     ukey,
-                    PersistentValue::BuildUnit(BuildUnit::Leased {
+                    PersistentValue::BuildUnit(Box::new(BuildUnit::Leased {
                         epoch,
                         owner,
                         expires_ms: exp,
-                    }),
+                    })),
                 )
                 .await?;
                 Ok((Some(txn), ClaimUnitResult::Claimed(exp)))
@@ -2731,24 +2733,27 @@ async fn renew_unit<B: Backend>(
     let outcome = async {
         let mut txn = env.begin_fenced_txn(false, Some(ukey.clone())).await?;
         match txn.get_for_update(ukey.clone()).await? {
-            Some(PersistentValue::BuildUnit(BuildUnit::Leased {
-                epoch: u_epoch,
-                owner,
-                expires_ms,
-            })) if u_epoch == epoch && owner == lease.owner => {
-                let next_exp = expires_ms.max(expiry(env.unit_lease)?);
-                txn.put(
-                    ukey,
-                    PersistentValue::BuildUnit(BuildUnit::Leased {
-                        epoch,
-                        owner,
-                        expires_ms: next_exp,
-                    }),
-                )
-                .await?;
-                txn.commit().await?;
-                Ok(next_exp)
-            }
+            Some(PersistentValue::BuildUnit(u)) => match *u {
+                BuildUnit::Leased {
+                    epoch: u_epoch,
+                    owner,
+                    expires_ms,
+                } if u_epoch == epoch && owner == lease.owner => {
+                    let next_exp = expires_ms.max(expiry(env.unit_lease)?);
+                    txn.put(
+                        ukey,
+                        PersistentValue::BuildUnit(Box::new(BuildUnit::Leased {
+                            epoch,
+                            owner,
+                            expires_ms: next_exp,
+                        })),
+                    )
+                    .await?;
+                    txn.commit().await?;
+                    Ok(next_exp)
+                }
+                _ => Err(Error::new(ErrorKind::BulkBuildSuperseded)),
+            },
             _ => Err(Error::new(ErrorKind::BulkBuildSuperseded)),
         }
     }
@@ -2784,31 +2789,38 @@ async fn complete_unit<B: Backend>(
         let prepared = async {
             let mut txn = env.begin_fenced_txn(false, Some(ukey.clone())).await?;
             let expires_ms = match txn.get_for_update(ukey.clone()).await? {
-                Some(PersistentValue::BuildUnit(
-                    existing @ BuildUnit::Complete {
+                Some(PersistentValue::BuildUnit(existing)) => match existing.as_ref() {
+                    BuildUnit::Complete {
                         epoch: u_epoch,
                         owner,
                         ..
-                    },
-                )) if u_epoch == epoch => {
-                    let done = UnitOutput::from_completed(&existing).ok_or_else(corrupt)?;
-                    txn.rollback().await;
-                    return Ok((None, (done, owner == lease.owner)));
-                }
-                Some(PersistentValue::BuildUnit(BuildUnit::Leased {
-                    epoch: u_epoch,
-                    owner,
-                    expires_ms,
-                })) if u_epoch == epoch && (!require_owner || owner == lease.owner) => expires_ms,
+                    } if *u_epoch == epoch => {
+                        let done = UnitOutput::from_completed(&existing).ok_or_else(corrupt)?;
+                        txn.rollback().await;
+                        return Ok((None, (done, *owner == lease.owner)));
+                    }
+                    BuildUnit::Leased {
+                        epoch: u_epoch,
+                        owner,
+                        expires_ms,
+                    } if *u_epoch == epoch && (!require_owner || *owner == lease.owner) => {
+                        *expires_ms
+                    }
+                    _ => return Err(Error::new(ErrorKind::BulkBuildSuperseded)),
+                },
                 None if !require_owner => 0,
-                Some(PersistentValue::BuildUnit(_)) | None => {
+                None => {
                     return Err(Error::new(ErrorKind::BulkBuildSuperseded));
                 }
                 _ => return Err(corrupt()),
             };
             txn.put(
                 ukey.clone(),
-                PersistentValue::BuildUnit(out.into_completed(epoch, lease.owner, expires_ms)),
+                PersistentValue::BuildUnit(Box::new(out.into_completed(
+                    epoch,
+                    lease.owner,
+                    expires_ms,
+                ))),
             )
             .await?;
             Ok((Some(txn), (out, true)))

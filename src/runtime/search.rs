@@ -12,9 +12,9 @@
 //! Key planning are pure functions of the handle's immutable Manifest and run
 //! in a single pass before foreground admission in [`PreparedSearch`]. An
 //! unsatisfiable filter or empty Tree Key plan returns an empty outcome with
-//! zero storage reads. For zero-Tree-Key indexes, Manifest validation, empty
-//! Tree Manifest lookup, and root Header prefetch coalesce into one `batch_get`
-//! while still validating the Manifest first.
+//! zero storage reads. For zero-Tree-Key indexes, Manifest validation and root
+//! Header prefetch coalesce into one two-key `batch_get` while still validating
+//! the Manifest first.
 //!
 //! The response reports the actual budget usage and every exhausted dimension.
 //! Success deliberately makes no exact-global-top-k, completeness,
@@ -45,7 +45,7 @@ use crate::storage::keys::{self, LogicalKey, TreeKey};
 use crate::storage::values::{IndexManifest, PartitionHeader, PersistentValue, ValueCodec};
 
 use super::OperationContext;
-use super::reads::{open_validated_read, opened_manifest};
+use super::reads::{open_validated_read, validate_raw_active_manifest};
 
 /// The page bounds for Tree Manifest directory enumeration.
 ///
@@ -87,7 +87,7 @@ impl SearchObserver for NoopObserver {}
 /// Every captured input is immutable, so the prepared artifacts stay valid for
 /// the snapshot that later revalidates the same Manifest identity.
 pub(crate) struct PreparedSearch {
-    vector: Arc<[f32]>,
+    vector: Vec<f32>,
     k: usize,
     options: SearchOptions,
     budgets: SearchBudgets,
@@ -97,7 +97,7 @@ pub(crate) struct PreparedSearch {
     exact_query_norm: f64,
     routing: Arc<[f32]>,
     filter: CompiledFilter,
-    plan: TreeKeyPlan,
+    plan: Option<TreeKeyPlan>,
 }
 
 impl PreparedSearch {
@@ -119,7 +119,11 @@ impl PreparedSearch {
         };
         let leaf_beam = options.resolved_leaf_beam_size();
         let (routing, exact_query_norm) = kernel.preprocess_validated_query(&vector)?;
-        let plan = plan_tree_keys(manifest, &filter)?;
+        let plan = if config.tree_key_fields().is_empty() {
+            None
+        } else {
+            Some(plan_tree_keys(manifest, &filter)?)
+        };
         Ok(Self {
             vector,
             k,
@@ -167,7 +171,9 @@ pub(crate) async fn search_with_observer<B: Backend, O: SearchObserver>(
     observer: &mut O,
 ) -> Result<(SearchOutcome, Vec<(TreeKey, PartitionKey)>)> {
     context.checkpoint()?;
-    if matches!(prepared.filter, CompiledFilter::Unsatisfiable) || prepared.plan.is_empty() {
+    if matches!(prepared.filter, CompiledFilter::Unsatisfiable)
+        || prepared.plan.as_ref().is_some_and(TreeKeyPlan::is_empty)
+    {
         let outcome = SearchOutcome::default();
         metrics::search_budget(&outcome.usage, &outcome.exhausted);
         return Ok((outcome, Vec::new()));
@@ -175,10 +181,11 @@ pub(crate) async fn search_with_observer<B: Backend, O: SearchObserver>(
 
     let backend = context.backend();
     let approximate_started = Instant::now();
-    let (mut txn, enumeration, prefetched_root_header) =
-        if handle_manifest.config().tree_key_fields().is_empty() {
+    let (mut txn, enumeration, prefetched_root_header) = match &prepared.plan {
+        None => {
             open_zero_tree_key_search(backend.as_ref(), handle_manifest, prepared.filter).await?
-        } else {
+        }
+        Some(plan) => {
             let mut txn = open_validated_read(backend.as_ref(), handle_manifest).await?;
             context.checkpoint()?;
             // Bounded Tree Key enumeration finishes before traversal so budget
@@ -186,7 +193,7 @@ pub(crate) async fn search_with_observer<B: Backend, O: SearchObserver>(
             let enumeration = enumerate_tree_keys(
                 &mut txn,
                 handle_manifest,
-                &prepared.plan,
+                plan,
                 prepared.filter,
                 prepared.budgets.scanned_tree_keys(),
                 DIRECTORY_SCAN_LIMITS,
@@ -194,7 +201,8 @@ pub(crate) async fn search_with_observer<B: Backend, O: SearchObserver>(
             )
             .await?;
             (txn, enumeration, None)
-        };
+        }
+    };
     context.checkpoint()?;
 
     // Resolve Auto routing after per-tree specialization so pure Tree Key
@@ -285,13 +293,12 @@ pub(crate) async fn search_with_observer<B: Backend, O: SearchObserver>(
     Ok((outcome, maintenance))
 }
 
-/// Opens one read transaction for a zero-Tree-Key index, batching the Manifest,
-/// empty Tree Manifest, and speculative root Header (`PartitionKey(1)`) in one
-/// `batch_get`.
+/// Opens one read transaction for a zero-Tree-Key index, batching the Manifest
+/// and speculative root Header (`PartitionKey(1)`) in one two-key `batch_get`.
 ///
-/// The Manifest is always decoded and validated first so a dropped, dropping,
-/// building, or mismatched index fails closed with the exact same error as
-/// [`open_validated_read`].
+/// The Manifest is validated first via zero-allocation `memcmp` (falling back
+/// to full decode on mismatch) so a dropped, dropping, building, or mismatched
+/// index fails closed with the exact same error as [`open_validated_read`].
 async fn open_zero_tree_key_search<'b, 'm, B: Backend>(
     backend: &'b B,
     handle_manifest: &'m IndexManifest,
@@ -307,43 +314,27 @@ async fn open_zero_tree_key_search<'b, 'm, B: Backend>(
     let root = PartitionKey::ROOT;
     let keys = vec![
         keys::manifest_key(index).into(),
-        keys::tree_manifest_key(index, &tree_key).into(),
         keys::header_key(index, &tree_key, root).into(),
     ];
     let values = raw.batch_get(keys).await?;
-    if values.len() != 3 {
+    if values.len() != 2 {
         return Err(Error::new(ErrorKind::Backend));
     }
     let mut values = values.into_iter();
     let manifest_raw = values.next().flatten();
-    let tree_raw = values.next().flatten();
     let header_raw = values.next().flatten();
 
     // Validate the persisted Manifest before decoding any data keys so
     // lifecycle errors (IndexNotFound / IndexDropping / IndexBuilding) and
     // identity mismatches take strict precedence over missing or corrupt data.
-    let manifest_value = manifest_raw
-        .map(|bytes| ValueCodec::bootstrap().decode(&LogicalKey::Manifest(index), bytes))
-        .transpose()?;
-    opened_manifest(manifest_value, handle_manifest)?;
+    validate_raw_active_manifest(manifest_raw, handle_manifest)?;
 
     let txn = ReadLogicalTxn::for_index(raw, handle_manifest);
-    let Some(tree_bytes) = tree_raw else {
+    let Some(header_bytes) = header_raw else {
         return Ok((txn, TreeKeyEnumeration::empty(), None));
     };
 
     let codec = ValueCodec::for_index(handle_manifest);
-    match codec.decode(
-        &LogicalKey::TreeManifest {
-            index,
-            tree_key: tree_key.clone(),
-        },
-        tree_bytes,
-    )? {
-        PersistentValue::TreeManifest(_) => {}
-        _ => return Err(Error::new(ErrorKind::Corruption)),
-    }
-    let header_bytes = header_raw.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
     let prefetched_root = match codec.decode(
         &LogicalKey::Header {
             index,

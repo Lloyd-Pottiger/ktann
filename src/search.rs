@@ -54,19 +54,20 @@ pub(crate) async fn cooperate(
 /// Work-budgeted cooperative yielder shared across search stages.
 ///
 /// Checks cancellation and deadlines cheaply at every caller checkpoint, while
-/// yielding to the async executor only after enough dimension-weighted work or
-/// wall-clock time (~350 µs) has accumulated since the previous yield.
+/// deferring `Instant::now()` until enough work has accumulated and yielding
+/// to the async executor only after enough dimension-weighted work or
+/// wall-clock time (~350 µs) has elapsed.
 pub(crate) struct CoopBudget {
     work: usize,
-    last_yield: Instant,
+    last_yield: Option<Instant>,
 }
 
 impl CoopBudget {
-    /// Creates a fresh cooperative budget starting now.
-    pub(crate) fn new() -> Self {
+    /// Creates a fresh cooperative budget without eagerly reading the clock.
+    pub(crate) const fn new() -> Self {
         Self {
             work: 0,
-            last_yield: Instant::now(),
+            last_yield: None,
         }
     }
 
@@ -79,11 +80,17 @@ impl CoopBudget {
     ) -> crate::api::Result<()> {
         check()?;
         self.work = self.work.saturating_add(units);
-        if self.work >= COOP_WORK_BUDGET
-            || (self.work >= COOP_TIME_CHECK_THRESHOLD
-                && self.last_yield.elapsed() >= COOP_YIELD_INTERVAL)
-        {
+        if self.work >= COOP_WORK_BUDGET {
             self.yield_now(check).await?;
+        } else if self.work >= COOP_TIME_CHECK_THRESHOLD {
+            let now = Instant::now();
+            match self.last_yield {
+                None => self.last_yield = Some(now),
+                Some(last) if now.saturating_duration_since(last) >= COOP_YIELD_INTERVAL => {
+                    self.yield_now(check).await?;
+                }
+                Some(_) => {}
+            }
         }
         Ok(())
     }
@@ -95,7 +102,7 @@ impl CoopBudget {
     ) -> crate::api::Result<()> {
         cooperate(check).await?;
         self.work = 0;
-        self.last_yield = Instant::now();
+        self.last_yield = Some(Instant::now());
         Ok(())
     }
 

@@ -41,7 +41,7 @@
 //! 07 PartitionHeader    u32 level, u32 count, u64 epoch, u8 state
 //! 08 PartitionCentroid  [f32 LE; dim], f64 dispersion
 //! 09 ChildEntry         u64 child, [f32 LE; dim], f64 dispersion
-//! 0a LeafEntry          sized16<u8 record_id>, sized16<TypedValue>,
+//! 0a LeafEntry          sized16<u8 record_id>, [TypedValue; leaf_fields],
 //!                       [u8; 8 + dim] RaBitQ
 //! 0b PartitionSynopsis  sized16<FieldSynopsis>   (non-Tree-Key fields only)
 //! 0c PartitionState     u8 state, u64 started_at_unix_millis,
@@ -67,19 +67,22 @@
 //!
 //! A zero `started_at_unix_millis` denotes unavailable wall time.
 //! Vector lengths (`dim` little-endian `f32` components) and RaBitQ payload
-//! lengths (`12 + dim` bytes) are fixed by `IndexManifest::dimension()` without
+//! lengths (`8 + dim` bytes) are fixed by `IndexManifest::dimension()` without
 //! repeating a length prefix. A typed value uses tag `0=NULL`, `1=Bool`,
 //! `2=I64`, `3=F64`, or `4=String`; Bool has one canonical byte and String is
 //! `sized<u8>`. A Field Schema stores its `sized8<u8>` name, type, nullable
 //! byte, synopsis tag, and configured Bloom input (`expected_distinct`,
 //! `false_positive_rate`); exact Bloom bit/probe parameters are derived
 //! deterministically from the configuration rather than persisted redundantly.
-//! A Field Synopsis stores canonical NULL/non-NULL flags, optional typed
-//! extrema, and the schema-governed fixed-size multi-probe Bloom byte string
-//! for non-Tree-Key fields only; indexes with zero non-Tree-Key fields persist
-//! no `Synopsis` or `DrainSynopsis` keys. The nested RaBitQ payload
-//! is a 12-byte little-endian header followed by `dim` contiguous `i8` codes
-//! in `[-127, 127]` (`-128` is rejected fail-closed).
+//! A Leaf Entry omits declared Tree Key fields and stores only non-Tree-Key
+//! typed values in ascending schema order without a count prefix (0 field bytes
+//! on pure-vector and Tree-Key-only indexes). A Field Synopsis stores canonical
+//! NULL/non-NULL flags, optional typed extrema, and the schema-governed
+//! fixed-size multi-probe Bloom byte string for synopsis-tracked non-Tree-Key
+//! fields only; indexes with zero synopsis-tracked fields persist no `Synopsis`
+//! or `DrainSynopsis` keys. The nested RaBitQ payload is an 8-byte
+//! little-endian header followed by `dim` contiguous `i8` codes in
+//! `[-127, 127]` (`-128` is rejected fail-closed).
 
 use bytes::Bytes;
 
@@ -259,17 +262,17 @@ pub enum PersistentValue {
     /// Local graph topology chunk.
     GraphChunk(GraphChunk),
     /// Unified Bulk Build request identity, phase, fence, and sealed inventory.
-    BuildState(BuildState),
+    BuildState(Box<BuildState>),
     /// Bulk Build workspace ownership metadata.
     BuildWorkspace(BuildWorkspace),
     /// Per-unit Bulk Build lease and digest record.
-    BuildUnit(BuildUnit),
+    BuildUnit(Box<BuildUnit>),
     /// The namespace Logical Index ID allocator.
     IndexIdAllocator(IndexIdAllocator),
     /// An Index Name directory mapping.
     IndexNameEntry(IndexNameEntry),
     /// An Index Manifest.
-    IndexManifest(IndexManifest),
+    IndexManifest(Box<IndexManifest>),
     /// A Tree Manifest.
     TreeManifest(TreeManifest),
     /// A Vector Record body.
@@ -372,12 +375,6 @@ impl ValueCodec<'static> {
         Self { manifest: None }
     }
 }
-
-/// Decoded filter fields and slab-indexed RaBitQ metadata for one Leaf Entry.
-pub(crate) type DecodedLeafParts = (
-    Box<[crate::api::Value]>,
-    crate::search::rabitq::DecodedRaBitQ<std::ops::Range<usize>>,
-);
 
 impl<'a> ValueCodec<'a> {
     /// Creates a codec bound to a supported Index Manifest.
@@ -483,11 +480,15 @@ impl<'a> ValueCodec<'a> {
         }
         let mut decoder = Decoder::framed(expected, bytes)?;
         let value = match expected {
-            ValueKind::BuildState => PersistentValue::BuildState(build::decode(&mut decoder)?),
+            ValueKind::BuildState => {
+                PersistentValue::BuildState(Box::new(build::decode(&mut decoder)?))
+            }
             ValueKind::BuildWorkspace => {
                 PersistentValue::BuildWorkspace(workspace::decode(&mut decoder)?)
             }
-            ValueKind::BuildUnit => PersistentValue::BuildUnit(unit::decode(&mut decoder)?),
+            ValueKind::BuildUnit => {
+                PersistentValue::BuildUnit(Box::new(unit::decode(&mut decoder)?))
+            }
             ValueKind::GraphDescriptor => {
                 PersistentValue::GraphDescriptor(graph::decode_descriptor(&mut decoder)?)
             }
@@ -500,9 +501,9 @@ impl<'a> ValueCodec<'a> {
             ValueKind::IndexNameEntry => {
                 PersistentValue::IndexNameEntry(manifest::decode_index_name_entry(&mut decoder)?)
             }
-            ValueKind::IndexManifest => {
-                PersistentValue::IndexManifest(manifest::decode_index_manifest(&mut decoder)?)
-            }
+            ValueKind::IndexManifest => PersistentValue::IndexManifest(Box::new(
+                manifest::decode_index_manifest(&mut decoder)?,
+            )),
             ValueKind::TreeManifest => {
                 self.require_manifest()?;
                 PersistentValue::TreeManifest(authority::decode_tree_manifest(&mut decoder)?)
@@ -611,16 +612,22 @@ impl<'a> ValueCodec<'a> {
         Ok(if dispersion == 0.0 { 0.0 } else { dispersion })
     }
 
-    /// Decodes a canonical `LeafEntry` directly into `codes_out`, validating
-    /// its frame, embedded Record ID against `expected_id`, typed filter
-    /// fields, canonical contiguous `i8` RaBitQ payload, and exact
-    /// byte exhaustion without allocating an intermediate `LeafEntry`.
+    /// Decodes a canonical `LeafEntry` directly into columnar non-Tree-Key
+    /// buffers (`columns_out`) and `codes_out` in a single fused pass,
+    /// validating its frame, embedded Record ID against `expected_id`,
+    /// non-Tree-Key typed fields, canonical contiguous `i8` RaBitQ payload,
+    /// and exact byte exhaustion without allocating intermediate `LeafEntry`,
+    /// `Value`, or `String` buffers.
     pub(crate) fn decode_leaf_entry_into(
         self,
         expected_id: &[u8],
         bytes: Bytes,
+        row: usize,
+        columns_out: &mut crate::search::cache::LeafColumnsBuilder,
         codes_out: &mut Vec<i8>,
-    ) -> Result<DecodedLeafParts> {
+    ) -> Result<crate::search::rabitq::CodeHeader> {
+        use crate::api::{DataType, MAX_STRING_BYTES};
+
         let manifest = self.require_manifest()?;
         let total_len = bytes.len();
         let mut decoder = Decoder::framed(ValueKind::LeafEntry, bytes)?;
@@ -632,7 +639,26 @@ impl<'a> ValueCodec<'a> {
         if record_id != expected_id {
             return Err(corrupt());
         }
-        let fields = data::decode_fields(&mut decoder, manifest.config().fields())?;
+        for (col_idx, field) in manifest.leaf_field_schemas().iter().enumerate() {
+            match decoder.u8()? {
+                0 if field.is_nullable() => columns_out.push_null(col_idx, row),
+                1 if field.data_type() == DataType::Bool => {
+                    columns_out.push_bool(col_idx, decoder.bool()?)?;
+                }
+                2 if field.data_type() == DataType::I64 => {
+                    columns_out.push_i64(col_idx, decoder.i64()?)?;
+                }
+                3 if field.data_type() == DataType::F64 => {
+                    columns_out.push_f64(col_idx, decoder.canonical_f64()?)?;
+                }
+                4 if field.data_type() == DataType::String => {
+                    let raw = decoder.sized_slice(MAX_STRING_BYTES)?;
+                    std::str::from_utf8(raw).map_err(|_| corrupt())?;
+                    columns_out.push_str_bytes(col_idx, raw)?;
+                }
+                _ => return Err(corrupt()),
+            }
+        }
         let dimension = manifest.config().dimension();
         let expected_len =
             crate::search::rabitq::RaBitQ::encoded_len(dimension).map_err(|_| corrupt())?;
@@ -640,10 +666,9 @@ impl<'a> ValueCodec<'a> {
             return Err(corrupt());
         }
         let payload = decoder.take(expected_len)?;
-        let code =
-            crate::search::rabitq::DecodedRaBitQ::decode_and_append(payload, dimension, codes_out)?;
+        let header = crate::search::rabitq::decode_into(payload, dimension, codes_out)?;
         decoder.finish()?;
-        Ok((fields, code))
+        Ok(header)
     }
 
     fn require_manifest(self) -> Result<&'a IndexManifest> {
@@ -720,4 +745,18 @@ fn validate_key_identity(
 
 fn corrupt() -> Error {
     Error::new(ErrorKind::Corruption)
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::PersistentValue;
+
+    #[test]
+    fn persistent_value_stays_compact_with_boxed_large_variants() {
+        assert!(
+            size_of::<PersistentValue>() <= 96,
+            "PersistentValue grew to {} bytes",
+            size_of::<PersistentValue>()
+        );
+    }
 }

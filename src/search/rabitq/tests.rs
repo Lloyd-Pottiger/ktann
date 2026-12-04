@@ -2,7 +2,7 @@ use proptest::prelude::*;
 
 use crate::api::{ErrorKind, MAX_DIMENSION, Metric};
 
-use super::{RaBitQ, RaBitQQuery, score_rough_batch4};
+use super::{RaBitQ, RaBitQQuery, score_rough, score_rough_batch4};
 
 #[test]
 fn zero_vector_has_the_canonical_all_zero_payload() {
@@ -81,9 +81,7 @@ fn decode_rejects_min_i8_at_every_position_even_with_matching_norm() {
             forbidden[8 + index] = i8::MIN as u8;
             assert_corruption(RaBitQ::decode(&forbidden, dimension));
             let mut codes = Vec::new();
-            assert_corruption(super::DecodedRaBitQ::decode_and_append(
-                &forbidden, dimension, &mut codes,
-            ));
+            assert_corruption(super::decode_into(&forbidden, dimension, &mut codes));
             assert!(codes.is_empty());
 
             // Unaccounted nonzero code byte with zero header norm also fails.
@@ -231,26 +229,20 @@ fn decoded_scores_preserve_encoded_bits_at_numeric_and_layout_boundaries() {
             .each_ref()
             .map(|payload| RaBitQ::decode(payload, dimension).unwrap());
         let mut components_buffer = Vec::with_capacity(4 * dimension);
-        let decoded = payloads.each_ref().map(|payload| {
-            super::DecodedRaBitQ::decode_and_append(payload, dimension, &mut components_buffer)
-                .unwrap()
-        });
+        let headers = payloads
+            .each_ref()
+            .map(|payload| super::decode_into(payload, dimension, &mut components_buffer).unwrap());
         assert_eq!(components_buffer.len(), 4 * dimension);
-        let views = decoded.each_ref().map(|code| code.view(&components_buffer));
+        let scales = headers.map(|h| h.scale);
+        let recons = headers.map(|h| h.recon_norm_sq());
+        let slices: [&[i8]; 4] =
+            std::array::from_fn(|i| &components_buffer[i * dimension..(i + 1) * dimension]);
         for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
             let query = RaBitQQuery::new(&components, metric).unwrap();
-            let batch_rough = score_rough_batch4(
-                [
-                    decoded[0].view(&components_buffer),
-                    decoded[1].view(&components_buffer),
-                    decoded[2].view(&components_buffer),
-                    decoded[3].view(&components_buffer),
-                ],
-                &query,
-            );
-            for (lane, (code, view)) in codes.iter().zip(&views).enumerate() {
+            let batch_rough = score_rough_batch4(scales, recons, slices, &query);
+            for (lane, code) in codes.iter().enumerate() {
                 let encoded_dist = code.approximate_distance(&query);
-                let single_rough = view.score_rough(&query);
+                let single_rough = score_rough(scales[lane], recons[lane], slices[lane], &query);
                 assert!(single_rough.is_finite());
                 assert_eq!(single_rough.to_bits(), encoded_dist.to_bits());
                 assert_eq!(batch_rough[lane].to_bits(), single_rough.to_bits());
@@ -350,14 +342,13 @@ fn assert_validated_parity(encoded: &[u8], components: &[f32]) {
     RaBitQ::validate(encoded, components.len()).expect("fixture is canonical");
     let code = RaBitQ::from_validated_leaf_bytes(encoded, components.len());
     let mut expanded_codes = Vec::with_capacity(components.len());
-    let expanded =
-        super::DecodedRaBitQ::decode_and_append(encoded, components.len(), &mut expanded_codes)
-            .expect("fixture decodes");
-    let expanded = expanded.view(&expanded_codes);
+    let header = super::decode_into(encoded, components.len(), &mut expanded_codes)
+        .expect("fixture decodes");
+    let recon = header.recon_norm_sq();
     for metric in [Metric::InnerProduct, Metric::Cosine, Metric::L2] {
         let query = RaBitQQuery::new(components, metric).expect("finite query is valid");
         let distance = code.approximate_distance(&query);
-        let cached = expanded.score_rough(&query);
+        let cached = score_rough(header.scale, recon, &expanded_codes, &query);
         assert!(distance.is_finite());
         assert_eq!(cached.to_bits(), distance.to_bits());
         assert_eq!(

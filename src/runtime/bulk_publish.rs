@@ -79,7 +79,7 @@ async fn publish_inner<B: Backend>(
                     return Ok((Some(active), None, None));
                 }
                 let state = match txn.get(LogicalKey::BuildState(id)).await? {
-                    Some(PersistentValue::BuildState(s)) if &s.descriptor == expected_desc => s,
+                    Some(PersistentValue::BuildState(s)) if &s.descriptor == expected_desc => *s,
                     _ => return Err(corrupt()),
                 };
                 if state.epoch == 0 {
@@ -161,7 +161,7 @@ async fn read_publishable_state<T: WriteTxn>(
     expected_epoch: u64,
 ) -> Result<BuildState> {
     let state = match txn.get_for_update(LogicalKey::BuildState(id)).await? {
-        Some(PersistentValue::BuildState(s)) if s.descriptor == *descriptor => s,
+        Some(PersistentValue::BuildState(s)) if s.descriptor == *descriptor => *s,
         _ => return Err(corrupt()),
     };
     if let Some(kind) = state.failure {
@@ -254,7 +254,7 @@ async fn activate_index<B: Backend>(
             txn.delete(LogicalKey::BuildState(id)).await?;
             txn.put(
                 LogicalKey::Manifest(id),
-                PersistentValue::IndexManifest(active_ref.clone()),
+                PersistentValue::IndexManifest(Box::new(active_ref.clone())),
             )
             .await?;
             if capabilities.transactional_clear_range {
@@ -325,16 +325,16 @@ async fn verify_validation_units<T: WriteTxn>(
                 kv_count,
                 kv_lthash,
                 ..
-            } = *u
+            } = u.as_ref()
             else {
                 return Err(Error::new(ErrorKind::BulkBuildBusy));
             };
-            if epoch != state.epoch {
+            if *epoch != state.epoch {
                 return Err(Error::new(ErrorKind::BulkBuildBusy));
             }
             seen_slices += 1;
-            total_verified = total_verified.checked_add(kv_count).ok_or_else(corrupt)?;
-            total_lt.add_assign(kv_lthash);
+            total_verified = total_verified.checked_add(*kv_count).ok_or_else(corrupt)?;
+            total_lt.add_assign(*kv_lthash);
         }
         cursor = page.into_next_cursor();
         if cursor.is_none() {
@@ -382,7 +382,7 @@ async fn read_active<T: ReadTxn>(
     {
         Some(PersistentValue::IndexManifest(m)) if m.has_same_immutable_identity(expected) => {
             match m.lifecycle() {
-                IndexLifecycle::Active => Ok(Some(m)),
+                IndexLifecycle::Active => Ok(Some(*m)),
                 IndexLifecycle::Building => Ok(None),
                 IndexLifecycle::Dropping => Err(Error::new(ErrorKind::IndexDropping)),
             }
@@ -436,7 +436,7 @@ async fn begin_validation<B: Backend>(
             };
             txn.put(
                 LogicalKey::BuildState(id),
-                PersistentValue::BuildState(next.clone()),
+                PersistentValue::BuildState(Box::new(next.clone())),
             )
             .await?;
             Ok((Some(txn), next))

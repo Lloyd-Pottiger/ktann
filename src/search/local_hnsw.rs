@@ -389,11 +389,18 @@ pub(crate) struct Parameters {
     pub(crate) seed: [u8; 32],
 }
 
+/// Backing storage borrowed by [`Centroids`] without copying centroids.
+#[derive(Clone, Copy)]
+enum CentroidSource<'a> {
+    Entries(&'a [ChildEntry]),
+    Body(&'a InternalBody),
+}
+
 /// Validated canonical child projections, borrowed without copying centroids.
 #[derive(Clone, Copy)]
 pub(crate) struct Centroids<'a> {
     kernel: MetricKernel,
-    children: &'a [ChildEntry],
+    source: CentroidSource<'a>,
     bytes: usize,
 }
 
@@ -444,7 +451,7 @@ impl<'a> Centroids<'a> {
             .ok_or_else(limit)?;
         Ok(Self {
             kernel,
-            children,
+            source: CentroidSource::Entries(children),
             bytes,
         })
     }
@@ -488,7 +495,50 @@ impl<'a> Centroids<'a> {
             .ok_or_else(limit)?;
         Ok(Self {
             kernel,
-            children,
+            source: CentroidSource::Entries(children),
+            bytes,
+        })
+    }
+
+    /// Creates a borrowed view directly over a contiguous SoA [`InternalBody`]
+    /// without materializing `Vec<ChildEntry>`, validating capacity, dimension,
+    /// strictly ascending keys, and (when `validate_coords` is true) finite coordinates.
+    pub(crate) fn from_internal_body(
+        kernel: impl Into<MetricKernel>,
+        body: &'a InternalBody,
+        capacity: usize,
+        validate_coords: bool,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Self> {
+        let kernel = kernel.into();
+        if capacity == 0
+            || capacity > crate::api::MAX_PARTITION_ENTRIES as usize
+            || body.len() > capacity
+            || body.dimension() != kernel.dimension()
+        {
+            return Err(Error::invalid_argument());
+        }
+        check()?;
+        let mut previous = None;
+        for (index, &key) in body.keys().iter().enumerate() {
+            if index % 64 == 0 {
+                check()?;
+            }
+            if previous.is_some_and(|prev| prev >= key) {
+                return Err(Error::invalid_argument());
+            }
+            if validate_coords {
+                kernel.validate_routing(body.centroid(index))?;
+            } else {
+                debug_assert!(body.centroid(index).iter().all(|v| v.is_finite()));
+            }
+            previous = Some(key);
+        }
+        let bytes =
+            InternalBody::checked_bytes(body.len(), kernel.dimension()).ok_or_else(limit)?;
+        Ok(Self {
+            kernel,
+            source: CentroidSource::Body(body),
             bytes,
         })
     }
@@ -496,27 +546,39 @@ impl<'a> Centroids<'a> {
     /// Number of child entries in this view.
     #[inline]
     pub(super) fn len(self) -> usize {
-        self.children.len()
+        match self.source {
+            CentroidSource::Entries(children) => children.len(),
+            CentroidSource::Body(body) => body.len(),
+        }
     }
 
     /// Returns the child Partition Key at `index`.
     #[inline]
     pub(super) fn child_key(self, index: usize) -> PartitionKey {
-        self.children[index].child()
+        match self.source {
+            CentroidSource::Entries(children) => children[index].child(),
+            CentroidSource::Body(body) => body.keys()[index],
+        }
     }
 
     /// Returns the centroid slice at `index`.
     #[inline]
     pub(super) fn centroid(self, index: usize) -> &'a [f32] {
-        self.children[index].centroid()
+        match self.source {
+            CentroidSource::Entries(children) => children[index].centroid(),
+            CentroidSource::Body(body) => body.centroid(index),
+        }
     }
 
     /// Applies the query-only cosine leaf dispersion penalty for `index`.
     #[cfg(test)]
     #[inline]
     fn leaf_routing_score(self, distance: f64, index: usize) -> f64 {
-        self.kernel
-            .leaf_routing_score(distance, self.children[index].model().dispersion())
+        let dispersion = match self.source {
+            CentroidSource::Entries(children) => children[index].model().dispersion(),
+            CentroidSource::Body(body) => body.dispersion(index),
+        };
+        self.kernel.leaf_routing_score(distance, dispersion)
     }
 
     /// Maps a result ordinal to the authoritative child Partition Key.

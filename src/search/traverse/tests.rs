@@ -3,7 +3,7 @@
 /// Inline test execution + cache pair isolating traversal scheduling without a runtime.
 struct GraphExecution {
     cache: PartitionCache,
-    execution: SearchExecution,
+    execution: SearchExecution<'static>,
 }
 
 /// A shallow tree's leaf sorts before a taller tree's non-root graph body.
@@ -464,12 +464,12 @@ impl<'a> Fixture<'a> {
         );
     }
 
-    /// Installs the exact incremental Synopsis for rows `[tree_value, x]`.
-    fn synopsis(&mut self, tree: &TreeKey, tree_value: i64, partition: u64, xs: &[i64]) {
+    /// Installs the exact incremental Synopsis for non-Tree-Key leaf field values `x`.
+    fn synopsis(&mut self, tree: &TreeKey, _tree_value: i64, partition: u64, xs: &[i64]) {
         let mut synopsis = PartitionSynopsis::empty(self.manifest);
         for &x in xs {
             synopsis
-                .expand(self.manifest, &[Value::I64(tree_value), Value::I64(x)])
+                .expand(self.manifest, &[Value::I64(x)])
                 .expect("expand synopsis");
         }
         self.push(
@@ -481,7 +481,7 @@ impl<'a> Fixture<'a> {
     fn entry(
         &mut self,
         tree: &TreeKey,
-        tree_value: i64,
+        _tree_value: i64,
         partition: u64,
         record_id: &str,
         x: i64,
@@ -489,11 +489,7 @@ impl<'a> Fixture<'a> {
     ) {
         let record_id = Bytes::copy_from_slice(record_id.as_bytes());
         let code = RaBitQ::quantize(&vector).expect("quantize");
-        let entry = LeafEntry::new(
-            record_id.clone(),
-            vec![Value::I64(tree_value), Value::I64(x)],
-            code,
-        );
+        let entry = LeafEntry::new(record_id.clone(), vec![Value::I64(x)], code);
         self.push(
             keys::leaf_entry_key(
                 self.manifest.logical_index_id(),
@@ -1547,7 +1543,7 @@ async fn malformed_entry_values_are_corruption() {
         &manifest,
         &PersistentValue::LeafEntry(LeafEntry::new(
             Bytes::from_static(b"x"),
-            vec![Value::I64(1), Value::I64(0)],
+            vec![Value::I64(0)],
             RaBitQ::quantize(&[1.0, 0.0]).expect("quantize"),
         )),
     );

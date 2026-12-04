@@ -33,8 +33,9 @@ use crate::storage::values::{
 
 use super::CoopBudget;
 use super::cache::{
-    BODY_PREFETCH_BATCH, BODY_PREFETCH_MAX_BYTES, BodyEntries, BodyRead, BodyRequest, BodyScan,
-    CachedBody, PartitionCache, estimated_body_bytes, load_bodies_lockstep, load_body,
+    BODY_PREFETCH_BATCH, BODY_PREFETCH_MAX_BYTES, BodyEntries, BodyRequest, BodyScan, CacheKeyRef,
+    CachedBody, PartitionCache, PartitionKind, estimated_body_bytes, load_bodies_lockstep,
+    load_body,
 };
 use super::candidates::GlobalCandidatePool;
 #[cfg(test)]
@@ -241,7 +242,7 @@ pub(crate) async fn traverse<T: ReadOps>(
     cache: &PartitionCache,
     kernel: impl Into<MetricKernel>,
     request: TraversalRequest<'_>,
-    execution: &SearchExecution,
+    execution: &SearchExecution<'_>,
     coop: &mut CoopBudget,
 ) -> Result<TraversalOutcome> {
     traverse_with_leaf_observer(txn, cache, kernel, request, execution, coop, &mut |_| {}).await
@@ -258,7 +259,7 @@ pub(crate) async fn traverse_with_leaf_observer<T: ReadOps>(
     cache: &PartitionCache,
     kernel: impl Into<MetricKernel>,
     mut request: TraversalRequest<'_>,
-    execution: &SearchExecution,
+    execution: &SearchExecution<'_>,
     coop: &mut CoopBudget,
     on_leaf: &mut impl FnMut(PartitionKey),
 ) -> Result<TraversalOutcome> {
@@ -321,7 +322,7 @@ pub(crate) async fn traverse_with_leaf_observer<T: ReadOps>(
 /// The manifest-bound inputs shared by every partition visit.
 struct VisitContext<'a> {
     input_bytes: usize,
-    execution: &'a SearchExecution,
+    execution: &'a SearchExecution<'a>,
     manifest: &'a IndexManifest,
     cache: &'a PartitionCache,
     kernel: MetricKernel,
@@ -477,7 +478,6 @@ impl Traversal {
             context.cache,
             context.manifest,
             std::mem::take(misses),
-            coop,
             &|| context.execution.checkpoint(),
         )
         .await?
@@ -586,12 +586,7 @@ impl Traversal {
             Some(drains)
         };
 
-        let dimension = context.manifest.config().dimension();
-        let wave_byte_limit = BODY_PREFETCH_MAX_BYTES.min(context.execution.working_byte_limit());
-        let mut wave: Vec<(PreparedVisit<'_>, WaveEntry)> = Vec::new();
-        let mut misses: Vec<BodyScan> = Vec::new();
-        let mut miss_bytes: usize = 0;
-
+        let mut prepared = Vec::with_capacity(entries.len());
         for (slot, (&entry, (header_val, synopsis_val))) in entries.iter().zip(primary).enumerate()
         {
             coop.consume(256, &|| context.execution.checkpoint())
@@ -622,7 +617,7 @@ impl Traversal {
                 }
                 None => None,
             };
-            let Some(visit) = self
+            if let Some(visit) = self
                 .prepare_entry(
                     txn,
                     context,
@@ -634,68 +629,101 @@ impl Traversal {
                     }),
                 )
                 .await?
-            else {
-                continue;
-            };
-            let request = BodyRequest {
-                tree_key: &context.request.trees[visit.entry.tree as usize],
-                partition: visit.entry.partition,
-                header: &visit.header,
-            };
-            match BodyRead::start(context.cache, context.manifest, &request)? {
-                BodyRead::Cached(body) => {
-                    if wave.is_empty() {
-                        self.visit_body(context, &visit, &body, coop, on_leaf)
-                            .await?;
-                    } else {
-                        wave.push((visit, WaveEntry::Hit(body)));
-                        if wave.len() >= WAVE_MAX_ENTRIES {
-                            self.flush_wave(
-                                txn,
-                                context,
-                                &mut wave,
-                                &mut misses,
-                                &mut miss_bytes,
-                                coop,
-                                on_leaf,
-                            )
-                            .await?;
-                        }
+            {
+                prepared.push(visit);
+            }
+        }
+
+        let lookup_keys: Vec<_> = prepared
+            .iter()
+            .map(|visit| {
+                let kind = if visit.header.level() == 1 {
+                    PartitionKind::Leaf
+                } else {
+                    PartitionKind::Internal
+                };
+                (
+                    CacheKeyRef::new(
+                        index,
+                        &context.request.trees[visit.entry.tree as usize],
+                        visit.entry.partition,
+                        kind,
+                    ),
+                    visit.header.cache_epoch(),
+                )
+            })
+            .collect();
+        let cached_hits = context.cache.lookup_batch(&lookup_keys);
+
+        let dimension = context.manifest.config().dimension();
+        let wave_byte_limit = BODY_PREFETCH_MAX_BYTES.min(context.execution.working_byte_limit());
+        let mut wave: Vec<(PreparedVisit<'_>, WaveEntry)> = Vec::new();
+        let mut misses: Vec<BodyScan> = Vec::new();
+        let mut miss_bytes: usize = 0;
+
+        for (visit, cached_body) in prepared.into_iter().zip(cached_hits) {
+            if let Some(body) = cached_body {
+                if wave.is_empty() {
+                    self.visit_body(context, &visit, &body, coop, on_leaf)
+                        .await?;
+                } else {
+                    wave.push((visit, WaveEntry::Hit(body)));
+                    if wave.len() >= WAVE_MAX_ENTRIES {
+                        self.flush_wave(
+                            txn,
+                            context,
+                            &mut wave,
+                            &mut misses,
+                            &mut miss_bytes,
+                            coop,
+                            on_leaf,
+                        )
+                        .await?;
                     }
                 }
-                BodyRead::Scan(scan) => {
-                    let estimated = estimated_body_bytes(&visit.header, dimension);
-                    if !misses.is_empty()
-                        && (misses.len() >= BODY_PREFETCH_BATCH
-                            || miss_bytes.saturating_add(estimated) > wave_byte_limit)
-                    {
-                        self.flush_wave(
-                            txn,
-                            context,
-                            &mut wave,
-                            &mut misses,
-                            &mut miss_bytes,
-                            coop,
-                            on_leaf,
-                        )
-                        .await?;
-                    }
-                    let miss_index = misses.len();
-                    misses.push(*scan);
-                    miss_bytes = miss_bytes.saturating_add(estimated);
-                    wave.push((visit, WaveEntry::Miss(miss_index)));
-                    if misses.len() >= BODY_PREFETCH_BATCH || miss_bytes >= wave_byte_limit {
-                        self.flush_wave(
-                            txn,
-                            context,
-                            &mut wave,
-                            &mut misses,
-                            &mut miss_bytes,
-                            coop,
-                            on_leaf,
-                        )
-                        .await?;
-                    }
+            } else {
+                let kind = if visit.header.level() == 1 {
+                    PartitionKind::Leaf
+                } else {
+                    PartitionKind::Internal
+                };
+                let request = BodyRequest {
+                    tree_key: &context.request.trees[visit.entry.tree as usize],
+                    partition: visit.entry.partition,
+                    header: &visit.header,
+                };
+                let scan = BodyScan::new(context.manifest, &request, kind)?;
+                let estimated = estimated_body_bytes(&visit.header, dimension);
+                if !misses.is_empty()
+                    && (misses.len() >= BODY_PREFETCH_BATCH
+                        || miss_bytes.saturating_add(estimated) > wave_byte_limit)
+                {
+                    self.flush_wave(
+                        txn,
+                        context,
+                        &mut wave,
+                        &mut misses,
+                        &mut miss_bytes,
+                        coop,
+                        on_leaf,
+                    )
+                    .await?;
+                }
+                let miss_index = misses.len();
+                misses.push(scan);
+                miss_bytes = miss_bytes.saturating_add(estimated);
+                wave.push((visit, WaveEntry::Miss(miss_index)));
+                if misses.len() >= BODY_PREFETCH_BATCH || miss_bytes >= wave_byte_limit {
+                    self.flush_wave(
+                        txn,
+                        context,
+                        &mut wave,
+                        &mut misses,
+                        &mut miss_bytes,
+                        coop,
+                        on_leaf,
+                    )
+                    .await?;
                 }
             }
         }
@@ -897,24 +925,26 @@ impl Traversal {
         predicate: Option<&CompiledPredicate>,
         coop: &mut CoopBudget,
     ) -> Result<()> {
-        let BodyEntries::Leaf { entries, codes } = body.entries() else {
+        let BodyEntries::Leaf { body: leaf } = body.entries() else {
             return Err(Error::new(ErrorKind::Corruption));
         };
+        let entry_count = leaf.len();
         self.visited_leaf_entries = self
             .visited_leaf_entries
-            .checked_add(entries.len() as u64)
+            .checked_add(entry_count as u64)
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
         // Filtering retains only original ordinals; the pool owns all scoring.
         let eligible = if let Some(predicate) = predicate {
+            let columns = leaf.columns();
             let mut ordinals = Vec::new();
             let mut uncharged = 0_usize;
-            for (ordinal, entry) in entries.iter().enumerate() {
+            for ordinal in 0..entry_count {
                 if uncharged >= 64 {
                     coop.consume(uncharged * 64, &|| context.execution.checkpoint())
                         .await?;
                     uncharged = 0;
                 }
-                if predicate.matches(entry.fields())? {
+                if predicate.matches_leaf_row(columns, ordinal)? {
                     ordinals.push(ordinal);
                 }
                 uncharged += 1;
@@ -929,14 +959,14 @@ impl Traversal {
         };
         if eligible
             .as_ref()
-            .map_or(!entries.is_empty(), |ordinals| !ordinals.is_empty())
+            .map_or(entry_count > 0, |ordinals| !ordinals.is_empty())
         {
             // Count exact eligibility, not admission to the bounded rough pool.
             // A far leaf with matches still satisfies one unit of search effort.
             self.frontier.record_effective_leaf(tree);
         }
         if self.frontier.retains_branches() {
-            let count = eligible.as_ref().map_or(entries.len(), Vec::len);
+            let count = eligible.as_ref().map_or(entry_count, Vec::len);
             self.frontier.check_retained(
                 context,
                 0,
@@ -946,14 +976,9 @@ impl Traversal {
             )?;
         }
         self.candidates
-            .push_leaf(
-                entries,
-                codes,
-                context.query,
-                eligible.as_deref(),
-                coop,
-                &|| context.execution.checkpoint(),
-            )
+            .push_leaf(leaf, context.query, eligible.as_deref(), coop, &|| {
+                context.execution.checkpoint()
+            })
             .await?;
         Ok(())
     }

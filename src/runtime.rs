@@ -2,8 +2,8 @@
 
 use std::fmt;
 use std::future::{Future, pending};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::Instant;
 
 use tokio::runtime::{Handle, RuntimeFlavor};
@@ -169,6 +169,13 @@ impl<B: Backend> Runtime<B> {
             maintenance_cancel.clone(),
             Arc::clone(&partition_cache),
         );
+        let activity = Arc::new(AtomicUsize::new(0));
+        let shared_backend = Arc::new(RwLock::new(Some(Arc::new(backend))));
+        let slot_count = foreground_limit.min(MAX_INLINE_ADMISSION_SLOTS);
+        let admission_slots = (0..slot_count)
+            .map(|_| AtomicU8::new(SLOT_FREE))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         let runtime = Self {
             handle: Arc::new(RuntimeHandle {
                 inner: Arc::new(RuntimeInner {
@@ -176,15 +183,19 @@ impl<B: Backend> Runtime<B> {
                     partition_cache,
                     foreground: Arc::new(Semaphore::new(foreground_limit)),
                     foreground_waiting: Arc::new(Semaphore::new(foreground_limit)),
+                    admission_slots,
+                    admission_slot_cursor: AtomicUsize::new(0),
                     fixups: Mutex::new(FixupQueue::new(config.fixup_queue_capacity())),
                     fixup_reporting: Mutex::new(()),
                     fixup_available: Notify::new(),
                     maintenance_cancel,
                     graph_maintenance,
+                    activity: Arc::clone(&activity),
+                    backend: Arc::clone(&shared_backend),
                     lifecycle: Mutex::new(Lifecycle {
                         phase: Phase::Accepting,
-                        active: 0,
-                        backend: Some(Arc::new(backend)),
+                        activity,
+                        backend: shared_backend,
                     }),
                     terminal: Notify::new(),
                     config,
@@ -369,10 +380,11 @@ impl<B: Backend> fmt::Debug for Runtime<B> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let fixups = self.handle.inner.fixup_stats();
         let lifecycle = self.handle.inner.lock_lifecycle();
+        let active = self.handle.inner.activity.load(Ordering::Relaxed) & ACTIVITY_COUNT_MASK;
         formatter
             .debug_struct("Runtime")
             .field("phase", &lifecycle.phase)
-            .field("active", &lifecycle.active)
+            .field("active", &active)
             .field(
                 "foreground_limit",
                 &self.handle.inner.config.foreground_operation_limit(),
@@ -427,12 +439,44 @@ impl WriteRoutingControl {
 }
 
 /// Typed shared foreground admission handle retained by background CPU tasks.
-pub(crate) struct CpuAdmission<B: Backend>(Option<Arc<Admission<B>>>);
+pub(crate) struct CpuAdmission<B: Backend>(Option<BlockingAdmission<B>>);
 
 impl<B: Backend> Clone for CpuAdmission<B> {
     fn clone(&self) -> Self {
         Self(self.0.clone())
     }
+}
+
+/// Shared admission token cloned into offloaded blocking CPU tasks.
+enum BlockingAdmission<B: Backend> {
+    Detached(Arc<DetachedAdmission<B>>),
+    Shared(Arc<Admission<B>>),
+}
+
+impl<B: Backend> Clone for BlockingAdmission<B> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Detached(guard) => Self::Detached(Arc::clone(guard)),
+            Self::Shared(guard) => Self::Shared(Arc::clone(guard)),
+        }
+    }
+}
+
+/// Context-side admission handoff state for one admitted foreground operation.
+///
+/// Operations that never spawn blocking work use `None`. Operations that may
+/// offload CPU work hold a pre-allocated slot index (`Slotted`) so warm runs
+/// never allocate an `Arc` or touch a mutex; only when blocking work is
+/// actually spawned does [`OperationContext::promote_admission`] allocate a
+/// [`DetachedAdmission`] once and transition the slot to `SLOT_PROMOTED`.
+enum ContextAdmission<B: Backend> {
+    None,
+    Slotted {
+        inner: Arc<RuntimeInner<B>>,
+        slot_idx: usize,
+        promoted: OnceLock<Option<Arc<DetachedAdmission<B>>>>,
+    },
+    Shared(Arc<Admission<B>>),
 }
 
 /// Commit-cancellation boundary attached to one [`OperationContext`].
@@ -448,6 +492,14 @@ enum CommitBoundary {
     Committed,
 }
 
+/// Lazily promotes foreground admission to a shared keep-alive handle only when
+/// an operation actually offloads work to a blocking thread.
+pub(crate) trait KeepAliveProvider: Sync {
+    /// Returns a shared keep-alive token retaining foreground admission until
+    /// dropped by the offloaded blocking task.
+    fn keep_alive(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>>;
+}
+
 pub(crate) struct OperationContext<B: Backend> {
     backend: Arc<B>,
     pub(crate) options: OperationOptions,
@@ -455,18 +507,65 @@ pub(crate) struct OperationContext<B: Backend> {
     routing_working_bytes: usize,
     partition_cache: Arc<PartitionCache>,
     commit_boundary: CommitBoundary,
-    // Foreground CPU tasks retain this shared admission through actual task exit.
-    cpu_admission: Option<Arc<Admission<B>>>,
+    /// Lazy promotion handle; the owning [`GuardAdmission`] always retains
+    /// foreground admission for the full duration of the operation future even
+    /// if the operation closure ignores its context.
+    admission: ContextAdmission<B>,
+}
+
+impl<B: Backend> KeepAliveProvider for OperationContext<B> {
+    fn keep_alive(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        self.promote_admission().map(|admission| match admission {
+            BlockingAdmission::Detached(guard) => guard as Arc<dyn std::any::Any + Send + Sync>,
+            BlockingAdmission::Shared(guard) => guard as Arc<dyn std::any::Any + Send + Sync>,
+        })
+    }
 }
 
 impl<B: Backend> OperationContext<B> {
+    /// Promotes foreground admission to a shared keep-alive handle on demand
+    /// when offloading work to a blocking thread.
+    fn promote_admission(&self) -> Option<BlockingAdmission<B>> {
+        match &self.admission {
+            ContextAdmission::None => None,
+            ContextAdmission::Shared(guard) => Some(BlockingAdmission::Shared(Arc::clone(guard))),
+            ContextAdmission::Slotted {
+                inner,
+                slot_idx,
+                promoted,
+            } => promoted
+                .get_or_init(|| {
+                    // Register the detached activity before transitioning the
+                    // slot so the guard cannot drain `activity` to zero during
+                    // promotion.
+                    inner.activity.fetch_add(1, Ordering::AcqRel);
+                    if inner.admission_slots[*slot_idx]
+                        .compare_exchange(
+                            SLOT_DIRECT,
+                            SLOT_PROMOTED,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        Some(Arc::new(DetachedAdmission {
+                            inner: Arc::clone(inner),
+                            slot_idx: *slot_idx,
+                        }))
+                    } else {
+                        inner.finish_activity();
+                        None
+                    }
+                })
+                .as_ref()
+                .map(|guard| BlockingAdmission::Detached(Arc::clone(guard))),
+        }
+    }
+
     pub(crate) fn write_routing_control(&self) -> WriteRoutingControl {
         WriteRoutingControl {
             options: self.options.clone(),
-            keep_alive: self
-                .cpu_admission
-                .clone()
-                .map(|admission| admission as Arc<dyn std::any::Any + Send + Sync>),
+            keep_alive: self.keep_alive(),
             working_bytes: self.routing_working_bytes,
         }
     }
@@ -491,7 +590,7 @@ impl<B: Backend> OperationContext<B> {
 
     /// Returns a typed shared-admission handle for parallel worker tasks that outlive an async poll.
     pub(crate) fn cpu_admission(&self) -> CpuAdmission<B> {
-        CpuAdmission(self.cpu_admission.clone())
+        CpuAdmission(self.promote_admission())
     }
 
     /// Runs synchronous CPU or native file work off Tokio while retaining foreground admission
@@ -560,6 +659,33 @@ const fn is_read_only(operation: Operation) -> bool {
     }
 }
 
+/// Returns whether a foreground operation may offload blocking CPU work and
+/// therefore needs lazy admission handoff support.
+const fn may_spawn_blocking(operation: Operation) -> bool {
+    match operation {
+        Operation::OpenIndex
+        | Operation::CreateIndex
+        | Operation::DropIndex
+        | Operation::OpenBulkBuild
+        | Operation::BulkBuildStatus
+        | Operation::StartBulkBuild
+        | Operation::AbortBulkBuild
+        | Operation::Get
+        | Operation::BatchGet => false,
+        Operation::Search
+        | Operation::Verify
+        | Operation::Insert
+        | Operation::Upsert
+        | Operation::Delete
+        | Operation::BatchMutate
+        | Operation::RunBulkBuild
+        | Operation::PublishBulkBuild
+        | Operation::CleanupBulkBuild
+        | Operation::SplitFixup
+        | Operation::MergeFixup => true,
+    }
+}
+
 /// Admitted foreground state handed to either the inline read-only runner or
 /// the spawned commit-boundary mutating runner.
 struct AdmittedOperation<B: Backend> {
@@ -567,21 +693,22 @@ struct AdmittedOperation<B: Backend> {
     index: Option<LogicalIndexId>,
     options: OperationOptions,
     started: Instant,
-    admission: ForegroundAdmission<B>,
+    admission: Admission<B>,
     backend: Arc<B>,
 }
 
-/// Releases foreground admission and observes one inline read-only operation
-/// on both normal completion and caller-initiated future drop.
+/// Observes one inline read-only operation on both normal completion and
+/// caller-initiated future drop, retaining foreground admission for the full
+/// operation future and releasing it before observing the outcome.
 struct ReadOperationGuard<B: Backend> {
     operation: Operation,
     started: Instant,
-    admission: Option<ForegroundAdmission<B>>,
+    admission: Option<GuardAdmission<B>>,
     observed: bool,
 }
 
 impl<B: Backend> ReadOperationGuard<B> {
-    fn new(operation: Operation, started: Instant, admission: ForegroundAdmission<B>) -> Self {
+    fn new(operation: Operation, started: Instant, admission: GuardAdmission<B>) -> Self {
         Self {
             operation,
             started,
@@ -590,15 +717,7 @@ impl<B: Backend> ReadOperationGuard<B> {
         }
     }
 
-    fn cpu_admission(&self) -> Option<Arc<Admission<B>>> {
-        match &self.admission {
-            Some(ForegroundAdmission::Shared { guard }) => Some(Arc::clone(guard)),
-            Some(ForegroundAdmission::Direct { .. }) | None => None,
-        }
-    }
-
     fn finish<T>(mut self, result: &Result<T>) {
-        // Release admission before invoking external metrics/tracing recorders.
         drop(self.admission.take());
         observe_operation(
             self.operation,
@@ -686,18 +805,48 @@ async fn cancel_task_before_commit<T>(
     }
 }
 
+/// High bit set on [`RuntimeInner::activity`] once shutdown begins closing.
+const ACTIVITY_CLOSING_BIT: usize = 1 << (usize::BITS - 1);
+
+/// Second-highest bit set on [`RuntimeInner::activity`] once backend release completes.
+const ACTIVITY_CLOSED_BIT: usize = 1 << (usize::BITS - 2);
+
+/// Bitmask for the active operation and worker count in [`RuntimeInner::activity`].
+const ACTIVITY_COUNT_MASK: usize = !(ACTIVITY_CLOSING_BIT | ACTIVITY_CLOSED_BIT);
+
+/// Maximum pre-allocated lock-free admission handoff slots per Runtime.
+/// Covers the default foreground limit (1,024) and up to 4,096 concurrent
+/// operations in at most 4 KiB without per-operation `Arc` allocation.
+const MAX_INLINE_ADMISSION_SLOTS: usize = 4_096;
+
+const SLOT_FREE: u8 = 0;
+const SLOT_DIRECT: u8 = 1;
+const SLOT_PROMOTED: u8 = 2;
+const SLOT_DETACHED_DONE: u8 = 3;
+const SLOT_GUARD_DROPPED: u8 = 4;
+
 pub(crate) struct RuntimeInner<B: Backend> {
     executor: Handle,
     config: RuntimeConfig,
     partition_cache: Arc<PartitionCache>,
     foreground: Arc<Semaphore>,
     foreground_waiting: Arc<Semaphore>,
+    /// Lock-free state slots coordinating lazy permit handoff from an inline
+    /// operation guard to detached blocking CPU work with zero hot-path `Arc`.
+    admission_slots: Box<[AtomicU8]>,
+    admission_slot_cursor: AtomicUsize,
     fixups: Mutex<FixupQueue>,
     /// Serializes backlog metric callbacks without holding the Fixup queue lock.
     fixup_reporting: Mutex<()>,
     fixup_available: Notify,
     maintenance_cancel: CancellationToken,
     graph_maintenance: graph_maintenance::GraphMaintenance,
+    /// Lock-free active count plus closing/closed flags. Foreground operations
+    /// enter and leave without acquiring `lifecycle`.
+    activity: Arc<AtomicUsize>,
+    /// Shared backend handle read lock-free on the hot path under `RwLock::read`
+    /// and taken once under `lifecycle` after `activity` drains to zero.
+    backend: Arc<RwLock<Option<Arc<B>>>>,
     lifecycle: Mutex<Lifecycle<B>>,
     terminal: Notify,
 }
@@ -739,22 +888,6 @@ impl<B: Backend> RuntimeInner<B> {
                 return Err(error);
             }
         };
-        // Ordinary operations retain direct admission without an allocation.
-        // Search, verify, and bulk operations share admission with CPU work.
-        let admission = if matches!(
-            operation,
-            Operation::Search
-                | Operation::Verify
-                | Operation::RunBulkBuild
-                | Operation::PublishBulkBuild
-                | Operation::CleanupBulkBuild
-        ) {
-            ForegroundAdmission::Shared {
-                guard: Arc::new(admission),
-            }
-        } else {
-            ForegroundAdmission::Direct { _guard: admission }
-        };
         let admitted = AdmittedOperation {
             operation,
             index,
@@ -770,9 +903,61 @@ impl<B: Backend> RuntimeInner<B> {
         }
     }
 
+    /// Splits one admitted foreground permit into its runner-owned lifetime
+    /// guard and lazy context promotion handle.
+    fn split_admission(
+        self: &Arc<Self>,
+        operation: Operation,
+        admission: Admission<B>,
+    ) -> (GuardAdmission<B>, ContextAdmission<B>) {
+        if !may_spawn_blocking(operation) {
+            return (
+                GuardAdmission::Direct { _guard: admission },
+                ContextAdmission::None,
+            );
+        }
+        let len = self.admission_slots.len();
+        let start = self.admission_slot_cursor.fetch_add(1, Ordering::Relaxed) % len;
+        let max_probes = if len == self.config.foreground_operation_limit() {
+            len
+        } else {
+            len.min(32)
+        };
+        for offset in 0..max_probes {
+            let idx = (start + offset) % len;
+            if self.admission_slots[idx]
+                .compare_exchange(SLOT_FREE, SLOT_DIRECT, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return (
+                    GuardAdmission::Slotted {
+                        admission: Some(admission),
+                        slot_idx: idx,
+                    },
+                    ContextAdmission::Slotted {
+                        inner: Arc::clone(self),
+                        slot_idx: idx,
+                        promoted: OnceLock::new(),
+                    },
+                );
+            }
+        }
+        let shared = Arc::new(admission);
+        (
+            GuardAdmission::Shared {
+                _guard: Arc::clone(&shared),
+            },
+            ContextAdmission::Shared(shared),
+        )
+    }
+
     /// Executes one admitted read-only foreground operation inline on the
     /// caller's task without outer task spawning or commit-boundary state.
-    async fn run_read_only<T, F, Fut>(&self, admitted: AdmittedOperation<B>, work: F) -> Result<T>
+    async fn run_read_only<T, F, Fut>(
+        self: &Arc<Self>,
+        admitted: AdmittedOperation<B>,
+        work: F,
+    ) -> Result<T>
     where
         F: FnOnce(OperationContext<B>) -> Fut,
         Fut: Future<Output = Result<T>>,
@@ -785,17 +970,18 @@ impl<B: Backend> RuntimeInner<B> {
             admission,
             backend,
         } = admitted;
+        let (guard_admission, context_admission) = self.split_admission(operation, admission);
         let write_beam_size = self.config.write_beam_size();
         let routing_working_bytes = self.config.routing_working_bytes();
         let partition_cache = self.partition_cache();
         let span = trace::operation_span(operation, index);
         async move {
-            // Declare the RAII guard before `context` and `work` so LIFO drop
-            // order always drops the read future (releasing any ReadTxn and
-            // cancelling active blocking CPU tasks via their drop guards) before
-            // the guard releases foreground admission and observes the outcome.
-            let guard = ReadOperationGuard::new(operation, started, admission);
-            let cpu_admission = guard.cpu_admission();
+            // Declare the observer guard before `context` and `work` so LIFO
+            // drop order always drops the read future (releasing any ReadTxn,
+            // cancelling active blocking CPU tasks via their drop guards, and
+            // dropping any context-held clones) before releasing or handing off
+            // foreground admission and observing the outcome.
+            let guard = ReadOperationGuard::new(operation, started, guard_admission);
             let cancellation = options.cancellation().cloned();
             let deadline = options.deadline();
             let context = OperationContext {
@@ -805,7 +991,7 @@ impl<B: Backend> RuntimeInner<B> {
                 routing_working_bytes,
                 partition_cache,
                 commit_boundary: CommitBoundary::ReadOnly,
-                cpu_admission,
+                admission: context_admission,
             };
             let result = match context.checkpoint() {
                 Ok(()) => {
@@ -838,7 +1024,11 @@ impl<B: Backend> RuntimeInner<B> {
     /// Executes one admitted mutating foreground operation on a spawned task
     /// guarded by [`CommitCancellation`] so started commits finish cleanly even
     /// if the caller drops or cancels its future.
-    async fn run_mutating<T, F, Fut>(&self, admitted: AdmittedOperation<B>, work: F) -> Result<T>
+    async fn run_mutating<T, F, Fut>(
+        self: &Arc<Self>,
+        admitted: AdmittedOperation<B>,
+        work: F,
+    ) -> Result<T>
     where
         T: Send + 'static,
         F: FnOnce(OperationContext<B>) -> Fut + Send + 'static,
@@ -852,10 +1042,7 @@ impl<B: Backend> RuntimeInner<B> {
             admission,
             backend,
         } = admitted;
-        let cpu_admission = match &admission {
-            ForegroundAdmission::Shared { guard } => Some(Arc::clone(guard)),
-            ForegroundAdmission::Direct { .. } => None,
-        };
+        let (guard_admission, context_admission) = self.split_admission(operation, admission);
         let cancellation = options.cancellation().cloned();
         let deadline = options.deadline();
         let (commit_cancellation, commit_start) = CommitCancellation::pair();
@@ -866,7 +1053,7 @@ impl<B: Backend> RuntimeInner<B> {
             routing_working_bytes: self.config.routing_working_bytes(),
             partition_cache: self.partition_cache(),
             commit_boundary: CommitBoundary::Armed(commit_start),
-            cpu_admission,
+            admission: context_admission,
         };
         // `observed` tracks whether the spawned task reported the operation's
         // true outcome; the caller side reports only when it won the
@@ -876,6 +1063,7 @@ impl<B: Backend> RuntimeInner<B> {
         let span = trace::operation_span(operation, index);
         let mut task = self.executor.spawn(
             async move {
+                let mut guard_admission = Some(guard_admission);
                 let result = match context.checkpoint() {
                     Ok(()) => work(context).await,
                     Err(error) => {
@@ -883,7 +1071,7 @@ impl<B: Backend> RuntimeInner<B> {
                         Err(error)
                     }
                 };
-                drop(admission);
+                drop(guard_admission.take());
                 observe_operation(
                     operation,
                     OperationOutcome::from_result(&result),
@@ -983,25 +1171,42 @@ impl<B: Backend> RuntimeInner<B> {
             }
         };
 
-        let backend = {
-            let mut lifecycle = self.lock_lifecycle();
-            check_control(options)?;
-            if lifecycle.phase != Phase::Accepting {
+        // Lock-free activity admission: CAS-increment only while Accepting.
+        let mut cur = self.activity.load(Ordering::Acquire);
+        loop {
+            if cur & (ACTIVITY_CLOSING_BIT | ACTIVITY_CLOSED_BIT) != 0 {
+                check_control(options)?;
                 return Err(Error::new(ErrorKind::RuntimeClosed));
             }
-            let Some(backend) = lifecycle.backend() else {
-                return Err(Error::new(ErrorKind::RuntimeClosed));
-            };
-            lifecycle.begin_activity();
-            backend
+            let next = cur
+                .checked_add(1)
+                .filter(|&v| v & (ACTIVITY_CLOSING_BIT | ACTIVITY_CLOSED_BIT) == 0)
+                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+            match self.activity.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => cur = observed,
+            }
+        }
+        // Construct Admission immediately so any early return below decrements
+        // `activity` cleanly via `Drop`.
+        let admission = Admission {
+            inner: Arc::clone(self),
+            permit: Some(permit),
         };
-        Ok((
-            Admission {
-                inner: Arc::clone(self),
-                _permit: permit,
-            },
-            backend,
-        ))
+        check_control(options)?;
+        let backend = self
+            .backend
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map(Arc::clone)
+            .ok_or_else(|| Error::new(ErrorKind::RuntimeClosed))?;
+        Ok((admission, backend))
     }
 
     fn begin_shutdown(self: &Arc<Self>) {
@@ -1010,6 +1215,11 @@ impl<B: Backend> RuntimeInner<B> {
             let started_closing = lifecycle.phase == Phase::Accepting;
             if started_closing {
                 lifecycle.phase = Phase::Closing;
+                // Total order on `activity` against `finish_activity`'s `fetch_sub`
+                // guarantees either this check or the last finishing activity
+                // observes `(CLOSING_BIT | 0)` and releases the backend once.
+                self.activity
+                    .fetch_or(ACTIVITY_CLOSING_BIT, Ordering::AcqRel);
             }
             (lifecycle.start_release_if_drained(), started_closing)
         };
@@ -1027,17 +1237,20 @@ impl<B: Backend> RuntimeInner<B> {
 
     /// Accounts one finished activity — a foreground operation or a stopping
     /// maintenance worker — releasing the backend once shutdown drained all.
+    ///
+    /// Hot path is a single atomic `fetch_sub`; the lifecycle mutex is touched
+    /// only by the final activity draining during shutdown.
     fn finish_activity(self: &Arc<Self>) {
-        let released_backend = {
-            let mut lifecycle = self.lock_lifecycle();
-            debug_assert!(lifecycle.active > 0);
-            if lifecycle.active > 0 {
-                lifecycle.active -= 1;
+        let prev = self.activity.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(prev & ACTIVITY_COUNT_MASK > 0);
+        if prev == (ACTIVITY_CLOSING_BIT | 1) {
+            let released_backend = {
+                let mut lifecycle = self.lock_lifecycle();
+                lifecycle.start_release_if_drained()
+            };
+            if let Some(backend) = released_backend {
+                self.release_backend(backend);
             }
-            lifecycle.start_release_if_drained()
-        };
-        if let Some(backend) = released_backend {
-            self.release_backend(backend);
         }
     }
 
@@ -1056,17 +1269,26 @@ impl<B: Backend> RuntimeInner<B> {
             let mut lifecycle = self.lock_lifecycle();
             debug_assert_eq!(lifecycle.phase, Phase::Releasing);
             lifecycle.phase = Phase::Closed;
+            self.activity
+                .fetch_or(ACTIVITY_CLOSED_BIT, Ordering::Release);
         }
         self.terminal.notify_waiters();
     }
 
     fn phase(&self) -> Phase {
+        let bits = self.activity.load(Ordering::Acquire);
+        if bits & ACTIVITY_CLOSED_BIT != 0 {
+            return Phase::Closed;
+        }
+        if bits & ACTIVITY_CLOSING_BIT == 0 {
+            return Phase::Accepting;
+        }
         self.lock_lifecycle().phase
     }
 
     /// Returns whether the Runtime still admits new foreground work.
     pub(crate) fn is_accepting(&self) -> bool {
-        self.phase() == Phase::Accepting
+        self.activity.load(Ordering::Acquire) & (ACTIVITY_CLOSING_BIT | ACTIVITY_CLOSED_BIT) == 0
     }
 
     /// Returns the validated process-local configuration.
@@ -1089,8 +1311,8 @@ impl<B: Backend> RuntimeInner<B> {
 
 struct Lifecycle<B: Backend> {
     phase: Phase,
-    active: usize,
-    backend: Option<Arc<B>>,
+    activity: Arc<AtomicUsize>,
+    backend: Arc<RwLock<Option<Arc<B>>>>,
 }
 
 impl<B: Backend> Lifecycle<B> {
@@ -1100,21 +1322,30 @@ impl<B: Backend> Lifecycle<B> {
         self.phase == Phase::Accepting
     }
 
-    /// Registers one admitted activity: a foreground operation's start or a
-    /// maintenance worker's lifetime.
+    /// Registers one admitted activity: a maintenance worker's lifetime.
     fn begin_activity(&mut self) {
-        self.active = self.active.saturating_add(1);
+        self.activity.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Returns the shared backend while it is still owned by the Runtime.
     fn backend(&self) -> Option<Arc<B>> {
-        self.backend.as_ref().map(Arc::clone)
+        self.backend
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map(Arc::clone)
     }
 
     fn start_release_if_drained(&mut self) -> Option<Arc<B>> {
-        if self.phase == Phase::Closing && self.active == 0 {
+        if self.phase == Phase::Closing
+            && (self.activity.load(Ordering::Acquire) & ACTIVITY_COUNT_MASK) == 0
+        {
             self.phase = Phase::Releasing;
-            let backend = self.backend.take();
+            let backend = self
+                .backend
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
             debug_assert!(backend.is_some());
             backend
         } else {
@@ -1131,19 +1362,142 @@ enum Phase {
     Closed,
 }
 
-/// CPU work shares foreground admission until its cooperatively cancelled task exits.
-enum ForegroundAdmission<B: Backend> {
-    Direct { _guard: Admission<B> },
-    Shared { guard: Arc<Admission<B>> },
+/// Runner-side owner of one foreground admission permit.
+///
+/// Guarantees admission stays held for the entire lifetime of the foreground
+/// future (even if the closure ignores its [`OperationContext`]), while
+/// coordinating lock-free permit handoff to detached blocking CPU work when
+/// promoted.
+enum GuardAdmission<B: Backend> {
+    Direct {
+        _guard: Admission<B>,
+    },
+    Slotted {
+        admission: Option<Admission<B>>,
+        slot_idx: usize,
+    },
+    Shared {
+        _guard: Arc<Admission<B>>,
+    },
+}
+
+impl<B: Backend> Drop for GuardAdmission<B> {
+    fn drop(&mut self) {
+        let Self::Slotted {
+            admission,
+            slot_idx,
+        } = self
+        else {
+            return;
+        };
+        let Some(admission) = admission.take() else {
+            return;
+        };
+        let slot = &admission.inner.admission_slots[*slot_idx];
+        let mut state = slot.load(Ordering::Acquire);
+        loop {
+            match state {
+                SLOT_DIRECT => {
+                    match slot.compare_exchange_weak(
+                        SLOT_DIRECT,
+                        SLOT_FREE,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            // Slot is freed strictly before the permit returns.
+                            drop(admission);
+                            return;
+                        }
+                        Err(actual) => state = actual,
+                    }
+                }
+                SLOT_PROMOTED => {
+                    match slot.compare_exchange_weak(
+                        SLOT_PROMOTED,
+                        SLOT_GUARD_DROPPED,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            // Hand off permit return responsibility to `DetachedAdmission`.
+                            admission.forget_permit();
+                            return;
+                        }
+                        Err(actual) => state = actual,
+                    }
+                }
+                SLOT_DETACHED_DONE => {
+                    // Detached CPU work already exited; free slot before returning permit.
+                    slot.store(SLOT_FREE, Ordering::Release);
+                    drop(admission);
+                    return;
+                }
+                _ => {
+                    debug_assert!(
+                        false,
+                        "unexpected admission slot state {state} on guard drop"
+                    );
+                    drop(admission);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Shared keep-alive token allocated only when a slotted foreground operation
+/// offloads blocking CPU work.
+struct DetachedAdmission<B: Backend> {
+    inner: Arc<RuntimeInner<B>>,
+    slot_idx: usize,
+}
+
+impl<B: Backend> Drop for DetachedAdmission<B> {
+    fn drop(&mut self) {
+        let slot = &self.inner.admission_slots[self.slot_idx];
+        match slot.compare_exchange(
+            SLOT_PROMOTED,
+            SLOT_DETACHED_DONE,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                // Runner guard is still alive and will free the slot and permit.
+            }
+            Err(SLOT_GUARD_DROPPED) => {
+                // Runner guard already dropped and forgot its permit; free the
+                // slot strictly before returning the permit to `foreground`.
+                slot.store(SLOT_FREE, Ordering::Release);
+                self.inner.foreground.add_permits(1);
+            }
+            Err(state) => {
+                debug_assert!(
+                    false,
+                    "unexpected admission slot state {state} on detached drop"
+                );
+            }
+        }
+        self.inner.finish_activity();
+    }
 }
 
 struct Admission<B: Backend> {
     inner: Arc<RuntimeInner<B>>,
-    _permit: OwnedSemaphorePermit,
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+impl<B: Backend> Admission<B> {
+    fn forget_permit(mut self) {
+        if let Some(permit) = self.permit.take() {
+            permit.forget();
+        }
+    }
 }
 
 impl<B: Backend> Drop for Admission<B> {
     fn drop(&mut self) {
+        drop(self.permit.take());
         self.inner.finish_activity();
     }
 }

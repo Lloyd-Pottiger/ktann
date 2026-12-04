@@ -76,9 +76,9 @@ async fn start_l2_build<B: Backend>(
 async fn reset_build_state_reserved<B: Backend>(memory: &MemoryBackend, job: &BulkBuildJob<B>) {
     let mut wtxn = memory.begin_write().await.unwrap();
     let reserved = ValueCodec::bootstrap()
-        .encode(&PersistentValue::BuildState(
+        .encode(&PersistentValue::BuildState(Box::new(
             ktann::storage::values::BuildState::reserved(job.descriptor().clone()),
-        ))
+        )))
         .unwrap();
     wtxn.put(
         Bytes::from(keys::build_state_key(job.logical_index_id())),

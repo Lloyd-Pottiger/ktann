@@ -133,7 +133,7 @@ pub async fn recall<B: Backend>(
     let k = 10;
     let mut total = 0.0;
     for query in queries {
-        let mut request = SearchRequest::new(query.clone(), k).expect("request");
+        let mut request = SearchRequest::new(query.as_ref(), k).expect("request");
         if let Some(limit) = label_le {
             request = request.with_predicate(Predicate::Compare {
                 field: FieldId(1),
@@ -226,7 +226,7 @@ pub async fn run<B: Backend>(backend: B, base: Vec<Arc<[f32]>>, queries: Vec<Arc
     // on each real adapter, including its snapshot and predicate implementation.
     let target = base.len() - 1;
     for query in &queries {
-        let request = SearchRequest::new(query.clone(), 1)
+        let request = SearchRequest::new(query.as_ref(), 1)
             .expect("request")
             .with_options(
                 SearchOptions::default()

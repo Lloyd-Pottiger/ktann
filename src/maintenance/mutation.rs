@@ -571,6 +571,7 @@ impl PreparedRecord {
     /// Derives one validated caller Record's persistent projection.
     fn new(manifest: &IndexManifest, kernel: &VectorKernel, record: &Record) -> Result<Self> {
         let tree_key = source::project_tree_key(manifest, record.fields())?;
+        let leaf_fields = manifest.project_leaf_fields(record.fields())?;
         let routing = kernel.preprocess(record.vector())?;
         let rabitq = RaBitQ::quantize_validated(&routing)?;
         Ok(Self {
@@ -585,11 +586,7 @@ impl PreparedRecord {
                 .payload()
                 .map(|payload| OpaquePayload::new(payload.clone()))
                 .transpose()?,
-            entry: LeafEntry::new_validated(
-                record.id().clone(),
-                Box::from(record.fields()),
-                rabitq,
-            ),
+            entry: LeafEntry::new_validated(record.id().clone(), leaf_fields, rabitq),
         })
     }
 }

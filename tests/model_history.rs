@@ -901,7 +901,7 @@ impl Driver {
         tag_filter: Option<i64>,
     ) {
         self.stats.searches += 1;
-        let mut request = SearchRequest::new(Arc::from(&vector[..]), k).expect("valid search");
+        let mut request = SearchRequest::new(&vector[..], k).expect("valid search");
         if let Some(tag) = tag_filter {
             request = request.with_predicate(Predicate::Compare {
                 field: FieldId(TAG_FIELD),

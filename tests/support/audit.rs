@@ -78,7 +78,7 @@ async fn read_manifest<B: Backend>(
         .await
         .map_err(|error| format!("read manifest: {error:?}"))?
     {
-        Some(PersistentValue::IndexManifest(manifest)) => Ok(manifest),
+        Some(PersistentValue::IndexManifest(manifest)) => Ok(*manifest),
         other => Err(format!(
             "manifest must decode as an Index Manifest, got {other:?}"
         )),
@@ -679,7 +679,7 @@ pub async fn settle<B: Backend>(index: &Index<B>, backend: &B, expected: u32) {
     let mut stable = 0_u32;
     loop {
         // Audit probes must also drive maintenance on explicitly graph-free fixtures.
-        let request = SearchRequest::new(zeros.clone(), 1)
+        let request = SearchRequest::new(zeros.as_ref(), 1)
             .expect("valid request")
             .with_options(
                 ktann::api::SearchOptions::default()
