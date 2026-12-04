@@ -7,6 +7,9 @@ use bytes::Bytes;
 use super::{Error, IndexConfig, Predicate, Result, validate_id};
 
 const MAX_K: usize = 65_536;
+/// Small-query floor for the engine-sized exact-rerank candidate pool:
+/// `M = max(16, k + ceil(k / 4))`.
+const DEFAULT_EXACT_RERANK_FLOOR: usize = 16;
 const MAX_SCANNED_TREE_KEYS: u32 = 65_536;
 const DEFAULT_VISITED_PARTITIONS: u32 = 4_096;
 const MAX_VISITED_PARTITIONS: u32 = 16_384;
@@ -63,7 +66,7 @@ impl SearchBudgets {
         }
         Ok(k.checked_add(k.div_ceil(4))
             .ok_or_else(Error::invalid_argument)?
-            .clamp(64, MAX_K))
+            .clamp(DEFAULT_EXACT_RERANK_FLOOR, MAX_K))
     }
 }
 
@@ -455,4 +458,23 @@ pub struct SearchOutcome {
     pub usage: SearchBudgetUsage,
     /// Every Search Budget dimension that prevented eligible work.
     pub exhausted: SearchBudgetExhaustion,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DEFAULT_EXACT_RERANK_FLOOR, MAX_K, SearchBudgets};
+
+    #[test]
+    fn exact_rerank_capacity_uses_floor_and_25_percent_headroom() {
+        assert_eq!(DEFAULT_EXACT_RERANK_FLOOR, 16);
+        assert!(SearchBudgets::exact_rerank_capacity(0).is_err());
+        assert_eq!(SearchBudgets::exact_rerank_capacity(1).unwrap(), 16);
+        assert_eq!(SearchBudgets::exact_rerank_capacity(10).unwrap(), 16);
+        assert_eq!(SearchBudgets::exact_rerank_capacity(12).unwrap(), 16);
+        assert_eq!(SearchBudgets::exact_rerank_capacity(13).unwrap(), 17);
+        assert_eq!(SearchBudgets::exact_rerank_capacity(20).unwrap(), 25);
+        assert_eq!(SearchBudgets::exact_rerank_capacity(100).unwrap(), 125);
+        assert_eq!(SearchBudgets::exact_rerank_capacity(MAX_K).unwrap(), MAX_K);
+        assert!(SearchBudgets::exact_rerank_capacity(MAX_K + 1).is_err());
+    }
 }

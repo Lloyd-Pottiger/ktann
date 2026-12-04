@@ -13,13 +13,24 @@ use std::fmt;
 
 use bytes::Bytes;
 
-use crate::api::{Error, ErrorKind, Result};
+use crate::api::{Error, ErrorKind, PartitionKey, Result};
 use crate::storage::keys::MAX_RECORD_ID_BYTES;
 
 use super::CoopBudget;
 use super::cache::LeafBody;
 use super::numeric::compare_finite;
 use super::rabitq::{RaBitQQuery, score_rough, score_rough_batch4};
+
+/// Snapshot-validated `Ready` leaf provenance carried by admitted candidates so
+/// exact reranking can look up and install epoch-validated canonical record
+/// vector bytes in [`PartitionCache`](super::cache::PartitionCache) without
+/// cloning `TreeKey`s during leaf scans.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ReadyLeafRef {
+    pub(crate) tree: u32,
+    pub(crate) partition: PartitionKey,
+    pub(crate) epoch: u64,
+}
 
 /// One globally retained candidate with its rough approximate distance.
 ///
@@ -29,6 +40,7 @@ use super::rabitq::{RaBitQQuery, score_rough, score_rough_batch4};
 pub(crate) struct LeafCandidate {
     record_id: Bytes,
     rough: f64,
+    ready_leaf: Option<ReadyLeafRef>,
 }
 
 impl LeafCandidate {
@@ -47,11 +59,34 @@ impl LeafCandidate {
         self.rough
     }
 
-    /// Constructs a standalone candidate for rerank and selection tests.
+    /// Returns the `Ready` leaf `(tree, partition, cache_epoch)` provenance
+    /// when this candidate was scanned from a `PartitionState::Ready` leaf.
+    pub(crate) const fn ready_leaf(&self) -> Option<ReadyLeafRef> {
+        self.ready_leaf
+    }
+
+    /// Constructs a standalone candidate without `Ready`-leaf provenance for
+    /// rerank and selection tests.
     #[cfg(test)]
     pub(crate) fn from_test(record_id: Bytes, rough: f64) -> Self {
         debug_assert!(rough.is_finite());
-        Self { record_id, rough }
+        Self {
+            record_id,
+            rough,
+            ready_leaf: None,
+        }
+    }
+
+    /// Constructs a standalone candidate carrying `Ready`-leaf provenance for
+    /// record-cache rerank tests.
+    #[cfg(test)]
+    pub(crate) fn from_test_ready(record_id: Bytes, rough: f64, ready_leaf: ReadyLeafRef) -> Self {
+        debug_assert!(rough.is_finite());
+        Self {
+            record_id,
+            rough,
+            ready_leaf: Some(ready_leaf),
+        }
     }
 }
 
@@ -117,11 +152,13 @@ impl GlobalCandidatePool {
 
     /// Scores eligible ordinals in 4-way batches and admits only globally competitive entries.
     /// `None` means the whole leaf; predicate matches preserve original ordinals.
+    /// `ready_leaf` is `Some(...)` only when the scanned leaf's snapshot state is `Ready`.
     pub(crate) async fn push_leaf(
         &mut self,
         leaf: &LeafBody,
         query: &RaBitQQuery,
         eligible: Option<&[usize]>,
+        ready_leaf: Option<ReadyLeafRef>,
         coop: &mut CoopBudget,
         check: &(impl Fn() -> Result<()> + Sync),
     ) -> Result<()> {
@@ -190,7 +227,7 @@ impl GlobalCandidatePool {
                     if score > cutoff {
                         continue;
                     }
-                    if self.admit(leaf.record_id(batch[lane]), score)? {
+                    if self.admit(leaf.record_id(batch[lane]), score, ready_leaf)? {
                         cutoff = self.rough_cutoff().unwrap_or(f64::INFINITY);
                     }
                 }
@@ -204,7 +241,7 @@ impl GlobalCandidatePool {
                     leaf.code(entry),
                     query,
                 );
-                if score <= cutoff && self.admit(leaf.record_id(entry), score)? {
+                if score <= cutoff && self.admit(leaf.record_id(entry), score, ready_leaf)? {
                     cutoff = self.rough_cutoff().unwrap_or(f64::INFINITY);
                 }
                 i += 1;
@@ -221,7 +258,7 @@ impl GlobalCandidatePool {
     /// storage, copying `id` into `Bytes` only when it actually enters the
     /// top-capacity heap. Rejects an immediate duplicate collision at the full
     /// heap root. Returns `true` if the heap root cutoff may have tightened.
-    fn admit(&mut self, id: &[u8], rough: f64) -> Result<bool> {
+    fn admit(&mut self, id: &[u8], rough: f64, ready_leaf: Option<ReadyLeafRef>) -> Result<bool> {
         if self.capacity == 0 {
             return Ok(false);
         }
@@ -245,6 +282,7 @@ impl GlobalCandidatePool {
                     *worst = LeafCandidate {
                         record_id: Bytes::copy_from_slice(id),
                         rough,
+                        ready_leaf,
                     };
                     self.id_bytes = next_id_bytes;
                     return Ok(true);
@@ -261,6 +299,7 @@ impl GlobalCandidatePool {
         self.candidates.push(LeafCandidate {
             record_id: Bytes::copy_from_slice(id),
             rough,
+            ready_leaf,
         });
         self.id_bytes = next_id_bytes;
         Ok(self.candidates.len() == self.capacity)
@@ -372,7 +411,7 @@ mod tests {
         scored: &[(usize, f64)],
     ) -> Result<()> {
         for &(entry, rough) in scored {
-            pool.admit(leaf.record_id(entry), rough)?;
+            pool.admit(leaf.record_id(entry), rough, None)?;
         }
         Ok(())
     }
@@ -456,7 +495,7 @@ mod tests {
         let mut pool = GlobalCandidatePool::new(1);
         let mut coop = CoopBudget::new();
         let error = pool
-            .push_leaf(&entries, &query, None, &mut coop, &check)
+            .push_leaf(&entries, &query, None, None, &mut coop, &check)
             .await
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Cancelled);
@@ -485,7 +524,7 @@ mod tests {
         let mut pool = GlobalCandidatePool::new(1);
         let mut coop = CoopBudget::new();
         assert_eq!(pool.rough_cutoff(), None);
-        pool.push_leaf(&entries, &query, Some(&[0]), &mut coop, &|| Ok(()))
+        pool.push_leaf(&entries, &query, Some(&[0]), None, &mut coop, &|| Ok(()))
             .await
             .unwrap();
         let cutoff = pool.rough_cutoff().unwrap();
@@ -498,7 +537,7 @@ mod tests {
             ) > cutoff
         );
         let before = pool.heap_bytes().unwrap();
-        pool.push_leaf(&entries, &query, Some(&[1, 2]), &mut coop, &|| Ok(()))
+        pool.push_leaf(&entries, &query, Some(&[1, 2]), None, &mut coop, &|| Ok(()))
             .await
             .unwrap();
         assert_eq!(pool.heap_bytes().unwrap(), before);
@@ -626,6 +665,7 @@ mod tests {
                                     leaf,
                                     &query,
                                     if filtered { Some(&indices) } else { None },
+                                    None,
                                     &mut coop,
                                     &|| Ok(()),
                                 )
@@ -691,7 +731,7 @@ mod tests {
             );
             let mut pool = GlobalCandidatePool::new(16);
             let mut coop = CoopBudget::new();
-            pool.push_leaf(&leaf, &query, None, &mut coop, &|| Ok(()))
+            pool.push_leaf(&leaf, &query, None, None, &mut coop, &|| Ok(()))
                 .await
                 .unwrap();
             assert_eq!(

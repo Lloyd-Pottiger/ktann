@@ -3156,25 +3156,22 @@ mod filtered_tests {
     }
 
     #[tokio::test]
-    async fn search_traversal_collects_zero_maintenance_fixups() {
+    async fn traversal_tags_ready_leaf_provenance_only_for_ready_leaves() {
         let manifest = manifest();
         let mut fixture = Fixture::new(&manifest);
         let tree = fixture.tree(1);
-        // Oversized Ready root (above max_leaf_entries) + DrainingSplit/Merging states
-        // must produce zero maintenance discoveries during strictly read-only search.
         fixture.header(&tree, 1, 2, 2, PartitionState::Ready);
         fixture.child(&tree, 1, 2, [1.0, 0.0]);
         fixture.header(&tree, 2, 1, 1, PartitionState::Merging);
         fixture.entry(&tree, 1, 2, "m1", 1, [1.0, 0.0]);
         fixture.child(&tree, 1, 3, [2.0, 0.0]);
-        // Ready leaf with count=1 (below min_leaf_entries -> would have been actionable).
         fixture.header(&tree, 3, 1, 1, PartitionState::Ready);
         fixture.entry(&tree, 1, 3, "m2", 1, [2.0, 0.0]);
 
         let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(fixture.items), &manifest);
         let kernel = VectorKernel::new(DIMENSION, Metric::L2, SEED).unwrap();
         let cache = PartitionCache::new(1 << 20);
-        let mut outcome = traverse(
+        let outcome = traverse(
             &mut txn,
             &cache,
             &kernel,
@@ -3189,9 +3186,28 @@ mod filtered_tests {
         )
         .await
         .unwrap();
-        assert!(
-            outcome.take_maintenance().is_empty(),
-            "read-only search traversal must never collect maintenance fixups"
+        let selected = outcome.into_candidates().select(2).unwrap();
+        assert_eq!(selected.len(), 2);
+        let m1 = selected
+            .iter()
+            .find(|c| c.record_id().as_ref() == b"m1")
+            .expect("merging leaf candidate");
+        let m2 = selected
+            .iter()
+            .find(|c| c.record_id().as_ref() == b"m2")
+            .expect("ready leaf candidate");
+        assert_eq!(
+            m1.ready_leaf(),
+            None,
+            "Merging leaf candidates must bypass record caching"
+        );
+        assert_eq!(
+            m2.ready_leaf(),
+            Some(crate::search::candidates::ReadyLeafRef {
+                tree: 0,
+                partition: pk(3),
+                epoch: 0,
+            })
         );
     }
 

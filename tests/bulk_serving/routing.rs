@@ -588,8 +588,9 @@ async fn warm_public_routing_reuses_bodies_without_changing_logical_work() {
         assert_eq!(cold.usage, warm.usage);
         assert!(cold_reads.scan + cold_reads.batch_scan > warm_reads.scan + warm_reads.batch_scan);
         assert_eq!(
-            cold_reads.batch_get, warm_reads.batch_get,
-            "cache warmth never skips snapshot Header or record authority"
+            cold_reads.batch_get,
+            warm_reads.batch_get + 1,
+            "warm search keeps snapshot Header authority while skipping the Ready-leaf record rerank batch_get"
         );
         match mode {
             RoutingMode::PartitionLocalHnsw { .. } => {

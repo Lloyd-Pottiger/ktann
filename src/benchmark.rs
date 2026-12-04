@@ -99,7 +99,7 @@ pub async fn search_diagnostics<B: Backend>(
             OperationOptions::default(),
             move |mut context| async move {
                 let mut observer = DiagnosticObserver::new(truth);
-                let (outcome, _maintenance) =
+                let outcome =
                     search_with_observer(&mut context, &cache, &manifest, prepared, &mut observer)
                         .await?;
                 let scanned_leaves: HashSet<PartitionKey> =

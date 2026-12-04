@@ -266,16 +266,14 @@ impl<B: Backend> Index<B> {
         let cache = self.partition_cache();
         // Search is strictly read-only: pending Structure Maintenance is
         // tracked by persisted `MaintenanceHint` keys and Foreground Mutations.
-        let (outcome, _maintenance) = self
-            .run_foreground(
-                Operation::Search,
-                operation_options,
-                move |mut context| async move {
-                    search::search(&mut context, &cache, &manifest, prepared).await
-                },
-            )
-            .await?;
-        Ok(outcome)
+        self.run_foreground(
+            Operation::Search,
+            operation_options,
+            move |mut context| async move {
+                search::search(&mut context, &cache, &manifest, prepared).await
+            },
+        )
+        .await
     }
 
     /// Runs one bounded, read-only verification of this index.

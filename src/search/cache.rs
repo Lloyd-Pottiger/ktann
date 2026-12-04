@@ -1,12 +1,17 @@
 //! Byte-bounded sharded cache of snapshot-validated, immutable Partition search
-//! bodies and persisted Partition Synopses.
+//! bodies, persisted Partition Synopses, and `Ready`-leaf canonical record
+//! vector bytes.
 //!
 //! Bodies contain Child Entries or Leaf Entries, including empty partitions.
 //! Explicit graph-index reads can attach a restored graph sharing the Child
 //! Entries (`Arc<InternalBody>`). Persisted Partition Synopses (including
 //! merged `Synopsis ∪ DrainSynopsis` for `ReceivingSplit` leaves keyed by the
 //! effective combined epoch) are cached under [`PartitionKind::Synopsis`] and
-//! are never synthesized from cached `LeafEntry`s (ADR 0010).
+//! are never synthesized from cached `LeafEntry`s (ADR 0010). Validated
+//! canonical raw little-endian `f32` vector slices from `Ready` leaves are
+//! cached under [`PartitionKind::Record`] keyed by `(index, tree_key,
+//! partition, record_id)` and validated against the leaf's monotonic `Ready`
+//! `cache_epoch`; `OpaquePayload` and filter fields are never cached.
 //!
 //! An entry is reusable only when its kind and epoch match the snapshot Header.
 //! Older cached epochs are reported as stale misses under the shard read lock
@@ -67,13 +72,14 @@ const SMALL_QUEUE_DIVISOR: u64 = 10;
 const MAX_FREQUENCY: u8 = 3;
 
 /// Number of [`PartitionKind`] variants for compact metric counter arrays.
-const PARTITION_KIND_COUNT: usize = 3;
+const PARTITION_KIND_COUNT: usize = 4;
 
 /// All [`PartitionKind`] variants in discriminant order for batched metric emission.
 const ALL_KINDS: [PartitionKind; PARTITION_KIND_COUNT] = [
     PartitionKind::Leaf,
     PartitionKind::Internal,
     PartitionKind::Synopsis,
+    PartitionKind::Record,
 ];
 
 /// Maximum cache misses batched together in one lockstep `batch_scan` wave.
@@ -94,6 +100,9 @@ pub(crate) enum PartitionKind {
     Internal = 1,
     /// A persisted `PartitionSynopsis` (or merged `ReceivingSplit` synopsis).
     Synopsis = 2,
+    /// Validated canonical raw little-endian `f32` vector bytes for one
+    /// `VectorRecord` belonging to a `Ready` leaf epoch.
+    Record = 3,
 }
 
 impl PartitionKind {
@@ -122,10 +131,12 @@ pub(crate) struct CacheKeyRef<'a> {
     tree_key: &'a TreeKey,
     partition: PartitionKey,
     kind: PartitionKind,
+    record_id: &'a [u8],
 }
 
 impl<'a> CacheKeyRef<'a> {
-    /// Creates a borrowed cache key without cloning `tree_key`.
+    /// Creates a borrowed cache key for a partition body or synopsis without
+    /// cloning `tree_key`.
     #[must_use]
     pub(crate) const fn new(
         index: LogicalIndexId,
@@ -138,6 +149,25 @@ impl<'a> CacheKeyRef<'a> {
             tree_key,
             partition,
             kind,
+            record_id: &[],
+        }
+    }
+
+    /// Creates a borrowed cache key for a `Ready`-leaf record vector without
+    /// cloning `tree_key` or `record_id`.
+    #[must_use]
+    pub(crate) const fn record(
+        index: LogicalIndexId,
+        tree_key: &'a TreeKey,
+        partition: PartitionKey,
+        record_id: &'a [u8],
+    ) -> Self {
+        Self {
+            index,
+            tree_key,
+            partition,
+            kind: PartitionKind::Record,
+            record_id,
         }
     }
 
@@ -149,6 +179,11 @@ impl<'a> CacheKeyRef<'a> {
             tree_key: self.tree_key.clone(),
             partition: self.partition,
             kind: self.kind,
+            record_id: if self.record_id.is_empty() {
+                Bytes::new()
+            } else {
+                Bytes::copy_from_slice(self.record_id)
+            },
         }
     }
 
@@ -160,21 +195,25 @@ impl<'a> CacheKeyRef<'a> {
             self.tree_key.as_bytes(),
             self.partition,
             self.kind,
+            self.record_id,
         )
     }
 }
 
 /// The identity of one cached partition artifact: one partition of one tree of
-/// one Logical Index, discriminated by [`PartitionKind`].
+/// one Logical Index, discriminated by [`PartitionKind`] (plus `record_id` for
+/// [`PartitionKind::Record`]).
 ///
 /// The kind is part of the key, so a partition whose level changed can never
-/// serve a body of the wrong kind, and synopses never collide with bodies.
+/// serve a body of the wrong kind, and synopses or record vectors never collide
+/// with bodies.
 #[derive(Clone, Eq, PartialEq)]
 pub(crate) struct CacheKey {
     index: LogicalIndexId,
     tree_key: TreeKey,
     partition: PartitionKey,
     kind: PartitionKind,
+    record_id: Bytes,
 }
 
 impl CacheKey {
@@ -191,17 +230,36 @@ impl CacheKey {
             tree_key,
             partition,
             kind,
+            record_id: Bytes::new(),
+        }
+    }
+
+    /// Creates the cache key for one `Ready`-leaf record vector.
+    #[must_use]
+    pub(crate) const fn record(
+        index: LogicalIndexId,
+        tree_key: TreeKey,
+        partition: PartitionKey,
+        record_id: Bytes,
+    ) -> Self {
+        Self {
+            index,
+            tree_key,
+            partition,
+            kind: PartitionKind::Record,
+            record_id,
         }
     }
 
     /// Borrows this key for zero-allocation lookups.
     #[must_use]
-    pub(crate) const fn as_ref(&self) -> CacheKeyRef<'_> {
+    pub(crate) fn as_ref(&self) -> CacheKeyRef<'_> {
         CacheKeyRef {
             index: self.index,
             tree_key: &self.tree_key,
             partition: self.partition,
             kind: self.kind,
+            record_id: self.record_id.as_ref(),
         }
     }
 
@@ -211,6 +269,7 @@ impl CacheKey {
         self.partition == other.partition
             && self.index == other.index
             && self.kind == other.kind
+            && self.record_id.as_ref() == other.record_id
             && self.tree_key.as_bytes() == other.tree_key.as_bytes()
     }
 
@@ -223,25 +282,45 @@ impl CacheKey {
 
 /// Fast non-cryptographic XXH3-64 hash over cache key components.
 ///
-/// Avoids streaming state initialization on the common zero-Tree-Key path by
-/// hashing a single 17-byte stack buffer directly.
+/// Avoids streaming state initialization on the common zero-Tree-Key paths
+/// (both partition keys and short Record IDs `<= 32` bytes) by hashing a single
+/// stack buffer directly.
 #[inline]
 fn hash_cache_key(
     index: LogicalIndexId,
     tree_key: &[u8],
     partition: PartitionKey,
     kind: PartitionKind,
+    record_id: &[u8],
 ) -> u64 {
     let mut fixed = [0_u8; 17];
     fixed[..8].copy_from_slice(&index.get().to_le_bytes());
     fixed[8..16].copy_from_slice(&partition.get().to_le_bytes());
     fixed[16] = kind as u8;
     if tree_key.is_empty() {
-        xxh3_64(&fixed)
+        if record_id.is_empty() {
+            xxh3_64(&fixed)
+        } else if record_id.len() <= 32 {
+            let mut buf = [0_u8; 49];
+            buf[..17].copy_from_slice(&fixed);
+            buf[17..17 + record_id.len()].copy_from_slice(record_id);
+            xxh3_64(&buf[..17 + record_id.len()])
+        } else {
+            let mut hasher = Xxh3::new();
+            hasher.update(&fixed);
+            hasher.update(record_id);
+            hasher.digest()
+        }
     } else {
         let mut hasher = Xxh3::new();
         hasher.update(&fixed);
+        if !record_id.is_empty() {
+            hasher.update(&(tree_key.len() as u32).to_le_bytes());
+        }
         hasher.update(tree_key);
+        if !record_id.is_empty() {
+            hasher.update(record_id);
+        }
         hasher.digest()
     }
 }
@@ -628,11 +707,41 @@ pub(crate) struct CachedSynopsisInstall {
     pub(crate) synopsis: Arc<PartitionSynopsis>,
 }
 
+/// One snapshot-validated canonical raw little-endian `f32` vector slice from
+/// a `Ready` leaf, ready for batch installation into [`PartitionCache`].
+///
+/// Carries only the validated raw vector bytes (`dimension * 4` bytes) — never
+/// `OpaquePayload` or filter fields.
+pub(crate) struct CachedRecordInstall {
+    pub(crate) index: LogicalIndexId,
+    pub(crate) tree_key: TreeKey,
+    pub(crate) partition: PartitionKey,
+    pub(crate) record_id: Bytes,
+    pub(crate) epoch: u64,
+    pub(crate) vector_le_bytes: Arc<[u8]>,
+}
+
+/// Accounted byte footprint of one cached canonical LE record vector entry,
+/// covering the `Arc<[u8]>` vector bytes, owned key bytes, and slot envelope.
+#[must_use]
+pub(crate) fn record_entry_bytes(
+    tree_key_bytes: usize,
+    record_id_bytes: usize,
+    vector_bytes: usize,
+) -> u64 {
+    (size_of::<CacheSlot>() as u64)
+        .saturating_add(16)
+        .saturating_add(tree_key_bytes as u64)
+        .saturating_add(record_id_bytes as u64)
+        .saturating_add(vector_bytes as u64)
+}
+
 /// Private payload stored in a `PartitionCache` slot without expanding
 /// `BodyEntries`.
 enum CachePayload {
     Body(Arc<CachedBody>),
     Synopsis(Arc<PartitionSynopsis>),
+    Record(Arc<[u8]>),
 }
 
 /// Cache-line-aligned wrapper around one shard's `RwLock<CacheShard>` to prevent
@@ -1027,6 +1136,7 @@ impl PartitionCache {
                 tree_key.as_bytes(),
                 partition,
                 PartitionKind::Synopsis,
+                &[],
             );
             let s = shard_index(hash);
             links.push((hash, shard_heads[s]));
@@ -1083,6 +1193,7 @@ impl PartitionCache {
                 tree_key.as_bytes(),
                 partition,
                 PartitionKind::Synopsis,
+                &[],
             );
             let s = shard_index(hash);
             links.push((hash, shard_heads[s]));
@@ -1160,9 +1271,123 @@ impl PartitionCache {
         self.install_payload_batch(entries);
     }
 
-    /// Shared batched install path for both decoded bodies and persisted
-    /// synopses. Locks each touched shard once, runs bounded local eviction,
-    /// and resolves any remaining global excess round-robin across shards.
+    /// Looks up a batch of epoch-validated canonical raw LE `VectorRecord`
+    /// vector slices for `Ready` leaf candidates, locking each touched shard at
+    /// most once and emitting batched `ktann.cache.lookup{level="record", ...}`
+    /// metrics.
+    ///
+    /// Callers MUST supply the `Ready` leaf's snapshot `PartitionHeader::cache_epoch()`.
+    /// Any Foreground Mutation touching that `Ready` leaf strictly increments its
+    /// monotonic `cache_epoch`, so `(index, tree_key, partition, record_id, epoch)`
+    /// uniquely identifies the exact validated vector bytes across all snapshots
+    /// and processes.
+    #[must_use]
+    pub(crate) fn lookup_record_batch(
+        &self,
+        index: LogicalIndexId,
+        requests: &[(&TreeKey, PartitionKey, &[u8], u64)],
+    ) -> Vec<Option<Arc<[u8]>>> {
+        let len = requests.len();
+        if len == 0 {
+            return Vec::new();
+        }
+        if self.capacity_bytes == 0 {
+            metrics::cache_lookup_batch(PartitionKind::Record, CacheLookupResult::Miss, len as u64);
+            return vec![None; len];
+        }
+
+        let mut out = vec![None; len];
+        let mut shard_heads = [NONE_IDX; NUM_SHARDS];
+        let mut links = Vec::with_capacity(len);
+        for (i, &(tree_key, partition, record_id, _)) in requests.iter().enumerate() {
+            let hash = hash_cache_key(
+                index,
+                tree_key.as_bytes(),
+                partition,
+                PartitionKind::Record,
+                record_id,
+            );
+            let s = shard_index(hash);
+            links.push((hash, shard_heads[s]));
+            shard_heads[s] = i;
+        }
+
+        let mut hits = 0_u64;
+        let mut stale_misses = 0_u64;
+        let mut misses = 0_u64;
+
+        for (s, &head) in shard_heads.iter().enumerate() {
+            if head == NONE_IDX {
+                continue;
+            }
+            let shard = self.read_shard(s);
+            let mut idx = head;
+            while idx != NONE_IDX {
+                let (hash, next) = links[idx];
+                let (tree_key, partition, record_id, epoch) = requests[idx];
+                let key = CacheKeyRef::record(index, tree_key, partition, record_id);
+                let (record, result) = shard.lookup_record(hash, key, epoch);
+                out[idx] = record;
+                match result {
+                    CacheLookupResult::Hit => hits += 1,
+                    CacheLookupResult::StaleMiss => stale_misses += 1,
+                    CacheLookupResult::Miss => misses += 1,
+                }
+                idx = next;
+            }
+        }
+
+        metrics::cache_lookup_batch(PartitionKind::Record, CacheLookupResult::Hit, hits);
+        metrics::cache_lookup_batch(
+            PartitionKind::Record,
+            CacheLookupResult::StaleMiss,
+            stale_misses,
+        );
+        metrics::cache_lookup_batch(PartitionKind::Record, CacheLookupResult::Miss, misses);
+        out
+    }
+
+    /// Publishes a batch of snapshot-validated canonical raw LE record vector
+    /// slices from `Ready` leaves, sharing the global byte capacity and 16-way
+    /// S3-FIFO shards with partition bodies and synopses.
+    pub(crate) fn install_record_batch(&self, items: Vec<CachedRecordInstall>) {
+        if items.is_empty() {
+            return;
+        }
+        if self.capacity_bytes == 0 {
+            metrics::cache_install_batch(
+                PartitionKind::Record,
+                CacheInstallResult::SkippedOversized,
+                items.len() as u64,
+            );
+            return;
+        }
+        let entries = items
+            .into_iter()
+            .map(|item| {
+                let bytes = record_entry_bytes(
+                    item.tree_key.as_bytes().len(),
+                    item.record_id.len(),
+                    item.vector_le_bytes.len(),
+                )
+                .max(1);
+                let key =
+                    CacheKey::record(item.index, item.tree_key, item.partition, item.record_id);
+                (
+                    key,
+                    item.epoch,
+                    bytes,
+                    CachePayload::Record(item.vector_le_bytes),
+                )
+            })
+            .collect();
+        self.install_payload_batch(entries);
+    }
+
+    /// Shared batched install path for decoded bodies, persisted synopses, and
+    /// `Ready`-leaf record vector slices. Locks each touched shard once, runs
+    /// bounded local eviction, and resolves any remaining global excess
+    /// round-robin across shards.
     fn install_payload_batch(&self, items: Vec<(CacheKey, u64, u64, CachePayload)>) {
         let mut oversized = [0_u64; PARTITION_KIND_COUNT];
         let mut installed = [0_u64; PARTITION_KIND_COUNT];
@@ -1523,6 +1748,34 @@ impl CacheShard {
             if let CachePayload::Synopsis(syn) = &slot.payload {
                 bump_frequency(&slot.frequency);
                 return (Some(Arc::clone(syn)), CacheLookupResult::Hit);
+            }
+            return (None, CacheLookupResult::Miss);
+        }
+        if slot.epoch < epoch {
+            (None, CacheLookupResult::StaleMiss)
+        } else {
+            (None, CacheLookupResult::Miss)
+        }
+    }
+
+    /// Performs a read-locked canonical LE record vector lookup and saturating
+    /// 2-bit frequency bump.
+    fn lookup_record(
+        &self,
+        hash: u64,
+        key: CacheKeyRef<'_>,
+        epoch: u64,
+    ) -> (Option<Arc<[u8]>>, CacheLookupResult) {
+        let Some(slot_idx) = self.find_slot(hash, key) else {
+            return (None, CacheLookupResult::Miss);
+        };
+        let Some(slot) = self.slot(slot_idx) else {
+            return (None, CacheLookupResult::Miss);
+        };
+        if slot.epoch == epoch {
+            if let CachePayload::Record(vector_le_bytes) = &slot.payload {
+                bump_frequency(&slot.frequency);
+                return (Some(Arc::clone(vector_le_bytes)), CacheLookupResult::Hit);
             }
             return (None, CacheLookupResult::Miss);
         }
@@ -1975,7 +2228,9 @@ impl BodyScan {
             PartitionKind::Internal => {
                 LogicalRange::child_entries(manifest, request.tree_key, request.partition)
             }
-            PartitionKind::Synopsis => return Err(Error::new(ErrorKind::Corruption)),
+            PartitionKind::Synopsis | PartitionKind::Record => {
+                return Err(Error::new(ErrorKind::Corruption));
+            }
         }?;
         Ok(Self {
             key: CacheKey::new(
@@ -2094,7 +2349,9 @@ impl BodyDecoder {
                 centroids: Vec::with_capacity(initial_items.saturating_mul(dimension)),
                 dispersions: Vec::new(),
             },
-            PartitionKind::Synopsis => return Err(Error::new(ErrorKind::Corruption)),
+            PartitionKind::Synopsis | PartitionKind::Record => {
+                return Err(Error::new(ErrorKind::Corruption));
+            }
         };
         Ok(Self {
             key: scan.key,
@@ -2438,8 +2695,9 @@ mod tests {
 
     use super::super::rabitq::RaBitQ;
     use super::{
-        BodyEntries, CacheKey, CacheKeyRef, CachedBody, CachedSynopsisInstall, InternalBody,
-        LeafBody, NUM_SHARDS, PartitionCache, PartitionKind, load_body, shard_index,
+        BodyEntries, CacheKey, CacheKeyRef, CachedBody, CachedRecordInstall, CachedSynopsisInstall,
+        InternalBody, LeafBody, NUM_SHARDS, PartitionCache, PartitionKind, load_body,
+        record_entry_bytes, shard_index,
     };
 
     fn index() -> LogicalIndexId {
@@ -3532,5 +3790,234 @@ mod tests {
             .expect("corrupt continuation fails closed");
         assert_eq!(error.kind(), ErrorKind::Corruption);
         assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn record_cache_validates_ready_epochs_emits_metrics_and_shares_capacity() {
+        let tree = tree_key();
+        let vec_v1: Arc<[u8]> = Arc::from(
+            [1.0_f32, 2.0, 3.0, 4.0]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<_>>(),
+        );
+        let vec_v2: Arc<[u8]> = Arc::from(
+            [9.0_f32, 8.0, 7.0, 6.0]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<_>>(),
+        );
+        let entry_bytes = record_entry_bytes(tree.as_bytes().len(), 2, vec_v1.len());
+
+        // Zero capacity disables record caching completely without storing anything.
+        let disabled = PartitionCache::new(0);
+        disabled.install_record_batch(vec![CachedRecordInstall {
+            index: index(),
+            tree_key: tree.clone(),
+            partition: pk(1),
+            record_id: Bytes::from_static(b"r1"),
+            epoch: 5,
+            vector_le_bytes: Arc::clone(&vec_v1),
+        }]);
+        assert_eq!(disabled.len(), 0);
+        assert_eq!(disabled.total_bytes(), 0);
+        assert_eq!(
+            disabled.lookup_record_batch(index(), &[(&tree, pk(1), b"r1", 5)]),
+            vec![None]
+        );
+
+        let cache = PartitionCache::new(entry_bytes * 4);
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || {
+            // Cold lookup misses.
+            let initial = cache.lookup_record_batch(index(), &[(&tree, pk(1), b"r1", 5)]);
+            assert!(initial[0].is_none());
+
+            // Install epoch 5 -> hit on epoch 5.
+            cache.install_record_batch(vec![CachedRecordInstall {
+                index: index(),
+                tree_key: tree.clone(),
+                partition: pk(1),
+                record_id: Bytes::from_static(b"r1"),
+                epoch: 5,
+                vector_le_bytes: Arc::clone(&vec_v1),
+            }]);
+            let hit = cache.lookup_record_batch(index(), &[(&tree, pk(1), b"r1", 5)]);
+            assert_eq!(hit[0].as_deref(), Some(vec_v1.as_ref()));
+
+            // Newer epoch 6 observes StaleMiss and replaces epoch 5 on install.
+            let stale = cache.lookup_record_batch(index(), &[(&tree, pk(1), b"r1", 6)]);
+            assert!(stale[0].is_none());
+            cache.install_record_batch(vec![CachedRecordInstall {
+                index: index(),
+                tree_key: tree.clone(),
+                partition: pk(1),
+                record_id: Bytes::from_static(b"r1"),
+                epoch: 6,
+                vector_le_bytes: Arc::clone(&vec_v2),
+            }]);
+
+            // Historical snapshot epoch 5 observes Miss and cannot downgrade epoch 6.
+            let historical = cache.lookup_record_batch(index(), &[(&tree, pk(1), b"r1", 5)]);
+            assert!(historical[0].is_none());
+            cache.install_record_batch(vec![CachedRecordInstall {
+                index: index(),
+                tree_key: tree.clone(),
+                partition: pk(1),
+                record_id: Bytes::from_static(b"r1"),
+                epoch: 5,
+                vector_le_bytes: Arc::clone(&vec_v1),
+            }]);
+            let kept = cache.lookup_record_batch(index(), &[(&tree, pk(1), b"r1", 6)]);
+            assert_eq!(kept[0].as_deref(), Some(vec_v2.as_ref()));
+        });
+
+        cache.assert_invariants();
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.total_bytes(), entry_bytes);
+
+        let mut counters = BTreeMap::new();
+        for (key, _, _, value) in snapshotter.snapshot().into_vec() {
+            if let DebugValue::Counter(count) = value
+                && matches!(
+                    key.key().name(),
+                    "ktann.cache.lookup" | "ktann.cache.install"
+                )
+            {
+                let mut labels: Vec<(String, String)> = key
+                    .key()
+                    .labels()
+                    .map(|l| (l.key().to_owned(), l.value().to_owned()))
+                    .collect();
+                labels.sort();
+                counters.insert((key.key().name().to_owned(), labels), count);
+            }
+        }
+        let lookup = |result: &str| {
+            counters
+                .get(&(
+                    "ktann.cache.lookup".to_owned(),
+                    vec![
+                        ("level".to_owned(), "record".to_owned()),
+                        ("result".to_owned(), result.to_owned()),
+                    ],
+                ))
+                .copied()
+                .unwrap_or(0)
+        };
+        let install = |result: &str| {
+            counters
+                .get(&(
+                    "ktann.cache.install".to_owned(),
+                    vec![
+                        ("level".to_owned(), "record".to_owned()),
+                        ("result".to_owned(), result.to_owned()),
+                    ],
+                ))
+                .copied()
+                .unwrap_or(0)
+        };
+        assert_eq!(lookup("hit"), 2);
+        assert_eq!(lookup("stale_miss"), 1);
+        assert_eq!(lookup("miss"), 2);
+        assert_eq!(install("installed"), 2);
+        assert_eq!(install("skipped_stale"), 1);
+
+        // Shared byte capacity bounds records + leaf bodies combined.
+        for i in 0..32_u8 {
+            cache.install_record_batch(vec![CachedRecordInstall {
+                index: index(),
+                tree_key: tree.clone(),
+                partition: pk(1),
+                record_id: Bytes::copy_from_slice(&[b'k', i]),
+                epoch: 6,
+                vector_le_bytes: Arc::clone(&vec_v2),
+            }]);
+        }
+        cache.assert_invariants();
+        assert!(cache.total_bytes() <= entry_bytes * 4);
+    }
+
+    #[test]
+    fn record_cache_keys_do_not_collide_across_trees_partitions_or_kinds() {
+        let tree_a = TreeKey::encode(&[DataType::String], &[Value::String("ab".to_owned())])
+            .expect("tree a");
+        let tree_b =
+            TreeKey::encode(&[DataType::String], &[Value::String("a".to_owned())]).expect("tree b");
+        let vec_a: Arc<[u8]> = Arc::from(
+            [1.0_f32]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<_>>(),
+        );
+        let vec_b: Arc<[u8]> = Arc::from(
+            [2.0_f32]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<_>>(),
+        );
+        let vec_c: Arc<[u8]> = Arc::from(
+            [3.0_f32]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<_>>(),
+        );
+
+        let cache = PartitionCache::new(1 << 20);
+        // Install a LeafBody at the same (index, tree_a, pk(1), epoch=3).
+        cache.install(
+            CacheKey::new(index(), tree_a.clone(), pk(1), PartitionKind::Leaf),
+            cached_leaf_body(3, &[b"c"]),
+        );
+        // Install records with overlapping concatenated bytes `(tree="ab", id="c")` vs `(tree="a", id="bc")`,
+        // plus a different partition key.
+        cache.install_record_batch(vec![
+            CachedRecordInstall {
+                index: index(),
+                tree_key: tree_a.clone(),
+                partition: pk(1),
+                record_id: Bytes::from_static(b"c"),
+                epoch: 3,
+                vector_le_bytes: Arc::clone(&vec_a),
+            },
+            CachedRecordInstall {
+                index: index(),
+                tree_key: tree_b.clone(),
+                partition: pk(1),
+                record_id: Bytes::from_static(b"bc"),
+                epoch: 3,
+                vector_le_bytes: Arc::clone(&vec_b),
+            },
+            CachedRecordInstall {
+                index: index(),
+                tree_key: tree_a.clone(),
+                partition: pk(2),
+                record_id: Bytes::from_static(b"c"),
+                epoch: 3,
+                vector_le_bytes: Arc::clone(&vec_c),
+            },
+        ]);
+
+        let hits = cache.lookup_record_batch(
+            index(),
+            &[
+                (&tree_a, pk(1), b"c", 3),
+                (&tree_b, pk(1), b"bc", 3),
+                (&tree_a, pk(2), b"c", 3),
+            ],
+        );
+        assert_eq!(hits[0].as_deref(), Some(vec_a.as_ref()));
+        assert_eq!(hits[1].as_deref(), Some(vec_b.as_ref()));
+        assert_eq!(hits[2].as_deref(), Some(vec_c.as_ref()));
+        assert!(
+            cache
+                .lookup_ref(
+                    CacheKeyRef::new(index(), &tree_a, pk(1), PartitionKind::Leaf),
+                    3
+                )
+                .is_some()
+        );
+        cache.assert_invariants();
     }
 }

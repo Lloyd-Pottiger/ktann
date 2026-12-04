@@ -145,17 +145,12 @@ impl PreparedSearch {
 /// and reranking — reads from the same snapshot. Cancellation and deadline
 /// are checked between stages; a search never commits, so a cancelled or
 /// expired operation is simply an error.
-///
-/// The second return value is the traversal's demand-driven maintenance
-/// discovery: visited partitions in a split or merge state and
-/// threshold-crossing `Ready` partitions, which the caller offers to the
-/// Runtime's Fixup queue after success.
 pub(crate) async fn search<B: Backend>(
     context: &mut OperationContext<B>,
     cache: &PartitionCache,
     handle_manifest: &IndexManifest,
     prepared: PreparedSearch,
-) -> Result<(SearchOutcome, Vec<(TreeKey, PartitionKey)>)> {
+) -> Result<SearchOutcome> {
     search_with_observer(context, cache, handle_manifest, prepared, &mut NoopObserver).await
 }
 
@@ -167,14 +162,14 @@ pub(crate) async fn search_with_observer<B: Backend, O: SearchObserver>(
     handle_manifest: &IndexManifest,
     prepared: PreparedSearch,
     observer: &mut O,
-) -> Result<(SearchOutcome, Vec<(TreeKey, PartitionKey)>)> {
+) -> Result<SearchOutcome> {
     context.checkpoint()?;
     if matches!(prepared.filter, CompiledFilter::Unsatisfiable)
         || prepared.plan.as_ref().is_some_and(TreeKeyPlan::is_empty)
     {
         let outcome = SearchOutcome::default();
         metrics::search_budget(&outcome.usage, &outcome.exhausted);
-        return Ok((outcome, Vec::new()));
+        return Ok(outcome);
     }
 
     let backend = context.backend();
@@ -224,7 +219,7 @@ pub(crate) async fn search_with_observer<B: Backend, O: SearchObserver>(
     .with_prefetched_root_header(prefetched_root_header)
     .with_routing_mode(routing_mode);
     let execution = context.search_execution();
-    let mut traversal = traverse_with_leaf_observer(
+    let traversal = traverse_with_leaf_observer(
         &mut txn,
         cache,
         prepared.kernel,
@@ -236,7 +231,6 @@ pub(crate) async fn search_with_observer<B: Backend, O: SearchObserver>(
     .await?;
     context.checkpoint()?;
 
-    let maintenance = traversal.take_maintenance();
     let visited_partitions = traversal.visited_partitions();
     let visited_leaf_entries = traversal.visited_leaf_entries();
     let partition_budget_exhausted = traversal.partition_budget_exhausted();
@@ -258,6 +252,8 @@ pub(crate) async fn search_with_observer<B: Backend, O: SearchObserver>(
         .exact_query_from_validated(&prepared.vector, prepared.exact_query_norm);
     let rerank = exact_rerank_validated(
         &mut txn,
+        cache,
+        enumeration.trees(),
         exact_query,
         selected,
         prepared.k,
@@ -283,7 +279,7 @@ pub(crate) async fn search_with_observer<B: Backend, O: SearchObserver>(
         },
     };
     metrics::search_budget(&outcome.usage, &outcome.exhausted);
-    Ok((outcome, maintenance))
+    Ok(outcome)
 }
 
 /// Opens one read transaction for a zero-Tree-Key index, batching the Manifest
@@ -342,4 +338,220 @@ async fn open_zero_tree_key_search<'b, 'm, B: Backend>(
 
     let enumeration = TreeKeyEnumeration::from_single_tree(tree_key, filter);
     Ok((txn, enumeration, prefetched_root))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use bytes::Bytes;
+
+    use crate::api::{IndexConfig, LogicalIndexId, Metric, PartitionKey, SearchBudgets};
+    use crate::runtime::routing_graph::SearchExecution;
+    use crate::search::CoopBudget;
+    use crate::search::cache::PartitionCache;
+    use crate::search::numeric::VectorKernel;
+    use crate::search::rabitq::RaBitQ;
+    use crate::search::rerank::exact_rerank_validated;
+    use crate::search::traverse::{DEFAULT_LEAF_BEAM, TraversalRequest, traverse};
+    use crate::storage::ReadLogicalTxn;
+    use crate::storage::keys::{self, TreeKey};
+    use crate::storage::test_support::MockReadTxn;
+    use crate::storage::values::{
+        IndexLifecycle, IndexManifest, LeafEntry, PartitionHeader, PartitionState, PersistentValue,
+        ValueCodec, VectorRecord,
+    };
+
+    fn snapshot_items(
+        manifest: &IndexManifest,
+        kernel: &VectorKernel,
+        tree_key: &TreeKey,
+        epoch: u64,
+        records: &[(&[u8], [f32; 2])],
+        header_only: bool,
+    ) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let index = manifest.logical_index_id();
+        let codec = ValueCodec::for_index(manifest);
+        let root = PartitionKey::ROOT;
+        let mut items = vec![(
+            keys::header_key(index, tree_key, root),
+            codec
+                .encode(&PersistentValue::PartitionHeader(
+                    PartitionHeader::new(1, records.len() as u32, epoch, PartitionState::Ready)
+                        .expect("header"),
+                ))
+                .expect("encode header"),
+        )];
+        if header_only {
+            return items;
+        }
+        for &(id_bytes, vector) in records {
+            let id = Bytes::copy_from_slice(id_bytes);
+            let rotated = kernel.preprocess(&vector).expect("preprocess");
+            let code = RaBitQ::quantize(&rotated).expect("rabitq");
+            items.push((
+                keys::leaf_entry_key(index, tree_key, root, &id).expect("leaf key"),
+                codec
+                    .encode(&PersistentValue::LeafEntry(LeafEntry::new(
+                        id.clone(),
+                        vec![],
+                        code,
+                    )))
+                    .expect("encode leaf entry"),
+            ));
+            items.push((
+                keys::record_key(index, &id).expect("record key"),
+                codec
+                    .encode(&PersistentValue::VectorRecord(VectorRecord::new(
+                        id,
+                        vector.to_vec(),
+                        vec![],
+                    )))
+                    .expect("encode record"),
+            ));
+        }
+        items
+    }
+
+    async fn run_on_snapshot(
+        txn: &mut ReadLogicalTxn<'_, MockReadTxn>,
+        cache: &PartitionCache,
+        trees: &[TreeKey],
+        kernel: &VectorKernel,
+        routing: Arc<[f32]>,
+        query_vec: &[f32],
+        norm: f64,
+    ) -> crate::search::rerank::ExactRerankOutcome {
+        let execution = SearchExecution::inline_for_tests(64 << 20);
+        let mut coop = CoopBudget::new();
+        let req = TraversalRequest::new(
+            routing,
+            trees,
+            None,
+            SearchBudgets::default(),
+            DEFAULT_LEAF_BEAM,
+        )
+        .expect("request");
+        let traversal = traverse(txn, cache, kernel, req, &execution, &mut coop)
+            .await
+            .expect("traverse");
+        let selected = traversal.into_candidates().select(2).expect("select");
+        let exact_query = kernel
+            .metric_kernel()
+            .exact_query_from_validated(query_vec, norm);
+        exact_rerank_validated(
+            txn,
+            cache,
+            trees,
+            exact_query,
+            selected,
+            2,
+            &mut coop,
+            &|| Ok(()),
+        )
+        .await
+        .expect("rerank")
+    }
+
+    #[tokio::test]
+    async fn multi_snapshot_search_and_rerank_share_record_cache_without_staleness() {
+        let manifest = IndexManifest::new(
+            IndexLifecycle::Active,
+            LogicalIndexId::new(7).expect("id"),
+            IndexConfig::new(2, Metric::L2)
+                .expect("config")
+                .without_local_graph(),
+            [9; 32],
+        )
+        .expect("manifest");
+        let kernel = VectorKernel::new(2, Metric::L2, *manifest.rotation_seed()).expect("kernel");
+        let tree_key = TreeKey::encode(&[], &[]).expect("empty tree key");
+        let trees = [tree_key.clone()];
+        let query_vec = [1.0_f32, 0.0];
+        let (routing, norm) = kernel
+            .preprocess_validated_query(&query_vec)
+            .expect("query");
+        let routing: Arc<[f32]> = Arc::from(routing);
+        let cache = PartitionCache::new(1 << 20);
+
+        let v1_records: &[(&[u8], [f32; 2])] = &[(b"r0", [1.0, 0.0]), (b"r1", [5.0, 0.0])];
+        let v2_records: &[(&[u8], [f32; 2])] = &[(b"r0", [100.0, 0.0]), (b"r1", [5.0, 0.0])];
+
+        // 1. Snapshot S2 (post-upsert epoch 11) runs FIRST and warms PartitionCache.
+        let mut s2_cold = ReadLogicalTxn::for_index(
+            MockReadTxn::new(snapshot_items(
+                &manifest, &kernel, &tree_key, 11, v2_records, false,
+            )),
+            &manifest,
+        );
+        let outcome_s2_cold = run_on_snapshot(
+            &mut s2_cold,
+            &cache,
+            &trees,
+            &kernel,
+            Arc::clone(&routing),
+            &query_vec,
+            norm,
+        )
+        .await;
+        assert_eq!(outcome_s2_cold.hits()[0].id().as_ref(), b"r1");
+        assert_eq!(outcome_s2_cold.hits()[0].distance(), 4.0);
+        assert_eq!(outcome_s2_cold.hits()[1].id().as_ref(), b"r0");
+        assert_eq!(outcome_s2_cold.hits()[1].distance(), 99.0);
+
+        // 2. Historical snapshot S1 (pre-upsert epoch 10) runs against the SAME
+        //    warm PartitionCache: misses epoch 11 without downgrading it, reads
+        //    pre-upsert vector [1.0, 0.0] from S1, and returns distance 0.0.
+        let mut s1 = ReadLogicalTxn::for_index(
+            MockReadTxn::new(snapshot_items(
+                &manifest, &kernel, &tree_key, 10, v1_records, false,
+            )),
+            &manifest,
+        );
+        let outcome_s1 = run_on_snapshot(
+            &mut s1,
+            &cache,
+            &trees,
+            &kernel,
+            Arc::clone(&routing),
+            &query_vec,
+            norm,
+        )
+        .await;
+        assert_eq!(outcome_s1.hits()[0].id().as_ref(), b"r0");
+        assert_eq!(outcome_s1.hits()[0].distance(), 0.0);
+        assert_eq!(outcome_s1.hits()[1].id().as_ref(), b"r1");
+        assert_eq!(outcome_s1.hits()[1].distance(), 4.0);
+
+        // 3. Another S2 query (epoch 11) against a header-only, scan-failing
+        //    snapshot proves BOTH leaf body AND record cache survived S1 intact
+        //    with zero leaf scans and zero record KV reads.
+        let mut s2_warm = ReadLogicalTxn::for_index(
+            MockReadTxn::new(snapshot_items(
+                &manifest, &kernel, &tree_key, 11, v2_records, true,
+            ))
+            .with_failing_scans(),
+            &manifest,
+        );
+        let outcome_s2_warm = run_on_snapshot(
+            &mut s2_warm,
+            &cache,
+            &trees,
+            &kernel,
+            routing,
+            &query_vec,
+            norm,
+        )
+        .await;
+        let raw = s2_warm.into_raw();
+        assert_eq!(raw.scans, 0, "S2 leaf body must remain warm after S1");
+        assert!(
+            raw.batch_sizes.is_empty(),
+            "S2 record cache must remain warm after S1"
+        );
+        assert_eq!(outcome_s2_warm.hits()[0].id().as_ref(), b"r1");
+        assert_eq!(outcome_s2_warm.hits()[0].distance(), 4.0);
+        assert_eq!(outcome_s2_warm.hits()[1].id().as_ref(), b"r0");
+        assert_eq!(outcome_s2_warm.hits()[1].distance(), 99.0);
+    }
 }

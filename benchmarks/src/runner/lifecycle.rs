@@ -73,8 +73,7 @@ pub(super) async fn run_lifecycle_case<B: Backend>(
         (runtime, index)
     };
     let (topology, maintenance_drain_seconds) =
-        settle_and_drain_topology(&index, dataset, spec, metric_capture, convergence_deadline)
-            .await?;
+        settle_and_drain_topology(&index, spec, metric_capture, convergence_deadline).await?;
     let convergence_completed = Instant::now();
     let convergence_wall_seconds = convergence_completed
         .duration_since(convergence_started)

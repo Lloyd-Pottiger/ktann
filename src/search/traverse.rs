@@ -39,9 +39,9 @@ use super::cache::{
     CachedBody, PartitionCache, PartitionKind, estimated_body_bytes, load_bodies_lockstep,
     load_body,
 };
-use super::candidates::GlobalCandidatePool;
 #[cfg(test)]
 use super::candidates::LeafCandidate;
+use super::candidates::{GlobalCandidatePool, ReadyLeafRef};
 use super::numeric::MetricKernel;
 use super::plan::TreePredicates;
 use super::predicate::CompiledPredicate;
@@ -322,12 +322,6 @@ impl TraversalOutcome {
     #[must_use]
     pub(crate) fn into_candidates(self) -> GlobalCandidatePool {
         self.candidates
-    }
-
-    /// Search is strictly read-only and never collects maintenance work;
-    /// retained as an empty return for caller signature compatibility.
-    pub(crate) fn take_maintenance(&mut self) -> Vec<(TreeKey, PartitionKey)> {
-        Vec::new()
     }
 
     /// Returns the distinct partition bodies logically visited.
@@ -1469,8 +1463,21 @@ impl Traversal {
                 )
                 .await
         } else {
-            self.scan_leaf(context, visit.entry.tree, body, visit.predicate, coop)
-                .await?;
+            let ready_leaf =
+                (visit.header.state() == PartitionState::Ready).then_some(ReadyLeafRef {
+                    tree: visit.entry.tree,
+                    partition: visit.entry.partition,
+                    epoch: visit.header.cache_epoch(),
+                });
+            self.scan_leaf(
+                context,
+                visit.entry.tree,
+                ready_leaf,
+                body,
+                visit.predicate,
+                coop,
+            )
+            .await?;
             on_leaf(visit.entry.partition);
             Ok(())
         }
@@ -1483,6 +1490,7 @@ impl Traversal {
         &mut self,
         context: &VisitContext<'_>,
         tree: u32,
+        ready_leaf: Option<ReadyLeafRef>,
         body: &CachedBody,
         predicate: Option<&CompiledPredicate>,
         coop: &mut CoopBudget,
@@ -1536,7 +1544,7 @@ impl Traversal {
         }
         let eligible = predicate.map(|_| self.eligible_scratch.as_slice());
         self.candidates
-            .push_leaf(leaf, context.query, eligible, coop, &|| {
+            .push_leaf(leaf, context.query, eligible, ready_leaf, coop, &|| {
                 context.execution.checkpoint()
             })
             .await?;

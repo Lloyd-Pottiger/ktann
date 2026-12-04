@@ -161,6 +161,9 @@ fn encoded_scores_match_expanded_reference_at_layout_and_numeric_boundaries() {
         15,
         16,
         17,
+        31,
+        32,
+        33,
         65,
         127,
         128,
@@ -208,6 +211,9 @@ fn decoded_scores_preserve_encoded_bits_at_numeric_and_layout_boundaries() {
         15,
         16,
         17,
+        31,
+        32,
+        33,
         65,
         127,
         128,
@@ -260,6 +266,56 @@ fn integer_scores_cover_maximum_partial_sums() {
             let components = vec![f32::MAX; dimension];
             assert_validated_parity(&encoded, &components);
         }
+    }
+}
+
+#[test]
+fn i8_query_quantization_bounds_memory_and_is_exact_at_max_dimension() {
+    let query_vec: Vec<f32> = (0..MAX_DIMENSION)
+        .map(|i| if i % 2 == 0 { 1.0 } else { -1.0 })
+        .collect();
+    let query = RaBitQQuery::new(&query_vec, Metric::InnerProduct).expect("valid query");
+    assert_eq!(query.dimension(), MAX_DIMENSION);
+    assert!(query.heap_bytes() >= MAX_DIMENSION * size_of::<i8>());
+    assert!(query.heap_bytes() < MAX_DIMENSION * size_of::<i16>());
+    assert!(
+        query
+            .components()
+            .iter()
+            .all(|&c| (-127..=127).contains(&c))
+    );
+    assert!(query.components().iter().all(|&c| c != i8::MIN));
+
+    // Extreme same-sign and alternating-sign dots hit +/- 127 * 127 * MAX_DIMENSION
+    // = +/- 264_257_536, well within i32::MIN..=i32::MAX without overflow.
+    for code_sign in [-127_i8, 127_i8] {
+        let codes: Vec<i8> = query
+            .components()
+            .iter()
+            .map(|&q| if q >= 0 { code_sign } else { -code_sign })
+            .collect();
+        let expected_sum = i64::from(127) * i64::from(code_sign) * (MAX_DIMENSION as i64);
+        assert!(i32::try_from(expected_sum).is_ok());
+        let encoded = independently_encode_payload(&codes, 1.0);
+        let decoded = RaBitQ::decode(&encoded, MAX_DIMENSION).expect("valid payload");
+        let dist = decoded.approximate_distance(&query);
+        let single = score_rough(
+            1.0,
+            f64::from(127_u32 * 127 * MAX_DIMENSION as u32),
+            &codes,
+            &query,
+        );
+        let batch = score_rough_batch4(
+            [1.0; 4],
+            [f64::from(127_u32 * 127 * MAX_DIMENSION as u32); 4],
+            [&codes, &codes, &codes, &codes],
+            &query,
+        );
+        // `query.scale = 1.0 / 127.0`, so `dot = expected_sum / 127.0 = code_sign * MAX_DIMENSION`.
+        let expected_dot = (expected_sum as f64) * (1.0 / 127.0);
+        assert_eq!(dist.to_bits(), (-expected_dot).to_bits());
+        assert_eq!(single.to_bits(), dist.to_bits());
+        assert!(batch.iter().all(|&v| v.to_bits() == dist.to_bits()));
     }
 }
 
@@ -384,7 +440,7 @@ fn expanded_reference_rough(encoded: &[u8], components: &[f32], metric: Metric) 
         .iter()
         .map(|&v| f64::from(v).abs())
         .fold(0.0, f64::max);
-    let query_limit = (32767_usize.min(i32::MAX as usize / (127 * components.len()))) as f64;
+    let query_limit = 127.0_f64;
     let query_scale = if maximum == 0.0 {
         1.0
     } else {
