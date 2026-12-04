@@ -179,15 +179,15 @@ async fn quality<B: Backend>(
     let after = ResourceSnapshot::capture().unwrap();
     let mut diagnostic_coverage = Vec::new();
     for (query, expected) in queries.iter().zip(truth) {
-        let (_, diagnostic) = index
-            .benchmark_search(
-                SearchRequest::new(query.clone(), 100)
-                    .unwrap()
-                    .with_options(options),
-                expected.iter().cloned().collect(),
-            )
-            .await
-            .unwrap();
+        let (_, diagnostic) = ktann::benchmark::search_diagnostics(
+            index,
+            SearchRequest::new(query.clone(), 100)
+                .unwrap()
+                .with_options(options),
+            expected.iter().cloned().collect(),
+        )
+        .await
+        .unwrap();
         let n = expected.len() as f64;
         diagnostic_coverage.push(json!({
             "true_neighbor_leaf_coverage": diagnostic.neighbors_in_leaves as f64/n,

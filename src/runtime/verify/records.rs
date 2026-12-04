@@ -21,7 +21,7 @@ use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result, VerifyIssueKind};
 use crate::search::numeric::VectorKernel;
-use crate::search::rabitq::RaBitQ7;
+use crate::search::rabitq::RaBitQ;
 use crate::storage::keys::TreeKey;
 use crate::storage::values::{
     IndexManifest, LeafEntry, PersistentValue, RecordLocation, VectorRecord,
@@ -149,8 +149,8 @@ impl RecordLedger {
     ) -> Option<[u8; 16]> {
         let expected = || -> Result<Vec<u8>> {
             let routing = self.kernel.preprocess(record.vector())?;
-            let rabitq7 = RaBitQ7::quantize(&routing)?;
-            let entry = LeafEntry::new(id.clone(), record.fields().to_vec(), rabitq7);
+            let rabitq = RaBitQ::quantize_validated(&routing)?;
+            let entry = LeafEntry::new_validated(id.clone(), record.fields().to_vec(), rabitq);
             cx.codec.encode(&PersistentValue::LeafEntry(entry))
         }();
         let canonical = match expected {

@@ -10,7 +10,18 @@ rerank decisions below still apply.
 The scalar-f64 approximate-dot policy below is superseded by integer query/code
 scoring with conservative bounds for query quantization and final f64 scaling
 in [Search Design](../design/search.md#3-conservative-approximate-intervals).
-Persistent RaBitQ7 encoding and exact reranking remain unchanged.
+
+Amended: the bit-packed 7-bit sign/magnitude streams (`[-63, 63]`)
+described below are replaced by contiguous two's-complement `i8`
+codes in `[-127, 127]` (`12 + dimension` bytes total, with no redundant `u32`
+length prefix on `LeafEntry`), rejecting `-128` (`0x80`) fail-closed on encode
+and decode. Initial quantization scales by `max_abs / 127`, integer query
+quantization uses `L = min(32767, floor(i32::MAX / (127 * n)))` to preserve
+exact `i32` dot accumulation up to `MAX_DIMENSION = 16,384`, and
+`reconstruction_error_upper` uses a deterministic 8-lane `f64` sum of squared
+residuals `sse` multiplied by an analytical `(1 + 1e-9)` safety factor before
+upward-rounded square-root conversion to `f32` (`ceil_sqrt_f32(sse * (1 + 1e-9))`). See
+[Search Design](../design/search.md#2-absolute-rabitq-format).
 
 Production leaves use an absolute per-vector RaBitQ7 algorithm rather than a partition-centroid-relative one-bit codec. After metric preprocessing and one persisted index-seeded Givens rotation, each dimension is encoded as one sign bit plus six magnitude bits. The Persistent Format fixes the rotation as three ChaCha8-seeded Fisher-Yates pairing rounds with the fixed f32 coefficient `1/sqrt(2)`, so every process reproduces it. Least-squares rescaling uses the signed integer code (sign applied to magnitude), not the unsigned magnitude. Each Leaf Entry stores its vector-local f32 scale, exact u32 squared integer-code norm, and an upward-rounded f32 reconstruction-error bound. Persisting the integer-code norm makes L2 metadata exactly consistent with the stored scale. No partition quantization parameters exist. Consequently an unchanged entry can copy its RaBitQ7 payload verbatim during split or merge even when the target centroid differs; only insert and a vector-changing upsert re-run preprocessing, rotation, and encoding. KTANN owns and versions the complete codec, rotation generator, and formulas.
 

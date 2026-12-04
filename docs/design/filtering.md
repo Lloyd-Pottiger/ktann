@@ -52,10 +52,17 @@ floating-point zero is canonicalized to positive zero. Comparison literals
 cannot be NULL, and `In` lists cannot contain NULL.
 
 `SearchRequest::with_predicate` attaches an expression. Schema-dependent
-validation occurs during explicit request validation or search submission.
-Every field reference must exist, including in empty `In` lists and nested predicates.
-`CompiledPredicate::compile` validates the expression, binds referenced fields,
-and compiles membership lists into sorted, deduplicated sets. The public
+validation occurs once during explicit `SearchRequest::validate(&IndexConfig, SearchBudgets)`
+or search submission. Every field reference must exist, including in empty `In`
+lists and nested predicates. `CompiledFilter::compile` validates the expression,
+binds referenced fields against the handle's immutable `IndexManifest`, normalizes
+it into exact SQL three-valued Negation Normal Form (pushing `Not` down via De
+Morgan's laws, operator inversion, `NOT(In(nonempty)) = NotIn`, `NOT(In([])) = TRUE`,
+and `NOT(IsNull) = IsNotNull`), constant-folds into `Unsatisfiable`, `MatchAll`,
+or a residual `Expr(CompiledPredicate)`, compiles membership lists into sorted
+deduplicated sets, and precomputes multi-probe `(byte_idx, mask)` Bloom probe
+coordinates for non-Tree-Key `MinMaxBloom` literals. An `Unsatisfiable`
+filter returns an empty `SearchOutcome` with zero storage reads. The public
 [API limits](api.md#3-schema-and-predicates) bound expression nodes, depth,
 list length, and literal sizes; invalid caller expressions return
 `InvalidArgument`. Stored field/type mismatches return `Corruption` rather than
@@ -88,26 +95,43 @@ Any declared field may participate in a predicate. Tree Key fields additionally
 form the ordered memcomparable tuple that selects one tree for each record.
 An empty Tree Key schema yields one tree and still supports filtering.
 
-Equality and bounded `In` on leading Tree Key fields derive exact prefix ranges;
-representable ranges on the next field narrow them. For `[tenant, region]`, a
-tenant constraint can narrow a prefix, whereas a region-only condition generally
-requires broader enumeration. Predicates not captured by these ranges remain
-part of exact leaf evaluation.
+Equality and bounded `In` on all Tree Key fields derive exact complete `TreeKey`
+sets filtered against the NNF predicate (eliminating cross-field disjunction
+false positives such as `(a=1 AND b='us') OR (a=2 AND b='eu')`) and fetch their
+`TreeManifest`s via point `get` or bounded `batch_get` without directory range
+scans. Leading prefix equality and representable range bounds derive narrow
+directory ranges; predicates not captured by exact keys or ranges remain part of
+exact evaluation.
 
-Range expansion uses the Runtime's configured bound (default 1,024 ranges).
+After each surviving `TreeKey` is enumerated, `CompiledFilter::specialize_for_tree`
+substitutes that tree's constant non-NULL Tree Key field values into the NNF
+expression: trees whose specialized filter folds to `Unsatisfiable` are skipped,
+trees that fold to `MatchAll` skip all leaf `Synopsis` reads and per-entry
+evaluation, and trees with a residual `Expr` evaluate only the non-Tree-Key terms.
+
+Range expansion uses an internal fixed bound of 1,024 ranges.
 If disjoint expansion exceeds that bound, planning widens conservatively instead
-of dropping alternatives. Search enumerates the resulting directory ranges in
-canonical order under its independent Tree Key budget. Exhaustion can leave
-matching trees unexplored and is reported by search; it is not a predicate miss.
-Tree enumeration finishes before partition traversal, preserving deterministic
-budget accounting and bounded materialization.
+of dropping alternatives. Search enumerates the resulting exact keys or directory
+ranges in canonical order under its independent Tree Key budget. Exhaustion can
+leave matching trees unexplored and is reported by search; it is not a predicate
+miss. Tree enumeration finishes before partition traversal, preserving
+deterministic budget accounting and bounded materialization.
 
 ## 5. Partition Synopsis classification
 
-Every field, including Tree Key fields, maintains its configured leaf synopsis:
+`PartitionSynopsis` tracks only non-Tree-Key fields in ascending schema order;
+Tree Key fields are folded away per tree by `CompiledFilter::specialize_for_tree`
+before leaf traversal and cannot configure `MinMaxBloom`. Indexes with zero
+non-Tree-Key fields persist neither `Synopsis` nor `DrainSynopsis` keys and
+incur zero synopsis reads, writes, or locks; stray synopsis keys on such an
+index fail closed as `Corruption`. Each non-Tree-Key field maintains its
+configured leaf synopsis:
 
 - MinMax holds conservative non-NULL extrema and NULL/non-NULL presence flags.
-- MinMaxBloom adds a fixed-size Bloom summary for equality and `In` pruning.
+- MinMaxBloom adds a compact fixed-size enhanced double-hashed multi-probe Bloom
+  summary for equality and `In` pruning (`m = ceil(-n * ln(p) / (ln 2)^2)` bits,
+  `k = round((m / n) * ln 2)` clamped to `1..=255` probes derived
+  deterministically from `IndexConfig`).
 
 The compiler propagates sets of possible truth values through the expression.
 Classification is `NoMatch` only when TRUE is impossible, `AllMatch` only when
@@ -152,7 +176,7 @@ projections rather than search result fields.
 | Contract | Implementation and evidence |
 | --- | --- |
 | Typed values, schema binding, and input limits | [`Predicate::validate` and `Value`](../../src/api/schema.rs), request validation in [`SearchRequest`](../../src/api/search.rs) |
-| Exact three-valued evaluation and compiled membership | [`CompiledPredicate`](../../src/search/predicate.rs), with independent truth-oracle properties |
+| Exact three-valued evaluation, NNF folding, and per-tree specialization | [`CompiledFilter` and `CompiledPredicate`](../../src/search/predicate.rs), with independent truth-oracle properties |
 | Conservative Tree Key ranges and bounded fallback | [`search::plan`](../../src/search/plan.rs) and its planning tests |
 | NULL, `Not`, Bloom saturation, and sound synopsis classification | [`search::predicate` tests](../../src/search/predicate.rs), including `null_truth_sets_and_not_produce_safe_classifications` and `bloom_misses_prune_but_saturation_stays_conservative` |
 | Persisted synopsis representation | [`storage::values::synopsis`](../../src/storage/values/synopsis.rs) and storage codec tests |
@@ -164,4 +188,5 @@ uses an independent SQL truth oracle; synopsis properties prove that `NoMatch`
 never rejects a qualifying entry and `AllMatch` never admits a nonqualifying one.
 The rationale is recorded in [ADR 0004](../adr/0004-sharded-kmeans-forest.md),
 [ADR 0005](../adr/0005-strong-leaf-prefilter.md), and
-[ADR 0021](../adr/0021-one-probe-bloom-bound.md).
+[ADR 0021](../adr/0021-one-probe-bloom-bound.md) (superseded by
+compact multi-probe Bloom sizing).

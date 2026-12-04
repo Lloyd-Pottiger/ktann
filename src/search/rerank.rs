@@ -1,23 +1,31 @@
 //! Exact Vector Record reranking for globally selected Leaf Entries.
 //!
-//! Only SQL TRUE entries qualify. Record loads use one snapshot and verify
-//! authoritative ownership and filter fields. Exact f64 distances use original,
-//! unrotated vectors; ties use unsigned lexicographic Record ID order.
+//! Only SQL TRUE entries qualify. Following ADR 0019, reranking trusts
+//! atomically maintained projections: it batch-reads only `LogicalKey::Record`
+//! from one snapshot and stream-decodes each `VectorRecord` into a single
+//! reusable vector buffer while validating its frame, embedded Record ID,
+//! canonical vector components, and trailing filter fields fail-closed. Exact
+//! f64 distances use original, unrotated vectors; ties use unsigned
+//! lexicographic Record ID order.
 
 use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, Result, SearchHit};
 use crate::storage::ReadLogicalTxn;
 use crate::storage::backend::ReadOps;
+use crate::storage::values::ValueCodec;
 
+use super::CoopBudget;
 use super::candidates::LeafCandidate;
-use super::numeric::{ExactDistance, VectorKernel, compare_finite};
+#[cfg(test)]
+use super::numeric::MetricKernel;
+use super::numeric::{ExactDistance, ExactQuery, compare_finite};
 
 /// The number of Vector Records loaded per backend batch.
 ///
-/// Each record reads two logical keys (record body and Record Location), so
-/// one batch issues at most 512 encoded keys — comfortably below backend batch
-/// ceilings — and bounds the number of decoded records held in flight.
+/// Each record reads one logical key (`LogicalKey::Record`), so one batch
+/// issues at most 256 encoded keys — comfortably below backend batch ceilings
+/// — and bounds the number of raw record values held in flight.
 const RECORD_LOAD_BATCH: usize = 256;
 
 /// Exact hits and the number of authoritative Vector Records read.
@@ -47,32 +55,34 @@ impl ExactRerankOutcome {
     }
 }
 
-/// Loads original Vector Records and exactly reranks the selected candidates.
+/// Loads original Vector Records and exactly reranks the selected candidates
+/// using an [`ExactQuery`] already validated and normalized during search
+/// preparation.
 ///
 /// `candidates` are the filtered, globally selected candidates in deterministic
-/// rough order (rough distance, then Record ID); `query` is the original
-/// unrotated caller vector. Every load reads from `txn`'s one consistent
-/// snapshot in bounded batches.
+/// rough order (rough distance, then Record ID); `exact_query` borrows the
+/// original unrotated caller vector. Every load reads only `LogicalKey::Record`
+/// from `txn`'s one consistent snapshot in bounded batches.
 ///
 /// Global candidate admission has already bounded this work by the rerank
 /// budget. Every supplied candidate is loaded exactly once.
 ///
-/// The stage fails closed. A fully absent record group, a Record ID that does
-/// not match the requested candidate, a Record Location that disagrees with
-/// the candidate's source Tree Key or Leaf Partition, record fields that
-/// diverge from the candidate's Leaf Entry projection are Corruption. Traversal
-/// has already validated that candidate Record IDs are unique.
+/// The stage fails closed. A missing `VectorRecord`, a Record ID embedded in
+/// the record value that disagrees with the requested candidate, or any
+/// malformed or noncanonical `VectorRecord` bytes (including trailing filter
+/// fields) are `Corruption`. Candidate selection has already validated that
+/// surviving candidate Record IDs are unique.
 ///
-/// Final ordering sorts by the exact ranking value and then unsigned
-/// lexicographic Record ID bytes, truncates to `k`, and builds Search Hits
-/// carrying the caller-visible exact f64 distance. The result is deterministic
-/// for identical inputs.
-pub(crate) async fn exact_rerank<T: ReadOps>(
+/// Final ordering selects the top `k` by exact ranking value and then unsigned
+/// lexicographic Record ID bytes, sorts those `<= k` winners, and builds Search
+/// Hits carrying the caller-visible exact f64 distance. The result is
+/// deterministic for identical inputs.
+pub(crate) async fn exact_rerank_validated<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
-    kernel: &VectorKernel,
-    query: &[f32],
-    candidates: Vec<LeafCandidate>,
+    exact_query: ExactQuery<'_>,
+    mut candidates: Vec<LeafCandidate>,
     k: usize,
+    coop: &mut CoopBudget,
     check: &(impl Fn() -> Result<()> + Sync),
 ) -> Result<ExactRerankOutcome> {
     if k == 0 {
@@ -82,47 +92,53 @@ pub(crate) async fn exact_rerank<T: ReadOps>(
     let load_count = candidates.len();
     let mut scored: Vec<(Bytes, ExactDistance)> = Vec::with_capacity(load_count);
     if load_count != 0 {
-        let exact_query = kernel.prepare_exact_query(query)?;
-        for (batch_index, batch) in candidates.chunks(RECORD_LOAD_BATCH).enumerate() {
+        let manifest = txn.require_manifest()?;
+        let dimension = manifest.config().dimension();
+        let codec = ValueCodec::for_index(manifest);
+        let mut vec_buf = vec![0.0_f32; dimension];
+        let record_work = 64 + dimension.saturating_mul(2);
+        for (batch_index, batch) in candidates.chunks_mut(RECORD_LOAD_BATCH).enumerate() {
             check()?;
             if batch_index > 0 {
-                super::cooperate(check).await?;
+                coop.yield_now(check).await?;
             }
-            let ids = batch
-                .iter()
-                .map(|candidate| candidate.record_id().clone())
-                .collect();
-            let groups = txn.read_record_groups(ids, false).await?;
-            for (ordinal, (candidate, group)) in batch.iter().zip(groups).enumerate() {
-                if ordinal > 0 && ordinal % 32 == 0 {
-                    super::cooperate(check).await?;
+            let raw_records = txn
+                .batch_get_raw_records(batch.iter().map(LeafCandidate::record_id))
+                .await?;
+            let mut uncharged = 0_usize;
+            for (candidate, raw) in batch.iter_mut().zip(raw_records) {
+                if uncharged >= 32 {
+                    coop.consume(uncharged * record_work, check).await?;
+                    uncharged = 0;
                 }
-                let group = group.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-                let record = group.record();
-                if record.record_id() != candidate.record_id()
-                    || group.location() != candidate.location()
-                    || record.fields() != candidate.fields()
-                {
-                    return Err(Error::new(ErrorKind::Corruption));
-                }
-                let distance = exact_query.distance_validated(record.vector())?;
-                scored.push((candidate.record_id().clone(), distance));
+                let raw = raw.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+                codec.decode_vector_record_into(candidate.record_id(), raw, &mut vec_buf)?;
+                let distance = exact_query.distance_validated(&vec_buf)?;
+                scored.push((candidate.take_record_id(), distance));
+                uncharged += 1;
+            }
+            if uncharged > 0 {
+                coop.consume(uncharged * record_work, check).await?;
             }
         }
     }
 
-    scored.sort_unstable_by(|left, right| {
+    let cmp_scored = |left: &(Bytes, ExactDistance), right: &(Bytes, ExactDistance)| {
         compare_finite(left.1.ranking(), right.1.ranking()).then_with(|| left.0.cmp(&right.0))
-    });
-    scored.truncate(k);
+    };
+    if scored.len() > k {
+        scored.select_nth_unstable_by(k - 1, cmp_scored);
+        scored.truncate(k);
+    }
+    scored.sort_unstable_by(cmp_scored);
 
     let mut hits = Vec::with_capacity(scored.len());
     for (id, distance) in scored {
-        // The persistent codecs bound Record ID length and the kernel
+        // Persistent record decoding validated the Record ID and the kernel
         // guarantees a finite distance, so construction can only fail on
         // corrupted persistent state.
         hits.push(
-            SearchHit::new(id, distance.distance())
+            SearchHit::from_validated(id, distance.distance())
                 .map_err(|_| Error::new(ErrorKind::Corruption))?,
         );
     }
@@ -132,6 +148,24 @@ pub(crate) async fn exact_rerank<T: ReadOps>(
         exact_rerank_candidates: u32::try_from(load_count)
             .map_err(|_| Error::new(ErrorKind::LimitExceeded))?,
     })
+}
+
+/// Validates `query` and runs exact reranking over `candidates`.
+#[cfg(test)]
+pub(crate) async fn exact_rerank<T: ReadOps>(
+    txn: &mut ReadLogicalTxn<'_, T>,
+    kernel: MetricKernel,
+    query: &[f32],
+    candidates: Vec<LeafCandidate>,
+    k: usize,
+    coop: &mut CoopBudget,
+    check: &(impl Fn() -> Result<()> + Sync),
+) -> Result<ExactRerankOutcome> {
+    if k == 0 {
+        return Err(Error::invalid_argument());
+    }
+    let exact_query = kernel.prepare_exact_query(query)?;
+    exact_rerank_validated(txn, exact_query, candidates, k, coop, check).await
 }
 
 #[cfg(test)]
@@ -148,12 +182,12 @@ mod tests {
     use crate::storage::keys::{self, TreeKey};
     use crate::storage::test_support::MockReadTxn;
     use crate::storage::values::{
-        BloomParameters, IndexLifecycle, IndexManifest, PersistentValue, RecordLocation,
-        ValueCodec, VectorRecord,
+        IndexLifecycle, IndexManifest, PersistentValue, RecordLocation, ValueCodec, VectorRecord,
     };
 
-    use super::super::numeric::VectorKernel;
-    use super::super::predicate::CompiledPredicate;
+    use super::super::CoopBudget;
+    use super::super::numeric::MetricKernel;
+    use super::super::predicate::CompiledFilter;
     use super::super::rabitq::test_approximate_distance;
     use super::{ExactRerankOutcome, LeafCandidate, exact_rerank};
 
@@ -191,10 +225,6 @@ mod tests {
                 .expect("valid field")
                 .nullable(),
         ];
-        let bloom = fields
-            .iter()
-            .map(|field| BloomParameters::derive(field.synopsis()).expect("valid synopsis"))
-            .collect();
         let config = IndexConfig::new(DIMENSION, metric)
             .expect("valid config")
             .with_fields(fields)
@@ -206,7 +236,6 @@ mod tests {
             LogicalIndexId::new(1).expect("valid id"),
             config,
             SEED,
-            bloom,
         )
         .expect("valid manifest")
     }
@@ -248,11 +277,9 @@ mod tests {
     }
 
     fn candidate(record: &TestRecord, rough: f64) -> LeafCandidate {
-        LeafCandidate::from_leaf(
+        LeafCandidate::from_test(
             Bytes::copy_from_slice(record.id.as_bytes()),
-            record.fields().into_boxed_slice(),
             test_approximate_distance(rough),
-            RecordLocation::new(tree_key(record.bucket), leaf(1)),
         )
     }
 
@@ -285,22 +312,14 @@ mod tests {
         (key, value)
     }
 
-    fn record_group_data(
-        manifest: &IndexManifest,
-        records: &[TestRecord],
-    ) -> Vec<(Vec<u8>, Vec<u8>)> {
+    fn record_data(manifest: &IndexManifest, records: &[TestRecord]) -> Vec<(Vec<u8>, Vec<u8>)> {
         records
             .iter()
-            .flat_map(|record| {
-                [
-                    record_item(manifest, record),
-                    location_item(manifest, record, 1),
-                ]
-            })
+            .map(|record| record_item(manifest, record))
             .collect()
     }
 
-    /// A rerank fixture mock: the rerank stage only point-reads record groups;
+    /// A rerank fixture mock: the rerank stage only point-reads Vector Records;
     /// it never scans.
     fn mock_txn(items: Vec<(Vec<u8>, Vec<u8>)>) -> MockReadTxn {
         MockReadTxn::new(items).with_failing_scans()
@@ -314,8 +333,12 @@ mod tests {
     ) -> Result<ExactRerankOutcome> {
         let mut txn = ReadLogicalTxn::for_index(txn, manifest);
         let kernel =
-            VectorKernel::new(DIMENSION, manifest.config().metric(), SEED).expect("valid kernel");
-        exact_rerank(&mut txn, &kernel, &QUERY, candidates, k, &|| Ok(())).await
+            MetricKernel::new(DIMENSION, manifest.config().metric()).expect("valid kernel");
+        let mut coop = CoopBudget::new();
+        exact_rerank(&mut txn, kernel, &QUERY, candidates, k, &mut coop, &|| {
+            Ok(())
+        })
+        .await
     }
 
     fn compare(left: f64, right: f64) -> Ordering {
@@ -364,7 +387,7 @@ mod tests {
         let records = fixture_records(24);
         for metric in [Metric::L2, Metric::InnerProduct, Metric::Cosine] {
             let manifest = manifest(metric);
-            let data = record_group_data(&manifest, &records);
+            let data = record_data(&manifest, &records);
             let expected_reads = records.len() as u32;
             let outcome = rerank(&manifest, mock_txn(data), candidates(&records), 5)
                 .await
@@ -417,14 +440,15 @@ mod tests {
             let manifest = manifest(metric);
             for (predicate, oracle) in &predicates {
                 let compiled =
-                    CompiledPredicate::compile(predicate.clone(), manifest.config().fields())
-                        .expect("compile");
-                let filtered: Vec<_> = candidates(&records)
-                    .into_iter()
-                    .filter(|candidate| compiled.matches(candidate.fields()).expect("filter"))
+                    CompiledFilter::compile(predicate.clone(), &manifest).expect("compile");
+                let filtered: Vec<_> = records
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, record)| compiled.matches(&record.fields()).expect("filter"))
+                    .map(|(index, record)| candidate(record, index as f64))
                     .collect();
                 let expected_reads = filtered.len() as u32;
-                let data = record_group_data(&manifest, &records);
+                let data = record_data(&manifest, &records);
                 let outcome = rerank(&manifest, mock_txn(data), filtered, 4)
                     .await
                     .expect("rerank succeeds");
@@ -439,7 +463,7 @@ mod tests {
     #[test]
     fn predicate_boundaries_match_a_three_valued_oracle() {
         let manifest = manifest(Metric::L2);
-        let records = vec![
+        let records = [
             TestRecord {
                 id: "nulls".to_owned(),
                 vector: [1.0, 0.0, 0.0],
@@ -523,15 +547,11 @@ mod tests {
         ];
 
         for (predicate, expected) in cases {
-            let compiled =
-                CompiledPredicate::compile(predicate, manifest.config().fields()).expect("compile");
-            let admitted: Vec<_> = candidates(&records)
-                .into_iter()
-                .filter(|candidate| compiled.matches(candidate.fields()).expect("filter"))
-                .collect();
-            let admitted: Vec<&[u8]> = admitted
+            let compiled = CompiledFilter::compile(predicate, &manifest).expect("compile");
+            let admitted: Vec<&[u8]> = records
                 .iter()
-                .map(|candidate| candidate.record_id().as_ref())
+                .filter(|record| compiled.matches(&record.fields()).expect("filter"))
+                .map(|record| record.id.as_bytes())
                 .collect();
             assert_eq!(
                 admitted,
@@ -541,7 +561,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_missing_record_group_is_corruption() {
+    async fn a_missing_record_is_corruption() {
         let manifest = manifest(Metric::L2);
         let records = fixture_records(24);
         let outcome = rerank(
@@ -558,66 +578,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_mismatched_record_location_is_corruption() {
+    async fn rerank_reads_only_record_keys_per_adr_0019() {
         let manifest = manifest(Metric::L2);
-        let records = fixture_records(24);
+        let records = fixture_records(6);
 
-        // The authoritative Record Location names a different Leaf Partition.
-        let data = vec![
-            record_item(&manifest, &records[0]),
-            location_item(&manifest, &records[0], 2),
-        ];
-        let outcome = rerank(
-            &manifest,
-            mock_txn(data),
-            vec![candidate(&records[0], 0.0)],
-            1,
+        // No RecordLocation rows exist at all (or they point elsewhere): rerank
+        // reads only LogicalKey::Record, issuing exactly N point reads.
+        let mut data = record_data(&manifest, &records);
+        data.push(location_item(&manifest, &records[0], 99));
+        let mut txn = ReadLogicalTxn::for_index(mock_txn(data), &manifest);
+        let kernel =
+            MetricKernel::new(DIMENSION, manifest.config().metric()).expect("valid kernel");
+        let mut coop = CoopBudget::new();
+        let outcome = exact_rerank(
+            &mut txn,
+            kernel,
+            &QUERY,
+            candidates(&records),
+            3,
+            &mut coop,
+            &|| Ok(()),
         )
-        .await;
-        assert_eq!(
-            outcome.err().map(|error| error.kind()),
-            Some(ErrorKind::Corruption)
-        );
-
-        // The authoritative Record Location names a different Tree Key.
-        let mut moved = records[1].clone();
-        moved.bucket += 1;
-        let data = vec![
-            record_item(&manifest, &records[1]),
-            location_item(&manifest, &moved, 1),
-        ];
-        let outcome = rerank(
-            &manifest,
-            mock_txn(data),
-            vec![candidate(&records[1], 0.0)],
-            1,
-        )
-        .await;
-        assert_eq!(
-            outcome.err().map(|error| error.kind()),
-            Some(ErrorKind::Corruption)
-        );
-    }
-
-    #[tokio::test]
-    async fn record_fields_diverging_from_the_projection_are_corruption() {
-        let manifest = manifest(Metric::L2);
-        let records = fixture_records(24);
-        let data = record_group_data(&manifest, &records[..1]);
-
-        let mut divergent = records[0].clone();
-        divergent.tag = Some("forged");
-        let candidate = LeafCandidate::from_leaf(
-            Bytes::copy_from_slice(divergent.id.as_bytes()),
-            divergent.fields().into_boxed_slice(),
-            test_approximate_distance(0.0),
-            RecordLocation::new(tree_key(divergent.bucket), leaf(1)),
-        );
-        let outcome = rerank(&manifest, mock_txn(data), vec![candidate], 1).await;
-        assert_eq!(
-            outcome.err().map(|error| error.kind()),
-            Some(ErrorKind::Corruption)
-        );
+        .await
+        .expect("rerank reads only VectorRecord keys");
+        let expected = oracle_topk(Metric::L2, &records.iter().collect::<Vec<_>>(), 3);
+        assert_hits(&outcome, &expected);
+        assert_eq!(txn.into_raw().batch_sizes, vec![records.len()]);
     }
 
     #[tokio::test]
@@ -635,10 +621,9 @@ mod tests {
                 records[0].fields(),
             )))
             .expect("encode record");
-        let data = vec![(key, value), location_item(&manifest, &records[0], 1)];
         let outcome = rerank(
             &manifest,
-            mock_txn(data),
+            mock_txn(vec![(key, value)]),
             vec![candidate(&records[0], 0.0)],
             1,
         )
@@ -647,6 +632,84 @@ mod tests {
             outcome.err().map(|error| error.kind()),
             Some(ErrorKind::Corruption)
         );
+    }
+
+    #[tokio::test]
+    async fn malformed_vector_record_bytes_fail_closed_as_corruption() {
+        let manifest = manifest(Metric::L2);
+        let record = TestRecord {
+            id: "r00".to_owned(),
+            vector: [1.0, 2.0, 3.0],
+            bucket: 1,
+            tag: Some("ok"),
+            score: Some(1.5),
+        };
+        let (key, valid) = record_item(&manifest, &record);
+        // VectorRecord has no u32 dimension prefix; LE f32 vector components start at tag(1) + id_len(2) + id(3) = 6.
+        let vec_offset = 1 + 2 + record.id.len();
+        // Offset of fields: vec_offset + DIMENSION * 4 = 18.
+        let fields_offset = vec_offset + DIMENSION * 4;
+
+        let mut wrong_tag = valid.clone();
+        wrong_tag[0] = 0x05;
+
+        let mut wrong_dim = valid.clone();
+        wrong_dim.splice(vec_offset..vec_offset, 0.0_f32.to_le_bytes());
+
+        let mut nan_vec = valid.clone();
+        nan_vec[vec_offset..vec_offset + 4].copy_from_slice(&f32::NAN.to_bits().to_le_bytes());
+
+        let mut neg_zero_vec = valid.clone();
+        neg_zero_vec[vec_offset..vec_offset + 4]
+            .copy_from_slice(&(-0.0_f32).to_bits().to_le_bytes());
+
+        let mut bad_field_count = valid.clone();
+        bad_field_count[fields_offset..fields_offset + 2].copy_from_slice(&2_u16.to_be_bytes());
+
+        let mut null_non_nullable = valid.clone();
+        null_non_nullable[fields_offset + 2] = 0;
+
+        let mut bad_utf8 = valid.clone();
+        // Field 0 (I64): tag(1) + 8 = 9 bytes; Field 1 (String "ok"): tag(1) + len(4) + 2 bytes.
+        let str_bytes_offset = fields_offset + 2 + 9 + 1 + 4;
+        bad_utf8[str_bytes_offset] = 0xff;
+
+        let mut neg_zero_f64 = valid.clone();
+        let f64_bytes_offset = str_bytes_offset + 2 + 1;
+        neg_zero_f64[f64_bytes_offset..f64_bytes_offset + 8]
+            .copy_from_slice(&(-0.0_f64).to_bits().to_be_bytes());
+
+        let mut trailing_byte = valid.clone();
+        trailing_byte.push(0);
+
+        let mut truncated = valid.clone();
+        truncated.pop();
+
+        for bad in [
+            Vec::new(),
+            wrong_tag,
+            wrong_dim,
+            nan_vec,
+            neg_zero_vec,
+            bad_field_count,
+            null_non_nullable,
+            bad_utf8,
+            neg_zero_f64,
+            trailing_byte,
+            truncated,
+        ] {
+            let outcome = rerank(
+                &manifest,
+                mock_txn(vec![(key.clone(), bad)]),
+                vec![candidate(&record, 0.0)],
+                1,
+            )
+            .await;
+            assert_eq!(
+                outcome.err().map(|error| error.kind()),
+                Some(ErrorKind::Corruption)
+            );
+        }
     }
 
     #[tokio::test]
@@ -662,12 +725,13 @@ mod tests {
     #[tokio::test]
     async fn record_loads_respect_bounded_backend_batches() {
         let manifest = manifest(Metric::L2);
-        // Force a full batch and a partial batch. The mock admits one batch
-        // of record/location pairs, but rejects one unbounded read.
+        // Force a full batch and a partial batch. Each candidate reads one
+        // Record key, so max_batch_size == RECORD_LOAD_BATCH admits both
+        // batches while rejecting any unbounded or 2x-key read.
         let records = fixture_records(super::RECORD_LOAD_BATCH as i32 + 6);
-        let data = record_group_data(&manifest, &records);
+        let data = record_data(&manifest, &records);
         let mut txn = mock_txn(data);
-        txn.max_batch_size = 2 * super::RECORD_LOAD_BATCH;
+        txn.max_batch_size = super::RECORD_LOAD_BATCH;
         let outcome = rerank(&manifest, txn, candidates(&records), 5)
             .await
             .expect("batched rerank succeeds");
@@ -690,22 +754,26 @@ mod tests {
                 score: None,
             })
             .collect();
-        let data = record_group_data(&manifest, &records);
+        let data = record_data(&manifest, &records);
 
-        let expected_ids: Vec<&[u8]> = [b"a".as_slice(), b"aa", b"ab", b"b"].to_vec();
-        let mut previous = None;
-        for _ in 0..2 {
-            let outcome = rerank(&manifest, mock_txn(data.clone()), candidates(&records), 4)
-                .await
-                .expect("rerank succeeds");
-            let ids: Vec<&[u8]> = outcome.hits().iter().map(|hit| hit.id().as_ref()).collect();
-            assert_eq!(ids, expected_ids);
-            let distances: Vec<f64> = outcome.hits().iter().map(|hit| hit.distance()).collect();
-            assert!(distances.windows(2).all(|pair| pair[0] == pair[1]));
-            if let Some(previous) = previous {
-                assert_eq!(distances, previous, "identical inputs rerank identically");
+        for (k, expected_ids) in [
+            (2, vec![b"a".as_slice(), b"aa"]),
+            (4, vec![b"a".as_slice(), b"aa", b"ab", b"b"]),
+        ] {
+            let mut previous = None;
+            for _ in 0..2 {
+                let outcome = rerank(&manifest, mock_txn(data.clone()), candidates(&records), k)
+                    .await
+                    .expect("rerank succeeds");
+                let ids: Vec<&[u8]> = outcome.hits().iter().map(|hit| hit.id().as_ref()).collect();
+                assert_eq!(ids, expected_ids);
+                let distances: Vec<f64> = outcome.hits().iter().map(|hit| hit.distance()).collect();
+                assert!(distances.windows(2).all(|pair| pair[0] == pair[1]));
+                if let Some(previous) = previous {
+                    assert_eq!(distances, previous, "identical inputs rerank identically");
+                }
+                previous = Some(distances);
             }
-            previous = Some(distances);
         }
     }
 

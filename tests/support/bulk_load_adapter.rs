@@ -52,11 +52,35 @@ async fn exercise_mode<B: Backend>(
     updates: bool,
     fault: &dyn Fn(&'static str, usize),
 ) {
-    let config = IndexConfig::new(2, metric)
+    let dim: usize = if updates { 32 } else { 2 };
+    let vector_for = |id: u64| -> Vec<f32> {
+        if !updates {
+            return vec![id as f32, 1.0];
+        }
+        if id < 8 {
+            let mut v = vec![0.0_f32; dim];
+            v[0] = id as f32 * 0.001;
+            v[1] = 1.0;
+            return v;
+        }
+        let mut v = Vec::with_capacity(dim);
+        let mut state = (id + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..dim {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            let coord = (z >> 40) as f32 / (1_u32 << 24) as f32;
+            v.push(2.0 + coord * 10.0);
+        }
+        v
+    };
+    let config = IndexConfig::new(dim, metric)
         .unwrap()
         .with_leaf_partition_entries(if updates { 1 } else { 4 }, if updates { 2 } else { 16 })
         .and_then(|config| {
-            config.with_internal_partition_entries(2, if updates { 2048 } else { 4 })
+            config.with_internal_partition_entries(2, if updates { 4096 } else { 4 })
         })
         .unwrap()
         .with_fields(vec![FieldSchema::new("bucket", DataType::I64).unwrap()])
@@ -75,16 +99,17 @@ async fn exercise_mode<B: Backend>(
     } else {
         config.without_local_graph()
     };
-    let record_count: u64 = if updates { 4096 } else { 128 };
+    let record_count: u64 = if updates { 4000 } else { 128 };
     let source = InputSnapshot::create(
         &directory.join("source"),
         config,
         2 * 1024 * 1024,
         (0..record_count).map(|id| {
+            let bucket = if updates { 0 } else { (id % 2) as i64 };
             Record::new(
                 Bytes::copy_from_slice(&id.to_be_bytes()),
-                vec![id as f32, 1.0],
-                vec![Value::I64((id % 2) as i64)],
+                vector_for(id),
+                vec![Value::I64(bucket)],
             )
             .and_then(|r| r.with_payload(Bytes::from_static(b"data")))
         }),
@@ -155,25 +180,36 @@ async fn exercise_mode<B: Backend>(
         graph_updates::exercise(&raw, &index, id, fault).await;
     }
 
+    let mut query_vec = vec![0.0_f32; dim];
+    // For InnerProduct over `[id, 1.0]`, `[0.0, 1.0]` ties all 128 vectors at -1.0;
+    // `[1.0, 1.0]` gives strictly distinct MIPS scores `-(id + 1.0)`.
+    if metric == Metric::InnerProduct && !updates {
+        query_vec[0] = 1.0;
+    }
+    query_vec[1] = 1.0;
     let modes = if graph {
         vec![
             ktann::api::RoutingMode::Exact,
-            ktann::api::RoutingMode::PartitionLocalHnsw { ef_search: 1 },
+            ktann::api::RoutingMode::PartitionLocalHnsw {
+                ef_search: if updates { 128 } else { 1 },
+            },
         ]
     } else {
         vec![ktann::api::RoutingMode::Exact]
     };
     for mode in modes {
         for _ in 0..2 {
+            let mut search_opts = ktann::api::SearchOptions::default()
+                .with_routing_mode(mode)
+                .unwrap();
+            if updates {
+                search_opts = search_opts.with_leaf_beam_size(128).unwrap();
+            }
             let result = index
                 .search(
-                    ktann::api::SearchRequest::new(vec![0.0, 1.0], 8)
+                    ktann::api::SearchRequest::new(query_vec.clone(), 8)
                         .unwrap()
-                        .with_options(
-                            ktann::api::SearchOptions::default()
-                                .with_routing_mode(mode)
-                                .unwrap(),
-                        ),
+                        .with_options(search_opts),
                 )
                 .await
                 .unwrap();
@@ -189,10 +225,28 @@ async fn exercise_mode<B: Backend>(
                 .collect();
             let mut expected: Vec<_> = (0..record_count)
                 .map(|id| {
+                    let v = vector_for(id);
                     let distance = match metric {
-                        Metric::L2 => id as f64,
-                        Metric::Cosine => 1.0 - 1.0 / ((id as f64).powi(2) + 1.0).sqrt(),
-                        Metric::InnerProduct => -1.0,
+                        Metric::L2 => v
+                            .iter()
+                            .zip(&query_vec)
+                            .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
+                            .sum::<f64>()
+                            .sqrt(),
+                        Metric::Cosine => {
+                            let dot: f64 = v
+                                .iter()
+                                .zip(&query_vec)
+                                .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                                .sum();
+                            let norm = v.iter().map(|&a| f64::from(a).powi(2)).sum::<f64>().sqrt();
+                            1.0 - dot / norm
+                        }
+                        Metric::InnerProduct => -v
+                            .iter()
+                            .zip(&query_vec)
+                            .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                            .sum::<f64>(),
                         _ => unreachable!(),
                     };
                     (id, distance)
@@ -209,12 +263,18 @@ async fn exercise_mode<B: Backend>(
 
     if graph {
         let id = Bytes::from_static(b"post-publication");
+        let mut insert_vec = vec![0.0_f32; dim];
+        insert_vec[0] = 0.25;
+        insert_vec[1] = 1.0;
         index
-            .insert(Record::new(id.clone(), vec![0.25, 1.0], vec![Value::I64(0)]).unwrap())
+            .insert(Record::new(id.clone(), insert_vec, vec![Value::I64(0)]).unwrap())
             .await
             .unwrap();
+        let mut upsert_vec = vec![0.0_f32; dim];
+        upsert_vec[0] = 0.5;
+        upsert_vec[1] = 1.0;
         index
-            .upsert(Record::new(id.clone(), vec![0.5, 1.0], vec![Value::I64(0)]).unwrap())
+            .upsert(Record::new(id.clone(), upsert_vec, vec![Value::I64(0)]).unwrap())
             .await
             .unwrap();
         assert!(index.delete(id).await.unwrap());

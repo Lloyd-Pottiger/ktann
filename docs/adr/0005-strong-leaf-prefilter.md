@@ -1,5 +1,19 @@
 # Keep exact filter projections and strong leaf synopses
 
+Status: Amended. `PartitionSynopsis` tracks only non-Tree-Key
+fields in ascending schema order; `IndexConfig::validate` rejects `MinMaxBloom`
+on Tree Key fields because per-tree predicate specialization folds Tree Key
+fields away before leaf traversal. Pure-vector and Tree-Key-only indexes (zero
+non-Tree-Key fields) persist neither `Synopsis` nor `DrainSynopsis` keys, and
+stray synopsis keys fail closed as `Corruption`. Multi-probe Bloom bit/hash
+counts are derived deterministically from `IndexConfig` (without persisting
+them redundantly in `IndexManifest`), using enhanced double hashing
+`probe(i) = (h1 + i*h2 + i*(i+1)/2) mod m` over both 64-bit halves of
+`XXH3-128`, and one unified 64 KiB worst-case encoded synopsis cap is enforced
+across `IndexConfig` and `IndexManifest`; see
+[Filtering Design](../design/filtering.md#5-partition-synopsis-classification)
+and [Storage Design](../design/storage.md#62-deterministic-persistent-algorithms).
+
 Each Leaf Entry duplicates the record's exact typed filter fields, while each leaf stores a strong conservative synopsis using NULL flags, per-field persisted min-max configuration, and at most four explicitly configured Bloom filters. Values have one explicit NULL representation; strings compare by raw UTF-8 bytes without collation or normalization, and finite f64 values canonicalize negative zero so comparison, Tree Key encoding, and Bloom hashing agree within an index. A schema-ordered binary codec stores each field's synopsis kind, NULL flags, canonical typed extrema, and optional Bloom parameters and bits. Predicate evaluation and synopsis extrema share the same typed comparator: `false < true`, numeric order for i64 and finite f64, raw UTF-8 byte order for strings, and no min/max value for NULL.
 
 Synopsis evaluation internally returns a bit mask of SQL truth values that may occur among the leaf's entries: TRUE, FALSE, and UNKNOWN. The mask ranges over the monotonic historical Synopsis, which is a superset of current entries. Atomic comparisons derive a conservative mask from NULL flags and min-max; Bloom evidence may exclude a value and help prove NoMatch but a hit never proves presence or TRUE. AND, OR, and NOT combine masks with the SQL three-valued truth tables, so NOT swaps TRUE and FALSE possibilities but preserves UNKNOWN. The public pruning result is `NoMatch` if TRUE is impossible, `AllMatch` if TRUE is the only possibility, and `MayMatch` otherwise. Stale extrema/NULL history can weaken AllMatch but cannot make it unsound. Search may omit per-entry predicate evaluation for `AllMatch`; all other visited entries still use their exact Leaf Entry fields. This retains correct arbitrary-NOT behavior that a direct three-state negation cannot provide when NULL is present.

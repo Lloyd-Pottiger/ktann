@@ -32,10 +32,22 @@ pub(crate) struct GraphBodyGuards {
 }
 
 impl GraphMaintenance {
-    /// Automatic maintenance shares the Runtime's existing bounded cache.
-    pub(crate) fn with_cache(mut self, cache: Arc<crate::search::cache::PartitionCache>) -> Self {
-        self.cache = cache;
-        self
+    /// Creates one admission owner sharing an existing bounded Partition Cache.
+    ///
+    /// Automatic Runtime maintenance uses this constructor so it shares the
+    /// Runtime's cache without allocating a throwaway cache first.
+    pub(crate) fn new_with_cache(
+        config: &RuntimeConfig,
+        cancellation: CancellationToken,
+        cache: Arc<crate::search::cache::PartitionCache>,
+    ) -> Self {
+        Self {
+            cache,
+            working_bytes: config.routing_working_bytes(),
+            slots: Arc::new(Semaphore::new(config.maintenance_workers().max(1))),
+            cancellation,
+            bodies: Mutex::new(HashMap::new()),
+        }
     }
 
     pub(crate) fn cache(&self) -> &crate::search::cache::PartitionCache {
@@ -46,15 +58,13 @@ impl GraphMaintenance {
     /// maintenance shares one owner per Runtime. With automatic workers disabled,
     /// explicit calls still have one preparation slot.
     pub fn new(config: &RuntimeConfig, cancellation: CancellationToken) -> Self {
-        Self {
-            cache: Arc::new(crate::search::cache::PartitionCache::new(
+        Self::new_with_cache(
+            config,
+            cancellation,
+            Arc::new(crate::search::cache::PartitionCache::new(
                 config.partition_cache_bytes(),
             )),
-            working_bytes: config.routing_working_bytes(),
-            slots: Arc::new(Semaphore::new(config.maintenance_workers().max(1))),
-            cancellation,
-            bodies: Mutex::new(HashMap::new()),
-        }
+        )
     }
 
     /// Checks cancellation before starting a new phase of graph maintenance.
@@ -141,6 +151,17 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn new_with_cache_shares_existing_partition_cache() {
+        let config = RuntimeConfig::default();
+        let cache = Arc::new(crate::search::cache::PartitionCache::new(
+            config.partition_cache_bytes(),
+        ));
+        let owner =
+            GraphMaintenance::new_with_cache(&config, CancellationToken::new(), Arc::clone(&cache));
+        assert!(std::ptr::eq(owner.cache(), Arc::as_ptr(&cache)));
+    }
 
     #[tokio::test]
     async fn body_coordination_serializes_overlap_but_not_independent_graphs() {

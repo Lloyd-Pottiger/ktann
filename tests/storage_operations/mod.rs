@@ -34,9 +34,18 @@ fn manifest() -> IndexManifest {
         id(7),
         IndexConfig::new(1, Metric::L2).expect("valid config"),
         [7; 32],
-        vec![],
     )
     .expect("valid manifest")
+}
+
+fn manifest_with_synopsis() -> IndexManifest {
+    let config = IndexConfig::new(1, Metric::L2)
+        .expect("valid config")
+        .with_fields(vec![
+            FieldSchema::new("tag", DataType::I64).expect("valid field"),
+        ])
+        .expect("valid fields");
+    IndexManifest::new(IndexLifecycle::Active, id(7), config, [7; 32]).expect("valid manifest")
 }
 
 fn tree_key() -> TreeKey {
@@ -185,15 +194,22 @@ async fn duplicate_insert_does_not_require_remaining_mutation_budget() {
 #[tokio::test]
 async fn partition_scans_decode_mixed_families_and_page_without_read_ahead() {
     let backend = MemoryBackend::new();
-    let manifest = manifest();
+    let manifest = manifest_with_synopsis();
     let tree_key = tree_key();
     let partition = pk(1);
     let mut txn = index_write_txn(&backend, &manifest).await;
     let mut mutations = txn.mutations();
 
-    for (record_id, value) in [(b"b".as_slice(), record(b"b")), (b"a", record(b"a"))] {
+    for record_id in [b"b".as_slice(), b"a"] {
         mutations
-            .put(record_key(record_id), value)
+            .put(
+                record_key(record_id),
+                PersistentValue::VectorRecord(VectorRecord::new(
+                    Bytes::copy_from_slice(record_id),
+                    vec![1.0_f32],
+                    vec![Value::I64(1)],
+                )),
+            )
             .expect("queue record");
         mutations
             .put(
@@ -205,8 +221,8 @@ async fn partition_scans_decode_mixed_families_and_page_without_read_ahead() {
                 },
                 PersistentValue::LeafEntry(LeafEntry::new(
                     Bytes::copy_from_slice(record_id),
-                    Vec::<Value>::new(),
-                    Bytes::from_static(&[0; 14]),
+                    vec![Value::I64(1)],
+                    Bytes::from_static(&[0; 13]),
                 )),
             )
             .expect("queue Leaf Entry");
@@ -261,9 +277,7 @@ async fn partition_scans_decode_mixed_families_and_page_without_read_ahead() {
                 index: id(7),
                 tree_key: tree_key.clone(),
             },
-            PersistentValue::TreeManifest(
-                TreeManifest::new(pk(1), pk(1)).expect("valid Tree Manifest"),
-            ),
+            PersistentValue::TreeManifest(TreeManifest::new(pk(1))),
         )
         .expect("queue Tree Manifest");
 
@@ -348,7 +362,7 @@ async fn batched_typed_scans_paginate_each_leg_independently() {
                     PersistentValue::LeafEntry(LeafEntry::new(
                         Bytes::copy_from_slice(record_id.as_bytes()),
                         Vec::<Value>::new(),
-                        Bytes::from_static(&[0; 14]),
+                        Bytes::from_static(&[0; 13]),
                     )),
                 )
                 .expect("queue Leaf Entry");
@@ -547,7 +561,9 @@ fn mutation_builder_rejects_wrong_value_family_and_hard_limits() {
     let error = builder
         .put(
             record_key(b"a"),
-            PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(&manifest)),
+            PersistentValue::PartitionHeader(
+                PartitionHeader::new(1, 0, 0, PartitionState::Ready).expect("valid header"),
+            ),
         )
         .expect_err("wrong value family");
     assert_eq!(error.kind(), ErrorKind::InvalidArgument);
@@ -564,8 +580,8 @@ fn tree_local_inputs_must_match_the_bound_tree_key_schema() {
         .expect("valid schema")
         .with_tree_key_fields(vec![FieldId(0)])
         .expect("valid Tree Key fields");
-    let manifest = IndexManifest::new(IndexLifecycle::Active, id(7), config, [7; 32], vec![None])
-        .expect("valid manifest");
+    let manifest =
+        IndexManifest::new(IndexLifecycle::Active, id(7), config, [7; 32]).expect("valid manifest");
     let wrong_tree_key = TreeKey::encode(
         &[DataType::String],
         &[Value::string("wrong schema").expect("valid string")],
@@ -683,7 +699,6 @@ fn manifest_write_with_different_immutable_config_is_rejected_when_bound() {
         id(7),
         IndexConfig::new(2, Metric::L2).expect("valid config"),
         [7; 32],
-        vec![],
     )
     .expect("valid manifest");
     let hard_limits = HardLimits {
@@ -812,7 +827,6 @@ async fn range_and_cursor_bind_the_tree_key_schema() {
             .with_tree_key_fields(vec![FieldId(0)])
             .expect("valid Tree Key fields"),
         [7; 32],
-        vec![None],
     )
     .expect("valid manifest");
     let int_manifest = IndexManifest::new(
@@ -827,7 +841,6 @@ async fn range_and_cursor_bind_the_tree_key_schema() {
             .with_tree_key_fields(vec![FieldId(0)])
             .expect("valid Tree Key fields"),
         [7; 32],
-        vec![None],
     )
     .expect("valid manifest");
 
@@ -857,7 +870,6 @@ async fn reading_a_manifest_with_different_immutable_config_fails_closed() {
         id(7),
         IndexConfig::new(2, Metric::L2).expect("valid config"),
         [7; 32],
-        vec![],
     )
     .expect("valid manifest");
 

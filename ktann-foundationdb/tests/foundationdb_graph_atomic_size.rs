@@ -3,7 +3,7 @@
 use bytes::Bytes;
 use foundationdb::Database;
 use ktann::storage::backend::{Backend, Mutation, ReadOps, WriteTxn};
-use ktann::storage::values::{GRAPH_CHUNK_BYTES, MAX_GRAPH_VALUE_BYTES};
+use ktann::storage::values::{GRAPH_CHUNK_BYTES, MAX_GRAPH_VALUE_BYTES, graph_encoded_bound};
 use ktann_foundationdb::{BackendNamespace, FoundationDbBackend};
 mod support;
 
@@ -35,9 +35,9 @@ async fn largest_atomic_graph_shapes_fit_adapter_and_native_limits() {
             let mut mutations = Vec::new();
             let mut ordinal = 0;
             for nodes in [127, capacity + 2] {
-                // Exercise the largest native encoding across every supported M.
+                // Exercise the largest compact encoding across every supported M.
                 let mut remaining = (2..=16)
-                    .map(|m| ktann_usearch::encoded_bound(nodes, m).unwrap())
+                    .map(|m| graph_encoded_bound(nodes, m).unwrap())
                     .max()
                     .unwrap();
                 while remaining > 0 {

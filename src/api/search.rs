@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
-use super::{Error, FieldSchema, Predicate, Result, validate_id};
+use super::{Error, IndexConfig, Predicate, Result, validate_id};
 
 const MAX_K: usize = 65_536;
 const MAX_SCANNED_TREE_KEYS: u32 = 65_536;
@@ -72,9 +72,14 @@ impl SearchBudgets {
 
 /// Candidate generation inside each internal partition.
 ///
-/// HNSW is the default and requires a graph index and a positive `ef_search`.
-/// The effective exploration width is clipped to the parent size and is at least
-/// the requested local beam; it does not change the exact-rerank budget.
+/// When [`SearchOptions::routing_mode`] is left unset (`None`), search selects
+/// routing automatically: `Exact` on graphless indexes, `PartitionLocalHnsw`
+/// (`ef_search = 64`) for unfiltered queries on local-graph indexes, and
+/// `Exact` for filtered queries on local-graph indexes so empty-leaf
+/// replacement applies automatically. Explicit `PartitionLocalHnsw` requires a
+/// graph index and a positive `ef_search`. The effective exploration width is
+/// clipped to the parent size and is at least the requested local beam; it
+/// does not change the exact-rerank budget.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum RoutingMode {
@@ -93,19 +98,24 @@ impl Default for RoutingMode {
     }
 }
 
-/// Optional per-request overrides of Runtime Search Budgets and traversal
-/// width and internal routing.
+/// Optional per-request overrides of Runtime Search Budgets, traversal width,
+/// and internal routing.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct SearchOptions {
     scanned_tree_keys: Option<u32>,
     visited_partitions: Option<u32>,
     leaf_beam_size: Option<u32>,
-    routing_mode: RoutingMode,
+    routing_mode: Option<RoutingMode>,
 }
 
 impl SearchOptions {
-    /// Selects internal routing. HNSW is valid only on a graph index.
+    /// Explicitly selects internal routing. HNSW is valid only on a graph index.
+    ///
+    /// When left unset, search automatically selects `Exact` on graphless
+    /// indexes, `PartitionLocalHnsw { ef_search: 64 }` for unfiltered queries
+    /// on local-graph indexes, and `Exact` for filtered queries on local-graph
+    /// indexes.
     ///
     /// ```
     /// use ktann::api::{RoutingMode, SearchOptions};
@@ -121,14 +131,50 @@ impl SearchOptions {
         if matches!(mode, RoutingMode::PartitionLocalHnsw { ef_search: 0 }) {
             return Err(Error::invalid_argument());
         }
-        self.routing_mode = mode;
+        self.routing_mode = Some(mode);
         Ok(self)
     }
 
-    /// Returns the internal candidate-generation mode (partition-local HNSW by default).
+    /// Returns the explicit internal routing override, or `None` for automatic
+    /// policy selection.
     #[must_use]
-    pub const fn routing_mode(self) -> RoutingMode {
+    pub const fn routing_mode(self) -> Option<RoutingMode> {
         self.routing_mode
+    }
+
+    /// Validates an explicit routing override against whether the index stores
+    /// partition-local graphs.
+    pub(crate) const fn validate_routing_for_index(self, has_local_graph: bool) -> Result<()> {
+        if !has_local_graph
+            && matches!(
+                self.routing_mode,
+                Some(RoutingMode::PartitionLocalHnsw { .. })
+            )
+        {
+            return Err(Error::invalid_argument());
+        }
+        Ok(())
+    }
+
+    /// Resolves the effective internal routing mode from this option, whether
+    /// the index has partition-local graphs, and whether traversal has an
+    /// active per-leaf predicate.
+    pub(crate) fn resolve_routing_mode(
+        self,
+        has_local_graph: bool,
+        has_leaf_predicate: bool,
+    ) -> Result<RoutingMode> {
+        self.validate_routing_for_index(has_local_graph)?;
+        Ok(match self.routing_mode {
+            Some(mode) => mode,
+            None => {
+                if has_local_graph && !has_leaf_predicate {
+                    RoutingMode::default()
+                } else {
+                    RoutingMode::Exact
+                }
+            }
+        })
     }
 
     /// Overrides the positive scanned Tree Key budget.
@@ -269,22 +315,30 @@ impl SearchRequest {
         self
     }
 
-    /// Validates dimension, Filter Predicate, and effective Search Budgets.
+    /// Validates dimension, routing compatibility, Filter Predicate, and
+    /// effective Search Budgets against `config` and `defaults`.
     pub fn validate(
         &mut self,
-        dimension: usize,
-        fields: &[FieldSchema],
+        config: &IndexConfig,
         defaults: SearchBudgets,
     ) -> Result<SearchBudgets> {
         // Vector finiteness is guaranteed by `SearchRequest::new` and the
         // vector is immutable, so only the index-dependent shape is checked.
-        if self.vector.len() != dimension {
+        if self.vector.len() != config.dimension() {
             return Err(Error::invalid_argument());
         }
+        self.options
+            .validate_routing_for_index(config.local_graph().is_some())?;
         if let Some(predicate) = &mut self.predicate {
-            predicate.validate(fields)?;
+            predicate.validate(config.fields())?;
         }
         self.options.resolve(defaults, self.k)
+    }
+
+    /// Consumes this request into its raw owned fields so search preparation
+    /// validates and compiles the predicate in one pass without cloning.
+    pub(crate) fn into_parts(self) -> (Arc<[f32]>, usize, Option<Predicate>, SearchOptions) {
+        (self.vector, self.k, self.predicate, self.options)
     }
 
     /// Returns the finite query vector.
@@ -336,6 +390,16 @@ impl SearchHit {
     /// Creates a hit from a valid Record ID and finite exact distance.
     pub fn new(id: Bytes, distance: f64) -> Result<Self> {
         validate_id(&id)?;
+        if !distance.is_finite() {
+            return Err(Error::invalid_argument());
+        }
+        Ok(Self { id, distance })
+    }
+
+    /// Creates a hit from a Record ID already validated by persistent decoding
+    /// and a finite exact distance.
+    pub(crate) fn from_validated(id: Bytes, distance: f64) -> Result<Self> {
+        debug_assert!(validate_id(&id).is_ok());
         if !distance.is_finite() {
             return Err(Error::invalid_argument());
         }

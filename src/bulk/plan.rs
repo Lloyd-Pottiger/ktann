@@ -8,9 +8,11 @@ use xxhash_rust::xxh3::{xxh3_64, xxh3_128_with_seed};
 
 use crate::api::{Error, ErrorKind, MAX_RECORD_ID_BYTES, Metric, Result};
 use crate::maintenance::routing::kernel_for;
-use crate::search::numeric::{VectorKernel, add_to_centroid_sum, compare_finite, max_abs_finite};
+use crate::search::numeric::{VectorKernel, add_to_centroid_sum, compare_finite};
 use crate::storage::keys::TreeKey;
 use crate::storage::values::{IndexManifest, source};
+
+use super::clustering::{self, max_abs_finite};
 
 use super::files::corrupt;
 use super::input::InputSnapshot;
@@ -364,11 +366,13 @@ impl ShardPlan {
 
         const CHUNK: usize = 64;
         if heavy.super_centers.is_empty() {
-            let use_f32 = kernel.safe_for_f32_pair(vecs_max_abs, heavy.centers_max_abs);
+            let use_f32 =
+                clustering::safe_for_f32_pair(kernel, vecs_max_abs, heavy.centers_max_abs);
             let mut local = [0_usize; CHUNK];
             for base in (0..n).step_by(CHUNK) {
                 let len = (n - base).min(CHUNK);
-                kernel.nearest_centers_flat(
+                clustering::nearest_centers_flat(
+                    kernel,
                     &vecs[base * dim..(base + len) * dim],
                     &heavy.centers,
                     use_f32,
@@ -379,13 +383,16 @@ impl ShardPlan {
                 }
             }
         } else {
-            let use_f32_super = kernel.safe_for_f32_pair(vecs_max_abs, heavy.super_centers_max_abs);
-            let use_f32_centers = kernel.safe_for_f32_pair(vecs_max_abs, heavy.centers_max_abs);
+            let use_f32_super =
+                clustering::safe_for_f32_pair(kernel, vecs_max_abs, heavy.super_centers_max_abs);
+            let use_f32_centers =
+                clustering::safe_for_f32_pair(kernel, vecs_max_abs, heavy.centers_max_abs);
             let mut top2 = [[0_usize; 2]; CHUNK];
             for base in (0..n).step_by(CHUNK) {
                 let len = (n - base).min(CHUNK);
                 let chunk_vecs = &vecs[base * dim..(base + len) * dim];
-                kernel.top2_centers_flat(
+                clustering::top2_centers_flat(
+                    kernel,
                     chunk_vecs,
                     &heavy.super_centers,
                     use_f32_super,
@@ -399,7 +406,8 @@ impl ShardPlan {
                     } else {
                         &[]
                     };
-                    let local = kernel.nearest_center_from_two_lists(
+                    let local = clustering::nearest_center_from_two_lists(
+                        kernel,
                         &chunk_vecs[i * dim..(i + 1) * dim],
                         &heavy.centers,
                         list0,
@@ -679,7 +687,8 @@ fn train_centers_hierarchical_flat(
 
     let mut super_labels = vec![0_usize; n];
     let vecs_max_abs = max_abs_finite(flat_vecs);
-    let use_f32_super = kernel.safe_for_f32_pair(vecs_max_abs, max_abs_finite(&super_centers));
+    let use_f32_super =
+        clustering::safe_for_f32_pair(kernel, vecs_max_abs, max_abs_finite(&super_centers));
     assign_nearest_parallel(
         kernel,
         flat_vecs,
@@ -844,8 +853,8 @@ pub(crate) fn train_centers_flat_with_seeding(
     let center = kernel.centroid_mean(flat_vecs.chunks_exact(dim), 2)?;
     let vecs_max_abs = max_abs_finite(flat_vecs);
     let center_use_f32 =
-        kernel.safe_for_f32_pair(vecs_max_abs, max_abs_finite(center.components()));
-    let seed_use_f32 = kernel.safe_for_f32_pair(vecs_max_abs, vecs_max_abs);
+        clustering::safe_for_f32_pair(kernel, vecs_max_abs, max_abs_finite(center.components()));
+    let seed_use_f32 = clustering::safe_for_f32_pair(kernel, vecs_max_abs, vecs_max_abs);
     let mut dists = vec![0.0_f64; n];
     let mut flat_seeds = Vec::with_capacity(k.saturating_mul(dim));
 
@@ -857,7 +866,8 @@ pub(crate) fn train_centers_flat_with_seeding(
                     check()?;
                 }
                 if seed_idx == 0 {
-                    kernel.distances_to_center_flat(
+                    clustering::distances_to_center_flat(
+                        kernel,
                         flat_vecs,
                         center.components(),
                         center_use_f32,
@@ -865,7 +875,13 @@ pub(crate) fn train_centers_flat_with_seeding(
                     );
                 } else {
                     let prev = &flat_seeds[(seed_idx - 1) * dim..seed_idx * dim];
-                    kernel.distances_to_center_flat(flat_vecs, prev, seed_use_f32, &mut dists);
+                    clustering::distances_to_center_flat(
+                        kernel,
+                        flat_vecs,
+                        prev,
+                        seed_use_f32,
+                        &mut dists,
+                    );
                 }
                 let mut farthest = 0_usize;
                 let mut max_d = f64::NEG_INFINITY;
@@ -881,7 +897,8 @@ pub(crate) fn train_centers_flat_with_seeding(
         }
         CenterSeeding::KMeansPlusPlus => {
             // Seed 0: deterministic medoid closest to the global mean.
-            kernel.distances_to_center_flat(
+            clustering::distances_to_center_flat(
+                kernel,
                 flat_vecs,
                 center.components(),
                 center_use_f32,
@@ -908,7 +925,13 @@ pub(crate) fn train_centers_flat_with_seeding(
                     check()?;
                 }
                 let prev = &flat_seeds[(seed_idx - 1) * dim..seed_idx * dim];
-                kernel.distances_to_center_flat(flat_vecs, prev, seed_use_f32, &mut dists);
+                clustering::distances_to_center_flat(
+                    kernel,
+                    flat_vecs,
+                    prev,
+                    seed_use_f32,
+                    &mut dists,
+                );
                 for (min_d, &d) in min_dists.iter_mut().zip(&dists) {
                     if seed_idx == 1 || compare_finite(d, *min_d).is_lt() {
                         *min_d = d;
@@ -1001,7 +1024,8 @@ fn assign_nearest_parallel(
             check()?;
             let len = (dst_slice.len() - base).min(CHECK_ROWS);
             let g_start = row_base + base;
-            kernel.nearest_centers_flat(
+            clustering::nearest_centers_flat(
+                kernel,
                 &flat_vecs[g_start * dim..(g_start + len) * dim],
                 flat_centers,
                 use_f32,
@@ -1122,7 +1146,8 @@ fn run_lloyd_passes_flat(
     let mut csr = LloydCsrWorkspace::new(n, k, dim);
     for _ in 0..max_iters {
         check()?;
-        let use_f32 = kernel.safe_for_f32_pair(vecs_max_abs, max_abs_finite(flat_centers));
+        let use_f32 =
+            clustering::safe_for_f32_pair(kernel, vecs_max_abs, max_abs_finite(flat_centers));
         assign_nearest_parallel(
             kernel,
             flat_vecs,
@@ -1163,7 +1188,7 @@ fn run_super_lloyd_passes_flat(
         return Ok(());
     }
     let use_f32_super =
-        kernel.safe_for_f32_pair(vecs_max_abs, max_abs_finite(bucket_super_centers));
+        clustering::safe_for_f32_pair(kernel, vecs_max_abs, max_abs_finite(bucket_super_centers));
     let mut labels = vec![0_usize; n];
     let mut previous = vec![usize::MAX; n];
     let mut csr = LloydCsrWorkspace::new(n, k, dim);
@@ -1176,7 +1201,8 @@ fn run_super_lloyd_passes_flat(
 
     for _ in 0..max_iters {
         check()?;
-        let use_f32_centers = kernel.safe_for_f32_pair(vecs_max_abs, max_abs_finite(flat_centers));
+        let use_f32_centers =
+            clustering::safe_for_f32_pair(kernel, vecs_max_abs, max_abs_finite(flat_centers));
         let centers_ref: &[f32] = flat_centers;
         let assign_slice = |row_base: usize, dst_slice: &mut [usize]| -> Result<()> {
             for (offset, dst) in dst_slice.iter_mut().enumerate() {
@@ -1188,7 +1214,7 @@ fn run_super_lloyd_passes_flat(
                 for b in 0..b_count {
                     let sc = &bucket_super_centers[b * dim..(b + 1) * dim];
                     let d = if use_f32_super {
-                        f64::from(kernel.placement_distance_f32(row, sc))
+                        f64::from(clustering::placement_distance_f32(kernel, row, sc))
                     } else {
                         kernel.placement_distances_validated([sc], row)[0]
                     };
@@ -1210,7 +1236,8 @@ fn run_super_lloyd_passes_flat(
                     let mut c = range.start;
                     if use_f32_centers {
                         while c + 1 < range.end {
-                            let pair = kernel.placement_distances_1x2_f32(
+                            let pair = clustering::placement_distances_1x2_f32(
+                                kernel,
                                 row,
                                 [
                                     &centers_ref[c * dim..(c + 1) * dim],
@@ -1229,11 +1256,11 @@ fn run_super_lloyd_passes_flat(
                             c += 2;
                         }
                         if c < range.end {
-                            let d =
-                                f64::from(kernel.placement_distance_f32(
-                                    row,
-                                    &centers_ref[c * dim..(c + 1) * dim],
-                                ));
+                            let d = f64::from(clustering::placement_distance_f32(
+                                kernel,
+                                row,
+                                &centers_ref[c * dim..(c + 1) * dim],
+                            ));
                             let ord = compare_finite(d, best_d);
                             if ord.is_lt() || (ord.is_eq() && c < best_c) {
                                 best_d = d;
@@ -1302,7 +1329,11 @@ fn build_super_index(
     let super_centers =
         train_centers_hierarchical_flat(kernel, centers, super_k, 8, parallelism, check)?;
     let actual_super_k = super_centers.len() / dim;
-    let use_f32 = kernel.safe_for_f32_pair(max_abs_finite(centers), max_abs_finite(&super_centers));
+    let use_f32 = clustering::safe_for_f32_pair(
+        kernel,
+        max_abs_finite(centers),
+        max_abs_finite(&super_centers),
+    );
     let mut super_children = vec![Vec::new(); actual_super_k];
     for idx in 0..k {
         if idx.is_multiple_of(256) {
@@ -1314,7 +1345,7 @@ fn build_super_index(
         for sc_idx in 0..actual_super_k {
             let sc = &super_centers[sc_idx * dim..(sc_idx + 1) * dim];
             let d = if use_f32 {
-                f64::from(kernel.placement_distance_f32(c, sc))
+                f64::from(clustering::placement_distance_f32(kernel, c, sc))
             } else {
                 kernel.placement_distances_validated([c], sc)[0]
             };
@@ -1432,7 +1463,6 @@ mod tests {
             crate::api::LogicalIndexId::new(1).unwrap(),
             crate::api::IndexConfig::new(dim, metric).unwrap(),
             [seed; 32],
-            Vec::new(),
         )
         .unwrap()
     }

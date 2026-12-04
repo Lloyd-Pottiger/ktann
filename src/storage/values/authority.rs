@@ -17,28 +17,30 @@ pub(super) const PARTITION_HEADER_ENCODED_LEN: usize = 1 + 4 + 4 + 8 + 1;
 pub(super) const DRAIN_HEADER_ENCODED_LEN: usize = 1 + 4 + 8;
 
 /// The directory and Partition Key allocator state for one Tree Key.
+///
+/// Every tree's root is fixed at `PartitionKey(1)`, so only the monotonically
+/// advancing `partition_key_high_water` is persisted on wire (8 bytes).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TreeManifest {
-    root: PartitionKey,
     partition_key_high_water: PartitionKey,
 }
 
 impl TreeManifest {
-    /// Creates a Tree Manifest whose stable root is Partition Key 1.
-    pub fn new(root: PartitionKey, partition_key_high_water: PartitionKey) -> Result<Self> {
-        if root.get() != 1 || partition_key_high_water < root {
-            return Err(Error::invalid_argument());
-        }
-        Ok(Self {
-            root,
+    /// Creates a Tree Manifest with the given Partition Key high-water mark.
+    ///
+    /// Because `PartitionKey` is strictly positive (`>= 1`), every value
+    /// covers the stable root `PartitionKey(1)`.
+    #[must_use]
+    pub const fn new(partition_key_high_water: PartitionKey) -> Self {
+        Self {
             partition_key_high_water,
-        })
+        }
     }
 
-    /// Returns the stable root Partition Key.
+    /// Returns the stable root Partition Key (`PartitionKey(1)`).
     #[must_use]
     pub const fn root(self) -> PartitionKey {
-        self.root
+        PartitionKey::ROOT
     }
 
     /// Returns the greatest Partition Key reserved for the tree.
@@ -364,14 +366,12 @@ impl PartitionTransition {
 }
 
 pub(super) fn encode_tree_manifest(encoder: &mut Encoder, manifest: TreeManifest) {
-    encoder.u64(manifest.root.get());
     encoder.u64(manifest.partition_key_high_water.get());
 }
 
 pub(super) fn decode_tree_manifest(decoder: &mut Decoder) -> Result<TreeManifest> {
-    let root = decoder.partition_key()?;
     let high_water = decoder.partition_key()?;
-    TreeManifest::new(root, high_water).map_err(|_| corrupt())
+    Ok(TreeManifest::new(high_water))
 }
 
 pub(super) fn encode_partition_header(encoder: &mut Encoder, header: PartitionHeader) {

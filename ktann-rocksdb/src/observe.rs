@@ -15,9 +15,9 @@ const BACKEND: &str = "rocksdb";
 
 /// Native commit outcomes by backend and bounded outcome.
 const COMMIT: &str = "ktann.backend.commit";
-/// Async wait for a bounded native transaction actor slot, in seconds.
+/// Async wait for a bounded native blocking slot, in seconds.
 const BLOCKING_WAIT: &str = "ktann.backend.blocking.wait";
-/// Duration a native actor held its bounded slot, in seconds.
+/// Duration a native write actor or blocking read call held its slot, in seconds.
 const BLOCKING_HELD: &str = "ktann.backend.blocking.held";
 
 /// Counts one native commit by its bounded outcome category.

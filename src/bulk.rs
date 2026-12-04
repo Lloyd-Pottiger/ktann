@@ -4,6 +4,7 @@
 //! directly into sharded leaf construction, intra-shard flat balanced Lloyd refinement,
 //! and backend KV batches.
 
+pub(crate) mod clustering;
 pub(crate) mod digest;
 pub(crate) mod files;
 pub(crate) mod graphs;

@@ -19,8 +19,7 @@ use crate::observe::{metrics, trace};
 use crate::storage::backend::{Backend, Capabilities, ScanLimits, WriteTxn};
 use crate::storage::keys::LogicalKey;
 use crate::storage::values::{
-    BloomParameters, IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry,
-    PersistentValue,
+    IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry, PersistentValue,
 };
 use crate::storage::{LogicalRange, LogicalScanCursor, ReadLogicalTxn, WriteLogicalTxn};
 
@@ -230,7 +229,6 @@ pub(crate) async fn reserve_index<B: Backend>(
                 logical_index_id,
                 config.clone(),
                 derive_rotation_seed(logical_index_id),
-                derive_bloom_parameters(&config)?,
             )?;
 
             let inserted = txn
@@ -702,14 +700,6 @@ async fn read_manifest_for_update<T: WriteTxn>(
         Some(PersistentValue::IndexManifest(manifest)) => Ok(manifest),
         _ => Err(Error::new(ErrorKind::Corruption)),
     }
-}
-
-fn derive_bloom_parameters(config: &IndexConfig) -> Result<Vec<Option<BloomParameters>>> {
-    config
-        .fields()
-        .iter()
-        .map(|field| BloomParameters::derive(field.synopsis()))
-        .collect()
 }
 
 fn derive_rotation_seed(logical_index_id: LogicalIndexId) -> [u8; 32] {

@@ -13,10 +13,11 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use ktann::api::{
-    DataType, ErrorKind, FieldId, FieldSchema, Index, IndexConfig, Metric, Mutation,
-    OperationOptions, PartitionKey, Record, RuntimeConfig, Value, VerifyIssueKind, VerifyOptions,
-    VerifyReport,
+    CompareOp, DataType, ErrorKind, FieldId, FieldSchema, Index, IndexConfig, Metric, Mutation,
+    OperationOptions, PartitionKey, Predicate, Record, RuntimeConfig, SearchRequest, Value,
+    VerifyIssueKind, VerifyOptions, VerifyReport,
 };
+use ktann::maintenance::merge;
 use ktann::maintenance::split::{self, Advance};
 use ktann::runtime::{RetryPolicy, Runtime};
 use ktann::storage::backend::{Backend, WriteTxn};
@@ -615,7 +616,7 @@ async fn edited_leaf_projection_is_record_projection_mismatch() {
         PersistentValue::LeafEntry(LeafEntry::new(
             rid(0),
             vec![Value::I64(1), Value::I64(1)],
-            original.rabitq7().clone(),
+            original.rabitq().clone(),
         )),
     )
     .await;
@@ -1015,4 +1016,195 @@ async fn receiving_split_sidecar_invariants_are_verified() {
         .expect("verify");
     assert!(kinds(&missing_hdr).contains(&VerifyIssueKind::Reachability));
     runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_and_tree_key_only_schemas_omit_synopses_and_reject_stray_synopsis_keys() {
+    use ktann::storage::backend::{ReadOps, ScanLimits};
+
+    for (name, cfg, tk_types, tk, fields, tk_predicate) in [
+        (
+            "pure-vector",
+            IndexConfig::new(1, Metric::L2)
+                .unwrap()
+                .without_local_graph()
+                .with_leaf_partition_entries(2, 4)
+                .and_then(|c| c.with_internal_partition_entries(1, 2))
+                .unwrap(),
+            Vec::<DataType>::new(),
+            TreeKey::encode(&[], &[]).unwrap(),
+            Vec::<Value>::new(),
+            None,
+        ),
+        (
+            "tree-key-only",
+            IndexConfig::new(1, Metric::L2)
+                .unwrap()
+                .without_local_graph()
+                .with_fields(vec![FieldSchema::new("tenant", DataType::I64).unwrap()])
+                .unwrap()
+                .with_tree_key_fields(vec![FieldId(0)])
+                .unwrap()
+                .with_leaf_partition_entries(2, 4)
+                .and_then(|c| c.with_internal_partition_entries(1, 2))
+                .unwrap(),
+            vec![DataType::I64],
+            tree_key(1),
+            vec![Value::I64(1)],
+            Some(Predicate::Compare {
+                field: FieldId(0),
+                op: CompareOp::Eq,
+                value: Value::I64(1),
+            }),
+        ),
+    ] {
+        let (backend, runtime, index) = setup(cfg).await;
+        let records: Vec<Record> = (0..6_u32)
+            .map(|i| Record::new(rid(i), Arc::from([i as f32]), fields.clone()).unwrap())
+            .collect();
+        insert_all(&index, records).await;
+
+        let manifest = support::read_manifest(&backend, index.logical_index_id()).await;
+        assert!(!manifest.has_synopsis(), "{name}");
+        let retry = RetryPolicy::for_fixup(&RuntimeConfig::default());
+        let mut clock = 1_000_u64;
+        for _ in 0..16 {
+            let outcome = split::advance(&backend, &manifest, &tk, pk(1), clock, &retry)
+                .await
+                .expect("advance split");
+            clock += 100;
+            if matches!(outcome, Advance::Idle | Advance::Completed { .. }) {
+                break;
+            }
+        }
+
+        // Exercise in-place upsert on a post-split leaf.
+        index
+            .upsert(Record::new(rid(0), Arc::from([0.25_f32]), fields.clone()).unwrap())
+            .await
+            .expect("upsert");
+
+        // Delete records from pk(2) until it falls below min_leaf (2) while pk(3) stays Ready,
+        // then drive merge::advance to completion.
+        let mut pk2_ids = Vec::new();
+        for i in 0..6_u32 {
+            let raw = backend.begin_read().await.expect("read");
+            let mut txn = ReadLogicalTxn::for_index(raw, &manifest);
+            let Some(PersistentValue::RecordLocation(loc)) = txn
+                .get(LogicalKey::Location {
+                    index: index.logical_index_id(),
+                    id: rid(i),
+                })
+                .await
+                .expect("read location")
+            else {
+                panic!("missing location for {i}");
+            };
+            if loc.leaf() == pk(2) {
+                pk2_ids.push(rid(i));
+            }
+        }
+        assert!(
+            pk2_ids.len() >= 2,
+            "{name}: expected split to place at least 2 records in pk(2)"
+        );
+        for id in &pk2_ids[..pk2_ids.len() - 1] {
+            assert!(index.delete(id.clone()).await.expect("delete"));
+        }
+        let expected_remaining = 6 - (pk2_ids.len() - 1);
+
+        let mut merged = false;
+        for _ in 0..16 {
+            let outcome = merge::advance(&backend, &manifest, &tk, pk(2), clock, &retry)
+                .await
+                .expect("advance merge");
+            clock += 100;
+            if outcome == merge::Advance::Completed {
+                merged = true;
+                break;
+            }
+        }
+        assert!(merged, "{name}: expected pk(2) merge to complete");
+
+        // Exercise search (unfiltered on both schemas, plus Tree-Key predicate on Tree-Key-only).
+        let unfiltered = index
+            .search(SearchRequest::new(vec![2.0_f32], 10).unwrap())
+            .await
+            .expect("unfiltered search");
+        assert_eq!(unfiltered.hits.len(), expected_remaining, "{name}");
+        if let Some(predicate) = tk_predicate {
+            let filtered = index
+                .search(
+                    SearchRequest::new(vec![2.0_f32], 10)
+                        .unwrap()
+                        .with_predicate(predicate),
+                )
+                .await
+                .expect("tree-key filtered search");
+            assert_eq!(filtered.hits.len(), expected_remaining, "{name}");
+        }
+
+        // Zero Synopsis or DrainSynopsis KV keys exist anywhere in the index after
+        // insert, split, drain, upsert, delete, merge, and search.
+        let mut raw = backend.begin_read().await.expect("read");
+        let page = raw
+            .scan(
+                &keys::index_range(index.logical_index_id()),
+                ScanLimits {
+                    item_limit: 10_000,
+                    byte_limit: 16 << 20,
+                },
+            )
+            .await
+            .expect("scan index");
+        for item in page.items() {
+            let decoded = keys::decode_key(&tk_types, item.key()).expect("canonical key");
+            assert!(
+                !matches!(
+                    decoded,
+                    LogicalKey::Synopsis { .. } | LogicalKey::DrainSynopsis { .. }
+                ),
+                "{name}: unexpected synopsis key {decoded:?}"
+            );
+        }
+        drop(raw);
+
+        let clean = index
+            .verify(VerifyOptions::default())
+            .await
+            .expect("verify clean");
+        assert!(
+            clean.complete && clean.issues.is_empty(),
+            "{name}: {clean:?}"
+        );
+
+        // Injecting a stray Synopsis or DrainSynopsis key on the surviving leaf must fail closed in verify.
+        let stray_leaf = pk(3);
+        for stray_key in [
+            keys::synopsis_key(index.logical_index_id(), &tk, stray_leaf),
+            keys::drain_synopsis_key(index.logical_index_id(), &tk, stray_leaf),
+        ] {
+            raw_put(
+                &backend,
+                stray_key.clone(),
+                Bytes::from_static(b"\x0b\x00\x00"),
+            )
+            .await;
+            let report = index
+                .verify(VerifyOptions::default())
+                .await
+                .expect("verify stray synopsis");
+            assert!(
+                !report.issues.is_empty(),
+                "{name}: stray synopsis key must fail closed in verify"
+            );
+            assert!(
+                kinds(&report).contains(&VerifyIssueKind::InvalidEncoding),
+                "{name}: expected InvalidEncoding for stray synopsis, got {:?}",
+                report.issues
+            );
+            raw_delete(&backend, stray_key).await;
+        }
+        runtime.shutdown().await.expect("shutdown");
+    }
 }

@@ -79,7 +79,11 @@ fn all_routes_share_layout_and_keep_diagnostics_out_of_measurement() {
         let point = &sweep["points"][0]["measurements"];
         assert_eq!(point["per_query_recall"].as_array().unwrap().len(), 32);
         assert!(point["routing"]["distances"].as_u64().unwrap() > 0);
-        assert!(point["routing"]["graph_loads"].as_u64().unwrap() > 0);
+        if *mode == "exact" {
+            assert_eq!(point["routing"]["graph_loads"].as_u64().unwrap(), 0);
+        } else {
+            assert!(point["routing"]["graph_loads"].as_u64().unwrap() > 0);
+        }
         let diagnostics = &point["quality_diagnostics"];
         assert_eq!(diagnostics["queries"].as_array().unwrap().len(), 8);
         for quality in diagnostics["queries"].as_array().unwrap() {

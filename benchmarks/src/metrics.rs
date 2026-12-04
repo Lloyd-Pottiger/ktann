@@ -147,7 +147,7 @@ impl CapturedMetrics {
     pub fn routing_summary(&self) -> crate::report::RoutingMeasurements {
         crate::report::RoutingMeasurements {
             effective_ef: Distribution::from_samples(
-                self.histogram("ktann.routing.effective_ef", &[]),
+                self.histogram("ktann.routing.search_effective_ef", &[]),
             ),
             graph_loads: self.counter("ktann.routing.graph_loads", &[]),
             graph_encoded_bytes: self.counter("ktann.routing.graph_encoded_bytes", &[]),
@@ -158,16 +158,13 @@ impl CapturedMetrics {
             .seconds_to_milliseconds(),
             distances: self.counter("ktann.routing.distances", &[]),
             graph_visits: self.counter("ktann.routing.graph_visits", &[]),
-            parent_visits_by_level: self.counters_rendered("ktann.routing.parent_visits"),
-            merge_candidates: self.counter("ktann.routing.merge_candidates", &[]),
+            parent_visits_by_level: BTreeMap::new(),
+            merge_candidates: 0,
             compute_ms: Distribution::from_samples(
                 self.histogram("ktann.routing.compute_seconds", &[]),
             )
             .seconds_to_milliseconds(),
-            merge_ms: Distribution::from_samples(
-                self.histogram("ktann.routing.merge_seconds", &[]),
-            )
-            .seconds_to_milliseconds(),
+            merge_ms: Distribution::default(),
         }
     }
 

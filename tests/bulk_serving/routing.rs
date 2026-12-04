@@ -54,6 +54,45 @@ async fn build(
     runtime
 }
 
+async fn build_graph_bearing(
+    backend: MemoryBackend,
+    metric: Metric,
+    count: u64,
+    min_internal: u32,
+    max_internal: u32,
+) -> Runtime<MemoryBackend> {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime(backend);
+    let cfg = IndexConfig::new(3, metric)
+        .unwrap()
+        .with_leaf_partition_entries(1, 2)
+        .and_then(|c| c.with_internal_partition_entries(min_internal, max_internal))
+        .unwrap()
+        .with_fields(vec![
+            FieldSchema::new("bucket", DataType::I64).unwrap(),
+            FieldSchema::new("name", DataType::String).unwrap(),
+        ])
+        .unwrap()
+        .with_local_graph(LocalGraphConfig::new(4, 32, [41; 32]).unwrap());
+    let input = InputSnapshot::create(
+        &dir.path().join("input"),
+        cfg,
+        1 << 20,
+        (0..count).map(|id| Ok(row(id))),
+    )
+    .unwrap();
+    let job = runtime
+        .start_bulk_build("routing", &input, construction_options())
+        .await
+        .unwrap();
+    let worker = BulkWorkerOptions::new();
+    job.run_worker(worker.clone()).await.unwrap();
+    let index = job.complete(worker).await.unwrap();
+    let report = index.verify(VerifyOptions::default()).await.unwrap();
+    assert!(report.complete && report.issues.is_empty(), "{report:?}");
+    runtime
+}
+
 fn request(mode: RoutingMode, beam: u32, filtered: bool) -> SearchRequest {
     let request = SearchRequest::new(vec![1.0, 2.0, 3.0], 9)
         .unwrap()
@@ -192,10 +231,7 @@ async fn public_modes_metrics_filters_ties_and_cache_turnover() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn validation_empty_leaf_only_budgets_and_control() {
-    assert_eq!(
-        SearchOptions::default().routing_mode(),
-        RoutingMode::PartitionLocalHnsw { ef_search: 64 }
-    );
+    assert_eq!(SearchOptions::default().routing_mode(), None);
     assert_eq!(
         SearchOptions::default()
             .with_routing_mode(RoutingMode::PartitionLocalHnsw { ef_search: 0 })
@@ -208,6 +244,15 @@ async fn validation_empty_leaf_only_budgets_and_control() {
         .create_index("ordinary", config(Metric::L2, false).without_local_graph())
         .await
         .unwrap();
+    // Graphless indexes succeed with SearchOptions::default() (auto selects Exact).
+    assert!(
+        index
+            .search(SearchRequest::new(vec![1.0, 2.0, 3.0], 9).unwrap())
+            .await
+            .unwrap()
+            .hits
+            .is_empty()
+    );
     assert_eq!(
         index
             .search(request(HNSW, 2, false))
@@ -335,7 +380,7 @@ impl Backend for SnapshotCut {
 async fn public_search_graph_reads_share_snapshot_and_missing_graph_is_corruption() {
     for mode in [RoutingMode::Exact, HNSW] {
         let memory = MemoryBackend::new();
-        let builder = build(memory.clone(), Metric::L2, false, 73).await;
+        let builder = build_graph_bearing(memory.clone(), Metric::L2, 160, 64, 128).await;
         let delete = std::sync::Arc::new(std::sync::Mutex::new(None));
         let runtime = Runtime::new(
             SnapshotCut {
@@ -361,14 +406,28 @@ async fn public_search_graph_reads_share_snapshot_and_missing_graph_is_corruptio
         let result = index.search(request(mode, 128, false)).await.unwrap();
         assert_eq!(result.hits.len(), 9);
         assert!(delete.lock().unwrap().is_none());
-        assert_eq!(
-            index
-                .search(request(mode, 128, false))
-                .await
-                .unwrap_err()
-                .kind(),
-            ErrorKind::Corruption
-        );
+        match mode {
+            RoutingMode::PartitionLocalHnsw { .. } => {
+                assert_eq!(
+                    index
+                        .search(request(mode, 128, false))
+                        .await
+                        .unwrap_err()
+                        .kind(),
+                    ErrorKind::Corruption
+                );
+            }
+            RoutingMode::Exact => {
+                // ADR 0019 #2c: Exact routing reads SoA Child Entries directly
+                // without loading GraphDescriptor/GraphChunk; Index::verify and
+                // PartitionLocalHnsw audit persisted graph integrity.
+                let exact = index.search(request(mode, 128, false)).await.unwrap();
+                assert_eq!(exact.hits.len(), 9);
+                let report = index.verify(VerifyOptions::default()).await.unwrap();
+                assert!(report.complete && !report.issues.is_empty());
+            }
+            _ => unreachable!(),
+        }
         runtime.shutdown().await.unwrap();
         builder.shutdown().await.unwrap();
     }
@@ -507,7 +566,7 @@ async fn public_shared_beam_preserves_concentrated_parent_candidates() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn warm_public_routing_reuses_bodies_without_changing_logical_work() {
     let memory = MemoryBackend::new();
-    let builder = build(memory.clone(), Metric::L2, false, 129).await;
+    let builder = build_graph_bearing(memory.clone(), Metric::L2, 160, 64, 128).await;
     for mode in [RoutingMode::Exact, HNSW] {
         let runtime = Runtime::new(
             memory.clone(),
@@ -529,9 +588,46 @@ async fn warm_public_routing_reuses_bodies_without_changing_logical_work() {
         assert_eq!(cold.usage, warm.usage);
         assert!(cold_reads.scan + cold_reads.batch_scan > warm_reads.scan + warm_reads.batch_scan);
         assert_eq!(
-            cold_reads.get, warm_reads.get,
-            "cache warmth never skips Header/descriptor authority"
+            cold_reads.batch_get, warm_reads.batch_get,
+            "cache warmth never skips snapshot Header or record authority"
         );
+        match mode {
+            RoutingMode::PartitionLocalHnsw { .. } => {
+                assert!(
+                    warm_reads.batch_get > 0 && warm_reads.get < cold_reads.get,
+                    "ADR 0019 warm graph hits keep Header/Manifest authority while skipping GraphDescriptor KV reads"
+                );
+                assert_eq!(warm_reads.scan + warm_reads.batch_scan, 0);
+            }
+            RoutingMode::Exact => {
+                assert_eq!(
+                    cold_reads.get, warm_reads.get,
+                    "ADR 0019 #2c Exact never issues cold GraphDescriptor KV gets"
+                );
+                assert_eq!(warm_reads.scan + warm_reads.batch_scan, 0);
+            }
+            _ => unreachable!(),
+        }
+        // ADR 0019 #2c: warm InternalGraph entries installed by HNSW are reused
+        // directly by Exact queries with zero body scans or GraphDescriptor reads.
+        if matches!(mode, RoutingMode::PartitionLocalHnsw { .. }) {
+            let hnsw_all = index
+                .search(request(
+                    RoutingMode::PartitionLocalHnsw { ef_search: 64 },
+                    128,
+                    false,
+                ))
+                .await
+                .unwrap();
+            memory.reset_operation_counts();
+            let exact_on_warm_graph = index
+                .search(request(RoutingMode::Exact, 128, false))
+                .await
+                .unwrap();
+            let exact_reads = memory.operation_counts();
+            assert_eq!(signature(&exact_on_warm_graph), signature(&hnsw_all));
+            assert_eq!(exact_reads.scan + exact_reads.batch_scan, 0);
+        }
         eprintln!(
             "{mode:?}: cold={cold_reads:?}, warm={warm_reads:?}, logical={:?}",
             cold.usage
@@ -539,6 +635,99 @@ async fn warm_public_routing_reuses_bodies_without_changing_logical_work() {
         runtime.shutdown().await.unwrap();
     }
     builder.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verify_detects_unvisited_multi_parent_dag_edge() {
+    use ktann::api::{PartitionKey, VerifyIssueKind};
+    use ktann::storage::backend::{ReadOps, ScanLimits};
+    use std::collections::BTreeMap;
+
+    let memory = MemoryBackend::new();
+    let runtime = build(memory.clone(), Metric::L2, false, 129).await;
+    let index = runtime.open_index("routing").await.unwrap();
+    let mut txn = ReadLogicalTxn::bootstrap(memory.begin_read().await.unwrap());
+    let Some(PersistentValue::IndexManifest(manifest)) = txn
+        .get(LogicalKey::Manifest(index.logical_index_id()))
+        .await
+        .unwrap()
+    else {
+        panic!("manifest")
+    };
+    let codec = ValueCodec::for_index(&manifest);
+    let tree = keys::TreeKey::encode(&[], &[]).unwrap();
+    let mut raw = memory.begin_read().await.unwrap();
+    let page = raw
+        .scan(
+            &keys::index_range(index.logical_index_id()),
+            ScanLimits {
+                item_limit: 10_000,
+                byte_limit: 16 << 20,
+            },
+        )
+        .await
+        .unwrap();
+    let mut level2_children: BTreeMap<PartitionKey, Vec<ktann::storage::values::ChildEntry>> =
+        BTreeMap::new();
+    let mut levels: BTreeMap<PartitionKey, u32> = BTreeMap::new();
+    for item in page.items() {
+        let key = keys::decode_key(&[], item.key()).unwrap();
+        match key {
+            LogicalKey::Header { partition, .. } => {
+                if let PersistentValue::PartitionHeader(header) =
+                    codec.decode(&key, item.value().clone()).unwrap()
+                {
+                    levels.insert(partition, header.level());
+                }
+            }
+            LogicalKey::ChildEntry { partition, .. } => {
+                if let PersistentValue::ChildEntry(entry) =
+                    codec.decode(&key, item.value().clone()).unwrap()
+                {
+                    level2_children.entry(partition).or_default().push(entry);
+                }
+            }
+            _ => {}
+        }
+    }
+    drop(raw);
+    let parents: Vec<PartitionKey> = level2_children
+        .keys()
+        .copied()
+        .filter(|pk| levels.get(pk) == Some(&2))
+        .collect();
+    assert!(parents.len() >= 2, "fixture must have >= 2 level-2 parents");
+    let dst_parent = parents[0];
+    let borrowed_child = level2_children[&parents[1]][0].clone();
+    let borrowed_pk = borrowed_child.child();
+    // Inject a second incoming ChildEntry for `borrowed_child` under `dst_parent`.
+    let dup_key = Bytes::from(keys::child_entry_key(
+        index.logical_index_id(),
+        &tree,
+        dst_parent,
+        borrowed_pk,
+    ));
+    let dup_val = Bytes::from(
+        codec
+            .encode(&PersistentValue::ChildEntry(borrowed_child))
+            .unwrap(),
+    );
+    let mut write = memory.begin_write().await.unwrap();
+    write.put(dup_key, dup_val).await.unwrap();
+    write.commit().await.unwrap();
+
+    // Index::verify audits every edge offline and reports Membership on the multi-parent child.
+    let report = index.verify(VerifyOptions::default()).await.unwrap();
+    assert!(report.complete);
+    assert!(
+        report
+            .issues
+            .iter()
+            .any(|issue| issue.kind == VerifyIssueKind::Membership
+                && issue.partition_key == borrowed_pk),
+        "expected Membership issue for multi-parent DAG child {borrowed_pk:?}: {report:?}"
+    );
+    runtime.shutdown().await.unwrap();
 }
 
 #[path = "routing/verify.rs"]

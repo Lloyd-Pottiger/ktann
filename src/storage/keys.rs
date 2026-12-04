@@ -58,12 +58,11 @@
 //! escaped form is not contiguous in the key, decodes into one owned buffer.
 
 use std::fmt;
+use std::ops::Bound;
 
 use bytes::Bytes;
 
-use crate::api::{
-    DataType, Error, ErrorKind, IndexName, LogicalIndexId, PartitionKey, Result, Value,
-};
+use crate::api::{DataType, Error, ErrorKind, IndexName, LogicalIndexId, PartitionKey, Result};
 
 #[doc(inline)]
 pub use super::tree_key::{MAX_STRING_BYTES, MAX_TREE_KEY_BYTES, TreeKey};
@@ -502,7 +501,11 @@ impl fmt::Debug for KeyRange {
 /// Returns an empty slice only when `prefix` is all `0xFF`; no logical key
 /// prefix is, because every key begins with a `0x00` or `0x01` scope tag.
 pub(super) fn successor(prefix: &[u8]) -> Vec<u8> {
-    let mut bytes = prefix.to_vec();
+    successor_in_place(prefix.to_vec())
+}
+
+/// Computes the prefix successor in place, reusing the caller's allocation.
+fn successor_in_place(mut bytes: Vec<u8>) -> Vec<u8> {
     while let Some(last) = bytes.last_mut() {
         if *last == 0xFF {
             bytes.pop();
@@ -537,21 +540,51 @@ fn decode_name(bytes: &[u8]) -> Result<IndexName> {
     IndexName::new(name).map_err(|_| corrupt())
 }
 
-/// Builds the common `[ index scope ][ index id ]` key prefix.
-fn index_prefix(index: LogicalIndexId) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(1 + LOGICAL_INDEX_ID_BYTES);
+const INDEX_PREFIX_BYTES: usize = 1 + LOGICAL_INDEX_ID_BYTES;
+
+/// Builds the common `[ index scope ][ index id ]` key prefix with upfront
+/// capacity for `extra` trailing bytes so callers encode in one allocation.
+fn index_prefix_with_extra(index: LogicalIndexId, extra: usize) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(INDEX_PREFIX_BYTES + extra);
     bytes.push(SCOPE_INDEX);
     bytes.extend_from_slice(&index.get().to_be_bytes());
     bytes
 }
 
+/// Builds the common `[ index scope ][ index id ]` key prefix.
+fn index_prefix(index: LogicalIndexId) -> Vec<u8> {
+    index_prefix_with_extra(index, 0)
+}
+
 /// Builds the common `[ index prefix ][ partition ][ tree key ][ partition key ]`
-/// prefix shared by every partition-local key.
-fn partition_prefix(index: LogicalIndexId, tree_key: &TreeKey, partition: PartitionKey) -> Vec<u8> {
-    let mut bytes = index_prefix(index);
+/// prefix shared by every partition-local key with upfront capacity for `extra`
+/// trailing bytes.
+fn partition_prefix_with_extra(
+    index: LogicalIndexId,
+    tree_key: &TreeKey,
+    partition: PartitionKey,
+    extra: usize,
+) -> Vec<u8> {
+    let tree_key_bytes = tree_key.as_bytes();
+    let mut bytes = index_prefix_with_extra(
+        index,
+        1 + tree_key_bytes.len() + PARTITION_KEY_BYTES + extra,
+    );
     bytes.push(KIND_PARTITION);
-    bytes.extend_from_slice(tree_key.as_bytes());
+    bytes.extend_from_slice(tree_key_bytes);
     bytes.extend_from_slice(&partition.get().to_be_bytes());
+    bytes
+}
+
+/// Builds one terminal partition metadata key with a single subkind byte.
+fn partition_subkind_key(
+    index: LogicalIndexId,
+    tree_key: &TreeKey,
+    partition: PartitionKey,
+    subkind: u8,
+) -> Vec<u8> {
+    let mut bytes = partition_prefix_with_extra(index, tree_key, partition, 1);
+    bytes.push(subkind);
     bytes
 }
 
@@ -574,7 +607,7 @@ pub fn name_directory_key(name: &IndexName) -> Vec<u8> {
 /// The Index Manifest key for `index`.
 #[must_use]
 pub fn manifest_key(index: LogicalIndexId) -> Vec<u8> {
-    let mut bytes = index_prefix(index);
+    let mut bytes = index_prefix_with_extra(index, 1);
     bytes.push(KIND_MANIFEST);
     bytes
 }
@@ -582,7 +615,7 @@ pub fn manifest_key(index: LogicalIndexId) -> Vec<u8> {
 /// The unified Bulk Build state key for `index`.
 #[must_use]
 pub fn build_state_key(index: LogicalIndexId) -> Vec<u8> {
-    let mut bytes = index_prefix(index);
+    let mut bytes = index_prefix_with_extra(index, 1);
     bytes.push(KIND_BUILD_STATE);
     bytes
 }
@@ -590,11 +623,13 @@ pub fn build_state_key(index: LogicalIndexId) -> Vec<u8> {
 /// Namespace-owned workspace ledger key; survives index-prefix removal.
 #[must_use]
 pub fn build_workspace_key(index: LogicalIndexId) -> Vec<u8> {
-    namespace_build_key(NS_BUILD_WORKSPACE, index)
+    namespace_build_key_with_extra(NS_BUILD_WORKSPACE, index, 0)
 }
 
-fn namespace_build_key(kind: u8, index: LogicalIndexId) -> Vec<u8> {
-    let mut bytes = vec![SCOPE_NAMESPACE, kind];
+fn namespace_build_key_with_extra(kind: u8, index: LogicalIndexId, extra: usize) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(2 + LOGICAL_INDEX_ID_BYTES + extra);
+    bytes.push(SCOPE_NAMESPACE);
+    bytes.push(kind);
     bytes.extend_from_slice(&index.get().to_be_bytes());
     bytes
 }
@@ -602,7 +637,7 @@ fn namespace_build_key(kind: u8, index: LogicalIndexId) -> Vec<u8> {
 /// One stage-local Bulk Build unit key.
 #[must_use]
 pub fn build_unit_key(index: LogicalIndexId, stage: u8, unit: u32) -> Vec<u8> {
-    let mut bytes = index_prefix(index);
+    let mut bytes = index_prefix_with_extra(index, 1 + 1 + 4);
     bytes.push(KIND_BUILD_UNIT);
     bytes.push(stage);
     bytes.extend_from_slice(&unit.to_be_bytes());
@@ -612,7 +647,7 @@ pub fn build_unit_key(index: LogicalIndexId, stage: u8, unit: u32) -> Vec<u8> {
 /// Contiguous range of every `BuildUnit` in one stage of `index`.
 #[must_use]
 pub(crate) fn build_unit_stage_range(index: LogicalIndexId, stage: u8) -> KeyRange {
-    let mut prefix = index_prefix(index);
+    let mut prefix = index_prefix_with_extra(index, 2);
     prefix.push(KIND_BUILD_UNIT);
     prefix.push(stage);
     KeyRange::for_prefix(prefix)
@@ -636,9 +671,9 @@ pub(crate) fn build_unit_stage_range_from(
 /// `[0x01..0x05)`) owned by `index`, excluding `Manifest` (`0x00`) and `Build*` (`0x05..`).
 #[must_use]
 pub(crate) fn serving_data_range(index: LogicalIndexId) -> KeyRange {
-    let mut start = index_prefix(index);
+    let mut start = index_prefix_with_extra(index, 1);
     start.push(KIND_RECORD_GROUP);
-    let mut end = index_prefix(index);
+    let mut end = index_prefix_with_extra(index, 1);
     end.push(KIND_BUILD_STATE);
     KeyRange::new(start, end)
 }
@@ -646,7 +681,7 @@ pub(crate) fn serving_data_range(index: LogicalIndexId) -> KeyRange {
 /// Contiguous range of transient `BuildUnit` keys (`[0x06..0x07)`) owned by `index`.
 #[must_use]
 pub(crate) fn transient_build_unit_range(index: LogicalIndexId) -> KeyRange {
-    let mut prefix = index_prefix(index);
+    let mut prefix = index_prefix_with_extra(index, 1);
     prefix.push(KIND_BUILD_UNIT);
     KeyRange::for_prefix(prefix)
 }
@@ -655,25 +690,21 @@ pub(crate) fn transient_build_unit_range(index: LogicalIndexId) -> KeyRange {
 /// and `BuildUnit` `0x06`, i.e. `[0x05..0x07)`).
 #[must_use]
 pub(crate) fn build_metadata_range(index: LogicalIndexId) -> KeyRange {
-    let mut start = index_prefix(index);
+    let mut start = index_prefix_with_extra(index, 1);
     start.push(KIND_BUILD_STATE);
-    let mut end = index_prefix(index);
+    let mut end = index_prefix_with_extra(index, 1);
     end.push(KIND_BUILD_UNIT + 1);
     KeyRange::new(start, end)
 }
 
 /// The Vector Record key for `id` in `index`.
 pub fn record_key(index: LogicalIndexId, id: &Bytes) -> Result<Vec<u8>> {
-    let mut bytes = record_group_prefix(index, id)?;
-    bytes.push(RECORD_VALUE);
-    Ok(bytes)
+    record_group_key(index, id, RECORD_VALUE)
 }
 
 /// The Record Location key for `id` in `index`.
 pub fn location_key(index: LogicalIndexId, id: &Bytes) -> Result<Vec<u8>> {
-    let mut bytes = record_group_prefix(index, id)?;
-    bytes.push(RECORD_LOCATION);
-    Ok(bytes)
+    record_group_key(index, id, RECORD_LOCATION)
 }
 
 /// Returns the maximum encoded Record Location key length.
@@ -685,42 +716,40 @@ pub(crate) const fn maximum_location_key_len() -> usize {
 
 /// The Opaque Payload key for `id` in `index`.
 pub fn payload_key(index: LogicalIndexId, id: &Bytes) -> Result<Vec<u8>> {
-    let mut bytes = record_group_prefix(index, id)?;
-    bytes.push(RECORD_PAYLOAD);
-    Ok(bytes)
+    record_group_key(index, id, RECORD_PAYLOAD)
 }
 
-fn record_group_prefix(index: LogicalIndexId, id: &Bytes) -> Result<Vec<u8>> {
+fn record_group_key(index: LogicalIndexId, id: &Bytes, subkind: u8) -> Result<Vec<u8>> {
     check_record_id(id)?;
-    let mut bytes = index_prefix(index);
+    let zeros = id.iter().filter(|&&byte| byte == 0x00).count();
+    // Record-group kind, tuple-escaped Record ID (`id.len() + zeros + 2`), and subkind.
+    let mut bytes = index_prefix_with_extra(index, 1 + id.len() + zeros + 2 + 1);
     bytes.push(KIND_RECORD_GROUP);
     push_escaped_terminated(&mut bytes, id);
+    bytes.push(subkind);
     Ok(bytes)
 }
 
 /// The Tree Manifest directory key for `tree_key` in `index`.
 #[must_use]
 pub fn tree_manifest_key(index: LogicalIndexId, tree_key: &TreeKey) -> Vec<u8> {
-    let mut bytes = index_prefix(index);
+    let tree_key_bytes = tree_key.as_bytes();
+    let mut bytes = index_prefix_with_extra(index, 1 + tree_key_bytes.len());
     bytes.push(KIND_TREE_MANIFEST);
-    bytes.extend_from_slice(tree_key.as_bytes());
+    bytes.extend_from_slice(tree_key_bytes);
     bytes
 }
 
 /// The partition Header key.
 #[must_use]
 pub fn header_key(index: LogicalIndexId, tree_key: &TreeKey, partition: PartitionKey) -> Vec<u8> {
-    let mut bytes = partition_prefix(index, tree_key, partition);
-    bytes.push(SUB_HEADER);
-    bytes
+    partition_subkind_key(index, tree_key, partition, SUB_HEADER)
 }
 
 /// The partition Synopsis key.
 #[must_use]
 pub fn synopsis_key(index: LogicalIndexId, tree_key: &TreeKey, partition: PartitionKey) -> Vec<u8> {
-    let mut bytes = partition_prefix(index, tree_key, partition);
-    bytes.push(SUB_SYNOPSIS);
-    bytes
+    partition_subkind_key(index, tree_key, partition, SUB_SYNOPSIS)
 }
 
 /// The split-drain sidecar Header key for a level-1 `ReceivingSplit` leaf.
@@ -730,9 +759,7 @@ pub fn drain_header_key(
     tree_key: &TreeKey,
     partition: PartitionKey,
 ) -> Vec<u8> {
-    let mut bytes = partition_prefix(index, tree_key, partition);
-    bytes.push(SUB_DRAIN_HEADER);
-    bytes
+    partition_subkind_key(index, tree_key, partition, SUB_DRAIN_HEADER)
 }
 
 /// The split-drain sidecar Synopsis key for a level-1 `ReceivingSplit` leaf.
@@ -742,9 +769,7 @@ pub fn drain_synopsis_key(
     tree_key: &TreeKey,
     partition: PartitionKey,
 ) -> Vec<u8> {
-    let mut bytes = partition_prefix(index, tree_key, partition);
-    bytes.push(SUB_DRAIN_SYNOPSIS);
-    bytes
+    partition_subkind_key(index, tree_key, partition, SUB_DRAIN_SYNOPSIS)
 }
 
 /// Returns one partition metadata key's exact encoded length.
@@ -756,17 +781,13 @@ pub(crate) fn partition_metadata_key_len(tree_key: &TreeKey) -> usize {
 /// The partition State key.
 #[must_use]
 pub fn state_key(index: LogicalIndexId, tree_key: &TreeKey, partition: PartitionKey) -> Vec<u8> {
-    let mut bytes = partition_prefix(index, tree_key, partition);
-    bytes.push(SUB_STATE);
-    bytes
+    partition_subkind_key(index, tree_key, partition, SUB_STATE)
 }
 
 /// The partition's immutable centroid key.
 #[must_use]
 pub fn centroid_key(index: LogicalIndexId, tree_key: &TreeKey, partition: PartitionKey) -> Vec<u8> {
-    let mut bytes = partition_prefix(index, tree_key, partition);
-    bytes.push(SUB_CENTROID);
-    bytes
+    partition_subkind_key(index, tree_key, partition, SUB_CENTROID)
 }
 
 /// The partition-local graph descriptor key.
@@ -776,9 +797,7 @@ pub fn graph_descriptor_key(
     tree_key: &TreeKey,
     partition: PartitionKey,
 ) -> Vec<u8> {
-    let mut bytes = partition_prefix(index, tree_key, partition);
-    bytes.push(SUB_GRAPH_DESCRIPTOR);
-    bytes
+    partition_subkind_key(index, tree_key, partition, SUB_GRAPH_DESCRIPTOR)
 }
 
 /// One partition-local graph chunk key, ordered by its numeric ordinal.
@@ -789,7 +808,7 @@ pub fn graph_chunk_key(
     partition: PartitionKey,
     chunk: u32,
 ) -> Vec<u8> {
-    let mut bytes = partition_prefix(index, tree_key, partition);
+    let mut bytes = partition_prefix_with_extra(index, tree_key, partition, 1 + 4);
     bytes.push(SUB_GRAPH_CHUNK);
     bytes.extend_from_slice(&chunk.to_be_bytes());
     bytes
@@ -813,7 +832,7 @@ pub fn leaf_entry_key(
     id: &Bytes,
 ) -> Result<Vec<u8>> {
     check_record_id(id)?;
-    let mut bytes = partition_prefix(index, tree_key, partition);
+    let mut bytes = partition_prefix_with_extra(index, tree_key, partition, 1 + id.len());
     bytes.push(SUB_LEAF_ENTRY);
     bytes.extend_from_slice(id);
     Ok(bytes)
@@ -832,7 +851,8 @@ pub fn child_entry_key(
     partition: PartitionKey,
     child: PartitionKey,
 ) -> Vec<u8> {
-    let mut bytes = partition_prefix(index, tree_key, partition);
+    let mut bytes =
+        partition_prefix_with_extra(index, tree_key, partition, 1 + PARTITION_KEY_BYTES);
     bytes.push(SUB_CHILD_ENTRY);
     bytes.extend_from_slice(&child.get().to_be_bytes());
     bytes
@@ -1085,7 +1105,7 @@ pub(crate) fn build_workspace_range(after: Option<LogicalIndexId>) -> KeyRange {
 fn namespace_build_range(kind: u8, after: Option<LogicalIndexId>) -> KeyRange {
     let mut range = KeyRange::for_prefix(vec![SCOPE_NAMESPACE, kind]);
     if let Some(index) = after {
-        range.start = namespace_build_key(kind, index);
+        range.start = namespace_build_key_with_extra(kind, index, 1);
         range.start.push(0);
     }
     range
@@ -1100,7 +1120,7 @@ pub fn index_range(index: LogicalIndexId) -> KeyRange {
 /// The contiguous range of every Tree Manifest directory key in one index.
 #[must_use]
 pub fn tree_manifest_range(index: LogicalIndexId) -> KeyRange {
-    let mut start = index_prefix(index);
+    let mut start = index_prefix_with_extra(index, 1);
     start.push(KIND_TREE_MANIFEST);
     KeyRange::for_prefix(start)
 }
@@ -1112,7 +1132,7 @@ pub fn partition_range(
     tree_key: &TreeKey,
     partition: PartitionKey,
 ) -> KeyRange {
-    KeyRange::for_prefix(partition_prefix(index, tree_key, partition))
+    KeyRange::for_prefix(partition_prefix_with_extra(index, tree_key, partition, 0))
 }
 
 /// Builds the range for one partition-local subkind.
@@ -1122,9 +1142,7 @@ fn partition_subkind_range(
     partition: PartitionKey,
     subkind: u8,
 ) -> KeyRange {
-    let mut start = partition_prefix(index, tree_key, partition);
-    start.push(subkind);
-    KeyRange::for_prefix(start)
+    KeyRange::for_prefix(partition_subkind_key(index, tree_key, partition, subkind))
 }
 
 /// The contiguous range of every Leaf Entry in one partition.
@@ -1145,62 +1163,54 @@ pub(crate) fn child_entry_range(
     partition_subkind_range(index, tree_key, partition, SUB_CHILD_ENTRY)
 }
 
-/// The Tree Manifest directory range matching a Tree Key field prefix.
-///
-/// `prefix` holds the leading field values that select the trees to enumerate;
-/// an empty prefix selects every tree. It must not name more fields than
-/// `types`.
-pub fn tree_manifest_prefix_range(
-    index: LogicalIndexId,
-    types: &[DataType],
-    prefix: &[Value],
-) -> Result<KeyRange> {
-    if prefix.len() > types.len() {
-        return Err(Error::invalid_argument());
-    }
-    let mut start = index_prefix(index);
-    start.push(KIND_TREE_MANIFEST);
-    TreeKey::append_fields(&types[..prefix.len()], prefix, &mut start)?;
-    Ok(KeyRange::for_prefix(start))
-}
-
 /// The Tree Manifest directory range for one planned field expansion.
 ///
 /// `prefix` carries the already encoded leading exact field values and `lower`
-/// and `upper` carry the already encoded bounds of the next field; `None`
-/// bounds are unbounded within that field. The exclusive end is the byte
-/// successor of the prefix plus upper bound when present, and the byte
-/// successor of the prefix alone otherwise, so the range always covers every
-/// directory key under the prefix whose bounded field value starts at or after
-/// `lower` and — for a string upper bound — a conservative superset of keys
-/// strictly before `upper`. Typed planning rejects those byte-superset
-/// artifacts during enumeration.
+/// and `upper` carry the already encoded bounds of the next field;
+/// [`Bound::Unbounded`] is unbounded within that field. Because Tree Key scalar
+/// encodings are strictly order-preserving and prefix-free:
+///
+/// - [`Bound::Included`] lower starts at `prefix || lo`;
+/// - [`Bound::Excluded`] lower starts at `successor(prefix || lo)`;
+/// - [`Bound::Included`] upper ends at `successor(prefix || hi)`;
+/// - [`Bound::Excluded`] upper ends at `prefix || hi`, excluding boundary keys
+///   equal to `hi`.
+///
+/// Returns `None` when the resulting half-open byte range is empty
+/// (`start >= end`).
 pub(crate) fn tree_manifest_plan_range(
     index: LogicalIndexId,
     prefix: &[u8],
-    lower: Option<&[u8]>,
-    upper: Option<&[u8]>,
-) -> KeyRange {
-    let start = {
-        let mut start = index_prefix(index);
-        start.push(KIND_TREE_MANIFEST);
-        start.extend_from_slice(prefix);
-        start.extend_from_slice(lower.unwrap_or_default());
-        start
+    lower: Bound<&[u8]>,
+    upper: Bound<&[u8]>,
+) -> Option<KeyRange> {
+    let mut base = index_prefix_with_extra(index, 1 + prefix.len());
+    base.push(KIND_TREE_MANIFEST);
+    base.extend_from_slice(prefix);
+
+    let concat = |tail: &[u8]| {
+        let mut bytes = Vec::with_capacity(base.len() + tail.len());
+        bytes.extend_from_slice(&base);
+        bytes.extend_from_slice(tail);
+        bytes
     };
-    let mut end = index_prefix(index);
-    end.push(KIND_TREE_MANIFEST);
-    end.extend_from_slice(prefix);
-    if let Some(upper) = upper {
-        end.extend_from_slice(upper);
-    }
-    let end = successor(&end);
-    KeyRange { start, end }
+    let start = match lower {
+        Bound::Unbounded => base.clone(),
+        Bound::Included(lo) => concat(lo),
+        Bound::Excluded(lo) => successor_in_place(concat(lo)),
+    };
+    let end = match upper {
+        Bound::Unbounded => successor(&base),
+        Bound::Included(hi) => successor_in_place(concat(hi)),
+        Bound::Excluded(hi) => concat(hi),
+    };
+    (start < end).then_some(KeyRange { start, end })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::Value;
 
     #[test]
     fn successor_increments_the_last_non_ff_byte() {
@@ -1212,28 +1222,68 @@ mod tests {
     #[test]
     fn plan_range_without_bounds_is_the_directory_prefix() {
         let index = LogicalIndexId::new(7).expect("nonzero");
-        let range = tree_manifest_plan_range(index, b"", None, None);
+        let range = tree_manifest_plan_range(index, b"", Bound::Unbounded, Bound::Unbounded)
+            .expect("non-empty directory range");
         assert_eq!(range.start(), tree_manifest_range(index).start());
         assert_eq!(range.end(), tree_manifest_range(index).end());
     }
 
     #[test]
-    fn plan_range_upper_bound_is_the_byte_successor() {
+    fn plan_range_exclusive_upper_bound_excludes_boundary_keys() {
         let index = LogicalIndexId::new(7).expect("nonzero");
-        let range = tree_manifest_plan_range(index, b"\x01", None, Some(b"\x05\x00"));
+        let range = tree_manifest_plan_range(
+            index,
+            b"\x01",
+            Bound::Unbounded,
+            Bound::Excluded(b"\x05\x00"),
+        )
+        .expect("non-empty range");
         let mut expected_end = index_prefix(index);
         expected_end.push(KIND_TREE_MANIFEST);
         expected_end.extend_from_slice(b"\x01\x05\x00");
-        assert_eq!(range.end(), successor(&expected_end));
-        // The end is the successor of prefix + upper, so directory keys with a
-        // strictly greater encoded field value are still covered as artifacts.
-        assert!(range.end().len() >= expected_end.len());
+        // Exclusive upper bound stops directly at prefix || upper, so boundary
+        // keys starting with prefix || upper are excluded from the KV scan.
+        assert_eq!(range.end(), expected_end);
+    }
+
+    #[test]
+    fn plan_range_inclusive_upper_bound_uses_the_byte_successor() {
+        let index = LogicalIndexId::new(7).expect("nonzero");
+        let range = tree_manifest_plan_range(
+            index,
+            b"\x01",
+            Bound::Unbounded,
+            Bound::Included(b"\x05\x00"),
+        )
+        .expect("non-empty range");
+        let mut bound = index_prefix(index);
+        bound.push(KIND_TREE_MANIFEST);
+        bound.extend_from_slice(b"\x01\x05\x00");
+        assert_eq!(range.end(), successor(&bound));
+    }
+
+    #[test]
+    fn plan_range_exclusive_lower_bound_starts_at_byte_successor() {
+        let index = LogicalIndexId::new(7).expect("nonzero");
+        let range = tree_manifest_plan_range(
+            index,
+            b"\x01",
+            Bound::Excluded(b"\x05\x00"),
+            Bound::Unbounded,
+        )
+        .expect("non-empty range");
+        let mut bound = index_prefix(index);
+        bound.push(KIND_TREE_MANIFEST);
+        bound.extend_from_slice(b"\x01\x05\x00");
+        assert_eq!(range.start(), successor(&bound));
     }
 
     #[test]
     fn plan_range_with_only_a_lower_bound_ends_at_the_prefix_successor() {
         let index = LogicalIndexId::new(7).expect("nonzero");
-        let range = tree_manifest_plan_range(index, b"\x01", Some(b"\x05"), None);
+        let range =
+            tree_manifest_plan_range(index, b"\x01", Bound::Included(b"\x05"), Bound::Unbounded)
+                .expect("non-empty range");
         let mut expected_start = index_prefix(index);
         expected_start.push(KIND_TREE_MANIFEST);
         expected_start.extend_from_slice(b"\x01\x05");
@@ -1244,5 +1294,96 @@ mod tests {
         prefix.push(KIND_TREE_MANIFEST);
         prefix.extend_from_slice(b"\x01");
         assert_eq!(range.end(), successor(&prefix));
+    }
+
+    #[test]
+    fn plan_range_drops_empty_byte_ranges() {
+        let index = LogicalIndexId::new(7).expect("nonzero");
+        let one = TreeKey::encode(&[DataType::I64], &[Value::I64(1)]).expect("one");
+        let two = TreeKey::encode(&[DataType::I64], &[Value::I64(2)]).expect("two");
+        let max = TreeKey::encode(&[DataType::I64], &[Value::I64(i64::MAX)]).expect("max");
+
+        assert!(
+            tree_manifest_plan_range(
+                index,
+                b"",
+                Bound::Included(one.as_bytes()),
+                Bound::Excluded(one.as_bytes()),
+            )
+            .is_none()
+        );
+        assert!(
+            tree_manifest_plan_range(
+                index,
+                b"",
+                Bound::Excluded(one.as_bytes()),
+                Bound::Included(one.as_bytes()),
+            )
+            .is_none()
+        );
+        assert!(
+            tree_manifest_plan_range(
+                index,
+                b"",
+                Bound::Excluded(one.as_bytes()),
+                Bound::Excluded(two.as_bytes()),
+            )
+            .is_none()
+        );
+        assert!(
+            tree_manifest_plan_range(
+                index,
+                b"",
+                Bound::Excluded(max.as_bytes()),
+                Bound::Unbounded,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn key_builders_allocate_exact_capacity_upfront() {
+        let index = LogicalIndexId::new(7).expect("nonzero");
+        let partition = PartitionKey::new(42).expect("nonzero");
+        let child = PartitionKey::new(99).expect("nonzero");
+        let tree_key = TreeKey::encode(
+            &[DataType::I64, DataType::String],
+            &[Value::I64(123), Value::String("tenant-a".to_owned())],
+        )
+        .expect("tree key");
+        let plain_id = Bytes::from_static(b"record-42");
+        let zero_id = Bytes::from_static(b"rec\x00with\x00zeros");
+        let name = IndexName::new("docs").expect("name");
+
+        let exact_keys = [
+            index_id_allocator_key(),
+            name_directory_key(&name),
+            manifest_key(index),
+            build_state_key(index),
+            build_workspace_key(index),
+            build_unit_key(index, 2, 11),
+            record_key(index, &plain_id).expect("record"),
+            record_key(index, &zero_id).expect("escaped record"),
+            location_key(index, &plain_id).expect("location"),
+            location_key(index, &zero_id).expect("escaped location"),
+            payload_key(index, &plain_id).expect("payload"),
+            payload_key(index, &zero_id).expect("escaped payload"),
+            tree_manifest_key(index, &tree_key),
+            header_key(index, &tree_key, partition),
+            synopsis_key(index, &tree_key, partition),
+            drain_header_key(index, &tree_key, partition),
+            drain_synopsis_key(index, &tree_key, partition),
+            state_key(index, &tree_key, partition),
+            centroid_key(index, &tree_key, partition),
+            graph_descriptor_key(index, &tree_key, partition),
+            graph_chunk_key(index, &tree_key, partition, 3),
+            leaf_entry_key(index, &tree_key, partition, &plain_id).expect("leaf"),
+            leaf_entry_key(index, &tree_key, partition, &zero_id).expect("leaf zeros"),
+            child_entry_key(index, &tree_key, partition, child),
+        ];
+
+        for key in exact_keys {
+            assert_eq!(key.capacity(), key.len());
+        }
     }
 }

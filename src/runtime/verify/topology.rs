@@ -253,10 +253,11 @@ impl TopologyLedger {
                     Some(partition),
                     Some(id.clone()),
                 );
-            } else if facts
-                .recomputed
-                .expand(cx.manifest, item.entry.fields())
-                .is_err()
+            } else if cx.manifest.has_synopsis()
+                && facts
+                    .recomputed
+                    .expand(cx.manifest, item.entry.fields())
+                    .is_err()
             {
                 // A decoded entry re-validates against the schema; reaching
                 // this arm means the decoded state disagreed with itself.
@@ -427,7 +428,9 @@ impl TreeWalk {
         }
         if let Some(header) = facts.header {
             cx.note_actionable_partition(partition, header);
+            let has_synopsis = cx.manifest.has_synopsis();
             let expects_drain_sidecar = header.has_drain_sidecar();
+            let expects_drain_synopsis = expects_drain_sidecar && has_synopsis;
             if facts.drain_header.is_some() != expects_drain_sidecar {
                 cx.issue(
                     VerifyIssueKind::Reachability,
@@ -436,7 +439,7 @@ impl TreeWalk {
                     None,
                 );
             }
-            if facts.drain_synopsis.is_some() != expects_drain_sidecar {
+            if facts.drain_synopsis.is_some() != expects_drain_synopsis {
                 cx.issue(
                     VerifyIssueKind::Reachability,
                     Some(&self.tree_key),
@@ -473,45 +476,55 @@ impl TreeWalk {
                     );
                 }
 
-                match (
-                    &facts.synopsis,
-                    expects_drain_sidecar,
-                    &facts.drain_synopsis,
-                ) {
-                    // A leaf requires its primary Synopsis.
-                    (None, _, _) => {
-                        cx.issue(
-                            VerifyIssueKind::Reachability,
-                            Some(&self.tree_key),
-                            Some(partition),
-                            None,
-                        );
-                    }
-                    (Some(stored), true, Some(drain)) => {
-                        let mut combined = stored.clone();
-                        if combined.merge(cx.manifest, drain).is_err()
-                            || !conservative(&combined, &facts.recomputed, cx.manifest)
-                        {
+                if has_synopsis {
+                    match (
+                        &facts.synopsis,
+                        expects_drain_synopsis,
+                        &facts.drain_synopsis,
+                    ) {
+                        // A leaf requires its primary Synopsis when non-Tree-Key fields exist.
+                        (None, _, _) => {
                             cx.issue(
-                                VerifyIssueKind::SynopsisNotConservative,
+                                VerifyIssueKind::Reachability,
                                 Some(&self.tree_key),
                                 Some(partition),
                                 None,
                             );
                         }
-                    }
-                    // Missing DrainSynopsis was already reported above.
-                    (Some(_), true, None) => {}
-                    (Some(stored), false, _) => {
-                        if !conservative(stored, &facts.recomputed, cx.manifest) {
-                            cx.issue(
-                                VerifyIssueKind::SynopsisNotConservative,
-                                Some(&self.tree_key),
-                                Some(partition),
-                                None,
-                            );
+                        (Some(stored), true, Some(drain)) => {
+                            let mut combined = stored.clone();
+                            if combined.merge(cx.manifest, drain).is_err()
+                                || !conservative(&combined, &facts.recomputed, cx.manifest)
+                            {
+                                cx.issue(
+                                    VerifyIssueKind::SynopsisNotConservative,
+                                    Some(&self.tree_key),
+                                    Some(partition),
+                                    None,
+                                );
+                            }
+                        }
+                        // Missing DrainSynopsis was already reported above.
+                        (Some(_), true, None) => {}
+                        (Some(stored), false, _) => {
+                            if !conservative(stored, &facts.recomputed, cx.manifest) {
+                                cx.issue(
+                                    VerifyIssueKind::SynopsisNotConservative,
+                                    Some(&self.tree_key),
+                                    Some(partition),
+                                    None,
+                                );
+                            }
                         }
                     }
+                } else if facts.synopsis.is_some() {
+                    // Stray Synopsis on an index with zero non-Tree-Key fields.
+                    cx.issue(
+                        VerifyIssueKind::Reachability,
+                        Some(&self.tree_key),
+                        Some(partition),
+                        None,
+                    );
                 }
             } else {
                 let expected = u64::from(header.entry_count());
@@ -867,15 +880,19 @@ fn conservative(
     true
 }
 
-/// The resident estimate of one in-memory Partition Synopsis: the fixed
-/// struct, one field struct per schema field, and the exact Bloom bytes.
+/// The resident estimate of one in-memory Partition Synopsis: zero when the
+/// index has no non-Tree-Key fields, otherwise the fixed struct, one field
+/// struct per non-Tree-Key field, and the exact Bloom bytes.
 fn synopsis_estimate(manifest: &IndexManifest) -> u64 {
-    let fields = manifest.config().fields().len() as u64;
+    if !manifest.has_synopsis() {
+        return 0;
+    }
+    let fields = manifest.synopsis_field_indices().len() as u64;
     let bloom: u64 = manifest
-        .bloom_parameters()
+        .synopsis_field_indices()
         .iter()
-        .map(|parameters| {
-            parameters.map_or(0, |parameters| {
+        .map(|&schema_idx| {
+            manifest.bloom_parameters()[schema_idx].map_or(0, |parameters| {
                 u64::from(parameters.bit_count()).div_ceil(8) + 1
             })
         })

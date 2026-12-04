@@ -24,11 +24,7 @@
 //! record.validate(config.dimension(), config.fields())?;
 //!
 //! let mut search = SearchRequest::new(Arc::from([1.0_f32, 0.0, 0.0]), 10)?;
-//! search.validate(
-//!     config.dimension(),
-//!     config.fields(),
-//!     Default::default(),
-//! )?;
+//! search.validate(&config, Default::default())?;
 //! # Ok::<(), ktann::api::Error>(())
 //! ```
 
@@ -39,7 +35,7 @@ pub mod bulk;
 pub mod maintenance;
 mod observe;
 pub mod runtime;
-pub mod search;
+mod search;
 pub mod storage;
 
 /// Internal controls for adapter and fault-injection tests.

@@ -68,6 +68,33 @@ fn immutable_configuration_enforces_schema_contract() -> ktann::api::Result<()> 
         .with_tree_key_fields(vec![FieldId(0)])?
         .with_fields(vec![FieldSchema::new("tenant", DataType::I64)?])?;
     tree_keys_first.validate()?;
+
+    let bloom = SynopsisConfig::MinMaxBloom {
+        expected_distinct: NonZeroU32::new(16).expect("nonzero"),
+        false_positive_rate: 0.01,
+    };
+    let bloom_on_tree_key = IndexConfig::new(4, Metric::L2)?
+        .with_fields(vec![
+            FieldSchema::new("tenant", DataType::I64)?.with_synopsis(bloom.clone())?,
+            FieldSchema::new("score", DataType::I64)?,
+        ])?
+        .with_tree_key_fields(vec![FieldId(0)])?;
+    assert_invalid(bloom_on_tree_key.validate());
+
+    let bloom_on_tree_key_reverse_order = IndexConfig::new(4, Metric::L2)?
+        .with_tree_key_fields(vec![FieldId(0)])?
+        .with_fields(vec![
+            FieldSchema::new("tenant", DataType::I64)?.with_synopsis(bloom.clone())?,
+        ])?;
+    assert_invalid(bloom_on_tree_key_reverse_order.validate());
+
+    let bloom_on_non_tree_key = IndexConfig::new(4, Metric::L2)?
+        .with_fields(vec![
+            FieldSchema::new("tenant", DataType::I64)?,
+            FieldSchema::new("score", DataType::I64)?.with_synopsis(bloom)?,
+        ])?
+        .with_tree_key_fields(vec![FieldId(0)])?;
+    bloom_on_non_tree_key.validate()?;
     Ok(())
 }
 
@@ -263,10 +290,14 @@ fn search_rejects_invalid_k_dimension_and_budgets() -> ktann::api::Result<()> {
         Some(8)
     );
     assert_eq!(SearchOptions::default().leaf_beam_size(), None);
+    assert_eq!(SearchOptions::default().routing_mode(), None);
+
+    let config = IndexConfig::new(2, Metric::L2)?;
+    let graphless = config.clone().without_local_graph();
 
     let tight_runtime_budgets = SearchBudgets::new(4_096, 1_024, 9)?;
     let mut request = SearchRequest::new(Arc::from([1.0_f32, 2.0]), 10)?;
-    assert_invalid(request.validate(2, &[], tight_runtime_budgets));
+    assert_invalid(request.validate(&config, tight_runtime_budgets));
 
     for (k, expected) in [
         (1, 64),
@@ -278,20 +309,30 @@ fn search_rejects_invalid_k_dimension_and_budgets() -> ktann::api::Result<()> {
         (65_536, 65_536),
     ] {
         let mut request = SearchRequest::new(Arc::from([1.0_f32, 2.0]), k)?;
-        let budgets = request.validate(2, &[], SearchBudgets::default())?;
+        let budgets = request.validate(&config, SearchBudgets::default())?;
         assert_eq!(budgets.exact_rerank_candidates(), expected);
     }
     let runtime_cap = SearchBudgets::new(4_096, 1_024, 12)?;
     let mut request = SearchRequest::new(Arc::from([1.0_f32, 2.0]), 10)?;
     assert_eq!(
         request
-            .validate(2, &[], runtime_cap)?
+            .validate(&config, runtime_cap)?
             .exact_rerank_candidates(),
         12
     );
 
+    // Graphless indexes accept default (auto) routing and reject explicit HNSW.
+    let mut default_on_graphless = SearchRequest::new(Arc::from([1.0_f32, 2.0]), 4)?;
+    default_on_graphless.validate(&graphless, SearchBudgets::default())?;
+    let mut hnsw_on_graphless =
+        SearchRequest::new(Arc::from([1.0_f32, 2.0]), 4)?
+            .with_options(SearchOptions::default().with_routing_mode(
+                ktann::api::RoutingMode::PartitionLocalHnsw { ef_search: 32 },
+            )?);
+    assert_invalid(hnsw_on_graphless.validate(&graphless, SearchBudgets::default()));
+
     let mut wrong_dimension = SearchRequest::new(Arc::from([1.0_f32]), 1)?;
-    assert_invalid(wrong_dimension.validate(2, &[], SearchBudgets::default()));
+    assert_invalid(wrong_dimension.validate(&config, SearchBudgets::default()));
     assert_invalid(SearchHit::new(Bytes::from_static(b"id"), f64::NAN));
     Ok(())
 }

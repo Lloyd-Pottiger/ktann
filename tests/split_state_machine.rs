@@ -170,7 +170,7 @@ async fn root_leaf_split_runs_end_to_end_and_stays_searchable() {
     );
     assert_searchable(&backend, &manifest, &key, &records).await;
 
-    // Snapshot the source entries to prove verbatim RaBitQ7 copies later.
+    // Snapshot the source entries to prove verbatim RaBitQ copies later.
     let before: BTreeMap<Bytes, LeafEntry> = scan_leaf_entries(&backend, &manifest, &key, pk(1))
         .await
         .into_iter()
@@ -310,11 +310,11 @@ async fn root_leaf_split_runs_end_to_end_and_stays_searchable() {
             .await
             .expect("entry");
         // The upsert re-encoded r0's vector; every other entry moved with
-        // its absolute RaBitQ7 payload copied verbatim.
+        // its absolute RaBitQ payload copied verbatim.
         if id != &rid(0)
             && let Some(before_entry) = before.get(id)
         {
-            assert_eq!(&entry, before_entry, "RaBitQ7 payload copied verbatim");
+            assert_eq!(&entry, before_entry, "RaBitQ payload copied verbatim");
         }
     }
     // The drain moved every snapshotted source entry except the upsert's
@@ -2783,13 +2783,13 @@ async fn concurrent_foreground_insert_and_split_drain_commit_without_conflict() 
     // directly into the same ReceivingSplit target pk(2).
     let new_id = rid(99);
     let new_vec = sample_vec;
-    let new_fields = vec![ktann::api::Value::I64(1)];
+    let new_fields = vec![ktann::api::Value::I64(1), ktann::api::Value::I64(99)];
     let new_record = ktann::storage::values::VectorRecord::new(
         new_id.clone(),
         new_vec.clone(),
         new_fields.clone(),
     );
-    let new_entry = LeafEntry::new(new_id.clone(), new_fields, sample_entry.rabitq7().clone());
+    let new_entry = LeafEntry::new(new_id.clone(), new_fields, sample_entry.rabitq().clone());
     let target_loc = ktann::storage::values::RecordLocation::new(key.clone(), pk(2));
     {
         let mut fg_txn = write_txn(&backend, &manifest).await;

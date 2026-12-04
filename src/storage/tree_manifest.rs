@@ -13,9 +13,6 @@ use crate::storage::values::{
 };
 use crate::storage::{ReadLogicalTxn, WriteLogicalTxn};
 
-/// The default number of Partition Keys reserved in one transaction.
-pub const DEFAULT_PARTITION_KEY_RESERVATION: u32 = 1_024;
-
 /// The outcome of lazily creating one Tree Key's tree.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
@@ -66,15 +63,6 @@ pub async fn read_tree_manifest<T: ReadOps>(
     expect_tree_manifest(txn.get(key).await?)
 }
 
-/// Reads one Tree Manifest and establishes a conflict on its key.
-pub async fn read_tree_manifest_for_update<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    tree_key: &TreeKey,
-) -> Result<Option<TreeManifest>> {
-    let key = tree_manifest_key_for(txn.require_manifest()?, tree_key);
-    expect_tree_manifest(txn.get_for_update(key).await?)
-}
-
 /// Lazily creates the tree for one Tree Key.
 ///
 /// The commit installs the Tree Manifest with stable root Partition Key 1 and
@@ -97,7 +85,7 @@ pub async fn create_tree<T: WriteTxn>(
                 index,
                 tree_key: tree_key.clone(),
             },
-            PersistentValue::TreeManifest(TreeManifest::new(root, root)?),
+            PersistentValue::TreeManifest(TreeManifest::new(root)),
         )
         .await?;
     if outcome != InsertOutcome::Inserted {
@@ -112,15 +100,17 @@ pub async fn create_tree<T: WriteTxn>(
         PersistentValue::PartitionHeader(PartitionHeader::new(1, 0, 0, PartitionState::Ready)?),
     )
     .await?;
-    txn.put(
-        LogicalKey::Synopsis {
-            index,
-            tree_key: tree_key.clone(),
-            partition: root,
-        },
-        PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(manifest)),
-    )
-    .await?;
+    if manifest.has_synopsis() {
+        txn.put(
+            LogicalKey::Synopsis {
+                index,
+                tree_key: tree_key.clone(),
+                partition: root,
+            },
+            PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(manifest)),
+        )
+        .await?;
+    }
     txn.put(
         LogicalKey::State {
             index,
@@ -160,11 +150,8 @@ pub async fn reserve_partition_keys<T: WriteTxn>(
     }
     let next = high_water + 1;
     let last = partition_key(high_water.saturating_add(u64::from(count)))?;
-    txn.put(
-        key,
-        PersistentValue::TreeManifest(TreeManifest::new(manifest.root(), last)?),
-    )
-    .await?;
+    txn.put(key, PersistentValue::TreeManifest(TreeManifest::new(last)))
+        .await?;
     Ok(PartitionKeyReservation {
         next: partition_key(next)?,
         last,

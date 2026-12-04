@@ -71,7 +71,6 @@ fn fixture() -> (IndexManifest, TreeKey, Vec<(LogicalKey, PersistentValue)>) {
         LogicalIndexId::new(1).unwrap(),
         IndexConfig::new(2, Metric::L2).unwrap(),
         [0; 32],
-        vec![],
     )
     .unwrap();
     let tree = TreeKey::encode(&[], &[]).unwrap();

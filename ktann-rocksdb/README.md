@@ -3,9 +3,10 @@
 This crate maps KTANN's backend-neutral transactional KV interface onto
 RocksDB's `OptimisticTransactionDB`. It uses explicit snapshots, point-key
 optimistic conflicts, WAL-backed writes, and synchronous commits. Each live
-snapshot or transaction holds one permit of a bounded native worker pool; all
-native calls and cleanup for that handle run serially on one pooled thread,
-reused across transactions instead of spawned per transaction.
+write transaction holds one permit of a bounded native worker pool through
+cleanup, while read transactions own their snapshot directly and acquire a
+blocking permit only across each short native read call without pinning a
+worker thread across `.await` points.
 
 The caller opens an `OptimisticTransactionDB` and passes it, or a shared `Arc`
 containing it, to `RocksDbBackend`. Each adapter instance adds a
@@ -47,18 +48,24 @@ depends on record reuse.
 
 The adapter keeps WAL enabled and sets `sync=true` for every transaction. It
 uses conservative defaults of 10,000 mutations, 9,000,000 bytes of physical mutation
-bytes, and 80 KiB per scan page. RocksDB v1 reports transactional range clear
+bytes, and 1 MiB per scan page. RocksDB v1 reports transactional range clear
 as unsupported, so higher layers use bounded point deletes.
 
-The adapter requires a Tokio runtime; current-thread runtimes and `LocalSet`
-callers are supported because async tasks never execute RocksDB directly.
-`RocksDbConfig::blocking_resource_limit` bounds live native transactions and
-defaults to the host's available parallelism. The adapter spawns worker
-threads on demand up to that limit and reuses them: each transaction's actor
-lifecycle is one job on one pooled thread, keeping one permit from admission
-through native cleanup. Existing transactions hold their permit for ordinary calls, commit,
-rollback, and destruction, so retaining the configured maximum cannot deadlock
-those transactions; only another transaction open waits asynchronously.
+The adapter requires a Tokio runtime; both multi-thread and current-thread
+runtimes are supported (write transactions also support `LocalSet` callers and
+nonblocking drop). `RocksDbConfig::blocking_resource_limit` bounds
+concurrent native blocking work (live write actors plus in-flight blocking read
+calls) and defaults to the host's available parallelism. For write transactions,
+the adapter spawns worker threads on demand up to that limit and reuses them:
+each write transaction's actor lifecycle is one job on one pooled thread,
+keeping one permit from admission through native cleanup. Existing write
+transactions hold their permit for ordinary calls, commit, rollback, and
+destruction, so retaining the configured maximum cannot deadlock those
+transactions; only another admission waits asynchronously. Read transactions
+own their native snapshot directly and execute each short RocksDB read under a
+bounded blocking permit via `tokio::task::block_in_place` on multi-threaded
+runtimes (or inline on `current_thread` runtimes), releasing the permit
+immediately when each call returns.
 
 Cancelling before admission removes the semaphore waiter and queues no job.
 Dropping an ordinary operation may discard a native call that already started;
@@ -105,10 +112,12 @@ and binds a dedicated Backend Namespace, so databases are isolated from each
 other and from any caller-owned database; keys and values are bounded and
 small. The adapter test runs every in-process case from the unchanged shared
 backend suite and adds adapter-specific checks: namespace isolation across one
-database, the 80 KiB scan-page ceiling, admission-budget rejection, a real
+database, the 1 MiB scan-page ceiling, admission-budget rejection, a real
 optimistic unique-insert conflict mapping to `RetryableAbort`, one open
-snapshot paginating consistently across concurrent commits, and the blocking
-resource limit delaying a new transaction until a live one releases its slot.
+snapshot paginating consistently across concurrent commits, decoupled read
+snapshots under a single blocking slot, `current_thread` runtime support,
+sorted `batch_get` result ordering with duplicates, and the blocking resource
+limit delaying a new write transaction until a live one releases its slot.
 
 The fault test flushes one value into an on-disk SST, truncates the file, and
 requires both a point read and a range scan to surface `Corruption`, proving

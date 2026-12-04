@@ -1,8 +1,8 @@
 # Approximate Search and Partition Caching
 
-This module owns vector numeric semantics, persistent RaBitQ7 codes, budgeted
-Tree Key enumeration, bounded traversal, candidate selection, exact reranking,
-and cache correctness.
+This module owns vector numeric semantics, persistent contiguous `i8` RaBitQ
+codes, budgeted Tree Key enumeration, bounded traversal, candidate selection,
+exact reranking, and cache correctness.
 
 Filter semantics, Tree Key range planning, and synopsis classification are
 defined by [Filtering](filtering.md).
@@ -31,7 +31,7 @@ product, minimizing Euclidean distortion with unnormalized arithmetic mean
 centroids maximizes within-partition inner product without `-dot` hub collapse,
 separates norm shells cleanly across Bulk Build, split training, foreground
 write routing, draining, and merging, and preserves unnormalized means as exact
-unbiased `-dot` estimators for query routing, RaBitQ7 screening, and exact
+unbiased `-dot` estimators for query routing, RaBitQ screening, and exact
 reranking.
 
 The scalar is a training-snapshot model, not a live aggregate. Bulk Build and
@@ -55,52 +55,53 @@ Any non-finite result derived from caller input is `InvalidArgument`. Non-finite
 or inconsistent decoded persistent numeric state is Corruption. Exact hits sort
 by the ranking value above, then unsigned lexicographic Record ID bytes.
 
-## 2. Absolute RaBitQ7 format
+## 2. Absolute RaBitQ format
 
 Each Leaf Entry stores an absolute, centroid-independent code. A fixed seeded
 orthogonal Givens rotation is defined by the Persistent Format.
 The storage design fixes its exact ChaCha8 permutation and three-round pair
 protocol.
 
-For each rotated component `x_i`, encoding stores one sign bit and a six-bit
-magnitude `m_i` in `0..=63`. Define the signed integer code:
-
-```text
-c_i = -m_i  when the sign bit is negative
-c_i =  m_i  otherwise
-```
-
-Zero magnitude always has positive sign. Initial quantization uses
-`max_abs / 63`, nearest rounding with ties away from zero, and clamping to
-`0..=63`. With the integer codes fixed, f64 computes the nonnegative
-least-squares scale:
+For each rotated component `x_i`, the codec stores one contiguous signed two's-complement
+`i8` code `c_i` in `-127..=127` (1 byte per dimension). The value `-128` (`0x80`)
+is forbidden and rejected fail-closed on encode and decode so magnitudes remain
+symmetric (`0..=127`) and exact `i32` squared-norm and dot accumulation never
+overflow up to `MAX_DIMENSION = 16,384` (`127^2 * 16,384 = 264,257,536 < i32::MAX`).
+Initial quantization uses `max_abs / 127`, nearest rounding with ties away from
+zero, clamping magnitude to `0..=127`, and applying the component sign (zero
+magnitude encodes as `0`). With the integer codes fixed, f64 computes the
+nonnegative least-squares scale:
 
 ```text
 scale = max(0, sum(x_i * c_i) / sum(c_i * c_i))
 ```
 
 `code_norm_squared` is the exact integer denominator. Scale is rounded to finite
-f32 for storage; reconstruction is `x_hat_i = stored_scale * c_i`.
-Reconstruction error is then computed in f64 against that stored scale and
-stored as the least finite f32 not below the exact result. A zero vector has an
-all-zero header and streams.
+non-negative f32 (`+0.0` canonical) for storage; reconstruction is
+`x_hat_i = stored_scale * c_i`. Reconstruction error is then computed from a
+deterministic 8-lane `f64` sum of squared residuals
+`sse = sum((x_i - x_hat_i)^2)`, multiplied by the analytical safety factor
+`(1 + 1e-9)` (covering deterministic 8-lane `f64` rounding error by more than
+three orders of magnitude up to `MAX_DIMENSION = 16,384`), and stored via
+`ceil_sqrt_f32(sse * (1 + 1e-9))` as the least finite `f32` whose square is not
+below `sse * (1 + 1e-9)`. A zero vector has an all-zero header and zero code bytes.
 
-The payload is a 12-byte little-endian header (`scale: f32`,
-`code_norm_squared: u32`, `reconstruction_error_upper: f32`), followed by
-`ceil(dimension/8)` LSB-first sign bits and `ceil(6*dimension/8)` LSB-first
-magnitudes. Dimension comes from the Manifest. Wrong length, nonzero padding,
-inconsistent norm, negative/non-finite metadata, or noncanonical zero is
-Corruption.
+The payload is a fixed `12 + dimension` bytes: a 12-byte little-endian header
+(`scale: f32`, `code_norm_squared: u32`, `reconstruction_error_upper: f32`)
+followed directly by `dimension` contiguous `i8` code bytes. Dimension comes
+from the Manifest, so `LeafEntry` carries no redundant `u32` RaBitQ byte-length
+prefix. Wrong length, any `-128` (`0x80`) code byte, inconsistent norm,
+negative/non-finite metadata, or noncanonical zero is `Corruption`.
 
 ## 3. Conservative approximate intervals
 
 Production scores each stored code with one exact integer dot. The rotated
-query is quantized once per search: `L=min(32767, floor(i32::MAX/(63*n)))`,
+query is quantized once per search: `L=min(32767, floor(i32::MAX/(127*n)))`,
 `s=max(abs(q_i))/L` (or 1 for a zero query), and
 `a_i=clamp(round(q_i/s),-L,L)`, stored as i16. These components and scale
 are query scratch; the persistent vector codec and exact reranking are unchanged.
-For signed seven-bit stored components `c`, `S=sum(a_i*c_i)` is exact:
-`n*L*63 <= i32::MAX`. The dimension-dependent limit uses the highest
+For signed `i8` stored components `c` in `[-127, 127]`, `S=sum(a_i*c_i)` is exact:
+`n*L*127 <= i32::MAX`. The dimension-dependent limit uses the highest
 i16 precision compatible with exact i32 accumulation, avoiding a wider dot
 reduction. It uses one additional scratch byte per query dimension compared
 with i8 screening. The dot estimate
@@ -136,19 +137,27 @@ quantization. Final Search Hit distances still use original vectors.
 
 Each eligible entry is scored once. A full heap rejects a rough score strictly
 greater than its current worst rough score before constructing its interval.
-Equality remains eligible for Record ID tie-breaking. Successful admissions can
-only improve the cutoff; the next entry uses the updated value. This admission
-rule is exactly the same rough-score top-budget policy as full scoring and
-sorting, without a second dot, separate screening bound, or batch scratch.
-Every eligible identity is still registered for duplicate-membership detection.
+Equality remains eligible for Record ID tie-breaking (and an identical Record
+ID colliding with the full heap root fails closed as Corruption). Successful
+admissions can only improve the cutoff; the next entry uses the updated value.
+This admission rule is exactly the same rough-score top-budget policy as full
+scoring and sorting, without a second dot, separate screening bound, or batch
+scratch. Per [ADR 0019](../adr/0019-fail-closed-and-verify-offline.md),
+screened, rejected, and evicted entries are not retained for whole-scan
+membership auditing.
 
 ## 4. Tree Key enumeration
 
-[Filtering](filtering.md#4-conservative-tree-key-planning) derives conservative
-Tree Key ranges. Search enumerates forward directory pages in canonical order,
-counting every decoded/checked Tree Key against one global budget. At most the
-budgeted eligible keys are materialized, and enumeration finishes before
-partition traversal. Empty trees and their Tree Manifests remain until index drop.
+[Filtering](filtering.md#4-conservative-tree-key-planning) derives exact Tree Key
+sets or conservative directory ranges. For zero-Tree-Key indexes, search batches
+`Manifest`, empty `TreeManifest`, and speculative root `Header` in one `batch_get`
+while still validating the `Manifest` first. When planning yields exact complete
+Tree Keys, enumeration fetches their `TreeManifest`s via point `get` or bounded
+`batch_get`; otherwise it enumerates forward directory pages in canonical order,
+counting every present decoded Tree Key against one global budget. At most the
+budgeted eligible keys are materialized, per-tree predicate specialization folds
+Tree Key fields away, and enumeration finishes before partition traversal. Empty
+trees and their Tree Manifests remain until index drop.
 
 ## 5. Filter integration
 
@@ -179,9 +188,13 @@ and validated, and every Leaf Entry is counted before exact predicate filtering
 and RaBitQ scoring. Rejected entries consume no scoring work; predicate rejection
 cannot hide malformed entries in a loaded body.
 
-`SearchOptions::routing_mode` defaults to PartitionLocalHnsw with ef_search=64.
-With a predicate, explicitly selected Exact search uses the leaf beam (default
-384) as an effective-leaf target **per Tree Key**.
+`SearchOptions::routing_mode` defaults to `None` (automatic policy): graphless
+indexes resolve to `RoutingMode::Exact`; graph-enabled indexes resolve to
+`RoutingMode::PartitionLocalHnsw { ef_search: 64 }` when traversal has no
+residual leaf predicate (including pure Tree Key filters that specialize to
+`MatchAll`), and to `RoutingMode::Exact` when a residual leaf predicate remains.
+With a residual predicate and Exact routing (automatic or explicit), search uses
+the leaf beam (default 384) as an effective-leaf target **per Tree Key**.
 A leaf counts when at least one entry passes the exact predicate, before rough
 candidate pruning. NoMatch and MayMatch with zero true entries consume visits
 but no effective-leaf allowance. All trees share the existing partition budget.
@@ -209,42 +222,57 @@ Without a predicate, traversal retains level-scaled top-B selection. Explicit
 PartitionLocalHnsw also retains its existing policy: each parent contributes up
 to the full next-level B, followed by per-tree/per-level top-B merging. HNSW's
 bounded candidate set is not silently converted to Exact routing or claimed to
-provide complete continuation. Graph-backed indexes using Exact score all children and supply
-the nearest min(V, parent size) for filtered continuation, while loading and validating the same
-mandatory graph body. Indexes without graphs still reject HNSW routing.
+provide complete continuation. Per [ADR 0019](../adr/0019-fail-closed-and-verify-offline.md),
+`RoutingMode::Exact` on graph-enabled indexes (both explicit Exact and automatic
+filtered Exact) routes directly over the partition's SoA Child Entries—reusing
+warm cached `InternalGraph` projections without reading `GraphDescriptor` or
+`GraphChunk` records or restoring flat-CSR HNSW topology; persisted graph
+integrity is audited by `Index::verify` and `PartitionLocalHnsw` queries.
+Indexes without graphs still reject `PartitionLocalHnsw` routing.
 
 Ties remain distance, Tree Key ordinal, and Partition Key; candidates use Record
-ID as their final tie-break. Every exposed Child Entry participates in duplicate
-incoming-reference checks, including children omitted by HNSW. All work shares
-one snapshot and candidate pool, with one final exact rerank. This is bounded ANN
-search, not a promise of equal recall across filters or of returning k hits.
+ID as their final tie-break. Per [ADR 0019](../adr/0019-fail-closed-and-verify-offline.md),
+incoming-edge uniqueness and cycle detection run fail-closed on partitions
+actually selected and pushed into the active frontier (roots, injected
+root-split targets, and promoted beam/continuation children) without scanning
+unvisited siblings; whole-index DAG and parent-uniqueness auditing belongs to
+`Index::verify`. All work shares one snapshot and candidate pool, with one final
+exact rerank. This is bounded ANN search, not a promise of equal recall across
+filters or of returning k hits.
 
 ### 6.2 Bounded IO and prefetching
 
 Traversal batches snapshot Header reads for a funded prefix of up to 1024
 non-root partitions, including leaves. Filtered leaf visits include their
-Synopses in the same batch, with at most 2048 logical keys per request; adapters
-chunk requests at their own point-read ceilings. Steady-state `Ready` leaves
-require no further metadata reads; only a level-1 `ReceivingSplit` leaf
-additionally reads its `DrainHeader` (and `DrainSynopsis` when a predicate is
-present) in the same snapshot to derive its exact combined entry count
-(`header.entry_count + drain.entry_count`), strictly monotonic cache-validation
-epoch (`header.cache_epoch + drain.cache_epoch`), and conservative unioned
-Synopsis. Visits, body loads,
-candidate selection, and budget accounting retain their original order. Roots
-are read individually because their transition state can inject split targets
-ahead of the queued work. Batching changes backend scheduling, not the selected
-partitions or recall policy. On Local Graph Indexes the prefetched prefix contains
-only leaves and stops before the first internal partition, including when trees
-of different heights share the frontier. Internal graph visits remain serial.
+Synopses in the same batch when a residual non-Tree-Key predicate remains (with
+at most 2048 logical keys per request; pure-vector and Tree-Key-only schemas
+persist no synopses and perform zero synopsis reads); adapters chunk requests
+at their own point-read ceilings. Steady-state `Ready` leaves
+require no further metadata reads; level-1 `ReceivingSplit` leaves in a batched
+beam wave coalesce their `DrainHeader` (and `DrainSynopsis` when a residual
+non-Tree-Key predicate is present) sidecar reads into a single follow-up `batch_get` per wave in the same
+snapshot to derive exact combined entry counts (`header.entry_count +
+drain.entry_count`), strictly monotonic cache-validation epochs
+(`header.cache_epoch + drain.cache_epoch`), and conservative unioned Synopses.
+Visits, body loads, candidate selection, and budget accounting retain their
+original order. During multi-tree fan-out, traversal batches root `Header` (plus
+speculative `Synopsis` when a tree's specialized filter is a residual
+expression) for up to `min(remaining_roots, remaining_visits / 3)` roots per
+request—guaranteed funded even if every earlier root is `DrainingSplit`—while
+still visiting roots and any injected root-split targets in exact deterministic
+order. Batching changes backend scheduling, not the selected partitions or
+recall policy. Only `RoutingMode::PartitionLocalHnsw` restricts the prefetched
+prefix to leaves and visits internal graph bodies serially (including when trees
+of different heights share the frontier); `RoutingMode::Exact` batches non-root
+internal headers and body scans identically on graph-enabled and graphless
+indexes.
 
-For graph-enabled internal bodies, duplicate-reference validation and local
-candidate selection share one admitted CPU task. Traversal transfers its observed
-reference set into that task and receives it back with the candidates. Every
-Child Entry is still checked, including those excluded by local top-B. The task
-checks operation control at bounded intervals; wide bodies do not require an
-async yield for every validation batch. Failure aborts the search, and detached
-CPU work retains admission until it exits.
+For `PartitionLocalHnsw` internal bodies, local candidate selection runs through
+the runtime's admitted blocking pool (running small warm parents inline and
+fusing cold restoration with HNSW search into one blocking task) without
+transferring the query's observed-reference set across `spawn_blocking`. The
+task checks operation control at bounded intervals; failure aborts the search,
+and detached CPU work retains admission until it exits.
 
 Within that funded prefix, traversal validates metadata and applies Synopsis
 pruning before prefetching body pages. At most four first pages of cache misses
@@ -255,8 +283,8 @@ body at a time; a complete body passes count validation before cache publication
 This bounds temporary prefetching independently of complete partition size.
 
 Ordinary search cooperatively yields between scan pages and bounded CPU batches
-(filtering, leaf scoring, exact internal routing, membership validation, and
-reranking), including when cache or Memory reads complete immediately. A small
+(filtering, leaf scoring, exact internal routing, and reranking), including when
+cache or Memory reads complete immediately. A small
 first batch may finish inline; further visits and batches yield, so a wide beam
 of small cached bodies also remains cooperative. Operation control is checked around yields; cancellation fails the whole query and cannot
 publish an incomplete body. These scheduling boundaries do not truncate an
@@ -267,35 +295,35 @@ execution choices, not public budgets or a real-time cancellation guarantee.
 
 Every predicate-eligible entry of every visited leaf is scored. One global max
 heap owns the exact-rerank capacity and retains at most that many entries, ordered by rough distance
-and then unsigned Record ID bytes. There is no per-leaf quota. Before reranking, the retained pool's kth-smallest
-upper endpoint excludes candidates whose lower endpoint is greater; with fewer
-than k candidates no interval exclusion is applied. This bounded final pass avoids
-loading clearly noncompetitive vectors, especially for small or selective queries.
-Rejected or evicted heap candidates set exact-rerank budget exhaustion. This is an approximate ranking policy:
+and then unsigned Record ID bytes. There is no per-leaf quota. Before interval
+exclusion and reranking, the pool checks that all `<= capacity` surviving
+candidates have distinct Record IDs, failing closed with Corruption if a
+duplicate naturally appears among survivors (or collides with the full heap
+root). Intra-leaf uniqueness is already enforced by strictly monotonic scan
+keys; per [ADR 0019](../adr/0019-fail-closed-and-verify-offline.md), normal
+search does not retain screened, rejected, or evicted Record IDs merely to
+audit whole-index membership, which belongs to `Index::verify`. Next, the
+retained pool's kth-smallest upper endpoint excludes candidates whose lower
+endpoint is greater; with fewer than k candidates no interval exclusion is
+applied. This bounded final pass avoids loading clearly noncompetitive vectors,
+especially for small or selective queries. Rejected or evicted heap candidates
+set exact-rerank budget exhaustion. This is an approximate ranking policy:
 fixed-capacity retention does not guarantee exact top-k recall. The exact-rerank
 stage loads every admitted candidate; it does not apply a second capacity limit.
 
-Only admitted candidates acquire a shared reference to the leaf's immutable entry
-array and their original entry ordinal. Filter fields are never copied. The final
-rerank stage reads these original projections to verify them and the source Record
-Location against authoritative records from the same snapshot. Expanded RaBitQ
-codes are not retained by candidate references. Eviction immediately releases a
-source array when its last candidate leaves the heap.
-
-The pool scores eligible entries individually and admits them directly,
-without per-leaf candidate or screened-ID buffers. Every eligible Record ID is
-registered once in a separate compact list, including screened, rejected, and
-evicted entries. IDs of at most 16 bytes are copied inline in that list, avoiding
-shared cache reference-count traffic. Longer IDs retain their existing shared
-allocation rather than copying the payload. Identity equality and hashing use
-all ID bytes regardless of the storage form.
-After traversal, one borrowed-ID set is reserved from the actual list length to
-validate duplicate membership before exact reads. Both the list and set are
-released immediately after successful validation. Thus candidate count and projection ownership are bounded by the rerank
-budget, while corruption-detection identity storage grows with the number of
-predicate-eligible entries visited. List capacity (including inline ID bytes),
-shared ID payloads, and transient duplicate-table space are charged to routing working memory;
-shared source arrays are charged once, including on cache misses or eviction.
+Admitted candidates retain only their Record ID, rough score, and conservative
+interval bounds; decoded leaf entry arrays, expanded RaBitQ codes, filter
+projections, and `RecordLocation` values are never pinned across leaf visits.
+Per [ADR 0019](../adr/0019-fail-closed-and-verify-offline.md), exact reranking
+trusts atomically maintained projections and batch-reads only `LogicalKey::Record`
+from the same snapshot (never adding `RecordLocation` reads or cross-projection
+field comparisons). Each returned `VectorRecord` is stream-decoded into one
+reusable vector buffer while validating its frame, embedded Record ID, canonical
+vector components, and trailing filter fields fail-closed without materializing
+filter values; missing records, embedded Record ID mismatches, and malformed
+record bytes remain Corruption. Candidate heap storage, retained Record IDs, and
+transient selection scratch are bounded by the exact-rerank capacity and charged
+to routing working memory.
 
 ### 6.4 Intermediate topology
 
@@ -312,8 +340,10 @@ Two distinct incoming Child Entries for one non-root partition are Corruption.
 
 During split/merge, traversal follows every reference named by the persistent
 state. Exact Record Location/Leaf Entry ownership prevents duplicate result
-membership; defensive duplicate Record IDs encountered in one snapshot are
-Corruption rather than silently deduplicated.
+membership; duplicate Record IDs naturally encountered among surviving
+candidates in one snapshot are Corruption rather than silently deduplicated,
+while full cross-leaf and `Record`–`Location`–`Leaf` auditing belongs to
+`Index::verify` ([ADR 0019](../adr/0019-fail-closed-and-verify-offline.md)).
 
 ## 7. Search budgets and response
 
@@ -352,8 +382,8 @@ Every entry contains Header cache epoch. Search reads the Header from its own
 snapshot and may reuse cached data only when epoch and kind match; otherwise it
 loads and decodes the partition from that snapshot.
 
-Leaf bodies retain validated RaBitQ7 components expanded to signed bytes and
-numeric headers. Complete body counts are validated before cache publication.
+Leaf bodies retain validated contiguous `i8` RaBitQ codes directly (zero
+bit-unpacking overhead) and numeric headers. Complete body counts are validated before cache publication.
 Cached Record IDs own their bytes; cache accounting charges shared allocations
 once at their body owner, in addition to entry-owned data and the body envelope.
 Scoring uses the integer dot and conservative intervals above.
@@ -373,63 +403,77 @@ Corruption is never cached.
 ### Graph index bodies
 
 The graph reader uses the complete query's existing validated logical
-transaction and the snapshot Header already read by traversal. It reads the
-Graph Descriptor on every access, including hits. Internal kind, exact count, epoch, configured capacity and
-the descriptor's source binding must agree. Missing or mismatched graphs are
-Corruption; there is no exact fallback. Ordinary indexes do not request graph
-records. Both routing modes on graph-enabled indexes validate complete
-nonempty graph bodies. Graph indexes
-allow every legal searchable state and skip graph loading for an exactly empty
-internal body after applying root split traversal.
+transaction and the snapshot Header already read by traversal. Per
+[ADR 0019](../adr/0019-fail-closed-and-verify-offline.md) and
+[ADR 0029](../adr/0029-atomic-local-graph-updates.md), it probes
+`PartitionCache` by `(index, tree, partition, Internal, cache_epoch)` first and
+validates Header level, entry count, and epoch on warm `InternalGraph` hits
+without issuing a `GraphDescriptor` KV read. On cache misses and projections-only
+upgrades, it reads and validates `GraphDescriptor` and contiguous `GraphChunk`s
+fail-closed; internal kind, exact count, epoch, configured capacity, and the
+descriptor's source binding must agree. Missing or mismatched graphs are
+Corruption; there is no exact fallback for `PartitionLocalHnsw` queries.
+Ordinary indexes and `RoutingMode::Exact` queries do not request graph records.
+On Local Graph Indexes, internal partitions with fewer than `GRAPH_MIN_NODES`
+(64) Child Entries have no persisted graph and route via exact scan over SoA
+Child Entries under both `RoutingMode::Exact` and `PartitionLocalHnsw`. Both
+graph-enabled and graphless indexes allow every legal searchable state and skip
+body loading for an exactly empty internal body (`header.entry_count == 0`)
+after applying root split traversal.
 
 On a miss, the reader scans complete Child Entries and contiguous graph chunks
-from that same transaction, then restores the persisted native graph. It never
+from that same transaction, then restores the persisted flat-CSR graph. It never
 builds a graph or changes its seed, construction parameters, adjacency or query
-distances. A graph internal body owns its Child Entries, native graph, source
-binding, and numeric kernel together. An internal cache entry may contain ordinary
-projections or the complete graph body. Foreground exact routing reuses
-projections from either representation. When it populated ordinary projections
-first, the graph reader upgrades that same-epoch body after loading and validating
-the persisted graph. A late same-epoch projections-only fill cannot downgrade a
+distances. A graph internal body owns its Child Entries, immutable flat-CSR
+graph, source binding, and numeric kernel together. An internal cache entry may
+contain ordinary SoA projections or the complete graph body. Both foreground
+exact write routing and `RoutingMode::Exact` query routing reuse SoA
+projections from either representation. When projections were populated first,
+the graph reader upgrades that same-epoch body after loading and validating the
+persisted graph. A late same-epoch projections-only fill cannot downgrade a
 complete graph body; a newer epoch may replace it normally.
 Cold reads retain unpublished entries and chunks until restoration succeeds,
 then publish one complete shared body. Older snapshots cannot replace newer cached
 epochs. Eviction does not invalidate handles still held by queries.
 
 `RuntimeConfig::routing_working_bytes` (default 256 MiB) bounds one query's retained
-filtered-Exact routing state as well as graph work, independently of cache capacity.
-Before adding a parent's children, admission includes reference hash growth,
-active and pending frontier capacities, tree counters, query inputs and retained
-candidate state. Before candidate admission from a leaf, it conservatively adds
-identity-array/duplicate-check growth and potential leaf projection retention,
-using the decoded body's precomputed size. This is not a process RSS limit or an
-ordinary body-read buffer limit; body decoding/prefetch retain their existing
-codec and batch bounds. Exceeding the byte ceiling fails explicitly with
-LimitExceeded.
+routing state as well as graph work, independently of cache capacity.
+Before adding a parent's children, admission includes selected-edge reference
+hash growth, active and unified pending frontier capacities, tree counters,
+query inputs and retained candidate state. Before candidate admission from a
+filtered-Exact leaf, it conservatively bounds candidate-pool growth up to the
+exact-rerank capacity and retained Record IDs, without pinning decoded leaf
+bodies. This is not a process RSS limit or an ordinary body-read buffer limit;
+body decoding/prefetch retain their existing codec and batch bounds. Exceeding
+the byte ceiling fails explicitly with LimitExceeded.
 
 For graph bodies, before loading entries or
 chunks, the reader admits checked bounds for the complete body, kernel creation,
-chunk and assembly buffers, native validation/restoration, private query scratch,
+chunk and assembly buffers, CSR validation/restoration, private query scratch,
 and candidate output. The caller reserves other retained query state, including
-global candidate merging and observed-child identities. Admission uses the same
-bound on warm and cold reads. Zero/insufficient cache capacity disables retention,
-not graph use; work exceeding the routing ceiling returns LimitExceeded.
+global candidate merging and frontier-admitted identities. Warm hits charge only
+resident body, query workspace, and output overhead without cold decode scratch.
+Zero/insufficient cache capacity disables retention, not graph use; work
+exceeding the routing ceiling returns LimitExceeded.
 
 Each parent handle is consumed before loading the next. Restore and query work
-run on the blocking pool, retain foreground admission through actual task exit,
-and honor cancellation/deadlines. Scratch is private to each query; native graphs
-are immutable and shared. Snapshot expiry propagates to complete-query retry;
-neither graph reads nor CPU restoration open a new transaction. Traversal passes
-its already-read snapshot Header into the reader, avoiding a duplicate Header
-read. Graph internal bodies are consumed serially; leaf
-visits retain bounded metadata/body prefetch. Exact on a graph index loads and
-validates the same mandatory graph body, then ignores adjacency; corruption
-never triggers a routing fallback. All children still participate in the
-query-wide incoming-edge integrity check. Its hash storage, live frontiers,
+run on the blocking pool (with tiny warm parents executed inline and cold
+restore + search fused into one blocking task), retain foreground admission
+through actual task exit, and honor cancellation/deadlines. Scratch is private
+to each query and reused across internal visits; flat-CSR graphs are immutable
+and shared. Snapshot expiry propagates to complete-query retry; neither graph
+reads nor CPU restoration open a new transaction. Traversal passes its
+already-read snapshot Header into the reader, avoiding a duplicate Header read.
+`PartitionLocalHnsw` internal bodies are consumed serially while leaf visits
+retain bounded metadata/body prefetch; `RoutingMode::Exact` consumes internal
+SoA projections directly (reusing warm `InternalGraph` bodies) without reading
+graph records, while `PartitionLocalHnsw` corruption never triggers a routing
+fallback. Incoming-edge uniqueness and cycle detection run fail-closed on
+frontier-admitted children; unvisited multi-parent DAG edges and persisted graph
+consistency are audited offline by `Index::verify`. Retained routing state,
 query inputs, and any leaf candidates retained by shallower trees are charged
-before admitting the next graph. These checks and native scratch admission are
-independent of cache warmth. Graph exploration consumes no logical partition
-visits; each visited child body consumes its ordinary visit.
+before admitting the next internal parent. Graph exploration consumes no logical
+partition visits; each visited child body consumes its ordinary visit.
 
 ## 9. Validation
 

@@ -1,8 +1,8 @@
-//! Canonical RaBitQ7 encoding, approximate scores, and conservative bounds.
+//! Canonical contiguous `i8` RaBitQ encoding, approximate scores, and conservative bounds.
 //!
-//! This module is the single seam for the persistent seven-bit code, integer
-//! approximate scoring, and conservative intervals.
-//! Callers do not need to know the bit layout or the
+//! This module is the single seam for the persistent signed `i8`
+//! (`[-127, 127]`) code, integer approximate scoring, and conservative
+//! intervals. Callers do not need to know the wire layout or the
 //! directed-rounding rules that keep its intervals conservative.
 
 mod codec;
@@ -13,22 +13,66 @@ mod rounding;
 mod tests;
 
 use std::fmt;
+use std::ops::Range;
 
 use bytes::Bytes;
 
-use crate::api::Result;
+use crate::api::{Error, ErrorKind, MAX_DIMENSION, Result};
 
-pub(crate) use interval::RaBitQQuery;
+pub(crate) use interval::{IntervalParams, RaBitQQuery, RoughScore, score_rough_batch4};
 
-/// One borrowed canonical absolute RaBitQ7 payload.
-pub(crate) struct RaBitQ7<'a> {
-    header: CodeHeader,
-    dimension: usize,
-    signs: &'a [u8],
-    magnitudes: &'a [u8],
+// ValidatedRaBitQ packs the proven vector dimension in a compact u16.
+const _: () = assert!(MAX_DIMENSION <= u16::MAX as usize);
+
+/// Canonical RaBitQ bytes already proven valid for one vector dimension.
+///
+/// Values can only be minted inside this module by [`RaBitQ::quantize_validated`]
+/// or after full wire validation via [`RaBitQ::validate_bytes`], letting trusted
+/// `LeafEntry` producers avoid re-validating bytes they just quantized or decoded.
+#[derive(Clone, Eq, PartialEq)]
+pub(crate) struct ValidatedRaBitQ {
+    dimension: u16,
+    bytes: Bytes,
 }
 
-/// Numeric metadata shared by packed storage and the decoded cache form.
+impl ValidatedRaBitQ {
+    /// Returns the dimension for which these RaBitQ bytes are canonically valid.
+    pub(crate) const fn dimension(&self) -> usize {
+        self.dimension as usize
+    }
+
+    /// Borrows the canonical RaBitQ bytes.
+    pub(crate) const fn as_bytes(&self) -> &Bytes {
+        &self.bytes
+    }
+
+    /// Consumes the wrapper and returns the canonical RaBitQ bytes.
+    pub(crate) fn into_bytes(self) -> Bytes {
+        self.bytes
+    }
+}
+
+impl fmt::Debug for ValidatedRaBitQ {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ValidatedRaBitQ")
+            .field("dimension", &self.dimension)
+            .field("bytes", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// One borrowed canonical absolute RaBitQ payload.
+///
+/// Layout: 12-byte little-endian header (`scale: f32`, `code_norm_squared: u32`,
+/// `reconstruction_error_upper: f32`) followed by `dimension` contiguous signed
+/// `i8` codes in `[-127, 127]` (`-128` is rejected fail-closed on decode).
+pub(crate) struct RaBitQ<'a> {
+    header: CodeHeader,
+    codes: &'a [u8],
+}
+
+/// Numeric metadata shared by persistent storage and the decoded cache form.
 #[derive(Clone, Copy)]
 struct CodeHeader {
     scale: f32,
@@ -36,46 +80,66 @@ struct CodeHeader {
     reconstruction_error_upper: f32,
 }
 
-/// A validated code expanded once for an immutable cached leaf body.
-/// The packed payload is not retained alongside these signed components.
-pub(crate) struct DecodedRaBitQ7<C> {
+/// A validated code stored in an immutable cached leaf body's shared `i8` slab.
+pub(crate) struct DecodedRaBitQ<C> {
     header: CodeHeader,
     codes: C,
 }
 
-impl DecodedRaBitQ7<std::ops::Range<usize>> {
-    /// Appends a validated payload to its leaf body's shared component buffer.
+impl DecodedRaBitQ<Range<usize>> {
+    /// Validates a persistent RaBitQ payload and appends its signed `i8`
+    /// components directly into `codes_out`.
+    pub(crate) fn decode_and_append(
+        encoded: &[u8],
+        dimension: usize,
+        codes_out: &mut Vec<i8>,
+    ) -> Result<Self> {
+        let decoded = codec::decode(encoded, dimension)?;
+        let start = codes_out.len();
+        codes_out.extend(decoded.codes.iter().map(|&byte| byte as i8));
+        Ok(Self {
+            header: decoded.header,
+            codes: start..codes_out.len(),
+        })
+    }
+
+    /// Appends a payload already validated for `dimension` into `codes_out`.
+    #[cfg(test)]
     pub(crate) fn append_validated_leaf_bytes(
         encoded: &[u8],
         dimension: usize,
-        codes: &mut Vec<i8>,
+        codes_out: &mut Vec<i8>,
     ) -> Self {
-        let packed = RaBitQ7::from_validated_leaf_bytes(encoded, dimension);
-        let dimension = packed.dimension;
-        let start = codes.len();
-        // Decode each complete packed group once, including its sign nibble.
-        for index in 0..dimension / 4 {
-            let block = packed.code_block(index);
-            codes.extend((0..4).map(|component| block.signed_code(component) as i8));
-        }
-        codes.extend((dimension / 4 * 4..dimension).map(|index| packed.signed_code(index)));
+        let decoded = RaBitQ::from_validated_leaf_bytes(encoded, dimension);
+        let start = codes_out.len();
+        codes_out.extend(decoded.codes.iter().map(|&byte| byte as i8));
         Self {
-            header: packed.header,
-            codes: start..codes.len(),
+            header: decoded.header,
+            codes: start..codes_out.len(),
         }
     }
 
     /// Borrows this entry's components from the owning immutable leaf body.
-    pub(crate) fn view<'a>(&self, codes: &'a [i8]) -> DecodedRaBitQ7<&'a [i8]> {
-        DecodedRaBitQ7 {
+    pub(crate) fn view<'a>(&self, codes: &'a [i8]) -> DecodedRaBitQ<&'a [i8]> {
+        DecodedRaBitQ {
             header: self.header,
             codes: &codes[self.codes.clone()],
         }
     }
+
+    /// Computes conservative interval bounds from a previously computed rough score.
+    pub(crate) fn finish_interval(
+        &self,
+        params: &IntervalParams,
+        score: RoughScore,
+    ) -> Result<ApproximateDistance> {
+        interval::finish_interval(&self.header, params, score)
+    }
 }
 
-impl DecodedRaBitQ7<&[i8]> {
+impl DecodedRaBitQ<&[i8]> {
     /// Scores one code, skipping interval construction above a full pool's cutoff.
+    #[cfg(test)]
     pub(crate) fn score(
         &self,
         query: &RaBitQQuery,
@@ -83,20 +147,34 @@ impl DecodedRaBitQ7<&[i8]> {
     ) -> Result<Option<ApproximateDistance>> {
         interval::score(self, query, cutoff)
     }
+
+    /// Computes only the rough distance and scaled dot for deferred interval pruning.
+    pub(crate) fn score_rough(&self, query: &RaBitQQuery) -> Result<RoughScore> {
+        interval::score_rough(self, query)
+    }
 }
 
-impl<'a> RaBitQ7<'a> {
-    /// Returns the exact payload length for a dimension.
+impl<'a> RaBitQ<'a> {
+    /// Returns the exact payload length (`12 + dimension`) for a dimension.
     pub(crate) fn encoded_len(dimension: usize) -> Result<usize> {
         codec::encoded_len(dimension)
     }
 
     /// Quantizes one finite, metric-preprocessed, rotated vector.
+    #[cfg(test)]
     pub(crate) fn quantize(vector: &[f32]) -> Result<Bytes> {
-        codec::quantize(vector)
+        Self::quantize_validated(vector).map(ValidatedRaBitQ::into_bytes)
     }
 
-    /// Borrows and validates one persistent payload without expanding its codes.
+    /// Quantizes one finite, metric-preprocessed, rotated vector and tags the
+    /// resulting canonical payload with its validated dimension.
+    pub(crate) fn quantize_validated(vector: &[f32]) -> Result<ValidatedRaBitQ> {
+        let bytes = codec::quantize(vector)?;
+        let dimension = u16::try_from(vector.len()).map_err(|_| Error::invalid_argument())?;
+        Ok(ValidatedRaBitQ { dimension, bytes })
+    }
+
+    /// Borrows and validates one persistent payload without copying its codes.
     pub(crate) fn decode(encoded: &'a [u8], dimension: usize) -> Result<Self> {
         codec::decode(encoded, dimension)
     }
@@ -106,8 +184,20 @@ impl<'a> RaBitQ7<'a> {
         Self::decode(encoded, dimension).map(|_| ())
     }
 
+    /// Validates an owned persistent payload for `dimension` and wraps it as
+    /// canonically valid for trusted re-encoding.
+    pub(crate) fn validate_bytes(encoded: Bytes, dimension: usize) -> Result<ValidatedRaBitQ> {
+        codec::decode(&encoded, dimension)?;
+        let dimension = u16::try_from(dimension).map_err(|_| Error::new(ErrorKind::Corruption))?;
+        Ok(ValidatedRaBitQ {
+            dimension,
+            bytes: encoded,
+        })
+    }
+
     /// Borrows bytes validated by the Leaf Entry decoder for this Manifest dimension.
     /// A general `LeafEntry::new` does not establish that invariant.
+    #[cfg(test)]
     pub(super) fn from_validated_leaf_bytes(encoded: &'a [u8], dimension: usize) -> Self {
         codec::from_validated_bytes(encoded, dimension)
     }
@@ -119,9 +209,9 @@ impl<'a> RaBitQ7<'a> {
     }
 }
 
-impl fmt::Debug for RaBitQ7<'_> {
+impl fmt::Debug for RaBitQ<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("RaBitQ7([REDACTED])")
+        formatter.write_str("RaBitQ([REDACTED])")
     }
 }
 
@@ -144,6 +234,7 @@ impl ApproximateDistance {
     }
 
     /// Returns the rough ranking value.
+    #[cfg(test)]
     pub(crate) const fn rough(self) -> f64 {
         self.rough
     }

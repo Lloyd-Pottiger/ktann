@@ -54,7 +54,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: test-core-stable-v1
-      - name: Test core, Memory, and USearch
+      - name: Test core and Memory
         run: >-
           cargo +stable test --workspace --all-targets
           --exclude ktann-rocksdb --exclude ktann-foundationdb --exclude ktann-benchmarks

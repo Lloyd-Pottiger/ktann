@@ -10,6 +10,20 @@ fn worker(dir: &tempfile::TempDir) -> BulkWorkerOptions {
     BulkWorkerOptions::new().with_workspace(root).unwrap()
 }
 
+fn graph_bearing_config(metric: Metric) -> IndexConfig {
+    IndexConfig::new(3, metric)
+        .unwrap()
+        .with_leaf_partition_entries(1, 2)
+        .and_then(|config| config.with_internal_partition_entries(64, 128))
+        .unwrap()
+        .with_fields(vec![
+            FieldSchema::new("bucket", DataType::I64).unwrap(),
+            FieldSchema::new("name", DataType::String).unwrap(),
+        ])
+        .unwrap()
+        .with_local_graph(LocalGraphConfig::new(4, 32, [1; 32]).unwrap())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn graph_publication_preserves_membership_and_supports_mutations() {
     for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
@@ -24,7 +38,7 @@ async fn graph_publication_preserves_membership_and_supports_mutations() {
             for &count in counts {
                 let dir = tempfile::tempdir().unwrap();
                 let backend = MemoryBackend::new();
-                let runtime = runtime(backend);
+                let runtime = runtime(backend.clone());
                 let config = config(metric, true)
                     .with_local_graph(LocalGraphConfig::new(2, 8, [9; 32]).unwrap());
                 let input = InputSnapshot::create(
@@ -62,6 +76,31 @@ async fn graph_publication_preserves_membership_and_supports_mutations() {
                     verification.issues
                 );
                 assert_eq!(verification.objects.vector_records, count);
+                // All internal partitions here have <= 4 children (< GRAPH_MIN_NODES),
+                // so zero GraphDescriptor or GraphChunk keys may be persisted.
+                let mut raw = backend.begin_read().await.unwrap();
+                let page = raw
+                    .scan(
+                        &keys::index_range(index.logical_index_id()),
+                        ScanLimits {
+                            item_limit: 10_000,
+                            byte_limit: 16 << 20,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                for item in page.items() {
+                    let decoded =
+                        keys::decode_key(&[DataType::String, DataType::I64], item.key()).unwrap();
+                    assert!(
+                        !matches!(
+                            decoded,
+                            LogicalKey::GraphDescriptor { .. } | LogicalKey::GraphChunk { .. }
+                        ),
+                        "below-threshold internal partition must not persist graph key: {decoded:?}"
+                    );
+                }
+                drop(raw);
                 assert!(index.batch_mutate(Vec::new()).await.unwrap().is_empty());
                 assert!(!index.delete(Bytes::from_static(b"missing")).await.unwrap());
                 index.insert(record(999)).await.unwrap();
@@ -163,13 +202,12 @@ async fn graph_preparation_failure_is_terminal_hidden_and_identity_bound() {
     for refinement in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let runtime = runtime(MemoryBackend::new());
-        let config = config(Metric::L2, false)
-            .with_local_graph(LocalGraphConfig::new(2, 8, [1; 32]).unwrap());
+        let config = graph_bearing_config(Metric::L2);
         let input = InputSnapshot::create(
             &dir.path().join("source"),
             config,
             1 << 20,
-            (0..73).map(|id| Ok(record(id))),
+            (0..160).map(|id| Ok(record(id))),
         )
         .unwrap();
         let request = construction_options()
@@ -221,13 +259,12 @@ async fn missing_graph_chunk_in_sealed_backend_fails_closed_before_publish() {
     let dir = tempfile::tempdir().unwrap();
     let memory = MemoryBackend::new();
     let runtime = runtime(memory.clone());
-    let config =
-        config(Metric::L2, false).with_local_graph(LocalGraphConfig::new(2, 8, [1; 32]).unwrap());
+    let config = graph_bearing_config(Metric::L2);
     let input = InputSnapshot::create(
         &dir.path().join("source"),
         config,
         1 << 20,
-        (0..73).map(|id| Ok(record(id))),
+        (0..160).map(|id| Ok(record(id))),
     )
     .unwrap();
     let job = runtime

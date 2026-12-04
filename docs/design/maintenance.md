@@ -16,10 +16,10 @@ The atomic commit changes:
 - Vector Record and Record Location;
 - old/new Leaf Entries;
 - exact source/target Header counts and cache epochs;
-- every affected field synopsis, including Tree Key field synopses.
+- affected non-Tree-Key Partition Synopses (when the schema declares non-Tree-Key fields).
 
 Tree Key changes are an atomic move between trees. A vector-changing upsert
-re-encodes RaBitQ7; structural movement copies the absolute code unchanged.
+re-encodes RaBitQ; structural movement copies the absolute code unchanged.
 Whole-attempt retries re-read topology and membership. There is no record
 revision, stale membership cleanup, or repair branch.
 
@@ -107,8 +107,9 @@ source is empty — so every committed split state can always advance.
 
 One exposure transaction then
 unique-creates both targets as `ReceivingSplit { source }` with their persisted
-centroids (and, for level-1 leaves, empty `DrainHeader` and `DrainSynopsis`
-sidecar keys alongside the primary `Header` and `Synopsis`), installs both Child
+centroids (and, for level-1 leaves, an empty `DrainHeader` alongside the primary
+`Header`, plus primary `Synopsis` and empty `DrainSynopsis` when the schema
+declares non-Tree-Key fields), installs both Child
 Entries into the source's current parent (for a non-root split), and advances
 the source to `DrainingSplit { left, right }` atomically, so no committed state
 holds a partially exposed split. Exposure
@@ -125,11 +126,12 @@ snapshot that classified the source, closes that snapshot, then opens a short
 write transaction and re-reads each entry and its authoritative routing data.
 For every remaining entry it deterministically chooses a target, uniquely
 inserts the target entry, deletes the source entry, and updates both exact
-counts and cache epochs. Leaf movement also updates Record Location and target
-Synopsis. For level-1 split draining, target updates write to each
-`ReceivingSplit` target's `DrainHeader` and `DrainSynopsis` sidecars while
-validating target state through `State` alone — leaving the target's primary
-`Header` and `Synopsis` uncontended for concurrent foreground writes. All
+counts and cache epochs. Leaf movement also updates Record Location and (when
+the schema has non-Tree-Key fields) target Synopsis. For level-1 split draining,
+target updates write to each `ReceivingSplit` target's `DrainHeader` (and
+`DrainSynopsis` when present) sidecars while validating target state through
+`State` alone — leaving the target's primary `Header` and `Synopsis` uncontended
+for concurrent foreground writes. All
 absence checks and mutations within a relocation batch share single batched
 backend calls. A concurrently removed entry is skipped; any remaining membership
 mismatch is Corruption.
@@ -171,8 +173,8 @@ and validates its unique incoming Child Entry. For a level-1 split, completion
 atomically folds each target's `DrainHeader` into its primary `Header`
 (`entry_count = header.entry_count + drain.entry_count`,
 `cache_epoch = header.cache_epoch + drain.cache_epoch + 1`), merges
-`DrainSynopsis` into `Synopsis` (exact semilattice union), and deletes both
-sidecar keys as both targets become `Ready`. With transactional range clear,
+`DrainSynopsis` into `Synopsis` (exact semilattice union) when the schema has
+non-Tree-Key fields, and deletes the sidecar keys as both targets become `Ready`. With transactional range clear,
 one final transaction switches topology, promotes both targets to Ready, and
 removes the source prefix. Without that capability, the exact zero count proves
 the entry ranges empty without a rescan — the source prefix holds only its
@@ -240,13 +242,14 @@ do not trigger automatic repair.
 Graph and ordinary maintenance share the storage operations that expose targets,
 move entries and complete splits or merges. Their execution lifecycles differ:
 ordinary maintenance retains bounded paged discovery, while graph maintenance
-needs complete source/receiver snapshots and private native preparation before
+needs complete source/receiver snapshots and private graph preparation before
 opening its publication transaction. Graph body locks, single-receiver batches
 and stale-plan refresh belong to that preparation lifecycle.
 
 The graph-aware driver plans changed internal bodies from one snapshot, closes
-it, prepares private native graphs under Runtime admission, then protects source
-versions and commits typed topology changes together with graph publication.
+it, prepares private flat-CSR graphs under Runtime admission, then protects
+source versions and commits typed topology changes together with graph
+publication.
 It uses the same searchable states and exact membership operations described
 above. Internal drains select one receiver per transaction; exposure and drains
 respect graph transient capacity. Child split exposure into a ReceivingSplit
@@ -265,7 +268,7 @@ parents are neither co-locked nor update-protected together. A waiting plan
 refreshes its snapshot after guard acquisition and re-resolves ownership in
 that snapshot. When a guarded internal body's snapshot Header epoch and
 `GraphDescriptor` binding match an already-validated cached body, planning
-reuses those immutable projections and clones the validated native topology
+reuses those immutable projections and clones the validated flat-CSR topology
 under the same working-memory admission instead of rescanning persisted entries
 and chunks; misses fall back to full snapshot scans. Exact publication fences
 remain the write authority across runtimes. Prepared immutable bodies enter the
@@ -273,7 +276,8 @@ bounded cache only after known successful commit, with the committed Header
 epoch. Failed, cancelled or unknown-outcome publications cannot seed the cache.
 
 The [partition-local graph contract](partition-local-hnsw.md) owns the combined
-transaction/memory envelope, empty-body representation and native update policy.
+transaction/memory envelope, below-threshold representation (`GRAPH_MIN_NODES`)
+and graph update policy.
 Explicit low-level callers reuse `GraphMaintenance` admission and call
 `graph_topology::advance`, rather than graph-unaware split/merge entrypoints.
 

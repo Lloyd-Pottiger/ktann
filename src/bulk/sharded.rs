@@ -14,8 +14,8 @@ use xxhash_rust::xxh3::{xxh3_64, xxh3_128_with_seed};
 
 use crate::api::{DataType, Error, ErrorKind, MAX_RECORD_ID_BYTES, PartitionKey, Result, Value};
 use crate::maintenance::routing::kernel_for;
-use crate::search::numeric::{VectorKernel, compare_finite, compare_finite_f32, max_abs_finite};
-use crate::search::rabitq::RaBitQ7;
+use crate::search::numeric::{VectorKernel, compare_finite};
+use crate::search::rabitq::RaBitQ;
 use crate::storage::backend::HardLimits;
 use crate::storage::keys::{self, LogicalKey, MAX_TREE_KEY_BYTES, TreeKey};
 use crate::storage::values::{
@@ -23,6 +23,8 @@ use crate::storage::values::{
     PartitionState, PartitionSynopsis, PartitionTransition, PersistentValue, RecordLocation,
     TreeManifest, ValueCodec, source,
 };
+
+use super::clustering::{self, compare_finite_f32, max_abs_finite};
 
 use super::digest::LtHash;
 use super::files::{
@@ -795,7 +797,7 @@ where
             items_max_abs = m;
         }
     }
-    let use_f32 = kernel.safe_for_f32_pair(items_max_abs, max_abs_finite(&centers));
+    let use_f32 = clustering::safe_for_f32_pair(kernel, items_max_abs, max_abs_finite(&centers));
 
     let mut counts = vec![0_usize; centers_count];
     let (chunks, tail) = items.as_chunks_mut::<4>();
@@ -806,14 +808,14 @@ where
             chunk[2].1.vec(),
             chunk[3].1.vec(),
         ];
-        let labels = kernel.nearest_centers_rows_4(vecs, &centers, use_f32);
+        let labels = clustering::nearest_centers_rows_4(kernel, vecs, &centers, use_f32);
         for (slot, label) in chunk.iter_mut().zip(labels) {
             slot.0 = label;
             counts[label] += 1;
         }
     }
     for (label, it) in tail {
-        *label = kernel.nearest_center_flat(it.vec(), &centers, use_f32);
+        *label = clustering::nearest_center_flat(kernel, it.vec(), &centers, use_f32);
         counts[*label] += 1;
     }
 
@@ -1040,7 +1042,7 @@ fn migrate_boundary_points<T: PartitionItem>(
         let vec = it.vec();
         let src_center = &centers[src * dim..(src + 1) * dim];
         let d_src = if use_f32 {
-            f64::from(kernel.placement_distance_f32(vec, src_center))
+            f64::from(clustering::placement_distance_f32(kernel, vec, src_center))
         } else {
             kernel.placement_distances_validated([src_center], vec)[0]
         };
@@ -1051,7 +1053,7 @@ fn migrate_boundary_points<T: PartitionItem>(
             }
             let center = &centers[c * dim..(c + 1) * dim];
             let d = if use_f32 {
-                f64::from(kernel.placement_distance_f32(vec, center))
+                f64::from(clustering::placement_distance_f32(kernel, vec, center))
             } else {
                 kernel.placement_distances_validated([center], vec)[0]
             };
@@ -1272,7 +1274,8 @@ fn exact_top_k_neighbors(
                             let ci = &flat_centers[i * dim..(i + 1) * dim];
                             let mut j = i + 1;
                             while j + 1 < c_end {
-                                let pair = kernel.placement_distances_1x2_f32(
+                                let pair = clustering::placement_distances_1x2_f32(
+                                    kernel,
                                     ci,
                                     [
                                         &flat_centers[j * dim..(j + 1) * dim],
@@ -1286,7 +1289,8 @@ fn exact_top_k_neighbors(
                                 j += 2;
                             }
                             if j < c_end {
-                                let d = kernel.placement_distance_f32(
+                                let d = clustering::placement_distance_f32(
+                                    kernel,
                                     ci,
                                     &flat_centers[j * dim..(j + 1) * dim],
                                 );
@@ -1306,7 +1310,8 @@ fn exact_top_k_neighbors(
                             ];
                             let mut j = c_start;
                             while j + 1 < c_end {
-                                let d = kernel.placement_distances_4x2_f32(
+                                let d = clustering::placement_distances_4x2_f32(
+                                    kernel,
                                     rows,
                                     [
                                         &flat_centers[j * dim..(j + 1) * dim],
@@ -1323,7 +1328,8 @@ fn exact_top_k_neighbors(
                                 j += 2;
                             }
                             if j < c_end {
-                                let d = kernel.placement_distances_4x1_f32(
+                                let d = clustering::placement_distances_4x1_f32(
+                                    kernel,
                                     rows,
                                     &flat_centers[j * dim..(j + 1) * dim],
                                 );
@@ -1339,7 +1345,8 @@ fn exact_top_k_neighbors(
                             let ci = &flat_centers[i * dim..(i + 1) * dim];
                             let mut j = c_start;
                             while j + 1 < c_end {
-                                let pair = kernel.placement_distances_1x2_f32(
+                                let pair = clustering::placement_distances_1x2_f32(
+                                    kernel,
                                     ci,
                                     [
                                         &flat_centers[j * dim..(j + 1) * dim],
@@ -1353,7 +1360,8 @@ fn exact_top_k_neighbors(
                                 j += 2;
                             }
                             if j < c_end {
-                                let d = kernel.placement_distance_f32(
+                                let d = clustering::placement_distance_f32(
+                                    kernel,
                                     ci,
                                     &flat_centers[j * dim..(j + 1) * dim],
                                 );
@@ -1463,7 +1471,8 @@ fn score_rows_against_candidates(
                 let c_end = (c_start + COL_TILE).min(n_cand);
                 let mut c = c_start;
                 while c + 1 < c_end {
-                    let d = kernel.placement_distances_4x2_f32(
+                    let d = clustering::placement_distances_4x2_f32(
+                        kernel,
                         rows,
                         [
                             &cand_flat[c * dim..(c + 1) * dim],
@@ -1483,8 +1492,11 @@ fn score_rows_against_candidates(
                     c += 2;
                 }
                 if c < c_end {
-                    let d = kernel
-                        .placement_distances_4x1_f32(rows, &cand_flat[c * dim..(c + 1) * dim]);
+                    let d = clustering::placement_distances_4x1_f32(
+                        kernel,
+                        rows,
+                        &cand_flat[c * dim..(c + 1) * dim],
+                    );
                     let cid = cand_ids[c];
                     for lane in 0..4 {
                         if cid != ids[lane] {
@@ -1508,7 +1520,8 @@ fn score_rows_against_candidates(
             let mut top = [(f32::INFINITY, u32::MAX); FLAT_LLOYD_K_NBR];
             let mut c = 0_usize;
             while c + 1 < n_cand {
-                let d = kernel.placement_distances_1x2_f32(
+                let d = clustering::placement_distances_1x2_f32(
+                    kernel,
                     row,
                     [
                         &cand_flat[c * dim..(c + 1) * dim],
@@ -1524,7 +1537,11 @@ fn score_rows_against_candidates(
                 c += 2;
             }
             if c < n_cand && cand_ids[c] != id {
-                let d = kernel.placement_distance_f32(row, &cand_flat[c * dim..(c + 1) * dim]);
+                let d = clustering::placement_distance_f32(
+                    kernel,
+                    row,
+                    &cand_flat[c * dim..(c + 1) * dim],
+                );
                 retain_top_k_f32(&mut top, k_nbr, d, cand_ids[c]);
             }
             let base = r * k_nbr;
@@ -1578,10 +1595,19 @@ fn bucketed_top_k_neighbors(
     }
     let coarse = train_centers_flat(kernel, &sample_vecs, num_buckets, 4, parallelism, check)?;
     let coarse_k = coarse.len() / dim;
-    let use_f32_coarse =
-        kernel.safe_for_f32_pair(max_abs_finite(flat_centers), max_abs_finite(&coarse));
+    let use_f32_coarse = clustering::safe_for_f32_pair(
+        kernel,
+        max_abs_finite(flat_centers),
+        max_abs_finite(&coarse),
+    );
     let mut bucket_of = vec![0_usize; n];
-    kernel.nearest_centers_flat(flat_centers, &coarse, use_f32_coarse, &mut bucket_of);
+    clustering::nearest_centers_flat(
+        kernel,
+        flat_centers,
+        &coarse,
+        use_f32_coarse,
+        &mut bucket_of,
+    );
 
     let mut raw_buckets: Vec<Vec<u32>> = vec![Vec::new(); coarse_k];
     for (leaf_idx, &b) in bucket_of.iter().enumerate() {
@@ -1617,7 +1643,7 @@ fn bucketed_top_k_neighbors(
                 }
                 let hc = &bucket_centers[h * dim..(h + 1) * dim];
                 let d = if use_f32_coarse {
-                    f64::from(kernel.placement_distance_f32(origin, hc))
+                    f64::from(clustering::placement_distance_f32(kernel, origin, hc))
                 } else {
                     kernel.placement_distances_validated([hc], origin)[0]
                 };
@@ -1804,7 +1830,7 @@ fn score_leaf_members(
                 rows.vector(rows.rows[chunk[2]].vec_slot),
                 rows.vector(rows.rows[chunk[3]].vec_slot),
             ];
-            let first = kernel.placement_distances_4x2_f32(vecs, [c_src, c_nbr0]);
+            let first = clustering::placement_distances_4x2_f32(kernel, vecs, [c_src, c_nbr0]);
             let mut d_src = [0.0_f32; 4];
             let mut b1_d = [0.0_f32; 4];
             let mut b1_l = [u32::MAX; 4];
@@ -1830,7 +1856,7 @@ fn score_leaf_members(
             while j + 1 < k_cand {
                 let c_a = &packed_centers[(1 + j) * dim..(2 + j) * dim];
                 let c_b = &packed_centers[(2 + j) * dim..(3 + j) * dim];
-                let pair = kernel.placement_distances_4x2_f32(vecs, [c_a, c_b]);
+                let pair = clustering::placement_distances_4x2_f32(kernel, vecs, [c_a, c_b]);
                 let na = nbr_buf[j];
                 let nb = nbr_buf[j + 1];
                 for lane in 0..4 {
@@ -1857,7 +1883,7 @@ fn score_leaf_members(
             }
             if j < k_cand {
                 let c_last = &packed_centers[(1 + j) * dim..(2 + j) * dim];
-                let last = kernel.placement_distances_4x1_f32(vecs, c_last);
+                let last = clustering::placement_distances_4x1_f32(kernel, vecs, c_last);
                 let nl = nbr_buf[j];
                 for lane in 0..4 {
                     update_top2_f32(
@@ -1889,7 +1915,7 @@ fn score_leaf_members(
         }
         for &row_idx in m_tail {
             let vec = rows.vector(rows.rows[row_idx].vec_slot);
-            let first = kernel.placement_distances_1x2_f32(vec, [c_src, c_nbr0]);
+            let first = clustering::placement_distances_1x2_f32(kernel, vec, [c_src, c_nbr0]);
             let d_src = first[0];
             let mut b1_d = d_src;
             let mut b1_l = u32::MAX;
@@ -1902,7 +1928,7 @@ fn score_leaf_members(
             while j + 1 < k_cand {
                 let c_a = &packed_centers[(1 + j) * dim..(2 + j) * dim];
                 let c_b = &packed_centers[(2 + j) * dim..(3 + j) * dim];
-                let pair = kernel.placement_distances_1x2_f32(vec, [c_a, c_b]);
+                let pair = clustering::placement_distances_1x2_f32(kernel, vec, [c_a, c_b]);
                 update_top2_f32(
                     d_src, pair[0], nbr_buf[j], &mut b1_d, &mut b1_l, &mut b2_d, &mut b2_l,
                 );
@@ -1919,7 +1945,7 @@ fn score_leaf_members(
             }
             if j < k_cand {
                 let c_last = &packed_centers[(1 + j) * dim..(2 + j) * dim];
-                let d_last = kernel.placement_distance_f32(vec, c_last);
+                let d_last = clustering::placement_distance_f32(kernel, vec, c_last);
                 update_top2_f32(
                     d_src, d_last, nbr_buf[j], &mut b1_d, &mut b1_l, &mut b2_d, &mut b2_l,
                 );
@@ -2033,7 +2059,8 @@ fn refine_tree_leaves_flat(
 
     for round in 0..rounds {
         check()?;
-        let use_f32 = kernel.safe_for_f32_pair(rows_max_abs, max_abs_finite(&flat_centers));
+        let use_f32 =
+            clustering::safe_for_f32_pair(kernel, rows_max_abs, max_abs_finite(&flat_centers));
         let neighbors =
             compute_intra_shard_neighbors(kernel, &flat_centers, use_f32, parallelism, check)?;
 
@@ -2365,6 +2392,7 @@ pub(crate) fn encode_leaf_shard(
     }
     let config = manifest.config();
     let has_fields = !config.fields().is_empty();
+    let has_synopsis = manifest.has_synopsis();
     let index_id = manifest.logical_index_id();
     let codec = ValueCodec::for_index(manifest);
     let mut records = 0_u64;
@@ -2379,7 +2407,7 @@ pub(crate) fn encode_leaf_shard(
             u32::try_from(leaf.members.len()).map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
         records += u64::from(count);
 
-        let mut synopsis = PartitionSynopsis::empty(manifest);
+        let mut synopsis = has_synopsis.then(|| PartitionSynopsis::empty(manifest));
         let mut leaf_entry_kvs = Vec::with_capacity(leaf.members.len());
         for &row_idx in &leaf.members {
             let row = &shard.rows.rows[row_idx];
@@ -2398,9 +2426,11 @@ pub(crate) fn encode_leaf_shard(
             } else {
                 return Err(corrupt());
             };
-            synopsis.expand(manifest, &fields)?;
-            let rabitq = RaBitQ7::quantize(shard.rows.vector(row.vec_slot))?;
-            let rabitq_len = rabitq.len();
+            if let Some(syn) = synopsis.as_mut() {
+                syn.expand(manifest, &fields)?;
+            }
+            let rabitq = RaBitQ::quantize_validated(shard.rows.vector(row.vec_slot))?;
+            let rabitq_len = rabitq.as_bytes().len();
             let kv = encode_kv(
                 codec,
                 hard_limits,
@@ -2410,7 +2440,11 @@ pub(crate) fn encode_leaf_shard(
                     partition: pk,
                     id: row.id.clone(),
                 },
-                PersistentValue::LeafEntry(LeafEntry::new(row.id.clone(), fields, rabitq)),
+                PersistentValue::LeafEntry(LeafEntry::new_validated(
+                    row.id.clone(),
+                    fields,
+                    rabitq,
+                )),
             )?;
             let fields_bytes = LeafEntry::encoded_fields_slice(&kv.1, rabitq_len)?;
             membership_lthash.add_assign(LtHash::from_membership(
@@ -2437,16 +2471,18 @@ pub(crate) fn encode_leaf_shard(
                 PartitionState::Ready,
             )?),
         )?;
-        acc.push_encoded(
-            codec,
-            hard_limits,
-            LogicalKey::Synopsis {
-                index: index_id,
-                tree_key: tk.clone(),
-                partition: pk,
-            },
-            PersistentValue::PartitionSynopsis(synopsis),
-        )?;
+        if let Some(synopsis) = synopsis {
+            acc.push_encoded(
+                codec,
+                hard_limits,
+                LogicalKey::Synopsis {
+                    index: index_id,
+                    tree_key: tk.clone(),
+                    partition: pk,
+                },
+                PersistentValue::PartitionSynopsis(synopsis),
+            )?;
+        }
         acc.push_encoded(
             codec,
             hard_limits,
@@ -2635,10 +2671,7 @@ pub(crate) fn plan_upper_tree_with_parallelism(
                 index: index_id,
                 tree_key: tree_key.clone(),
             },
-            PersistentValue::TreeManifest(TreeManifest::new(
-                PartitionKey::new(1)?,
-                PartitionKey::new(1)?,
-            )?),
+            PersistentValue::TreeManifest(TreeManifest::new(PartitionKey::new(1)?)),
         )?;
         return Ok(UpperTreePlan {
             tree_manifest_kv,
@@ -2703,10 +2736,7 @@ pub(crate) fn plan_upper_tree_with_parallelism(
             index: index_id,
             tree_key: tree_key.clone(),
         },
-        PersistentValue::TreeManifest(TreeManifest::new(
-            PartitionKey::new(1)?,
-            PartitionKey::new(high_water)?,
-        )?),
+        PersistentValue::TreeManifest(TreeManifest::new(PartitionKey::new(high_water)?)),
     )?;
     Ok(UpperTreePlan {
         tree_manifest_kv,
@@ -3624,13 +3654,12 @@ mod tests {
     use super::*;
     use crate::api::{FieldSchema, IndexConfig, Metric};
 
-    fn test_manifest(config: IndexConfig, seed: u8, blooms: usize) -> IndexManifest {
+    fn test_manifest(config: IndexConfig, seed: u8, _blooms: usize) -> IndexManifest {
         IndexManifest::new(
             crate::storage::values::IndexLifecycle::Building,
             crate::api::LogicalIndexId::new(1).unwrap(),
             config,
             [seed; 32],
-            vec![None; blooms],
         )
         .unwrap()
     }
@@ -4002,7 +4031,10 @@ mod tests {
                 .filter(|&j| j != src)
                 .map(|j| {
                     let cj = &flat_centers[j * dim..(j + 1) * dim];
-                    (kernel12.placement_distance_f32(c_src, cj), j as u32)
+                    (
+                        clustering::placement_distance_f32(&kernel12, c_src, cj),
+                        j as u32,
+                    )
                 })
                 .collect();
             expected.sort_by(|a, b| compare_finite_f32(a.0, b.0).then_with(|| a.1.cmp(&b.1)));

@@ -47,7 +47,7 @@ async fn complete_split(
     root_level: u32,
     executor: &GraphMaintenance,
 ) {
-    for _ in 0..32 {
+    for _ in 0..256 {
         advance(backend, manifest, tree, partition, executor).await;
         let header = header_of(backend, manifest, tree, partition).await;
         if header.is_none()
@@ -469,5 +469,252 @@ async fn distinct_parent_splits_advance_without_cross_parent_lock_or_conflict() 
         report.issues
     );
     assert_eq!(report.objects.vector_records, 64);
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn online_maintenance_creates_and_deletes_graph_across_min_nodes_threshold() {
+    use ktann::api::{RoutingMode, SearchOptions, SearchRequest};
+    use ktann::storage::backend::{Backend as _, ReadOps as _, ScanLimits};
+    use ktann::storage::keys::{LogicalKey, decode_key, graph_descriptor_key, index_range};
+    use ktann::storage::values::GRAPH_MIN_NODES;
+
+    let _audit = observe::audit_lock().await;
+    let backend = MemoryBackend::default();
+    let runtime_config = RuntimeConfig::default().with_maintenance(0, 1).unwrap();
+    let runtime = Runtime::new(backend.clone(), runtime_config.clone()).unwrap();
+    let index = runtime
+        .create_index(
+            "threshold-crossing-online",
+            IndexConfig::new(2, Metric::L2)
+                .unwrap()
+                .with_leaf_partition_entries(1, 2)
+                .unwrap()
+                .with_internal_partition_entries(1, 128)
+                .unwrap()
+                .with_local_graph(LocalGraphConfig::new(4, 32, [31; 32]).unwrap()),
+        )
+        .await
+        .unwrap();
+    let total_records = 136_u64;
+    for id in 0..total_records {
+        index
+            .upsert(
+                Record::new(
+                    Bytes::copy_from_slice(&id.to_be_bytes()),
+                    vec![id as f32, ((id * 7) % 13) as f32],
+                    vec![],
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+    let manifest = read_manifest(&backend, index.logical_index_id()).await;
+    let tree = TreeKey::encode(&[], &[]).unwrap();
+    let executor =
+        GraphMaintenance::new(&runtime_config, tokio_util::sync::CancellationToken::new());
+
+    // Helper to count GraphDescriptor and GraphChunk keys for root pk(1).
+    let root_graph_keys = || {
+        let backend = &backend;
+        let index_id = index.logical_index_id();
+        async move {
+            let mut raw = backend.begin_read().await.unwrap();
+            let page = raw
+                .scan(
+                    &index_range(index_id),
+                    ScanLimits {
+                        item_limit: 10_000,
+                        byte_limit: 16 << 20,
+                    },
+                )
+                .await
+                .unwrap();
+            let mut descriptors = 0_usize;
+            let mut chunks = 0_usize;
+            for item in page.items() {
+                match decode_key(&[], item.key()).unwrap() {
+                    LogicalKey::GraphDescriptor { partition, .. } if partition == pk(1) => {
+                        descriptors += 1
+                    }
+                    LogicalKey::GraphChunk { partition, .. } if partition == pk(1) => chunks += 1,
+                    _ => {}
+                }
+            }
+            (descriptors, chunks)
+        }
+    };
+
+    // Split root leaf -> level 2 (2 children), then split largest leaves until 63 children.
+    complete_split(&backend, &manifest, &tree, pk(1), 2, &executor).await;
+    while header_of(&backend, &manifest, &tree, pk(1))
+        .await
+        .unwrap()
+        .entry_count()
+        < GRAPH_MIN_NODES - 1
+    {
+        let mut leaves = Vec::new();
+        for entry in scan_child_entries(&backend, &manifest, &tree, pk(1)).await {
+            let hdr = header_of(&backend, &manifest, &tree, entry.child())
+                .await
+                .unwrap();
+            leaves.push((hdr.entry_count(), entry.child()));
+        }
+        let (_, leaf) = leaves.into_iter().max().unwrap();
+        complete_split(&backend, &manifest, &tree, leaf, 0, &executor).await;
+    }
+    assert_eq!(
+        header_of(&backend, &manifest, &tree, pk(1))
+            .await
+            .unwrap()
+            .entry_count(),
+        GRAPH_MIN_NODES - 1
+    );
+    assert_eq!(
+        root_graph_keys().await,
+        (0, 0),
+        "63 children (< GRAPH_MIN_NODES) must have zero persisted graph keys"
+    );
+    let report = index.verify(VerifyOptions::default()).await.unwrap();
+    assert!(report.complete && report.issues.is_empty(), "{report:?}");
+    for mode in [
+        RoutingMode::Exact,
+        RoutingMode::PartitionLocalHnsw { ef_search: 32 },
+    ] {
+        let out = index
+            .search(
+                SearchRequest::new(vec![0.0, 0.0], 4).unwrap().with_options(
+                    SearchOptions::default()
+                        .with_routing_mode(mode)
+                        .unwrap()
+                        .with_leaf_beam_size(8)
+                        .unwrap(),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.hits.len(), 4);
+    }
+
+    // One more leaf split crosses 63 -> 64 (GRAPH_MIN_NODES): graph MUST now be persisted.
+    let mut leaves = Vec::new();
+    for entry in scan_child_entries(&backend, &manifest, &tree, pk(1)).await {
+        let hdr = header_of(&backend, &manifest, &tree, entry.child())
+            .await
+            .unwrap();
+        leaves.push((hdr.entry_count(), entry.child()));
+    }
+    let (_, leaf_to_split) = leaves.into_iter().max().unwrap();
+    complete_split(&backend, &manifest, &tree, leaf_to_split, 0, &executor).await;
+    assert_eq!(
+        header_of(&backend, &manifest, &tree, pk(1))
+            .await
+            .unwrap()
+            .entry_count(),
+        GRAPH_MIN_NODES
+    );
+    let (descs, chunks) = root_graph_keys().await;
+    assert_eq!(descs, 1, "crossing 63 -> 64 must create GraphDescriptor");
+    assert!(chunks >= 1, "crossing 63 -> 64 must create GraphChunk(s)");
+    assert!(
+        backend
+            .begin_read()
+            .await
+            .unwrap()
+            .get(Bytes::from(graph_descriptor_key(
+                index.logical_index_id(),
+                &tree,
+                pk(1)
+            )))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let report = index.verify(VerifyOptions::default()).await.unwrap();
+    assert!(report.complete && report.issues.is_empty(), "{report:?}");
+    for mode in [
+        RoutingMode::Exact,
+        RoutingMode::PartitionLocalHnsw { ef_search: 32 },
+    ] {
+        let out = index
+            .search(
+                SearchRequest::new(vec![0.0, 0.0], 4).unwrap().with_options(
+                    SearchOptions::default()
+                        .with_routing_mode(mode)
+                        .unwrap()
+                        .with_leaf_beam_size(8)
+                        .unwrap(),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.hits.len(), 4);
+    }
+
+    // Empty one leaf by deleting its records, then advance maintenance to merge/remove it,
+    // crossing 64 -> 63 (< GRAPH_MIN_NODES): GraphDescriptor and all chunks MUST be deleted.
+    let target_leaf = scan_child_entries(&backend, &manifest, &tree, pk(1))
+        .await
+        .first()
+        .unwrap()
+        .child();
+    let mut raw = backend.begin_read().await.unwrap();
+    let page = raw
+        .scan(
+            &index_range(index.logical_index_id()),
+            ScanLimits {
+                item_limit: 10_000,
+                byte_limit: 16 << 20,
+            },
+        )
+        .await
+        .unwrap();
+    let mut doomed_ids = Vec::new();
+    for item in page.items() {
+        if let LogicalKey::LeafEntry { partition, id, .. } = decode_key(&[], item.key()).unwrap()
+            && partition == target_leaf
+        {
+            doomed_ids.push(id);
+        }
+    }
+    drop(raw);
+    assert!(!doomed_ids.is_empty());
+    for doomed in doomed_ids {
+        assert!(index.delete(doomed).await.unwrap());
+    }
+    complete_split(&backend, &manifest, &tree, target_leaf, 0, &executor).await;
+    assert_eq!(
+        header_of(&backend, &manifest, &tree, pk(1))
+            .await
+            .unwrap()
+            .entry_count(),
+        GRAPH_MIN_NODES - 1
+    );
+    assert_eq!(
+        root_graph_keys().await,
+        (0, 0),
+        "dropping 64 -> 63 must delete GraphDescriptor and all GraphChunks"
+    );
+    let report = index.verify(VerifyOptions::default()).await.unwrap();
+    assert!(report.complete && report.issues.is_empty(), "{report:?}");
+    for mode in [
+        RoutingMode::Exact,
+        RoutingMode::PartitionLocalHnsw { ef_search: 32 },
+    ] {
+        let out = index
+            .search(
+                SearchRequest::new(vec![0.0, 0.0], 4).unwrap().with_options(
+                    SearchOptions::default()
+                        .with_routing_mode(mode)
+                        .unwrap()
+                        .with_leaf_beam_size(8)
+                        .unwrap(),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.hits.len(), 4);
+    }
     runtime.shutdown().await.unwrap();
 }

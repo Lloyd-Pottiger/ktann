@@ -14,6 +14,16 @@ const MAX_PREDICATE_DEPTH: usize = 64;
 const MAX_IN_VALUES: usize = 1_024;
 pub(crate) const MAX_ENCODED_SYNOPSIS_BYTES: usize = 64 * 1_024;
 
+/// Returns the exact maximum encoded length of one non-NULL typed value in the
+/// persistent value codec.
+pub(crate) const fn maximum_typed_value_len(data_type: DataType) -> usize {
+    match data_type {
+        DataType::Bool => 2,
+        DataType::I64 | DataType::F64 => 9,
+        DataType::String => 1 + 4 + MAX_STRING_BYTES,
+    }
+}
+
 /// The exact distance metric used by one Logical Index.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
@@ -83,7 +93,11 @@ impl SynopsisConfig {
             .ok_or_else(Error::invalid_argument)
     }
 
-    /// Derives a one-probe shape whose occupied-bit bound is at most `p`.
+    /// Derives the canonical compact multi-probe Bloom shape
+    /// `(bit_count, hash_count)` for expected distinct count `n` and target
+    /// false-positive rate `p`:
+    /// `m = ceil(-n * ln(p) / (ln 2)^2)` and `k = round((m / n) * ln 2)` clamped
+    /// to `1..=u8::MAX`.
     pub(crate) fn bloom_shape(&self) -> Result<Option<(u32, u8)>> {
         let Self::MinMaxBloom {
             expected_distinct,
@@ -94,17 +108,16 @@ impl SynopsisConfig {
         };
         self.validate()?;
         let distinct = f64::from(expected_distinct.get());
-        let bit_count = (distinct / false_positive_rate).ceil();
-        if !bit_count.is_finite() || bit_count <= 0.0 || bit_count > f64::from(u32::MAX) {
+        let ln2 = std::f64::consts::LN_2;
+        let bit_count = ((-distinct * false_positive_rate.ln()) / (ln2 * ln2)).ceil();
+        if !bit_count.is_finite() || bit_count < 1.0 || bit_count > f64::from(u32::MAX) {
             return Err(Error::invalid_argument());
         }
-        let mut bit_count = bit_count as u32;
-        while distinct / f64::from(bit_count) > *false_positive_rate {
-            bit_count = bit_count
-                .checked_add(1)
-                .ok_or_else(Error::invalid_argument)?;
-        }
-        Ok(Some((bit_count, 1)))
+        let bit_count = (bit_count as u32).max(1);
+        let hash_count = ((f64::from(bit_count) / distinct) * ln2)
+            .round()
+            .clamp(1.0, f64::from(u8::MAX)) as u8;
+        Ok(Some((bit_count, hash_count)))
     }
 }
 

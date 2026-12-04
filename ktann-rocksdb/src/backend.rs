@@ -2,7 +2,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use ktann::api::{Error, ErrorKind, Result};
 use ktann::storage::TransactionSize;
 use ktann::storage::backend::{
@@ -26,7 +26,7 @@ const ROCKSDB_MAX_PHYSICAL_KEY_BYTES: usize = u32::MAX as usize;
 const ROCKSDB_MAX_VALUE_BYTES: usize = u32::MAX as usize;
 const DEFAULT_MAX_MUTATIONS: usize = 10_000;
 const DEFAULT_MAX_MUTATION_BYTES: usize = 9_000_000;
-const MAX_SCAN_PAGE_BYTES: usize = 80 << 10;
+const MAX_SCAN_PAGE_BYTES: usize = 1 << 20;
 const MAX_BATCH_POINT_READS: usize = 1_024;
 const PHYSICAL_PREFIX_HEADER: &[u8] = b"\0ktann-rocksdb";
 
@@ -66,10 +66,15 @@ impl PhysicalPrefix {
         }
     }
 
-    fn encode_key(&self, logical_key: &[u8]) -> Result<Bytes> {
+    fn check_key_len(&self, logical_key: &[u8]) -> Result<()> {
         if logical_key.len() > self.max_logical_key_bytes() {
             return Err(Error::new(ErrorKind::LimitExceeded));
         }
+        Ok(())
+    }
+
+    fn encode_key(&self, logical_key: &[u8]) -> Result<Bytes> {
+        self.check_key_len(logical_key)?;
         let mut physical_key = Vec::with_capacity(self.bytes.len() + logical_key.len());
         physical_key.extend_from_slice(&self.bytes);
         physical_key.extend_from_slice(logical_key);
@@ -127,10 +132,11 @@ impl RocksDbBackend {
 
     /// Constructs an adapter with explicit process-local resource limits.
     ///
-    /// The configured blocking limit applies to this adapter instance. Opening
-    /// a transaction waits asynchronously for one pool slot and retains it
-    /// through native cleanup. Native calls and destruction run on one pooled
-    /// native thread for the transaction's lifetime.
+    /// The configured blocking limit applies to this adapter instance. Write
+    /// transactions wait asynchronously for one pool slot and retain it through
+    /// native cleanup on one pooled native thread. Read transactions own their
+    /// snapshot directly and acquire a blocking permit only across each short
+    /// native read call.
     #[must_use]
     pub fn with_config(
         database: impl Into<Arc<OptimisticTransactionDB>>,
@@ -181,9 +187,14 @@ impl fmt::Debug for RocksDbBackend {
 }
 
 /// A consistent RocksDB read transaction.
+///
+/// Owns one immutable native snapshot directly without pinning a pooled native
+/// thread across `.await` points. Each short native read acquires a blocking
+/// permit only for the duration of the RocksDB call.
 pub struct RocksDbReadTxn<'backend> {
-    worker: NativeWorker<ReadCommand>,
+    snapshot: SnapshotWithThreadMode<'backend, OptimisticTransactionDB>,
     prefix: &'backend PhysicalPrefix,
+    blocking: &'backend BlockingPool,
 }
 
 impl fmt::Debug for RocksDbReadTxn<'_> {
@@ -198,28 +209,6 @@ impl fmt::Debug for RocksDbReadTxn<'_> {
 pub struct RocksDbWriteTxn<'backend> {
     worker: NativeWorker<WriteCommand>,
     prefix: &'backend PhysicalPrefix,
-}
-
-/// Requests executed by the native worker that owns one read snapshot.
-enum ReadCommand {
-    Get {
-        key: Bytes,
-        response: oneshot::Sender<Result<Option<Bytes>>>,
-    },
-    BatchGet {
-        keys: Vec<Bytes>,
-        response: oneshot::Sender<Result<Vec<Option<Bytes>>>>,
-    },
-    Scan {
-        range: PhysicalRange,
-        limits: ScanLimits,
-        response: oneshot::Sender<Result<ScanPage>>,
-    },
-    BatchScan {
-        ranges: Vec<PhysicalRange>,
-        limits: ScanLimits,
-        response: oneshot::Sender<Result<Vec<ScanPage>>>,
-    },
 }
 
 /// Requests serialized by the native worker that owns one write transaction.
@@ -341,15 +330,12 @@ impl Backend for RocksDbBackend {
     }
 
     async fn begin_read(&self) -> Result<RocksDbReadTxn<'_>> {
-        let database = Arc::clone(&self.database);
-        let prefix = self.prefix.clone();
-        let worker = self
-            .blocking
-            .start(move |commands, ready| read_actor(database, prefix, commands, ready))
-            .await?;
+        let permit = self.blocking.acquire().await?;
+        let snapshot = permit.run(|| self.database.snapshot());
         Ok(RocksDbReadTxn {
-            worker,
+            snapshot,
             prefix: &self.prefix,
+            blocking: &self.blocking,
         })
     }
 
@@ -367,62 +353,98 @@ impl Backend for RocksDbBackend {
     }
 }
 
-/// Stamps the shared snapshot read operations of both transaction types; the
-/// read and write actors differ only in the command enum carrying each request.
-macro_rules! impl_read_ops {
-    ($txn:ident, $command:ident) => {
-        impl ReadOps for $txn<'_> {
-            async fn get(&mut self, key: Bytes) -> Result<Option<Bytes>> {
-                let key = self.prefix.encode_key(&key)?;
-                self.worker
-                    .request(|response| $command::Get { key, response })
-                    .await
-            }
+impl ReadOps for RocksDbReadTxn<'_> {
+    async fn get(&mut self, key: Bytes) -> Result<Option<Bytes>> {
+        let key = self.prefix.encode_key(&key)?;
+        let permit = self.blocking.acquire().await?;
+        permit.run(|| get(&self.snapshot, &key))
+    }
 
-            async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
-                self.worker
-                    .request(|response| $command::BatchGet { keys, response })
-                    .await
-            }
-
-            async fn scan(&mut self, range: &KeyRange, limits: ScanLimits) -> Result<ScanPage> {
-                let range = self.prefix.encode_range(range)?;
-                self.worker
-                    .request(|response| $command::Scan {
-                        range,
-                        limits,
-                        response,
-                    })
-                    .await
-            }
-
-            async fn batch_scan(
-                &mut self,
-                ranges: &[KeyRange],
-                limits: ScanLimits,
-            ) -> Result<Vec<ScanPage>> {
-                limits.validate()?;
-                let mut physical_ranges = Vec::with_capacity(ranges.len());
-                for range in ranges {
-                    physical_ranges.push(self.prefix.encode_range(range)?);
-                }
-                self.worker
-                    .request(|response| $command::BatchScan {
-                        ranges: physical_ranges,
-                        limits,
-                        response,
-                    })
-                    .await
-            }
+    async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
         }
-    };
-}
+        for key in &keys {
+            self.prefix.check_key_len(key)?;
+        }
+        let permit = self.blocking.acquire().await?;
+        permit.run(|| batch_get(&self.snapshot, self.prefix, keys))
+    }
 
-impl_read_ops!(RocksDbReadTxn, ReadCommand);
+    async fn scan(&mut self, range: &KeyRange, limits: ScanLimits) -> Result<ScanPage> {
+        limits.validate()?;
+        let range = self.prefix.encode_range(range)?;
+        if range.start.as_ref() >= range.end.as_ref() {
+            return empty_scan_page(limits);
+        }
+        let permit = self.blocking.acquire().await?;
+        permit.run(|| scan(&self.snapshot, self.prefix, &range, limits))
+    }
+
+    async fn batch_scan(
+        &mut self,
+        ranges: &[KeyRange],
+        limits: ScanLimits,
+    ) -> Result<Vec<ScanPage>> {
+        limits.validate()?;
+        let mut physical_ranges = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            physical_ranges.push(self.prefix.encode_range(range)?);
+        }
+        if physical_ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+        let permit = self.blocking.acquire().await?;
+        permit.run(|| batch_scan(&self.snapshot, self.prefix, &physical_ranges, limits))
+    }
+}
 
 impl ReadTxn for RocksDbReadTxn<'_> {}
 
-impl_read_ops!(RocksDbWriteTxn, WriteCommand);
+impl ReadOps for RocksDbWriteTxn<'_> {
+    async fn get(&mut self, key: Bytes) -> Result<Option<Bytes>> {
+        let key = self.prefix.encode_key(&key)?;
+        self.worker
+            .request(|response| WriteCommand::Get { key, response })
+            .await
+    }
+
+    async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
+        self.worker
+            .request(|response| WriteCommand::BatchGet { keys, response })
+            .await
+    }
+
+    async fn scan(&mut self, range: &KeyRange, limits: ScanLimits) -> Result<ScanPage> {
+        let range = self.prefix.encode_range(range)?;
+        self.worker
+            .request(|response| WriteCommand::Scan {
+                range,
+                limits,
+                response,
+            })
+            .await
+    }
+
+    async fn batch_scan(
+        &mut self,
+        ranges: &[KeyRange],
+        limits: ScanLimits,
+    ) -> Result<Vec<ScanPage>> {
+        limits.validate()?;
+        let mut physical_ranges = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            physical_ranges.push(self.prefix.encode_range(range)?);
+        }
+        self.worker
+            .request(|response| WriteCommand::BatchScan {
+                ranges: physical_ranges,
+                limits,
+                response,
+            })
+            .await
+    }
+}
 
 impl RocksDbWriteTxn<'_> {
     fn prepare(&self, mutation: Mutation) -> Result<PreparedMutation> {
@@ -517,43 +539,6 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
             .is_ok()
         {
             let _ = cleaned.await;
-        }
-    }
-}
-
-/// Keeps a RocksDB snapshot on its native worker and serves commands until the caller disconnects.
-fn read_actor(
-    database: Arc<OptimisticTransactionDB>,
-    prefix: PhysicalPrefix,
-    mut commands: mpsc::Receiver<ReadCommand>,
-    ready: oneshot::Sender<()>,
-) {
-    let snapshot = database.snapshot();
-    if ready.send(()).is_err() {
-        return;
-    }
-    while let Some(command) = commands.blocking_recv() {
-        match command {
-            ReadCommand::Get { key, response } => {
-                let _ = respond(response, || get(&snapshot, &key));
-            }
-            ReadCommand::BatchGet { keys, response } => {
-                let _ = respond(response, || batch_get(&snapshot, &prefix, keys));
-            }
-            ReadCommand::Scan {
-                range,
-                limits,
-                response,
-            } => {
-                let _ = respond(response, || scan(&snapshot, &prefix, &range, limits));
-            }
-            ReadCommand::BatchScan {
-                ranges,
-                limits,
-                response,
-            } => {
-                let _ = respond(response, || batch_scan(&snapshot, &prefix, &ranges, limits));
-            }
         }
     }
 }
@@ -709,26 +694,70 @@ fn get<D: DBAccess>(snapshot: &SnapshotWithThreadMode<'_, D>, key: &[u8]) -> Res
         .map_err(map_operation_error)
 }
 
+/// Reads `keys` from `snapshot` in sorted physical-key order for SST and
+/// block-cache locality, deduplicating repeated keys and mapping results back
+/// to the caller's original order.
 fn batch_get<D: DBAccess>(
     snapshot: &SnapshotWithThreadMode<'_, D>,
     prefix: &PhysicalPrefix,
     keys: Vec<Bytes>,
 ) -> Result<Vec<Option<Bytes>>> {
-    let mut values = Vec::with_capacity(keys.len());
-    for keys in keys.chunks(MAX_BATCH_POINT_READS) {
-        let keys = keys
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    if keys.len() == 1 {
+        let physical_key = prefix.encode_key(&keys[0])?;
+        return Ok(vec![get(snapshot, &physical_key)?]);
+    }
+    // PhysicalPrefix prepends a constant prefix, so logical byte order matches
+    // physical key order in RocksDB.
+    let mut order: Vec<usize> = (0..keys.len()).collect();
+    order.sort_unstable_by(|&left, &right| keys[left].cmp(&keys[right]));
+
+    let mut values = vec![None; keys.len()];
+    let chunk_capacity = keys.len().min(MAX_BATCH_POINT_READS);
+    let mut physical_keys = Vec::with_capacity(chunk_capacity);
+    let mut groups: Vec<(usize, usize)> = Vec::with_capacity(chunk_capacity);
+    let mut start = 0;
+    while start < order.len() {
+        physical_keys.clear();
+        groups.clear();
+        while start < order.len() && physical_keys.len() < MAX_BATCH_POINT_READS {
+            let key = &keys[order[start]];
+            physical_keys.push(prefix.encode_key(key)?);
+            let mut end = start + 1;
+            while end < order.len() && keys[order[end]] == *key {
+                end += 1;
+            }
+            groups.push((start, end));
+            start = end;
+        }
+        for ((group_start, group_end), value) in groups
             .iter()
-            .map(|key| prefix.encode_key(key))
-            .collect::<Result<Vec<_>>>()?;
-        for value in snapshot.multi_get(keys) {
-            values.push(
-                value
-                    .map(|value| value.map(Bytes::from))
-                    .map_err(map_operation_error)?,
-            );
+            .copied()
+            .zip(snapshot.multi_get(&physical_keys))
+        {
+            let value = value
+                .map(|value| value.map(Bytes::from))
+                .map_err(map_operation_error)?;
+            if let Some((&last, duplicates)) = order[group_start..group_end].split_last() {
+                for &index in duplicates {
+                    values[index] = value.clone();
+                }
+                values[last] = value;
+            }
         }
     }
     Ok(values)
+}
+
+fn empty_scan_page(limits: ScanLimits) -> Result<ScanPage> {
+    let byte_limit = limits.byte_limit.min(MAX_SCAN_PAGE_BYTES);
+    Ok(ScanPageBuilder::new(ScanLimits {
+        byte_limit,
+        ..limits
+    })?
+    .terminal())
 }
 
 fn get_for_update(
@@ -763,15 +792,50 @@ fn scan<D: DBAccess>(
     let mut iterator = snapshot.raw_iterator_opt(read_options);
     iterator.seek(&range.start);
 
+    // Pack all admitted key/value pairs for this page into one contiguous
+    // BytesMut slab while uniquely owned, then freeze and split zero-copy
+    // instead of allocating twice per scanned KV pair.
+    let mut slab = BytesMut::new();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut total_bytes = 0_usize;
+    let mut continued = false;
     while let Some((physical_key, value)) = iterator.item() {
         let logical_key = prefix.decode_key(physical_key)?;
-        if !page.try_push(logical_key, value)? {
-            return page.continued(prefix.max_logical_key_bytes());
+        if spans.len() >= limits.item_limit {
+            continued = true;
+            break;
         }
+        let next_bytes = total_bytes
+            .checked_add(logical_key.len())
+            .and_then(|n| n.checked_add(value.len()))
+            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+        if !spans.is_empty() && next_bytes > byte_limit {
+            continued = true;
+            break;
+        }
+        slab.reserve(next_bytes - total_bytes);
+        slab.extend_from_slice(logical_key);
+        slab.extend_from_slice(value);
+        spans.push((logical_key.len(), value.len()));
+        total_bytes = next_bytes;
         iterator.next();
     }
-    iterator.status().map_err(map_operation_error)?;
-    Ok(page.terminal())
+    if !continued {
+        iterator.status().map_err(map_operation_error)?;
+    }
+    let mut frozen = slab.freeze();
+    for (key_len, value_len) in spans {
+        let key = frozen.split_to(key_len);
+        let value = frozen.split_to(value_len);
+        if !page.try_push(key, value)? {
+            return Err(Error::new(ErrorKind::Backend));
+        }
+    }
+    if continued {
+        page.continued(prefix.max_logical_key_bytes())
+    } else {
+        Ok(page.terminal())
+    }
 }
 
 /// Serves every range of one batched scan in the single actor round trip,
@@ -908,5 +972,52 @@ mod tests {
         assert!(started.try_start());
         drop(cancellation);
         assert!(started.0.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn scan_packs_page_items_into_one_contiguous_slab() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = OptimisticTransactionDB::open_default(dir.path()).expect("open rocksdb");
+        let namespace = BackendNamespace::new("slab-test").expect("namespace");
+        let backend = RocksDbBackend::new(db, namespace);
+
+        let mut writer = backend.begin_write().await.expect("begin write");
+        for idx in 0_u8..4 {
+            writer
+                .put(
+                    Bytes::from(format!("key-{idx:02}")),
+                    Bytes::from(format!("val-{idx:02}-payload")),
+                )
+                .await
+                .expect("put");
+        }
+        writer.commit().await.expect("commit");
+
+        let mut reader = backend.begin_read().await.expect("begin read");
+        let page = reader
+            .scan(
+                &KeyRange::new(b"key-".to_vec(), b"key.".to_vec()),
+                ScanLimits {
+                    item_limit: 16,
+                    byte_limit: 4096,
+                },
+            )
+            .await
+            .expect("scan");
+        assert!(page.is_terminal());
+        assert_eq!(page.items().len(), 4);
+
+        let mut expected_addr = page.items()[0].key().as_ptr() as usize;
+        for (idx, item) in page.items().iter().enumerate() {
+            assert_eq!(item.key().as_ref(), format!("key-{idx:02}").as_bytes());
+            assert_eq!(
+                item.value().as_ref(),
+                format!("val-{idx:02}-payload").as_bytes()
+            );
+            assert_eq!(item.key().as_ptr() as usize, expected_addr);
+            expected_addr += item.key().len();
+            assert_eq!(item.value().as_ptr() as usize, expected_addr);
+            expected_addr += item.value().len();
+        }
     }
 }

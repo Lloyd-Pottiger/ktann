@@ -73,7 +73,7 @@ RSS, and eliminating all cross-shard refinement coordination.
 - Bulk Build has four stages (`Scatter -> Dedup -> Leaves -> Emit`), zero
   cross-shard refinement scratch files or collaborative round barriers, and
   `O(1)` per-worker RAM at 10B-vector scale with default `refinement_rounds = 4`.
-- Native USearch HNSW (`ktann-usearch`) is used exclusively for serving
+- Partition-local HNSW (`src/search/local_hnsw/`) is used exclusively for serving
   partition-local internal routing graphs, never during leaf construction or
   refinement.
 - Cross-ISA and multi-thread build determinism is preserved without `unsafe`

@@ -2831,7 +2831,6 @@ mod tests {
             crate::api::LogicalIndexId::new(1).unwrap(),
             crate::api::IndexConfig::new(2, crate::api::Metric::L2).unwrap(),
             [9; 32],
-            Vec::new(),
         )
         .unwrap();
         let store = StageStore::Memory(MemoryStore::new(1, 2, 1));

@@ -314,6 +314,7 @@ pub(crate) async fn expose_split_targets_with_parent<T: WriteTxn>(
         Some((parent, parent_header))
     };
 
+    let has_synopsis = manifest.has_synopsis();
     // Every key of each target partition must be absent: under atomic exposure
     // the partition cannot exist yet and Partition Keys are never reused, so
     // an existing key is a torn committed state. Verify all unique keys in one
@@ -329,21 +330,23 @@ pub(crate) async fn expose_split_targets_with_parent<T: WriteTxn>(
             partition: target,
         });
         if level == 1 {
-            unique_keys.push(LogicalKey::Synopsis {
-                index,
-                tree_key: tree_key.clone(),
-                partition: target,
-            });
             unique_keys.push(LogicalKey::DrainHeader {
                 index,
                 tree_key: tree_key.clone(),
                 partition: target,
             });
-            unique_keys.push(LogicalKey::DrainSynopsis {
-                index,
-                tree_key: tree_key.clone(),
-                partition: target,
-            });
+            if has_synopsis {
+                unique_keys.push(LogicalKey::Synopsis {
+                    index,
+                    tree_key: tree_key.clone(),
+                    partition: target,
+                });
+                unique_keys.push(LogicalKey::DrainSynopsis {
+                    index,
+                    tree_key: tree_key.clone(),
+                    partition: target,
+                });
+            }
         }
         if let Some((parent, _)) = &parent {
             unique_keys.push(LogicalKey::ChildEntry {
@@ -383,14 +386,6 @@ pub(crate) async fn expose_split_targets_with_parent<T: WriteTxn>(
         )?;
         if level == 1 {
             mutations.put(
-                LogicalKey::Synopsis {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition: target,
-                },
-                PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(manifest)),
-            )?;
-            mutations.put(
                 LogicalKey::DrainHeader {
                     index,
                     tree_key: tree_key.clone(),
@@ -398,14 +393,24 @@ pub(crate) async fn expose_split_targets_with_parent<T: WriteTxn>(
                 },
                 PersistentValue::DrainHeader(DrainHeader::empty()),
             )?;
-            mutations.put(
-                LogicalKey::DrainSynopsis {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition: target,
-                },
-                PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(manifest)),
-            )?;
+            if has_synopsis {
+                mutations.put(
+                    LogicalKey::Synopsis {
+                        index,
+                        tree_key: tree_key.clone(),
+                        partition: target,
+                    },
+                    PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(manifest)),
+                )?;
+                mutations.put(
+                    LogicalKey::DrainSynopsis {
+                        index,
+                        tree_key: tree_key.clone(),
+                        partition: target,
+                    },
+                    PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(manifest)),
+                )?;
+            }
         }
         if let Some((parent, _)) = &parent {
             mutations.put(
@@ -532,12 +537,13 @@ pub(crate) async fn finalize_split_with_parent<T: WriteTxn>(
         return Ok(FinalizeOutcome::NotDrained);
     }
     let level = header.level();
+    let has_synopsis = manifest.has_synopsis();
 
     // Promote both targets; a target in any other state contradicts the
     // committed DrainingSplit source and is Corruption. One update-protected
     // batch reads both targets' authority values and, for level-1 leaves,
-    // their Drain Header, Synopsis, and Drain Synopsis to fold back into the
-    // primary keys.
+    // their Drain Header (plus Synopsis and Drain Synopsis when the schema has
+    // non-Tree-Key fields) to fold back into the primary keys.
     let mut target_read_keys = Vec::with_capacity(if level == 1 { 10 } else { 4 });
     for target in [left, right] {
         let (target_header_key, target_state_key) = authority_keys(index, tree_key, target);
@@ -549,16 +555,18 @@ pub(crate) async fn finalize_split_with_parent<T: WriteTxn>(
                 tree_key: tree_key.clone(),
                 partition: target,
             });
-            target_read_keys.push(LogicalKey::Synopsis {
-                index,
-                tree_key: tree_key.clone(),
-                partition: target,
-            });
-            target_read_keys.push(LogicalKey::DrainSynopsis {
-                index,
-                tree_key: tree_key.clone(),
-                partition: target,
-            });
+            if has_synopsis {
+                target_read_keys.push(LogicalKey::Synopsis {
+                    index,
+                    tree_key: tree_key.clone(),
+                    partition: target,
+                });
+                target_read_keys.push(LogicalKey::DrainSynopsis {
+                    index,
+                    tree_key: tree_key.clone(),
+                    partition: target,
+                });
+            }
         }
     }
     let mut target_values = txn
@@ -585,35 +593,38 @@ pub(crate) async fn finalize_split_with_parent<T: WriteTxn>(
             return Err(corrupt());
         }
         let promoted_target_header = if level == 1 {
-            let (Some(drain_header_value), Some(synopsis_value), Some(drain_synopsis_value)) = (
-                target_values.next(),
-                target_values.next(),
-                target_values.next(),
-            ) else {
+            let Some(drain_header_value) = target_values.next() else {
                 return Err(Error::new(ErrorKind::Backend));
             };
             let drain_header = expect_drain_header(drain_header_value)?.ok_or_else(corrupt)?;
-            let mut synopsis = expect_synopsis(synopsis_value)?.ok_or_else(corrupt)?;
-            let drain_synopsis = expect_synopsis(drain_synopsis_value)?.ok_or_else(corrupt)?;
-            if synopsis
-                .merge(manifest, &drain_synopsis)
-                .map_err(|_| corrupt())?
-            {
-                mutations.put(
-                    LogicalKey::Synopsis {
-                        index,
-                        tree_key: tree_key.clone(),
-                        partition: target,
-                    },
-                    PersistentValue::PartitionSynopsis(synopsis),
-                )?;
+            if has_synopsis {
+                let (Some(synopsis_value), Some(drain_synopsis_value)) =
+                    (target_values.next(), target_values.next())
+                else {
+                    return Err(Error::new(ErrorKind::Backend));
+                };
+                let mut synopsis = expect_synopsis(synopsis_value)?.ok_or_else(corrupt)?;
+                let drain_synopsis = expect_synopsis(drain_synopsis_value)?.ok_or_else(corrupt)?;
+                if synopsis
+                    .merge(manifest, &drain_synopsis)
+                    .map_err(|_| corrupt())?
+                {
+                    mutations.put(
+                        LogicalKey::Synopsis {
+                            index,
+                            tree_key: tree_key.clone(),
+                            partition: target,
+                        },
+                        PersistentValue::PartitionSynopsis(synopsis),
+                    )?;
+                }
+                mutations.delete(LogicalKey::DrainSynopsis {
+                    index,
+                    tree_key: tree_key.clone(),
+                    partition: target,
+                })?;
             }
             mutations.delete(LogicalKey::DrainHeader {
-                index,
-                tree_key: tree_key.clone(),
-                partition: target,
-            })?;
-            mutations.delete(LogicalKey::DrainSynopsis {
                 index,
                 tree_key: tree_key.clone(),
                 partition: target,
@@ -674,11 +685,13 @@ pub(crate) async fn finalize_split_with_parent<T: WriteTxn>(
             promoted = added_entry(promoted)?;
         }
         // The leaf root's Synopsis is obsolete one level up.
-        mutations.delete(LogicalKey::Synopsis {
-            index,
-            tree_key: tree_key.clone(),
-            partition: root_partition(),
-        })?;
+        if level == 1 && has_synopsis {
+            mutations.delete(LogicalKey::Synopsis {
+                index,
+                tree_key: tree_key.clone(),
+                partition: root_partition(),
+            })?;
+        }
         let promoted = PartitionHeader::new(
             promoted.level().checked_add(1).ok_or_else(corrupt)?,
             promoted.entry_count(),
@@ -989,12 +1002,14 @@ async fn apply_remove_source_prefix<T: WriteTxn>(
                 .await?;
         }
         SourceRemoval::PointDeletes => {
-            for key in [
-                LogicalKey::Synopsis {
+            if manifest.has_synopsis() {
+                mutations.delete(LogicalKey::Synopsis {
                     index,
                     tree_key: tree_key.clone(),
                     partition: source,
-                },
+                })?;
+            }
+            for key in [
                 LogicalKey::Centroid {
                     index,
                     tree_key: tree_key.clone(),

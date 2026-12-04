@@ -590,6 +590,9 @@ async fn scan_validation_slice<B: Backend>(
                             return Err(corrupt());
                         }
                         match lk {
+                            LogicalKey::Synopsis { .. } if !manifest_c.has_synopsis() => {
+                                return Err(corrupt());
+                            }
                             LogicalKey::Record { .. }
                             | LogicalKey::Location { .. }
                             | LogicalKey::Payload { .. }

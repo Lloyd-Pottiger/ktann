@@ -1,12 +1,12 @@
 //! Typed logical operations over backend transactions and canonical codecs.
 
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::{BTreeMap, HashSet, btree_map::Entry};
 use std::fmt;
 use std::future::Future;
 
 use bytes::Bytes;
 
-use crate::api::{DataType, Error, ErrorKind, LogicalIndexId, MAX_FIELDS, Result, Value};
+use crate::api::{DataType, Error, ErrorKind, LogicalIndexId, MAX_FIELDS, Result};
 
 use super::backend::{
     AdmissionBudget, CommitStart, HardLimits, InsertOutcome, Mutation, ReadOps, ScanLimits,
@@ -166,16 +166,6 @@ impl LogicalRange {
         )
     }
 
-    /// Selects Tree Manifests matching leading Tree Key field values.
-    pub fn tree_manifests_with_prefix(manifest: &IndexManifest, prefix: &[Value]) -> Result<Self> {
-        let raw = keys::tree_manifest_prefix_range(
-            manifest.logical_index_id(),
-            TreeKeySchema::for_index(manifest).types(),
-            prefix,
-        )?;
-        Ok(Self::bind(manifest, raw))
-    }
-
     /// Selects Tree Manifests within one planned raw directory range.
     ///
     /// The Tree Key planner owns the bytes of `raw`; this constructor only
@@ -264,6 +254,13 @@ impl LogicalRange {
             .validate(TreeKeySchema::for_index(manifest).types())
             .map_err(|_| Error::invalid_argument())?;
         Ok(Self::bind(manifest, raw))
+    }
+
+    /// Returns the inclusive start prefix of this logical range for in-place
+    /// raw-key validation on prefix-scoped body scans.
+    #[must_use]
+    pub(crate) fn prefix(&self) -> &[u8] {
+        self.raw.start()
     }
 }
 
@@ -430,7 +427,7 @@ impl<'manifest> LogicalBinding<'manifest> {
         }
     }
 
-    fn validate_input_key(&self, key: &LogicalKey) -> Result<()> {
+    fn validate_input_key_scope(&self, key: &LogicalKey) -> Result<()> {
         let valid = match (self.manifest, key.index()) {
             (None, None) => true,
             (None, Some(_)) => matches!(
@@ -446,6 +443,11 @@ impl<'manifest> LogicalBinding<'manifest> {
         if !valid {
             return Err(Error::invalid_argument());
         }
+        Ok(())
+    }
+
+    fn validate_input_key(&self, key: &LogicalKey) -> Result<()> {
+        self.validate_input_key_scope(key)?;
         if let Some(tree_key) = key.tree_key() {
             self.validate_tree_key(tree_key)?;
         }
@@ -488,6 +490,48 @@ fn encode_input_key(binding: &LogicalBinding<'_>, key: &LogicalKey) -> Result<By
     keys::encode_key(key).map(Bytes::from)
 }
 
+/// Validates and encodes a batch of logical keys, running `TreeKey::validate`
+/// once per distinct `TreeKey` while still checking scope on every key.
+fn encode_input_keys(binding: &LogicalBinding<'_>, keys: &[LogicalKey]) -> Result<Vec<Bytes>> {
+    let mut encoded = Vec::with_capacity(keys.len());
+    let mut last_tree_key: Option<&[u8]> = None;
+    let mut validated_tree_keys: Option<HashSet<&[u8]>> = None;
+    for key in keys {
+        binding.validate_input_key_scope(key)?;
+        if let Some(tree_key) = key.tree_key() {
+            let raw = tree_key.as_bytes();
+            let already_validated = match last_tree_key {
+                Some(prev) if prev == raw => true,
+                Some(prev) => {
+                    let seen = match &mut validated_tree_keys {
+                        Some(seen) => seen,
+                        None => {
+                            let mut set = HashSet::new();
+                            set.try_reserve(2)
+                                .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
+                            set.insert(prev);
+                            validated_tree_keys.insert(set)
+                        }
+                    };
+                    seen.contains(raw)
+                }
+                None => false,
+            };
+            if !already_validated {
+                binding.validate_tree_key(tree_key)?;
+                if let Some(seen) = &mut validated_tree_keys {
+                    seen.try_reserve(1)
+                        .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
+                    seen.insert(raw);
+                }
+            }
+            last_tree_key = Some(raw);
+        }
+        encoded.push(Bytes::from(keys::encode_key(key)?));
+    }
+    Ok(encoded)
+}
+
 fn decode_value(
     binding: &LogicalBinding<'_>,
     key: &LogicalKey,
@@ -527,10 +571,7 @@ async fn batch_get_logical<T: ReadOps>(
     binding: &LogicalBinding<'_>,
     keys: Vec<LogicalKey>,
 ) -> Result<Vec<Option<PersistentValue>>> {
-    let encoded = keys
-        .iter()
-        .map(|key| encode_input_key(binding, key))
-        .collect::<Result<Vec<_>>>()?;
+    let encoded = encode_input_keys(binding, &keys)?;
     let values = raw.batch_get(encoded).await?;
     decode_batch(binding, &keys, values)
 }
@@ -592,6 +633,79 @@ fn decode_scan_page(
     };
 
     Ok(LogicalScanPage { items, next_cursor })
+}
+
+/// One validated raw key/value scan page and optional continuation cursor.
+pub(crate) type RawScanPage = (Vec<(Bytes, Bytes)>, Option<LogicalScanCursor>);
+
+/// Validates one raw page against its effective range and logical range
+/// without decoding `LogicalKey` or `PersistentValue` wrappers.
+fn validate_raw_scan_page(
+    range: &LogicalRange,
+    raw_range: &KeyRange,
+    raw_page: ScanPage,
+) -> Result<RawScanPage> {
+    let mut items = Vec::with_capacity(raw_page.items().len());
+    let mut previous: Option<&Bytes> = None;
+    for item in raw_page.items() {
+        if item.key().as_ref() < raw_range.start()
+            || item.key().as_ref() >= raw_range.end()
+            || previous.is_some_and(|prev| prev >= item.key())
+        {
+            return Err(Error::new(ErrorKind::Backend));
+        }
+        previous = Some(item.key());
+        items.push((item.key().clone(), item.value().clone()));
+    }
+    let next_cursor = match raw_page.next_start() {
+        Some(next_start)
+            if previous.is_some_and(|last| next_start > last)
+                && next_start.as_ref() < range.raw.end() =>
+        {
+            Some(LogicalScanCursor {
+                range: range.clone(),
+                next_start: next_start.clone(),
+            })
+        }
+        Some(_) => return Err(Error::new(ErrorKind::Backend)),
+        None => None,
+    };
+    Ok((items, next_cursor))
+}
+
+async fn scan_raw_validated_logical<T: ReadOps>(
+    raw: &mut T,
+    binding: &LogicalBinding<'_>,
+    range: &LogicalRange,
+    cursor: Option<&LogicalScanCursor>,
+    limits: ScanLimits,
+) -> Result<RawScanPage> {
+    let raw_range = scan_raw_range(binding, range, cursor)?;
+    let raw_page = raw.scan(&raw_range, limits).await?;
+    validate_raw_scan_page(range, &raw_range, raw_page)
+}
+
+async fn batch_scan_raw_validated_logical<T: ReadOps>(
+    raw: &mut T,
+    binding: &LogicalBinding<'_>,
+    legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
+    limits: ScanLimits,
+) -> Result<Vec<RawScanPage>> {
+    let mut raw_ranges = Vec::with_capacity(legs.len());
+    for (range, cursor) in legs {
+        raw_ranges.push(scan_raw_range(binding, range, *cursor)?);
+    }
+    let raw_pages = raw.batch_scan(&raw_ranges, limits).await?;
+    if raw_pages.len() != legs.len() {
+        return Err(Error::new(ErrorKind::Backend));
+    }
+    legs.iter()
+        .zip(&raw_ranges)
+        .zip(raw_pages)
+        .map(|((&(range, _), raw_range), raw_page)| {
+            validate_raw_scan_page(range, raw_range, raw_page)
+        })
+        .collect()
 }
 
 async fn scan_logical<T: ReadOps>(
@@ -747,6 +861,43 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
         batch_get_logical(&mut self.raw, &self.binding, keys).await
     }
 
+    /// Reads raw `VectorRecord` value bytes for `ids` in input order from this
+    /// transaction's snapshot, without reading `RecordLocation` or allocating
+    /// decoded `LogicalKey`/`PersistentValue` wrappers.
+    ///
+    /// Returns one `Option<Bytes>` per input ID, preserving input order and
+    /// duplicates. Rejects bootstrap bindings and invalid Record IDs with
+    /// `InvalidArgument`, and rejects a mismatched backend batch length with
+    /// `Backend`.
+    pub(crate) async fn batch_get_raw_records<'a>(
+        &mut self,
+        ids: impl ExactSizeIterator<Item = &'a Bytes>,
+    ) -> Result<Vec<Option<Bytes>>> {
+        let index = match self.binding.manifest {
+            Some(manifest) => manifest.logical_index_id(),
+            None => return Err(Error::invalid_argument()),
+        };
+        let count = ids.len();
+        let mut encoded = Vec::new();
+        encoded
+            .try_reserve_exact(count)
+            .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
+        let mut total_bytes = 0_usize;
+        for id in ids {
+            let key = Bytes::from(keys::record_key(index, id)?);
+            total_bytes = total_bytes
+                .checked_add(key.len())
+                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+            encoded.push(key);
+        }
+        let expected_len = encoded.len();
+        let values = self.raw.batch_get(encoded).await?;
+        if values.len() != expected_len {
+            return Err(Error::new(ErrorKind::Backend));
+        }
+        Ok(values)
+    }
+
     /// Reads one Vector Record group from this transaction's snapshot.
     ///
     /// Returns `None` when the Record ID is absent: neither the Vector Record
@@ -865,45 +1016,6 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
         scan_logical(&mut self.raw, &self.binding, range, cursor, limits).await
     }
 
-    /// Scans one bounded raw page from `range`, enforcing `decode_scan_page`'s exact
-    /// range-bound, strict-monotonicity, and advancing-cursor checks while returning raw
-    /// `(key, value)` pairs for parallel off-thread codec + `LtHash` verification.
-    pub(crate) async fn scan_raw_validated(
-        &mut self,
-        range: &LogicalRange,
-        cursor: Option<&LogicalScanCursor>,
-        limits: ScanLimits,
-    ) -> Result<(Vec<(Bytes, Bytes)>, Option<LogicalScanCursor>)> {
-        let raw_range = scan_raw_range(&self.binding, range, cursor)?;
-        let raw_page = self.raw.scan(&raw_range, limits).await?;
-        let mut items = Vec::with_capacity(raw_page.items().len());
-        let mut previous: Option<&Bytes> = None;
-        for item in raw_page.items() {
-            if item.key().as_ref() < raw_range.start()
-                || item.key().as_ref() >= raw_range.end()
-                || previous.is_some_and(|prev| prev >= item.key())
-            {
-                return Err(Error::new(ErrorKind::Backend));
-            }
-            previous = Some(item.key());
-            items.push((item.key().clone(), item.value().clone()));
-        }
-        let next_cursor = match raw_page.next_start() {
-            Some(next_start)
-                if previous.is_some_and(|last| next_start > last)
-                    && next_start.as_ref() < range.raw.end() =>
-            {
-                Some(LogicalScanCursor {
-                    range: range.clone(),
-                    next_start: next_start.clone(),
-                })
-            }
-            Some(_) => return Err(Error::new(ErrorKind::Backend)),
-            None => None,
-        };
-        Ok((items, next_cursor))
-    }
-
     /// Scans one bounded typed page from each leg, preserving input order.
     ///
     /// Every `(range, cursor)` leg is read exactly like [`Self::scan`]: the
@@ -916,6 +1028,29 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
         limits: ScanLimits,
     ) -> Result<Vec<LogicalScanPage>> {
         batch_scan_logical(&mut self.raw, &self.binding, legs, limits).await
+    }
+
+    /// Scans one bounded raw page from `range`, enforcing range-bound,
+    /// strict-monotonicity, and advancing-cursor checks without allocating
+    /// `LogicalKey` or `PersistentValue` wrappers.
+    pub(crate) async fn scan_raw_validated(
+        &mut self,
+        range: &LogicalRange,
+        cursor: Option<&LogicalScanCursor>,
+        limits: ScanLimits,
+    ) -> Result<RawScanPage> {
+        scan_raw_validated_logical(&mut self.raw, &self.binding, range, cursor, limits).await
+    }
+
+    /// Scans one bounded raw page from each `(range, cursor)` leg in input order,
+    /// enforcing range-bound, strict-monotonicity, and advancing-cursor checks
+    /// without allocating `LogicalKey` or `PersistentValue` wrappers.
+    pub(crate) async fn batch_scan_raw_validated(
+        &mut self,
+        legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
+        limits: ScanLimits,
+    ) -> Result<Vec<RawScanPage>> {
+        batch_scan_raw_validated_logical(&mut self.raw, &self.binding, legs, limits).await
     }
 }
 
@@ -1296,10 +1431,7 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         &mut self,
         keys: Vec<LogicalKey>,
     ) -> Result<Vec<Option<PersistentValue>>> {
-        let encoded = keys
-            .iter()
-            .map(|key| encode_input_key(&self.binding, key))
-            .collect::<Result<Vec<_>>>()?;
+        let encoded = encode_input_keys(&self.binding, &keys)?;
         let values = self.batch_get_raw(encoded, false).await?;
         decode_batch(&self.binding, &keys, values)
     }
@@ -1320,10 +1452,7 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         &mut self,
         keys: Vec<LogicalKey>,
     ) -> Result<Vec<Option<PersistentValue>>> {
-        let encoded = keys
-            .iter()
-            .map(|key| encode_input_key(&self.binding, key))
-            .collect::<Result<Vec<_>>>()?;
+        let encoded = encode_input_keys(&self.binding, &keys)?;
         let values = self.batch_get_raw(encoded, true).await?;
         decode_batch(&self.binding, &keys, values)
     }
@@ -1351,10 +1480,7 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
     }
 
     async fn warm_raw(&mut self, keys: Vec<LogicalKey>, for_update: bool) -> Result<()> {
-        let encoded = keys
-            .iter()
-            .map(|key| encode_input_key(&self.binding, key))
-            .collect::<Result<Vec<_>>>()?;
+        let encoded = encode_input_keys(&self.binding, &keys)?;
         self.batch_get_raw(encoded, for_update).await?;
         Ok(())
     }
@@ -1478,6 +1604,29 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         limits: ScanLimits,
     ) -> Result<Vec<LogicalScanPage>> {
         batch_scan_logical(&mut self.raw, &self.binding, legs, limits).await
+    }
+
+    /// Scans one bounded raw page from `range`, enforcing range-bound,
+    /// strict-monotonicity, and advancing-cursor checks without allocating
+    /// `LogicalKey` or `PersistentValue` wrappers.
+    pub(crate) async fn scan_raw_validated(
+        &mut self,
+        range: &LogicalRange,
+        cursor: Option<&LogicalScanCursor>,
+        limits: ScanLimits,
+    ) -> Result<RawScanPage> {
+        scan_raw_validated_logical(&mut self.raw, &self.binding, range, cursor, limits).await
+    }
+
+    /// Scans one bounded raw page from each `(range, cursor)` leg in input order,
+    /// enforcing range-bound, strict-monotonicity, and advancing-cursor checks
+    /// without allocating `LogicalKey` or `PersistentValue` wrappers.
+    pub(crate) async fn batch_scan_raw_validated(
+        &mut self,
+        legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
+        limits: ScanLimits,
+    ) -> Result<Vec<RawScanPage>> {
+        batch_scan_raw_validated_logical(&mut self.raw, &self.binding, legs, limits).await
     }
 
     /// Applies one typed put and charges its exact encoded size.
@@ -1717,6 +1866,22 @@ pub(crate) trait LogicalReader {
         legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
         limits: ScanLimits,
     ) -> impl Future<Output = Result<Vec<LogicalScanPage>>> + Send;
+
+    /// Scans one bounded raw page without allocating decoded key/value wrappers.
+    fn scan_raw_validated(
+        &mut self,
+        range: &LogicalRange,
+        cursor: Option<&LogicalScanCursor>,
+        limits: ScanLimits,
+    ) -> impl Future<Output = Result<RawScanPage>> + Send;
+
+    /// Scans one bounded raw page from each `(range, cursor)` leg in input order
+    /// without allocating decoded key/value wrappers.
+    fn batch_scan_raw_validated(
+        &mut self,
+        legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
+        limits: ScanLimits,
+    ) -> impl Future<Output = Result<Vec<RawScanPage>>> + Send;
 }
 
 impl<T: ReadOps> LogicalReader for ReadLogicalTxn<'_, T> {
@@ -1750,6 +1915,23 @@ impl<T: ReadOps> LogicalReader for ReadLogicalTxn<'_, T> {
     ) -> impl Future<Output = Result<Vec<LogicalScanPage>>> + Send {
         ReadLogicalTxn::batch_scan(self, legs, limits)
     }
+
+    fn scan_raw_validated(
+        &mut self,
+        range: &LogicalRange,
+        cursor: Option<&LogicalScanCursor>,
+        limits: ScanLimits,
+    ) -> impl Future<Output = Result<RawScanPage>> + Send {
+        ReadLogicalTxn::scan_raw_validated(self, range, cursor, limits)
+    }
+
+    fn batch_scan_raw_validated(
+        &mut self,
+        legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
+        limits: ScanLimits,
+    ) -> impl Future<Output = Result<Vec<RawScanPage>>> + Send {
+        ReadLogicalTxn::batch_scan_raw_validated(self, legs, limits)
+    }
 }
 
 impl<T: WriteTxn> LogicalReader for WriteLogicalTxn<'_, T> {
@@ -1782,6 +1964,23 @@ impl<T: WriteTxn> LogicalReader for WriteLogicalTxn<'_, T> {
         limits: ScanLimits,
     ) -> impl Future<Output = Result<Vec<LogicalScanPage>>> + Send {
         WriteLogicalTxn::batch_scan(self, legs, limits)
+    }
+
+    fn scan_raw_validated(
+        &mut self,
+        range: &LogicalRange,
+        cursor: Option<&LogicalScanCursor>,
+        limits: ScanLimits,
+    ) -> impl Future<Output = Result<RawScanPage>> + Send {
+        WriteLogicalTxn::scan_raw_validated(self, range, cursor, limits)
+    }
+
+    fn batch_scan_raw_validated(
+        &mut self,
+        legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
+        limits: ScanLimits,
+    ) -> impl Future<Output = Result<Vec<RawScanPage>>> + Send {
+        WriteLogicalTxn::batch_scan_raw_validated(self, legs, limits)
     }
 }
 
@@ -1965,5 +2164,137 @@ mod tests {
         assert!(!txn.read_cache.contains_key(&b(b"b")));
         assert_eq!(txn.raw.get(b(b"b")).await.unwrap(), Some(b(b"v2")));
         txn.commit().await.unwrap();
+    }
+
+    #[test]
+    fn encode_input_keys_dedups_repeated_tree_keys_and_rejects_invalid_ones() {
+        use crate::api::{FieldId, FieldSchema, IndexConfig, Metric, Value};
+        use crate::storage::test_support::{id, pk};
+
+        let fields = vec![FieldSchema::new("tenant", DataType::I64).expect("field")];
+        let config = IndexConfig::new(2, Metric::L2)
+            .expect("config")
+            .with_fields(fields)
+            .expect("fields")
+            .with_tree_key_fields(vec![FieldId(0)])
+            .expect("tree key");
+        let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [1; 32]).unwrap();
+        let binding = LogicalBinding::for_index(&manifest);
+        let tk1 = TreeKey::encode(&[DataType::I64], &[Value::I64(1)]).unwrap();
+        let tk2 = TreeKey::encode(&[DataType::I64], &[Value::I64(2)]).unwrap();
+        let invalid = TreeKey::encode(&[], &[]).unwrap();
+
+        // Single-tree and interleaved multi-tree batches encode identically to single-key encoding.
+        let keys = vec![
+            LogicalKey::Header {
+                index: id(1),
+                tree_key: tk1.clone(),
+                partition: pk(1),
+            },
+            LogicalKey::Synopsis {
+                index: id(1),
+                tree_key: tk1.clone(),
+                partition: pk(1),
+            },
+            LogicalKey::Header {
+                index: id(1),
+                tree_key: tk2.clone(),
+                partition: pk(2),
+            },
+            LogicalKey::Header {
+                index: id(1),
+                tree_key: tk1.clone(),
+                partition: pk(3),
+            },
+            LogicalKey::Synopsis {
+                index: id(1),
+                tree_key: tk2.clone(),
+                partition: pk(2),
+            },
+        ];
+        let batch = encode_input_keys(&binding, &keys).expect("valid batch");
+        let individual: Vec<Bytes> = keys
+            .iter()
+            .map(|key| encode_input_key(&binding, key).expect("valid key"))
+            .collect();
+        assert_eq!(batch, individual);
+
+        // An invalid TreeKey is rejected regardless of position in the batch.
+        for pos in 0..=2 {
+            let mut bad_keys = vec![
+                LogicalKey::Header {
+                    index: id(1),
+                    tree_key: tk1.clone(),
+                    partition: pk(1),
+                },
+                LogicalKey::Header {
+                    index: id(1),
+                    tree_key: tk2.clone(),
+                    partition: pk(2),
+                },
+            ];
+            bad_keys.insert(
+                pos,
+                LogicalKey::Header {
+                    index: id(1),
+                    tree_key: invalid.clone(),
+                    partition: pk(3),
+                },
+            );
+            assert_eq!(
+                encode_input_keys(&binding, &bad_keys).unwrap_err().kind(),
+                ErrorKind::InvalidArgument
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_get_raw_records_reads_only_record_keys_and_validates_contract() {
+        use crate::api::{IndexConfig, Metric};
+        use crate::storage::test_support::{MockReadTxn, id};
+
+        let config = IndexConfig::new(2, Metric::L2).expect("config");
+        let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [2; 32]).unwrap();
+        let id_a = Bytes::from_static(b"a");
+        let id_b = Bytes::from_static(b"b");
+        let key_a = keys::record_key(id(1), &id_a).unwrap();
+        let val_a = b"raw-record-a".to_vec();
+        let mock = MockReadTxn::new(vec![(key_a, val_a.clone())]).with_failing_scans();
+        let mut txn = ReadLogicalTxn::for_index(mock, &manifest);
+
+        let ids = [id_a.clone(), id_b.clone(), id_a.clone()];
+        let fetched = txn
+            .batch_get_raw_records(ids.iter())
+            .await
+            .expect("raw record batch");
+        assert_eq!(
+            fetched,
+            vec![
+                Some(Bytes::from(val_a.clone())),
+                None,
+                Some(Bytes::from(val_a)),
+            ]
+        );
+        assert_eq!(txn.raw.batch_sizes, vec![3]);
+        assert_eq!(txn.raw.gets, 0);
+
+        // Rejects empty Record IDs and bootstrap bindings.
+        let empty = [Bytes::new()];
+        assert_eq!(
+            txn.batch_get_raw_records(empty.iter())
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidArgument
+        );
+        let mut bootstrap = ReadLogicalTxn::bootstrap(MockReadTxn::new(vec![]));
+        assert_eq!(
+            bootstrap
+                .batch_get_raw_records([id_a].iter())
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidArgument
+        );
     }
 }

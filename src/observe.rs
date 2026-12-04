@@ -21,9 +21,12 @@
 //! | `ktann.write.mutations` | counter | operation, outcome |
 //! | `ktann.write.mutation_bytes` | counter | operation, outcome |
 //! | `ktann.write.commit.duration` | histogram | operation, outcome |
+//! | `ktann.search.leaf_entries` | histogram | — |
 //! | `ktann.search.budget.usage` | histogram | dimension |
 //! | `ktann.search.budget.exhausted` | counter | dimension |
 //! | `ktann.search.stage.duration` | histogram | stage |
+//! | `ktann.routing.graph_loads` | counter | — |
+//! | `ktann.routing.restore_seconds` | histogram | — |
 //! | `ktann.cache.lookup` | counter | level, result |
 //! | `ktann.cache.install` | counter | level, result |
 //! | `ktann.cache.bytes` | gauge | — |

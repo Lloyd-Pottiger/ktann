@@ -55,29 +55,38 @@ async fn filtered_search_finds_sparse_matches_across_tree_levels() {
         .take(K)
         .map(|id| Bytes::copy_from_slice(&id.to_be_bytes()))
         .collect();
-    let request = SearchRequest::new(vec![250.5], K).unwrap().with_options(
-        SearchOptions::default()
-            .with_routing_mode(ktann::api::RoutingMode::Exact)
-            .unwrap()
-            .with_leaf_beam_size(8)
-            .unwrap()
-            .with_visited_partitions(1024)
-            .unwrap(),
-    );
-    let request = request.with_predicate(Predicate::Compare {
+    let predicate = Predicate::Compare {
         field: FieldId(0),
         op: CompareOp::GreaterOrEqual,
         value: Value::I64(i64::try_from(threshold).unwrap()),
-    });
-    let result = index.search(request).await.unwrap();
-    assert_eq!(
-        result
-            .hits
-            .iter()
-            .map(|hit| hit.id().clone())
-            .collect::<Vec<_>>(),
-        truth
-    );
-    assert!(!result.exhausted.visited_partitions);
+    };
+    // Both unset (auto) routing and explicit Exact must activate filtered Exact
+    // continuation on a local-graph index and recover every sparse match.
+    for explicit_exact in [false, true] {
+        let mut options = SearchOptions::default()
+            .with_leaf_beam_size(8)
+            .unwrap()
+            .with_visited_partitions(1024)
+            .unwrap();
+        if explicit_exact {
+            options = options
+                .with_routing_mode(ktann::api::RoutingMode::Exact)
+                .unwrap();
+        }
+        let request = SearchRequest::new(vec![250.5], K)
+            .unwrap()
+            .with_options(options)
+            .with_predicate(predicate.clone());
+        let result = index.search(request).await.unwrap();
+        assert_eq!(
+            result
+                .hits
+                .iter()
+                .map(|hit| hit.id().clone())
+                .collect::<Vec<_>>(),
+            truth
+        );
+        assert!(!result.exhausted.visited_partitions);
+    }
     runtime.shutdown().await.unwrap();
 }

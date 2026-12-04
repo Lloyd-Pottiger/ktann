@@ -1139,7 +1139,6 @@ async fn case_graph_storage<H: BackendHarness>(harness: &H, ctx: &str) {
             .with_internal_partition_entries(128, 16384)
             .unwrap(),
         [0; 32],
-        vec![],
     )
     .unwrap();
     let key = LogicalKey::GraphDescriptor {
@@ -1148,12 +1147,12 @@ async fn case_graph_storage<H: BackendHarness>(harness: &H, ctx: &str) {
         partition,
     };
     let codec = ValueCodec::for_index(&manifest);
-    // Canonical descriptor fixture: a sufficiently large node bound permits the body.
-    let mut bytes = vec![0x12, if cfg!(target_endian = "little") { 1 } else { 2 }];
+    // Canonical GraphDescriptor fixture: tag (0x12) + nodes + epoch + bytes + 16-byte XXH3-128 binding & checksum.
+    let mut bytes = vec![0x12];
     bytes.extend_from_slice(&9000_u32.to_be_bytes());
     bytes.extend_from_slice(&1_u64.to_be_bytes());
     bytes.extend_from_slice(&((GRAPH_CHUNK_BYTES + 1) as u64).to_be_bytes());
-    bytes.extend_from_slice(&[0; 64]);
+    bytes.extend_from_slice(&[0; 32]);
     let descriptor = codec.decode(&key, bytes.into()).unwrap();
     let mut write = WriteLogicalTxn::for_index(
         backend.begin_write().await.unwrap(),

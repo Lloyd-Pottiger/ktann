@@ -166,8 +166,10 @@ tags, duplicate fields, noncanonical values, nonzero padding, and trailing bytes
 Index storage and bulk artifacts use one persistent format version,
 `storage::FORMAT_VERSION = 1`, encoded as a big-endian u16 at each format boundary.
 The Index Manifest stores this version,
-lifecycle state, immutable configuration, Logical Index ID, RaBitQ rotation
-seed, and exact Bloom parameters. The configuration encodes four big-endian
+lifecycle state, immutable configuration, Logical Index ID, and RaBitQ rotation
+seed; concrete multi-probe Bloom bit/hash counts and non-Tree-Key synopsis field
+mappings are derived deterministically from the configuration on construction
+and decode rather than persisted redundantly on wire. The configuration encodes four big-endian
 u32 capacities in leaf minimum, leaf maximum, internal minimum, internal maximum
 order, followed by the local-graph option and rotation seed. The option is 0 for
 no graph or 1 followed by `M:u32`, `ef_construction:u32` and a 32-byte graph seed.
@@ -181,43 +183,63 @@ Each stored value consists of a one-byte type tag followed by its payload.
 Wrong key/value pairings and malformed or noncanonical encodings return
 `Corruption`, including in allocator and Index Name values.
 
-A Tree Manifest is the directory entry, root reference, and
-Partition Key allocator high-water mark for one Tree Key. Reservation allocates
-fixed ranges (default 1,024) through an update-protected manifest; unused keys
-remain gaps.
+A Tree Manifest (`0x03` tag + 8-byte big-endian `partition_key_high_water`,
+9 bytes total) is the directory entry and Partition Key allocator high-water
+mark for one Tree Key; every tree's root is fixed at `PartitionKey(1)`.
+Reservation allocates fixed ranges (default 1,024) through an update-protected
+manifest; unused keys remain gaps.
 
 Partition Header stores level (1 for a leaf), exact entry count, cache epoch,
 and the small Partition State discriminator needed for traversal; level alone
-determines whether the partition contains Leaf or Child Entries. A level-1
-`ReceivingSplit` leaf additionally stores two split-drain sidecar keys under the
-same partition prefix: Drain Header (subkey `0x08`, value tag `0x14`: big-endian
-`u32` entry count and `u64` cache epoch) and Drain Synopsis (subkey `0x09`,
-reusing the `PartitionSynopsis` value tag `0x0b`). These sidecars exist if and
-only if `level == 1` and `state == ReceivingSplit`: split exposure creates them
-empty, split draining updates them without conflicting against foreground writes
-to the primary Header and Synopsis, and split completion folds them into the
-primary Header and Synopsis and deletes both keys atomically. Presence on any
-other state or internal level, or absence on a level-1 `ReceivingSplit` leaf, is
-`Corruption`. Transition
+determines whether the partition contains Leaf or Child Entries. `Synopsis`
+(subkey `0x04`, value tag `0x0b`) and `DrainSynopsis` (subkey `0x09`, value tag
+`0x0b`) track only non-Tree-Key fields in ascending schema order and are
+persisted if and only if the schema declares at least one non-Tree-Key field;
+indexes with zero non-Tree-Key fields persist neither key, and any stray
+`Synopsis` or `DrainSynopsis` key fails closed as `Corruption`. A level-1
+`ReceivingSplit` leaf stores `DrainHeader` (subkey `0x08`, value tag `0x14`:
+big-endian `u32` entry count and `u64` cache epoch) alongside the primary
+`Header`, and stores `DrainSynopsis` alongside the primary `Synopsis` when the
+schema has non-Tree-Key fields. These sidecars exist if and only if `level == 1`
+and `state == ReceivingSplit` (with `DrainSynopsis` additionally conditioned on
+having non-Tree-Key fields): split exposure creates them empty, split draining
+updates them without conflicting against foreground writes to the primary
+`Header` and `Synopsis`, and split completion folds them into the primary
+`Header` and `Synopsis` and deletes the sidecar keys atomically. Presence on
+any other state or internal level, absence on a level-1 `ReceivingSplit` leaf
+when required, or presence of any synopsis key on a schema with no non-Tree-Key
+fields is `Corruption`. Transition
 payloads store the source/target references required to resume a transition and
 `started_at_unix_millis`, an unsigned 64-bit Unix-epoch millisecond timestamp
 used for recovery age checks and diagnostic metrics. Zero denotes an unavailable timestamp. Structural drain
 and paged deletion restart from the
 current prefix beginning.
-Leaf Entries contain Record ID, typed filter fields, and absolute RaBitQ7 bytes.
-Partition Centroids are immutable after creation and encode f32 coordinates
-followed by one finite f64 dispersion in `[0, 1]` (negative zero is rejected).
+Vector Records, Partition Centroids, Child Entries, and Input Snapshot source
+frames encode `f32` vector coordinates in little-endian without a redundant
+`u32` dimension prefix (dimension comes from `IndexManifest`).
+Leaf Entries contain Record ID, typed filter fields, and fixed-length absolute
+contiguous `i8` RaBitQ bytes (`12 + dimension` bytes, with no redundant `u32`
+byte-length prefix).
+Partition Centroids are immutable after creation and encode little-endian `f32`
+coordinates followed by one finite big-endian `f64` dispersion in `[0, 1]`
+(negative zero is rejected).
 Child Entries contain child Partition Key and duplicate the complete child
 centroid model.
 
 Graph Descriptor and Graph Chunk values use tags `0x12` and `0x13`; their
 partition subkeys are `0x06` and `0x07`. Chunk keys end in a big-endian u32
-ordinal. Every complete graph value is at most 100,000 bytes. The descriptor binds
-one immutable topology to its source Header and canonical Child Entries;
-structural and digest validation precede native allocation. The
+ordinal. Every complete graph value is at most 100,000 bytes. The
+descriptor encodes the node count in
+`64..=16_386` (`GRAPH_MIN_NODES..=MAX_GRAPH_NODES`), source Header epoch,
+payload byte length, and 16-byte domain-separated XXH3-128 source binding and
+payload checksum digests; structural and digest validation precede graph
+allocation. Internal partitions with fewer than `GRAPH_MIN_NODES` (64) Child
+Entries must have neither a Graph Descriptor nor Graph Chunks; stray graph keys
+are `Corruption`. The
 [graph codec](../../src/storage/values/graph.rs) defines the envelopes, and the
-[native stream validator](../../ktann-usearch/src/persistence.rs) defines the
-supported topology layout. Source binding and loading constraints belong to
+[pure-Rust CSR stream codec](../../src/search/local_hnsw/codec.rs) defines the
+canonical little-endian active-edges-only topology layout. Source binding and
+loading constraints belong to
 [the local graph design](partition-local-hnsw.md#persistence-and-snapshot-binding).
 Generic typed transactions support both families; `LogicalRange::graph_chunks`
 scans the complete chunk range with ordinary snapshot pagination. Producing
@@ -237,17 +259,18 @@ All persistent algorithms that affect bytes are format protocol:
   `(x, y) -> ((x + y) * c, (x - y) * c)` with
   `c = f32::from_bits(0x3f3504f3)`; an odd final index is unchanged for that
   round. Each arithmetic step rounds as IEEE-754 f32 without fused contraction;
-- Bloom uses XXH3-128 with the v1 domain seed `0x4b54414e4e01b100`
+- Bloom uses XXH3-128 with the domain seed `0x4b54414e4e01b100`
   over the canonical non-NULL typed-value bytes. The low 64 digest bits are
-  `h1` and the high 64 bits are `h2`; they drive wrapping double hashing
-  `h1 + i*h2`, followed by unsigned modulo the persisted bit count and
-  LSB-first bit numbering. V1 uses one probe and, for expected distinct count
-  `n` and target false-positive rate `p`, derives `m = ceil(n / p)` bits. At
-  most `n` bits can be occupied at the configured cardinality, so the uniform
-  hash false-positive bound is directly `n / m <= p`, without relying on
-  independent double-hash probes. Creation rejects `m > 2^32 - 1` or the
-  existing 64-KiB complete-Synopsis limit;
-- RaBitQ7 uses the exact layout defined by the search design.
+  `h1` and the high 64 bits are `h2`; they drive enhanced double hashing
+  `probe(i) = (h1 + i*h2 + i*(i+1)/2) mod m` (wrapping `u64` arithmetic for
+  `0 <= i < k`) with LSB-first bit numbering inside each byte. For expected
+  distinct count `n` and target false-positive rate `p`, the format derives
+  `m = ceil(-n * ln(p) / (ln 2)^2)` bits (clamped to `1..=u32::MAX`) and
+  `k = round((m / n) * ln 2)` probes (clamped to `1..=255`). Both `IndexConfig`
+  validation and `IndexManifest` construction share one unified 64-KiB
+  worst-case encoded `PartitionSynopsis` byte-length check and reject
+  `MinMaxBloom` on Tree Key fields;
+- RaBitQ uses the exact contiguous `i8` layout defined by the search design.
 
 Codec golden vectors fix these constants and steps. Processes and restarts
 must produce equivalent summaries and codes; implementation-defined randomness
@@ -401,5 +424,5 @@ rollback, commit outcome, range-clear capability, and durability mappings.
 
 Codec tests use golden bytes, ordering properties, malformed/noncanonical input,
 and cross-process deterministic vectors for rotation, Bloom, Tree Key, values,
-and RaBitQ7. Model tests assert that typed atomic operations preserve exact
+and RaBitQ. Model tests assert that typed atomic operations preserve exact
 membership under conflicts and injected unknown outcomes.

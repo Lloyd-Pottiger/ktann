@@ -160,8 +160,11 @@ pub enum Predicate {
 
 `FieldSchema` has private fields and constructor/builders:
 `new(name, data_type)`, `nullable()`, and `with_synopsis(config)`. Its default is
-non-null `MinMax`. Every field, including every Tree Key field, maintains its
-configured leaf synopsis. Configuration, option, status, and report structs
+non-null `MinMax`. Non-Tree-Key fields maintain their configured leaf synopsis;
+`IndexConfig::validate` rejects `MinMaxBloom` on Tree Key fields, and schemas
+with no non-Tree-Key fields omit persisted leaf synopses altogether.
+`IndexConfig` validation and `IndexManifest` construction enforce the same
+64 KiB worst-case encoded `PartitionSynopsis` byte limit. Configuration, option, status, and report structs
 across the public API — including Bulk Build types (`BulkBuildOptions`,
 `BulkWorkerOptions`, `BulkBuildStatus`, `BulkCleanupPage`, `BulkBuildReport`) —
 use private fields, `#[non_exhaustive]`, `Default` where meaningful, validated
@@ -204,7 +207,7 @@ construction/refinement. Leaves default to 16/128 to bound member scans; interna
 partitions default to 64/16384 to support wide routing nodes. Enabling local
 graphs does not change these capacity pairs.
 
-RaBitQ7, online split arity, Lloyd rounds, rotation algorithm, logical codecs, and
+RaBitQ, online split arity, Lloyd rounds, rotation algorithm, logical codecs, and
 hard safety caps are defined by the Persistent Format.
 
 `IndexConfig::new` enables partition-local graphs with M=16, construction
@@ -249,10 +252,10 @@ The runtime defaults and caps are:
 | Exact rerank candidates | `min(max(64,k+ceil(k/4)),65,536)` | Runtime ceiling 65,536; effective value at least `k` |
 | Leaf beam size | 384 | 16,384 |
 | Write beam size | 4 | 16,384 |
-| Tree Key scan ranges | 1,024 | wider conservative fallback |
 
 Retry backoff starts at 1 ms, doubles to 100 ms, and applies full jitter in the
-current interval.
+current interval. Tree Key range planning uses an internal fixed bound of 1,024
+ranges before conservative widening; it is not a public Runtime knob.
 
 ## 5. Search contract
 
@@ -264,14 +267,20 @@ the leaf-level base beam width per request; the beam is a traversal-quality
 knob, not an accounted budget dimension, and the visited-partition budget still
 bounds the work it schedules.
 
-`SearchOptions::with_routing_mode` selects `RoutingMode::Exact` or
-`RoutingMode::PartitionLocalHnsw { ef_search }` (default: 64). The latter requires a graph-enabled
-index and positive `ef_search`; invalid selections return `InvalidArgument`
-before foreground admission, including for empty indexes. The enum carries no
-HNSW-only field in Exact mode. Leaf-only graph indexes accept either mode and
-perform no graph work. The local graph uses `min(n, max(ef_search, B))`, where
-`n` is the parent size and `B` is the next-level beam. No routing mode changes
-the rerank budget.
+`SearchOptions::routing_mode` is `Option<RoutingMode>` and defaults to `None`
+(automatic policy): graphless indexes resolve to `RoutingMode::Exact`;
+graph-enabled indexes resolve to `RoutingMode::PartitionLocalHnsw { ef_search: 64 }`
+when traversal has no residual leaf predicate (including pure Tree Key filters
+that specialize to `MatchAll`), and to `RoutingMode::Exact` when a residual leaf
+predicate remains so filtered empty-leaf continuation activates automatically.
+`SearchOptions::with_routing_mode` overrides this policy with an explicit
+`RoutingMode::Exact` or `RoutingMode::PartitionLocalHnsw { ef_search }`. Explicit
+HNSW requires a graph-enabled index and positive `ef_search`; invalid selections
+return `InvalidArgument` before foreground admission, including for empty indexes.
+The enum carries no HNSW-only field in Exact mode. Leaf-only graph indexes accept
+either mode and perform no graph work. The local graph uses `min(n, max(ef_search, B))`,
+where `n` is the parent size and `B` is the next-level beam. No routing mode
+changes the rerank budget.
 
 Leaf Entry scans have no separate budget; all entries in an admitted leaf are
 considered. Their usage is reported with a 64-bit counter and no exhaustion flag.

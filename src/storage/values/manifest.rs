@@ -1,5 +1,7 @@
 //! Persistent namespace and Index Manifest values.
 
+use std::num::NonZeroU8;
+
 use crate::api::{
     DataType, Error, ErrorKind, FieldId, FieldSchema, IndexConfig, LogicalIndexId, MAX_FIELDS,
     Metric, Result, SynopsisConfig,
@@ -7,7 +9,6 @@ use crate::api::{
 
 use crate::storage::FORMAT_VERSION;
 
-use super::data::maximum_typed_value_len;
 use super::wire::{Decoder, Encoder};
 use super::{MAX_SYNOPSIS_BYTES, ROTATION_SEED_BYTES, corrupt};
 
@@ -23,7 +24,7 @@ pub enum IndexLifecycle {
     Dropping,
 }
 
-/// Exact format parameters for one persisted Bloom synopsis.
+/// Exact format parameters derived for one persisted multi-probe Bloom synopsis.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BloomParameters {
     bit_count: u32,
@@ -43,7 +44,7 @@ impl BloomParameters {
         Ok(parameters)
     }
 
-    /// Derives the canonical v1 Bloom shape for a synopsis configuration.
+    /// Derives the canonical multi-probe Bloom shape for a synopsis configuration.
     pub fn derive(config: &SynopsisConfig) -> Result<Option<Self>> {
         config
             .bloom_shape()?
@@ -57,7 +58,7 @@ impl BloomParameters {
         self.bit_count
     }
 
-    /// Returns the exact number of hash probes.
+    /// Returns the exact number of enhanced double-hash probes.
     #[must_use]
     pub const fn hash_count(self) -> u8 {
         self.hash_count
@@ -71,6 +72,10 @@ impl BloomParameters {
 }
 
 /// The authoritative persistent metadata for one Logical Index.
+///
+/// Derived Bloom parameters and non-Tree-Key synopsis mappings are computed
+/// deterministically from `config` on construction and decode rather than
+/// persisted redundantly on wire.
 #[derive(Clone, Debug, PartialEq)]
 pub struct IndexManifest {
     lifecycle: IndexLifecycle,
@@ -78,26 +83,45 @@ pub struct IndexManifest {
     config: IndexConfig,
     rotation_seed: [u8; ROTATION_SEED_BYTES],
     bloom_parameters: Box<[Option<BloomParameters>]>,
+    synopsis_fields: Box<[usize]>,
+    maximum_synopsis_encoded_len: u32,
 }
 
 impl IndexManifest {
-    /// Creates an Index Manifest in the supported persistent format.
+    /// Creates an Index Manifest in the supported persistent format, deriving
+    /// exact Bloom parameters and non-Tree-Key synopsis mappings from `config`.
     pub fn new(
         lifecycle: IndexLifecycle,
         logical_index_id: LogicalIndexId,
         config: IndexConfig,
         rotation_seed: [u8; ROTATION_SEED_BYTES],
-        bloom_parameters: Vec<Option<BloomParameters>>,
     ) -> Result<Self> {
-        let manifest = Self {
+        config.validate()?;
+        let bloom_parameters = config
+            .fields()
+            .iter()
+            .map(|field| BloomParameters::derive(field.synopsis()))
+            .collect::<Result<Vec<_>>>()?
+            .into_boxed_slice();
+        let synopsis_fields = (0..config.fields().len())
+            .filter(|&index| !config.is_tree_key_field(index))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let maximum_synopsis_encoded_len = config.maximum_synopsis_encoded_len()?;
+        if maximum_synopsis_encoded_len > MAX_SYNOPSIS_BYTES {
+            return Err(Error::invalid_argument());
+        }
+        let maximum_synopsis_encoded_len =
+            u32::try_from(maximum_synopsis_encoded_len).map_err(|_| Error::invalid_argument())?;
+        Ok(Self {
             lifecycle,
             logical_index_id,
             config,
             rotation_seed,
-            bloom_parameters: bloom_parameters.into_boxed_slice(),
-        };
-        manifest.validate()?;
-        Ok(manifest)
+            bloom_parameters,
+            synopsis_fields,
+            maximum_synopsis_encoded_len,
+        })
     }
 
     /// Returns the persistent format version.
@@ -141,22 +165,44 @@ impl IndexManifest {
         &self.rotation_seed
     }
 
-    /// Returns exact Bloom parameters aligned with the field schema.
+    /// Returns exact Bloom parameters aligned with the full field schema
+    /// (`None` for `MinMax` and Tree Key fields).
     #[must_use]
     pub fn bloom_parameters(&self) -> &[Option<BloomParameters>] {
         &self.bloom_parameters
     }
 
-    /// Returns the exact maximum encoded Synopsis length for this Manifest.
-    pub(crate) fn maximum_synopsis_encoded_len(&self) -> usize {
-        let mut size = 1_usize + 2;
-        for (field, parameters) in self.config.fields().iter().zip(&self.bloom_parameters) {
-            size += 1 + 2 * maximum_typed_value_len(field.data_type());
-            if let Some(parameters) = parameters {
-                size += 4 + parameters.byte_count();
+    /// Returns whether leaves in this Logical Index persist `Synopsis` and
+    /// `DrainSynopsis` KV rows (true iff at least one non-Tree-Key field exists).
+    #[must_use]
+    pub fn has_synopsis(&self) -> bool {
+        !self.synopsis_fields.is_empty()
+    }
+
+    /// Returns the ascending schema positions tracked inside `PartitionSynopsis`
+    /// (non-Tree-Key fields only).
+    pub(crate) fn synopsis_field_indices(&self) -> &[usize] {
+        &self.synopsis_fields
+    }
+
+    /// Returns the 1-based position inside `PartitionSynopsis::fields()` for
+    /// each schema field (`None` for Tree Key fields).
+    pub(crate) fn synopsis_ordinals(&self) -> [Option<NonZeroU8>; MAX_FIELDS] {
+        // MAX_FIELDS == 16, so `ordinal + 1` is strictly within `1..=16`.
+        const { assert!(MAX_FIELDS < u8::MAX as usize) };
+        let mut ordinals = [None; MAX_FIELDS];
+        for (ordinal, &field_index) in self.synopsis_fields.iter().enumerate() {
+            if let Some(slot) = ordinals.get_mut(field_index) {
+                *slot = NonZeroU8::new(ordinal as u8 + 1);
             }
         }
-        size
+        ordinals
+    }
+
+    /// Returns the exact maximum encoded Synopsis length for this Manifest
+    /// (`0` when [`Self::has_synopsis`] is false).
+    pub(crate) const fn maximum_synopsis_encoded_len(&self) -> usize {
+        self.maximum_synopsis_encoded_len as usize
     }
 
     /// Returns Tree Key field types in their declared order.
@@ -175,22 +221,6 @@ impl IndexManifest {
             && self.config == other.config
             && self.rotation_seed == other.rotation_seed
             && self.bloom_parameters == other.bloom_parameters
-    }
-
-    fn validate(&self) -> Result<()> {
-        self.config.validate()?;
-        if self.bloom_parameters.len() != self.config.fields().len() {
-            return Err(Error::invalid_argument());
-        }
-        for (field, parameters) in self.config.fields().iter().zip(&self.bloom_parameters) {
-            if BloomParameters::derive(field.synopsis())?.as_ref() != parameters.as_ref() {
-                return Err(Error::invalid_argument());
-            }
-        }
-        if self.maximum_synopsis_encoded_len() > MAX_SYNOPSIS_BYTES {
-            return Err(Error::invalid_argument());
-        }
-        Ok(())
     }
 }
 
@@ -250,7 +280,8 @@ pub(super) fn decode_index_name_entry(decoder: &mut Decoder) -> Result<IndexName
     Ok(IndexNameEntry::new(decoder.logical_index_id()?))
 }
 
-/// Serializes the index configuration and its derived Bloom parameters in canonical field order.
+/// Serializes the index configuration in canonical field order without
+/// redundant derived Bloom parameters.
 pub(super) fn encode_index_manifest(encoder: &mut Encoder, manifest: &IndexManifest) -> Result<()> {
     encoder.u16(FORMAT_VERSION);
     encoder.u8(match manifest.lifecycle {
@@ -263,7 +294,7 @@ pub(super) fn encode_index_manifest(encoder: &mut Encoder, manifest: &IndexManif
     encoder.u32(u32::try_from(config.dimension()).map_err(|_| Error::invalid_argument())?);
     encoder.u8(encode_metric(config.metric()));
     encoder.u16(u16::try_from(config.fields().len()).map_err(|_| Error::invalid_argument())?);
-    for (field, bloom) in config.fields().iter().zip(manifest.bloom_parameters()) {
+    for field in config.fields() {
         encoder.sized_u8_bytes(field.name().as_bytes())?;
         encoder.u8(encode_data_type(field.data_type()));
         encoder.bool(field.is_nullable());
@@ -273,12 +304,9 @@ pub(super) fn encode_index_manifest(encoder: &mut Encoder, manifest: &IndexManif
                 expected_distinct,
                 false_positive_rate,
             } => {
-                let parameters = bloom.ok_or_else(Error::invalid_argument)?;
                 encoder.u8(1);
                 encoder.u32(expected_distinct.get());
                 encoder.f64(*false_positive_rate)?;
-                encoder.u32(parameters.bit_count);
-                encoder.u8(parameters.hash_count);
             }
         }
     }
@@ -304,7 +332,8 @@ pub(super) fn encode_index_manifest(encoder: &mut Encoder, manifest: &IndexManif
     Ok(())
 }
 
-/// Reconstructs and validates the persisted configuration, identity, and derived Bloom parameters.
+/// Reconstructs and validates the persisted configuration, identity, and
+/// deterministically derived Bloom parameters.
 pub(super) fn decode_index_manifest(decoder: &mut Decoder) -> Result<IndexManifest> {
     let format_version = decoder.u16()?;
     if format_version != FORMAT_VERSION {
@@ -324,29 +353,22 @@ pub(super) fn decode_index_manifest(decoder: &mut Decoder) -> Result<IndexManife
         return Err(corrupt());
     }
     let mut fields = Vec::with_capacity(field_count);
-    let mut bloom_parameters = Vec::with_capacity(field_count);
     for _ in 0..field_count {
         let name_bytes = decoder.sized_u8_bytes()?;
         let name = std::str::from_utf8(&name_bytes).map_err(|_| corrupt())?;
         let data_type = decode_data_type(decoder.u8()?)?;
         let nullable = decoder.bool()?;
         let synopsis_tag = decoder.u8()?;
-        let (synopsis, bloom) = match synopsis_tag {
-            0 => (SynopsisConfig::MinMax, None),
+        let synopsis = match synopsis_tag {
+            0 => SynopsisConfig::MinMax,
             1 => {
                 let expected_distinct =
                     std::num::NonZeroU32::new(decoder.u32()?).ok_or_else(corrupt)?;
                 let false_positive_rate = decoder.canonical_f64()?;
-                let bit_count = decoder.u32()?;
-                let hash_count = decoder.u8()?;
-                let bloom = BloomParameters::new(bit_count, hash_count).map_err(|_| corrupt())?;
-                (
-                    SynopsisConfig::MinMaxBloom {
-                        expected_distinct,
-                        false_positive_rate,
-                    },
-                    Some(bloom),
-                )
+                SynopsisConfig::MinMaxBloom {
+                    expected_distinct,
+                    false_positive_rate,
+                }
             }
             _ => return Err(corrupt()),
         };
@@ -356,7 +378,6 @@ pub(super) fn decode_index_manifest(decoder: &mut Decoder) -> Result<IndexManife
         }
         field = field.with_synopsis(synopsis).map_err(|_| corrupt())?;
         fields.push(field);
-        bloom_parameters.push(bloom);
     }
     let tree_key_count = usize::from(decoder.u16()?);
     if tree_key_count > field_count {
@@ -383,9 +404,11 @@ pub(super) fn decode_index_manifest(decoder: &mut Decoder) -> Result<IndexManife
         _ => return Err(corrupt()),
     };
     let rotation_seed = decoder.array::<ROTATION_SEED_BYTES>()?;
+    // Attach tree_key_fields before fields so schema synopsis validation skips
+    // Tree Key fields even if a caller constructed them in either order.
     let config = IndexConfig::new(dimension, metric)
-        .and_then(|config| config.with_fields(fields))
         .and_then(|config| config.with_tree_key_fields(tree_key_fields))
+        .and_then(|config| config.with_fields(fields))
         .and_then(|config| config.with_leaf_partition_entries(minimum, maximum))
         .and_then(|config| {
             config.with_internal_partition_entries(internal_minimum, internal_maximum)
@@ -395,14 +418,7 @@ pub(super) fn decode_index_manifest(decoder: &mut Decoder) -> Result<IndexManife
         Some(graph) => config.with_local_graph(graph),
         None => config.without_local_graph(),
     };
-    IndexManifest::new(
-        lifecycle,
-        logical_index_id,
-        config,
-        rotation_seed,
-        bloom_parameters,
-    )
-    .map_err(|_| corrupt())
+    IndexManifest::new(lifecycle, logical_index_id, config, rotation_seed).map_err(|_| corrupt())
 }
 
 const fn encode_metric(metric: Metric) -> u8 {

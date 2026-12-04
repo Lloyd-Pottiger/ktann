@@ -200,6 +200,9 @@ impl LeafAccumulator {
         target: &RecordLocation,
         projection: &[Value],
     ) -> Result<()> {
+        if !manifest.has_synopsis() {
+            return Ok(());
+        }
         let key = (target.tree_key().clone(), target.leaf());
         let expansion = match self.synopses.entry(key) {
             Entry::Occupied(entry) => entry.into_mut(),
@@ -688,9 +691,11 @@ pub(crate) async fn prefetch_membership_for_update<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     items: &[MembershipPrefetch<'_>],
 ) -> Vec<Option<RecordLocation>> {
-    let Some(index) = txn.bound_manifest().map(IndexManifest::logical_index_id) else {
+    let Some(manifest) = txn.bound_manifest() else {
         return Vec::new();
     };
+    let index = manifest.logical_index_id();
+    let has_synopsis = manifest.has_synopsis();
     let mut keys = Vec::new();
     // Leaf-level keys repeat per item routed to the same leaf; warm each
     // distinct leaf's Synopsis or source Header once.
@@ -709,7 +714,7 @@ pub(crate) async fn prefetch_membership_for_update<T: WriteTxn>(
                     keys.push(payload_key(index, id));
                 }
                 keys.push(entry_key(index, target, id));
-                if warmed_synopses.insert((target.tree_key(), target.leaf())) {
+                if has_synopsis && warmed_synopses.insert((target.tree_key(), target.leaf())) {
                     keys.push(synopsis_key(index, target));
                 }
             }
@@ -719,7 +724,7 @@ pub(crate) async fn prefetch_membership_for_update<T: WriteTxn>(
                 target,
             } => {
                 keys.push(entry_key(index, target, id));
-                if warmed_synopses.insert((target.tree_key(), target.leaf())) {
+                if has_synopsis && warmed_synopses.insert((target.tree_key(), target.leaf())) {
                     keys.push(synopsis_key(index, target));
                 }
                 if expected != target {

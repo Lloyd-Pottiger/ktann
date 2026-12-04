@@ -207,6 +207,7 @@ struct LeafRelocationCharge {
     entry: usize,
     split_target: usize,
     ready_target: usize,
+    target_mutations: usize,
 }
 
 impl LeafRelocationCharge {
@@ -231,7 +232,11 @@ impl LeafRelocationCharge {
             .checked_add(mutation(leaf_key, 0)?)
             .and_then(|bytes| bytes.checked_add(location))
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-        let synopsis = mutation(metadata_key, values.partition_synopsis)?;
+        let (synopsis, target_mutations) = if manifest.has_synopsis() {
+            (mutation(metadata_key, values.partition_synopsis)?, 2)
+        } else {
+            (0, 1)
+        };
         let split_target = mutation(metadata_key, values.drain_header)?
             .checked_add(synopsis)
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
@@ -243,6 +248,7 @@ impl LeafRelocationCharge {
             entry,
             split_target,
             ready_target,
+            target_mutations,
         })
     }
 
@@ -253,7 +259,11 @@ impl LeafRelocationCharge {
         };
         let mutations = entries
             .checked_mul(3)
-            .and_then(|count| targets.checked_mul(2)?.checked_add(count))
+            .and_then(|count| {
+                targets
+                    .checked_mul(self.target_mutations)?
+                    .checked_add(count)
+            })
             .and_then(|count| count.checked_add(1))?;
         let bytes = entries
             .checked_mul(self.entry)
@@ -322,7 +332,7 @@ fn stage_leaf_move(
 ///
 /// Each record appears at most once in a batch; candidates are read before moves.
 ///
-/// Each move copies the Leaf Entry — including its absolute RaBitQ7 payload —
+/// Each move copies the Leaf Entry — including its absolute RaBitQ payload —
 /// unchanged to the target, verifies target-entry absence, deletes the source
 /// entry, and repoints the Record Location. All absence checks share one
 /// update-protected batch read and all writes land in one batched
@@ -361,11 +371,14 @@ pub async fn relocate_leaf_entries<T: WriteTxn>(
             .await;
     }
 
-    // Read each source and target Header, target Synopsis, and target Leaf
-    // Entry absence check in one batched update-protected read, then apply all
-    // changes in one batch.
+    let has_synopsis = manifest.has_synopsis();
+    // Read each source and target Header, target Synopsis (when non-Tree-Key
+    // fields exist), and target Leaf Entry absence check in one batched
+    // update-protected read, then apply all changes in one batch.
     let partitions: Vec<_> = sources.union(&targets).copied().collect();
-    let mut read_keys = Vec::with_capacity(partitions.len() + targets.len() + moves.len());
+    let mut read_keys = Vec::with_capacity(
+        partitions.len() + if has_synopsis { targets.len() } else { 0 } + moves.len(),
+    );
     for &partition in &partitions {
         read_keys.push(LogicalKey::Header {
             index,
@@ -373,12 +386,14 @@ pub async fn relocate_leaf_entries<T: WriteTxn>(
             partition,
         });
     }
-    for &target in &targets {
-        read_keys.push(LogicalKey::Synopsis {
-            index,
-            tree_key: tree_key.clone(),
-            partition: target,
-        });
+    if has_synopsis {
+        for &target in &targets {
+            read_keys.push(LogicalKey::Synopsis {
+                index,
+                tree_key: tree_key.clone(),
+                partition: target,
+            });
+        }
     }
     for (drain, target) in &moves {
         read_keys.push(LogicalKey::LeafEntry {
@@ -404,14 +419,16 @@ pub async fn relocate_leaf_entries<T: WriteTxn>(
         headers.insert(partition, header);
     }
     let mut synopses = BTreeMap::new();
-    for &target in &targets {
-        let Some(value) = values.next() else {
-            return Err(Error::new(ErrorKind::Backend));
-        };
-        synopses.insert(
-            target,
-            (expect_synopsis(value)?.ok_or_else(corrupt)?, false),
-        );
+    if has_synopsis {
+        for &target in &targets {
+            let Some(value) = values.next() else {
+                return Err(Error::new(ErrorKind::Backend));
+            };
+            synopses.insert(
+                target,
+                (expect_synopsis(value)?.ok_or_else(corrupt)?, false),
+            );
+        }
     }
     expect_remaining_absent(&mut values, moves.len())?;
 
@@ -426,10 +443,12 @@ pub async fn relocate_leaf_entries<T: WriteTxn>(
             .get_mut(&target)
             .expect("target collected from moves");
         *target_header = added_entry(*target_header)?;
-        let (synopsis, changed) = synopses
-            .get_mut(&target)
-            .expect("target collected from moves");
-        *changed |= synopsis.expand(manifest, drain.entry.fields())?;
+        if has_synopsis {
+            let (synopsis, changed) = synopses
+                .get_mut(&target)
+                .expect("target collected from moves");
+            *changed |= synopsis.expand(manifest, drain.entry.fields())?;
+        }
         stage_leaf_move(&mut mutations, index, tree_key, drain, target)?;
     }
     for (partition, header) in headers {
@@ -459,7 +478,8 @@ pub async fn relocate_leaf_entries<T: WriteTxn>(
 }
 
 /// Moves verified leaf entries from `DrainingSplit` sources into `ReceivingSplit`
-/// targets using the target Drain Header and Drain Synopsis sidecar keys.
+/// targets using the target Drain Header (and Drain Synopsis when non-Tree-Key
+/// fields exist) sidecar keys.
 ///
 /// Target `Header` and `Synopsis` are deliberately neither read nor written so
 /// split draining does not conflict with concurrent foreground writes.
@@ -475,7 +495,10 @@ async fn relocate_split_leaf_entries<T: WriteTxn>(
         return Err(corrupt());
     }
     let index = manifest.logical_index_id();
-    let mut read_keys = Vec::with_capacity(sources.len() + targets.len() * 3 + moves.len());
+    let has_synopsis = manifest.has_synopsis();
+    let per_target_reads = if has_synopsis { 3 } else { 2 };
+    let mut read_keys =
+        Vec::with_capacity(sources.len() + targets.len() * per_target_reads + moves.len());
     for &source in sources {
         read_keys.push(LogicalKey::Header {
             index,
@@ -494,11 +517,13 @@ async fn relocate_split_leaf_entries<T: WriteTxn>(
             tree_key: tree_key.clone(),
             partition: target,
         });
-        read_keys.push(LogicalKey::DrainSynopsis {
-            index,
-            tree_key: tree_key.clone(),
-            partition: target,
-        });
+        if has_synopsis {
+            read_keys.push(LogicalKey::DrainSynopsis {
+                index,
+                tree_key: tree_key.clone(),
+                partition: target,
+            });
+        }
     }
     for (drain, target) in &moves {
         read_keys.push(LogicalKey::LeafEntry {
@@ -526,9 +551,7 @@ async fn relocate_split_leaf_entries<T: WriteTxn>(
     let mut drain_headers = BTreeMap::new();
     let mut drain_synopses = BTreeMap::new();
     for &target in targets {
-        let (Some(state_value), Some(drain_header_value), Some(drain_synopsis_value)) =
-            (values.next(), values.next(), values.next())
-        else {
+        let (Some(state_value), Some(drain_header_value)) = (values.next(), values.next()) else {
             return Err(Error::new(ErrorKind::Backend));
         };
         let PartitionTransition::ReceivingSplit { source, .. } =
@@ -537,10 +560,15 @@ async fn relocate_split_leaf_entries<T: WriteTxn>(
             return Err(corrupt());
         };
         let drain_header = expect_drain_header(drain_header_value)?.ok_or_else(corrupt)?;
-        let drain_synopsis = expect_synopsis(drain_synopsis_value)?.ok_or_else(corrupt)?;
         target_sources.insert(target, source);
         drain_headers.insert(target, drain_header);
-        drain_synopses.insert(target, (drain_synopsis, false));
+        if has_synopsis {
+            let Some(drain_synopsis_value) = values.next() else {
+                return Err(Error::new(ErrorKind::Backend));
+            };
+            let drain_synopsis = expect_synopsis(drain_synopsis_value)?.ok_or_else(corrupt)?;
+            drain_synopses.insert(target, (drain_synopsis, false));
+        }
     }
 
     expect_remaining_absent(&mut values, moves.len())?;
@@ -559,10 +587,12 @@ async fn relocate_split_leaf_entries<T: WriteTxn>(
             .get_mut(&target)
             .expect("target collected from moves");
         *drain_header = drain_header.added_entry()?;
-        let (drain_synopsis, changed) = drain_synopses
-            .get_mut(&target)
-            .expect("target collected from moves");
-        *changed |= drain_synopsis.expand(manifest, drain.entry.fields())?;
+        if has_synopsis {
+            let (drain_synopsis, changed) = drain_synopses
+                .get_mut(&target)
+                .expect("target collected from moves");
+            *changed |= drain_synopsis.expand(manifest, drain.entry.fields())?;
+        }
         stage_leaf_move(&mut mutations, index, tree_key, drain, target)?;
     }
 
@@ -796,7 +826,7 @@ mod tests {
     use crate::api::{DataType, FieldSchema, IndexConfig, LogicalIndexId, Metric, SynopsisConfig};
     use crate::storage::backend::AdmissionBudget;
     use crate::storage::keys::TreeKey;
-    use crate::storage::values::{BloomParameters, IndexLifecycle, IndexManifest};
+    use crate::storage::values::{IndexLifecycle, IndexManifest};
 
     use super::{LeafRelocationCharge, Movement, leaf_relocation_batch_limit};
 
@@ -814,17 +844,11 @@ mod tests {
                     .expect("bloom"),
             ])
             .expect("valid fields");
-        let bloom_parameters = config
-            .fields()
-            .iter()
-            .map(|field| BloomParameters::derive(field.synopsis()).expect("bloom parameters"))
-            .collect();
         IndexManifest::new(
             IndexLifecycle::Active,
             LogicalIndexId::new(1).expect("nonzero"),
             config,
             [0; 32],
-            bloom_parameters,
         )
         .expect("valid manifest")
     }

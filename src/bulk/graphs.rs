@@ -9,6 +9,8 @@ use bytes::Bytes;
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
 use crate::search::local_hnsw::{
     Centroids,
+    codec::encoded_bound,
+    graph::build_bound,
     persistence::{GraphSource, build_records},
 };
 use crate::search::numeric::VectorKernel;
@@ -16,6 +18,7 @@ use crate::storage::backend::HardLimits;
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
     ChildEntry, IndexManifest, PartitionHeader, PersistentValue, ValueCodec,
+    requires_persisted_graph,
 };
 
 use super::sharded::encode_kv;
@@ -133,9 +136,9 @@ fn internal_graph_bounds(
         })
         .ok_or_else(limit)?;
     let centroid_bytes = child_count.checked_mul(per_child).ok_or_else(limit)?;
-    let build_bound = ktann_usearch::build_bound(child_count, m).map_err(|_| limit())?;
+    let build_bound = build_bound(child_count, m).map_err(|_| limit())?;
     let min_need = centroid_bytes.checked_add(build_bound).ok_or_else(limit)?;
-    let encoded_bound = ktann_usearch::encoded_bound(child_count, m).map_err(|_| limit())?;
+    let encoded_bound = encoded_bound(child_count, m).map_err(|_| limit())?;
     let reserve_need = min_need
         .checked_add(encoded_bound)
         .and_then(|n| n.checked_add(1024))
@@ -144,7 +147,7 @@ fn internal_graph_bounds(
 }
 
 /// Builds and streams one internal partition's local HNSW graph directly into encoded
-/// `(key, value)` KV bytes when configured.
+/// `(key, value)` KV bytes when configured and `entry_count >= GRAPH_MIN_NODES`.
 ///
 /// Operates directly on the final sorted [`ChildEntry`] slice in memory without
 /// serializing and re-decoding intermediate partition KV bytes or allocating an
@@ -170,11 +173,14 @@ pub(crate) fn build_internal_graph(
     let Some(local_graph) = index.config().local_graph() else {
         return Ok(());
     };
-    if header.level() <= 1 || children.is_empty() {
+    if header.level() <= 1 {
         return Ok(());
     }
     if children.len() != header.entry_count() as usize {
         return Err(Error::new(ErrorKind::Corruption));
+    }
+    if !requires_persisted_graph(header.level(), header.entry_count()) {
+        return Ok(());
     }
     let (min_need, reserve_need) =
         internal_graph_bounds(index, children.len(), local_graph.m() as usize)?;

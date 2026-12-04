@@ -5,25 +5,32 @@
 use std::collections::{BTreeMap, btree_map::Entry};
 
 use bytes::Bytes;
-use sha2::{Digest, Sha256};
+use xxhash_rust::xxh3::Xxh3;
 
 use super::Context;
-use crate::api::{ErrorKind, PartitionKey, Result, VerifyIssueKind};
+use crate::api::{Error, ErrorKind, PartitionKey, Result, VerifyIssueKind};
 use crate::runtime::{OperationContext, check_control, compute::controlled_compute};
-use crate::search::local_hnsw::{body::InternalGraphBody, persistence::GraphSource};
-use crate::search::numeric::VectorKernel;
+use crate::search::local_hnsw::{
+    Centroids,
+    persistence::{GraphSource, validate_encoded},
+};
+use crate::search::numeric::MetricKernel;
 use crate::storage::backend::Backend;
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
     ChildEntry, GraphChunk, GraphDescriptor, PartitionHeader, PersistentValue,
+    requires_persisted_graph,
 };
+
+/// Domain seed for per-tree centroid projection consistency fingerprints.
+const CENTROID_FINGERPRINT_SEED: u64 = 0x4b54_414e_4e01_6704;
 
 /// Centroid facts retained until the tree boundary, independent of key order.
 #[derive(Default)]
 struct Projection {
     header: bool,
-    actual: Option<[u8; 32]>,
-    expected: Option<([u8; 32], PartitionKey)>,
+    actual: Option<[u8; 16]>,
+    expected: Option<([u8; 16], PartitionKey)>,
 }
 
 #[derive(Default)]
@@ -154,9 +161,10 @@ impl GraphLedger {
         }
     }
 
-    /// Reuse the serving reader's complete native validation, including source
-    /// binding, digest, ordinal coverage, adjacency and reachability. Admission
-    /// uses only the audit's remaining memory, with retained input still charged.
+    /// Validate the persisted graph stream in pure Rust without allocating a
+    /// CSR graph instance, checking source binding, digest, ordinal coverage,
+    /// compact layout, adjacency, and reachability. Admission uses only the
+    /// audit's remaining memory, with retained input still charged.
     async fn close_body<B: Backend>(
         &mut self,
         cx: &mut Context<'_>,
@@ -172,8 +180,13 @@ impl GraphLedger {
         context.checkpoint()?;
         let tree = self.tree.as_ref().unwrap();
         match body.header {
-            Some(header) if header.level() > 1 && header.entry_count() == 0 => {
-                if body.descriptor.is_some() || !body.chunks.is_empty() || !body.children.is_empty()
+            Some(header)
+                if header.level() > 1
+                    && !requires_persisted_graph(header.level(), header.entry_count()) =>
+            {
+                if body.descriptor.is_some()
+                    || !body.chunks.is_empty()
+                    || body.children.len() != header.entry_count() as usize
                 {
                     cx.issue(
                         VerifyIssueKind::Membership,
@@ -183,18 +196,15 @@ impl GraphLedger {
                     );
                 }
             }
-            Some(header) if header.level() > 1 => {
+            Some(header) if requires_persisted_graph(header.level(), header.entry_count()) => {
                 if let Some(descriptor) = body.descriptor {
                     let dimension = cx.manifest.config().dimension();
-                    let kernel_bytes =
-                        VectorKernel::allocation_bound(dimension).unwrap_or(usize::MAX) as u64;
-                    let kernel_bytes = kernel_bytes.saturating_add(tree.as_bytes().len() as u64);
-                    cx.charge_memory(kernel_bytes);
+                    let tree_bytes = tree.as_bytes().len() as u64;
+                    cx.charge_memory(tree_bytes);
                     if !cx.truncated() {
                         let index = cx.index();
                         let tree_owned = tree.clone();
                         let metric = cx.manifest.config().metric();
-                        let seed = *cx.manifest.rotation_seed();
                         let parameters = cx.manifest.config().local_graph().unwrap().parameters();
                         let working_bytes = cx.limits.remaining_memory() as usize;
                         let result = controlled_compute(
@@ -204,9 +214,22 @@ impl GraphLedger {
                                 .clone()
                                 .expect("verification admission"),
                             move |options| {
-                                InternalGraphBody::restore(
-                                    body.children.into_boxed_slice(),
-                                    VectorKernel::new(dimension, metric, seed)?,
+                                let check = || check_control(options);
+                                let centroids = Centroids::from_canonical_slice(
+                                    MetricKernel::new(dimension, metric)?,
+                                    &body.children,
+                                    body.children.len(),
+                                    &check,
+                                )
+                                .map_err(|error| {
+                                    if error.kind() == ErrorKind::InvalidArgument {
+                                        Error::new(ErrorKind::Corruption)
+                                    } else {
+                                        error
+                                    }
+                                })?;
+                                validate_encoded(
+                                    centroids,
                                     GraphSource {
                                         index,
                                         tree: &tree_owned,
@@ -214,10 +237,10 @@ impl GraphLedger {
                                         header,
                                         parameters,
                                     },
-                                    descriptor,
+                                    &descriptor,
                                     body.chunks,
                                     working_bytes,
-                                    &|| check_control(options),
+                                    &check,
                                 )
                                 .map(|_| ())
                             },
@@ -238,7 +261,7 @@ impl GraphLedger {
                             }
                             Err(error) => return Err(error),
                         }
-                        cx.release_memory(kernel_bytes);
+                        cx.release_memory(tree_bytes);
                     }
                 } else {
                     cx.issue(
@@ -308,20 +331,22 @@ impl GraphLedger {
 }
 
 /// Canonical f32 coordinates, including the persistent spelling of signed zero.
-fn fingerprint(model: &crate::storage::values::PartitionCentroid) -> [u8; 32] {
-    let mut hash = Sha256::new();
-    hash.update(model.dispersion().to_bits().to_le_bytes());
-    for &component in model.components() {
-        hash.update(
-            if component == 0.0 {
+fn fingerprint(model: &crate::storage::values::PartitionCentroid) -> [u8; 16] {
+    let mut hash = Xxh3::with_seed(CENTROID_FINGERPRINT_SEED);
+    hash.update(&model.dispersion().to_bits().to_le_bytes());
+    let mut buf = [0_u8; 1024];
+    for chunk in model.components().chunks(buf.len() / size_of::<f32>()) {
+        for (&component, encoded) in chunk.iter().zip(buf.as_chunks_mut::<4>().0) {
+            let bits = if component == 0.0 {
                 0_u32
             } else {
                 component.to_bits()
-            }
-            .to_le_bytes(),
-        );
+            };
+            encoded.copy_from_slice(&bits.to_le_bytes());
+        }
+        hash.update(&buf[..std::mem::size_of_val(chunk)]);
     }
-    hash.finalize().into()
+    hash.digest128().to_le_bytes()
 }
 
 /// Admit geometric Vec growth before allocation, including transient relocation

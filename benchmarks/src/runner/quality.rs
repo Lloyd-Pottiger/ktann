@@ -91,8 +91,7 @@ pub(super) async fn run_quality_sweep<B: Backend>(
     if spec.routing_experiment.is_some() {
         let started = Instant::now();
         routing_setup["leaf_layout_sha256"] = serde_json::json!(
-            index
-                .leaf_layout_fingerprint()
+            ktann::benchmark::leaf_layout_fingerprint(&index)
                 .await
                 .map_err(|e| error_at("leaf layout fingerprint", e))?
         );
@@ -155,10 +154,12 @@ pub(super) async fn run_quality_sweep<B: Backend>(
         let mut truth_locations = Vec::with_capacity(truth.len());
         for expected in &truth {
             truth_locations.push(
-                index
-                    .benchmark_truth_leaves(expected.iter().map(|(id, _)| id.clone()).collect())
-                    .await
-                    .map_err(|e| error_at("truth leaf membership", e))?,
+                ktann::benchmark::truth_leaves(
+                    &index,
+                    expected.iter().map(|(id, _)| id.clone()).collect(),
+                )
+                .await
+                .map_err(|e| error_at("truth leaf membership", e))?,
             );
         }
         for point in &mut points {
@@ -255,10 +256,13 @@ async fn quality_diagnostics<B: Backend>(
     let mut queries = Vec::with_capacity(dataset.queries.len());
     for (query, expected) in truth.iter().enumerate() {
         let request = search_request(dataset, spec, query)?;
-        let (outcome, diagnostic) = index
-            .benchmark_search(request, expected.iter().map(|(id, _)| id.clone()).collect())
-            .await
-            .map_err(|e| error_at("quality replay", e))?;
+        let (outcome, diagnostic) = ktann::benchmark::search_diagnostics(
+            index,
+            request,
+            expected.iter().map(|(id, _)| id.clone()).collect(),
+        )
+        .await
+        .map_err(|e| error_at("quality replay", e))?;
         let truth_leaves = expected
             .iter()
             .zip(&truth_locations[query])

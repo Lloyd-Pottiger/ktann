@@ -16,7 +16,10 @@ async fn replace(memory: &MemoryBackend, key: Bytes, value: Option<Bytes>) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_graph_partition_is_audited_even_after_warming_search() {
     let memory = MemoryBackend::new();
-    let runtime = build(memory.clone(), Metric::L2, false, 73).await;
+    // 600 records with leaf max=2 (~300 leaves) and internal (64, 128) yields >= 3
+    // level-2 internal parents (all >= GRAPH_MIN_NODES, each with a persisted graph)
+    // under a level-3 root (< GRAPH_MIN_NODES, which MUST have no persisted graph).
+    let runtime = build_graph_bearing(memory.clone(), Metric::L2, 600, 64, 128).await;
     let index = runtime.open_index("routing").await.unwrap();
     index.search(request(HNSW, 128, false)).await.unwrap();
     let mut txn = ReadLogicalTxn::bootstrap(memory.begin_read().await.unwrap());
@@ -46,6 +49,7 @@ async fn every_graph_partition_is_audited_even_after_warming_search() {
     let mut centroids = Vec::new();
     let mut children = Vec::new();
     let mut leaf = None;
+    let mut small_internal = None;
     for item in page.items() {
         let key = keys::decode_key(&[], item.key()).unwrap();
         match key {
@@ -53,20 +57,33 @@ async fn every_graph_partition_is_audited_even_after_warming_search() {
                 descriptors.push((partition, item.clone()))
             }
             LogicalKey::GraphChunk { partition, .. } => chunks.push((partition, item.clone())),
-            LogicalKey::ChildEntry { .. } => children.push(item.clone()),
+            LogicalKey::ChildEntry { partition, .. } => children.push((partition, item.clone())),
             LogicalKey::Centroid { partition, .. } => centroids.push((partition, item.clone())),
             LogicalKey::Header { partition, .. } => {
-                if matches!(codec.decode(&key, item.value().clone()).unwrap(),
-                    PersistentValue::PartitionHeader(h) if h.level() == 1)
+                if let PersistentValue::PartitionHeader(h) =
+                    codec.decode(&key, item.value().clone()).unwrap()
                 {
-                    leaf = Some(partition);
+                    if h.level() == 1 {
+                        leaf = Some(partition);
+                    } else if h.entry_count() < ktann::storage::values::GRAPH_MIN_NODES {
+                        small_internal = Some(partition);
+                    }
                 }
             }
             _ => {}
         }
     }
     drop(raw);
-    assert!(descriptors.len() > 2, "exercise more than the root graph");
+    assert!(
+        descriptors.len() > 2,
+        "exercise more than two graph parents"
+    );
+    let small_internal =
+        small_internal.expect("fixture must include a below-threshold internal partition");
+    assert!(
+        !descriptors.iter().any(|(p, _)| *p == small_internal),
+        "below-threshold internal partition must not have a persisted GraphDescriptor"
+    );
     // Delete every graph in turn, including parents a narrow search can omit.
     // A warm routing cache must not hide any missing persistent descriptor.
     for (partition, item) in &descriptors {
@@ -83,7 +100,8 @@ async fn every_graph_partition_is_audited_even_after_warming_search() {
         );
         replace(&memory, item.key().clone(), Some(item.value().clone())).await;
     }
-    // Missing and extra chunks, wrong-parent envelopes, and corrupt topology.
+    // Missing and extra chunks, wrong-parent envelopes, stray graphs on leaves/small internals,
+    // and corrupt topology.
     let (_, chunk) = &chunks[0];
     let (_, descriptor) = &descriptors[0];
     let mut corrupt = chunk.value().to_vec();
@@ -99,11 +117,29 @@ async fn every_graph_partition_is_audited_even_after_warming_search() {
         &tree,
         leaf.unwrap(),
     ));
+    let small_internal_graph = Bytes::from(keys::graph_descriptor_key(
+        index.logical_index_id(),
+        &tree,
+        small_internal,
+    ));
+    let small_internal_chunk = Bytes::from(keys::graph_chunk_key(
+        index.logical_index_id(),
+        &tree,
+        small_internal,
+        0,
+    ));
     let orphan_graph = Bytes::from(keys::graph_descriptor_key(
         index.logical_index_id(),
         &tree,
         PartitionKey::new(1_000_000).unwrap(),
     ));
+    let stray_chunk_val = Bytes::from(
+        codec
+            .encode(&PersistentValue::GraphChunk(
+                GraphChunk::new(Bytes::from_static(b"x")).unwrap(),
+            ))
+            .unwrap(),
+    );
     let cases = [
         (chunk.key().clone(), None),
         (chunk.key().clone(), Some(Bytes::from(corrupt))),
@@ -111,17 +147,10 @@ async fn every_graph_partition_is_audited_even_after_warming_search() {
             descriptor.key().clone(),
             Some(descriptors[1].1.value().clone()),
         ),
-        (
-            extra,
-            Some(Bytes::from(
-                codec
-                    .encode(&PersistentValue::GraphChunk(
-                        GraphChunk::new(Bytes::from_static(b"x")).unwrap(),
-                    ))
-                    .unwrap(),
-            )),
-        ),
+        (extra, Some(stray_chunk_val.clone())),
         (leaf_graph, Some(descriptor.value().clone())),
+        (small_internal_graph, Some(descriptor.value().clone())),
+        (small_internal_chunk, Some(stray_chunk_val)),
         (orphan_graph, Some(descriptor.value().clone())),
     ];
     for (key, value) in cases {
@@ -137,7 +166,10 @@ async fn every_graph_partition_is_audited_even_after_warming_search() {
         assert!(report.complete && !report.issues.is_empty(), "{report:?}");
         replace(&memory, key, original).await;
     }
-    let child = &children[0];
+    let (_, child) = children
+        .iter()
+        .find(|(parent, _)| descriptors.iter().any(|(p, _)| p == parent))
+        .expect("child entry under a graph-bearing parent");
     let key = keys::decode_key(&[], child.key()).unwrap();
     let PersistentValue::ChildEntry(entry) = codec.decode(&key, child.value().clone()).unwrap()
     else {
@@ -222,7 +254,7 @@ async fn every_graph_partition_is_audited_even_after_warming_search() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn graph_verify_is_snapshot_bound_and_read_only() {
     let memory = MemoryBackend::new();
-    let builder = build(memory.clone(), Metric::L2, false, 73).await;
+    let builder = build_graph_bearing(memory.clone(), Metric::L2, 160, 64, 128).await;
     let delete = std::sync::Arc::new(std::sync::Mutex::new(None));
     let runtime = Runtime::new(
         SnapshotCut {
