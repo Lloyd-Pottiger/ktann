@@ -149,6 +149,11 @@ fn key_for_value(index: LogicalIndexId, value: &PersistentValue) -> LogicalKey {
             tree_key,
             partition: pk(1),
         },
+        PersistentValue::MaintenanceHint => LogicalKey::MaintenanceHint {
+            index,
+            tree_key,
+            partition: pk(1),
+        },
         _ => panic!("test helper does not support this persistent value"),
     }
 }
@@ -1580,4 +1585,54 @@ fn drain_header_and_drain_synopsis_golden_bytes_and_malformed_framing() {
         decode(codec, &drain_synopsis_key, &synopsis_bytes).expect("decode drain synopsis"),
         synopsis
     );
+}
+
+#[test]
+fn maintenance_hint_value_is_empty_and_rejects_non_empty_bytes() {
+    let manifest = minimal_manifest();
+    let codec = index_codec(&manifest);
+    let tree_key = TreeKey::encode(&[], &[]).expect("empty Tree Key");
+    let key = LogicalKey::MaintenanceHint {
+        index: id(1),
+        tree_key: tree_key.clone(),
+        partition: pk(1),
+    };
+
+    let encoded = codec
+        .encode(&PersistentValue::MaintenanceHint)
+        .expect("encode maintenance hint");
+    assert!(encoded.is_empty(), "MaintenanceHint must encode as 0 bytes");
+    assert_eq!(
+        decode(codec, &key, &encoded).expect("decode empty hint"),
+        PersistentValue::MaintenanceHint
+    );
+
+    // Bootstrap codec rejects index-scoped MaintenanceHint on encode and decode.
+    let bootstrap = ValueCodec::bootstrap();
+    assert_eq!(
+        bootstrap
+            .encode(&PersistentValue::MaintenanceHint)
+            .expect_err("bootstrap encode must fail")
+            .kind(),
+        ErrorKind::InvalidArgument
+    );
+    assert_eq!(
+        decode(bootstrap, &key, b"")
+            .expect_err("bootstrap decode must fail")
+            .kind(),
+        ErrorKind::InvalidArgument
+    );
+
+    // Any non-empty payload fails closed as Corruption.
+    for malformed in [b"\x00".as_slice(), b"\x01", b"\x15", b"hint"] {
+        assert_corrupt(decode(codec, &key, malformed));
+    }
+
+    // Wrong LogicalIndexId fails closed as Corruption.
+    let wrong_index = LogicalKey::MaintenanceHint {
+        index: id(2),
+        tree_key,
+        partition: pk(1),
+    };
+    assert_corrupt(decode(codec, &wrong_index, b""));
 }

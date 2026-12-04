@@ -16,7 +16,8 @@ The atomic commit changes:
 - Vector Record and Record Location;
 - old/new Leaf Entries;
 - exact source/target Header counts and cache epochs;
-- affected non-Tree-Key Partition Synopses (when the schema declares non-Tree-Key fields).
+- affected non-Tree-Key Partition Synopses (when the schema declares non-Tree-Key fields);
+- persistent `MaintenanceHint` keys when a touched leaf crosses into or out of an actionable threshold state.
 
 Tree Key changes are an atomic move between trees. A vector-changing upsert
 re-encodes RaBitQ; structural movement copies the absolute code unchanged.
@@ -28,7 +29,8 @@ only actionable final Headers: oversized Ready partitions, undersized
 non-root Ready partitions, and durable split/merge source states. Healthy
 Ready partitions and ReceivingSplit targets are not offered because their
 current state cannot advance independently. Failure to enqueue never changes
-the mutation result or correctness.
+the mutation result or correctness; any dropped offer is recovered from the
+index's persisted `MaintenanceHint` prefix.
 
 Graph-enabled indexes use the [foreground write routing policy](partition-local-hnsw.md#foreground-write-routing).
 Approximate selection preserves exact membership, complete child ownership
@@ -228,10 +230,17 @@ A progressing worker continues without that delay. `FixupExecution::Stalled`
 reports a merge execution with no available target; it does not imply a lease or
 an exclusive owner.
 
-Conditional convergence requires rediscovery, repeated admission, eventual
-backend success, and a legal merge target; correctness does not require
-convergence. Runtime owns the timestamp rules, diagnostic age metrics, and
-process-local scheduling policy.
+Split and merge transitions maintain `MaintenanceHint` keys atomically in the
+same transaction: `begin_split`, `expose_split_targets`, and `begin_merge`
+ensure the source's hint is persisted; `expose_split_targets`, merge target
+relocation, and split/merge completion update parent and target hints on
+actionable boundary crossings; and completion removes the retired source's hint
+across both transactional range-clear and point-delete capability branches.
+
+Conditional convergence requires repeated admission, eventual backend success,
+and a legal merge target; correctness does not require convergence. Runtime
+owns the timestamp rules, diagnostic age metrics, bounded hint-prefix recovery
+scans, and process-local scheduling policy.
 
 Natural mismatches—wrong location, missing authoritative entry, duplicate
 incoming reference, impossible count, or malformed state—return Corruption and

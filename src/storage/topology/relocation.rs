@@ -8,6 +8,7 @@ use bytes::Bytes;
 use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result};
 use crate::storage::backend::{AdmissionBudget, WriteTxn};
 use crate::storage::keys::{self, LogicalKey, TreeKey};
+use crate::storage::maintenance_hints;
 use crate::storage::membership::{added_entry, removed_entry};
 use crate::storage::values::{
     ChildEntry, IndexManifest, LeafEntry, PartitionState, PartitionTransition, PersistentValue,
@@ -207,7 +208,8 @@ struct LeafRelocationCharge {
     entry: usize,
     split_target: usize,
     ready_target: usize,
-    target_mutations: usize,
+    split_target_mutations: usize,
+    merge_target_mutations: usize,
 }
 
 impl LeafRelocationCharge {
@@ -220,6 +222,7 @@ impl LeafRelocationCharge {
         let values = leaf_relocation_value_sizes(manifest, tree_key)?;
         let leaf_key = keys::maximum_leaf_entry_key_len(tree_key);
         let metadata_key = keys::partition_metadata_key_len(tree_key);
+        let hint_key = keys::maintenance_hint_key_len(tree_key);
         let location_key = keys::maximum_location_key_len();
         let mutation = |key: usize, value: usize| {
             key.checked_add(value)
@@ -232,7 +235,7 @@ impl LeafRelocationCharge {
             .checked_add(mutation(leaf_key, 0)?)
             .and_then(|bytes| bytes.checked_add(location))
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-        let (synopsis, target_mutations) = if manifest.has_synopsis() {
+        let (synopsis, split_target_mutations) = if manifest.has_synopsis() {
             (mutation(metadata_key, values.partition_synopsis)?, 2)
         } else {
             (0, 1)
@@ -240,30 +243,35 @@ impl LeafRelocationCharge {
         let split_target = mutation(metadata_key, values.drain_header)?
             .checked_add(synopsis)
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+        // A merge target is Ready and may cross an actionable threshold,
+        // adding one zero-value MaintenanceHint put or delete.
+        let ready_hint = mutation(hint_key, 0)?;
         let ready_target = mutation(metadata_key, values.partition_header)?
             .checked_add(synopsis)
+            .and_then(|bytes| bytes.checked_add(ready_hint))
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
         Ok(Self {
             source_header,
             entry,
             split_target,
             ready_target,
-            target_mutations,
+            split_target_mutations,
+            merge_target_mutations: split_target_mutations + 1,
         })
     }
 
     fn size(&self, entries: usize, movement: Movement) -> Option<(usize, usize)> {
-        let (targets, target_bytes) = match movement {
-            Movement::Split => (entries.min(2), self.split_target),
-            Movement::Merge => (entries, self.ready_target),
+        let (targets, target_bytes, target_mutations) = match movement {
+            Movement::Split => (
+                entries.min(2),
+                self.split_target,
+                self.split_target_mutations,
+            ),
+            Movement::Merge => (entries, self.ready_target, self.merge_target_mutations),
         };
         let mutations = entries
             .checked_mul(3)
-            .and_then(|count| {
-                targets
-                    .checked_mul(self.target_mutations)?
-                    .checked_add(count)
-            })
+            .and_then(|count| targets.checked_mul(target_mutations)?.checked_add(count))
             .and_then(|count| count.checked_add(1))?;
         let bytes = entries
             .checked_mul(self.entry)
@@ -350,8 +358,21 @@ pub async fn relocate_leaf_entries<T: WriteTxn>(
     moves: Vec<(LeafDrainEntry, PartitionKey)>,
     movement: Movement,
 ) -> Result<usize> {
+    relocate_leaf_entries_with_followups(txn, tree_key, moves, movement)
+        .await
+        .map(|(moved, _)| moved)
+}
+
+/// Internal [`relocate_leaf_entries`] returning any `Ready` merge targets whose
+/// post-move Header is actionable for follow-up maintenance admission.
+pub(crate) async fn relocate_leaf_entries_with_followups<T: WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    tree_key: &TreeKey,
+    moves: Vec<(LeafDrainEntry, PartitionKey)>,
+    movement: Movement,
+) -> Result<(usize, Vec<PartitionKey>)> {
     if moves.is_empty() {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     }
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
@@ -367,8 +388,9 @@ pub async fn relocate_leaf_entries<T: WriteTxn>(
     let targets: BTreeSet<_> = moves.iter().map(|(_, target)| *target).collect();
 
     if movement == Movement::Split {
-        return relocate_split_leaf_entries(txn, manifest, tree_key, &sources, &targets, moves)
-            .await;
+        let moved =
+            relocate_split_leaf_entries(txn, manifest, tree_key, &sources, &targets, moves).await?;
+        return Ok((moved, Vec::new()));
     }
 
     let has_synopsis = manifest.has_synopsis();
@@ -405,6 +427,7 @@ pub async fn relocate_leaf_entries<T: WriteTxn>(
     }
     let mut values = txn.batch_get_for_update(read_keys).await?.into_iter();
     let mut headers = BTreeMap::new();
+    let mut initial_target_headers = BTreeMap::new();
     for partition in partitions {
         let Some(value) = values.next() else {
             return Err(Error::new(ErrorKind::Backend));
@@ -415,6 +438,9 @@ pub async fn relocate_leaf_entries<T: WriteTxn>(
             || (targets.contains(&partition) && header.state() != movement.target_state())
         {
             return Err(corrupt());
+        }
+        if targets.contains(&partition) {
+            initial_target_headers.insert(partition, header);
         }
         headers.insert(partition, header);
     }
@@ -451,6 +477,7 @@ pub async fn relocate_leaf_entries<T: WriteTxn>(
         }
         stage_leaf_move(&mut mutations, index, tree_key, drain, target)?;
     }
+    let mut followups = Vec::new();
     for (partition, header) in headers {
         mutations.put(
             LogicalKey::Header {
@@ -460,6 +487,20 @@ pub async fn relocate_leaf_entries<T: WriteTxn>(
             },
             PersistentValue::PartitionHeader(header),
         )?;
+        if let Some(&initial) = initial_target_headers.get(&partition) {
+            maintenance_hints::stage_transition(
+                &mut mutations,
+                manifest.config(),
+                index,
+                tree_key,
+                partition,
+                initial,
+                header,
+            )?;
+            if maintenance_hints::is_actionable(manifest.config(), partition, header) {
+                followups.push(partition);
+            }
+        }
     }
     for (partition, (synopsis, changed)) in synopses {
         if changed {
@@ -474,7 +515,7 @@ pub async fn relocate_leaf_entries<T: WriteTxn>(
         }
     }
     txn.apply(mutations).await?;
-    Ok(moved)
+    Ok((moved, followups))
 }
 
 /// Moves verified leaf entries from `DrainingSplit` sources into `ReceivingSplit`
@@ -686,8 +727,22 @@ pub async fn relocate_child_entries<T: WriteTxn>(
     moves: Vec<(ChildEntry, PartitionKey)>,
     movement: Movement,
 ) -> Result<usize> {
+    relocate_child_entries_with_followups(txn, tree_key, source, moves, movement)
+        .await
+        .map(|(moved, _)| moved)
+}
+
+/// Internal [`relocate_child_entries`] returning any `Ready` merge targets
+/// whose post-move Header is actionable for follow-up maintenance admission.
+pub(crate) async fn relocate_child_entries_with_followups<T: WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    tree_key: &TreeKey,
+    source: PartitionKey,
+    moves: Vec<(ChildEntry, PartitionKey)>,
+    movement: Movement,
+) -> Result<(usize, Vec<PartitionKey>)> {
     if moves.is_empty() {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     }
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
@@ -734,6 +789,11 @@ pub async fn relocate_child_entries<T: WriteTxn>(
         }
         target_headers.insert(target, header);
     }
+    let initial_target_headers = if movement == Movement::Merge {
+        target_headers.clone()
+    } else {
+        BTreeMap::new()
+    };
     let Some(source_value) = values.next() else {
         return Err(Error::new(ErrorKind::Backend));
     };
@@ -807,6 +867,7 @@ pub async fn relocate_child_entries<T: WriteTxn>(
         },
         PersistentValue::PartitionHeader(source_header),
     )?;
+    let mut followups = Vec::new();
     for (target, header) in target_headers {
         mutations.put(
             LogicalKey::Header {
@@ -816,9 +877,23 @@ pub async fn relocate_child_entries<T: WriteTxn>(
             },
             PersistentValue::PartitionHeader(header),
         )?;
+        if let Some(&initial) = initial_target_headers.get(&target) {
+            maintenance_hints::stage_transition(
+                &mut mutations,
+                manifest.config(),
+                index,
+                tree_key,
+                target,
+                initial,
+                header,
+            )?;
+            if maintenance_hints::is_actionable(manifest.config(), target, header) {
+                followups.push(target);
+            }
+        }
     }
     txn.apply(mutations).await?;
-    Ok(moved)
+    Ok((moved, followups))
 }
 
 #[cfg(test)]

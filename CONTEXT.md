@@ -134,9 +134,13 @@ _Avoid_: Persistent cache, pinned-root map
 A worker that advances Structure Maintenance.
 _Avoid_: Maintenance owner, leader
 
+**Maintenance Hint**:
+An advisory zero-value key persisted under an index-scoped prefix (`0x07`) atomically with actionable Header or State transitions so Fixup Workers recover pending Structure Maintenance across restarts and queue overflows while search remains strictly read-only.
+_Avoid_: Durable job queue, lease
+
 **Demand-Driven Maintenance**:
-Structure Maintenance rediscovered by relevant index access rather than by durable scheduled work.
-_Avoid_: Periodic repair scan, durable job queue
+Asynchronous Structure Maintenance driven from committed actionable state and advisory Maintenance Hints without any durable worker, leader, or lease.
+_Avoid_: Global maintenance owner, lease
 
 **Index Verification**:
 A bounded read-only audit of one Logical Index's persistent invariants that either completes within one backend snapshot or returns no cross-snapshot conclusion.
@@ -191,7 +195,7 @@ _Avoid_: Partition count, convergence state
 - The Split Threshold triggers maintenance; it is not a synchronous hard bound
   on partition size. A mutation can retry after a topology conflict.
 - Every committed intermediate topology of an Active Logical Index remains searchable.
-  After a worker stops, maintenance resumes when a relevant access discovers pending work.
+  Search is strictly read-only; after a worker stops or the process-local queue overflows, maintenance recovers from persisted Maintenance Hints when an index is opened or capacity frees up.
 - Online callers own bounded batch concurrency and result handling; there is no
   process-local session scheduler or whole-load atomicity contract.
 - A Vector Record is owned and encoded by KTANN, not a host application's

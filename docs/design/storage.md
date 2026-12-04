@@ -141,7 +141,8 @@ The core defines one logical namespace for:
 - Partition Header, immutable Centroid, Synopsis, transition State, and
   level-1 `ReceivingSplit` Drain Header and Drain Synopsis sidecars;
 - Leaf Entry and Child Entry;
-- partition-local Graph Descriptor and numbered Graph Chunks.
+- partition-local Graph Descriptor and numbered Graph Chunks;
+- persistent lightweight Maintenance Hint (`0x07` index kind, `[Tree Key][Partition Key BE]`, 0-byte empty value) marking actionable partitions for startup and overflow recovery without search-time writes.
 
 Every data key begins with Logical Index ID, so drop owns one contiguous logical
 range. Tree-local keys embed the canonical encoded Tree Key and Partition Key;
@@ -179,7 +180,9 @@ stored values, adapter physical keys, and algorithms that determine persisted
 bytes. Loading a Manifest validates its format version; an unsupported version
 returns `UnsupportedFormat`.
 
-Each stored value consists of a one-byte type tag followed by its payload.
+Each stored value consists of a one-byte type tag followed by its payload,
+except `MaintenanceHint`, which encodes canonically as the 0-byte empty slice
+`b""` (any non-empty payload fails closed as `Corruption`).
 Wrong key/value pairings and malformed or noncanonical encodings return
 `Corruption`, including in allocator and Index Name values.
 

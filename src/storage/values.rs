@@ -63,6 +63,7 @@
 //!                       bytes16 binding, bytes16 checksum
 //! 13 GraphChunk         sized<u8>
 //! 14 DrainHeader        u32 count, u64 epoch
+//! -- MaintenanceHint    (0-byte empty payload, no tag byte)
 //! ```
 //!
 //! A zero `started_at_unix_millis` denotes unavailable wall time.
@@ -225,30 +226,34 @@ pub enum ValueKind {
     PartitionSynopsis,
     /// A persistent Partition State.
     PartitionState,
+    /// An empty persistent Structure Maintenance hint marker.
+    MaintenanceHint,
 }
 
 impl ValueKind {
-    const fn tag(self) -> u8 {
+    const fn tag(self) -> Option<u8> {
         match self {
-            Self::GraphDescriptor => TAG_GRAPH_DESCRIPTOR,
-            Self::GraphChunk => TAG_GRAPH_CHUNK,
-            Self::BuildState => TAG_BUILD_STATE,
-            Self::BuildWorkspace => TAG_BUILD_WORKSPACE,
-            Self::BuildUnit => TAG_BUILD_UNIT,
-            Self::IndexIdAllocator => TAG_INDEX_ID_ALLOCATOR,
-            Self::IndexNameEntry => TAG_INDEX_NAME_ENTRY,
-            Self::IndexManifest => TAG_INDEX_MANIFEST,
-            Self::TreeManifest => TAG_TREE_MANIFEST,
-            Self::VectorRecord => TAG_VECTOR_RECORD,
-            Self::OpaquePayload => TAG_OPAQUE_PAYLOAD,
-            Self::RecordLocation => TAG_RECORD_LOCATION,
-            Self::PartitionHeader => TAG_PARTITION_HEADER,
-            Self::DrainHeader => TAG_DRAIN_HEADER,
-            Self::PartitionCentroid => TAG_PARTITION_CENTROID,
-            Self::ChildEntry => TAG_CHILD_ENTRY,
-            Self::LeafEntry => TAG_LEAF_ENTRY,
-            Self::PartitionSynopsis => TAG_PARTITION_SYNOPSIS,
-            Self::PartitionState => TAG_PARTITION_STATE,
+            Self::GraphDescriptor => Some(TAG_GRAPH_DESCRIPTOR),
+            Self::GraphChunk => Some(TAG_GRAPH_CHUNK),
+            Self::BuildState => Some(TAG_BUILD_STATE),
+            Self::BuildWorkspace => Some(TAG_BUILD_WORKSPACE),
+            Self::BuildUnit => Some(TAG_BUILD_UNIT),
+            Self::IndexIdAllocator => Some(TAG_INDEX_ID_ALLOCATOR),
+            Self::IndexNameEntry => Some(TAG_INDEX_NAME_ENTRY),
+            Self::IndexManifest => Some(TAG_INDEX_MANIFEST),
+            Self::TreeManifest => Some(TAG_TREE_MANIFEST),
+            Self::VectorRecord => Some(TAG_VECTOR_RECORD),
+            Self::OpaquePayload => Some(TAG_OPAQUE_PAYLOAD),
+            Self::RecordLocation => Some(TAG_RECORD_LOCATION),
+            Self::PartitionHeader => Some(TAG_PARTITION_HEADER),
+            Self::DrainHeader => Some(TAG_DRAIN_HEADER),
+            Self::PartitionCentroid => Some(TAG_PARTITION_CENTROID),
+            Self::ChildEntry => Some(TAG_CHILD_ENTRY),
+            Self::LeafEntry => Some(TAG_LEAF_ENTRY),
+            Self::PartitionSynopsis => Some(TAG_PARTITION_SYNOPSIS),
+            Self::PartitionState => Some(TAG_PARTITION_STATE),
+            // Maintenance hints encode as a 0-byte empty payload with no tag byte.
+            Self::MaintenanceHint => None,
         }
     }
 }
@@ -295,6 +300,8 @@ pub enum PersistentValue {
     PartitionSynopsis(PartitionSynopsis),
     /// A persistent Partition State.
     PartitionState(PartitionTransition),
+    /// An empty persistent Structure Maintenance hint marker (0-byte wire value).
+    MaintenanceHint,
 }
 
 impl PersistentValue {
@@ -321,6 +328,7 @@ impl PersistentValue {
             Self::LeafEntry(_) => ValueKind::LeafEntry,
             Self::PartitionSynopsis(_) => ValueKind::PartitionSynopsis,
             Self::PartitionState(_) => ValueKind::PartitionState,
+            Self::MaintenanceHint => ValueKind::MaintenanceHint,
         }
     }
 }
@@ -390,6 +398,10 @@ impl<'a> ValueCodec<'a> {
     /// Index-owned values other than the Index Manifest require a codec made
     /// with [`ValueCodec::for_index`].
     pub fn encode(self, value: &PersistentValue) -> Result<Vec<u8>> {
+        if matches!(value, PersistentValue::MaintenanceHint) {
+            self.require_manifest()?;
+            return Ok(Vec::new());
+        }
         let mut encoder = Encoder::new(value.kind());
         match value {
             PersistentValue::GraphDescriptor(value) => {
@@ -450,6 +462,9 @@ impl<'a> ValueCodec<'a> {
                 self.require_manifest()?;
                 authority::encode_partition_state(&mut encoder, *value)?;
             }
+            PersistentValue::MaintenanceHint => {
+                unreachable!("MaintenanceHint returns early before constructing Encoder");
+            }
         }
         encoder.finish()
     }
@@ -475,6 +490,15 @@ impl<'a> ValueCodec<'a> {
     /// of `bytes`.
     pub fn decode(self, key: &LogicalKey, bytes: Bytes) -> Result<PersistentValue> {
         let expected = value_kind_for_key(key);
+        if expected == ValueKind::MaintenanceHint {
+            self.require_manifest()?;
+            if !bytes.is_empty() {
+                return Err(corrupt());
+            }
+            let value = PersistentValue::MaintenanceHint;
+            validate_key_identity(key, &value, self.manifest)?;
+            return Ok(value);
+        }
         if expected == ValueKind::PartitionSynopsis && bytes.len() > MAX_SYNOPSIS_BYTES {
             return Err(corrupt());
         }
@@ -544,6 +568,9 @@ impl<'a> ValueCodec<'a> {
             ValueKind::PartitionState => {
                 self.require_manifest()?;
                 PersistentValue::PartitionState(authority::decode_partition_state(&mut decoder)?)
+            }
+            ValueKind::MaintenanceHint => {
+                unreachable!("MaintenanceHint returns early before constructing Decoder");
             }
         };
         decoder.finish()?;
@@ -699,6 +726,7 @@ const fn value_kind_for_key(key: &LogicalKey) -> ValueKind {
         LogicalKey::Centroid { .. } => ValueKind::PartitionCentroid,
         LogicalKey::LeafEntry { .. } => ValueKind::LeafEntry,
         LogicalKey::ChildEntry { .. } => ValueKind::ChildEntry,
+        LogicalKey::MaintenanceHint { .. } => ValueKind::MaintenanceHint,
     }
 }
 

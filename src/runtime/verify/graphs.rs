@@ -60,6 +60,12 @@ impl GraphLedger {
         value: &PersistentValue,
         context: &OperationContext<B>,
     ) -> Result<()> {
+        // MaintenanceHint keys sort under KIND_MAINTENANCE_HINT (0x07) after
+        // all partition bodies; skip them so streaming per-tree graph checks
+        // never reopen a closed tree.
+        if matches!(key, LogicalKey::MaintenanceHint { .. }) {
+            return Ok(());
+        }
         let (Some(tree), Some(partition)) = (key.tree_key(), super::partition_key(key)) else {
             return Ok(());
         };

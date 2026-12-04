@@ -4,6 +4,7 @@
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
 use crate::storage::backend::{Capabilities, WriteTxn};
 use crate::storage::keys::{LogicalKey, TreeKey};
+use crate::storage::maintenance_hints;
 use crate::storage::membership::{added_entry, removed_entry};
 use crate::storage::tree_manifest::reserve_partition_keys;
 use crate::storage::values::{
@@ -179,6 +180,7 @@ pub async fn begin_split<T: WriteTxn>(
         header_key,
         PersistentValue::PartitionHeader(with_state(header, PartitionState::Splitting)?),
     )?;
+    maintenance_hints::stage_put(&mut mutations, index, tree_key, source)?;
     txn.apply(mutations).await?;
     Ok(SplitStart::Started { left, right })
 }
@@ -425,13 +427,23 @@ pub(crate) async fn expose_split_targets_with_parent<T: WriteTxn>(
         }
     }
     if let Some((parent, parent_header)) = parent {
+        let updated_parent_header = added_entry(added_entry(parent_header)?)?;
         mutations.put(
             LogicalKey::Header {
                 index,
                 tree_key: tree_key.clone(),
                 partition: parent,
             },
-            PersistentValue::PartitionHeader(added_entry(added_entry(parent_header)?)?),
+            PersistentValue::PartitionHeader(updated_parent_header),
+        )?;
+        maintenance_hints::stage_transition(
+            &mut mutations,
+            manifest.config(),
+            index,
+            tree_key,
+            parent,
+            parent_header,
+            updated_parent_header,
         )?;
     }
 
@@ -447,6 +459,7 @@ pub(crate) async fn expose_split_targets_with_parent<T: WriteTxn>(
         source_header_key,
         PersistentValue::PartitionHeader(with_state(source_header, PartitionState::DrainingSplit)?),
     )?;
+    maintenance_hints::stage_put(&mut mutations, index, tree_key, source)?;
     txn.apply(mutations).await?;
     Ok(SplitExposure::Exposed)
 }
@@ -643,6 +656,14 @@ pub(crate) async fn finalize_split_with_parent<T: WriteTxn>(
             target_header_key,
             PersistentValue::PartitionHeader(promoted_target_header),
         )?;
+        maintenance_hints::stage_set_or_clear(
+            &mut mutations,
+            manifest.config(),
+            index,
+            tree_key,
+            target,
+            promoted_target_header,
+        )?;
         promoted_targets[slot] = promoted_target_header;
     }
 
@@ -705,6 +726,14 @@ pub(crate) async fn finalize_split_with_parent<T: WriteTxn>(
             PersistentValue::PartitionState(PartitionTransition::Ready {
                 started_at_unix_millis,
             }),
+        )?;
+        maintenance_hints::stage_set_or_clear(
+            &mut mutations,
+            manifest.config(),
+            index,
+            tree_key,
+            root_partition(),
+            promoted,
         )?;
         txn.apply(mutations).await?;
         return Ok(FinalizeOutcome::Finalized {
@@ -849,6 +878,7 @@ pub async fn begin_merge<T: WriteTxn>(
         header_key,
         PersistentValue::PartitionHeader(with_state(header, PartitionState::Merging)?),
     )?;
+    maintenance_hints::stage_put(&mut mutations, index, tree_key, source)?;
     txn.apply(mutations).await?;
     Ok(MergeStart::Started)
 }
@@ -868,6 +898,33 @@ pub enum MergeCompletion {
     NotMerging,
 }
 
+/// Internal [`finalize_merge_with_parent`] outcome retaining the updated parent
+/// Header for follow-up admission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FinalizeMergeOutcome {
+    /// This transaction removed the source and updated `updated_parent`.
+    Finalized {
+        updated_parent: (PartitionKey, PartitionHeader),
+    },
+    /// A prior committed finalize already removed the source's authority keys.
+    AlreadyCompleted,
+    /// The source is `Merging` but its exact entry count is not zero.
+    NotDrained,
+    /// The source is no longer `Merging`.
+    NotMerging,
+}
+
+impl FinalizeMergeOutcome {
+    /// Projects into the public [`MergeCompletion`] contract.
+    pub(crate) const fn into_public(self) -> MergeCompletion {
+        match self {
+            Self::Finalized { .. } | Self::AlreadyCompleted => MergeCompletion::Completed,
+            Self::NotDrained => MergeCompletion::NotDrained,
+            Self::NotMerging => MergeCompletion::NotMerging,
+        }
+    }
+}
+
 /// Completes one fully drained merge in a single final transaction.
 ///
 /// The exact update-protected source Header count is the sole proof of
@@ -884,7 +941,9 @@ pub async fn finalize_merge<T: WriteTxn>(
     source: PartitionKey,
     source_removal: SourceRemoval,
 ) -> Result<MergeCompletion> {
-    finalize_merge_with_parent(txn, tree_key, source, source_removal, None).await
+    finalize_merge_with_parent(txn, tree_key, source, source_removal, None)
+        .await
+        .map(FinalizeMergeOutcome::into_public)
 }
 
 /// Uses a parent only after the caller validates its complete discovery proof.
@@ -894,17 +953,17 @@ pub(crate) async fn finalize_merge_with_parent<T: WriteTxn>(
     source: PartitionKey,
     source_removal: SourceRemoval,
     parent: Option<PartitionKey>,
-) -> Result<MergeCompletion> {
+) -> Result<FinalizeMergeOutcome> {
     let manifest = txn.require_manifest()?;
     let (header_key, state_key) = authority_keys(manifest.logical_index_id(), tree_key, source);
     let Some((header, state)) = authority_pair(txn, header_key.clone(), state_key.clone()).await?
     else {
         // Both authority values are gone: a previous committed finalize
         // completed this merge.
-        return Ok(MergeCompletion::Completed);
+        return Ok(FinalizeMergeOutcome::AlreadyCompleted);
     };
     if !matches!(state, PartitionTransition::Merging { .. }) {
-        return Ok(MergeCompletion::NotMerging);
+        return Ok(FinalizeMergeOutcome::NotMerging);
     }
     if source == root_partition() {
         // Roots never merge, so a Merging root contradicts the protocol
@@ -912,11 +971,12 @@ pub(crate) async fn finalize_merge_with_parent<T: WriteTxn>(
         return Err(corrupt());
     }
     if header.entry_count() != 0 {
-        return Ok(MergeCompletion::NotDrained);
+        return Ok(FinalizeMergeOutcome::NotDrained);
     }
     let level = header.level();
     let mut mutations = txn.mutations();
-    stage_remove_incoming_edge(txn, &mut mutations, tree_key, source, level, parent).await?;
+    let updated_parent =
+        stage_remove_incoming_edge(txn, &mut mutations, tree_key, source, level, parent).await?;
     apply_remove_source_prefix(
         txn,
         mutations,
@@ -928,7 +988,7 @@ pub(crate) async fn finalize_merge_with_parent<T: WriteTxn>(
         source_removal,
     )
     .await?;
-    Ok(MergeCompletion::Completed)
+    Ok(FinalizeMergeOutcome::Finalized { updated_parent })
 }
 
 /// Stages removal of one drained non-root source's unique incoming Child Entry
@@ -947,7 +1007,8 @@ async fn stage_remove_incoming_edge<T: WriteTxn>(
     level: u32,
     parent: Option<PartitionKey>,
 ) -> Result<(PartitionKey, PartitionHeader)> {
-    let index = txn.require_manifest()?.logical_index_id();
+    let manifest = txn.require_manifest()?;
+    let index = manifest.logical_index_id();
     let parent = lock_incoming_edge(txn, tree_key, source, level, parent).await?;
     let parent_header_key = LogicalKey::Header {
         index,
@@ -969,6 +1030,15 @@ async fn stage_remove_incoming_edge<T: WriteTxn>(
     mutations.put(
         parent_header_key,
         PersistentValue::PartitionHeader(updated_parent_header),
+    )?;
+    maintenance_hints::stage_transition(
+        mutations,
+        manifest.config(),
+        index,
+        tree_key,
+        parent,
+        parent_header,
+        updated_parent_header,
     )?;
     Ok((parent, updated_parent_header))
 }
@@ -995,6 +1065,10 @@ async fn apply_remove_source_prefix<T: WriteTxn>(
     source_removal: SourceRemoval,
 ) -> Result<()> {
     let index = manifest.logical_index_id();
+    // The retired source's persistent hint lives under KIND_MAINTENANCE_HINT
+    // (outside LogicalRange::partition), so delete it explicitly on both
+    // capability branches in the same atomic commit.
+    maintenance_hints::stage_delete(&mut mutations, index, tree_key, source)?;
     match source_removal {
         SourceRemoval::TransactionalClear => {
             txn.apply(mutations).await?;

@@ -10,11 +10,11 @@ use crate::search::rabitq::{RaBitQ, ValidatedRaBitQ};
 use crate::storage::keys::MAX_RECORD_ID_BYTES;
 
 use super::authority::{PartitionCentroid, decode_partition_centroid, encode_partition_centroid};
+use super::corrupt;
 use super::data::{decode_leaf_fields, encode_leaf_fields};
 use super::manifest::IndexManifest;
 use super::record::{decode_record_id, encode_record_id};
 use super::wire::{Decoder, Encoder};
-use super::{ValueKind, corrupt};
 
 /// An internal-partition entry and its immutable routing projection.
 #[derive(Clone, PartialEq)]
@@ -61,7 +61,7 @@ impl ChildEntry {
     pub(crate) fn encoded_centroid_slice(encoded: &[u8]) -> Result<&[u8]> {
         // Layout: `[tag: 1B][child: u64][centroid payload...]`.
         encoded
-            .strip_prefix(&[ValueKind::ChildEntry.tag()])
+            .strip_prefix(&[super::TAG_CHILD_ENTRY])
             .and_then(|rest| rest.get(8..))
             .ok_or_else(corrupt)
     }
@@ -71,7 +71,7 @@ impl PartitionCentroid {
     /// Returns the unframed `PartitionCentroid` payload slice inside a `ValueCodec`-encoded `PartitionCentroid`.
     pub(crate) fn encoded_payload_slice(encoded: &[u8]) -> Result<&[u8]> {
         encoded
-            .strip_prefix(&[ValueKind::PartitionCentroid.tag()])
+            .strip_prefix(&[super::TAG_PARTITION_CENTROID])
             .ok_or_else(corrupt)
     }
 }
@@ -187,7 +187,7 @@ impl LeafEntry {
     pub(crate) fn encoded_fields_slice(encoded: &[u8], rabitq_len: usize) -> Result<&[u8]> {
         // Layout: `[tag: 1B][id_len: u16][id][non-TK fields...][rabitq]`.
         let rest = encoded
-            .strip_prefix(&[ValueKind::LeafEntry.tag()])
+            .strip_prefix(&[super::TAG_LEAF_ENTRY])
             .ok_or_else(corrupt)?;
         if rest.len() < 2 {
             return Err(corrupt());
@@ -292,7 +292,7 @@ pub(super) fn decode_leaf_entry(
 mod tests {
     use super::*;
     use crate::api::{DataType, ErrorKind, FieldSchema, IndexConfig, LogicalIndexId, Metric};
-    use crate::storage::values::{IndexLifecycle, PersistentValue, ValueCodec};
+    use crate::storage::values::{IndexLifecycle, PersistentValue, ValueCodec, ValueKind};
 
     #[test]
     fn encoded_slice_accessors_match_value_codec_and_fail_closed() {

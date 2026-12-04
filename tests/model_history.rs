@@ -619,6 +619,7 @@ impl Driver {
             "step {n}: every record carries bucket={TREE_BUCKET}"
         );
         self.tracker.check(&self.backend, self.current_id, n).await;
+        self.check_maintenance_hints(n).await;
         if self.graph {
             // Check graph descriptors, topology projections and native readability
             // in every committed intermediate state, including exposed/draining nodes.
@@ -633,6 +634,60 @@ impl Driver {
                 report.issues
             );
         }
+    }
+
+    /// Verifies that the persisted `MaintenanceHint` prefix matches the exact
+    /// set of actionable partitions in the committed snapshot.
+    async fn check_maintenance_hints(&self, n: usize) {
+        let manifest = support::read_manifest(&self.backend, self.current_id).await;
+        let config = manifest.config();
+        let expected: BTreeSet<(TreeKey, PartitionKey)> =
+            audit::list_partitions(&self.backend, self.current_id)
+                .await
+                .unwrap_or_else(|failure| panic!("step {n}: list partitions: {failure}"))
+                .into_iter()
+                .filter(|(_, partition, header)| match header.state() {
+                    PartitionState::Ready => {
+                        header.entry_count() > config.max_partition_entries(header.level())
+                            || (partition.get() != 1
+                                && header.entry_count()
+                                    < config.min_partition_entries(header.level()))
+                    }
+                    PartitionState::Splitting
+                    | PartitionState::DrainingSplit
+                    | PartitionState::Merging => true,
+                    PartitionState::ReceivingSplit => false,
+                    other => panic!("step {n}: unexpected PartitionState {other:?}"),
+                })
+                .map(|(tree_key, partition, _)| (tree_key, partition))
+                .collect();
+
+        let raw = ktann::storage::backend::Backend::begin_read(&self.backend)
+            .await
+            .expect("begin read for hints");
+        let mut txn = ktann::storage::ReadLogicalTxn::for_index(raw, &manifest);
+        let range = ktann::storage::LogicalRange::maintenance_hints(&manifest);
+        let items = audit::scan_all(&mut txn, &range)
+            .await
+            .unwrap_or_else(|failure| panic!("step {n}: scan maintenance hints: {failure}"));
+        let actual: BTreeSet<(TreeKey, PartitionKey)> = items
+            .into_iter()
+            .map(|item| match (item.key(), item.value()) {
+                (
+                    ktann::storage::keys::LogicalKey::MaintenanceHint {
+                        tree_key,
+                        partition,
+                        ..
+                    },
+                    ktann::storage::values::PersistentValue::MaintenanceHint,
+                ) => (tree_key.clone(), *partition),
+                other => panic!("step {n}: unexpected maintenance hint item: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            actual, expected,
+            "step {n}: persisted MaintenanceHint set disagrees with actionable partitions"
+        );
     }
 
     /// Runs one single mutation, agreeing with the model on definite

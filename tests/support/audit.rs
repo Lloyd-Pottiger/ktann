@@ -17,11 +17,10 @@
 //! quiescent, so the gap is unreachable in practice.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use ktann::api::{Index, LogicalIndexId, PartitionKey, SearchRequest};
+use ktann::api::{Index, LogicalIndexId, PartitionKey};
 use ktann::storage::backend::{Backend, ReadOps, ScanLimits};
 use ktann::storage::keys::{LogicalKey, TreeKey};
 use ktann::storage::values::{
@@ -667,26 +666,15 @@ async fn render_partition<T: ReadOps>(
     Ok(())
 }
 
-/// Polls demand-driven maintenance until the topology is quiet: every
+/// Polls until background maintenance reaches a quiet topology: every
 /// partition `Ready`, none over the split threshold, and the exact expected
 /// leaf membership — sustained across several consecutive polls, so a queued
 /// or in-flight transition cannot slip through one snapshot's race window.
-/// Each poll searches, offering cold partitions to the Fixup queue. The
-/// real-time bound only guards against a broken implementation hanging.
+/// The real-time bound only guards against a broken implementation hanging.
 pub async fn settle<B: Backend>(index: &Index<B>, backend: &B, expected: u32) {
-    let zeros: Arc<[f32]> = vec![0.0_f32; index.config().dimension()].into();
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut stable = 0_u32;
     loop {
-        // Audit probes must also drive maintenance on explicitly graph-free fixtures.
-        let request = SearchRequest::new(zeros.as_ref(), 1)
-            .expect("valid request")
-            .with_options(
-                ktann::api::SearchOptions::default()
-                    .with_routing_mode(ktann::api::RoutingMode::Exact)
-                    .expect("exact audit routing"),
-            );
-        let _ = index.search(request).await;
         let partitions = list_partitions(backend, index.logical_index_id())
             .await
             .expect("list partitions");

@@ -10,6 +10,7 @@
 pub mod backend;
 pub mod graph_transitions;
 pub mod keys;
+pub(crate) mod maintenance_hints;
 pub mod membership;
 mod operations;
 #[cfg(test)]

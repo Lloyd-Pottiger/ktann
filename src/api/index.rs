@@ -49,10 +49,12 @@ impl<B: Backend> Index<B> {
             config.metric(),
             *manifest.rotation_seed(),
         )?);
+        let manifest = Arc::new(manifest);
+        runtime.inner.register_index_for_maintenance(&manifest);
         Ok(Self {
             runtime,
             name,
-            manifest: Arc::new(manifest),
+            manifest,
             kernel,
         })
     }
@@ -255,16 +257,6 @@ impl<B: Backend> Index<B> {
         self.runtime.inner.partition_cache()
     }
 
-    /// Offers best-effort maintenance discoveries to the owning Runtime.
-    pub(crate) fn offer_fixups(
-        &self,
-        maintenance: Vec<(crate::storage::keys::TreeKey, crate::api::PartitionKey)>,
-    ) {
-        if !maintenance.is_empty() {
-            self.runtime.inner.offer_fixups(&self.manifest, maintenance);
-        }
-    }
-
     async fn execute_search(
         &self,
         prepared: search::PreparedSearch,
@@ -272,7 +264,9 @@ impl<B: Backend> Index<B> {
     ) -> Result<SearchOutcome> {
         let manifest = self.manifest_arc();
         let cache = self.partition_cache();
-        let (outcome, maintenance) = self
+        // Search is strictly read-only: pending Structure Maintenance is
+        // tracked by persisted `MaintenanceHint` keys and Foreground Mutations.
+        let (outcome, _maintenance) = self
             .run_foreground(
                 Operation::Search,
                 operation_options,
@@ -281,9 +275,6 @@ impl<B: Backend> Index<B> {
                 },
             )
             .await?;
-        // The search is the relevant access that rediscovers cold split and
-        // merge states; offering them is best-effort and loss-safe.
-        self.offer_fixups(maintenance);
         Ok(outcome)
     }
 

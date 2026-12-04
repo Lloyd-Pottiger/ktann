@@ -62,34 +62,48 @@ known outcome call shutdown explicitly.
 
 ### 3.1 Queue and worker lifecycle
 
-Relevant mutation and search paths may offer an actionable Fixup key to a
-bounded, deduplicating process-local queue. Eligibility is derived from the
-committed Header: threshold-crossing Ready partitions and durable split/merge
-source states are actionable, while healthy Ready partitions and
+Foreground mutation and topology completion paths may offer an actionable Fixup
+key to a bounded, deduplicating process-local queue; search is strictly
+read-only and never mutates the queue or storage. Eligibility is derived from
+the committed Header: threshold-crossing Ready partitions and durable
+split/merge source states are actionable, while healthy Ready partitions and
 ReceivingSplit targets are not. One committed mutation batch coalesces each
 partition before offering it. Admission bounds per-index and global
 concurrency. Queue full, duplicate admission, or worker loss is observable but
 does not affect correctness.
+
+Every actionable partition carries an advisory zero-value `MaintenanceHint` key
+under its Logical Index's dedicated prefix (`0x07`), written and deleted
+atomically with the Header or State transition. When `maintenance_workers > 0`,
+opening, creating, or publishing an Active index triggers a bounded,
+cursor-resuming scan of its `MaintenanceHint` prefix to seed pending work into
+the process-local queue without needing any search or write. Queue saturation
+sets a per-index rescan flag so idle workers sweep missed hints once queue
+slots free up, then sleep with zero polling when idle. Workers clean up stale
+hints only after update-protecting the partition's authority keys and
+confirming it is absent or non-actionable, while retaining hints for deferred
+or stalled intermediate states. There is no durable worker, leader, lease, or
+claim that one Runtime knows cluster-wide backlog.
 
 A fixup reads one Header/State pair and dispatches directly to the owning split
 or merge state machine, then runs a bounded number of whole state-machine steps
 with capped jittered backoff. An execution that consumes its step budget through
 successful progress returns the same admission to the queue tail; this keeps
 each execution bounded and fair without requiring another foreground access.
-Errors and cancellation retire the admission. Completing a split replaces the
-source's queue slot with best-effort offers for any actionable newly Ready
-targets and updated parent in one process-local queue transition, then publishes
-the final backlog; this catches immediately actionable follow-on work without
-exposing a false quiescent interval or making the split transaction or one
-worker execution unbounded. Normal queue capacity, deduplication, and loss rules still
-apply. Later relevant access may enqueue dropped or retired work again.
-There is no durable scan, queue, leader, lease, or claim that one Runtime knows
-cluster-wide backlog.
+Errors and cancellation retire the admission (scheduling a bounded backoff
+rescan for transient retryable/unknown outcomes). Completing a split or merge
+replaces the source's queue slot with best-effort offers for any actionable
+newly Ready targets and updated parent in one process-local queue transition,
+then publishes the final backlog; this catches immediately actionable follow-on
+work without exposing a false quiescent interval or making one transaction or
+worker execution unbounded. Normal queue capacity, deduplication, and loss
+rules still apply.
 
 Runtime construction starts the configured maintenance workers immediately.
-Zero workers disables background scheduling: that Runtime's offers are
-dropped, and topology changes advance only when driven outside it, which
-stays correct because every committed intermediate state remains searchable.
+Zero workers disables background scheduling and hint scanning: that Runtime's
+offers are dropped, and topology changes advance only when driven outside it,
+which stays correct because every committed intermediate state remains
+searchable.
 
 ### 3.2 Recovery age and timestamps
 
@@ -168,6 +182,9 @@ deadline, and cancellation bounds:
 - allocator high-water marks and ownership ranges;
 - absence of leftover Build State keys on an Active index (while tolerating
   deferred transient Build Unit keys until cleanup completes);
+- valid canonical key framing and empty `b""` values on any persistent
+  `MaintenanceHint` keys (failing closed on corrupt bytes while tolerating
+  advisory stale hints);
 - for graph-enabled indexes, every internal partition with at least
   `GRAPH_MIN_NODES` (64) Child Entries has a valid complete graph, every
   internal partition below 64 entries has no stray graph records, and every

@@ -306,9 +306,11 @@ pub async fn advance<B: Backend>(
     )
     .await?;
     match outcome {
-        fixup::Advance::Idle => Ok(()),
+        fixup::Advance::Stale { .. }
+        | fixup::Advance::Deferred { .. }
+        | fixup::Advance::WaitingOnTopology { .. } => Ok(()),
         fixup::Advance::Split { step, .. } => step.map(|_| ()),
-        fixup::Advance::Merge(result) => result.map(|_| ()),
+        fixup::Advance::Merge { step, .. } => step.map(|_| ()),
     }
 }
 
@@ -333,11 +335,13 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
                 split::advance_observed(backend, manifest, tree, partition, now, retry, authority)
                     .await,
             )),
-            Some(fixup::Action::Merge) => Ok(fixup::Advance::Merge(
+            Some(fixup::Action::Merge) => Ok(fixup::Advance::from_merge(
                 merge::advance_observed(backend, manifest, tree, partition, now, retry, authority)
                     .await,
             )),
-            None => Ok(fixup::Advance::Idle),
+            None => Ok(fixup::Advance::Stale {
+                hint_present: false,
+            }),
         };
     }
     // Graph publication owns in-flight steps that bypass the ordinary drivers.
@@ -368,17 +372,36 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
                 ));
             }
             PartitionTransition::Merging { .. } => {
-                return Ok(fixup::Advance::Merge(
-                    merge::drain_observed(backend, manifest, tree, partition, retry, authority)
-                        .await
-                        .map(|step| match step {
-                            merge::DrainStep::Drained { moved, remaining } => {
-                                merge::Advance::Drained { moved, remaining }
+                return Ok(
+                    match merge::drain_observed(
+                        backend, manifest, tree, partition, retry, authority,
+                    )
+                    .await
+                    {
+                        Ok((merge::DrainStep::Drained { moved, remaining }, followups)) => {
+                            fixup::Advance::Merge {
+                                step: Ok(merge::Advance::Drained { moved, remaining }),
+                                followups,
+                                no_ready_target: false,
                             }
-                            merge::DrainStep::NoReadyTarget => merge::Advance::Stalled,
-                            _ => merge::Advance::Idle,
-                        }),
-                ));
+                        }
+                        Ok((merge::DrainStep::NoReadyTarget, _)) => fixup::Advance::Merge {
+                            step: Ok(merge::Advance::Stalled),
+                            followups: Vec::new(),
+                            no_ready_target: true,
+                        },
+                        Ok((_, followups)) => fixup::Advance::Merge {
+                            step: Ok(merge::Advance::Idle),
+                            followups,
+                            no_ready_target: false,
+                        },
+                        Err(err) => fixup::Advance::Merge {
+                            step: Err(err),
+                            followups: Vec::new(),
+                            no_ready_target: false,
+                        },
+                    },
+                );
             }
             _ => {}
         }
@@ -407,7 +430,9 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
                 let Some(observed) =
                     reads::open_authority_read(backend, manifest, tree, partition).await?
                 else {
-                    return Ok(fixup::Advance::Idle);
+                    return Ok(fixup::Advance::Stale {
+                        hint_present: false,
+                    });
                 };
                 observed
             }
@@ -419,7 +444,9 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
         } = observed;
         if trained_split.is_some() && state != initial_state {
             // Another worker advanced the split. Its new phase owns the next step.
-            return Ok(fixup::Advance::Idle);
+            return Ok(fixup::Advance::Stale {
+                hint_present: false,
+            });
         }
         let participants =
             body_participants(&mut read, manifest, tree, partition, header, &state).await?;
@@ -456,7 +483,10 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
                     ) || parent_header.entry_count()
                         > manifest.config().max_internal_partition_entries()
                     {
-                        return Ok(fixup::Advance::Idle);
+                        let followup =
+                            fixup::is_actionable(manifest.config(), parent, parent_header)
+                                .then_some(parent);
+                        return Ok(fixup::Advance::WaitingOnTopology { followup });
                     }
                     body.add(left, centroids.left(), &mut read_bytes)?;
                     body.add(right, centroids.right(), &mut read_bytes)?;
@@ -612,7 +642,11 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
                     moves.push((entry, target));
                 }
                 if moves.is_empty() {
-                    return Ok(fixup::Advance::Merge(Ok(merge::Advance::Stalled)));
+                    return Ok(fixup::Advance::Merge {
+                        step: Ok(merge::Advance::Stalled),
+                        followups: Vec::new(),
+                        no_ready_target: true,
+                    });
                 }
                 for (entry, _) in &moves {
                     source_body.remove(entry.child())?;
@@ -627,7 +661,11 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
                     other_target: None,
                 }
             }
-            _ => return Ok(fixup::Advance::Idle),
+            _ => {
+                return Ok(fixup::Advance::Stale {
+                    hint_present: false,
+                });
+            }
         };
         drop(read);
         let (partitions, body_guards) = locked_bodies.take().ok_or_else(corrupt)?;
@@ -705,12 +743,13 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
                     crate::observe::labels::FixupKind::Split,
                     *moved,
                 ),
-                fixup::Advance::Merge(Ok(merge::Advance::Drained { moved, .. })) => {
-                    crate::observe::metrics::fixup_drain_step(
-                        crate::observe::labels::FixupKind::Merge,
-                        *moved,
-                    )
-                }
+                fixup::Advance::Merge {
+                    step: Ok(merge::Advance::Drained { moved, .. }),
+                    ..
+                } => crate::observe::metrics::fixup_drain_step(
+                    crate::observe::labels::FixupKind::Merge,
+                    *moved,
+                ),
                 _ => {}
             }
             return Ok(outcome);
@@ -847,19 +886,28 @@ async fn apply<T: WriteTxn>(
             remaining,
             ..
         } => {
-            let moved =
-                topology::relocate_child_entries(txn, tree, source, moves.clone(), *movement)
-                    .await?;
+            let (moved, followups) = topology::relocate_child_entries_with_followups(
+                txn,
+                tree,
+                source,
+                moves.clone(),
+                *movement,
+            )
+            .await?;
             if matches!(movement, topology::Movement::Split) {
                 fixup::Advance::split(Ok(split::Advance::Drained {
                     moved,
                     remaining: *remaining,
                 }))
             } else {
-                fixup::Advance::Merge(Ok(merge::Advance::Drained {
-                    moved,
-                    remaining: *remaining,
-                }))
+                fixup::Advance::Merge {
+                    step: Ok(merge::Advance::Drained {
+                        moved,
+                        remaining: *remaining,
+                    }),
+                    followups,
+                    no_ready_target: false,
+                }
             }
         }
         Edit::SplitComplete { left, right } => {
@@ -888,9 +936,29 @@ async fn apply<T: WriteTxn>(
         }
         Edit::MergeComplete => {
             match topology::finalize_merge_with_parent(txn, tree, source, removal, parent).await? {
-                topology::MergeCompletion::Completed => {
-                    fixup::Advance::Merge(Ok(merge::Advance::Completed))
+                topology::FinalizeMergeOutcome::Finalized {
+                    updated_parent: (parent, parent_header),
+                } => {
+                    let followups = if fixup::is_actionable(
+                        txn.require_manifest()?.config(),
+                        parent,
+                        parent_header,
+                    ) {
+                        vec![parent]
+                    } else {
+                        Vec::new()
+                    };
+                    fixup::Advance::Merge {
+                        step: Ok(merge::Advance::Completed),
+                        followups,
+                        no_ready_target: false,
+                    }
                 }
+                topology::FinalizeMergeOutcome::AlreadyCompleted => fixup::Advance::Merge {
+                    step: Ok(merge::Advance::Completed),
+                    followups: Vec::new(),
+                    no_ready_target: false,
+                },
                 _ => return Ok(None),
             }
         }

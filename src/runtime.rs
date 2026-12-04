@@ -319,13 +319,18 @@ impl<B: Backend> Runtime<B> {
         let name = IndexName::new(name)?;
         let (options, _drop_guard) = compute::drop_guarded_options(&options);
         let retry = lifecycle::RetryPolicy::from_config(self.config());
-        self.run_foreground(
-            Operation::DropIndex,
-            None,
-            options,
-            move |mut context| async move { lifecycle::drop_index(&mut context, name, retry).await },
-        )
-        .await
+        let dropped_id = self
+            .run_foreground(
+                Operation::DropIndex,
+                None,
+                options,
+                move |mut context| async move { lifecycle::drop_index(&mut context, name, retry).await },
+            )
+            .await?;
+        if let Some(id) = dropped_id {
+            self.handle.inner.unregister_index_for_maintenance(id);
+        }
+        Ok(())
     }
 
     /// Stops admission and waits for all admitted work to finish.

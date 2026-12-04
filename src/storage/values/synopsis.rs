@@ -22,7 +22,6 @@ use crate::search::predicate::{
 };
 
 use super::MAX_SYNOPSIS_BYTES;
-use super::ValueKind;
 use super::corrupt;
 use super::data::{decode_typed_value, encode_typed_value, visit_typed_value_bytes};
 use super::manifest::{BloomParameters, IndexManifest};
@@ -447,7 +446,7 @@ impl<'a> RawCursor<'a> {
     fn framed(bytes: &'a [u8]) -> Result<Self> {
         if bytes.is_empty()
             || bytes.len() > MAX_SYNOPSIS_BYTES
-            || bytes[0] != ValueKind::PartitionSynopsis.tag()
+            || bytes[0] != super::TAG_PARTITION_SYNOPSIS
         {
             return Err(corrupt());
         }

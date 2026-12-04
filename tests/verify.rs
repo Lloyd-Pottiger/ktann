@@ -1434,3 +1434,59 @@ async fn mismatched_record_tree_key_field_is_record_projection_mismatch() {
     assert_eq!(report.issues[0].record_id, Some(rid(0)));
     runtime.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn maintenance_hints_verify_clean_and_reject_corrupt_framing() {
+    // Oversized Ready root automatically persists a valid MaintenanceHint.
+    let (backend, runtime, index) = setup(config_with(1, Some((1, 2)))).await;
+    insert_all(
+        &index,
+        vec![record(0, 0.0, 1), record(1, 1.0, 1), record(2, 2.0, 1)],
+    )
+    .await;
+    let index_id = index.logical_index_id();
+
+    // Valid persisted hint on an actionable partition verifies complete with 0 issues.
+    let report = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify with active hint");
+    assert!(report.complete && report.issues.is_empty(), "{report:?}");
+    assert_eq!(report.topology.actionable_partitions, 1);
+
+    // An advisory stale hint (well-formed key + empty value for a non-existent
+    // partition) is tolerated cleanly by offline verify.
+    let stale_key = keys::maintenance_hint_key(index_id, &tree_key(1), pk(99));
+    raw_put(&backend, stale_key.clone(), Bytes::new()).await;
+    let report = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify with advisory stale hint");
+    assert!(report.complete && report.issues.is_empty(), "{report:?}");
+
+    // Non-empty value on a MaintenanceHint key fails closed as InvalidEncoding
+    // with redacted (tree_key_hash, partition) context.
+    raw_put(&backend, stale_key.clone(), Bytes::from_static(b"\x00")).await;
+    let report = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify corrupt hint value");
+    assert!(report.complete);
+    assert_eq!(kinds(&report), vec![VerifyIssueKind::InvalidEncoding]);
+    assert_eq!(report.issues[0].partition_key, pk(99));
+    raw_delete(&backend, stale_key).await;
+
+    // Truncated / trailing-byte MaintenanceHint keys fail closed as InvalidEncoding.
+    let mut trailing_key = keys::maintenance_hint_key(index_id, &tree_key(1), pk(42));
+    trailing_key.push(0x00);
+    raw_put(&backend, trailing_key.clone(), Bytes::new()).await;
+    let report = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify corrupt hint key");
+    assert!(report.complete);
+    assert_eq!(kinds(&report), vec![VerifyIssueKind::InvalidEncoding]);
+    raw_delete(&backend, trailing_key).await;
+
+    runtime.shutdown().await.expect("shutdown");
+}

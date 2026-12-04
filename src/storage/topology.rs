@@ -34,14 +34,17 @@ pub(crate) use authority::{
     authority_for_update, read_authority, read_authority_batch, read_authority_pair,
 };
 pub(crate) use discovery::{IncomingEdgeProof, LevelCandidate, same_level_candidates};
-pub(crate) use relocation::leaf_relocation_batch_limit;
 pub use relocation::{
     LeafDrainEntry, Movement, read_child_drain_candidates, read_leaf_drain_candidates,
     relocate_child_entries, relocate_leaf_entries,
 };
+pub(crate) use relocation::{
+    leaf_relocation_batch_limit, relocate_child_entries_with_followups,
+    relocate_leaf_entries_with_followups,
+};
 pub(crate) use transitions::{
-    FinalizeOutcome, expose_split_targets_with_parent, finalize_merge_with_parent,
-    finalize_split_with_parent,
+    FinalizeMergeOutcome, FinalizeOutcome, expose_split_targets_with_parent,
+    finalize_merge_with_parent, finalize_split_with_parent,
 };
 pub use transitions::{
     MergeCompletion, MergeStart, SourceRemoval, SplitCompletion, SplitExposure, SplitStart,

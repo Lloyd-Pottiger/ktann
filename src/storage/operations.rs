@@ -166,6 +166,15 @@ impl LogicalRange {
         )
     }
 
+    /// Selects every persistent Structure Maintenance hint in one Logical Index.
+    #[must_use]
+    pub fn maintenance_hints(manifest: &IndexManifest) -> Self {
+        Self::bind(
+            manifest,
+            keys::maintenance_hint_range(manifest.logical_index_id()),
+        )
+    }
+
     /// Selects Tree Manifests within one planned raw directory range.
     ///
     /// The Tree Key planner owns the bytes of `raw`; this constructor only

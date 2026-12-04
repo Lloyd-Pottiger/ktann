@@ -1,0 +1,213 @@
+//! Persistent lightweight Structure Maintenance hints.
+//!
+//! Every actionable partition — an oversized `Ready` partition, an undersized
+//! non-root `Ready` partition, or a `Splitting`, `DrainingSplit`, or `Merging`
+//! source — carries a zero-value [`LogicalKey::MaintenanceHint`] under the
+//! owning Logical Index's dedicated prefix (`0x07`). Hints are updated
+//! atomically inside the same Foreground Mutation or topology transaction that
+//! changes the partition's Header or State, so search remains 100% read-only
+//! while process restarts and queue overflows recover pending maintenance via a
+//! bounded scan of the hint prefix.
+//!
+//! Hints are advisory scheduling pointers, never topology authority: workers
+//! always re-read the partition's Header and State before acting, and delete a
+//! stale hint only after update-protecting those authority keys so a concurrent
+//! transition back into an actionable state aborts the cleanup instead of
+//! losing the new hint.
+
+use crate::api::{Error, ErrorKind, IndexConfig, LogicalIndexId, PartitionKey, Result};
+use crate::storage::backend::{ReadOps, ScanLimits, WriteTxn};
+use crate::storage::keys::{LogicalKey, TreeKey};
+use crate::storage::values::{IndexManifest, PartitionHeader, PartitionState, PersistentValue};
+use crate::storage::{
+    LogicalRange, LogicalScanCursor, MutationBuilder, ReadLogicalTxn, WriteLogicalTxn, topology,
+};
+
+/// Returns whether one committed Header identifies actionable Structure Maintenance.
+///
+/// The stable root never merges. Intermediate split/merge source states remain
+/// actionable regardless of count, while `ReceivingSplit` targets cannot
+/// advance independently (their `DrainingSplit` source owns the hint until
+/// completion promotes both targets to `Ready`).
+#[must_use]
+pub(crate) fn is_actionable(
+    config: &IndexConfig,
+    partition: PartitionKey,
+    header: PartitionHeader,
+) -> bool {
+    match header.state() {
+        PartitionState::Ready => {
+            header.entry_count() > config.max_partition_entries(header.level())
+                || (partition != PartitionKey::ROOT
+                    && header.entry_count() < config.min_partition_entries(header.level()))
+        }
+        PartitionState::Splitting | PartitionState::DrainingSplit | PartitionState::Merging => true,
+        PartitionState::ReceivingSplit => false,
+    }
+}
+
+/// Builds the typed maintenance-hint key for one partition.
+#[must_use]
+pub(crate) fn hint_key(
+    index: LogicalIndexId,
+    tree_key: &TreeKey,
+    partition: PartitionKey,
+) -> LogicalKey {
+    LogicalKey::MaintenanceHint {
+        index,
+        tree_key: tree_key.clone(),
+        partition,
+    }
+}
+
+/// Stages an idempotent persistent hint put into `mutations`.
+pub(crate) fn stage_put(
+    mutations: &mut MutationBuilder<'_>,
+    index: LogicalIndexId,
+    tree_key: &TreeKey,
+    partition: PartitionKey,
+) -> Result<()> {
+    mutations.put(
+        hint_key(index, tree_key, partition),
+        PersistentValue::MaintenanceHint,
+    )
+}
+
+/// Stages an idempotent persistent hint delete into `mutations`.
+pub(crate) fn stage_delete(
+    mutations: &mut MutationBuilder<'_>,
+    index: LogicalIndexId,
+    tree_key: &TreeKey,
+    partition: PartitionKey,
+) -> Result<()> {
+    mutations.delete(hint_key(index, tree_key, partition))
+}
+
+/// Stages a hint put or delete only when a partition crosses the actionable
+/// boundary from `before` to `after`.
+///
+/// Returns `true` when the partition transitioned from non-actionable to
+/// actionable. Leaving already-actionable and already-healthy partitions
+/// untouched avoids redundant hint writes on hot foreground paths.
+pub(crate) fn stage_transition(
+    mutations: &mut MutationBuilder<'_>,
+    config: &IndexConfig,
+    index: LogicalIndexId,
+    tree_key: &TreeKey,
+    partition: PartitionKey,
+    before: PartitionHeader,
+    after: PartitionHeader,
+) -> Result<bool> {
+    let was_actionable = is_actionable(config, partition, before);
+    let now_actionable = is_actionable(config, partition, after);
+    if !was_actionable && now_actionable {
+        stage_put(mutations, index, tree_key, partition)?;
+        return Ok(true);
+    }
+    if was_actionable && !now_actionable {
+        stage_delete(mutations, index, tree_key, partition)?;
+    }
+    Ok(false)
+}
+
+/// Unconditionally aligns a partition's hint with `header`: puts when
+/// actionable and deletes otherwise.
+///
+/// Returns `true` when `header` is actionable. Used on split completion when a
+/// partition leaves an intermediate state and its final hint state must be
+/// exact regardless of prior history.
+pub(crate) fn stage_set_or_clear(
+    mutations: &mut MutationBuilder<'_>,
+    config: &IndexConfig,
+    index: LogicalIndexId,
+    tree_key: &TreeKey,
+    partition: PartitionKey,
+    header: PartitionHeader,
+) -> Result<bool> {
+    if is_actionable(config, partition, header) {
+        stage_put(mutations, index, tree_key, partition)?;
+        Ok(true)
+    } else {
+        stage_delete(mutations, index, tree_key, partition)?;
+        Ok(false)
+    }
+}
+
+/// Returns whether a persistent hint currently exists for `partition` in `txn`'s snapshot.
+pub(crate) async fn exists<T: ReadOps>(
+    txn: &mut ReadLogicalTxn<'_, T>,
+    index: LogicalIndexId,
+    tree_key: &TreeKey,
+    partition: PartitionKey,
+) -> Result<bool> {
+    match txn.get(hint_key(index, tree_key, partition)).await? {
+        Some(PersistentValue::MaintenanceHint) => Ok(true),
+        Some(_) => Err(Error::new(ErrorKind::Corruption)),
+        None => Ok(false),
+    }
+}
+
+/// Scans one bounded page of persistent maintenance hints for `manifest`.
+///
+/// Any unexpected key or noncanonical value inside the hint range fails closed
+/// with [`ErrorKind::Corruption`].
+pub(crate) async fn scan_page<T: ReadOps>(
+    txn: &mut ReadLogicalTxn<'_, T>,
+    manifest: &IndexManifest,
+    cursor: Option<&LogicalScanCursor>,
+    limits: ScanLimits,
+) -> Result<(Vec<(TreeKey, PartitionKey)>, Option<LogicalScanCursor>)> {
+    let range = LogicalRange::maintenance_hints(manifest);
+    let page = txn.scan(&range, cursor, limits).await?;
+    let (items, next_cursor) = page.into_parts();
+    let mut hints = Vec::with_capacity(items.len());
+    for item in items {
+        match (item.key(), item.value()) {
+            (
+                LogicalKey::MaintenanceHint {
+                    index,
+                    tree_key,
+                    partition,
+                },
+                PersistentValue::MaintenanceHint,
+            ) if *index == manifest.logical_index_id() => {
+                hints.push((tree_key.clone(), *partition));
+            }
+            _ => return Err(Error::new(ErrorKind::Corruption)),
+        }
+    }
+    Ok((hints, next_cursor))
+}
+
+/// Deletes a stale hint inside `txn` only after update-protecting the
+/// partition's authority keys and confirming it is absent or non-actionable.
+///
+/// Returns `Ok(true)` when a delete was staged and `txn` should be committed,
+/// or `Ok(false)` when no write is needed (the partition is still actionable or
+/// the hint is already absent).
+pub(crate) async fn delete_if_stale<T: WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    tree_key: &TreeKey,
+    partition: PartitionKey,
+) -> Result<bool> {
+    let manifest = txn.require_manifest()?;
+    let index = manifest.logical_index_id();
+    // Update-protecting the authority pair ensures any concurrent mutation or
+    // transition that makes this partition actionable aborts this cleanup
+    // commit rather than deleting the freshly written hint.
+    if let Some((header, _)) =
+        topology::authority_for_update(txn, index, tree_key, partition).await?
+        && is_actionable(manifest.config(), partition, header)
+    {
+        return Ok(false);
+    }
+    let key = hint_key(index, tree_key, partition);
+    match txn.get(key.clone()).await? {
+        Some(PersistentValue::MaintenanceHint) => {
+            txn.delete(key).await?;
+            Ok(true)
+        }
+        Some(_) => Err(Error::new(ErrorKind::Corruption)),
+        None => Ok(false),
+    }
+}

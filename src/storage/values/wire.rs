@@ -13,9 +13,10 @@ pub(super) struct Encoder {
 
 impl Encoder {
     pub(super) fn new(kind: ValueKind) -> Self {
-        Self {
-            bytes: vec![kind.tag()],
-        }
+        let tag = kind
+            .tag()
+            .expect("Encoder is only constructed for tagged persistent value kinds");
+        Self { bytes: vec![tag] }
     }
 
     pub(super) fn len(&self) -> usize {
@@ -110,7 +111,10 @@ pub(super) struct Decoder {
 
 impl Decoder {
     pub(super) fn framed(expected: ValueKind, bytes: Bytes) -> Result<Self> {
-        if bytes.is_empty() || bytes.len() > MAX_VALUE_BYTES || bytes[0] != expected.tag() {
+        let Some(tag) = expected.tag() else {
+            return Err(corrupt());
+        };
+        if bytes.is_empty() || bytes.len() > MAX_VALUE_BYTES || bytes[0] != tag {
             return Err(corrupt());
         }
         Ok(Self { bytes, position: 1 })
