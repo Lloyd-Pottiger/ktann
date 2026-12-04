@@ -1,9 +1,11 @@
 //! Search vector validation, distance, normalization, and centroid math.
 //!
-//! Routing, placement, exact reranking, and Cosine normalization share a fixed
-//! eight-chain `f64` reduction structured as four contiguous `[f64; 2]` pairs
-//! so LLVM emits clean vector loads and non-FMA arithmetic without lane swaps
-//! or scalar element gathers.
+//! Approximate routing and placement use ADR 0031's bit-deterministic fixed
+//! eight-chain non-FMA `f32` reduction (structured as two contiguous `[f32; 4]`
+//! vectors so LLVM emits full 4-lane SIMD without scalar splitting), falling
+//! back fail-closed to the fixed eight-chain `f64` reduction on overflow or
+//! subnormal-risk magnitudes. Exact reranking and Cosine normalization remain
+//! strictly in fixed eight-chain `f64`.
 
 use std::cmp::Ordering;
 use std::mem::size_of;
@@ -95,9 +97,10 @@ impl MetricKernel {
     /// each component for every distance. Callers must establish those input
     /// invariants through preprocessing, persistent decoding, or validation.
     ///
-    /// Eight independent chains structured as four contiguous `[f64; 2]` pairs
-    /// shorten the dependency path while preserving bit-identical reduction
-    /// across scalar and batched callers.
+    /// Uses ADR 0031's bit-deterministic fixed eight-chain non-FMA `f32`
+    /// reduction when the result is guaranteed free of overflow and material
+    /// subnormal precision loss, falling back to fixed eight-chain `f64`
+    /// otherwise. Scalar and batched callers are bit-identical across ISAs.
     pub(crate) fn routing_distances_validated<const N: usize>(
         self,
         routings: [&[f32]; N],
@@ -106,45 +109,8 @@ impl MetricKernel {
         distances_validated(self.metric, routings, centroid)
     }
 
-    // Temporarily retained until Wave 2 removes remaining callers in `maintenance/routing.rs`
-    // and `search/local_hnsw/tests.rs` (owned by Wave 1C).
-    #[allow(dead_code)]
-    fn placement_distance(self, routing: &[f32], centroid: &[f32]) -> Result<f64> {
-        validate_vector(routing, self.dimension, VectorSource::Caller)?;
-        validate_vector(centroid, self.dimension, VectorSource::Persistent)?;
-        Ok(self.placement_distances_validated([routing], centroid)[0])
-    }
-
-    // Temporarily retained until Wave 2 cleanup.
-    #[allow(dead_code)]
-    fn placement_distances<const N: usize>(
-        self,
-        routings: [&[f32]; N],
-        centroid: &[f32],
-    ) -> Result<[f64; N]> {
-        for routing in routings {
-            validate_vector(routing, self.dimension, VectorSource::Caller)?;
-        }
-        validate_vector(centroid, self.dimension, VectorSource::Persistent)?;
-        Ok(self.placement_distances_validated(routings, centroid))
-    }
-
-    // Temporarily retained until Wave 2 cleanup.
-    #[allow(dead_code)]
-    fn placement_centroid_distances<const N: usize>(
-        self,
-        routing: &[f32],
-        centroids: [&[f32]; N],
-    ) -> Result<[f64; N]> {
-        validate_vector(routing, self.dimension, VectorSource::Caller)?;
-        for centroid in centroids {
-            validate_vector(centroid, self.dimension, VectorSource::Persistent)?;
-        }
-        Ok(self.placement_distances_validated(centroids, routing))
-    }
-
     /// Scores validated finite vectors under [`Self::clustering_metric`] using
-    /// the same fixed eight-chain `f64` reduction as [`Self::routing_distances_validated`].
+    /// the same fixed eight-chain reduction as [`Self::routing_distances_validated`].
     pub(crate) fn placement_distances_validated<const N: usize>(
         self,
         routings: [&[f32]; N],
@@ -361,44 +327,8 @@ impl VectorKernel {
         Ok(norm)
     }
 
-    // Temporarily retained for `search/local_hnsw/tests.rs` (Wave 1C); Wave 2 removes it.
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn routing_distance(&self, routing: &[f32], centroid: &[f32]) -> Result<f64> {
-        validate_vector(routing, self.dimension(), VectorSource::Caller)?;
-        validate_vector(centroid, self.dimension(), VectorSource::Persistent)?;
-        Ok(self.metric.routing_distances_validated([routing], centroid)[0])
-    }
-
-    // Temporarily retained until Wave 2 removes callers in `maintenance/routing.rs`
-    // and `search/local_hnsw/tests.rs` (Wave 1C).
-    #[allow(dead_code)]
-    pub(crate) fn placement_distance(&self, routing: &[f32], centroid: &[f32]) -> Result<f64> {
-        self.metric.placement_distance(routing, centroid)
-    }
-
-    // Temporarily retained until Wave 2 cleanup.
-    #[allow(dead_code)]
-    pub(crate) fn placement_distances<const N: usize>(
-        &self,
-        routings: [&[f32]; N],
-        centroid: &[f32],
-    ) -> Result<[f64; N]> {
-        self.metric.placement_distances(routings, centroid)
-    }
-
-    // Temporarily retained until Wave 2 cleanup.
-    #[allow(dead_code)]
-    pub(crate) fn placement_centroid_distances<const N: usize>(
-        &self,
-        routing: &[f32],
-        centroids: [&[f32]; N],
-    ) -> Result<[f64; N]> {
-        self.metric.placement_centroid_distances(routing, centroids)
-    }
-
     /// Scores validated finite vectors under [`Self::clustering_metric`] using
-    /// the same fixed eight-chain `f64` reduction as [`MetricKernel::routing_distances_validated`].
+    /// the same fixed eight-chain reduction as [`MetricKernel::routing_distances_validated`].
     pub(crate) fn placement_distances_validated<const N: usize>(
         &self,
         routings: [&[f32]; N],
@@ -409,16 +339,31 @@ impl VectorKernel {
     }
 }
 
+/// Minimum absolute `f32` distance magnitude accepted without falling back to
+/// exact `f64` accumulation.
+///
+/// With `f32::MIN_POSITIVE ~= 1.175e-38` and `MAX_DIMENSION = 16_384`, the sum
+/// of all potentially subnormal products or squared differences is strictly
+/// below `1.93e-34`, which is `< 0.002 * f32::EPSILON` relative to `1.0e-24`.
+/// Combined with finiteness (`< f32::INFINITY`), any `f32` result whose
+/// cleared-sign bit pattern lies in `[F32_MIN_SAFE_RESULT_BITS, F32_INFINITY_BITS)`
+/// is guaranteed free of intermediate overflow and material subnormal loss.
+const F32_MIN_SAFE_RESULT_BITS: u32 = 1.0e-24_f32.to_bits();
+const F32_INFINITY_BITS: u32 = f32::INFINITY.to_bits();
+
+#[inline(always)]
+fn reduce_f32_8(s0: [f32; 4], s1: [f32; 4]) -> f32 {
+    ((s0[0] + s0[1]) + (s0[2] + s0[3])) + ((s1[0] + s1[1]) + (s1[2] + s1[3]))
+}
+
 #[inline(always)]
 fn reduce_f64_8(sums: [f64; 8]) -> f64 {
     ((sums[0] + sums[1]) + (sums[2] + sums[3])) + ((sums[4] + sums[5]) + (sums[6] + sums[7]))
 }
 
-/// Scores validated finite vectors under `metric` with the fixed eight-chain `f64` reduction.
-///
-/// Evaluates one lane at a time via [`distance_validated`] so every lane keeps
-/// all four `[f64; 2]` accumulators in registers with full vectorization, zero
-/// register spilling, and one uniform reduction order across every dimension.
+/// Scores validated finite vectors under `metric` with the fixed eight-chain
+/// `f32` reduction and fail-closed `f64` fallback.
+#[inline]
 fn distances_validated<const N: usize>(
     metric: Metric,
     routings: [&[f32]; N],
@@ -427,9 +372,95 @@ fn distances_validated<const N: usize>(
     routings.map(|routing| distance_validated(metric, routing, centroid))
 }
 
-/// Scores one validated pair under `metric` using four contiguous `[f64; 2]`
-/// accumulators (fixed eight-chain non-FMA reduction).
+/// Scores one validated pair under `metric` in ADR 0031's fixed eight-chain
+/// non-FMA `f32` order (structured as two contiguous `[f32; 4]` accumulators
+/// so LLVM emits clean 4-lane SIMD for both L2 and dot products), falling back
+/// to [`distance_validated_f64`] on non-finite overflow or subnormal-risk
+/// magnitudes (`|result| < 1e-24`).
+#[inline]
 fn distance_validated(metric: Metric, routing: &[f32], centroid: &[f32]) -> f64 {
+    let approx = distance_f32_8(metric, routing, centroid);
+    let mag_bits = approx.to_bits() & 0x7fff_ffff;
+    if (F32_MIN_SAFE_RESULT_BITS..F32_INFINITY_BITS).contains(&mag_bits) {
+        f64::from(approx)
+    } else {
+        distance_validated_f64_fallback(metric, routing, centroid)
+    }
+}
+
+/// Fixed eight-chain non-FMA `f32` distance kernel matching ADR 0031's exact
+/// pairwise reduction order across x86 and ARM ISAs.
+#[inline]
+fn distance_f32_8(metric: Metric, routing: &[f32], centroid: &[f32]) -> f32 {
+    let mut s0 = [0.0_f32; 4];
+    let mut s1 = [0.0_f32; 4];
+    let (r_blocks, r_tail) = routing.as_chunks::<8>();
+    let (c_blocks, c_tail) = centroid.as_chunks::<8>();
+    let blocks = r_blocks.len().min(c_blocks.len());
+    let tail = r_tail.len().min(c_tail.len());
+    let (r_blocks, c_blocks) = (&r_blocks[..blocks], &c_blocks[..blocks]);
+    let (r_tail, c_tail) = (&r_tail[..tail], &c_tail[..tail]);
+    match metric {
+        Metric::L2 => {
+            for (a, b) in r_blocks.iter().zip(c_blocks) {
+                for k in 0..4 {
+                    let d = a[k] - b[k];
+                    s0[k] += d * d;
+                }
+                for k in 0..4 {
+                    let d = a[k + 4] - b[k + 4];
+                    s1[k] += d * d;
+                }
+            }
+            if tail != 0 {
+                let mut sums = [s0[0], s0[1], s0[2], s0[3], s1[0], s1[1], s1[2], s1[3]];
+                for k in 0..tail {
+                    let d = r_tail[k] - c_tail[k];
+                    sums[k] += d * d;
+                }
+                reduce_f32_8(
+                    [sums[0], sums[1], sums[2], sums[3]],
+                    [sums[4], sums[5], sums[6], sums[7]],
+                )
+            } else {
+                reduce_f32_8(s0, s1)
+            }
+        }
+        Metric::Cosine | Metric::InnerProduct => {
+            for (a, b) in r_blocks.iter().zip(c_blocks) {
+                for k in 0..4 {
+                    s0[k] += a[k] * b[k];
+                }
+                for k in 0..4 {
+                    s1[k] += a[k + 4] * b[k + 4];
+                }
+            }
+            let dot = if tail != 0 {
+                let mut sums = [s0[0], s0[1], s0[2], s0[3], s1[0], s1[1], s1[2], s1[3]];
+                for k in 0..tail {
+                    sums[k] += r_tail[k] * c_tail[k];
+                }
+                reduce_f32_8(
+                    [sums[0], sums[1], sums[2], sums[3]],
+                    [sums[4], sums[5], sums[6], sums[7]],
+                )
+            } else {
+                reduce_f32_8(s0, s1)
+            };
+            -dot
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn distance_validated_f64_fallback(metric: Metric, routing: &[f32], centroid: &[f32]) -> f64 {
+    distance_validated_f64(metric, routing, centroid)
+}
+
+/// Scores one validated pair under `metric` using four contiguous `[f64; 2]`
+/// accumulators (fixed eight-chain non-FMA `f64` reduction).
+fn distance_validated_f64(metric: Metric, routing: &[f32], centroid: &[f32]) -> f64 {
     let mut s0 = [0.0_f64; 2];
     let mut s1 = [0.0_f64; 2];
     let mut s2 = [0.0_f64; 2];
@@ -546,8 +577,8 @@ impl ExactQuery<'_> {
     pub(crate) fn distance_validated(&self, record: &[f32]) -> Result<f64> {
         debug_assert_eq!(record.len(), self.components.len());
         match self.metric {
-            Metric::L2 => Ok(distance_validated(Metric::L2, self.components, record)),
-            Metric::InnerProduct => Ok(distance_validated(
+            Metric::L2 => Ok(distance_validated_f64(Metric::L2, self.components, record)),
+            Metric::InnerProduct => Ok(distance_validated_f64(
                 Metric::InnerProduct,
                 self.components,
                 record,
@@ -1119,11 +1150,33 @@ mod tests {
                             sum = next;
                             magnitude += term.abs();
                         }
-                        let tolerance = (dimension + 2) as f64 * f64::EPSILON * magnitude;
+                        // Normal-range distances use fixed-order f32 accumulation;
+                        // overflow and subnormal-risk results (< 1e-24) fall back
+                        // to fixed-order f64.
+                        let used_f32 = {
+                            let approx = distance_f32_8(metric, vector, &centroid);
+                            let mag_bits = approx.to_bits() & 0x7fff_ffff;
+                            (F32_MIN_SAFE_RESULT_BITS..F32_INFINITY_BITS).contains(&mag_bits)
+                        };
+                        let epsilon = if used_f32 {
+                            f64::from(f32::EPSILON)
+                        } else {
+                            f64::EPSILON
+                        };
+                        let tolerance = (dimension + 4) as f64 * epsilon * magnitude;
                         assert!(
                             (distance - (sum + correction)).abs() <= tolerance,
-                            "routing accuracy metric={metric:?} dimension={dimension} trial={trial}"
+                            "routing accuracy metric={metric:?} dimension={dimension} trial={trial} used_f32={used_f32} distance={distance} expected={} diff={} tol={tolerance}",
+                            sum + correction,
+                            (distance - (sum + correction)).abs()
                         );
+                        if !used_f32 {
+                            assert_eq!(
+                                distance.to_bits(),
+                                distance_validated_f64(metric, vector, &centroid).to_bits(),
+                                "f64 fallback parity metric={metric:?} dimension={dimension} trial={trial}"
+                            );
+                        }
                         assert_eq!(
                             kernel
                                 .metric_kernel()
@@ -1212,6 +1265,56 @@ mod tests {
     }
 
     #[test]
+    fn routing_f32_falls_back_to_f64_on_overflow_subnormals_and_cancellation() {
+        for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
+            let kernel = MetricKernel::new(2, metric).unwrap();
+            let cases: &[([f32; 2], [f32; 2])] = &[
+                // Overflow to +inf / NaN in f32
+                ([1.0e20, 1.0e20], [1.0e20, -1.0e20]),
+                ([f32::MAX, 0.0], [-f32::MAX, 0.0]),
+                ([f32::MAX, f32::MAX], [f32::MAX, -f32::MAX]),
+                // Subnormal / underflow-risk tiny vectors
+                ([1.0e-20, 0.0], [2.0e-20, 0.0]),
+                ([f32::MIN_POSITIVE, 0.0], [0.0, 0.0]),
+                ([f32::from_bits(1), 0.0], [f32::from_bits(2), 0.0]),
+                // Mixed-scale near-identical vectors where f32 L2 collapses to 0
+                ([1.0, 1.0e-25], [1.0, 0.0]),
+                // Exact zeros / duplicates
+                ([0.0, -0.0], [0.0, 0.0]),
+                ([1.5, -2.5], [1.5, -2.5]),
+            ];
+            for (a, b) in cases {
+                let got = kernel.routing_distances_validated([a.as_slice()], b)[0];
+                let exact_f64 = distance_validated_f64(metric, a, b);
+                assert!(got.is_finite(), "metric={metric:?} a={a:?} b={b:?}");
+                // When the f32 path is unsafe, the result must be bit-identical to f64.
+                let approx = distance_f32_8(metric, a, b);
+                let mag_bits = approx.to_bits() & 0x7fff_ffff;
+                if !(F32_MIN_SAFE_RESULT_BITS..F32_INFINITY_BITS).contains(&mag_bits) {
+                    assert_eq!(
+                        got.to_bits(),
+                        exact_f64.to_bits(),
+                        "expected exact f64 fallback for metric={metric:?} a={a:?} b={b:?}"
+                    );
+                }
+                // Symmetry holds across both f32 and f64 paths.
+                let rev = kernel.routing_distances_validated([b.as_slice()], a)[0];
+                assert_eq!(got.to_bits(), rev.to_bits());
+            }
+        }
+        // High-dimensional sum overflow (individually finite products summing > f32::MAX).
+        let big = vec![1.0e19_f32; 128];
+        let neg_big = vec![-1.0e19_f32; 128];
+        for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
+            let kernel = MetricKernel::new(128, metric).unwrap();
+            let got = kernel.routing_distances_validated([big.as_slice()], &neg_big)[0];
+            let expected = distance_validated_f64(metric, &big, &neg_big);
+            assert!(got.is_finite());
+            assert_eq!(got.to_bits(), expected.to_bits());
+        }
+    }
+
+    #[test]
     fn metric_kernel_and_batched_f64_match_single_lane_bits() {
         let mut state = 0x71ab_45cd_u32;
         let mut next = || {
@@ -1256,6 +1359,99 @@ mod tests {
                     assert_eq!(md4[lane].to_bits(), d4[lane].to_bits());
                     let p1 = mk.placement_distances_validated([refs[lane]], &shared)[0];
                     assert_eq!(p4[lane].to_bits(), p1.to_bits());
+                }
+            }
+        }
+    }
+
+    mod proptests {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        fn finite_f32() -> impl Strategy<Value = f32> {
+            prop_oneof![
+                3 => -1.0e4_f32..=1.0e4_f32,
+                2 => any::<u32>().prop_map(|bits| f32::from_bits(bits & 0xfeff_ffff)),
+                1 => prop::sample::select(vec![
+                    0.0_f32,
+                    -0.0_f32,
+                    f32::MIN_POSITIVE,
+                    -f32::MIN_POSITIVE,
+                    f32::from_bits(1),
+                    f32::MAX,
+                    -f32::MAX,
+                    1.0e-20_f32,
+                    1.0e20_f32,
+                ]),
+            ]
+        }
+
+        fn vec_pair() -> impl Strategy<Value = (Vec<f32>, Vec<f32>)> {
+            (1_usize..=64).prop_flat_map(|dim| {
+                (
+                    prop::collection::vec(finite_f32(), dim),
+                    prop::collection::vec(finite_f32(), dim),
+                )
+            })
+        }
+
+        proptest! {
+            #[test]
+            fn routing_f32_and_f64_fallback_preserve_finiteness_symmetry_and_accuracy(
+                (a, b) in vec_pair(),
+            ) {
+                let dim = a.len();
+                for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
+                    let kernel = MetricKernel::new(dim, metric).unwrap();
+                    let d_ab = kernel.routing_distances_validated([a.as_slice()], &b)[0];
+                    let d_ba = kernel.routing_distances_validated([b.as_slice()], &a)[0];
+                    prop_assert!(d_ab.is_finite());
+                    prop_assert_eq!(d_ab.to_bits(), d_ba.to_bits());
+
+                    let batch = kernel.routing_distances_validated([a.as_slice(), b.as_slice()], &b);
+                    prop_assert_eq!(batch[0].to_bits(), d_ab.to_bits());
+                    let d_bb = kernel.routing_distances_validated([b.as_slice()], &b)[0];
+                    prop_assert_eq!(batch[1].to_bits(), d_bb.to_bits());
+
+                    let approx = distance_f32_8(metric, &a, &b);
+                    let mag_bits = approx.to_bits() & 0x7fff_ffff;
+                    let used_f32 =
+                        (F32_MIN_SAFE_RESULT_BITS..F32_INFINITY_BITS).contains(&mag_bits);
+                    if used_f32 {
+                        prop_assert_eq!(d_ab.to_bits(), f64::from(approx).to_bits());
+                    } else {
+                        prop_assert_eq!(
+                            d_ab.to_bits(),
+                            distance_validated_f64(metric, &a, &b).to_bits()
+                        );
+                    }
+
+                    let mut sum = 0.0_f64;
+                    let mut corr = 0.0_f64;
+                    let mut magnitude = 0.0_f64;
+                    for (&x, &y) in a.iter().zip(&b) {
+                        let (x, y) = (f64::from(x), f64::from(y));
+                        let term = match metric {
+                            Metric::L2 => (x - y) * (x - y),
+                            Metric::Cosine | Metric::InnerProduct => -(x * y),
+                        };
+                        let next = sum + term;
+                        corr += if sum.abs() >= term.abs() {
+                            (sum - next) + term
+                        } else {
+                            (term - next) + sum
+                        };
+                        sum = next;
+                        magnitude += term.abs();
+                    }
+                    let eps = if used_f32 {
+                        f64::from(f32::EPSILON)
+                    } else {
+                        f64::EPSILON
+                    };
+                    let tol = (dim + 4) as f64 * eps * magnitude;
+                    prop_assert!((d_ab - (sum + corr)).abs() <= tol);
                 }
             }
         }

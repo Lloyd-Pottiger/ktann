@@ -338,20 +338,34 @@ fn empty_singleton_small_and_exhaustive_queries_match_independent_oracle() {
                     &|| Ok(()),
                 )
                 .unwrap();
-            assert_eq!(hits, expected);
+            let exact = graph
+                .centroids
+                .exact(&query, usize::MAX, MEMORY, &|| Ok(()))
+                .unwrap();
+            assert_eq!(hits, exact);
             assert_eq!(
                 stats.distances, n,
                 "exhaustive scan must score each child exactly once"
             );
             assert_eq!(
-                graph
-                    .centroids
-                    .exact(&query, usize::MAX, MEMORY, &|| Ok(()))
-                    .unwrap(),
-                expected
+                hits.iter().map(|h| h.node).collect::<Vec<_>>(),
+                expected.iter().map(|h| h.node).collect::<Vec<_>>()
             );
-            for hit in hits {
-                assert_eq!(graph.centroids.child(hit), rows[hit.node as usize].child());
+            for (hit, oracle_hit) in hits.iter().zip(&expected) {
+                let scale = oracle_hit.distance.abs().max(1.0);
+                assert!(
+                    (hit.distance - oracle_hit.distance).abs()
+                        <= 8.0 * f64::from(f32::EPSILON) * scale
+                );
+                assert_eq!(
+                    hit.distance.to_bits(),
+                    kernel
+                        .metric_kernel()
+                        .routing_distances_validated([&query], rows[hit.node as usize].centroid())
+                        [0]
+                    .to_bits()
+                );
+                assert_eq!(graph.centroids.child(*hit), rows[hit.node as usize].child());
             }
         }
     }
@@ -373,16 +387,40 @@ fn numeric_range_zero_centroids_and_distance_ties_keep_kernel_semantics() {
             let (hits, _) = graph
                 .search(&query, rows.len(), 1, MEMORY, &mut scratch, &|| Ok(()))
                 .unwrap();
-            assert_eq!(hits, oracle(metric, &rows, &query, rows.len()));
-            for hit in hits {
+            let exact = graph
+                .centroids
+                .exact(&query, rows.len(), MEMORY, &|| Ok(()))
+                .unwrap();
+            assert_eq!(hits, exact);
+            assert!(
+                hits.windows(2)
+                    .all(|pair| Ranked(pair[0]) < Ranked(pair[1]))
+            );
+            // Overflowing 1e20 rows fall back to exact f64 and must match the f64 oracle bit-for-bit.
+            let f64_oracle = oracle(metric, &rows, &query, rows.len());
+            for hit in &hits {
                 assert!(hit.distance.is_finite());
                 assert_eq!(
                     hit.distance.to_bits(),
                     kernel
-                        .routing_distance(&query, rows[hit.node as usize].centroid())
-                        .unwrap()
-                        .to_bits()
+                        .metric_kernel()
+                        .routing_distances_validated([&query], rows[hit.node as usize].centroid())
+                        [0]
+                    .to_bits()
                 );
+                let oracle_hit = f64_oracle.iter().find(|h| h.node == hit.node).unwrap();
+                let scale = oracle_hit.distance.abs().max(1.0);
+                assert!(
+                    (hit.distance - oracle_hit.distance).abs()
+                        <= 8.0 * f64::from(f32::EPSILON) * scale
+                );
+                if hit.node < 2 && query[0] != 0.0 {
+                    // For [1e20, 1e20] and [2e20, 2e20] under L2 (or query=[1e20,-1e20]),
+                    // f32 overflows and falls back to exact f64.
+                    if metric == Metric::L2 || query[0].abs() >= 1e20 {
+                        assert_eq!(hit.distance.to_bits(), oracle_hit.distance.to_bits());
+                    }
+                }
             }
         }
     }
@@ -532,10 +570,11 @@ fn independent_queries_have_good_coverage_for_all_metrics_and_seeds() {
                 for hit in &hits {
                     assert_eq!(
                         hit.distance.to_bits(),
-                        kernel
-                            .routing_distance(&query, rows[hit.node as usize].centroid())
-                            .unwrap()
-                            .to_bits()
+                        kernel.metric_kernel().routing_distances_validated(
+                            [&query],
+                            rows[hit.node as usize].centroid(),
+                        )[0]
+                        .to_bits()
                     );
                     correct += usize::from(truth.iter().any(|expected| hit.node == expected.node));
                 }
@@ -604,12 +643,17 @@ fn cancellation_unwinds_build_and_query_and_scratch_can_be_reused() {
                 .kind(),
             ErrorKind::Cancelled
         );
+        let hits = graph
+            .search(&query, beam, ef, MEMORY, &mut scratch, &|| Ok(()))
+            .unwrap()
+            .0;
+        assert_eq!(hits, view.exact(&query, beam, MEMORY, &|| Ok(())).unwrap());
         assert_eq!(
-            graph
-                .search(&query, beam, ef, MEMORY, &mut scratch, &|| Ok(()))
-                .unwrap()
-                .0,
+            hits.iter().map(|h| h.node).collect::<Vec<_>>(),
             oracle(Metric::L2, &rows, &query, beam)
+                .iter()
+                .map(|h| h.node)
+                .collect::<Vec<_>>()
         );
     }
     // Scoring 256 inputs needs five checks; the eighth interrupts output extraction.
@@ -697,10 +741,7 @@ fn dispersion_changes_query_navigation_but_not_write_routing() {
         assert_eq!(writes[0].node, 0);
         assert_eq!(
             writes[0].distance.to_bits(),
-            kernel
-                .placement_distance(&query, rows[0].centroid())
-                .unwrap()
-                .to_bits()
+            kernel.placement_distances_validated([&query], rows[0].centroid())[0].to_bits()
         );
     }
 }
@@ -828,8 +869,8 @@ fn multi_shell_inner_product_hnsw_avoids_repair_collapse_and_preserves_query_and
             assert_eq!(
                 hit.distance.to_bits(),
                 kernel
-                    .routing_distance(&query, rows[hit.node as usize].centroid())
-                    .unwrap()
+                    .metric_kernel()
+                    .routing_distances_validated([&query], rows[hit.node as usize].centroid())[0]
                     .to_bits()
             );
             query_hits += usize::from(exact.iter().any(|e| e.node == hit.node));
@@ -863,9 +904,7 @@ fn multi_shell_inner_product_hnsw_avoids_repair_collapse_and_preserves_query_and
                 .enumerate()
                 .map(|(idx, child)| {
                     (
-                        kernel
-                            .placement_distance(&write_vec, child.centroid())
-                            .unwrap(),
+                        kernel.placement_distances_validated([&write_vec], child.centroid())[0],
                         idx as u32,
                     )
                 })
@@ -889,10 +928,11 @@ fn multi_shell_inner_product_hnsw_avoids_repair_collapse_and_preserves_query_and
             for hit in &hits {
                 assert_eq!(
                     hit.distance.to_bits(),
-                    kernel
-                        .placement_distance(&write_vec, rows[hit.node as usize].centroid())
-                        .unwrap()
-                        .to_bits()
+                    kernel.placement_distances_validated(
+                        [&write_vec],
+                        rows[hit.node as usize].centroid(),
+                    )[0]
+                    .to_bits()
                 );
             }
             if hits[0].node == exact_l2[0].1 {
