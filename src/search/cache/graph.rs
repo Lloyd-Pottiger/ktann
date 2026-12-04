@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::search::local_hnsw::{
-    Candidate, GraphMemoryModel, Parameters, Stats, Workspace,
+    GraphMemoryModel, Parameters, Stats, Workspace,
     body::InternalGraphBody,
     persistence::{GraphSource, validate_descriptor_envelope},
 };
@@ -11,6 +11,9 @@ use crate::storage::keys::LogicalKey;
 use crate::storage::values::{
     GRAPH_CHUNK_BYTES, GraphDescriptor, PersistentValue, requires_persisted_graph,
 };
+
+/// Canonical persistent wire tag for [`PersistentValue::GraphChunk`] (`0x13`).
+const TAG_GRAPH_CHUNK: u8 = 0x13;
 
 /// Query-owned reusable `ef`-sized HNSW workspace shared across internal visits.
 ///
@@ -33,13 +36,15 @@ impl QueryWorkspace {
         if !reusable {
             // Drop any old workspace before allocating so peak scratch stays bounded.
             self.inner = None;
-            let ws = Workspace::new(n, ef, available)?;
+            let ws = Workspace::new(n, ef)?;
+            if ws.allocated_bytes() > available {
+                return Err(limit());
+            }
             return Ok(self.inner.insert(ws));
         }
         let Some(ws) = self.inner.as_mut() else {
             unreachable!("reusable check guarantees an initialized workspace")
         };
-        ws.set_limit(available)?;
         Ok(ws)
     }
 }
@@ -71,12 +76,11 @@ pub(crate) struct GraphLoad {
     header: PartitionHeader,
     parameters: Parameters,
     kernel: MetricKernel,
-    children: InternalBody,
+    children: Arc<InternalBody>,
     body_bytes: u64,
     descriptor: GraphDescriptor,
     encoded: Vec<u8>,
     working_bytes: usize,
-    restore_bytes: usize,
 }
 
 /// One parent's graph held by a query. It is charged even after cache eviction.
@@ -93,6 +97,11 @@ impl RoutingGraph {
         self.partition().body()
     }
 
+    /// Configured HNSW upper-layer connectivity `M`.
+    pub(crate) fn connectivity(&self) -> usize {
+        self.partition().graph().connectivity()
+    }
+
     fn partition(&self) -> &InternalGraphBody {
         let BodyEntries::InternalGraph(partition) = &self.body.entries else {
             unreachable!("validated internal graph body")
@@ -100,27 +109,10 @@ impl RoutingGraph {
         partition
     }
 
-    /// Maps core ordinals without changing their scores or ordering.
-    fn map_candidates(
-        &self,
-        hits: Vec<Candidate>,
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<Vec<(PartitionKey, f64)>> {
-        let keys = self.children().keys();
-        let mut output = Vec::new();
-        output.try_reserve_exact(hits.len()).map_err(|_| limit())?;
-        for (ordinal, Candidate { node, distance }) in hits.into_iter().enumerate() {
-            if ordinal % 64 == 0 {
-                check()?;
-            }
-            output.push((keys[node as usize], distance));
-        }
-        check()?;
-        Ok(output)
-    }
-
-    /// Pure-Rust CSR query work; reuses `workspace` across internal visits and
-    /// short-circuits `beam >= entries.len()` without allocating scratch.
+    /// Pure-Rust CSR query work; reuses `workspace` across internal visits,
+    /// short-circuits `beam >= entries.len()` without allocating scratch, and
+    /// writes mapped `(PartitionKey, f64)` candidates directly without an
+    /// intermediate `Vec<Candidate>` allocation.
     pub(crate) fn search_with_workspace(
         &self,
         query: &[f32],
@@ -135,23 +127,18 @@ impl RoutingGraph {
         #[cfg(feature = "benchmark")]
         ::metrics::histogram!("ktann.routing.search_effective_ef").record(effective_ef as f64);
         let graph = self.partition();
+        let mut candidates = Vec::new();
         if beam >= entries.len() {
-            let (hits, stats) =
-                graph.search_exhaustive(query, beam, ef, self.working_bytes, check)?;
-            return Ok((self.map_candidates(hits, check)?, stats));
+            let stats = graph.search_exhaustive_into(query, beam, ef, &mut candidates, check)?;
+            return Ok((candidates, stats));
         }
-        let admit_ceiling = graph.search_scratch_ceiling(query, beam, ef, self.working_bytes)?;
         let available = self
             .working_bytes
             .checked_sub(self.body.bytes as usize)
             .ok_or_else(limit)?;
-        let scratch = workspace.get_or_alloc(
-            entries.len(),
-            effective_ef.max(1),
-            available.min(admit_ceiling),
-        )?;
-        let (hits, stats) = graph.search(query, beam, ef, self.working_bytes, scratch, check)?;
-        Ok((self.map_candidates(hits, check)?, stats))
+        let scratch = workspace.get_or_alloc(entries.len(), effective_ef.max(1), available)?;
+        let stats = graph.search_into(query, beam, ef, scratch, &mut candidates, check)?;
+        Ok((candidates, stats))
     }
 
     /// Convenience search with a fresh workspace for isolated graph unit tests.
@@ -171,16 +158,65 @@ impl RoutingGraph {
     pub(crate) fn write_workspace(&self, beam: usize) -> Result<Workspace> {
         let n = self.children().len();
         let ef = 64_usize.max(beam).min(n).max(1);
-        Workspace::new(
-            n,
-            ef,
-            self.working_bytes
-                .checked_sub(self.body.bytes as usize)
-                .ok_or_else(limit)?,
-        )
+        let available = self
+            .working_bytes
+            .checked_sub(self.body.bytes as usize)
+            .ok_or_else(limit)?;
+        let ws = Workspace::new(n, ef)?;
+        if ws.allocated_bytes() > available {
+            return Err(limit());
+        }
+        Ok(ws)
     }
 
-    /// Write routing scores two to four neighbors using caller-owned scratch.
+    /// Ensures `workspace` can serve foreground write routing on this graph
+    /// within its remaining working-byte budget, reusing it when possible.
+    pub(crate) fn reuse_write_workspace<'a>(
+        &self,
+        beam: usize,
+        slot: &'a mut Option<Workspace>,
+    ) -> Result<&'a mut Workspace> {
+        let n = self.children().len();
+        let ef = 64_usize.max(beam).min(n).max(1);
+        let available = self
+            .working_bytes
+            .checked_sub(self.body.bytes as usize)
+            .ok_or_else(limit)?;
+        let reusable = slot
+            .as_ref()
+            .is_some_and(|ws| ws.max_nodes() >= n && ws.allocated_bytes() <= available);
+        if !reusable {
+            *slot = None;
+            let ws = Workspace::new(n, ef)?;
+            if ws.allocated_bytes() > available {
+                return Err(limit());
+            }
+            return Ok(slot.insert(ws));
+        }
+        let Some(ws) = slot.as_mut() else {
+            unreachable!("reusable check guarantees an initialized workspace")
+        };
+        Ok(ws)
+    }
+
+    /// Write routing using caller-owned scratch, writing candidates directly
+    /// into `out` without allocating an intermediate `Vec<Candidate>`.
+    pub(crate) fn write_search_into(
+        &self,
+        query: &[f32],
+        beam: usize,
+        scratch: &mut Workspace,
+        out: &mut Vec<(PartitionKey, f64)>,
+        check: &(dyn Fn() -> Result<()> + Sync),
+    ) -> Result<Stats> {
+        #[cfg(feature = "benchmark")]
+        ::metrics::histogram!("ktann.routing.write_effective_ef")
+            .record(64.max(beam).min(self.children().len()) as f64);
+        self.partition()
+            .write_search_into(query, beam, 64, scratch, out, check)
+    }
+
+    /// Write routing returning an owned candidate vector for offloaded batches.
     pub(crate) fn write_search(
         &self,
         query: &[f32],
@@ -188,13 +224,9 @@ impl RoutingGraph {
         scratch: &mut Workspace,
         check: &(dyn Fn() -> Result<()> + Sync),
     ) -> Result<(Vec<(PartitionKey, f64)>, Stats)> {
-        #[cfg(feature = "benchmark")]
-        ::metrics::histogram!("ktann.routing.write_effective_ef")
-            .record(64.max(beam).min(self.children().len()) as f64);
-        let (hits, stats) =
-            self.partition()
-                .search_batched(query, beam, 64, self.working_bytes, scratch, check)?;
-        Ok((self.map_candidates(hits, check)?, stats))
+        let mut out = Vec::new();
+        let stats = self.write_search_into(query, beam, scratch, &mut out, check)?;
+        Ok((out, stats))
     }
 }
 
@@ -216,14 +248,10 @@ impl GraphLoad {
             descriptor,
             encoded,
             working_bytes,
-            restore_bytes,
         } = *self;
         let started = std::time::Instant::now();
         #[cfg(feature = "benchmark")]
         let encoded_bytes = descriptor.bytes;
-        let n = children.len();
-        let d = kernel.dimension();
-        let tree_bytes = key.tree_key.as_bytes().len();
         let graph = InternalGraphBody::restore_from_bytes(
             children,
             kernel,
@@ -236,7 +264,6 @@ impl GraphLoad {
             },
             descriptor,
             &encoded,
-            restore_bytes,
             check,
         )?;
         drop(encoded);
@@ -248,11 +275,6 @@ impl GraphLoad {
         {
             ::metrics::counter!("ktann.routing.graph_encoded_bytes").increment(encoded_bytes);
             ::metrics::counter!("ktann.routing.graph_decoded_bytes").increment(bytes);
-        }
-        let model = GraphMemoryModel::new(n, d, parameters.m)?;
-        let bytes_usize = usize::try_from(bytes).map_err(|_| limit())?;
-        if model.warm_query_bytes(bytes_usize, tree_bytes)? > working_bytes {
-            return Err(limit());
         }
         let body = Arc::new(CachedBody {
             epoch: header.cache_epoch(),
@@ -282,13 +304,36 @@ impl GraphLoad {
     }
 }
 
+/// Validates one raw `GraphChunk` key against its range prefix, returning the
+/// big-endian `u32` chunk ordinal without allocating a `LogicalKey`.
+fn parse_raw_graph_chunk_key(prefix: &[u8], raw_key: &[u8]) -> Result<u32> {
+    let suffix = raw_key.strip_prefix(prefix).ok_or_else(corrupt)?;
+    let bytes: [u8; 4] = suffix.try_into().map_err(|_| corrupt())?;
+    Ok(u32::from_be_bytes(bytes))
+}
+
+/// Validates one raw `GraphChunk` value envelope (`[0x13][len: u32 BE][payload]`)
+/// and borrows its payload slice without allocating a `GraphChunk` wrapper.
+fn decode_raw_graph_chunk_value(raw_value: &[u8]) -> Result<&[u8]> {
+    if raw_value.len() < 5 || raw_value[0] != TAG_GRAPH_CHUNK {
+        return Err(corrupt());
+    }
+    let len_bytes: [u8; 4] = raw_value[1..5].try_into().map_err(|_| corrupt())?;
+    let payload_len = u32::from_be_bytes(len_bytes) as usize;
+    if payload_len == 0 || payload_len > GRAPH_CHUNK_BYTES || raw_value.len() != 5 + payload_len {
+        return Err(corrupt());
+    }
+    Ok(&raw_value[5..])
+}
+
 /// Reads authority and complete input from the caller's existing snapshot.
 ///
 /// Per ADR 0019 and ADR 0029, checks `PartitionCache` by `(partition, cache_epoch)`
 /// BEFORE reading `GraphDescriptor`: a warm `InternalGraph` hit returns immediately
 /// with zero `GraphDescriptor` KV read and charges only warm resident/query memory
-/// via [`GraphMemoryModel`]. Cache misses and projections-only upgrades read and
-/// validate `GraphDescriptor` and stream `GraphChunk`s fail-closed.
+/// via [`GraphMemoryModel::warm_search`]. On cold misses, pipelines `ChildEntry`
+/// and `GraphChunk` raw range scans concurrently in lockstep via
+/// `batch_scan_raw_validated` (2 RTTs total instead of 3).
 pub(crate) async fn read_graph<T: LogicalReader>(
     txn: &mut T,
     cache: &PartitionCache,
@@ -335,7 +380,7 @@ pub(crate) async fn read_graph<T: LogicalReader>(
                     return Err(corrupt());
                 }
                 let body_bytes = usize::try_from(body.bytes).map_err(|_| limit())?;
-                if model.warm_query_bytes(body_bytes, tree_bytes)? > working_bytes {
+                if model.warm_search(body_bytes, tree_bytes)? > working_bytes {
                     return Err(limit());
                 }
                 return Ok(GraphRead::Cached(RoutingGraph {
@@ -343,20 +388,20 @@ pub(crate) async fn read_graph<T: LogicalReader>(
                     working_bytes,
                 }));
             }
-            // Exact write routing can populate SoA projections before the first
+            // Exact routing can populate SoA projections before the first
             // graph query. Upgrade that complete body without another ChildEntry scan.
             BodyEntries::Internal(internal) => {
                 if internal.len() != n || internal.dimension() != d {
                     return Err(corrupt());
                 }
-                Some((internal.clone(), body.bytes))
+                Some((Arc::new(internal.clone()), body.bytes))
             }
             BodyEntries::Leaf { .. } => return Err(corrupt()),
         },
         None => None,
     };
 
-    if model.cold_scan_preflight_bytes(tree_bytes)? > working_bytes {
+    if model.cold_preflight(tree_bytes)? > working_bytes {
         return Err(limit());
     }
     check()?;
@@ -378,62 +423,132 @@ pub(crate) async fn read_graph<T: LogicalReader>(
         parameters,
     };
     let length = validate_descriptor_envelope(source, n, &descriptor)?;
-    let admission = model.cold_restore_admission(length, tree_bytes)?;
-    if admission.total_required > working_bytes {
+    if model.cold_restore(length, tree_bytes)? > working_bytes {
         return Err(limit());
     }
 
-    let (children, body_bytes) = match cached_projections {
-        Some(projections) => projections,
-        None => {
-            let range = LogicalRange::child_entries(manifest, tree, parent)?;
-            let scan = Box::new(BodyScan {
-                key: key_ref.to_owned(),
-                header,
-                range,
-                first_page: None,
-            });
-            let (entries, body_bytes) = scan.read(txn, manifest, check).await?;
-            let BodyEntries::Internal(children) = entries else {
-                unreachable!("internal source")
-            };
-            (children, body_bytes)
-        }
-    };
-
-    let range = LogicalRange::graph_chunks(manifest, tree, parent)?;
-    let mut cursor = None;
+    let chunk_range = LogicalRange::graph_chunks(manifest, tree, parent)?;
+    let expected_chunks = descriptor.chunks();
     let mut encoded = Vec::new();
     encoded.try_reserve_exact(length).map_err(|_| limit())?;
     let mut seen_chunks = 0_u32;
-    let expected_chunks = descriptor.chunks();
-    loop {
-        check()?;
-        let page = txn.scan(&range, cursor.as_ref(), BODY_SCAN_LIMITS).await?;
-        let (items, next) = page.into_parts();
-        for item in items {
-            let LogicalKey::GraphChunk { chunk, .. } = item.key() else {
-                return Err(corrupt());
-            };
-            let ordinal = *chunk;
-            let PersistentValue::GraphChunk(chunk) = item.into_value() else {
-                return Err(corrupt());
-            };
-            let expected = (length - encoded.len()).min(GRAPH_CHUNK_BYTES);
-            if ordinal != seen_chunks
-                || seen_chunks >= expected_chunks
-                || chunk.bytes().len() != expected
-            {
+
+    let (children, body_bytes) = match cached_projections {
+        Some(projections) => {
+            let mut chunk_cursor = None;
+            loop {
+                check()?;
+                let (items, next) = txn
+                    .scan_raw_validated(&chunk_range, chunk_cursor.as_ref(), BODY_SCAN_LIMITS)
+                    .await?;
+                append_raw_chunks(
+                    chunk_range.prefix(),
+                    items,
+                    length,
+                    expected_chunks,
+                    &mut seen_chunks,
+                    &mut encoded,
+                )?;
+                chunk_cursor = next;
+                if chunk_cursor.is_none() {
+                    break;
+                }
+            }
+            projections
+        }
+        None => {
+            // Pipeline ChildEntry and GraphChunk raw scans concurrently in
+            // lockstep so cold graph loads save an entire KV round-trip.
+            let child_range = LogicalRange::child_entries(manifest, tree, parent)?;
+            let codec = ValueCodec::for_index(manifest);
+            let initial_items = n.min(BODY_SCAN_LIMITS.item_limit);
+            let mut child_keys = Vec::with_capacity(initial_items);
+            let mut child_centroids = Vec::with_capacity(initial_items.saturating_mul(d));
+            let mut child_dispersions = Vec::with_capacity(initial_items);
+            let mut child_cursor = None;
+            let mut child_done = false;
+            let mut chunk_cursor = None;
+            let mut chunk_done = false;
+
+            while !child_done || !chunk_done {
+                check()?;
+                if !child_done && !chunk_done {
+                    let legs = [
+                        (&child_range, child_cursor.as_ref()),
+                        (&chunk_range, chunk_cursor.as_ref()),
+                    ];
+                    let pages = txn
+                        .batch_scan_raw_validated(&legs, BODY_SCAN_LIMITS)
+                        .await?;
+                    let mut pages = pages.into_iter();
+                    let (child_items, next_child) =
+                        pages.next().ok_or_else(|| Error::new(ErrorKind::Backend))?;
+                    let (chunk_items, next_chunk) =
+                        pages.next().ok_or_else(|| Error::new(ErrorKind::Backend))?;
+                    append_raw_children(
+                        child_range.prefix(),
+                        codec,
+                        d,
+                        n,
+                        child_items,
+                        &mut child_keys,
+                        &mut child_centroids,
+                        &mut child_dispersions,
+                    )?;
+                    append_raw_chunks(
+                        chunk_range.prefix(),
+                        chunk_items,
+                        length,
+                        expected_chunks,
+                        &mut seen_chunks,
+                        &mut encoded,
+                    )?;
+                    child_cursor = next_child;
+                    child_done = child_cursor.is_none();
+                    chunk_cursor = next_chunk;
+                    chunk_done = chunk_cursor.is_none();
+                } else if !child_done {
+                    let (child_items, next_child) = txn
+                        .scan_raw_validated(&child_range, child_cursor.as_ref(), BODY_SCAN_LIMITS)
+                        .await?;
+                    append_raw_children(
+                        child_range.prefix(),
+                        codec,
+                        d,
+                        n,
+                        child_items,
+                        &mut child_keys,
+                        &mut child_centroids,
+                        &mut child_dispersions,
+                    )?;
+                    child_cursor = next_child;
+                    child_done = child_cursor.is_none();
+                } else {
+                    let (chunk_items, next_chunk) = txn
+                        .scan_raw_validated(&chunk_range, chunk_cursor.as_ref(), BODY_SCAN_LIMITS)
+                        .await?;
+                    append_raw_chunks(
+                        chunk_range.prefix(),
+                        chunk_items,
+                        length,
+                        expected_chunks,
+                        &mut seen_chunks,
+                        &mut encoded,
+                    )?;
+                    chunk_cursor = next_chunk;
+                    chunk_done = chunk_cursor.is_none();
+                }
+            }
+
+            if child_keys.len() != n {
                 return Err(corrupt());
             }
-            encoded.extend_from_slice(chunk.bytes());
-            seen_chunks += 1;
+            let body = InternalBody::from_parts(d, child_keys, child_centroids, child_dispersions);
+            let bytes = (size_of::<CachedBody>() as u64).saturating_add(body.heap_bytes() as u64);
+            (Arc::new(body), bytes)
         }
-        cursor = next;
-        if cursor.is_none() {
-            break;
-        }
-    }
+    };
+
     if seen_chunks != expected_chunks || encoded.len() != length {
         return Err(corrupt());
     }
@@ -448,8 +563,60 @@ pub(crate) async fn read_graph<T: LogicalReader>(
         descriptor,
         encoded,
         working_bytes,
-        restore_bytes: admission.restore_bytes,
     })))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "decodes one raw ChildEntry scan page directly into SoA buffers"
+)]
+fn append_raw_children(
+    prefix: &[u8],
+    codec: ValueCodec<'_>,
+    dimension: usize,
+    expected_count: usize,
+    items: Vec<(Bytes, Bytes)>,
+    keys: &mut Vec<PartitionKey>,
+    centroids: &mut Vec<f32>,
+    dispersions: &mut Vec<f64>,
+) -> Result<()> {
+    for (raw_key, raw_value) in items {
+        if keys.len() >= expected_count {
+            return Err(corrupt());
+        }
+        let child = parse_raw_child_key(prefix, &raw_key)?;
+        let start = centroids.len();
+        centroids.resize(start + dimension, 0.0_f32);
+        let dispersion = codec.decode_child_entry_into(
+            child,
+            raw_value,
+            &mut centroids[start..start + dimension],
+        )?;
+        keys.push(child);
+        dispersions.push(dispersion);
+    }
+    Ok(())
+}
+
+fn append_raw_chunks(
+    prefix: &[u8],
+    items: Vec<(Bytes, Bytes)>,
+    total_length: usize,
+    expected_chunks: u32,
+    seen_chunks: &mut u32,
+    encoded: &mut Vec<u8>,
+) -> Result<()> {
+    for (raw_key, raw_value) in items {
+        let ordinal = parse_raw_graph_chunk_key(prefix, &raw_key)?;
+        let payload = decode_raw_graph_chunk_value(&raw_value)?;
+        let expected = (total_length - encoded.len()).min(GRAPH_CHUNK_BYTES);
+        if ordinal != *seen_chunks || *seen_chunks >= expected_chunks || payload.len() != expected {
+            return Err(corrupt());
+        }
+        encoded.extend_from_slice(payload);
+        *seen_chunks += 1;
+    }
+    Ok(())
 }
 
 fn corrupt() -> Error {

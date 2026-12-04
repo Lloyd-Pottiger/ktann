@@ -512,6 +512,7 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
     // a child referenced by two different bodies violates the tree invariant.
     let mut incoming_owners = HashMap::from([(root, root)]);
     let mut leaf_batch_fallback = false;
+    let mut write_workspace: Option<crate::search::local_hnsw::Workspace> = None;
 
     while !pending.is_empty() {
         // A normal leaf wave can finish directly after its one batch read. A
@@ -844,6 +845,7 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
 
                 // Read committed pre-mutation inputs only.
                 // Keep complete-body ownership checks and the normal final validation.
+                let mut candidate_buf = Vec::new();
                 for (index, (body, header)) in bodies.iter().enumerate() {
                     if header.entry_count() == 0 {
                         // Empty split-family bodies still require the original
@@ -881,72 +883,115 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
                         &check,
                     )
                     .await?;
-                    // Pack query vectors for this body's members once so restore
-                    // and batched HNSW search execute in one admitted blocking
-                    // task off the Tokio executor.
                     let members = &body_members[index];
-                    let mut packed_queries = Vec::new();
-                    packed_queries
-                        .try_reserve_exact(members.len().checked_mul(dimension).ok_or_else(limit)?)
-                        .map_err(|_| limit())?;
-                    let mut member_specs = Vec::new();
-                    member_specs
-                        .try_reserve_exact(members.len())
-                        .map_err(|_| limit())?;
-                    for &(member, repetitions) in members {
-                        packed_queries.extend_from_slice(routings[member]);
-                        member_specs.push((member, repetitions, nearest[member].beam));
-                    }
-                    let (installed, graph, search_hits) = control
-                        .compute(move |check| {
-                            let (installed, graph) = match input {
-                                GraphRead::Cached(graph) => (None, graph),
-                                GraphRead::Load(load) => {
-                                    let (key, cached_body, graph) =
-                                        load.restore_uninstalled(check)?;
-                                    (Some((key, cached_body)), graph)
+                    let max_beam = members
+                        .iter()
+                        .map(|&(member, _)| nearest[member].beam)
+                        .max()
+                        .unwrap_or(1);
+                    let run_inline = match &input {
+                        GraphRead::Cached(graph) => {
+                            crate::runtime::routing_graph::should_run_hnsw_inline(
+                                graph.children().len(),
+                                graph.connectivity(),
+                                dimension,
+                                max_beam,
+                                64,
+                                members.len(),
+                            )
+                        }
+                        GraphRead::Load(_) => false,
+                    };
+                    let graph = if run_inline {
+                        let GraphRead::Cached(graph) = input else {
+                            unreachable!("run_inline is only true for warm cached graphs");
+                        };
+                        let scratch =
+                            graph.reuse_write_workspace(max_beam, &mut write_workspace)?;
+                        for &(member, repetitions) in members {
+                            let beam = nearest[member].beam;
+                            graph.write_search_into(
+                                routings[member],
+                                beam,
+                                scratch,
+                                &mut candidate_buf,
+                                &check,
+                            )?;
+                            for &(child, distance) in &candidate_buf {
+                                for _ in 0..repetitions {
+                                    nearest[member].consider(distance, child, *body);
                                 }
-                            };
-                            let max_beam = member_specs
-                                .iter()
-                                .map(|&(_, _, beam)| beam)
-                                .max()
-                                .unwrap_or(1);
-                            let mut scratch = graph.write_workspace(max_beam)?;
-                            let mut all_hits = Vec::new();
-                            all_hits
-                                .try_reserve_exact(member_specs.len())
-                                .map_err(|_| limit())?;
-                            for (slot, &(member, repetitions, beam)) in
-                                member_specs.iter().enumerate()
-                            {
-                                let start = slot * dimension;
-                                let query = &packed_queries[start..start + dimension];
-                                let (hits, _stats) =
-                                    graph.write_search(query, beam, &mut scratch, check)?;
-                                all_hits.push((member, repetitions, hits));
                             }
-                            Ok((installed, graph, all_hits))
-                        })
-                        .await?;
-                    if let Some((key, cached_body)) = installed {
-                        check()?;
-                        cache.install(key, cached_body);
-                    }
-                    for &child in graph.children().keys() {
-                        check()?;
+                        }
+                        graph
+                    } else {
+                        // Drop any prior inline workspace before offloading so peak
+                        // scratch stays strictly within `working_bytes`.
+                        drop(write_workspace.take());
+                        let mut packed_queries = Vec::new();
+                        packed_queries
+                            .try_reserve_exact(
+                                members.len().checked_mul(dimension).ok_or_else(limit)?,
+                            )
+                            .map_err(|_| limit())?;
+                        let mut member_specs = Vec::new();
+                        member_specs
+                            .try_reserve_exact(members.len())
+                            .map_err(|_| limit())?;
+                        for &(member, repetitions) in members {
+                            packed_queries.extend_from_slice(routings[member]);
+                            member_specs.push((member, repetitions, nearest[member].beam));
+                        }
+                        let (installed, graph, scratch, search_hits) = control
+                            .compute(move |check| {
+                                let (installed, graph) = match input {
+                                    GraphRead::Cached(graph) => (None, graph),
+                                    GraphRead::Load(load) => {
+                                        let (key, cached_body, graph) =
+                                            load.restore_uninstalled(check)?;
+                                        (Some((key, cached_body)), graph)
+                                    }
+                                };
+                                let mut scratch = graph.write_workspace(max_beam)?;
+                                let mut all_hits = Vec::new();
+                                all_hits
+                                    .try_reserve_exact(member_specs.len())
+                                    .map_err(|_| limit())?;
+                                for (slot, &(member, repetitions, beam)) in
+                                    member_specs.iter().enumerate()
+                                {
+                                    let start = slot * dimension;
+                                    let query = &packed_queries[start..start + dimension];
+                                    let (hits, _stats) =
+                                        graph.write_search(query, beam, &mut scratch, check)?;
+                                    all_hits.push((member, repetitions, hits));
+                                }
+                                Ok((installed, graph, scratch, all_hits))
+                            })
+                            .await?;
+                        write_workspace = Some(scratch);
+                        if let Some((key, cached_body)) = installed {
+                            check()?;
+                            cache.install(key, cached_body);
+                        }
+                        for (member, repetitions, hits) in search_hits {
+                            for (child, distance) in hits {
+                                for _ in 0..repetitions {
+                                    nearest[member].consider(distance, child, *body);
+                                }
+                            }
+                        }
+                        graph
+                    };
+                    for (child_idx, &child) in graph.children().keys().iter().enumerate() {
+                        if child_idx % 64 == 0 {
+                            check()?;
+                        }
                         if incoming_owners
                             .insert(child, *body)
                             .is_some_and(|owner| owner != *body)
                         {
                             return Err(Error::new(ErrorKind::Corruption));
-                        }
-                    }
-                    for (member, repetitions, hits) in search_hits {
-                        for (child, distance) in hits {
-                            for _ in 0..repetitions {
-                                nearest[member].consider(distance, child, *body);
-                            }
                         }
                     }
                 }
@@ -1340,8 +1385,17 @@ fn nearer_redirect_target<'a>(
     left: &'a DrainTarget,
     right: &'a DrainTarget,
 ) -> Result<(f64, &'a DrainTarget)> {
-    let left_distance = kernel.placement_distance(routing, left.centroid.components())?;
-    let right_distance = kernel.placement_distance(routing, right.centroid.components())?;
+    let dim = kernel.dimension();
+    if routing.len() != dim
+        || left.centroid.components().len() != dim
+        || right.centroid.components().len() != dim
+    {
+        return Err(Error::new(ErrorKind::Corruption));
+    }
+    let left_distance =
+        kernel.placement_distances_validated([routing], left.centroid.components())[0];
+    let right_distance =
+        kernel.placement_distances_validated([routing], right.centroid.components())[0];
     Ok(
         if nearer_of_two(
             left.partition,
@@ -1441,14 +1495,20 @@ pub(crate) fn nearest_ready_candidate<'c>(
     source: PartitionKey,
     candidates: &'c [topology::LevelCandidate],
 ) -> Result<Option<(f64, &'c topology::LevelCandidate)>> {
+    let dim = kernel.dimension();
+    if routing.len() != dim {
+        return Err(Error::new(ErrorKind::Corruption));
+    }
     let mut best: Option<(f64, PartitionKey, &topology::LevelCandidate)> = None;
     for candidate in candidates {
         if !candidate.is_legal_merge_target(source) {
             continue;
         }
-        let distance = kernel
-            .placement_distance(routing, candidate.centroid())
-            .map_err(|_| Error::new(ErrorKind::Corruption))?;
+        let centroid = candidate.centroid();
+        if centroid.len() != dim {
+            return Err(Error::new(ErrorKind::Corruption));
+        }
+        let distance = kernel.placement_distances_validated([routing], centroid)[0];
         if best
             .as_ref()
             .is_none_or(|&(best_distance, best_partition, _)| {

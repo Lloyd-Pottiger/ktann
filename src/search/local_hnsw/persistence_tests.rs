@@ -47,6 +47,7 @@ impl<'a> TestGraph<'a> {
             centroids,
             graph,
             identity,
+            peak_bytes: 0,
         })
     }
 }
@@ -193,7 +194,7 @@ fn ordinary_updates_preserve_metric_scores_canonical_children_and_source_integri
                     &|| Ok(()),
                 )
                 .unwrap();
-                let mut scratch = Workspace::new(next.len(), parameters().m, MEMORY).unwrap();
+                let mut scratch = Workspace::new(next.len(), parameters().m).unwrap();
                 for query in fixture(3, 8, 301) {
                     let expected = centroids.exact(&query, 8, MEMORY, &|| Ok(())).unwrap();
                     let (actual, _) = restored
@@ -267,7 +268,7 @@ fn snapshot_roundtrip_preserves_topology_scores_and_queries() {
                 records(&rebuilt).chunks().collect::<Vec<_>>(),
                 encoded.chunks().collect::<Vec<_>>()
             );
-            let mut scratch = Workspace::new(n, 8, MEMORY).unwrap();
+            let mut scratch = Workspace::new(n, 8).unwrap();
             for query in fixture(5, 4, 17) {
                 for beam in [1, 7, n] {
                     let before = graph
@@ -621,7 +622,7 @@ async fn typed_snapshot_scan_restores_a_usable_body() {
         &|| Ok(()),
     )
     .unwrap();
-    let mut scratch = Workspace::new(rows.len(), 8, MEMORY).unwrap();
+    let mut scratch = Workspace::new(rows.len(), 8).unwrap();
     assert_eq!(
         graph
             .search(&[0.; 4], 19, 40, MEMORY, &mut scratch, &|| Ok(()))
@@ -828,7 +829,7 @@ fn inner_product_updates_handle_in_ball_insert_norm_growth_rebuild_and_max_norm_
         &|| Ok(()),
     )
     .unwrap();
-    let mut scratch = Workspace::new(in_ball.len() + 8, params.m, MEMORY).unwrap();
+    let mut scratch = Workspace::new(in_ball.len() + 8, params.m).unwrap();
     for _ in 0..8 {
         let q = kernel
             .preprocess(&shell_vector(&mut rng, dim, 1.0))
@@ -966,14 +967,9 @@ fn pure_rust_validate_encoded_checks_integrity_without_native_restore_budget() {
     let length = usize::try_from(encoded.descriptor.bytes).unwrap();
 
     // Exact pure-Rust validation budget excludes CSR decode allocation.
-    let validate_exact = graph.centroids.bytes
-        + length
-        + 1024
-        + super::super::codec::validate_bound(rows.len(), parameters().m, length).unwrap();
-    let restore_exact = graph.centroids.bytes
-        + length
-        + 1024
-        + super::super::codec::decode_bound(rows.len(), parameters().m, length).unwrap();
+    let model = super::super::GraphMemoryModel::new(rows.len(), 8, parameters().m).unwrap();
+    let validate_exact = model.validate_only(graph.centroids.bytes, length).unwrap();
+    let restore_exact = model.restore_bytes(graph.centroids.bytes, length).unwrap();
     assert!(validate_exact < restore_exact);
 
     // Pure-Rust validation succeeds where native restore hits LimitExceeded.

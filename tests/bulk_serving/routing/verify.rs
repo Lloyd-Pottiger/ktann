@@ -214,6 +214,76 @@ async fn every_graph_partition_is_audited_even_after_warming_search() {
         Some(centroid.value().clone()),
     )
     .await;
+    // A structurally valid, binding-valid, checksum-valid graph with unreachable
+    // layer-0 nodes (whose full reachability DFS is deferred on cold search under
+    // ADR 0019) must still be caught by `Index::verify`.
+    let (disconnected_parent, orig_desc_item) = &descriptors[0];
+    let orig_desc_bytes = orig_desc_item.value();
+    assert_eq!(orig_desc_bytes.len(), 1 + 4 + 8 + 8 + 16 + 16);
+    let nodes = u32::from_be_bytes(orig_desc_bytes[1..5].try_into().unwrap());
+    let parent_chunks: Vec<_> = chunks
+        .iter()
+        .filter(|(p, _)| p == disconnected_parent)
+        .collect();
+    assert_eq!(parent_chunks.len(), 1);
+    let m = manifest.config().local_graph().unwrap().m() as u16;
+    let n = nodes as usize;
+    let mut disconnected_bytes = Vec::with_capacity(12 + 2 * n);
+    disconnected_bytes.extend_from_slice(&nodes.to_le_bytes());
+    disconnected_bytes.extend_from_slice(&m.to_le_bytes());
+    disconnected_bytes.push(0); // max_level
+    disconnected_bytes.push(0); // reserved
+    disconnected_bytes.extend_from_slice(&0_u32.to_le_bytes()); // entry
+    disconnected_bytes.resize(12 + 2 * n, 0); // all levels 0, all layer-0 degrees 0
+    let mut payload_hash = xxhash_rust::xxh3::Xxh3::with_seed(0x4b54_414e_4e01_6703);
+    payload_hash.update(&disconnected_bytes);
+    // Patch only `bytes` (13..21) and `checksum` (37..53), preserving `nodes`,
+    // `epoch`, and `binding` intact.
+    let mut encoded_disc_desc = orig_desc_bytes.to_vec();
+    encoded_disc_desc[13..21].copy_from_slice(&(disconnected_bytes.len() as u64).to_be_bytes());
+    encoded_disc_desc[37..53].copy_from_slice(&payload_hash.digest128().to_le_bytes());
+    let orig_desc_key = keys::decode_key(&[], orig_desc_item.key()).unwrap();
+    codec
+        .decode(&orig_desc_key, Bytes::from(encoded_disc_desc.clone()))
+        .expect("patched descriptor must decode cleanly");
+    let encoded_disc_chunk = codec
+        .encode(&PersistentValue::GraphChunk(
+            GraphChunk::new(Bytes::from(disconnected_bytes)).unwrap(),
+        ))
+        .unwrap();
+    replace(
+        &memory,
+        orig_desc_item.key().clone(),
+        Some(Bytes::from(encoded_disc_desc)),
+    )
+    .await;
+    replace(
+        &memory,
+        parent_chunks[0].1.key().clone(),
+        Some(Bytes::from(encoded_disc_chunk)),
+    )
+    .await;
+    let report = index.verify(VerifyOptions::default()).await.unwrap();
+    assert!(
+        report.complete
+            && report.issues.iter().any(|i| {
+                i.kind == VerifyIssueKind::InvalidEncoding
+                    && i.partition_key == *disconnected_parent
+            }),
+        "Index::verify must audit deferred layer-0 reachability DFS: {report:?}"
+    );
+    replace(
+        &memory,
+        orig_desc_item.key().clone(),
+        Some(orig_desc_item.value().clone()),
+    )
+    .await;
+    replace(
+        &memory,
+        parent_chunks[0].1.key().clone(),
+        Some(parent_chunks[0].1.value().clone()),
+    )
+    .await;
     let report = index.verify(VerifyOptions::default()).await.unwrap();
     assert!(report.complete && report.issues.is_empty(), "{report:?}");
     // A partial graph or tree must never be finalized into invented issues.

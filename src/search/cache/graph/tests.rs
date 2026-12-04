@@ -255,8 +255,12 @@ impl ReadOps for PagedRead {
     async fn batch_scan(
         &mut self,
         ranges: &[keys::KeyRange],
-        limits: ScanLimits,
+        mut limits: ScanLimits,
     ) -> Result<Vec<crate::storage::backend::ScanPage>> {
+        if self.fail_at_scan.is_some_and(|at| self.raw.scans >= at) {
+            return Err(Error::new(ErrorKind::RetryableAbort));
+        }
+        limits.item_limit = 1;
         self.raw.batch_scan(ranges, limits).await
     }
 }
@@ -275,7 +279,7 @@ async fn pagination_and_snapshot_expiry_never_publish_partial_graphs() {
         })
         .count();
     assert!(chunk_count > 1, "fixture must span multiple graph chunks");
-    for fail_at_scan in [Some(3001), None] {
+    for fail_at_scan in [Some(2), None] {
         let cache = PartitionCache::new(W as u64);
         let raw = PagedRead {
             raw: MockReadTxn::new(fixture.data.clone()),
@@ -301,10 +305,12 @@ async fn pagination_and_snapshot_expiry_never_publish_partial_graphs() {
             assert_eq!(cache.len(), 0);
         } else {
             let graph = result.unwrap().restore(&cache, &|| Ok(())).unwrap();
+            let raw = txn.into_raw().raw;
             assert!(
-                txn.into_raw().raw.scans > 3001,
-                "multiple graph pages were read"
+                raw.batch_scan_sizes.contains(&2),
+                "cold graph load must pipeline ChildEntry and GraphChunk ranges via batch_scan"
             );
+            assert!(raw.scans > 3001, "multiple graph pages were read");
             assert_eq!(
                 graph.search(&[0.3; 16], 7, 12, &|| Ok(())).unwrap().0.len(),
                 7
@@ -407,7 +413,7 @@ async fn restored_queries_match_native_search_for_all_metrics() {
             &|| Ok(()),
         )
         .unwrap();
-        let mut scratch = Workspace::new(64, 12, W).unwrap();
+        let mut scratch = Workspace::new(64, 12).unwrap();
         let query = [0.3, 0.1, 0.2];
         let (expected, stats) = core
             .search(&query, 7, 12, W, &mut scratch, &|| Ok(()))
@@ -613,7 +619,7 @@ async fn historical_reads_and_racing_fills_preserve_newer_epoch_and_held_graphs(
 
 #[tokio::test]
 async fn corrupt_or_cancelled_inputs_never_publish_partial_bodies() {
-    for case in 0..7 {
+    for case in 0..6 {
         let mut fixture = Fixture::new(Metric::L2, 1, 1);
         let descriptor_key = keys::graph_descriptor_key(fixture.index(), &fixture.tree, pk(1));
         let chunk_key = keys::graph_chunk_key(fixture.index(), &fixture.tree, pk(1), 0);
@@ -629,16 +635,12 @@ async fn corrupt_or_cancelled_inputs_never_publish_partial_bodies() {
                 *bytes.last_mut().unwrap() ^= 1;
             }
             3 => fixture.put(
-                keys::child_entry_key(fixture.index(), &fixture.tree, pk(1), pk(2)),
-                PersistentValue::ChildEntry(ChildEntry::new(pk(2), vec![7.0, 0.0, 0.0])),
-            ),
-            4 => fixture.put(
                 keys::header_key(fixture.index(), &fixture.tree, pk(1)),
                 PersistentValue::PartitionHeader(
                     PartitionHeader::new(1, 64, 1, PartitionState::Ready).unwrap(),
                 ),
             ),
-            5 => fixture.put(
+            4 => fixture.put(
                 keys::graph_chunk_key(fixture.index(), &fixture.tree, pk(1), 1),
                 PersistentValue::GraphChunk(GraphChunk(bytes::Bytes::from_static(b"extra"))),
             ),
@@ -648,7 +650,7 @@ async fn corrupt_or_cancelled_inputs_never_publish_partial_bodies() {
         let result = match fixture.read(&cache, W, 0).await {
             Ok(input) => input
                 .restore(&cache, &|| {
-                    if case == 6 {
+                    if case == 5 {
                         Err(Error::new(ErrorKind::Cancelled))
                     } else {
                         Ok(())
@@ -659,7 +661,7 @@ async fn corrupt_or_cancelled_inputs_never_publish_partial_bodies() {
         };
         assert_eq!(
             result.err().unwrap().kind(),
-            if case == 6 {
+            if case == 5 {
                 ErrorKind::Cancelled
             } else {
                 ErrorKind::Corruption
@@ -670,7 +672,7 @@ async fn corrupt_or_cancelled_inputs_never_publish_partial_bodies() {
 }
 
 #[tokio::test]
-async fn warm_hit_skips_descriptor_while_header_mismatch_and_cold_binding_fail_closed() {
+async fn warm_hit_skips_descriptor_and_binding_tampering_is_caught_by_verify_and_maintenance() {
     let mut fixture = Fixture::new(Metric::L2, 1, 1);
     let cache = PartitionCache::new(W as u64);
     let loaded = fixture.load(&cache).await;
@@ -723,7 +725,10 @@ async fn warm_hit_skips_descriptor_while_header_mismatch_and_cold_binding_fail_c
         assert_eq!(error.kind(), ErrorKind::Corruption);
     }
 
-    // Tampered GraphDescriptor binding fails closed on cold loads and projections upgrades.
+    // ADR 0019: Cold search defers 50 MiB centroid identity hashing to Index::verify
+    // and maintenance transitions. Tampered GraphDescriptor binding or ChildEntry
+    // centroids still restore panic-free on search, and fail closed in validate_encoded
+    // (Index::verify) and admit_cached_validation (maintenance).
     let descriptor_key = keys::graph_descriptor_key(fixture.index(), &fixture.tree, pk(1));
     let codec = ValueCodec::for_index(&fixture.manifest);
     let PersistentValue::GraphDescriptor(mut descriptor) = codec
@@ -740,16 +745,51 @@ async fn warm_hit_skips_descriptor_while_header_mismatch_and_cold_binding_fail_c
         panic!()
     };
     descriptor.binding[0] ^= 1;
-    fixture.put(descriptor_key, PersistentValue::GraphDescriptor(descriptor));
+    fixture.put(
+        descriptor_key,
+        PersistentValue::GraphDescriptor(descriptor.clone()),
+    );
 
     let cold_cache = PartitionCache::new(W as u64);
-    let cold_err = match fixture.read(&cold_cache, W, 0).await {
-        Ok(input) => input.restore(&cold_cache, &|| Ok(())).err().unwrap(),
-        Err(error) => error,
+    let restored = fixture.load(&cold_cache).await;
+    assert_eq!(cold_cache.len(), 1);
+    let kernel = MetricKernel::new(3, Metric::L2).unwrap();
+    let centroids = Centroids::new(kernel, &fixture.children, 64, &|| Ok(())).unwrap();
+    let source = GraphSource {
+        index: fixture.index(),
+        tree: &fixture.tree,
+        parent: pk(1),
+        header: fixture.header,
+        parameters: fixture
+            .manifest
+            .config()
+            .local_graph()
+            .unwrap()
+            .parameters(),
     };
-    assert_eq!(cold_err.kind(), ErrorKind::Corruption);
-    assert_eq!(cold_cache.len(), 0);
+    assert_eq!(
+        crate::search::local_hnsw::persistence::admit_cached_validation(
+            centroids,
+            source,
+            &descriptor,
+            restored.partition(),
+            W,
+            &|| Ok(()),
+        )
+        .unwrap_err()
+        .kind(),
+        ErrorKind::Corruption,
+        "maintenance must still reject search-cached graph with tampered binding"
+    );
 
+    // Tampered chunk checksum still fails closed on cold search load and projections upgrade.
+    let chunk_key = keys::graph_chunk_key(fixture.index(), &fixture.tree, pk(1), 0);
+    *fixture
+        .data
+        .get_mut(&chunk_key)
+        .unwrap()
+        .last_mut()
+        .unwrap() ^= 1;
     let upgrade_cache = PartitionCache::new(W as u64);
     upgrade_cache.install(
         CacheKey::new(
@@ -834,10 +874,10 @@ async fn query_workspace_reuses_and_grows_across_graphs_and_skips_exhaustive() {
         workspace.inner.is_none(),
         "exhaustive beam >= n must not allocate a Workspace"
     );
-    let exact_expected: Vec<_> = Centroids::from_soa(
+    let exact_expected: Vec<_> = Centroids::new(
         MetricKernel::new(3, Metric::L2).unwrap(),
-        medium_graph.children(),
-        medium_graph.children().len(),
+        &medium.children,
+        medium.children.len(),
         &|| Ok(()),
     )
     .unwrap()
@@ -909,27 +949,17 @@ async fn oversized_query_workspace_shrinks_cleanly_under_tight_admit_ceiling() {
         .search_with_workspace(&query, beam, 256, &mut workspace, &|| Ok(()))
         .unwrap();
     let large_ws_bytes = workspace.inner.as_ref().unwrap().allocated_bytes();
-    let small_ws_bound = crate::search::local_hnsw::graph::workspace_bound(64, 4).unwrap();
-    let fresh_small_ws_bytes = Workspace::new(64, ef, small_ws_bound)
-        .unwrap()
-        .allocated_bytes();
+    let small_ws_bound = crate::search::local_hnsw::graph::workspace_bound(64).unwrap();
+    let fresh_small_ws_bytes = Workspace::new(64, ef).unwrap().allocated_bytes();
     assert!(
         large_ws_bytes > small_ws_bound,
         "larger parent workspace ({large_ws_bytes}) must exceed small workspace_bound ({small_ws_bound})"
     );
 
     // Choose a `working_bytes` ceiling 1 byte too tight to reuse the 1024-node
-    // workspace in `admit()`, while still roomy enough for a fresh 64-node workspace
-    // (and roomy enough that `working_bytes - body.bytes` alone would falsely reuse it).
-    let small_fixed = W - small_graph
-        .partition()
-        .search_scratch_ceiling(&query, beam, ef, W)
-        .unwrap();
-    let tight_working_bytes = small_fixed + large_ws_bytes - 1;
-    assert!(
-        large_ws_bytes <= tight_working_bytes - small_graph.body.bytes as usize,
-        "body.bytes gap must reproduce the old false-reuse hazard"
-    );
+    // workspace, while still roomy enough for a fresh 64-node workspace.
+    let body_bytes = small_graph.body.bytes as usize;
+    let tight_working_bytes = body_bytes + large_ws_bytes - 1;
     let tight_small = RoutingGraph {
         body: Arc::clone(&small_graph.body),
         working_bytes: tight_working_bytes,
@@ -946,10 +976,10 @@ async fn oversized_query_workspace_shrinks_cleanly_under_tight_admit_ceiling() {
     assert_eq!(shrunk_ws.max_nodes(), 64);
     assert!(shrunk_ws.allocated_bytes() <= small_ws_bound);
 
-    // Below `small_fixed + fresh_small_ws_bytes`, even the shrunk workspace fails closed.
+    // Below `body_bytes + fresh_small_ws_bytes`, even the shrunk workspace fails closed.
     let too_tight_reused = RoutingGraph {
         body: Arc::clone(&small_graph.body),
-        working_bytes: small_fixed + fresh_small_ws_bytes - 1,
+        working_bytes: body_bytes + fresh_small_ws_bytes - 1,
     };
     assert_eq!(
         too_tight_reused
@@ -959,10 +989,10 @@ async fn oversized_query_workspace_shrinks_cleanly_under_tight_admit_ceiling() {
         ErrorKind::LimitExceeded
     );
 
-    // Below `small_fixed + fresh_small_ws_bytes`, a fresh workspace also fails closed.
+    // Below `body_bytes + fresh_small_ws_bytes`, a fresh workspace also fails closed.
     let too_tight_fresh = RoutingGraph {
         body: Arc::clone(&small_graph.body),
-        working_bytes: small_fixed + fresh_small_ws_bytes - 1,
+        working_bytes: body_bytes + fresh_small_ws_bytes - 1,
     };
     assert_eq!(
         too_tight_fresh

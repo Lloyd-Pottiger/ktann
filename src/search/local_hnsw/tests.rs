@@ -11,6 +11,7 @@ pub(crate) struct TestGraph<'a> {
     centroids: Centroids<'a>,
     graph: Graph,
     identity: [u8; 16],
+    peak_bytes: usize,
 }
 
 impl<'a> TestGraph<'a> {
@@ -22,12 +23,13 @@ impl<'a> TestGraph<'a> {
         working_bytes: usize,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Self> {
-        let (graph, identity) =
+        let (graph, identity, peak_bytes) =
             build_graph(centroids, parameters, tree, parent, working_bytes, check)?;
         Ok(Self {
             centroids,
             graph,
             identity,
+            peak_bytes,
         })
     }
 
@@ -85,7 +87,7 @@ fn local_routing_performance() {
         let graph = build(&kernel, &rows, parameters);
         let build_us = started.elapsed().as_micros();
         let run = |query: &[f32]| {
-            let mut scratch = Workspace::new(n, parameters.m, MEMORY).unwrap();
+            let mut scratch = Workspace::new(n, parameters.m).unwrap();
             graph
                 .search(query, 16, 64, MEMORY, &mut scratch, &|| Ok(()))
                 .unwrap()
@@ -100,7 +102,7 @@ fn local_routing_performance() {
                 digest.update(hit.distance.to_bits().to_le_bytes());
             }
         }
-        let scratch = Workspace::new(n, parameters.m, MEMORY).unwrap();
+        let scratch = Workspace::new(n, parameters.m).unwrap();
         println!(
             "n={n} d={dimension} build_us={build_us} workspace_bytes={} digest={:02x?}",
             scratch.allocated_bytes(),
@@ -215,7 +217,7 @@ fn fixture(count: usize, dimension: usize, seed: u64) -> Vec<Vec<f32>> {
 /// Validate built topology through the same encoding boundary used by serving.
 fn validated_encoding(graph: &TestGraph<'_>, m: usize) -> Vec<u8> {
     let bytes = graph.graph.encode(MEMORY, &|| Ok(())).unwrap();
-    Graph::decode(&bytes, graph.centroids.len(), m, MEMORY, &|| Ok(())).unwrap();
+    Graph::decode_verified(&bytes, graph.centroids.len(), m, &|| Ok(())).unwrap();
     bytes
 }
 
@@ -270,8 +272,8 @@ fn rejects_invalid_inputs_and_admits_checked_resource_bounds() {
         ErrorKind::LimitExceeded
     );
     let graph = TestGraph::build(view, params(), &tree(), key(1), bound, &|| Ok(())).unwrap();
-    assert!(graph.graph.peak_bytes() <= bound - view.bytes);
-    let mut scratch = Workspace::new(2, 8, MEMORY).unwrap();
+    assert!(graph.peak_bytes <= bound - view.bytes);
+    let mut scratch = Workspace::new(2, 8).unwrap();
     for (query, beam, ef) in [
         (&[0.0][..], 1, 8),
         (&[f32::NAN, 0.0][..], 1, 8),
@@ -323,7 +325,7 @@ fn empty_singleton_small_and_exhaustive_queries_match_independent_oracle() {
             let rows = children(fixture(n, 2, 3));
             let graph = build(&kernel, &rows, params());
             validated_encoding(&graph, params().m);
-            let mut scratch = Workspace::new(n, params().m, MEMORY).unwrap();
+            let mut scratch = Workspace::new(n, params().m).unwrap();
             let query = [0.2, -0.7];
             let expected = oracle(metric, &rows, &query, n);
             let (hits, stats) = graph
@@ -366,7 +368,7 @@ fn numeric_range_zero_centroids_and_distance_ties_keep_kernel_semantics() {
     for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
         let kernel = VectorKernel::new(2, metric, [11; 32]).unwrap();
         let graph = build(&kernel, &rows, params());
-        let mut scratch = Workspace::new(rows.len(), params().m, MEMORY).unwrap();
+        let mut scratch = Workspace::new(rows.len(), params().m).unwrap();
         for query in [[1e20, -1e20], [1.0, 0.0], [-0.0, 0.0]] {
             let (hits, _) = graph
                 .search(&query, rows.len(), 1, MEMORY, &mut scratch, &|| Ok(()))
@@ -397,8 +399,8 @@ fn duplicate_centroids_fill_full_parent_beam_with_bounded_connected_graph() {
     };
     let graph = build(&kernel, &rows, parameters);
     validated_encoding(&graph, parameters.m);
-    let ws_bound = graph::workspace_bound(rows.len(), parameters.m).unwrap();
-    let mut scratch = Workspace::new(rows.len(), 32, ws_bound).unwrap();
+    let ws_bound = graph::workspace_bound(rows.len()).unwrap();
+    let mut scratch = Workspace::new(rows.len(), 32).unwrap();
     for beam in [1, 8, 64, 255, 256] {
         let (hits, _) = graph
             .search(&[0.0; 2], beam, 32, MEMORY, &mut scratch, &|| Ok(()))
@@ -491,8 +493,8 @@ fn independent_queries_have_good_coverage_for_all_metrics_and_seeds() {
         for seed in [[7; 32], [19; 32]] {
             let graph = build(&kernel, &rows, Parameters { seed, ..params() });
             validated_encoding(&graph, params().m);
-            let ws_bound = graph::workspace_bound(rows.len(), params().m).unwrap();
-            let mut scratch = Workspace::new(rows.len(), 96, ws_bound).unwrap();
+            let ws_bound = graph::workspace_bound(rows.len()).unwrap();
+            let mut scratch = Workspace::new(rows.len(), 96).unwrap();
             let query = kernel.preprocess(&queries[0]).unwrap();
             assert_eq!(
                 nodes(
@@ -550,7 +552,7 @@ fn independent_queries_have_good_coverage_for_all_metrics_and_seeds() {
                 "{metric:?} seed={} coverage={coverage:.4} mean_distances={:.1} build_peak={} graph={} scratch={bytes}",
                 seed[0],
                 distances as f64 / queries.len() as f64,
-                graph.graph.peak_bytes(),
+                graph.peak_bytes,
                 graph.graph.resident_bytes()
             );
             assert!(
@@ -582,7 +584,7 @@ fn cancellation_unwinds_build_and_query_and_scratch_can_be_reused() {
         ErrorKind::DeadlineExceeded
     );
     let graph = build(&kernel, &rows, params());
-    let mut scratch = Workspace::new(256, params().m, MEMORY).unwrap();
+    let mut scratch = Workspace::new(256, params().m).unwrap();
     let query = [0.3; 8];
     let calls = Cell::new(0);
     let stop = || {
@@ -637,7 +639,7 @@ fn immutable_graph_supports_parallel_queries_with_separate_scratch() {
         let handles: Vec<_> = (0..4)
             .map(|_| {
                 scope.spawn(|| {
-                    let mut scratch = Workspace::new(128, params().m, MEMORY).unwrap();
+                    let mut scratch = Workspace::new(128, params().m).unwrap();
                     graph
                         .search(&[0.1; 4], 32, 64, MEMORY, &mut scratch, &|| Ok(()))
                         .unwrap()
@@ -669,7 +671,7 @@ fn dispersion_changes_query_navigation_but_not_write_routing() {
     for metric in [Metric::Cosine, Metric::L2, Metric::InnerProduct] {
         let kernel = VectorKernel::new(2, metric, [0; 32]).unwrap();
         let graph = build(&kernel, &rows, params());
-        let mut scratch = Workspace::new(rows.len(), params().m, MEMORY).unwrap();
+        let mut scratch = Workspace::new(rows.len(), params().m).unwrap();
         let query = [1.0, 0.0];
         let (hits, _) = graph
             .search(&query, 1, 2, MEMORY, &mut scratch, &|| Ok(()))
@@ -805,7 +807,7 @@ fn multi_shell_inner_product_hnsw_avoids_repair_collapse_and_preserves_query_and
         "expected healthy mean base-layer degree across 6 norm shells, got {mean_degree:.2}"
     );
 
-    let mut scratch = Workspace::new(n, parameters.m, MEMORY).unwrap();
+    let mut scratch = Workspace::new(n, parameters.m).unwrap();
 
     // 1. MIPS query routing: > 95% HNSW-vs-Exact recall across diverse query directions.
     let query_count = 32_usize;
@@ -924,30 +926,22 @@ fn graph_memory_model_separates_warm_and_cold_budgets_without_double_counting() 
     let encoded_bytes = codec::encoded_bound(n, m).unwrap();
     let tree_bytes = 32;
     let model = GraphMemoryModel::new(n, d, m).unwrap();
-    let cold = model
-        .cold_restore_admission(encoded_bytes, tree_bytes)
-        .unwrap();
-    let warm = model
-        .warm_query_bytes(
-            model.projections_bytes().unwrap() + codec::csr_resident_bound(n, m).unwrap(),
-            tree_bytes,
-        )
+    let projections = model.projections_bytes().unwrap();
+    let cold = model.cold_restore(encoded_bytes, tree_bytes).unwrap();
+    let resident_body = projections + codec::csr_resident_bound(n, m).unwrap();
+    let warm = model.warm_search(resident_body, tree_bytes).unwrap();
+    let preflight = model.cold_preflight(tree_bytes).unwrap();
+    let validate_only = model.validate_only(projections, encoded_bytes).unwrap();
+    let build_l2 = model.build_or_update(projections, Metric::L2).unwrap();
+    let build_ip = model
+        .build_or_update(projections, Metric::InnerProduct)
         .unwrap();
 
-    // Warm query admission never charges cold decode_bound or encoded buffer.
-    assert!(
-        warm <= cold.total_required,
-        "warm ({warm}) must not exceed cold ({})",
-        cold.total_required
-    );
-    // Cold restore phase charges projections + decode_bound + restore slack without
-    // double-counting encoded_bytes or adding a multi-MiB fudge factor.
-    let expected_restore = model.projections_bytes().unwrap()
-        + codec::decode_bound(n, m, encoded_bytes).unwrap()
-        + 1024;
-    assert_eq!(cold.restore_bytes, expected_restore);
-    assert!(cold.total_required >= cold.restore_bytes);
-    assert!(cold.total_required >= model.cold_scan_preflight_bytes(tree_bytes).unwrap());
+    // Warm query admission never charges cold decode buffers or encoded chunk payloads.
+    assert!(warm <= cold, "warm ({warm}) must not exceed cold ({cold})");
+    assert!(cold >= preflight);
+    assert!(validate_only < build_l2);
+    assert!(build_ip > build_l2);
 
     // Out-of-range node counts fail closed with InvalidArgument, and overflowing
     // projection sizes fail closed with LimitExceeded.
@@ -978,8 +972,10 @@ fn compact_codec_rejects_malformed_noncanonical_and_disconnected_streams() {
     let encoded = built.graph.encode(MEMORY, &|| Ok(())).unwrap();
     assert_eq!(encoded.len(), built.graph.encoded_len());
     codec::validate_encoded(&encoded, rows.len(), p.m, MEMORY, &|| Ok(())).unwrap();
-    let decoded = codec::decode_graph(&encoded, rows.len(), p.m, MEMORY, &|| Ok(())).unwrap();
+    let decoded = Graph::decode_verified(&encoded, rows.len(), p.m, &|| Ok(())).unwrap();
     assert_eq!(decoded.encode(MEMORY, &|| Ok(())).unwrap(), encoded);
+    let fast_decoded = Graph::decode_for_search(&encoded, rows.len(), p.m, &|| Ok(())).unwrap();
+    assert_eq!(fast_decoded.encode(MEMORY, &|| Ok(())).unwrap(), encoded);
 
     let assert_corrupt = |bytes: &[u8], expected_n: usize, expected_m: usize, label: &str| {
         assert_eq!(
@@ -990,11 +986,18 @@ fn compact_codec_rejects_malformed_noncanonical_and_disconnected_streams() {
             "validate_encoded must reject {label}"
         );
         assert_eq!(
-            codec::decode_graph(bytes, expected_n, expected_m, MEMORY, &|| Ok(()))
+            Graph::decode_verified(bytes, expected_n, expected_m, &|| Ok(()))
                 .unwrap_err()
                 .kind(),
             ErrorKind::Corruption,
-            "decode_graph must reject {label}"
+            "decode_verified must reject {label}"
+        );
+        assert_eq!(
+            Graph::decode_for_search(bytes, expected_n, expected_m, &|| Ok(()))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption,
+            "decode_for_search must reject {label}"
         );
     };
 
@@ -1064,16 +1067,53 @@ fn compact_codec_rejects_malformed_noncanonical_and_disconnected_streams() {
     duplicate[l0_start + 3..l0_start + 5].copy_from_slice(&a);
     assert_corrupt(&duplicate, rows.len(), p.m, "duplicate neighbor");
 
-    // Synthetically valid but disconnected 2-node graph (node 1 unreachable from entry 0).
+    // Synthetically valid but disconnected 3-node graph (node 2 unreachable from entry 0):
+    // full validation / decode_verified / is_fully_reachable reject it, while cold
+    // decode_for_search defers full DFS to `Index::verify` (ADR 0019) and fails
+    // closed during search if fewer than `beam` nodes are reachable.
     let mut disconnected = Vec::new();
-    disconnected.extend_from_slice(&2_u32.to_le_bytes());
+    disconnected.extend_from_slice(&3_u32.to_le_bytes());
     disconnected.extend_from_slice(&2_u16.to_le_bytes());
     disconnected.push(0); // max_level
     disconnected.push(0); // reserved
     disconnected.extend_from_slice(&0_u32.to_le_bytes()); // entry
-    disconnected.extend_from_slice(&[0, 0]); // levels
-    disconnected.extend_from_slice(&[0, 0]); // l0 deg=0 for both nodes
-    assert_corrupt(&disconnected, 2, 2, "disconnected base layer");
+    disconnected.extend_from_slice(&[0, 0, 0]); // levels
+    disconnected.extend_from_slice(&[0, 0, 0]); // l0 deg=0 for all 3 nodes
+    assert_eq!(
+        codec::validate_encoded(&disconnected, 3, 2, MEMORY, &|| Ok(()))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Corruption,
+        "validate_encoded must reject disconnected base layer"
+    );
+    assert_eq!(
+        Graph::decode_verified(&disconnected, 3, 2, &|| Ok(()))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Corruption,
+        "decode_verified must reject disconnected base layer"
+    );
+    let fast_disconnected = Graph::decode_for_search(&disconnected, 3, 2, &|| Ok(())).unwrap();
+    assert!(!fast_disconnected.is_fully_reachable(&|| Ok(())).unwrap());
+    let small_rows = children(fixture(3, 4, 19));
+    let small_view = Centroids::new(&kernel, &small_rows, 3, &|| Ok(())).unwrap();
+    let mut small_ws = Workspace::new(3, 2).unwrap();
+    assert_eq!(
+        search_graph(
+            small_view,
+            &fast_disconnected,
+            &[0.1; 4],
+            2,
+            2,
+            MEMORY,
+            &mut small_ws,
+            &|| Ok(()),
+        )
+        .unwrap_err()
+        .kind(),
+        ErrorKind::Corruption,
+        "search must fail closed when disconnected graph yields fewer than beam nodes"
+    );
 
     // Upper-layer edge pointing to a node whose level is below that layer.
     let mut bad_upper = Vec::new();
@@ -1197,13 +1237,7 @@ fn csr_graph_try_clone_entry_delete_and_ef_workspace_preserve_invariants() {
         centroids: kept_view,
         geometry: &geometry,
     };
-    let retain_exact = graph::retain_bound(
-        built.graph.node_count(),
-        built.graph.resident_bytes(),
-        kept.len(),
-        p.m,
-    )
-    .unwrap();
+    let retain_exact = graph::build_bound(built.graph.node_count(), p.m).unwrap();
     let cloned_for_tight = cloned.try_clone(MEMORY, &|| Ok(())).unwrap();
     assert_eq!(
         cloned_for_tight
@@ -1218,7 +1252,7 @@ fn csr_graph_try_clone_entry_delete_and_ef_workspace_preserve_invariants() {
             .kind(),
         ErrorKind::LimitExceeded
     );
-    let retained = built
+    let (retained, retain_peak) = built
         .graph
         .retain(
             &kept_map,
@@ -1229,9 +1263,8 @@ fn csr_graph_try_clone_entry_delete_and_ef_workspace_preserve_invariants() {
         )
         .unwrap();
     assert!(
-        retained.peak_bytes() <= retain_exact,
-        "retain peak ({}) must not exceed admitted retain_bound ({retain_exact})",
-        retained.peak_bytes()
+        retain_peak <= retain_exact,
+        "retain peak ({retain_peak}) must not exceed admitted build_bound ({retain_exact})"
     );
     let encoded = retained.encode(MEMORY, &|| Ok(())).unwrap();
     codec::validate_encoded(&encoded, kept.len(), p.m, MEMORY, &|| Ok(())).unwrap();
@@ -1244,9 +1277,9 @@ fn csr_graph_try_clone_entry_delete_and_ef_workspace_preserve_invariants() {
             .kind(),
         ErrorKind::Cancelled
     );
-    let mut ws = Workspace::new(rows.len(), 16, MEMORY).unwrap();
+    let mut ws = Workspace::new(rows.len(), 16).unwrap();
     assert!(
-        ws.allocated_bytes() < graph::workspace_bound(rows.len(), p.m).unwrap(),
+        ws.allocated_bytes() < graph::workspace_bound(rows.len()).unwrap(),
         "Workspace::new must allocate ef-sized queues rather than n-sized buffers"
     );
     let query = [0.25_f32, -0.5, 0.75, 0.1];

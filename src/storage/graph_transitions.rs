@@ -13,7 +13,7 @@ use super::values::{
     ChildEntry, GraphChunk, GraphDescriptor, IndexLifecycle, IndexManifest, PartitionHeader,
     PersistentValue, requires_persisted_graph,
 };
-use super::{LogicalRange, MutationBuilder, ReadLogicalTxn, WriteLogicalTxn};
+use super::{LogicalRange, LogicalReader, MutationBuilder, ReadLogicalTxn, WriteLogicalTxn};
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
 use crate::search::cache::{BodyEntries, CacheKeyRef, CachedBody, PartitionCache, PartitionKind};
 use crate::search::local_hnsw::{
@@ -84,8 +84,8 @@ impl fmt::Debug for SourceBody {
     }
 }
 
-async fn scan_graph_chunks<T: ReadOps, C: Fn() -> Result<()> + ?Sized>(
-    txn: &mut ReadLogicalTxn<'_, T>,
+async fn scan_graph_chunks<R: LogicalReader, C: Fn() -> Result<()> + ?Sized>(
+    txn: &mut R,
     manifest: &IndexManifest,
     tree: &TreeKey,
     partition: PartitionKey,
@@ -246,7 +246,7 @@ impl GraphTransitionSource {
                     match cached.entries() {
                         BodyEntries::InternalGraph(graph) => {
                             if graph.body().len() != count as usize
-                                || !graph.matches(source, descriptor_val)
+                                || !graph.matches_descriptor(source, descriptor_val)
                             {
                                 return Err(corrupt());
                             }
@@ -1009,17 +1009,17 @@ mod tests {
         };
         assert_eq!(graph.body(), restored.body());
         for query in [[2.0, 1.0], [7.0, 3.0]] {
-            let mut a =
-                crate::search::local_hnsw::Workspace::new(count as usize, 4, MEMORY).unwrap();
-            let mut b =
-                crate::search::local_hnsw::Workspace::new(count as usize, 4, MEMORY).unwrap();
-            let (a, sa) = graph
-                .search_batched(&query, 2, 4, MEMORY, &mut a, &|| Ok(()))
+            let mut a = crate::search::local_hnsw::Workspace::new(count as usize, 4).unwrap();
+            let mut b = crate::search::local_hnsw::Workspace::new(count as usize, 4).unwrap();
+            let mut hits_a = Vec::new();
+            let mut hits_b = Vec::new();
+            let sa = graph
+                .write_search_into(&query, 2, 4, &mut a, &mut hits_a, &|| Ok(()))
                 .unwrap();
-            let (b, sb) = restored
-                .search_batched(&query, 2, 4, MEMORY, &mut b, &|| Ok(()))
+            let sb = restored
+                .write_search_into(&query, 2, 4, &mut b, &mut hits_b, &|| Ok(()))
                 .unwrap();
-            assert_eq!(a, b);
+            assert_eq!(hits_a, hits_b);
             assert_eq!(sa.distances, sb.distances);
         }
         prepare(8).cache_committed(&cache);

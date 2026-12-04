@@ -15,12 +15,35 @@ use crate::storage::ReadLogicalTxn;
 use crate::storage::backend::{Backend, ReadOps};
 use crate::storage::values::IndexManifest;
 
-/// Warm internal bodies strictly below this child count run inline without a
-/// `spawn_blocking` hop when total float work also stays within the cap.
-const INLINE_GRAPH_MAX_NODES: usize = 256;
+/// Bounds inline float-comparison work on an async worker thread for warm
+/// pure-Rust HNSW routing (~1 ms cap at SIMD throughput), eliminating
+/// `spawn_blocking` thread hops and child `CancellationToken` allocations on
+/// typical 1M-scale serving queries while still offloading pathological high-dim
+/// or high-ef searches.
+const INLINE_GRAPH_MAX_FLOATS: usize = 8 * 1024 * 1024;
 
-/// Bounds inline float-comparison work on an async worker thread (~100 µs cap).
-const INLINE_GRAPH_MAX_FLOATS: usize = 256 * 1024;
+/// Returns whether warm pure-Rust HNSW routing over a graph of `n` nodes and
+/// connectivity `m` fits within the inline async-worker budget, estimating
+/// actual HNSW work (`min(n, effective_ef * m) * dim`) rather than exact-scan
+/// `n * dim`.
+pub(crate) fn should_run_hnsw_inline(
+    n: usize,
+    m: usize,
+    query_dim: usize,
+    beam: usize,
+    ef_search: usize,
+    query_count: usize,
+) -> bool {
+    let est_distances = if beam >= n {
+        n
+    } else {
+        ef_search.max(beam).saturating_mul(m).min(n)
+    };
+    est_distances
+        .saturating_mul(query_dim)
+        .saturating_mul(query_count)
+        <= INLINE_GRAPH_MAX_FLOATS
+}
 
 /// Concrete execution context for traversal control, working-memory admission,
 /// and off-executor local-graph HNSW work.
@@ -74,9 +97,10 @@ impl SearchExecution {
         check_control(&self.options)
     }
 
-    /// Loads one local graph through the query's snapshot, executing small warm
-    /// parents inline and fusing cold restoration + HNSW search into one
-    /// blocking task before publishing into `cache`.
+    /// Loads one local graph through the query's snapshot, executing bounded
+    /// warm HNSW searches inline on the Tokio worker and fusing cold
+    /// restoration + HNSW search into one blocking task before publishing into
+    /// `cache`.
     pub(crate) async fn route_graph<T: ReadOps>(
         &self,
         txn: &mut ReadLogicalTxn<'_, T>,
@@ -105,7 +129,7 @@ impl SearchExecution {
         let output = match input {
             GraphRead::Cached(graph) => {
                 self.checkpoint()?;
-                if !self.offload || can_run_inline(&graph, query.len(), beam) {
+                if !self.offload || can_run_inline(&graph, query.len(), beam, ef_search) {
                     execute_graph_routing(graph, &query, beam, ef_search, workspace, &|| {
                         self.checkpoint()
                     })?
@@ -192,10 +216,15 @@ impl<B: Backend> OperationContext<B> {
     }
 }
 
-fn can_run_inline(graph: &RoutingGraph, query_dim: usize, beam: usize) -> bool {
-    let n = graph.children().len();
-    let floats = n.saturating_mul(query_dim);
-    (n < INLINE_GRAPH_MAX_NODES || beam >= n) && floats <= INLINE_GRAPH_MAX_FLOATS
+fn can_run_inline(graph: &RoutingGraph, query_dim: usize, beam: usize, ef_search: usize) -> bool {
+    should_run_hnsw_inline(
+        graph.children().len(),
+        graph.connectivity(),
+        query_dim,
+        beam,
+        ef_search,
+        1,
+    )
 }
 
 fn execute_graph_routing(

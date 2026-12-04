@@ -7,8 +7,8 @@
 //! canonical serialization and sequential centroid access.
 //!
 //! Construction, incremental insertion, physical node retention/refresh, and
-//! search all use monomorphized 4-way batched distance evaluation, checked
-//! arithmetic, bounded working memory, and cooperative cancellation checkpoints.
+//! search all use monomorphized scalar distance evaluation, checked arithmetic,
+//! bounded working memory, and cooperative cancellation checkpoints.
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -35,6 +35,7 @@ pub(crate) const MAX_LEVEL_CAP: u32 = 16;
 pub(crate) const MAX_ENGINE_NODES: usize = crate::api::MAX_PARTITION_ENTRIES as usize;
 
 /// One canonical child ordinal and its retained finite routing distance.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Candidate {
     /// Ordinal in the canonical Child Entry sequence.
@@ -52,21 +53,14 @@ pub(crate) struct Stats {
     pub(crate) visits: usize,
 }
 
-/// Inlined distance evaluation interface supporting scalar and 2..=4 batched scoring.
+/// Inlined scalar distance evaluation interface for HNSW traversal and construction.
 ///
 /// Monomorphization allows `MetricKernel`'s eight-chain `f64` kernels to
-/// inline directly into HNSW traversal and construction loops.
+/// inline directly into HNSW loops without enum or mode branching.
 pub(crate) trait DistanceEval {
     /// Evaluates one finite distance between `a` (node ordinal or query sentinel)
     /// and node ordinal `b`.
     fn distance(&self, a: u32, b: u32) -> f64;
-
-    /// Evaluates `2..=4` finite distances from `a` to `nodes` in order into `out`.
-    fn distance_batch(&self, a: u32, nodes: &[u32], out: &mut [f64]) {
-        for (&b, dst) in nodes.iter().zip(out) {
-            *dst = self.distance(a, b);
-        }
-    }
 }
 
 /// Fixed degree-specific hierarchy envelope: `floor(log_M(65536))`.
@@ -173,10 +167,12 @@ impl PartialOrd for MinCandidate {
 /// Conservative worst-case admission bound for a reusable query [`Workspace`].
 ///
 /// Covers the visited bitset (`ceil(n / 64) * 8` bytes), `ef`-sized `top_candidates`,
-/// worst-case `next_candidates` growth up to `n` elements (with 2x transient growth),
-/// and frame metadata. Actual initial allocation in [`Workspace::new`] is `ef`-sized.
-pub(crate) fn workspace_bound(n: usize, m: usize) -> Result<usize> {
-    validate_shape(n, m)?;
+/// worst-case `next_candidates` growth up to `n` elements, and frame metadata.
+/// Actual initial allocation in [`Workspace::new`] is `ef`-sized.
+pub(crate) fn workspace_bound(n: usize) -> Result<usize> {
+    if n > MAX_ENGINE_NODES {
+        return Err(Error::invalid_argument());
+    }
     let visited = n
         .div_ceil(64)
         .checked_mul(size_of::<u64>())
@@ -222,36 +218,13 @@ pub(crate) fn build_bound(n: usize, m: usize) -> Result<usize> {
     validate_shape(n, m)?;
     let mutable = mutable_graph_bound(n, m)?;
     let csr = csr_resident_bound(n, m)?;
-    let scratch = workspace_bound(n, m)?;
+    let scratch = workspace_bound(n)?;
     let aux = n.checked_mul(8).ok_or_else(limit)?;
     mutable
         .checked_add(mutable.max(csr))
         .and_then(|v| v.checked_add(scratch))
         .and_then(|v| v.checked_add(aux))
         .and_then(|v| v.checked_add(16_384))
-        .ok_or_else(limit)
-}
-
-/// Exact 3-phase working-memory admission bound for [`Graph::retain`].
-///
-/// Accounts for the maximum simultaneous resident state across:
-/// - Phase 1 (compacting `self` into `MutableGraph`): `old_bytes + old_to_new + affected`,
-/// - Phase 2 (repair + refresh with `BuildScratch`): `ws_bound + queue + affected`,
-/// - Phase 3 (`MutableGraph::freeze` after dropping scratch/affected): `csr_resident_bound`.
-pub(super) fn retain_bound(old_n: usize, old_bytes: usize, n: usize, m: usize) -> Result<usize> {
-    let ws_bound = workspace_bound(n, m)?;
-    let phase1 = old_bytes
-        .checked_add(old_n.checked_mul(size_of::<u32>()).ok_or_else(limit)?)
-        .and_then(|v| v.checked_add(n))
-        .ok_or_else(limit)?;
-    let phase2 = ws_bound
-        .checked_add(n.checked_mul(size_of::<u16>()).ok_or_else(limit)?)
-        .and_then(|v| v.checked_add(n))
-        .ok_or_else(limit)?;
-    let phase3 = csr_resident_bound(n, m)?;
-    mutable_graph_bound(n, m)?
-        .checked_add(phase1.max(phase2).max(phase3))
-        .and_then(|v| v.checked_add(4096))
         .ok_or_else(limit)
 }
 
@@ -263,32 +236,18 @@ pub(crate) struct Workspace {
     top_candidates: BinaryHeap<MaxCandidate>,
     next_candidates: BinaryHeap<MinCandidate>,
     max_nodes: usize,
-    limit_bytes: usize,
 }
 
 impl Workspace {
-    /// Allocates bounded scratch for graphs up to `n` nodes with initial
-    /// candidate queues sized to `ef` (`min(ef, n).max(1)`).
-    pub(crate) fn new(n: usize, ef: usize, budget: usize) -> Result<Self> {
+    /// Allocates scratch for graphs up to `n` nodes with initial candidate
+    /// queues sized to `ef` (`min(ef, n).max(1)`).
+    pub(crate) fn new(n: usize, ef: usize) -> Result<Self> {
         if n > MAX_ENGINE_NODES || ef == 0 {
             return Err(Error::invalid_argument());
         }
         let word_count = n.div_ceil(64);
         let initial_cap = ef.min(n).max(1);
-        let initial_bytes = size_of::<Self>()
-            .checked_add(word_count.checked_mul(size_of::<u64>()).ok_or_else(limit)?)
-            .and_then(|v| {
-                v.checked_add(
-                    initial_cap
-                        .checked_mul(2 * size_of::<RankedCandidate>())
-                        .ok_or_else(limit)
-                        .ok()?,
-                )
-            })
-            .ok_or_else(limit)?;
-        if initial_bytes > budget {
-            return Err(limit());
-        }
+
         let mut visited = Vec::new();
         visited.try_reserve_exact(word_count).map_err(|_| limit())?;
         visited.resize(word_count, 0);
@@ -303,17 +262,12 @@ impl Workspace {
             .try_reserve_exact(initial_cap)
             .map_err(|_| limit())?;
 
-        let ws = Self {
+        Ok(Self {
             visited,
             top_candidates,
             next_candidates,
             max_nodes: n,
-            limit_bytes: budget,
-        };
-        if ws.allocated_bytes() > budget {
-            return Err(limit());
-        }
-        Ok(ws)
+        })
     }
 
     /// Returns exact accounted heap and struct bytes currently held by this workspace.
@@ -338,38 +292,13 @@ impl Workspace {
         self.visited.as_ptr() as usize
     }
 
-    /// Updates the ceiling enforced during lazy frontier growth and validates
-    /// current capacity fits within `budget`.
-    pub(crate) fn set_limit(&mut self, budget: usize) -> Result<()> {
-        if self.allocated_bytes() > budget {
-            return Err(limit());
-        }
-        self.limit_bytes = budget;
-        Ok(())
-    }
-
-    /// Ensures `top_candidates` can hold `ef` entries within `self.limit_bytes`.
+    /// Ensures `top_candidates` can hold `ef` entries without incremental reallocation.
     fn ensure_ef(&mut self, ef: usize) -> Result<()> {
         let needed = ef.min(self.max_nodes).max(1);
         if self.top_candidates.capacity() < needed {
-            let extra = needed - self.top_candidates.capacity();
-            let projected = self
-                .allocated_bytes()
-                .checked_add(
-                    extra
-                        .checked_mul(size_of::<RankedCandidate>())
-                        .ok_or_else(limit)?,
-                )
-                .ok_or_else(limit)?;
-            if projected > self.limit_bytes {
-                return Err(limit());
-            }
             self.top_candidates
                 .try_reserve_exact(needed - self.top_candidates.len())
                 .map_err(|_| limit())?;
-            if self.allocated_bytes() > self.limit_bytes {
-                return Err(limit());
-            }
         }
         Ok(())
     }
@@ -393,41 +322,24 @@ impl Workspace {
     }
 
     #[inline]
-    fn push_next(&mut self, cand: RankedCandidate) -> Result<()> {
-        if self.next_candidates.len() == self.next_candidates.capacity() {
-            let current_cap = self.next_candidates.capacity();
-            let remaining_bytes = self.limit_bytes.saturating_sub(self.allocated_bytes());
-            let max_extra = remaining_bytes / size_of::<RankedCandidate>();
-            if max_extra == 0 {
-                return Err(limit());
-            }
-            let desired_cap = current_cap
-                .saturating_mul(2)
-                .max(16)
-                .min(self.max_nodes.max(1));
-            let target_cap = desired_cap.min(current_cap.saturating_add(max_extra));
-            if target_cap <= current_cap {
-                return Err(limit());
-            }
-            self.next_candidates
-                .try_reserve_exact(target_cap - self.next_candidates.len())
-                .map_err(|_| limit())?;
-            if self.allocated_bytes() > self.limit_bytes {
-                return Err(limit());
-            }
-        }
+    fn push_next(&mut self, cand: RankedCandidate) {
         self.next_candidates.push(MinCandidate(cand));
-        Ok(())
     }
 
+    /// Admits `cand` into `top_candidates` if the heap is below `ef` or `cand`
+    /// improves on the current worst entry, returning whether it was admitted.
     #[inline]
-    fn push_top(&mut self, cand: RankedCandidate, ef: usize) {
+    fn try_admit_top(&mut self, cand: RankedCandidate, ef: usize) -> bool {
         if self.top_candidates.len() < ef {
             self.top_candidates.push(MaxCandidate(cand));
+            true
         } else if let Some(mut worst) = self.top_candidates.peek_mut()
             && cand < worst.0
         {
             *worst = MaxCandidate(cand);
+            true
+        } else {
+            false
         }
     }
 }
@@ -449,7 +361,6 @@ pub(crate) struct Graph {
     upper_node_base: Box<[u32]>,
     upper_offsets: Box<[u32]>,
     upper_edges: Box<[u16]>,
-    peak_bytes: usize,
 }
 
 impl Graph {
@@ -466,7 +377,6 @@ impl Graph {
             upper_node_base: Box::new([]),
             upper_offsets: Box::new([]),
             upper_edges: Box::new([]),
-            peak_bytes: size_of::<Self>(),
         }
     }
 
@@ -485,7 +395,6 @@ impl Graph {
         upper_node_base: Box<[u32]>,
         upper_offsets: Box<[u32]>,
         upper_edges: Box<[u16]>,
-        peak_bytes: usize,
     ) -> Self {
         Self {
             n,
@@ -498,12 +407,7 @@ impl Graph {
             upper_node_base,
             upper_offsets,
             upper_edges,
-            peak_bytes,
         }
-    }
-
-    pub(super) fn set_peak_bytes(&mut self, peak_bytes: usize) {
-        self.peak_bytes = peak_bytes;
     }
 
     /// Number of nodes in this topology.
@@ -580,10 +484,35 @@ impl Graph {
             + self.upper_edges.len() * size_of::<u16>()
     }
 
-    /// Peak working bytes recorded during construction, update, or decode.
-    #[must_use]
-    pub(crate) const fn peak_bytes(&self) -> usize {
-        self.peak_bytes
+    /// Returns whether every node in `0..self.n` is reachable from `self.entry`
+    /// via directed layer-0 edges.
+    pub(crate) fn is_fully_reachable(&self, check: &dyn Fn() -> Result<()>) -> Result<bool> {
+        if self.n <= 1 {
+            return Ok(true);
+        }
+        let words = self.n.div_ceil(64);
+        let mut visited = reserved_vec::<u64>(words)?;
+        visited.resize(words, 0);
+        let mut stack = reserved_vec::<u16>(self.n)?;
+        let entry_idx = usize::from(self.entry);
+        visited[entry_idx / 64] |= 1_u64 << (entry_idx % 64);
+        stack.push(self.entry);
+        let mut reached = 0_usize;
+        while let Some(node) = stack.pop() {
+            if reached.is_multiple_of(64) {
+                check()?;
+            }
+            reached += 1;
+            for &nb in self.neighbors_l0(usize::from(node)) {
+                let idx = usize::from(nb);
+                let mask = 1_u64 << (idx % 64);
+                if visited[idx / 64] & mask == 0 {
+                    visited[idx / 64] |= mask;
+                    stack.push(nb);
+                }
+            }
+        }
+        Ok(reached == self.n)
     }
 
     /// Serializes into the canonical compact little-endian wire format.
@@ -591,16 +520,27 @@ impl Graph {
         encode_graph(self, budget, check)
     }
 
-    /// Validates and decodes a canonical compact little-endian stream directly
-    /// into exact flat-CSR slices.
-    pub(crate) fn decode(
+    /// Validates (including full layer-0 reachability) and decodes a canonical
+    /// compact little-endian stream into exact flat-CSR slices.
+    pub(crate) fn decode_verified(
         bytes: &[u8],
         n: usize,
         m: usize,
-        budget: usize,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Self> {
-        decode_graph(bytes, n, m, budget, check)
+        decode_graph(bytes, n, m, true, check)
+    }
+
+    /// Validates all structural CSR invariants fail-closed and decodes a compact
+    /// little-endian stream for cold search loading, deferring full layer-0
+    /// reachability DFS to `Index::verify` (ADR 0019).
+    pub(crate) fn decode_for_search(
+        bytes: &[u8],
+        n: usize,
+        m: usize,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Self> {
+        decode_graph(bytes, n, m, false, check)
     }
 
     /// Direct flat-slice clone under `budget`, without serialize->deserialize.
@@ -628,11 +568,11 @@ impl Graph {
             upper_node_base,
             upper_offsets,
             upper_edges,
-            peak_bytes: needed,
         })
     }
 
-    /// Builds a deterministic flat-CSR HNSW graph in ordinal order `0..n`.
+    /// Builds a deterministic flat-CSR HNSW graph in ordinal order `0..n`,
+    /// returning `(graph, peak_working_bytes)`.
     pub(crate) fn build<D: DistanceEval>(
         n: usize,
         m: usize,
@@ -641,7 +581,7 @@ impl Graph {
         budget: usize,
         distance: &D,
         check: &dyn Fn() -> Result<()>,
-    ) -> Result<Self> {
+    ) -> Result<(Self, usize)> {
         validate_shape(n, m)?;
         if ef < m {
             return Err(Error::invalid_argument());
@@ -651,7 +591,7 @@ impl Graph {
         }
         check()?;
         if n == 0 {
-            return Ok(Self::empty(m));
+            return Ok((Self::empty(m), size_of::<Self>()));
         }
 
         let mut rng = seed;
@@ -686,13 +626,12 @@ impl Graph {
         repair_reachability(&mut mg, &mut scratch, check)?;
         let peak = mg.allocated_bytes() + scratch.allocated_bytes();
         drop(scratch);
-        let csr = mg.freeze(peak, check)?;
-        Ok(csr)
+        mg.freeze(peak, check)
     }
 
     /// Consumes a private graph, appends new slots `old_n..mapping.len()`,
     /// remaps all ordinals according to `mapping`, repairs reachability, and
-    /// freezes into canonical flat-CSR order.
+    /// freezes into canonical flat-CSR order, returning `(graph, peak_bytes)`.
     pub(crate) fn insert<D: DistanceEval>(
         self,
         mapping: &[u32],
@@ -701,7 +640,7 @@ impl Graph {
         budget: usize,
         distance: &D,
         check: &dyn Fn() -> Result<()>,
-    ) -> Result<Self> {
+    ) -> Result<(Self, usize)> {
         let n = mapping.len();
         validate_shape(n, self.m)?;
         if n < self.n || n == 0 || ef < self.m {
@@ -786,7 +725,8 @@ impl Graph {
 
     /// Physically removes all nodes outside strictly increasing `survivors`,
     /// compacts ordinals, repairs reachability, refreshes neighborhoods incident
-    /// to removed nodes, and freezes into canonical flat-CSR order.
+    /// to removed nodes, and freezes into canonical flat-CSR order, returning
+    /// `(graph, peak_bytes)`.
     pub(crate) fn retain<D: DistanceEval>(
         self,
         survivors: &[u32],
@@ -794,7 +734,7 @@ impl Graph {
         budget: usize,
         distance: &D,
         check: &dyn Fn() -> Result<()>,
-    ) -> Result<Self> {
+    ) -> Result<(Self, usize)> {
         let n = survivors.len();
         if n == 0 || n > self.n || ef < self.m {
             return Err(Error::invalid_argument());
@@ -812,8 +752,7 @@ impl Graph {
         let old_n = self.n;
         let m = self.m;
         let old_bytes = self.resident_bytes();
-        let required = retain_bound(old_n, old_bytes, n, m)?;
-        if required > budget {
+        if build_bound(old_n, m)? > budget {
             return Err(limit());
         }
         check()?;
@@ -911,10 +850,13 @@ impl Graph {
             let mut calls = 0_usize;
             let eff_ef = ef.min(n - 1);
             for (slot, &is_affected) in affected.iter().enumerate() {
-                check()?;
+                if slot % 64 == 0 {
+                    check()?;
+                }
                 if !is_affected {
                     continue;
                 }
+                check()?;
                 refresh_node(
                     &mut mg,
                     &mut scratch,
@@ -934,74 +876,36 @@ impl Graph {
         mg.freeze(peak, check)
     }
 
-    /// Searches for `output.len()` nearest nodes using caller-owned `scratch`.
+    /// Searches for `beam` nearest nodes using caller-owned `scratch`, writing
+    /// mapped results directly into `out` in strictly ascending `(distance, node)` order.
     ///
     /// `self.n as u32` is passed as the query sentinel to `distance`; the second
-    /// argument is always a valid node ordinal in `0..self.n`. Output entries
-    /// are returned in strictly ascending `(distance, node)` order.
-    pub(crate) fn search<D: DistanceEval>(
+    /// argument is always a valid node ordinal in `0..self.n`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "generic zero-copy HNSW search writing mapped results into caller buffer"
+    )]
+    pub(crate) fn search_into<D: DistanceEval, O>(
         &self,
         ef: usize,
+        beam: usize,
         distance: &D,
         check: &dyn Fn() -> Result<()>,
         scratch: &mut Workspace,
-        output: &mut [Candidate],
+        out: &mut Vec<O>,
+        mut map: impl FnMut(u32, f64) -> O,
     ) -> Result<Stats> {
         check()?;
-        if ef == 0 || output.len() > self.n || scratch.max_nodes < self.n {
+        if ef == 0 || beam > self.n || scratch.max_nodes < self.n {
             return Err(Error::invalid_argument());
         }
-        if output.is_empty() {
+        out.clear();
+        if beam == 0 {
             return Ok(Stats::default());
         }
-        let query = self.n as u32;
-        if output.len() == self.n {
-            let mut calls = 0_usize;
-            let mut idx = 0_usize;
-            while idx < self.n {
-                let chunk = (self.n - idx).min(4);
-                if chunk >= 2 {
-                    let mut nodes = [0_u32; 4];
-                    let mut dists = [0.0_f64; 4];
-                    for (lane, slot) in nodes.iter_mut().enumerate().take(chunk) {
-                        *slot = (idx + lane) as u32;
-                    }
-                    eval_batch(
-                        distance,
-                        query,
-                        &nodes[..chunk],
-                        &mut dists[..chunk],
-                        &mut calls,
-                        check,
-                    )?;
-                    for lane in 0..chunk {
-                        output[idx + lane] = Candidate {
-                            node: nodes[lane],
-                            distance: dists[lane],
-                        };
-                    }
-                    idx += chunk;
-                } else {
-                    let d = eval_one(distance, query, idx as u32, &mut calls, check)?;
-                    output[idx] = Candidate {
-                        node: idx as u32,
-                        distance: d,
-                    };
-                    idx += 1;
-                }
-            }
-            check()?;
-            output.sort_unstable_by(|a, b| {
-                compare_finite(a.distance, b.distance).then_with(|| a.node.cmp(&b.node))
-            });
-            check()?;
-            return Ok(Stats {
-                distances: calls,
-                visits: 0,
-            });
-        }
 
-        let effective_ef = ef.max(output.len()).min(self.n);
+        let query = self.n as u32;
+        let effective_ef = ef.max(beam).min(self.n);
         scratch.ensure_ef(effective_ef)?;
 
         let mut distances = 0_usize;
@@ -1009,48 +913,17 @@ impl Graph {
 
         // Greedy descent across upper layers `max_level..=1`.
         let mut current = self.entry;
-        let mut current_dist =
-            eval_one(distance, query, u32::from(current), &mut distances, check)?;
+        let entry_dist = eval_one(distance, query, u32::from(current), &mut distances, check)?;
+        let mut current_dist = entry_dist;
         for layer in (1..=usize::from(self.max_level)).rev() {
             loop {
                 let mut changed = false;
-                let neighbors = self.neighbors_upper(usize::from(current), layer);
-                let mut offset = 0_usize;
-                while offset < neighbors.len() {
-                    let chunk = (neighbors.len() - offset).min(4);
-                    if chunk >= 2 {
-                        let mut nodes = [0_u32; 4];
-                        let mut dists = [0.0_f64; 4];
-                        for lane in 0..chunk {
-                            nodes[lane] = u32::from(neighbors[offset + lane]);
-                        }
-                        eval_batch(
-                            distance,
-                            query,
-                            &nodes[..chunk],
-                            &mut dists[..chunk],
-                            &mut distances,
-                            check,
-                        )?;
-                        for lane in 0..chunk {
-                            let d = dists[lane];
-                            let nb = neighbors[offset + lane];
-                            if d < current_dist || (d == current_dist && nb < current) {
-                                current_dist = d;
-                                current = nb;
-                                changed = true;
-                            }
-                        }
-                        offset += chunk;
-                    } else {
-                        let nb = neighbors[offset];
-                        let d = eval_one(distance, query, u32::from(nb), &mut distances, check)?;
-                        if d < current_dist || (d == current_dist && nb < current) {
-                            current_dist = d;
-                            current = nb;
-                            changed = true;
-                        }
-                        offset += 1;
+                for &nb in self.neighbors_upper(usize::from(current), layer) {
+                    let d = eval_one(distance, query, u32::from(nb), &mut distances, check)?;
+                    if d < current_dist || (d == current_dist && nb < current) {
+                        current_dist = d;
+                        current = nb;
+                        changed = true;
                     }
                 }
                 visits += 1;
@@ -1060,121 +933,80 @@ impl Graph {
             }
         }
 
-        // Layer-0 beam search with 4-way batched unvisited neighbor scoring.
+        // Layer-0 beam search with monomorphized scalar scoring and single-peek
+        // admission. Because graph integrity guarantees directed layer-0
+        // reachability from `self.entry` (not from arbitrary upper-layer
+        // endpoints), if descent ended on `current != self.entry` whose local
+        // component yields fewer than `beam` nodes, continue once from `entry`.
         scratch.clear_for_search(self.n);
         scratch.mark_visited(current);
         let start = RankedCandidate {
             distance: current_dist,
             node: u32::from(current),
         };
-        scratch.push_next(start)?;
-        scratch.push_top(start, effective_ef);
+        scratch.push_next(start);
+        let _ = scratch.try_admit_top(start, effective_ef);
 
+        let mut entry_fallback_pending = current != self.entry;
         let mut popped = 0_usize;
-        while let Some(MinCandidate(candidate)) = scratch.next_candidates.pop() {
-            if popped.is_multiple_of(64) {
-                check()?;
+        loop {
+            while let Some(MinCandidate(candidate)) = scratch.next_candidates.pop() {
+                if popped.is_multiple_of(64) {
+                    check()?;
+                }
+                popped += 1;
+                if scratch.top_candidates.len() >= effective_ef
+                    && let Some(MaxCandidate(worst)) = scratch.top_candidates.peek()
+                    && candidate.distance > worst.distance
+                {
+                    break;
+                }
+                visits += 1;
+                for &nb in self.neighbors_l0(candidate.node as usize) {
+                    if scratch.mark_visited(nb) {
+                        continue;
+                    }
+                    let node = u32::from(nb);
+                    let d = eval_one(distance, query, node, &mut distances, check)?;
+                    let succ = RankedCandidate { distance: d, node };
+                    if scratch.try_admit_top(succ, effective_ef) {
+                        scratch.push_next(succ);
+                    }
+                }
             }
-            popped += 1;
-            if scratch.top_candidates.len() >= effective_ef
-                && let Some(MaxCandidate(worst)) = scratch.top_candidates.peek()
-                && candidate.distance > worst.distance
+            if scratch.top_candidates.len() < beam
+                && entry_fallback_pending
+                && !scratch.mark_visited(self.entry)
             {
-                break;
-            }
-            visits += 1;
-            let neighbors = self.neighbors_l0(candidate.node as usize);
-            let mut batch = [0_u32; 4];
-            let mut count = 0_usize;
-            for &nb in neighbors {
-                if scratch.mark_visited(nb) {
-                    continue;
-                }
-                batch[count] = u32::from(nb);
-                count += 1;
-                if count == 4 {
-                    let mut dists = [0.0_f64; 4];
-                    eval_batch(distance, query, &batch, &mut dists, &mut distances, check)?;
-                    for lane in 0..4 {
-                        let succ = RankedCandidate {
-                            distance: dists[lane],
-                            node: batch[lane],
-                        };
-                        let qualify = scratch.top_candidates.len() < effective_ef
-                            || scratch
-                                .top_candidates
-                                .peek()
-                                .is_none_or(|MaxCandidate(worst)| succ < *worst);
-                        if qualify {
-                            scratch.push_next(succ)?;
-                            scratch.push_top(succ, effective_ef);
-                        }
-                    }
-                    count = 0;
-                }
-            }
-            if count >= 2 {
-                let mut dists = [0.0_f64; 4];
-                eval_batch(
-                    distance,
-                    query,
-                    &batch[..count],
-                    &mut dists[..count],
-                    &mut distances,
-                    check,
-                )?;
-                for lane in 0..count {
-                    let succ = RankedCandidate {
-                        distance: dists[lane],
-                        node: batch[lane],
-                    };
-                    let qualify = scratch.top_candidates.len() < effective_ef
-                        || scratch
-                            .top_candidates
-                            .peek()
-                            .is_none_or(|MaxCandidate(worst)| succ < *worst);
-                    if qualify {
-                        scratch.push_next(succ)?;
-                        scratch.push_top(succ, effective_ef);
-                    }
-                }
-            } else if count == 1 {
-                let succ_node = batch[0];
-                let d = eval_one(distance, query, succ_node, &mut distances, check)?;
-                let succ = RankedCandidate {
-                    distance: d,
-                    node: succ_node,
+                entry_fallback_pending = false;
+                let entry_cand = RankedCandidate {
+                    distance: entry_dist,
+                    node: u32::from(self.entry),
                 };
-                let qualify = scratch.top_candidates.len() < effective_ef
-                    || scratch
-                        .top_candidates
-                        .peek()
-                        .is_none_or(|MaxCandidate(worst)| succ < *worst);
-                if qualify {
-                    scratch.push_next(succ)?;
-                    scratch.push_top(succ, effective_ef);
-                }
+                scratch.push_next(entry_cand);
+                let _ = scratch.try_admit_top(entry_cand, effective_ef);
+                continue;
             }
+            break;
         }
 
-        if scratch.top_candidates.len() < output.len() {
+        if scratch.top_candidates.len() < beam {
             return Err(Error::new(ErrorKind::Corruption));
         }
-        while scratch.top_candidates.len() > output.len() {
+        while scratch.top_candidates.len() > beam {
             let _ = scratch.top_candidates.pop();
         }
-        for (idx, dst) in output.iter_mut().rev().enumerate() {
+        out.try_reserve_exact(beam).map_err(|_| limit())?;
+        for idx in 0..beam {
             if idx % 64 == 0 {
                 check()?;
             }
             let Some(MaxCandidate(hit)) = scratch.top_candidates.pop() else {
                 return Err(Error::new(ErrorKind::Corruption));
             };
-            *dst = Candidate {
-                node: hit.node,
-                distance: hit.distance,
-            };
+            out.push(map(hit.node, hit.distance));
         }
+        out.reverse();
         check()?;
         Ok(Stats { distances, visits })
     }
@@ -1359,22 +1191,21 @@ impl MutableGraph {
         }
     }
 
+    /// Adds a layer-0 edge `anchor -> target` for targeted reachability repair,
+    /// using a free slot when available or replacing the final active slot on a
+    /// full BFS-leaf anchor without exceeding `2 * m`.
     #[inline]
-    fn ensure_l0_successor(&mut self, node: usize, successor: u16) {
+    fn link_l0_repair(&mut self, anchor: usize, target: u16) {
         let cap = 2 * self.m;
-        let deg = usize::from(self.l0_deg[node]);
-        let start = node * cap;
+        let deg = usize::from(self.l0_deg[anchor]);
+        let start = anchor * cap;
         let active = &mut self.l0_adj[start..start + deg];
-        if active.contains(&successor) {
-            return;
-        }
+        debug_assert!(!active.contains(&target) && usize::from(target) != anchor);
         if deg == cap {
-            // Replace the final active slot deterministically without exceeding
-            // `2 * m` so reachability repair never violates the layer-0 cap.
-            active[deg - 1] = successor;
+            active[deg - 1] = target;
         } else {
-            self.l0_adj[start + deg] = successor;
-            self.l0_deg[node] = (deg + 1) as u8;
+            self.l0_adj[start + deg] = target;
+            self.l0_deg[anchor] = (deg + 1) as u8;
         }
     }
 
@@ -1416,8 +1247,12 @@ impl MutableGraph {
     }
 
     /// Sorts every active neighbor list strictly ascending and packs active
-    /// edges into an immutable flat-CSR [`Graph`].
-    fn freeze(mut self, prior_peak: usize, check: &dyn Fn() -> Result<()>) -> Result<Graph> {
+    /// edges into an immutable flat-CSR [`Graph`], returning `(graph, peak_bytes)`.
+    fn freeze(
+        mut self,
+        prior_peak: usize,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<(Graph, usize)> {
         let mut total_l0_edges = 0_usize;
         let mut total_upper_edges = 0_usize;
         for node in 0..self.n {
@@ -1491,7 +1326,7 @@ impl MutableGraph {
         let mut levels = reserved_vec::<u8>(self.n)?;
         levels.extend_from_slice(&self.levels);
         let mg_bytes = self.allocated_bytes();
-        let mut graph = Graph::from_csr_parts(
+        let graph = Graph::from_csr_parts(
             self.n,
             self.m,
             if has_upper { self.max_level } else { 0 },
@@ -1502,18 +1337,15 @@ impl MutableGraph {
             upper_node_base.into_boxed_slice(),
             upper_offsets.into_boxed_slice(),
             upper_edges.into_boxed_slice(),
-            0,
         );
         let peak = prior_peak.max(mg_bytes + graph.resident_bytes());
-        graph.set_peak_bytes(peak);
         check()?;
-        Ok(graph)
+        Ok((graph, peak))
     }
 }
 
 /// Reusable scratch buffers for `build`, `insert`, `retain`, and reachability repair.
 struct BuildScratch {
-    max_nodes: usize,
     visited: Vec<u64>,
     next: BinaryHeap<MinCandidate>,
     top: BinaryHeap<MaxCandidate>,
@@ -1537,7 +1369,6 @@ impl BuildScratch {
         let reverse_work = reserved_vec::<RankedCandidate>(2 * m + 1)?;
         let queue = reserved_vec::<u16>(n)?;
         Ok(Self {
-            max_nodes: n,
             visited,
             next,
             top,
@@ -1576,30 +1407,22 @@ impl BuildScratch {
     }
 
     #[inline]
-    fn push_next(&mut self, cand: RankedCandidate) -> Result<()> {
-        if self.next.len() == self.next.capacity() {
-            let target_cap = self
-                .next
-                .capacity()
-                .saturating_mul(2)
-                .max(16)
-                .min(self.max_nodes.max(1));
-            self.next
-                .try_reserve_exact(target_cap.saturating_sub(self.next.len()))
-                .map_err(|_| limit())?;
-        }
+    fn push_next(&mut self, cand: RankedCandidate) {
         self.next.push(MinCandidate(cand));
-        Ok(())
     }
 
     #[inline]
-    fn push_top(&mut self, cand: RankedCandidate, ef: usize) {
+    fn try_admit_top(&mut self, cand: RankedCandidate, ef: usize) -> bool {
         if self.top.len() < ef {
             self.top.push(MaxCandidate(cand));
+            true
         } else if let Some(mut worst) = self.top.peek_mut()
             && cand < worst.0
         {
             *worst = MaxCandidate(cand);
+            true
+        } else {
+            false
         }
     }
 }
@@ -1729,43 +1552,12 @@ fn greedy_layer<D: DistanceEval>(
 ) -> Result<(u16, f64)> {
     loop {
         let mut changed = false;
-        let neighbors = mg.neighbors(usize::from(current), layer);
-        let mut offset = 0_usize;
-        while offset < neighbors.len() {
-            let chunk = (neighbors.len() - offset).min(4);
-            if chunk >= 2 {
-                let mut nodes = [0_u32; 4];
-                let mut dists = [0.0_f64; 4];
-                for lane in 0..chunk {
-                    nodes[lane] = u32::from(neighbors[offset + lane]);
-                }
-                eval_batch(
-                    distance,
-                    query,
-                    &nodes[..chunk],
-                    &mut dists[..chunk],
-                    calls,
-                    check,
-                )?;
-                for lane in 0..chunk {
-                    let d = dists[lane];
-                    let nb = neighbors[offset + lane];
-                    if d < current_dist || (d == current_dist && nb < current) {
-                        current_dist = d;
-                        current = nb;
-                        changed = true;
-                    }
-                }
-                offset += chunk;
-            } else {
-                let nb = neighbors[offset];
-                let d = eval_one(distance, query, u32::from(nb), calls, check)?;
-                if d < current_dist || (d == current_dist && nb < current) {
-                    current_dist = d;
-                    current = nb;
-                    changed = true;
-                }
-                offset += 1;
+        for &nb in mg.neighbors(usize::from(current), layer) {
+            let d = eval_one(distance, query, u32::from(nb), calls, check)?;
+            if d < current_dist || (d == current_dist && nb < current) {
+                current_dist = d;
+                current = nb;
+                changed = true;
             }
         }
         if !changed {
@@ -1802,9 +1594,9 @@ fn search_layer_build<D: DistanceEval>(
         distance: start_dist,
         node: start_u32,
     };
-    scratch.push_next(seed)?;
+    scratch.push_next(seed);
     if exclude != Some(start_u32) {
-        scratch.push_top(seed, ef);
+        let _ = scratch.try_admit_top(seed, ef);
     }
 
     let mut popped = 0_usize;
@@ -1819,10 +1611,7 @@ fn search_layer_build<D: DistanceEval>(
         {
             break;
         }
-        let neighbors = mg.neighbors(candidate.node as usize, layer);
-        let mut batch = [0_u32; 4];
-        let mut count = 0_usize;
-        for &nb in neighbors {
+        for &nb in mg.neighbors(candidate.node as usize, layer) {
             if scratch.mark_visited(nb) {
                 continue;
             }
@@ -1833,76 +1622,18 @@ fn search_layer_build<D: DistanceEval>(
                 scratch.push_next(RankedCandidate {
                     distance: 0.0,
                     node: nb_u32,
-                })?;
+                });
                 continue;
             }
-            batch[count] = nb_u32;
-            count += 1;
-            if count == 4 {
-                let mut dists = [0.0_f64; 4];
-                eval_batch(distance, query, &batch, &mut dists, calls, check)?;
-                for lane in 0..4 {
-                    admit_build_candidate(
-                        scratch,
-                        RankedCandidate {
-                            distance: dists[lane],
-                            node: batch[lane],
-                        },
-                        ef,
-                    )?;
-                }
-                count = 0;
+            let d = eval_one(distance, query, nb_u32, calls, check)?;
+            let succ = RankedCandidate {
+                distance: d,
+                node: nb_u32,
+            };
+            if scratch.try_admit_top(succ, ef) {
+                scratch.push_next(succ);
             }
         }
-        if count >= 2 {
-            let mut dists = [0.0_f64; 4];
-            eval_batch(
-                distance,
-                query,
-                &batch[..count],
-                &mut dists[..count],
-                calls,
-                check,
-            )?;
-            for lane in 0..count {
-                admit_build_candidate(
-                    scratch,
-                    RankedCandidate {
-                        distance: dists[lane],
-                        node: batch[lane],
-                    },
-                    ef,
-                )?;
-            }
-        } else if count == 1 {
-            let d = eval_one(distance, query, batch[0], calls, check)?;
-            admit_build_candidate(
-                scratch,
-                RankedCandidate {
-                    distance: d,
-                    node: batch[0],
-                },
-                ef,
-            )?;
-        }
-    }
-    Ok(())
-}
-
-#[inline]
-fn admit_build_candidate(
-    scratch: &mut BuildScratch,
-    succ: RankedCandidate,
-    ef: usize,
-) -> Result<()> {
-    let qualify = scratch.top.len() < ef
-        || scratch
-            .top
-            .peek()
-            .is_none_or(|MaxCandidate(worst)| succ < *worst);
-    if qualify {
-        scratch.push_next(succ)?;
-        scratch.push_top(succ, ef);
     }
     Ok(())
 }
@@ -1987,41 +1718,13 @@ fn form_reverse_links<D: DistanceEval>(
             distance: nb_cand.distance,
             node: u32::from(new_node),
         });
-        let existing_len = existing.len();
-        let mut offset = 0_usize;
-        while offset < existing_len {
-            let chunk = (existing_len - offset).min(4);
-            let existing = mg.neighbors(nb, layer);
-            if chunk >= 2 {
-                let mut nodes = [0_u32; 4];
-                let mut dists = [0.0_f64; 4];
-                for lane in 0..chunk {
-                    nodes[lane] = u32::from(existing[offset + lane]);
-                }
-                eval_batch(
-                    distance,
-                    nb as u32,
-                    &nodes[..chunk],
-                    &mut dists[..chunk],
-                    calls,
-                    check,
-                )?;
-                for lane in 0..chunk {
-                    scratch.reverse_work.push(RankedCandidate {
-                        distance: dists[lane],
-                        node: nodes[lane],
-                    });
-                }
-                offset += chunk;
-            } else {
-                let succ = u32::from(existing[offset]);
-                let d = eval_one(distance, nb as u32, succ, calls, check)?;
-                scratch.reverse_work.push(RankedCandidate {
-                    distance: d,
-                    node: succ,
-                });
-                offset += 1;
-            }
+        for &succ in mg.neighbors(nb, layer) {
+            let succ_u32 = u32::from(succ);
+            let d = eval_one(distance, nb as u32, succ_u32, calls, check)?;
+            scratch.reverse_work.push(RankedCandidate {
+                distance: d,
+                node: succ_u32,
+            });
         }
         refine_candidates(&mut scratch.reverse_work, cap, distance, calls, check)?;
         mg.set_neighbors(nb, layer, &scratch.reverse_work);
@@ -2029,10 +1732,10 @@ fn form_reverse_links<D: DistanceEval>(
     Ok(())
 }
 
-/// Audits directed base-layer reachability from `mg.entry`; if disconnected
-/// (e.g. duplicate-heavy graphs after reverse-link pruning), adds the canonical
-/// directed successor cycle `node -> (node + 1) % n` replacing at most one edge
-/// per full node.
+/// Audits directed base-layer reachability from `mg.entry`; if any components
+/// are unreachable, links each unreachable component with a single edge from a
+/// reachable node with spare degree or from a BFS-tree leaf (whose outgoing
+/// edges are never tree edges), preserving all existing reachable paths.
 fn repair_reachability(
     mg: &mut MutableGraph,
     scratch: &mut BuildScratch,
@@ -2045,32 +1748,71 @@ fn repair_reachability(
     scratch.queue.clear();
     scratch.mark_visited(mg.entry);
     scratch.queue.push(mg.entry);
+
+    let cap = 2 * mg.m;
     let mut head = 0_usize;
     let mut edges = 0_usize;
-    while head < scratch.queue.len() {
-        check()?;
-        let node = usize::from(scratch.queue[head]);
-        head += 1;
-        for &nb in mg.neighbors(node, 0) {
-            if edges.is_multiple_of(64) {
+    let mut next_unvisited = 0_usize;
+    let mut spare_cursor = 0_usize;
+
+    loop {
+        while head < scratch.queue.len() {
+            if head.is_multiple_of(64) {
                 check()?;
             }
-            edges += 1;
-            if !scratch.mark_visited(nb) {
-                scratch.queue.push(nb);
+            let node = usize::from(scratch.queue[head]);
+            head += 1;
+            for &nb in mg.neighbors(node, 0) {
+                if edges.is_multiple_of(64) {
+                    check()?;
+                }
+                edges += 1;
+                if !scratch.mark_visited(nb) {
+                    scratch.queue.push(nb);
+                }
             }
         }
-    }
-    if scratch.queue.len() != mg.n {
-        for node in 0..mg.n {
-            if node % 64 == 0 {
+        if scratch.queue.len() == mg.n {
+            return Ok(());
+        }
+
+        // Advance monotonically to the smallest unvisited node.
+        while next_unvisited < mg.n {
+            if next_unvisited.is_multiple_of(64) {
                 check()?;
             }
-            let successor = ((node + 1) % mg.n) as u16;
-            mg.ensure_l0_successor(node, successor);
+            let word = next_unvisited / 64;
+            let mask = 1_u64 << (next_unvisited % 64);
+            if (scratch.visited[word] & mask) == 0 {
+                break;
+            }
+            next_unvisited += 1;
         }
+        debug_assert!(next_unvisited < mg.n);
+
+        // Prefer a reachable anchor with spare layer-0 capacity so no existing
+        // edge is overwritten; otherwise use the last BFS-tree leaf (which has
+        // zero outgoing BFS tree edges, so replacing one slot cannot disconnect
+        // any previously reached node).
+        let Some(&last_reached) = scratch.queue.last() else {
+            return Err(Error::new(ErrorKind::Corruption));
+        };
+        let mut anchor = usize::from(last_reached);
+        while spare_cursor < scratch.queue.len() {
+            let cand = usize::from(scratch.queue[spare_cursor]);
+            if usize::from(mg.l0_deg[cand]) < cap {
+                anchor = cand;
+                break;
+            }
+            spare_cursor += 1;
+        }
+
+        let target = next_unvisited as u16;
+        mg.link_l0_repair(anchor, target);
+        scratch.mark_visited(target);
+        scratch.queue.push(target);
+        next_unvisited += 1;
     }
-    Ok(())
 }
 
 #[inline]
@@ -2092,31 +1834,6 @@ fn eval_one<D: DistanceEval>(
     Ok(value)
 }
 
-#[inline]
-fn eval_batch<D: DistanceEval>(
-    distance: &D,
-    a: u32,
-    nodes: &[u32],
-    out: &mut [f64],
-    calls: &mut usize,
-    check: &dyn Fn() -> Result<()>,
-) -> Result<()> {
-    debug_assert!((2..=4).contains(&nodes.len()) && nodes.len() == out.len());
-    let prev = *calls;
-    let next = prev + nodes.len();
-    if (prev & 63) == 0 || (prev >> 6) != ((next - 1) >> 6) {
-        check()?;
-    }
-    distance.distance_batch(a, nodes, out);
-    *calls = next;
-    for &value in out.iter() {
-        if !value.is_finite() {
-            return Err(Error::invalid_argument());
-        }
-    }
-    Ok(())
-}
-
 fn reserved_vec<T>(count: usize) -> Result<Vec<T>> {
     let mut values = Vec::new();
     values.try_reserve_exact(count).map_err(|_| limit())?;
@@ -2135,4 +1852,51 @@ fn clone_slice<T: Copy>(src: &[T], check: &dyn Fn() -> Result<()>) -> Result<Box
 
 fn limit() -> Error {
     Error::new(ErrorKind::LimitExceeded)
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn targeted_repair_reachability_links_only_unreachable_components() {
+        // Construct an 8-node graph with m=2 (l0 cap=4):
+        // Component A: nodes 0..=4 form a complete K_5 (every node at full degree 4!).
+        // Component B: nodes 5..=7 form a 3-cycle 5 -> 6 -> 7 -> 5 (unreachable from entry 0).
+        let n = 8_usize;
+        let m = 2_usize;
+        let mut mg = MutableGraph::new(n, m, vec![0; n]).unwrap();
+        mg.entry = 0;
+        mg.max_level = 0;
+        for u in 0..5 {
+            for v in 0..5 {
+                if u != v {
+                    mg.push_neighbor(u, 0, v as u16);
+                }
+            }
+        }
+        mg.push_neighbor(5, 0, 6);
+        mg.push_neighbor(6, 0, 7);
+        mg.push_neighbor(7, 0, 5);
+
+        let before: Vec<Vec<u16>> = (0..n).map(|u| mg.neighbors(u, 0).to_vec()).collect();
+        let mut scratch = BuildScratch::new(n, 8, m).unwrap();
+        repair_reachability(&mut mg, &mut scratch, &|| Ok(())).unwrap();
+
+        let (graph, _) = mg.freeze(0, &|| Ok(())).unwrap();
+        assert!(graph.is_fully_reachable(&|| Ok(())).unwrap());
+
+        let mut modified_nodes = 0_usize;
+        for (u, orig) in before.iter().enumerate() {
+            let mut orig_sorted = orig.clone();
+            orig_sorted.sort_unstable();
+            if graph.neighbors_l0(u) != orig_sorted.as_slice() {
+                modified_nodes += 1;
+            }
+        }
+        assert_eq!(
+            modified_nodes, 1,
+            "repair must modify exactly 1 anchor node for 1 unreachable component, not all n nodes"
+        );
+    }
 }
