@@ -298,6 +298,8 @@ fn search_rejects_invalid_k_dimension_and_budgets() -> ktann::api::Result<()> {
     let custom_budgets = SearchBudgets::new(512, 64)?;
     assert_eq!(custom_budgets.scanned_tree_keys(), 512);
     assert_eq!(custom_budgets.visited_partitions(), 64);
+    assert_eq!(SearchBudgets::default().scanned_tree_keys(), 4_096);
+    assert_eq!(SearchBudgets::default().visited_partitions(), 4_096);
     assert_invalid(SearchBudgets::new(0, 64));
     assert_invalid(SearchBudgets::new(512, 0));
     let mut request = SearchRequest::new([1.0_f32, 2.0], 10)?;

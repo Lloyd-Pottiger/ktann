@@ -342,7 +342,7 @@ const ALLOWED_LABEL_VALUES: &[(&str, &[&str])] = &[
             "apply",
         ],
     ),
-    ("level", &["leaf", "internal"]),
+    ("level", &["leaf", "internal", "synopsis"]),
     (
         "result",
         &[

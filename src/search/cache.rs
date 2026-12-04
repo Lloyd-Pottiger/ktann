@@ -620,10 +620,6 @@ impl CachedBody {
 
 /// One snapshot-validated persisted `PartitionSynopsis` ready for batch
 /// installation into [`PartitionCache`].
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into filtered traversal in Wave 3A")
-)]
 pub(crate) struct CachedSynopsisInstall {
     pub(crate) index: LogicalIndexId,
     pub(crate) tree_key: TreeKey,
@@ -802,6 +798,44 @@ impl PartitionCache {
         hit
     }
 
+    /// Looks up an epoch-matched `BodyEntries::InternalGraph` hit for the warm
+    /// `beam >= n` direct-routing shortcut.
+    ///
+    /// Emits `ktann.cache.lookup{level="internal", result="hit"}` ONLY when an
+    /// `InternalGraph` hit is returned; emits no metric on miss, stale epoch,
+    /// or projections-only `Internal` body so the subsequent `read_graph` call
+    /// records the single authoritative lookup metric.
+    #[must_use]
+    pub(crate) fn lookup_internal_graph_hit(
+        &self,
+        key: CacheKeyRef<'_>,
+        epoch: u64,
+    ) -> Option<Arc<CachedBody>> {
+        if self.capacity_bytes == 0 || key.kind != PartitionKind::Internal {
+            return None;
+        }
+        let hash = key.hash_u64();
+        let shard = self.read_shard(shard_index(hash));
+        let hit = shard
+            .find_slot(hash, key)
+            .and_then(|slot_idx| shard.slot(slot_idx))
+            .filter(|slot| slot.epoch == epoch)
+            .and_then(|slot| match &slot.payload {
+                CachePayload::Body(body)
+                    if matches!(body.entries(), BodyEntries::InternalGraph(_)) =>
+                {
+                    bump_frequency(&slot.frequency);
+                    Some(Arc::clone(body))
+                }
+                _ => None,
+            });
+        drop(shard);
+        if hit.is_some() {
+            metrics::cache_lookup(PartitionKind::Internal, CacheLookupResult::Hit);
+        }
+        hit
+    }
+
     /// Looks up a batch of bodies, locking each touched shard at most once and
     /// emitting one batched `ktann.cache.lookup` counter increment per observed
     /// `(level, result)` pair.
@@ -968,15 +1002,59 @@ impl PartitionCache {
         self.install_payload_batch(entries);
     }
 
+    /// Reports which `(tree_key, partition)` pairs currently have a cached
+    /// `PartitionSynopsis` entry, without recording lookup metrics or cloning
+    /// payloads. Traversal uses this hint before issuing `batch_get_raw` so
+    /// likely-warm leaves fetch only `Header` while cold leaves keep
+    /// `(Header, Synopsis)` adjacent for FDB consecutive-key coalescing.
+    #[must_use]
+    pub(crate) fn has_synopsis_batch(
+        &self,
+        index: LogicalIndexId,
+        requests: &[(&TreeKey, PartitionKey)],
+    ) -> Vec<bool> {
+        let len = requests.len();
+        if len == 0 || self.capacity_bytes == 0 {
+            return vec![false; len];
+        }
+
+        let mut out = vec![false; len];
+        let mut shard_heads = [NONE_IDX; NUM_SHARDS];
+        let mut links = Vec::with_capacity(len);
+        for (i, &(tree_key, partition)) in requests.iter().enumerate() {
+            let hash = hash_cache_key(
+                index,
+                tree_key.as_bytes(),
+                partition,
+                PartitionKind::Synopsis,
+            );
+            let s = shard_index(hash);
+            links.push((hash, shard_heads[s]));
+            shard_heads[s] = i;
+        }
+
+        for (s, &head) in shard_heads.iter().enumerate() {
+            if head == NONE_IDX {
+                continue;
+            }
+            let shard = self.read_shard(s);
+            let mut idx = head;
+            while idx != NONE_IDX {
+                let (hash, next) = links[idx];
+                let (tree_key, partition) = requests[idx];
+                let key = CacheKeyRef::new(index, tree_key, partition, PartitionKind::Synopsis);
+                out[idx] = shard.find_slot(hash, key).is_some();
+                idx = next;
+            }
+        }
+        out
+    }
+
     /// Looks up a batch of epoch-validated persisted `PartitionSynopsis` values.
     ///
     /// Callers MUST supply the effective snapshot Header epoch (`header.cache_epoch()`
     /// for `Ready`/`Splitting`/`DrainingSplit`/`Merging`, or
     /// `header.with_drain(drain_header)?.cache_epoch()` for `ReceivingSplit`).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired into filtered traversal in Wave 3A")
-    )]
     #[must_use]
     pub(crate) fn peek_synopsis_batch(
         &self,
@@ -1049,10 +1127,6 @@ impl PartitionCache {
     /// Publishes a batch of persisted (or merged `ReceivingSplit`)
     /// `PartitionSynopsis` entries validated against their effective snapshot
     /// Header epochs.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired into filtered traversal in Wave 3A")
-    )]
     pub(crate) fn install_synopsis_batch(&self, items: Vec<CachedSynopsisInstall>) {
         if items.is_empty() {
             return;

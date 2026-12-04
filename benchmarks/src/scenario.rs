@@ -498,9 +498,9 @@ mod tests {
         assert_eq!(budgets.scanned_tree_keys.runtime_default, 4_096);
         assert_eq!(budgets.scanned_tree_keys.request_override, None);
         assert_eq!(budgets.scanned_tree_keys.effective_limit, 4_096);
-        assert_eq!(budgets.visited_partitions.runtime_default, 1_024);
+        assert_eq!(budgets.visited_partitions.runtime_default, 4_096);
         assert_eq!(budgets.visited_partitions.request_override, None);
-        assert_eq!(budgets.visited_partitions.effective_limit, 1_024);
+        assert_eq!(budgets.visited_partitions.effective_limit, 4_096);
     }
 
     #[test]
@@ -512,7 +512,7 @@ mod tests {
             .expect("overridden search budgets resolve");
 
         let partitions = budgets.visited_partitions;
-        assert_eq!(partitions.runtime_default, 1_024);
+        assert_eq!(partitions.runtime_default, 4_096);
         assert_eq!(partitions.request_override, Some(64));
         assert_eq!(partitions.effective_limit, 64);
     }

@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use crate::api::{Error, PartitionKey, Result};
 
+use super::ValueKind;
 use super::corrupt;
 use super::data::{decode_vector, encode_vector};
 use super::manifest::IndexManifest;
@@ -139,6 +140,15 @@ impl PartitionHeader {
         self.level == 1 && matches!(self.state, PartitionState::ReceivingSplit)
     }
 
+    /// Decodes a canonical framed `PartitionHeader` directly from raw KV bytes
+    /// without constructing `LogicalKey` or `PersistentValue` wrappers.
+    pub(crate) fn decode_raw(bytes: bytes::Bytes) -> Result<Self> {
+        let mut decoder = Decoder::framed(ValueKind::PartitionHeader, bytes)?;
+        let header = decode_partition_header(&mut decoder)?;
+        decoder.finish()?;
+        Ok(header)
+    }
+
     /// Combines this primary Header with its `DrainHeader` sidecar for
     /// read-time entry counts, cache validation, and verification.
     pub(crate) fn with_drain(self, drain: DrainHeader) -> Result<Self> {
@@ -214,6 +224,15 @@ impl DrainHeader {
     #[must_use]
     pub const fn cache_epoch(self) -> u64 {
         self.cache_epoch
+    }
+
+    /// Decodes a canonical framed `DrainHeader` directly from raw KV bytes
+    /// without constructing `LogicalKey` or `PersistentValue` wrappers.
+    pub(crate) fn decode_raw(bytes: bytes::Bytes) -> Result<Self> {
+        let mut decoder = Decoder::framed(ValueKind::DrainHeader, bytes)?;
+        let header = decode_drain_header(&mut decoder)?;
+        decoder.finish()?;
+        Ok(header)
     }
 
     /// Returns this Drain Header with its exact count increased by one and

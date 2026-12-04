@@ -847,6 +847,47 @@ impl<'manifest, T> ReadLogicalTxn<'manifest, T> {
     }
 }
 
+/// Terminal subkind of a partition metadata key read via [`ReadLogicalTxn::batch_get_raw`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PartitionMetaKind {
+    Header,
+    Synopsis,
+    DrainHeader,
+    DrainSynopsis,
+}
+
+impl PartitionMetaKind {
+    const fn subkind_byte(self) -> u8 {
+        match self {
+            Self::Header => 0x00,
+            Self::Synopsis => 0x01,
+            Self::DrainHeader => 0x08,
+            Self::DrainSynopsis => 0x09,
+        }
+    }
+}
+
+/// Borrowed partition metadata key specification for zero-wrapper raw reads.
+#[derive(Clone, Copy)]
+pub(crate) struct PartitionMetaKey<'a> {
+    pub(crate) tree_key: &'a TreeKey,
+    pub(crate) partition: crate::api::PartitionKey,
+    pub(crate) kind: PartitionMetaKind,
+}
+
+fn encode_partition_meta_key(index: LogicalIndexId, key: PartitionMetaKey<'_>) -> Bytes {
+    Bytes::from(match key.kind {
+        PartitionMetaKind::Header => keys::header_key(index, key.tree_key, key.partition),
+        PartitionMetaKind::Synopsis => keys::synopsis_key(index, key.tree_key, key.partition),
+        PartitionMetaKind::DrainHeader => {
+            keys::drain_header_key(index, key.tree_key, key.partition)
+        }
+        PartitionMetaKind::DrainSynopsis => {
+            keys::drain_synopsis_key(index, key.tree_key, key.partition)
+        }
+    })
+}
+
 impl<T: ReadOps> ReadLogicalTxn<'_, T> {
     /// Reads one typed value, returning `None` when the key is absent.
     pub async fn get(&mut self, key: LogicalKey) -> Result<Option<PersistentValue>> {
@@ -878,6 +919,99 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
             None => return Err(Error::invalid_argument()),
         };
         let encoded = keys::encode_record_keys(index, ids)?;
+        let expected_len = encoded.len();
+        let values = self.raw.batch_get(encoded).await?;
+        if values.len() != expected_len {
+            return Err(Error::new(ErrorKind::Backend));
+        }
+        Ok(values)
+    }
+
+    /// Reads one raw partition-metadata value (`Header`, `Synopsis`,
+    /// `DrainHeader`, or `DrainSynopsis`) from this transaction's snapshot
+    /// without allocating `LogicalKey` or `PersistentValue` wrappers.
+    pub(crate) async fn get_raw(&mut self, key: PartitionMetaKey<'_>) -> Result<Option<Bytes>> {
+        let index = match self.binding.manifest {
+            Some(manifest) => manifest.logical_index_id(),
+            None => return Err(Error::invalid_argument()),
+        };
+        self.binding.validate_tree_key(key.tree_key)?;
+        let encoded = encode_partition_meta_key(index, key);
+        self.raw.get(encoded).await
+    }
+
+    /// Reads raw partition-metadata values in input order from this
+    /// transaction's snapshot, packing all encoded keys into one contiguous
+    /// `BytesMut` slab via `split_to` and returning `Vec<Option<Bytes>>`
+    /// without allocating `LogicalKey` or `PersistentValue` wrappers.
+    pub(crate) async fn batch_get_raw(
+        &mut self,
+        meta_keys: &[PartitionMetaKey<'_>],
+    ) -> Result<Vec<Option<Bytes>>> {
+        let index = match self.binding.manifest {
+            Some(manifest) => manifest.logical_index_id(),
+            None => return Err(Error::invalid_argument()),
+        };
+        if meta_keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut encoded = Vec::new();
+        encoded
+            .try_reserve_exact(meta_keys.len())
+            .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
+        let mut last_tree_key: Option<&[u8]> = None;
+        let mut validated_tree_keys: Option<HashSet<&[u8]>> = None;
+        let mut slab_bytes = 0_usize;
+        for meta in meta_keys {
+            let raw = meta.tree_key.as_bytes();
+            let already_validated = match last_tree_key {
+                Some(prev) if prev == raw => true,
+                Some(prev) => {
+                    let seen = match &mut validated_tree_keys {
+                        Some(seen) => seen,
+                        None => {
+                            let mut set = HashSet::new();
+                            set.try_reserve(2)
+                                .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
+                            set.insert(prev);
+                            validated_tree_keys.insert(set)
+                        }
+                    };
+                    seen.contains(raw)
+                }
+                None => false,
+            };
+            if !already_validated {
+                self.binding.validate_tree_key(meta.tree_key)?;
+                if let Some(seen) = &mut validated_tree_keys {
+                    seen.try_reserve(1)
+                        .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
+                    seen.insert(raw);
+                }
+            }
+            last_tree_key = Some(raw);
+            slab_bytes = slab_bytes
+                .checked_add(keys::partition_metadata_key_len(meta.tree_key))
+                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+        }
+
+        let mut slab = bytes::BytesMut::with_capacity(slab_bytes);
+        let mut prefix = [0_u8; 1 + keys::LOGICAL_INDEX_ID_BYTES + 1];
+        prefix[0] = 0x01; // SCOPE_INDEX
+        prefix[1..1 + keys::LOGICAL_INDEX_ID_BYTES].copy_from_slice(&index.get().to_be_bytes());
+        prefix[1 + keys::LOGICAL_INDEX_ID_BYTES] = 0x04; // KIND_PARTITION
+        for meta in meta_keys {
+            slab.extend_from_slice(&prefix);
+            slab.extend_from_slice(meta.tree_key.as_bytes());
+            slab.extend_from_slice(&meta.partition.get().to_be_bytes());
+            slab.extend_from_slice(&[meta.kind.subkind_byte()]);
+        }
+        let mut frozen = slab.freeze();
+        for meta in meta_keys {
+            let len = keys::partition_metadata_key_len(meta.tree_key);
+            encoded.push(frozen.split_to(len));
+        }
+
         let expected_len = encoded.len();
         let values = self.raw.batch_get(encoded).await?;
         if values.len() != expected_len {

@@ -664,7 +664,6 @@ impl CompiledFilter {
 
     /// Evaluates the exact SQL three-valued truth of this filter.
     #[cfg(test)]
-    #[cfg(test)]
     fn evaluate_truth(&self, fields: &[Value]) -> Result<TruthValue> {
         match self {
             Self::Unsatisfiable => Ok(TruthValue::False),
@@ -766,13 +765,6 @@ impl CompiledPredicate {
 
     /// Classifies a leaf directly over zero-copy borrowed [`RawFieldSynopsis`]
     /// views parsed from raw persisted wire bytes.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "called by PartitionSynopsis::classify_raw in Wave 2"
-        )
-    )]
     pub(crate) fn classify_raw_fields(
         &self,
         fields: &[RawFieldSynopsis<'_>],

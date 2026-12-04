@@ -305,13 +305,21 @@ impl PartitionSynopsis {
         Ok(())
     }
 
+    /// Decodes a canonical framed `PartitionSynopsis` directly from raw KV bytes
+    /// without constructing `LogicalKey` or `PersistentValue` wrappers.
+    pub(crate) fn decode_raw(bytes: bytes::Bytes, manifest: &IndexManifest) -> Result<Self> {
+        if bytes.len() > MAX_SYNOPSIS_BYTES {
+            return Err(corrupt());
+        }
+        let mut decoder = Decoder::framed(super::ValueKind::PartitionSynopsis, bytes)?;
+        let synopsis = decode_partition_synopsis(&mut decoder, manifest)?;
+        decoder.finish()?;
+        Ok(synopsis)
+    }
+
     /// Validates raw persisted `PartitionSynopsis` bytes fail-closed and
     /// classifies `predicate` directly over borrowed slices with zero heap
     /// allocations.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired into cold traversal in Wave 2")
-    )]
     pub(crate) fn classify_raw(
         raw: &[u8],
         manifest: &IndexManifest,

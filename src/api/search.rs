@@ -8,6 +8,7 @@ use super::{Error, IndexConfig, Predicate, Result, validate_id};
 
 const MAX_K: usize = 65_536;
 const MAX_SCANNED_TREE_KEYS: u32 = 65_536;
+const DEFAULT_VISITED_PARTITIONS: u32 = 4_096;
 const MAX_VISITED_PARTITIONS: u32 = 16_384;
 /// Beam width is counted in partitions, so anything wider than the visited
 /// partition hard cap is guaranteed to exhaust that budget instead.
@@ -25,7 +26,7 @@ impl Default for SearchBudgets {
     fn default() -> Self {
         Self {
             scanned_tree_keys: 4_096,
-            visited_partitions: 1_024,
+            visited_partitions: DEFAULT_VISITED_PARTITIONS,
         }
     }
 }
@@ -70,12 +71,14 @@ impl SearchBudgets {
 ///
 /// When [`SearchOptions::routing_mode`] is left unset (`None`), search selects
 /// routing automatically: `Exact` on graphless indexes, `PartitionLocalHnsw`
-/// (`ef_search = 64`) for unfiltered queries on local-graph indexes, and
-/// `Exact` for filtered queries on local-graph indexes so empty-leaf
-/// replacement applies automatically. Explicit `PartitionLocalHnsw` requires a
-/// graph index and a positive `ef_search`. The effective exploration width is
-/// clipped to the parent size and is at least the requested local beam; it
-/// does not change the engine-sized exact-rerank candidate pool.
+/// (`ef_search = 64`) for unfiltered queries on local-graph indexes, and lazy
+/// HNSW-first with automatic Exact fallback for filtered queries on local-graph
+/// indexes so moderate/high-selectivity filters keep HNSW speed while selective
+/// filters still recover matches via empty-leaf replacement. Explicit
+/// `PartitionLocalHnsw` requires a graph index and a positive `ef_search`. The
+/// effective exploration width is clipped to the parent size and is at least
+/// the requested local beam; it does not change the engine-sized exact-rerank
+/// candidate pool.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum RoutingMode {
@@ -104,8 +107,8 @@ impl SearchOptions {
     ///
     /// When left unset, search automatically selects `Exact` on graphless
     /// indexes, `PartitionLocalHnsw { ef_search: 64 }` for unfiltered queries
-    /// on local-graph indexes, and `Exact` for filtered queries on local-graph
-    /// indexes.
+    /// on local-graph indexes, and lazy HNSW-first with Exact fallback for
+    /// filtered queries on local-graph indexes.
     ///
     /// ```
     /// use ktann::api::{RoutingMode, SearchOptions};
@@ -146,22 +149,26 @@ impl SearchOptions {
         Ok(())
     }
 
-    /// Resolves the effective internal routing mode from this option, whether
-    /// the index has partition-local graphs, and whether traversal has an
-    /// active per-leaf predicate.
-    pub(crate) fn resolve_routing_mode(
+    /// Resolves the effective internal traversal routing policy from this
+    /// option, whether the index has partition-local graphs, and whether
+    /// traversal has an active per-leaf predicate.
+    pub(crate) fn resolve_traversal_routing(
         self,
         has_local_graph: bool,
         has_leaf_predicate: bool,
-    ) -> Result<RoutingMode> {
+    ) -> Result<crate::search::traverse::TraversalRouting> {
+        use crate::search::traverse::TraversalRouting;
+
         self.validate_routing_for_index(has_local_graph)?;
         Ok(match self.routing_mode {
-            Some(mode) => mode,
+            Some(mode) => mode.into(),
             None => {
-                if has_local_graph && !has_leaf_predicate {
-                    RoutingMode::PartitionLocalHnsw { ef_search: 64 }
+                if !has_local_graph {
+                    TraversalRouting::Exact
+                } else if has_leaf_predicate {
+                    TraversalRouting::LazyHnswFallback { ef_search: 64 }
                 } else {
-                    RoutingMode::Exact
+                    TraversalRouting::ExplicitHnsw { ef_search: 64 }
                 }
             }
         })

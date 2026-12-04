@@ -33,9 +33,7 @@ use crate::search::CoopBudget;
 use crate::search::cache::PartitionCache;
 use crate::search::candidates::LeafCandidate;
 use crate::search::numeric::{MetricKernel, VectorKernel};
-use crate::search::plan::{
-    TreeKeyEnumeration, TreeKeyPlan, TreePredicates, enumerate_tree_keys, plan_tree_keys,
-};
+use crate::search::plan::{TreeKeyEnumeration, TreeKeyPlan, enumerate_tree_keys, plan_tree_keys};
 use crate::search::predicate::CompiledFilter;
 use crate::search::rerank::exact_rerank_validated;
 use crate::search::traverse::{TraversalRequest, traverse_with_leaf_observer};
@@ -206,28 +204,23 @@ pub(crate) async fn search_with_observer<B: Backend, O: SearchObserver>(
     context.checkpoint()?;
 
     // Resolve Auto routing after per-tree specialization so pure Tree Key
-    // filters (which collapse to `MatchAll`) still use local HNSW routing on
-    // graph indexes while residual leaf filters use filtered Exact continuation.
-    let routing_mode = prepared.options.resolve_routing_mode(
+    // filters (which collapse to `MatchAll`) use top-B local HNSW on graph
+    // indexes while residual leaf filters use lazy HNSW-first with automatic
+    // Exact fallback if HNSW leaves run dry before reaching `leaf_beam`.
+    let routing_mode = prepared.options.resolve_traversal_routing(
         handle_manifest.config().local_graph().is_some(),
         enumeration.predicates().has_leaf_predicate(),
     )?;
-    let (shared_predicate, tree_predicates) = match enumeration.predicates() {
-        TreePredicates::None => (None, None),
-        TreePredicates::Shared(predicate) => (Some(predicate), None),
-        TreePredicates::PerTree(predicates) => (None, Some(predicates.as_slice())),
-    };
 
     let mut coop = CoopBudget::new();
     let traversal_request = TraversalRequest::new(
         Arc::clone(&prepared.routing),
         enumeration.trees(),
-        shared_predicate,
+        enumeration.predicates(),
         prepared.budgets,
         prepared.leaf_beam,
     )?
     .with_rerank_capacity(prepared.rerank_capacity)?
-    .with_tree_predicates(tree_predicates)
     .with_prefetched_root_header(prefetched_root_header)
     .with_routing_mode(routing_mode);
     let execution = context.search_execution();
