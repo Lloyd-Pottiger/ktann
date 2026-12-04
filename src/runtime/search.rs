@@ -66,10 +66,10 @@ pub(crate) trait SearchObserver {
     /// Called after one Leaf Partition body is scanned.
     fn on_leaf(&mut self, _partition: PartitionKey) {}
 
-    /// Called with the bounded rough-distance pool before overlap selection.
+    /// Called with the bounded rough-distance pool before candidate ordering.
     fn on_global_candidates(&mut self, _candidates: &[LeafCandidate]) {}
 
-    /// Called with the overlap-selected candidates sent to exact reranking.
+    /// Called with the ordered candidates sent to exact reranking.
     fn on_rerank_candidates(&mut self, _candidates: &[LeafCandidate]) {}
 }
 
@@ -91,6 +91,7 @@ pub(crate) struct PreparedSearch {
     k: usize,
     options: SearchOptions,
     budgets: SearchBudgets,
+    rerank_capacity: usize,
     leaf_beam: u32,
     kernel: MetricKernel,
     exact_query_norm: f64,
@@ -110,13 +111,8 @@ impl PreparedSearch {
     ) -> Result<Self> {
         let config = manifest.config();
         let (vector, k, predicate, options) = request.into_parts();
-        // Vector finiteness and `1..=MAX_K` are guaranteed by
-        // `SearchRequest::new`; only index-dependent invariants remain.
-        if vector.len() != config.dimension() {
-            return Err(Error::invalid_argument());
-        }
-        options.validate_routing_for_index(config.local_graph().is_some())?;
-        let budgets = options.resolve(defaults, k)?;
+        let budgets = SearchRequest::validate_shape(vector.len(), k, options, config, defaults)?;
+        let rerank_capacity = SearchBudgets::exact_rerank_capacity(k)?;
         let filter = match predicate {
             Some(predicate) => CompiledFilter::compile(predicate, manifest)?,
             None => CompiledFilter::MatchAll,
@@ -129,6 +125,7 @@ impl PreparedSearch {
             k,
             options,
             budgets,
+            rerank_capacity,
             leaf_beam,
             kernel: kernel.metric_kernel(),
             exact_query_norm,
@@ -221,6 +218,7 @@ pub(crate) async fn search_with_observer<B: Backend, O: SearchObserver>(
         prepared.budgets,
         prepared.leaf_beam,
     )?
+    .with_rerank_capacity(prepared.rerank_capacity)?
     .with_tree_predicates(tree_predicates)
     .with_prefetched_root_header(prefetched_root_header)
     .with_routing_mode(routing_mode);
@@ -242,13 +240,11 @@ pub(crate) async fn search_with_observer<B: Backend, O: SearchObserver>(
     let visited_leaf_entries = traversal.visited_leaf_entries();
     let partition_budget_exhausted = traversal.partition_budget_exhausted();
 
-    // Traversal already retains global rough top-budget candidates. The final
-    // bounded interval pass excludes clearly noncompetitive exact reads.
+    // Traversal already retains global rough top-M candidates; finalize
+    // uniqueness and deterministic ordering before exact reranking.
     let candidates = traversal.into_candidates();
     observer.on_global_candidates(candidates.candidates());
-    let (mut selected, rerank_budget_exhausted) = candidates.select(prepared.k)?;
-    // Request compaction of spare traversal capacity before allocating rerank buffers.
-    selected.shrink_to_fit();
+    let selected = candidates.select(prepared.k)?;
     observer.on_rerank_candidates(&selected);
     metrics::search_stage_finished(
         SearchStage::ApproximateSelection,
@@ -283,7 +279,6 @@ pub(crate) async fn search_with_observer<B: Backend, O: SearchObserver>(
         exhausted: SearchBudgetExhaustion {
             scanned_tree_keys: enumeration.scanned_tree_key_budget_exhausted(),
             visited_partitions: partition_budget_exhausted,
-            exact_rerank_candidates: rerank_budget_exhausted,
         },
     };
     metrics::search_budget(&outcome.usage, &outcome.exhausted);

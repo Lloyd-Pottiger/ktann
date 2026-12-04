@@ -391,8 +391,8 @@ fn tree_ref(key: &TreeKey) -> TreeKey {
     key.clone()
 }
 
-fn budgets(partitions: u32, rerank: u32) -> SearchBudgets {
-    SearchBudgets::new(1_024, partitions, rerank).expect("valid budgets")
+fn budgets(partitions: u32, _rerank: u32) -> SearchBudgets {
+    SearchBudgets::new(1_024, partitions).expect("valid budgets")
 }
 
 fn encode(manifest: &IndexManifest, value: &PersistentValue) -> Vec<u8> {
@@ -1203,21 +1203,33 @@ async fn candidate_cap_preserves_record_id_ties_and_reports_truncation() {
     fixture.entry(&tree, 1, 1, "a", 0, [1.0, 0.0]);
     fixture.entry(&tree, 1, 1, "c", 0, [3.0, 0.0]);
 
-    // A single-candidate global rerank budget reports budget exhaustion,
-    // without reporting an interval-overlap cutoff.
-    let outcome = run(
-        fixture.items,
-        &manifest,
-        &[tree_ref(&tree)],
-        None,
-        budgets(16, 1),
-        DEFAULT_LEAF_BEAM,
+    // A single-candidate global rerank cap retains the deterministic tie winner.
+    let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(fixture.items), &manifest);
+    let kernel = VectorKernel::new(DIMENSION, Metric::L2, SEED).expect("valid kernel");
+    let cache = PartitionCache::new(1 << 20);
+    let trees = [tree_ref(&tree)];
+    let outcome = traverse(
+        &mut txn,
+        &cache,
+        &kernel,
+        TraversalRequest::new(
+            std::sync::Arc::from(QUERY),
+            &trees,
+            None,
+            budgets(16, 1),
+            DEFAULT_LEAF_BEAM,
+        )
+        .expect("valid request")
+        .with_rerank_capacity(1)
+        .expect("positive capacity"),
     )
     .await
     .expect("traverse");
     assert_eq!(candidate_ids(&outcome), vec![b"a".as_slice()]);
     assert_eq!(outcome.visited_leaf_entries(), 3);
-    assert!(outcome.into_candidates().select(1).unwrap().1);
+    let selected = outcome.into_candidates().select(1).unwrap();
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].record_id().as_ref(), b"a");
 }
 
 #[tokio::test]

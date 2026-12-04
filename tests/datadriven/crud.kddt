@@ -96,7 +96,7 @@ search k=3 vector=[0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5]
 r000004: 1.4064
 r000002: 1.6253
 r000003: 1.8376
-usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=16 exact_rerank_candidates=3
+usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=16 exact_rerank_candidates=16
 
 drop-index
 ----

@@ -854,7 +854,6 @@ dependencies = [
  "ktann-memory",
  "metrics",
  "metrics-util",
- "num-bigint",
  "proptest",
  "sha2",
  "sysinfo",

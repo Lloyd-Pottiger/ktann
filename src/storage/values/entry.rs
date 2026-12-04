@@ -118,7 +118,7 @@ impl PartialEq for LeafRaBitQ {
 
 /// A leaf-partition entry envelope.
 ///
-/// The RaBitQ payload length (`12 + dimension`) is fixed by `IndexManifest`;
+/// The RaBitQ payload length (`8 + dimension`) is fixed by `IndexManifest`;
 /// its canonicality (including rejecting `-128` code bytes) is owned by the
 /// `rabitq` module.
 #[derive(Clone, PartialEq)]

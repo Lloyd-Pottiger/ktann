@@ -186,10 +186,10 @@ fn leaf_entry_codec_rejects_noncanonical_nested_rabitq() {
 
     // Noncanonical -128 (0x80) code must be rejected on both encode and decode,
     // even when the squared norm field matches 128^2 = 16384.
-    let mut min_i8 = [0_u8; 13];
+    let mut min_i8 = [0_u8; 9];
     min_i8[0..4].copy_from_slice(&1.0_f32.to_le_bytes());
     min_i8[4..8].copy_from_slice(&(128_u32 * 128).to_le_bytes());
-    min_i8[12] = (-128_i8) as u8;
+    min_i8[8] = (-128_i8) as u8;
     let malformed = PersistentValue::LeafEntry(LeafEntry::new(
         Bytes::from_static(b"r"),
         Vec::<Value>::new(),
@@ -206,16 +206,16 @@ fn leaf_entry_codec_rejects_noncanonical_nested_rabitq() {
     let valid = PersistentValue::LeafEntry(LeafEntry::new(
         Bytes::from_static(b"r"),
         Vec::<Value>::new(),
-        Bytes::from_static(&[0; 13]),
+        Bytes::from_static(&[0; 9]),
     ));
     let mut bytes = codec.encode(&valid).expect("encode valid Leaf Entry");
-    let payload_start = bytes.len() - 13;
+    let payload_start = bytes.len() - 9;
     bytes[payload_start..].copy_from_slice(&min_i8);
     assert_corrupt(decode_value(codec, id(1), &valid, &bytes));
 
     // Code/norm mismatch also fails closed as Corruption.
     let mut wrong_norm = codec.encode(&valid).expect("encode valid Leaf Entry");
-    wrong_norm[payload_start + 12] = 1;
+    wrong_norm[payload_start + 8] = 1;
     assert_corrupt(decode_value(codec, id(1), &valid, &wrong_norm));
 }
 
@@ -325,15 +325,15 @@ fn index_value_family_golden_bytes() {
         b"\x09\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x40\x00\x00\x00\x00\x00\x00\x00\x00"
     );
 
-    // LeafEntry: no u32 RaBitQ length prefix; 12 + dim = 13 bytes at dim=1.
+    // LeafEntry: no u32 RaBitQ length prefix; 8 + dim = 9 bytes at dim=1.
     let mut leaf = vec![0x0a, 0x00, 0x01, b'r', 0x00, 0x00];
-    leaf.extend_from_slice(&[0; 13]);
+    leaf.extend_from_slice(&[0; 9]);
     assert_eq!(
         codec
             .encode(&PersistentValue::LeafEntry(LeafEntry::new(
                 Bytes::from_static(b"r"),
                 Vec::<Value>::new(),
-                Bytes::from_static(&[0; 13]),
+                Bytes::from_static(&[0; 9]),
             )))
             .expect("encode"),
         leaf
@@ -594,7 +594,7 @@ fn every_value_family_round_trips() {
                 Value::string("tenant-a").expect("valid String"),
                 Value::Null,
             ],
-            Bytes::from_static(&[0; 14]),
+            Bytes::from_static(&[0; 10]),
         )),
         PersistentValue::PartitionSynopsis(synopsis),
         PersistentValue::PartitionState(PartitionTransition::ReceivingSplit {
@@ -659,7 +659,7 @@ fn every_value_family_rejects_malformed_framing() {
         PersistentValue::LeafEntry(LeafEntry::new(
             Bytes::from_static(b"r"),
             Vec::<Value>::new(),
-            Bytes::from_static(&[0; 13]),
+            Bytes::from_static(&[0; 9]),
         )),
         PersistentValue::PartitionState(PartitionTransition::Merging {
             started_at_unix_millis: 0,
@@ -722,7 +722,7 @@ fn repeated_identities_must_match_the_logical_key() {
     let leaf = PersistentValue::LeafEntry(LeafEntry::new(
         Bytes::from_static(b"record"),
         Vec::<Value>::new(),
-        Bytes::from_static(&[0; 13]),
+        Bytes::from_static(&[0; 9]),
     ));
     let bytes = codec.encode(&leaf).expect("encode Leaf Entry");
     assert_corrupt(decode(
@@ -879,7 +879,7 @@ fn dimensional_count_identity_and_size_invariants_fail_closed() {
     let leaf = PersistentValue::LeafEntry(LeafEntry::new(
         Bytes::from_static(b"r"),
         Vec::<Value>::new(),
-        Bytes::from_static(&[0; 13]),
+        Bytes::from_static(&[0; 9]),
     ));
     let mut bytes = codec.encode(&leaf).expect("encode");
     bytes[1..3].fill(0);
@@ -1083,7 +1083,7 @@ fn reopened_manifest_reproduces_identical_index_value_bytes() {
             Value::string("tenant-a").expect("valid String"),
             Value::f64(2.5).expect("finite"),
         ],
-        Bytes::from_static(&[0; 14]),
+        Bytes::from_static(&[0; 10]),
     ));
     assert_eq!(
         ValueCodec::for_index(&manifest)

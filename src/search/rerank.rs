@@ -2,11 +2,12 @@
 //!
 //! Only SQL TRUE entries qualify. Following ADR 0019, reranking trusts
 //! atomically maintained projections: it batch-reads only `LogicalKey::Record`
-//! from one snapshot and stream-decodes each `VectorRecord` into a single
-//! reusable vector buffer while validating its frame, embedded Record ID,
-//! canonical vector components, and trailing filter fields fail-closed. Exact
-//! f64 distances use original, unrotated vectors; ties use unsigned
-//! lexicographic Record ID order.
+//! from one snapshot and validates each `VectorRecord`'s frame, embedded Record
+//! ID (zero-copy), trailing filter fields, and exact exhaustion before fusing
+//! canonical little-endian `f32` validation with exact eight-chain `f64`
+//! distance ranking directly over the raw vector bytes. Ties use unsigned
+//! lexicographic Record ID order, and L2 square roots run only on the final
+//! `<= k` winners.
 
 use bytes::Bytes;
 
@@ -19,14 +20,29 @@ use super::CoopBudget;
 use super::candidates::LeafCandidate;
 #[cfg(test)]
 use super::numeric::MetricKernel;
-use super::numeric::{ExactDistance, ExactQuery, compare_finite};
+use super::numeric::{ExactQuery, compare_finite};
 
-/// The number of Vector Records loaded per backend batch.
-///
-/// Each record reads one logical key (`LogicalKey::Record`), so one batch
-/// issues at most 256 encoded keys — comfortably below backend batch ceilings
-/// — and bounds the number of raw record values held in flight.
-const RECORD_LOAD_BATCH: usize = 256;
+/// Target raw-record payload budget per backend rerank batch (4 MiB).
+const TARGET_RECORD_BATCH_BYTES: usize = 4 * 1024 * 1024;
+/// Upper bound matching backend point-read batch ceilings (`1,024`).
+const MAX_RECORD_LOAD_BATCH: usize = 1_024;
+/// Minimum batch size even at `MAX_DIMENSION`.
+const MIN_RECORD_LOAD_BATCH: usize = 32;
+
+/// Dimension-aware rerank batch size: up to 1,024 records for compact vectors
+/// (avoiding extra FDB RTTs at large `k`) while keeping raw in-flight record
+/// bytes near 4 MiB at extreme dimensions.
+pub(crate) const fn record_load_batch(dimension: usize) -> usize {
+    let per_record = dimension.saturating_mul(4).saturating_add(64);
+    let by_bytes = TARGET_RECORD_BATCH_BYTES / per_record;
+    if by_bytes < MIN_RECORD_LOAD_BATCH {
+        MIN_RECORD_LOAD_BATCH
+    } else if by_bytes > MAX_RECORD_LOAD_BATCH {
+        MAX_RECORD_LOAD_BATCH
+    } else {
+        by_bytes
+    }
+}
 
 /// Exact hits and the number of authoritative Vector Records read.
 ///
@@ -90,14 +106,14 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
     }
 
     let load_count = candidates.len();
-    let mut scored: Vec<(Bytes, ExactDistance)> = Vec::with_capacity(load_count);
+    let mut scored: Vec<(Bytes, f64)> = Vec::with_capacity(load_count);
     if load_count != 0 {
         let manifest = txn.require_manifest()?;
         let dimension = manifest.config().dimension();
         let codec = ValueCodec::for_index(manifest);
-        let mut vec_buf = vec![0.0_f32; dimension];
+        let batch_size = record_load_batch(dimension);
         let record_work = 64 + dimension.saturating_mul(2);
-        for (batch_index, batch) in candidates.chunks_mut(RECORD_LOAD_BATCH).enumerate() {
+        for (batch_index, batch) in candidates.chunks_mut(batch_size).enumerate() {
             check()?;
             if batch_index > 0 {
                 coop.yield_now(check).await?;
@@ -112,9 +128,11 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
                     uncharged = 0;
                 }
                 let raw = raw.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-                codec.decode_vector_record_into(candidate.record_id(), raw, &mut vec_buf)?;
-                let distance = exact_query.distance_validated(&vec_buf)?;
-                scored.push((candidate.take_record_id(), distance));
+                let ranking =
+                    codec.decode_vector_record_with(candidate.record_id(), raw, |vec_bytes| {
+                        exact_query.distance_le_bytes(vec_bytes)
+                    })?;
+                scored.push((candidate.take_record_id(), ranking));
                 uncharged += 1;
             }
             if uncharged > 0 {
@@ -123,8 +141,8 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
         }
     }
 
-    let cmp_scored = |left: &(Bytes, ExactDistance), right: &(Bytes, ExactDistance)| {
-        compare_finite(left.1.ranking(), right.1.ranking()).then_with(|| left.0.cmp(&right.0))
+    let cmp_scored = |left: &(Bytes, f64), right: &(Bytes, f64)| {
+        compare_finite(left.1, right.1).then_with(|| left.0.cmp(&right.0))
     };
     if scored.len() > k {
         scored.select_nth_unstable_by(k - 1, cmp_scored);
@@ -133,12 +151,12 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
     scored.sort_unstable_by(cmp_scored);
 
     let mut hits = Vec::with_capacity(scored.len());
-    for (id, distance) in scored {
+    for (id, ranking) in scored {
         // Persistent record decoding validated the Record ID and the kernel
         // guarantees a finite distance, so construction can only fail on
         // corrupted persistent state.
         hits.push(
-            SearchHit::from_validated(id, distance.distance())
+            SearchHit::from_validated(id, exact_query.public_distance(ranking))
                 .map_err(|_| Error::new(ErrorKind::Corruption))?,
         );
     }
@@ -188,7 +206,6 @@ mod tests {
     use super::super::CoopBudget;
     use super::super::numeric::MetricKernel;
     use super::super::predicate::CompiledFilter;
-    use super::super::rabitq::test_approximate_distance;
     use super::{ExactRerankOutcome, LeafCandidate, exact_rerank};
 
     const DIMENSION: usize = 3;
@@ -277,10 +294,7 @@ mod tests {
     }
 
     fn candidate(record: &TestRecord, rough: f64) -> LeafCandidate {
-        LeafCandidate::from_test(
-            Bytes::copy_from_slice(record.id.as_bytes()),
-            test_approximate_distance(rough),
-        )
+        LeafCandidate::from_test(Bytes::copy_from_slice(record.id.as_bytes()), rough)
     }
 
     fn record_item(manifest: &IndexManifest, record: &TestRecord) -> (Vec<u8>, Vec<u8>) {
@@ -725,19 +739,30 @@ mod tests {
     #[tokio::test]
     async fn record_loads_respect_bounded_backend_batches() {
         let manifest = manifest(Metric::L2);
+        let batch_size = super::record_load_batch(DIMENSION);
         // Force a full batch and a partial batch. Each candidate reads one
-        // Record key, so max_batch_size == RECORD_LOAD_BATCH admits both
+        // Record key, so max_batch_size == batch_size admits both
         // batches while rejecting any unbounded or 2x-key read.
-        let records = fixture_records(super::RECORD_LOAD_BATCH as i32 + 6);
+        let records = fixture_records(batch_size as i32 + 6);
         let data = record_data(&manifest, &records);
         let mut txn = mock_txn(data);
-        txn.max_batch_size = super::RECORD_LOAD_BATCH;
+        txn.max_batch_size = batch_size;
         let outcome = rerank(&manifest, txn, candidates(&records), 5)
             .await
             .expect("batched rerank succeeds");
         let expected = oracle_topk(Metric::L2, &records.iter().collect::<Vec<_>>(), 5);
         assert_hits(&outcome, &expected);
         assert_eq!(outcome.exact_rerank_candidates(), records.len() as u32);
+    }
+
+    #[test]
+    fn record_load_batch_scales_with_dimension_within_bounds() {
+        assert_eq!(super::record_load_batch(3), 1_024);
+        assert_eq!(super::record_load_batch(128), 1_024);
+        assert_eq!(super::record_load_batch(768), 1_024);
+        assert_eq!(super::record_load_batch(1_536), 675);
+        assert_eq!(super::record_load_batch(crate::api::MAX_DIMENSION), 63);
+        assert_eq!(super::record_load_batch(usize::MAX), 32);
     }
 
     #[tokio::test]

@@ -871,25 +871,13 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
     /// `Backend`.
     pub(crate) async fn batch_get_raw_records<'a>(
         &mut self,
-        ids: impl ExactSizeIterator<Item = &'a Bytes>,
+        ids: impl ExactSizeIterator<Item = &'a Bytes> + Clone,
     ) -> Result<Vec<Option<Bytes>>> {
         let index = match self.binding.manifest {
             Some(manifest) => manifest.logical_index_id(),
             None => return Err(Error::invalid_argument()),
         };
-        let count = ids.len();
-        let mut encoded = Vec::new();
-        encoded
-            .try_reserve_exact(count)
-            .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-        let mut total_bytes = 0_usize;
-        for id in ids {
-            let key = Bytes::from(keys::record_key(index, id)?);
-            total_bytes = total_bytes
-                .checked_add(key.len())
-                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-            encoded.push(key);
-        }
+        let encoded = keys::encode_record_keys(index, ids)?;
         let expected_len = encoded.len();
         let values = self.raw.batch_get(encoded).await?;
         if values.len() != expected_len {

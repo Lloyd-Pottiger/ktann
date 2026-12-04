@@ -269,4 +269,11 @@ impl Decoder {
         }
         Ok(())
     }
+
+    pub(super) fn into_finished_bytes(self) -> Result<Bytes> {
+        if self.position != self.bytes.len() {
+            return Err(corrupt());
+        }
+        Ok(self.bytes)
+    }
 }

@@ -77,8 +77,8 @@ struct PrefetchedRoot {
 ///
 /// `routing` is the validated, metric-preprocessed, rotated query vector.
 /// `trees` are the materialized eligible trees in canonical Tree Key order.
-/// `budgets` bound visited partitions and the global candidate pool
-/// through the exact-rerank budget. All entries in an admitted leaf are
+/// `budgets` bound visited partitions, while `rerank_capacity` bounds the
+/// global candidate pool. All entries in an admitted leaf are
 /// considered; their count is observational. `leaf_beam` is
 /// the leaf-level base beam; [`DEFAULT_LEAF_BEAM`] is the production default.
 pub(crate) struct TraversalRequest<'a> {
@@ -88,11 +88,21 @@ pub(crate) struct TraversalRequest<'a> {
     tree_predicates: Option<&'a [Option<CompiledPredicate>]>,
     prefetched_root_header: Option<PartitionHeader>,
     budgets: SearchBudgets,
+    rerank_capacity: usize,
     leaf_beam: u32,
     routing_mode: RoutingMode,
 }
 
 impl<'a> TraversalRequest<'a> {
+    /// Sets the positive global exact-rerank candidate pool capacity.
+    pub(crate) fn with_rerank_capacity(mut self, capacity: usize) -> Result<Self> {
+        if capacity == 0 {
+            return Err(Error::invalid_argument());
+        }
+        self.rerank_capacity = capacity;
+        Ok(self)
+    }
+
     /// Attaches per-tree specialized residual predicates aligned with `trees`.
     ///
     /// Trees whose slot is `None` collapsed to `MatchAll` during specialization
@@ -136,6 +146,7 @@ impl<'a> TraversalRequest<'a> {
             tree_predicates: None,
             prefetched_root_header: None,
             budgets,
+            rerank_capacity: 64,
             leaf_beam,
             routing_mode: RoutingMode::Exact,
         })
@@ -291,8 +302,7 @@ pub(crate) async fn traverse_with_leaf_observer<T: ReadOps>(
         query: &query,
         request,
     };
-    let capacity = usize::try_from(context.request.budgets.exact_rerank_candidates())
-        .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
+    let capacity = context.request.rerank_capacity;
     let mut state = Traversal::seed(context.request.trees, capacity, prefetched_root_header)?;
     if filtered_exact {
         state.frontier.enable_continuation(
@@ -346,6 +356,7 @@ impl<'a> VisitContext<'a> {
                 tree_predicates: None,
                 prefetched_root_header: None,
                 budgets: self.request.budgets,
+                rerank_capacity: self.request.rerank_capacity,
                 leaf_beam: self.request.leaf_beam,
                 routing_mode: self.request.routing_mode,
             },
@@ -970,8 +981,14 @@ mod request_tests {
     #[test]
     fn request_rejects_zero_beam() {
         assert_eq!(DEFAULT_LEAF_BEAM, 384);
-        let budgets = SearchBudgets::new(1_024, 8, 8).expect("valid budgets");
+        let budgets = SearchBudgets::new(1_024, 8).expect("valid budgets");
         assert!(TraversalRequest::new(Arc::from([0.0, 0.0]), &[], None, budgets, 0).is_err());
+        assert!(
+            TraversalRequest::new(Arc::from([0.0, 0.0]), &[], None, budgets, 1)
+                .expect("valid request")
+                .with_rerank_capacity(0)
+                .is_err()
+        );
     }
 }
 

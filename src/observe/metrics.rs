@@ -161,26 +161,27 @@ impl Drop for MutationStageTimer {
 /// Records logical search work and exhaustion of the remaining budgets.
 pub(crate) fn search_budget(usage: &SearchBudgetUsage, exhausted: &SearchBudgetExhaustion) {
     metrics::histogram!(names::SEARCH_LEAF_ENTRIES).record(usage.visited_leaf_entries as f64);
-    let dimensions = [
+    for (dimension, used) in [
+        (BudgetDimension::ScannedTreeKeys, usage.scanned_tree_keys),
+        (BudgetDimension::VisitedPartitions, usage.visited_partitions),
+        (
+            BudgetDimension::ExactRerankCandidates,
+            usage.exact_rerank_candidates,
+        ),
+    ] {
+        metrics::histogram!(names::SEARCH_BUDGET_USAGE, key::DIMENSION => dimension.as_str())
+            .record(f64::from(used));
+    }
+    for (dimension, prevented) in [
         (
             BudgetDimension::ScannedTreeKeys,
-            usage.scanned_tree_keys,
             exhausted.scanned_tree_keys,
         ),
         (
             BudgetDimension::VisitedPartitions,
-            usage.visited_partitions,
             exhausted.visited_partitions,
         ),
-        (
-            BudgetDimension::ExactRerankCandidates,
-            usage.exact_rerank_candidates,
-            exhausted.exact_rerank_candidates,
-        ),
-    ];
-    for (dimension, used, prevented) in dimensions {
-        metrics::histogram!(names::SEARCH_BUDGET_USAGE, key::DIMENSION => dimension.as_str())
-            .record(f64::from(used));
+    ] {
         if prevented {
             metrics::counter!(
                 names::SEARCH_BUDGET_EXHAUSTED,

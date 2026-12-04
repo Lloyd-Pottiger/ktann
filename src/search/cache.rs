@@ -264,15 +264,6 @@ impl CachedLeafEntry {
     pub(crate) fn code<'a>(&self, codes: &'a [i8]) -> super::rabitq::DecodedRaBitQ<&'a [i8]> {
         self.code.view(codes)
     }
-
-    /// Computes conservative interval bounds from a deferred rough score.
-    pub(crate) fn finish_interval(
-        &self,
-        params: &super::rabitq::IntervalParams,
-        score: super::rabitq::RoughScore,
-    ) -> Result<super::rabitq::ApproximateDistance> {
-        self.code.finish_interval(params, score)
-    }
 }
 
 /// Contiguous Structure-of-Arrays representation of one internal partition's

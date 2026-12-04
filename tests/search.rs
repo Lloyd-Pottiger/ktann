@@ -12,8 +12,8 @@ use std::time::Instant;
 use bytes::Bytes;
 use ktann::api::{
     CompareOp, DataType, ErrorKind, FieldId, FieldSchema, Index, IndexConfig, Metric,
-    OperationOptions, Predicate, Record, SearchBudgets, SearchOptions, SearchOutcome,
-    SearchRequest, Value, VerifyOptions,
+    OperationOptions, Predicate, Record, SearchOptions, SearchOutcome, SearchRequest, Value,
+    VerifyOptions,
 };
 use ktann::runtime::Runtime;
 use ktann::storage::backend::{Backend, ScanLimits, WriteTxn};
@@ -203,9 +203,7 @@ fn hit_parts(outcome: &SearchOutcome) -> Vec<(Bytes, f64)> {
 
 fn assert_no_budget_exhaustion(outcome: &SearchOutcome) {
     assert!(
-        !outcome.exhausted.scanned_tree_keys
-            && !outcome.exhausted.visited_partitions
-            && !outcome.exhausted.exact_rerank_candidates,
+        !outcome.exhausted.scanned_tree_keys && !outcome.exhausted.visited_partitions,
         "no budget dimension is exhausted: {:?}",
         outcome.exhausted
     );
@@ -471,7 +469,6 @@ async fn every_budget_dimension_reports_exactly_its_own_exhaustion() {
     assert_eq!(outcome.usage.scanned_tree_keys, 2);
     assert!(outcome.exhausted.scanned_tree_keys);
     assert!(!outcome.exhausted.visited_partitions);
-    assert!(!outcome.exhausted.exact_rerank_candidates);
     assert_eq!(
         hit_parts(&outcome),
         brute_force(&rows, 0.0, 4, |row| row.2 <= 1)
@@ -492,41 +489,30 @@ async fn every_budget_dimension_reports_exactly_its_own_exhaustion() {
     assert_eq!(outcome.usage.visited_partitions, 2);
     assert!(!outcome.exhausted.scanned_tree_keys);
     assert!(outcome.exhausted.visited_partitions);
-    assert!(!outcome.exhausted.exact_rerank_candidates);
     assert_eq!(
         hit_parts(&outcome),
         brute_force(&rows, 0.0, 4, |row| row.2 <= 1)
     );
     runtime.shutdown().await.expect("shutdown");
 
-    // Exact rerank candidates: two trees of ten identical vectors each. Every
-    // interval coincides, so the global candidate pool truncates to the
-    // Runtime ceiling and reports exact-rerank budget exhaustion.
-    let backend = shared_backend(TestConfig::default());
-    let search_budgets = SearchBudgets::new(4_096, 1_024, 3).expect("valid exact-rerank ceiling");
-    let runtime_config = support::manual_maintenance_config()
-        .with_default_search_budgets(search_budgets)
-        .expect("valid runtime search budgets");
-    let runtime = Runtime::new(backend, runtime_config).expect("runtime is valid");
-    let index = runtime
-        .create_index("index", config())
-        .await
-        .expect("create index");
+    // Exact rerank candidates are engine-sized (`max(64, k + ceil(k / 4))`)
+    // and reported observationally: with 80 tied vectors across two trees,
+    // search deterministically reranks 64 candidates for `k = 2`.
+    let (_backend, runtime, index) = setup().await;
     let mut rows: Vec<Row> = Vec::new();
-    for i in 0..10_u8 {
-        rows.push((format!("a{i}").into_bytes(), 1.0, 1, None));
-        rows.push((format!("b{i}").into_bytes(), 1.0, 2, None));
+    for i in 0..40_u8 {
+        rows.push((format!("a{i:02}").into_bytes(), 1.0, 1, None));
+        rows.push((format!("b{i:02}").into_bytes(), 1.0, 2, None));
     }
     insert_all(&index, &rows).await;
     let outcome = index.search(search_request(2)).await.expect("search");
-    assert_eq!(outcome.usage.exact_rerank_candidates, 3);
-    assert!(outcome.exhausted.exact_rerank_candidates);
+    assert_eq!(outcome.usage.exact_rerank_candidates, 64);
     assert!(!outcome.exhausted.scanned_tree_keys);
     assert!(!outcome.exhausted.visited_partitions);
     assert_eq!(outcome.hits.len(), 2);
     assert!(outcome.hits.iter().all(|hit| hit.distance() == 1.0));
 
-    // The depleted outcome is deterministic across identical resubmissions.
+    // The bounded outcome is deterministic across identical resubmissions.
     let rerun = index.search(search_request(2)).await.expect("search");
     assert_eq!(hit_parts(&rerun), hit_parts(&outcome));
     assert_eq!(rerun.usage, outcome.usage);
@@ -1249,24 +1235,29 @@ async fn active_search_yields_and_cancels_with_ready_only_storage() {
             .create_index("cooperative", IndexConfig::new(8, Metric::L2).unwrap())
             .await
             .unwrap();
-        for id in 0..512_u32 {
-            index
-                .insert(
-                    Record::new(
-                        Bytes::copy_from_slice(&id.to_be_bytes()),
-                        vec![id as f32; 8],
-                        vec![],
+        // Exceed the 1,024-record rerank batch ceiling so warm reranking
+        // spans multiple `batch_get` calls and yields between them.
+        const RECORD_COUNT: usize = 1_152;
+        for chunk_start in (0..RECORD_COUNT as u32).step_by(64) {
+            let mutations: Vec<_> = (chunk_start..(chunk_start + 64).min(RECORD_COUNT as u32))
+                .map(|id| {
+                    ktann::api::Mutation::Insert(
+                        Record::new(
+                            Bytes::copy_from_slice(&id.to_be_bytes()),
+                            vec![id as f32; 8],
+                            vec![],
+                        )
+                        .unwrap(),
                     )
-                    .unwrap(),
-                )
-                .await
-                .unwrap();
+                })
+                .collect();
+            index.batch_mutate(mutations).await.unwrap();
         }
         for warm in [false, true] {
             backend.reset_operation_counts();
             if warm {
                 index
-                    .search(SearchRequest::new(vec![0.0; 8], 512).unwrap())
+                    .search(SearchRequest::new(vec![0.0; 8], RECORD_COUNT).unwrap())
                     .await
                     .unwrap();
             }
@@ -1277,7 +1268,10 @@ async fn active_search_yields_and_cancels_with_ready_only_storage() {
             let options = OperationOptions::default().with_cancellation(cancellation.clone());
             let task = tokio::spawn(async move {
                 search_index
-                    .search_with_control(SearchRequest::new(vec![0.0; 8], 512).unwrap(), options)
+                    .search_with_control(
+                        SearchRequest::new(vec![0.0; 8], RECORD_COUNT).unwrap(),
+                        options,
+                    )
                     .await
             });
             loop {
@@ -1321,11 +1315,11 @@ async fn active_search_yields_and_cancels_with_ready_only_storage() {
         }
         // Cancellation must not damage membership, cache publication, or admission.
         let outcome = index
-            .search(SearchRequest::new(vec![0.0; 8], 512).unwrap())
+            .search(SearchRequest::new(vec![0.0; 8], RECORD_COUNT).unwrap())
             .await
             .unwrap();
-        assert_eq!(outcome.hits.len(), 512);
-        assert_eq!(outcome.usage.visited_leaf_entries, 512);
+        assert_eq!(outcome.hits.len(), RECORD_COUNT);
+        assert_eq!(outcome.usage.visited_leaf_entries, RECORD_COUNT as u64);
         runtime.shutdown().await.unwrap();
     })
     .await

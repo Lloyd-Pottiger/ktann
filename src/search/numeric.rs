@@ -1,9 +1,9 @@
-//! Search vector validation, distance, and rotation semantics.
+//! Search vector validation, distance, normalization, and centroid math.
 //!
-//! The persistent format uses scalar IEEE-754 operations and a fixed seeded
-//! rotation. These steps are persistent protocol: changing their order,
-//! precision, constants, or random-word consumption would change stored
-//! RaBitQ codes even if the resulting vectors remained mathematically close.
+//! Routing, placement, exact reranking, and Cosine normalization share a fixed
+//! eight-chain `f64` reduction structured as four contiguous `[f64; 2]` pairs
+//! so LLVM emits clean vector loads and non-FMA arithmetic without lane swaps
+//! or scalar element gathers.
 
 use std::cmp::Ordering;
 use std::mem::size_of;
@@ -11,39 +11,14 @@ use std::mem::size_of;
 use crate::api::{Error, ErrorKind, MAX_DIMENSION, Metric, Result};
 use crate::storage::values::PartitionCentroid;
 
-/// Givens rotations make exactly three independent pairing passes.
-const ROTATION_ROUNDS: usize = 3;
-// Compact u16 pair indices require every dimension index to fit in u16.
-const _: () = assert!(MAX_DIMENSION <= u16::MAX as usize);
-/// The format-fixed nearest f32 representation of `1 / sqrt(2)`.
-const ROTATION_COEFFICIENT: f32 = f32::from_bits(0x3f35_04f3);
-/// One ChaCha block contains sixteen little-endian 32-bit output words.
-const CHACHA_WORDS_PER_BLOCK: usize = 16;
-/// The standard ChaCha "expand 32-byte k" state prefix.
-const CHACHA_CONSTANTS: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
+use super::rotation::Rotation;
 
-/// An exact distance and its deterministic ranking key.
-///
-/// L2 orders candidates by squared distance to avoid an unnecessary square
-/// root in comparisons, but exposes Euclidean distance to the caller. The
-/// other metrics use the same value for both fields.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct ExactDistance {
-    ranking: f64,
-    distance: f64,
-}
-
-impl ExactDistance {
-    /// Returns the value used to order exact candidates.
-    pub(crate) const fn ranking(self) -> f64 {
-        self.ranking
-    }
-
-    /// Returns the caller-visible exact distance.
-    pub(crate) const fn distance(self) -> f64 {
-        self.distance
-    }
-}
+// Prove the simultaneous preprocessing vector and Fisher-Yates workspace fit usize.
+const _: () = assert!(
+    MAX_DIMENSION
+        .checked_mul(size_of::<f32>() + size_of::<u16>())
+        .is_some()
+);
 
 /// Lightweight, rotation-free numeric kernel for routing, graphs, and exact reranking.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -86,9 +61,7 @@ impl MetricKernel {
     /// Dispersion of unit vectors from their unnormalized mean, before centroid normalization.
     fn leaf_dispersion(self, mean: &[f32]) -> f64 {
         if self.is_cosine() {
-            (1.0 - mean.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>())
-                .clamp(0.0, 1.0)
-                .sqrt()
+            (1.0 - squared_norm_8(mean)).clamp(0.0, 1.0).sqrt()
         } else {
             0.0
         }
@@ -118,40 +91,13 @@ impl MetricKernel {
         validate_vector(vector, self.dimension, VectorSource::Caller)
     }
 
-    /// Computes the deterministic routing distance from a preprocessed routing
-    /// vector to a persistent routing centroid; smaller is nearer.
-    #[cfg(test)]
-    pub(crate) fn routing_distance(self, routing: &[f32], centroid: &[f32]) -> Result<f64> {
-        validate_vector(routing, self.dimension, VectorSource::Caller)?;
-        validate_vector(centroid, self.dimension, VectorSource::Persistent)?;
-
-        Ok(self.routing_distances_validated([routing], centroid)[0])
-    }
-
-    /// Scores independent persistent centroids against one query, preserving
-    /// the routing kernel's accumulation order and exact bits.
-    #[cfg(test)]
-    pub(crate) fn routing_centroid_distances<const N: usize>(
-        self,
-        routing: &[f32],
-        centroids: [&[f32]; N],
-    ) -> Result<[f64; N]> {
-        validate_vector(routing, self.dimension, VectorSource::Caller)?;
-        for centroid in centroids {
-            validate_vector(centroid, self.dimension, VectorSource::Persistent)?;
-        }
-        // Squared L2 and negative dot products are symmetric, including their
-        // scalar IEEE-754 results; validation still follows input ownership.
-        Ok(self.routing_distances_validated(centroids, routing))
-    }
-
     /// Scores finite vectors of this kernel's dimension without revalidating
     /// each component for every distance. Callers must establish those input
     /// invariants through preprocessing, persistent decoding, or validation.
     ///
-    /// Eight independent chains shorten the dependency path for one distance.
-    /// Scalar and batched callers share the same reduction, including signed
-    /// zero; the caller-visible exact-rerank kernel remains separate.
+    /// Eight independent chains structured as four contiguous `[f64; 2]` pairs
+    /// shorten the dependency path while preserving bit-identical reduction
+    /// across scalar and batched callers.
     pub(crate) fn routing_distances_validated<const N: usize>(
         self,
         routings: [&[f32]; N],
@@ -160,15 +106,17 @@ impl MetricKernel {
         distances_validated(self.metric, routings, centroid)
     }
 
-    /// Computes the deterministic clustering/placement distance from a
-    /// preprocessed routing vector to a persistent centroid; smaller is nearer.
+    // Temporarily retained until Wave 2 removes remaining callers in `maintenance/routing.rs`
+    // and `search/local_hnsw/tests.rs` (owned by Wave 1C).
+    #[allow(dead_code)]
     fn placement_distance(self, routing: &[f32], centroid: &[f32]) -> Result<f64> {
         validate_vector(routing, self.dimension, VectorSource::Caller)?;
         validate_vector(centroid, self.dimension, VectorSource::Persistent)?;
         Ok(self.placement_distances_validated([routing], centroid)[0])
     }
 
-    /// Computes independent clustering/placement distances against one shared centroid.
+    // Temporarily retained until Wave 2 cleanup.
+    #[allow(dead_code)]
     fn placement_distances<const N: usize>(
         self,
         routings: [&[f32]; N],
@@ -181,8 +129,8 @@ impl MetricKernel {
         Ok(self.placement_distances_validated(routings, centroid))
     }
 
-    /// Scores independent persistent centroids against one routing vector under
-    /// [`Self::clustering_metric`].
+    // Temporarily retained until Wave 2 cleanup.
+    #[allow(dead_code)]
     fn placement_centroid_distances<const N: usize>(
         self,
         routing: &[f32],
@@ -211,19 +159,7 @@ impl MetricKernel {
     /// the squared sum stays below `2e81 << f64::MAX` and cannot overflow.
     pub(crate) fn norm_validated(self, vector: &[f32]) -> f64 {
         debug_assert_eq!(vector.len(), self.dimension);
-        let mut sums = [0.0_f64; 8];
-        let (blocks, tail) = vector.as_chunks::<8>();
-        for block in blocks {
-            for offset in 0..8 {
-                let value = f64::from(block[offset]);
-                sums[offset] += value * value;
-            }
-        }
-        for (offset, &value) in tail.iter().enumerate() {
-            let value = f64::from(value);
-            sums[offset] += value * value;
-        }
-        reduce_f64_8(sums).sqrt()
+        squared_norm_8(vector).sqrt()
     }
 
     /// Constructs an [`ExactQuery`] from a caller vector whose finiteness,
@@ -271,7 +207,7 @@ impl From<&VectorKernel> for MetricKernel {
     }
 }
 
-/// The scalar vector kernel for one Logical Index.
+/// The vector kernel and seeded rotation schedule for one Logical Index.
 #[derive(Clone, Debug)]
 pub(crate) struct VectorKernel {
     metric: MetricKernel,
@@ -359,44 +295,31 @@ impl VectorKernel {
         if !self.is_cosine() {
             return Ok(centroid.to_vec().into_boxed_slice());
         }
-        let norm = vector_norm(centroid, VectorSource::Persistent)?;
+        let norm = self.metric.norm_validated(centroid);
+        if !norm.is_finite() {
+            return Err(vector_error(VectorSource::Persistent));
+        }
         if norm == 0.0 {
             return Ok(centroid.to_vec().into_boxed_slice());
         }
-        let mut normalized = allocate_vec(dimension)?;
-        push_normalized(&mut normalized, centroid, norm, VectorSource::Persistent)?;
+        let mut normalized = vec![0.0_f32; dimension];
+        normalize_into(centroid, norm, &mut normalized, VectorSource::Persistent)?;
         Ok(normalized.into_boxed_slice())
     }
 
     /// Validates, metric-preprocesses, and rotates a caller vector into caller-reused `out`.
     ///
-    /// Cosine is normalized with scalar f64 accumulation before conversion
-    /// back to f32. L2 and inner product retain their original scale. Rotation
-    /// then uses only format-fixed f32 steps because these bytes feed the
-    /// persistent RaBitQ codec.
+    /// Cosine is normalized using the deterministic eight-chain `f64` norm
+    /// before conversion back to `f32`. L2 and inner product retain their
+    /// original scale. Rotation then applies format-fixed `f32` Givens passes.
     pub(crate) fn preprocess_into(&self, vector: &[f32], out: &mut [f32]) -> Result<()> {
         let dimension = self.dimension();
         validate_vector(vector, dimension, VectorSource::Caller)?;
         if out.len() != dimension {
             return Err(vector_error(VectorSource::Caller));
         }
-        match self.metric() {
-            Metric::Cosine => {
-                let norm = vector_norm(vector, VectorSource::Caller)?;
-                if norm == 0.0 {
-                    return Err(vector_error(VectorSource::Caller));
-                }
-                for (dst, &component) in out.iter_mut().zip(vector) {
-                    let normalized = (f64::from(component) / norm) as f32;
-                    if !normalized.is_finite() {
-                        return Err(vector_error(VectorSource::Caller));
-                    }
-                    *dst = normalized;
-                }
-            }
-            Metric::L2 | Metric::InnerProduct => out.copy_from_slice(vector),
-        }
-        self.rotation.apply_in_place(out, VectorSource::Caller)
+        self.preprocess_validated_into(vector, out)?;
+        Ok(())
     }
 
     /// Validates, metric-preprocesses, and rotates a caller vector.
@@ -409,28 +332,23 @@ impl VectorKernel {
     /// Metric-preprocesses and rotates a caller query whose finiteness and
     /// exact dimension were already validated, returning both the rotated
     /// routing vector and the Cosine `f64` norm reused by exact reranking.
-    ///
-    /// Query vectors are never persisted, so Cosine computes the deterministic
-    /// eight-chain `f64` norm once and shares it between routing normalization
-    /// and exact reranking without a second pass or redundant finiteness scan.
     pub(crate) fn preprocess_validated_query(&self, vector: &[f32]) -> Result<(Box<[f32]>, f64)> {
         let dimension = self.dimension();
         debug_assert_eq!(vector.len(), dimension);
         debug_assert!(vector.iter().all(|component| component.is_finite()));
         let mut out = vec![0.0_f32; dimension];
+        let norm = self.preprocess_validated_into(vector, &mut out)?;
+        Ok((out.into_boxed_slice(), norm))
+    }
+
+    fn preprocess_validated_into(&self, vector: &[f32], out: &mut [f32]) -> Result<f64> {
         let norm = match self.metric() {
             Metric::Cosine => {
                 let norm = self.metric.norm_validated(vector);
                 if !norm.is_finite() || norm == 0.0 {
                     return Err(vector_error(VectorSource::Caller));
                 }
-                for (dst, &component) in out.iter_mut().zip(vector) {
-                    let normalized = (f64::from(component) / norm) as f32;
-                    if !normalized.is_finite() {
-                        return Err(vector_error(VectorSource::Caller));
-                    }
-                    *dst = normalized;
-                }
+                normalize_into(vector, norm, out, VectorSource::Caller)?;
                 norm
             }
             Metric::L2 | Metric::InnerProduct => {
@@ -439,24 +357,28 @@ impl VectorKernel {
             }
         };
         self.rotation
-            .apply_in_place(&mut out, VectorSource::Caller)?;
-        Ok((out.into_boxed_slice(), norm))
+            .apply_in_place(out, || vector_error(VectorSource::Caller))?;
+        Ok(norm)
     }
 
-    /// Computes the deterministic routing distance from a preprocessed routing
-    /// vector to a persistent routing centroid; smaller is nearer.
+    // Temporarily retained for `search/local_hnsw/tests.rs` (Wave 1C); Wave 2 removes it.
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn routing_distance(&self, routing: &[f32], centroid: &[f32]) -> Result<f64> {
-        self.metric.routing_distance(routing, centroid)
+        validate_vector(routing, self.dimension(), VectorSource::Caller)?;
+        validate_vector(centroid, self.dimension(), VectorSource::Persistent)?;
+        Ok(self.metric.routing_distances_validated([routing], centroid)[0])
     }
 
-    /// Computes the deterministic clustering/placement distance from a
-    /// preprocessed routing vector to a persistent centroid; smaller is nearer.
+    // Temporarily retained until Wave 2 removes callers in `maintenance/routing.rs`
+    // and `search/local_hnsw/tests.rs` (Wave 1C).
+    #[allow(dead_code)]
     pub(crate) fn placement_distance(&self, routing: &[f32], centroid: &[f32]) -> Result<f64> {
         self.metric.placement_distance(routing, centroid)
     }
 
-    /// Computes independent clustering/placement distances against one shared centroid.
+    // Temporarily retained until Wave 2 cleanup.
+    #[allow(dead_code)]
     pub(crate) fn placement_distances<const N: usize>(
         &self,
         routings: [&[f32]; N],
@@ -465,8 +387,8 @@ impl VectorKernel {
         self.metric.placement_distances(routings, centroid)
     }
 
-    /// Scores independent persistent centroids against one routing vector under
-    /// [`Self::clustering_metric`].
+    // Temporarily retained until Wave 2 cleanup.
+    #[allow(dead_code)]
     pub(crate) fn placement_centroid_distances<const N: usize>(
         &self,
         routing: &[f32],
@@ -494,91 +416,113 @@ fn reduce_f64_8(sums: [f64; 8]) -> f64 {
 
 /// Scores validated finite vectors under `metric` with the fixed eight-chain `f64` reduction.
 ///
-/// For `len >= 8`, evaluates one lane at a time via [`distance_validated`].
-/// Interleaving four 8-chain `f64` lanes simultaneously holds 32+ live
-/// accumulators plus the loaded centroid block (~40 FP registers), exceeding
-/// the 32 SIMD/FP registers on architectures like AArch64 (`v0..v31`),
-/// defeating LLVM's SLP vectorizer and causing heavy stack spilling. Shared
-/// centroids (e.g., 768D `f32` = 3 KiB) remain L1d-resident across lanes, so
-/// per-lane 8-chain evaluation keeps all accumulators in registers with full
-/// vectorization, zero spills, and bit-identical reduction order.
+/// Evaluates one lane at a time via [`distance_validated`] so every lane keeps
+/// all four `[f64; 2]` accumulators in registers with full vectorization, zero
+/// register spilling, and one uniform reduction order across every dimension.
 fn distances_validated<const N: usize>(
     metric: Metric,
     routings: [&[f32]; N],
     centroid: &[f32],
 ) -> [f64; N] {
-    // A short vector has no full block: interleave its direct sums instead
-    // of paying an eight-way reduction per lane.
-    if centroid.len() < 8 {
-        let mut distances = [0.0; N];
-        match metric {
-            Metric::L2 => {
-                for (dimension, &component) in centroid.iter().enumerate() {
-                    let component = f64::from(component);
-                    for lane in 0..N {
-                        let difference = f64::from(routings[lane][dimension]) - component;
-                        distances[lane] += difference * difference;
-                    }
-                }
-            }
-            Metric::Cosine | Metric::InnerProduct => {
-                for (dimension, &component) in centroid.iter().enumerate() {
-                    let component = f64::from(component);
-                    for lane in 0..N {
-                        distances[lane] += f64::from(routings[lane][dimension]) * component;
-                    }
-                }
-                for distance in &mut distances {
-                    *distance = -*distance;
-                }
-            }
-        }
-        return distances;
-    }
-
     routings.map(|routing| distance_validated(metric, routing, centroid))
 }
 
-/// Scores one validated pair under `metric` with a fixed eight-chain `f64` reduction.
+/// Scores one validated pair under `metric` using four contiguous `[f64; 2]`
+/// accumulators (fixed eight-chain non-FMA reduction).
 fn distance_validated(metric: Metric, routing: &[f32], centroid: &[f32]) -> f64 {
-    let mut sums = [0.0_f64; 8];
+    let mut s0 = [0.0_f64; 2];
+    let mut s1 = [0.0_f64; 2];
+    let mut s2 = [0.0_f64; 2];
+    let mut s3 = [0.0_f64; 2];
     let (routing_blocks, routing_tail) = routing.as_chunks::<8>();
     let (centroid_blocks, centroid_tail) = centroid.as_chunks::<8>();
     match metric {
         Metric::L2 => {
             for (a, b) in routing_blocks.iter().zip(centroid_blocks) {
-                for offset in 0..8 {
-                    let difference = f64::from(a[offset]) - f64::from(b[offset]);
-                    sums[offset] += difference * difference;
-                }
+                let d0 = f64::from(a[0]) - f64::from(b[0]);
+                let d1 = f64::from(a[1]) - f64::from(b[1]);
+                s0[0] += d0 * d0;
+                s0[1] += d1 * d1;
+                let d2 = f64::from(a[2]) - f64::from(b[2]);
+                let d3 = f64::from(a[3]) - f64::from(b[3]);
+                s1[0] += d2 * d2;
+                s1[1] += d3 * d3;
+                let d4 = f64::from(a[4]) - f64::from(b[4]);
+                let d5 = f64::from(a[5]) - f64::from(b[5]);
+                s2[0] += d4 * d4;
+                s2[1] += d5 * d5;
+                let d6 = f64::from(a[6]) - f64::from(b[6]);
+                let d7 = f64::from(a[7]) - f64::from(b[7]);
+                s3[0] += d6 * d6;
+                s3[1] += d7 * d7;
             }
+            let mut sums = [s0[0], s0[1], s1[0], s1[1], s2[0], s2[1], s3[0], s3[1]];
             for (offset, (&a, &b)) in routing_tail.iter().zip(centroid_tail).enumerate() {
                 let difference = f64::from(a) - f64::from(b);
                 sums[offset] += difference * difference;
             }
+            reduce_f64_8(sums)
         }
         Metric::Cosine | Metric::InnerProduct => {
             for (a, b) in routing_blocks.iter().zip(centroid_blocks) {
-                for offset in 0..8 {
-                    sums[offset] += f64::from(a[offset]) * f64::from(b[offset]);
-                }
+                s0[0] += f64::from(a[0]) * f64::from(b[0]);
+                s0[1] += f64::from(a[1]) * f64::from(b[1]);
+                s1[0] += f64::from(a[2]) * f64::from(b[2]);
+                s1[1] += f64::from(a[3]) * f64::from(b[3]);
+                s2[0] += f64::from(a[4]) * f64::from(b[4]);
+                s2[1] += f64::from(a[5]) * f64::from(b[5]);
+                s3[0] += f64::from(a[6]) * f64::from(b[6]);
+                s3[1] += f64::from(a[7]) * f64::from(b[7]);
             }
+            let mut sums = [s0[0], s0[1], s1[0], s1[1], s2[0], s2[1], s3[0], s3[1]];
             for (offset, (&a, &b)) in routing_tail.iter().zip(centroid_tail).enumerate() {
                 sums[offset] += f64::from(a) * f64::from(b);
             }
+            -reduce_f64_8(sums)
         }
     }
-    let distance = reduce_f64_8(sums);
-    match metric {
-        Metric::L2 => distance,
-        Metric::Cosine | Metric::InnerProduct => -distance,
+}
+
+/// Computes the deterministic eight-chain `f64` squared norm using four
+/// contiguous `[f64; 2]` accumulators.
+fn squared_norm_8(vector: &[f32]) -> f64 {
+    let mut s0 = [0.0_f64; 2];
+    let mut s1 = [0.0_f64; 2];
+    let mut s2 = [0.0_f64; 2];
+    let mut s3 = [0.0_f64; 2];
+    let (blocks, tail) = vector.as_chunks::<8>();
+    for block in blocks {
+        let v0 = f64::from(block[0]);
+        let v1 = f64::from(block[1]);
+        s0[0] += v0 * v0;
+        s0[1] += v1 * v1;
+        let v2 = f64::from(block[2]);
+        let v3 = f64::from(block[3]);
+        s1[0] += v2 * v2;
+        s1[1] += v3 * v3;
+        let v4 = f64::from(block[4]);
+        let v5 = f64::from(block[5]);
+        s2[0] += v4 * v4;
+        s2[1] += v5 * v5;
+        let v6 = f64::from(block[6]);
+        let v7 = f64::from(block[7]);
+        s3[0] += v6 * v6;
+        s3[1] += v7 * v7;
     }
+    let mut sums = [s0[0], s0[1], s1[0], s1[1], s2[0], s2[1], s3[0], s3[1]];
+    for (offset, &value) in tail.iter().enumerate() {
+        let value = f64::from(value);
+        sums[offset] += value * value;
+    }
+    reduce_f64_8(sums)
 }
 
 /// A validated exact query reused across all candidates in one rerank operation.
 ///
 /// Uses a fixed eight-chain `f64` reduction over original unrotated vectors,
-/// fusing Cosine dot product and record norm accumulation into a single pass.
+/// returning ranking values (squared Euclidean for L2, negated dot for Inner
+/// Product, and `1 - cos` for Cosine) so L2 `.sqrt()` runs only on the final
+/// `<= k` winners via [`Self::public_distance`].
 pub(crate) struct ExactQuery<'a> {
     components: &'a [f32],
     metric: Metric,
@@ -586,30 +530,256 @@ pub(crate) struct ExactQuery<'a> {
 }
 
 impl ExactQuery<'_> {
-    /// Scores a finite record of the query dimension, established by persistent
-    /// decoding in `ReadLogicalTxn::read_record_groups`. Cosine still rejects
-    /// zero norms; exact distance arithmetic uses deterministic eight-chain f64.
-    pub(crate) fn distance_validated(&self, record: &[f32]) -> Result<ExactDistance> {
+    /// Converts a final winner's ranking value into its caller-visible exact
+    /// distance (taking the Euclidean square root only for `Metric::L2`).
+    #[inline]
+    pub(crate) fn public_distance(&self, ranking: f64) -> f64 {
         match self.metric {
-            Metric::L2 => {
-                let squared = squared_l2_8(self.components, record);
-                finite_exact_distance(squared, squared.sqrt())
-            }
-            Metric::InnerProduct => {
-                let distance = -dot_product_8(self.components, record);
-                finite_exact_distance(distance, distance)
-            }
+            Metric::L2 => ranking.sqrt(),
+            Metric::InnerProduct | Metric::Cosine => ranking,
+        }
+    }
+
+    /// Scores a validated finite record of the query dimension, returning its
+    /// deterministic exact ranking value.
+    #[cfg(test)]
+    pub(crate) fn distance_validated(&self, record: &[f32]) -> Result<f64> {
+        debug_assert_eq!(record.len(), self.components.len());
+        match self.metric {
+            Metric::L2 => Ok(distance_validated(Metric::L2, self.components, record)),
+            Metric::InnerProduct => Ok(distance_validated(
+                Metric::InnerProduct,
+                self.components,
+                record,
+            )),
             Metric::Cosine => {
                 let (dot, record_norm_sq) = cosine_dot_and_norm_sq_8(self.components, record);
-                let record_norm = record_norm_sq.sqrt();
-                if !record_norm.is_finite() || record_norm == 0.0 {
-                    return Err(vector_error(VectorSource::Persistent));
-                }
-                let distance = 1.0 - dot / (self.norm * record_norm);
-                finite_exact_distance(distance, distance)
+                finish_cosine_exact(dot, self.norm, record_norm_sq)
             }
         }
     }
+
+    /// Fuses canonical little-endian `f32` validation (rejecting NaN, +/-Inf,
+    /// and `-0.0` fail-closed as `Corruption`) with exact eight-chain `f64`
+    /// ranking in a single pass directly over raw persistent vector bytes.
+    pub(crate) fn distance_le_bytes(&self, raw_vector: &[u8]) -> Result<f64> {
+        let dim = self.components.len();
+        if raw_vector.len() != dim.saturating_mul(4) {
+            return Err(Error::new(ErrorKind::Corruption));
+        }
+
+        let (q_blocks, q_tail) = self.components.as_chunks::<8>();
+        let (r_blocks, r_tail_bytes) = raw_vector.as_chunks::<32>();
+        let r_tail = r_tail_bytes.as_chunks::<4>().0;
+        let mut invalid = false;
+
+        match self.metric {
+            Metric::L2 => {
+                let mut s0 = [0.0_f64; 2];
+                let mut s1 = [0.0_f64; 2];
+                let mut s2 = [0.0_f64; 2];
+                let mut s3 = [0.0_f64; 2];
+                for (q, raw) in q_blocks.iter().zip(r_blocks) {
+                    let b0 = decode_canonical_le_f32(raw, 0, &mut invalid);
+                    let b1 = decode_canonical_le_f32(raw, 4, &mut invalid);
+                    let d0 = f64::from(q[0]) - f64::from(b0);
+                    let d1 = f64::from(q[1]) - f64::from(b1);
+                    s0[0] += d0 * d0;
+                    s0[1] += d1 * d1;
+                    let b2 = decode_canonical_le_f32(raw, 8, &mut invalid);
+                    let b3 = decode_canonical_le_f32(raw, 12, &mut invalid);
+                    let d2 = f64::from(q[2]) - f64::from(b2);
+                    let d3 = f64::from(q[3]) - f64::from(b3);
+                    s1[0] += d2 * d2;
+                    s1[1] += d3 * d3;
+                    let b4 = decode_canonical_le_f32(raw, 16, &mut invalid);
+                    let b5 = decode_canonical_le_f32(raw, 20, &mut invalid);
+                    let d4 = f64::from(q[4]) - f64::from(b4);
+                    let d5 = f64::from(q[5]) - f64::from(b5);
+                    s2[0] += d4 * d4;
+                    s2[1] += d5 * d5;
+                    let b6 = decode_canonical_le_f32(raw, 24, &mut invalid);
+                    let b7 = decode_canonical_le_f32(raw, 28, &mut invalid);
+                    let d6 = f64::from(q[6]) - f64::from(b6);
+                    let d7 = f64::from(q[7]) - f64::from(b7);
+                    s3[0] += d6 * d6;
+                    s3[1] += d7 * d7;
+                }
+                let mut sums = [s0[0], s0[1], s1[0], s1[1], s2[0], s2[1], s3[0], s3[1]];
+                for (offset, (&q, bytes)) in q_tail.iter().zip(r_tail).enumerate() {
+                    let b = decode_canonical_le_f32_bytes(*bytes, &mut invalid);
+                    let difference = f64::from(q) - f64::from(b);
+                    sums[offset] += difference * difference;
+                }
+                if invalid {
+                    return Err(Error::new(ErrorKind::Corruption));
+                }
+                Ok(reduce_f64_8(sums))
+            }
+            Metric::InnerProduct => {
+                let mut s0 = [0.0_f64; 2];
+                let mut s1 = [0.0_f64; 2];
+                let mut s2 = [0.0_f64; 2];
+                let mut s3 = [0.0_f64; 2];
+                for (q, raw) in q_blocks.iter().zip(r_blocks) {
+                    let b0 = decode_canonical_le_f32(raw, 0, &mut invalid);
+                    let b1 = decode_canonical_le_f32(raw, 4, &mut invalid);
+                    s0[0] += f64::from(q[0]) * f64::from(b0);
+                    s0[1] += f64::from(q[1]) * f64::from(b1);
+                    let b2 = decode_canonical_le_f32(raw, 8, &mut invalid);
+                    let b3 = decode_canonical_le_f32(raw, 12, &mut invalid);
+                    s1[0] += f64::from(q[2]) * f64::from(b2);
+                    s1[1] += f64::from(q[3]) * f64::from(b3);
+                    let b4 = decode_canonical_le_f32(raw, 16, &mut invalid);
+                    let b5 = decode_canonical_le_f32(raw, 20, &mut invalid);
+                    s2[0] += f64::from(q[4]) * f64::from(b4);
+                    s2[1] += f64::from(q[5]) * f64::from(b5);
+                    let b6 = decode_canonical_le_f32(raw, 24, &mut invalid);
+                    let b7 = decode_canonical_le_f32(raw, 28, &mut invalid);
+                    s3[0] += f64::from(q[6]) * f64::from(b6);
+                    s3[1] += f64::from(q[7]) * f64::from(b7);
+                }
+                let mut sums = [s0[0], s0[1], s1[0], s1[1], s2[0], s2[1], s3[0], s3[1]];
+                for (offset, (&q, bytes)) in q_tail.iter().zip(r_tail).enumerate() {
+                    let b = decode_canonical_le_f32_bytes(*bytes, &mut invalid);
+                    sums[offset] += f64::from(q) * f64::from(b);
+                }
+                if invalid {
+                    return Err(Error::new(ErrorKind::Corruption));
+                }
+                Ok(-reduce_f64_8(sums))
+            }
+            Metric::Cosine => {
+                let mut d0 = [0.0_f64; 2];
+                let mut d1 = [0.0_f64; 2];
+                let mut d2 = [0.0_f64; 2];
+                let mut d3 = [0.0_f64; 2];
+                let mut n0 = [0.0_f64; 2];
+                let mut n1 = [0.0_f64; 2];
+                let mut n2 = [0.0_f64; 2];
+                let mut n3 = [0.0_f64; 2];
+                for (q, raw) in q_blocks.iter().zip(r_blocks) {
+                    let b0 = f64::from(decode_canonical_le_f32(raw, 0, &mut invalid));
+                    let b1 = f64::from(decode_canonical_le_f32(raw, 4, &mut invalid));
+                    d0[0] += f64::from(q[0]) * b0;
+                    d0[1] += f64::from(q[1]) * b1;
+                    n0[0] += b0 * b0;
+                    n0[1] += b1 * b1;
+                    let b2 = f64::from(decode_canonical_le_f32(raw, 8, &mut invalid));
+                    let b3 = f64::from(decode_canonical_le_f32(raw, 12, &mut invalid));
+                    d1[0] += f64::from(q[2]) * b2;
+                    d1[1] += f64::from(q[3]) * b3;
+                    n1[0] += b2 * b2;
+                    n1[1] += b3 * b3;
+                    let b4 = f64::from(decode_canonical_le_f32(raw, 16, &mut invalid));
+                    let b5 = f64::from(decode_canonical_le_f32(raw, 20, &mut invalid));
+                    d2[0] += f64::from(q[4]) * b4;
+                    d2[1] += f64::from(q[5]) * b5;
+                    n2[0] += b4 * b4;
+                    n2[1] += b5 * b5;
+                    let b6 = f64::from(decode_canonical_le_f32(raw, 24, &mut invalid));
+                    let b7 = f64::from(decode_canonical_le_f32(raw, 28, &mut invalid));
+                    d3[0] += f64::from(q[6]) * b6;
+                    d3[1] += f64::from(q[7]) * b7;
+                    n3[0] += b6 * b6;
+                    n3[1] += b7 * b7;
+                }
+                let mut dot_sums = [d0[0], d0[1], d1[0], d1[1], d2[0], d2[1], d3[0], d3[1]];
+                let mut norm_sums = [n0[0], n0[1], n1[0], n1[1], n2[0], n2[1], n3[0], n3[1]];
+                for (offset, (&q, bytes)) in q_tail.iter().zip(r_tail).enumerate() {
+                    let b = f64::from(decode_canonical_le_f32_bytes(*bytes, &mut invalid));
+                    dot_sums[offset] += f64::from(q) * b;
+                    norm_sums[offset] += b * b;
+                }
+                if invalid {
+                    return Err(Error::new(ErrorKind::Corruption));
+                }
+                finish_cosine_exact(reduce_f64_8(dot_sums), self.norm, reduce_f64_8(norm_sums))
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn decode_canonical_le_f32(block: &[u8; 32], offset: usize, invalid: &mut bool) -> f32 {
+    decode_canonical_le_f32_bytes(
+        [
+            block[offset],
+            block[offset + 1],
+            block[offset + 2],
+            block[offset + 3],
+        ],
+        invalid,
+    )
+}
+
+#[inline(always)]
+fn decode_canonical_le_f32_bytes(bytes: [u8; 4], invalid: &mut bool) -> f32 {
+    let bits = u32::from_le_bytes(bytes);
+    let value = f32::from_bits(bits);
+    *invalid |= !value.is_finite() | (bits == 0x8000_0000);
+    value
+}
+
+#[inline]
+fn finish_cosine_exact(dot: f64, query_norm: f64, record_norm_sq: f64) -> Result<f64> {
+    let record_norm = record_norm_sq.sqrt();
+    if !record_norm.is_finite() || record_norm == 0.0 {
+        return Err(vector_error(VectorSource::Persistent));
+    }
+    let distance = 1.0 - dot / (query_norm * record_norm);
+    if !distance.is_finite() {
+        return Err(Error::invalid_argument());
+    }
+    Ok(distance)
+}
+
+#[cfg(test)]
+fn cosine_dot_and_norm_sq_8(left: &[f32], right: &[f32]) -> (f64, f64) {
+    let mut d0 = [0.0_f64; 2];
+    let mut d1 = [0.0_f64; 2];
+    let mut d2 = [0.0_f64; 2];
+    let mut d3 = [0.0_f64; 2];
+    let mut n0 = [0.0_f64; 2];
+    let mut n1 = [0.0_f64; 2];
+    let mut n2 = [0.0_f64; 2];
+    let mut n3 = [0.0_f64; 2];
+    let (lc, lt) = left.as_chunks::<8>();
+    let (rc, rt) = right.as_chunks::<8>();
+    for (a, b) in lc.iter().zip(rc) {
+        let b0 = f64::from(b[0]);
+        let b1 = f64::from(b[1]);
+        d0[0] += f64::from(a[0]) * b0;
+        d0[1] += f64::from(a[1]) * b1;
+        n0[0] += b0 * b0;
+        n0[1] += b1 * b1;
+        let b2 = f64::from(b[2]);
+        let b3 = f64::from(b[3]);
+        d1[0] += f64::from(a[2]) * b2;
+        d1[1] += f64::from(a[3]) * b3;
+        n1[0] += b2 * b2;
+        n1[1] += b3 * b3;
+        let b4 = f64::from(b[4]);
+        let b5 = f64::from(b[5]);
+        d2[0] += f64::from(a[4]) * b4;
+        d2[1] += f64::from(a[5]) * b5;
+        n2[0] += b4 * b4;
+        n2[1] += b5 * b5;
+        let b6 = f64::from(b[6]);
+        let b7 = f64::from(b[7]);
+        d3[0] += f64::from(a[6]) * b6;
+        d3[1] += f64::from(a[7]) * b7;
+        n3[0] += b6 * b6;
+        n3[1] += b7 * b7;
+    }
+    let mut dot_sums = [d0[0], d0[1], d1[0], d1[1], d2[0], d2[1], d3[0], d3[1]];
+    let mut norm_sums = [n0[0], n0[1], n1[0], n1[1], n2[0], n2[1], n3[0], n3[1]];
+    for (offset, (&a, &b)) in lt.iter().zip(rt).enumerate() {
+        let bv = f64::from(b);
+        dot_sums[offset] += f64::from(a) * bv;
+        norm_sums[offset] += bv * bv;
+    }
+    (reduce_f64_8(dot_sums), reduce_f64_8(norm_sums))
 }
 
 /// Identifies which contract owns a vector so failures are classified safely.
@@ -623,14 +793,6 @@ fn validate_dimension(dimension: usize) -> Result<()> {
     if !(1..=MAX_DIMENSION).contains(&dimension) {
         return Err(Error::invalid_argument());
     }
-
-    // Prove the simultaneous preprocessing vector and Fisher-Yates workspace
-    // fit usize before any allocation. The format cap keeps the real bound
-    // small, while checked arithmetic preserves the invariant on all targets.
-    dimension
-        .checked_mul(size_of::<f32>())
-        .and_then(|bytes| bytes.checked_add(dimension.checked_mul(size_of::<u16>())?))
-        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
     Ok(())
 }
 
@@ -654,125 +816,17 @@ fn vector_error(source: VectorSource) -> Error {
     }
 }
 
-/// Allocates exact capacity for one bounded workspace, classifying allocation
-/// failure as LimitExceeded.
-fn allocate_vec<T>(capacity: usize) -> Result<Vec<T>> {
-    let mut vector = Vec::new();
-    vector
-        .try_reserve_exact(capacity)
-        .map_err(|error| Error::with_source(ErrorKind::LimitExceeded, error))?;
-    Ok(vector)
-}
-
-/// Pushes each component divided by `norm`, converting back to f32 per
-/// component. The scalar f64 division order is persistent format; a
-/// non-finite result fails closed by `source`.
-fn push_normalized(
-    output: &mut Vec<f32>,
-    vector: &[f32],
-    norm: f64,
-    source: VectorSource,
-) -> Result<()> {
-    for &component in vector {
+/// Writes each component divided by `norm` into `out`, converting back to `f32`
+/// per component and failing closed by `source` if any output is non-finite.
+fn normalize_into(vector: &[f32], norm: f64, out: &mut [f32], source: VectorSource) -> Result<()> {
+    for (dst, &component) in out.iter_mut().zip(vector) {
         let normalized = (f64::from(component) / norm) as f32;
         if !normalized.is_finite() {
             return Err(vector_error(source));
         }
-        output.push(normalized);
+        *dst = normalized;
     }
     Ok(())
-}
-
-fn dot_product_8(left: &[f32], right: &[f32]) -> f64 {
-    let mut sums = [0.0_f64; 8];
-    let (lc, lt) = left.as_chunks::<8>();
-    let (rc, rt) = right.as_chunks::<8>();
-    let blocks = lc.len().min(rc.len());
-    let tail = lt.len().min(rt.len());
-    let (lc, rc) = (&lc[..blocks], &rc[..blocks]);
-    let (lt, rt) = (&lt[..tail], &rt[..tail]);
-    for blk in 0..blocks {
-        let a = &lc[blk];
-        let b = &rc[blk];
-        for offset in 0..8 {
-            sums[offset] += f64::from(a[offset]) * f64::from(b[offset]);
-        }
-    }
-    for offset in 0..tail {
-        sums[offset] += f64::from(lt[offset]) * f64::from(rt[offset]);
-    }
-    reduce_f64_8(sums)
-}
-
-fn squared_l2_8(left: &[f32], right: &[f32]) -> f64 {
-    let mut sums = [0.0_f64; 8];
-    let (lc, lt) = left.as_chunks::<8>();
-    let (rc, rt) = right.as_chunks::<8>();
-    let blocks = lc.len().min(rc.len());
-    let tail = lt.len().min(rt.len());
-    let (lc, rc) = (&lc[..blocks], &rc[..blocks]);
-    let (lt, rt) = (&lt[..tail], &rt[..tail]);
-    for blk in 0..blocks {
-        let a = &lc[blk];
-        let b = &rc[blk];
-        for offset in 0..8 {
-            let difference = f64::from(a[offset]) - f64::from(b[offset]);
-            sums[offset] += difference * difference;
-        }
-    }
-    for offset in 0..tail {
-        let difference = f64::from(lt[offset]) - f64::from(rt[offset]);
-        sums[offset] += difference * difference;
-    }
-    reduce_f64_8(sums)
-}
-
-fn cosine_dot_and_norm_sq_8(left: &[f32], right: &[f32]) -> (f64, f64) {
-    let mut dot_sums = [0.0_f64; 8];
-    let mut norm_sums = [0.0_f64; 8];
-    let (lc, lt) = left.as_chunks::<8>();
-    let (rc, rt) = right.as_chunks::<8>();
-    let blocks = lc.len().min(rc.len());
-    let tail = lt.len().min(rt.len());
-    let (lc, rc) = (&lc[..blocks], &rc[..blocks]);
-    let (lt, rt) = (&lt[..tail], &rt[..tail]);
-    for blk in 0..blocks {
-        let a = &lc[blk];
-        let b = &rc[blk];
-        for offset in 0..8 {
-            let bv = f64::from(b[offset]);
-            dot_sums[offset] += f64::from(a[offset]) * bv;
-            norm_sums[offset] += bv * bv;
-        }
-    }
-    for offset in 0..tail {
-        let bv = f64::from(rt[offset]);
-        dot_sums[offset] += f64::from(lt[offset]) * bv;
-        norm_sums[offset] += bv * bv;
-    }
-    (reduce_f64_8(dot_sums), reduce_f64_8(norm_sums))
-}
-
-fn vector_norm(vector: &[f32], source: VectorSource) -> Result<f64> {
-    // The order is part of the scalar-f64 protocol. Do not replace this with a
-    // parallel reduction or f32/SIMD kernel without accounting for rounding.
-    let mut squared = 0.0;
-    for &component in vector {
-        let component = f64::from(component);
-        squared += component * component;
-    }
-    let norm = squared.sqrt();
-    if !norm.is_finite() {
-        return Err(vector_error(source));
-    }
-    Ok(norm)
-}
-
-fn finite_exact_distance(ranking: f64, distance: f64) -> Result<ExactDistance> {
-    if !ranking.is_finite() || !distance.is_finite() {
-        return Err(Error::invalid_argument());
-    }
-    Ok(ExactDistance { ranking, distance })
 }
 
 /// Accumulates one finite vector into an `f64` centroid sum buffer in fixed
@@ -828,196 +882,9 @@ pub(crate) fn compare_finite(left: f64, right: f64) -> Ordering {
     }
 }
 
-/// A reusable schedule for the seeded orthogonal transformation.
-///
-/// Each round stores disjoint pairs from one Fisher-Yates permutation using
-/// compact `u16` indices (`MAX_DIMENSION <= u16::MAX`). An odd final index is
-/// absent from the pair list and therefore unchanged in that round. Keeping the
-/// schedule avoids regenerating it per vector.
-#[derive(Clone, Debug)]
-struct Rotation {
-    dimension: usize,
-    rounds: [Box<[[u16; 2]]>; ROTATION_ROUNDS],
-}
-
-impl Rotation {
-    fn new(dimension: usize, seed: [u8; 32]) -> Result<Self> {
-        let pairs_per_round = dimension / 2;
-        pairs_per_round
-            .checked_mul(ROTATION_ROUNDS)
-            .and_then(|pairs| pairs.checked_mul(size_of::<[u16; 2]>()))
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-
-        let mut random = ChaCha8::new(seed);
-        let first = generate_pairs(dimension, &mut random)?;
-        let second = generate_pairs(dimension, &mut random)?;
-        let third = generate_pairs(dimension, &mut random)?;
-        Ok(Self {
-            dimension,
-            rounds: [first, second, third],
-        })
-    }
-
-    fn apply_in_place(&self, vector: &mut [f32], source: VectorSource) -> Result<()> {
-        if vector.len() != self.dimension {
-            return Err(vector_error(source));
-        }
-
-        for round in &self.rounds {
-            for &[left, right] in round.iter() {
-                let left = usize::from(left);
-                let right = usize::from(right);
-                let x = vector[left];
-                let y = vector[right];
-                // Keep addition/subtraction and multiplication as distinct f32
-                // steps. Their IEEE-754 rounding order is persistent format.
-                let sum = x + y;
-                let difference = x - y;
-                let rotated_left = sum * ROTATION_COEFFICIENT;
-                let rotated_right = difference * ROTATION_COEFFICIENT;
-                if !rotated_left.is_finite() || !rotated_right.is_finite() {
-                    return Err(vector_error(source));
-                }
-                vector[left] = rotated_left;
-                vector[right] = rotated_right;
-            }
-        }
-        Ok(())
-    }
-}
-
-fn generate_pairs(dimension: usize, random: &mut ChaCha8) -> Result<Box<[[u16; 2]]>> {
-    let limit = u16::try_from(dimension).map_err(|_| Error::invalid_argument())?;
-    let mut permutation: Vec<u16> = allocate_vec(dimension)?;
-    permutation.extend(0..limit);
-
-    // Descending Fisher-Yates consumes one unbiased bounded draw per suffix.
-    // A fresh identity permutation is generated for every rotation round,
-    // while the ChaCha stream itself continues across rounds.
-    for bound in (2..=dimension).rev() {
-        let selected = random.bounded(bound)?;
-        permutation.swap(bound - 1, selected);
-    }
-
-    let pair_count = dimension / 2;
-    let mut pairs = allocate_vec(pair_count)?;
-    for pair in permutation.as_chunks::<2>().0 {
-        pairs.push([pair[0], pair[1]]);
-    }
-    Ok(pairs.into_boxed_slice())
-}
-
-/// Minimal ChaCha8 word stream.
-///
-/// ChaCha8 is the eight-round variant of the ChaCha stream cipher. KTANN uses
-/// it only as a deterministic pseudorandom generator: the persisted 32-byte
-/// seed is the key, the 64-bit block counter starts at zero, and the 64-bit
-/// stream identifier is zero. Implementing the small word stream here makes
-/// persistent output independent of an external RNG crate's API or defaults.
-#[derive(Clone)]
-struct ChaCha8 {
-    key: [u32; 8],
-    block_counter: u64,
-    words: [u32; CHACHA_WORDS_PER_BLOCK],
-    next_word: usize,
-}
-
-impl ChaCha8 {
-    fn new(seed: [u8; 32]) -> Self {
-        // The format interprets each consecutive key word as little-endian.
-        let mut key = [0; 8];
-        for (word, bytes) in key.iter_mut().zip(seed.as_chunks::<4>().0.iter()) {
-            *word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        }
-        Self {
-            key,
-            block_counter: 0,
-            words: [0; CHACHA_WORDS_PER_BLOCK],
-            next_word: CHACHA_WORDS_PER_BLOCK,
-        }
-    }
-
-    fn bounded(&mut self, bound: usize) -> Result<usize> {
-        let bound = u32::try_from(bound).map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-        // Rejection sampling avoids the modulo bias from 2^32 not being evenly
-        // divisible by every Fisher-Yates bound.
-        let zone = (1_u64 << u32::BITS) / u64::from(bound) * u64::from(bound);
-        loop {
-            let value = u64::from(self.next_u32()?);
-            if value < zone {
-                return usize::try_from(value % u64::from(bound))
-                    .map_err(|_| Error::new(ErrorKind::LimitExceeded));
-            }
-        }
-    }
-
-    fn next_u32(&mut self) -> Result<u32> {
-        if self.next_word == CHACHA_WORDS_PER_BLOCK {
-            self.refill()?;
-        }
-        let word = self.words[self.next_word];
-        self.next_word += 1;
-        Ok(word)
-    }
-
-    fn refill(&mut self) -> Result<()> {
-        // State words 12..=13 are the little-endian 64-bit block counter;
-        // 14..=15 are the fixed-zero 64-bit stream identifier.
-        let mut state = [0; CHACHA_WORDS_PER_BLOCK];
-        state[..4].copy_from_slice(&CHACHA_CONSTANTS);
-        state[4..12].copy_from_slice(&self.key);
-        state[12] = self.block_counter as u32;
-        state[13] = (self.block_counter >> u32::BITS) as u32;
-
-        let mut working = state;
-        // Four double rounds are eight ChaCha rounds. Each double round applies
-        // the four column quarter-rounds followed by four diagonal ones.
-        for _ in 0..4 {
-            quarter_round(&mut working, 0, 4, 8, 12);
-            quarter_round(&mut working, 1, 5, 9, 13);
-            quarter_round(&mut working, 2, 6, 10, 14);
-            quarter_round(&mut working, 3, 7, 11, 15);
-            quarter_round(&mut working, 0, 5, 10, 15);
-            quarter_round(&mut working, 1, 6, 11, 12);
-            quarter_round(&mut working, 2, 7, 8, 13);
-            quarter_round(&mut working, 3, 4, 9, 14);
-        }
-        for index in 0..CHACHA_WORDS_PER_BLOCK {
-            self.words[index] = working[index].wrapping_add(state[index]);
-        }
-        self.next_word = 0;
-        self.block_counter = self
-            .block_counter
-            .checked_add(1)
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-        Ok(())
-    }
-}
-
-fn quarter_round(
-    state: &mut [u32; CHACHA_WORDS_PER_BLOCK],
-    a: usize,
-    b: usize,
-    c: usize,
-    d: usize,
-) {
-    // ChaCha's ARX primitive: wrapping addition, XOR, then fixed rotation.
-    state[a] = state[a].wrapping_add(state[b]);
-    state[d] ^= state[a];
-    state[d] = state[d].rotate_left(16);
-    state[c] = state[c].wrapping_add(state[d]);
-    state[b] ^= state[c];
-    state[b] = state[b].rotate_left(12);
-    state[a] = state[a].wrapping_add(state[b]);
-    state[d] ^= state[a];
-    state[d] = state[d].rotate_left(8);
-    state[c] = state[c].wrapping_add(state[d]);
-    state[b] ^= state[c];
-    state[b] = state[b].rotate_left(7);
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::rotation::ChaCha8;
     use super::*;
 
     const SEED: [u8; 32] = [
@@ -1067,30 +934,30 @@ mod tests {
             .sqrt();
         assert!((norm - 1.0).abs() < 2.0e-7, "norm was {norm}");
         assert_kind(kernel.preprocess(&[0.0; 3]), ErrorKind::InvalidArgument);
+
+        // Record and query preprocessing share the exact same eight-chain norm.
+        let (query_rotated, query_norm) =
+            kernel.preprocess_validated_query(&[3.0, 4.0, 0.0]).unwrap();
+        assert_eq!(processed, query_rotated);
+        assert_eq!(query_norm, 5.0);
     }
 
     #[test]
     fn exact_l2_uses_squared_ranking_and_euclidean_output() {
         let kernel = MetricKernel::new(3, Metric::L2).unwrap();
-        let exact = kernel
-            .prepare_exact_query(&[1.0, 2.0, 3.0])
-            .unwrap()
-            .distance_validated(&[4.0, 6.0, 3.0])
-            .unwrap();
-        assert_eq!(exact.ranking(), 25.0);
-        assert_eq!(exact.distance(), 5.0);
+        let exact_query = kernel.prepare_exact_query(&[1.0, 2.0, 3.0]).unwrap();
+        let ranking = exact_query.distance_validated(&[4.0, 6.0, 3.0]).unwrap();
+        assert_eq!(ranking, 25.0);
+        assert_eq!(exact_query.public_distance(ranking), 5.0);
     }
 
     #[test]
     fn exact_inner_product_is_negated() {
         let kernel = MetricKernel::new(3, Metric::InnerProduct).unwrap();
-        let exact = kernel
-            .prepare_exact_query(&[1.0, -2.0, 3.0])
-            .unwrap()
-            .distance_validated(&[4.0, 5.0, -6.0])
-            .unwrap();
-        assert_eq!(exact.ranking(), 24.0);
-        assert_eq!(exact.distance(), 24.0);
+        let exact_query = kernel.prepare_exact_query(&[1.0, -2.0, 3.0]).unwrap();
+        let ranking = exact_query.distance_validated(&[4.0, 5.0, -6.0]).unwrap();
+        assert_eq!(ranking, 24.0);
+        assert_eq!(exact_query.public_distance(ranking), 24.0);
     }
 
     #[test]
@@ -1098,10 +965,10 @@ mod tests {
         let kernel = MetricKernel::new(2, Metric::Cosine).unwrap();
         let query = kernel.prepare_exact_query(&[3.0, 4.0]).unwrap();
         let same = query.distance_validated(&[6.0, 8.0]).unwrap();
-        assert_eq!(same.distance(), 0.0);
+        assert_eq!(query.public_distance(same), 0.0);
 
         let opposite = query.distance_validated(&[-6.0, -8.0]).unwrap();
-        assert_eq!(opposite.distance(), 2.0);
+        assert_eq!(query.public_distance(opposite), 2.0);
     }
 
     #[test]
@@ -1113,120 +980,79 @@ mod tests {
         );
         let query = kernel.prepare_exact_query(&[1.0, 0.0]).unwrap();
         assert_kind(query.distance_validated(&[0.0, 0.0]), ErrorKind::Corruption);
+        let zero_le: Vec<u8> = [0.0_f32, 0.0_f32]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        assert_kind(query.distance_le_bytes(&zero_le), ErrorKind::Corruption);
     }
 
     #[test]
-    fn exact_distances_match_independent_numeric_oracles() {
+    fn exact_distances_match_independent_numeric_oracles_and_fused_le_bytes() {
         let mut state = 0x8f3a_2b19_u32;
         for dimension in (1..=32).chain([128, 768]) {
             let mut query = Vec::with_capacity(dimension);
             let mut record = Vec::with_capacity(dimension);
+            let mut record_le = Vec::with_capacity(dimension * 4);
             for _ in 0..dimension {
                 state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 query.push((state as i32 % 20_001) as f32 / 100.0);
                 state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                record.push((state as i32 % 20_001) as f32 / 100.0);
+                let val = (state as i32 % 20_001) as f32 / 100.0;
+                let canonical = if val == 0.0 { 0.0 } else { val };
+                record.push(canonical);
+                record_le.extend_from_slice(&canonical.to_le_bytes());
             }
 
             for metric in [Metric::L2, Metric::InnerProduct, Metric::Cosine] {
                 let kernel = MetricKernel::new(dimension, metric).unwrap();
                 let prepared = kernel.prepare_exact_query(&query).unwrap();
-                let exact = prepared.distance_validated(&record).unwrap();
-                let repeat = prepared.distance_validated(&record).unwrap();
-                assert_eq!(exact.distance().to_bits(), repeat.distance().to_bits());
-                assert_eq!(exact.ranking().to_bits(), repeat.ranking().to_bits());
+                let ranking = prepared.distance_validated(&record).unwrap();
+                let fused = prepared.distance_le_bytes(&record_le).unwrap();
+                assert_eq!(ranking.to_bits(), fused.to_bits());
+                let distance = prepared.public_distance(ranking);
                 let oracle = crate::search::test_support::exact_distance(metric, &query, &record);
                 let scale = oracle.abs().max(1.0);
                 let tolerance = (dimension + 4) as f64 * f64::EPSILON * scale;
                 assert!(
-                    (exact.distance() - oracle).abs() <= tolerance,
-                    "metric={metric:?} dim={dimension} exact={} oracle={} diff={}",
-                    exact.distance(),
-                    oracle,
-                    (exact.distance() - oracle).abs()
+                    (distance - oracle).abs() <= tolerance,
+                    "metric={metric:?} dim={dimension} exact={distance} oracle={oracle} diff={}",
+                    (distance - oracle).abs()
                 );
             }
             let cosine = MetricKernel::new(dimension, Metric::Cosine).unwrap();
-            let self_dist = cosine
-                .prepare_exact_query(&query)
-                .unwrap()
-                .distance_validated(&query)
-                .unwrap();
-            assert!(self_dist.distance().abs() <= 4.0 * f64::EPSILON);
+            let prepared = cosine.prepare_exact_query(&query).unwrap();
+            let self_dist = prepared.distance_validated(&query).unwrap();
+            assert!(prepared.public_distance(self_dist).abs() <= 4.0 * f64::EPSILON);
         }
     }
 
     #[test]
-    fn rotation_has_a_cross_process_golden_vector() {
-        let kernel = VectorKernel::new(7, Metric::L2, SEED).unwrap();
-        let rotated = kernel
-            .preprocess(&[1.0, -2.0, 3.5, 0.25, -4.0, 8.0, -0.5])
-            .unwrap();
-        let expected = [
-            f32::from_bits(0x404b_a591),
-            f32::from_bits(0x4078_e6ce),
-            f32::from_bits(0xc0cb_a590),
-            f32::from_bits(0xc043_a591),
-            f32::from_bits(0x3fff_876d),
-            f32::from_bits(0x4080_7367),
-            f32::from_bits(0xbfc5_04f4),
-        ];
-        assert_eq!(&*rotated, &expected);
-    }
-
-    #[test]
-    fn rotation_approximately_preserves_norm_for_bounded_vectors() {
-        let kernel = VectorKernel::new(64, Metric::L2, SEED).unwrap();
-        let vector: Vec<f32> = (0..64).map(|index| index as f32 - 31.5).collect();
-        let rotated = kernel.preprocess(&vector).unwrap();
-        let original_norm = vector
-            .iter()
-            .map(|&value| f64::from(value).powi(2))
-            .sum::<f64>();
-        let rotated_norm = rotated
-            .iter()
-            .map(|&value| f64::from(value).powi(2))
-            .sum::<f64>();
-        let relative_error = (original_norm - rotated_norm).abs() / original_norm;
-        assert!(
-            relative_error < 5.0e-7,
-            "relative error was {relative_error}"
-        );
-    }
-
-    #[test]
-    fn odd_dimensions_leave_one_component_unpaired_each_round() {
-        let rotation = Rotation::new(5, SEED).unwrap();
-        assert!(rotation.rounds.iter().all(|round| round.len() == 2));
-        for round in &rotation.rounds {
-            let mut indexes: Vec<u16> = round.iter().flatten().copied().collect();
-            indexes.sort_unstable();
-            indexes.dedup();
-            assert_eq!(indexes.len(), 4);
-        }
-    }
-
-    #[test]
-    fn rejection_sampling_has_a_rotation_golden() {
-        // This seed makes round 3 reject word 4_294_961_629 at bound 13_451.
-        // Hashing the full maximum-dimension result keeps the golden compact
-        // while detecting a failure to discard that out-of-zone word.
-        let mut seed = [0; 32];
-        seed[..8].copy_from_slice(&6_u64.to_le_bytes());
-        let kernel = VectorKernel::new(MAX_DIMENSION, Metric::L2, seed).unwrap();
-        let vector: Vec<f32> = (0..MAX_DIMENSION)
-            .map(|index| (index % 257) as f32 - 128.0)
-            .collect();
-        let rotated = kernel.preprocess(&vector).unwrap();
-
-        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-        for component in rotated {
-            for byte in component.to_bits().to_le_bytes() {
-                hash ^= u64::from(byte);
-                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    fn fused_le_bytes_rejects_noncanonical_bits_and_wrong_length() {
+        for metric in [Metric::L2, Metric::InnerProduct, Metric::Cosine] {
+            for dim in [1, 7, 8, 9, 17] {
+                let query_vec = vec![1.0_f32; dim];
+                let kernel = MetricKernel::new(dim, metric).unwrap();
+                let query = kernel.prepare_exact_query(&query_vec).unwrap();
+                let valid: Vec<u8> = vec![1.0_f32; dim]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect();
+                assert!(query.distance_le_bytes(&valid).is_ok());
+                assert_kind(
+                    query.distance_le_bytes(&valid[..valid.len() - 1]),
+                    ErrorKind::Corruption,
+                );
+                for pos in [0, dim / 2, dim - 1] {
+                    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0_f32] {
+                        let mut mutated = valid.clone();
+                        mutated[pos * 4..(pos + 1) * 4]
+                            .copy_from_slice(&bad.to_bits().to_le_bytes());
+                        assert_kind(query.distance_le_bytes(&mutated), ErrorKind::Corruption);
+                    }
+                }
             }
         }
-        assert_eq!(hash, 0x2398_08d9_e8ca_5477);
     }
 
     #[test]
@@ -1265,32 +1091,14 @@ mod tests {
                         vectors.each_ref().map(Vec::as_slice),
                         &centroid,
                     );
-                    let centroid_distances = kernel
-                        .metric_kernel()
-                        .routing_centroid_distances(
-                            &centroid,
-                            vectors.each_ref().map(Vec::as_slice),
-                        )
-                        .unwrap();
-                    let placement = kernel
-                        .placement_distances(vectors.each_ref().map(Vec::as_slice), &centroid)
-                        .unwrap();
-                    let placement_centroids = kernel
-                        .placement_centroid_distances(
-                            &centroid,
-                            vectors.each_ref().map(Vec::as_slice),
-                        )
-                        .unwrap();
-                    assert_eq!(
-                        placement.map(f64::to_bits),
-                        placement_centroids.map(f64::to_bits),
+                    let placement = kernel.placement_distances_validated(
+                        vectors.each_ref().map(Vec::as_slice),
+                        &centroid,
                     );
                     if metric != Metric::InnerProduct {
                         assert_eq!(placement.map(f64::to_bits), distances.map(f64::to_bits));
                     }
-                    for ((vector, distance), centroid_distance) in
-                        vectors.iter().zip(distances).zip(centroid_distances)
-                    {
+                    for (vector, distance) in vectors.iter().zip(distances) {
                         // An independent compensated sum checks numerical accuracy;
                         // scalar/batch parity alone would share the same mistakes.
                         let mut sum = 0.0_f64;
@@ -1325,20 +1133,12 @@ mod tests {
                             "single lane metric={metric:?} dimension={dimension} trial={trial}"
                         );
                         assert_eq!(
-                            centroid_distance.to_bits(),
                             kernel
-                                .routing_distance(&centroid, vector)
-                                .unwrap()
+                                .metric_kernel()
+                                .routing_distances_validated([centroid.as_slice()], vector)[0]
                                 .to_bits(),
-                            "centroid metric={metric:?} dimension={dimension} trial={trial}"
-                        );
-                        assert_eq!(
                             distance.to_bits(),
-                            kernel
-                                .routing_distance(vector, &centroid)
-                                .unwrap()
-                                .to_bits(),
-                            "metric={metric:?} dimension={dimension} trial={trial}"
+                            "symmetric metric={metric:?} dimension={dimension} trial={trial}"
                         );
                     }
                 }
@@ -1347,65 +1147,24 @@ mod tests {
     }
 
     #[test]
-    fn interleaved_routing_validates_every_lane_and_centroid() {
-        let kernel = VectorKernel::new(2, Metric::L2, SEED).unwrap();
-        let metric = kernel.metric_kernel();
-        let valid = [1.0, 2.0];
-        for invalid in [&[1.0][..], &[1.0, f32::NAN], &[f32::INFINITY, 1.0]] {
-            for lane in 0..4 {
-                let mut vectors = [&valid[..]; 4];
-                vectors[lane] = invalid;
-                assert_kind(
-                    kernel.placement_distances(vectors, &valid),
-                    ErrorKind::InvalidArgument,
-                );
-                assert_kind(
-                    metric.routing_centroid_distances(&valid, vectors),
-                    ErrorKind::Corruption,
-                );
-                assert_kind(
-                    kernel.placement_centroid_distances(&valid, vectors),
-                    ErrorKind::Corruption,
-                );
-            }
-            assert_kind(
-                kernel.placement_distances([&valid; 4], invalid),
-                ErrorKind::Corruption,
-            );
-            assert_kind(
-                metric.routing_centroid_distances(invalid, [&valid; 4]),
-                ErrorKind::InvalidArgument,
-            );
-            assert_kind(
-                kernel.placement_centroid_distances(invalid, [&valid; 4]),
-                ErrorKind::InvalidArgument,
-            );
-        }
-    }
-
-    #[test]
     fn routing_distance_uses_squared_l2_ranking() {
-        let kernel = VectorKernel::new(3, Metric::L2, SEED).unwrap();
-        let distance = kernel
-            .routing_distance(&[1.0, 2.0, 3.0], &[4.0, 6.0, 3.0])
-            .unwrap();
+        let kernel = MetricKernel::new(3, Metric::L2).unwrap();
+        let distance = kernel.routing_distances_validated([&[1.0, 2.0, 3.0]], &[4.0, 6.0, 3.0])[0];
         assert_eq!(distance, 25.0);
     }
 
     #[test]
     fn routing_distance_negates_dot_product_for_inner_product() {
-        let kernel = VectorKernel::new(3, Metric::InnerProduct, SEED).unwrap();
-        let distance = kernel
-            .routing_distance(&[1.0, -2.0, 3.0], &[4.0, 5.0, -6.0])
-            .unwrap();
+        let kernel = MetricKernel::new(3, Metric::InnerProduct).unwrap();
+        let distance =
+            kernel.routing_distances_validated([&[1.0, -2.0, 3.0]], &[4.0, 5.0, -6.0])[0];
         assert_eq!(distance, 24.0);
         // Clustering/placement separates geometry from query routing: IP uses L2.
         assert_eq!(kernel.clustering_metric(), Metric::L2);
-        let placement = kernel
-            .placement_distance(&[1.0, -2.0, 3.0], &[4.0, 5.0, -6.0])
-            .unwrap();
+        let placement =
+            kernel.placement_distances_validated([&[1.0, -2.0, 3.0]], &[4.0, 5.0, -6.0])[0];
         assert_eq!(placement, 9.0 + 49.0 + 81.0);
-        assert_eq!(kernel.metric_kernel().norm_validated(&[3.0, 4.0, 0.0]), 5.0);
+        assert_eq!(kernel.norm_validated(&[3.0, 4.0, 0.0]), 5.0);
     }
 
     #[test]
@@ -1420,8 +1179,8 @@ mod tests {
 
     #[test]
     fn cosine_routing_accepts_a_zero_centroid() {
-        let kernel = VectorKernel::new(2, Metric::Cosine, SEED).unwrap();
-        let distance = kernel.routing_distance(&[0.6, 0.8], &[0.0, 0.0]).unwrap();
+        let kernel = MetricKernel::new(2, Metric::Cosine).unwrap();
+        let distance = kernel.routing_distances_validated([&[0.6, 0.8]], &[0.0, 0.0])[0];
         assert_eq!(distance, 0.0);
     }
 
@@ -1453,31 +1212,6 @@ mod tests {
     }
 
     #[test]
-    fn routing_distance_distinguishes_caller_errors_from_corruption() {
-        let kernel = VectorKernel::new(2, Metric::L2, SEED).unwrap();
-        assert_kind(
-            kernel.routing_distance(&[f32::NAN, 0.0], &[f32::INFINITY, 0.0]),
-            ErrorKind::InvalidArgument,
-        );
-        assert_kind(
-            kernel.routing_distance(&[1.0], &[1.0, 0.0]),
-            ErrorKind::InvalidArgument,
-        );
-        assert_kind(
-            kernel.routing_distance(&[1.0, f32::NAN], &[1.0, 0.0]),
-            ErrorKind::InvalidArgument,
-        );
-        assert_kind(
-            kernel.routing_distance(&[1.0, 0.0], &[1.0]),
-            ErrorKind::Corruption,
-        );
-        assert_kind(
-            kernel.routing_distance(&[1.0, 0.0], &[f32::INFINITY, 0.0]),
-            ErrorKind::Corruption,
-        );
-    }
-
-    #[test]
     fn metric_kernel_and_batched_f64_match_single_lane_bits() {
         let mut state = 0x71ab_45cd_u32;
         let mut next = || {
@@ -1503,10 +1237,8 @@ mod tests {
                     if lane < 2 {
                         assert_eq!(d2[lane].to_bits(), d1.to_bits());
                     }
-                    if dim >= 8 {
-                        let single = distance_validated(metric, refs[lane], &shared);
-                        assert_eq!(d4[lane].to_bits(), single.to_bits());
-                    }
+                    let single = distance_validated(metric, refs[lane], &shared);
+                    assert_eq!(d4[lane].to_bits(), single.to_bits());
                 }
                 if dim == 0 {
                     continue;
@@ -1521,9 +1253,7 @@ mod tests {
                 let md4 = mk.routing_distances_validated(refs, &shared);
                 let p4 = mk.placement_distances_validated(refs, &shared);
                 for lane in 0..4 {
-                    let scalar = mk.routing_distance(refs[lane], &shared).unwrap();
                     assert_eq!(md4[lane].to_bits(), d4[lane].to_bits());
-                    assert_eq!(md4[lane].to_bits(), scalar.to_bits());
                     let p1 = mk.placement_distances_validated([refs[lane]], &shared)[0];
                     assert_eq!(p4[lane].to_bits(), p1.to_bits());
                 }

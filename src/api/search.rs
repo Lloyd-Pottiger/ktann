@@ -10,7 +10,6 @@ use super::{Error, IndexConfig, Predicate, Result, validate_id};
 const MAX_K: usize = 65_536;
 const MAX_SCANNED_TREE_KEYS: u32 = 65_536;
 const MAX_VISITED_PARTITIONS: u32 = 16_384;
-const MAX_EXACT_RERANK_CANDIDATES: u32 = 65_536;
 /// Beam width is counted in partitions, so anything wider than the visited
 /// partition hard cap is guaranteed to exhaust that budget instead.
 const MAX_LEAF_BEAM_SIZE: u32 = MAX_VISITED_PARTITIONS;
@@ -21,7 +20,6 @@ const MAX_LEAF_BEAM_SIZE: u32 = MAX_VISITED_PARTITIONS;
 pub struct SearchBudgets {
     scanned_tree_keys: u32,
     visited_partitions: u32,
-    exact_rerank_candidates: u32,
 }
 
 impl Default for SearchBudgets {
@@ -29,25 +27,18 @@ impl Default for SearchBudgets {
         Self {
             scanned_tree_keys: 4_096,
             visited_partitions: 1_024,
-            exact_rerank_candidates: 65_536,
         }
     }
 }
 
 impl SearchBudgets {
     /// Constructs positive Search Budgets.
-    pub fn new(
-        scanned_tree_keys: u32,
-        visited_partitions: u32,
-        exact_rerank_candidates: u32,
-    ) -> Result<Self> {
+    pub fn new(scanned_tree_keys: u32, visited_partitions: u32) -> Result<Self> {
         validate_override(scanned_tree_keys, MAX_SCANNED_TREE_KEYS)?;
         validate_override(visited_partitions, MAX_VISITED_PARTITIONS)?;
-        validate_override(exact_rerank_candidates, MAX_EXACT_RERANK_CANDIDATES)?;
         Ok(Self {
             scanned_tree_keys,
             visited_partitions,
-            exact_rerank_candidates,
         })
     }
 
@@ -63,10 +54,16 @@ impl SearchBudgets {
         self.visited_partitions
     }
 
-    /// Returns the exact-rerank candidate limit.
-    #[must_use]
-    pub const fn exact_rerank_candidates(self) -> u32 {
-        self.exact_rerank_candidates
+    /// Returns the engine-sized exact-rerank candidate pool capacity for `k`.
+    ///
+    /// Keeps 25% candidate headroom while retaining the small-query floor.
+    pub(crate) fn exact_rerank_capacity(k: usize) -> Result<usize> {
+        if !(1..=MAX_K).contains(&k) {
+            return Err(Error::invalid_argument());
+        }
+        Ok(k.checked_add(k.div_ceil(4))
+            .ok_or_else(Error::invalid_argument)?
+            .clamp(64, MAX_K))
     }
 }
 
@@ -79,7 +76,7 @@ impl SearchBudgets {
 /// replacement applies automatically. Explicit `PartitionLocalHnsw` requires a
 /// graph index and a positive `ef_search`. The effective exploration width is
 /// clipped to the parent size and is at least the requested local beam; it
-/// does not change the exact-rerank budget.
+/// does not change the engine-sized exact-rerank candidate pool.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum RoutingMode {
@@ -90,12 +87,6 @@ pub enum RoutingMode {
         /// Positive exploration width, raised to the local beam and clipped to parent size.
         ef_search: usize,
     },
-}
-
-impl Default for RoutingMode {
-    fn default() -> Self {
-        Self::PartitionLocalHnsw { ef_search: 64 }
-    }
 }
 
 /// Optional per-request overrides of Runtime Search Budgets, traversal width,
@@ -169,7 +160,7 @@ impl SearchOptions {
             Some(mode) => mode,
             None => {
                 if has_local_graph && !has_leaf_predicate {
-                    RoutingMode::default()
+                    RoutingMode::PartitionLocalHnsw { ef_search: 64 }
                 } else {
                     RoutingMode::Exact
                 }
@@ -240,19 +231,13 @@ impl SearchOptions {
     /// `SearchBudgets` fields are set only by validating constructors, so the
     /// defaults and the resolved budgets are always within the hard caps.
     pub fn resolve(self, defaults: SearchBudgets, k: usize) -> Result<SearchBudgets> {
-        let exact_default = default_exact_rerank(k)?;
-        let budgets = SearchBudgets {
+        let _ = SearchBudgets::exact_rerank_capacity(k)?;
+        Ok(SearchBudgets {
             scanned_tree_keys: self.scanned_tree_keys.unwrap_or(defaults.scanned_tree_keys),
             visited_partitions: self
                 .visited_partitions
                 .unwrap_or(defaults.visited_partitions),
-            exact_rerank_candidates: defaults.exact_rerank_candidates.min(exact_default),
-        };
-        let k = u32::try_from(k).map_err(|_| Error::invalid_argument())?;
-        if budgets.exact_rerank_candidates < k {
-            return Err(Error::invalid_argument());
-        }
-        Ok(budgets)
+        })
     }
 }
 
@@ -262,18 +247,6 @@ fn validate_override(value: u32, maximum: u32) -> Result<()> {
     } else {
         Ok(())
     }
-}
-
-/// Keeps 25% candidate headroom while retaining the small-query floor.
-fn default_exact_rerank(k: usize) -> Result<u32> {
-    if !(1..=MAX_K).contains(&k) {
-        return Err(Error::invalid_argument());
-    }
-    let value = k
-        .checked_add(k.div_ceil(4))
-        .ok_or_else(Error::invalid_argument)?
-        .clamp(64, MAX_K);
-    u32::try_from(value).map_err(|_| Error::invalid_argument())
 }
 
 /// One owned approximate-search request.
@@ -322,17 +295,30 @@ impl SearchRequest {
         config: &IndexConfig,
         defaults: SearchBudgets,
     ) -> Result<SearchBudgets> {
-        // Vector finiteness is guaranteed by `SearchRequest::new` and the
-        // vector is immutable, so only the index-dependent shape is checked.
-        if self.vector.len() != config.dimension() {
-            return Err(Error::invalid_argument());
-        }
-        self.options
-            .validate_routing_for_index(config.local_graph().is_some())?;
+        let budgets =
+            Self::validate_shape(self.vector.len(), self.k, self.options, config, defaults)?;
         if let Some(predicate) = &mut self.predicate {
             predicate.validate(config.fields())?;
         }
-        self.options.resolve(defaults, self.k)
+        Ok(budgets)
+    }
+
+    /// Validates index-dependent request invariants shared by [`Self::validate`]
+    /// and search preparation.
+    pub(crate) fn validate_shape(
+        vector_len: usize,
+        k: usize,
+        options: SearchOptions,
+        config: &IndexConfig,
+        defaults: SearchBudgets,
+    ) -> Result<SearchBudgets> {
+        // Vector finiteness and `1..=MAX_K` are guaranteed by
+        // `SearchRequest::new`; only index-dependent shape remains.
+        if vector_len != config.dimension() {
+            return Err(Error::invalid_argument());
+        }
+        options.validate_routing_for_index(config.local_graph().is_some())?;
+        options.resolve(defaults, k)
     }
 
     /// Consumes this request into its raw owned fields so search preparation
@@ -451,8 +437,6 @@ pub struct SearchBudgetExhaustion {
     pub scanned_tree_keys: bool,
     /// Visited partition budget prevented eligible work.
     pub visited_partitions: bool,
-    /// Exact-rerank candidate budget prevented eligible work.
-    pub exact_rerank_candidates: bool,
 }
 
 /// The bounded, deterministic result of approximate Search.

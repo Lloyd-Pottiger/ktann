@@ -524,9 +524,6 @@ impl Harness {
                 if outcome.exhausted.visited_partitions {
                     exhausted.push("visited_partitions");
                 }
-                if outcome.exhausted.exact_rerank_candidates {
-                    exhausted.push("exact_rerank_candidates");
-                }
                 if !exhausted.is_empty() {
                     out.push_str(&format!("exhausted: {}\n", exhausted.join(" ")));
                 }

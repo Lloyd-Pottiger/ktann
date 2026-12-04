@@ -956,9 +956,7 @@ impl Driver {
                 show(hit.id())
             );
         }
-        let exhausted = outcome.exhausted.scanned_tree_keys
-            || outcome.exhausted.visited_partitions
-            || outcome.exhausted.exact_rerank_candidates;
+        let exhausted = outcome.exhausted.scanned_tree_keys || outcome.exhausted.visited_partitions;
         if exhausted {
             self.trace.push(format!(
                 "step {n}: search k={k} -> {} hits (budget exhausted, membership checked)",

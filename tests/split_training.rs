@@ -85,7 +85,7 @@ fn leaf_entry(
     let value = PersistentValue::LeafEntry(LeafEntry::new(
         record_id.clone(),
         vec![Value::I64(0)],
-        Bytes::from_static(&[0; 13]),
+        Bytes::from_static(&[0; 9]),
     ));
     (key, value)
 }

@@ -39,7 +39,7 @@ search k=2 vector=[1,1]
 ----
 r1: 0.0000
 r2: 1.0000
-usage: scanned_tree_keys=1 visited_partitions=3 visited_leaf_entries=4 exact_rerank_candidates=2
+usage: scanned_tree_keys=1 visited_partitions=3 visited_leaf_entries=4 exact_rerank_candidates=4
 
 validate
 ----
@@ -62,7 +62,7 @@ search k=2 vector=[0,0]
 ----
 r1: 0.0000
 r2: 5.0000
-usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=3 exact_rerank_candidates=2
+usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=3 exact_rerank_candidates=3
 
 validate
 ----
@@ -103,7 +103,7 @@ search k=2 vector=[10,2]
 ----
 r2: 1.0000
 r3: 1.0000
-usage: scanned_tree_keys=1 visited_partitions=3 visited_leaf_entries=5 exact_rerank_candidates=2
+usage: scanned_tree_keys=1 visited_partitions=3 visited_leaf_entries=5 exact_rerank_candidates=5
 
 validate
 ----
@@ -170,7 +170,7 @@ search k=2 vector=[9,1]
 ----
 r2: 0.0000
 r1: 1.0000
-usage: scanned_tree_keys=1 visited_partitions=5 visited_leaf_entries=5 exact_rerank_candidates=2
+usage: scanned_tree_keys=1 visited_partitions=5 visited_leaf_entries=5 exact_rerank_candidates=5
 
 validate
 ----
@@ -219,7 +219,7 @@ search k=2 vector=[1,1]
 ----
 r1: 0.0000
 r2: 1.0000
-usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=5 exact_rerank_candidates=2
+usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=5 exact_rerank_candidates=5
 
 validate
 ----
@@ -310,7 +310,7 @@ search k=2 vector=[9,9]
 ----
 r2: 0.0000
 r3: 1.0000
-usage: scanned_tree_keys=1 visited_partitions=3 visited_leaf_entries=4 exact_rerank_candidates=3
+usage: scanned_tree_keys=1 visited_partitions=3 visited_leaf_entries=4 exact_rerank_candidates=4
 
 validate
 ----

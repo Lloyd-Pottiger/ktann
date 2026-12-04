@@ -12,6 +12,7 @@ pub(crate) mod plan;
 pub(crate) mod predicate;
 pub(crate) mod rabitq;
 pub(crate) mod rerank;
+pub(crate) mod rotation;
 pub(crate) mod traverse;
 
 #[cfg(test)]

@@ -43,7 +43,7 @@ search k=3 vector=[0,0]
 r000002: 1.6886
 r000003: 1.7065
 r000009: 1.7424
-usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=12 exact_rerank_candidates=3
+usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=12 exact_rerank_candidates=12
 
 split-step tree=1
 ----
@@ -77,7 +77,7 @@ search k=3 vector=[0,0]
 r000002: 1.6886
 r000003: 1.7065
 r000009: 1.7424
-usage: scanned_tree_keys=1 visited_partitions=3 visited_leaf_entries=12 exact_rerank_candidates=3
+usage: scanned_tree_keys=1 visited_partitions=3 visited_leaf_entries=12 exact_rerank_candidates=12
 
 validate
 ----

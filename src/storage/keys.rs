@@ -60,7 +60,7 @@
 use std::fmt;
 use std::ops::Bound;
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::api::{DataType, Error, ErrorKind, IndexName, LogicalIndexId, PartitionKey, Result};
 
@@ -700,6 +700,53 @@ pub(crate) fn build_metadata_range(index: LogicalIndexId) -> KeyRange {
 /// The Vector Record key for `id` in `index`.
 pub fn record_key(index: LogicalIndexId, id: &Bytes) -> Result<Vec<u8>> {
     record_group_key(index, id, RECORD_VALUE)
+}
+
+/// Encodes a batch of Vector Record keys into one contiguous `BytesMut` slab,
+/// returning one zero-copy `Bytes` slice per input ID in input order.
+pub(crate) fn encode_record_keys<'a>(
+    index: LogicalIndexId,
+    ids: impl ExactSizeIterator<Item = &'a Bytes> + Clone,
+) -> Result<Vec<Bytes>> {
+    let count = ids.len();
+    let mut encoded = Vec::new();
+    encoded
+        .try_reserve_exact(count)
+        .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
+    if count == 0 {
+        return Ok(encoded);
+    }
+    let mut slab_bytes = 0_usize;
+    for id in ids.clone() {
+        check_record_id(id)?;
+        let zeros = id.iter().filter(|&&byte| byte == 0x00).count();
+        let key_len = INDEX_PREFIX_BYTES + 1 + id.len() + zeros + 2 + 1;
+        slab_bytes = slab_bytes
+            .checked_add(key_len)
+            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+    }
+    let mut slab = BytesMut::with_capacity(slab_bytes);
+    let mut prefix = [0_u8; INDEX_PREFIX_BYTES + 1];
+    prefix[0] = SCOPE_INDEX;
+    prefix[1..1 + LOGICAL_INDEX_ID_BYTES].copy_from_slice(&index.get().to_be_bytes());
+    prefix[INDEX_PREFIX_BYTES] = KIND_RECORD_GROUP;
+    for id in ids {
+        slab.extend_from_slice(&prefix);
+        if !id.contains(&0x00) {
+            slab.extend_from_slice(id);
+        } else {
+            for &byte in id.iter() {
+                if byte == 0x00 {
+                    slab.extend_from_slice(&[0x00, 0xFF]);
+                } else {
+                    slab.put_u8(byte);
+                }
+            }
+        }
+        slab.extend_from_slice(&[0x00, 0x00, RECORD_VALUE]);
+        encoded.push(slab.split().freeze());
+    }
+    Ok(encoded)
 }
 
 /// The Record Location key for `id` in `index`.

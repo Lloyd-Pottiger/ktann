@@ -280,7 +280,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (raw, counters) = MeasuredBackend::new(raw);
     let runtime_config = RuntimeConfig::default()
         .with_maintenance(2, 1024)?
-        .with_default_search_budgets(SearchBudgets::new(65536, 16384, 125)?)?;
+        .with_default_search_budgets(SearchBudgets::new(65536, 16384)?)?;
     let runtime = Runtime::new(raw.clone(), runtime_config)?;
     let metric = if args[0] == "cohere-1m" {
         Metric::Cosine

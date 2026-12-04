@@ -42,7 +42,7 @@
 //! 08 PartitionCentroid  [f32 LE; dim], f64 dispersion
 //! 09 ChildEntry         u64 child, [f32 LE; dim], f64 dispersion
 //! 0a LeafEntry          sized16<u8 record_id>, sized16<TypedValue>,
-//!                       [u8; 12 + dim] RaBitQ
+//!                       [u8; 8 + dim] RaBitQ
 //! 0b PartitionSynopsis  sized16<FieldSynopsis>   (non-Tree-Key fields only)
 //! 0c PartitionState     u8 state, u64 started_at_unix_millis,
 //!                       state-specific u64 keys
@@ -550,25 +550,36 @@ impl<'a> ValueCodec<'a> {
         Ok(value)
     }
 
-    /// Decodes a canonical `VectorRecord` into caller-provided `vector_out`,
-    /// validating its frame, embedded Record ID against `expected_id`,
-    /// canonical vector components, trailing filter fields, and exact byte
-    /// exhaustion without allocating a `VectorRecord` or filter values.
-    pub(crate) fn decode_vector_record_into(
+    /// Validates a canonical `VectorRecord` frame, embedded Record ID against
+    /// `expected_id` without cloning `Bytes`, vector byte length, trailing
+    /// filter fields, and exact byte exhaustion, then invokes `f` on the raw
+    /// little-endian `f32` vector byte slice.
+    pub(crate) fn decode_vector_record_with<R>(
         self,
         expected_id: &[u8],
         bytes: Bytes,
-        vector_out: &mut [f32],
-    ) -> Result<()> {
+        f: impl FnOnce(&[u8]) -> Result<R>,
+    ) -> Result<R> {
         let manifest = self.require_manifest()?;
         let mut decoder = Decoder::framed(ValueKind::VectorRecord, bytes)?;
-        let record_id = record::decode_record_id(&mut decoder)?;
-        if record_id.as_ref() != expected_id {
+        let id_len = usize::from(decoder.u16()?);
+        if id_len == 0 || id_len > super::keys::MAX_RECORD_ID_BYTES {
             return Err(corrupt());
         }
-        data::decode_vector_into(&mut decoder, manifest.config().dimension(), vector_out)?;
+        if decoder.take(id_len)? != expected_id {
+            return Err(corrupt());
+        }
+        let byte_count = manifest
+            .config()
+            .dimension()
+            .checked_mul(4)
+            .ok_or_else(corrupt)?;
+        let vec_start = decoder.position();
+        let _ = decoder.take(byte_count)?;
+        let vec_end = decoder.position();
         data::validate_fields(&mut decoder, manifest.config().fields())?;
-        decoder.finish()
+        let bytes = decoder.into_finished_bytes()?;
+        f(&bytes[vec_start..vec_end])
     }
 
     /// Decodes a canonical `ChildEntry` into caller-provided `centroid_out`,

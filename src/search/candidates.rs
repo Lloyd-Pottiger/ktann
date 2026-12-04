@@ -1,11 +1,11 @@
 //! Global rough-distance top-budget selection across every visited leaf.
 //!
 //! A bounded max heap retains only the `<= capacity` most competitive
-//! candidates (Record ID, rough score, and conservative bounds), without
-//! pinning source leaf arrays or tracking rejected/evicted Record IDs across
-//! the scan (ADR 0019). Duplicate Record IDs naturally encountered among the
-//! surviving candidates or colliding with the heap root fail closed with
-//! `Corruption`; whole-index membership auditing belongs to `Index::verify`.
+//! candidates (Record ID and rough score), without pinning source leaf arrays
+//! or tracking rejected/evicted Record IDs across the scan (ADR 0019).
+//! Duplicate Record IDs naturally encountered among the surviving candidates or
+//! colliding with the heap root fail closed with `Corruption`; whole-index
+//! membership auditing belongs to `Index::verify`.
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -19,11 +19,9 @@ use crate::storage::keys::MAX_RECORD_ID_BYTES;
 use super::CoopBudget;
 use super::cache::CachedLeafEntry;
 use super::numeric::compare_finite;
-use super::rabitq::{
-    ApproximateDistance, IntervalParams, RaBitQQuery, RoughScore, score_rough_batch4,
-};
+use super::rabitq::{RaBitQQuery, score_rough_batch4};
 
-/// One globally retained candidate with its rough score and conservative bounds.
+/// One globally retained candidate with its rough approximate distance.
 ///
 /// The worst candidate is greatest under [`Ord`] (largest rough distance, then
 /// largest unsigned lexicographic Record ID) so `BinaryHeap<LeafCandidate>`
@@ -31,8 +29,6 @@ use super::rabitq::{
 pub(crate) struct LeafCandidate {
     record_id: Bytes,
     rough: f64,
-    lower: f64,
-    upper: f64,
 }
 
 impl LeafCandidate {
@@ -47,20 +43,15 @@ impl LeafCandidate {
     }
 
     /// Returns the rough ranking distance used for heap admission and final sort.
-    #[cfg(test)]
     pub(crate) const fn rough(&self) -> f64 {
         self.rough
     }
 
     /// Constructs a standalone candidate for rerank and selection tests.
     #[cfg(test)]
-    pub(crate) fn from_test(record_id: Bytes, distance: ApproximateDistance) -> Self {
-        Self {
-            record_id,
-            rough: distance.rough(),
-            lower: distance.lower(),
-            upper: distance.upper(),
-        }
+    pub(crate) fn from_test(record_id: Bytes, rough: f64) -> Self {
+        debug_assert!(rough.is_finite());
+        Self { record_id, rough }
     }
 }
 
@@ -92,12 +83,11 @@ impl fmt::Debug for LeafCandidate {
     }
 }
 
-/// Retains only globally competitive candidates up to the exact-rerank budget.
+/// Retains only globally competitive candidates up to the exact-rerank capacity.
 pub(crate) struct GlobalCandidatePool {
     capacity: usize,
     candidates: BinaryHeap<LeafCandidate>,
     id_bytes: usize,
-    truncated: bool,
 }
 
 impl GlobalCandidatePool {
@@ -107,7 +97,6 @@ impl GlobalCandidatePool {
             capacity,
             candidates: BinaryHeap::new(),
             id_bytes: 0,
-            truncated: false,
         }
     }
 
@@ -117,7 +106,7 @@ impl GlobalCandidatePool {
     }
 
     /// An upper cutoff for screening; a partially filled pool cannot reject.
-    #[cfg(test)]
+    #[inline]
     fn rough_cutoff(&self) -> Option<f64> {
         if self.candidates.len() == self.capacity {
             self.candidates.peek().map(LeafCandidate::rough)
@@ -138,10 +127,34 @@ impl GlobalCandidatePool {
         check: &(impl Fn() -> Result<()> + Sync),
     ) -> Result<()> {
         check()?;
-        let params = query.interval_params();
+        let dim = query.dimension();
+        if entries
+            .first()
+            .is_some_and(|e| e.code(components).len() != dim)
+            || components.len() != entries.len().saturating_mul(dim)
+        {
+            return Err(Error::new(ErrorKind::Corruption));
+        }
         let len = eligible.map_or(entries.len(), <[usize]>::len);
+        if len == 0 {
+            return Ok(());
+        }
+        if self.capacity == 0 {
+            return Ok(());
+        }
+        // Pre-size up to this leaf's maximum possible contribution so warm
+        // searches avoid repeated doubling reallocations while keeping
+        // `heap_bytes() <= projected_heap_bytes(len)`.
+        let target = self.candidates.len().saturating_add(len).min(self.capacity);
+        if target > self.candidates.capacity() {
+            self.candidates
+                .try_reserve_exact(target - self.candidates.len())
+                .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
+        }
+
         let entry_at = |i| eligible.map_or(i, |ordinals| ordinals[i]);
-        let entry_work = 64 + query.dimension();
+        let entry_work = 64 + dim;
+        let mut cutoff = self.rough_cutoff().unwrap_or(f64::INFINITY);
         let mut uncharged = 0_usize;
         let mut i = 0;
         while i < len {
@@ -164,20 +177,24 @@ impl GlobalCandidatePool {
                         entries[batch[3]].code(components),
                     ],
                     query,
-                )
-                .map_err(|_| Error::new(ErrorKind::Corruption))?;
+                );
                 for lane in 0..4 {
-                    self.admit_rough(&entries[batch[lane]], &params, scores[lane])?;
+                    let score = scores[lane];
+                    if score > cutoff {
+                        continue;
+                    }
+                    if self.admit(entries[batch[lane]].record_id(), score)? {
+                        cutoff = self.rough_cutoff().unwrap_or(f64::INFINITY);
+                    }
                 }
                 i += 4;
                 uncharged += 4;
             } else {
                 let entry = entry_at(i);
-                let score = entries[entry]
-                    .code(components)
-                    .score_rough(query)
-                    .map_err(|_| Error::new(ErrorKind::Corruption))?;
-                self.admit_rough(&entries[entry], &params, score)?;
+                let score = entries[entry].code(components).score_rough(query);
+                if score <= cutoff && self.admit(entries[entry].record_id(), score)? {
+                    cutoff = self.rough_cutoff().unwrap_or(f64::INFINITY);
+                }
                 i += 1;
                 uncharged += 1;
             }
@@ -188,46 +205,24 @@ impl GlobalCandidatePool {
         Ok(())
     }
 
-    /// Admits one rough-scored leaf entry, building conservative bounds only
-    /// when the entry enters the heap.
-    fn admit_rough(
-        &mut self,
-        entry: &CachedLeafEntry,
-        params: &IntervalParams,
-        rough: RoughScore,
-    ) -> Result<()> {
-        self.admit_with_interval(entry.record_id(), rough.rough(), || {
-            entry
-                .finish_interval(params, rough)
-                .map_err(|_| Error::new(ErrorKind::Corruption))
-        })
-    }
-
     /// Admits one candidate against the bounded max heap without pinning leaf
     /// storage. Rejects an immediate duplicate collision at the full heap root.
-    fn admit_with_interval(
-        &mut self,
-        id: &Bytes,
-        rough: f64,
-        interval: impl FnOnce() -> Result<ApproximateDistance>,
-    ) -> Result<()> {
+    /// Returns `true` if the heap root cutoff may have tightened.
+    fn admit(&mut self, id: &Bytes, rough: f64) -> Result<bool> {
         if self.capacity == 0 {
-            self.truncated = true;
-            return Ok(());
+            return Ok(false);
         }
         if self.candidates.len() == self.capacity {
-            self.truncated = true;
             let Some(mut worst) = self.candidates.peek_mut() else {
-                return Ok(());
+                return Ok(false);
             };
             match compare_finite(rough, worst.rough).then_with(|| id.cmp(&worst.record_id)) {
-                Ordering::Greater => return Ok(()),
+                Ordering::Greater => return Ok(false),
                 Ordering::Equal => return Err(Error::new(ErrorKind::Corruption)),
                 Ordering::Less => {
                     if worst.record_id == *id {
                         return Err(Error::new(ErrorKind::Corruption));
                     }
-                    let distance = interval()?;
                     let next_id_bytes = self
                         .id_bytes
                         .checked_sub(worst.record_id.len())
@@ -236,15 +231,12 @@ impl GlobalCandidatePool {
                     *worst = LeafCandidate {
                         record_id: id.clone(),
                         rough,
-                        lower: distance.lower(),
-                        upper: distance.upper(),
                     };
                     self.id_bytes = next_id_bytes;
-                    return Ok(());
+                    return Ok(true);
                 }
             }
         }
-        let distance = interval()?;
         let next_id_bytes = self
             .id_bytes
             .checked_add(id.len())
@@ -255,11 +247,9 @@ impl GlobalCandidatePool {
         self.candidates.push(LeafCandidate {
             record_id: id.clone(),
             rough,
-            lower: distance.lower(),
-            upper: distance.upper(),
         });
         self.id_bytes = next_id_bytes;
-        Ok(())
+        Ok(self.candidates.len() == self.capacity)
     }
 
     /// Conservatively bounds [`Self::heap_bytes`] after admitting up to
@@ -285,9 +275,7 @@ impl GlobalCandidatePool {
         let id_bytes = next_len
             .checked_mul(MAX_RECORD_ID_BYTES)
             .ok_or_else(limit)?;
-        let select_scratch = next_len
-            .checked_mul(size_of::<&[u8]>() + size_of::<f64>())
-            .ok_or_else(limit)?;
+        let select_scratch = next_len.checked_mul(size_of::<&[u8]>()).ok_or_else(limit)?;
         candidate_bytes
             .checked_add(id_bytes)
             .and_then(|bytes| bytes.checked_add(select_scratch))
@@ -300,7 +288,7 @@ impl GlobalCandidatePool {
         let select_scratch = self
             .candidates
             .len()
-            .checked_mul(size_of::<&[u8]>() + size_of::<f64>())
+            .checked_mul(size_of::<&[u8]>())
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
         self.candidates
             .capacity()
@@ -310,10 +298,9 @@ impl GlobalCandidatePool {
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))
     }
 
-    /// Checks uniqueness over the `<= capacity` surviving candidates, excludes
-    /// nonoverlapping candidates when at least `k` exist, then orders exact
-    /// rerank work by rough distance and unsigned Record ID bytes.
-    pub(crate) fn select(self, k: usize) -> Result<(Vec<LeafCandidate>, bool)> {
+    /// Checks uniqueness over the `<= capacity` surviving candidates and orders
+    /// exact rerank work by rough distance and unsigned Record ID bytes.
+    pub(crate) fn select(self, k: usize) -> Result<Vec<LeafCandidate>> {
         if k == 0 {
             return Err(Error::invalid_argument());
         }
@@ -332,17 +319,8 @@ impl GlobalCandidatePool {
                 return Err(Error::new(ErrorKind::Corruption));
             }
         }
-        if candidates.len() >= k {
-            let mut uppers = Vec::new();
-            uppers
-                .try_reserve_exact(candidates.len())
-                .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-            uppers.extend(candidates.iter().map(|candidate| candidate.upper));
-            let (_, &mut upper_threshold, _) = uppers.select_nth_unstable_by(k - 1, f64::total_cmp);
-            candidates.retain(|candidate| candidate.lower <= upper_threshold);
-        }
         candidates.sort_unstable();
-        Ok((candidates, self.truncated))
+        Ok(candidates)
     }
 }
 
@@ -350,7 +328,7 @@ impl GlobalCandidatePool {
 mod tests {
     use std::sync::Arc;
 
-    use super::super::rabitq::{RaBitQ, test_approximate_distance};
+    use super::super::rabitq::RaBitQ;
     use super::*;
     use crate::api::{Metric, Value};
     use crate::storage::values::LeafEntry;
@@ -376,12 +354,10 @@ mod tests {
     fn push_scored(
         pool: &mut GlobalCandidatePool,
         entries: &[CachedLeafEntry],
-        scored: &[(usize, ApproximateDistance)],
+        scored: &[(usize, f64)],
     ) -> Result<()> {
-        for &(entry, distance) in scored {
-            pool.admit_with_interval(entries[entry].record_id(), distance.rough(), || {
-                Ok(distance)
-            })?;
+        for &(entry, rough) in scored {
+            pool.admit(entries[entry].record_id(), rough)?;
         }
         Ok(())
     }
@@ -400,9 +376,9 @@ mod tests {
                     let entries = leaf(n);
                     let weak = Arc::downgrade(&entries);
                     let scored = [1, 4, 7, 10, 13, 19].map(|i| {
-                        let distance = test_approximate_distance(f64::from((n + i as u8) % 9));
-                        expected.push((distance.rough(), entries[i].record_id().clone()));
-                        (i, distance)
+                        let rough = f64::from((n + i as u8) % 9);
+                        expected.push((rough, entries[i].record_id().clone()));
+                        (i, rough)
                     });
                     let projected = pool.projected_heap_bytes(scored.len()).unwrap();
                     push_scored(&mut pool, &entries, &scored).unwrap();
@@ -413,10 +389,8 @@ mod tests {
                     assert!(pool.heap_bytes().unwrap() <= projected);
                 }
                 expected.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-                let truncated = expected.len() > budget;
                 expected.truncate(budget);
-                let (actual, was_truncated) = pool.select(1000).unwrap();
-                assert_eq!(was_truncated, truncated);
+                let actual = pool.select(1000).unwrap();
                 assert_eq!(actual.len(), expected.len());
                 for (actual, expected) in actual.iter().zip(&expected) {
                     assert_eq!(actual.record_id(), &expected.1);
@@ -429,28 +403,10 @@ mod tests {
     fn signed_zero_distances_use_record_id_ties() {
         let mut pool = GlobalCandidatePool::new(1);
         let entries = leaf(0);
-        let scored = [
-            (0, test_approximate_distance(0.0)),
-            (1, test_approximate_distance(-0.0)),
-        ];
+        let scored = [(0, 0.0), (1, -0.0)];
         push_scored(&mut pool, &entries, &scored).unwrap();
-        let (selected, truncated) = pool.select(1).unwrap();
-        assert!(truncated);
+        let selected = pool.select(1).unwrap();
         assert_eq!(selected[0].record_id(), entries[0].record_id());
-    }
-
-    #[test]
-    fn final_interval_filter_avoids_unnecessary_exact_reads() {
-        let mut pool = GlobalCandidatePool::new(64);
-        let entries = leaf(0);
-        let scored: Vec<_> = (0..20)
-            .map(|i| (i, test_approximate_distance(i as f64)))
-            .collect();
-        push_scored(&mut pool, &entries, &scored).unwrap();
-        let (selected, truncated) = pool.select(3).unwrap();
-        assert_eq!(selected.len(), 3);
-        assert!(!truncated);
-        assert_eq!(selected[2].rough(), 2.0);
     }
 
     /// Cancellation is checked during a leaf, including entries screened out
@@ -527,13 +483,7 @@ mod tests {
         .await
         .unwrap();
         let cutoff = pool.rough_cutoff().unwrap();
-        assert!(
-            entries[1]
-                .code(&components)
-                .score(&query, Some(cutoff))
-                .unwrap()
-                .is_none()
-        );
+        assert!(entries[1].code(&components).score_rough(&query) > cutoff);
         let before = pool.heap_bytes().unwrap();
         pool.push_leaf(
             &entries,
@@ -545,18 +495,14 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(pool.truncated);
         assert_eq!(pool.heap_bytes().unwrap(), before);
-        let (selected, truncated) = pool.select(1).unwrap();
-        assert!(truncated);
+        let selected = pool.select(1).unwrap();
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].record_id().as_ref(), b"r0");
     }
 
     #[test]
     fn duplicate_surviving_candidates_are_corruption() {
-        // Binary ID boundaries, including duplicates that would otherwise be
-        // pruned by interval selection, fail closed in `select()`.
         let ids = [
             vec![0],
             vec![0, 0],
@@ -579,15 +525,13 @@ mod tests {
                     4,
                     &mut codes,
                 )];
-                let distance = test_approximate_distance(ordinal as f64);
-                push_scored(&mut pool, &entries, &[(0, distance)]).unwrap();
+                push_scored(&mut pool, &entries, &[(0, ordinal as f64)]).unwrap();
             }
-            // k=1 would interval-prune the second copy if checked after pruning.
             let result = pool.select(1);
             if duplicate.is_some() {
                 assert_eq!(result.err().unwrap().kind(), ErrorKind::Corruption);
             } else {
-                assert_eq!(result.unwrap().0.len(), 1);
+                assert_eq!(result.unwrap().len(), ids.len());
             }
         }
     }
@@ -598,16 +542,14 @@ mod tests {
 
         // Identical rough score and Record ID colliding with the full root.
         let mut pool = GlobalCandidatePool::new(1);
-        push_scored(&mut pool, &entries, &[(0, test_approximate_distance(5.0))]).unwrap();
-        let error =
-            push_scored(&mut pool, &entries, &[(0, test_approximate_distance(5.0))]).unwrap_err();
+        push_scored(&mut pool, &entries, &[(0, 5.0)]).unwrap();
+        let error = push_scored(&mut pool, &entries, &[(0, 5.0)]).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Corruption);
 
         // Better rough score for the same Record ID replacing the full root.
         let mut pool = GlobalCandidatePool::new(1);
-        push_scored(&mut pool, &entries, &[(0, test_approximate_distance(5.0))]).unwrap();
-        let error =
-            push_scored(&mut pool, &entries, &[(0, test_approximate_distance(1.0))]).unwrap_err();
+        push_scored(&mut pool, &entries, &[(0, 5.0)]).unwrap();
+        let error = push_scored(&mut pool, &entries, &[(0, 1.0)]).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Corruption);
     }
 
@@ -664,11 +606,11 @@ mod tests {
                                 .iter()
                                 .map(|&entry| {
                                     let code = entries[entry].code(codes);
-                                    let distance = code.score(&query, None).unwrap().unwrap();
-                                    (entry, distance)
+                                    (entry, code.score_rough(&query))
                                 })
                                 .collect();
                             push_scored(&mut reference, entries, &scored).unwrap();
+                            let projected = screened.projected_heap_bytes(indices.len()).unwrap();
                             screened
                                 .push_leaf(
                                     entries,
@@ -680,17 +622,13 @@ mod tests {
                                 )
                                 .await
                                 .unwrap();
+                            assert!(screened.heap_bytes().unwrap() <= projected);
                             let ordered = |pool: &GlobalCandidatePool| {
                                 let mut values: Vec<_> = pool
                                     .candidates()
                                     .iter()
                                     .map(|candidate| {
-                                        (
-                                            candidate.record_id().clone(),
-                                            candidate.rough.to_bits(),
-                                            candidate.lower.to_bits(),
-                                            candidate.upper.to_bits(),
-                                        )
+                                        (candidate.record_id().clone(), candidate.rough.to_bits())
                                     })
                                     .collect();
                                 values.sort_unstable();
@@ -701,12 +639,10 @@ mod tests {
                                 ordered(&screened),
                                 "dim={dimension}, metric={metric:?}, budget={budget}, filtered={filtered}, leaf={leaf}"
                             );
-                            assert_eq!(reference.truncated, screened.truncated);
                         }
                         let k = budget.clamp(1, 5);
-                        let (ref_selected, ref_trunc) = reference.select(k).unwrap();
-                        let (scr_selected, scr_trunc) = screened.select(k).unwrap();
-                        assert_eq!(ref_trunc, scr_trunc);
+                        let ref_selected = reference.select(k).unwrap();
+                        let scr_selected = screened.select(k).unwrap();
                         assert_eq!(
                             ref_selected
                                 .iter()

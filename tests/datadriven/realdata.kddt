@@ -6,9 +6,7 @@
 #
 # Background maintenance workers are disabled in this corpus, so the first
 # suites use single flat leaves: with sufficient budgets
-# search is an exact flat scan and recall must be 100%. Overlap truncation
-# (the bounded exact-rerank overlap cap) is expected on a 10k-entry flat
-# leaf with concentrated real distances. The SIFT suite reuses its loaded records for two splits
+# search is an exact flat scan and recall must be 100%. The SIFT suite reuses its loaded records for two splits
 # and sweeps the leaf beam width; settling a full
 # 10k-entry tree stays out of the debug corpus to bound test runtime.
 # Query samples are capped to bound brute-force oracle cost.
@@ -29,14 +27,14 @@ ok: records=10000 trees=1 partitions=1 max_level=1
 # The official siftsmall query set (100 held-out descriptors), first 20.
 recall k=10 samples=20 query=file:siftsmall_query.fvecs
 ----
-recall@10: 100.00% (samples=20, truncated=20)
-mean usage: visited_partitions=1 visited_leaf_entries=10000 exact_rerank_candidates=15
+recall@10: 100.00% (samples=20, truncated=0)
+mean usage: visited_partitions=1 visited_leaf_entries=10000 exact_rerank_candidates=64
 
 # Exact filter: label is the record ordinal, so this keeps the first 1000.
 recall k=10 samples=10 query=file:siftsmall_query.fvecs where=1:le:999
 ----
-recall@10: 100.00% (samples=10, truncated=10)
-mean usage: visited_partitions=1 visited_leaf_entries=10000 exact_rerank_candidates=15
+recall@10: 100.00% (samples=10, truncated=0)
+mean usage: visited_partitions=1 visited_leaf_entries=10000 exact_rerank_candidates=64
 
 restart
 ----
@@ -63,13 +61,13 @@ ok: records=10000 trees=1 partitions=4 max_level=2
 
 recall k=10 samples=10 query=file:siftsmall_query.fvecs beam-size=1 min-recall=80
 ----
-recall@10: 85.00% (samples=10, truncated=10)
-mean usage: visited_partitions=2 visited_leaf_entries=3506 exact_rerank_candidates=14
+recall@10: 85.00% (samples=10, truncated=0)
+mean usage: visited_partitions=2 visited_leaf_entries=3506 exact_rerank_candidates=64
 
 recall k=10 samples=10 query=file:siftsmall_query.fvecs beam-size=2 min-recall=95
 ----
-recall@10: 100.00% (samples=10, truncated=10)
-mean usage: visited_partitions=3 visited_leaf_entries=5966 exact_rerank_candidates=14
+recall@10: 100.00% (samples=10, truncated=0)
+mean usage: visited_partitions=3 visited_leaf_entries=5966 exact_rerank_candidates=64
 
 delete
 r000000
@@ -86,8 +84,8 @@ ok: records=9997 trees=1 partitions=4 max_level=2
 
 recall k=10 samples=10 query=file:siftsmall_query.fvecs
 ----
-recall@10: 100.00% (samples=10, truncated=10)
-mean usage: visited_partitions=4 visited_leaf_entries=9997 exact_rerank_candidates=14
+recall@10: 100.00% (samples=10, truncated=0)
+mean usage: visited_partitions=4 visited_leaf_entries=9997 exact_rerank_candidates=64
 
 # --- fashion-mnist: 10k x 784 sparse grayscale images, L2 ---
 new-index name=fashion dimension=784 metric=L2 fields=bucket:i64,label:i64 tree-key-fields=0 min-entries=8 max-entries=32
@@ -104,8 +102,8 @@ ok: records=10000 trees=1 partitions=1 max_level=1
 
 recall k=10 samples=5 query=file:fashion_mnist_query.idx3-ubyte
 ----
-recall@10: 100.00% (samples=5, truncated=5)
-mean usage: visited_partitions=1 visited_leaf_entries=10000 exact_rerank_candidates=15
+recall@10: 100.00% (samples=5, truncated=0)
+mean usage: visited_partitions=1 visited_leaf_entries=10000 exact_rerank_candidates=64
 
 restart
 ----
