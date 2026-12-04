@@ -1,27 +1,49 @@
 # Use RaBitQ7 leaves with exact reranking
 
-Status: the candidate-retention policy below that adds interval-overlap entries
-is superseded by the global bounded pool in
-[Search Design](../design/search.md#63-candidate-selection). Current selection
-retains at most the global rough-distance budget, then removes nonoverlapping
-candidates before exact reads. The codec, conservative interval, and exact
-rerank decisions below still apply.
+Status: Amended (2026-12-05). Conservative approximate intervals,
+`reconstruction_error_upper`, 12-byte headers, `i16` query quantization, and the
+64-candidate rerank floor below are superseded by the 8-byte contiguous `i8`
+code format, signed `i8` query quantization, and engine-sized rerank floor of 16
+in [Search Design §2](../design/search.md#2-absolute-rabitq-format),
+[§3](../design/search.md#3-query-quantization-and-approximate-scoring), and
+[§6.3](../design/search.md#63-candidate-selection). Historical amendments and
+the original decision below are retained for context.
 
-The scalar-f64 approximate-dot policy below is superseded by integer query/code
-scoring with conservative bounds for query quantization and final f64 scaling
-in [Search Design](../design/search.md#3-conservative-approximate-intervals).
+## Amendment (2026-12-05)
 
-Amended: the bit-packed 7-bit sign/magnitude streams (`[-63, 63]`)
-described below are replaced by contiguous two's-complement `i8`
-codes in `[-127, 127]` (`12 + dimension` bytes total, with no redundant `u32`
-length prefix on `LeafEntry`), rejecting `-128` (`0x80`) fail-closed on encode
-and decode. Initial quantization scales by `max_abs / 127`, integer query
-quantization uses `L = min(32767, floor(i32::MAX / (127 * n)))` to preserve
-exact `i32` dot accumulation up to `MAX_DIMENSION = 16,384`, and
-`reconstruction_error_upper` uses a deterministic 8-lane `f64` sum of squared
-residuals `sse` multiplied by an analytical `(1 + 1e-9)` safety factor before
-upward-rounded square-root conversion to `f32` (`ceil_sqrt_f32(sse * (1 + 1e-9))`). See
-[Search Design](../design/search.md#2-absolute-rabitq-format).
+- **Conservative intervals removed**: `rounding.rs`, `interval.rs`,
+  `IntervalParams`, `ApproximateDistance`, `RoughScore`,
+  `reconstruction_error_upper`, and the post-traversal interval-overlap
+  exclusion pass are removed. Global rough top-`M` selection ranks directly on
+  the rough RaBitQ distance and exact reranking computes exact `f64` distances
+  for every admitted candidate.
+- **8-byte persistent header**: persistent contiguous `i8` RaBitQ payloads
+  shrink from `12 + dimension` to `8 + dimension` bytes: an 8-byte little-endian
+  header (`scale: f32`, `code_norm_squared: u32`) followed directly by
+  `dimension` signed `i8` codes in `[-127, 127]` (`0x80` = `-128` rejected
+  fail-closed), with single-pass fused decode into columnar SoA `LeafBody`
+  buffers (`recon_norm_sq` precomputed for `L2` only).
+- **Signed `i8` query quantization**: `RaBitQQuery` quantizes rotated query
+  components to `Vec<i8>` in `[-127, 127]` (`s = max(abs(q_i)) / 127`, exact
+  overflow-free `i32` dot accumulation up to `MAX_DIMENSION = 16,384`:
+  `127 * 127 * 16,384 = 264,257,536 <= i32::MAX`). Safe pure-Rust `dot_i8_i8`
+  and 4-way `dot_i8_i8_4` auto-vectorize cleanly to ARM64 NEON `sdot.4s` / x86
+  AVX2 `vpdpbusd` with zero recall loss on 1M-scale L2, Cosine, and IP
+  benchmarks.
+- **Rerank floor lowered to 16**: `DEFAULT_EXACT_RERANK_FLOOR = 16`, sizing the
+  exact-rerank candidate pool as `M = min(max(16, k + ceil(k / 4)), 65_536)`
+  with fused canonical little-endian `f32` validation and fixed eight-chain
+  `f64` reranking directly over raw `VectorRecord` vector bytes (and
+  `Ready`-leaf `cache_epoch`-validated cache hits).
+
+Historical notes: the earlier candidate-retention policy adding interval-overlap
+entries was previously superseded by the global bounded pool in
+[Search Design](../design/search.md#63-candidate-selection), and the scalar-f64
+dot policy was superseded by integer query/code scoring in
+[Search Design](../design/search.md#3-query-quantization-and-approximate-scoring).
+The earlier `i8` code amendment replaced bit-packed 7-bit streams (`[-63, 63]`)
+with contiguous two's-complement `i8` codes in `[-127, 127]` (rejecting `-128`
+fail-closed), now with the 8-byte header above.
 
 Production leaves use an absolute per-vector RaBitQ7 algorithm rather than a partition-centroid-relative one-bit codec. After metric preprocessing and one persisted index-seeded Givens rotation, each dimension is encoded as one sign bit plus six magnitude bits. The Persistent Format fixes the rotation as three ChaCha8-seeded Fisher-Yates pairing rounds with the fixed f32 coefficient `1/sqrt(2)`, so every process reproduces it. Least-squares rescaling uses the signed integer code (sign applied to magnitude), not the unsigned magnitude. Each Leaf Entry stores its vector-local f32 scale, exact u32 squared integer-code norm, and an upward-rounded f32 reconstruction-error bound. Persisting the integer-code norm makes L2 metadata exactly consistent with the stored scale. No partition quantization parameters exist. Consequently an unchanged entry can copy its RaBitQ7 payload verbatim during split or merge even when the target centroid differs; only insert and a vector-changing upsert re-run preprocessing, rotation, and encoding. KTANN owns and versions the complete codec, rotation generator, and formulas.
 

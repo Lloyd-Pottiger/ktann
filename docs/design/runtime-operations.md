@@ -14,26 +14,37 @@ Index identity. Only public handles retain `RuntimeHandle`. Internal operations
 and workers do not retain public ownership, so they cannot prevent final-handle
 shutdown. Explicit shutdown closes admission for all associated public handles.
 
-Admission acquires the relevant bounded permit before starting work. A
-foreground in-flight guard is registered before an operation can begin commit
-and is held by the owned completion path until the backend commit finishes,
-even if the caller drops its future. This is required because RocksDB commits
-cannot be interrupted and any backend may produce an unknown outcome.
-At most the configured foreground operation limit may run and the same number
-may wait for admission; further calls fail with `LimitExceeded` rather than
-creating an unbounded process-local queue.
+Admission acquires the relevant bounded permit before starting work. Hot
+foreground admission avoids a global lifecycle mutex by tracking live operations
+with a lock-free `AtomicUsize` activity counter and pre-allocated `AtomicU8`
+permit-handoff slots. A foreground in-flight guard is registered before an
+operation can begin commit and is held by the owned completion path until the
+backend commit finishes, even if the caller drops its future. This is required
+because RocksDB commits cannot be interrupted and any backend may produce an
+unknown outcome. At most the configured foreground operation limit may run and
+the same number may wait for admission; further calls fail with `LimitExceeded`
+rather than creating an unbounded process-local queue.
 
-Ordinary search uses cooperative CPU batches and explicit yields so ready-only
-backend reads cannot monopolize the executor. Cancellation/deadline checks surround
-those boundaries; the same admitted task retains its snapshot throughout. Native
-graph work retains the separate owned CPU-task boundary described below.
+Ordinary search uses `CoopBudget` (lazy `Instant::now()` after
+`COOP_TIME_CHECK_THRESHOLD = 65_536` work units, yielding at
+`COOP_YIELD_INTERVAL = 350 µs` or `COOP_WORK_BUDGET = 1_000_000`) and explicit
+yields on synchronous multi-page ready-only scans so ready-only backend reads
+cannot monopolize the executor. Cancellation/deadline checks surround those
+boundaries; the same admitted task retains its snapshot throughout. Warm
+pure-Rust HNSW routing within `INLINE_GRAPH_MAX_FLOATS` (`8 * 1024 * 1024`
+floats) executes inline on the Tokio worker without `spawn_blocking` hops, while
+larger warm searches, cold graph restorations, and offline graph verification
+use the separate owned blocking-CPU boundary described below.
 
-Retained filtered-Exact traversal and graph routing have a per-query working-byte ceiling configured by
-`RuntimeConfig::with_routing_working_bytes`; its accounting contract belongs to
-[Search](search.md#graph-index-bodies). Native restore and query tasks, including offline graph verification, use
-the cooperative blocking-CPU admission boundary. Foreground admission remains
-owned until those tasks actually exit, including when an awaiting future is
-dropped. Cache retention capacity does not bound such in-flight ownership.
+Retained filtered traversal (`Exact` and `LazyHnswFallback`) and graph routing
+have a per-query working-byte ceiling configured by
+`RuntimeConfig::with_routing_working_bytes` (admitted via unified
+`GraphMemoryModel` coarse phase bounds); its accounting contract belongs to
+[Search](search.md#graph-index-bodies). Offloaded restore and query tasks,
+including offline graph verification, use the cooperative blocking-CPU admission
+boundary. Foreground admission remains owned until those tasks actually exit,
+including when an awaiting future is dropped. Cache retention capacity does not
+bound such in-flight ownership.
 
 Local graph maintenance uses that working-byte ceiling for each complete
 multi-partition preparation. A Runtime-owned `GraphMaintenance` bounds native
@@ -126,8 +137,11 @@ immediately. A progressing worker, including one yielded to the queue tail,
 continues without an age delay. An unavailable timestamp permits recovery;
 a known future timestamp defers recovery until the age threshold is met.
 The timestamp measures time in the state, rather than time since the last
-progress: this is an assistance threshold, not task expiry or a lease.
-Later relevant access rediscovers deferred work; no timer schedules it.
+progress: this is an assistance threshold, not task expiry or a lease. When a
+tracked index's hint recovery observes a deferred intermediate state, the
+runtime schedules one delayed hint-recovery wake (`retry_at`) for the remaining
+deferral interval (never periodic polling; once all tracked hints settle,
+workers sleep indefinitely until new work or index open).
 
 ## 4. Online loading and Bulk Build
 
@@ -149,7 +163,11 @@ execution, fencing, cancellation, recovery, and cleanup.
 
 KTANN emits through the `metrics` and `tracing` facades. Metric labels use
 only fixed categories: backend, operation, outcome, partition level/state, fixup
-kind, cache level/result, budget dimension, search/mutation stage, and
+kind, cache level (`leaf`, `internal`, `synopsis`, `record`) and result (`hit`,
+`stale_miss`, `miss`; `installed`, `skipped_oversized`, `skipped_stale`), budget
+dimension (`scanned_tree_keys`, `visited_partitions`, plus observational
+`exact_rerank_candidates` on usage only — exhaustion covers only
+`scanned_tree_keys` and `visited_partitions`), search/mutation stage, and
 verification issue kind. Raw Index Name, IDs, Tree Key, Record ID, field
 values, vector, and payload are forbidden labels.
 
@@ -172,13 +190,20 @@ validates Active Manifest and then checks, within explicit object, issue, memory
 deadline, and cancellation bounds:
 
 - decodability and canonical encodings;
-- Tree Manifest/root reachability and exactly one incoming child reference;
+- Tree Manifest/root reachability (including zero-Tree-Key `TreeManifest`
+  presence and allocator high-water mark, which zero-Tree-Key search startup
+  skips under [ADR 0019](../adr/0019-fail-closed-and-verify-offline.md)) and
+  exactly one incoming child reference;
 - exact Header counts and legal state references;
 - one Record Location and Leaf Entry per Vector Record and no dangling entries;
-- Leaf Entry field/code agreement with the Vector Record;
-- conservative non-Tree-Key synopsis contents recomputed from leaf entries (and
-  absence of stray `Synopsis`/`DrainSynopsis` keys when the schema declares no
-  non-Tree-Key fields);
+- Leaf Entry non-Tree-Key field and RaBitQ code agreement plus
+  `LogicalKey::LeafEntry` Tree Key agreement with the Vector Record;
+- conservative synopsis-tracked non-Tree-Key synopsis contents recomputed from
+  leaf entries, offline Bloom extrema/emptiness consistency
+  (`validate_bloom_consistency` deferred from read-path framing decode per
+  [ADR 0019](../adr/0019-fail-closed-and-verify-offline.md)), and absence of
+  stray `Synopsis`/`DrainSynopsis` keys when the schema declares zero
+  synopsis-tracked fields;
 - allocator high-water marks and ownership ranges;
 - absence of leftover Build State keys on an Active index (while tolerating
   deferred transient Build Unit keys until cleanup completes);
@@ -192,9 +217,11 @@ deadline, and cancellation bounds:
 
 Graph-body verification consumes the same ordered scan, independently of search
 routing and cache contents. It validates one graph at a time through the
-zero-allocation pure-Rust CSR slice validator: Header/source binding, child
-ordinals, chunk coverage and XXH3-128 checksum, canonical topology, and local
-reachability are checked together. Leaf, below-threshold internal (`< 64`
+zero-allocation pure-Rust CSR slice validator (`validate_encoded`): full
+centroid `identity()` hashing and Header/source binding, child ordinals, chunk
+coverage and XXH3-128 checksum, canonical topology, and full directed layer-0
+reachability DFS (the two expensive checks deferred from cold search load per
+[ADR 0019](../adr/0019-fail-closed-and-verify-offline.md)) are checked together. Leaf, below-threshold internal (`< 64`
 entries), or ownerless graphs, and graphs in indexes without graph
 configuration, are invalid. Legal non-Ready states remain verifiable.
 The root needs no stored centroid because it has no incoming projection.
@@ -249,7 +276,7 @@ fictional renewable/native long-lived snapshot.
 | Exact membership | model-based transactional histories and crash injection |
 | Searchability | traversal tests at every split/merge state and queue-loss histories |
 | Predicate safety | SQL truth oracle and synopsis property tests |
-| Numeric safety | RaBitQ signed-code properties, conservative interval proof cases, exact rerank oracle |
+| Numeric safety | 8-byte RaBitQ signed-code & `i8` query quantization properties, ADR 0031 routing bit-determinism, exact `f64` rerank oracle |
 | Bounded resources | boundary tests for every logical/backend budget and queue/permit cap |
 | Lifecycle | create/drop unknown-outcome histories, shutdown/future-drop races, redaction audits |
 | ANN behavior | reproducible recall/latency/contention/memory/write-amplification benchmarks |

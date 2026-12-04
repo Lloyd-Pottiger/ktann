@@ -56,7 +56,8 @@ their physical keyspaces are neither portable nor mutually compatible.
    Location and one corresponding Leaf Entry in each committed state. Building
    data remains inaccessible until sealed validation and publication.
 2. A foreground mutation atomically changes the Vector Record, Record Location,
-   Leaf Entry, exact Partition Header counts, and affected Partition Synopses.
+   Leaf Entry, exact Partition Header counts, affected Partition Synopses, and
+   `MaintenanceHint` actionable-boundary transitions.
 3. Every ordinary non-root partition has exactly one incoming Child Entry. The
    only exception is a root-split target exclusively referenced by the root
    transition state before exposure.
@@ -64,13 +65,23 @@ their physical keyspaces are neither portable nor mutually compatible.
    exact counts and cache epochs, and, for a leaf entry, changes Record Location.
 5. Partition Header count is exact. A zero count is sufficient to complete
    structural removal; completion does not rescan to prove emptiness.
-6. Every committed Active topology state is searchable. A cold intermediate state may
-   remain until a later relevant access rediscovers it.
+6. Every committed Active topology state is searchable. Pending Structure
+   Maintenance is tracked atomically via advisory index-scoped `MaintenanceHint`
+   keys (`0x07`) so search remains strictly 100% read-only (zero writes, zero
+   fixup enqueue or mutex contention) while restarts and queue overflows recover
+   via bounded hint-prefix scans; a cold intermediate state may remain until an
+   index is opened with maintenance workers enabled.
 7. A Partition Synopsis is conservative. `NoMatch` proves no entry can satisfy
-   the predicate; `AllMatch` proves every entry does. Non-Tree-Key fields
-   maintain the configured leaf synopsis; Tree Key fields are folded away per
-   tree and cannot use `MinMaxBloom`, and schemas with no non-Tree-Key fields
-   persist no Partition Synopses.
+   the predicate; `AllMatch` proves every entry does. Non-Tree-Key fields with
+   `MinMax` or `MinMaxBloom` maintain the configured leaf synopsis (plus a
+   `DrainSynopsis` sidecar while in `ReceivingSplit` for split-target isolation);
+   fields configured with `SynopsisConfig::None` and Tree Key fields are omitted
+   from synopses (Tree Key fields are folded away per tree and cannot use
+   `MinMaxBloom`), and schemas with no synopsis-tracked fields persist no
+   Partition Synopses. Each `LeafEntry` persists only non-Tree-Key fields
+   (including `SynopsisConfig::None` fields; zero field bytes on pure-vector and
+   Tree-Key-only indexes) alongside its Record ID and 8-byte-header contiguous
+   `i8` RaBitQ code.
 8. One search uses one backend snapshot for Manifest validation, Tree Key
    enumeration, traversal, filtering, Vector Record loading, and exact rerank.
 9. Persistent Logical Index IDs and Partition Keys are never reused. Gaps are
@@ -130,9 +141,11 @@ synopses, and cache epochs together. Retryable conflicts restart the complete
 attempt from a fresh transaction. `CommitOutcomeUnknown` is returned rather
 than guessed unless the operation has a documented idempotent recovery check.
 
-Committed mutations may enqueue bounded process-local maintenance. Queue loss
-does not affect correctness because persistent transition states stay
-searchable and later accesses can rediscover them.
+Committed mutations may enqueue bounded process-local maintenance and atomically
+maintain persistent `MaintenanceHint` keys on actionable boundary crossings.
+Queue loss or process restarts do not affect correctness because persistent
+transition states stay searchable and idle workers recover pending hints via
+bounded scans of the index-scoped hint prefix.
 
 Online loaders submit ordinary atomic mutation batches with explicit bounded
 concurrency and handle each result. Repository loaders submit sequentially.
@@ -141,16 +154,24 @@ atomicity.
 
 ### 6.3 Search
 
-Search validates the request and opens one consistent read snapshot. It plans
-Tree Key ranges, enumerates at most the Tree Key budget, traverses candidate
-partitions with a global deterministic budget, and uses leaf synopses only for
-safe pruning. Exact typed evaluation precedes candidate admission. RaBitQ
-selects a bounded candidate set; original vectors are loaded and reranked with
-f64 exact distance. Hits sort by exact ranking value and then Record ID; see
+Search validates the request and opens one consistent read snapshot. It is
+strictly read-only — performing zero storage writes and zero fixup queue offers
+or mutex operations. It plans Tree Key ranges, enumerates at most the Tree Key
+budget, traverses candidate partitions with a global deterministic budget (using
+lazy HNSW-first with per-parent Exact fallback for automatic filtered routing on
+Local Graph Indexes), and uses persisted leaf synopses only for safe pruning.
+Exact typed evaluation precedes candidate admission. Contiguous `i8` RaBitQ
+codes (8-byte header, no conservative intervals) scored against signed `i8`
+quantized queries (`[-127, 127]`) select an engine-sized candidate set
+(`max(16, k + ceil(k / 4))`, clamped to `65_536`); original vectors (served from
+`Ready`-leaf `cache_epoch`-validated cache hits or batched `LogicalKey::Record`
+reads) are reranked with exact `f64` distance. Hits sort by exact ranking value
+and then Record ID; see
 [distance semantics](search.md#1-vector-and-distance-semantics).
 
 Success may contain fewer than `k` hits. The response reports actual budget
-usage and every exhausted budget dimension. It does
+usage (including observational `exact_rerank_candidates`) and every exhausted
+caller budget dimension (`scanned_tree_keys`, `visited_partitions`). It does
 not claim completeness, expose a quality score, or provide continuation state;
 callers may retry the same request with larger caller-controlled traversal
 budgets or a wider beam. Exact-rerank sizing remains engine-owned for `k`.
@@ -158,12 +179,18 @@ budgets or a wider beam. Exact-rerank sizing remains engine-owned for `k`.
 ### 6.4 Structure maintenance
 
 Split and merge are persistent, incremental state machines. Each short
-transaction preserves all invariants and leaves a traversal rule that covers
-both source and target membership. Any process that encounters an intermediate
-state may attempt a bounded fixup; no process owns the state. Completion removes
-the drained source after its exact count reaches zero. The final topology
-transaction clears the source prefix when supported, otherwise deletes its fixed
-metadata keys; no entry rescan is needed.
+transaction preserves all invariants, atomically updates the partition's
+advisory `MaintenanceHint` key (`0x07`, 0-byte tagless value) when crossing an
+actionable boundary, and leaves a traversal rule that covers both source and
+target membership. No process owns a partition state: foreground writes offer
+newly actionable partitions to the local Fixup queue, while idle workers recover
+missed or cross-process work via bounded scans of the index-scoped
+`MaintenanceHint` prefix (triggered on index open, queue saturation, or merge
+unblocking) and delete stale hints only after update-protecting partition
+authority keys. Search never discovers or enqueues maintenance. Completion
+removes the drained source after its exact count reaches zero. The final
+topology transaction clears the source prefix when supported, otherwise deletes
+its fixed metadata keys; no entry rescan is needed.
 
 ### 6.5 Shutdown
 
@@ -210,9 +237,20 @@ not replace an existing Active index.
 - Tree Key enumeration materializes only keys counted within the same bounded
   Tree Key budget before traversal, so tree count cannot create unbounded query
   memory.
-- Caches are process-local and byte bounded. Persistent epochs make cached
-  decoded partition data safe; a particular eviction policy is an internal,
+- Caches are process-local and byte bounded (`PartitionCache`: 16-way sharded
+  S3-FIFO with XXH3-64 buckets and `u64` ghost digests). Persistent epochs make
+  cached decoded partition bodies (columnar SoA `LeafBody`, shared
+  `Arc<InternalBody>` / `InternalGraphBody`), persisted `PartitionSynopsis`
+  values, and `Ready`-leaf `cache_epoch`-validated `VectorRecord` raw LE vector
+  bytes snapshot-safe; a particular eviction policy is an internal,
   benchmark-driven choice rather than a stable contract.
+- Format v1 highlights: 8-byte little-endian RaBitQ code header (`scale: f32`,
+  `code_norm_squared: u32`) with contiguous `i8` codes in `[-127, 127]`;
+  `LeafEntry` omits declared Tree Key fields (0 field bytes on pure-vector and
+  Tree-Key-only indexes) while keeping non-Tree-Key fields (including
+  `SynopsisConfig::None`); `DrainSynopsis` is retained for split-target
+  isolation; `MaintenanceHint` uses index-scoped kind `0x07` with a tagless
+  0-byte value.
 - Logs and metrics never contain raw Index Names, Tree Keys, Record IDs, field
   values, vectors, or payloads. Traces may use the explicitly allowed stable
   identifiers and hashes defined by the operations design.

@@ -71,11 +71,19 @@ The graph core is a pure-Rust flat-CSR HNSW engine inside
 zero `unsafe` code and zero C++ dependencies. Immutable topologies store node
 levels and strictly ascending `u16` neighbor ordinals in contiguous flat boxed
 slices with no per-node heap allocations and no runtime locks, supporting direct
-flat-slice cloning without codec round-trips. Monomorphized distance evaluation
-borrows KTANN's already-preprocessed centroids and invokes the inlined 4-way
-batched `f64` kernels in `MetricKernel` directly. This preserves KTANN's numeric
-range, metric semantics, and cross-parent score comparability without copying
-vectors or recomputing returned candidate distances.
+flat-slice cloning without codec round-trips. `InternalGraphBody` wraps the
+partition's columnar SoA projections in shared `Arc<InternalBody>` (shared
+across `Internal -> InternalGraph` cache upgrades and maintenance transition
+sources without deep-cloning centroids). Zero-branch specialized query and write scorers evaluate scalar
+`DistanceEval::distance` backed by `MetricKernel::routing_distances_validated` /
+`placement_distances_validated` (scalar `distance_validated` in `numeric.rs`,
+using [ADR 0031](../adr/0031-intra-shard-bulk-refinement-and-fixed-f32-clustering.md)'s
+bit-deterministic fixed eight-chain non-FMA `f32` reduction with `f64` fallback
+— no 4-way distance batching), writing mapped `(PartitionKey, f64)` candidates
+directly with fused top-k peek admission. This preserves KTANN's numeric range,
+metric semantics, cross-ISA bit-determinism, and cross-parent score
+comparability without copying vectors or recomputing returned candidate
+distances.
 
 For `Metric::InnerProduct`, graph construction and incremental updates use
 per-parent Local-$M_p$ norm-augmented Euclidean squared distance over the
@@ -103,16 +111,18 @@ The algorithm has the following constraints:
   `floor(log_M(65536))` (`<= 4` for `M = 16`). The cap also bounds serialization
   and restoration allocations.
 - Relative Neighborhood Graph (RNG) heuristic neighbor selection, incremental
-  insertion, physical node retention/refresh, and 4-way batched layer-0 beam
-  search all run in pure Rust with cooperative cancellation checkpoints.
+  insertion, physical node retention/refresh (using `O(n)` linear merges in
+  `apply_graph_update`), and scalar layer-0 beam search (with `check()` strided
+  every 64 nodes and entry fallback when upper-layer descent lands in a smaller
+  component) all run in pure Rust with cooperative cancellation checkpoints.
   Construction and maintenance check directed base-layer reachability from the
-  entry point; if needed, a deterministic successor-cycle repair replaces at
-  most one outgoing edge per node without exceeding the degree bound. Repair
-  happens during preparation, never during query loading.
+  entry point; if needed, targeted `repair_reachability` links only unreachable
+  components without rewriting already-reachable subgraphs or exceeding degree
+  bounds. Repair happens during preparation, never during query loading.
 - The flat-CSR graph retains topology only. Query `Workspace` scratch is
-  separate, lock-free, reusable across parent visits, and initially sized to
-  `(n_bitset, effective_ef)` rather than reserving `n`-sized candidate heaps
-  upfront; concurrent queries use separate workspaces.
+  separate, lock-free, reusable across parent visits (including across batch
+  write queries), and sized directly for `(n, effective_ef)` without per-push
+  byte-throttled micro-accounting; concurrent queries use separate workspaces.
 - Visited membership uses a dense `u64` bitmap (`ceil(n / 64)` words) cleared
   between walks.
 
@@ -148,23 +158,32 @@ chunk). Chunk ordinals are contiguous; complete-range reads detect extra chunks
 as well as missing ones. Only active edges are serialized, cutting persisted
 graph payloads roughly in half compared to fixed-slot encodings.
 
-Before CSR restoration, validate header sizes and reserved bytes, canonical node
-count and `M`, levels, entry point, degree limits, strictly ascending in-bounds
-loop-free edge targets, upper-layer target level membership, and directed
-base-layer reachability. Descriptor counts, source epoch/binding and payload
-XXH3-128 checksum must match. A checksum is not a substitute for structural
-validation. Loading performs no construction, repair or distance computation.
+Cold search loading pipelines `ChildEntry` and `GraphChunk` raw range scans
+concurrently via `batch_scan_raw_validated` (2 RTTs instead of 3) before
+restoring the persisted CSR topology (`restore_graph_from_bytes`). Under
+[ADR 0019](../adr/0019-fail-closed-and-verify-offline.md), cold search load
+enforces descriptor envelope checks (epoch, node count, exact byte length,
+configured `M`), payload XXH3-128 checksum, and all structural CSR invariants
+fail-closed (header sizes, reserved bytes, levels, entry point, degree limits,
+strictly ascending in-bounds loop-free edge targets, upper-layer target level
+membership, and `< beam` search validation for panic-free execution), while
+deferring the 50 MiB centroid `identity()` hash and full layer-0 reachability
+DFS to offline `Index::verify` and maintenance transitions (`validate_encoded`,
+`restore_graph`, `admit_cached_validation`). Loading performs no construction,
+repair, or distance computation.
 
 Missing mandatory graph records (for internal partitions with `>= 64` entries)
 or malformed/mismatched persisted data are `Corruption` for `PartitionLocalHnsw`
-queries and `Index::verify`; there is no silent fallback to Exact routing. Per
-[ADR 0019](../adr/0019-fail-closed-and-verify-offline.md), `RoutingMode::Exact`
-(explicit or automatic filtered Exact) routes directly over SoA Child
-Entries—reusing cached `InternalGraph` projections on warm hits without reading
-`GraphDescriptor` or `GraphChunk` records or restoring CSR topology. Internal
-partitions with fewer than `GRAPH_MIN_NODES` (64) entries must have neither a
-descriptor nor chunks and route via exact scan; stray graph keys on those
-partitions are `Corruption`.
+and `LazyHnswFallback` queries and `Index::verify`; corruption never falls back
+to Exact routing. Per [ADR 0019](../adr/0019-fail-closed-and-verify-offline.md),
+explicit `RoutingMode::Exact` routes directly over SoA Child Entries—reusing
+cached `InternalGraph` projections (`Arc<InternalBody>`) on warm hits without
+reading `GraphDescriptor` or `GraphChunk` records or restoring CSR topology;
+automatic filtered `LazyHnswFallback` routes via HNSW first and falls back to
+Exact over the already-held `Arc<InternalBody>` only when valid HNSW leaves run
+dry before reaching `leaf_beam`. Internal partitions with fewer than
+`GRAPH_MIN_NODES` (64) entries must have neither a descriptor nor chunks and
+route via exact scan; stray graph keys on those partitions are `Corruption`.
 
 ## Initial construction
 
@@ -184,6 +203,14 @@ using `effective_ef = min(n, max(ef_search, B))`. It returns the kernel's scores
 without recomputation. When `B >= n`, selection is exhaustive; the persisted graph
 still must be valid. Graph exploration deduplicates ordinals without consuming
 logical partition visits; selected child bodies consume visits when traversed.
+
+Warm pure-Rust HNSW search and write routing evaluate `should_run_hnsw_inline`
+using actual HNSW distance work (`min(n, max(ef_search, beam) * m) * dim * queries`)
+against `INLINE_GRAPH_MAX_FLOATS` (`8 * 1024 * 1024` floats): typical 1M-scale
+warm serving queries run inline on the Tokio worker without `spawn_blocking`
+hops, while larger warm searches and fused cold restore + search offload to the
+blocking pool. Foreground write routing uses `placement_distances_validated` and
+reuses one write `Workspace` across batch queries.
 
 [Search traversal](search.md#61-snapshot-and-traversal-order) owns the shared
 snapshot, global candidate merge, selected-edge uniqueness checks and budget
@@ -271,14 +298,21 @@ The [backend transaction contract](storage.md#2-transaction-sizing-and-retry) ow
 affected-data accounting. These bounds admit supported transitions; they do not
 make an arbitrary topology plan or wider keyspace fit.
 
-Construction, restoration and update preparation admit their full working set:
-source and proposed centroids, per-parent `InnerProduct` norm-augmentation
-scratch (`8 * n` bytes), kernel, flat-CSR graph and scratch, validation,
-encoding buffers, and retained results for other affected partitions. Search
-charges graph bodies, decode buffers, query workspace, result/merge buffers and
-query-wide ownership tracking. An evicted but still referenced body remains part
-of the query's working set. Cache capacity alone therefore does not bound routing
-memory, and these charged-byte bounds are not process RSS bounds.
+Unified [`GraphMemoryModel`](../../src/search/local_hnsw.rs) is the single
+source of truth for internal partition graph working-memory admission, checked
+at coarse lifecycle boundaries (`warm_search`, `cold_preflight`, `restore_bytes`,
+`cold_restore`, `build_or_update`, and CSR-free `validate_only`) instead of
+per-allocation micro-accounting or byte-throttled workspace growth. Persistent
+`Graph::peak_bytes` is omitted, while `build_graph` continues reporting peak
+construction memory to `ktann.routing.native_build_peak_bytes`. Construction,
+restoration, and update preparation admit their full working set: source and
+proposed `Arc<InternalBody>` projections, per-parent `InnerProduct`
+norm-augmentation scratch (`8 * n` bytes), flat-CSR graph and scratch,
+validation, encoding buffers, and retained results for other affected
+partitions. Search charges `warm_search` or `cold_restore` alongside query-wide
+frontier and candidate tracking. An evicted but still referenced body remains
+part of the query's working set. Cache capacity alone therefore does not bound
+routing memory, and these charged-byte bounds are not process RSS bounds.
 
 [`GraphMaintenance`](../../src/runtime/graph_maintenance.rs) bounds graph
 preparations and holds admission until blocking CPU work actually exits, even if
