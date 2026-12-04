@@ -166,7 +166,7 @@ impl PartitionReader {
                                 .ok_or_else(|| Error::new(ErrorKind::Corruption))?
                         }
                     };
-                    match predicate.classify(context.manifest, &synopsis, header.entry_count())? {
+                    match predicate.classify(&synopsis, header.entry_count())? {
                         // The synopsis proves no entry can satisfy the
                         // predicate: prune the leaf without charging entries.
                         SynopsisClassification::NoMatch => return Ok(None),

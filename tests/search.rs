@@ -1668,6 +1668,9 @@ async fn cross_field_tree_key_disjunction_and_negated_or_match_oracle() {
     );
 
     // Negated OR on Tree Key field: NOT(tenant = 1 OR tenant = 2) selects tenant 3.
+    // `NotEq` stays unbounded in directory range planning (avoiding fragmented
+    // multi-range scans) and is filtered out before visiting non-matching trees.
+    backend.reset_operation_counts();
     let negated_or = Predicate::Not(Box::new(Predicate::Or(vec![
         Predicate::Compare {
             field: FieldId(0),
@@ -1686,7 +1689,16 @@ async fn cross_field_tree_key_disjunction_and_negated_or_match_oracle() {
         .expect("negated OR search");
     let ids: Vec<&[u8]> = outcome.hits.iter().map(|h| h.id().as_ref()).collect();
     assert_eq!(ids, vec![b"t3-us".as_slice()]);
-    assert_eq!(outcome.usage.scanned_tree_keys, 1);
+    assert_eq!(outcome.usage.scanned_tree_keys, 5);
+    assert_eq!(
+        outcome.usage.visited_partitions, 1,
+        "only the surviving tenant 3 tree is traversed"
+    );
+    assert_eq!(
+        backend.operation_counts().scan,
+        1,
+        "NotEq avoids splitting the directory into fragmented range scans"
+    );
 
     runtime.shutdown().await.expect("shutdown");
 }

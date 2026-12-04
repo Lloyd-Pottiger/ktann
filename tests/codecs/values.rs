@@ -801,8 +801,9 @@ fn manifest_rejects_malformed_identity_configuration_and_discriminants() {
     assert_corrupt(decode_value(codec, id(7), &rich, &bad_fpr));
 
     let mut bad_synopsis_tag = bytes;
-    // The synopsis tag (1 = MinMaxBloom) precedes expected_distinct (4B) + fpr (8B).
-    bad_synopsis_tag[fpr_offset - 5] = 2;
+    // The synopsis tag (0 = MinMax, 1 = MinMaxBloom, 2 = None) precedes
+    // expected_distinct (4B) + fpr (8B).
+    bad_synopsis_tag[fpr_offset - 5] = 3;
     assert_corrupt(decode_value(codec, id(7), &rich, &bad_synopsis_tag));
 }
 
@@ -1007,29 +1008,65 @@ fn schema_and_synopsis_invariants_fail_closed() {
         &nn_bytes,
     ));
 
-    let mut bytes = codec.encode(&synopsis).expect("encode");
-    let bloom_bytes = usize::try_from(
-        manifest.bloom_parameters()[1]
-            .expect("score Bloom")
-            .bit_count(),
-    )
-    .expect("u32 fits usize")
-    .div_ceil(8);
-    let bloom_start = bytes.len() - bloom_bytes;
-    bytes[bloom_start..].fill(0);
-    assert_corrupt(decode_value(codec, id(7), &synopsis, &bytes));
+    // Read-path decode validates Bloom framing (exact byte length and zeroed
+    // trailing padding bits) without re-hashing extrema; semantic Bloom-vs-extrema
+    // consistency is audited offline by `Index::verify` (ADR 0019).
+    let bloom_params = manifest.bloom_parameters()[1].expect("score Bloom");
+    let bloom_bytes = usize::try_from(bloom_params.bit_count())
+        .expect("u32 fits usize")
+        .div_ceil(8);
+    let mut bad_len = codec.encode(&synopsis).expect("encode");
+    bad_len.pop();
+    assert_corrupt(decode_value(codec, id(7), &synopsis, &bad_len));
 
-    let mut bytes = codec.encode(&synopsis).expect("encode");
-    let bloom_start = bytes.len() - bloom_bytes;
-    let unrelated_bit = (0..manifest.bloom_parameters()[1]
-        .expect("score Bloom")
-        .bit_count())
-        .map(|bit| usize::try_from(bit).expect("u32 fits usize"))
-        .find(|bit| bytes[bloom_start + bit / 8] & (1 << (bit % 8)) == 0)
-        .expect("Bloom has an unset bit");
-    bytes[bloom_start..].fill(0);
-    bytes[bloom_start + unrelated_bit / 8] = 1 << (unrelated_bit % 8);
-    assert_corrupt(decode_value(codec, id(7), &synopsis, &bytes));
+    let remainder = bloom_params.bit_count() % 8;
+    if remainder != 0 {
+        let mut bad_padding = codec.encode(&synopsis).expect("encode");
+        let last = bad_padding.last_mut().expect("non-empty bloom");
+        *last |= 1_u8 << remainder;
+        assert_corrupt(decode_value(codec, id(7), &synopsis, &bad_padding));
+    }
+
+    let mut zeroed_bloom = codec.encode(&synopsis).expect("encode");
+    let bloom_start = zeroed_bloom.len() - bloom_bytes;
+    zeroed_bloom[bloom_start..].fill(0);
+    assert!(
+        decode_value(codec, id(7), &synopsis, &zeroed_bloom).is_ok(),
+        "wire-valid Bloom bitset defers extrema consistency checks to Index::verify"
+    );
+
+    // An index where every non-Tree-Key field opts out via `SynopsisConfig::None`
+    // has no synopsis rows and fails closed if any Synopsis value is decoded.
+    let none_manifest = IndexManifest::new(
+        IndexLifecycle::Active,
+        id(9),
+        IndexConfig::new(1, Metric::L2)
+            .expect("config")
+            .with_fields(vec![
+                FieldSchema::new("tag", DataType::String)
+                    .expect("field")
+                    .with_synopsis(SynopsisConfig::None)
+                    .expect("none synopsis"),
+            ])
+            .expect("fields"),
+        [0; 32],
+    )
+    .expect("manifest");
+    assert!(!none_manifest.has_synopsis());
+    round_trip(
+        ValueCodec::bootstrap(),
+        id(9),
+        &PersistentValue::IndexManifest(none_manifest.clone()),
+    );
+    assert_corrupt(decode(
+        index_codec(&none_manifest),
+        &LogicalKey::Synopsis {
+            index: id(9),
+            tree_key: TreeKey::encode(&[], &[]).expect("empty Tree Key"),
+            partition: pk(1),
+        },
+        b"\x0b\x00\x00",
+    ));
 }
 
 #[test]

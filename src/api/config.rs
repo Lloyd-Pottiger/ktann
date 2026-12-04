@@ -1,6 +1,7 @@
 //! Immutable Logical Index and process-local Runtime configuration.
 
 use std::collections::HashSet;
+use std::sync::OnceLock;
 use std::thread;
 use std::time::Duration;
 
@@ -218,14 +219,21 @@ impl IndexConfig {
             .any(|field_id| usize::from(field_id.0) == index)
     }
 
-    /// Returns whether this schema has at least one non-Tree-Key field and
+    /// Returns whether the field at schema position `index` participates in
+    /// persisted `PartitionSynopsis` rows (non-Tree-Key and not `SynopsisConfig::None`).
+    pub(crate) fn is_synopsis_field(&self, index: usize) -> bool {
+        !self.is_tree_key_field(index)
+            && !matches!(self.fields[index].synopsis(), SynopsisConfig::None)
+    }
+
+    /// Returns whether this schema has at least one synopsis-tracked field and
     /// therefore persists `PartitionSynopsis` rows on Leaf Partitions.
     pub(crate) fn has_synopsis(&self) -> bool {
-        (0..self.fields.len()).any(|index| !self.is_tree_key_field(index))
+        (0..self.fields.len()).any(|index| self.is_synopsis_field(index))
     }
 
     /// Returns the exact maximum encoded `PartitionSynopsis` byte length for
-    /// this configuration (`0` when no non-Tree-Key fields exist).
+    /// this configuration (`0` when no fields maintain a synopsis).
     ///
     /// Shared by `IndexConfig::validate_schema` and `IndexManifest` so config
     /// validation and manifest creation enforce the exact same byte boundary.
@@ -233,17 +241,17 @@ impl IndexConfig {
         if !self.has_synopsis() {
             return Ok(0);
         }
-        // ValueKind tag (1 byte) + non-Tree-Key field count (u16).
+        // ValueKind tag (1 byte) + synopsis-tracked field count (u16).
         let mut size = 1_usize + 2;
         for (index, field) in self.fields.iter().enumerate() {
-            if self.is_tree_key_field(index) {
+            if !self.is_synopsis_field(index) {
                 continue;
             }
             let extrema_bytes = maximum_typed_value_len(field.data_type())
                 .checked_mul(2)
                 .ok_or_else(Error::invalid_argument)?;
             let bloom_bytes = match field.synopsis() {
-                SynopsisConfig::MinMax => 0,
+                SynopsisConfig::None | SynopsisConfig::MinMax => 0,
                 SynopsisConfig::MinMaxBloom { .. } => 4_usize
                     .checked_add(field.synopsis().bloom_bytes()?)
                     .ok_or_else(Error::invalid_argument)?,
@@ -394,12 +402,25 @@ fn validate_partition_entries(minimum: u32, maximum: u32) -> Result<()> {
     Ok(())
 }
 
+/// Resolves the default partition cache capacity (25% of total physical RAM)
+/// lazily once per process so callers overriding `partition_cache_bytes` avoid
+/// OS memory queries entirely.
+fn default_partition_cache_bytes() -> u64 {
+    static DEFAULT_BYTES: OnceLock<u64> = OnceLock::new();
+    *DEFAULT_BYTES.get_or_init(|| {
+        let mut system = System::new();
+        system.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
+        (system.total_memory() / 4).min(usize::MAX as u64)
+    })
+}
+
 /// Process-local configuration owned by one Runtime.
 ///
 /// The default partition cache budget is one quarter of the machine's total
-/// physical memory, capped at `usize::MAX`. If memory discovery is unavailable,
-/// the default cache is disabled. Explicit cache capacities override this budget.
-#[derive(Clone, Debug, PartialEq)]
+/// physical memory, capped at `usize::MAX`, resolved lazily on first use. If
+/// memory discovery is unavailable, the default cache is disabled. Explicit
+/// cache capacities override this budget without querying system memory.
+#[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct RuntimeConfig {
     foreground_operation_limit: usize,
@@ -407,7 +428,7 @@ pub struct RuntimeConfig {
     fixup_queue_capacity: usize,
     fixup_attempts: u32,
     foreground_attempts: u32,
-    partition_cache_bytes: u64,
+    partition_cache_bytes: Option<u64>,
     routing_working_bytes: usize,
     default_search_budgets: SearchBudgets,
     write_beam_size: u32,
@@ -416,20 +437,41 @@ pub struct RuntimeConfig {
     retry_max_backoff: Duration,
 }
 
+impl PartialEq for RuntimeConfig {
+    fn eq(&self, other: &Self) -> bool {
+        let cache_equal = match (self.partition_cache_bytes, other.partition_cache_bytes) {
+            (None, None) => true,
+            (Some(left), Some(right)) => left == right,
+            (None, Some(explicit)) | (Some(explicit), None) => {
+                default_partition_cache_bytes() == explicit
+            }
+        };
+        cache_equal
+            && self.foreground_operation_limit == other.foreground_operation_limit
+            && self.maintenance_workers == other.maintenance_workers
+            && self.fixup_queue_capacity == other.fixup_queue_capacity
+            && self.fixup_attempts == other.fixup_attempts
+            && self.foreground_attempts == other.foreground_attempts
+            && self.routing_working_bytes == other.routing_working_bytes
+            && self.default_search_budgets == other.default_search_budgets
+            && self.write_beam_size == other.write_beam_size
+            && self.stalled_timeout == other.stalled_timeout
+            && self.retry_initial_backoff == other.retry_initial_backoff
+            && self.retry_max_backoff == other.retry_max_backoff
+    }
+}
+
 impl Default for RuntimeConfig {
     fn default() -> Self {
         let available = thread::available_parallelism().map_or(1, usize::from);
         let workers = available.clamp(1, 8);
-        let mut system = System::new();
-        system.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
-        let partition_cache_bytes = (system.total_memory() / 4).min(usize::MAX as u64);
         Self {
             foreground_operation_limit: DEFAULT_FOREGROUND_OPERATION_LIMIT,
             maintenance_workers: workers,
             fixup_queue_capacity: DEFAULT_FIXUP_QUEUE_CAPACITY,
             fixup_attempts: DEFAULT_ATTEMPTS,
             foreground_attempts: DEFAULT_ATTEMPTS,
-            partition_cache_bytes,
+            partition_cache_bytes: None,
             routing_working_bytes: 256 * 1024 * 1024,
             default_search_budgets: SearchBudgets::default(),
             write_beam_size: DEFAULT_WRITE_BEAM_SIZE,
@@ -508,7 +550,7 @@ impl RuntimeConfig {
         if usize::try_from(bytes).is_err() {
             return Err(Error::invalid_argument());
         }
-        self.partition_cache_bytes = bytes;
+        self.partition_cache_bytes = Some(bytes);
         Ok(self)
     }
 
@@ -548,7 +590,9 @@ impl RuntimeConfig {
             || self.fixup_queue_capacity < self.maintenance_workers
             || self.fixup_attempts == 0
             || self.foreground_attempts == 0
-            || usize::try_from(self.partition_cache_bytes).is_err()
+            || self
+                .partition_cache_bytes
+                .is_some_and(|bytes| usize::try_from(bytes).is_err())
             || self.routing_working_bytes == 0
             || self.write_beam_size == 0
             || self.write_beam_size > MAX_WRITE_BEAM_SIZE
@@ -591,10 +635,12 @@ impl RuntimeConfig {
         self.foreground_attempts
     }
 
-    /// Returns the decoded partition cache capacity in bytes.
+    /// Returns the decoded partition cache capacity in bytes, resolving the
+    /// physical-memory default lazily when no explicit capacity was set.
     #[must_use]
-    pub const fn partition_cache_bytes(&self) -> u64 {
+    pub fn partition_cache_bytes(&self) -> u64 {
         self.partition_cache_bytes
+            .unwrap_or_else(default_partition_cache_bytes)
     }
 
     /// Returns the default Search Budgets.
@@ -631,5 +677,51 @@ impl RuntimeConfig {
     #[must_use]
     pub const fn retry_max_backoff(&self) -> Duration {
         self.retry_max_backoff
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_config_defers_default_partition_cache_sizing() {
+        let default_a = RuntimeConfig::default();
+        let default_b = RuntimeConfig::default();
+        assert_eq!(default_a.partition_cache_bytes, None);
+        assert_eq!(default_a, default_b);
+
+        let explicit = RuntimeConfig::default()
+            .with_partition_cache_bytes(4096)
+            .expect("explicit cache bytes");
+        assert_eq!(explicit.partition_cache_bytes, Some(4096));
+        assert_eq!(explicit.partition_cache_bytes(), 4096);
+
+        // Resolving the lazy default succeeds and matches an explicit override
+        // with the same resolved capacity.
+        let auto = default_a.partition_cache_bytes();
+        assert!(auto <= usize::MAX as u64);
+        assert_eq!(
+            default_a,
+            RuntimeConfig::default()
+                .with_partition_cache_bytes(auto)
+                .expect("resolved auto cache bytes")
+        );
+    }
+
+    #[test]
+    fn synopsis_none_excludes_field_from_synopsis_tracking() {
+        let config = IndexConfig::new(4, Metric::L2)
+            .expect("config")
+            .with_fields(vec![
+                FieldSchema::new("raw_tag", DataType::String)
+                    .expect("field")
+                    .with_synopsis(SynopsisConfig::None)
+                    .expect("none synopsis"),
+            ])
+            .expect("fields");
+        assert!(!config.is_synopsis_field(0));
+        assert!(!config.has_synopsis());
+        assert_eq!(config.maximum_synopsis_encoded_len().expect("len"), 0);
     }
 }

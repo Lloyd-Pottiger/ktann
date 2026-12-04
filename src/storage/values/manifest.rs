@@ -1,6 +1,9 @@
 //! Persistent namespace and Index Manifest values.
 
 use std::num::NonZeroU8;
+use std::sync::Arc;
+
+use bytes::Bytes;
 
 use crate::api::{
     DataType, Error, ErrorKind, FieldId, FieldSchema, IndexConfig, LogicalIndexId, MAX_FIELDS,
@@ -10,7 +13,7 @@ use crate::api::{
 use crate::storage::FORMAT_VERSION;
 
 use super::wire::{Decoder, Encoder};
-use super::{MAX_SYNOPSIS_BYTES, ROTATION_SEED_BYTES, corrupt};
+use super::{MAX_SYNOPSIS_BYTES, ROTATION_SEED_BYTES, ValueKind, corrupt};
 
 /// The lifecycle state persisted in an Index Manifest.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -71,25 +74,37 @@ impl BloomParameters {
     }
 }
 
+/// Deterministically derived per-index metadata shared behind an [`Arc`] so
+/// cloning an [`IndexManifest`] (for example across lifecycle transitions) is
+/// O(1) and keeps the manifest struct compact.
+#[derive(Debug, PartialEq)]
+struct DerivedManifest {
+    bloom_parameters: Box<[Option<BloomParameters>]>,
+    synopsis_fields: Box<[usize]>,
+    synopsis_ordinals: [Option<NonZeroU8>; MAX_FIELDS],
+    tree_key_ordinals: [Option<NonZeroU8>; MAX_FIELDS],
+    maximum_synopsis_encoded_len: u32,
+    expected_active_manifest_bytes: Bytes,
+}
+
 /// The authoritative persistent metadata for one Logical Index.
 ///
-/// Derived Bloom parameters and non-Tree-Key synopsis mappings are computed
-/// deterministically from `config` on construction and decode rather than
-/// persisted redundantly on wire.
+/// Derived Bloom parameters, synopsis mappings, Tree Key ordinals, and the
+/// canonical Active manifest wire bytes are computed deterministically from
+/// `config` on construction and decode rather than persisted redundantly.
 #[derive(Clone, Debug, PartialEq)]
 pub struct IndexManifest {
     lifecycle: IndexLifecycle,
     logical_index_id: LogicalIndexId,
     config: IndexConfig,
     rotation_seed: [u8; ROTATION_SEED_BYTES],
-    bloom_parameters: Box<[Option<BloomParameters>]>,
-    synopsis_fields: Box<[usize]>,
-    maximum_synopsis_encoded_len: u32,
+    derived: Arc<DerivedManifest>,
 }
 
 impl IndexManifest {
     /// Creates an Index Manifest in the supported persistent format, deriving
-    /// exact Bloom parameters and non-Tree-Key synopsis mappings from `config`.
+    /// exact Bloom parameters, synopsis mappings, Tree Key ordinals, and
+    /// canonical Active manifest wire bytes from `config`.
     pub fn new(
         lifecycle: IndexLifecycle,
         logical_index_id: LogicalIndexId,
@@ -104,23 +119,52 @@ impl IndexManifest {
             .collect::<Result<Vec<_>>>()?
             .into_boxed_slice();
         let synopsis_fields = (0..config.fields().len())
-            .filter(|&index| !config.is_tree_key_field(index))
+            .filter(|&index| config.is_synopsis_field(index))
             .collect::<Vec<_>>()
             .into_boxed_slice();
+        // MAX_FIELDS == 16, so `ordinal + 1` is strictly within `1..=16`.
+        const { assert!(MAX_FIELDS < u8::MAX as usize) };
+        let mut synopsis_ordinals = [None; MAX_FIELDS];
+        for (ordinal, &field_index) in synopsis_fields.iter().enumerate() {
+            if let Some(slot) = synopsis_ordinals.get_mut(field_index) {
+                *slot = NonZeroU8::new(ordinal as u8 + 1);
+            }
+        }
+        let mut tree_key_ordinals = [None; MAX_FIELDS];
+        for (ordinal, field_id) in config.tree_key_fields().iter().enumerate() {
+            if let Some(slot) = tree_key_ordinals.get_mut(usize::from(field_id.0)) {
+                *slot = NonZeroU8::new(ordinal as u8 + 1);
+            }
+        }
         let maximum_synopsis_encoded_len = config.maximum_synopsis_encoded_len()?;
         if maximum_synopsis_encoded_len > MAX_SYNOPSIS_BYTES {
             return Err(Error::invalid_argument());
         }
         let maximum_synopsis_encoded_len =
             u32::try_from(maximum_synopsis_encoded_len).map_err(|_| Error::invalid_argument())?;
+        let mut active_encoder = Encoder::new(ValueKind::IndexManifest);
+        encode_index_manifest_parts(
+            &mut active_encoder,
+            IndexLifecycle::Active,
+            logical_index_id,
+            &config,
+            &rotation_seed,
+        )?;
+        let expected_active_manifest_bytes = Bytes::from(active_encoder.finish()?);
+        let derived = Arc::new(DerivedManifest {
+            bloom_parameters,
+            synopsis_fields,
+            synopsis_ordinals,
+            tree_key_ordinals,
+            maximum_synopsis_encoded_len,
+            expected_active_manifest_bytes,
+        });
         Ok(Self {
             lifecycle,
             logical_index_id,
             config,
             rotation_seed,
-            bloom_parameters,
-            synopsis_fields,
-            maximum_synopsis_encoded_len,
+            derived,
         })
     }
 
@@ -166,43 +210,54 @@ impl IndexManifest {
     }
 
     /// Returns exact Bloom parameters aligned with the full field schema
-    /// (`None` for `MinMax` and Tree Key fields).
+    /// (`None` for `SynopsisConfig::None`, `MinMax`, and Tree Key fields).
     #[must_use]
     pub fn bloom_parameters(&self) -> &[Option<BloomParameters>] {
-        &self.bloom_parameters
+        &self.derived.bloom_parameters
     }
 
     /// Returns whether leaves in this Logical Index persist `Synopsis` and
-    /// `DrainSynopsis` KV rows (true iff at least one non-Tree-Key field exists).
+    /// `DrainSynopsis` KV rows (true iff at least one non-Tree-Key field enables a synopsis).
     #[must_use]
     pub fn has_synopsis(&self) -> bool {
-        !self.synopsis_fields.is_empty()
+        !self.derived.synopsis_fields.is_empty()
     }
 
     /// Returns the ascending schema positions tracked inside `PartitionSynopsis`
-    /// (non-Tree-Key fields only).
+    /// (non-Tree-Key fields with `MinMax` or `MinMaxBloom` configured).
     pub(crate) fn synopsis_field_indices(&self) -> &[usize] {
-        &self.synopsis_fields
+        &self.derived.synopsis_fields
     }
 
     /// Returns the 1-based position inside `PartitionSynopsis::fields()` for
-    /// each schema field (`None` for Tree Key fields).
+    /// each schema field (`None` for Tree Key fields and `SynopsisConfig::None` fields).
     pub(crate) fn synopsis_ordinals(&self) -> [Option<NonZeroU8>; MAX_FIELDS] {
-        // MAX_FIELDS == 16, so `ordinal + 1` is strictly within `1..=16`.
-        const { assert!(MAX_FIELDS < u8::MAX as usize) };
-        let mut ordinals = [None; MAX_FIELDS];
-        for (ordinal, &field_index) in self.synopsis_fields.iter().enumerate() {
-            if let Some(slot) = ordinals.get_mut(field_index) {
-                *slot = NonZeroU8::new(ordinal as u8 + 1);
-            }
-        }
-        ordinals
+        self.derived.synopsis_ordinals
+    }
+
+    /// Returns the 1-based Tree Key ordinal for each schema field position
+    /// (`None` for non-Tree-Key fields), stored inline without heap allocation.
+    pub(crate) fn tree_key_ordinals(&self) -> [Option<NonZeroU8>; MAX_FIELDS] {
+        self.derived.tree_key_ordinals
+    }
+
+    /// Returns the precomputed canonical wire bytes of this index's `Active`
+    /// `IndexManifest` value for fast read-path snapshot validation.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired into snapshot manifest validation in Wave 2"
+        )
+    )]
+    pub(crate) fn expected_active_manifest_bytes(&self) -> Bytes {
+        self.derived.expected_active_manifest_bytes.clone()
     }
 
     /// Returns the exact maximum encoded Synopsis length for this Manifest
     /// (`0` when [`Self::has_synopsis`] is false).
-    pub(crate) const fn maximum_synopsis_encoded_len(&self) -> usize {
-        self.maximum_synopsis_encoded_len as usize
+    pub(crate) fn maximum_synopsis_encoded_len(&self) -> usize {
+        self.derived.maximum_synopsis_encoded_len as usize
     }
 
     /// Returns Tree Key field types in their declared order.
@@ -220,7 +275,7 @@ impl IndexManifest {
         self.logical_index_id == other.logical_index_id
             && self.config == other.config
             && self.rotation_seed == other.rotation_seed
-            && self.bloom_parameters == other.bloom_parameters
+            && self.bloom_parameters() == other.bloom_parameters()
     }
 }
 
@@ -283,14 +338,29 @@ pub(super) fn decode_index_name_entry(decoder: &mut Decoder) -> Result<IndexName
 /// Serializes the index configuration in canonical field order without
 /// redundant derived Bloom parameters.
 pub(super) fn encode_index_manifest(encoder: &mut Encoder, manifest: &IndexManifest) -> Result<()> {
+    encode_index_manifest_parts(
+        encoder,
+        manifest.lifecycle,
+        manifest.logical_index_id,
+        manifest.config(),
+        manifest.rotation_seed(),
+    )
+}
+
+fn encode_index_manifest_parts(
+    encoder: &mut Encoder,
+    lifecycle: IndexLifecycle,
+    logical_index_id: LogicalIndexId,
+    config: &IndexConfig,
+    rotation_seed: &[u8; ROTATION_SEED_BYTES],
+) -> Result<()> {
     encoder.u16(FORMAT_VERSION);
-    encoder.u8(match manifest.lifecycle {
+    encoder.u8(match lifecycle {
         IndexLifecycle::Building => 2,
         IndexLifecycle::Active => 0,
         IndexLifecycle::Dropping => 1,
     });
-    encoder.u64(manifest.logical_index_id.get());
-    let config = manifest.config();
+    encoder.u64(logical_index_id.get());
     encoder.u32(u32::try_from(config.dimension()).map_err(|_| Error::invalid_argument())?);
     encoder.u8(encode_metric(config.metric()));
     encoder.u16(u16::try_from(config.fields().len()).map_err(|_| Error::invalid_argument())?);
@@ -308,6 +378,7 @@ pub(super) fn encode_index_manifest(encoder: &mut Encoder, manifest: &IndexManif
                 encoder.u32(expected_distinct.get());
                 encoder.f64(*false_positive_rate)?;
             }
+            SynopsisConfig::None => encoder.u8(2),
         }
     }
     encoder
@@ -328,7 +399,7 @@ pub(super) fn encode_index_manifest(encoder: &mut Encoder, manifest: &IndexManif
             encoder.bytes(&graph.seed());
         }
     }
-    encoder.bytes(&manifest.rotation_seed);
+    encoder.bytes(rotation_seed);
     Ok(())
 }
 
@@ -370,6 +441,7 @@ pub(super) fn decode_index_manifest(decoder: &mut Decoder) -> Result<IndexManife
                     false_positive_rate,
                 }
             }
+            2 => SynopsisConfig::None,
             _ => return Err(corrupt()),
         };
         let mut field = FieldSchema::new(name, data_type).map_err(|_| corrupt())?;
@@ -454,5 +526,108 @@ fn decode_data_type(tag: u8) -> Result<DataType> {
         2 => Ok(DataType::F64),
         3 => Ok(DataType::String),
         _ => Err(corrupt()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::{NonZeroU8, NonZeroU32};
+
+    use super::*;
+    use crate::storage::keys::LogicalKey;
+    use crate::storage::values::{PersistentValue, ValueCodec};
+
+    #[test]
+    fn expected_active_manifest_bytes_and_ordinals_survive_lifecycle_and_roundtrip() {
+        let config = IndexConfig::new(4, Metric::L2)
+            .expect("config")
+            .with_fields(vec![
+                FieldSchema::new("unindexed", DataType::String)
+                    .expect("field")
+                    .with_synopsis(SynopsisConfig::None)
+                    .expect("synopsis"),
+                FieldSchema::new("tenant", DataType::I64).expect("field"),
+                FieldSchema::new("score", DataType::F64)
+                    .expect("field")
+                    .nullable()
+                    .with_synopsis(SynopsisConfig::MinMaxBloom {
+                        expected_distinct: NonZeroU32::new(16).expect("nonzero"),
+                        false_positive_rate: 0.1,
+                    })
+                    .expect("synopsis"),
+                FieldSchema::new("region", DataType::String).expect("field"),
+            ])
+            .expect("fields")
+            .with_tree_key_fields(vec![FieldId(3), FieldId(1)])
+            .expect("tree keys");
+        let id = LogicalIndexId::new(9).expect("id");
+        let seed = [0xAB_u8; ROTATION_SEED_BYTES];
+
+        let active = IndexManifest::new(IndexLifecycle::Active, id, config.clone(), seed)
+            .expect("active manifest");
+        let building = active.with_lifecycle(IndexLifecycle::Building);
+        let dropping = IndexManifest::new(IndexLifecycle::Dropping, id, config, seed)
+            .expect("dropping manifest");
+
+        let encoded_active = ValueCodec::bootstrap()
+            .encode(&PersistentValue::IndexManifest(active.clone()))
+            .expect("encode active");
+        assert_eq!(active.expected_active_manifest_bytes(), encoded_active);
+        assert_eq!(building.expected_active_manifest_bytes(), encoded_active);
+        assert_eq!(dropping.expected_active_manifest_bytes(), encoded_active);
+
+        let decoded = match ValueCodec::bootstrap()
+            .decode(&LogicalKey::Manifest(id), Bytes::from(encoded_active))
+            .expect("decode active")
+        {
+            PersistentValue::IndexManifest(m) => m,
+            other => panic!("expected IndexManifest, got {other:?}"),
+        };
+        assert_eq!(decoded, active);
+
+        // Tree Key ordinals: FieldId(3) -> 1, FieldId(1) -> 2, others -> None.
+        let mut expected_tk = [None; MAX_FIELDS];
+        expected_tk[3] = NonZeroU8::new(1);
+        expected_tk[1] = NonZeroU8::new(2);
+        assert_eq!(decoded.tree_key_ordinals(), expected_tk);
+
+        // Only `score` (FieldId(2)) is synopsis-tracked; `unindexed` opted out via None.
+        assert!(decoded.has_synopsis());
+        assert_eq!(decoded.synopsis_field_indices(), &[2]);
+        let mut expected_syn = [None; MAX_FIELDS];
+        expected_syn[2] = NonZeroU8::new(1);
+        assert_eq!(decoded.synopsis_ordinals(), expected_syn);
+    }
+
+    #[test]
+    fn all_none_synopsis_fields_disable_partition_synopses() {
+        let config = IndexConfig::new(2, Metric::Cosine)
+            .expect("config")
+            .with_fields(vec![
+                FieldSchema::new("tenant", DataType::I64).expect("field"),
+                FieldSchema::new("note", DataType::String)
+                    .expect("field")
+                    .nullable()
+                    .with_synopsis(SynopsisConfig::None)
+                    .expect("synopsis"),
+            ])
+            .expect("fields")
+            .with_tree_key_fields(vec![FieldId(0)])
+            .expect("tree keys");
+        let id = LogicalIndexId::new(3).expect("id");
+        let manifest =
+            IndexManifest::new(IndexLifecycle::Active, id, config, [0; ROTATION_SEED_BYTES])
+                .expect("manifest");
+        assert!(!manifest.has_synopsis());
+        assert!(manifest.synopsis_field_indices().is_empty());
+        assert_eq!(manifest.maximum_synopsis_encoded_len(), 0);
+
+        let bytes = ValueCodec::bootstrap()
+            .encode(&PersistentValue::IndexManifest(manifest.clone()))
+            .expect("encode");
+        let decoded = ValueCodec::bootstrap()
+            .decode(&LogicalKey::Manifest(id), Bytes::from(bytes))
+            .expect("decode");
+        assert_eq!(decoded, PersistentValue::IndexManifest(manifest));
     }
 }

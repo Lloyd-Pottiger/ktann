@@ -844,7 +844,7 @@ fn conservative(
     recomputed: &PartitionSynopsis,
     manifest: &IndexManifest,
 ) -> bool {
-    if !stored.has_shape_for(manifest) || !recomputed.has_shape_for(manifest) {
+    if stored.validate_bloom_consistency(manifest).is_err() || !recomputed.has_shape_for(manifest) {
         return false;
     }
     for (stored, recomputed) in stored.fields().iter().zip(recomputed.fields()) {
