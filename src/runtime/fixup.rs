@@ -1,20 +1,13 @@
 //! Bounded, deduplicating process-local Structure Maintenance scheduling.
 //!
-//! One Logical Index ID, Tree Key, and Partition Key occupies one admission
-//! slot across pending and running work. Queue capacity, worker count, retry
-//! backoff, and steps per execution are bounded. Duplicate and saturated
-//! offers are counted; lost work is rediscovered from searchable durable
-//! states by later relevant accesses (ADR 0006).
-//!
-//! Workers settle completed work, stall merges without a legal target,
-//! yield successful unfinished work to the queue tail, and retire errors or
-//! cancelled work without changing durable state. A completed split replaces
-//! its admission with bounded offers for any actionable targets or updated
-//! parent in one queue transition, then publishes the final backlog.
-//!
-//! Shutdown cancels pending work and lets an admitted bounded transaction
-//! finish. Worker lifecycle guards keep the backend alive until all workers
-//! stop. The split and merge state machines live in [`crate::maintenance`].
+//! Each `(LogicalIndexId, TreeKey, PartitionKey)` occupies at most one
+//! admission slot across pending and running work. Capacity, worker count,
+//! retry backoff, and steps per execution are bounded. Active indexes register
+//! for bounded, cursor-resuming scans of their persistent `MaintenanceHint`
+//! prefix (`0x07`) on open, queue saturation, deferred recovery-age expiry,
+//! topology-blocked completion, and bounded transient-error backoff, sleeping
+//! with zero polling when idle. The split and merge state machines live in
+//! [`crate::maintenance`].
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{Arc, MutexGuard};
@@ -35,9 +28,7 @@ use super::RuntimeInner;
 use super::lifecycle::{RetryPolicy, now_unix_millis};
 use super::{reads, writes};
 
-/// Maximum number of active Logical Indexes tracked for persistent hint
-/// recovery. Dropping an index or observing `IndexNotFound` / `IndexDropping`
-/// removes its entry immediately; overflow evicts the oldest idle entry first.
+/// Maximum active Logical Indexes tracked for persistent hint recovery.
 const MAX_TRACKED_INDEXES: usize = 1_024;
 
 /// Maximum persistent hint keys read per bounded recovery scan page.
@@ -46,49 +37,50 @@ const HINT_SCAN_PAGE_ITEMS: usize = 64;
 /// Maximum encoded bytes read per bounded recovery scan page.
 const HINT_SCAN_PAGE_BYTES: usize = 64 * 1024;
 
-/// Maximum consecutive transient-error rescans per index without any step
-/// making progress. A later reopen, saturation, or completion resets the count.
+/// Maximum consecutive transient-error rescans per index without progress.
 const MAX_TRANSIENT_ERROR_RESCANS: u32 = 8;
+
+/// Pending fresh-scan trigger for one tracked index.
+#[derive(Clone, Copy)]
+enum ScanNeed {
+    None,
+    Now,
+    At(Instant),
+}
 
 /// Per-index persistent `MaintenanceHint` recovery scan state.
 struct TrackedIndex {
     manifest: Arc<IndexManifest>,
-    /// Resumable cursor inside `LogicalRange::maintenance_hints(manifest)` while
-    /// a bounded recovery pass is underway.
+    /// Resumable cursor inside `LogicalRange::maintenance_hints(manifest)`.
     cursor: Option<LogicalScanCursor>,
-    /// Whether another pass from the start of the hint prefix is required once
-    /// any active pass finishes.
-    needs_scan: bool,
-    /// Earliest instant at which a delayed recovery pass may start (for
-    /// `stalled_timeout` deferral or bounded transient-error backoff).
-    retry_at: Option<Instant>,
+    scan_need: ScanNeed,
     /// True while one worker is scanning a page for this index.
     scanning: bool,
     /// True if a merge or graph exposure is waiting on another partition's
-    /// topology transition; triggers a rescan once any split or merge completes.
+    /// topology transition; triggers an immediate rescan once any split or
+    /// merge completes.
     rescan_on_completion: bool,
-    /// Consecutive error-triggered rescans without progress on this index.
     consecutive_error_rescans: u32,
-    /// Monotonic touch sequence for deterministic bounded eviction.
     last_touched: u64,
 }
 
 impl TrackedIndex {
     const fn is_idle(&self) -> bool {
-        !self.scanning && !self.needs_scan && self.cursor.is_none() && self.retry_at.is_none()
+        !self.scanning && self.cursor.is_none() && matches!(self.scan_need, ScanNeed::None)
     }
 
-    fn schedule_retry_at(&mut self, at: Instant) {
-        // Do not delay an already-pending immediate rescan (e.g. from queue
-        // saturation or index open) behind a later backoff or recovery-age wait.
-        if self.needs_scan && self.retry_at.is_none() {
-            return;
-        }
-        self.needs_scan = true;
-        self.retry_at = Some(match self.retry_at {
-            Some(existing) => existing.min(at),
-            None => at,
-        });
+    fn request_immediate(&mut self) {
+        self.scan_need = ScanNeed::Now;
+        self.consecutive_error_rescans = 0;
+    }
+
+    fn schedule_at(&mut self, at: Instant) {
+        // Never delay an already-pending immediate rescan behind a later timer.
+        self.scan_need = match self.scan_need {
+            ScanNeed::Now => ScanNeed::Now,
+            ScanNeed::At(existing) => ScanNeed::At(existing.min(at)),
+            ScanNeed::None => ScanNeed::At(at),
+        };
     }
 
     fn schedule_transient_error(&mut self, config: &RuntimeConfig, now: Instant) {
@@ -103,32 +95,26 @@ impl TrackedIndex {
                 backoff.min(config.retry_max_backoff())
             });
         self.consecutive_error_rescans = self.consecutive_error_rescans.saturating_add(1);
-        self.schedule_retry_at(now + delay);
+        self.schedule_at(now + delay);
     }
 }
 
-/// Next action for an idle maintenance worker when the in-memory queue is empty.
+/// One bounded persistent-hint scan page selected for a worker.
+struct ScanJob {
+    index: LogicalIndexId,
+    manifest: Arc<IndexManifest>,
+    cursor: Option<LogicalScanCursor>,
+    item_limit: usize,
+}
+
+/// Next worker action when the in-memory Fixup queue is empty.
 enum ScanSchedule {
-    /// Scan one bounded page of persistent hints for one tracked index.
-    Run {
-        index: LogicalIndexId,
-        manifest: Arc<IndexManifest>,
-        cursor: Option<LogicalScanCursor>,
-        item_limit: usize,
-    },
-    /// Sleep until a deferred recovery pass becomes due (or a new offer arrives).
-    SleepUntil(Instant),
-    /// Nothing to scan; sleep until notified.
-    Idle,
+    Run(ScanJob),
+    Wait(Option<Instant>),
 }
 
 /// One unit of demand-driven Structure Maintenance: one partition of one tree
-/// of one Logical Index.
-///
-/// The key identifies rediscovery, not a persisted task: execution re-reads
-/// the durable state and performs whatever step comes next, so a stale or
-/// repeated key is harmless. `Debug` is safe: the Tree Key's own `Debug` is
-/// redacted.
+/// of one Logical Index. `Debug` stays redacted through [`TreeKey`].
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct FixupKey {
     index: LogicalIndexId,
@@ -136,11 +122,7 @@ struct FixupKey {
     partition: PartitionKey,
 }
 
-/// One admitted Fixup: its rediscovery key and the offering handle's Manifest.
-///
-/// Execution validates the persisted Active Manifest against this identity on
-/// every step, so a Fixup offered before an index drop settles or retires
-/// without touching the replacement index.
+/// One admitted Fixup carrying its offering handle's Manifest identity.
 struct FixupOffer {
     key: FixupKey,
     manifest: Arc<IndexManifest>,
@@ -149,30 +131,18 @@ struct FixupOffer {
 }
 
 /// Cumulative, privacy-safe observations of the process-local Fixup queue.
-///
-/// Counts only; the `ktann.fixup.*` facade series are emitted alongside
-/// (design `runtime-operations.md` §5). Saturating arithmetic keeps the
-/// counters themselves bounded and panic-free.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct FixupStats {
-    /// Keys that took a queue slot.
     enqueued: u64,
-    /// Offers dropped because the key was already pending or running.
     duplicate: u64,
-    /// Offers dropped because the queue was full.
     saturated: u64,
-    /// Executions that reached a no-more-work outcome (idle or completed).
     settled: u64,
-    /// Executions that stopped on a stalled merge with no legal target.
     stalled: u64,
-    /// Executions that yielded after making a full step budget of progress.
     yielded: u64,
-    /// Executions that stopped early because of an error or shutdown.
     retired: u64,
 }
 
 impl FixupStats {
-    /// Counts one finished execution's outcome.
     fn record(&mut self, execution: FixupExecution) {
         let counter = match execution {
             FixupExecution::Settled => &mut self.settled,
@@ -184,12 +154,74 @@ impl FixupStats {
     }
 }
 
+/// Batched queue-offer counts emitted outside the queue lock.
+#[derive(Default)]
+struct AdmissionBatch {
+    enqueued: u64,
+    duplicate: u64,
+    saturated: u64,
+}
+
+impl AdmissionBatch {
+    fn record(&mut self, admission: FixupAdmission) {
+        match admission {
+            FixupAdmission::Enqueued => self.enqueued += 1,
+            FixupAdmission::Duplicate => self.duplicate += 1,
+            FixupAdmission::Saturated => self.saturated += 1,
+        }
+    }
+
+    fn report(&self) {
+        for (admission, count) in [
+            (FixupAdmission::Enqueued, self.enqueued),
+            (FixupAdmission::Duplicate, self.duplicate),
+            (FixupAdmission::Saturated, self.saturated),
+        ] {
+            if count > 0 {
+                metrics::fixup_admission(admission, count);
+            }
+        }
+    }
+}
+
+/// Post-execution hint-recovery action derived from one bounded [`drive`] pass.
+enum RecoveryAction {
+    None,
+    Defer(Duration),
+    WaitForCompletion,
+    TopologyCompleted,
+    Error(ErrorKind),
+}
+
+/// Result of one bounded Fixup execution.
+struct FixupOutcome {
+    execution: FixupExecution,
+    action: RecoveryAction,
+    followups: Vec<PartitionKey>,
+    made_progress: bool,
+}
+
+impl FixupOutcome {
+    const fn new() -> Self {
+        Self {
+            execution: FixupExecution::Retired,
+            action: RecoveryAction::None,
+            followups: Vec::new(),
+            made_progress: false,
+        }
+    }
+
+    fn finish(mut self, execution: FixupExecution, action: RecoveryAction) -> Self {
+        self.execution = execution;
+        self.action = action;
+        self
+    }
+}
+
 /// The bounded, deduplicating process-local Fixup queue.
 ///
-/// `admitted` holds every key with a slot, pending or running, which is what
-/// makes an offer during execution coalesce instead of queueing behind the
-/// running execution: the executor keeps advancing the partition within its
-/// bounded step budget, then yields unfinished successful work to the queue.
+/// `admitted` holds every key with a slot, pending or running, so offers during
+/// execution coalesce instead of queueing behind the running worker.
 pub(crate) struct FixupQueue {
     pending: VecDeque<FixupOffer>,
     admitted: HashSet<FixupKey>,
@@ -219,9 +251,7 @@ impl FixupQueue {
         let seq = self.touch_seq;
         if let Some(entry) = self.tracked_indexes.get_mut(&index) {
             entry.manifest = manifest;
-            entry.needs_scan = true;
-            entry.retry_at = None;
-            entry.consecutive_error_rescans = 0;
+            entry.request_immediate();
             entry.last_touched = seq;
             return;
         }
@@ -247,8 +277,7 @@ impl FixupQueue {
             TrackedIndex {
                 manifest,
                 cursor: None,
-                needs_scan: true,
-                retry_at: None,
+                scan_need: ScanNeed::Now,
                 scanning: false,
                 rescan_on_completion: false,
                 consecutive_error_rescans: 0,
@@ -257,35 +286,22 @@ impl FixupQueue {
         );
     }
 
-    /// Removes an index from persistent hint recovery (e.g. after drop).
     fn unregister_index(&mut self, index: LogicalIndexId) {
         self.tracked_indexes.remove(&index);
     }
 
-    /// Marks a tracked index for immediate hint rescan after queue saturation.
-    fn mark_saturated(&mut self, index: LogicalIndexId) {
-        if let Some(entry) = self.tracked_indexes.get_mut(&index) {
-            entry.needs_scan = true;
-            entry.retry_at = None;
-            entry.consecutive_error_rescans = 0;
-        }
-    }
-
-    /// Returns whether any tracked index has an active scan cursor, immediate
-    /// rescan flag, or pending retry timer.
     fn has_pending_scan_or_timer(&self) -> bool {
-        self.tracked_indexes
-            .values()
-            .any(|entry| !entry.scanning && (entry.cursor.is_some() || entry.needs_scan))
+        self.tracked_indexes.values().any(|entry| {
+            !entry.scanning
+                && (entry.cursor.is_some() || !matches!(entry.scan_need, ScanNeed::None))
+        })
     }
 
     /// Picks the next bounded hint-recovery scan page when the queue is empty.
     fn next_scan_job(&mut self, now: Instant) -> ScanSchedule {
         let free_slots = self.capacity.saturating_sub(self.backlog());
         if free_slots == 0 {
-            // Every slot is currently running on another worker; wait until a
-            // running Fixup finishes and frees capacity.
-            return ScanSchedule::Idle;
+            return ScanSchedule::Wait(None);
         }
         let item_limit = free_slots.min(HINT_SCAN_PAGE_ITEMS);
         let mut earliest_retry: Option<Instant> = None;
@@ -293,50 +309,79 @@ impl FixupQueue {
             if entry.scanning {
                 continue;
             }
-            if entry.cursor.is_some() {
-                let cursor = entry.cursor.take();
+            if let Some(cursor) = entry.cursor.take() {
                 entry.scanning = true;
-                return ScanSchedule::Run {
+                return ScanSchedule::Run(ScanJob {
                     index,
                     manifest: Arc::clone(&entry.manifest),
-                    cursor,
+                    cursor: Some(cursor),
                     item_limit,
-                };
+                });
             }
-            if entry.needs_scan {
-                match entry.retry_at {
-                    Some(at) if at > now => {
-                        earliest_retry = Some(match earliest_retry {
-                            Some(existing) => existing.min(at),
-                            None => at,
-                        });
-                    }
-                    _ => {
-                        entry.needs_scan = false;
-                        entry.retry_at = None;
-                        entry.scanning = true;
-                        return ScanSchedule::Run {
-                            index,
-                            manifest: Arc::clone(&entry.manifest),
-                            cursor: None,
-                            item_limit,
-                        };
-                    }
+            match entry.scan_need {
+                ScanNeed::None => {}
+                ScanNeed::At(at) if at > now => {
+                    earliest_retry = Some(earliest_retry.map_or(at, |existing| existing.min(at)));
+                }
+                ScanNeed::Now | ScanNeed::At(_) => {
+                    entry.scan_need = ScanNeed::None;
+                    entry.scanning = true;
+                    return ScanSchedule::Run(ScanJob {
+                        index,
+                        manifest: Arc::clone(&entry.manifest),
+                        cursor: None,
+                        item_limit,
+                    });
                 }
             }
         }
-        earliest_retry.map_or(ScanSchedule::Idle, ScanSchedule::SleepUntil)
+        ScanSchedule::Wait(earliest_retry)
     }
 
-    /// The process-local maintenance backlog: pending plus running Fixups.
+    fn apply_outcome(
+        &mut self,
+        index: LogicalIndexId,
+        action: RecoveryAction,
+        made_progress: bool,
+        config: &RuntimeConfig,
+    ) {
+        if matches!(
+            action,
+            RecoveryAction::Error(ErrorKind::IndexNotFound | ErrorKind::IndexDropping)
+        ) {
+            self.unregister_index(index);
+            return;
+        }
+        let Some(entry) = self.tracked_indexes.get_mut(&index) else {
+            return;
+        };
+        if made_progress {
+            entry.consecutive_error_rescans = 0;
+        }
+        match action {
+            RecoveryAction::None => {}
+            RecoveryAction::Defer(wait) => entry.schedule_at(Instant::now() + wait),
+            RecoveryAction::WaitForCompletion => entry.rescan_on_completion = true,
+            RecoveryAction::TopologyCompleted => {
+                if entry.rescan_on_completion {
+                    entry.rescan_on_completion = false;
+                    entry.scan_need = ScanNeed::Now;
+                }
+            }
+            RecoveryAction::Error(
+                ErrorKind::ContentionExhausted
+                | ErrorKind::CommitOutcomeUnknown
+                | ErrorKind::RetryableAbort,
+            ) => entry.schedule_transient_error(config, Instant::now()),
+            RecoveryAction::Error(_) => {}
+        }
+    }
+
     fn backlog(&self) -> usize {
         self.admitted.len()
     }
 
     /// Admits one offered Fixup under the deduplication and capacity policy.
-    ///
-    /// The Manifest Arc is cloned only on the enqueue path; duplicate and
-    /// saturated offers drop without touching its refcount.
     fn offer(&mut self, key: FixupKey, manifest: &Arc<IndexManifest>) -> FixupAdmission {
         if self.admitted.contains(&key) {
             self.stats.duplicate = self.stats.duplicate.saturating_add(1);
@@ -344,7 +389,9 @@ impl FixupQueue {
         }
         if self.backlog() >= self.capacity {
             self.stats.saturated = self.stats.saturated.saturating_add(1);
-            self.mark_saturated(key.index);
+            if let Some(entry) = self.tracked_indexes.get_mut(&key.index) {
+                entry.request_immediate();
+            }
             return FixupAdmission::Saturated;
         }
         self.admitted.insert(key.clone());
@@ -357,25 +404,33 @@ impl FixupQueue {
         FixupAdmission::Enqueued
     }
 
-    /// Takes the oldest pending Fixup into running state.
-    ///
-    /// The key keeps its slot while running, so concurrent duplicate offers
-    /// still coalesce. [`FixupQueue::finish`] releases the slot.
+    fn offer_batch<I>(&mut self, manifest: &Arc<IndexManifest>, partitions: I) -> AdmissionBatch
+    where
+        I: IntoIterator<Item = (TreeKey, PartitionKey)>,
+    {
+        let index = manifest.logical_index_id();
+        let mut batch = AdmissionBatch::default();
+        for (tree_key, partition) in partitions {
+            batch.record(self.offer(
+                FixupKey {
+                    index,
+                    tree_key,
+                    partition,
+                },
+                manifest,
+            ));
+        }
+        batch
+    }
+
     fn pop(&mut self) -> Option<FixupOffer> {
         self.pending.pop_front()
     }
 
-    /// Releases one running Fixup's slot after its execution ended.
-    ///
-    /// Called from the worker's running guard, so it also runs when the
-    /// worker task is aborted mid-execution: an interrupted Fixup never leaks
-    /// its admission slot.
     fn finish(&mut self, key: &FixupKey) {
         self.admitted.remove(key);
     }
 
-    /// Returns one successfully progressing Fixup to the queue tail without
-    /// releasing its bounded admission slot.
     fn yield_back(&mut self, offer: &FixupOffer) {
         debug_assert!(self.admitted.contains(&offer.key));
         self.pending.push_back(FixupOffer {
@@ -385,11 +440,7 @@ impl FixupQueue {
         });
     }
 
-    /// Drops every pending Fixup, keeping only running admissions, and returns
-    /// the remaining backlog.
-    ///
-    /// Shutdown cancels work that has not begun; running executions release
-    /// their own slots through [`FixupQueue::finish`].
+    /// Drops every pending Fixup, keeping only running admissions.
     fn drain_pending(&mut self) -> usize {
         while let Some(offer) = self.pending.pop_front() {
             self.admitted.remove(&offer.key);
@@ -399,8 +450,7 @@ impl FixupQueue {
 }
 
 impl<B: Backend> RuntimeInner<B> {
-    /// Registers an opened or newly created Active Logical Index for bounded
-    /// startup and overflow `MaintenanceHint` recovery.
+    /// Registers an Active Logical Index for bounded persistent-hint recovery.
     pub(crate) fn register_index_for_maintenance(&self, manifest: &Arc<IndexManifest>) {
         if self.config().maintenance_workers() == 0 || !self.is_accepting() {
             return;
@@ -415,47 +465,18 @@ impl<B: Backend> RuntimeInner<B> {
     }
 
     /// Offers one batch of discovered partitions to the bounded Fixup queue.
-    ///
-    /// Best-effort by contract: an offer after shutdown began, a duplicate
-    /// key, and a full queue all drop work that a later relevant access may
-    /// rediscover. Every discovery of one batch shares the offering handle's
-    /// Manifest identity.
     pub(crate) fn offer_fixups<I>(&self, manifest: &Arc<IndexManifest>, partitions: I)
     where
         I: IntoIterator<Item = (TreeKey, PartitionKey)>,
     {
-        // With no workers nothing consumes the queue; drop immediately.
-        if self.config().maintenance_workers() == 0 {
+        if self.config().maintenance_workers() == 0 || !self.is_accepting() {
             return;
         }
-        if !self.is_accepting() {
-            return;
-        }
-        let index = manifest.logical_index_id();
-        let mut enqueued = 0_u64;
-        let mut duplicate = 0_u64;
-        let mut saturated = 0_u64;
-        {
-            let mut queue = self.lock_fixups();
-            for (tree_key, partition) in partitions {
-                let key = FixupKey {
-                    index,
-                    tree_key,
-                    partition,
-                };
-                match queue.offer(key, manifest) {
-                    FixupAdmission::Enqueued => {
-                        self.fixup_available.notify_one();
-                        enqueued += 1;
-                    }
-                    FixupAdmission::Duplicate => duplicate += 1,
-                    FixupAdmission::Saturated => saturated += 1,
-                }
-            }
-        }
-        // Facade calls stay outside the queue lock.
-        report_admissions(enqueued, duplicate, saturated);
+        let batch = self.lock_fixups().offer_batch(manifest, partitions);
+        // Facade calls and wakeups stay outside the queue lock.
+        batch.report();
         self.report_fixup_backlog(metrics::fixup_backlog);
+        self.wake_workers(batch.enqueued);
     }
 
     /// Returns the cumulative Fixup queue statistics.
@@ -463,18 +484,11 @@ impl<B: Backend> RuntimeInner<B> {
         self.lock_fixups().stats
     }
 
-    /// Starts the configured maintenance workers.
-    ///
-    /// Workers are counted in the Runtime's lifecycle activity from
-    /// construction until they stop, so the backend is never released while a
-    /// worker could still be executing a step against it.
+    /// Starts the configured maintenance workers, counted in Runtime activity
+    /// until they exit so the backend stays alive across every bounded step.
     pub(crate) fn start_maintenance(self: &Arc<Self>) {
         for _ in 0..self.config().maintenance_workers() {
-            {
-                let mut lifecycle = self.lock_lifecycle();
-                debug_assert!(lifecycle.is_accepting());
-                lifecycle.begin_activity();
-            }
+            self.begin_worker_activity();
             let guard = WorkerGuard {
                 inner: Arc::clone(self),
             };
@@ -483,11 +497,12 @@ impl<B: Backend> RuntimeInner<B> {
     }
 
     /// Stops Fixup admission and cancels queued work that has not begun.
-    ///
-    /// Called with the lifecycle transition to closing; running executions
-    /// finish their bounded step and stop at the next cancellation point.
     pub(crate) fn stop_maintenance(&self) {
         self.maintenance_cancel.cancel();
+        self.clear_queue_for_shutdown();
+    }
+
+    fn clear_queue_for_shutdown(&self) {
         {
             let mut queue = self.lock_fixups();
             queue.drain_pending();
@@ -496,32 +511,21 @@ impl<B: Backend> RuntimeInner<B> {
         self.report_fixup_backlog(metrics::fixup_backlog);
     }
 
-    /// Returns the backend for maintenance work, or `None` once it is gone.
-    fn maintenance_backend(&self) -> Option<Arc<B>> {
-        let lifecycle = self.lock_lifecycle();
-        if !lifecycle.is_accepting() {
-            return None;
+    fn wake_workers(&self, count: u64) {
+        for _ in 0..count {
+            self.fixup_available.notify_one();
         }
-        lifecycle.backend()
     }
 
     /// Waits for the next Fixup, running bounded persistent-hint recovery scans
-    /// when the in-memory queue is empty, or returns `None` once maintenance stopped.
-    ///
-    /// The notification is registered before the queue is checked so an offer
-    /// or index registration landing between the check and the wait still wakes
-    /// the worker.
+    /// when the in-memory queue is empty, or returns `None` once stopped.
     async fn next_fixup(&self) -> Option<FixupOffer> {
         loop {
             let notified = self.fixup_available.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             if self.maintenance_cancel.is_cancelled() {
-                let mut queue = self.lock_fixups();
-                queue.drain_pending();
-                queue.tracked_indexes.clear();
-                drop(queue);
-                self.report_fixup_backlog(metrics::fixup_backlog);
+                self.clear_queue_for_shutdown();
                 return None;
             }
             let schedule = {
@@ -532,108 +536,70 @@ impl<B: Backend> RuntimeInner<B> {
                 queue.next_scan_job(Instant::now())
             };
             match schedule {
-                ScanSchedule::Run {
-                    index,
-                    manifest,
-                    cursor,
-                    item_limit,
-                } => {
-                    self.run_hint_scan_page(index, &manifest, cursor.as_ref(), item_limit)
-                        .await;
-                    continue;
+                ScanSchedule::Run(job) => {
+                    self.run_hint_scan_page(job).await;
                 }
-                ScanSchedule::SleepUntil(deadline) => {
-                    let sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
+                ScanSchedule::Wait(deadline) => {
+                    let sleep = async {
+                        match deadline {
+                            Some(at) => {
+                                tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await
+                            }
+                            None => std::future::pending().await,
+                        }
+                    };
                     tokio::select! {
                         biased;
                         () = self.maintenance_cancel.cancelled() => {
-                            let mut queue = self.lock_fixups();
-                            queue.drain_pending();
-                            queue.tracked_indexes.clear();
-                            drop(queue);
-                            self.report_fixup_backlog(metrics::fixup_backlog);
+                            self.clear_queue_for_shutdown();
                             return None;
                         }
                         () = notified => {}
                         () = sleep => {}
                     }
                 }
-                ScanSchedule::Idle => {
-                    tokio::select! {
-                        biased;
-                        () = self.maintenance_cancel.cancelled() => {
-                            let mut queue = self.lock_fixups();
-                            queue.drain_pending();
-                            queue.tracked_indexes.clear();
-                            drop(queue);
-                            self.report_fixup_backlog(metrics::fixup_backlog);
-                            return None;
-                        }
-                        () = notified => {}
-                    }
-                }
             }
         }
     }
 
-    /// Scans one bounded page of persisted `MaintenanceHint`s for `index` and
-    /// enqueues them into the process-local queue.
-    async fn run_hint_scan_page(
-        &self,
-        index: LogicalIndexId,
-        manifest: &Arc<IndexManifest>,
-        cursor: Option<&LogicalScanCursor>,
-        item_limit: usize,
-    ) {
+    /// Scans one bounded page of persisted `MaintenanceHint`s and enqueues them.
+    async fn run_hint_scan_page(&self, job: ScanJob) {
         let mut scan_guard = ScanningGuard {
             inner: self,
-            index,
+            index: job.index,
             active: true,
         };
         if self.maintenance_cancel.is_cancelled() {
             return;
         }
-        let Some(backend) = self.maintenance_backend() else {
+        let Some(backend) = self.accepting_backend() else {
             return;
         };
         let limits = ScanLimits {
-            item_limit: item_limit.max(1),
+            item_limit: job.item_limit.max(1),
             byte_limit: HINT_SCAN_PAGE_BYTES,
         };
         let scanned = async {
-            let mut txn = reads::open_validated_read(backend.as_ref(), manifest).await?;
-            maintenance_hints::scan_page(&mut txn, manifest, cursor, limits).await
+            let mut txn = reads::open_validated_read(backend.as_ref(), &job.manifest).await?;
+            maintenance_hints::scan_page(&mut txn, &job.manifest, job.cursor.as_ref(), limits).await
         }
         .await;
 
-        let (enqueued, duplicate, saturated, wake_peers) = {
+        let batch = {
             let mut queue = self.lock_fixups();
             scan_guard.active = false;
             match scanned {
                 Ok((hints, next_cursor)) => {
-                    let mut enqueued = 0_u64;
-                    let mut duplicate = 0_u64;
-                    let mut saturated = 0_u64;
-                    if !self.maintenance_cancel.is_cancelled() && self.is_accepting() {
-                        for (tree_key, partition) in hints {
-                            let key = FixupKey {
-                                index,
-                                tree_key,
-                                partition,
-                            };
-                            match queue.offer(key, manifest) {
-                                FixupAdmission::Enqueued => enqueued += 1,
-                                FixupAdmission::Duplicate => duplicate += 1,
-                                FixupAdmission::Saturated => saturated += 1,
-                            }
-                        }
-                    }
-                    if let Some(entry) = queue.tracked_indexes.get_mut(&index) {
+                    let batch = if !self.maintenance_cancel.is_cancelled() && self.is_accepting() {
+                        queue.offer_batch(&job.manifest, hints)
+                    } else {
+                        AdmissionBatch::default()
+                    };
+                    if let Some(entry) = queue.tracked_indexes.get_mut(&job.index) {
                         entry.scanning = false;
                         entry.cursor = next_cursor;
                     }
-                    let wake_peers = enqueued.saturating_sub(1);
-                    (enqueued, duplicate, saturated, wake_peers)
+                    batch
                 }
                 Err(error)
                     if matches!(
@@ -641,11 +607,11 @@ impl<B: Backend> RuntimeInner<B> {
                         ErrorKind::IndexNotFound | ErrorKind::IndexDropping
                     ) =>
                 {
-                    queue.unregister_index(index);
-                    (0, 0, 0, 0)
+                    queue.unregister_index(job.index);
+                    AdmissionBatch::default()
                 }
                 Err(error) => {
-                    if let Some(entry) = queue.tracked_indexes.get_mut(&index) {
+                    if let Some(entry) = queue.tracked_indexes.get_mut(&job.index) {
                         entry.scanning = false;
                         entry.cursor = None;
                         if error.kind() != ErrorKind::Corruption
@@ -654,26 +620,21 @@ impl<B: Backend> RuntimeInner<B> {
                             entry.schedule_transient_error(self.config(), Instant::now());
                         }
                     }
-                    (0, 0, 0, 0)
+                    AdmissionBatch::default()
                 }
             }
         };
         // Facade calls and wakeups stay outside the queue lock.
-        report_admissions(enqueued, duplicate, saturated);
-        if enqueued > 0 {
+        batch.report();
+        if batch.enqueued > 0 {
             self.report_fixup_backlog(metrics::fixup_backlog);
-        }
-        for _ in 0..wake_peers {
-            self.fixup_available.notify_one();
+            self.wake_workers(batch.enqueued.saturating_sub(1));
         }
     }
 
     /// Publishes the latest backlog without racing an older gauge update.
     ///
-    /// A concurrent or reentrant reporter leaves publication to the active one.
-    /// Recheck after releasing the reporting guard: a queue change while the
-    /// callback ran must either be covered by another reporter or trigger a
-    /// fresh publication here. Recorder callbacks never hold the queue lock.
+    /// Recorder callbacks never hold the queue lock.
     fn report_fixup_backlog(&self, mut publish: impl FnMut(usize)) {
         loop {
             let reporting = match self.fixup_reporting.try_lock() {
@@ -698,19 +659,6 @@ impl<B: Backend> RuntimeInner<B> {
     }
 }
 
-/// Reports one batch of queue-offer outcomes, skipping zero counts.
-fn report_admissions(enqueued: u64, duplicate: u64, saturated: u64) {
-    for (admission, count) in [
-        (FixupAdmission::Enqueued, enqueued),
-        (FixupAdmission::Duplicate, duplicate),
-        (FixupAdmission::Saturated, saturated),
-    ] {
-        if count > 0 {
-            metrics::fixup_admission(admission, count);
-        }
-    }
-}
-
 /// Clears `TrackedIndex::scanning` if a scan task is aborted or panics.
 struct ScanningGuard<'a, B: Backend> {
     inner: &'a RuntimeInner<B>,
@@ -720,51 +668,36 @@ struct ScanningGuard<'a, B: Backend> {
 
 impl<B: Backend> Drop for ScanningGuard<'_, B> {
     fn drop(&mut self) {
-        if self.active {
-            let mut queue = self.inner.lock_fixups();
-            if let Some(entry) = queue.tracked_indexes.get_mut(&self.index) {
-                entry.scanning = false;
-            }
+        if self.active
+            && let Some(entry) = self
+                .inner
+                .lock_fixups()
+                .tracked_indexes
+                .get_mut(&self.index)
+        {
+            entry.scanning = false;
         }
     }
 }
 
 /// Runs one maintenance worker until maintenance stops.
-///
-/// Each execution is guarded, so an aborted or panicking worker still
-/// releases its Fixup's admission slot; the durable state it leaves is
-/// searchable and a later access or hint scan rediscovers it. The worker's
-/// lifecycle activity is released by [`WorkerGuard`]'s drop, so even a task
-/// dropped without polling — an ungraceful executor shutdown — cannot leak the
-/// Runtime's drain accounting.
 async fn run_worker<B: Backend>(guard: WorkerGuard<B>) {
     let inner = &guard.inner;
     while let Some(offer) = inner.next_fixup().await {
-        let driven = {
+        let execution = {
             let mut running = RunningFixup {
                 inner,
                 offer: &offer,
-                yield_back: false,
-                followups: Vec::new(),
-                defer_wait: None,
-                rescan_on_completion: false,
-                completed_topology: false,
-                made_progress: false,
-                retired_error: None,
+                outcome: None,
             };
             let span = trace::fixup_span(offer.key.index, offer.key.partition, &offer.key.tree_key);
-            let mut driven = drive(inner, &offer).instrument(span).await;
-            running.yield_back = driven.execution == FixupExecution::Yielded;
-            running.followups = std::mem::take(&mut driven.followups);
-            running.defer_wait = driven.defer_wait;
-            running.rescan_on_completion = driven.rescan_on_completion;
-            running.completed_topology = driven.completed_topology;
-            running.made_progress = driven.made_progress;
-            running.retired_error = driven.retired_error;
-            driven
+            let outcome = drive(inner, &offer).instrument(span).await;
+            let execution = outcome.execution;
+            running.outcome = Some(outcome);
+            execution
         };
-        metrics::fixup_execution(driven.execution);
-        inner.lock_fixups().stats.record(driven.execution);
+        metrics::fixup_execution(execution);
+        inner.lock_fixups().stats.record(execution);
     }
 }
 
@@ -772,101 +705,54 @@ async fn run_worker<B: Backend>(guard: WorkerGuard<B>) {
 struct RunningFixup<'a, B: Backend> {
     inner: &'a RuntimeInner<B>,
     offer: &'a FixupOffer,
-    yield_back: bool,
-    followups: Vec<PartitionKey>,
-    defer_wait: Option<Duration>,
-    rescan_on_completion: bool,
-    completed_topology: bool,
-    made_progress: bool,
-    retired_error: Option<ErrorKind>,
+    outcome: Option<FixupOutcome>,
 }
 
 impl<B: Backend> Drop for RunningFixup<'_, B> {
-    /// Returns an unfinished offer to the queue or completes it and admits
-    /// follow-ups and hint-recovery updates. Wakeups occur after releasing the
-    /// queue lock so workers can make progress immediately.
     fn drop(&mut self) {
         let accepting = self.inner.is_accepting() && !self.inner.maintenance_cancel.is_cancelled();
-        let followups = if accepting {
-            std::mem::take(&mut self.followups)
-        } else {
-            Vec::new()
-        };
-        let (can_yield, enqueued, duplicate, saturated, wake_for_scan) = {
+        let outcome = self.outcome.take();
+        let (can_yield, batch, wake_for_scan) = {
             let mut queue = self.inner.lock_fixups();
-            let can_yield = self.yield_back && accepting;
-            let mut enqueued = 0_u64;
-            let mut duplicate = 0_u64;
-            let mut saturated = 0_u64;
+            let can_yield = accepting
+                && outcome
+                    .as_ref()
+                    .is_some_and(|out| out.execution == FixupExecution::Yielded);
             if can_yield {
                 queue.yield_back(self.offer);
             } else {
                 queue.finish(&self.offer.key);
             }
-            if accepting {
-                for partition in followups {
-                    let key = FixupKey {
-                        index: self.offer.key.index,
-                        tree_key: self.offer.key.tree_key.clone(),
-                        partition,
-                    };
-                    match queue.offer(key, &self.offer.manifest) {
-                        FixupAdmission::Enqueued => enqueued += 1,
-                        FixupAdmission::Duplicate => duplicate += 1,
-                        FixupAdmission::Saturated => saturated += 1,
-                    }
-                }
-                let index = self.offer.key.index;
-                match self.retired_error {
-                    Some(ErrorKind::IndexNotFound | ErrorKind::IndexDropping) => {
-                        queue.unregister_index(index);
-                    }
-                    Some(
-                        ErrorKind::ContentionExhausted
-                        | ErrorKind::CommitOutcomeUnknown
-                        | ErrorKind::RetryableAbort,
-                    ) => {
-                        if let Some(entry) = queue.tracked_indexes.get_mut(&index) {
-                            if self.made_progress {
-                                entry.consecutive_error_rescans = 0;
-                            }
-                            entry.schedule_transient_error(self.inner.config(), Instant::now());
-                        }
-                    }
-                    _ => {
-                        if let Some(entry) = queue.tracked_indexes.get_mut(&index) {
-                            if self.made_progress {
-                                entry.consecutive_error_rescans = 0;
-                            }
-                            if let Some(wait) = self.defer_wait {
-                                entry.schedule_retry_at(Instant::now() + wait);
-                            }
-                            if self.rescan_on_completion {
-                                entry.rescan_on_completion = true;
-                            }
-                            if self.completed_topology && entry.rescan_on_completion {
-                                entry.rescan_on_completion = false;
-                                entry.needs_scan = true;
-                                entry.retry_at = None;
-                            }
-                        }
-                    }
-                }
-            }
+            let batch = if accepting && let Some(out) = outcome {
+                let batch = queue.offer_batch(
+                    &self.offer.manifest,
+                    out.followups
+                        .into_iter()
+                        .map(|partition| (self.offer.key.tree_key.clone(), partition)),
+                );
+                queue.apply_outcome(
+                    self.offer.key.index,
+                    out.action,
+                    out.made_progress,
+                    self.inner.config(),
+                );
+                batch
+            } else {
+                AdmissionBatch::default()
+            };
             let wake_for_scan = accepting && !can_yield && queue.has_pending_scan_or_timer();
-            (can_yield, enqueued, duplicate, saturated, wake_for_scan)
+            (can_yield, batch, wake_for_scan)
         };
-        report_admissions(enqueued, duplicate, saturated);
+        batch.report();
         self.inner.report_fixup_backlog(metrics::fixup_backlog);
-        if can_yield {
-            self.inner.fixup_available.notify_one();
-        } else if enqueued > 0 {
-            for _ in 0..enqueued {
-                self.inner.fixup_available.notify_one();
-            }
-        } else if wake_for_scan {
-            self.inner.fixup_available.notify_one();
-        }
+        let wakes = if can_yield {
+            1
+        } else if batch.enqueued > 0 {
+            batch.enqueued
+        } else {
+            u64::from(wake_for_scan)
+        };
+        self.inner.wake_workers(wakes);
     }
 }
 
@@ -877,46 +763,23 @@ struct WorkerGuard<B: Backend> {
 
 impl<B: Backend> Drop for WorkerGuard<B> {
     fn drop(&mut self) {
-        self.inner.clone().finish_activity();
+        self.inner.finish_activity();
     }
 }
 
 /// Drives one offered partition through its next bounded state-machine steps.
-///
-/// Rediscovered intermediate states wait for the configured recovery age.
-/// A progressing worker retains permission across queue yields.
-/// One step reads the durable authority once and dispatches directly to the
-/// actionable split or merge state machine. Progress continues within the
-/// configured step budget; successful step exhaustion yields the same key to
-/// the queue tail. Any error — a
-/// contended step that exhausted its bounded retries, an unknown commit
-/// outcome, or Corruption — retires the Fixup, and a later relevant access
-/// rediscovers the durable state exactly where it stopped. Corruption is not
-/// repaired here; it surfaces to the foreground path that reads the same
-/// state.
-async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> DrivenFixup {
-    let Some(backend) = inner.maintenance_backend() else {
-        return DrivenFixup::new(FixupExecution::Retired);
+async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> FixupOutcome {
+    let mut out = FixupOutcome::new();
+    let Some(backend) = inner.accepting_backend() else {
+        return out;
     };
     let retry = RetryPolicy::for_fixup(inner.config());
     let attempts = inner.config().fixup_attempts();
-    let mut recovery = if offer.continuing {
-        None
-    } else {
-        Some(inner.config())
-    };
-    let mut accumulated_followups = Vec::new();
-    let mut made_progress = false;
+    let mut recovery = (!offer.continuing).then(|| inner.config());
     for _ in 0..attempts {
         if inner.maintenance_cancel.is_cancelled() {
-            return DrivenFixup {
-                execution: FixupExecution::Retired,
-                followups: accumulated_followups,
-                made_progress,
-                ..DrivenFixup::new(FixupExecution::Retired)
-            };
+            return out.finish(FixupExecution::Retired, RecoveryAction::None);
         }
-        let started_at = now_unix_millis();
         let key = &offer.key;
         let step = maintenance_fixup::advance(
             &*backend,
@@ -924,7 +787,7 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
             &key.tree_key,
             key.partition,
             maintenance_fixup::StepPolicy {
-                now_unix_millis: started_at,
+                now_unix_millis: now_unix_millis(),
                 recovery: recovery.take(),
                 retry: &retry,
                 graph: Some(&inner.graph_maintenance),
@@ -944,158 +807,83 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
                     )
                     .await;
                 }
-                return DrivenFixup {
-                    execution: FixupExecution::Settled,
-                    followups: accumulated_followups,
-                    made_progress,
-                    ..DrivenFixup::new(FixupExecution::Settled)
-                };
+                return out.finish(FixupExecution::Settled, RecoveryAction::None);
             }
             Ok(maintenance_fixup::Advance::Deferred { wait }) => {
-                return DrivenFixup {
-                    execution: FixupExecution::Settled,
-                    followups: accumulated_followups,
-                    defer_wait: Some(wait),
-                    made_progress,
-                    ..DrivenFixup::new(FixupExecution::Settled)
-                };
+                return out.finish(FixupExecution::Settled, RecoveryAction::Defer(wait));
             }
             Ok(maintenance_fixup::Advance::WaitingOnTopology { followup }) => {
-                if let Some(partition) = followup {
-                    accumulated_followups.push(partition);
-                }
-                return DrivenFixup {
-                    execution: FixupExecution::Settled,
-                    followups: accumulated_followups,
-                    rescan_on_completion: true,
-                    made_progress,
-                    ..DrivenFixup::new(FixupExecution::Settled)
-                };
+                out.followups.extend(followup);
+                return out.finish(FixupExecution::Settled, RecoveryAction::WaitForCompletion);
             }
-            Ok(maintenance_fixup::Advance::Split {
-                step: split_step,
-                followups,
-            }) => {
-                observe_split_step(&split_step);
+            Ok(maintenance_fixup::Advance::Split { step, followups }) => {
+                observe_split_step(&step);
                 trace::fixup_kind(&Span::current(), FixupKind::Split);
-                match split_step {
+                match step {
                     Ok(split::Advance::Idle) => {
-                        return DrivenFixup {
-                            execution: FixupExecution::Settled,
-                            followups: accumulated_followups,
-                            made_progress,
-                            ..DrivenFixup::new(FixupExecution::Settled)
-                        };
+                        return out.finish(FixupExecution::Settled, RecoveryAction::None);
                     }
                     Ok(split::Advance::Completed { .. }) => {
-                        accumulated_followups.extend(followups.into_iter().flatten());
-                        return DrivenFixup {
-                            execution: FixupExecution::Settled,
-                            followups: accumulated_followups,
-                            completed_topology: true,
-                            made_progress: true,
-                            ..DrivenFixup::new(FixupExecution::Settled)
-                        };
+                        out.followups.extend(followups.into_iter().flatten());
+                        out.made_progress = true;
+                        return out
+                            .finish(FixupExecution::Settled, RecoveryAction::TopologyCompleted);
                     }
                     Ok(
                         split::Advance::Began { .. }
                         | split::Advance::Exposed { .. }
                         | split::Advance::Drained { .. },
-                    ) => {
-                        made_progress = true;
-                    }
+                    ) => out.made_progress = true,
                     Err(error) => {
-                        return DrivenFixup {
-                            execution: FixupExecution::Retired,
-                            followups: accumulated_followups,
-                            made_progress,
-                            retired_error: Some(error.kind()),
-                            ..DrivenFixup::new(FixupExecution::Retired)
-                        };
+                        return out
+                            .finish(FixupExecution::Retired, RecoveryAction::Error(error.kind()));
                     }
                 }
             }
             Ok(maintenance_fixup::Advance::Merge {
-                step: merge_step,
+                step,
                 followups,
                 no_ready_target,
             }) => {
-                observe_merge_step(&merge_step);
+                observe_merge_step(&step);
                 trace::fixup_kind(&Span::current(), FixupKind::Merge);
-                accumulated_followups.extend(followups);
-                match merge_step {
+                out.followups.extend(followups);
+                match step {
                     Ok(merge::Advance::Idle) => {
-                        return DrivenFixup {
-                            execution: FixupExecution::Settled,
-                            followups: accumulated_followups,
-                            rescan_on_completion: no_ready_target,
-                            made_progress,
-                            ..DrivenFixup::new(FixupExecution::Settled)
+                        let action = if no_ready_target {
+                            RecoveryAction::WaitForCompletion
+                        } else {
+                            RecoveryAction::None
                         };
+                        return out.finish(FixupExecution::Settled, action);
                     }
                     Ok(merge::Advance::Completed) => {
-                        return DrivenFixup {
-                            execution: FixupExecution::Settled,
-                            followups: accumulated_followups,
-                            completed_topology: true,
-                            made_progress: true,
-                            ..DrivenFixup::new(FixupExecution::Settled)
-                        };
+                        out.made_progress = true;
+                        return out
+                            .finish(FixupExecution::Settled, RecoveryAction::TopologyCompleted);
                     }
                     Ok(merge::Advance::Stalled) => {
-                        return DrivenFixup {
-                            execution: FixupExecution::Stalled,
-                            followups: accumulated_followups,
-                            rescan_on_completion: true,
-                            made_progress,
-                            ..DrivenFixup::new(FixupExecution::Stalled)
-                        };
+                        return out
+                            .finish(FixupExecution::Stalled, RecoveryAction::WaitForCompletion);
                     }
                     Ok(merge::Advance::Began | merge::Advance::Drained { .. }) => {
-                        made_progress = true;
+                        out.made_progress = true;
                     }
                     Err(error) => {
-                        return DrivenFixup {
-                            execution: FixupExecution::Retired,
-                            followups: accumulated_followups,
-                            made_progress,
-                            retired_error: Some(error.kind()),
-                            ..DrivenFixup::new(FixupExecution::Retired)
-                        };
+                        return out
+                            .finish(FixupExecution::Retired, RecoveryAction::Error(error.kind()));
                     }
                 }
             }
-            // The shared authority preflight failed before it could identify
-            // a split or merge owner. The execution outcome records the
-            // retirement without fabricating a state-machine step.
             Err(error) => {
-                return DrivenFixup {
-                    execution: FixupExecution::Retired,
-                    followups: accumulated_followups,
-                    made_progress,
-                    retired_error: Some(error.kind()),
-                    ..DrivenFixup::new(FixupExecution::Retired)
-                };
+                return out.finish(FixupExecution::Retired, RecoveryAction::Error(error.kind()));
             }
         }
     }
-    // Every budgeted step made progress and left work remaining. Preserve the
-    // admission slot while returning the key to the queue tail so other work
-    // remains fair without requiring another foreground access.
-    DrivenFixup {
-        execution: FixupExecution::Yielded,
-        followups: accumulated_followups,
-        made_progress,
-        ..DrivenFixup::new(FixupExecution::Yielded)
-    }
+    out.finish(FixupExecution::Yielded, RecoveryAction::None)
 }
 
 /// Best-effort, update-protected deletion of a stale `MaintenanceHint`.
-///
-/// Revalidates that the partition is absent or non-actionable inside the write
-/// transaction with update protection on its authority keys so a concurrent
-/// transition back into an actionable state aborts cleanup instead of losing
-/// the fresh hint.
 async fn clear_stale_hint<B: Backend>(
     backend: &B,
     manifest: &IndexManifest,
@@ -1138,39 +926,12 @@ async fn clear_stale_hint<B: Backend>(
     }
 }
 
-/// One bounded Fixup execution and any follow-ups or recovery actions it produced.
-struct DrivenFixup {
-    execution: FixupExecution,
-    followups: Vec<PartitionKey>,
-    defer_wait: Option<Duration>,
-    rescan_on_completion: bool,
-    completed_topology: bool,
-    made_progress: bool,
-    retired_error: Option<ErrorKind>,
-}
-
-impl DrivenFixup {
-    const fn new(execution: FixupExecution) -> Self {
-        Self {
-            execution,
-            followups: Vec::new(),
-            defer_wait: None,
-            rescan_on_completion: false,
-            completed_topology: false,
-            made_progress: false,
-            retired_error: None,
-        }
-    }
-}
-
 /// Records one split advance result without exposing partition identity.
 fn observe_split_step(step: &Result<split::Advance>) {
     let result = match step {
         Ok(split::Advance::Idle) => FixupStepResult::Idle,
         Ok(split::Advance::Began { .. }) => FixupStepResult::Began,
         Ok(split::Advance::Exposed { .. }) => FixupStepResult::Exposed,
-        // The committed drain boundary records both the step and moved count,
-        // including a final drain followed by completion in this advance.
         Ok(split::Advance::Drained { .. }) => return,
         Ok(split::Advance::Completed { .. }) => FixupStepResult::Completed,
         Err(_) => FixupStepResult::Failed,
@@ -1183,8 +944,6 @@ fn observe_merge_step(step: &Result<merge::Advance>) {
     let result = match step {
         Ok(merge::Advance::Idle) => FixupStepResult::Idle,
         Ok(merge::Advance::Began) => FixupStepResult::Began,
-        // The committed drain boundary records both the step and moved count,
-        // including a final drain followed by completion in this advance.
         Ok(merge::Advance::Drained { .. }) => return,
         Ok(merge::Advance::Stalled) => FixupStepResult::Stalled,
         Ok(merge::Advance::Completed) => FixupStepResult::Completed,
