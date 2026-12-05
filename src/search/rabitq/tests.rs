@@ -297,7 +297,7 @@ fn decoded_scores_preserve_encoded_bits_at_numeric_and_layout_boundaries() {
             std::array::from_fn(|i| &components_buffer[i * dimension..(i + 1) * dimension]);
         for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
             let query = RaBitQQuery::new(&components, metric).unwrap();
-            let batch_rough = score_rough_batch4(scales, recons, slices, &query);
+            let batch_rough = score_rough_batch4(metric, scales, recons, slices, &query);
             for (lane, code) in codes.iter().enumerate() {
                 let encoded_dist = code.approximate_distance(&query);
                 let single_rough = score_rough(scales[lane], recons[lane], slices[lane], &query);
@@ -358,6 +358,7 @@ fn i8_query_quantization_bounds_memory_and_is_exact_at_max_dimension() {
             &query,
         );
         let batch = score_rough_batch4(
+            Metric::InnerProduct,
             [1.0; 4],
             [f64::from(127_u32 * 127 * MAX_DIMENSION as u32); 4],
             [&codes, &codes, &codes, &codes],

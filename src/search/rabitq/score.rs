@@ -36,6 +36,12 @@ impl RaBitQQuery {
         self.components.len()
     }
 
+    /// Returns the metric configured for this query.
+    #[inline]
+    pub(crate) const fn metric(&self) -> Metric {
+        self.metric
+    }
+
     /// Returns the symmetric signed `i8` quantized query components (`[-127, 127]`).
     #[cfg(test)]
     pub(super) fn components(&self) -> &[i8] {
@@ -115,6 +121,7 @@ pub(super) fn approximate_distance(code: &RaBitQ<'_>, query: &RaBitQQuery) -> f6
 /// For any validated finite `f32` query and decoded `CodeHeader`, every
 /// intermediate product stays below `3.1e85 << f64::MAX`, so the result is
 /// guaranteed finite.
+#[inline]
 pub(crate) fn score_rough(scale: f32, recon_norm_sq: f64, code: &[i8], query: &RaBitQQuery) -> f64 {
     debug_assert_eq!(code.len(), query.components.len());
     let sum = dot_i8_i8(&query.components, code);
@@ -122,16 +129,22 @@ pub(crate) fn score_rough(scale: f32, recon_norm_sq: f64, code: &[i8], query: &R
     rough_distance(recon_norm_sq, query, dot)
 }
 
-/// Scores four contiguous leaf codes together, loading each query chunk once.
+/// Scores four contiguous leaf codes together under a caller-hoisted `metric`,
+/// loading each query chunk once.
 ///
-/// Callers must verify that every code slice matches `query.dimension()` before
-/// invoking this hot-path kernel.
+/// Passing `metric` separately lets leaf scoring loops dispatch `query.metric()`
+/// once per leaf so the per-chunk match folds away when inlined. Callers must
+/// verify that `metric == query.metric()` and every code slice matches
+/// `query.dimension()` before invoking this hot-path kernel.
+#[inline(always)]
 pub(crate) fn score_rough_batch4(
+    metric: Metric,
     scales: [f32; 4],
     recon_norm_sq: [f64; 4],
     codes: [&[i8]; 4],
     query: &RaBitQQuery,
 ) -> [f64; 4] {
+    debug_assert_eq!(metric, query.metric);
     debug_assert!(
         codes
             .iter()
@@ -145,7 +158,7 @@ pub(crate) fn score_rough_batch4(
         f64::from(sums[2]) * query_scale * f64::from(scales[2]),
         f64::from(sums[3]) * query_scale * f64::from(scales[3]),
     ];
-    match query.metric {
+    match metric {
         Metric::InnerProduct => [-dots[0], -dots[1], -dots[2], -dots[3]],
         Metric::Cosine => [1.0 - dots[0], 1.0 - dots[1], 1.0 - dots[2], 1.0 - dots[3]],
         Metric::L2 => {

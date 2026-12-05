@@ -60,15 +60,6 @@ impl MetricKernel {
         self.dimension
     }
 
-    /// Dispersion of unit vectors from their unnormalized mean, before centroid normalization.
-    fn leaf_dispersion(self, mean: &[f32]) -> f64 {
-        if self.is_cosine() {
-            (1.0 - squared_norm_8(mean)).clamp(0.0, 1.0).sqrt()
-        } else {
-            0.0
-        }
-    }
-
     /// Query-only leaf preference, not a distance bound for pruning or reranking.
     /// The fixed cosine weight penalizes diffuse leaves; build and write distances stay geometric.
     #[inline]
@@ -223,20 +214,30 @@ impl VectorKernel {
 
     /// Finalizes a canonical `f64`-accumulated centroid sum into a persistent
     /// [`PartitionCentroid`], computing leaf dispersion only for level-1 leaves
-    /// and normalizing Cosine centroids.
+    /// and normalizing Cosine centroids in place.
     pub(crate) fn finish_centroid_mean(
         &self,
         sum: &[f64],
         count: usize,
         level: u32,
     ) -> Result<PartitionCentroid> {
-        let center = finish_centroid_mean_raw(sum, count)?;
-        let dispersion = if level == 1 {
-            self.metric.leaf_dispersion(&center)
+        if sum.len() != self.dimension() {
+            return Err(Error::new(ErrorKind::Corruption));
+        }
+        let mut center = finish_centroid_mean_raw(sum, count)?;
+        let dispersion = if self.is_cosine() {
+            let norm_sq = squared_norm_8(&center);
+            let dispersion = if level == 1 {
+                (1.0 - norm_sq).clamp(0.0, 1.0).sqrt()
+            } else {
+                0.0
+            };
+            normalize_in_place(&mut center, norm_sq.sqrt(), VectorSource::Persistent)?;
+            dispersion
         } else {
             0.0
         };
-        PartitionCentroid::with_dispersion(self.normalize_centroid(&center)?, dispersion)
+        PartitionCentroid::with_dispersion(center, dispersion)
     }
 
     /// Computes a [`PartitionCentroid`] with canonical `f64` component
@@ -262,21 +263,13 @@ impl VectorKernel {
     /// normalization step. Zero centroids remain zero so degenerate internal
     /// partitions retain a deterministic neutral route.
     pub(crate) fn normalize_centroid(&self, centroid: &[f32]) -> Result<Box<[f32]>> {
-        let dimension = self.dimension();
-        validate_vector(centroid, dimension, VectorSource::Persistent)?;
-        if !self.is_cosine() {
-            return Ok(centroid.to_vec().into_boxed_slice());
+        validate_vector(centroid, self.dimension(), VectorSource::Persistent)?;
+        let mut normalized = centroid.to_vec().into_boxed_slice();
+        if self.is_cosine() {
+            let norm = self.metric.norm_validated(&normalized);
+            normalize_in_place(&mut normalized, norm, VectorSource::Persistent)?;
         }
-        let norm = self.metric.norm_validated(centroid);
-        if !norm.is_finite() {
-            return Err(vector_error(VectorSource::Persistent));
-        }
-        if norm == 0.0 {
-            return Ok(centroid.to_vec().into_boxed_slice());
-        }
-        let mut normalized = vec![0.0_f32; dimension];
-        normalize_into(centroid, norm, &mut normalized, VectorSource::Persistent)?;
-        Ok(normalized.into_boxed_slice())
+        Ok(normalized)
     }
 
     /// Validates, metric-preprocesses, and rotates a caller vector into caller-reused `out`.
@@ -367,8 +360,8 @@ fn reduce_f32_8(s0: [f32; 4], s1: [f32; 4]) -> f32 {
 }
 
 #[inline(always)]
-fn reduce_f64_8(sums: [f64; 8]) -> f64 {
-    ((sums[0] + sums[1]) + (sums[2] + sums[3])) + ((sums[4] + sums[5]) + (sums[6] + sums[7]))
+fn reduce_f64_8(s0: [f64; 4], s1: [f64; 4]) -> f64 {
+    ((s0[0] + s0[1]) + (s0[2] + s0[3])) + ((s1[0] + s1[1]) + (s1[2] + s1[3]))
 }
 
 /// Scores one validated pair under `metric` in ADR 0031's fixed eight-chain
@@ -485,94 +478,136 @@ fn distance_validated_f64_fallback(metric: Metric, routing: &[f32], centroid: &[
     distance_validated_f64(metric, routing, centroid)
 }
 
-/// Scores one validated pair under `metric` using four contiguous `[f64; 2]`
-/// accumulators (fixed eight-chain non-FMA `f64` reduction).
-fn distance_validated_f64(metric: Metric, routing: &[f32], centroid: &[f32]) -> f64 {
-    let mut s0 = [0.0_f64; 2];
-    let mut s1 = [0.0_f64; 2];
-    let mut s2 = [0.0_f64; 2];
-    let mut s3 = [0.0_f64; 2];
-    let (routing_blocks, routing_tail) = routing.as_chunks::<8>();
-    let (centroid_blocks, centroid_tail) = centroid.as_chunks::<8>();
-    match metric {
-        Metric::L2 => {
-            for (a, b) in routing_blocks.iter().zip(centroid_blocks) {
-                let d0 = f64::from(a[0]) - f64::from(b[0]);
-                let d1 = f64::from(a[1]) - f64::from(b[1]);
-                s0[0] += d0 * d0;
-                s0[1] += d1 * d1;
-                let d2 = f64::from(a[2]) - f64::from(b[2]);
-                let d3 = f64::from(a[3]) - f64::from(b[3]);
-                s1[0] += d2 * d2;
-                s1[1] += d3 * d3;
-                let d4 = f64::from(a[4]) - f64::from(b[4]);
-                let d5 = f64::from(a[5]) - f64::from(b[5]);
-                s2[0] += d4 * d4;
-                s2[1] += d5 * d5;
-                let d6 = f64::from(a[6]) - f64::from(b[6]);
-                let d7 = f64::from(a[7]) - f64::from(b[7]);
-                s3[0] += d6 * d6;
-                s3[1] += d7 * d7;
-            }
-            let mut sums = [s0[0], s0[1], s1[0], s1[1], s2[0], s2[1], s3[0], s3[1]];
-            for (offset, (&a, &b)) in routing_tail.iter().zip(centroid_tail).enumerate() {
-                let difference = f64::from(a) - f64::from(b);
-                sums[offset] += difference * difference;
-            }
-            reduce_f64_8(sums)
+/// Fixed eight-chain non-FMA `f64` reduction structured as two contiguous
+/// `[f64; 4]` accumulators with the tail branch isolated so LLVM emits clean
+/// `f64x2`/`f64x4` SIMD with zero lane gathers or stack spills.
+#[inline(always)]
+fn sum_f64_8(
+    left: &[f32],
+    right_blocks: impl ExactSizeIterator<Item = [f32; 8]>,
+    right_tail: impl ExactSizeIterator<Item = f32>,
+    term: impl Fn(f64, f64) -> f64,
+) -> f64 {
+    let mut s0 = [0.0_f64; 4];
+    let mut s1 = [0.0_f64; 4];
+    let (l_blocks, l_tail) = left.as_chunks::<8>();
+    for (a, b) in l_blocks.iter().zip(right_blocks) {
+        for k in 0..4 {
+            s0[k] += term(f64::from(a[k]), f64::from(b[k]));
         }
-        Metric::Cosine | Metric::InnerProduct => {
-            for (a, b) in routing_blocks.iter().zip(centroid_blocks) {
-                s0[0] += f64::from(a[0]) * f64::from(b[0]);
-                s0[1] += f64::from(a[1]) * f64::from(b[1]);
-                s1[0] += f64::from(a[2]) * f64::from(b[2]);
-                s1[1] += f64::from(a[3]) * f64::from(b[3]);
-                s2[0] += f64::from(a[4]) * f64::from(b[4]);
-                s2[1] += f64::from(a[5]) * f64::from(b[5]);
-                s3[0] += f64::from(a[6]) * f64::from(b[6]);
-                s3[1] += f64::from(a[7]) * f64::from(b[7]);
-            }
-            let mut sums = [s0[0], s0[1], s1[0], s1[1], s2[0], s2[1], s3[0], s3[1]];
-            for (offset, (&a, &b)) in routing_tail.iter().zip(centroid_tail).enumerate() {
-                sums[offset] += f64::from(a) * f64::from(b);
-            }
-            -reduce_f64_8(sums)
+        for k in 0..4 {
+            s1[k] += term(f64::from(a[k + 4]), f64::from(b[k + 4]));
         }
+    }
+    if !l_tail.is_empty() {
+        let mut sums = [s0[0], s0[1], s0[2], s0[3], s1[0], s1[1], s1[2], s1[3]];
+        for (offset, (&a, b)) in l_tail.iter().zip(right_tail).enumerate() {
+            sums[offset] += term(f64::from(a), f64::from(b));
+        }
+        reduce_f64_8(
+            [sums[0], sums[1], sums[2], sums[3]],
+            [sums[4], sums[5], sums[6], sums[7]],
+        )
+    } else {
+        reduce_f64_8(s0, s1)
     }
 }
 
-/// Computes the deterministic eight-chain `f64` squared norm using four
-/// contiguous `[f64; 2]` accumulators.
+/// Dual fixed eight-chain non-FMA `f64` `(dot, right_norm_sq)` reduction
+/// structured as two `[f64; 4]` accumulator pairs with separated dot and norm
+/// loops per 8-block so LLVM keeps contiguous SIMD pairs without shuffles.
+#[inline(always)]
+fn cosine_f64_8(
+    left: &[f32],
+    right_blocks: impl ExactSizeIterator<Item = [f32; 8]>,
+    right_tail: impl ExactSizeIterator<Item = f32>,
+) -> (f64, f64) {
+    let mut d0 = [0.0_f64; 4];
+    let mut d1 = [0.0_f64; 4];
+    let mut n0 = [0.0_f64; 4];
+    let mut n1 = [0.0_f64; 4];
+    let (l_blocks, l_tail) = left.as_chunks::<8>();
+    for (a, b) in l_blocks.iter().zip(right_blocks) {
+        let b_lo = [
+            f64::from(b[0]),
+            f64::from(b[1]),
+            f64::from(b[2]),
+            f64::from(b[3]),
+        ];
+        for k in 0..4 {
+            d0[k] += f64::from(a[k]) * b_lo[k];
+        }
+        for k in 0..4 {
+            n0[k] += b_lo[k] * b_lo[k];
+        }
+        let b_hi = [
+            f64::from(b[4]),
+            f64::from(b[5]),
+            f64::from(b[6]),
+            f64::from(b[7]),
+        ];
+        for k in 0..4 {
+            d1[k] += f64::from(a[k + 4]) * b_hi[k];
+        }
+        for k in 0..4 {
+            n1[k] += b_hi[k] * b_hi[k];
+        }
+    }
+    if !l_tail.is_empty() {
+        let mut dot = [d0[0], d0[1], d0[2], d0[3], d1[0], d1[1], d1[2], d1[3]];
+        let mut norm = [n0[0], n0[1], n0[2], n0[3], n1[0], n1[1], n1[2], n1[3]];
+        for (offset, (&a, b)) in l_tail.iter().zip(right_tail).enumerate() {
+            let bv = f64::from(b);
+            dot[offset] += f64::from(a) * bv;
+            norm[offset] += bv * bv;
+        }
+        (
+            reduce_f64_8(
+                [dot[0], dot[1], dot[2], dot[3]],
+                [dot[4], dot[5], dot[6], dot[7]],
+            ),
+            reduce_f64_8(
+                [norm[0], norm[1], norm[2], norm[3]],
+                [norm[4], norm[5], norm[6], norm[7]],
+            ),
+        )
+    } else {
+        (reduce_f64_8(d0, d1), reduce_f64_8(n0, n1))
+    }
+}
+
+/// Scores one validated pair under `metric` using fixed eight-chain non-FMA
+/// `f64` reduction.
+fn distance_validated_f64(metric: Metric, routing: &[f32], centroid: &[f32]) -> f64 {
+    let (c_blocks, c_tail) = centroid.as_chunks::<8>();
+    match metric {
+        Metric::L2 => sum_f64_8(
+            routing,
+            c_blocks.iter().copied(),
+            c_tail.iter().copied(),
+            |a, b| {
+                let d = a - b;
+                d * d
+            },
+        ),
+        Metric::Cosine | Metric::InnerProduct => -sum_f64_8(
+            routing,
+            c_blocks.iter().copied(),
+            c_tail.iter().copied(),
+            |a, b| a * b,
+        ),
+    }
+}
+
+/// Computes the deterministic fixed eight-chain `f64` squared norm.
 fn squared_norm_8(vector: &[f32]) -> f64 {
-    let mut s0 = [0.0_f64; 2];
-    let mut s1 = [0.0_f64; 2];
-    let mut s2 = [0.0_f64; 2];
-    let mut s3 = [0.0_f64; 2];
     let (blocks, tail) = vector.as_chunks::<8>();
-    for block in blocks {
-        let v0 = f64::from(block[0]);
-        let v1 = f64::from(block[1]);
-        s0[0] += v0 * v0;
-        s0[1] += v1 * v1;
-        let v2 = f64::from(block[2]);
-        let v3 = f64::from(block[3]);
-        s1[0] += v2 * v2;
-        s1[1] += v3 * v3;
-        let v4 = f64::from(block[4]);
-        let v5 = f64::from(block[5]);
-        s2[0] += v4 * v4;
-        s2[1] += v5 * v5;
-        let v6 = f64::from(block[6]);
-        let v7 = f64::from(block[7]);
-        s3[0] += v6 * v6;
-        s3[1] += v7 * v7;
-    }
-    let mut sums = [s0[0], s0[1], s1[0], s1[1], s2[0], s2[1], s3[0], s3[1]];
-    for (offset, &value) in tail.iter().enumerate() {
-        let value = f64::from(value);
-        sums[offset] += value * value;
-    }
-    reduce_f64_8(sums)
+    sum_f64_8(
+        vector,
+        blocks.iter().copied(),
+        tail.iter().copied(),
+        |a, _| a * a,
+    )
 }
 
 /// A validated exact query reused across all candidates in one rerank operation.
@@ -603,180 +638,70 @@ impl ExactQuery<'_> {
     #[cfg(test)]
     pub(crate) fn distance_validated(&self, record: &[f32]) -> Result<f64> {
         debug_assert_eq!(record.len(), self.components.len());
+        let (r_blocks, r_tail) = record.as_chunks::<8>();
+        self.score_blocks(r_blocks.iter().copied(), r_tail.iter().copied())
+    }
+
+    /// Validates canonical little-endian `f32` bytes (rejecting NaN, +/-Inf,
+    /// and `-0.0` fail-closed as `Corruption`) and computes exact eight-chain
+    /// `f64` ranking directly over raw persistent vector bytes.
+    pub(crate) fn distance_le_bytes(&self, raw_vector: &[u8]) -> Result<f64> {
+        validate_canonical_le_f32s(raw_vector, self.components.len())?;
+        let (r_blocks, r_tail_bytes) = raw_vector.as_chunks::<32>();
+        let r_tail = r_tail_bytes.as_chunks::<4>().0;
+        self.score_blocks(
+            r_blocks.iter().map(read_le_f32_8),
+            r_tail.iter().copied().map(f32::from_le_bytes),
+        )
+    }
+
+    #[inline(always)]
+    fn score_blocks(
+        &self,
+        blocks: impl ExactSizeIterator<Item = [f32; 8]>,
+        tail: impl ExactSizeIterator<Item = f32>,
+    ) -> Result<f64> {
         match self.metric {
-            Metric::L2 => Ok(distance_validated_f64(Metric::L2, self.components, record)),
-            Metric::InnerProduct => Ok(distance_validated_f64(
-                Metric::InnerProduct,
-                self.components,
-                record,
-            )),
+            Metric::L2 => Ok(sum_f64_8(self.components, blocks, tail, |q, b| {
+                let d = q - b;
+                d * d
+            })),
+            Metric::InnerProduct => Ok(-sum_f64_8(self.components, blocks, tail, |q, b| q * b)),
             Metric::Cosine => {
-                let (dot, record_norm_sq) = cosine_dot_and_norm_sq_8(self.components, record);
+                let (dot, record_norm_sq) = cosine_f64_8(self.components, blocks, tail);
                 finish_cosine_exact(dot, self.norm, record_norm_sq)
             }
         }
     }
+}
 
-    /// Fuses canonical little-endian `f32` validation (rejecting NaN, +/-Inf,
-    /// and `-0.0` fail-closed as `Corruption`) with exact eight-chain `f64`
-    /// ranking in a single pass directly over raw persistent vector bytes.
-    pub(crate) fn distance_le_bytes(&self, raw_vector: &[u8]) -> Result<f64> {
-        let dim = self.components.len();
-        if raw_vector.len() != dim.saturating_mul(4) {
-            return Err(Error::new(ErrorKind::Corruption));
-        }
-
-        let (q_blocks, q_tail) = self.components.as_chunks::<8>();
-        let (r_blocks, r_tail_bytes) = raw_vector.as_chunks::<32>();
-        let r_tail = r_tail_bytes.as_chunks::<4>().0;
-        let mut invalid = false;
-
-        match self.metric {
-            Metric::L2 => {
-                let mut s0 = [0.0_f64; 2];
-                let mut s1 = [0.0_f64; 2];
-                let mut s2 = [0.0_f64; 2];
-                let mut s3 = [0.0_f64; 2];
-                for (q, raw) in q_blocks.iter().zip(r_blocks) {
-                    let b0 = decode_canonical_le_f32(raw, 0, &mut invalid);
-                    let b1 = decode_canonical_le_f32(raw, 4, &mut invalid);
-                    let d0 = f64::from(q[0]) - f64::from(b0);
-                    let d1 = f64::from(q[1]) - f64::from(b1);
-                    s0[0] += d0 * d0;
-                    s0[1] += d1 * d1;
-                    let b2 = decode_canonical_le_f32(raw, 8, &mut invalid);
-                    let b3 = decode_canonical_le_f32(raw, 12, &mut invalid);
-                    let d2 = f64::from(q[2]) - f64::from(b2);
-                    let d3 = f64::from(q[3]) - f64::from(b3);
-                    s1[0] += d2 * d2;
-                    s1[1] += d3 * d3;
-                    let b4 = decode_canonical_le_f32(raw, 16, &mut invalid);
-                    let b5 = decode_canonical_le_f32(raw, 20, &mut invalid);
-                    let d4 = f64::from(q[4]) - f64::from(b4);
-                    let d5 = f64::from(q[5]) - f64::from(b5);
-                    s2[0] += d4 * d4;
-                    s2[1] += d5 * d5;
-                    let b6 = decode_canonical_le_f32(raw, 24, &mut invalid);
-                    let b7 = decode_canonical_le_f32(raw, 28, &mut invalid);
-                    let d6 = f64::from(q[6]) - f64::from(b6);
-                    let d7 = f64::from(q[7]) - f64::from(b7);
-                    s3[0] += d6 * d6;
-                    s3[1] += d7 * d7;
-                }
-                let mut sums = [s0[0], s0[1], s1[0], s1[1], s2[0], s2[1], s3[0], s3[1]];
-                for (offset, (&q, bytes)) in q_tail.iter().zip(r_tail).enumerate() {
-                    let b = decode_canonical_le_f32_bytes(*bytes, &mut invalid);
-                    let difference = f64::from(q) - f64::from(b);
-                    sums[offset] += difference * difference;
-                }
-                if invalid {
-                    return Err(Error::new(ErrorKind::Corruption));
-                }
-                Ok(reduce_f64_8(sums))
-            }
-            Metric::InnerProduct => {
-                let mut s0 = [0.0_f64; 2];
-                let mut s1 = [0.0_f64; 2];
-                let mut s2 = [0.0_f64; 2];
-                let mut s3 = [0.0_f64; 2];
-                for (q, raw) in q_blocks.iter().zip(r_blocks) {
-                    let b0 = decode_canonical_le_f32(raw, 0, &mut invalid);
-                    let b1 = decode_canonical_le_f32(raw, 4, &mut invalid);
-                    s0[0] += f64::from(q[0]) * f64::from(b0);
-                    s0[1] += f64::from(q[1]) * f64::from(b1);
-                    let b2 = decode_canonical_le_f32(raw, 8, &mut invalid);
-                    let b3 = decode_canonical_le_f32(raw, 12, &mut invalid);
-                    s1[0] += f64::from(q[2]) * f64::from(b2);
-                    s1[1] += f64::from(q[3]) * f64::from(b3);
-                    let b4 = decode_canonical_le_f32(raw, 16, &mut invalid);
-                    let b5 = decode_canonical_le_f32(raw, 20, &mut invalid);
-                    s2[0] += f64::from(q[4]) * f64::from(b4);
-                    s2[1] += f64::from(q[5]) * f64::from(b5);
-                    let b6 = decode_canonical_le_f32(raw, 24, &mut invalid);
-                    let b7 = decode_canonical_le_f32(raw, 28, &mut invalid);
-                    s3[0] += f64::from(q[6]) * f64::from(b6);
-                    s3[1] += f64::from(q[7]) * f64::from(b7);
-                }
-                let mut sums = [s0[0], s0[1], s1[0], s1[1], s2[0], s2[1], s3[0], s3[1]];
-                for (offset, (&q, bytes)) in q_tail.iter().zip(r_tail).enumerate() {
-                    let b = decode_canonical_le_f32_bytes(*bytes, &mut invalid);
-                    sums[offset] += f64::from(q) * f64::from(b);
-                }
-                if invalid {
-                    return Err(Error::new(ErrorKind::Corruption));
-                }
-                Ok(-reduce_f64_8(sums))
-            }
-            Metric::Cosine => {
-                let mut d0 = [0.0_f64; 2];
-                let mut d1 = [0.0_f64; 2];
-                let mut d2 = [0.0_f64; 2];
-                let mut d3 = [0.0_f64; 2];
-                let mut n0 = [0.0_f64; 2];
-                let mut n1 = [0.0_f64; 2];
-                let mut n2 = [0.0_f64; 2];
-                let mut n3 = [0.0_f64; 2];
-                for (q, raw) in q_blocks.iter().zip(r_blocks) {
-                    let b0 = f64::from(decode_canonical_le_f32(raw, 0, &mut invalid));
-                    let b1 = f64::from(decode_canonical_le_f32(raw, 4, &mut invalid));
-                    d0[0] += f64::from(q[0]) * b0;
-                    d0[1] += f64::from(q[1]) * b1;
-                    n0[0] += b0 * b0;
-                    n0[1] += b1 * b1;
-                    let b2 = f64::from(decode_canonical_le_f32(raw, 8, &mut invalid));
-                    let b3 = f64::from(decode_canonical_le_f32(raw, 12, &mut invalid));
-                    d1[0] += f64::from(q[2]) * b2;
-                    d1[1] += f64::from(q[3]) * b3;
-                    n1[0] += b2 * b2;
-                    n1[1] += b3 * b3;
-                    let b4 = f64::from(decode_canonical_le_f32(raw, 16, &mut invalid));
-                    let b5 = f64::from(decode_canonical_le_f32(raw, 20, &mut invalid));
-                    d2[0] += f64::from(q[4]) * b4;
-                    d2[1] += f64::from(q[5]) * b5;
-                    n2[0] += b4 * b4;
-                    n2[1] += b5 * b5;
-                    let b6 = f64::from(decode_canonical_le_f32(raw, 24, &mut invalid));
-                    let b7 = f64::from(decode_canonical_le_f32(raw, 28, &mut invalid));
-                    d3[0] += f64::from(q[6]) * b6;
-                    d3[1] += f64::from(q[7]) * b7;
-                    n3[0] += b6 * b6;
-                    n3[1] += b7 * b7;
-                }
-                let mut dot_sums = [d0[0], d0[1], d1[0], d1[1], d2[0], d2[1], d3[0], d3[1]];
-                let mut norm_sums = [n0[0], n0[1], n1[0], n1[1], n2[0], n2[1], n3[0], n3[1]];
-                for (offset, (&q, bytes)) in q_tail.iter().zip(r_tail).enumerate() {
-                    let b = f64::from(decode_canonical_le_f32_bytes(*bytes, &mut invalid));
-                    dot_sums[offset] += f64::from(q) * b;
-                    norm_sums[offset] += b * b;
-                }
-                if invalid {
-                    return Err(Error::new(ErrorKind::Corruption));
-                }
-                finish_cosine_exact(reduce_f64_8(dot_sums), self.norm, reduce_f64_8(norm_sums))
-            }
-        }
+/// Validates that `raw_vector` holds `dim` canonical little-endian `f32`
+/// values (rejecting `NaN`, `±Inf`, and `-0.0` fail-closed as `Corruption`).
+///
+/// Kept separate from the `f64` distance reduction so both this flat `u32`
+/// bitmask scan and the downstream `f64` accumulation auto-vectorize cleanly
+/// without LLVM SLP lane gathers or register spills.
+#[inline]
+fn validate_canonical_le_f32s(raw_vector: &[u8], dim: usize) -> Result<()> {
+    if raw_vector.len() != dim.saturating_mul(4) {
+        return Err(Error::new(ErrorKind::Corruption));
     }
+    let (chunks, _) = raw_vector.as_chunks::<4>();
+    let mut invalid = 0_u32;
+    for &bytes in chunks {
+        let bits = u32::from_le_bytes(bytes);
+        invalid |= u32::from((bits & 0x7f80_0000) == 0x7f80_0000) | u32::from(bits == 0x8000_0000);
+    }
+    if invalid != 0 {
+        return Err(Error::new(ErrorKind::Corruption));
+    }
+    Ok(())
 }
 
 #[inline(always)]
-fn decode_canonical_le_f32(block: &[u8; 32], offset: usize, invalid: &mut bool) -> f32 {
-    decode_canonical_le_f32_bytes(
-        [
-            block[offset],
-            block[offset + 1],
-            block[offset + 2],
-            block[offset + 3],
-        ],
-        invalid,
-    )
-}
-
-#[inline(always)]
-fn decode_canonical_le_f32_bytes(bytes: [u8; 4], invalid: &mut bool) -> f32 {
-    let bits = u32::from_le_bytes(bytes);
-    let value = f32::from_bits(bits);
-    *invalid |= !value.is_finite() | (bits == 0x8000_0000);
-    value
+fn read_le_f32_8(block: &[u8; 32]) -> [f32; 8] {
+    let chunks = block.as_chunks::<4>().0;
+    std::array::from_fn(|i| f32::from_le_bytes(chunks[i]))
 }
 
 #[inline]
@@ -790,54 +715,6 @@ fn finish_cosine_exact(dot: f64, query_norm: f64, record_norm_sq: f64) -> Result
         return Err(Error::invalid_argument());
     }
     Ok(distance)
-}
-
-#[cfg(test)]
-fn cosine_dot_and_norm_sq_8(left: &[f32], right: &[f32]) -> (f64, f64) {
-    let mut d0 = [0.0_f64; 2];
-    let mut d1 = [0.0_f64; 2];
-    let mut d2 = [0.0_f64; 2];
-    let mut d3 = [0.0_f64; 2];
-    let mut n0 = [0.0_f64; 2];
-    let mut n1 = [0.0_f64; 2];
-    let mut n2 = [0.0_f64; 2];
-    let mut n3 = [0.0_f64; 2];
-    let (lc, lt) = left.as_chunks::<8>();
-    let (rc, rt) = right.as_chunks::<8>();
-    for (a, b) in lc.iter().zip(rc) {
-        let b0 = f64::from(b[0]);
-        let b1 = f64::from(b[1]);
-        d0[0] += f64::from(a[0]) * b0;
-        d0[1] += f64::from(a[1]) * b1;
-        n0[0] += b0 * b0;
-        n0[1] += b1 * b1;
-        let b2 = f64::from(b[2]);
-        let b3 = f64::from(b[3]);
-        d1[0] += f64::from(a[2]) * b2;
-        d1[1] += f64::from(a[3]) * b3;
-        n1[0] += b2 * b2;
-        n1[1] += b3 * b3;
-        let b4 = f64::from(b[4]);
-        let b5 = f64::from(b[5]);
-        d2[0] += f64::from(a[4]) * b4;
-        d2[1] += f64::from(a[5]) * b5;
-        n2[0] += b4 * b4;
-        n2[1] += b5 * b5;
-        let b6 = f64::from(b[6]);
-        let b7 = f64::from(b[7]);
-        d3[0] += f64::from(a[6]) * b6;
-        d3[1] += f64::from(a[7]) * b7;
-        n3[0] += b6 * b6;
-        n3[1] += b7 * b7;
-    }
-    let mut dot_sums = [d0[0], d0[1], d1[0], d1[1], d2[0], d2[1], d3[0], d3[1]];
-    let mut norm_sums = [n0[0], n0[1], n1[0], n1[1], n2[0], n2[1], n3[0], n3[1]];
-    for (offset, (&a, &b)) in lt.iter().zip(rt).enumerate() {
-        let bv = f64::from(b);
-        dot_sums[offset] += f64::from(a) * bv;
-        norm_sums[offset] += bv * bv;
-    }
-    (reduce_f64_8(dot_sums), reduce_f64_8(norm_sums))
 }
 
 /// Identifies which contract owns a vector so failures are classified safely.
@@ -883,6 +760,25 @@ fn normalize_into(vector: &[f32], norm: f64, out: &mut [f32], source: VectorSour
             return Err(vector_error(source));
         }
         *dst = normalized;
+    }
+    Ok(())
+}
+
+/// Normalizes `centroid` in place by its finite `f64` norm, leaving zero
+/// centroids unchanged and failing closed by `source` on non-finite output.
+fn normalize_in_place(centroid: &mut [f32], norm: f64, source: VectorSource) -> Result<()> {
+    if !norm.is_finite() {
+        return Err(vector_error(source));
+    }
+    if norm == 0.0 {
+        return Ok(());
+    }
+    for component in centroid {
+        let normalized = (f64::from(*component) / norm) as f32;
+        if !normalized.is_finite() {
+            return Err(vector_error(source));
+        }
+        *component = normalized;
     }
     Ok(())
 }
