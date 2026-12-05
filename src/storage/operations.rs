@@ -9,8 +9,8 @@ use bytes::Bytes;
 use crate::api::{DataType, Error, ErrorKind, LogicalIndexId, MAX_FIELDS, Result};
 
 use super::backend::{
-    AdmissionBudget, CommitStart, HardLimits, InsertOutcome, Mutation, ReadOps, ScanLimits,
-    ScanPage, TransactionSize, WriteTxn,
+    AdmissionBudget, CommitStart, HardLimits, InsertOutcome, Mutation, ReadOps, ScanItem,
+    ScanLimits, ScanPage, TransactionSize, WriteTxn,
 };
 use super::keys::{self, KeyRange, LogicalKey, TreeKey};
 use super::values::{
@@ -633,68 +633,72 @@ fn scan_raw_range(
 pub(crate) type RawScanPage = (Vec<(Bytes, Bytes)>, Option<LogicalScanCursor>);
 
 /// Validates one raw page's range bounds, strict key monotonicity, and
-/// continuation cursor fail-closed, projecting each item via `map_item`.
-fn map_validated_scan_page<I>(
+/// continuation cursor fail-closed over borrowed `&[u8]` slices, then
+/// moves its owned items and optional cursor out without cloning [`Bytes`].
+fn take_validated_scan_page(
     range: &LogicalRange,
     raw_range: &KeyRange,
     raw_page: ScanPage,
-    mut map_item: impl FnMut(&Bytes, &Bytes) -> Result<I>,
-) -> Result<(Vec<I>, Option<LogicalScanCursor>)> {
-    let mut items = Vec::with_capacity(raw_page.items().len());
-    let mut previous: Option<&Bytes> = None;
-    for item in raw_page.items() {
-        if item.key().as_ref() < raw_range.start()
-            || item.key().as_ref() >= raw_range.end()
-            || previous.is_some_and(|prev| prev >= item.key())
+) -> Result<(Vec<ScanItem>, Option<LogicalScanCursor>)> {
+    let mut previous: Option<&[u8]> = None;
+    for (key, _) in raw_page.iter_slices() {
+        if key < raw_range.start()
+            || key >= raw_range.end()
+            || previous.is_some_and(|prev| prev >= key)
         {
             return Err(Error::new(ErrorKind::Backend));
         }
-        items.push(map_item(item.key(), item.value())?);
-        previous = Some(item.key());
+        previous = Some(key);
     }
-    let next_cursor = match raw_page.next_start() {
-        Some(next_start)
-            if previous.is_some_and(|last| next_start > last)
-                && next_start.as_ref() < range.raw.end() =>
-        {
-            Some(LogicalScanCursor {
-                range: range.clone(),
-                next_start: next_start.clone(),
-            })
+    if let Some(next_start) = raw_page.next_start() {
+        let next_bytes = next_start.as_ref();
+        if !previous.is_some_and(|last| next_bytes > last) || next_bytes >= range.raw.end() {
+            return Err(Error::new(ErrorKind::Backend));
         }
-        Some(_) => return Err(Error::new(ErrorKind::Backend)),
-        None => None,
-    };
+    }
+    let (items, next_start) = raw_page.into_parts();
+    let next_cursor = next_start.map(|next_start| LogicalScanCursor {
+        range: range.clone(),
+        next_start,
+    });
     Ok((items, next_cursor))
 }
 
 /// Decodes one raw page against its effective raw range and exact logical
-/// range, deriving the continuation fail-closed.
+/// range, deriving the continuation fail-closed without cloning values.
 fn decode_scan_page(
     binding: &LogicalBinding<'_>,
     range: &LogicalRange,
     raw_range: &KeyRange,
     raw_page: ScanPage,
 ) -> Result<LogicalScanPage> {
-    let (items, next_cursor) =
-        map_validated_scan_page(range, raw_range, raw_page, |key, value| {
-            let key = keys::decode_key(binding.tree_key_types(), key)?;
-            let value = binding.codec().decode(&key, value.clone())?;
-            Ok(LogicalScanItem { key, value })
-        })?;
+    let (raw_items, next_cursor) = take_validated_scan_page(range, raw_range, raw_page)?;
+    let mut items = Vec::with_capacity(raw_items.len());
+    let tree_key_types = binding.tree_key_types();
+    let codec = binding.codec();
+    for item in raw_items {
+        let (key_bytes, value_bytes) = item.into_parts();
+        let key = keys::decode_key(tree_key_types, &key_bytes)?;
+        let value = codec.decode(&key, value_bytes)?;
+        items.push(LogicalScanItem { key, value });
+    }
     Ok(LogicalScanPage { items, next_cursor })
 }
 
 /// Validates one raw page against its effective range and logical range
-/// without decoding `LogicalKey` or `PersistentValue` wrappers.
+/// without decoding `LogicalKey` or `PersistentValue` wrappers and without
+/// cloning any [`Bytes`] items.
 fn validate_raw_scan_page(
     range: &LogicalRange,
     raw_range: &KeyRange,
     raw_page: ScanPage,
 ) -> Result<RawScanPage> {
-    map_validated_scan_page(range, raw_range, raw_page, |key, value| {
-        Ok((key.clone(), value.clone()))
-    })
+    let (raw_items, next_cursor) = take_validated_scan_page(range, raw_range, raw_page)?;
+    // `ScanItem` and `(Bytes, Bytes)` have identical size and alignment, so
+    // `IntoIter::map(..).collect()` transfers items in place without cloning
+    // any `Bytes` refcount or reallocating the backing buffer.
+    let items = raw_items.into_iter().map(ScanItem::into_parts).collect();
+    Ok((items, next_cursor))
 }
 
 async fn batch_scan_mapped<T: ReadOps, P>(
@@ -2329,5 +2333,42 @@ mod tests {
                 .kind(),
             ErrorKind::InvalidArgument
         );
+    }
+
+    #[test]
+    fn validate_raw_scan_page_moves_items_without_cloning_or_reallocating() {
+        use crate::api::{IndexConfig, Metric};
+        use crate::storage::backend::ScanPageBuilder;
+        use crate::storage::test_support::id;
+
+        let config = IndexConfig::new(2, Metric::L2).expect("config");
+        let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [3; 32]).unwrap();
+        let range = LogicalRange::serving_data(&manifest);
+        let raw_range = range.raw.clone();
+
+        let mut builder = ScanPageBuilder::new(ScanLimits {
+            item_limit: 4,
+            byte_limit: 1024,
+        })
+        .unwrap();
+        let mut k1 = raw_range.start().to_vec();
+        k1.push(0x01);
+        let mut k2 = raw_range.start().to_vec();
+        k2.push(0x02);
+        let k1 = Bytes::from(k1);
+        let v1 = Bytes::from(b"val-1".to_vec());
+        let k2 = Bytes::from(k2);
+        let v2 = Bytes::from(b"val-2".to_vec());
+        assert!(builder.try_push(k1, v1).unwrap());
+        assert!(builder.try_push(k2, v2).unwrap());
+        let raw_page = builder.continued(1024).unwrap();
+        let items_ptr = raw_page.items().as_ptr() as usize;
+        let next_ptr = raw_page.next_start().unwrap().as_ptr() as usize;
+
+        let (items, cursor) = validate_raw_scan_page(&range, &raw_range, raw_page).unwrap();
+        assert_eq!(items.len(), 2);
+        // `in_place_collect` reuses the `Vec<ScanItem>` allocation as `Vec<(Bytes, Bytes)>`.
+        assert_eq!(items.as_ptr() as usize, items_ptr);
+        assert_eq!(cursor.unwrap().next_start.as_ptr() as usize, next_ptr);
     }
 }

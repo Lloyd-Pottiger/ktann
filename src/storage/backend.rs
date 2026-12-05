@@ -271,6 +271,12 @@ impl ScanPageBuilder {
         })
     }
 
+    /// Pre-reserves space for `additional` items when an adapter already knows
+    /// how many items it is about to transfer from a packed page slab.
+    pub fn reserve(&mut self, additional: usize) {
+        self.items.reserve(additional);
+    }
+
     /// Returns false when this item proves another page is needed. An oversized
     /// first item is admitted so the scan always advances. Borrowed bytes are
     /// copied only after admission, and owned [`Bytes`] can transfer directly.
@@ -340,6 +346,12 @@ impl ScanItem {
     pub fn value(&self) -> &Bytes {
         &self.value
     }
+
+    /// Consumes the item and returns its owned `(key, value)` pair without cloning.
+    #[must_use]
+    pub fn into_parts(self) -> (Bytes, Bytes) {
+        (self.key, self.value)
+    }
 }
 
 impl fmt::Debug for ScanItem {
@@ -392,6 +404,19 @@ impl ScanPage {
     #[must_use]
     pub fn is_terminal(&self) -> bool {
         self.next_start.is_none()
+    }
+
+    /// Consumes the page and returns its owned items and continuation without cloning.
+    #[must_use]
+    pub fn into_parts(self) -> (Vec<ScanItem>, Option<Bytes>) {
+        (self.items, self.next_start)
+    }
+
+    /// Borrows every `(key, value)` pair as byte slices without cloning [`Bytes`].
+    pub fn iter_slices(&self) -> impl ExactSizeIterator<Item = (&[u8], &[u8])> {
+        self.items
+            .iter()
+            .map(|item| (item.key.as_ref(), item.value.as_ref()))
     }
 }
 
@@ -792,6 +817,41 @@ mod tests {
         let page = single_item_page(b"a").terminal();
         assert!(page.is_terminal());
         assert!(page.next_start().is_none());
+    }
+
+    #[test]
+    fn scan_page_iter_slices_and_into_parts_preserve_items_without_cloning() {
+        let mut builder = ScanPageBuilder::new(ScanLimits {
+            item_limit: 4,
+            byte_limit: 64,
+        })
+        .unwrap();
+        builder.reserve(2);
+        let k1 = Bytes::from(b"k1".to_vec());
+        let v1 = Bytes::from(b"v1".to_vec());
+        let k2 = Bytes::from(b"k2".to_vec());
+        let v2 = Bytes::from(b"v2".to_vec());
+        let (k1_ptr, v1_ptr) = (k1.as_ptr(), v1.as_ptr());
+        assert!(builder.try_push(k1, v1).unwrap());
+        assert!(builder.try_push(k2, v2).unwrap());
+        let page = builder.continued(1024).unwrap();
+
+        let slices: Vec<(&[u8], &[u8])> = page.iter_slices().collect();
+        assert_eq!(
+            slices,
+            vec![(&b"k1"[..], &b"v1"[..]), (&b"k2"[..], &b"v2"[..])]
+        );
+
+        let (items, next_start) = page.into_parts();
+        assert_eq!(next_start.as_deref(), Some(&b"k2\x00"[..]));
+        let mut iter = items.into_iter().map(ScanItem::into_parts);
+        let (got_k1, got_v1) = iter.next().unwrap();
+        assert_eq!(got_k1.as_ptr(), k1_ptr);
+        assert_eq!(got_v1.as_ptr(), v1_ptr);
+        assert_eq!(
+            iter.next().unwrap(),
+            (Bytes::from_static(b"k2"), Bytes::from_static(b"v2"))
+        );
     }
 
     #[test]

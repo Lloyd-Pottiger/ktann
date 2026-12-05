@@ -11,9 +11,9 @@ use ktann::storage::backend::{
 };
 use ktann::storage::keys::KeyRange;
 use rocksdb::{
-    DBAccess, DBRawIteratorWithThreadMode, Error as RocksError, ErrorKind as RocksErrorKind,
-    OptimisticTransactionDB, OptimisticTransactionOptions, ReadOptions, SnapshotWithThreadMode,
-    Transaction, WriteOptions,
+    ColumnFamily, DBAccess, DBRawIteratorWithThreadMode, DEFAULT_COLUMN_FAMILY_NAME,
+    Error as RocksError, ErrorKind as RocksErrorKind, OptimisticTransactionDB,
+    OptimisticTransactionOptions, ReadOptions, SnapshotWithThreadMode, Transaction, WriteOptions,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -193,6 +193,7 @@ impl fmt::Debug for RocksDbBackend {
 /// thread across `.await` points. Each short native read acquires a blocking
 /// permit only for the duration of the RocksDB call.
 pub struct RocksDbReadTxn<'backend> {
+    database: &'backend OptimisticTransactionDB,
     snapshot: SnapshotWithThreadMode<'backend, OptimisticTransactionDB>,
     prefix: &'backend PhysicalPrefix,
     blocking: &'backend BlockingPool,
@@ -331,10 +332,12 @@ impl Backend for RocksDbBackend {
     }
 
     async fn begin_read(&self) -> Result<RocksDbReadTxn<'_>> {
-        let permit = self.blocking.acquire().await?;
-        let snapshot = permit.run(|| self.database.snapshot());
+        // `OptimisticTransactionDB::snapshot()` only records the current
+        // sequence number under an in-memory mutex (~100 ns, zero disk I/O),
+        // so avoid `block_in_place` worker-core handoffs on read open.
         Ok(RocksDbReadTxn {
-            snapshot,
+            database: &self.database,
+            snapshot: self.database.snapshot(),
             prefix: &self.prefix,
             blocking: &self.blocking,
         })
@@ -369,7 +372,13 @@ impl ReadOps for RocksDbReadTxn<'_> {
             self.prefix.check_key_len(key)?;
         }
         let permit = self.blocking.acquire().await?;
-        permit.run(|| batch_get(&self.snapshot, self.prefix, keys))
+        permit.run(|| {
+            let batched_cf = self
+                .database
+                .cf_handle(DEFAULT_COLUMN_FAMILY_NAME)
+                .map(|cf| (self.database, cf));
+            batch_get(&self.snapshot, batched_cf, self.prefix, keys)
+        })
     }
 
     async fn scan(&mut self, range: &KeyRange, limits: ScanLimits) -> Result<ScanPage> {
@@ -593,7 +602,7 @@ fn write_actor(
             }),
             WriteCommand::BatchGet { keys, response } => respond(response, || {
                 let snapshot = transaction.snapshot();
-                batch_get(&snapshot, &prefix, keys)
+                batch_get(&snapshot, None, &prefix, keys)
             }),
             WriteCommand::Scan {
                 range,
@@ -757,16 +766,44 @@ fn apply(
 
 fn get<D: DBAccess>(snapshot: &SnapshotWithThreadMode<'_, D>, key: &[u8]) -> Result<Option<Bytes>> {
     snapshot
-        .get(key)
-        .map(|value| value.map(Bytes::from))
+        .get_pinned(key)
+        .map(|value| value.map(|slice| Bytes::copy_from_slice(&slice)))
         .map_err(map_operation_error)
 }
 
+/// Scatters deduplicated native multi-get results back to caller positions.
+fn scatter_batch_values<V>(
+    values: &mut [Option<Bytes>],
+    order: &[usize],
+    groups: &[(usize, usize)],
+    results: impl IntoIterator<Item = std::result::Result<Option<V>, RocksError>>,
+    mut into_bytes: impl FnMut(V) -> Bytes,
+) -> Result<()> {
+    for (&(group_start, group_end), result) in groups.iter().zip(results) {
+        let value = result
+            .map(|value| value.map(&mut into_bytes))
+            .map_err(map_operation_error)?;
+        if let Some((&last, duplicates)) = order[group_start..group_end].split_last() {
+            for &index in duplicates {
+                values[index] = value.clone();
+            }
+            values[last] = value;
+        }
+    }
+    Ok(())
+}
+
 /// Reads `keys` from `snapshot` in sorted physical-key order for SST and
-/// block-cache locality, deduplicating repeated keys and mapping results back
-/// to the caller's original order.
+/// block-cache locality, packing each chunk's physical keys into one reusable
+/// slab, deduplicating repeated keys, and mapping results back to the caller's
+/// original order.
+///
+/// When `batched_cf` is available (read snapshots on databases opened with an
+/// explicit default column family handle), dispatches to RocksDB's
+/// `batched_multi_get_cf_opt(sorted_input = true)` with pinned value slices.
 fn batch_get<D: DBAccess>(
     snapshot: &SnapshotWithThreadMode<'_, D>,
+    batched_cf: Option<(&OptimisticTransactionDB, &ColumnFamily)>,
     prefix: &PhysicalPrefix,
     keys: Vec<Bytes>,
 ) -> Result<Vec<Option<Bytes>>> {
@@ -784,36 +821,61 @@ fn batch_get<D: DBAccess>(
 
     let mut values = vec![None; keys.len()];
     let chunk_capacity = keys.len().min(MAX_BATCH_POINT_READS);
-    let mut physical_keys = Vec::with_capacity(chunk_capacity);
+    let mut key_slab: Vec<u8> = Vec::new();
+    let mut key_spans: Vec<(usize, usize)> = Vec::with_capacity(chunk_capacity);
     let mut groups: Vec<(usize, usize)> = Vec::with_capacity(chunk_capacity);
+    let batched_read_options = batched_cf.map(|_| {
+        let mut options = ReadOptions::default();
+        options.set_snapshot(snapshot);
+        options
+    });
+
     let mut start = 0;
     while start < order.len() {
-        physical_keys.clear();
+        key_slab.clear();
+        key_spans.clear();
         groups.clear();
-        while start < order.len() && physical_keys.len() < MAX_BATCH_POINT_READS {
-            let key = &keys[order[start]];
-            physical_keys.push(prefix.encode_key(key)?);
-            let mut end = start + 1;
+        let mut chunk_bytes = 0_usize;
+        let mut scan = start;
+        while scan < order.len() && groups.len() < MAX_BATCH_POINT_READS {
+            let key = &keys[order[scan]];
+            prefix.check_key_len(key)?;
+            chunk_bytes = chunk_bytes
+                .checked_add(prefix.bytes.len() + key.len())
+                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+            let mut end = scan + 1;
             while end < order.len() && keys[order[end]] == *key {
                 end += 1;
             }
-            groups.push((start, end));
-            start = end;
+            groups.push((scan, end));
+            scan = end;
         }
-        for ((group_start, group_end), value) in groups
-            .iter()
-            .copied()
-            .zip(snapshot.multi_get(&physical_keys))
-        {
-            let value = value
-                .map(|value| value.map(Bytes::from))
-                .map_err(map_operation_error)?;
-            if let Some((&last, duplicates)) = order[group_start..group_end].split_last() {
-                for &index in duplicates {
-                    values[index] = value.clone();
-                }
-                values[last] = value;
-            }
+        key_slab.reserve(chunk_bytes);
+        for &(group_start, _) in &groups {
+            let span_start = key_slab.len();
+            key_slab.extend_from_slice(&prefix.bytes);
+            key_slab.extend_from_slice(&keys[order[group_start]]);
+            key_spans.push((span_start, key_slab.len()));
+        }
+        start = scan;
+
+        let key_slices = key_spans.iter().map(|&(s, e)| &key_slab[s..e]);
+        if let (Some((db, cf)), Some(read_options)) = (batched_cf, batched_read_options.as_ref()) {
+            scatter_batch_values(
+                &mut values,
+                &order,
+                &groups,
+                db.batched_multi_get_cf_opt(cf, key_slices, true, read_options),
+                |slice| Bytes::copy_from_slice(&slice),
+            )?;
+        } else {
+            scatter_batch_values(
+                &mut values,
+                &order,
+                &groups,
+                snapshot.multi_get(key_slices),
+                Bytes::from,
+            )?;
         }
     }
     Ok(values)
@@ -928,6 +990,7 @@ fn scan_range_with_iterator<D: DBAccess>(
     }
     iterator.status().map_err(map_operation_error)?;
     let mut frozen = slab.freeze();
+    page.reserve(spans.len());
     for &(key_len, value_len) in spans.iter() {
         let key = frozen.split_to(key_len);
         let value = frozen.split_to(value_len);
@@ -1304,5 +1367,59 @@ mod tests {
         .expect_err("cancelled mid-batch");
         assert_eq!(error.kind(), ErrorKind::Cancelled);
         assert_eq!(checks.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn batched_multi_get_cf_preserves_order_duplicates_missing_and_snapshot() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut opts = rocksdb::Options::default();
+        opts.create_if_missing(true);
+        let db: OptimisticTransactionDB =
+            OptimisticTransactionDB::open_cf(&opts, dir.path(), [DEFAULT_COLUMN_FAMILY_NAME])
+                .expect("open rocksdb with default cf");
+        assert!(db.cf_handle(DEFAULT_COLUMN_FAMILY_NAME).is_some());
+        let backend = RocksDbBackend::new(db, BackendNamespace::new("cf-batch").expect("ns"));
+
+        let mut writer = backend.begin_write().await.expect("begin write");
+        writer
+            .put(Bytes::from_static(b"k1"), Bytes::from_static(b"v1"))
+            .await
+            .expect("put k1");
+        writer
+            .put(Bytes::from_static(b"k2"), Bytes::from_static(b"v2"))
+            .await
+            .expect("put k2");
+        writer.commit().await.expect("commit");
+
+        let mut snapshot = backend.begin_read().await.expect("begin read");
+
+        // Commit a concurrent overwrite after opening `snapshot`.
+        let mut concurrent = backend.begin_write().await.expect("begin concurrent");
+        concurrent
+            .put(Bytes::from_static(b"k1"), Bytes::from_static(b"v1-new"))
+            .await
+            .expect("overwrite k1");
+        concurrent.commit().await.expect("commit concurrent");
+
+        let got = snapshot
+            .batch_get(vec![
+                Bytes::from_static(b"k2"),
+                Bytes::from_static(b"missing"),
+                Bytes::from_static(b"k1"),
+                Bytes::from_static(b"k2"),
+            ])
+            .await
+            .expect("batched_multi_get_cf");
+        assert_eq!(
+            got,
+            vec![
+                Some(Bytes::from_static(b"v2")),
+                None,
+                Some(Bytes::from_static(b"v1")),
+                Some(Bytes::from_static(b"v2")),
+            ]
+        );
+        drop(snapshot);
+        backend.shutdown().await;
     }
 }

@@ -14,7 +14,7 @@ use test_support::{
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Bound::{Excluded, Included};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use bytes::Bytes;
 use imbl::OrdMap;
@@ -48,7 +48,7 @@ const MAX_HISTORY_BYTES: usize = 8 << 20;
 /// Cloning shares the keyspace; [`Self::new`] creates an independent keyspace.
 #[derive(Clone, Default)]
 pub struct MemoryBackend {
-    state: Arc<Mutex<State>>,
+    state: Arc<RwLock<State>>,
     #[cfg(feature = "test-support")]
     control: Arc<Control>,
 }
@@ -142,9 +142,15 @@ impl MemoryBackend {
         Self::default()
     }
 
-    fn lock(&self) -> Result<MutexGuard<'_, State>> {
+    fn read_state(&self) -> Result<RwLockReadGuard<'_, State>> {
         self.state
-            .lock()
+            .read()
+            .map_err(|_| Error::new(ErrorKind::Backend))
+    }
+
+    fn lock(&self) -> Result<RwLockWriteGuard<'_, State>> {
+        self.state
+            .write()
             .map_err(|_| Error::new(ErrorKind::Backend))
     }
 }
@@ -193,7 +199,7 @@ impl Backend for MemoryBackend {
         #[cfg(feature = "test-support")]
         let lease = self.control.admit()?;
         Ok(MemoryReadTxn {
-            data: self.lock()?.data.clone(),
+            data: self.read_state()?.data.clone(),
             #[cfg(feature = "test-support")]
             lease,
         })
@@ -721,7 +727,7 @@ impl MemoryWriteTxn<'_> {
 
 impl Drop for MemoryWriteTxn<'_> {
     fn drop(&mut self) {
-        if let Ok(mut state) = self.backend.state.lock() {
+        if let Ok(mut state) = self.backend.state.write() {
             state.release_writer(self.revision);
         }
     }

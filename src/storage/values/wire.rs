@@ -104,17 +104,18 @@ pub(super) fn canonical_f64_bits(value: f64) -> Result<u64> {
 }
 
 /// Consumes a value body without reading past its bounds; callers must also require exact exhaustion.
-pub(super) struct Decoder {
-    bytes: Bytes,
+pub(super) struct Decoder<B = Bytes> {
+    bytes: B,
     position: usize,
 }
 
-impl Decoder {
-    pub(super) fn framed(expected: ValueKind, bytes: Bytes) -> Result<Self> {
+impl<B: AsRef<[u8]>> Decoder<B> {
+    pub(super) fn framed(expected: ValueKind, bytes: B) -> Result<Self> {
         let Some(tag) = expected.tag() else {
             return Err(corrupt());
         };
-        if bytes.is_empty() || bytes.len() > MAX_VALUE_BYTES || bytes[0] != tag {
+        let raw = bytes.as_ref();
+        if raw.is_empty() || raw.len() > MAX_VALUE_BYTES || raw[0] != tag {
             return Err(corrupt());
         }
         Ok(Self { bytes, position: 1 })
@@ -126,7 +127,7 @@ impl Decoder {
 
     fn take_range(&mut self, length: usize) -> Result<(usize, usize)> {
         let end = self.position.checked_add(length).ok_or_else(corrupt)?;
-        if end > self.bytes.len() {
+        if end > self.bytes.as_ref().len() {
             return Err(corrupt());
         }
         let start = self.position;
@@ -136,12 +137,7 @@ impl Decoder {
 
     pub(super) fn take(&mut self, length: usize) -> Result<&[u8]> {
         let (start, end) = self.take_range(length)?;
-        Ok(&self.bytes[start..end])
-    }
-
-    pub(super) fn take_bytes(&mut self, length: usize) -> Result<Bytes> {
-        let (start, end) = self.take_range(length)?;
-        Ok(self.bytes.slice(start..end))
+        Ok(&self.bytes.as_ref()[start..end])
     }
 
     pub(super) fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
@@ -187,7 +183,7 @@ impl Decoder {
     /// Decodes a contiguous vector before checking canonical component bits.
     pub(super) fn canonical_f32s(&mut self, count: usize) -> Result<Box<[f32]>> {
         let byte_count = count.checked_mul(4).ok_or_else(corrupt)?;
-        if byte_count > self.bytes.len().saturating_sub(self.position) {
+        if byte_count > self.bytes.as_ref().len().saturating_sub(self.position) {
             return Err(corrupt());
         }
         let mut values = vec![0.0_f32; count];
@@ -246,6 +242,20 @@ impl Decoder {
         self.take(length)
     }
 
+    pub(super) fn finish(self) -> Result<()> {
+        if self.position != self.bytes.as_ref().len() {
+            return Err(corrupt());
+        }
+        Ok(())
+    }
+}
+
+impl Decoder<Bytes> {
+    pub(super) fn take_bytes(&mut self, length: usize) -> Result<Bytes> {
+        let (start, end) = self.take_range(length)?;
+        Ok(self.bytes.slice(start..end))
+    }
+
     pub(super) fn sized_bytes(&mut self, maximum: usize) -> Result<Bytes> {
         let length = usize::try_from(self.u32()?).map_err(|_| corrupt())?;
         if length > maximum {
@@ -265,19 +275,5 @@ impl Decoder {
             return Err(corrupt());
         }
         self.take_bytes(length)
-    }
-
-    pub(super) fn finish(self) -> Result<()> {
-        if self.position != self.bytes.len() {
-            return Err(corrupt());
-        }
-        Ok(())
-    }
-
-    pub(super) fn into_finished_bytes(self) -> Result<Bytes> {
-        if self.position != self.bytes.len() {
-            return Err(corrupt());
-        }
-        Ok(self.bytes)
     }
 }
