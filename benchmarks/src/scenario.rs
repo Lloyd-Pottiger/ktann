@@ -387,21 +387,16 @@ pub(crate) fn runtime_config(
     } else {
         config.and_then(|config| config.with_attempts(32, 32))
     };
-    config
-        .and_then(|config| config.validate().map(|()| config))
-        .map_err(|error| error_at("configure runtime", error))
+    config.map_err(|error| error_at("configure runtime", error))
 }
 
 /// Resolves the exact limits used by scenario requests through the public API.
-pub(crate) fn search_budget_configuration(
+pub(crate) const fn search_budget_configuration(
     defaults: SearchBudgets,
     options: SearchOptions,
-    k: usize,
-) -> Result<SearchBudgetConfiguration, String> {
-    let effective = options
-        .resolve(defaults, k)
-        .map_err(|error| error_at("resolve search budgets", error))?;
-    Ok(SearchBudgetConfiguration {
+) -> SearchBudgetConfiguration {
+    let effective = options.resolve(defaults);
+    SearchBudgetConfiguration {
         scanned_tree_keys: BudgetConfiguration {
             runtime_default: defaults.scanned_tree_keys(),
             request_override: options.scanned_tree_keys(),
@@ -412,7 +407,7 @@ pub(crate) fn search_budget_configuration(
             request_override: options.visited_partitions(),
             effective_limit: effective.visited_partitions(),
         },
-    })
+    }
 }
 
 /// Returns the stable public name of a configured distance metric.
@@ -492,8 +487,7 @@ mod tests {
     #[test]
     fn report_exposes_default_search_budget_limits() {
         let budgets =
-            search_budget_configuration(SearchBudgets::default(), SearchOptions::default(), 10)
-                .expect("default search budgets resolve");
+            search_budget_configuration(SearchBudgets::default(), SearchOptions::default());
 
         assert_eq!(budgets.scanned_tree_keys.runtime_default, 4_096);
         assert_eq!(budgets.scanned_tree_keys.request_override, None);
@@ -508,8 +502,7 @@ mod tests {
         let options = SearchOptions::default()
             .with_visited_partitions(64)
             .expect("valid request override");
-        let budgets = search_budget_configuration(SearchBudgets::default(), options, 10)
-            .expect("overridden search budgets resolve");
+        let budgets = search_budget_configuration(SearchBudgets::default(), options);
 
         let partitions = budgets.visited_partitions;
         assert_eq!(partitions.runtime_default, 4_096);
@@ -548,13 +541,10 @@ mod tests {
             assert_eq!(actual.write_beam_size(), defaults.write_beam_size());
             let budgets = scenario
                 .search_options
-                .resolve(actual.default_search_budgets(), scenario.k)
-                .expect("large search budgets resolve");
+                .resolve(actual.default_search_budgets());
             assert_eq!(
                 budgets,
-                SearchOptions::default()
-                    .resolve(defaults.default_search_budgets(), 100)
-                    .expect("default search budgets resolve")
+                SearchOptions::default().resolve(defaults.default_search_budgets())
             );
             assert_eq!(
                 super::index_config(&scenario).expect("large index config"),

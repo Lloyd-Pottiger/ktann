@@ -13,13 +13,29 @@ use std::fmt;
 
 use bytes::Bytes;
 
-use crate::api::{Error, ErrorKind, PartitionKey, Result};
+use crate::api::{Error, ErrorKind, PartitionKey, Result, SearchRequest};
 use crate::storage::keys::MAX_RECORD_ID_BYTES;
 
 use super::CoopBudget;
 use super::cache::LeafBody;
 use super::numeric::compare_finite;
 use super::rabitq::{RaBitQQuery, score_rough, score_rough_batch4};
+
+/// Small-query floor for the engine-sized exact-rerank candidate pool:
+/// `M = max(16, k + ceil(k / 4))`.
+const DEFAULT_EXACT_RERANK_FLOOR: usize = 16;
+
+/// Returns the engine-sized exact-rerank candidate pool capacity for `k`.
+///
+/// Keeps 25% candidate headroom while retaining the small-query floor.
+pub(crate) fn exact_rerank_capacity(k: usize) -> Result<usize> {
+    if !(1..=SearchRequest::MAX_K).contains(&k) {
+        return Err(Error::invalid_argument());
+    }
+    Ok(k.checked_add(k.div_ceil(4))
+        .ok_or_else(Error::invalid_argument)?
+        .clamp(DEFAULT_EXACT_RERANK_FLOOR, SearchRequest::MAX_K))
+}
 
 /// Snapshot-validated `Ready` leaf provenance carried by admitted candidates so
 /// exact reranking can look up and install epoch-validated canonical record
@@ -52,11 +68,6 @@ impl LeafCandidate {
     /// Takes ownership of the candidate's Record ID without cloning.
     pub(crate) fn take_record_id(&mut self) -> Bytes {
         std::mem::take(&mut self.record_id)
-    }
-
-    /// Returns the rough ranking distance used for heap admission and final sort.
-    pub(crate) const fn rough(&self) -> f64 {
-        self.rough
     }
 
     /// Returns the `Ready` leaf `(tree, partition, cache_epoch)` provenance
@@ -135,7 +146,13 @@ impl GlobalCandidatePool {
         }
     }
 
-    /// Exposes the bounded pool for diagnostics, without guaranteeing order.
+    /// Returns how many candidates are currently retained in the bounded pool.
+    pub(crate) fn len(&self) -> usize {
+        self.candidates.len()
+    }
+
+    /// Exposes the bounded pool for unit tests, without guaranteeing order.
+    #[cfg(test)]
     pub(crate) fn candidates(&self) -> &[LeafCandidate] {
         self.candidates.as_slice()
     }
@@ -144,7 +161,7 @@ impl GlobalCandidatePool {
     #[inline]
     fn rough_cutoff(&self) -> Option<f64> {
         if self.candidates.len() == self.capacity {
-            self.candidates.peek().map(LeafCandidate::rough)
+            self.candidates.peek().map(|candidate| candidate.rough)
         } else {
             None
         }
@@ -353,10 +370,7 @@ impl GlobalCandidatePool {
 
     /// Checks uniqueness over the `<= capacity` surviving candidates and orders
     /// exact rerank work by rough distance and unsigned Record ID bytes.
-    pub(crate) fn select(self, k: usize) -> Result<Vec<LeafCandidate>> {
-        if k == 0 {
-            return Err(Error::invalid_argument());
-        }
+    pub(crate) fn select(self) -> Result<Vec<LeafCandidate>> {
         let mut candidates = self.candidates.into_vec();
         if candidates.len() > 1 {
             let mut ids: Vec<&[u8]> = Vec::new();
@@ -444,7 +458,7 @@ mod tests {
                 }
                 expected.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
                 expected.truncate(budget);
-                let actual = pool.select(1000).unwrap();
+                let actual = pool.select().unwrap();
                 assert_eq!(actual.len(), expected.len());
                 for (actual, expected) in actual.iter().zip(&expected) {
                     assert_eq!(actual.record_id(), &expected.1);
@@ -459,7 +473,7 @@ mod tests {
         let entries = leaf(0);
         let scored = [(0, 0.0), (1, -0.0)];
         push_scored(&mut pool, &entries, &scored).unwrap();
-        let selected = pool.select(1).unwrap();
+        let selected = pool.select().unwrap();
         assert_eq!(selected[0].record_id().as_ref(), entries.record_id(0));
     }
 
@@ -541,7 +555,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(pool.heap_bytes().unwrap(), before);
-        let selected = pool.select(1).unwrap();
+        let selected = pool.select().unwrap();
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].record_id().as_ref(), b"r0");
     }
@@ -572,7 +586,7 @@ mod tests {
                 );
                 push_scored(&mut pool, &entries, &[(0, ordinal as f64)]).unwrap();
             }
-            let result = pool.select(1);
+            let result = pool.select();
             if duplicate.is_some() {
                 assert_eq!(result.err().unwrap().kind(), ErrorKind::Corruption);
             } else {
@@ -689,19 +703,18 @@ mod tests {
                                 "dim={dimension}, metric={metric:?}, budget={budget}, filtered={filtered}, leaf={leaf_idx}"
                             );
                         }
-                        let k = budget.clamp(1, 5);
-                        let ref_selected = reference.select(k).unwrap();
-                        let scr_selected = screened.select(k).unwrap();
+                        let ref_selected = reference.select().unwrap();
+                        let scr_selected = screened.select().unwrap();
                         assert_eq!(
                             ref_selected
                                 .iter()
-                                .map(|c| (c.record_id().clone(), c.rough().to_bits()))
+                                .map(|c| (c.record_id().clone(), c.rough.to_bits()))
                                 .collect::<Vec<_>>(),
                             scr_selected
                                 .iter()
-                                .map(|c| (c.record_id().clone(), c.rough().to_bits()))
+                                .map(|c| (c.record_id().clone(), c.rough.to_bits()))
                                 .collect::<Vec<_>>(),
-                            "select({k}) mismatch dim={dimension}, metric={metric:?}, budget={budget}, filtered={filtered}"
+                            "select() mismatch dim={dimension}, metric={metric:?}, budget={budget}, filtered={filtered}"
                         );
                     }
                 }
@@ -740,5 +753,22 @@ mod tests {
                 "push_leaf must charge exact work for len={len}"
             );
         }
+    }
+
+    #[test]
+    fn exact_rerank_capacity_uses_floor_and_25_percent_headroom() {
+        assert_eq!(DEFAULT_EXACT_RERANK_FLOOR, 16);
+        assert!(exact_rerank_capacity(0).is_err());
+        assert_eq!(exact_rerank_capacity(1).unwrap(), 16);
+        assert_eq!(exact_rerank_capacity(10).unwrap(), 16);
+        assert_eq!(exact_rerank_capacity(12).unwrap(), 16);
+        assert_eq!(exact_rerank_capacity(13).unwrap(), 17);
+        assert_eq!(exact_rerank_capacity(20).unwrap(), 25);
+        assert_eq!(exact_rerank_capacity(100).unwrap(), 125);
+        assert_eq!(
+            exact_rerank_capacity(SearchRequest::MAX_K).unwrap(),
+            SearchRequest::MAX_K
+        );
+        assert!(exact_rerank_capacity(SearchRequest::MAX_K + 1).is_err());
     }
 }

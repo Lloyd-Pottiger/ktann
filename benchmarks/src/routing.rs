@@ -1,5 +1,5 @@
 //! Frozen-dataset experiment settings shared by CLI workers and reports.
-use ktann::api::{LocalGraphConfig, RoutingMode};
+use ktann::api::{LocalGraphConfig, RoutingMode, SearchOptions};
 use serde::{Deserialize, Serialize};
 
 /// Production routing policies compared over the same frozen dataset.
@@ -108,10 +108,20 @@ impl Experiment {
     /// Production routing selection for the frozen fixture.
     pub fn production_mode(&self) -> RoutingMode {
         match self.mode {
-            Mode::PartitionLocalHnsw => RoutingMode::PartitionLocalHnsw {
-                ef_search: self.ef_search as usize,
-            },
+            Mode::PartitionLocalHnsw => RoutingMode::PartitionLocalHnsw,
             Mode::Exact => RoutingMode::Exact,
+        }
+    }
+
+    /// Applies the experiment's routing mode and, for HNSW, its `ef_search`.
+    pub fn apply_search_options(
+        &self,
+        options: SearchOptions,
+    ) -> ktann::api::Result<SearchOptions> {
+        let options = options.with_routing_mode(self.production_mode());
+        match self.mode {
+            Mode::PartitionLocalHnsw => options.with_ef_search(self.ef_search as usize),
+            Mode::Exact => Ok(options),
         }
     }
 }

@@ -60,18 +60,25 @@ async fn filtered_search_finds_sparse_matches_across_tree_levels() {
         op: CompareOp::GreaterOrEqual,
         value: Value::I64(i64::try_from(threshold).unwrap()),
     };
-    // Both unset (auto) routing and explicit Exact must activate filtered Exact
-    // continuation on a local-graph index and recover every sparse match.
-    for explicit_exact in [false, true] {
+    // Auto, explicit Exact, explicit HNSW, and custom ef_search must all run
+    // filtered EffectiveLeaves continuation (with lazy Exact fallback on HNSW)
+    // and recover every sparse match.
+    for (mode, ef_search) in [
+        (None, None),
+        (Some(ktann::api::RoutingMode::Exact), None),
+        (Some(ktann::api::RoutingMode::PartitionLocalHnsw), None),
+        (Some(ktann::api::RoutingMode::PartitionLocalHnsw), Some(2)),
+    ] {
         let mut options = SearchOptions::default()
             .with_leaf_beam_size(8)
             .unwrap()
             .with_visited_partitions(1024)
             .unwrap();
-        if explicit_exact {
-            options = options
-                .with_routing_mode(ktann::api::RoutingMode::Exact)
-                .unwrap();
+        if let Some(mode) = mode {
+            options = options.with_routing_mode(mode);
+        }
+        if let Some(ef_search) = ef_search {
+            options = options.with_ef_search(ef_search).unwrap();
         }
         let request = SearchRequest::new(vec![250.5], K)
             .unwrap()

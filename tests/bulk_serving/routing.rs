@@ -6,7 +6,8 @@ use ktann::api::{
 };
 use std::time::Instant;
 
-const HNSW: RoutingMode = RoutingMode::PartitionLocalHnsw { ef_search: 1 };
+const EXACT: (RoutingMode, Option<usize>) = (RoutingMode::Exact, None);
+const HNSW: (RoutingMode, Option<usize>) = (RoutingMode::PartitionLocalHnsw, Some(1));
 
 fn vector(id: u64) -> Vec<f32> {
     // Repeated vectors exercise centroid and final-hit ties independently of IDs.
@@ -93,16 +94,17 @@ async fn build_graph_bearing(
     runtime
 }
 
-fn request(mode: RoutingMode, beam: u32, filtered: bool) -> SearchRequest {
+fn request(routing: (RoutingMode, Option<usize>), beam: u32, filtered: bool) -> SearchRequest {
+    let mut options = SearchOptions::default()
+        .with_routing_mode(routing.0)
+        .with_leaf_beam_size(beam)
+        .unwrap();
+    if let Some(ef_search) = routing.1 {
+        options = options.with_ef_search(ef_search).unwrap();
+    }
     let request = SearchRequest::new(vec![1.0, 2.0, 3.0], 9)
         .unwrap()
-        .with_options(
-            SearchOptions::default()
-                .with_routing_mode(mode)
-                .unwrap()
-                .with_leaf_beam_size(beam)
-                .unwrap(),
-        );
+        .with_options(options);
     if filtered {
         request.with_predicate(Predicate::Compare {
             field: FieldId(0),
@@ -184,7 +186,7 @@ async fn public_modes_metrics_filters_ties_and_cache_turnover() {
                 let mut signatures = Vec::new();
                 for filtered in [false, true] {
                     for beam in [2, 128] {
-                        for mode in [RoutingMode::Exact, HNSW] {
+                        for mode in [EXACT, HNSW] {
                             let cold = index.search(request(mode, beam, filtered)).await.unwrap();
                             let warm = index.search(request(mode, beam, filtered)).await.unwrap();
                             assert_valid(&cold, metric, filtered);
@@ -232,9 +234,10 @@ async fn public_modes_metrics_filters_ties_and_cache_turnover() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn validation_empty_leaf_only_budgets_and_control() {
     assert_eq!(SearchOptions::default().routing_mode(), None);
+    assert_eq!(SearchOptions::default().ef_search(), None);
     assert_eq!(
         SearchOptions::default()
-            .with_routing_mode(RoutingMode::PartitionLocalHnsw { ef_search: 0 })
+            .with_ef_search(0)
             .unwrap_err()
             .kind(),
         ErrorKind::InvalidArgument
@@ -261,29 +264,57 @@ async fn validation_empty_leaf_only_budgets_and_control() {
             .kind(),
         ErrorKind::InvalidArgument
     );
+    assert_eq!(
+        index
+            .search(
+                SearchRequest::new(vec![1.0, 2.0, 3.0], 9)
+                    .unwrap()
+                    .with_options(SearchOptions::default().with_ef_search(16).unwrap()),
+            )
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidArgument
+    );
     ordinary.shutdown().await.unwrap();
     for count in [0, 1, 73] {
         let memory = MemoryBackend::new();
         let builder = build(memory.clone(), Metric::L2, true, count).await;
         let index = builder.open_index("routing").await.unwrap();
+        assert_eq!(
+            index
+                .search(
+                    SearchRequest::new(vec![1.0, 2.0, 3.0], 9)
+                        .unwrap()
+                        .with_options(
+                            SearchOptions::default()
+                                .with_routing_mode(RoutingMode::Exact)
+                                .with_ef_search(16)
+                                .unwrap(),
+                        ),
+                )
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidArgument
+        );
         for mode in [
-            RoutingMode::Exact,
+            EXACT,
             HNSW,
-            RoutingMode::PartitionLocalHnsw {
-                ef_search: usize::MAX,
-            },
+            (RoutingMode::PartitionLocalHnsw, Some(usize::MAX)),
         ] {
             let result = index.search(request(mode, 128, false)).await.unwrap();
             assert_eq!(result.hits.len(), (count as usize).min(9));
-            let limited = request(mode, 2, false).with_options(
-                SearchOptions::default()
-                    .with_routing_mode(mode)
-                    .unwrap()
-                    .with_leaf_beam_size(2)
-                    .unwrap()
-                    .with_visited_partitions(1)
-                    .unwrap(),
-            );
+            let mut limited_options = SearchOptions::default()
+                .with_routing_mode(mode.0)
+                .with_leaf_beam_size(2)
+                .unwrap()
+                .with_visited_partitions(1)
+                .unwrap();
+            if let Some(ef_search) = mode.1 {
+                limited_options = limited_options.with_ef_search(ef_search).unwrap();
+            }
+            let limited = request(mode, 2, false).with_options(limited_options);
             let result = index.search(limited).await.unwrap();
             if count == 73 {
                 assert_eq!(result.usage.visited_partitions, 1);
@@ -324,7 +355,7 @@ async fn validation_empty_leaf_only_budgets_and_control() {
         )
         .unwrap();
         let index = bounded.open_index("routing").await.unwrap();
-        for mode in [RoutingMode::Exact, HNSW] {
+        for mode in [EXACT, HNSW] {
             let result = index.search(request(mode, 2, false)).await;
             if count == 73 {
                 assert_eq!(result.unwrap_err().kind(), ErrorKind::LimitExceeded);
@@ -378,7 +409,7 @@ impl Backend for SnapshotCut {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn public_search_graph_reads_share_snapshot_and_missing_graph_is_corruption() {
-    for mode in [RoutingMode::Exact, HNSW] {
+    for mode in [EXACT, HNSW] {
         let memory = MemoryBackend::new();
         let builder = build_graph_bearing(memory.clone(), Metric::L2, 160, 64, 128).await;
         let delete = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -406,8 +437,8 @@ async fn public_search_graph_reads_share_snapshot_and_missing_graph_is_corruptio
         let result = index.search(request(mode, 128, false)).await.unwrap();
         assert_eq!(result.hits.len(), 9);
         assert!(delete.lock().unwrap().is_none());
-        match mode {
-            RoutingMode::PartitionLocalHnsw { .. } => {
+        match mode.0 {
+            RoutingMode::PartitionLocalHnsw => {
                 assert_eq!(
                     index
                         .search(request(mode, 128, false))
@@ -537,16 +568,12 @@ async fn public_shared_beam_preserves_concentrated_parent_candidates() {
             .unwrap()
             .then(a.cmp(b))
     });
-    for mode in [
-        RoutingMode::Exact,
-        RoutingMode::PartitionLocalHnsw { ef_search: 64 },
-    ] {
+    for mode in [RoutingMode::Exact, RoutingMode::PartitionLocalHnsw] {
         let outcome = index
             .search(
                 SearchRequest::new(vec![0.0; 3], 32).unwrap().with_options(
                     SearchOptions::default()
                         .with_routing_mode(mode)
-                        .unwrap()
                         .with_leaf_beam_size(4)
                         .unwrap(),
                 ),
@@ -567,7 +594,7 @@ async fn public_shared_beam_preserves_concentrated_parent_candidates() {
 async fn warm_public_routing_reuses_bodies_without_changing_logical_work() {
     let memory = MemoryBackend::new();
     let builder = build_graph_bearing(memory.clone(), Metric::L2, 160, 64, 128).await;
-    for mode in [RoutingMode::Exact, HNSW] {
+    for mode in [EXACT, HNSW] {
         let runtime = Runtime::new(
             memory.clone(),
             RuntimeConfig::default()
@@ -592,8 +619,8 @@ async fn warm_public_routing_reuses_bodies_without_changing_logical_work() {
             warm_reads.batch_get + 1,
             "warm search keeps snapshot Header authority while skipping the Ready-leaf record rerank batch_get"
         );
-        match mode {
-            RoutingMode::PartitionLocalHnsw { .. } => {
+        match mode.0 {
+            RoutingMode::PartitionLocalHnsw => {
                 assert!(
                     warm_reads.batch_get > 0 && warm_reads.get < cold_reads.get,
                     "ADR 0019 warm graph hits keep Header/Manifest authority while skipping GraphDescriptor KV reads"
@@ -611,20 +638,17 @@ async fn warm_public_routing_reuses_bodies_without_changing_logical_work() {
         }
         // ADR 0019 #2c: warm InternalGraph entries installed by HNSW are reused
         // directly by Exact queries with zero body scans or GraphDescriptor reads.
-        if matches!(mode, RoutingMode::PartitionLocalHnsw { .. }) {
+        if matches!(mode.0, RoutingMode::PartitionLocalHnsw) {
             let hnsw_all = index
                 .search(request(
-                    RoutingMode::PartitionLocalHnsw { ef_search: 64 },
+                    (RoutingMode::PartitionLocalHnsw, Some(64)),
                     128,
                     false,
                 ))
                 .await
                 .unwrap();
             memory.reset_operation_counts();
-            let exact_on_warm_graph = index
-                .search(request(RoutingMode::Exact, 128, false))
-                .await
-                .unwrap();
+            let exact_on_warm_graph = index.search(request(EXACT, 128, false)).await.unwrap();
             let exact_reads = memory.operation_counts();
             assert_eq!(signature(&exact_on_warm_graph), signature(&hnsw_all));
             assert_eq!(exact_reads.scan + exact_reads.batch_scan, 0);

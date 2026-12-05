@@ -231,7 +231,6 @@ pub async fn run<B: Backend>(backend: B, base: Vec<Arc<[f32]>>, queries: Vec<Arc
             .with_options(
                 SearchOptions::default()
                     .with_routing_mode(ktann::api::RoutingMode::Exact)
-                    .expect("exact routing")
                     .with_leaf_beam_size(1)
                     .expect("beam"),
             )

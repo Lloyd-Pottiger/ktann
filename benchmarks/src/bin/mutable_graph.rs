@@ -141,8 +141,7 @@ async fn quality<B: Backend>(
     let options = SearchOptions::default()
         .with_leaf_beam_size(beam)
         .unwrap()
-        .with_routing_mode(mode)
-        .unwrap();
+        .with_routing_mode(mode);
     for query in queries.iter().take(10) {
         index
             .search(
@@ -191,7 +190,6 @@ async fn quality<B: Backend>(
         let n = expected.len() as f64;
         diagnostic_coverage.push(json!({
             "true_neighbor_leaf_coverage": diagnostic.neighbors_in_leaves as f64/n,
-            "global_candidate_coverage": diagnostic.neighbors_in_global_pool as f64/n,
             "reranked_coverage": diagnostic.neighbors_reranked as f64/n,
             "leaves_scanned": diagnostic.leaves.len(),
         }));
@@ -223,7 +221,7 @@ async fn paired_quality<B: Backend>(
         &coverage,
         queries,
         beam,
-        RoutingMode::PartitionLocalHnsw { ef_search: 64 },
+        RoutingMode::PartitionLocalHnsw,
     )
     .await;
     let exact = quality(index, &truth, &coverage, queries, beam, RoutingMode::Exact).await;
@@ -280,7 +278,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (raw, counters) = MeasuredBackend::new(raw);
     let runtime_config = RuntimeConfig::default()
         .with_maintenance(2, 1024)?
-        .with_default_search_budgets(SearchBudgets::new(65536, 16384)?)?;
+        .with_default_search_budgets(SearchBudgets::new(65536, 16384)?);
     let runtime = Runtime::new(raw.clone(), runtime_config)?;
     let metric = if args[0] == "cohere-1m" {
         Metric::Cosine
@@ -330,7 +328,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &calibration_coverage,
                 &calibration_queries,
                 beam,
-                RoutingMode::PartitionLocalHnsw { ef_search: 64 },
+                RoutingMode::PartitionLocalHnsw,
             )
             .await;
             let recall = measured["recall_at_100"].as_f64().unwrap();

@@ -238,10 +238,7 @@ async fn varying_norm_inner_product_bulk_build_separates_shells_and_preserves_mi
                 .collect()
         }))
         .collect();
-    for mode in [
-        RoutingMode::Exact,
-        RoutingMode::PartitionLocalHnsw { ef_search: 64 },
-    ] {
+    for mode in [RoutingMode::Exact, RoutingMode::PartitionLocalHnsw] {
         let mut matched = 0_usize;
         for q in &queries {
             let truth = exact_mips_top_k(&dataset, q, k);
@@ -250,7 +247,6 @@ async fn varying_norm_inner_product_bulk_build_separates_shells_and_preserves_mi
                     SearchRequest::new(q.clone(), k).unwrap().with_options(
                         SearchOptions::default()
                             .with_routing_mode(mode)
-                            .unwrap()
                             .with_leaf_beam_size(16)
                             .unwrap(),
                     ),
@@ -418,10 +414,7 @@ async fn continuous_online_inserts_at_10x_max_norm_after_bulk_build_maintain_mip
                 .collect()
         }))
         .collect();
-    for mode in [
-        RoutingMode::Exact,
-        RoutingMode::PartitionLocalHnsw { ef_search: 64 },
-    ] {
+    for mode in [RoutingMode::Exact, RoutingMode::PartitionLocalHnsw] {
         let mut matched = 0_usize;
         for q in &queries {
             let truth = exact_mips_top_k(&dataset, q, k);
@@ -430,7 +423,6 @@ async fn continuous_online_inserts_at_10x_max_norm_after_bulk_build_maintain_mip
                     SearchRequest::new(q.clone(), k).unwrap().with_options(
                         SearchOptions::default()
                             .with_routing_mode(mode)
-                            .unwrap()
                             .with_leaf_beam_size(16)
                             .unwrap(),
                     ),

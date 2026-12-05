@@ -228,11 +228,14 @@ write beam and exact membership/fencing guarantees; see
 
 `RuntimeConfig` owns the foreground operation limit, cache bytes, worker count,
 queue capacity, the `stalled_timeout` recovery age threshold, retry/backoff,
-routing working bytes, the Tree Key plan limit, and default search budgets. Its
-per-level write beam for inserts and upserts defaults to four; each record still
-commits to exactly one leaf. Adapters own backend resources, such as RocksDB
-blocking concurrency, and transaction admission budgets. Search options may only lower or override process defaults within
-hard caps; changing them cannot alter index correctness.
+routing working bytes, default leaf beam size, write beam size, and default
+search budgets. All setters enforce bounds on construction, so every
+`RuntimeConfig` value is valid by construction (with infallible
+`with_default_search_budgets`). Its per-level write beam for inserts and upserts
+defaults to four; each record still commits to exactly one leaf. Adapters own
+backend resources, such as RocksDB blocking concurrency, and transaction
+admission budgets. Search options may only lower or override process defaults
+within hard caps; changing them cannot alter index correctness.
 
 `RuntimeConfig::default()` stores `partition_cache_bytes` unset (`None`) and
 resolves the physical-memory default lazily on first call to
@@ -278,28 +281,37 @@ exact-rerank candidate capacity is strictly engine-sized as
 `min(max(16, k + ceil(k / 4)), 65,536)` (`DEFAULT_EXACT_RERANK_FLOOR = 16`), and
 `SearchBudgetUsage::exact_rerank_candidates` reports actual reranked candidate
 count observationally. `SearchOptions` may override `scanned_tree_keys`,
-`visited_partitions`, `leaf_beam_size`, and `routing_mode` per request; the beam
-is a traversal-quality knob, not an accounted budget dimension, and the
-visited-partition budget still bounds the work it schedules.
+`visited_partitions`, `leaf_beam_size`, `routing_mode`, and `ef_search` per
+request; `leaf_beam_size` defaults to `RuntimeConfig::default_leaf_beam_size`
+(384) and is a traversal-quality knob rather than an accounted budget dimension,
+while the visited-partition budget still bounds the work it schedules.
 
-`RoutingMode` intentionally does not implement `Default`. Instead,
+`RoutingMode` has two unit variants — `Exact` and `PartitionLocalHnsw` — and
+intentionally does not implement `Default`. Instead,
 `SearchOptions::routing_mode` is `Option<RoutingMode>` and defaults to `None`
-(automatic policy): graphless indexes resolve to `RoutingMode::Exact`;
-graph-enabled indexes resolve to `RoutingMode::PartitionLocalHnsw { ef_search: 64 }`
-when traversal has no residual leaf predicate (including pure Tree Key filters
-that specialize to `MatchAll`), and to lazy HNSW-first (`ef_search = 64`) with
-per-parent `Exact` fallback when a residual leaf predicate remains — keeping
-HNSW speed on moderate/high-selectivity filters while falling back to Exact scan
-on a parent only if its HNSW-selected leaves run dry before reaching `leaf_beam`
-effective leaves. `SearchOptions::with_routing_mode` overrides this policy with
-an explicit `RoutingMode::Exact` or
-`RoutingMode::PartitionLocalHnsw { ef_search }`. Explicit HNSW requires a
-graph-enabled index and positive `ef_search`; invalid selections return
-`InvalidArgument` before foreground admission, including for empty indexes. The
-enum carries no HNSW-only field in Exact mode. Leaf-only graph indexes accept
-either mode and perform no graph work. The local graph uses
+(automatic policy): graphless indexes resolve to `RoutingMode::Exact`, and
+graph-enabled indexes resolve to `RoutingMode::PartitionLocalHnsw`.
+`SearchOptions::with_routing_mode` is infallible and overrides this policy with
+an explicit `RoutingMode::Exact` or `RoutingMode::PartitionLocalHnsw`.
+`SearchOptions::with_ef_search` sets an independent optional positive HNSW
+expansion knob (`ef_search: Option<usize>`, defaulting to `64` when routing via
+`PartitionLocalHnsw`). Explicit `RoutingMode::PartitionLocalHnsw` or an explicit
+`ef_search` requires a graph-enabled index, and explicit `RoutingMode::Exact`
+rejects an explicit `ef_search`; invalid selections return `InvalidArgument`
+before foreground admission, including for empty indexes. Leaf-only graph
+indexes accept either mode and perform no graph work. The local graph uses
 `min(n, max(ef_search, B))`, where `n` is the parent size and `B` is the
-next-level beam. No routing mode changes the engine-sized exact-rerank pool.
+next-level beam.
+
+Filtered vs unfiltered traversal policy is strictly orthogonal to `RoutingMode`:
+unfiltered searches (including pure Tree Key filters that specialize to
+`MatchAll`) use level-scaled top-B selection, while searches with a residual
+leaf predicate use `EffectiveLeaves` mode. Under `PartitionLocalHnsw`, filtered
+traversal routes each internal partition via HNSW first and lazily falls back
+per parent to Exact scan only if its HNSW-selected leaves run dry before
+reaching `leaf_beam` effective leaves (or when anti-starvation triggers
+expansion); corrupt persisted graphs always fail closed as `Corruption`. No
+routing mode changes the engine-sized exact-rerank pool.
 
 Leaf Entry scans have no separate budget; all entries in an admitted leaf are
 considered. Their usage is reported with a 64-bit counter and no exhaustion flag.

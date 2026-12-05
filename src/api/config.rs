@@ -10,6 +10,7 @@ use sysinfo::{MemoryRefreshKind, System};
 use super::schema::{
     MAX_ENCODED_SYNOPSIS_BYTES, MAX_FIELDS, MAX_STRING_BYTES, maximum_typed_value_len,
 };
+use super::search::{DEFAULT_LEAF_BEAM_SIZE, MAX_LEAF_BEAM_SIZE};
 use super::{DataType, Error, FieldId, FieldSchema, Metric, Result, SearchBudgets, SynopsisConfig};
 
 pub(crate) const MAX_DIMENSION: usize = 16_384;
@@ -114,7 +115,8 @@ impl IndexConfig {
     }
 
     /// Disables local graphs. Default searches automatically use Exact routing;
-    /// explicit `RoutingMode::PartitionLocalHnsw` requests return `InvalidArgument`.
+    /// explicit `RoutingMode::PartitionLocalHnsw` or `ef_search` requests
+    /// return `InvalidArgument`.
     ///
     /// ```
     /// use ktann::api::{IndexConfig, Metric, SearchOptions};
@@ -431,6 +433,7 @@ pub struct RuntimeConfig {
     partition_cache_bytes: Option<u64>,
     routing_working_bytes: usize,
     default_search_budgets: SearchBudgets,
+    default_leaf_beam_size: u32,
     write_beam_size: u32,
     stalled_timeout: Option<Duration>,
     retry_initial_backoff: Duration,
@@ -454,6 +457,7 @@ impl PartialEq for RuntimeConfig {
             && self.foreground_attempts == other.foreground_attempts
             && self.routing_working_bytes == other.routing_working_bytes
             && self.default_search_budgets == other.default_search_budgets
+            && self.default_leaf_beam_size == other.default_leaf_beam_size
             && self.write_beam_size == other.write_beam_size
             && self.stalled_timeout == other.stalled_timeout
             && self.retry_initial_backoff == other.retry_initial_backoff
@@ -474,6 +478,7 @@ impl Default for RuntimeConfig {
             partition_cache_bytes: None,
             routing_working_bytes: 256 * 1024 * 1024,
             default_search_budgets: SearchBudgets::default(),
+            default_leaf_beam_size: DEFAULT_LEAF_BEAM_SIZE,
             write_beam_size: DEFAULT_WRITE_BEAM_SIZE,
             stalled_timeout: None,
             retry_initial_backoff: Duration::from_millis(1),
@@ -483,8 +488,13 @@ impl Default for RuntimeConfig {
 }
 
 impl RuntimeConfig {
+    /// Default leaf-level base beam width when a search request does not
+    /// override [`SearchOptions::leaf_beam_size`](super::SearchOptions::leaf_beam_size).
+    #[cfg(test)]
+    pub(crate) const DEFAULT_LEAF_BEAM_SIZE: u32 = DEFAULT_LEAF_BEAM_SIZE;
+
     /// Sets the per-query retained traversal and graph working-byte ceiling (default 256 MiB).
-    /// Filtered Exact searches also charge pending branches and candidate/identity
+    /// Filtered searches also charge pending branches and candidate/identity
     /// state before growth; exceeding the ceiling returns `LimitExceeded`.
     /// Includes held graph bodies, restoration buffers, native scratch and caller-reserved
     /// candidate/identity state. Cache capacity controls retention independently.
@@ -556,8 +566,20 @@ impl RuntimeConfig {
 
     /// Sets default Search Budgets; [`SearchBudgets`] constructors already
     /// enforce the v1 hard caps.
-    pub fn with_default_search_budgets(mut self, budgets: SearchBudgets) -> Result<Self> {
+    #[must_use]
+    pub const fn with_default_search_budgets(mut self, budgets: SearchBudgets) -> Self {
         self.default_search_budgets = budgets;
+        self
+    }
+
+    /// Sets the default leaf-level base beam used when a search request does
+    /// not override [`SearchOptions::leaf_beam_size`](super::SearchOptions::leaf_beam_size)
+    /// (default 384, cap 16,384).
+    pub fn with_default_leaf_beam_size(mut self, beam: u32) -> Result<Self> {
+        if beam == 0 || beam > MAX_LEAF_BEAM_SIZE {
+            return Err(Error::invalid_argument());
+        }
+        self.default_leaf_beam_size = beam;
         Ok(self)
     }
 
@@ -580,28 +602,6 @@ impl RuntimeConfig {
         self.retry_initial_backoff = initial;
         self.retry_max_backoff = maximum;
         Ok(self)
-    }
-
-    /// Validates all process-local resource bounds.
-    pub fn validate(&self) -> Result<()> {
-        if self.foreground_operation_limit == 0
-            || self.foreground_operation_limit > MAX_FOREGROUND_OPERATION_LIMIT
-            || self.fixup_queue_capacity == 0
-            || self.fixup_queue_capacity < self.maintenance_workers
-            || self.fixup_attempts == 0
-            || self.foreground_attempts == 0
-            || self
-                .partition_cache_bytes
-                .is_some_and(|bytes| usize::try_from(bytes).is_err())
-            || self.routing_working_bytes == 0
-            || self.write_beam_size == 0
-            || self.write_beam_size > MAX_WRITE_BEAM_SIZE
-            || self.retry_initial_backoff.is_zero()
-            || self.retry_initial_backoff > self.retry_max_backoff
-        {
-            return Err(Error::invalid_argument());
-        }
-        Ok(())
     }
 
     /// Returns each bound for running and waiting foreground operations.
@@ -647,6 +647,12 @@ impl RuntimeConfig {
     #[must_use]
     pub const fn default_search_budgets(&self) -> SearchBudgets {
         self.default_search_budgets
+    }
+
+    /// Returns the default leaf-level base beam size.
+    #[must_use]
+    pub const fn default_leaf_beam_size(&self) -> u32 {
+        self.default_leaf_beam_size
     }
 
     /// Returns the per-level beam used by foreground insert and upsert

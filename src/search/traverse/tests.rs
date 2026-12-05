@@ -3,7 +3,7 @@
 /// Inline test execution + cache pair isolating traversal scheduling without a runtime.
 struct GraphExecution {
     cache: PartitionCache,
-    execution: SearchExecution<'static>,
+    execution: RoutingExecution<'static>,
 }
 
 /// A shallow tree's leaf sorts before a taller tree's non-root graph body.
@@ -14,10 +14,7 @@ struct MixedDepthGraph {
     items: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
-const GRAPH_ROUTING_MODES: [RoutingMode; 2] = [
-    RoutingMode::Exact,
-    RoutingMode::PartitionLocalHnsw { ef_search: 32 },
-];
+const GRAPH_ROUTING_MODES: [RoutingMode; 2] = [RoutingMode::Exact, RoutingMode::PartitionLocalHnsw];
 
 impl MixedDepthGraph {
     fn new() -> Self {
@@ -102,7 +99,7 @@ impl MixedDepthGraph {
     async fn execution(&self, mode: RoutingMode, warm: bool) -> GraphExecution {
         let execution = GraphExecution {
             cache: PartitionCache::new(1 << 20),
-            execution: SearchExecution::inline_for_tests(16 << 20),
+            execution: RoutingExecution::inline_for_tests(16 << 20),
         };
         if warm {
             self.search(&execution, &self.trees[1..], mode, 10)
@@ -135,7 +132,9 @@ impl MixedDepthGraph {
                 1,
             )
             .unwrap()
-            .with_routing_mode(mode),
+            .with_routing_mode(mode)
+            .with_ef_search(32)
+            .unwrap(),
             &execution.execution,
             &mut coop,
         )
@@ -164,7 +163,7 @@ async fn mixed_depth_graph_prefetch_preserves_routing_and_budgets() {
                 assert_eq!(candidate_ids(&outcome), expected_ids);
                 let expected_graph_visits = match mode {
                     RoutingMode::Exact => 0,
-                    RoutingMode::PartitionLocalHnsw { .. } => graph_visits,
+                    RoutingMode::PartitionLocalHnsw => graph_visits,
                 };
                 assert_eq!(execution.execution.graph_visits(), expected_graph_visits);
             }
@@ -174,7 +173,7 @@ async fn mixed_depth_graph_prefetch_preserves_routing_and_budgets() {
     // ADR 0019 #2c: Exact reuses warm InternalGraph projections installed by HNSW
     // with zero body scans and zero local-graph visits.
     let warmed = fixture
-        .execution(RoutingMode::PartitionLocalHnsw { ef_search: 8 }, true)
+        .execution(RoutingMode::PartitionLocalHnsw, true)
         .await;
     let mut txn =
         ReadLogicalTxn::for_index(MockReadTxn::new(fixture.items.clone()), &fixture.manifest);
@@ -216,7 +215,7 @@ async fn mixed_depth_graph_prefetch_rejects_missing_descriptor() {
             .search(&cold_execution, &cold_fixture.trees, mode, 10)
             .await;
         match mode {
-            RoutingMode::PartitionLocalHnsw { .. } => {
+            RoutingMode::PartitionLocalHnsw => {
                 assert_eq!(cold_result.unwrap_err().kind(), ErrorKind::Corruption);
             }
             RoutingMode::Exact => {
@@ -278,7 +277,7 @@ async fn mixed_depth_graph_prefetch_enforces_working_resource_admission() {
     for mode in GRAPH_ROUTING_MODES {
         for warm in [false, true] {
             let execution = fixture.execution(mode, warm).await;
-            let tight = SearchExecution::inline_for_tests(1);
+            let tight = RoutingExecution::inline_for_tests(1);
             // Start after the roots so their admission cannot mask a bypass at the mixed frontier.
             let mut state = super::Traversal::seed(&[], 10, None).unwrap();
             // Equal distances still order the leaf before the internal partition by tree.
@@ -311,7 +310,7 @@ async fn mixed_depth_graph_prefetch_enforces_working_resource_admission() {
             let mut coop = super::CoopBudget::new();
             assert_eq!(
                 state
-                    .run(&mut txn, &context, &mut coop, &mut |_| {})
+                    .run(&mut txn, &context, &mut coop)
                     .await
                     .unwrap_err()
                     .kind(),
@@ -328,7 +327,7 @@ async fn traverse<T: ReadOps>(
     kernel: &VectorKernel,
     request: TraversalRequest<'_>,
 ) -> Result<TraversalOutcome> {
-    let execution = SearchExecution::inline_for_tests(256 * 1024 * 1024);
+    let execution = RoutingExecution::inline_for_tests(256 * 1024 * 1024);
     let mut coop = super::CoopBudget::new();
     super::traverse(txn, cache, kernel, request, &execution, &mut coop).await
 }
@@ -353,7 +352,7 @@ use super::super::numeric::VectorKernel;
 use super::super::predicate::{CompiledFilter, CompiledPredicate};
 use super::super::rabitq::RaBitQ;
 use super::{
-    DEFAULT_LEAF_BEAM, ReadOps, RoutingMode, SearchExecution, TraversalOutcome, TraversalRequest,
+    DEFAULT_LEAF_BEAM, ReadOps, RoutingExecution, RoutingMode, TraversalOutcome, TraversalRequest,
 };
 
 const DIMENSION: usize = 2;
@@ -580,11 +579,7 @@ async fn run(
 
 fn candidate_ids(outcome: &TraversalOutcome) -> Vec<&[u8]> {
     let mut candidates: Vec<_> = outcome.candidates().iter().collect();
-    candidates.sort_unstable_by(|a, b| {
-        a.rough()
-            .total_cmp(&b.rough())
-            .then_with(|| a.record_id().cmp(b.record_id()))
-    });
+    candidates.sort_unstable();
     candidates
         .into_iter()
         .map(|candidate| candidate.record_id().as_ref())
@@ -1229,7 +1224,7 @@ async fn candidate_cap_preserves_record_id_ties_and_reports_truncation() {
     .expect("traverse");
     assert_eq!(candidate_ids(&outcome), vec![b"a".as_slice()]);
     assert_eq!(outcome.visited_leaf_entries(), 3);
-    let selected = outcome.into_candidates().select(1).unwrap();
+    let selected = outcome.into_candidates().select().unwrap();
     assert_eq!(selected.len(), 1);
     assert_eq!(selected[0].record_id().as_ref(), b"a");
 }
@@ -1615,7 +1610,7 @@ async fn duplicate_record_ids_across_leaves_are_corruption() {
     assert_eq!(
         outcome
             .into_candidates()
-            .select(1)
+            .select()
             .err()
             .map(|error| error.kind()),
         Some(ErrorKind::Corruption)
@@ -1643,7 +1638,7 @@ async fn filtered_search(
         fixture.manifest,
     );
     let cache = PartitionCache::new(1 << 20);
-    let execution = SearchExecution::inline_for_tests(working_bytes);
+    let execution = RoutingExecution::inline_for_tests(working_bytes);
     let mut coop = super::CoopBudget::new();
     super::traverse(
         &mut txn,
@@ -1812,19 +1807,22 @@ async fn graph_exact_filtering_retains_children_for_replacement() {
     assert_eq!(candidate_ids(&result), vec![b"r3".as_slice()]);
     assert_eq!(result.visited_partitions(), 3);
     assert!(!result.partition_budget_exhausted());
-    // Explicit approximate routing retains its existing bounded candidate semantics.
+    // `EffectiveLeaves` is orthogonal to `RoutingMode`: explicit
+    // `PartitionLocalHnsw` with custom `ef_search` also falls back lazily on
+    // filtered queries when HNSW-selected leaves run dry before `leaf_beam`.
     let graph = filtered_search(
         &fixture,
         &[tree_ref(&tree)],
         3,
         1,
         16 << 20,
-        RoutingMode::PartitionLocalHnsw { ef_search: 32 },
+        RoutingMode::PartitionLocalHnsw,
     )
     .await
     .unwrap();
-    assert!(graph.candidates().is_empty());
-    assert_eq!(graph.visited_partitions(), 2);
+    assert_eq!(candidate_ids(&graph), vec![b"r3".as_slice()]);
+    assert_eq!(graph.visited_partitions(), 3);
+    assert!(!graph.partition_budget_exhausted());
 }
 
 #[tokio::test]
@@ -1856,7 +1854,7 @@ async fn below_graph_min_nodes_routes_via_exact_scan_without_graph_descriptor() 
     }
     let execution = GraphExecution {
         cache: PartitionCache::new(1 << 20),
-        execution: SearchExecution::inline_for_tests(16 << 20),
+        execution: RoutingExecution::inline_for_tests(16 << 20),
     };
     let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(fixture.items.clone()), &manifest);
     let mut coop = super::CoopBudget::new();
@@ -1872,7 +1870,9 @@ async fn below_graph_min_nodes_routes_via_exact_scan_without_graph_descriptor() 
             2,
         )
         .unwrap()
-        .with_routing_mode(RoutingMode::PartitionLocalHnsw { ef_search: 32 }),
+        .with_routing_mode(RoutingMode::PartitionLocalHnsw)
+        .with_ef_search(32)
+        .unwrap(),
         &execution.execution,
         &mut coop,
     )
@@ -2778,7 +2778,7 @@ mod filtered_tests {
         }
 
         let cache = PartitionCache::new(32 << 20);
-        let execution = SearchExecution::inline_for_tests(32 << 20);
+        let execution = RoutingExecution::inline_for_tests(32 << 20);
         let trees = [tree_ref(&tree)];
 
         // Cold HNSW search with leaf_beam=8 (level-2 beam=4, level-1 beam=8 < 64):
@@ -2799,7 +2799,9 @@ mod filtered_tests {
                 8,
             )
             .unwrap()
-            .with_routing_mode(RoutingMode::PartitionLocalHnsw { ef_search: 32 }),
+            .with_routing_mode(RoutingMode::PartitionLocalHnsw)
+            .with_ef_search(32)
+            .unwrap(),
             &execution,
             &mut coop,
         )
@@ -2828,7 +2830,9 @@ mod filtered_tests {
                 8,
             )
             .unwrap()
-            .with_routing_mode(RoutingMode::PartitionLocalHnsw { ef_search: 32 }),
+            .with_routing_mode(RoutingMode::PartitionLocalHnsw)
+            .with_ef_search(32)
+            .unwrap(),
             &execution,
             &mut coop,
         )
@@ -2862,7 +2866,9 @@ mod filtered_tests {
                 128,
             )
             .unwrap()
-            .with_routing_mode(RoutingMode::PartitionLocalHnsw { ef_search: 32 }),
+            .with_routing_mode(RoutingMode::PartitionLocalHnsw)
+            .with_ef_search(32)
+            .unwrap(),
             &execution,
             &mut coop,
         )
@@ -2884,7 +2890,7 @@ mod filtered_tests {
 
         // Warm `beam >= n` MUST enforce `routing_working_bytes` admission instead
         // of bypassing `GraphMemoryModel::warm_search`.
-        let tight_execution = SearchExecution::inline_for_tests(1_024);
+        let tight_execution = RoutingExecution::inline_for_tests(1_024);
         let mut tight_txn = ReadLogicalTxn::for_index(MockReadTxn::new(fixture.items), &manifest);
         let err = super::super::traverse(
             &mut tight_txn,
@@ -2898,7 +2904,9 @@ mod filtered_tests {
                 128,
             )
             .unwrap()
-            .with_routing_mode(RoutingMode::PartitionLocalHnsw { ef_search: 32 }),
+            .with_routing_mode(RoutingMode::PartitionLocalHnsw)
+            .with_ef_search(32)
+            .unwrap(),
             &tight_execution,
             &mut coop,
         )
@@ -3019,7 +3027,7 @@ mod filtered_tests {
 
         let trees = [tree_ref(&tree)];
         let cache = PartitionCache::new(16 << 20);
-        let execution = SearchExecution::inline_for_tests(16 << 20);
+        let execution = RoutingExecution::inline_for_tests(16 << 20);
         let mut coop = super::super::CoopBudget::new();
 
         // 1. High-selectivity filter (matches nearest HNSW leaf 2): completes via
@@ -3045,7 +3053,9 @@ mod filtered_tests {
                 1,
             )
             .unwrap()
-            .with_routing_mode(super::super::TraversalRouting::LazyHnswFallback { ef_search: 8 }),
+            .with_routing_mode(RoutingMode::PartitionLocalHnsw)
+            .with_ef_search(8)
+            .unwrap(),
             &execution,
             &mut coop,
         )
@@ -3082,7 +3092,9 @@ mod filtered_tests {
                 1,
             )
             .unwrap()
-            .with_routing_mode(super::super::TraversalRouting::LazyHnswFallback { ef_search: 8 }),
+            .with_routing_mode(RoutingMode::PartitionLocalHnsw)
+            .with_ef_search(8)
+            .unwrap(),
             &execution,
             &mut coop,
         )
@@ -3241,7 +3253,7 @@ mod filtered_tests {
         )
         .await
         .unwrap();
-        let selected = outcome.into_candidates().select(2).unwrap();
+        let selected = outcome.into_candidates().select().unwrap();
         assert_eq!(selected.len(), 2);
         let m1 = selected
             .iter()
@@ -3374,7 +3386,7 @@ mod filtered_tests {
             &manifest,
         );
         let cache = PartitionCache::new(1 << 20);
-        let execution = SearchExecution::inline_for_tests(16 << 20);
+        let execution = RoutingExecution::inline_for_tests(16 << 20);
         let mut coop = super::super::CoopBudget::new();
         let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(fixture.items), &manifest);
 
@@ -3394,7 +3406,9 @@ mod filtered_tests {
                 1,
             )
             .unwrap()
-            .with_routing_mode(super::super::TraversalRouting::LazyHnswFallback { ef_search: 1 }),
+            .with_routing_mode(RoutingMode::PartitionLocalHnsw)
+            .with_ef_search(1)
+            .unwrap(),
             &execution,
             &mut coop,
         )
@@ -3507,7 +3521,7 @@ mod filtered_tests {
             .build()
             .unwrap();
         let cache = PartitionCache::new(16 << 20);
-        let execution = SearchExecution::inline_for_tests(16 << 20);
+        let execution = RoutingExecution::inline_for_tests(16 << 20);
 
         // Pass 1 (cold, beam=4 < 64): 1 root (exact, miss) + 2 HNSW internals (1 miss each) = 3 misses, 0 hits.
         let rec1 = DebuggingRecorder::new();
@@ -3528,7 +3542,9 @@ mod filtered_tests {
                         4,
                     )
                     .unwrap()
-                    .with_routing_mode(RoutingMode::PartitionLocalHnsw { ef_search: 8 }),
+                    .with_routing_mode(RoutingMode::PartitionLocalHnsw)
+                    .with_ef_search(8)
+                    .unwrap(),
                     &execution,
                     &mut coop,
                 )
@@ -3561,7 +3577,9 @@ mod filtered_tests {
                         4,
                     )
                     .unwrap()
-                    .with_routing_mode(RoutingMode::PartitionLocalHnsw { ef_search: 8 }),
+                    .with_routing_mode(RoutingMode::PartitionLocalHnsw)
+                    .with_ef_search(8)
+                    .unwrap(),
                     &execution,
                     &mut coop,
                 )
@@ -3594,7 +3612,9 @@ mod filtered_tests {
                         128,
                     )
                     .unwrap()
-                    .with_routing_mode(RoutingMode::PartitionLocalHnsw { ef_search: 8 }),
+                    .with_routing_mode(RoutingMode::PartitionLocalHnsw)
+                    .with_ef_search(8)
+                    .unwrap(),
                     &execution,
                     &mut coop,
                 )
@@ -3629,7 +3649,9 @@ mod filtered_tests {
                         128,
                     )
                     .unwrap()
-                    .with_routing_mode(RoutingMode::PartitionLocalHnsw { ef_search: 8 }),
+                    .with_routing_mode(RoutingMode::PartitionLocalHnsw)
+                    .with_ef_search(8)
+                    .unwrap(),
                     &execution,
                     &mut coop,
                 )
@@ -3739,7 +3761,7 @@ mod filtered_tests {
         );
         // Zero-capacity cache ensures any Exact fallback re-scans ChildEntries.
         let cache = PartitionCache::new(0);
-        let execution = SearchExecution::inline_for_tests(32 << 20);
+        let execution = RoutingExecution::inline_for_tests(32 << 20);
         let mut coop = super::super::CoopBudget::new();
         let mut txn = ReadLogicalTxn::for_index(RecordingReadTxn::new(fixture.items), &manifest);
 
@@ -3755,7 +3777,9 @@ mod filtered_tests {
                 8,
             )
             .unwrap()
-            .with_routing_mode(super::super::TraversalRouting::LazyHnswFallback { ef_search: 16 }),
+            .with_routing_mode(RoutingMode::PartitionLocalHnsw)
+            .with_ef_search(16)
+            .unwrap(),
             &execution,
             &mut coop,
         )
@@ -3882,7 +3906,7 @@ mod filtered_tests {
             &manifest,
         );
         let cache = PartitionCache::new(0);
-        let execution = SearchExecution::inline_for_tests(32 << 20);
+        let execution = RoutingExecution::inline_for_tests(32 << 20);
         let mut coop = super::super::CoopBudget::new();
 
         // Case 1: All 6 matches live in nearest parent pk=2's unemitted tail.
@@ -3901,7 +3925,9 @@ mod filtered_tests {
                 6,
             )
             .unwrap()
-            .with_routing_mode(super::super::TraversalRouting::LazyHnswFallback { ef_search: 8 }),
+            .with_routing_mode(RoutingMode::PartitionLocalHnsw)
+            .with_ef_search(8)
+            .unwrap(),
             &execution,
             &mut coop,
         )
@@ -3943,7 +3969,9 @@ mod filtered_tests {
                 6,
             )
             .unwrap()
-            .with_routing_mode(super::super::TraversalRouting::LazyHnswFallback { ef_search: 8 }),
+            .with_routing_mode(RoutingMode::PartitionLocalHnsw)
+            .with_ef_search(8)
+            .unwrap(),
             &execution,
             &mut coop,
         )

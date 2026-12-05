@@ -1,7 +1,7 @@
 //! Owns deterministic beam selection, selected-edge uniqueness, and internal routing.
 //!
 //! Ordinary searches use bounded top-B beams; filtered searches retain branches
-//! (and, under lazy HNSW-first Auto routing, fallback parent references) until
+//! (and, under `RoutingMode::PartitionLocalHnsw`, fallback parent references) until
 //! each tree reaches its effective-leaf target. Per ADR 0019, incoming-edge
 //! uniqueness and cycle detection run fail-closed on partitions selected into
 //! the active frontier (roots, injected root-split targets, and promoted
@@ -109,8 +109,8 @@ pub(super) enum VisitBatch {
 }
 
 /// An HNSW-routed internal parent retained for lazy Exact fallback when
-/// filtered Auto routing exhausts HNSW's returned children before reaching
-/// `leaf_beam` effective leaves.
+/// filtered `PartitionLocalHnsw` routing exhausts HNSW's returned children
+/// before reaching `leaf_beam` effective leaves.
 pub(super) struct HnswFallbackParent {
     pub(super) entry: FrontierEntry,
     pub(super) header: PartitionHeader,
@@ -395,7 +395,7 @@ impl Frontier {
 
     /// Exposes one internal partition's local-HNSW candidates to the next depth.
     ///
-    /// When `retain_fallback` is true (lazy HNSW-first filtered Auto routing)
+    /// When `retain_fallback` is true (filtered `PartitionLocalHnsw` routing)
     /// and HNSW returned fewer children than `header.entry_count()`, retains a
     /// lightweight [`HnswFallbackParent`] so Exact fallback can inspect the
     /// remaining children ONLY if the HNSW leaves run dry before hitting
@@ -905,7 +905,8 @@ impl PendingLevels {
         let mut trigger_keys = Vec::new();
         let mut seen_trees = HashSet::new();
         for &(fb_level, tree) in state.fallback_parents.keys() {
-            if state.is_satisfied(tree) || !seen_trees.insert(tree) {
+            debug_assert!(!state.is_satisfied(tree));
+            if !seen_trees.insert(tree) {
                 continue;
             }
             let levels = bucket_levels.get(&tree).copied();
@@ -959,18 +960,20 @@ impl PendingLevels {
     }
 
     fn has_work(&self) -> bool {
-        match &self.effective {
-            None => !self.buckets.is_empty(),
-            Some(state) => {
-                self.buckets
+        debug_assert!(self.effective.as_ref().is_none_or(|state| {
+            self.buckets
+                .keys()
+                .all(|&(_, tree)| !state.is_satisfied(tree))
+                && state
+                    .fallback_parents
                     .keys()
-                    .any(|&(_, tree)| !state.is_satisfied(tree))
-                    || state
-                        .fallback_parents
-                        .keys()
-                        .any(|&(_, tree)| !state.is_satisfied(tree))
-            }
-        }
+                    .all(|&(_, tree)| !state.is_satisfied(tree))
+        }));
+        !self.buckets.is_empty()
+            || self
+                .effective
+                .as_ref()
+                .is_some_and(|state| !state.fallback_parents.is_empty())
     }
 
     fn policy_bytes(&self) -> usize {
@@ -1062,12 +1065,8 @@ impl PendingLevels {
         // upper level for anti-starvation checks) so shallower trees never
         // starve deeper trees in mixed-height forests.
         let mut tree_levels: BTreeMap<u32, (u32, Option<u32>)> = BTreeMap::new();
-        let mut stale_keys = Vec::new();
         for &(level, tree) in self.buckets.keys() {
-            if state.is_satisfied(tree) {
-                stale_keys.push((level, tree));
-                continue;
-            }
+            debug_assert!(!state.is_satisfied(tree));
             tree_levels
                 .entry(tree)
                 .and_modify(|(_, upper)| {
@@ -1076,11 +1075,6 @@ impl PendingLevels {
                     }
                 })
                 .or_insert((level, None));
-        }
-        for key in stale_keys {
-            if let Some(bucket) = self.buckets.remove(&key) {
-                self.pending_capacity = self.pending_capacity.saturating_sub(bucket.capacity());
-            }
         }
         if tree_levels.is_empty() {
             return Ok(());

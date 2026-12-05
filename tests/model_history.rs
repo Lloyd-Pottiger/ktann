@@ -967,16 +967,12 @@ impl Driver {
         if self.graph {
             request = request.with_options(
                 ktann::api::SearchOptions::default()
-                    .with_routing_mode(ktann::api::RoutingMode::PartitionLocalHnsw {
-                        ef_search: 64,
-                    })
-                    .unwrap(),
+                    .with_routing_mode(ktann::api::RoutingMode::PartitionLocalHnsw),
             );
         } else {
             request = request.with_options(
                 ktann::api::SearchOptions::default()
-                    .with_routing_mode(ktann::api::RoutingMode::Exact)
-                    .unwrap(),
+                    .with_routing_mode(ktann::api::RoutingMode::Exact),
             );
         }
         let outcome = self

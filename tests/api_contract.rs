@@ -28,12 +28,10 @@ fn runtime_cache_defaults_to_physical_memory_fraction() -> ktann::api::Result<()
         config.partition_cache_bytes(),
         (system.total_memory() / 4).min(usize::MAX as u64),
     );
-    config.validate()?;
 
     for bytes in [0, 4096] {
         let overridden = config.clone().with_partition_cache_bytes(bytes)?;
         assert_eq!(overridden.partition_cache_bytes(), bytes);
-        overridden.validate()?;
     }
     Ok(())
 }
@@ -291,6 +289,18 @@ fn search_rejects_invalid_k_dimension_and_budgets() -> ktann::api::Result<()> {
     );
     assert_eq!(SearchOptions::default().leaf_beam_size(), None);
     assert_eq!(SearchOptions::default().routing_mode(), None);
+    assert_eq!(SearchOptions::default().ef_search(), None);
+    assert_invalid(SearchOptions::default().with_ef_search(0));
+    assert_eq!(
+        SearchOptions::default().with_ef_search(32)?.ef_search(),
+        Some(32)
+    );
+    assert_eq!(
+        SearchOptions::default()
+            .with_routing_mode(ktann::api::RoutingMode::PartitionLocalHnsw)
+            .routing_mode(),
+        Some(ktann::api::RoutingMode::PartitionLocalHnsw)
+    );
 
     let config = IndexConfig::new(2, Metric::L2)?;
     let graphless = config.clone().without_local_graph();
@@ -312,15 +322,29 @@ fn search_rejects_invalid_k_dimension_and_budgets() -> ktann::api::Result<()> {
         );
     }
 
-    // Graphless indexes accept default (auto) routing and reject explicit HNSW.
+    // Graphless indexes accept default (auto) routing and reject explicit HNSW
+    // or explicit ef_search. Explicit Exact also rejects ef_search.
     let mut default_on_graphless = SearchRequest::new([1.0_f32, 2.0], 4)?;
     default_on_graphless.validate(&graphless, SearchBudgets::default())?;
-    let mut hnsw_on_graphless =
-        SearchRequest::new([1.0_f32, 2.0], 4)?
-            .with_options(SearchOptions::default().with_routing_mode(
-                ktann::api::RoutingMode::PartitionLocalHnsw { ef_search: 32 },
-            )?);
+    let mut hnsw_on_graphless = SearchRequest::new([1.0_f32, 2.0], 4)?.with_options(
+        SearchOptions::default()
+            .with_routing_mode(ktann::api::RoutingMode::PartitionLocalHnsw)
+            .with_ef_search(32)?,
+    );
     assert_invalid(hnsw_on_graphless.validate(&graphless, SearchBudgets::default()));
+    let mut ef_on_graphless = SearchRequest::new([1.0_f32, 2.0], 4)?
+        .with_options(SearchOptions::default().with_ef_search(32)?);
+    assert_invalid(ef_on_graphless.validate(&graphless, SearchBudgets::default()));
+    let mut exact_with_ef = SearchRequest::new([1.0_f32, 2.0], 4)?.with_options(
+        SearchOptions::default()
+            .with_routing_mode(ktann::api::RoutingMode::Exact)
+            .with_ef_search(32)?,
+    );
+    assert_invalid(exact_with_ef.validate(&config, SearchBudgets::default()));
+    assert_eq!(
+        SearchOptions::default().resolve(custom_budgets),
+        custom_budgets
+    );
 
     let mut wrong_dimension = SearchRequest::new([1.0_f32], 1)?;
     assert_invalid(wrong_dimension.validate(&config, SearchBudgets::default()));
@@ -331,6 +355,22 @@ fn search_rejects_invalid_k_dimension_and_budgets() -> ktann::api::Result<()> {
 #[test]
 fn runtime_and_verify_limits_fail_closed() {
     assert_eq!(RuntimeConfig::default().write_beam_size(), 4);
+    assert_eq!(RuntimeConfig::default().default_leaf_beam_size(), 384);
+    assert_invalid(RuntimeConfig::default().with_default_leaf_beam_size(0));
+    assert_invalid(RuntimeConfig::default().with_default_leaf_beam_size(16_385));
+    assert_eq!(
+        RuntimeConfig::default()
+            .with_default_leaf_beam_size(64)
+            .expect("valid default leaf beam")
+            .default_leaf_beam_size(),
+        64
+    );
+    assert_eq!(
+        RuntimeConfig::default()
+            .with_default_search_budgets(SearchBudgets::new(128, 32).expect("budgets"))
+            .default_search_budgets(),
+        SearchBudgets::new(128, 32).expect("budgets")
+    );
     assert_invalid(RuntimeConfig::default().with_stalled_timeout(std::time::Duration::ZERO));
     let recovery_index = IndexConfig::new(1, Metric::L2)
         .expect("index")

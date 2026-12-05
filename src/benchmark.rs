@@ -30,8 +30,6 @@ const DIAGNOSTIC_BATCH: usize = 256;
 pub struct SearchDiagnostics {
     /// True neighbors present in scanned leaf bodies before RaBitQ selection.
     pub neighbors_in_leaves: usize,
-    /// True neighbors retained in the global bounded rough-distance pool.
-    pub neighbors_in_global_pool: usize,
     /// True neighbors admitted to exact reranking.
     pub neighbors_reranked: usize,
     /// Actual scanned leaf identities in deterministic traversal order.
@@ -42,7 +40,6 @@ pub struct SearchDiagnostics {
 struct DiagnosticObserver {
     truth: HashSet<Bytes>,
     leaves: Vec<PartitionKey>,
-    neighbors_in_global_pool: usize,
     neighbors_reranked: usize,
 }
 
@@ -51,7 +48,6 @@ impl DiagnosticObserver {
         Self {
             truth: truth.into_iter().collect(),
             leaves: Vec::new(),
-            neighbors_in_global_pool: 0,
             neighbors_reranked: 0,
         }
     }
@@ -60,13 +56,6 @@ impl DiagnosticObserver {
 impl SearchObserver for DiagnosticObserver {
     fn on_leaf(&mut self, partition: PartitionKey) {
         self.leaves.push(partition);
-    }
-
-    fn on_global_candidates(&mut self, candidates: &[LeafCandidate]) {
-        self.neighbors_in_global_pool = candidates
-            .iter()
-            .filter(|candidate| self.truth.contains(candidate.record_id()))
-            .count();
     }
 
     fn on_rerank_candidates(&mut self, candidates: &[LeafCandidate]) {
@@ -92,20 +81,18 @@ pub async fn search_diagnostics<B: Backend>(
     }
     let prepared = index.prepare_search(request)?;
     let manifest = index.manifest_arc();
-    let cache = index.partition_cache();
     let (outcome, diagnostics) = index
         .run_foreground(
             Operation::Search,
             OperationOptions::default(),
-            move |mut context| async move {
+            move |context| async move {
                 let mut observer = DiagnosticObserver::new(truth);
                 let outcome =
-                    search_with_observer(&mut context, &cache, &manifest, prepared, &mut observer)
-                        .await?;
+                    search_with_observer(&context, &manifest, prepared, &mut observer).await?;
                 let scanned_leaves: HashSet<PartitionKey> =
                     observer.leaves.iter().copied().collect();
                 let neighbors_in_leaves = count_truth_in_leaves(
-                    context.backend().as_ref(),
+                    context.backend_ref(),
                     &manifest,
                     &observer.truth,
                     &scanned_leaves,
@@ -113,7 +100,6 @@ pub async fn search_diagnostics<B: Backend>(
                 .await?;
                 let diagnostics = SearchDiagnostics {
                     neighbors_in_leaves,
-                    neighbors_in_global_pool: observer.neighbors_in_global_pool,
                     neighbors_reranked: observer.neighbors_reranked,
                     leaves: observer.leaves,
                 };

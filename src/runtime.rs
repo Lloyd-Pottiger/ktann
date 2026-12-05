@@ -151,10 +151,9 @@ impl<B: Backend> Runtime<B> {
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorKind::InvalidArgument`] when `config` is invalid or the
-    /// caller is not inside an active Tokio multi-thread runtime.
+    /// Returns [`ErrorKind::InvalidArgument`] when the caller is not inside an
+    /// active Tokio multi-thread runtime.
     pub fn new(backend: B, config: RuntimeConfig) -> Result<Self> {
-        config.validate()?;
         let executor = Handle::try_current()
             .map_err(|source| Error::with_source(ErrorKind::InvalidArgument, source))?;
         if executor.runtime_flavor() != RuntimeFlavor::MultiThread {
@@ -398,44 +397,21 @@ impl<B: Backend> Drop for RuntimeHandle<B> {
     }
 }
 
-/// Control, foreground admission, and per-operation memory envelope for
-/// adaptive write graph routing.
-///
-/// Off-executor compute tasks retain the owning foreground admission handle
-/// until the blocking task finishes and observe cancellation on drop.
-#[derive(Clone)]
-pub(crate) struct WriteRoutingControl {
-    options: OperationOptions,
-    keep_alive: Option<Arc<dyn std::any::Any + Send + Sync>>,
-    pub(crate) working_bytes: usize,
-}
+/// Owned routing execution context retained across foreground write retries.
+pub(crate) type WriteRoutingControl = routing_graph::RoutingExecution<'static>;
 
-impl WriteRoutingControl {
-    pub(crate) fn checkpoint(&self) -> Result<()> {
-        check_control(&self.options)
-    }
-
-    /// Runs bounded synchronous graph work off the Tokio executor while
-    /// retaining foreground admission and cancelling if the caller drops.
-    pub(crate) async fn compute<T: Send + 'static>(
-        &self,
-        work: impl FnOnce(&(dyn Fn() -> Result<()> + Sync)) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        self.checkpoint()?;
-        compute::controlled_compute(self.options.clone(), self.keep_alive.clone(), |options| {
-            let check = || check_control(options);
-            work(&check)
-        })
-        .await
-    }
-}
+/// Type-erased shared foreground admission guard kept alive by offloaded CPU work.
+pub(crate) type AdmissionToken = Arc<dyn std::any::Any + Send + Sync>;
 
 /// Typed shared foreground admission handle retained by background CPU tasks.
-pub(crate) struct CpuAdmission<B: Backend>(Option<Arc<OwnedAdmission<B>>>);
+pub(crate) struct CpuAdmission<B: Backend>(
+    Option<AdmissionToken>,
+    std::marker::PhantomData<fn() -> B>,
+);
 
 impl<B: Backend> Clone for CpuAdmission<B> {
     fn clone(&self) -> Self {
-        Self(self.0.clone())
+        Self(self.0.clone(), std::marker::PhantomData)
     }
 }
 
@@ -452,14 +428,6 @@ enum CommitBoundary {
     Committed,
 }
 
-/// Provides a shared foreground admission keep-alive handle when an operation
-/// offloads work to a blocking thread.
-pub(crate) trait KeepAliveProvider: Sync {
-    /// Returns a shared keep-alive token retaining foreground admission until
-    /// dropped by the offloaded blocking task.
-    fn keep_alive(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>>;
-}
-
 pub(crate) struct OperationContext<B: Backend> {
     backend: Arc<B>,
     pub(crate) options: OperationOptions,
@@ -470,33 +438,27 @@ pub(crate) struct OperationContext<B: Backend> {
     /// Shared admission handle for operations that may offload blocking CPU
     /// work; `None` for non-blocking operations. The runner's own guard always
     /// retains admission for the full future lifetime even if this context drops.
-    admission: Option<Arc<OwnedAdmission<B>>>,
-}
-
-impl<B: Backend> KeepAliveProvider for OperationContext<B> {
-    fn keep_alive(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
-        self.admission
-            .as_ref()
-            .map(|guard| Arc::clone(guard) as Arc<dyn std::any::Any + Send + Sync>)
-    }
+    admission: Option<AdmissionToken>,
 }
 
 impl<B: Backend> OperationContext<B> {
-    pub(crate) fn write_routing_control(&self) -> WriteRoutingControl {
-        WriteRoutingControl {
-            options: self.options.clone(),
-            keep_alive: self.keep_alive(),
-            working_bytes: self.routing_working_bytes,
-        }
-    }
-
     pub(crate) fn backend(&self) -> Arc<B> {
         Arc::clone(&self.backend)
+    }
+
+    /// Borrows the backend without cloning its `Arc`.
+    pub(crate) fn backend_ref(&self) -> &B {
+        self.backend.as_ref()
     }
 
     /// Shares the bounded cache for committed internal routing bodies.
     pub(crate) fn partition_cache(&self) -> Arc<PartitionCache> {
         Arc::clone(&self.partition_cache)
+    }
+
+    /// Borrows the Runtime's Partition Cache without cloning its `Arc`.
+    pub(crate) fn partition_cache_ref(&self) -> &PartitionCache {
+        self.partition_cache.as_ref()
     }
 
     /// Returns the configured per-level beam for foreground write routing.
@@ -510,7 +472,7 @@ impl<B: Backend> OperationContext<B> {
 
     /// Returns a typed shared-admission handle for parallel worker tasks that outlive an async poll.
     pub(crate) fn cpu_admission(&self) -> CpuAdmission<B> {
-        CpuAdmission(self.admission.clone())
+        CpuAdmission(self.admission.clone(), std::marker::PhantomData)
     }
 
     /// Runs synchronous CPU or native file work off Tokio while retaining foreground admission
@@ -619,7 +581,7 @@ struct Admitted<B: Backend> {
 /// Admission held by [`ReadOperationGuard`] for one inline read-only operation.
 enum ReadAdmission<'a, B: Backend> {
     Inline { _guard: InlineAdmission<'a, B> },
-    Owned { _guard: Arc<OwnedAdmission<B>> },
+    Owned { _guard: AdmissionToken },
 }
 
 /// Observes one inline read-only operation on both normal completion and
@@ -829,7 +791,7 @@ impl<B: Backend> RuntimeInner<B> {
         backend: Arc<B>,
         options: OperationOptions,
         commit_boundary: CommitBoundary,
-        admission: Option<Arc<OwnedAdmission<B>>>,
+        admission: Option<AdmissionToken>,
     ) -> OperationContext<B> {
         OperationContext {
             backend,
@@ -862,7 +824,7 @@ impl<B: Backend> RuntimeInner<B> {
             backend,
         } = admitted;
         let (guard_admission, context_admission) = if may_spawn_blocking(operation) {
-            let shared = Arc::new(admission.into_owned());
+            let shared: AdmissionToken = Arc::new(admission.into_owned());
             (
                 ReadAdmission::Owned {
                     _guard: Arc::clone(&shared),
@@ -935,7 +897,7 @@ impl<B: Backend> RuntimeInner<B> {
             started,
             backend,
         } = admitted;
-        let shared = Arc::new(admission);
+        let shared: AdmissionToken = Arc::new(admission);
         let context_admission = may_spawn_blocking(operation).then(|| Arc::clone(&shared));
         let cancellation = options.cancellation().cloned();
         let deadline = options.deadline();

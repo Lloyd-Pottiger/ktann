@@ -1552,7 +1552,6 @@ const TEST_DEFAULT_LEAF_BEAM: u32 = 8;
 fn search_options(directive: &Directive) -> SearchOptions {
     let mut options = SearchOptions::default()
         .with_routing_mode(ktann::api::RoutingMode::Exact)
-        .unwrap()
         .with_leaf_beam_size(TEST_DEFAULT_LEAF_BEAM)
         .expect("valid test default leaf beam");
     if let Some(value) = directive.arg("scanned-tree-keys") {

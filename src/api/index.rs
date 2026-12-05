@@ -205,8 +205,8 @@ impl<B: Backend> Index<B> {
     /// before admission: the vector dimension must match, the Filter Predicate
     /// must be schema-correct, and the effective Search Budgets resolve from
     /// the Runtime defaults and the request overrides within hard caps. Search
-    /// derives the exact-rerank budget from `k` under the Runtime ceiling and
-    /// keeps it at least `k`. Manifest validation, Tree Key
+    /// derives the exact-rerank candidate pool capacity from `k`
+    /// (`min(max(16, k + ceil(k / 4)), 65_536)`). Manifest validation, Tree Key
     /// enumeration, traversal, filtering, Vector Record loading, and exact
     /// reranking then read from one consistent backend snapshot, and partition
     /// bodies are served by the Runtime's snapshot-validated Partition Cache.
@@ -247,6 +247,7 @@ impl<B: Backend> Index<B> {
             &self.manifest,
             &self.kernel,
             config.default_search_budgets(),
+            config.default_leaf_beam_size(),
             request,
         )
     }
@@ -256,27 +257,19 @@ impl<B: Backend> Index<B> {
         Arc::clone(&self.manifest)
     }
 
-    /// Returns a cloned handle to the owning Runtime's Partition Cache.
-    pub(crate) fn partition_cache(&self) -> Arc<crate::search::cache::PartitionCache> {
-        self.runtime.inner.partition_cache()
-    }
-
     async fn execute_search(
         &self,
         prepared: search::PreparedSearch,
         operation_options: OperationOptions,
     ) -> Result<SearchOutcome> {
         let manifest = self.manifest_arc();
-        let cache = self.partition_cache();
         let retry = lifecycle::RetryPolicy::from_config(self.runtime.inner.config());
         // Search is strictly read-only: pending Structure Maintenance is
         // tracked by persisted `MaintenanceHint` keys and Foreground Mutations.
         self.run_foreground(
             Operation::Search,
             operation_options,
-            move |context| async move {
-                search::search(&context, &cache, &manifest, prepared, retry).await
-            },
+            move |context| async move { search::search(&context, &manifest, prepared, retry).await },
         )
         .await
     }

@@ -1420,9 +1420,7 @@ async fn receiving_split_leaf_merges_drain_sidecars_for_search_and_cache() {
     // unfiltered and filtered results without stale cache hits.
     let exact = || {
         search_request(10).with_options(
-            SearchOptions::default()
-                .with_routing_mode(ktann::api::RoutingMode::Exact)
-                .expect("exact routing"),
+            SearchOptions::default().with_routing_mode(ktann::api::RoutingMode::Exact),
         )
     };
     let initial = index.search(exact()).await.expect("initial");

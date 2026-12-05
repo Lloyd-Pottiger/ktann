@@ -60,12 +60,12 @@ search options. For initial datasets, see [Bulk Build](docs/design/bulk-build.md
   metadata predicates using SQL `WHERE` semantics. Route by fields such as tenant
   or collection, prune partitions using opt-in or default metadata summaries
   (`MinMax`, `MinMaxBloom`, or `SynopsisConfig::None` opt-out), and apply exact
-  filtering to returned hits. Automatic filtered search uses lazy HNSW-first
-  routing on Local Graph Indexes (falling back per parent to Exact only when
-  HNSW leaves run dry) and Exact routing on graphless indexes, replacing empty
-  filtered leaves through retained upper branches with anti-starvation and a
-  minimum refill wave floor until each Tree Key's effective-leaf beam is met or
-  the shared visit budget stops it. Unfiltered and explicitly selected HNSW
+  filtering to returned hits. Filtered search uses `EffectiveLeaves` across both
+  `Exact` and `PartitionLocalHnsw` routing (on Local Graph Indexes, routing via
+  HNSW first and lazily falling back per parent to Exact only when HNSW leaves
+  run dry), replacing empty filtered leaves through retained upper branches with
+  anti-starvation and a minimum refill wave floor until each Tree Key's
+  effective-leaf beam is met or the shared visit budget stops it. Unfiltered
   searches retain level-scaled top-B traversal.
 - **Combine partitioned storage with graph-accelerated routing.** Optional local
   HNSW graphs make wider internal partitions practical to search, letting more

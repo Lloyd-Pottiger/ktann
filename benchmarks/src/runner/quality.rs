@@ -279,7 +279,6 @@ async fn quality_diagnostics<B: Backend>(
         queries.push(crate::report::QueryQuality {
             query,
             true_neighbor_leaf_coverage: diagnostic.neighbors_in_leaves as f64 / denominator,
-            global_candidate_coverage: diagnostic.neighbors_in_global_pool as f64 / denominator,
             rerank_candidate_coverage: diagnostic.neighbors_reranked as f64 / denominator,
             final_recall: oracle::recall_ids(outcome.hits.iter().map(|hit| hit.id()), expected),
             truth_leaves,

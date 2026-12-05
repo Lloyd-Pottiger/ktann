@@ -49,9 +49,7 @@ async fn check<B: Backend>(index: &Index<B>) {
                 SearchRequest::new(vec![31.25, 3.0], 8)
                     .unwrap()
                     .with_options(
-                        SearchOptions::default()
-                            .with_routing_mode(RoutingMode::PartitionLocalHnsw { ef_search: 64 })
-                            .unwrap(),
+                        SearchOptions::default().with_routing_mode(RoutingMode::PartitionLocalHnsw),
                     ),
             )
             .await
@@ -243,10 +241,7 @@ pub async fn exercise<B: Backend>(backend: impl Fn() -> B, fault: &dyn Fn(&'stat
                             .unwrap()
                             .with_options(
                                 SearchOptions::default()
-                                    .with_routing_mode(RoutingMode::PartitionLocalHnsw {
-                                        ef_search: 64,
-                                    })
-                                    .unwrap(),
+                                    .with_routing_mode(RoutingMode::PartitionLocalHnsw),
                             ),
                     )
                     .await;

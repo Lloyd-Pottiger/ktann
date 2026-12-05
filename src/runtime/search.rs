@@ -4,9 +4,9 @@
 //! section 6 and ADR 0011): the persisted Active Manifest is validated and
 //! bound, Tree Keys are enumerated under the scanned-key budget, every
 //! eligible tree is traversed under the partition budget with
-//! snapshot-validated cache reads, the merged candidates pass global overlap
-//! selection, and the survivors' Vector Records are batch-loaded and exactly
-//! reranked — all from the same snapshot.
+//! snapshot-validated cache reads, the global bounded rough-distance heap
+//! retains the top-M candidates, and the survivors' Vector Records are
+//! batch-loaded and exactly reranked — all from the same snapshot.
 //!
 //! Request validation, query preprocessing, predicate NNF compilation, and Tree
 //! Key planning are pure functions of the handle's immutable Manifest and run
@@ -32,19 +32,23 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::api::{
-    Error, ErrorKind, PartitionKey, Result, SearchBudgetExhaustion, SearchBudgetUsage,
-    SearchBudgets, SearchOptions, SearchOutcome, SearchRequest,
+    Error, ErrorKind, PartitionKey, Result, RoutingMode, SearchBudgetExhaustion, SearchBudgetUsage,
+    SearchBudgets, SearchOutcome, SearchRequest,
 };
 use crate::observe::labels::SearchStage;
 use crate::observe::metrics;
 use crate::search::CoopBudget;
 use crate::search::cache::PartitionCache;
+#[cfg(feature = "benchmark")]
 use crate::search::candidates::LeafCandidate;
+use crate::search::candidates::exact_rerank_capacity;
 use crate::search::numeric::{MetricKernel, VectorKernel};
 use crate::search::plan::{TreeKeyEnumeration, TreeKeyPlan, enumerate_tree_keys, plan_tree_keys};
 use crate::search::predicate::CompiledFilter;
 use crate::search::rerank::exact_rerank_validated;
-use crate::search::traverse::{TraversalRequest, traverse_with_leaf_observer};
+#[cfg(feature = "benchmark")]
+use crate::search::traverse::traverse_with_leaf_observer;
+use crate::search::traverse::{TraversalRequest, traverse};
 use crate::storage::ReadLogicalTxn;
 use crate::storage::backend::{Backend, ReadOps, ScanLimits};
 use crate::storage::keys::{self, LogicalKey, TreeKey};
@@ -64,39 +68,31 @@ const DIRECTORY_SCAN_LIMITS: ScanLimits = ScanLimits {
     byte_limit: 1_024 * 1_024,
 };
 
-/// Zero-cost observation hooks for untimed search diagnostics.
-///
-/// Production search instantiates [`search_attempt`] with [`NoopObserver`],
-/// which monomorphizes away completely without locks, allocations, or
-/// feature-gated struct fields.
-pub(crate) trait SearchObserver {
+/// Observation hooks for untimed search diagnostics, compiled only under the
+/// `benchmark` feature so default production builds include zero observer code.
+#[cfg(feature = "benchmark")]
+pub(crate) trait SearchObserver: Send {
     /// Called after one Leaf Partition body is scanned.
     fn on_leaf(&mut self, _partition: PartitionKey) {}
-
-    /// Called with the bounded rough-distance pool before candidate ordering.
-    fn on_global_candidates(&mut self, _candidates: &[LeafCandidate]) {}
 
     /// Called with the ordered candidates sent to exact reranking.
     fn on_rerank_candidates(&mut self, _candidates: &[LeafCandidate]) {}
 }
 
-/// Zero-sized production observer whose hooks compile out completely.
-struct NoopObserver;
-
-impl SearchObserver for NoopObserver {}
-
 /// A validated search request prepared for snapshot execution.
 ///
 /// Construction validates the request against the handle's immutable Manifest
-/// in a single pass, resolves the effective Search Budgets, preprocesses the
-/// routing vector and Cosine exact-rerank norm once, compiles the Filter
-/// Predicate into NNF without cloning the AST, and builds the Tree Key plan.
-/// Every captured input is immutable, so the prepared artifacts stay valid for
-/// the snapshot that later revalidates the same Manifest identity.
+/// in a single pass, resolves the effective Search Budgets, routing policy, and
+/// beam width, preprocesses the routing vector and Cosine exact-rerank norm
+/// once, compiles the Filter Predicate into NNF without cloning the AST, and
+/// builds the Tree Key plan. Every captured input is immutable, so the
+/// prepared artifacts stay valid for the snapshot that later revalidates the
+/// same Manifest identity.
 pub(crate) struct PreparedSearch {
     vector: Vec<f32>,
     k: usize,
-    options: SearchOptions,
+    routing_mode: RoutingMode,
+    ef_search: usize,
     budgets: SearchBudgets,
     rerank_capacity: usize,
     leaf_beam: u32,
@@ -114,17 +110,19 @@ impl PreparedSearch {
         manifest: &IndexManifest,
         kernel: &VectorKernel,
         defaults: SearchBudgets,
+        default_leaf_beam: u32,
         request: SearchRequest,
     ) -> Result<Self> {
         let config = manifest.config();
         let (vector, k, predicate, options) = request.into_parts();
-        let budgets = SearchRequest::validate_shape(vector.len(), k, options, config, defaults)?;
-        let rerank_capacity = SearchBudgets::exact_rerank_capacity(k)?;
+        let budgets = SearchRequest::validate_shape(vector.len(), options, config, defaults)?;
+        let (routing_mode, ef_search) = options.resolve_routing(config.local_graph().is_some())?;
+        let rerank_capacity = exact_rerank_capacity(k)?;
         let filter = match predicate {
             Some(predicate) => CompiledFilter::compile(predicate, manifest)?,
             None => CompiledFilter::MatchAll,
         };
-        let leaf_beam = options.resolved_leaf_beam_size();
+        let leaf_beam = options.resolved_leaf_beam_size(default_leaf_beam);
         let (routing, exact_query_norm) = kernel.preprocess_validated_query(&vector)?;
         let plan = if config.tree_key_fields().is_empty() {
             None
@@ -134,7 +132,8 @@ impl PreparedSearch {
         Ok(Self {
             vector,
             k,
-            options,
+            routing_mode,
+            ef_search,
             budgets,
             rerank_capacity,
             leaf_beam,
@@ -159,7 +158,6 @@ impl PreparedSearch {
 /// error.
 pub(crate) async fn search<B: Backend>(
     context: &OperationContext<B>,
-    cache: &PartitionCache,
     handle_manifest: &IndexManifest,
     prepared: PreparedSearch,
     retry: RetryPolicy,
@@ -167,8 +165,8 @@ pub(crate) async fn search<B: Backend>(
     if let Some(empty) = early_empty_search(context, &prepared)? {
         return Ok(empty);
     }
-    let backend = context.backend();
-    let backend = backend.as_ref();
+    let backend = context.backend_ref();
+    let cache = context.partition_cache_ref();
     let prepared = &prepared;
     retry_read(context, retry, || async move {
         search_attempt(
@@ -177,7 +175,8 @@ pub(crate) async fn search<B: Backend>(
             cache,
             handle_manifest,
             prepared,
-            &mut NoopObserver,
+            #[cfg(feature = "benchmark")]
+            None,
         )
         .await
     })
@@ -185,11 +184,10 @@ pub(crate) async fn search<B: Backend>(
 }
 
 /// Runs one prepared search against one consistent backend snapshot while
-/// notifying `observer` at leaf, global-pool, and rerank-selection boundaries.
+/// notifying `observer` at leaf and rerank-selection boundaries.
 #[cfg(feature = "benchmark")]
 pub(crate) async fn search_with_observer<B: Backend, O: SearchObserver>(
-    context: &mut OperationContext<B>,
-    cache: &PartitionCache,
+    context: &OperationContext<B>,
     handle_manifest: &IndexManifest,
     prepared: PreparedSearch,
     observer: &mut O,
@@ -197,14 +195,13 @@ pub(crate) async fn search_with_observer<B: Backend, O: SearchObserver>(
     if let Some(empty) = early_empty_search(context, &prepared)? {
         return Ok(empty);
     }
-    let backend = context.backend();
     search_attempt(
         context,
-        backend.as_ref(),
-        cache,
+        context.backend_ref(),
+        context.partition_cache_ref(),
         handle_manifest,
         &prepared,
-        observer,
+        Some(observer),
     )
     .await
 }
@@ -228,19 +225,17 @@ fn early_empty_search<B: Backend>(
 
 /// Executes one complete single-snapshot search attempt over borrowed
 /// [`PreparedSearch`] state.
-async fn search_attempt<B: Backend, O: SearchObserver>(
+async fn search_attempt<B: Backend>(
     context: &OperationContext<B>,
     backend: &B,
     cache: &PartitionCache,
     handle_manifest: &IndexManifest,
     prepared: &PreparedSearch,
-    observer: &mut O,
+    #[cfg(feature = "benchmark")] mut observer: Option<&mut (dyn SearchObserver + Send)>,
 ) -> Result<SearchOutcome> {
     let approximate_started = Instant::now();
     let (mut txn, enumeration, prefetched_root_header) = match &prepared.plan {
-        None => {
-            open_zero_tree_key_search(backend, handle_manifest, prepared.filter.clone()).await?
-        }
+        None => open_zero_tree_key_search(backend, handle_manifest, &prepared.filter).await?,
         Some(plan) => {
             let mut txn = open_validated_read(backend, handle_manifest).await?;
             context.checkpoint()?;
@@ -250,7 +245,7 @@ async fn search_attempt<B: Backend, O: SearchObserver>(
                 &mut txn,
                 handle_manifest,
                 plan,
-                prepared.filter.clone(),
+                &prepared.filter,
                 prepared.budgets.scanned_tree_keys(),
                 DIRECTORY_SCAN_LIMITS,
                 &|| context.checkpoint(),
@@ -260,15 +255,6 @@ async fn search_attempt<B: Backend, O: SearchObserver>(
         }
     };
     context.checkpoint()?;
-
-    // Resolve Auto routing after per-tree specialization so pure Tree Key
-    // filters (which collapse to `MatchAll`) use top-B local HNSW on graph
-    // indexes while residual leaf filters use lazy HNSW-first with automatic
-    // Exact fallback if HNSW leaves run dry before reaching `leaf_beam`.
-    let routing_mode = prepared.options.resolve_traversal_routing(
-        handle_manifest.config().local_graph().is_some(),
-        enumeration.predicates().has_leaf_predicate(),
-    )?;
 
     let mut coop = CoopBudget::new();
     let traversal_request = TraversalRequest::new(
@@ -280,16 +266,44 @@ async fn search_attempt<B: Backend, O: SearchObserver>(
     )?
     .with_rerank_capacity(prepared.rerank_capacity)?
     .with_prefetched_root_header(prefetched_root_header)
-    .with_routing_mode(routing_mode);
+    .with_routing_mode(prepared.routing_mode)
+    .with_ef_search(prepared.ef_search)?;
     let execution = context.search_execution();
-    let traversal = traverse_with_leaf_observer(
+    #[cfg(feature = "benchmark")]
+    let traversal = match observer.as_deref_mut() {
+        Some(obs) => {
+            let mut on_leaf = |partition| obs.on_leaf(partition);
+            traverse_with_leaf_observer(
+                &mut txn,
+                cache,
+                prepared.kernel,
+                traversal_request,
+                &execution,
+                &mut coop,
+                &mut on_leaf,
+            )
+            .await?
+        }
+        None => {
+            traverse(
+                &mut txn,
+                cache,
+                prepared.kernel,
+                traversal_request,
+                &execution,
+                &mut coop,
+            )
+            .await?
+        }
+    };
+    #[cfg(not(feature = "benchmark"))]
+    let traversal = traverse(
         &mut txn,
         cache,
         prepared.kernel,
         traversal_request,
         &execution,
         &mut coop,
-        &mut |partition| observer.on_leaf(partition),
     )
     .await?;
     context.checkpoint()?;
@@ -300,10 +314,11 @@ async fn search_attempt<B: Backend, O: SearchObserver>(
 
     // Traversal already retains global rough top-M candidates; finalize
     // uniqueness and deterministic ordering before exact reranking.
-    let candidates = traversal.into_candidates();
-    observer.on_global_candidates(candidates.candidates());
-    let selected = candidates.select(prepared.k)?;
-    observer.on_rerank_candidates(&selected);
+    let selected = traversal.into_candidates().select()?;
+    #[cfg(feature = "benchmark")]
+    if let Some(obs) = observer {
+        obs.on_rerank_candidates(&selected);
+    }
     let approx_duration = approximate_started.elapsed();
 
     let reranking_started = Instant::now();
@@ -350,13 +365,13 @@ async fn search_attempt<B: Backend, O: SearchObserver>(
 /// The Manifest is validated first via zero-allocation `memcmp` (falling back
 /// to full decode on mismatch) so a dropped, dropping, building, or mismatched
 /// index fails closed with the exact same error as [`open_validated_read`].
-async fn open_zero_tree_key_search<'b, 'm, B: Backend>(
+async fn open_zero_tree_key_search<'b, 'm, 'f, B: Backend>(
     backend: &'b B,
     handle_manifest: &'m IndexManifest,
-    filter: CompiledFilter,
+    filter: &'f CompiledFilter,
 ) -> Result<(
     ReadLogicalTxn<'m, B::ReadTxn<'b>>,
-    TreeKeyEnumeration,
+    TreeKeyEnumeration<'f>,
     Option<PartitionHeader>,
 )> {
     let mut raw = backend.begin_read().await?;
@@ -417,7 +432,7 @@ mod tests {
         PartitionKey, Result, RuntimeConfig, SearchBudgets, SearchRequest,
     };
     use crate::runtime::Runtime;
-    use crate::runtime::routing_graph::SearchExecution;
+    use crate::runtime::routing_graph::RoutingExecution;
     use crate::search::CoopBudget;
     use crate::search::cache::PartitionCache;
     use crate::search::numeric::VectorKernel;
@@ -495,7 +510,7 @@ mod tests {
         query_vec: &[f32],
         norm: f64,
     ) -> crate::search::rerank::ExactRerankOutcome {
-        let execution = SearchExecution::inline_for_tests(64 << 20);
+        let execution = RoutingExecution::inline_for_tests(64 << 20);
         let mut coop = CoopBudget::new();
         let req = TraversalRequest::new(
             routing,
@@ -508,7 +523,7 @@ mod tests {
         let traversal = traverse(txn, cache, kernel, req, &execution, &mut coop)
             .await
             .expect("traverse");
-        let selected = traversal.into_candidates().select(2).expect("select");
+        let selected = traversal.into_candidates().select().expect("select");
         let exact_query = kernel
             .metric_kernel()
             .exact_query_from_validated(query_vec, norm);

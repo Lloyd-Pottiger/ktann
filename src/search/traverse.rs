@@ -1,9 +1,9 @@
 //! Deterministic, bounded best-first traversal across selected Tree Keys.
 //!
 //! Roots are always admitted. Filtered searches retain branches (and, under
-//! lazy HNSW-first Auto routing, fallback parent references) until each Tree
-//! Key reaches its effective-leaf beam; unfiltered and explicit HNSW searches
-//! use top-B. Each distinct partition is charged before visiting its complete
+//! `RoutingMode::PartitionLocalHnsw`, fallback parent references) until each
+//! Tree Key reaches its effective-leaf beam; unfiltered searches use top-B.
+//! Each distinct partition is charged before visiting its complete
 //! body. Beam pruning is not budget exhaustion; exhaustion means eligible work
 //! was prevented by a depleted budget (ADR 0011).
 //!
@@ -22,8 +22,12 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
-use crate::api::{Error, ErrorKind, PartitionKey, Result, RoutingMode, SearchBudgets};
-use crate::runtime::routing_graph::SearchExecution;
+#[cfg(feature = "benchmark")]
+use crate::api::PartitionKey;
+#[cfg(test)]
+use crate::api::RuntimeConfig;
+use crate::api::{Error, ErrorKind, Result, RoutingMode, SearchBudgets, SearchOptions};
+use crate::runtime::routing_graph::RoutingExecution;
 use crate::storage::backend::ReadOps;
 use crate::storage::keys::TreeKey;
 use crate::storage::values::{
@@ -51,8 +55,9 @@ mod partition;
 use frontier::{Frontier, FrontierEntry, HnswFallbackParent, VisitBatch};
 use partition::{PartitionReader, PrefetchedMetadata, PrefetchedSynopsis, PreparedVisit};
 
-/// The default leaf-level base beam (design `search.md` section 6).
-pub(crate) const DEFAULT_LEAF_BEAM: u32 = 384;
+/// Default leaf-level base beam for unit tests, matching [`RuntimeConfig`].
+#[cfg(test)]
+pub(crate) const DEFAULT_LEAF_BEAM: u32 = RuntimeConfig::DEFAULT_LEAF_BEAM_SIZE;
 
 /// Bounds metadata prefetch; adapters independently chunk point reads.
 const PARTITION_METADATA_BATCH: usize = 1_024;
@@ -87,10 +92,11 @@ impl<'a> TraversalPredicates<'a> {
     }
 }
 
-impl<'a> From<&'a TreePredicates> for TraversalPredicates<'a> {
-    fn from(predicates: &'a TreePredicates) -> Self {
+impl<'a> From<&'a TreePredicates<'_>> for TraversalPredicates<'a> {
+    fn from(predicates: &'a TreePredicates<'_>) -> Self {
         match predicates {
             TreePredicates::None => Self::None,
+            TreePredicates::Borrowed(predicate) => Self::Shared(predicate),
             TreePredicates::Shared(predicate) => Self::Shared(predicate),
             TreePredicates::PerTree(per_tree) => Self::PerTree(per_tree.as_slice()),
         }
@@ -102,44 +108,6 @@ impl<'a> From<Option<&'a CompiledPredicate>> for TraversalPredicates<'a> {
         match predicate {
             Some(predicate) => Self::Shared(predicate),
             None => Self::None,
-        }
-    }
-}
-
-/// Internal routing policy resolved from [`crate::api::SearchOptions::routing_mode`],
-/// local-graph availability, and predicate presence.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum TraversalRouting {
-    /// Score every child centroid via SoA exact scan.
-    Exact,
-    /// Explicitly bounded HNSW routing (no Exact fallback; top-B beam).
-    ExplicitHnsw { ef_search: usize },
-    /// Automatic filtered routing on a `LocalGraphIndex`: route internal
-    /// partitions via HNSW first (`max(ef_search, beam)`), falling back lazily
-    /// to Exact scan on a parent only if its HNSW-selected leaves run dry
-    /// before reaching `leaf_beam` effective leaves.
-    LazyHnswFallback { ef_search: usize },
-}
-
-impl TraversalRouting {
-    const fn enables_continuation(self, has_predicate: bool) -> bool {
-        has_predicate && !matches!(self, Self::ExplicitHnsw { .. })
-    }
-
-    const fn hnsw_ef_search(self) -> Option<(usize, bool)> {
-        match self {
-            Self::Exact => None,
-            Self::ExplicitHnsw { ef_search } => Some((ef_search, false)),
-            Self::LazyHnswFallback { ef_search } => Some((ef_search, true)),
-        }
-    }
-}
-
-impl From<RoutingMode> for TraversalRouting {
-    fn from(mode: RoutingMode) -> Self {
-        match mode {
-            RoutingMode::Exact => Self::Exact,
-            RoutingMode::PartitionLocalHnsw { ef_search } => Self::ExplicitHnsw { ef_search },
         }
     }
 }
@@ -460,7 +428,7 @@ async fn fetch_metadata_wave<T: ReadOps>(
 /// `budgets` bound visited partitions, while `rerank_capacity` bounds the
 /// global candidate pool. All entries in an admitted leaf are
 /// considered; their count is observational. `leaf_beam` is
-/// the leaf-level base beam; [`DEFAULT_LEAF_BEAM`] is the production default.
+/// the leaf-level base beam.
 pub(crate) struct TraversalRequest<'a> {
     routing: Arc<[f32]>,
     trees: &'a [TreeKey],
@@ -469,7 +437,8 @@ pub(crate) struct TraversalRequest<'a> {
     budgets: SearchBudgets,
     rerank_capacity: usize,
     leaf_beam: u32,
-    routing_mode: TraversalRouting,
+    routing_mode: RoutingMode,
+    ef_search: usize,
 }
 
 impl<'a> TraversalRequest<'a> {
@@ -490,9 +459,19 @@ impl<'a> TraversalRequest<'a> {
     }
 
     /// Uses the already validated and resolved internal routing mode.
-    pub(crate) fn with_routing_mode(mut self, mode: impl Into<TraversalRouting>) -> Self {
-        self.routing_mode = mode.into();
+    pub(crate) const fn with_routing_mode(mut self, mode: RoutingMode) -> Self {
+        self.routing_mode = mode;
         self
+    }
+
+    /// Sets the positive HNSW exploration width used under
+    /// [`RoutingMode::PartitionLocalHnsw`].
+    pub(crate) fn with_ef_search(mut self, ef_search: usize) -> Result<Self> {
+        if ef_search == 0 {
+            return Err(Error::invalid_argument());
+        }
+        self.ef_search = ef_search;
+        Ok(self)
     }
 
     /// Creates one traversal request, rejecting a zero beam.
@@ -514,7 +493,8 @@ impl<'a> TraversalRequest<'a> {
             budgets,
             rerank_capacity: 64,
             leaf_beam,
-            routing_mode: TraversalRouting::Exact,
+            routing_mode: RoutingMode::Exact,
+            ef_search: SearchOptions::DEFAULT_EF_SEARCH,
         })
     }
 }
@@ -568,7 +548,7 @@ impl fmt::Debug for TraversalOutcome {
         // Counts and flags are safe; candidate Record IDs stay redacted.
         formatter
             .debug_struct("TraversalOutcome")
-            .field("candidates", &self.candidates.candidates().len())
+            .field("candidates", &self.candidates.len())
             .field("visited_partitions", &self.visited_partitions)
             .field("visited_leaf_entries", &self.visited_leaf_entries)
             .field(
@@ -579,33 +559,69 @@ impl fmt::Debug for TraversalOutcome {
     }
 }
 
-/// Traverses every requested tree under one consistent snapshot (test wrapper).
-#[cfg(test)]
+/// Optional leaf-visit observer stored on [`Traversal`]; zero-sized in default
+/// non-benchmark builds so production traversal compiles zero observer plumbing.
+#[cfg(feature = "benchmark")]
+type LeafObserver<'a> = Option<&'a mut (dyn FnMut(PartitionKey) + Send)>;
+
+#[cfg(not(feature = "benchmark"))]
+type LeafObserver<'a> = std::marker::PhantomData<&'a ()>;
+
+fn empty_leaf_observer<'a>() -> LeafObserver<'a> {
+    #[cfg(feature = "benchmark")]
+    {
+        None
+    }
+    #[cfg(not(feature = "benchmark"))]
+    {
+        std::marker::PhantomData
+    }
+}
+
+/// Traverses every requested tree under one consistent snapshot.
 pub(crate) async fn traverse<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     cache: &PartitionCache,
     kernel: impl Into<MetricKernel>,
     request: TraversalRequest<'_>,
-    execution: &SearchExecution<'_>,
+    execution: &RoutingExecution<'_>,
     coop: &mut CoopBudget,
 ) -> Result<TraversalOutcome> {
-    traverse_with_leaf_observer(txn, cache, kernel, request, execution, coop, &mut |_| {}).await
+    traverse_inner(
+        txn,
+        cache,
+        kernel,
+        request,
+        execution,
+        coop,
+        empty_leaf_observer(),
+    )
+    .await
 }
 
 /// Traverses every requested tree under one consistent snapshot, notifying
 /// `on_leaf` after each admitted Leaf Partition is scanned.
-///
-/// Production search passes an inline no-op closure so zero observation overhead
-/// remains in the hot loop; untimed diagnostics observe visited leaves without
-/// feature-gated fields or mutexes inside traversal.
+#[cfg(feature = "benchmark")]
 pub(crate) async fn traverse_with_leaf_observer<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     cache: &PartitionCache,
     kernel: impl Into<MetricKernel>,
-    mut request: TraversalRequest<'_>,
-    execution: &SearchExecution<'_>,
+    request: TraversalRequest<'_>,
+    execution: &RoutingExecution<'_>,
     coop: &mut CoopBudget,
-    on_leaf: &mut impl FnMut(PartitionKey),
+    on_leaf: &mut (dyn FnMut(PartitionKey) + Send),
+) -> Result<TraversalOutcome> {
+    traverse_inner(txn, cache, kernel, request, execution, coop, Some(on_leaf)).await
+}
+
+async fn traverse_inner<T: ReadOps>(
+    txn: &mut ReadLogicalTxn<'_, T>,
+    cache: &PartitionCache,
+    kernel: impl Into<MetricKernel>,
+    mut request: TraversalRequest<'_>,
+    execution: &RoutingExecution<'_>,
+    coop: &mut CoopBudget,
+    on_leaf: LeafObserver<'_>,
 ) -> Result<TraversalOutcome> {
     if let TraversalPredicates::PerTree(per_tree) = request.predicates
         && per_tree.len() != request.trees.len()
@@ -617,8 +633,10 @@ pub(crate) async fn traverse_with_leaf_observer<T: ReadOps>(
     kernel.validate_routing(&request.routing)?;
     let manifest = txn.require_manifest()?;
     let query = RaBitQQuery::from_validated(&request.routing, manifest.config().metric());
-    let has_predicate = request.predicates.has_any();
-    let enable_continuation = request.routing_mode.enables_continuation(has_predicate);
+    // Continuation (`EffectiveLeaves`) is strictly orthogonal to `RoutingMode`:
+    // unfiltered searches use top-B, filtered searches use `EffectiveLeaves`
+    // (with lazy per-parent Exact fallback when routing via HNSW).
+    let enable_continuation = request.predicates.has_any();
     let input_bytes = request.trees.iter().try_fold(
         request
             .routing
@@ -643,6 +661,7 @@ pub(crate) async fn traverse_with_leaf_observer<T: ReadOps>(
     };
     let capacity = context.request.rerank_capacity;
     let mut state = Traversal::seed(context.request.trees, capacity, prefetched_root_header)?;
+    state._on_leaf = on_leaf;
     if enable_continuation {
         state.frontier.enable_continuation(
             context.request.leaf_beam,
@@ -653,14 +672,14 @@ pub(crate) async fn traverse_with_leaf_observer<T: ReadOps>(
             .frontier
             .check_retained(&context, 0, 0, state.candidates.heap_bytes()?)?;
     }
-    state.run(txn, &context, coop, on_leaf).await?;
+    state.run(txn, &context, coop).await?;
     Ok(state.finish(context.request.budgets.visited_partitions()))
 }
 
 /// The manifest-bound inputs shared by every partition visit.
 struct VisitContext<'a> {
     input_bytes: usize,
-    execution: &'a SearchExecution<'a>,
+    execution: &'a RoutingExecution<'a>,
     manifest: &'a IndexManifest,
     cache: &'a PartitionCache,
     kernel: MetricKernel,
@@ -676,7 +695,7 @@ impl<'a> VisitContext<'a> {
 }
 
 /// Coordinates snapshot reads, internal routing, and complete leaf scans.
-struct Traversal {
+struct Traversal<'obs> {
     frontier: Frontier,
     partitions: PartitionReader,
     candidates: GlobalCandidatePool,
@@ -684,9 +703,10 @@ struct Traversal {
     prefetched_root_header: Option<PartitionHeader>,
     prefetched_roots: VecDeque<(u32, Result<PrefetchedMetadata>)>,
     eligible_scratch: Vec<usize>,
+    _on_leaf: LeafObserver<'obs>,
 }
 
-impl Traversal {
+impl Traversal<'_> {
     /// Seeds all eligible roots without charging visits before metadata is read.
     fn seed(
         trees: &[TreeKey],
@@ -701,6 +721,7 @@ impl Traversal {
             prefetched_root_header,
             prefetched_roots: VecDeque::new(),
             eligible_scratch: Vec::new(),
+            _on_leaf: empty_leaf_observer(),
         })
     }
 
@@ -710,7 +731,6 @@ impl Traversal {
         txn: &mut ReadLogicalTxn<'_, T>,
         context: &VisitContext<'_>,
         coop: &mut CoopBudget,
-        on_leaf: &mut impl FnMut(PartitionKey),
     ) -> Result<()> {
         loop {
             let remaining =
@@ -733,22 +753,19 @@ impl Traversal {
             }
             match batch {
                 VisitBatch::Single(entry) if entry.is_root() => {
-                    self.visit_roots(txn, context, &[entry], coop, on_leaf)
-                        .await?;
+                    self.visit_roots(txn, context, &[entry], coop).await?;
                 }
                 VisitBatch::Single(entry) => {
-                    self.visit_beam(txn, context, &[entry], false, coop, on_leaf)
-                        .await?;
+                    self.visit_beam(txn, context, &[entry], false, coop).await?;
                 }
                 VisitBatch::RootBatch(entries) => {
-                    self.visit_roots(txn, context, &entries, coop, on_leaf)
-                        .await?;
+                    self.visit_roots(txn, context, &entries, coop).await?;
                 }
                 VisitBatch::Prefetch {
                     entries,
                     allow_early_stop,
                 } => {
-                    self.visit_beam(txn, context, &entries, allow_early_stop, coop, on_leaf)
+                    self.visit_beam(txn, context, &entries, allow_early_stop, coop)
                         .await?;
                 }
             }
@@ -919,7 +936,6 @@ impl Traversal {
         context: &VisitContext<'a>,
         wave: &mut PendingWave<PreparedVisit<'a>>,
         coop: &mut CoopBudget,
-        on_leaf: &mut impl FnMut(PartitionKey),
     ) -> Result<()> {
         if wave.entries.is_empty() {
             return Ok(());
@@ -941,8 +957,7 @@ impl Traversal {
                     .next()
                     .ok_or_else(|| Error::new(ErrorKind::Backend))?,
             };
-            self.visit_body(context, &visit, &body, coop, on_leaf)
-                .await?;
+            self.visit_body(context, &visit, &body, coop).await?;
         }
         Ok(())
     }
@@ -956,16 +971,16 @@ impl Traversal {
         context: &VisitContext<'a>,
         prepared: Vec<PreparedVisit<'a>>,
         coop: &mut CoopBudget,
-        on_leaf: &mut impl FnMut(PartitionKey),
     ) -> Result<()> {
         if prepared.is_empty() {
             return Ok(());
         }
         let index = context.manifest.logical_index_id();
-        let hnsw_routing = context.request.routing_mode.hnsw_ef_search();
+        let use_hnsw = context.request.routing_mode == RoutingMode::PartitionLocalHnsw;
+        let ef_search = context.request.ef_search;
+        let retain_fallback = self.frontier.retains_branches();
         let is_graph_routed = |visit: &PreparedVisit<'_>| {
-            hnsw_routing.is_some()
-                && requires_persisted_graph(visit.header.level(), visit.header.entry_count())
+            use_hnsw && requires_persisted_graph(visit.header.level(), visit.header.entry_count())
         };
         let lookup_keys: Vec<_> = prepared
             .iter()
@@ -990,11 +1005,8 @@ impl Traversal {
         let mut wave = PendingWave::default();
 
         for visit in prepared {
-            if let Some((ef_search, retain_fallback)) = hnsw_routing
-                && requires_persisted_graph(visit.header.level(), visit.header.entry_count())
-            {
-                self.flush_wave(txn, context, &mut wave, coop, on_leaf)
-                    .await?;
+            if is_graph_routed(&visit) {
+                self.flush_wave(txn, context, &mut wave, coop).await?;
                 self.visit_graph_partition(txn, context, &visit, ef_search, retain_fallback, coop)
                     .await?;
                 continue;
@@ -1002,8 +1014,7 @@ impl Traversal {
 
             if let Some(body) = cached_hits.next().flatten() {
                 if wave.entries.is_empty() {
-                    self.visit_body(context, &visit, &body, coop, on_leaf)
-                        .await?;
+                    self.visit_body(context, &visit, &body, coop).await?;
                 } else {
                     wave.entries.push((visit, WaveEntry::Hit(body)));
                 }
@@ -1020,20 +1031,17 @@ impl Traversal {
                     && (wave.misses.len() >= BODY_PREFETCH_BATCH
                         || wave.miss_bytes.saturating_add(estimated) > wave_byte_limit)
                 {
-                    self.flush_wave(txn, context, &mut wave, coop, on_leaf)
-                        .await?;
+                    self.flush_wave(txn, context, &mut wave, coop).await?;
                 }
                 wave.misses.push(scan);
                 wave.miss_bytes = wave.miss_bytes.saturating_add(estimated);
                 wave.entries.push((visit, WaveEntry::Miss));
                 if wave.misses.len() >= BODY_PREFETCH_BATCH || wave.miss_bytes >= wave_byte_limit {
-                    self.flush_wave(txn, context, &mut wave, coop, on_leaf)
-                        .await?;
+                    self.flush_wave(txn, context, &mut wave, coop).await?;
                 }
             }
         }
-        self.flush_wave(txn, context, &mut wave, coop, on_leaf)
-            .await
+        self.flush_wave(txn, context, &mut wave, coop).await
     }
 
     /// Loads and visits a funded non-root slice (1 or more entries) through
@@ -1045,7 +1053,6 @@ impl Traversal {
         entries: &[FrontierEntry],
         allow_early_stop: bool,
         coop: &mut CoopBudget,
-        on_leaf: &mut impl FnMut(PartitionKey),
     ) -> Result<()> {
         let mut metadata = fetch_metadata_wave(txn, context, entries, None)
             .await?
@@ -1103,7 +1110,7 @@ impl Traversal {
             }
             flush_synopses(context.cache, &mut synopses_to_install);
             if !prepared.is_empty() {
-                self.execute_prepared_wave(txn, context, prepared, coop, on_leaf)
+                self.execute_prepared_wave(txn, context, prepared, coop)
                     .await?;
             }
         }
@@ -1120,7 +1127,6 @@ impl Traversal {
         context: &VisitContext<'_>,
         entries: &[FrontierEntry],
         coop: &mut CoopBudget,
-        on_leaf: &mut impl FnMut(PartitionKey),
     ) -> Result<()> {
         let mut single_meta = None;
         if entries.len() == 1
@@ -1195,7 +1201,7 @@ impl Traversal {
             }
         }
         flush_synopses(context.cache, &mut synopses_to_install);
-        self.execute_prepared_wave(txn, context, prepared, coop, on_leaf)
+        self.execute_prepared_wave(txn, context, prepared, coop)
             .await
     }
 
@@ -1206,7 +1212,6 @@ impl Traversal {
         visit: &PreparedVisit<'_>,
         body: &CachedBody,
         coop: &mut CoopBudget,
-        on_leaf: &mut impl FnMut(PartitionKey),
     ) -> Result<()> {
         if visit.header.level() > 1 {
             let remaining =
@@ -1239,7 +1244,10 @@ impl Traversal {
                 coop,
             )
             .await?;
-            on_leaf(visit.entry.partition);
+            #[cfg(feature = "benchmark")]
+            if let Some(observer) = self._on_leaf.as_deref_mut() {
+                observer(visit.entry.partition);
+            }
             Ok(())
         }
     }
@@ -1294,7 +1302,7 @@ impl Traversal {
         // A far leaf with matches still satisfies one unit of search effort.
         self.frontier.record_effective_leaf(tree);
         if self.frontier.retains_branches()
-            && self.candidates.candidates().len() < context.request.rerank_capacity
+            && self.candidates.len() < context.request.rerank_capacity
         {
             self.frontier.check_retained(
                 context,

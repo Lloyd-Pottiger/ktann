@@ -130,10 +130,16 @@ impl RoutingGraph {
             .ok_or_else(limit)
     }
 
-    fn write_workspace_params(&self, beam: usize) -> Result<(usize, usize, usize)> {
+    fn prepare_workspace<'a>(
+        &self,
+        beam: usize,
+        ef: usize,
+        workspace: &'a mut QueryWorkspace,
+    ) -> Result<&'a mut Workspace> {
         let n = self.children().len();
-        let ef = 64_usize.max(beam).min(n).max(1);
-        Ok((n, ef, self.available_workspace_bytes()?))
+        let effective_ef = ef.max(beam).min(n).max(1);
+        let available = self.available_workspace_bytes()?;
+        workspace.get_or_alloc(n, effective_ef, available)
     }
 
     /// Pure-Rust CSR query work; reuses `workspace` across internal visits,
@@ -150,17 +156,16 @@ impl RoutingGraph {
     ) -> Result<(Vec<(PartitionKey, f64)>, Stats)> {
         check()?;
         let entries = self.children();
-        let effective_ef = ef.max(beam).min(entries.len());
         #[cfg(feature = "benchmark")]
-        ::metrics::histogram!("ktann.routing.search_effective_ef").record(effective_ef as f64);
+        ::metrics::histogram!("ktann.routing.search_effective_ef")
+            .record(ef.max(beam).min(entries.len()) as f64);
         let graph = self.partition();
         let mut candidates = Vec::new();
         if beam >= entries.len() {
             let stats = graph.search_exhaustive_into(query, beam, ef, &mut candidates, check)?;
             return Ok((candidates, stats));
         }
-        let available = self.available_workspace_bytes()?;
-        let scratch = workspace.get_or_alloc(entries.len(), effective_ef.max(1), available)?;
+        let scratch = self.prepare_workspace(beam, ef, workspace)?;
         let stats = graph.search_into(query, beam, ef, scratch, &mut candidates, check)?;
         Ok((candidates, stats))
     }
@@ -178,51 +183,21 @@ impl RoutingGraph {
         self.search_with_workspace(query, beam, ef, &mut workspace, check)
     }
 
-    /// Reusable private `ef`-sized scratch for one foreground routing batch.
-    pub(crate) fn write_workspace(&self, beam: usize) -> Result<Workspace> {
-        let (n, ef, available) = self.write_workspace_params(beam)?;
-        alloc_workspace(n, ef, available)
-    }
-
-    /// Ensures `workspace` can serve foreground write routing on this graph
-    /// within its remaining working-byte budget, reusing it when possible.
-    pub(crate) fn reuse_write_workspace<'a>(
-        &self,
-        beam: usize,
-        slot: &'a mut Option<Workspace>,
-    ) -> Result<&'a mut Workspace> {
-        let (n, ef, available) = self.write_workspace_params(beam)?;
-        reuse_or_alloc_workspace(slot, n, ef, available)
-    }
-
-    /// Write routing using caller-owned scratch, writing candidates directly
-    /// into `out` without allocating an intermediate `Vec<Candidate>`.
-    pub(crate) fn write_search_into(
+    /// Foreground write routing using caller-owned [`QueryWorkspace`], writing
+    /// candidates directly into `out` without allocating an intermediate
+    /// `Vec<Candidate>`.
+    pub(crate) fn write_search_with_workspace(
         &self,
         query: &[f32],
         beam: usize,
-        scratch: &mut Workspace,
+        ef: usize,
+        workspace: &mut QueryWorkspace,
         out: &mut Vec<(PartitionKey, f64)>,
         check: &(dyn Fn() -> Result<()> + Sync),
     ) -> Result<Stats> {
-        #[cfg(feature = "benchmark")]
-        ::metrics::histogram!("ktann.routing.write_effective_ef")
-            .record(64.max(beam).min(self.children().len()) as f64);
+        let scratch = self.prepare_workspace(beam, ef, workspace)?;
         self.partition()
-            .write_search_into(query, beam, 64, scratch, out, check)
-    }
-
-    /// Write routing returning an owned candidate vector for offloaded batches.
-    pub(crate) fn write_search(
-        &self,
-        query: &[f32],
-        beam: usize,
-        scratch: &mut Workspace,
-        check: &(dyn Fn() -> Result<()> + Sync),
-    ) -> Result<(Vec<(PartitionKey, f64)>, Stats)> {
-        let mut out = Vec::new();
-        let stats = self.write_search_into(query, beam, scratch, &mut out, check)?;
-        Ok((out, stats))
+            .write_search_into(query, beam, ef, scratch, out, check)
     }
 }
 
