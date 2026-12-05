@@ -641,7 +641,7 @@ impl Frontier {
 struct TreeProgress {
     effective: u32,
     leaf_visits: u32,
-    leaves_since_expand: u32,
+    wasted_leaves_since_expand: u32,
 }
 
 /// Filtered continuation state retained across waves until each tree reaches
@@ -681,12 +681,18 @@ impl EffectiveLeavesState {
             .saturating_sub(self.trees[tree as usize].effective)
     }
 
-    fn remove_fallback_key(&mut self, key: &(u32, u32)) -> Option<Vec<HnswFallbackParent>> {
-        let parents = self.fallback_parents.remove(key)?;
-        for parent in &parents {
-            self.fallback_bytes = self.fallback_bytes.saturating_sub(parent.heap_bytes());
+    fn pop_nearest_fallback_parent(&mut self, key: &(u32, u32)) -> Option<HnswFallbackParent> {
+        let parents = self.fallback_parents.get_mut(key)?;
+        let (min_idx, _) = parents
+            .iter()
+            .enumerate()
+            .min_by(|(_, left), (_, right)| left.entry.cmp(&right.entry))?;
+        let parent = parents.swap_remove(min_idx);
+        self.fallback_bytes = self.fallback_bytes.saturating_sub(parent.heap_bytes());
+        if parents.is_empty() {
+            self.fallback_parents.remove(key);
         }
-        Some(parents)
+        Some(parent)
     }
 
     fn evict_fallbacks(&mut self, tree: u32) {
@@ -827,7 +833,8 @@ impl PendingLevels {
         if let Some(state) = &mut self.effective {
             let progress = &mut state.trees[tree as usize];
             progress.leaf_visits = progress.leaf_visits.saturating_add(1);
-            progress.leaves_since_expand = progress.leaves_since_expand.saturating_add(1);
+            progress.wasted_leaves_since_expand =
+                progress.wasted_leaves_since_expand.saturating_add(1);
         }
     }
 
@@ -835,6 +842,8 @@ impl PendingLevels {
         let completed = self.effective.as_mut().is_some_and(|state| {
             let progress = &mut state.trees[tree as usize];
             progress.effective = progress.effective.saturating_add(1);
+            progress.wasted_leaves_since_expand =
+                progress.wasted_leaves_since_expand.saturating_sub(1);
             progress.effective >= state.leaf_beam
         });
         if completed {
@@ -860,9 +869,10 @@ impl PendingLevels {
         }
     }
 
-    /// Extracts deferred HNSW fallback parents for unfinished trees whose
-    /// HNSW-supplied candidates at `child_level` have drained (or hit the
-    /// per-parent leaf drain cap), resetting `leaves_since_expand` for those trees.
+    /// Extracts deferred HNSW fallback parents incrementally (nearest parent
+    /// first) for unfinished trees whose HNSW-supplied candidates at
+    /// `child_level` have drained, fallen short of remaining effective-leaf
+    /// need, or hit the non-effective anti-starvation drain cap.
     fn take_needed_fallback_parents(&mut self) -> Vec<HnswFallbackParent> {
         let Some(state) = &mut self.effective else {
             return Vec::new();
@@ -870,47 +880,79 @@ impl PendingLevels {
         if state.fallback_parents.is_empty() {
             return Vec::new();
         }
-        // For each unfinished tree with a fallback parent at its smallest
-        // fallback level `fb_level`, trigger fallback when no deeper or equal
-        // pending bucket exists at `<= fb_level`, OR when leaf scanning hits
-        // the per-tree anti-starvation drain cap (`leaves_since_expand >= leaf_beam`)
-        // — including for upper fallback parents (`fb_level >= 2`) so a 3-level
-        // HNSW root does not starve behind far leaves under its first level-2 parent.
+        // Index each tree's deepest and second-deepest pending bucket levels
+        // once in O(buckets) rather than scanning `buckets` per fallback tree.
+        let mut bucket_levels: BTreeMap<u32, (u32, Option<u32>)> = BTreeMap::new();
+        for &(level, tree) in self.buckets.keys() {
+            bucket_levels
+                .entry(tree)
+                .and_modify(|(_, upper)| {
+                    if upper.is_none() {
+                        *upper = Some(level);
+                    }
+                })
+                .or_insert((level, None));
+        }
+
+        // For each unfinished tree's smallest fallback level `fb_level`:
+        // - For `fb_level == 1`: trigger only when queued level-1 leaves are
+        //   exhausted or strictly fewer than `remaining_allowance` (pigeonhole
+        //   shortfall), or when non-effective leaf visits hit `leaf_beam`
+        //   (anti-starvation).
+        // - For `fb_level >= 2`: trigger when no pending bucket exists at
+        //   `<= fb_level`, or when non-effective leaf visits hit `leaf_beam`
+        //   and no upper pending bucket already exists in `2..=fb_level`.
         let mut trigger_keys = Vec::new();
         let mut seen_trees = HashSet::new();
         for &(fb_level, tree) in state.fallback_parents.keys() {
             if state.is_satisfied(tree) || !seen_trees.insert(tree) {
                 continue;
             }
-            let min_bucket_level = self
-                .buckets
-                .keys()
-                .find(|&&(_, t)| t == tree)
-                .map(|&(l, _)| l);
-            let trigger = match min_bucket_level {
-                None => true,
-                Some(bl) if fb_level < bl => true,
-                Some(1) if state.trees[tree as usize].leaves_since_expand >= state.leaf_beam => {
-                    true
+            let levels = bucket_levels.get(&tree).copied();
+            let wasted_cap =
+                state.trees[tree as usize].wasted_leaves_since_expand >= state.leaf_beam;
+            let trigger = match (fb_level, levels) {
+                (_, None) => true,
+                (_, Some((min_l, _))) if fb_level < min_l => true,
+                (1, Some((1, _))) => {
+                    let queued_leaves = self.buckets.get(&(1, tree)).map_or(0, PendingBucket::len);
+                    queued_leaves < state.remaining_allowance(tree) as usize || wasted_cap
                 }
+                (_, Some((1, upper_l))) => wasted_cap && upper_l.is_none_or(|ul| ul > fb_level),
                 _ => false,
             };
             if trigger {
                 trigger_keys.push((fb_level, tree));
             }
         }
+
         let mut ready = Vec::new();
         for key in trigger_keys {
-            if let Some(parents) = state.remove_fallback_key(&key) {
-                // Reset the drain counter only when fallback feeds level-1
-                // leaves directly; when fallback feeds level >= 2 parents, keep
-                // `leaves_since_expand >= leaf_beam` so the immediately
-                // following `promote()` promotes the newly unlocked upper
-                // branch instead of scanning more far leaves first.
-                if key.0 == 1 {
-                    state.trees[key.1 as usize].leaves_since_expand = 0;
+            let (fb_level, tree) = key;
+            let mut covered = if fb_level == 1 {
+                self.buckets.get(&(1, tree)).map_or(0, PendingBucket::len)
+            } else {
+                usize::MAX
+            };
+            let target = state.remaining_allowance(tree) as usize;
+            let mut popped_any = false;
+            while let Some(parent) = state.pop_nearest_fallback_parent(&key) {
+                popped_any = true;
+                let unemitted = (parent.header.entry_count() as usize)
+                    .saturating_sub(parent.hnsw_emitted.len());
+                covered = covered.saturating_add(unemitted);
+                ready.push(parent);
+                if covered >= target {
+                    break;
                 }
-                ready.extend(parents);
+            }
+            // Reset the non-effective drain counter only when fallback feeds
+            // level-1 leaves directly; when fallback feeds level >= 2 parents,
+            // keep `wasted_leaves_since_expand >= leaf_beam` so the immediately
+            // following `promote()` promotes the newly unlocked upper branch
+            // instead of scanning more far leaves first.
+            if popped_any && fb_level == 1 {
+                state.trees[tree as usize].wasted_leaves_since_expand = 0;
             }
         }
         ready
@@ -1052,21 +1094,24 @@ impl PendingLevels {
             let chosen_level = if min_level == 1
                 && let Some(upper_l) = upper_level
             {
-                let drained_cap = progress.leaves_since_expand >= leaf_beam;
-                let farther_than_parent = upper_l == 2
-                    && matches!(
+                let drained_cap = progress.wasted_leaves_since_expand >= leaf_beam;
+                // Short-circuit before `peek_min()` so `drained_cap` never
+                // triggers a wasted O(M log M) sort of the level-1 bucket right
+                // before an upper branch appends new leaves and re-heapifies it.
+                if drained_cap
+                    || matches!(
                         (
                             self.buckets
                                 .get_mut(&(1, tree))
                                 .and_then(PendingBucket::peek_min),
                             self.buckets
-                                .get_mut(&(2, tree))
+                                .get_mut(&(upper_l, tree))
                                 .and_then(PendingBucket::peek_min),
                         ),
                         (Some(l), Some(p))
                             if compare_finite(l.distance, p.distance) == Ordering::Greater
-                    );
-                if drained_cap || farther_than_parent {
+                    )
+                {
                     upper_l
                 } else {
                     1
@@ -1075,7 +1120,7 @@ impl PendingLevels {
                 min_level
             };
             if chosen_level > 1 {
-                progress.leaves_since_expand = 0;
+                progress.wasted_leaves_since_expand = 0;
             }
             let width = if chosen_level == 1 {
                 effective_leaf_wave_width(leaf_beam, progress.effective, progress.leaf_visits)
@@ -1563,6 +1608,104 @@ mod tests {
                 .unwrap_err()
                 .kind(),
             ErrorKind::Corruption
+        );
+    }
+
+    #[test]
+    fn drained_cap_short_circuits_without_sorting_level_one_bucket() {
+        let mut state = PendingLevels::effective_leaves(4, 1, 64).unwrap();
+        for i in 1..=16_u64 {
+            state
+                .push_bounded(1, 0, entry(0, 1, 100 + i, (20 - i) as f64), 64)
+                .unwrap();
+        }
+        state.push_bounded(2, 0, entry(0, 2, 20, 50.0), 64).unwrap();
+        // Simulate 4 non-effective leaf visits reaching the anti-starvation cap.
+        for _ in 0..4 {
+            state.record_leaf_visit(0);
+        }
+        assert!(matches!(
+            state.buckets.get(&(1, 0)),
+            Some(PendingBucket::Heap(_))
+        ));
+
+        let mut frontier = Vec::new();
+        let mut referenced = HashSet::new();
+        state.promote(&mut frontier, &mut referenced, 64).unwrap();
+        // Upper parent promoted, and level-1 bucket remained an unsorted Heap.
+        assert_eq!(frontier.len(), 1);
+        assert_eq!(frontier[0].partition, pk(20));
+        assert!(
+            matches!(state.buckets.get(&(1, 0)), Some(PendingBucket::Heap(_))),
+            "drained_cap must short-circuit before peek_min() sorts the level-1 bucket"
+        );
+    }
+
+    #[test]
+    fn incremental_fallback_pops_nearest_parent_first_and_tracks_wasted_leaves() {
+        use super::HnswFallbackParent;
+        use crate::storage::values::{PartitionHeader, PartitionState};
+
+        let mut state = PendingLevels::effective_leaves(4, 1, 128).unwrap();
+        // Queue 12 HNSW leaves (3 parents * 4 leaves).
+        for i in 1..=12_u64 {
+            state
+                .push_bounded(1, 0, entry(0, 1, 1_000 + i, i as f64), 128)
+                .unwrap();
+        }
+        let header = PartitionHeader::new(2, 64, 0, PartitionState::Ready).unwrap();
+        // Push parents out of distance order to verify deterministic nearest-first pop.
+        for (parent_pk, dist) in [(30_u64, 30.0), (10, 10.0), (20, 20.0)] {
+            state
+                .push_fallback_parent(
+                    1,
+                    0,
+                    HnswFallbackParent {
+                        entry: entry(0, 2, parent_pk, dist),
+                        header,
+                        hnsw_emitted: vec![pk(1_001), pk(1_002), pk(1_003), pk(1_004)],
+                    },
+                )
+                .unwrap();
+        }
+
+        // Simulate Wave 1: 4 visits, 3 effective, 1 wasted (75% selectivity).
+        for _ in 0..4 {
+            state.record_leaf_visit(0);
+        }
+        for _ in 0..3 {
+            state.record_effective_leaf(0);
+        }
+        // Only 1 wasted leaf (< 4) and 12 queued leaves (>= 1 remaining): NO fallback!
+        assert!(
+            state.take_needed_fallback_parents().is_empty(),
+            "effective leaves must not advance anti-starvation or trigger premature fallback"
+        );
+
+        // Simulate 3 more wasted leaves (total 4 wasted == leaf_beam) -> pops ONLY nearest parent pk=10!
+        for _ in 0..3 {
+            state.record_leaf_visit(0);
+        }
+        let first = state.take_needed_fallback_parents();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].entry.partition, pk(10));
+        // Reset wasted counter prevents immediate second pop while queued leaves remain.
+        assert!(state.take_needed_fallback_parents().is_empty());
+
+        // Drain bucket 1 completely -> pops ONLY next nearest parent pk=20 (leaving pk=30 queued).
+        state.remove_bucket(&(1, 0));
+        let second = state.take_needed_fallback_parents();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].entry.partition, pk(20));
+
+        // Drain again -> pops final parent pk=30 and zeroes fallback_bytes.
+        let third = state.take_needed_fallback_parents();
+        assert_eq!(third.len(), 1);
+        assert_eq!(third[0].entry.partition, pk(30));
+        assert_eq!(
+            state.effective.as_ref().unwrap().fallback_bytes,
+            0,
+            "fallback_bytes must return to 0 after all fallback parents are popped"
         );
     }
 }
