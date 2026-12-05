@@ -217,7 +217,11 @@ impl<B: Backend> Index<B> {
     /// or monotonic-across-budgets guarantee: resubmitting the same request
     /// with larger caller-controlled traversal budgets asks for more work
     /// without promising a superset of earlier hits. Exact-rerank sizing
-    /// remains engine-owned for `k`. Cancellation and deadline apply to the
+    /// remains engine-owned for `k`. A transient
+    /// [`ErrorKind::RetryableAbort`] restarts the search on a fresh snapshot
+    /// under the Runtime's bounded retry policy without repeating query
+    /// preparation, whereas snapshot expiry surfaces directly as
+    /// [`ErrorKind::Backend`]. Cancellation and deadline apply to the
     /// whole operation; search never commits, so they surface as errors, never
     /// partial state.
     pub async fn search(&self, request: SearchRequest) -> Result<SearchOutcome> {
@@ -264,13 +268,14 @@ impl<B: Backend> Index<B> {
     ) -> Result<SearchOutcome> {
         let manifest = self.manifest_arc();
         let cache = self.partition_cache();
+        let retry = lifecycle::RetryPolicy::from_config(self.runtime.inner.config());
         // Search is strictly read-only: pending Structure Maintenance is
         // tracked by persisted `MaintenanceHint` keys and Foreground Mutations.
         self.run_foreground(
             Operation::Search,
             operation_options,
-            move |mut context| async move {
-                search::search(&mut context, &cache, &manifest, prepared).await
+            move |context| async move {
+                search::search(&context, &cache, &manifest, prepared, retry).await
             },
         )
         .await
@@ -395,7 +400,10 @@ impl<B: Backend> Index<B> {
     /// Manifest that no longer matches this handle fails with
     /// [`ErrorKind::Corruption`]; a Dropping Logical Index fails with
     /// [`ErrorKind::IndexDropping`] and a dropped one with
-    /// [`ErrorKind::IndexNotFound`]. The Opaque Payload projection is closed
+    /// [`ErrorKind::IndexNotFound`]. A transient [`ErrorKind::RetryableAbort`]
+    /// restarts the read on a fresh snapshot under the Runtime's bounded retry
+    /// policy; non-retryable errors including [`ErrorKind::Backend`] propagate
+    /// immediately. The Opaque Payload projection is closed
     /// by [`GetOptions`].
     pub async fn get(&self, id: Bytes, options: GetOptions) -> Result<Option<StoredRecord>> {
         self.get_with_control(id, options, OperationOptions::default())
@@ -411,11 +419,12 @@ impl<B: Backend> Index<B> {
     ) -> Result<Option<StoredRecord>> {
         validate_id(&id)?;
         let manifest = Arc::clone(&self.manifest);
+        let retry = lifecycle::RetryPolicy::from_config(self.runtime.inner.config());
         self.run_foreground(
             Operation::Get,
             operation_options,
-            move |mut context| async move {
-                reads::get_record(&mut context, &manifest, id, options.includes_payload()).await
+            move |context| async move {
+                reads::get_record(&context, &manifest, id, options.includes_payload(), retry).await
             },
         )
         .await
@@ -426,7 +435,9 @@ impl<B: Backend> Index<B> {
     /// The result is same-order and same-length with the input: `Ok(None)`
     /// marks an absent Record ID and duplicate Record IDs repeat their value.
     /// An empty batch succeeds with an empty result. All Record Groups and the
-    /// validated Manifest are read from one consistent backend snapshot, and
+    /// validated Manifest are read from one consistent backend snapshot, a
+    /// transient [`ErrorKind::RetryableAbort`] restarts the batch on a fresh
+    /// snapshot under the Runtime's bounded retry policy, and
     /// the backend's batch and key limits, cancellation, and deadline apply to
     /// the whole operation.
     pub async fn batch_get(
@@ -450,12 +461,19 @@ impl<B: Backend> Index<B> {
             return Ok(Vec::new());
         }
         let manifest = Arc::clone(&self.manifest);
+        let retry = lifecycle::RetryPolicy::from_config(self.runtime.inner.config());
         self.run_foreground(
             Operation::BatchGet,
             operation_options,
-            move |mut context| async move {
-                reads::batch_get_records(&mut context, &manifest, ids, options.includes_payload())
-                    .await
+            move |context| async move {
+                reads::batch_get_records(
+                    &context,
+                    &manifest,
+                    ids,
+                    options.includes_payload(),
+                    retry,
+                )
+                .await
             },
         )
         .await

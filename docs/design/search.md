@@ -176,9 +176,11 @@ snapshot as traversal and reranking.
 
 ### 6.1 Snapshot and traversal order
 
-One consistent snapshot performs:
+Request validation, query preprocessing, predicate NNF compilation, and Tree Key
+planning run once before snapshot execution in `PreparedSearch`. One consistent
+snapshot then performs:
 
-1. Active Manifest validation and request compilation;
+1. Active Manifest validation;
 2. bounded Tree Key enumeration;
 3. deterministic level-scaled beam traversal of every eligible tree under one
    global partition budget;
@@ -186,6 +188,15 @@ One consistent snapshot performs:
 5. bounded RaBitQ candidate selection;
 6. original Vector Record batch loading and exact reranking;
 7. deterministic top-k ordering and budget report construction.
+
+Transient `ErrorKind::RetryableAbort` failures during snapshot execution discard
+the transaction and trigger bounded whole-read retry on a fresh snapshot (up to
+`RetryPolicy`, returning `ContentionExhausted` when exhausted), reusing
+`PreparedSearch` and any partitions already installed into `PartitionCache`.
+Non-retryable errors — including FoundationDB `1007 transaction_too_old` (5s
+snapshot expiry), which surfaces directly as `ErrorKind::Backend` — propagate
+immediately without retry amplification (matching
+[`storage.md`](storage.md#32-foundationdb)).
 
 A leaf whose Synopsis proves `NoMatch` consumes a partition visit but loads no
 body and counts no Leaf Entries. Otherwise the complete loaded body is decoded
@@ -551,9 +562,13 @@ searches within `INLINE_GRAPH_MAX_FLOATS` run inline on the Tokio worker; larger
 warm searches and fused cold restore + search run on the blocking pool, retain
 foreground admission through actual task exit, and honor cancellation/deadlines.
 Scratch (`QueryWorkspace`) is private to each query and reused across internal
-visits; flat-CSR graphs are immutable and shared. Snapshot expiry propagates to
-complete-query retry; neither graph reads nor CPU restoration open a new
-transaction. Traversal batches non-root internal Headers in `VisitBatch::Prefetch`
+visits; flat-CSR graphs are immutable and shared. Neither graph reads nor CPU
+restoration open a new transaction: transient `ErrorKind::RetryableAbort`
+triggers bounded whole-read retry on a fresh snapshot (up to `RetryPolicy`),
+whereas FoundationDB `1007 transaction_too_old` (5s snapshot expiry) surfaces
+directly as `ErrorKind::Backend` without retry amplification (matching
+[`storage.md`](storage.md#32-foundationdb)). Traversal batches non-root internal
+Headers in `VisitBatch::Prefetch`
 and passes each already-read snapshot Header into the reader, avoiding duplicate
 Header reads. Explicit `PartitionLocalHnsw` corruption never triggers a routing
 fallback; `LazyHnswFallback` falls back to Exact over the held `Arc<InternalBody>`

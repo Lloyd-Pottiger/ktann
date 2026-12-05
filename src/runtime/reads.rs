@@ -8,7 +8,15 @@
 //! not match the opened handle is `Corruption`. The storage layer's typed
 //! Record Group read detects a partial Record/Location pair or a dangling
 //! Opaque Payload as `Corruption`.
+//!
+//! Transient `ErrorKind::RetryableAbort` failures discard the aborted snapshot
+//! and replay the complete read on a fresh snapshot under the configured
+//! bounded [`RetryPolicy`], returning `ContentionExhausted` when retries are
+//! exhausted. Non-retryable errors — including `ErrorKind::Backend` (such as
+//! FoundationDB `1007 transaction_too_old`) — propagate immediately without
+//! retrying.
 
+use std::future::Future;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -23,38 +31,86 @@ use crate::storage::values::{
 use crate::storage::{ReadLogicalTxn, RecordGroupRead, WriteLogicalTxn, topology};
 
 use super::OperationContext;
+use super::lifecycle::RetryPolicy;
+
+/// Runs one foreground read operation as bounded whole-snapshot attempts.
+///
+/// Each attempt checks caller cancellation and deadline first. A definite
+/// [`ErrorKind::RetryableAbort`] discards the attempt's snapshot, rechecks
+/// caller control before waiting, and replays under `retry`, returning
+/// [`ErrorKind::ContentionExhausted`] when retries are exhausted. Every other
+/// error — including [`ErrorKind::Backend`] (such as FoundationDB `1007
+/// transaction_too_old`), [`ErrorKind::Corruption`], and lifecycle or control
+/// errors — propagates immediately without retrying.
+pub(crate) async fn retry_read<B, T, F, Fut>(
+    context: &OperationContext<B>,
+    retry: RetryPolicy,
+    mut attempt: F,
+) -> Result<T>
+where
+    B: Backend,
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    let mut failed_attempts = 0_u32;
+    loop {
+        context.checkpoint()?;
+        match attempt().await {
+            Ok(value) => return Ok(value),
+            Err(error) if error.kind() == ErrorKind::RetryableAbort => {
+                context.checkpoint()?;
+                if retry.would_exhaust(failed_attempts) {
+                    return Err(Error::new(ErrorKind::ContentionExhausted));
+                }
+                retry.wait(failed_attempts).await;
+                failed_attempts += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
 
 /// Reads one Vector Record as a public projection.
 pub(crate) async fn get_record<B: Backend>(
-    context: &mut OperationContext<B>,
+    context: &OperationContext<B>,
     handle_manifest: &IndexManifest,
     id: Bytes,
     include_payload: bool,
+    retry: RetryPolicy,
 ) -> Result<Option<StoredRecord>> {
-    context.checkpoint()?;
     let backend = context.backend();
-    let mut txn = open_validated_read(backend.as_ref(), handle_manifest).await?;
-    let group = txn.read_record_group(id, include_payload).await?;
-    context.checkpoint()?;
-    Ok(group.map(|group| stored_record(include_payload, group)))
+    let backend = backend.as_ref();
+    let id = &id;
+    retry_read(context, retry, || async move {
+        let mut txn = open_validated_read(backend, handle_manifest).await?;
+        let group = txn.read_record_group(id.clone(), include_payload).await?;
+        context.checkpoint()?;
+        Ok(group.map(|group| stored_record(include_payload, group)))
+    })
+    .await
 }
 
 /// Reads Vector Records in input order while preserving duplicates and gaps.
 pub(crate) async fn batch_get_records<B: Backend>(
-    context: &mut OperationContext<B>,
+    context: &OperationContext<B>,
     handle_manifest: &IndexManifest,
     ids: Vec<Bytes>,
     include_payload: bool,
+    retry: RetryPolicy,
 ) -> Result<Vec<Option<StoredRecord>>> {
-    context.checkpoint()?;
     let backend = context.backend();
-    let mut txn = open_validated_read(backend.as_ref(), handle_manifest).await?;
-    let groups = txn.read_record_groups(ids, include_payload).await?;
-    context.checkpoint()?;
-    Ok(groups
-        .into_iter()
-        .map(|group| group.map(|group| stored_record(include_payload, group)))
-        .collect())
+    let backend = backend.as_ref();
+    let ids = &ids;
+    retry_read(context, retry, || async move {
+        let mut txn = open_validated_read(backend, handle_manifest).await?;
+        let groups = txn.read_record_groups(ids.clone(), include_payload).await?;
+        context.checkpoint()?;
+        Ok(groups
+            .into_iter()
+            .map(|group| group.map(|group| stored_record(include_payload, group)))
+            .collect())
+    })
+    .await
 }
 
 /// Validates raw persisted Manifest bytes against the opened Active handle.
