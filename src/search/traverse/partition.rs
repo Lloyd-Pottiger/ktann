@@ -114,7 +114,9 @@ impl PartitionReader {
                 (combined, predicate)
             } else {
                 let effective_predicate = match predicate {
-                    Some(predicate) if context.manifest.has_synopsis() => {
+                    Some(predicate)
+                        if context.manifest.has_synopsis() && predicate.uses_synopsis() =>
+                    {
                         let resolved = synopsis.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
                         let classification = Self::classify_and_cache_synopsis(
                             context,
@@ -135,6 +137,9 @@ impl PartitionReader {
                             SynopsisClassification::MayMatch => Some(predicate),
                         }
                     }
+                    // Predicates referencing only `SynopsisConfig::None` fields
+                    // (or schemas with no synopsis fields) skip synopsis reads
+                    // and evaluate directly as conservative `MayMatch`.
                     Some(predicate) => Some(predicate),
                     None => None,
                 };

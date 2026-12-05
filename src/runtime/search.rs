@@ -12,9 +12,10 @@
 //! Key planning are pure functions of the handle's immutable Manifest and run
 //! in a single pass before foreground admission in [`PreparedSearch`]. An
 //! unsatisfiable filter or empty Tree Key plan returns an empty outcome with
-//! zero storage reads. For zero-Tree-Key indexes, Manifest validation and root
-//! Header prefetch coalesce into one two-key `batch_get` while still validating
-//! the Manifest first.
+//! zero storage reads. For zero-Tree-Key indexes and single-Tree-Key exact
+//! plans, Manifest validation, Tree Manifest validation (when present), and
+//! root Header prefetch coalesce into one startup `batch_get` while still
+//! validating the Manifest first.
 //!
 //! A transient [`ErrorKind::RetryableAbort`] discards the aborted snapshot and
 //! retries the complete search on a fresh snapshot under the Runtime's bounded
@@ -28,7 +29,6 @@
 //! Success deliberately makes no exact-global-top-k, completeness,
 //! continuation, or monotonic-across-budgets guarantee.
 
-use std::sync::Arc;
 use std::time::Instant;
 
 use crate::api::{
@@ -51,8 +51,8 @@ use crate::search::traverse::traverse_with_leaf_observer;
 use crate::search::traverse::{TraversalRequest, traverse};
 use crate::storage::ReadLogicalTxn;
 use crate::storage::backend::{Backend, ReadOps, ScanLimits};
-use crate::storage::keys::{self, TreeKey};
-use crate::storage::values::{IndexManifest, PartitionHeader};
+use crate::storage::keys::{self, LogicalKey, TreeKey};
+use crate::storage::values::{IndexManifest, PartitionHeader, PersistentValue, ValueCodec};
 
 use super::OperationContext;
 use super::lifecycle::RetryPolicy;
@@ -98,7 +98,7 @@ pub(crate) struct PreparedSearch {
     leaf_beam: u32,
     kernel: MetricKernel,
     exact_query_norm: f64,
-    routing: Arc<[f32]>,
+    routing: Box<[f32]>,
     filter: CompiledFilter,
     plan: Option<TreeKeyPlan>,
 }
@@ -139,7 +139,7 @@ impl PreparedSearch {
             leaf_beam,
             kernel: kernel.metric_kernel(),
             exact_query_norm,
-            routing: Arc::from(routing),
+            routing,
             filter,
             plan,
         })
@@ -236,29 +236,36 @@ async fn search_attempt<B: Backend>(
     let approximate_started = Instant::now();
     let (mut txn, enumeration, prefetched_root_header) = match &prepared.plan {
         None => open_zero_tree_key_search(backend, handle_manifest, &prepared.filter).await?,
-        Some(plan) => {
-            let mut txn = open_validated_read(backend, handle_manifest).await?;
-            context.checkpoint()?;
-            // Bounded Tree Key enumeration finishes before traversal so budget
-            // use and per-tree predicate specialization are deterministic.
-            let enumeration = enumerate_tree_keys(
-                &mut txn,
-                handle_manifest,
-                plan,
-                &prepared.filter,
-                prepared.budgets.scanned_tree_keys(),
-                DIRECTORY_SCAN_LIMITS,
-                &|| context.checkpoint(),
-            )
-            .await?;
-            (txn, enumeration, None)
-        }
+        Some(plan) => match plan.single_exact_key() {
+            Some(tree_key) => {
+                debug_assert!(prepared.budgets.scanned_tree_keys() >= 1);
+                open_single_tree_key_search(backend, handle_manifest, tree_key, &prepared.filter)
+                    .await?
+            }
+            None => {
+                let mut txn = open_validated_read(backend, handle_manifest).await?;
+                context.checkpoint()?;
+                // Bounded Tree Key enumeration finishes before traversal so budget
+                // use and per-tree predicate specialization are deterministic.
+                let enumeration = enumerate_tree_keys(
+                    &mut txn,
+                    handle_manifest,
+                    plan,
+                    &prepared.filter,
+                    prepared.budgets.scanned_tree_keys(),
+                    DIRECTORY_SCAN_LIMITS,
+                    &|| context.checkpoint(),
+                )
+                .await?;
+                (txn, enumeration, None)
+            }
+        },
     };
     context.checkpoint()?;
 
     let mut coop = CoopBudget::new();
     let traversal_request = TraversalRequest::new(
-        Arc::clone(&prepared.routing),
+        &prepared.routing,
         enumeration.trees(),
         enumeration.predicates(),
         prepared.budgets,
@@ -375,13 +382,11 @@ async fn open_zero_tree_key_search<'b, 'm, 'f, B: Backend>(
     Option<PartitionHeader>,
 )> {
     let mut raw = backend.begin_read().await?;
-    let index = handle_manifest.logical_index_id();
     let tree_key = TreeKey::encode(&[], &[])?;
-    let root = PartitionKey::ROOT;
-    let keys = vec![
-        keys::manifest_key(index).into(),
-        keys::header_key(index, &tree_key, root).into(),
-    ];
+    let root_header_key = handle_manifest
+        .zero_tree_root_header_key()
+        .ok_or_else(|| Error::new(ErrorKind::Backend))?;
+    let keys = vec![handle_manifest.manifest_key(), root_header_key];
     let values = raw.batch_get(keys).await?;
     if values.len() != 2 {
         return Err(Error::new(ErrorKind::Backend));
@@ -406,10 +411,73 @@ async fn open_zero_tree_key_search<'b, 'm, 'f, B: Backend>(
     Ok((txn, enumeration, prefetched_root))
 }
 
+/// Opens one read transaction for a single-Tree-Key `ExactKeys([tree_key])`
+/// plan, coalescing `[Manifest, TreeManifest(tree_key), RootHeader(tree_key)]`
+/// into one three-key `batch_get`.
+///
+/// Validates the Manifest first so lifecycle errors take strict precedence,
+/// returns an empty enumeration with `scanned_tree_keys = 0` when the
+/// `TreeManifest` is absent, decodes and validates `TreeManifest` and
+/// `RootHeader` fail-closed when present, and preserves exact specialization
+/// and `scanned_tree_keys` accounting.
+async fn open_single_tree_key_search<'b, 'm, 'f, B: Backend>(
+    backend: &'b B,
+    handle_manifest: &'m IndexManifest,
+    tree_key: &TreeKey,
+    filter: &'f CompiledFilter,
+) -> Result<(
+    ReadLogicalTxn<'m, B::ReadTxn<'b>>,
+    TreeKeyEnumeration<'f>,
+    Option<PartitionHeader>,
+)> {
+    let mut raw = backend.begin_read().await?;
+    let index = handle_manifest.logical_index_id();
+    let keys = vec![
+        handle_manifest.manifest_key(),
+        keys::tree_manifest_key(index, tree_key).into(),
+        keys::header_key(index, tree_key, PartitionKey::ROOT).into(),
+    ];
+    let values = raw.batch_get(keys).await?;
+    if values.len() != 3 {
+        return Err(Error::new(ErrorKind::Backend));
+    }
+    let mut values = values.into_iter();
+    let manifest_raw = values.next().flatten();
+    let tree_manifest_raw = values.next().flatten();
+    let header_raw = values.next().flatten();
+
+    // Validate the persisted Manifest before decoding any TreeManifest or
+    // PartitionHeader so lifecycle errors take strict precedence.
+    validate_raw_active_manifest(manifest_raw, handle_manifest)?;
+
+    let txn = ReadLogicalTxn::for_index(raw, handle_manifest);
+    let Some(tree_manifest_bytes) = tree_manifest_raw else {
+        return Ok((txn, TreeKeyEnumeration::empty(), None));
+    };
+    let PersistentValue::TreeManifest(_) = ValueCodec::for_index(handle_manifest).decode(
+        &LogicalKey::TreeManifest {
+            index,
+            tree_key: tree_key.clone(),
+        },
+        tree_manifest_bytes,
+    )?
+    else {
+        return Err(Error::new(ErrorKind::Corruption));
+    };
+
+    let enumeration =
+        TreeKeyEnumeration::from_single_exact_tree(handle_manifest, tree_key.clone(), filter)?;
+    let prefetched_root = if enumeration.trees().is_empty() {
+        None
+    } else {
+        let header_bytes = header_raw.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+        Some(PartitionHeader::decode_raw(header_bytes)?)
+    };
+    Ok((txn, enumeration, prefetched_root))
+}
+
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use bytes::Bytes;
 
     use crate::api::{IndexConfig, LogicalIndexId, Metric, PartitionKey, SearchBudgets};
@@ -484,7 +552,7 @@ mod tests {
         cache: &PartitionCache,
         trees: &[TreeKey],
         kernel: &VectorKernel,
-        routing: Arc<[f32]>,
+        routing: &[f32],
         query_vec: &[f32],
         norm: f64,
     ) -> crate::search::rerank::ExactRerankOutcome {
@@ -537,7 +605,6 @@ mod tests {
         let (routing, norm) = kernel
             .preprocess_validated_query(&query_vec)
             .expect("query");
-        let routing: Arc<[f32]> = Arc::from(routing);
         let cache = PartitionCache::new(1 << 20);
 
         let v1_records: &[(&[u8], [f32; 2])] = &[(b"r0", [1.0, 0.0]), (b"r1", [5.0, 0.0])];
@@ -555,7 +622,7 @@ mod tests {
             &cache,
             &trees,
             &kernel,
-            Arc::clone(&routing),
+            &routing,
             &query_vec,
             norm,
         )
@@ -574,16 +641,8 @@ mod tests {
             )),
             &manifest,
         );
-        let outcome_s1 = run_on_snapshot(
-            &mut s1,
-            &cache,
-            &trees,
-            &kernel,
-            Arc::clone(&routing),
-            &query_vec,
-            norm,
-        )
-        .await;
+        let outcome_s1 =
+            run_on_snapshot(&mut s1, &cache, &trees, &kernel, &routing, &query_vec, norm).await;
         assert_eq!(outcome_s1.hits()[0].id().as_ref(), b"r0");
         assert_eq!(outcome_s1.hits()[0].distance(), 0.0);
         assert_eq!(outcome_s1.hits()[1].id().as_ref(), b"r1");
@@ -604,7 +663,7 @@ mod tests {
             &cache,
             &trees,
             &kernel,
-            routing,
+            &routing,
             &query_vec,
             norm,
         )

@@ -6,7 +6,9 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::{AdmissionToken, OperationContext, check_control, compute::controlled_compute};
+use super::{
+    AdmissionToken, LazyAdmission, OperationContext, check_control, compute::controlled_compute,
+};
 use crate::api::{Error, ErrorKind, OperationOptions, PartitionKey, Result};
 use crate::search::cache::graph::{
     GraphRead, GraphRoutingOutput, GraphRoutingRequest, QueryWorkspace, RoutingGraph, read_graph,
@@ -69,18 +71,35 @@ pub(crate) struct WriteGraphWave<'a> {
     pub(crate) workspace: QueryWorkspace,
 }
 
+/// Borrowed search-routing inputs avoiding `Arc<[f32]>` allocation on inline hits.
+pub(crate) struct SearchGraphRequest<'a> {
+    pub(crate) body: BodyRequest<'a>,
+    pub(crate) retained_bytes: usize,
+    pub(crate) query: &'a [f32],
+    pub(crate) beam: usize,
+    pub(crate) ef_search: usize,
+}
+
+/// Foreground admission handoff attached to a [`RoutingExecution`].
+enum ExecutionAdmission<'a> {
+    None,
+    Owned(AdmissionToken),
+    Lazy(&'a dyn LazyAdmission),
+}
+
 /// Unified execution context for operation control, working-memory admission,
 /// and inline-vs-offloaded partition-local HNSW routing across both search
 /// traversal and foreground writes.
 ///
-/// Search borrows options and admission directly from [`OperationContext`],
-/// avoiding `Arc` clones on inline hits. Foreground writes hold an owned
-/// `'static` instance across write retry attempts. Unit tests use
+/// Search borrows options and lazily promotes the foreground admission handle
+/// only when blocking compute is actually scheduled, avoiding `Arc` clones and
+/// heap allocations on inline hits. Foreground writes hold an owned `'static`
+/// instance across write retry attempts. Unit tests use
 /// [`RoutingExecution::inline_for_tests`] to run the exact same routing logic
 /// inline without spawning a runtime.
 pub(crate) struct RoutingExecution<'a> {
     options: Cow<'a, OperationOptions>,
-    keep_alive: Option<Cow<'a, AdmissionToken>>,
+    admission: ExecutionAdmission<'a>,
     working_bytes: usize,
     offload: bool,
     #[cfg(test)]
@@ -93,7 +112,7 @@ impl RoutingExecution<'static> {
     pub(crate) fn inline_for_tests(working_bytes: usize) -> Self {
         Self {
             options: Cow::Owned(OperationOptions::default()),
-            keep_alive: None,
+            admission: ExecutionAdmission::None,
             working_bytes,
             offload: false,
             graph_visits: AtomicUsize::new(0),
@@ -126,20 +145,22 @@ impl RoutingExecution<'_> {
     }
 
     /// Runs bounded synchronous graph work off the Tokio executor while
-    /// retaining foreground admission and cancelling if the caller drops.
+    /// lazily promoting and retaining foreground admission and cancelling if
+    /// the caller drops.
     async fn run_compute<T: Send + 'static>(
         &self,
         work: impl FnOnce(&(dyn Fn() -> Result<()> + Sync)) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         self.checkpoint()?;
-        controlled_compute(
-            self.options.as_ref().clone(),
-            self.keep_alive.as_deref().map(Arc::clone),
-            move |options| {
-                let check = || check_control(options);
-                work(&check)
-            },
-        )
+        let keep_alive = match &self.admission {
+            ExecutionAdmission::None => None,
+            ExecutionAdmission::Owned(token) => Some(Arc::clone(token)),
+            ExecutionAdmission::Lazy(provider) => provider.promote_admission(),
+        };
+        controlled_compute(self.options.as_ref().clone(), keep_alive, move |options| {
+            let check = || check_control(options);
+            work(&check)
+        })
         .await
     }
 
@@ -185,23 +206,17 @@ impl RoutingExecution<'_> {
                 run_inline(state, graph, ctx.workspace, &check)
             }
             GraphRead::Load(load) if !self.offload => {
-                // Drop any prior parent's workspace before cold restoration so peak
-                // scratch stays strictly within `working_byte_limit`.
-                drop(ctx.workspace);
                 let (key, cached_body, graph) = load.restore_uninstalled(&check)?;
-                let output = run_inline(state, graph, QueryWorkspace::default(), &check)?;
+                let output = run_inline(state, graph, ctx.workspace, &check)?;
                 self.checkpoint()?;
                 ctx.cache.install(key, cached_body);
                 Ok(output)
             }
             input => {
-                let scratch = match &input {
-                    GraphRead::Cached(_) => ctx.workspace,
-                    GraphRead::Load(_) => {
-                        drop(ctx.workspace);
-                        QueryWorkspace::default()
-                    }
-                };
+                // Keep `ctx.workspace` reusable across cold graph loads;
+                // `RoutingGraph::prepare_workspace` enforces `working_bytes`
+                // and drops or reallocates only if it no longer fits.
+                let scratch = ctx.workspace;
                 let work = prepare_offload(state)?;
                 let (installed, output) = self
                     .run_compute(move |check| {
@@ -225,19 +240,19 @@ impl RoutingExecution<'_> {
         }
     }
 
-    /// Loads one local graph through the query's snapshot, executing bounded
-    /// warm HNSW searches inline on the Tokio worker and fusing cold
+    /// Loads one local graph through the query's snapshot, borrowing `query`
+    /// without allocating `Arc<[f32]>` on inline hits and fusing cold
     /// restoration + HNSW search into one blocking task before publishing into
     /// `cache`.
-    pub(crate) async fn route_graph<T: ReadOps>(
+    pub(crate) async fn route_search_graph<T: ReadOps>(
         &self,
         txn: &mut ReadLogicalTxn<'_, T>,
         cache: &PartitionCache,
         manifest: &IndexManifest,
-        request: GraphRoutingRequest<'_>,
+        request: SearchGraphRequest<'_>,
         workspace: QueryWorkspace,
     ) -> Result<GraphRoutingOutput> {
-        let GraphRoutingRequest {
+        let SearchGraphRequest {
             body,
             retained_bytes,
             query,
@@ -267,9 +282,10 @@ impl RoutingExecution<'_> {
                     )
                 },
                 |query, graph, workspace, check| {
-                    execute_graph_routing(graph, &query, beam, ef_search, workspace, check)
+                    execute_graph_routing(graph, query, beam, ef_search, workspace, check)
                 },
                 |query| {
+                    let query: Arc<[f32]> = Arc::from(query);
                     Ok(
                         move |graph, scratch, check: &(dyn Fn() -> Result<()> + Sync)| {
                             execute_graph_routing(graph, &query, beam, ef_search, scratch, check)
@@ -281,6 +297,46 @@ impl RoutingExecution<'_> {
         #[cfg(test)]
         self.graph_visits.fetch_add(1, Ordering::Relaxed);
         Ok(output)
+    }
+
+    /// Compatibility entry point accepting [`GraphRoutingRequest`] for
+    /// `search::cache::graph::tests`.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "used by search::cache::graph::tests until GraphRoutingRequest borrows &[f32]"
+        )
+    )]
+    pub(crate) async fn route_graph<T: ReadOps>(
+        &self,
+        txn: &mut ReadLogicalTxn<'_, T>,
+        cache: &PartitionCache,
+        manifest: &IndexManifest,
+        request: GraphRoutingRequest<'_>,
+        workspace: QueryWorkspace,
+    ) -> Result<GraphRoutingOutput> {
+        let GraphRoutingRequest {
+            body,
+            retained_bytes,
+            query,
+            beam,
+            ef_search,
+        } = request;
+        self.route_search_graph(
+            txn,
+            cache,
+            manifest,
+            SearchGraphRequest {
+                body,
+                retained_bytes,
+                query: &query,
+                beam,
+                ef_search,
+            },
+            workspace,
+        )
+        .await
     }
 
     /// Loads one local graph through a write transaction's snapshot and routes
@@ -400,13 +456,13 @@ impl RoutingExecution<'_> {
 }
 
 impl<B: Backend> OperationContext<B> {
-    /// Builds a borrowed traversal execution context without cloning the
-    /// foreground admission token or operation options.
+    /// Builds a borrowed traversal execution context without cloning operation
+    /// options or eagerly promoting the stack-resident foreground admission.
     pub(crate) fn search_execution(&self) -> RoutingExecution<'_> {
         RoutingExecution {
             options: Cow::Borrowed(&self.options),
-            keep_alive: self.admission.as_ref().map(Cow::Borrowed),
-            working_bytes: self.routing_working_bytes,
+            admission: ExecutionAdmission::Lazy(self),
+            working_bytes: self.routing_working_bytes(),
             offload: true,
             #[cfg(test)]
             graph_visits: AtomicUsize::new(0),
@@ -418,8 +474,10 @@ impl<B: Backend> OperationContext<B> {
     pub(crate) fn write_routing_control(&self) -> RoutingExecution<'static> {
         RoutingExecution {
             options: Cow::Owned(self.options.clone()),
-            keep_alive: self.admission.clone().map(Cow::Owned),
-            working_bytes: self.routing_working_bytes,
+            admission: self
+                .admission_token()
+                .map_or(ExecutionAdmission::None, ExecutionAdmission::Owned),
+            working_bytes: self.routing_working_bytes(),
             offload: true,
             #[cfg(test)]
             graph_visits: AtomicUsize::new(0),

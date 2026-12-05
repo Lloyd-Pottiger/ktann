@@ -1,8 +1,9 @@
 //! Process-local foreground admission, maintenance scheduling, and orderly shutdown.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::future::{Future, pending};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
@@ -182,6 +183,9 @@ impl<B: Backend> Runtime<B> {
                     maintenance_cancel,
                     graph_maintenance,
                     activity: AtomicUsize::new(0),
+                    next_inline_id: AtomicU64::new(1),
+                    promoted_inline_count: AtomicUsize::new(0),
+                    promoted_inline_ids: Mutex::new(HashMap::new()),
                     backend: RwLock::new(Some(Arc::new(backend))),
                     terminal: Notify::new(),
                     config,
@@ -404,6 +408,11 @@ impl<B: Backend> Drop for RuntimeHandle<B> {
 /// Type-erased shared foreground admission guard kept alive by offloaded CPU work.
 pub(crate) type AdmissionToken = Arc<dyn std::any::Any + Send + Sync>;
 
+/// Object-safe lazy admission promoter borrowed by [`routing_graph::RoutingExecution`].
+pub(crate) trait LazyAdmission: Sync {
+    fn promote_admission(&self) -> Option<AdmissionToken>;
+}
+
 /// Typed shared foreground admission handle retained by background CPU tasks.
 pub(crate) struct CpuAdmission<B: Backend>(
     Option<AdmissionToken>,
@@ -414,6 +423,18 @@ impl<B: Backend> Clone for CpuAdmission<B> {
     fn clone(&self) -> Self {
         Self(self.0.clone(), std::marker::PhantomData)
     }
+}
+
+/// Foreground admission ownership carried inside [`OperationContext`].
+enum ContextAdmission {
+    /// Non-offloading operations (`Get`, `BatchGet`, `OpenIndex`, etc.).
+    None,
+    /// Inline read-only operation (`Search`, `Verify`) whose stack-resident
+    /// [`InlineAdmission`] promotes lazily to `Arc<OwnedAdmission<B>>` only
+    /// when blocking offload actually occurs.
+    LazyInline(u64),
+    /// Eagerly shared admission held by a spawned mutating operation.
+    Shared(AdmissionToken),
 }
 
 /// Commit-cancellation boundary attached to one [`OperationContext`].
@@ -430,16 +451,15 @@ enum CommitBoundary {
 }
 
 pub(crate) struct OperationContext<B: Backend> {
+    runtime: Arc<RuntimeInner<B>>,
     backend: Arc<B>,
     pub(crate) options: OperationOptions,
-    write_beam_size: u32,
-    routing_working_bytes: usize,
-    partition_cache: Arc<PartitionCache>,
     commit_boundary: CommitBoundary,
-    /// Shared admission handle for operations that may offload blocking CPU
-    /// work; `None` for non-blocking operations. The runner's own guard always
-    /// retains admission for the full future lifetime even if this context drops.
-    admission: Option<AdmissionToken>,
+    /// Admission handle for operations that may offload blocking CPU work.
+    /// Read-only operations keep `InlineAdmission` stack-resident and promote
+    /// lazily on first offload; the runner's own guard always retains admission
+    /// for the full future lifetime even if this context drops.
+    admission: ContextAdmission,
 }
 
 impl<B: Backend> OperationContext<B> {
@@ -454,26 +474,43 @@ impl<B: Backend> OperationContext<B> {
 
     /// Shares the bounded cache for committed internal routing bodies.
     pub(crate) fn partition_cache(&self) -> Arc<PartitionCache> {
-        Arc::clone(&self.partition_cache)
+        self.runtime.partition_cache()
     }
 
     /// Borrows the Runtime's Partition Cache without cloning its `Arc`.
     pub(crate) fn partition_cache_ref(&self) -> &PartitionCache {
-        self.partition_cache.as_ref()
+        self.runtime.partition_cache.as_ref()
     }
 
     /// Returns the configured per-level beam for foreground write routing.
-    pub(crate) const fn write_beam_size(&self) -> u32 {
-        self.write_beam_size
+    pub(crate) fn write_beam_size(&self) -> u32 {
+        self.runtime.config.write_beam_size()
+    }
+
+    /// Returns the configured working-memory ceiling for routing and graph work.
+    pub(crate) fn routing_working_bytes(&self) -> usize {
+        self.runtime.config.routing_working_bytes()
     }
 
     pub(crate) fn checkpoint(&self) -> Result<()> {
         check_control(&self.options)
     }
 
+    /// Returns a shared foreground admission token, lazily promoting a
+    /// stack-resident [`InlineAdmission`] on first blocking offload.
+    pub(crate) fn admission_token(&self) -> Option<AdmissionToken> {
+        match &self.admission {
+            ContextAdmission::None => None,
+            ContextAdmission::LazyInline(inline_id) => {
+                Some(self.runtime.promote_inline_admission(*inline_id))
+            }
+            ContextAdmission::Shared(token) => Some(Arc::clone(token)),
+        }
+    }
+
     /// Returns a typed shared-admission handle for parallel worker tasks that outlive an async poll.
     pub(crate) fn cpu_admission(&self) -> CpuAdmission<B> {
-        CpuAdmission(self.admission.clone(), std::marker::PhantomData)
+        CpuAdmission(self.admission_token(), std::marker::PhantomData)
     }
 
     /// Runs synchronous CPU or native file work off Tokio while retaining foreground admission
@@ -510,6 +547,12 @@ impl<B: Backend> OperationContext<B> {
             }
         };
         commit(start).await
+    }
+}
+
+impl<B: Backend> LazyAdmission for OperationContext<B> {
+    fn promote_admission(&self) -> Option<AdmissionToken> {
+        self.admission_token()
     }
 }
 
@@ -579,24 +622,18 @@ struct Admitted<B: Backend> {
     backend: Arc<B>,
 }
 
-/// Admission held by [`ReadOperationGuard`] for one inline read-only operation.
-enum ReadAdmission<'a, B: Backend> {
-    Inline { _guard: InlineAdmission<'a, B> },
-    Owned { _guard: AdmissionToken },
-}
-
 /// Observes one inline read-only operation on both normal completion and
-/// caller-initiated future drop, retaining foreground admission for the full
-/// operation future and releasing it before observing the outcome.
+/// caller-initiated future drop, retaining stack-resident foreground admission
+/// for the full operation future and releasing it before observing the outcome.
 struct ReadOperationGuard<'a, B: Backend> {
     operation: Operation,
     started: Instant,
-    admission: Option<ReadAdmission<'a, B>>,
+    admission: Option<InlineAdmission<'a, B>>,
     observed: bool,
 }
 
 impl<'a, B: Backend> ReadOperationGuard<'a, B> {
-    fn new(operation: Operation, started: Instant, admission: ReadAdmission<'a, B>) -> Self {
+    fn new(operation: Operation, started: Instant, admission: InlineAdmission<'a, B>) -> Self {
         Self {
             operation,
             started,
@@ -729,6 +766,16 @@ pub(crate) struct RuntimeInner<B: Backend> {
     /// Lock-free active operation/worker count packed with monotonic lifecycle
     /// phase bits (`PHASE_CLOSING`, `PHASE_RELEASING`, `PHASE_CLOSED`).
     activity: AtomicUsize,
+    /// Monotonic non-zero IDs for inline read-only operations that may lazily
+    /// promote admission on blocking offload.
+    next_inline_id: AtomicU64,
+    /// Count of currently promoted inline read-only operations (`0` on the
+    /// inline hot path so `InlineAdmission::drop` skips the mutex with one
+    /// `Acquire` load).
+    promoted_inline_count: AtomicUsize,
+    /// Runner-side `Arc<OwnedAdmission<B>>` handles for promoted inline reads,
+    /// retained until the corresponding [`InlineAdmission`] drops.
+    promoted_inline_ids: Mutex<HashMap<u64, AdmissionToken>>,
     /// Shared backend handle read concurrently by admitted operations and taken
     /// once after shutdown drains `activity` to zero.
     backend: RwLock<Option<Arc<B>>>,
@@ -787,19 +834,46 @@ impl<B: Backend> RuntimeInner<B> {
         }
     }
 
+    fn next_inline_admission_id(&self) -> u64 {
+        loop {
+            let id = self.next_inline_id.fetch_add(1, Ordering::Relaxed);
+            if id != 0 {
+                return id;
+            }
+        }
+    }
+
+    /// Lazily promotes an inline read-only operation's stack-resident
+    /// [`InlineAdmission`] into a shared `Arc<OwnedAdmission<B>>` on first
+    /// blocking offload, reusing the same token across multiple offloads within
+    /// one operation.
+    fn promote_inline_admission(self: &Arc<Self>, inline_id: u64) -> AdmissionToken {
+        let mut guard = self
+            .promoted_inline_ids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = guard.get(&inline_id) {
+            return Arc::clone(existing);
+        }
+        let token: AdmissionToken = Arc::new(OwnedAdmission {
+            inner: Arc::clone(self),
+        });
+        guard.insert(inline_id, Arc::clone(&token));
+        self.promoted_inline_count.fetch_add(1, Ordering::Release);
+        token
+    }
+
     fn build_context(
-        &self,
+        self: &Arc<Self>,
         backend: Arc<B>,
         options: OperationOptions,
         commit_boundary: CommitBoundary,
-        admission: Option<AdmissionToken>,
+        admission: ContextAdmission,
     ) -> OperationContext<B> {
         OperationContext {
+            runtime: Arc::clone(self),
             backend,
             options,
-            write_beam_size: self.config.write_beam_size(),
-            routing_working_bytes: self.config.routing_working_bytes(),
-            partition_cache: self.partition_cache(),
             commit_boundary,
             admission,
         }
@@ -810,7 +884,7 @@ impl<B: Backend> RuntimeInner<B> {
     async fn run_read_only<T, F, Fut>(
         self: &Arc<Self>,
         admitted: Admitted<B>,
-        admission: InlineAdmission<'_, B>,
+        mut admission: InlineAdmission<'_, B>,
         work: F,
     ) -> Result<T>
     where
@@ -824,23 +898,19 @@ impl<B: Backend> RuntimeInner<B> {
             started,
             backend,
         } = admitted;
-        let (guard_admission, context_admission) = if may_spawn_blocking(operation) {
-            let shared: AdmissionToken = Arc::new(admission.into_owned());
-            (
-                ReadAdmission::Owned {
-                    _guard: Arc::clone(&shared),
-                },
-                Some(shared),
-            )
+        let context_admission = if may_spawn_blocking(operation) {
+            let inline_id = self.next_inline_admission_id();
+            admission.inline_id = inline_id;
+            ContextAdmission::LazyInline(inline_id)
         } else {
-            (ReadAdmission::Inline { _guard: admission }, None)
+            ContextAdmission::None
         };
         let span = trace::operation_span(operation, index);
         async move {
             // Declare the observer guard before `context` and `work` so LIFO
             // drop order always drops the read future before releasing
             // foreground admission and observing the outcome.
-            let guard = ReadOperationGuard::new(operation, started, guard_admission);
+            let guard = ReadOperationGuard::new(operation, started, admission);
             let cancellation = options.cancellation().cloned();
             let deadline = options.deadline();
             let context = self.build_context(
@@ -899,7 +969,11 @@ impl<B: Backend> RuntimeInner<B> {
             backend,
         } = admitted;
         let shared: AdmissionToken = Arc::new(admission);
-        let context_admission = may_spawn_blocking(operation).then(|| Arc::clone(&shared));
+        let context_admission = if may_spawn_blocking(operation) {
+            ContextAdmission::Shared(Arc::clone(&shared))
+        } else {
+            ContextAdmission::None
+        };
         let cancellation = options.cancellation().cloned();
         let deadline = options.deadline();
         let (commit_cancellation, commit_start) = CommitCancellation::pair();
@@ -1054,6 +1128,7 @@ impl<B: Backend> RuntimeInner<B> {
         let admission = InlineAdmission {
             inner: self,
             permit: Some(permit),
+            inline_id: 0,
         };
         check_control(options)?;
         let backend = self
@@ -1166,15 +1241,18 @@ enum Phase {
 /// Zero-allocation foreground admission guard for inline read-only operations.
 ///
 /// Releases its borrowed semaphore permit before decrementing `activity`. Can
-/// transfer both permit and activity ownership to [`OwnedAdmission`] when an
-/// operation spawns tasks or may offload blocking CPU work.
+/// transfer both permit and activity ownership to [`OwnedAdmission`] eagerly
+/// for spawned mutating operations (`into_owned`) or lazily on first blocking
+/// offload via `inline_id` (`RuntimeInner::promote_inline_admission`).
 struct InlineAdmission<'a, B: Backend> {
     inner: &'a Arc<RuntimeInner<B>>,
     permit: Option<SemaphorePermit<'a>>,
+    inline_id: u64,
 }
 
 impl<B: Backend> InlineAdmission<'_, B> {
     fn into_owned(mut self) -> OwnedAdmission<B> {
+        debug_assert_eq!(self.inline_id, 0);
         if let Some(permit) = self.permit.take() {
             permit.forget();
         }
@@ -1186,10 +1264,34 @@ impl<B: Backend> InlineAdmission<'_, B> {
 
 impl<B: Backend> Drop for InlineAdmission<'_, B> {
     fn drop(&mut self) {
-        if let Some(permit) = self.permit.take() {
-            drop(permit);
-            self.inner.finish_activity();
+        let Some(permit) = self.permit.take() else {
+            return;
+        };
+        if self.inline_id != 0 && self.inner.promoted_inline_count.load(Ordering::Acquire) != 0 {
+            let promoted = {
+                let mut guard = self
+                    .inner
+                    .promoted_inline_ids
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let token = guard.remove(&self.inline_id);
+                if token.is_some() {
+                    self.inner
+                        .promoted_inline_count
+                        .fetch_sub(1, Ordering::Release);
+                }
+                token
+            };
+            if let Some(token) = promoted {
+                permit.forget();
+                // Drop outside the mutex so `OwnedAdmission::drop` never runs
+                // shutdown release while holding `promoted_inline_ids`.
+                drop(token);
+                return;
+            }
         }
+        drop(permit);
+        self.inner.finish_activity();
     }
 }
 
@@ -2483,5 +2585,87 @@ mod tests {
             .expect("shutdown task did not panic")
             .expect("shutdown succeeds");
         assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lazy_inline_search_admission_avoids_promotion_when_inline_and_isolates_concurrent_offload()
+     {
+        let (runtime, _drops) = test_runtime(2);
+        let inner = &runtime.handle.inner;
+
+        // 1. Pure inline Search never promotes InlineAdmission.
+        runtime
+            .run_foreground(
+                Operation::Search,
+                None,
+                OperationOptions::default(),
+                |context| async move {
+                    let _exec = context.search_execution();
+                    Ok(())
+                },
+            )
+            .await
+            .expect("inline search succeeds");
+        assert_eq!(inner.promoted_inline_count.load(Ordering::Acquire), 0);
+        assert!(inner.promoted_inline_ids.lock().unwrap().is_empty());
+        assert_eq!(inner.foreground.available_permits(), 2);
+
+        // 2. Concurrent offloaded Search #1 + inline Search #2 under limit=2:
+        //    finishing Search #2 releases its own permit immediately without
+        //    disturbing Search #1's promoted permit, and a second offload in
+        //    Search #1 reuses the same promoted entry.
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let search1 = tokio::spawn({
+            let runtime = runtime.clone();
+            async move {
+                runtime
+                    .run_foreground(
+                        Operation::Search,
+                        None,
+                        OperationOptions::default(),
+                        move |context| async move {
+                            context
+                                .compute(move |_options| {
+                                    entered_tx.send(()).expect("entered");
+                                    release_rx
+                                        .recv_timeout(Duration::from_secs(10))
+                                        .expect("release");
+                                    Ok(())
+                                })
+                                .await?;
+                            context.compute(|_options| Ok(42_usize)).await
+                        },
+                    )
+                    .await
+            }
+        });
+        entered_rx.await.expect("search1 entered compute");
+        assert_eq!(inner.promoted_inline_count.load(Ordering::Acquire), 1);
+        assert_eq!(inner.foreground.available_permits(), 1);
+
+        runtime
+            .run_foreground(
+                Operation::Search,
+                None,
+                OperationOptions::default(),
+                |_context| async move { Ok(()) },
+            )
+            .await
+            .expect("inline search2 succeeds");
+        assert_eq!(
+            inner.foreground.available_permits(),
+            1,
+            "inline search2 must return its own permit while search1 stays offloaded"
+        );
+        assert_eq!(inner.promoted_inline_count.load(Ordering::Acquire), 1);
+
+        release_tx.send(()).expect("release search1");
+        assert_eq!(search1.await.expect("join").expect("search1"), 42);
+        assert_eq!(inner.promoted_inline_count.load(Ordering::Acquire), 0);
+        assert!(inner.promoted_inline_ids.lock().unwrap().is_empty());
+        assert_eq!(inner.foreground.available_permits(), 2);
+
+        runtime.shutdown().await.expect("shutdown succeeds");
     }
 }

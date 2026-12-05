@@ -465,7 +465,7 @@ impl CompiledFilter {
 
     /// Returns whether any referenced leaf field has a synopsis enabled
     /// (`MinMax` or `MinMaxBloom`, i.e., not `SynopsisConfig::None`).
-    #[allow(dead_code)] // Wired into traversal in Wave 3B.
+    #[cfg(test)]
     #[must_use]
     pub(crate) const fn uses_synopsis(&self) -> bool {
         match self {
@@ -730,6 +730,7 @@ impl CompiledPredicate {
     /// SQL `FALSE` and `UNKNOWN` both reject a record. A column count mismatch,
     /// column type mismatch, or unspecialized Tree Key reference fails closed
     /// as `Corruption`.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn matches_leaf_row(&self, columns: &LeafColumns, row: usize) -> Result<bool> {
         self.validate_leaf_columns(columns)?;
@@ -1253,11 +1254,12 @@ fn leaf_column_validated(columns: &LeafColumns, leaf_col: Option<NonZeroU8>) -> 
 
 #[inline]
 fn column_null_mask(column: &LeafColumn, start: usize, len: usize) -> u64 {
-    let mut mask = 0_u64;
-    for i in 0..len {
-        mask |= u64::from(column.is_null(start + i)) << i;
+    match column {
+        LeafColumn::Bool { nulls, .. }
+        | LeafColumn::I64 { nulls, .. }
+        | LeafColumn::F64 { nulls, .. }
+        | LeafColumn::String { nulls, .. } => nulls.word_mask(start, len),
     }
-    mask
 }
 
 #[inline]

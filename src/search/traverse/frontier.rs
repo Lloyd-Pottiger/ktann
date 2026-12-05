@@ -8,12 +8,13 @@
 //! children) without scanning thousands of unvisited siblings.
 
 use std::cmp::{Ordering, Reverse};
+use std::collections::btree_map::Entry as BTreeEntry;
 use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::num::NonZeroU32;
-use std::sync::Arc;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
-use crate::search::cache::graph::{GraphRoutingRequest, QueryWorkspace};
+use crate::runtime::routing_graph::SearchGraphRequest;
+use crate::search::cache::graph::QueryWorkspace;
 use crate::search::cache::{BodyEntries, BodyRequest, CachedBody};
 use crate::search::numeric::compare_finite;
 use crate::search::{CoopBudget, beam_width};
@@ -431,18 +432,18 @@ impl Frontier {
             .ok_or_else(limit)?;
         let output = context
             .execution
-            .route_graph(
+            .route_search_graph(
                 txn,
                 context.cache,
                 context.manifest,
-                GraphRoutingRequest {
+                SearchGraphRequest {
                     body: BodyRequest {
                         tree_key: &context.request.trees[entry.tree as usize],
                         partition: entry.partition,
                         header,
                     },
                     retained_bytes: retained,
-                    query: Arc::clone(&context.request.routing),
+                    query: context.request.routing,
                     beam,
                     ef_search,
                 },
@@ -459,6 +460,7 @@ impl Frontier {
             None
         };
         if emitted_count > 0 {
+            let mut bucket = self.pending.open_bucket(child_level.get(), entry.tree);
             let mut uncharged = 0_usize;
             for (child, distance) in output.candidates {
                 if uncharged >= 64 {
@@ -469,19 +471,20 @@ impl Frontier {
                 if let Some(ids) = &mut hnsw_emitted {
                     ids.push(child);
                 }
-                self.pending.push_bounded(
-                    child_level.get(),
-                    entry.tree,
-                    FrontierEntry {
-                        distance,
-                        partition: child,
-                        tree: entry.tree,
-                        expected_level: Some(child_level),
-                    },
-                    cap,
-                )?;
+                if let Some(bucket) = &mut bucket {
+                    bucket.push_bounded(
+                        FrontierEntry {
+                            distance,
+                            partition: child,
+                            tree: entry.tree,
+                            expected_level: Some(child_level),
+                        },
+                        cap,
+                    )?;
+                }
                 uncharged += 1;
             }
+            drop(bucket);
             if uncharged > 0 {
                 coop.consume(uncharged * 64, &|| context.execution.checkpoint())
                     .await?;
@@ -556,9 +559,11 @@ impl Frontier {
         let keys = entries.keys();
         debug_assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
         debug_assert!(skip_sorted.windows(2).all(|pair| pair[0] <= pair[1]));
-        let query = &context.request.routing;
+        let query = context.request.routing;
         let kernel = context.kernel;
         let child_work = 64 + kernel.dimension().saturating_mul(2);
+        let mut bucket = self.pending.open_bucket(child_level.get(), tree);
+        let mut pushed_any = false;
         let mut uncharged = 0_usize;
         let mut skip_idx = 0_usize;
         for (idx, &partition) in keys.iter().enumerate() {
@@ -576,18 +581,23 @@ impl Frontier {
                 continue;
             }
             let distance = kernel.routing_distance_validated(entries.centroid(idx), query);
-            self.pending.push_bounded(
-                child_level.get(),
-                tree,
-                FrontierEntry {
-                    distance: kernel.leaf_routing_score(distance, entries.dispersion(idx)),
-                    partition,
-                    tree,
-                    expected_level: Some(child_level),
-                },
-                cap,
-            )?;
+            if let Some(bucket) = &mut bucket {
+                bucket.push_bounded(
+                    FrontierEntry {
+                        distance: kernel.leaf_routing_score(distance, entries.dispersion(idx)),
+                        partition,
+                        tree,
+                        expected_level: Some(child_level),
+                    },
+                    cap,
+                )?;
+                pushed_any = true;
+            }
             uncharged += 1;
+        }
+        drop(bucket);
+        if !pushed_any {
+            self.pending.remove_if_empty(&(child_level.get(), tree));
         }
         if uncharged > 0 {
             coop.consume(uncharged * child_work, &|| context.execution.checkpoint())
@@ -685,7 +695,10 @@ impl EffectiveLeavesState {
     }
 
     fn pop_nearest_fallback_parent(&mut self, key: &(u32, u32)) -> Option<HnswFallbackParent> {
-        let parents = self.fallback_parents.get_mut(key)?;
+        let BTreeEntry::Occupied(mut entry) = self.fallback_parents.entry(*key) else {
+            return None;
+        };
+        let parents = entry.get_mut();
         let (min_idx, _) = parents
             .iter()
             .enumerate()
@@ -693,7 +706,7 @@ impl EffectiveLeavesState {
         let parent = parents.swap_remove(min_idx);
         self.fallback_bytes = self.fallback_bytes.saturating_sub(parent.heap_bytes());
         if parents.is_empty() {
-            self.fallback_parents.remove(key);
+            entry.remove();
         }
         Some(parent)
     }
@@ -776,6 +789,7 @@ impl PendingLevels {
         }
     }
 
+    #[cfg(test)]
     fn remove_bucket(&mut self, key: &(u32, u32)) {
         if let Some(bucket) = self.buckets.remove(key) {
             self.pending_capacity = self.pending_capacity.saturating_sub(bucket.capacity());
@@ -783,11 +797,30 @@ impl PendingLevels {
     }
 
     fn remove_if_empty(&mut self, key: &(u32, u32)) {
-        if self.buckets.get(key).is_some_and(PendingBucket::is_empty) {
-            self.remove_bucket(key);
+        if let BTreeEntry::Occupied(entry) = self.buckets.entry(*key)
+            && entry.get().is_empty()
+        {
+            let bucket = entry.remove();
+            self.pending_capacity = self.pending_capacity.saturating_sub(bucket.capacity());
         }
     }
 
+    /// Opens one `(level, tree)` bucket once via `BTreeMap::entry` for a batch
+    /// of child pushes, synchronizing `pending_capacity` when the guard drops.
+    fn open_bucket(&mut self, level: u32, tree: u32) -> Option<BucketGuard<'_>> {
+        if self.is_tree_satisfied(tree) {
+            return None;
+        }
+        let bucket = self.buckets.entry((level, tree)).or_default();
+        let before_capacity = bucket.capacity();
+        Some(BucketGuard {
+            bucket,
+            pending_capacity: &mut self.pending_capacity,
+            before_capacity,
+        })
+    }
+
+    #[cfg(test)]
     fn push_bounded(
         &mut self,
         level: u32,
@@ -795,18 +828,10 @@ impl PendingLevels {
         entry: FrontierEntry,
         cap: usize,
     ) -> Result<()> {
-        if self.is_tree_satisfied(tree) {
+        let Some(mut bucket) = self.open_bucket(level, tree) else {
             return Ok(());
-        }
-        let bucket = self.buckets.entry((level, tree)).or_default();
-        let before = bucket.capacity();
-        let res = bucket.push_bounded(entry, cap);
-        let after = bucket.capacity();
-        self.pending_capacity = self
-            .pending_capacity
-            .saturating_sub(before)
-            .saturating_add(after);
-        res
+        };
+        bucket.push_bounded(entry, cap)
     }
 
     fn push_fallback_parent(
@@ -1131,21 +1156,26 @@ impl PendingLevels {
 
         if targets.len() == 1 {
             let (level, tree, width) = targets[0];
-            if let Some(bucket) = self.buckets.get_mut(&(level, tree)) {
+            if let BTreeEntry::Occupied(mut entry) = self.buckets.entry((level, tree)) {
+                let bucket = entry.get_mut();
                 let take = width.min(bucket.len());
                 frontier.try_reserve(take).map_err(|_| limit())?;
                 referenced.try_reserve(take).map_err(|_| limit())?;
                 for _ in 0..take {
-                    let Some(entry) = bucket.pop_min() else {
+                    let Some(item) = bucket.pop_min() else {
                         break;
                     };
-                    if !referenced.insert((entry.tree, entry.partition)) {
+                    if !referenced.insert((item.tree, item.partition)) {
                         return Err(Error::new(ErrorKind::Corruption));
                     }
-                    frontier.push(entry);
+                    frontier.push(item);
                 }
                 frontier.reverse();
-                self.remove_if_empty(&(level, tree));
+                if bucket.is_empty() {
+                    let removed = entry.remove();
+                    self.pending_capacity =
+                        self.pending_capacity.saturating_sub(removed.capacity());
+                }
             }
         } else {
             // K-way merge across unfinished trees bounded globally by
@@ -1199,6 +1229,31 @@ impl PendingLevels {
             }
         }
         Ok(())
+    }
+}
+
+/// Scoped handle to one [`PendingBucket`] opened via `BTreeMap::entry`,
+/// syncing [`PendingLevels::pending_capacity`] once on drop.
+struct BucketGuard<'a> {
+    bucket: &'a mut PendingBucket,
+    pending_capacity: &'a mut usize,
+    before_capacity: usize,
+}
+
+impl BucketGuard<'_> {
+    #[inline]
+    fn push_bounded(&mut self, entry: FrontierEntry, cap: usize) -> Result<()> {
+        self.bucket.push_bounded(entry, cap)
+    }
+}
+
+impl Drop for BucketGuard<'_> {
+    fn drop(&mut self) {
+        let after = self.bucket.capacity();
+        *self.pending_capacity = self
+            .pending_capacity
+            .saturating_sub(self.before_capacity)
+            .saturating_add(after);
     }
 }
 

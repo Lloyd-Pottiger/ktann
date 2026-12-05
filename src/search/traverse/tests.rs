@@ -86,17 +86,11 @@ impl MixedDepthGraph {
             &mut txn,
             &execution.cache,
             &self.kernel,
-            TraversalRequest::new(
-                std::sync::Arc::from(QUERY),
-                trees,
-                None,
-                budgets(partition_budget, 10),
-                1,
-            )
-            .unwrap()
-            .with_routing_mode(mode)
-            .with_ef_search(32)
-            .unwrap(),
+            TraversalRequest::new(&QUERY, trees, None, budgets(partition_budget, 10), 1)
+                .unwrap()
+                .with_routing_mode(mode)
+                .with_ef_search(32)
+                .unwrap(),
             &execution.execution,
             &mut coop,
         )
@@ -144,15 +138,9 @@ async fn mixed_depth_graph_prefetch_preserves_routing_and_budgets() {
         &mut txn,
         &warmed.cache,
         &fixture.kernel,
-        TraversalRequest::new(
-            std::sync::Arc::from(QUERY),
-            &fixture.trees[1..],
-            None,
-            budgets(10, 10),
-            1,
-        )
-        .unwrap()
-        .with_routing_mode(RoutingMode::Exact),
+        TraversalRequest::new(&QUERY, &fixture.trees[1..], None, budgets(10, 10), 1)
+            .unwrap()
+            .with_routing_mode(RoutingMode::Exact),
         &warmed.execution,
         &mut coop,
     )
@@ -246,15 +234,9 @@ async fn mixed_depth_graph_prefetch_enforces_working_resource_admission() {
             for (tree, level) in [(0, 1), (1, 2)] {
                 state.frontier.inject(tree, pk(2), level).unwrap();
             }
-            let request = TraversalRequest::new(
-                std::sync::Arc::from(QUERY),
-                &fixture.trees,
-                None,
-                budgets(10, 10),
-                128,
-            )
-            .unwrap()
-            .with_routing_mode(mode);
+            let request = TraversalRequest::new(&QUERY, &fixture.trees, None, budgets(10, 10), 128)
+                .unwrap()
+                .with_routing_mode(mode);
             let query = super::RaBitQQuery::new(&QUERY, Metric::L2).unwrap();
             let context = super::VisitContext {
                 input_bytes: 0,
@@ -596,14 +578,8 @@ async fn run(
         &mut txn,
         &cache,
         &kernel,
-        TraversalRequest::new(
-            std::sync::Arc::from(QUERY),
-            trees,
-            compiled.as_ref(),
-            budgets,
-            beam,
-        )
-        .expect("valid request"),
+        TraversalRequest::new(&QUERY, trees, compiled.as_ref(), budgets, beam)
+            .expect("valid request"),
     )
     .await
 }
@@ -667,14 +643,8 @@ async fn traversal_reads_each_header_once_across_cache_modes() {
                 &mut txn,
                 &cache,
                 &kernel,
-                TraversalRequest::new(
-                    std::sync::Arc::from(QUERY),
-                    &trees,
-                    None,
-                    budgets(8, 8),
-                    DEFAULT_LEAF_BEAM,
-                )
-                .expect("valid request"),
+                TraversalRequest::new(&QUERY, &trees, None, budgets(8, 8), DEFAULT_LEAF_BEAM)
+                    .expect("valid request"),
             )
             .await
             .expect("traverse");
@@ -735,7 +705,7 @@ async fn metadata_batches_are_bounded_and_read_each_key_once() {
                     &cache,
                     &kernel,
                     TraversalRequest::new(
-                        std::sync::Arc::from(QUERY),
+                        &QUERY,
                         &trees,
                         predicate,
                         budgets(children + 2, 8),
@@ -1240,16 +1210,10 @@ async fn candidate_cap_preserves_record_id_ties_and_reports_truncation() {
         &mut txn,
         &cache,
         &kernel,
-        TraversalRequest::new(
-            std::sync::Arc::from(QUERY),
-            &trees,
-            None,
-            budgets(16, 1),
-            DEFAULT_LEAF_BEAM,
-        )
-        .expect("valid request")
-        .with_rerank_capacity(1)
-        .expect("positive capacity"),
+        TraversalRequest::new(&QUERY, &trees, None, budgets(16, 1), DEFAULT_LEAF_BEAM)
+            .expect("valid request")
+            .with_rerank_capacity(1)
+            .expect("positive capacity"),
     )
     .await
     .expect("traverse");
@@ -1675,15 +1639,9 @@ async fn filtered_search(
         &mut txn,
         &cache,
         &kernel,
-        TraversalRequest::new(
-            std::sync::Arc::from(QUERY),
-            trees,
-            Some(&predicate),
-            budgets(visits, 64),
-            beam,
-        )
-        .unwrap()
-        .with_routing_mode(mode),
+        TraversalRequest::new(&QUERY, trees, Some(&predicate), budgets(visits, 64), beam)
+            .unwrap()
+            .with_routing_mode(mode),
         &execution,
         &mut coop,
     )
@@ -1855,17 +1813,11 @@ async fn below_graph_min_nodes_routes_via_exact_scan_without_graph_descriptor() 
         &mut txn,
         &execution.cache,
         &kernel,
-        TraversalRequest::new(
-            std::sync::Arc::from(QUERY),
-            &[tree_ref(&tree)],
-            None,
-            budgets(10, 10),
-            2,
-        )
-        .unwrap()
-        .with_routing_mode(RoutingMode::PartitionLocalHnsw)
-        .with_ef_search(32)
-        .unwrap(),
+        TraversalRequest::new(&QUERY, &[tree_ref(&tree)], None, budgets(10, 10), 2)
+            .unwrap()
+            .with_routing_mode(RoutingMode::PartitionLocalHnsw)
+            .with_ef_search(32)
+            .unwrap(),
         &execution.execution,
         &mut coop,
     )
@@ -2078,7 +2030,7 @@ mod filtered_tests {
             &cache,
             &kernel,
             TraversalRequest::new(
-                std::sync::Arc::from(QUERY),
+                &QUERY,
                 &trees,
                 super::super::TraversalPredicates::PerTree(&per_tree),
                 budgets(16, 16),
@@ -2183,7 +2135,7 @@ mod filtered_tests {
             &cache,
             &kernel,
             TraversalRequest::new(
-                std::sync::Arc::from(QUERY),
+                &QUERY,
                 &trees,
                 Some(&predicate),
                 budgets(6, 16),
@@ -2254,14 +2206,8 @@ mod filtered_tests {
             &mut txn,
             &cache,
             &kernel,
-            TraversalRequest::new(
-                std::sync::Arc::from(QUERY),
-                &trees,
-                None,
-                budgets(16, 16),
-                DEFAULT_LEAF_BEAM,
-            )
-            .expect("valid request"),
+            TraversalRequest::new(&QUERY, &trees, None, budgets(16, 16), DEFAULT_LEAF_BEAM)
+                .expect("valid request"),
         )
         .await
         .expect("unfiltered receiving-split beam");
@@ -2282,7 +2228,7 @@ mod filtered_tests {
             &cache,
             &kernel,
             TraversalRequest::new(
-                std::sync::Arc::from(QUERY),
+                &QUERY,
                 &trees,
                 Some(&predicate),
                 budgets(16, 16),
@@ -2368,7 +2314,7 @@ mod filtered_tests {
             &cache,
             &kernel,
             TraversalRequest::new(
-                std::sync::Arc::from(QUERY),
+                &QUERY,
                 &[tree_ref(&tree)],
                 None,
                 budgets(8, 8),
@@ -2405,15 +2351,9 @@ mod filtered_tests {
             &mut txn,
             &cache,
             &kernel,
-            TraversalRequest::new(
-                std::sync::Arc::from(QUERY),
-                &trees,
-                None,
-                budgets(8, 8),
-                DEFAULT_LEAF_BEAM,
-            )
-            .expect("valid request")
-            .with_prefetched_root_header(Some(root_header)),
+            TraversalRequest::new(&QUERY, &trees, None, budgets(8, 8), DEFAULT_LEAF_BEAM)
+                .expect("valid request")
+                .with_prefetched_root_header(Some(root_header)),
         )
         .await
         .expect("traversal uses prefetched root header");
@@ -2526,14 +2466,7 @@ mod filtered_tests {
             &mut uncached_txn,
             &uncached_cache,
             &kernel,
-            TraversalRequest::new(
-                std::sync::Arc::from(QUERY),
-                &trees,
-                Some(&predicate),
-                budgets(16, 16),
-                4,
-            )
-            .unwrap(),
+            TraversalRequest::new(&QUERY, &trees, Some(&predicate), budgets(16, 16), 4).unwrap(),
         )
         .await
         .unwrap();
@@ -2564,14 +2497,7 @@ mod filtered_tests {
             &mut cold_txn,
             &cache,
             &kernel,
-            TraversalRequest::new(
-                std::sync::Arc::from(QUERY),
-                &trees,
-                Some(&predicate),
-                budgets(16, 16),
-                4,
-            )
-            .unwrap(),
+            TraversalRequest::new(&QUERY, &trees, Some(&predicate), budgets(16, 16), 4).unwrap(),
         )
         .await
         .unwrap();
@@ -2587,14 +2513,7 @@ mod filtered_tests {
             &mut warm_txn,
             &cache,
             &kernel,
-            TraversalRequest::new(
-                std::sync::Arc::from(QUERY),
-                &trees,
-                Some(&predicate),
-                budgets(16, 16),
-                4,
-            )
-            .unwrap(),
+            TraversalRequest::new(&QUERY, &trees, Some(&predicate), budgets(16, 16), 4).unwrap(),
         )
         .await
         .unwrap();
@@ -2651,14 +2570,7 @@ mod filtered_tests {
             &mut stale_txn,
             &cache,
             &kernel,
-            TraversalRequest::new(
-                std::sync::Arc::from(QUERY),
-                &trees,
-                Some(&predicate),
-                budgets(16, 16),
-                4,
-            )
-            .unwrap(),
+            TraversalRequest::new(&QUERY, &trees, Some(&predicate), budgets(16, 16), 4).unwrap(),
         )
         .await
         .unwrap();
@@ -2680,14 +2592,7 @@ mod filtered_tests {
             &mut refreshed_txn,
             &cache,
             &kernel,
-            TraversalRequest::new(
-                std::sync::Arc::from(QUERY),
-                &trees,
-                Some(&predicate),
-                budgets(16, 16),
-                4,
-            )
-            .unwrap(),
+            TraversalRequest::new(&QUERY, &trees, Some(&predicate), budgets(16, 16), 4).unwrap(),
         )
         .await
         .unwrap();
@@ -2745,17 +2650,11 @@ mod filtered_tests {
             &mut cold_txn,
             &cache,
             &kernel,
-            TraversalRequest::new(
-                std::sync::Arc::from(QUERY),
-                &trees,
-                None,
-                budgets(64, 64),
-                8,
-            )
-            .unwrap()
-            .with_routing_mode(RoutingMode::PartitionLocalHnsw)
-            .with_ef_search(32)
-            .unwrap(),
+            TraversalRequest::new(&QUERY, &trees, None, budgets(64, 64), 8)
+                .unwrap()
+                .with_routing_mode(RoutingMode::PartitionLocalHnsw)
+                .with_ef_search(32)
+                .unwrap(),
             &execution,
             &mut coop,
         )
@@ -2776,17 +2675,11 @@ mod filtered_tests {
             &mut warm_txn,
             &cache,
             &kernel,
-            TraversalRequest::new(
-                std::sync::Arc::from(QUERY),
-                &trees,
-                None,
-                budgets(64, 64),
-                8,
-            )
-            .unwrap()
-            .with_routing_mode(RoutingMode::PartitionLocalHnsw)
-            .with_ef_search(32)
-            .unwrap(),
+            TraversalRequest::new(&QUERY, &trees, None, budgets(64, 64), 8)
+                .unwrap()
+                .with_routing_mode(RoutingMode::PartitionLocalHnsw)
+                .with_ef_search(32)
+                .unwrap(),
             &execution,
             &mut coop,
         )
@@ -2812,17 +2705,11 @@ mod filtered_tests {
             &mut wide_txn,
             &cache,
             &kernel,
-            TraversalRequest::new(
-                std::sync::Arc::from(QUERY),
-                &trees,
-                None,
-                budgets(512, 64),
-                128,
-            )
-            .unwrap()
-            .with_routing_mode(RoutingMode::PartitionLocalHnsw)
-            .with_ef_search(32)
-            .unwrap(),
+            TraversalRequest::new(&QUERY, &trees, None, budgets(512, 64), 128)
+                .unwrap()
+                .with_routing_mode(RoutingMode::PartitionLocalHnsw)
+                .with_ef_search(32)
+                .unwrap(),
             &execution,
             &mut coop,
         )
@@ -2850,17 +2737,11 @@ mod filtered_tests {
             &mut tight_txn,
             &cache,
             &kernel,
-            TraversalRequest::new(
-                std::sync::Arc::from(QUERY),
-                &trees,
-                None,
-                budgets(512, 64),
-                128,
-            )
-            .unwrap()
-            .with_routing_mode(RoutingMode::PartitionLocalHnsw)
-            .with_ef_search(32)
-            .unwrap(),
+            TraversalRequest::new(&QUERY, &trees, None, budgets(512, 64), 128)
+                .unwrap()
+                .with_routing_mode(RoutingMode::PartitionLocalHnsw)
+                .with_ef_search(32)
+                .unwrap(),
             &tight_execution,
             &mut coop,
         )
@@ -2887,14 +2768,8 @@ mod filtered_tests {
             &mut txn,
             &cache,
             &kernel,
-            TraversalRequest::new(
-                std::sync::Arc::from(QUERY),
-                &trees,
-                None,
-                budgets(64, 64),
-                DEFAULT_LEAF_BEAM,
-            )
-            .unwrap(),
+            TraversalRequest::new(&QUERY, &trees, None, budgets(64, 64), DEFAULT_LEAF_BEAM)
+                .unwrap(),
         )
         .await
         .unwrap();
@@ -2961,17 +2836,11 @@ mod filtered_tests {
             &mut txn,
             &cache,
             &kernel,
-            TraversalRequest::new(
-                std::sync::Arc::from(QUERY),
-                &trees,
-                Some(&high_sel),
-                budgets(10, 16),
-                1,
-            )
-            .unwrap()
-            .with_routing_mode(RoutingMode::PartitionLocalHnsw)
-            .with_ef_search(8)
-            .unwrap(),
+            TraversalRequest::new(&QUERY, &trees, Some(&high_sel), budgets(10, 16), 1)
+                .unwrap()
+                .with_routing_mode(RoutingMode::PartitionLocalHnsw)
+                .with_ef_search(8)
+                .unwrap(),
             &execution,
             &mut coop,
         )
@@ -3000,17 +2869,11 @@ mod filtered_tests {
             &mut txn,
             &cache,
             &kernel,
-            TraversalRequest::new(
-                std::sync::Arc::from(QUERY),
-                &trees,
-                Some(&low_sel),
-                budgets(10, 16),
-                1,
-            )
-            .unwrap()
-            .with_routing_mode(RoutingMode::PartitionLocalHnsw)
-            .with_ef_search(8)
-            .unwrap(),
+            TraversalRequest::new(&QUERY, &trees, Some(&low_sel), budgets(10, 16), 1)
+                .unwrap()
+                .with_routing_mode(RoutingMode::PartitionLocalHnsw)
+                .with_ef_search(8)
+                .unwrap(),
             &execution,
             &mut coop,
         )
@@ -3071,7 +2934,7 @@ mod filtered_tests {
             &cache,
             &kernel,
             TraversalRequest::new(
-                std::sync::Arc::from(QUERY),
+                &QUERY,
                 &[tree_ref(&tree)],
                 Some(&predicate),
                 budgets(200, 64),
@@ -3125,7 +2988,7 @@ mod filtered_tests {
             &cache,
             &kernel,
             TraversalRequest::new(
-                std::sync::Arc::from(QUERY),
+                &QUERY,
                 &[tree_ref(&tree)],
                 Some(&predicate),
                 budgets(10, 16),
@@ -3159,7 +3022,7 @@ mod filtered_tests {
             &cache,
             &kernel,
             TraversalRequest::new(
-                std::sync::Arc::from(QUERY),
+                &QUERY,
                 &[tree_ref(&tree)],
                 None,
                 budgets(16, 16),
@@ -3277,7 +3140,7 @@ mod filtered_tests {
             &cache,
             &kernel,
             TraversalRequest::new(
-                std::sync::Arc::from(QUERY),
+                &QUERY,
                 &[tree_ref(&tree)],
                 Some(&predicate),
                 budgets(25, 16),
@@ -3374,17 +3237,11 @@ mod filtered_tests {
                     &mut txn,
                     &cache,
                     &kernel,
-                    TraversalRequest::new(
-                        std::sync::Arc::from(QUERY),
-                        &[tree_ref(&tree)],
-                        None,
-                        budgets(64, 16),
-                        4,
-                    )
-                    .unwrap()
-                    .with_routing_mode(RoutingMode::PartitionLocalHnsw)
-                    .with_ef_search(8)
-                    .unwrap(),
+                    TraversalRequest::new(&QUERY, &[tree_ref(&tree)], None, budgets(64, 16), 4)
+                        .unwrap()
+                        .with_routing_mode(RoutingMode::PartitionLocalHnsw)
+                        .with_ef_search(8)
+                        .unwrap(),
                     &execution,
                     &mut coop,
                 )
@@ -3409,17 +3266,11 @@ mod filtered_tests {
                     &mut txn,
                     &cache,
                     &kernel,
-                    TraversalRequest::new(
-                        std::sync::Arc::from(QUERY),
-                        &[tree_ref(&tree)],
-                        None,
-                        budgets(64, 16),
-                        4,
-                    )
-                    .unwrap()
-                    .with_routing_mode(RoutingMode::PartitionLocalHnsw)
-                    .with_ef_search(8)
-                    .unwrap(),
+                    TraversalRequest::new(&QUERY, &[tree_ref(&tree)], None, budgets(64, 16), 4)
+                        .unwrap()
+                        .with_routing_mode(RoutingMode::PartitionLocalHnsw)
+                        .with_ef_search(8)
+                        .unwrap(),
                     &execution,
                     &mut coop,
                 )
@@ -3444,17 +3295,11 @@ mod filtered_tests {
                     &mut txn,
                     &cache,
                     &kernel,
-                    TraversalRequest::new(
-                        std::sync::Arc::from(QUERY),
-                        &[tree_ref(&tree)],
-                        None,
-                        budgets(256, 16),
-                        128,
-                    )
-                    .unwrap()
-                    .with_routing_mode(RoutingMode::PartitionLocalHnsw)
-                    .with_ef_search(8)
-                    .unwrap(),
+                    TraversalRequest::new(&QUERY, &[tree_ref(&tree)], None, budgets(256, 16), 128)
+                        .unwrap()
+                        .with_routing_mode(RoutingMode::PartitionLocalHnsw)
+                        .with_ef_search(8)
+                        .unwrap(),
                     &execution,
                     &mut coop,
                 )
@@ -3481,17 +3326,11 @@ mod filtered_tests {
                     &mut txn,
                     &cold_cache,
                     &kernel,
-                    TraversalRequest::new(
-                        std::sync::Arc::from(QUERY),
-                        &[tree_ref(&tree)],
-                        None,
-                        budgets(256, 16),
-                        128,
-                    )
-                    .unwrap()
-                    .with_routing_mode(RoutingMode::PartitionLocalHnsw)
-                    .with_ef_search(8)
-                    .unwrap(),
+                    TraversalRequest::new(&QUERY, &[tree_ref(&tree)], None, budgets(256, 16), 128)
+                        .unwrap()
+                        .with_routing_mode(RoutingMode::PartitionLocalHnsw)
+                        .with_ef_search(8)
+                        .unwrap(),
                     &execution,
                     &mut coop,
                 )
@@ -3572,7 +3411,7 @@ mod filtered_tests {
             &cache,
             &kernel,
             TraversalRequest::new(
-                std::sync::Arc::from(QUERY),
+                &QUERY,
                 &[tree_ref(&tree)],
                 Some(&predicate),
                 budgets(64, 16),
@@ -3681,7 +3520,7 @@ mod filtered_tests {
             &cache,
             &kernel,
             TraversalRequest::new(
-                std::sync::Arc::from(QUERY),
+                &QUERY,
                 &[tree_ref(&tree)],
                 Some(&predicate),
                 budgets(128, 16),
@@ -3725,7 +3564,7 @@ mod filtered_tests {
             &cache,
             &kernel,
             TraversalRequest::new(
-                std::sync::Arc::from(QUERY),
+                &QUERY,
                 &[tree_ref(&tree)],
                 Some(&predicate),
                 budgets(256, 16),
@@ -3815,7 +3654,7 @@ mod filtered_tests {
             &cache,
             &kernel,
             TraversalRequest::new(
-                std::sync::Arc::from(QUERY),
+                &QUERY,
                 &[tree_ref(&tree)],
                 Some(&predicate),
                 budgets(16, 16),
@@ -3896,7 +3735,7 @@ mod filtered_tests {
             &cache,
             &kernel,
             TraversalRequest::new(
-                std::sync::Arc::from(QUERY),
+                &QUERY,
                 &[tree_ref(&tree)],
                 Some(&predicate),
                 budgets(16, 16),
@@ -3959,7 +3798,7 @@ mod filtered_tests {
             &warm_cache,
             &kernel,
             TraversalRequest::new(
-                std::sync::Arc::from(QUERY),
+                &QUERY,
                 &[tree_ref(&single_tree)],
                 Some(&predicate),
                 budgets(16, 16),
@@ -4081,7 +3920,7 @@ mod filtered_tests {
                     &cache,
                     &kernel,
                     TraversalRequest::new(
-                        std::sync::Arc::from(QUERY),
+                        &QUERY,
                         &trees,
                         Some(&predicate),
                         budgets(32, 32),
@@ -4170,5 +4009,217 @@ mod filtered_tests {
             (1, 2, 0),
             "expected exactly 1 hit and 2 stale_misses with zero double-miss"
         );
+    }
+
+    #[test]
+    fn synopsis_none_only_predicate_skips_synopsis_reads_and_scans_64_row_chunks() {
+        use crate::api::SynopsisConfig;
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+        // Mixed-synopsis schema: FieldId(0) Tree Key, FieldId(1) MinMax, FieldId(2) None.
+        let fields = vec![
+            FieldSchema::new("k", DataType::I64).expect("tree key"),
+            FieldSchema::new("indexed", DataType::I64).expect("indexed"),
+            FieldSchema::new("unindexed", DataType::I64)
+                .expect("unindexed")
+                .nullable()
+                .with_synopsis(SynopsisConfig::None)
+                .expect("none synopsis"),
+        ];
+        let config = IndexConfig::new(DIMENSION, Metric::L2)
+            .expect("config")
+            .without_local_graph()
+            .with_fields(fields)
+            .expect("fields")
+            .with_tree_key_fields(vec![FieldId(0)])
+            .expect("tree keys");
+        let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, SEED).unwrap();
+        assert!(manifest.has_synopsis());
+
+        let mut fixture = Fixture::new(&manifest);
+        let t_internal = fixture.tree(1);
+        let t_leaf_root = fixture.tree(2);
+
+        // Tree 1: level-2 internal root -> level-1 leaf with 70 rows (crosses 64-row chunk boundary).
+        fixture.header(&t_internal, 1, 2, 1, PartitionState::Ready);
+        fixture.child(&t_internal, 1, 2, [1.0, 0.0]);
+        fixture.header(&t_internal, 2, 1, 70, PartitionState::Ready);
+        let mut leaf_syn = PartitionSynopsis::empty(&manifest);
+        for row in 0_i64..70 {
+            let rec_id = Bytes::from(format!("r_{row:03}"));
+            let unindexed = if row == 0 || row == 63 || row == 64 || row == 69 {
+                Value::I64(7)
+            } else if row % 5 == 0 {
+                Value::Null
+            } else {
+                Value::I64(100 + row)
+            };
+            leaf_syn
+                .expand(&manifest, &[Value::I64(10), unindexed.clone()])
+                .unwrap();
+            let code = RaBitQ::quantize(&[1.0 + row as f32 * 0.01, 0.0]).unwrap();
+            let entry = LeafEntry::new(rec_id.clone(), vec![Value::I64(10), unindexed], code);
+            fixture.push(
+                keys::leaf_entry_key(id(1), &t_internal, pk(2), &rec_id).unwrap(),
+                PersistentValue::LeafEntry(entry),
+            );
+        }
+        fixture.push(
+            keys::synopsis_key(id(1), &t_internal, pk(2)),
+            PersistentValue::PartitionSynopsis(leaf_syn),
+        );
+
+        // Tree 2: level-1 leaf root with 1 matching row.
+        fixture.header(&t_leaf_root, 1, 1, 1, PartitionState::Ready);
+        let mut root_syn = PartitionSynopsis::empty(&manifest);
+        root_syn
+            .expand(&manifest, &[Value::I64(10), Value::I64(7)])
+            .unwrap();
+        fixture.push(
+            keys::synopsis_key(id(1), &t_leaf_root, pk(1)),
+            PersistentValue::PartitionSynopsis(root_syn),
+        );
+        let root_id = Bytes::from_static(b"root_match");
+        let root_code = RaBitQ::quantize(&[0.5, 0.0]).unwrap();
+        fixture.push(
+            keys::leaf_entry_key(id(1), &t_leaf_root, pk(1), &root_id).unwrap(),
+            PersistentValue::LeafEntry(LeafEntry::new(
+                root_id,
+                vec![Value::I64(10), Value::I64(7)],
+                root_code,
+            )),
+        );
+
+        let none_only = compile_expr(
+            Predicate::Compare {
+                field: FieldId(2),
+                op: CompareOp::Eq,
+                value: Value::I64(7),
+            },
+            &manifest,
+        );
+        assert!(!none_only.uses_synopsis());
+
+        let min_max_impossible = compile_expr(
+            Predicate::Compare {
+                field: FieldId(1),
+                op: CompareOp::Eq,
+                value: Value::I64(999),
+            },
+            &manifest,
+        );
+        assert!(min_max_impossible.uses_synopsis());
+
+        let kernel = VectorKernel::new(DIMENSION, Metric::L2, SEED).unwrap();
+        let trees = [tree_ref(&t_internal), tree_ref(&t_leaf_root)];
+        let cache = PartitionCache::new(1 << 20);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let recorder = DebuggingRecorder::new();
+        let (outcome, raw) = metrics::with_local_recorder(&recorder, || {
+            rt.block_on(async {
+                let mut txn = ReadLogicalTxn::for_index(
+                    RecordingReadTxn::new(fixture.items.clone()),
+                    &manifest,
+                );
+                let out = traverse(
+                    &mut txn,
+                    &cache,
+                    &kernel,
+                    TraversalRequest::new(
+                        &QUERY,
+                        &trees,
+                        Some(&none_only),
+                        budgets(16, 16),
+                        DEFAULT_LEAF_BEAM,
+                    )
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+                (out, txn.into_raw())
+            })
+        });
+
+        assert_eq!(
+            candidate_ids(&outcome),
+            vec![
+                b"root_match".as_slice(),
+                b"r_000",
+                b"r_063",
+                b"r_064",
+                b"r_069",
+            ]
+        );
+        assert_eq!(outcome.visited_leaf_entries(), 71);
+        let syn_keys = [
+            keys::synopsis_key(id(1), &t_internal, pk(2)),
+            keys::synopsis_key(id(1), &t_leaf_root, pk(1)),
+        ];
+        for key in raw
+            .get_keys
+            .iter()
+            .chain(raw.batch_keys.iter().flat_map(|batch| batch.iter()))
+        {
+            assert!(
+                !syn_keys.contains(key),
+                "SynopsisConfig::None-only predicate must never read Synopsis KV keys"
+            );
+        }
+        let syn_cache_lookups: u64 = recorder
+            .snapshotter()
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter_map(|(key, _, _, value)| {
+                let is_syn = key.key().name() == "ktann.cache.lookup"
+                    && key
+                        .key()
+                        .labels()
+                        .any(|label| label.key() == "level" && label.value() == "synopsis");
+                match (is_syn, value) {
+                    (true, DebugValue::Counter(count)) => Some(count),
+                    _ => None,
+                }
+            })
+            .sum();
+        assert_eq!(
+            syn_cache_lookups, 0,
+            "SynopsisConfig::None-only predicate must skip synopsis cache lookups"
+        );
+
+        // Contrast: MinMax-referencing predicate DOES read Synopses and prunes both leaves.
+        let (pruned, pruned_raw) = rt.block_on(async {
+            let mut txn =
+                ReadLogicalTxn::for_index(RecordingReadTxn::new(fixture.items.clone()), &manifest);
+            let out = traverse(
+                &mut txn,
+                &cache,
+                &kernel,
+                TraversalRequest::new(
+                    &QUERY,
+                    &trees,
+                    Some(&min_max_impossible),
+                    budgets(16, 16),
+                    DEFAULT_LEAF_BEAM,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+            (out, txn.into_raw())
+        });
+        assert!(pruned.candidates().is_empty());
+        assert_eq!(pruned.visited_leaf_entries(), 0);
+        let read_syn_count = pruned_raw
+            .get_keys
+            .iter()
+            .chain(pruned_raw.batch_keys.iter().flat_map(|batch| batch.iter()))
+            .filter(|key| syn_keys.contains(key))
+            .count();
+        assert_eq!(read_syn_count, 2);
     }
 }

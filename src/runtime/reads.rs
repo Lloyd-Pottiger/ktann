@@ -25,7 +25,7 @@ use crate::api::{
     Error, ErrorKind, OperationOptions, PartitionKey, PayloadProjection, Result, StoredRecord,
 };
 use crate::storage::backend::{Backend, ReadOps, WriteTxn};
-use crate::storage::keys::{self, LogicalKey, TreeKey};
+use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
     IndexLifecycle, IndexManifest, PartitionHeader, PartitionTransition, PersistentValue,
     ValueCodec,
@@ -149,8 +149,7 @@ pub(crate) async fn open_validated_read<'b, 'm, B: Backend>(
     handle_manifest: &'m IndexManifest,
 ) -> Result<ReadLogicalTxn<'m, B::ReadTxn<'b>>> {
     let mut raw = backend.begin_read().await?;
-    let key = keys::manifest_key(handle_manifest.logical_index_id());
-    let bytes = raw.get(key.into()).await?;
+    let bytes = raw.get(handle_manifest.manifest_key()).await?;
     validate_raw_active_manifest(bytes, handle_manifest)?;
     Ok(ReadLogicalTxn::for_index(raw, handle_manifest))
 }

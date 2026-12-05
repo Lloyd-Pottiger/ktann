@@ -147,6 +147,62 @@ impl<'a> TreeKeyEnumeration<'a> {
         }
     }
 
+    /// Constructs a single-Tree-Key enumeration after a coalesced startup read
+    /// validated that `tree` exists in the directory, preserving exact
+    /// `scanned_tree_keys` accounting and mixed/pure-Tree-Key specialization
+    /// parity with [`enumerate_tree_keys`].
+    pub(crate) fn from_single_exact_tree(
+        manifest: &IndexManifest,
+        tree: TreeKey,
+        filter: &'a CompiledFilter,
+    ) -> Result<Self> {
+        if matches!(filter, CompiledFilter::Unsatisfiable) {
+            return Ok(Self::empty());
+        }
+        if !filter.references_tree_key() {
+            return Ok(Self::from_single_tree(tree, filter));
+        }
+        if filter.has_mixed_tree_leaf() {
+            let (tree_types_buf, field_count) = manifest.tree_key_types();
+            let ordinals = manifest.tree_key_ordinals();
+            let specialized =
+                filter.specialize_for_tree(&tree, &tree_types_buf[..field_count], &ordinals)?;
+            return Ok(match specialized {
+                CompiledFilter::Unsatisfiable => Self {
+                    trees: Vec::new(),
+                    predicates: TreePredicates::None,
+                    scanned_tree_keys: 1,
+                    scanned_tree_key_budget_exhausted: false,
+                },
+                CompiledFilter::MatchAll => Self {
+                    trees: vec![tree],
+                    predicates: TreePredicates::None,
+                    scanned_tree_keys: 1,
+                    scanned_tree_key_budget_exhausted: false,
+                },
+                CompiledFilter::Expr(residual) => Self {
+                    trees: vec![tree],
+                    predicates: TreePredicates::Shared(residual),
+                    scanned_tree_keys: 1,
+                    scanned_tree_key_budget_exhausted: false,
+                },
+            });
+        }
+        // Non-mixed `ExactKeys([tree])`: `plan_tree_keys` already proved `tree`
+        // matches all pure-Tree-Key conjuncts; strip them to retain only the
+        // shared residual leaf predicate (or `None` for pure Tree-Key filters).
+        let predicates = match filter.clone().into_shared_leaf_predicate() {
+            Some(predicate) => TreePredicates::Shared(predicate),
+            None => TreePredicates::None,
+        };
+        Ok(Self {
+            trees: vec![tree],
+            predicates,
+            scanned_tree_keys: 1,
+            scanned_tree_key_budget_exhausted: false,
+        })
+    }
+
     /// Returns the materialized Tree Keys in canonical order.
     #[must_use]
     pub(crate) fn trees(&self) -> &[TreeKey] {
@@ -189,6 +245,19 @@ impl TreeKeyPlan {
     #[must_use]
     pub(crate) const fn is_empty(&self) -> bool {
         matches!(self, Self::Empty)
+    }
+
+    /// Returns the sole planned exact Tree Key when this plan targets exactly
+    /// one complete Tree Key without directory scanning.
+    #[must_use]
+    pub(crate) fn single_exact_key(&self) -> Option<&TreeKey> {
+        match self {
+            Self::ExactKeys(keys) => match keys.as_slice() {
+                [single] => Some(single),
+                _ => None,
+            },
+            Self::Empty | Self::Ranges(_) => None,
+        }
     }
 
     /// Returns the planned exact keys when this is an exact-key plan.

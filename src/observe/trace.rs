@@ -31,15 +31,11 @@ impl fmt::Display for HexHash {
 /// One foreground operation span: the operation label and, when the caller
 /// knows it, the Logical Index ID.
 pub(crate) fn operation_span(operation: Operation, index: Option<LogicalIndexId>) -> Span {
-    let span = tracing::debug_span!(
+    tracing::debug_span!(
         "ktann.operation",
         operation = operation.as_str(),
-        logical_index_id = tracing::field::Empty,
-    );
-    if let Some(index) = index {
-        span.record("logical_index_id", index.get());
-    }
-    span
+        logical_index_id = index.map(LogicalIndexId::get),
+    )
 }
 
 /// One Fixup execution span: the rediscovery identity plus the stable Tree

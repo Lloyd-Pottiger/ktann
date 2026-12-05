@@ -7,10 +7,11 @@ use bytes::Bytes;
 
 use crate::api::{
     DataType, Error, ErrorKind, FieldId, FieldSchema, IndexConfig, LogicalIndexId, MAX_FIELDS,
-    Metric, Result, SynopsisConfig,
+    Metric, PartitionKey, Result, SynopsisConfig,
 };
 
 use crate::storage::FORMAT_VERSION;
+use crate::storage::keys::{self, TreeKey};
 
 use super::wire::{Decoder, Encoder};
 use super::{MAX_SYNOPSIS_BYTES, ROTATION_SEED_BYTES, ValueKind, corrupt};
@@ -88,6 +89,8 @@ struct DerivedManifest {
     tree_key_ordinals: [Option<NonZeroU8>; MAX_FIELDS],
     maximum_synopsis_encoded_len: u32,
     expected_active_manifest_bytes: Bytes,
+    manifest_key: Bytes,
+    zero_tree_root_header_key: Option<Bytes>,
 }
 
 /// The authoritative persistent metadata for one Logical Index.
@@ -169,6 +172,17 @@ impl IndexManifest {
             &rotation_seed,
         )?;
         let expected_active_manifest_bytes = Bytes::from(active_encoder.finish()?);
+        let manifest_key = Bytes::from(keys::manifest_key(logical_index_id));
+        let zero_tree_root_header_key = if config.tree_key_fields().is_empty() {
+            let empty_tree_key = TreeKey::encode(&[], &[])?;
+            Some(Bytes::from(keys::header_key(
+                logical_index_id,
+                &empty_tree_key,
+                PartitionKey::ROOT,
+            )))
+        } else {
+            None
+        };
         let derived = Arc::new(DerivedManifest {
             bloom_parameters,
             leaf_fields,
@@ -179,6 +193,8 @@ impl IndexManifest {
             tree_key_ordinals,
             maximum_synopsis_encoded_len,
             expected_active_manifest_bytes,
+            manifest_key,
+            zero_tree_root_header_key,
         });
         Ok(Self {
             lifecycle,
@@ -309,6 +325,18 @@ impl IndexManifest {
     /// `IndexManifest` value for zero-allocation read-path snapshot `memcmp`.
     pub(crate) fn expected_active_manifest_bytes(&self) -> &[u8] {
         &self.derived.expected_active_manifest_bytes
+    }
+
+    /// Returns the precomputed canonical Manifest key bytes for zero-allocation
+    /// read-path snapshot opens.
+    pub(crate) fn manifest_key(&self) -> Bytes {
+        self.derived.manifest_key.clone()
+    }
+
+    /// Returns the precomputed canonical root `Header` key bytes for a
+    /// zero-Tree-Key index (`None` when the index declares Tree Key fields).
+    pub(crate) fn zero_tree_root_header_key(&self) -> Option<Bytes> {
+        self.derived.zero_tree_root_header_key.clone()
     }
 
     /// Returns the exact maximum encoded Synopsis length for this Manifest
@@ -632,6 +660,25 @@ mod tests {
         assert_eq!(active.expected_active_manifest_bytes(), encoded_active);
         assert_eq!(building.expected_active_manifest_bytes(), encoded_active);
         assert_eq!(dropping.expected_active_manifest_bytes(), encoded_active);
+        assert_eq!(active.manifest_key().as_ref(), keys::manifest_key(id));
+        assert_eq!(active.zero_tree_root_header_key(), None);
+
+        let zero_tree = IndexManifest::new(
+            IndexLifecycle::Active,
+            id,
+            IndexConfig::new(4, Metric::L2).expect("zero-tree config"),
+            seed,
+        )
+        .expect("zero-tree manifest");
+        let empty_tree = TreeKey::encode(&[], &[]).expect("empty tree key");
+        assert_eq!(zero_tree.manifest_key().as_ref(), keys::manifest_key(id));
+        assert_eq!(
+            zero_tree
+                .zero_tree_root_header_key()
+                .expect("zero-tree root header key")
+                .as_ref(),
+            keys::header_key(id, &empty_tree, PartitionKey::ROOT)
+        );
 
         let decoded = match ValueCodec::bootstrap()
             .decode(&LogicalKey::Manifest(id), Bytes::from(encoded_active))

@@ -16,7 +16,7 @@
 //! Synopses prune only proven NoMatch leaves. Exact predicates admit entries;
 //! RaBitQ rough distances feed a global bounded candidate heap.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
 
@@ -79,6 +79,17 @@ impl<'a> TraversalPredicates<'a> {
             Self::None => false,
             Self::Shared(_) => true,
             Self::PerTree(predicates) => predicates.iter().any(Option::is_some),
+        }
+    }
+
+    fn uses_any_synopsis(self) -> bool {
+        match self {
+            Self::None => false,
+            Self::Shared(predicate) => predicate.uses_synopsis(),
+            Self::PerTree(predicates) => predicates
+                .iter()
+                .flatten()
+                .any(CompiledPredicate::uses_synopsis),
         }
     }
 
@@ -241,11 +252,11 @@ struct MetadataSlot {
     sidecar: SidecarState,
 }
 
-/// Tracks per-tree queued leaf counts during one `EffectiveLeaves` sub-batch
-/// without allocating a map on single-tree queries.
+/// Reusable per-tree queued leaf counts for `EffectiveLeaves` sub-batches,
+/// avoiding per-wave `HashMap` allocations while keeping `clear` O(touched).
 enum SubBatchLeafCounts {
     Single(u32),
-    Multi(HashMap<u32, u32>),
+    Multi { counts: Vec<u32>, touched: Vec<u32> },
 }
 
 impl SubBatchLeafCounts {
@@ -253,30 +264,43 @@ impl SubBatchLeafCounts {
         if single_tree {
             Self::Single(0)
         } else {
-            Self::Multi(HashMap::new())
+            Self::Multi {
+                counts: Vec::new(),
+                touched: Vec::new(),
+            }
         }
     }
 
     fn clear(&mut self) {
         match self {
             Self::Single(count) => *count = 0,
-            Self::Multi(map) => map.clear(),
+            Self::Multi { counts, touched } => {
+                for tree in touched.drain(..) {
+                    counts[tree as usize] = 0;
+                }
+            }
         }
     }
 
     fn get(&self, tree: u32) -> u32 {
         match self {
             Self::Single(count) => *count,
-            Self::Multi(map) => map.get(&tree).copied().unwrap_or(0),
+            Self::Multi { counts, .. } => counts.get(tree as usize).copied().unwrap_or(0),
         }
     }
 
-    fn increment(&mut self, tree: u32) {
+    fn increment(&mut self, tree: u32, tree_count: usize) {
         match self {
             Self::Single(count) => *count = count.saturating_add(1),
-            Self::Multi(map) => {
-                let entry = map.entry(tree).or_insert(0);
-                *entry = entry.saturating_add(1);
+            Self::Multi { counts, touched } => {
+                if counts.len() < tree_count {
+                    counts.resize(tree_count, 0);
+                }
+                let slot = &mut counts[tree as usize];
+                if *slot == 0 {
+                    touched.push(tree);
+                }
+                *slot = slot.saturating_add(1);
             }
         }
     }
@@ -305,14 +329,17 @@ async fn fetch_meta_keys<T: ReadOps>(
 /// `DrainHeader` as needed) for a funded wave of 1..=`PARTITION_METADATA_BATCH`
 /// entries in at most two KV rounds.
 ///
-/// - Non-root leaves (`entry.is_leaf()`) on filtered synopsis-enabled queries
-///   probe `PartitionCache::has_synopsis_batch` before round #1: cold leaves
-///   keep `(Header, Synopsis)` adjacent for FDB consecutive-key coalescing,
-///   while likely-warm leaves fetch only `Header`.
+/// - Non-root leaves (`entry.is_leaf()`) whose predicate references at least
+///   one synopsis-tracked field (`CompiledPredicate::uses_synopsis()`) probe
+///   `PartitionCache::has_synopsis_batch` before round #1: cold leaves keep
+///   `(Header, Synopsis)` adjacent for FDB consecutive-key coalescing, while
+///   likely-warm leaves fetch only `Header`. Predicates referencing only
+///   `SynopsisConfig::None` fields skip all synopsis cache lookups and KV reads.
 /// - Roots (`entry.is_root()`) have unknown level before reading `Header`, so
 ///   round #1 fetches `Header` only (avoiding speculative `Synopsis` reads on
-///   internal roots); filtered level-1 roots resolve through the same batched
-///   round #2 cache lookup and follow-up read as likely-warm leaves.
+///   internal roots); filtered level-1 roots whose predicate uses synopses
+///   resolve through the same batched round #2 cache lookup and follow-up read
+///   as likely-warm leaves.
 /// - Non-root level-1 `ReceivingSplit` leaves fetch only `DrainHeader` in
 ///   round #2 (conservative `MayMatch`; no `DrainSynopsis` read or merged
 ///   synopsis caching).
@@ -323,7 +350,8 @@ async fn fetch_metadata_wave<T: ReadOps>(
     mut prefetched_root_header: Option<PartitionHeader>,
 ) -> Result<Vec<Result<PrefetchedMetadata>>> {
     let index = context.manifest.logical_index_id();
-    let has_synopsis = context.manifest.has_synopsis();
+    let fetch_synopses =
+        context.manifest.has_synopsis() && context.request.predicates.uses_any_synopsis();
 
     let mut slots: Vec<MetadataSlot> = (0..entries.len())
         .map(|_| MetadataSlot {
@@ -332,11 +360,11 @@ async fn fetch_metadata_wave<T: ReadOps>(
         })
         .collect();
     let mut primary_synopsis_count = 0_usize;
-    if has_synopsis {
+    if fetch_synopses {
         let mut leaf_syn_slots = Vec::new();
         let mut leaf_syn_reqs = Vec::new();
         for (slot_idx, &entry) in entries.iter().enumerate() {
-            if entry.is_leaf() && context.predicate_for_tree(entry.tree).is_some() {
+            if entry.is_leaf() && context.uses_synopsis_for_tree(entry.tree) {
                 leaf_syn_slots.push(slot_idx);
                 leaf_syn_reqs.push((&context.request.trees[entry.tree as usize], entry.partition));
             }
@@ -413,8 +441,8 @@ async fn fetch_metadata_wave<T: ReadOps>(
             if !entry.is_root() {
                 followups.push((slot_idx, FollowupKind::DrainHeader));
             }
-        } else if has_synopsis
-            && context.predicate_for_tree(entry.tree).is_some()
+        } else if fetch_synopses
+            && context.uses_synopsis_for_tree(entry.tree)
             && matches!(slot.sidecar, SidecarState::None)
         {
             peek_slots.push(slot_idx);
@@ -512,7 +540,7 @@ async fn fetch_metadata_wave<T: ReadOps>(
 /// considered; their count is observational. `leaf_beam` is
 /// the leaf-level base beam.
 pub(crate) struct TraversalRequest<'a> {
-    routing: Arc<[f32]>,
+    routing: &'a [f32],
     trees: &'a [TreeKey],
     predicates: TraversalPredicates<'a>,
     prefetched_root_header: Option<PartitionHeader>,
@@ -558,7 +586,7 @@ impl<'a> TraversalRequest<'a> {
 
     /// Creates one traversal request, rejecting a zero beam.
     pub(crate) fn new(
-        routing: Arc<[f32]>,
+        routing: &'a [f32],
         trees: &'a [TreeKey],
         predicates: impl Into<TraversalPredicates<'a>>,
         budgets: SearchBudgets,
@@ -712,9 +740,9 @@ async fn traverse_inner<T: ReadOps>(
     }
     let prefetched_root_header = request.prefetched_root_header.take();
     let kernel = kernel.into();
-    kernel.validate_routing(&request.routing)?;
+    debug_assert!(kernel.validate_routing(request.routing).is_ok());
     let manifest = txn.require_manifest()?;
-    let query = RaBitQQuery::from_validated(&request.routing, manifest.config().metric());
+    let query = RaBitQQuery::from_validated(request.routing, manifest.config().metric());
     // Continuation (`EffectiveLeaves`) is strictly orthogonal to `RoutingMode`:
     // unfiltered searches use top-B, filtered searches use `EffectiveLeaves`
     // (with lazy per-parent Exact fallback when routing via HNSW).
@@ -774,6 +802,15 @@ impl<'a> VisitContext<'a> {
     fn predicate_for_tree(&self, tree: u32) -> Option<&'a CompiledPredicate> {
         self.request.predicates.for_tree(tree)
     }
+
+    /// Returns whether `tree` has a residual predicate that can prune via
+    /// persisted `PartitionSynopsis` metadata.
+    fn uses_synopsis_for_tree(&self, tree: u32) -> bool {
+        self.manifest.has_synopsis()
+            && self
+                .predicate_for_tree(tree)
+                .is_some_and(CompiledPredicate::uses_synopsis)
+    }
 }
 
 /// Coordinates snapshot reads, internal routing, and complete leaf scans.
@@ -785,6 +822,7 @@ struct Traversal<'obs> {
     prefetched_root_header: Option<PartitionHeader>,
     prefetched_roots: VecDeque<(u32, Result<PrefetchedMetadata>)>,
     eligible_scratch: Vec<usize>,
+    sub_batch_counts: SubBatchLeafCounts,
     _on_leaf: LeafObserver<'obs>,
 }
 
@@ -803,6 +841,7 @@ impl Traversal<'_> {
             prefetched_root_header,
             prefetched_roots: VecDeque::new(),
             eligible_scratch: Vec::new(),
+            sub_batch_counts: SubBatchLeafCounts::new(trees.len() <= 1),
             _on_leaf: empty_leaf_observer(),
         })
     }
@@ -1107,10 +1146,10 @@ impl Traversal<'_> {
         // remaining effective allowance so excess speculative leaves are never
         // charged or body-scanned once a tree hits `leaf_beam`.
         let mut synopses_to_install = Vec::new();
-        let mut queued = SubBatchLeafCounts::new(context.request.trees.len() == 1);
+        let tree_count = context.request.trees.len();
         while metadata.peek().is_some() {
             let mut prepared = Vec::new();
-            queued.clear();
+            self.sub_batch_counts.clear();
             while let Some(&(slot, _)) = metadata.peek() {
                 let entry = entries[slot];
                 if allow_early_stop && self.frontier.is_tree_satisfied(entry.tree) {
@@ -1119,7 +1158,7 @@ impl Traversal<'_> {
                 }
                 if allow_early_stop
                     && entry.is_leaf()
-                    && queued.get(entry.tree)
+                    && self.sub_batch_counts.get(entry.tree)
                         >= self.frontier.remaining_effective_allowance(entry.tree)
                 {
                     break;
@@ -1145,7 +1184,7 @@ impl Traversal<'_> {
                     .await?
                 {
                     if allow_early_stop && entry.is_leaf() {
-                        queued.increment(entry.tree);
+                        self.sub_batch_counts.increment(entry.tree, tree_count);
                     }
                     prepared.push(visit);
                 }
@@ -1308,22 +1347,20 @@ impl Traversal<'_> {
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
         let eligible_count = if let Some(predicate) = predicate {
             let columns = leaf.columns();
+            predicate.validate_leaf_columns(columns)?;
             self.eligible_scratch.clear();
-            let mut uncharged = 0_usize;
-            for ordinal in 0..entry_count {
-                if uncharged >= 64 {
-                    coop.consume(uncharged * 64, &|| context.execution.checkpoint())
-                        .await?;
-                    uncharged = 0;
+            let mut start = 0_usize;
+            while start < entry_count {
+                let len = (entry_count - start).min(64);
+                let mut mask = predicate.eval_chunk_mask(columns, start, len);
+                while mask != 0 {
+                    let bit = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    self.eligible_scratch.push(start + bit);
                 }
-                if predicate.matches_leaf_row(columns, ordinal)? {
-                    self.eligible_scratch.push(ordinal);
-                }
-                uncharged += 1;
-            }
-            if uncharged > 0 {
-                coop.consume(uncharged * 64, &|| context.execution.checkpoint())
+                coop.consume(len * 64, &|| context.execution.checkpoint())
                     .await?;
+                start += len;
             }
             self.eligible_scratch.len()
         } else {
@@ -1345,7 +1382,7 @@ impl Traversal<'_> {
                 self.candidates.projected_heap_bytes(eligible_count)?,
             )?;
         }
-        let eligible = predicate.map(|_| self.eligible_scratch.as_slice());
+        let eligible = (eligible_count < entry_count).then_some(self.eligible_scratch.as_slice());
         self.candidates
             .push_leaf(leaf, context.query, eligible, ready_leaf, coop, &|| {
                 context.execution.checkpoint()
@@ -1369,17 +1406,15 @@ impl Traversal<'_> {
 
 #[cfg(test)]
 mod request_tests {
-    use std::sync::Arc;
-
     use super::{DEFAULT_LEAF_BEAM, SearchBudgets, TraversalRequest};
 
     #[test]
     fn request_rejects_zero_beam() {
         assert_eq!(DEFAULT_LEAF_BEAM, 384);
         let budgets = SearchBudgets::new(1_024, 8).expect("valid budgets");
-        assert!(TraversalRequest::new(Arc::from([0.0, 0.0]), &[], None, budgets, 0).is_err());
+        assert!(TraversalRequest::new(&[0.0, 0.0], &[], None, budgets, 0).is_err());
         assert!(
-            TraversalRequest::new(Arc::from([0.0, 0.0]), &[], None, budgets, 1)
+            TraversalRequest::new(&[0.0, 0.0], &[], None, budgets, 1)
                 .expect("valid request")
                 .with_rerank_capacity(0)
                 .is_err()
