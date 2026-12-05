@@ -5,8 +5,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use ktann::api::{
-    ErrorKind, Index, IndexConfig, Mutation, OperationOptions, Record, SearchRequest, Value,
-    VerifyOptions,
+    ErrorKind, Index, IndexConfig, Mutation, OperationOptions, Record, Value, VerifyOptions,
 };
 use ktann::runtime::Runtime;
 use ktann::storage::backend::Backend;
@@ -92,8 +91,7 @@ pub(super) async fn prepare_index<B: Backend>(
     let import_backlog = metric_capture.fixup_backlog();
 
     let deadline = Instant::now() + settle_timeout(spec);
-    let (topology, _) =
-        settle_and_drain_topology(&index, dataset, spec, metric_capture, deadline).await?;
+    let (topology, _) = settle_and_drain_topology(&index, spec, metric_capture, deadline).await?;
     let completed = Instant::now();
     let convergence_seconds = completed.duration_since(import_completed).as_secs_f64();
     let wall_seconds = completed.duration_since(import_started).as_secs_f64();
@@ -215,30 +213,22 @@ async fn load_index<B: Backend>(
     Ok(())
 }
 
-/// Uses public searches to rediscover maintenance work after an unsettled audit.
-async fn rediscover_topology_work<B: Backend>(
-    index: &Index<MeasuredBackend<B>>,
-    dataset: &BenchmarkDataset,
-    spec: &ScenarioSpec,
-    deadline: Instant,
-) -> Result<(), String> {
-    // A complete large query set gives demand-driven maintenance representative
-    // tree coverage. Ordinary profiles retain a bounded four-query probe.
-    let query_limit = if spec.profile == "large" {
-        dataset.queries.len()
-    } else {
-        4
-    };
-    for query in dataset.queries.iter().take(query_limit) {
-        let request = SearchRequest::new(Arc::clone(query), spec.k)
-            .map(|request| request.with_options(spec.search_options))
-            .map_err(|error| error_at("construct topology-settling search", error))?;
-        index
-            .search_with_control(request, OperationOptions::default().with_deadline(deadline))
-            .await
-            .map_err(|error| error_at("settle topology", error))?;
+/// Waits briefly for background Fixup Workers to pick up persisted
+/// `MaintenanceHint` recovery pages after an unsettled topology audit.
+///
+/// Search is strictly read-only, so convergence relies on automatic background
+/// hint scanning rather than issuing probe searches.
+async fn await_hint_settlement(metric_capture: &MetricCapture, deadline: Instant) {
+    const QUIET_POLL_WINDOW: Duration = Duration::from_millis(250);
+    const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+    let wait_until = (Instant::now() + QUIET_POLL_WINDOW).min(deadline);
+    while Instant::now() < wait_until {
+        if metric_capture.fixup_backlog() > 0 {
+            return;
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
     }
-    Ok(())
 }
 
 /// Returns whether aggregate topology could be a fully settled search tree.
@@ -255,7 +245,7 @@ fn topology_is_settled(topology: &Topology, config: &IndexConfig) -> bool {
         && topology.partition_states.transitional() == 0
 }
 
-/// Records a topology audit and returns consecutive unchanged rediscovery rounds.
+/// Records a topology audit and returns consecutive unchanged settlement rounds.
 fn observe_topology_progress(
     topology: &Topology,
     previous_topology: &mut Option<Topology>,
@@ -273,7 +263,6 @@ fn observe_topology_progress(
 /// Drains scheduled work and accepts the first complete settled topology audit.
 pub(super) async fn settle_and_drain_topology<B: Backend>(
     index: &Index<MeasuredBackend<B>>,
-    dataset: &BenchmarkDataset,
     spec: &ScenarioSpec,
     metric_capture: &MetricCapture,
     deadline: Instant,
@@ -313,7 +302,7 @@ pub(super) async fn settle_and_drain_topology<B: Backend>(
             >= MAX_UNCHANGED_ROUNDS
         {
             return Err(format!(
-                "topology made no observable progress across {unchanged_rounds} rediscovery rounds: \
+                "topology made no observable progress across {unchanged_rounds} settlement rounds: \
                  records={}, partitions={}, entries={}, actionable={}, transitional={}, \
                  max_entries_by_level={:?}",
                 topology.vector_records,
@@ -336,10 +325,11 @@ pub(super) async fn settle_and_drain_topology<B: Backend>(
                 topology.max_entries_by_level,
             ));
         }
-        let rediscovery_phase = format!("maintenance rediscovery {round}");
-        let rediscovery_started = phase_started(spec, &rediscovery_phase);
-        rediscover_topology_work(index, dataset, spec, deadline).await?;
-        phase_completed(spec, &rediscovery_phase, rediscovery_started);
+        let settle_phase = format!("maintenance hint settlement {round}");
+        let settle_started = phase_started(spec, &settle_phase);
+        await_hint_settlement(metric_capture, deadline).await;
+        maintenance_drain_seconds += settle_started.elapsed().as_secs_f64();
+        phase_completed(spec, &settle_phase, settle_started);
         round = round.saturating_add(1);
     }
 }

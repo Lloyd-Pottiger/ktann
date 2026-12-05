@@ -39,7 +39,7 @@ pub(super) fn search_request(
     spec: &ScenarioSpec,
     query_index: usize,
 ) -> Result<SearchRequest, String> {
-    SearchRequest::new(Arc::clone(&dataset.queries[query_index]), spec.k)
+    SearchRequest::new(dataset.queries[query_index].as_ref(), spec.k)
         .map(|request| request.with_options(spec.search_options))
         .map_err(|error| error_at("construct search request", error))
 }
@@ -492,7 +492,7 @@ pub(super) fn recall_summary(recalls: &[f64]) -> Option<RecallSummary> {
     })
 }
 
-/// Summarizes usage and exhaustion for the three Search Budget dimensions.
+/// Summarizes usage and exhaustion for each tracked Search Budget usage dimension.
 pub(super) fn budget_summaries(metrics: &CapturedMetrics) -> BTreeMap<String, BudgetSummary> {
     [
         "scanned_tree_keys",

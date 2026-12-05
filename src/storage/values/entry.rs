@@ -10,11 +10,11 @@ use crate::search::rabitq::{RaBitQ, ValidatedRaBitQ};
 use crate::storage::keys::MAX_RECORD_ID_BYTES;
 
 use super::authority::{PartitionCentroid, decode_partition_centroid, encode_partition_centroid};
-use super::data::{decode_fields, encode_fields};
+use super::corrupt;
+use super::data::{decode_leaf_fields, encode_leaf_fields};
 use super::manifest::IndexManifest;
 use super::record::{decode_record_id, encode_record_id};
 use super::wire::{Decoder, Encoder};
-use super::{ValueKind, corrupt};
 
 /// An internal-partition entry and its immutable routing projection.
 #[derive(Clone, PartialEq)]
@@ -61,7 +61,7 @@ impl ChildEntry {
     pub(crate) fn encoded_centroid_slice(encoded: &[u8]) -> Result<&[u8]> {
         // Layout: `[tag: 1B][child: u64][centroid payload...]`.
         encoded
-            .strip_prefix(&[ValueKind::ChildEntry.tag()])
+            .strip_prefix(&[super::TAG_CHILD_ENTRY])
             .and_then(|rest| rest.get(8..))
             .ok_or_else(corrupt)
     }
@@ -71,7 +71,7 @@ impl PartitionCentroid {
     /// Returns the unframed `PartitionCentroid` payload slice inside a `ValueCodec`-encoded `PartitionCentroid`.
     pub(crate) fn encoded_payload_slice(encoded: &[u8]) -> Result<&[u8]> {
         encoded
-            .strip_prefix(&[ValueKind::PartitionCentroid.tag()])
+            .strip_prefix(&[super::TAG_PARTITION_CENTROID])
             .ok_or_else(corrupt)
     }
 }
@@ -118,7 +118,7 @@ impl PartialEq for LeafRaBitQ {
 
 /// A leaf-partition entry envelope.
 ///
-/// The RaBitQ payload length (`12 + dimension`) is fixed by `IndexManifest`;
+/// The RaBitQ payload length (`8 + dimension`) is fixed by `IndexManifest`;
 /// its canonicality (including rejecting `-128` code bytes) is owned by the
 /// `rabitq` module.
 #[derive(Clone, PartialEq)]
@@ -161,7 +161,8 @@ impl LeafEntry {
         &self.record_id
     }
 
-    /// Returns the exact typed filter projection.
+    /// Returns the exact non-Tree-Key typed filter projection in ascending
+    /// schema order (empty for pure-vector and Tree-Key-only indexes).
     #[must_use]
     pub fn fields(&self) -> &[Value] {
         &self.fields
@@ -180,23 +181,24 @@ impl LeafEntry {
         (self.record_id, self.fields, self.rabitq.into_bytes())
     }
 
-    /// Returns the canonical encoded typed-fields slice inside a `ValueCodec`-encoded `LeafEntry`.
+    /// Returns the canonical encoded non-Tree-Key typed-fields slice inside a
+    /// `ValueCodec`-encoded `LeafEntry` (empty slice when the index has no
+    /// non-Tree-Key fields).
     pub(crate) fn encoded_fields_slice(encoded: &[u8], rabitq_len: usize) -> Result<&[u8]> {
-        // Layout: `[tag: 1B][id_len: u16][id][fields...][rabitq]`.
+        // Layout: `[tag: 1B][id_len: u16][id][non-TK fields...][rabitq]`.
         let rest = encoded
-            .strip_prefix(&[ValueKind::LeafEntry.tag()])
+            .strip_prefix(&[super::TAG_LEAF_ENTRY])
             .ok_or_else(corrupt)?;
-        if rest.len() < 4 {
+        if rest.len() < 2 {
             return Err(corrupt());
         }
         let id_len = usize::from(u16::from_be_bytes([rest[0], rest[1]]));
+        if id_len == 0 || id_len > MAX_RECORD_ID_BYTES {
+            return Err(corrupt());
+        }
         let fields_start = 2 + id_len;
         let rabitq_start = rest.len().checked_sub(rabitq_len).ok_or_else(corrupt)?;
-        // Typed fields always carry at least their two-byte `u16` field count.
-        if fields_start
-            .checked_add(2)
-            .is_none_or(|min_end| min_end > rabitq_start)
-        {
+        if fields_start > rabitq_start {
             return Err(corrupt());
         }
         Ok(&rest[fields_start..rabitq_start])
@@ -233,7 +235,7 @@ pub(super) fn encode_leaf_entry(
     entry: &LeafEntry,
 ) -> Result<()> {
     encode_record_id(encoder, &entry.record_id)?;
-    encode_fields(encoder, manifest.config().fields(), &entry.fields)?;
+    encode_leaf_fields(encoder, manifest.leaf_field_schemas(), &entry.fields)?;
     let dimension = manifest.config().dimension();
     let expected = RaBitQ::encoded_len(dimension)?;
     let rabitq = match &entry.rabitq {
@@ -256,8 +258,7 @@ pub(super) fn encode_leaf_entry(
 /// Returns the exact maximum encoded Leaf Entry length for one Manifest.
 pub(super) fn maximum_leaf_entry_encoded_len(manifest: &IndexManifest) -> Result<usize> {
     let field_bytes = manifest
-        .config()
-        .fields()
+        .leaf_field_schemas()
         .iter()
         .try_fold(0_usize, |size, field| {
             size.checked_add(maximum_typed_value_len(field.data_type()))
@@ -265,10 +266,11 @@ pub(super) fn maximum_leaf_entry_encoded_len(manifest: &IndexManifest) -> Result
         })?;
     let rabitq_bytes = RaBitQ::encoded_len(manifest.config().dimension())?;
 
-    // Frame, sized Record ID, field count, typed fields, and fixed-length RaBitQ.
+    // Frame, sized Record ID, non-Tree-Key typed fields (0 bytes when none),
+    // and fixed-length RaBitQ.
     1_usize
         .checked_add(2 + MAX_RECORD_ID_BYTES)
-        .and_then(|size| size.checked_add(2 + field_bytes))
+        .and_then(|size| size.checked_add(field_bytes))
         .and_then(|size| size.checked_add(rabitq_bytes))
         .ok_or_else(Error::invalid_argument)
 }
@@ -278,7 +280,7 @@ pub(super) fn decode_leaf_entry(
     manifest: &IndexManifest,
 ) -> Result<LeafEntry> {
     let record_id = decode_record_id(decoder)?;
-    let fields = decode_fields(decoder, manifest.config().fields())?;
+    let fields = decode_leaf_fields(decoder, manifest.leaf_field_schemas())?;
     let dimension = manifest.config().dimension();
     let expected = RaBitQ::encoded_len(dimension).map_err(|_| corrupt())?;
     let rabitq = decoder.take_bytes(expected)?;
@@ -290,7 +292,7 @@ pub(super) fn decode_leaf_entry(
 mod tests {
     use super::*;
     use crate::api::{DataType, ErrorKind, FieldSchema, IndexConfig, LogicalIndexId, Metric};
-    use crate::storage::values::{IndexLifecycle, PersistentValue, ValueCodec};
+    use crate::storage::values::{IndexLifecycle, PersistentValue, ValueCodec, ValueKind};
 
     #[test]
     fn encoded_slice_accessors_match_value_codec_and_fail_closed() {
@@ -319,7 +321,7 @@ mod tests {
             )))
             .unwrap();
         let mut exp = Encoder::new(ValueKind::LeafEntry);
-        encode_fields(&mut exp, manifest.config().fields(), &fields).unwrap();
+        encode_leaf_fields(&mut exp, manifest.leaf_field_schemas(), &fields).unwrap();
         assert_eq!(
             LeafEntry::encoded_fields_slice(&encoded_leaf, rabitq.len()).unwrap(),
             &exp.finish().unwrap()[1..]
@@ -384,6 +386,13 @@ mod tests {
         let raw_bytes = codec
             .encode(&PersistentValue::LeafEntry(raw_entry.clone()))
             .unwrap();
+        // Pure-vector LeafEntry has 0 field bytes: [tag 1B][id_len 2B][id 5B][rabitq 12B].
+        assert_eq!(raw_bytes.len(), 1 + 2 + 5 + (8 + 4));
+        assert!(
+            LeafEntry::encoded_fields_slice(&raw_bytes, 8 + 4)
+                .unwrap()
+                .is_empty()
+        );
         let trusted_bytes = codec
             .encode(&PersistentValue::LeafEntry(trusted_entry))
             .unwrap();

@@ -9,9 +9,9 @@ use super::{Error, FieldId, Result};
 pub(crate) const MAX_FIELDS: usize = 16;
 pub(crate) const MAX_STRING_BYTES: usize = 1_024;
 const MAX_FIELD_NAME_BYTES: usize = 255;
-const MAX_PREDICATE_NODES: usize = 1_024;
-const MAX_PREDICATE_DEPTH: usize = 64;
-const MAX_IN_VALUES: usize = 1_024;
+pub(crate) const MAX_PREDICATE_NODES: usize = 1_024;
+pub(crate) const MAX_PREDICATE_DEPTH: usize = 64;
+pub(crate) const MAX_IN_VALUES: usize = 1_024;
 pub(crate) const MAX_ENCODED_SYNOPSIS_BYTES: usize = 64 * 1_024;
 
 /// Returns the exact maximum encoded length of one non-NULL typed value in the
@@ -54,6 +54,8 @@ pub enum DataType {
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum SynopsisConfig {
+    /// No Partition Synopsis maintained for this field.
+    None,
     /// Exact NULL-presence flags and non-NULL minimum/maximum values.
     MinMax,
     /// `MinMax` plus a fixed-size Bloom summary for equality and `IN` pruning.
@@ -68,7 +70,7 @@ pub enum SynopsisConfig {
 impl SynopsisConfig {
     pub(crate) fn validate(&self) -> Result<()> {
         match self {
-            Self::MinMax => Ok(()),
+            Self::None | Self::MinMax => Ok(()),
             Self::MinMaxBloom {
                 false_positive_rate,
                 ..
@@ -327,6 +329,10 @@ impl fmt::Debug for Predicate {
 }
 
 impl Predicate {
+    pub(crate) const MAX_NODES: usize = MAX_PREDICATE_NODES;
+    pub(crate) const MAX_DEPTH: usize = MAX_PREDICATE_DEPTH;
+    pub(crate) const MAX_IN_VALUES: usize = MAX_IN_VALUES;
+
     /// Validates structure, field references, and typed values against a schema.
     pub fn validate(&mut self, fields: &[FieldSchema]) -> Result<()> {
         let mut nodes = 0_usize;

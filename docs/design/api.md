@@ -139,6 +139,7 @@ pub enum DataType { Bool, I64, F64, String }
 
 #[non_exhaustive]
 pub enum SynopsisConfig {
+    None,
     MinMax,
     MinMaxBloom { expected_distinct: NonZeroU32, false_positive_rate: f64 },
 }
@@ -160,9 +161,12 @@ pub enum Predicate {
 
 `FieldSchema` has private fields and constructor/builders:
 `new(name, data_type)`, `nullable()`, and `with_synopsis(config)`. Its default is
-non-null `MinMax`. Non-Tree-Key fields maintain their configured leaf synopsis;
-`IndexConfig::validate` rejects `MinMaxBloom` on Tree Key fields, and schemas
-with no non-Tree-Key fields omit persisted leaf synopses altogether.
+non-null `MinMax`. Non-Tree-Key fields configured with `MinMax` or `MinMaxBloom`
+maintain their configured leaf synopsis; `SynopsisConfig::None` opts a field out
+of synopsis persistence and pruning while keeping its value in `LeafEntry` for
+exact evaluation. `IndexConfig::validate` rejects `MinMaxBloom` on Tree Key
+fields, and schemas with zero synopsis-tracked non-Tree-Key fields omit
+persisted leaf synopses (`Synopsis` and `DrainSynopsis`) altogether.
 `IndexConfig` validation and `IndexManifest` construction enforce the same
 64 KiB worst-case encoded `PartitionSynopsis` byte limit. Configuration, option, status, and report structs
 across the public API — including Bulk Build types (`BulkBuildOptions`,
@@ -230,13 +234,18 @@ commits to exactly one leaf. Adapters own backend resources, such as RocksDB
 blocking concurrency, and transaction admission budgets. Search options may only lower or override process defaults within
 hard caps; changing them cannot alter index correctness.
 
-The default partition cache budget is computed when `RuntimeConfig` is created
-from total physical memory, not currently available memory. Each Runtime owns
-its budget; it is shared by that Runtime's Logical Indexes, not reserved up
-front or divided across Runtime instances. If the system cannot report total
-memory, the default is zero (cache disabled). An explicit
-`with_partition_cache_bytes` value takes precedence, including zero. Applications
-with container or shared-process limits can supply their own byte budget.
+`RuntimeConfig::default()` stores `partition_cache_bytes` unset (`None`) and
+resolves the physical-memory default lazily on first call to
+`RuntimeConfig::partition_cache_bytes()` (or `Runtime::new`, cached process-wide
+via `OnceLock`), computed from machine total physical memory rather than
+currently available memory so constructing default configs incurs no system
+probe. Each Runtime owns its budget; it is shared by that Runtime's Logical
+Indexes (covering partition bodies, persisted synopses, and `Ready`-leaf
+validated record vectors), not reserved up front or divided across Runtime
+instances. If the system cannot report total memory, the default is zero (cache
+disabled). An explicit `with_partition_cache_bytes` value takes precedence,
+including zero. Applications with container or shared-process limits can supply
+their own byte budget.
 
 The runtime defaults and caps are:
 
@@ -246,10 +255,10 @@ The runtime defaults and caps are:
 | Maintenance workers | `min(available_parallelism, 8)`, min 1 | zero disables background maintenance |
 | Pending/running fixups | 1,024 | positive, at least worker count |
 | Fixup / foreground attempts | 8 each | at least 1 |
-| Partition cache | 25% of machine total physical memory, capped at `usize::MAX` | zero disables; must fit `usize` |
+| Partition cache | Lazy 25% of machine total physical memory, capped at `usize::MAX` | zero disables; must fit `usize` |
 | Scanned Tree Keys | 4,096 | 65,536 |
-| Visited partitions | 1,024 | 16,384 |
-| Exact rerank candidates | `min(max(64,k+ceil(k/4)),65,536)` | Runtime ceiling 65,536; effective value at least `k` |
+| Visited partitions | 4,096 (`DEFAULT_VISITED_PARTITIONS`) | 16,384 |
+| Exact rerank pool capacity (engine-sized) | `min(max(16, k + ceil(k / 4)), 65,536)` (`DEFAULT_EXACT_RERANK_FLOOR = 16`) | engine-owned for `k`; observational only |
 | Leaf beam size | 384 | 16,384 |
 | Write beam size | 4 | 16,384 |
 
@@ -259,43 +268,57 @@ ranges before conservative widening; it is not a public Runtime knob.
 
 ## 5. Search contract
 
-`SearchRequest` contains a finite vector of exact dimension, `k`, an optional
-Predicate, and SearchOptions. `k` is `1..=65,536`; the effective exact-rerank
-budget is `max(64,k+ceil(k/4))` under the Runtime ceiling and must remain at
-least `k`. SearchOptions may override Tree Key and partition bounds and
-the leaf-level base beam width per request; the beam is a traversal-quality
-knob, not an accounted budget dimension, and the visited-partition budget still
-bounds the work it schedules.
+`SearchRequest` owns its finite query vector as `Vec<f32>`
+(`SearchRequest::new(vector: impl Into<Vec<f32>>, k: usize)`), `k`, an optional
+Predicate, and `SearchOptions`. `k` is `1..=65,536`. `SearchBudgets` and
+`SearchBudgetExhaustion` cover only the two caller-controlled dimensions
+(`scanned_tree_keys` and `visited_partitions`); `exact_rerank_candidates` is
+neither a `SearchBudgets` ceiling nor a `SearchBudgetExhaustion` flag. Instead,
+exact-rerank candidate capacity is strictly engine-sized as
+`min(max(16, k + ceil(k / 4)), 65,536)` (`DEFAULT_EXACT_RERANK_FLOOR = 16`), and
+`SearchBudgetUsage::exact_rerank_candidates` reports actual reranked candidate
+count observationally. `SearchOptions` may override `scanned_tree_keys`,
+`visited_partitions`, `leaf_beam_size`, and `routing_mode` per request; the beam
+is a traversal-quality knob, not an accounted budget dimension, and the
+visited-partition budget still bounds the work it schedules.
 
+`RoutingMode` intentionally does not implement `Default`. Instead,
 `SearchOptions::routing_mode` is `Option<RoutingMode>` and defaults to `None`
 (automatic policy): graphless indexes resolve to `RoutingMode::Exact`;
 graph-enabled indexes resolve to `RoutingMode::PartitionLocalHnsw { ef_search: 64 }`
 when traversal has no residual leaf predicate (including pure Tree Key filters
-that specialize to `MatchAll`), and to `RoutingMode::Exact` when a residual leaf
-predicate remains so filtered empty-leaf continuation activates automatically.
-`SearchOptions::with_routing_mode` overrides this policy with an explicit
-`RoutingMode::Exact` or `RoutingMode::PartitionLocalHnsw { ef_search }`. Explicit
-HNSW requires a graph-enabled index and positive `ef_search`; invalid selections
-return `InvalidArgument` before foreground admission, including for empty indexes.
-The enum carries no HNSW-only field in Exact mode. Leaf-only graph indexes accept
-either mode and perform no graph work. The local graph uses `min(n, max(ef_search, B))`,
-where `n` is the parent size and `B` is the next-level beam. No routing mode
-changes the rerank budget.
+that specialize to `MatchAll`), and to lazy HNSW-first (`ef_search = 64`) with
+per-parent `Exact` fallback when a residual leaf predicate remains — keeping
+HNSW speed on moderate/high-selectivity filters while falling back to Exact scan
+on a parent only if its HNSW-selected leaves run dry before reaching `leaf_beam`
+effective leaves. `SearchOptions::with_routing_mode` overrides this policy with
+an explicit `RoutingMode::Exact` or
+`RoutingMode::PartitionLocalHnsw { ef_search }`. Explicit HNSW requires a
+graph-enabled index and positive `ef_search`; invalid selections return
+`InvalidArgument` before foreground admission, including for empty indexes. The
+enum carries no HNSW-only field in Exact mode. Leaf-only graph indexes accept
+either mode and perform no graph work. The local graph uses
+`min(n, max(ef_search, B))`, where `n` is the parent size and `B` is the
+next-level beam. No routing mode changes the engine-sized exact-rerank pool.
 
 Leaf Entry scans have no separate budget; all entries in an admitted leaf are
 considered. Their usage is reported with a 64-bit counter and no exhaustion flag.
 
-`SearchOutcome` contains ordered Search Hits, logical search work, and the full
-set of exhausted dimensions. A hit contains only
-Record ID and exact f64 distance. Payload and stored fields are loaded through
-get/batch_get rather than search.
+`SearchOutcome` contains ordered Search Hits, logical search work
+(`SearchBudgetUsage`: `scanned_tree_keys`, `visited_partitions`,
+`visited_leaf_entries`, and observational `exact_rerank_candidates`), and the
+exhausted caller-budget dimensions (`SearchBudgetExhaustion`:
+`scanned_tree_keys` and `visited_partitions`). A hit contains only Record ID and
+exact `f64` distance. Payload and stored fields are loaded through
+`get`/`batch_get` rather than search.
 
 Search success means all returned hits are valid and exactly reranked; it does
 not mean the global top-k was explored. There is no general completeness flag,
 quality score, or continuation. Repeating an identical request with larger
 budgets is the supported way to request more work, without a monotonic-result
-guarantee across budgets. With the deterministic f64 kernel, identical
-snapshot, codec, request, and budgets produce deterministic selection.
+guarantee across budgets. With bit-deterministic fixed eight-chain routing and
+exact `f64` reranking kernels, identical snapshot, codec, request, and budgets
+produce deterministic selection.
 
 ## 6. Operation control and errors
 

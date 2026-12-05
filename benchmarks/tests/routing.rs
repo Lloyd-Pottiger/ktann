@@ -60,7 +60,7 @@ fn all_routes_share_layout_and_keep_diagnostics_out_of_measurement() {
             report["configuration"]["routing_experiment"]["graph_seed"],
             7
         );
-        let budgets = &report["configuration"]["search_budgets"]["exact_rerank_candidates"];
+        let budgets = &report["configuration"]["search_budgets"];
         assert_eq!(rerank.get_or_insert_with(|| budgets.clone()), budgets);
         let sweep = &report["measurements"]["values"];
         let identity = &sweep["routing_setup"]["leaf_layout_sha256"];

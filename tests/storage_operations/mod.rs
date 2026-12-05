@@ -121,7 +121,7 @@ async fn namespace_manifest_and_name_directory_operations_are_typed() {
     mutations
         .put(
             LogicalKey::Manifest(id(7)),
-            PersistentValue::IndexManifest(manifest.clone()),
+            PersistentValue::IndexManifest(Box::new(manifest.clone())),
         )
         .expect("queue manifest");
     mutations
@@ -151,7 +151,7 @@ async fn namespace_manifest_and_name_directory_operations_are_typed() {
         txn.get(LogicalKey::Manifest(id(7)))
             .await
             .expect("manifest"),
-        Some(PersistentValue::IndexManifest(manifest))
+        Some(PersistentValue::IndexManifest(Box::new(manifest)))
     );
 }
 
@@ -222,7 +222,7 @@ async fn partition_scans_decode_mixed_families_and_page_without_read_ahead() {
                 PersistentValue::LeafEntry(LeafEntry::new(
                     Bytes::copy_from_slice(record_id),
                     vec![Value::I64(1)],
-                    Bytes::from_static(&[0; 13]),
+                    Bytes::from_static(&[0; 9]),
                 )),
             )
             .expect("queue Leaf Entry");
@@ -362,7 +362,7 @@ async fn batched_typed_scans_paginate_each_leg_independently() {
                     PersistentValue::LeafEntry(LeafEntry::new(
                         Bytes::copy_from_slice(record_id.as_bytes()),
                         Vec::<Value>::new(),
-                        Bytes::from_static(&[0; 13]),
+                        Bytes::from_static(&[0; 9]),
                     )),
                 )
                 .expect("queue Leaf Entry");
@@ -715,7 +715,7 @@ fn manifest_write_with_different_immutable_config_is_rejected_when_bound() {
     let error = builder
         .put(
             LogicalKey::Manifest(id(7)),
-            PersistentValue::IndexManifest(different),
+            PersistentValue::IndexManifest(Box::new(different)),
         )
         .expect_err("different immutable config must be rejected");
     assert_eq!(error.kind(), ErrorKind::InvalidArgument);
@@ -876,7 +876,7 @@ async fn reading_a_manifest_with_different_immutable_config_fails_closed() {
     // Seed a Manifest whose immutable config disagrees with the bound manifest.
     let codec = ValueCodec::bootstrap();
     let bytes = codec
-        .encode(&PersistentValue::IndexManifest(different))
+        .encode(&PersistentValue::IndexManifest(Box::new(different)))
         .expect("encode manifest");
     {
         let mut raw = backend.begin_write().await.expect("begin write");

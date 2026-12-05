@@ -226,9 +226,10 @@ aggregate service/wait times, not percentages of wall time. Logical scans and
 write amplification do not measure physical storage IO or engine amplification.
 
 Search Budget configuration distinguishes the Runtime default, optional request
-override, and effective limit for `scanned_tree_keys`, `visited_partitions`, and
-`exact_rerank_candidates`. Exact reranking is engine-sized, with no request
-budget override. `visited_leaf_entries` counts uncapped filtering and
+override, and effective limit for `scanned_tree_keys` and `visited_partitions`.
+Exact reranking is engine-sized (`max(64, k + ceil(k / 4))`), with no budget
+knob or exhaustion flag; `exact_rerank_candidates` is reported observationally
+in search usage. `visited_leaf_entries` counts uncapped filtering and
 approximate-selection work; it is separate from records loaded for exact
 reranking. The leaf beam is also a separate traversal setting.
 

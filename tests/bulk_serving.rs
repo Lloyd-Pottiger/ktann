@@ -89,7 +89,7 @@ async fn put_manifest(backend: &MemoryBackend, manifest: &IndexManifest) {
         Bytes::from(keys::manifest_key(manifest.logical_index_id())),
         Bytes::from(
             ValueCodec::bootstrap()
-                .encode(&PersistentValue::IndexManifest(manifest.clone()))
+                .encode(&PersistentValue::IndexManifest(Box::new(manifest.clone())))
                 .unwrap(),
         ),
     )

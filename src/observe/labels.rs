@@ -266,6 +266,8 @@ pub(crate) const fn cache_level(kind: PartitionKind) -> &'static str {
     match kind {
         PartitionKind::Leaf => "leaf",
         PartitionKind::Internal => "internal",
+        PartitionKind::Synopsis => "synopsis",
+        PartitionKind::Record => "record",
     }
 }
 
@@ -541,6 +543,8 @@ mod tests {
             BudgetDimension::ExactRerankCandidates.as_str(),
             cache_level(PartitionKind::Leaf),
             cache_level(PartitionKind::Internal),
+            cache_level(PartitionKind::Synopsis),
+            cache_level(PartitionKind::Record),
             CacheLookupResult::Hit.as_str(),
             CacheLookupResult::StaleMiss.as_str(),
             CacheLookupResult::Miss.as_str(),

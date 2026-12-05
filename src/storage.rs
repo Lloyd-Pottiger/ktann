@@ -10,6 +10,7 @@
 pub mod backend;
 pub mod graph_transitions;
 pub mod keys;
+pub(crate) mod maintenance_hints;
 pub mod membership;
 mod operations;
 #[cfg(test)]
@@ -24,7 +25,9 @@ pub use operations::{
     LogicalRange, LogicalScanCursor, LogicalScanItem, LogicalScanPage, MutationBuilder,
     ReadLogicalTxn, RecordGroupRead, WriteLogicalTxn,
 };
-pub(crate) use operations::{LogicalReader, mutation_affected_bytes};
+pub(crate) use operations::{
+    LogicalReader, PartitionMetaKey, PartitionMetaKind, mutation_affected_bytes,
+};
 
 /// Shared format of index storage and bulk artifacts emitted and accepted by this build.
 pub const FORMAT_VERSION: u16 = 1;

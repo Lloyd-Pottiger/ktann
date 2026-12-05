@@ -301,9 +301,7 @@ fn train<I: Ord>(
     // Corruption here. Split training uses the clustering metric (`L2` for
     // InnerProduct) while keeping unnormalized arithmetic means for MIPS.
     let distance = |vector: &[f32], centroid: &[f32]| -> Result<f64> {
-        kernel
-            .placement_distance(vector, centroid)
-            .map_err(|_| Error::new(ErrorKind::Corruption))
+        Ok(kernel.placement_distances_validated([vector], centroid)[0])
     };
 
     let source = centroid_mean_raw(kernel.dimension(), entries.iter().map(|entry| &*entry.1))?;
@@ -361,12 +359,8 @@ fn assign<I>(
     let (chunks, remainder) = entries.as_chunks::<4>();
     for chunk in chunks {
         let vectors = chunk.each_ref().map(|entry| &*entry.1);
-        let left = kernel
-            .placement_distances(vectors, left)
-            .map_err(|_| Error::new(ErrorKind::Corruption))?;
-        let right = kernel
-            .placement_distances(vectors, right)
-            .map_err(|_| Error::new(ErrorKind::Corruption))?;
+        let left = kernel.placement_distances_validated(vectors, left);
+        let right = kernel.placement_distances_validated(vectors, right);
         differences.extend(
             left.into_iter()
                 .zip(right)
@@ -374,9 +368,7 @@ fn assign<I>(
         );
     }
     for (_, vector) in remainder {
-        let [left, right] = kernel
-            .placement_centroid_distances(vector, [left, right])
-            .map_err(|_| Error::new(ErrorKind::Corruption))?;
+        let [left, right] = kernel.placement_distances_validated([left, right], vector);
         differences.push(left - right);
     }
     let mut order: Vec<usize> = (0..entries.len()).collect();
@@ -503,7 +495,11 @@ mod tests {
     #[test]
     fn seed_distance_ties_choose_the_smaller_id() {
         let kernel = kernel(1, Metric::L2);
-        let distance = |vector: &[f32], centroid: &[f32]| kernel.routing_distance(vector, centroid);
+        let distance = |vector: &[f32], centroid: &[f32]| {
+            Ok(kernel
+                .metric_kernel()
+                .routing_distances_validated([vector], centroid)[0])
+        };
 
         // Entries 10.0 ("a") and 0.0 ("b") tie at distance 25 from 5.0; the
         // smaller ID wins even though it holds the larger value.
@@ -713,9 +709,7 @@ mod tests {
         // kernel's caller-versus-persistent error distinction collapses to
         // Corruption here.
         let distance = |vector: &[f32], centroid: &[f32]| -> Result<f64> {
-            kernel
-                .placement_distance(vector, centroid)
-                .map_err(|_| Error::new(ErrorKind::Corruption))
+            Ok(kernel.placement_distances_validated([vector], centroid)[0])
         };
 
         let source = centroid_mean_raw(kernel.dimension(), entries.iter().map(|entry| &*entry.1))?;

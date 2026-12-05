@@ -543,6 +543,10 @@ async fn process_item<B: Backend>(
         // Graph integrity was checked by the graph ledger.
         (LogicalKey::GraphDescriptor { .. }, PersistentValue::GraphDescriptor(_))
         | (LogicalKey::GraphChunk { .. }, PersistentValue::GraphChunk(_)) => {}
+        // Persistent Structure Maintenance hints are advisory scheduling
+        // pointers; their key framing (`TreeKey` + nonzero `PartitionKey`) and
+        // empty canonical value (`b""`) were already validated fail-closed above.
+        (LogicalKey::MaintenanceHint { .. }, PersistentValue::MaintenanceHint) => {}
         // The Manifest was validated before the scan; namespace keys cannot
         // sort inside the index-owned range, and a successful typed decode
         // always yields the key's value family. `BuildState` (`0x05`) is always
@@ -587,6 +591,10 @@ fn partition_key(key: &LogicalKey) -> Option<PartitionKey> {
 
 /// Extracts the safe partition and Record ID context of a decoded key.
 fn key_context(key: &LogicalKey) -> (Option<PartitionKey>, Option<Bytes>) {
+    let partition = match key {
+        LogicalKey::MaintenanceHint { partition, .. } => Some(*partition),
+        _ => partition_key(key),
+    };
     let record_id = match key {
         LogicalKey::Record { id, .. }
         | LogicalKey::Location { id, .. }
@@ -594,7 +602,7 @@ fn key_context(key: &LogicalKey) -> (Option<PartitionKey>, Option<Bytes>) {
         | LogicalKey::LeafEntry { id, .. } => Some(id.clone()),
         _ => None,
     };
-    (partition_key(key), record_id)
+    (partition, record_id)
 }
 
 /// Charges one scanned page's actual encoded bytes.

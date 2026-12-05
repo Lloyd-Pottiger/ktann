@@ -53,12 +53,48 @@ pub(super) fn encode_fields(
     Ok(())
 }
 
+/// Encodes non-Tree-Key leaf fields without a redundant count prefix (0 bytes
+/// when `leaf_schema` is empty).
+pub(super) fn encode_leaf_fields(
+    encoder: &mut Encoder,
+    leaf_schema: &[FieldSchema],
+    fields: &[Value],
+) -> Result<()> {
+    if fields.len() != leaf_schema.len() {
+        return Err(Error::invalid_argument());
+    }
+    for (value, field) in fields.iter().zip(leaf_schema) {
+        encode_typed_value(encoder, field.data_type(), field.is_nullable(), value)?;
+    }
+    Ok(())
+}
+
 pub(super) fn decode_fields(decoder: &mut Decoder, schema: &[FieldSchema]) -> Result<Box<[Value]>> {
     if usize::from(decoder.u16()?) != schema.len() {
         return Err(corrupt());
     }
     let mut fields = Vec::with_capacity(schema.len());
     for field in schema {
+        fields.push(decode_typed_value(
+            decoder,
+            field.data_type(),
+            field.is_nullable(),
+        )?);
+    }
+    Ok(fields.into_boxed_slice())
+}
+
+/// Decodes non-Tree-Key leaf fields governed by `leaf_schema` (reads 0 bytes
+/// when `leaf_schema` is empty).
+pub(super) fn decode_leaf_fields(
+    decoder: &mut Decoder,
+    leaf_schema: &[FieldSchema],
+) -> Result<Box<[Value]>> {
+    if leaf_schema.is_empty() {
+        return Ok(Box::default());
+    }
+    let mut fields = Vec::with_capacity(leaf_schema.len());
+    for field in leaf_schema {
         fields.push(decode_typed_value(
             decoder,
             field.data_type(),

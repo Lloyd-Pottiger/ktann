@@ -24,8 +24,7 @@ r000504: 1.3691
 r001343: 1.3692
 r001393: 1.3858
 r001522: 1.3923
-usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=2000 exact_rerank_candidates=5
-exhausted: exact_rerank_candidates
+usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=2000 exact_rerank_candidates=16
 
 # The nullable f64 field filters exactly: score <= 10.5 keeps ordinals 0..=9
 # and 3 (NULL) never qualifies under SQL three-valued logic.
@@ -65,8 +64,7 @@ r000479: 1.7040
 r000395: 1.7145
 r001340: 1.7207
 r000787: 1.7227
-usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=2000 exact_rerank_candidates=21
-exhausted: exact_rerank_candidates
+usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=2000 exact_rerank_candidates=25
 
 # IN on the Tree Key field plus NOT NULL on the nullable score.
 search k=10 vector=[0,0,0,0,0,0,0,0] where=0:in:1 where=1:notnull
@@ -81,8 +79,7 @@ r000904: 1.4172
 r000356: 1.4176
 r001254: 1.4284
 r001364: 1.4314
-usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=2000 exact_rerank_candidates=13
-exhausted: exact_rerank_candidates
+usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=2000 exact_rerank_candidates=16
 
 # Not-equal excludes exactly the matching score.
 search k=5 vector=[0,0,0,0,0,0,0,0] where=1:ne:5.5 where=1:le:10.5
@@ -92,7 +89,7 @@ r000008: 2.1333
 r000006: 2.7269
 r000002: 3.2921
 r000004: 3.4862
-usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=2000 exact_rerank_candidates=5
+usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=2000 exact_rerank_candidates=8
 
 # ----------------------------------------------------------------------
 # A5: an empty tree reports zero hits with budget usage still accounted.
@@ -131,14 +128,14 @@ search k=2 vector=[0,0]
 ----
 a: 0.0000
 b: 1.0000
-usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=6 exact_rerank_candidates=4
+usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=6 exact_rerank_candidates=6
 
 search k=3 vector=[0,0]
 ----
 a: 0.0000
 b: 1.0000
 c: 1.0000
-usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=6 exact_rerank_candidates=4
+usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=6 exact_rerank_candidates=6
 
 search k=4 vector=[0,0]
 ----
@@ -146,7 +143,7 @@ a: 0.0000
 b: 1.0000
 c: 1.0000
 d: 1.0000
-usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=6 exact_rerank_candidates=4
+usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=6 exact_rerank_candidates=6
 
 # The tie order is global: it is identical after the root split scatters
 # the duplicates across two leaves.
@@ -160,7 +157,7 @@ a: 0.0000
 b: 1.0000
 c: 1.0000
 d: 1.0000
-usage: scanned_tree_keys=1 visited_partitions=3 visited_leaf_entries=6 exact_rerank_candidates=4
+usage: scanned_tree_keys=1 visited_partitions=3 visited_leaf_entries=6 exact_rerank_candidates=6
 
 validate
 ----
@@ -235,7 +232,7 @@ b: 0.0000
 c: 0.0000
 d: 0.0000
 f: 0.0513
-usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=6 exact_rerank_candidates=4
+usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=6 exact_rerank_candidates=6
 
 split tree=1 partition=1
 ----
@@ -247,7 +244,7 @@ b: 0.0000
 c: 0.0000
 d: 0.0000
 f: 0.0513
-usage: scanned_tree_keys=1 visited_partitions=3 visited_leaf_entries=6 exact_rerank_candidates=4
+usage: scanned_tree_keys=1 visited_partitions=3 visited_leaf_entries=6 exact_rerank_candidates=6
 
 search k=4 vector=[1,0] where=0:eq:1
 ----
@@ -255,7 +252,7 @@ b: 0.0000
 c: 0.0000
 d: 0.0000
 f: 0.0513
-usage: scanned_tree_keys=1 visited_partitions=3 visited_leaf_entries=6 exact_rerank_candidates=4
+usage: scanned_tree_keys=1 visited_partitions=3 visited_leaf_entries=6 exact_rerank_candidates=6
 
 validate
 ----

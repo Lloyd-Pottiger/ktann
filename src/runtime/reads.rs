@@ -15,9 +15,10 @@ use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, PayloadProjection, Result, StoredRecord};
 use crate::storage::backend::{Backend, ReadOps, WriteTxn};
-use crate::storage::keys::{LogicalKey, TreeKey};
+use crate::storage::keys::{self, LogicalKey, TreeKey};
 use crate::storage::values::{
     IndexLifecycle, IndexManifest, PartitionHeader, PartitionTransition, PersistentValue,
+    ValueCodec,
 };
 use crate::storage::{ReadLogicalTxn, RecordGroupRead, WriteLogicalTxn, topology};
 
@@ -56,16 +57,29 @@ pub(crate) async fn batch_get_records<B: Backend>(
         .collect())
 }
 
-/// Validates the persisted Manifest of the opened handle in one snapshot.
-async fn validate_manifest<T: ReadOps>(
-    txn: &mut ReadLogicalTxn<'_, T>,
+/// Validates raw persisted Manifest bytes against the opened Active handle.
+///
+/// The fast path compares canonical bytes via `memcmp` with zero allocations.
+/// Any mismatch falls back to full bootstrap decoding so lifecycle transitions
+/// (`IndexNotFound`, `IndexDropping`, `IndexBuilding`), unsupported format
+/// versions (`UnsupportedFormat`), and identity or wire mismatches
+/// (`Corruption`) remain classified identically.
+pub(crate) fn validate_raw_active_manifest(
+    raw: Option<Bytes>,
     handle: &IndexManifest,
-) -> Result<IndexManifest> {
-    opened_manifest(
-        txn.get(LogicalKey::Manifest(handle.logical_index_id()))
-            .await?,
-        handle,
-    )
+) -> Result<()> {
+    if let Some(bytes) = &raw
+        && bytes.as_ref() == handle.expected_active_manifest_bytes()
+    {
+        return Ok(());
+    }
+    let value = raw
+        .map(|bytes| {
+            ValueCodec::bootstrap().decode(&LogicalKey::Manifest(handle.logical_index_id()), bytes)
+        })
+        .transpose()?;
+    opened_manifest(value, handle)?;
+    Ok(())
 }
 
 /// Opens one read transaction bound to the Logical Index, validating the
@@ -79,10 +93,11 @@ pub(crate) async fn open_validated_read<'b, 'm, B: Backend>(
     backend: &'b B,
     handle_manifest: &'m IndexManifest,
 ) -> Result<ReadLogicalTxn<'m, B::ReadTxn<'b>>> {
-    let raw = backend.begin_read().await?;
-    let mut txn = ReadLogicalTxn::bootstrap(raw);
-    validate_manifest(&mut txn, handle_manifest).await?;
-    Ok(ReadLogicalTxn::for_index(txn.into_raw(), handle_manifest))
+    let mut raw = backend.begin_read().await?;
+    let key = keys::manifest_key(handle_manifest.logical_index_id());
+    let bytes = raw.get(key.into()).await?;
+    validate_raw_active_manifest(bytes, handle_manifest)?;
+    Ok(ReadLogicalTxn::for_index(raw, handle_manifest))
 }
 
 /// One validated partition authority pair and the snapshot that owns it.
@@ -145,7 +160,7 @@ pub(crate) fn opened_manifest(
 ) -> Result<IndexManifest> {
     match value {
         Some(PersistentValue::IndexManifest(current)) => match current.lifecycle() {
-            IndexLifecycle::Active if current.has_same_immutable_identity(handle) => Ok(current),
+            IndexLifecycle::Active if current.has_same_immutable_identity(handle) => Ok(*current),
             IndexLifecycle::Active => Err(Error::new(ErrorKind::Corruption)),
             IndexLifecycle::Building => Err(Error::new(ErrorKind::IndexBuilding)),
             IndexLifecycle::Dropping => Err(Error::new(ErrorKind::IndexDropping)),
@@ -170,4 +185,106 @@ fn stored_record(include_payload: bool, group: RecordGroupRead) -> StoredRecord 
         (false, _) => PayloadProjection::NotLoaded,
     };
     StoredRecord::new(id, Arc::from(vector), fields, payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+
+    use super::validate_raw_active_manifest;
+    use crate::api::{ErrorKind, IndexConfig, LogicalIndexId, Metric};
+    use crate::storage::values::{IndexLifecycle, IndexManifest, PersistentValue, ValueCodec};
+
+    fn test_manifest(
+        lifecycle: IndexLifecycle,
+        index_id: u64,
+        dimension: usize,
+        seed: [u8; 32],
+    ) -> IndexManifest {
+        IndexManifest::new(
+            lifecycle,
+            LogicalIndexId::new(index_id).expect("nonzero id"),
+            IndexConfig::new(dimension, Metric::L2).expect("valid config"),
+            seed,
+        )
+        .expect("valid manifest")
+    }
+
+    #[test]
+    fn validate_raw_active_manifest_fast_path_and_error_classification() {
+        let handle = test_manifest(IndexLifecycle::Active, 7, 4, [1; 32]);
+        let codec = ValueCodec::bootstrap();
+
+        // Fast path: exact canonical bytes pass via memcmp.
+        let canonical = Bytes::copy_from_slice(handle.expected_active_manifest_bytes());
+        assert!(validate_raw_active_manifest(Some(canonical.clone()), &handle).is_ok());
+
+        // Absent manifest -> IndexNotFound.
+        assert_eq!(
+            validate_raw_active_manifest(None, &handle)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::IndexNotFound
+        );
+
+        // Dropping and Building lifecycles classify distinctly on mismatch fallback.
+        let dropping = test_manifest(IndexLifecycle::Dropping, 7, 4, [1; 32]);
+        let dropping_bytes = Bytes::from(
+            codec
+                .encode(&PersistentValue::IndexManifest(Box::new(dropping)))
+                .expect("encode dropping"),
+        );
+        assert_eq!(
+            validate_raw_active_manifest(Some(dropping_bytes), &handle)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::IndexDropping
+        );
+
+        let building = test_manifest(IndexLifecycle::Building, 7, 4, [1; 32]);
+        let building_bytes = Bytes::from(
+            codec
+                .encode(&PersistentValue::IndexManifest(Box::new(building)))
+                .expect("encode building"),
+        );
+        assert_eq!(
+            validate_raw_active_manifest(Some(building_bytes), &handle)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::IndexBuilding
+        );
+
+        // Different immutable identity -> Corruption.
+        let wrong_seed = test_manifest(IndexLifecycle::Active, 7, 4, [2; 32]);
+        let wrong_seed_bytes = Bytes::from(
+            codec
+                .encode(&PersistentValue::IndexManifest(Box::new(wrong_seed)))
+                .expect("encode wrong seed"),
+        );
+        assert_eq!(
+            validate_raw_active_manifest(Some(wrong_seed_bytes), &handle)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
+
+        // Unsupported format version bytes (after 1-byte ValueKind tag) -> UnsupportedFormat.
+        let mut future_version = canonical.to_vec();
+        future_version[1] = 0x7f;
+        assert_eq!(
+            validate_raw_active_manifest(Some(Bytes::from(future_version)), &handle)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::UnsupportedFormat
+        );
+
+        // Truncated wire bytes -> Corruption.
+        let truncated = canonical.slice(..canonical.len() - 1);
+        assert_eq!(
+            validate_raw_active_manifest(Some(truncated), &handle)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
+    }
 }

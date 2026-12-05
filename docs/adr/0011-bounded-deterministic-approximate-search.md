@@ -13,6 +13,39 @@ and retained-branch continuation in Search Design section 6.1. Unfiltered and
 explicit HNSW traversal keep top-B. Total visit budgets, deterministic ordering,
 snapshot consistency and bounded approximate outcomes remain in force.
 
+## Amendment (2026-12-05)
+
+- **`exact_rerank_candidates` ceiling and exhaustion flag removed**:
+  `SearchBudgets` and `SearchBudgetExhaustion` cover only the two
+  caller-controlled dimensions (`scanned_tree_keys` and `visited_partitions`).
+  Exact-rerank pool capacity is strictly engine-owned as
+  `M = min(max(16, k + ceil(k / 4)), 65_536)` (`DEFAULT_EXACT_RERANK_FLOOR = 16`),
+  and `SearchBudgetUsage::exact_rerank_candidates` reports actual reranked
+  candidates observationally (identical cold vs warm).
+- **Default visited-partition budget and `RoutingMode`**:
+  `DEFAULT_VISITED_PARTITIONS` increases from `1,024` to `4,096` (hard cap
+  `16,384`). `RoutingMode` has no `Default` impl; leaving
+  `SearchOptions::routing_mode` unset (`None`) selects automatic routing.
+- **Lazy HNSW-first filtered routing (`LazyHnswFallback`)**: on a Local Graph
+  Index, automatic filtered search (`routing_mode == None` with a residual leaf
+  predicate) routes internal partitions via HNSW first
+  (`ef_search = 64`, `effective_ef = min(n, max(ef_search, B))`), retaining
+  each HNSW-routed parent (`HnswFallbackParent` with sorted `hnsw_emitted`
+  child keys) and falling back lazily per parent to Exact SoA scan only when
+  HNSW-selected leaves run dry before reaching `leaf_beam` effective leaves
+  (skipping same-parent emitted children while still failing closed on
+  multi-parent DAG duplicates).
+- **`EffectiveLeaves` wave floor and anti-starvation**: filtered traversal
+  (`Exact` and `LazyHnswFallback`) applies an adaptive refill wave floor
+  `MIN_EFFECTIVE_LEAF_WAVE = 16` (clamped by `leaf_beam` and remaining visits)
+  to prevent geometric wave collapse on moderate-selectivity filters, plus
+  per-tree anti-starvation (`leaves_since_expand >= leaf_beam`) so deeper
+  subtrees and root HNSW fallbacks do not starve behind distant leaves under
+  one branch. See
+  [Search Design §6.1](../design/search.md#61-snapshot-and-traversal-order),
+  [§7](../design/search.md#7-search-budgets-and-response), and
+  [Public API §5](../design/api.md#5-search-contract).
+
 Search uses level-scaled beam traversal and one hard budget over scanned Tree Keys, visited partitions, and exact-rerank candidates; the requested k is only an upper bound. Traversal and tie-breaking are deterministic within one snapshot and codec. Production v1 uses the scalar f64 RaBitQ kernel so conservative interval bounds do not depend on an unaccounted CPU-selected f32/SIMD error. Budget exhaustion returns accumulated hits plus usage and exhaustion details, while deadline or cancellation is an error; hits contain only Record IDs and exact distances, deliberately avoiding fill guarantees, implicit payload reads, and cross-call snapshot sessions.
 
 RaBitQ candidate retention is bounded in two stages. For a leaf with n eligible entries, `r=min(n,max(2*k,64))`; it retains the rough top r, adds interval-overlap entries whose lower bound does not exceed that leaf's r-th upper bound, and caps this intermediate set at `min(4*r, remaining request rerank budget)`, truncating by lower bound, estimated distance, then Record ID. The merged candidates use the global kth-smallest upper bound, or positive infinity when fewer than k candidates exist, are sorted by estimated distance and Record ID, truncated to remaining rerank budget, and only then batch-read for exact distance. Checked arithmetic rejects overflow. SearchOutcome reports `rabitq_overlap_truncated=true` if any leaf cap discarded a qualifying overlap; this makes the recall/resource trade-off visible while preventing wide error intervals from retaining every scanned entry in the candidate pool.

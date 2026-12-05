@@ -588,11 +588,6 @@ fn compare_lifecycle_search(
             baseline.truncation.visited_partitions,
             candidate.truncation.visited_partitions,
         ),
-        (
-            "exact rerank candidates",
-            baseline.truncation.exact_rerank_candidates,
-            candidate.truncation.exact_rerank_candidates,
-        ),
     ] {
         relative_regression(
             result,
@@ -1224,7 +1219,6 @@ mod tests {
                 search_budgets: SearchBudgetConfiguration {
                     scanned_tree_keys: budget_configuration(4_096, 4_096),
                     visited_partitions: budget_configuration(1_024, 1_024),
-                    exact_rerank_candidates: budget_configuration(65_536, 100),
                 },
                 write_beam_size: 8,
                 refinement_rounds: None,

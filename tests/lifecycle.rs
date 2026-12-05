@@ -101,7 +101,7 @@ async fn read_manifest(backend: &MemoryBackend, name: &IndexName) -> Option<Inde
         .await
         .expect("read manifest")
     {
-        Some(PersistentValue::IndexManifest(manifest)) => Some(manifest),
+        Some(PersistentValue::IndexManifest(manifest)) => Some(*manifest),
         _ => None,
     }
 }
@@ -1023,9 +1023,9 @@ async fn in_flight_drop_preserves_same_name_replacement() {
                     .expect("manifest");
                 txn.put(
                     keys::LogicalKey::Manifest(original.logical_index_id()),
-                    PersistentValue::IndexManifest(
+                    PersistentValue::IndexManifest(Box::new(
                         manifest.with_lifecycle(IndexLifecycle::Dropping),
-                    ),
+                    )),
                 )
                 .await
                 .expect("mark dropping");

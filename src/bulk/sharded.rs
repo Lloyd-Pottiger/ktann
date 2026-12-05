@@ -2411,7 +2411,7 @@ pub(crate) fn encode_leaf_shard(
         let mut leaf_entry_kvs = Vec::with_capacity(leaf.members.len());
         for &row_idx in &leaf.members {
             let row = &shard.rows.rows[row_idx];
-            let fields = if has_fields {
+            let leaf_fields = if has_fields {
                 if row.fields.is_empty() {
                     return Err(corrupt());
                 }
@@ -2420,14 +2420,16 @@ pub(crate) fn encode_leaf_shard(
                 if decoded_id != row.id {
                     return Err(corrupt());
                 }
-                decoded_fields
+                manifest
+                    .project_leaf_fields(&decoded_fields)
+                    .map_err(|_| corrupt())?
             } else if row.fields.is_empty() {
                 Box::<[Value]>::default()
             } else {
                 return Err(corrupt());
             };
             if let Some(syn) = synopsis.as_mut() {
-                syn.expand(manifest, &fields)?;
+                syn.expand(manifest, &leaf_fields)?;
             }
             let rabitq = RaBitQ::quantize_validated(shard.rows.vector(row.vec_slot))?;
             let rabitq_len = rabitq.as_bytes().len();
@@ -2442,7 +2444,7 @@ pub(crate) fn encode_leaf_shard(
                 },
                 PersistentValue::LeafEntry(LeafEntry::new_validated(
                     row.id.clone(),
-                    fields,
+                    leaf_fields,
                     rabitq,
                 )),
             )?;

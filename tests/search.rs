@@ -12,8 +12,8 @@ use std::time::Instant;
 use bytes::Bytes;
 use ktann::api::{
     CompareOp, DataType, ErrorKind, FieldId, FieldSchema, Index, IndexConfig, Metric,
-    OperationOptions, Predicate, Record, SearchBudgets, SearchOptions, SearchOutcome,
-    SearchRequest, Value, VerifyOptions,
+    OperationOptions, Predicate, Record, SearchOptions, SearchOutcome, SearchRequest, Value,
+    VerifyOptions,
 };
 use ktann::runtime::Runtime;
 use ktann::storage::backend::{Backend, ScanLimits, WriteTxn};
@@ -203,16 +203,14 @@ fn hit_parts(outcome: &SearchOutcome) -> Vec<(Bytes, f64)> {
 
 fn assert_no_budget_exhaustion(outcome: &SearchOutcome) {
     assert!(
-        !outcome.exhausted.scanned_tree_keys
-            && !outcome.exhausted.visited_partitions
-            && !outcome.exhausted.exact_rerank_candidates,
+        !outcome.exhausted.scanned_tree_keys && !outcome.exhausted.visited_partitions,
         "no budget dimension is exhausted: {:?}",
         outcome.exhausted
     );
 }
 
 fn search_request(k: usize) -> SearchRequest {
-    SearchRequest::new(Arc::from([0.0_f32]), k).expect("valid request")
+    SearchRequest::new([0.0_f32], k).expect("valid request")
 }
 
 /// Four trees with two records each, ordered so the global top four are the
@@ -326,7 +324,7 @@ async fn packed_search_preserves_results_and_budgets_across_cache_modes() {
             let mut scans = [0; 2];
             for scan_count in &mut scans {
                 let options = SearchOptions::default();
-                let request = SearchRequest::new(Arc::from(vectors[0]), 2)
+                let request = SearchRequest::new(vectors[0], 2)
                     .expect("valid query")
                     .with_options(options);
                 backend.reset_operation_counts();
@@ -343,7 +341,7 @@ async fn packed_search_preserves_results_and_budgets_across_cache_modes() {
                     control = Some(outcome);
                 }
             }
-            // Zero-Tree-Key startup batches Manifest + TreeManifest + root Header
+            // Zero-Tree-Key startup batches Manifest + root Header
             // without a directory scan, so the cold search scans only the one
             // leaf body. A retained body removes that body scan on the rerun;
             // disabled and oversized caches must read it again.
@@ -471,7 +469,6 @@ async fn every_budget_dimension_reports_exactly_its_own_exhaustion() {
     assert_eq!(outcome.usage.scanned_tree_keys, 2);
     assert!(outcome.exhausted.scanned_tree_keys);
     assert!(!outcome.exhausted.visited_partitions);
-    assert!(!outcome.exhausted.exact_rerank_candidates);
     assert_eq!(
         hit_parts(&outcome),
         brute_force(&rows, 0.0, 4, |row| row.2 <= 1)
@@ -492,41 +489,30 @@ async fn every_budget_dimension_reports_exactly_its_own_exhaustion() {
     assert_eq!(outcome.usage.visited_partitions, 2);
     assert!(!outcome.exhausted.scanned_tree_keys);
     assert!(outcome.exhausted.visited_partitions);
-    assert!(!outcome.exhausted.exact_rerank_candidates);
     assert_eq!(
         hit_parts(&outcome),
         brute_force(&rows, 0.0, 4, |row| row.2 <= 1)
     );
     runtime.shutdown().await.expect("shutdown");
 
-    // Exact rerank candidates: two trees of ten identical vectors each. Every
-    // interval coincides, so the global candidate pool truncates to the
-    // Runtime ceiling and reports exact-rerank budget exhaustion.
-    let backend = shared_backend(TestConfig::default());
-    let search_budgets = SearchBudgets::new(4_096, 1_024, 3).expect("valid exact-rerank ceiling");
-    let runtime_config = support::manual_maintenance_config()
-        .with_default_search_budgets(search_budgets)
-        .expect("valid runtime search budgets");
-    let runtime = Runtime::new(backend, runtime_config).expect("runtime is valid");
-    let index = runtime
-        .create_index("index", config())
-        .await
-        .expect("create index");
+    // Exact rerank candidates are engine-sized (`max(16, k + ceil(k / 4))`)
+    // and reported observationally: with 80 tied vectors across two trees,
+    // search deterministically reranks 16 candidates for `k = 2`.
+    let (_backend, runtime, index) = setup().await;
     let mut rows: Vec<Row> = Vec::new();
-    for i in 0..10_u8 {
-        rows.push((format!("a{i}").into_bytes(), 1.0, 1, None));
-        rows.push((format!("b{i}").into_bytes(), 1.0, 2, None));
+    for i in 0..40_u8 {
+        rows.push((format!("a{i:02}").into_bytes(), 1.0, 1, None));
+        rows.push((format!("b{i:02}").into_bytes(), 1.0, 2, None));
     }
     insert_all(&index, &rows).await;
     let outcome = index.search(search_request(2)).await.expect("search");
-    assert_eq!(outcome.usage.exact_rerank_candidates, 3);
-    assert!(outcome.exhausted.exact_rerank_candidates);
+    assert_eq!(outcome.usage.exact_rerank_candidates, 16);
     assert!(!outcome.exhausted.scanned_tree_keys);
     assert!(!outcome.exhausted.visited_partitions);
     assert_eq!(outcome.hits.len(), 2);
     assert!(outcome.hits.iter().all(|hit| hit.distance() == 1.0));
 
-    // The depleted outcome is deterministic across identical resubmissions.
+    // The bounded outcome is deterministic across identical resubmissions.
     let rerun = index.search(search_request(2)).await.expect("search");
     assert_eq!(hit_parts(&rerun), hit_parts(&outcome));
     assert_eq!(rerun.usage, outcome.usage);
@@ -616,13 +602,7 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
     let synopsis = |partition, row: &Row| {
         let mut synopsis = PartitionSynopsis::empty(&manifest);
         synopsis
-            .expand(
-                &manifest,
-                &[
-                    Value::I64(row.2),
-                    row.3.map(Value::I64).unwrap_or(Value::Null),
-                ],
-            )
+            .expand(&manifest, &[row.3.map(Value::I64).unwrap_or(Value::Null)])
             .expect("expand synopsis");
         (
             LogicalKey::Synopsis {
@@ -865,12 +845,17 @@ async fn inconsistent_persistent_state_fails_closed() {
     .await
     .expect("delete record");
     txn.commit().await.expect("commit missing record");
-    let error = index
+    // Use a cold Runtime so out-of-band raw KV deletion (which does not bump
+    // Header.cache_epoch) is not masked by the prior warm Ready-leaf record cache.
+    runtime.shutdown().await.expect("shutdown");
+    let cold_runtime = make_runtime(backend.clone());
+    let cold_index = cold_runtime.open_index("index").await.expect("reopen");
+    let error = cold_index
         .search(search_request(4))
         .await
         .expect_err("missing VectorRecord is corruption");
     assert_eq!(error.kind(), ErrorKind::Corruption);
-    runtime.shutdown().await.expect("shutdown");
+    cold_runtime.shutdown().await.expect("shutdown");
 
     // Malformed Leaf Entry bytes fail closed at decode time.
     let (backend, runtime, index) = setup().await;
@@ -984,13 +969,7 @@ async fn a_duplicate_record_id_across_partitions_fails_closed() {
     let synopsis = |partition, row: &Row| {
         let mut synopsis = PartitionSynopsis::empty(&manifest);
         synopsis
-            .expand(
-                &manifest,
-                &[
-                    Value::I64(row.2),
-                    row.3.map(Value::I64).unwrap_or(Value::Null),
-                ],
-            )
+            .expand(&manifest, &[row.3.map(Value::I64).unwrap_or(Value::Null)])
             .expect("expand synopsis");
         (
             LogicalKey::Synopsis {
@@ -1195,7 +1174,9 @@ async fn a_dropping_or_dropped_index_fails_closed_for_search() {
         let mut txn = WriteLogicalTxn::bootstrap(raw, limits, budget);
         txn.put(
             LogicalKey::Manifest(manifest.logical_index_id()),
-            PersistentValue::IndexManifest(manifest.with_lifecycle(IndexLifecycle::Dropping)),
+            PersistentValue::IndexManifest(Box::new(
+                manifest.with_lifecycle(IndexLifecycle::Dropping),
+            )),
         )
         .await
         .expect("put dropping manifest");
@@ -1227,12 +1208,12 @@ async fn invalid_requests_fail_before_admission() {
     insert_all(&index, &fanout_rows()).await;
 
     // The query dimension must match the Manifest.
-    let request = SearchRequest::new(Arc::from([0.0_f32, 1.0]), 4).expect("valid request");
+    let request = SearchRequest::new([0.0_f32, 1.0], 4).expect("valid request");
     let error = index.search(request).await.expect_err("wrong dimension");
     assert_eq!(error.kind(), ErrorKind::InvalidArgument);
 
     // A zero-k request is rejected at construction.
-    assert!(SearchRequest::new(Arc::from([0.0_f32]), 0).is_err());
+    assert!(SearchRequest::new([0.0_f32], 0).is_err());
     runtime.shutdown().await.expect("shutdown");
 }
 
@@ -1249,35 +1230,41 @@ async fn active_search_yields_and_cancels_with_ready_only_storage() {
             .create_index("cooperative", IndexConfig::new(8, Metric::L2).unwrap())
             .await
             .unwrap();
-        for id in 0..512_u32 {
-            index
-                .insert(
-                    Record::new(
-                        Bytes::copy_from_slice(&id.to_be_bytes()),
-                        vec![id as f32; 8],
-                        vec![],
+        // Exceed the 1,024-record rerank batch ceiling so warm reranking
+        // spans multiple `batch_get` calls and yields between them.
+        const RECORD_COUNT: usize = 1_152;
+        for chunk_start in (0..RECORD_COUNT as u32).step_by(64) {
+            let mutations: Vec<_> = (chunk_start..(chunk_start + 64).min(RECORD_COUNT as u32))
+                .map(|id| {
+                    ktann::api::Mutation::Insert(
+                        Record::new(
+                            Bytes::copy_from_slice(&id.to_be_bytes()),
+                            vec![id as f32; 8],
+                            vec![],
+                        )
+                        .unwrap(),
                     )
-                    .unwrap(),
-                )
-                .await
-                .unwrap();
+                })
+                .collect();
+            index.batch_mutate(mutations).await.unwrap();
         }
         for warm in [false, true] {
-            backend.reset_operation_counts();
             if warm {
                 index
-                    .search(SearchRequest::new(vec![0.0; 8], 512).unwrap())
+                    .search(SearchRequest::new(vec![0.0; 8], RECORD_COUNT).unwrap())
                     .await
                     .unwrap();
             }
-            let full_rerank_reads = backend.operation_counts().batch_get;
             backend.reset_operation_counts();
             let cancellation = CancellationToken::new();
             let search_index = index.clone();
             let options = OperationOptions::default().with_cancellation(cancellation.clone());
             let task = tokio::spawn(async move {
                 search_index
-                    .search_with_control(SearchRequest::new(vec![0.0; 8], 512).unwrap(), options)
+                    .search_with_control(
+                        SearchRequest::new(vec![0.0; 8], RECORD_COUNT).unwrap(),
+                        options,
+                    )
                     .await
             });
             loop {
@@ -1288,16 +1275,18 @@ async fn active_search_yields_and_cancels_with_ready_only_storage() {
                 );
                 let counts = backend.operation_counts();
                 if if warm {
-                    // Zero-Tree-Key startup performs 1 batch_get before rerank;
-                    // `> 1` proves exact reranking has started.
-                    counts.batch_get > 1
+                    // Warm search performs only the single startup Manifest + Header
+                    // `batch_get`, then cooperatively yields during cached leaf scoring
+                    // and warm record reranking without issuing scans or record reads.
+                    counts.batch_get == 1
                 } else {
                     counts.scan >= 1
                 } {
                     if warm {
-                        assert!(
-                            counts.batch_get < full_rerank_reads,
-                            "observer must run before reranking finishes"
+                        assert_eq!(counts.scan, 0, "warm search must not scan leaf body");
+                        assert_eq!(
+                            counts.batch_get, 1,
+                            "warm search must skip record KV batch_get"
                         );
                     } else {
                         assert_eq!(
@@ -1321,11 +1310,11 @@ async fn active_search_yields_and_cancels_with_ready_only_storage() {
         }
         // Cancellation must not damage membership, cache publication, or admission.
         let outcome = index
-            .search(SearchRequest::new(vec![0.0; 8], 512).unwrap())
+            .search(SearchRequest::new(vec![0.0; 8], RECORD_COUNT).unwrap())
             .await
             .unwrap();
-        assert_eq!(outcome.hits.len(), 512);
-        assert_eq!(outcome.usage.visited_leaf_entries, 512);
+        assert_eq!(outcome.hits.len(), RECORD_COUNT);
+        assert_eq!(outcome.usage.visited_leaf_entries, RECORD_COUNT as u64);
         runtime.shutdown().await.unwrap();
     })
     .await
@@ -1556,9 +1545,12 @@ async fn pure_tree_key_filters_use_point_reads_and_skip_leaf_synopses() {
     assert_eq!(eq_outcome.usage.scanned_tree_keys, 1);
     let eq_counts = backend.operation_counts();
     assert_eq!(eq_counts.scan, 0, "exact Tree Key must not scan directory");
-    // 1 Manifest get + 1 TreeManifest get + 1 root Header get (0 Synopsis gets!).
+    // 1 Manifest get + 1 TreeManifest get + 1 root Header get (0 Synopsis gets, 0 warm rerank batch_gets!).
     assert_eq!(eq_counts.get, 3);
-    assert_eq!(eq_counts.batch_get, 1, "only exact rerank batch_get");
+    assert_eq!(
+        eq_counts.batch_get, 0,
+        "warm exact rerank skips record batch_get"
+    );
 
     // Multi-tenant IN uses `batch_get` for TreeManifests and 0 Synopsis reads.
     backend.reset_operation_counts();
@@ -1578,8 +1570,8 @@ async fn pure_tree_key_filters_use_point_reads_and_skip_leaf_synopses() {
     assert_eq!(in_counts.scan, 0, "IN Tree Keys must not scan directory");
     // 1 Manifest get; both funded root Headers coalesce into one batch_get (0 Synopsis reads!).
     assert_eq!(in_counts.get, 1);
-    // 1 TreeManifest batch_get + 1 funded root Header batch_get + 1 exact rerank batch_get.
-    assert_eq!(in_counts.batch_get, 3);
+    // 1 TreeManifest batch_get + 1 funded root Header batch_get (0 warm rerank batch_gets!).
+    assert_eq!(in_counts.batch_get, 2);
 
     runtime.shutdown().await.expect("shutdown");
 }
@@ -1674,6 +1666,9 @@ async fn cross_field_tree_key_disjunction_and_negated_or_match_oracle() {
     );
 
     // Negated OR on Tree Key field: NOT(tenant = 1 OR tenant = 2) selects tenant 3.
+    // `NotEq` stays unbounded in directory range planning (avoiding fragmented
+    // multi-range scans) and is filtered out before visiting non-matching trees.
+    backend.reset_operation_counts();
     let negated_or = Predicate::Not(Box::new(Predicate::Or(vec![
         Predicate::Compare {
             field: FieldId(0),
@@ -1692,7 +1687,16 @@ async fn cross_field_tree_key_disjunction_and_negated_or_match_oracle() {
         .expect("negated OR search");
     let ids: Vec<&[u8]> = outcome.hits.iter().map(|h| h.id().as_ref()).collect();
     assert_eq!(ids, vec![b"t3-us".as_slice()]);
-    assert_eq!(outcome.usage.scanned_tree_keys, 1);
+    assert_eq!(outcome.usage.scanned_tree_keys, 5);
+    assert_eq!(
+        outcome.usage.visited_partitions, 1,
+        "only the surviving tenant 3 tree is traversed"
+    );
+    assert_eq!(
+        backend.operation_counts().scan,
+        1,
+        "NotEq avoids splitting the directory into fragmented range scans"
+    );
 
     runtime.shutdown().await.expect("shutdown");
 }
@@ -1719,16 +1723,16 @@ async fn zero_tree_key_startup_batches_reads_and_fails_closed_when_dropped() {
 
     // Graphless index works seamlessly with SearchOptions::default() (auto Exact).
     let warm = index
-        .search(SearchRequest::new(Arc::from([1.0_f32, 0.0]), 2).unwrap())
+        .search(SearchRequest::new([1.0_f32, 0.0], 2).unwrap())
         .await
         .expect("default options on graphless index");
     assert_eq!(warm.hits.len(), 2);
 
-    // Warm rerun uses 1 startup batch_get (Manifest + TreeManifest + Root Header)
-    // + 1 exact rerank batch_get, with 0 point gets and 0 scans.
+    // Warm rerun uses only 1 startup batch_get (Manifest + Root Header), with
+    // 0 point gets, 0 scans, and 0 rerank record batch_gets.
     backend.reset_operation_counts();
     let rerun = index
-        .search(SearchRequest::new(Arc::from([1.0_f32, 0.0]), 2).unwrap())
+        .search(SearchRequest::new([1.0_f32, 0.0], 2).unwrap())
         .await
         .expect("warm rerun");
     assert_eq!(rerun.hits.len(), 2);
@@ -1736,18 +1740,597 @@ async fn zero_tree_key_startup_batches_reads_and_fails_closed_when_dropped() {
     assert_eq!(counts.get, 0, "startup must not issue individual gets");
     assert_eq!(counts.scan, 0, "warm zero-Tree-Key search issues 0 scans");
     assert_eq!(
-        counts.batch_get, 2,
-        "1 startup batch_get + 1 rerank batch_get"
+        counts.batch_get, 1,
+        "only the single startup Manifest + Header batch_get"
     );
 
     // Dropping the index must still fail closed with IndexNotFound on the
     // batched startup path (Manifest validated first).
     runtime.drop_index("zero-tk-startup").await.expect("drop");
     let err = index
-        .search(SearchRequest::new(Arc::from([1.0_f32, 0.0]), 2).unwrap())
+        .search(SearchRequest::new([1.0_f32, 0.0], 2).unwrap())
         .await
         .expect_err("dropped index must fail");
     assert_eq!(err.kind(), ErrorKind::IndexNotFound);
+
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn leaf_body_preserves_synopsis_none_non_tree_key_fields_across_cold_and_warm_cache() {
+    use ktann::api::SynopsisConfig;
+
+    let backend = shared_backend(TestConfig::default());
+    let runtime = make_runtime(backend.clone());
+    let cfg = IndexConfig::new(2, Metric::L2)
+        .expect("config")
+        .without_local_graph()
+        .with_fields(vec![
+            FieldSchema::new("tenant", DataType::I64).expect("tenant"),
+            FieldSchema::new("note", DataType::String)
+                .expect("note")
+                .nullable()
+                .with_synopsis(SynopsisConfig::None)
+                .expect("none"),
+            FieldSchema::new("flag", DataType::Bool)
+                .expect("flag")
+                .nullable()
+                .with_synopsis(SynopsisConfig::None)
+                .expect("none"),
+            FieldSchema::new("score", DataType::F64)
+                .expect("score")
+                .nullable(),
+        ])
+        .expect("fields")
+        .with_tree_key_fields(vec![FieldId(0)])
+        .expect("tree key");
+    let index = runtime
+        .create_index("synopsis-none-leaf-cols", cfg)
+        .await
+        .expect("create");
+
+    for (id, vec, note, flag, score) in [
+        (
+            b"r1".as_slice(),
+            [1.0_f32, 0.0],
+            Some("alpha"),
+            Some(true),
+            Some(1.5),
+        ),
+        (
+            b"r2".as_slice(),
+            [1.1_f32, 0.0],
+            Some("beta"),
+            Some(false),
+            Some(2.5),
+        ),
+        (b"r3".as_slice(), [1.2_f32, 0.0], None, None, None),
+    ] {
+        index
+            .insert(
+                Record::new(
+                    Bytes::copy_from_slice(id),
+                    Arc::from(vec),
+                    vec![
+                        Value::I64(7),
+                        note.map(|s| Value::string(s).unwrap())
+                            .unwrap_or(Value::Null),
+                        flag.map(Value::Bool).unwrap_or(Value::Null),
+                        score.map(Value::F64).unwrap_or(Value::Null),
+                    ],
+                )
+                .expect("record"),
+            )
+            .await
+            .expect("insert");
+    }
+
+    // Verify persisted LeafEntry omits Tree Key field (field 0) and retains all
+    // 3 non-Tree-Key fields (including the two SynopsisConfig::None columns).
+    let manifest = support::read_manifest(&backend, index.logical_index_id()).await;
+    let raw = backend.begin_read().await.expect("begin read");
+    let mut txn = ReadLogicalTxn::for_index(raw, &manifest);
+    let range = LogicalRange::leaf_entries(&manifest, &tree_key(7), pk(1)).expect("range");
+    let page = txn
+        .scan(
+            &range,
+            None,
+            ScanLimits {
+                item_limit: 16,
+                byte_limit: 1 << 20,
+            },
+        )
+        .await
+        .expect("scan");
+    assert_eq!(page.items().len(), 3);
+    for item in page.items() {
+        let PersistentValue::LeafEntry(entry) = item.value() else {
+            panic!("expected leaf entry");
+        };
+        assert_eq!(
+            entry.fields().len(),
+            3,
+            "persisted LeafEntry omits Tree Key and keeps all non-Tree-Key fields"
+        );
+    }
+
+    // Run both cold (first search populates SoA LeafBody cache) and warm (second
+    // search hits cached LeafBody with 0 leaf scans) on predicates targeting every
+    // SynopsisConfig::None column plus nullable checks.
+    // Tuple: (predicate, expected IDs, expected warm TreeKey-directory scans).
+    let predicates: Vec<(Predicate, &[&[u8]], usize)> = vec![
+        (
+            Predicate::And(vec![
+                Predicate::Compare {
+                    field: FieldId(0),
+                    op: CompareOp::Eq,
+                    value: Value::I64(7),
+                },
+                Predicate::Compare {
+                    field: FieldId(1),
+                    op: CompareOp::Eq,
+                    value: Value::string("alpha").unwrap(),
+                },
+                Predicate::Compare {
+                    field: FieldId(2),
+                    op: CompareOp::Eq,
+                    value: Value::Bool(true),
+                },
+            ]),
+            &[b"r1"],
+            0,
+        ),
+        (Predicate::IsNull(FieldId(1)), &[b"r3"], 1),
+        (
+            Predicate::And(vec![
+                Predicate::Compare {
+                    field: FieldId(2),
+                    op: CompareOp::Eq,
+                    value: Value::Bool(false),
+                },
+                Predicate::Compare {
+                    field: FieldId(3),
+                    op: CompareOp::Gt,
+                    value: Value::F64(2.0),
+                },
+            ]),
+            &[b"r2"],
+            1,
+        ),
+    ];
+
+    for (predicate, expected, expected_warm_scans) in &predicates {
+        // Cold / first pass.
+        let first = index
+            .search(
+                SearchRequest::new([1.0_f32, 0.0], 5)
+                    .unwrap()
+                    .with_predicate(predicate.clone()),
+            )
+            .await
+            .expect("search first");
+        let ids: Vec<&[u8]> = first.hits.iter().map(|h| h.id().as_ref()).collect();
+        assert_eq!(ids, *expected);
+
+        // Warm pass must serve from cached LeafBody with zero leaf scans.
+        backend.reset_operation_counts();
+        let warm = index
+            .search(
+                SearchRequest::new([1.0_f32, 0.0], 5)
+                    .unwrap()
+                    .with_predicate(predicate.clone()),
+            )
+            .await
+            .expect("search warm");
+        let warm_ids: Vec<&[u8]> = warm.hits.iter().map(|h| h.id().as_ref()).collect();
+        assert_eq!(warm_ids, *expected);
+        assert_eq!(
+            backend.operation_counts().scan,
+            *expected_warm_scans,
+            "warm leaf filter must not rescan LeafEntry range"
+        );
+    }
+
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warm_record_cache_skips_kv_record_reads_and_invalidates_on_mutations() {
+    // 1. Zero-Tree-Key index: verify cold vs warm batch_get counts, same-leaf
+    //    upsert invalidation, delete invalidation, and zero-capacity bypass.
+    let backend = shared_backend(TestConfig::default());
+    let runtime = make_runtime(backend.clone());
+    let cfg = IndexConfig::new(2, Metric::L2)
+        .expect("config")
+        .without_local_graph();
+    let index = runtime
+        .create_index("record-cache-ready", cfg.clone())
+        .await
+        .expect("create");
+
+    for i in 0..20_u32 {
+        index
+            .insert(
+                Record::new(
+                    Bytes::from(format!("r{i:02}")),
+                    Arc::from([i as f32 + 1.0, 0.0]),
+                    vec![],
+                )
+                .expect("record"),
+            )
+            .await
+            .expect("insert");
+    }
+
+    let query = || SearchRequest::new([1.0_f32, 0.0], 5).expect("request");
+
+    // Cold search: 1 startup batch_get (Manifest + root Header), 1 leaf scan,
+    // 1 rerank record batch_get (16 candidates for k = 5).
+    backend.reset_operation_counts();
+    let cold = index.search(query()).await.expect("cold search");
+    let cold_ops = backend.operation_counts();
+    assert_eq!(cold.usage.exact_rerank_candidates, 16);
+    assert_eq!(cold.hits[0].id().as_ref(), b"r00");
+    assert_eq!(cold.hits[0].distance(), 0.0);
+    assert_eq!(cold_ops.batch_get, 2);
+    assert_eq!(cold_ops.scan, 1);
+    assert_eq!(cold_ops.get, 0);
+
+    // Warm search: ZERO LeafEntry scan AND ZERO LogicalKey::Record batch_get!
+    // Only the single startup Manifest + Header batch_get remains.
+    backend.reset_operation_counts();
+    let warm = index.search(query()).await.expect("warm search");
+    let warm_ops = backend.operation_counts();
+    assert_eq!(
+        warm_ops.batch_get, 1,
+        "warm rerank must skip record KV reads"
+    );
+    assert_eq!(warm_ops.scan, 0);
+    assert_eq!(warm_ops.get, 0);
+    assert_eq!(warm.usage, cold.usage);
+    assert_eq!(warm.hits.len(), cold.hits.len());
+    for (w, c) in warm.hits.iter().zip(&cold.hits) {
+        assert_eq!(w.id(), c.id());
+        assert_eq!(w.distance().to_bits(), c.distance().to_bits());
+    }
+
+    // Same-leaf upsert of r00 to a far vector bumps the Ready leaf's cache_epoch
+    // and invalidates immediately.
+    index
+        .upsert(
+            Record::new(Bytes::from_static(b"r00"), Arc::from([500.0, 0.0]), vec![])
+                .expect("record"),
+        )
+        .await
+        .expect("same-leaf upsert");
+    backend.reset_operation_counts();
+    let after_upsert = index.search(query()).await.expect("after upsert");
+    assert_eq!(after_upsert.hits[0].id().as_ref(), b"r01");
+    assert_eq!(after_upsert.hits[0].distance(), 1.0);
+    assert_eq!(backend.operation_counts().batch_get, 2);
+
+    // Next search is warm again with zero record KV reads.
+    backend.reset_operation_counts();
+    let warm_after_upsert = index.search(query()).await.expect("warm after upsert");
+    assert_eq!(warm_after_upsert.hits[0].id().as_ref(), b"r01");
+    assert_eq!(backend.operation_counts().batch_get, 1);
+
+    // Delete r01: cache_epoch bumps and invalidates immediately.
+    assert!(
+        index
+            .delete(Bytes::from_static(b"r01"))
+            .await
+            .expect("delete")
+    );
+    backend.reset_operation_counts();
+    let after_delete = index.search(query()).await.expect("after delete");
+    assert_eq!(after_delete.hits[0].id().as_ref(), b"r02");
+    assert_eq!(after_delete.hits[0].distance(), 2.0);
+    assert_eq!(backend.operation_counts().batch_get, 2);
+
+    runtime.shutdown().await.expect("shutdown");
+
+    // 2. Zero-capacity cache (`partition_cache_bytes == 0`) caches zero records.
+    let disabled_cfg = support::manual_maintenance_config()
+        .with_partition_cache_bytes(0)
+        .expect("cache bytes");
+    let disabled_runtime = Runtime::new(backend.clone(), disabled_cfg).expect("runtime");
+    let disabled_index = disabled_runtime
+        .open_index("record-cache-ready")
+        .await
+        .expect("open");
+    for _ in 0..2 {
+        backend.reset_operation_counts();
+        let outcome = disabled_index
+            .search(query())
+            .await
+            .expect("disabled search");
+        assert_eq!(outcome.hits[0].id().as_ref(), b"r02");
+        assert_eq!(outcome.hits[0].distance(), 2.0);
+        assert_eq!(
+            backend.operation_counts().batch_get,
+            2,
+            "partition_cache_bytes == 0 must never cache records"
+        );
+    }
+    disabled_runtime.shutdown().await.expect("shutdown");
+
+    // 3. Cross-leaf (cross-tree) upsert and move-back immediately invalidate via
+    //    both source and destination Ready leaf epochs.
+    let (_cross_backend, cross_runtime, cross_index) = setup().await;
+    insert_all(
+        &cross_index,
+        &[
+            (b"m1".to_vec(), 0.0, 1, None),
+            (b"m2".to_vec(), 5.0, 1, None),
+            (b"m3".to_vec(), 5.0, 2, None),
+        ],
+    )
+    .await;
+    let first = cross_index
+        .search(SearchRequest::new([0.0_f32], 3).unwrap())
+        .await
+        .expect("first cross search");
+    assert_eq!(first.hits[0].id().as_ref(), b"m1");
+    assert_eq!(first.hits[0].distance(), 0.0);
+
+    // Move m1 from tree 1 to tree 2 with a new vector (10.0).
+    cross_index
+        .upsert(record(&(b"m1".to_vec(), 10.0, 2, None)))
+        .await
+        .expect("cross-tree upsert");
+    let moved = cross_index
+        .search(SearchRequest::new([0.0_f32], 3).unwrap())
+        .await
+        .expect("after cross-tree move");
+    assert_eq!(moved.hits[0].distance(), 5.0);
+    assert_eq!(moved.hits[2].id().as_ref(), b"m1");
+    assert_eq!(moved.hits[2].distance(), 10.0);
+
+    // Move m1 back to tree 1 with a third vector (0.5): tree 1's epoch advanced
+    // past the original cached entry so stale vector 0.0 is never served.
+    cross_index
+        .upsert(record(&(b"m1".to_vec(), 0.5, 1, None)))
+        .await
+        .expect("move back upsert");
+    let returned = cross_index
+        .search(SearchRequest::new([0.0_f32], 3).unwrap())
+        .await
+        .expect("after move back");
+    assert_eq!(returned.hits[0].id().as_ref(), b"m1");
+    assert_eq!(returned.hits[0].distance(), 0.5);
+    cross_runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn receiving_split_and_draining_split_leaves_bypass_record_cache() {
+    let (backend, runtime, index) = setup().await;
+    let rows: Vec<Row> = vec![
+        (b"a".to_vec(), 1.0, 7, Some(1)),
+        (b"b".to_vec(), 2.0, 7, Some(2)),
+        (b"c".to_vec(), 3.0, 7, Some(3)),
+    ];
+    insert_all(&index, &rows).await;
+
+    let iid = index.logical_index_id();
+    let manifest = support::read_manifest(&backend, iid).await;
+    let key = tree_key(7);
+    let mut entries = {
+        let mut txn =
+            ReadLogicalTxn::for_index(backend.begin_read().await.expect("read"), &manifest);
+        let page = txn
+            .scan(
+                &LogicalRange::leaf_entries(&manifest, &key, pk(1)).expect("range"),
+                None,
+                ScanLimits {
+                    item_limit: 16,
+                    byte_limit: 1 << 20,
+                },
+            )
+            .await
+            .expect("scan");
+        page.into_items()
+    };
+
+    // Place root (pk(1)) into DrainingSplit with ReceivingSplit targets pk(2)
+    // and pk(3): all 3 leaves are non-Ready and must bypass record caching.
+    let mut write = WriteLogicalTxn::for_index(
+        backend.begin_write().await.expect("write"),
+        &manifest,
+        backend.hard_limits(),
+        backend.admission_budget(),
+    );
+    let mut mutations = write.mutations();
+    let entry_c = entries.pop().expect("c");
+    let entry_b = entries.pop().expect("b");
+    let _entry_a = entries.pop().expect("a");
+    mutations
+        .delete(LogicalKey::LeafEntry {
+            index: iid,
+            tree_key: key.clone(),
+            partition: pk(1),
+            id: Bytes::from_static(b"b"),
+        })
+        .expect("delete b");
+    mutations
+        .delete(LogicalKey::LeafEntry {
+            index: iid,
+            tree_key: key.clone(),
+            partition: pk(1),
+            id: Bytes::from_static(b"c"),
+        })
+        .expect("delete c");
+    mutations
+        .put(
+            LogicalKey::LeafEntry {
+                index: iid,
+                tree_key: key.clone(),
+                partition: pk(2),
+                id: Bytes::from_static(b"b"),
+            },
+            entry_b.into_value(),
+        )
+        .expect("put b");
+    mutations
+        .put(
+            LogicalKey::LeafEntry {
+                index: iid,
+                tree_key: key.clone(),
+                partition: pk(3),
+                id: Bytes::from_static(b"c"),
+            },
+            entry_c.into_value(),
+        )
+        .expect("put c");
+    mutations
+        .put(
+            LogicalKey::Header {
+                index: iid,
+                tree_key: key.clone(),
+                partition: pk(1),
+            },
+            PersistentValue::PartitionHeader(
+                PartitionHeader::new(1, 1, 10, PartitionState::DrainingSplit).expect("header"),
+            ),
+        )
+        .expect("root header");
+    mutations
+        .put(
+            LogicalKey::State {
+                index: iid,
+                tree_key: key.clone(),
+                partition: pk(1),
+            },
+            PersistentValue::PartitionState(PartitionTransition::DrainingSplit {
+                left: pk(2),
+                right: pk(3),
+                started_at_unix_millis: 1,
+            }),
+        )
+        .expect("root state");
+    for (target, val) in [(pk(2), 2_i64), (pk(3), 3_i64)] {
+        let mut syn = PartitionSynopsis::empty(&manifest);
+        syn.expand(&manifest, &[Value::I64(val)]).expect("expand");
+        mutations
+            .put(
+                LogicalKey::Header {
+                    index: iid,
+                    tree_key: key.clone(),
+                    partition: target,
+                },
+                PersistentValue::PartitionHeader(
+                    PartitionHeader::new(1, 0, 1, PartitionState::ReceivingSplit).expect("header"),
+                ),
+            )
+            .expect("target header");
+        mutations
+            .put(
+                LogicalKey::DrainHeader {
+                    index: iid,
+                    tree_key: key.clone(),
+                    partition: target,
+                },
+                PersistentValue::DrainHeader(DrainHeader::new(1, 1)),
+            )
+            .expect("drain header");
+        mutations
+            .put(
+                LogicalKey::Synopsis {
+                    index: iid,
+                    tree_key: key.clone(),
+                    partition: target,
+                },
+                PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(&manifest)),
+            )
+            .expect("target syn");
+        mutations
+            .put(
+                LogicalKey::DrainSynopsis {
+                    index: iid,
+                    tree_key: key.clone(),
+                    partition: target,
+                },
+                PersistentValue::PartitionSynopsis(syn),
+            )
+            .expect("drain syn");
+    }
+    write.apply(mutations).await.expect("apply");
+    write.commit().await.expect("commit");
+
+    // Warm leaf bodies on first search, then assert second search STILL issues
+    // the rerank batch_get for all 3 records because every leaf is non-Ready.
+    let req = || {
+        SearchRequest::new([0.0_f32], 3)
+            .unwrap()
+            .with_predicate(Predicate::Compare {
+                field: FieldId(0),
+                op: CompareOp::Eq,
+                value: Value::I64(7),
+            })
+    };
+    let first = index.search(req()).await.expect("first search");
+    assert_eq!(hit_parts(&first), brute_force(&rows, 0.0, 3, |_| true));
+
+    backend.reset_operation_counts();
+    let second = index.search(req()).await.expect("second search");
+    assert_eq!(hit_parts(&second), brute_force(&rows, 0.0, 3, |_| true));
+    // Manifest(1 get) + TreeManifest(1 get) + root Header(1 get) + root State(1 get)
+    // + targets Header batch(1 batch_get) + targets DrainHeader batch(1 batch_get)
+    // + rerank Record batch(1 batch_get) => batch_get >= 3 (the 3rd is records).
+    assert_eq!(
+        backend.operation_counts().batch_get,
+        3,
+        "DrainingSplit and ReceivingSplit leaves must bypass record cache"
+    );
+
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn corrupt_vector_record_fails_closed_and_is_never_cached() {
+    let backend = shared_backend(TestConfig::default());
+    let runtime = make_runtime(backend.clone());
+    let index = runtime
+        .create_index(
+            "corrupt-record-cache",
+            IndexConfig::new(2, Metric::L2)
+                .expect("config")
+                .without_local_graph(),
+        )
+        .await
+        .expect("create");
+    for (id, vec) in [(b"r0".as_slice(), [1.0_f32, 0.0]), (b"r1", [2.0, 0.0])] {
+        index
+            .insert(Record::new(Bytes::copy_from_slice(id), Arc::from(vec), vec![]).unwrap())
+            .await
+            .expect("insert");
+    }
+
+    // Corrupt r1's persisted VectorRecord raw bytes directly in the backend.
+    let key =
+        keys::record_key(index.logical_index_id(), &Bytes::from_static(b"r1")).expect("record key");
+    let mut write = backend.begin_write().await.expect("write");
+    let mut raw = write
+        .get_for_update(Bytes::from(key.clone()))
+        .await
+        .expect("get")
+        .expect("present")
+        .to_vec();
+    raw.push(0xaa);
+    write
+        .put(Bytes::from(key), Bytes::from(raw))
+        .await
+        .expect("put corrupt");
+    write.commit().await.expect("commit");
+
+    // Repeated searches must both fail closed with Corruption without caching.
+    for _ in 0..2 {
+        let err = index
+            .search(SearchRequest::new([1.0_f32, 0.0], 2).unwrap())
+            .await
+            .expect_err("corrupt record fails closed");
+        assert_eq!(err.kind(), ErrorKind::Corruption);
+    }
 
     runtime.shutdown().await.expect("shutdown");
 }

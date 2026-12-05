@@ -1,32 +1,37 @@
 //! Schema-compiled exact Filter Predicate evaluation in Negation Normal Form.
 //!
-//! Public [`Predicate`] trees are validated once against an [`IndexManifest`],
-//! normalized into SQL three-valued Negation Normal Form (NNF), constant-folded
-//! into [`CompiledFilter`], and equipped with precomputed multi-probe
-//! Bloom coordinates.
+//! Public [`Predicate`] trees are validated and normalized in a single pass
+//! against an [`IndexManifest`] into SQL three-valued Negation Normal Form
+//! (NNF), constant-folded into [`CompiledFilter`], decomposed at top-level
+//! `And` into pure-Tree-Key, mixed, and pure-leaf conjuncts, and equipped with
+//! precomputed multi-probe Bloom coordinates.
 //!
-//! Because `Predicate::validate` rejects `Value::Null` inside comparisons and
-//! `IN` lists, pushing `Not` down via De Morgan's laws, operator inversion, and
+//! Because validation rejects `Value::Null` inside comparisons and `IN` lists,
+//! pushing `Not` down via De Morgan's laws, operator inversion, and
 //! `NOT(IN(nonempty)) = NotIn` / `NOT(IN([])) = TRUE` preserves exact SQL
 //! three-valued truth tables (`TRUE`, `FALSE`, `UNKNOWN`) for every record.
 //!
-//! Enumerated trees further specialize a [`CompiledFilter`] by substituting
-//! their constant non-NULL Tree Key field values, collapsing pure Tree Key
-//! predicates to `MatchAll` (zero leaf `Synopsis` reads) and rejecting
-//! cross-field unsatisfiable Tree Keys exactly.
+//! Enumerated trees reuse pure-leaf conjuncts without cloning via
+//! `TreePredicates::Shared`, and only genuinely mixed expressions specialize
+//! per tree (sharing immutable `Arc` subtrees and `CompiledIn` sets).
 
 use std::cmp::Ordering;
 use std::fmt;
 use std::num::NonZeroU8;
+use std::sync::Arc;
 
 use crate::api::{
     CompareOp, DataType, Error, ErrorKind, FieldSchema, MAX_FIELDS, MAX_STRING_BYTES, Predicate,
-    Result, Value, typed_order,
+    Result, Value,
 };
+use crate::search::cache::{LeafColumn, LeafColumns};
 use crate::storage::keys::TreeKey;
 use crate::storage::values::{
     BloomParameters, FieldSynopsis, IndexManifest, PartitionSynopsis, append_bloom_probes,
 };
+
+/// One precomputed Bloom probe coordinate `(byte_idx, bit_mask)`.
+pub(crate) type BloomProbe = (u16, u8);
 
 /// A conservative pruning decision for one leaf partition.
 #[expect(
@@ -43,6 +48,353 @@ pub(crate) enum SynopsisClassification {
     AllMatch,
 }
 
+/// Bound synopsis lookup slot resolved once at compile time for an atomic term.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SynopsisSlot {
+    /// 0-based index into `PartitionSynopsis::fields()`.
+    Slot(u8),
+    /// Field carries no persisted synopsis (`SynopsisConfig::None` or an
+    /// unspecialized Tree Key field). Tracks nullability for SQL 3VL soundness.
+    Unindexed { nullable: bool },
+}
+
+/// One canonical non-NULL scalar literal bound to its field's static type.
+///
+/// `F64` values are guaranteed finite with `-0.0` canonicalized to `+0.0`.
+/// `String` values use `Arc<str>` so planning and mixed-tree specialization
+/// share literals without copying bytes.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum TypedLiteral {
+    Bool(bool),
+    I64(i64),
+    F64(f64),
+    String(Arc<str>),
+}
+
+impl TypedLiteral {
+    /// Validates and converts an untrusted caller `Value` against a non-NULL
+    /// field `data_type`, canonicalizing `-0.0` to `+0.0`.
+    fn from_caller(value: Value, data_type: DataType) -> Result<Self> {
+        match (data_type, value) {
+            (DataType::Bool, Value::Bool(v)) => Ok(Self::Bool(v)),
+            (DataType::I64, Value::I64(v)) => Ok(Self::I64(v)),
+            (DataType::F64, Value::F64(v)) if v.is_finite() => Ok(Self::F64(canonical_f64(v))),
+            (DataType::String, Value::String(v)) if v.len() <= MAX_STRING_BYTES => {
+                Ok(Self::String(Arc::from(v)))
+            }
+            _ => Err(Error::invalid_argument()),
+        }
+    }
+
+    /// Converts this canonical literal into a public [`Value`] for Tree Key encoding.
+    pub(crate) fn to_value(&self) -> Value {
+        match self {
+            Self::Bool(v) => Value::Bool(*v),
+            Self::I64(v) => Value::I64(*v),
+            Self::F64(v) => Value::F64(*v),
+            Self::String(v) => Value::String(v.as_ref().to_owned()),
+        }
+    }
+
+    /// Orders two canonical literals from the same scalar domain.
+    pub(crate) fn cmp_same_domain(&self, other: &Self) -> Option<Ordering> {
+        match (self, other) {
+            (Self::Bool(l), Self::Bool(r)) => Some(l.cmp(r)),
+            (Self::I64(l), Self::I64(r)) => Some(l.cmp(r)),
+            (Self::F64(l), Self::F64(r)) => l.partial_cmp(r),
+            (Self::String(l), Self::String(r)) => Some(l.as_bytes().cmp(r.as_bytes())),
+            _ => None,
+        }
+    }
+
+    /// Returns whether this literal is the minimum canonical scalar of its domain.
+    pub(crate) fn is_domain_min(&self) -> bool {
+        match self {
+            Self::Bool(false) | Self::I64(i64::MIN) => true,
+            Self::F64(v) => *v == f64::MIN,
+            Self::String(v) => v.is_empty(),
+            _ => false,
+        }
+    }
+
+    /// Returns whether this literal is the maximum canonical scalar of its domain.
+    pub(crate) fn is_domain_max(&self) -> bool {
+        match self {
+            Self::Bool(true) | Self::I64(i64::MAX) => true,
+            Self::F64(v) => *v == f64::MAX,
+            Self::String(v) => v.len() == MAX_STRING_BYTES && v.chars().all(|c| c == '\u{10FFFF}'),
+            _ => false,
+        }
+    }
+
+    /// Compares a stored non-NULL [`Value`] against this compiled literal.
+    fn cmp_stored(&self, stored: &Value) -> Result<Ordering> {
+        match (stored, self) {
+            (Value::Bool(l), Self::Bool(r)) => Ok(l.cmp(r)),
+            (Value::I64(l), Self::I64(r)) => Ok(l.cmp(r)),
+            (Value::F64(l), Self::F64(r)) if l.is_finite() => l.partial_cmp(r).ok_or_else(corrupt),
+            (Value::String(l), Self::String(r)) => Ok(l.as_bytes().cmp(r.as_bytes())),
+            _ => Err(corrupt()),
+        }
+    }
+
+    /// Evaluates `column[row] <op> self` directly against one typed leaf column.
+    #[inline]
+    fn eval_column(&self, column: &LeafColumn, row: usize, op: CompareOp) -> Result<TruthValue> {
+        let ordering = match (column, self) {
+            (LeafColumn::Bool { values, nulls }, Self::Bool(r)) => {
+                if nulls.is_null(row) {
+                    return Ok(TruthValue::Unknown);
+                }
+                values[row].cmp(r)
+            }
+            (LeafColumn::I64 { values, nulls }, Self::I64(r)) => {
+                if nulls.is_null(row) {
+                    return Ok(TruthValue::Unknown);
+                }
+                values[row].cmp(r)
+            }
+            (LeafColumn::F64 { values, nulls }, Self::F64(r)) => {
+                if nulls.is_null(row) {
+                    return Ok(TruthValue::Unknown);
+                }
+                // Both column values and compiled literals are canonical finite f64 (+0.0).
+                values[row].total_cmp(r)
+            }
+            (
+                LeafColumn::String {
+                    bytes,
+                    offsets,
+                    nulls,
+                },
+                Self::String(r),
+            ) => {
+                if nulls.is_null(row) {
+                    return Ok(TruthValue::Unknown);
+                }
+                bytes[offsets[row] as usize..offsets[row + 1] as usize].cmp(r.as_bytes())
+            }
+            _ => return Err(corrupt()),
+        };
+        Ok(TruthValue::from_bool(apply_op(ordering, op)))
+    }
+
+    /// Precomputes multi-probe Bloom coordinates for this literal when configured.
+    fn compute_bloom_probes(
+        &self,
+        parameters: Option<BloomParameters>,
+    ) -> Option<Arc<[BloomProbe]>> {
+        let params = parameters?;
+        let mut probes = Vec::with_capacity(usize::from(params.hash_count()));
+        match self {
+            Self::Bool(v) => append_bloom_probes(v, params, &mut probes),
+            Self::I64(v) => append_bloom_probes(v, params, &mut probes),
+            Self::F64(v) => append_bloom_probes(v, params, &mut probes),
+            Self::String(v) => append_bloom_probes(v.as_ref(), params, &mut probes),
+        }
+        Some(Arc::from(probes))
+    }
+}
+
+/// Sorted, deduplicated non-empty typed scalar values for `IN` / `NOT IN`.
+///
+/// Storing monomorphic slices removes `Value` enum tag overhead (32B -> 8B for
+/// `I64`/`F64`) and eliminates per-probe type/finiteness checks in binary search.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum TypedSet {
+    Bool(Box<[bool]>),
+    I64(Box<[i64]>),
+    F64(Box<[f64]>),
+    String(Box<[Arc<str>]>),
+}
+
+impl TypedSet {
+    /// Returns the number of distinct values in this non-empty set.
+    #[must_use]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Bool(v) => v.len(),
+            Self::I64(v) => v.len(),
+            Self::F64(v) => v.len(),
+            Self::String(v) => v.len(),
+        }
+    }
+
+    /// Returns the smallest canonical literal in this non-empty set.
+    pub(crate) fn first(&self) -> TypedLiteral {
+        self.get(0)
+    }
+
+    /// Returns the largest canonical literal in this non-empty set.
+    pub(crate) fn last(&self) -> TypedLiteral {
+        self.get(self.len() - 1)
+    }
+
+    /// Returns the canonical literal at index `idx`.
+    pub(crate) fn get(&self, idx: usize) -> TypedLiteral {
+        match self {
+            Self::Bool(v) => TypedLiteral::Bool(v[idx]),
+            Self::I64(v) => TypedLiteral::I64(v[idx]),
+            Self::F64(v) => TypedLiteral::F64(v[idx]),
+            Self::String(v) => TypedLiteral::String(Arc::clone(&v[idx])),
+        }
+    }
+
+    /// Tests whether `column[row]` belongs to this sorted set under SQL 3VL.
+    #[inline]
+    fn eval_column(&self, column: &LeafColumn, row: usize, negated: bool) -> Result<TruthValue> {
+        let present = match (self, column) {
+            (Self::Bool(set), LeafColumn::Bool { values, nulls }) => {
+                if nulls.is_null(row) {
+                    return Ok(TruthValue::Unknown);
+                }
+                set.contains(&values[row])
+            }
+            (Self::I64(set), LeafColumn::I64 { values, nulls }) => {
+                if nulls.is_null(row) {
+                    return Ok(TruthValue::Unknown);
+                }
+                set.binary_search(&values[row]).is_ok()
+            }
+            (Self::F64(set), LeafColumn::F64 { values, nulls }) => {
+                if nulls.is_null(row) {
+                    return Ok(TruthValue::Unknown);
+                }
+                let val = values[row];
+                set.binary_search_by(|cand| cand.total_cmp(&val)).is_ok()
+            }
+            (
+                Self::String(set),
+                LeafColumn::String {
+                    bytes,
+                    offsets,
+                    nulls,
+                },
+            ) => {
+                if nulls.is_null(row) {
+                    return Ok(TruthValue::Unknown);
+                }
+                let s = &bytes[offsets[row] as usize..offsets[row + 1] as usize];
+                set.binary_search_by(|cand| cand.as_bytes().cmp(s)).is_ok()
+            }
+            _ => return Err(corrupt()),
+        };
+        Ok(TruthValue::from_bool(present ^ negated))
+    }
+
+    /// Tests whether a stored non-NULL [`Value`] belongs to this sorted set.
+    fn contains_stored(&self, target: &Value) -> Result<bool> {
+        match (self, target) {
+            (Self::Bool(set), Value::Bool(v)) => Ok(set.contains(v)),
+            (Self::I64(set), Value::I64(v)) => Ok(set.binary_search(v).is_ok()),
+            (Self::F64(set), Value::F64(v)) if v.is_finite() => {
+                let canonical = canonical_f64(*v);
+                Ok(set
+                    .binary_search_by(|cand| cand.total_cmp(&canonical))
+                    .is_ok())
+            }
+            (Self::String(set), Value::String(v)) => Ok(set
+                .binary_search_by(|cand| cand.as_bytes().cmp(v.as_bytes()))
+                .is_ok()),
+            _ => Err(corrupt()),
+        }
+    }
+
+    /// Tests whether a compiled [`TypedLiteral`] belongs to this sorted set.
+    fn contains_literal(&self, target: &TypedLiteral) -> Result<bool> {
+        match (self, target) {
+            (Self::Bool(set), TypedLiteral::Bool(v)) => Ok(set.contains(v)),
+            (Self::I64(set), TypedLiteral::I64(v)) => Ok(set.binary_search(v).is_ok()),
+            (Self::F64(set), TypedLiteral::F64(v)) => {
+                Ok(set.binary_search_by(|cand| cand.total_cmp(v)).is_ok())
+            }
+            (Self::String(set), TypedLiteral::String(v)) => Ok(set
+                .binary_search_by(|cand| cand.as_bytes().cmp(v.as_bytes()))
+                .is_ok()),
+            _ => Err(corrupt()),
+        }
+    }
+
+    /// Computes `(start, end, is_singleton_certain)` of set elements falling
+    /// within `[minimum, maximum]` for a decoded `FieldSynopsis`.
+    fn range_for_values(&self, minimum: &Value, maximum: &Value) -> Result<(usize, usize, bool)> {
+        match (self, minimum, maximum) {
+            (Self::Bool(set), Value::Bool(min), Value::Bool(max)) => {
+                Ok(bounds_range(set, min, max, Ord::cmp, min == max))
+            }
+            (Self::I64(set), Value::I64(min), Value::I64(max)) => {
+                Ok(bounds_range(set, min, max, Ord::cmp, min == max))
+            }
+            (Self::F64(set), Value::F64(min), Value::F64(max))
+                if min.is_finite() && max.is_finite() =>
+            {
+                let min_c = canonical_f64(*min);
+                let max_c = canonical_f64(*max);
+                Ok(bounds_range(
+                    set,
+                    &min_c,
+                    &max_c,
+                    f64::total_cmp,
+                    min_c.total_cmp(&max_c) == Ordering::Equal,
+                ))
+            }
+            (Self::String(set), Value::String(min), Value::String(max)) => {
+                let min_b = min.as_bytes();
+                let max_b = max.as_bytes();
+                Ok(bounds_range(
+                    set,
+                    min_b,
+                    max_b,
+                    |cand, bound| cand.as_bytes().cmp(bound),
+                    min_b == max_b,
+                ))
+            }
+            _ => Err(corrupt()),
+        }
+    }
+
+    /// Precomputes flat multi-probe Bloom coordinates aligned with this set.
+    fn compute_bloom_probes(
+        &self,
+        parameters: Option<BloomParameters>,
+    ) -> Option<(Box<[BloomProbe]>, u8)> {
+        let params = parameters?;
+        let hash_count = params.hash_count();
+        let mut probes = Vec::with_capacity(self.len() * usize::from(hash_count));
+        match self {
+            Self::Bool(s) => s
+                .iter()
+                .for_each(|v| append_bloom_probes(v, params, &mut probes)),
+            Self::I64(s) => s
+                .iter()
+                .for_each(|v| append_bloom_probes(v, params, &mut probes)),
+            Self::F64(s) => s
+                .iter()
+                .for_each(|v| append_bloom_probes(v, params, &mut probes)),
+            Self::String(s) => s
+                .iter()
+                .for_each(|v| append_bloom_probes(v, params, &mut probes)),
+        }
+        Some((probes.into_boxed_slice(), hash_count))
+    }
+}
+
+fn bounds_range<T, K: ?Sized>(
+    set: &[T],
+    min: &K,
+    max: &K,
+    cmp: impl Fn(&T, &K) -> Ordering,
+    min_eq_max: bool,
+) -> (usize, usize, bool) {
+    if cmp(&set[0], max) == Ordering::Greater || cmp(&set[set.len() - 1], min) == Ordering::Less {
+        return (0, 0, false);
+    }
+    let start = set.partition_point(|cand| cmp(cand, min) == Ordering::Less);
+    let end = start + set[start..].partition_point(|cand| cmp(cand, max) != Ordering::Greater);
+    let certain = start < end && min_eq_max && cmp(&set[start], min) == Ordering::Equal;
+    (start, end, certain)
+}
+
 /// A schema-validated, NNF-normalized, constant-folded Filter Predicate.
 #[derive(Clone)]
 pub(crate) enum CompiledFilter {
@@ -50,7 +402,8 @@ pub(crate) enum CompiledFilter {
     Unsatisfiable,
     /// Every valid record satisfies the predicate (requires no synopsis or entry checks).
     MatchAll,
-    /// A residual NNF predicate requiring synopsis pruning and/or exact evaluation.
+    /// A residual NNF predicate decomposed at top-level `And` for zero-clone
+    /// tree specialization, synopsis pruning, and exact Leaf Entry evaluation.
     Expr(CompiledPredicate),
 }
 
@@ -66,31 +419,22 @@ impl fmt::Debug for CompiledFilter {
 }
 
 impl CompiledFilter {
-    /// Validates, NNF-normalizes, constant-folds, and precomputes Bloom probes
-    /// for one owned public predicate against `manifest`.
-    pub(crate) fn compile(mut predicate: Predicate, manifest: &IndexManifest) -> Result<Self> {
-        let fields = manifest.config().fields();
-        predicate.validate(fields)?;
-        let bloom_params = manifest.bloom_parameters();
-        match compile_nnf(predicate, false, fields, bloom_params) {
+    /// Validates, NNF-normalizes, constant-folds, splits top-level `And`
+    /// conjuncts, and precomputes Bloom probes in a single pass against `manifest`.
+    pub(crate) fn compile(predicate: Predicate, manifest: &IndexManifest) -> Result<Self> {
+        let ctx = CompileCtx {
+            fields: manifest.config().fields(),
+            bloom_params: manifest.bloom_parameters(),
+            synopsis_ordinals: manifest.synopsis_ordinals(),
+            leaf_ordinals: manifest.leaf_field_ordinals(),
+        };
+        let mut nodes = 0_usize;
+        match compile_nnf(predicate, false, 1, &mut nodes, &ctx)? {
             NnfNode::Const(false) => Ok(Self::Unsatisfiable),
             NnfNode::Const(true) => Ok(Self::MatchAll),
-            NnfNode::Expr(expression) => {
-                let mut is_tree_key = vec![false; fields.len()];
-                for field_id in manifest.config().tree_key_fields() {
-                    if let Some(slot) = is_tree_key.get_mut(usize::from(field_id.0)) {
-                        *slot = true;
-                    }
-                }
-                let references_tree_key = expression.references_any(&is_tree_key);
-                Ok(Self::Expr(CompiledPredicate {
-                    expression,
-                    field_count: fields.len(),
-                    synopsis_field_count: manifest.synopsis_field_indices().len(),
-                    synopsis_ordinals: manifest.synopsis_ordinals(),
-                    references_tree_key,
-                }))
-            }
+            NnfNode::Expr(expression) => Ok(Self::Expr(CompiledPredicate::from_expression(
+                expression, manifest,
+            ))),
         }
     }
 
@@ -99,30 +443,63 @@ impl CompiledFilter {
     pub(crate) const fn references_tree_key(&self) -> bool {
         match self {
             Self::Unsatisfiable | Self::MatchAll => false,
-            Self::Expr(predicate) => predicate.references_tree_key,
+            Self::Expr(predicate) => predicate.references_tree_key(),
         }
     }
 
-    /// Returns whether some record in a tree with `tree_values` could evaluate
-    /// this filter to SQL `TRUE`, without allocating a specialized AST.
-    ///
-    /// `ordinal_by_field` maps each schema field index to its Tree Key ordinal
-    /// (or `None` for non-Tree-Key fields).
-    pub(crate) fn can_match_tree_values(
+    /// Returns whether this filter contains any mixed Tree-Key + non-Tree-Key
+    /// conjunct requiring per-tree AST specialization.
+    #[must_use]
+    pub(crate) const fn has_mixed_tree_leaf(&self) -> bool {
+        match self {
+            Self::Unsatisfiable | Self::MatchAll => false,
+            Self::Expr(predicate) => predicate.mixed.is_some(),
+        }
+    }
+
+    /// Extracts the shared pure-leaf predicate when no mixed conjuncts exist,
+    /// without cloning any AST nodes.
+    pub(crate) fn into_shared_leaf_predicate(self) -> Option<CompiledPredicate> {
+        match self {
+            Self::Unsatisfiable | Self::MatchAll => None,
+            Self::Expr(mut predicate) => {
+                debug_assert!(predicate.mixed.is_none());
+                let leaf = predicate.leaf_only.take()?;
+                Some(predicate.with_leaf_only(Some(leaf)))
+            }
+        }
+    }
+
+    /// Returns whether some record in a tree with canonical `tree_values` could
+    /// evaluate this filter to SQL `TRUE`, without allocating a specialized AST.
+    pub(crate) fn can_match_tree_literals(
         &self,
-        ordinal_by_field: &[Option<usize>],
-        tree_values: &[Value],
+        ordinals: &[Option<NonZeroU8>; MAX_FIELDS],
+        tree_values: &[TypedLiteral],
     ) -> Result<bool> {
         match self {
             Self::Unsatisfiable => Ok(false),
             Self::MatchAll => Ok(true),
+            Self::Expr(predicate) => predicate.can_match_tree(ordinals, tree_values),
+        }
+    }
+
+    /// Returns whether a decoded `TreeKey` satisfies the pure Tree Key
+    /// conjuncts (for non-mixed filters during range enumeration, avoiding AST
+    /// cloning completely).
+    pub(crate) fn matches_tree_key(
+        &self,
+        tree_key: &TreeKey,
+        tree_key_types: &[DataType],
+        ordinals: &[Option<NonZeroU8>; MAX_FIELDS],
+    ) -> Result<bool> {
+        match self {
+            Self::Unsatisfiable => Ok(false),
+            Self::MatchAll => Ok(true),
+            Self::Expr(predicate) if !predicate.references_tree_key() => Ok(true),
             Self::Expr(predicate) => {
-                if !predicate.references_tree_key {
-                    return Ok(true);
-                }
-                predicate
-                    .expression
-                    .can_match_tree_values(ordinal_by_field, tree_values)
+                let tree_values = tree_key.values(tree_key_types)?;
+                predicate.can_match_tree(ordinals, &tree_values)
             }
         }
     }
@@ -137,229 +514,277 @@ impl CompiledFilter {
         &self,
         tree_key: &TreeKey,
         tree_key_types: &[DataType],
-        ordinal_by_field: &[Option<usize>],
+        ordinals: &[Option<NonZeroU8>; MAX_FIELDS],
     ) -> Result<Self> {
         match self {
             Self::Unsatisfiable => Ok(Self::Unsatisfiable),
             Self::MatchAll => Ok(Self::MatchAll),
             Self::Expr(predicate) => {
-                if !predicate.references_tree_key {
+                if !predicate.references_tree_key() {
                     return Ok(Self::Expr(predicate.clone()));
                 }
                 let tree_values = tree_key.values(tree_key_types)?;
-                match predicate
-                    .expression
-                    .specialize_tree_values(ordinal_by_field, &tree_values)?
+                if let Some(tree) = &predicate.tree_only
+                    && !tree.can_match_tree(ordinals, &tree_values)?
                 {
-                    NnfNode::Const(false) => Ok(Self::Unsatisfiable),
-                    NnfNode::Const(true) => Ok(Self::MatchAll),
-                    NnfNode::Expr(expression) => Ok(Self::Expr(CompiledPredicate {
-                        expression,
-                        field_count: predicate.field_count,
-                        synopsis_field_count: predicate.synopsis_field_count,
-                        synopsis_ordinals: predicate.synopsis_ordinals,
-                        references_tree_key: false,
-                    })),
+                    return Ok(Self::Unsatisfiable);
                 }
+                let specialized_mixed = match &predicate.mixed {
+                    None => None,
+                    Some(mixed) => match mixed.specialize_tree_values(ordinals, &tree_values)? {
+                        NnfNode::Const(false) => return Ok(Self::Unsatisfiable),
+                        NnfNode::Const(true) => None,
+                        NnfNode::Expr(expr) => Some(expr),
+                    },
+                };
+                let leaf_only = match (specialized_mixed, &predicate.leaf_only) {
+                    (None, None) => return Ok(Self::MatchAll),
+                    (None, Some(leaf)) => Some(Arc::clone(leaf)),
+                    (Some(expr), None) => Some(Arc::new(expr)),
+                    (Some(expr), Some(leaf)) => {
+                        let mut combined = Vec::with_capacity(2);
+                        push_junction_child(&mut combined, true, expr);
+                        push_junction_child(&mut combined, true, (**leaf).clone());
+                        Some(Arc::new(CompiledExpression::And(Arc::from(combined))))
+                    }
+                };
+                Ok(Self::Expr(predicate.with_leaf_only(leaf_only)))
             }
-        }
-    }
-
-    /// Evaluates whether exact stored fields satisfy this filter.
-    #[cfg(test)]
-    pub(crate) fn matches(&self, fields: &[Value]) -> Result<bool> {
-        match self {
-            Self::Unsatisfiable => Ok(false),
-            Self::MatchAll => Ok(true),
-            Self::Expr(predicate) => predicate.matches(fields),
-        }
-    }
-
-    /// Evaluates the exact SQL three-valued truth of this filter.
-    #[cfg(test)]
-    fn evaluate_truth(&self, fields: &[Value]) -> Result<TruthValue> {
-        match self {
-            Self::Unsatisfiable => Ok(TruthValue::False),
-            Self::MatchAll => Ok(TruthValue::True),
-            Self::Expr(predicate) => predicate.evaluate_truth(fields),
-        }
-    }
-
-    /// Classifies a leaf using its exact count and conservative synopsis.
-    #[cfg(test)]
-    pub(crate) fn classify(
-        &self,
-        manifest: &IndexManifest,
-        synopsis: &PartitionSynopsis,
-        entry_count: u32,
-    ) -> Result<SynopsisClassification> {
-        match self {
-            Self::Unsatisfiable => Ok(SynopsisClassification::NoMatch),
-            Self::MatchAll => {
-                if entry_count == 0 {
-                    Ok(SynopsisClassification::NoMatch)
-                } else {
-                    Ok(SynopsisClassification::AllMatch)
-                }
-            }
-            Self::Expr(predicate) => predicate.classify(manifest, synopsis, entry_count),
         }
     }
 }
 
-/// A schema-bound residual NNF Filter Predicate ready for synopsis pruning and
-/// exact Leaf Entry evaluation.
+/// A schema-bound residual NNF Filter Predicate ready for Tree Key planning,
+/// synopsis pruning, and exact Leaf Entry evaluation.
 ///
-/// Schema compatibility and Bloom probe coordinates are bound once at compile
-/// time against the handle's immutable [`IndexManifest`]; canonical persistent
-/// decoders own field-type, finiteness, nullability, and synopsis-shape
-/// validation on untrusted storage bytes.
-#[derive(Clone)]
+/// Top-level `And` conjuncts are partitioned into `tree_only`, `mixed`, and
+/// `leaf_only` `Arc` subtrees so multi-tree fan-out shares `leaf_only` with
+/// zero AST cloning, and every atomic node carries its resolved [`SynopsisSlot`].
+#[derive(Clone, PartialEq)]
 pub(crate) struct CompiledPredicate {
-    expression: CompiledExpression,
+    tree_only: Option<Arc<CompiledExpression>>,
+    mixed: Option<Arc<CompiledExpression>>,
+    leaf_only: Option<Arc<CompiledExpression>>,
+    #[cfg(test)]
     field_count: usize,
+    leaf_field_count: usize,
     synopsis_field_count: usize,
-    synopsis_ordinals: [Option<NonZeroU8>; MAX_FIELDS],
-    references_tree_key: bool,
 }
 
 impl CompiledPredicate {
-    /// Returns the compiled NNF expression tree for Tree Key planning.
+    /// Partitions a compiled NNF root expression at top-level `And` into pure
+    /// Tree Key, mixed Tree Key + leaf, and pure leaf conjuncts.
+    fn from_expression(expression: CompiledExpression, manifest: &IndexManifest) -> Self {
+        let mut tree_key_mask = 0_u16;
+        for field_id in manifest.config().tree_key_fields() {
+            let bit = usize::from(field_id.0);
+            if bit < MAX_FIELDS {
+                tree_key_mask |= 1_u16 << bit;
+            }
+        }
+
+        let (tree_only, mixed, leaf_only) = if tree_key_mask == 0 {
+            (None, None, Some(Arc::new(expression)))
+        } else {
+            let (mut tree, mut mix, mut leaf) = (Vec::new(), Vec::new(), Vec::new());
+            let mut push = |conjunct: CompiledExpression| {
+                let mask = conjunct.field_mask();
+                match ((mask & tree_key_mask) != 0, (mask & !tree_key_mask) != 0) {
+                    (true, false) => tree.push(conjunct),
+                    (true, true) => mix.push(conjunct),
+                    (false, _) => leaf.push(conjunct),
+                }
+            };
+            match expression {
+                CompiledExpression::And(children) => {
+                    for child in children.iter().cloned() {
+                        push(child);
+                    }
+                }
+                single => push(single),
+            }
+            (
+                wrap_conjuncts(tree),
+                wrap_conjuncts(mix),
+                wrap_conjuncts(leaf),
+            )
+        };
+
+        Self {
+            tree_only,
+            mixed,
+            leaf_only,
+            #[cfg(test)]
+            field_count: manifest.config().fields().len(),
+            leaf_field_count: manifest.leaf_field_schemas().len(),
+            synopsis_field_count: manifest.synopsis_field_indices().len(),
+        }
+    }
+
+    fn with_leaf_only(&self, leaf_only: Option<Arc<CompiledExpression>>) -> Self {
+        Self {
+            tree_only: None,
+            mixed: None,
+            leaf_only,
+            #[cfg(test)]
+            field_count: self.field_count,
+            leaf_field_count: self.leaf_field_count,
+            synopsis_field_count: self.synopsis_field_count,
+        }
+    }
+
+    /// Returns whether this predicate still references any Tree Key field.
     #[must_use]
-    pub(crate) const fn expression(&self) -> &CompiledExpression {
-        &self.expression
+    pub(crate) const fn references_tree_key(&self) -> bool {
+        self.tree_only.is_some() || self.mixed.is_some()
     }
 
-    /// Returns whether exact stored fields satisfy this residual predicate.
-    ///
-    /// SQL `FALSE` and `UNKNOWN` both reject a record. A wrong projection
-    /// length or domain mismatch fails closed as `Corruption`.
-    pub(crate) fn matches(&self, fields: &[Value]) -> Result<bool> {
-        Ok(self.evaluate_truth(fields)? == TruthValue::True)
+    /// Returns the pure-Tree-Key and mixed subtrees relevant to Tree Key planning.
+    #[must_use]
+    pub(crate) fn tree_plan_expressions(
+        &self,
+    ) -> (Option<&CompiledExpression>, Option<&CompiledExpression>) {
+        (self.tree_only.as_deref(), self.mixed.as_deref())
     }
 
-    /// Classifies a leaf using its exact count and conservative synopsis.
+    /// Evaluates whether row `row` of compact columnar non-Tree-Key fields
+    /// satisfies this specialized residual leaf predicate.
     ///
-    /// Schema compatibility and multi-probe Bloom coordinates were bound at
-    /// compile time; decoded synopses are already shape-validated by
-    /// `decode_partition_synopsis` over non-Tree-Key fields only.
+    /// SQL `FALSE` and `UNKNOWN` both reject a record. A column count mismatch,
+    /// column type mismatch, or unspecialized Tree Key reference fails closed
+    /// as `Corruption`.
+    #[inline]
+    pub(crate) fn matches_leaf_row(&self, columns: &LeafColumns, row: usize) -> Result<bool> {
+        if columns.len() != self.leaf_field_count
+            || self.tree_only.is_some()
+            || self.mixed.is_some()
+        {
+            return Err(corrupt());
+        }
+        let Some(leaf) = &self.leaf_only else {
+            return Ok(true);
+        };
+        Ok(leaf.evaluate_columnar(columns, row)? == TruthValue::True)
+    }
+
+    /// Classifies a leaf using its exact count and decoded conservative synopsis.
     pub(crate) fn classify(
         &self,
-        _manifest: &IndexManifest,
         synopsis: &PartitionSynopsis,
         entry_count: u32,
     ) -> Result<SynopsisClassification> {
-        if synopsis.fields().len() != self.synopsis_field_count {
+        let fields = synopsis.fields();
+        if fields.len() != self.synopsis_field_count {
             return Err(corrupt());
         }
         if entry_count == 0 {
             return Ok(SynopsisClassification::NoMatch);
         }
-        if synopsis
-            .fields()
+        if fields
             .iter()
             .any(|field| !field.has_null() && field.minimum().is_none())
         {
             return Err(corrupt());
         }
 
-        let possible = self
-            .expression
-            .possible_truths(synopsis, &self.synopsis_ordinals)?;
-        if !possible.contains(TruthValue::True) {
-            Ok(SynopsisClassification::NoMatch)
+        let mut possible = TruthSet::TRUE;
+        for expr in self.conjuncts() {
+            possible = possible.and(expr.possible_truths(fields)?);
+        }
+        Ok(if !possible.contains(TruthValue::True) {
+            SynopsisClassification::NoMatch
         } else if possible == TruthSet::TRUE {
-            Ok(SynopsisClassification::AllMatch)
+            SynopsisClassification::AllMatch
         } else {
-            Ok(SynopsisClassification::MayMatch)
-        }
-    }
-
-    fn evaluate_truth(&self, fields: &[Value]) -> Result<TruthValue> {
-        if fields.len() != self.field_count {
-            return Err(corrupt());
-        }
-        self.expression.evaluate(fields)
-    }
-}
-
-/// One precomputed Bloom bit lookup `(byte_idx, mask)`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct BloomBit {
-    byte_idx: u16,
-    mask: u8,
-}
-
-/// Precomputed multi-probe Bloom lookups for one scalar literal.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct BloomProbes {
-    bits: Box<[BloomBit]>,
-}
-
-impl BloomProbes {
-    fn compute(
-        value: &Value,
-        data_type: DataType,
-        parameters: Option<BloomParameters>,
-    ) -> Option<Self> {
-        parameters.map(|parameters| {
-            let mut raw = Vec::with_capacity(usize::from(parameters.hash_count()));
-            append_bloom_probes(value, data_type, parameters, &mut raw);
-            let bits = raw
-                .into_iter()
-                .map(|(byte_idx, mask)| BloomBit { byte_idx, mask })
-                .collect::<Vec<_>>()
-                .into_boxed_slice();
-            Self { bits }
+            SynopsisClassification::MayMatch
         })
     }
 
-    /// Tests all precomputed probes against a decoded field synopsis.
-    ///
-    /// Fails closed as `Corruption` if a Bloom probe was compiled from the
-    /// manifest yet the synopsis lacks matching Bloom bytes.
-    fn might_contain(&self, synopsis: &FieldSynopsis) -> Result<bool> {
-        might_contain_bits(&self.bits, synopsis)
+    fn can_match_tree<T: TreeScalar>(
+        &self,
+        ordinals: &[Option<NonZeroU8>; MAX_FIELDS],
+        tree_values: &[T],
+    ) -> Result<bool> {
+        for expr in [self.tree_only.as_deref(), self.mixed.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if !expr.can_match_tree(ordinals, tree_values)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn conjuncts(&self) -> impl Iterator<Item = &CompiledExpression> {
+        [
+            self.tree_only.as_deref(),
+            self.mixed.as_deref(),
+            self.leaf_only.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
     }
 }
 
-fn might_contain_bits(bits: &[BloomBit], synopsis: &FieldSynopsis) -> Result<bool> {
-    let bytes = synopsis.bloom().ok_or_else(corrupt)?;
-    for &bit in bits {
-        let byte = bytes.get(usize::from(bit.byte_idx)).ok_or_else(corrupt)?;
-        if *byte & bit.mask == 0 {
+fn might_contain_probes(probes: &[BloomProbe], bloom_bytes: Option<&[u8]>) -> Result<bool> {
+    let bytes = bloom_bytes.ok_or_else(corrupt)?;
+    for &(byte_idx, mask) in probes {
+        let byte = bytes.get(usize::from(byte_idx)).ok_or_else(corrupt)?;
+        if *byte & mask == 0 {
             return Ok(false);
         }
     }
     Ok(true)
 }
 
-/// The bounded NNF expression AST after schema validation, De Morgan push-down,
-/// constant folding, and Bloom probe precomputation.
+/// The bounded NNF expression AST after single-pass validation, De Morgan
+/// push-down, constant folding, monomorphic literal binding, and Bloom probe
+/// precomputation.
 ///
 /// There is intentionally no `Not` variant: negation has been pushed completely
 /// into atomic predicates under exact SQL three-valued logic.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) enum CompiledExpression {
     /// Non-empty conjunction (at least two children after flattening).
-    And(Box<[Self]>),
+    And(Arc<[Self]>),
     /// Non-empty disjunction (at least two children after flattening).
-    Or(Box<[Self]>),
-    /// Atomic comparison against a non-NULL canonical literal.
+    Or(Arc<[Self]>),
+    /// Atomic comparison against a canonical typed non-NULL literal.
     Compare {
         field: usize,
+        leaf_col: Option<NonZeroU8>,
+        slot: SynopsisSlot,
         op: CompareOp,
-        value: Value,
-        bloom_probes: Option<BloomProbes>,
+        value: TypedLiteral,
+        bloom_probes: Option<Arc<[BloomProbe]>>,
     },
     /// Non-empty membership test (`field IN (values)`).
-    In { field: usize, values: CompiledIn },
+    In {
+        field: usize,
+        leaf_col: Option<NonZeroU8>,
+        slot: SynopsisSlot,
+        values: Arc<CompiledIn>,
+    },
     /// Non-empty negated membership test (`field NOT IN (values)`).
-    NotIn { field: usize, values: CompiledIn },
-    /// `field IS NULL` (only emitted for nullable fields).
-    IsNull(usize),
-    /// `field IS NOT NULL` (only emitted for nullable fields).
-    IsNotNull(usize),
+    NotIn {
+        field: usize,
+        leaf_col: Option<NonZeroU8>,
+        slot: SynopsisSlot,
+        values: Arc<CompiledIn>,
+    },
+    /// `field IS NULL` (only emitted for nullable non-Tree-Key fields).
+    IsNull {
+        field: usize,
+        leaf_col: Option<NonZeroU8>,
+        slot: SynopsisSlot,
+    },
+    /// `field IS NOT NULL` (only emitted for nullable non-Tree-Key fields).
+    IsNotNull {
+        field: usize,
+        leaf_col: Option<NonZeroU8>,
+        slot: SynopsisSlot,
+    },
 }
 
 /// Intermediate result during NNF compilation and Tree Key specialization.
@@ -368,173 +793,324 @@ enum NnfNode {
     Expr(CompiledExpression),
 }
 
-/// Compiles a validated public [`Predicate`] into constant-folded SQL-3VL NNF.
+struct CompileCtx<'a> {
+    fields: &'a [FieldSchema],
+    bloom_params: &'a [Option<BloomParameters>],
+    synopsis_ordinals: [Option<NonZeroU8>; MAX_FIELDS],
+    leaf_ordinals: [Option<NonZeroU8>; MAX_FIELDS],
+}
+
+impl<'a> CompileCtx<'a> {
+    fn synopsis_slot(&self, field: usize, nullable: bool) -> SynopsisSlot {
+        match self.synopsis_ordinals.get(field).copied().flatten() {
+            Some(ordinal) => SynopsisSlot::Slot(ordinal.get() - 1),
+            None => SynopsisSlot::Unindexed { nullable },
+        }
+    }
+
+    fn leaf_col(&self, field: usize) -> Option<NonZeroU8> {
+        self.leaf_ordinals.get(field).copied().flatten()
+    }
+}
+
+fn check_limits(depth: usize, nodes: &mut usize) -> Result<()> {
+    *nodes = nodes.checked_add(1).ok_or_else(Error::invalid_argument)?;
+    if depth > Predicate::MAX_DEPTH || *nodes > Predicate::MAX_NODES {
+        return Err(Error::invalid_argument());
+    }
+    Ok(())
+}
+
+/// Validates and compiles a public [`Predicate`] into constant-folded SQL-3VL
+/// NNF in a single traversal.
 fn compile_nnf(
     predicate: Predicate,
     negated: bool,
-    fields: &[FieldSchema],
-    bloom_params: &[Option<BloomParameters>],
-) -> NnfNode {
+    depth: usize,
+    nodes: &mut usize,
+    ctx: &CompileCtx<'_>,
+) -> Result<NnfNode> {
+    check_limits(depth, nodes)?;
     match predicate {
-        Predicate::Not(child) => compile_nnf(*child, !negated, fields, bloom_params),
+        Predicate::Not(child) => compile_nnf(*child, !negated, depth + 1, nodes, ctx),
         Predicate::And(children) => {
-            if negated {
-                compile_or(children, true, fields, bloom_params)
-            } else {
-                compile_and(children, false, fields, bloom_params)
-            }
+            compile_junction(children, !negated, negated, depth + 1, nodes, ctx)
         }
         Predicate::Or(children) => {
-            if negated {
-                compile_and(children, true, fields, bloom_params)
-            } else {
-                compile_or(children, false, fields, bloom_params)
-            }
+            compile_junction(children, negated, negated, depth + 1, nodes, ctx)
         }
-        Predicate::IsNull(field) => compile_null_check(usize::from(field.0), !negated, fields),
-        Predicate::IsNotNull(field) => compile_null_check(usize::from(field.0), negated, fields),
+        Predicate::IsNull(field) => compile_null_check(usize::from(field.0), !negated, ctx),
+        Predicate::IsNotNull(field) => compile_null_check(usize::from(field.0), negated, ctx),
         Predicate::Compare { field, op, value } => {
             let idx = usize::from(field.0);
+            let schema = ctx.fields.get(idx).ok_or_else(Error::invalid_argument)?;
+            let literal = TypedLiteral::from_caller(value, schema.data_type())?;
             let op = if negated { invert_op(op) } else { op };
-            let schema = &fields[idx];
             if !schema.is_nullable()
-                && let Some(constant) = fold_non_null_compare(op, &value)
+                && let Some(constant) = fold_non_null_compare(op, &literal)
             {
-                return NnfNode::Const(constant);
+                return Ok(NnfNode::Const(constant));
             }
-            let bloom_probes = if matches!(op, CompareOp::Eq | CompareOp::NotEq) {
-                BloomProbes::compute(&value, schema.data_type(), bloom_params[idx])
-            } else {
-                None
-            };
-            NnfNode::Expr(CompiledExpression::Compare {
-                field: idx,
+            Ok(NnfNode::Expr(compile_compare_node(
+                idx,
+                ctx.leaf_col(idx),
+                ctx.synopsis_slot(idx, schema.is_nullable()),
                 op,
-                value,
-                bloom_probes,
-            })
+                literal,
+                ctx.bloom_params[idx],
+            )))
         }
         Predicate::In { field, values } => {
+            let idx = usize::from(field.0);
+            let schema = ctx.fields.get(idx).ok_or_else(Error::invalid_argument)?;
+            if values.len() > Predicate::MAX_IN_VALUES {
+                return Err(Error::invalid_argument());
+            }
             if values.is_empty() {
                 // SQL: `x IN ()` is FALSE even when `x` is NULL, so `NOT(x IN ())` is TRUE.
-                return NnfNode::Const(negated);
+                return Ok(NnfNode::Const(negated));
             }
-            let idx = usize::from(field.0);
-            let schema = &fields[idx];
-            let mut sorted = values;
-            sorted.sort_unstable_by(|left, right| {
-                typed_order(left, right).unwrap_or(Ordering::Equal)
-            });
-            sorted.dedup_by(|left, right| typed_order(left, right) == Some(Ordering::Equal));
-            // For a non-nullable Bool field, `[false, true]` covers the entire domain.
-            if !schema.is_nullable() && schema.data_type() == DataType::Bool && sorted.len() == 2 {
-                return NnfNode::Const(!negated);
-            }
-            if sorted.len() == 1 {
-                if let Some(value) = sorted.pop() {
-                    let op = if negated {
-                        CompareOp::NotEq
-                    } else {
-                        CompareOp::Eq
-                    };
-                    let bloom_probes =
-                        BloomProbes::compute(&value, schema.data_type(), bloom_params[idx]);
-                    return NnfNode::Expr(CompiledExpression::Compare {
-                        field: idx,
-                        op,
-                        value,
-                        bloom_probes,
-                    });
+            compile_in(idx, schema, values, negated, ctx)
+        }
+    }
+}
+
+fn compile_compare_node(
+    field: usize,
+    leaf_col: Option<NonZeroU8>,
+    slot: SynopsisSlot,
+    op: CompareOp,
+    value: TypedLiteral,
+    bloom_params: Option<BloomParameters>,
+) -> CompiledExpression {
+    let bloom_probes = matches!(op, CompareOp::Eq | CompareOp::NotEq)
+        .then(|| value.compute_bloom_probes(bloom_params))
+        .flatten();
+    CompiledExpression::Compare {
+        field,
+        leaf_col,
+        slot,
+        op,
+        value,
+        bloom_probes,
+    }
+}
+
+enum InDomain {
+    Single(TypedLiteral),
+    Set(TypedSet),
+}
+
+fn compile_in(
+    idx: usize,
+    schema: &FieldSchema,
+    values: Vec<Value>,
+    negated: bool,
+    ctx: &CompileCtx<'_>,
+) -> Result<NnfNode> {
+    let leaf_col = ctx.leaf_col(idx);
+    let slot = ctx.synopsis_slot(idx, schema.is_nullable());
+    let bloom_params = ctx.bloom_params[idx];
+
+    let domain = match schema.data_type() {
+        DataType::Bool => {
+            let (mut has_false, mut has_true) = (false, false);
+            for value in values {
+                match value {
+                    Value::Bool(false) => has_false = true,
+                    Value::Bool(true) => has_true = true,
+                    _ => return Err(Error::invalid_argument()),
                 }
-                return NnfNode::Const(negated);
             }
-            let compiled = CompiledIn::from_sorted(sorted, schema.data_type(), bloom_params[idx]);
-            NnfNode::Expr(if negated {
+            if has_false && has_true {
+                if !schema.is_nullable() {
+                    return Ok(NnfNode::Const(!negated));
+                }
+                InDomain::Set(TypedSet::Bool(Box::from([false, true])))
+            } else {
+                InDomain::Single(TypedLiteral::Bool(has_true))
+            }
+        }
+        DataType::I64 => {
+            let sorted = collect_sorted_unique(
+                values,
+                |v| match v {
+                    Value::I64(x) => Ok(x),
+                    _ => Err(Error::invalid_argument()),
+                },
+                Ord::cmp,
+            )?;
+            if sorted.len() == 1 {
+                InDomain::Single(TypedLiteral::I64(sorted[0]))
+            } else {
+                InDomain::Set(TypedSet::I64(sorted.into_boxed_slice()))
+            }
+        }
+        DataType::F64 => {
+            let sorted = collect_sorted_unique(
+                values,
+                |v| match v {
+                    Value::F64(x) if x.is_finite() => Ok(canonical_f64(x)),
+                    _ => Err(Error::invalid_argument()),
+                },
+                f64::total_cmp,
+            )?;
+            if sorted.len() == 1 {
+                InDomain::Single(TypedLiteral::F64(sorted[0]))
+            } else {
+                InDomain::Set(TypedSet::F64(sorted.into_boxed_slice()))
+            }
+        }
+        DataType::String => {
+            let mut sorted = collect_sorted_unique(
+                values,
+                |v| match v {
+                    Value::String(s) if s.len() <= MAX_STRING_BYTES => Ok(s),
+                    _ => Err(Error::invalid_argument()),
+                },
+                |l, r| l.as_bytes().cmp(r.as_bytes()),
+            )?;
+            if sorted.len() == 1 {
+                let single = sorted.pop().ok_or_else(Error::invalid_argument)?;
+                InDomain::Single(TypedLiteral::String(Arc::from(single)))
+            } else {
+                let boxed: Box<[Arc<str>]> = sorted.into_iter().map(Arc::<str>::from).collect();
+                InDomain::Set(TypedSet::String(boxed))
+            }
+        }
+    };
+
+    match domain {
+        InDomain::Single(literal) => {
+            let op = if negated {
+                CompareOp::NotEq
+            } else {
+                CompareOp::Eq
+            };
+            Ok(NnfNode::Expr(compile_compare_node(
+                idx,
+                leaf_col,
+                slot,
+                op,
+                literal,
+                bloom_params,
+            )))
+        }
+        InDomain::Set(set) => {
+            let bloom = set.compute_bloom_probes(bloom_params);
+            let values = Arc::new(CompiledIn::from_parts(set, bloom));
+            Ok(NnfNode::Expr(if negated {
                 CompiledExpression::NotIn {
                     field: idx,
-                    values: compiled,
+                    leaf_col,
+                    slot,
+                    values,
                 }
             } else {
                 CompiledExpression::In {
                     field: idx,
-                    values: compiled,
+                    leaf_col,
+                    slot,
+                    values,
                 }
-            })
+            }))
         }
     }
 }
 
-fn compile_and(
+fn collect_sorted_unique<T>(
+    values: Vec<Value>,
+    mut extract: impl FnMut(Value) -> Result<T>,
+    mut cmp: impl FnMut(&T, &T) -> Ordering,
+) -> Result<Vec<T>> {
+    let mut sorted = Vec::with_capacity(values.len());
+    for value in values {
+        sorted.push(extract(value)?);
+    }
+    sorted.sort_unstable_by(&mut cmp);
+    sorted.dedup_by(|a, b| cmp(a, b) == Ordering::Equal);
+    Ok(sorted)
+}
+
+fn compile_junction(
     children: Vec<Predicate>,
+    is_and: bool,
     negated: bool,
-    fields: &[FieldSchema],
-    bloom_params: &[Option<BloomParameters>],
-) -> NnfNode {
+    depth: usize,
+    nodes: &mut usize,
+    ctx: &CompileCtx<'_>,
+) -> Result<NnfNode> {
+    let absorbing = !is_and;
     let mut flattened = Vec::with_capacity(children.len());
+    let mut absorbed = false;
     for child in children {
-        match compile_nnf(child, negated, fields, bloom_params) {
-            NnfNode::Const(false) => return NnfNode::Const(false),
-            NnfNode::Const(true) => {}
-            NnfNode::Expr(CompiledExpression::And(nested)) => {
-                flattened.extend(nested.into_vec());
+        // Always compile every sibling so invalid dead branches still fail closed.
+        match compile_nnf(child, negated, depth, nodes, ctx)? {
+            NnfNode::Const(c) if c == absorbing => {
+                absorbed = true;
+                flattened.clear();
             }
-            NnfNode::Expr(expr) => flattened.push(expr),
+            NnfNode::Const(_) => {}
+            NnfNode::Expr(expr) if !absorbed => push_junction_child(&mut flattened, is_and, expr),
+            NnfNode::Expr(_) => {}
         }
     }
-    finalize_and(flattened)
-}
-
-fn compile_or(
-    children: Vec<Predicate>,
-    negated: bool,
-    fields: &[FieldSchema],
-    bloom_params: &[Option<BloomParameters>],
-) -> NnfNode {
-    let mut flattened = Vec::with_capacity(children.len());
-    for child in children {
-        match compile_nnf(child, negated, fields, bloom_params) {
-            NnfNode::Const(true) => return NnfNode::Const(true),
-            NnfNode::Const(false) => {}
-            NnfNode::Expr(CompiledExpression::Or(nested)) => {
-                flattened.extend(nested.into_vec());
-            }
-            NnfNode::Expr(expr) => flattened.push(expr),
-        }
-    }
-    finalize_or(flattened)
-}
-
-fn finalize_and(mut children: Vec<CompiledExpression>) -> NnfNode {
-    match children.len() {
-        0 => NnfNode::Const(true),
-        1 => match children.pop() {
-            Some(single) => NnfNode::Expr(single),
-            None => NnfNode::Const(true),
-        },
-        _ => NnfNode::Expr(CompiledExpression::And(children.into_boxed_slice())),
-    }
-}
-
-fn finalize_or(mut children: Vec<CompiledExpression>) -> NnfNode {
-    match children.len() {
-        0 => NnfNode::Const(false),
-        1 => match children.pop() {
-            Some(single) => NnfNode::Expr(single),
-            None => NnfNode::Const(false),
-        },
-        _ => NnfNode::Expr(CompiledExpression::Or(children.into_boxed_slice())),
-    }
-}
-
-fn compile_null_check(field: usize, is_null: bool, fields: &[FieldSchema]) -> NnfNode {
-    if !fields[field].is_nullable() {
-        return NnfNode::Const(!is_null);
-    }
-    NnfNode::Expr(if is_null {
-        CompiledExpression::IsNull(field)
+    if absorbed {
+        Ok(NnfNode::Const(absorbing))
     } else {
-        CompiledExpression::IsNotNull(field)
-    })
+        Ok(finalize_junction(is_and, flattened))
+    }
+}
+
+fn push_junction_child(out: &mut Vec<CompiledExpression>, is_and: bool, expr: CompiledExpression) {
+    match (is_and, expr) {
+        (true, CompiledExpression::And(nested)) | (false, CompiledExpression::Or(nested)) => {
+            out.extend(nested.iter().cloned());
+        }
+        (_, other) => out.push(other),
+    }
+}
+
+fn finalize_junction(is_and: bool, mut children: Vec<CompiledExpression>) -> NnfNode {
+    match children.len() {
+        0 => NnfNode::Const(is_and),
+        1 => match children.pop() {
+            Some(single) => NnfNode::Expr(single),
+            None => NnfNode::Const(is_and),
+        },
+        _ if is_and => NnfNode::Expr(CompiledExpression::And(Arc::from(children))),
+        _ => NnfNode::Expr(CompiledExpression::Or(Arc::from(children))),
+    }
+}
+
+fn wrap_conjuncts(mut items: Vec<CompiledExpression>) -> Option<Arc<CompiledExpression>> {
+    match items.len() {
+        0 => None,
+        1 => items.pop().map(Arc::new),
+        _ => Some(Arc::new(CompiledExpression::And(Arc::from(items)))),
+    }
+}
+
+fn compile_null_check(field: usize, is_null: bool, ctx: &CompileCtx<'_>) -> Result<NnfNode> {
+    let schema = ctx.fields.get(field).ok_or_else(Error::invalid_argument)?;
+    if !schema.is_nullable() {
+        return Ok(NnfNode::Const(!is_null));
+    }
+    let leaf_col = ctx.leaf_col(field);
+    let slot = ctx.synopsis_slot(field, true);
+    Ok(NnfNode::Expr(if is_null {
+        CompiledExpression::IsNull {
+            field,
+            leaf_col,
+            slot,
+        }
+    } else {
+        CompiledExpression::IsNotNull {
+            field,
+            leaf_col,
+            slot,
+        }
+    }))
 }
 
 const fn invert_op(op: CompareOp) -> CompareOp {
@@ -552,15 +1128,15 @@ const fn invert_op(op: CompareOp) -> CompareOp {
 ///
 /// Never called on nullable fields because comparing `NULL` against any literal
 /// evaluates to SQL `UNKNOWN`, not `TRUE` or `FALSE`.
-fn fold_non_null_compare(op: CompareOp, value: &Value) -> Option<bool> {
-    if is_domain_min(value) {
+fn fold_non_null_compare(op: CompareOp, value: &TypedLiteral) -> Option<bool> {
+    if value.is_domain_min() {
         match op {
             CompareOp::Lt => return Some(false),
             CompareOp::GreaterOrEqual => return Some(true),
             _ => {}
         }
     }
-    if is_domain_max(value) {
+    if value.is_domain_max() {
         match op {
             CompareOp::Gt => return Some(false),
             CompareOp::LessOrEqual => return Some(true),
@@ -570,377 +1146,304 @@ fn fold_non_null_compare(op: CompareOp, value: &Value) -> Option<bool> {
     None
 }
 
-/// Returns whether `value` is the minimum canonical scalar of its domain.
-pub(crate) fn is_domain_min(value: &Value) -> bool {
-    match value {
-        Value::Bool(false) | Value::I64(i64::MIN) => true,
-        Value::F64(value) => *value == f64::MIN,
-        Value::String(value) => value.is_empty(),
-        _ => false,
+const fn canonical_f64(v: f64) -> f64 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+fn tree_ordinal(ordinals: &[Option<NonZeroU8>; MAX_FIELDS], field: usize) -> Option<usize> {
+    ordinals
+        .get(field)
+        .copied()
+        .flatten()
+        .map(|ord| usize::from(ord.get() - 1))
+}
+
+#[inline]
+fn leaf_column(columns: &LeafColumns, leaf_col: Option<NonZeroU8>) -> Result<&LeafColumn> {
+    let col_idx = usize::from(leaf_col.ok_or_else(corrupt)?.get() - 1);
+    Ok(columns.column(col_idx))
+}
+
+fn synopsis_field(fields: &[FieldSynopsis], index: u8) -> Result<&FieldSynopsis> {
+    fields.get(usize::from(index)).ok_or_else(corrupt)
+}
+
+/// Shared scalar comparison/membership interface for Tree Key values (`Value`
+/// from decoded keys and `TypedLiteral` from DNF planning points).
+trait TreeScalar {
+    fn cmp_literal(&self, literal: &TypedLiteral) -> Result<Ordering>;
+
+    fn in_set(&self, set: &TypedSet) -> Result<bool>;
+}
+
+impl TreeScalar for TypedLiteral {
+    fn cmp_literal(&self, literal: &TypedLiteral) -> Result<Ordering> {
+        self.cmp_same_domain(literal).ok_or_else(corrupt)
+    }
+
+    fn in_set(&self, set: &TypedSet) -> Result<bool> {
+        set.contains_literal(self)
     }
 }
 
-/// Returns whether `value` is the maximum canonical scalar of its domain.
-pub(crate) fn is_domain_max(value: &Value) -> bool {
-    match value {
-        Value::Bool(true) | Value::I64(i64::MAX) => true,
-        Value::F64(value) => *value == f64::MAX,
-        Value::String(value) => {
-            value.len() == MAX_STRING_BYTES && value.chars().all(|ch| ch == '\u{10FFFF}')
+impl TreeScalar for Value {
+    fn cmp_literal(&self, literal: &TypedLiteral) -> Result<Ordering> {
+        literal.cmp_stored(self)
+    }
+
+    fn in_set(&self, set: &TypedSet) -> Result<bool> {
+        set.contains_stored(self)
+    }
+}
+
+/// Evaluates an NNF expression under SQL three-valued truth tables using a
+/// caller-supplied monomorphic atomic evaluator.
+#[inline]
+fn eval_nnf<F>(expr: &CompiledExpression, eval_atom: &F) -> Result<TruthValue>
+where
+    F: Fn(&CompiledExpression) -> Result<TruthValue>,
+{
+    match expr {
+        CompiledExpression::And(children) => {
+            let mut result = TruthValue::True;
+            for child in children.iter() {
+                match eval_nnf(child, eval_atom)? {
+                    TruthValue::False => return Ok(TruthValue::False),
+                    TruthValue::Unknown => result = TruthValue::Unknown,
+                    TruthValue::True => {}
+                }
+            }
+            Ok(result)
         }
-        _ => false,
+        CompiledExpression::Or(children) => {
+            let mut result = TruthValue::False;
+            for child in children.iter() {
+                match eval_nnf(child, eval_atom)? {
+                    TruthValue::True => return Ok(TruthValue::True),
+                    TruthValue::Unknown => result = TruthValue::Unknown,
+                    TruthValue::False => {}
+                }
+            }
+            Ok(result)
+        }
+        atom => eval_atom(atom),
     }
 }
 
 impl CompiledExpression {
-    fn references_any(&self, mask: &[bool]) -> bool {
+    /// Returns the bitmask of schema field positions referenced by this subtree.
+    fn field_mask(&self) -> u16 {
         match self {
-            Self::And(children) | Self::Or(children) => {
-                children.iter().any(|child| child.references_any(mask))
-            }
+            Self::And(children) | Self::Or(children) => children
+                .iter()
+                .fold(0_u16, |mask, child| mask | child.field_mask()),
             Self::Compare { field, .. }
             | Self::In { field, .. }
             | Self::NotIn { field, .. }
-            | Self::IsNull(field)
-            | Self::IsNotNull(field) => mask.get(*field).copied().unwrap_or(false),
+            | Self::IsNull { field, .. }
+            | Self::IsNotNull { field, .. } => 1_u16 << (*field as u32),
         }
     }
 
-    fn can_match_tree_values(
+    fn eval_tree_atom<T: TreeScalar>(
         &self,
-        ordinal_by_field: &[Option<usize>],
-        tree_values: &[Value],
+        ordinals: &[Option<NonZeroU8>; MAX_FIELDS],
+        tree_values: &[T],
+    ) -> Result<Option<bool>> {
+        match self {
+            Self::Compare {
+                field, op, value, ..
+            } => match tree_ordinal(ordinals, *field) {
+                Some(ordinal) => {
+                    let stored = tree_values.get(ordinal).ok_or_else(corrupt)?;
+                    Ok(Some(apply_op(stored.cmp_literal(value)?, *op)))
+                }
+                None => Ok(None),
+            },
+            Self::In { field, values, .. } | Self::NotIn { field, values, .. } => {
+                match tree_ordinal(ordinals, *field) {
+                    Some(ordinal) => {
+                        let stored = tree_values.get(ordinal).ok_or_else(corrupt)?;
+                        let present = stored.in_set(&values.values)?;
+                        Ok(Some(present ^ matches!(self, Self::NotIn { .. })))
+                    }
+                    None => Ok(None),
+                }
+            }
+            // Tree Key fields are non-nullable; `compile_null_check` already folded them away.
+            Self::IsNull { .. } | Self::IsNotNull { .. } => Ok(None),
+            Self::And(_) | Self::Or(_) => Err(corrupt()),
+        }
+    }
+
+    fn can_match_tree<T: TreeScalar>(
+        &self,
+        ordinals: &[Option<NonZeroU8>; MAX_FIELDS],
+        tree_values: &[T],
     ) -> Result<bool> {
         match self {
             Self::And(children) => {
-                for child in children {
-                    if !child.can_match_tree_values(ordinal_by_field, tree_values)? {
+                for child in children.iter() {
+                    if !child.can_match_tree(ordinals, tree_values)? {
                         return Ok(false);
                     }
                 }
                 Ok(true)
             }
             Self::Or(children) => {
-                for child in children {
-                    if child.can_match_tree_values(ordinal_by_field, tree_values)? {
+                for child in children.iter() {
+                    if child.can_match_tree(ordinals, tree_values)? {
                         return Ok(true);
                     }
                 }
                 Ok(false)
             }
-            Self::Compare {
-                field, op, value, ..
-            } => match ordinal_by_field.get(*field).copied().flatten() {
-                Some(ordinal) => {
-                    let stored = tree_values.get(ordinal).ok_or_else(corrupt)?;
-                    compare(stored, value, *op)
-                }
-                None => Ok(true),
-            },
-            Self::In { field, values } => match ordinal_by_field.get(*field).copied().flatten() {
-                Some(ordinal) => {
-                    let stored = tree_values.get(ordinal).ok_or_else(corrupt)?;
-                    values.contains(stored)
-                }
-                None => Ok(true),
-            },
-            Self::NotIn { field, values } => {
-                match ordinal_by_field.get(*field).copied().flatten() {
-                    Some(ordinal) => {
-                        let stored = tree_values.get(ordinal).ok_or_else(corrupt)?;
-                        Ok(!values.contains(stored)?)
-                    }
-                    None => Ok(true),
-                }
-            }
-            Self::IsNull(field) => Ok(ordinal_by_field.get(*field).copied().flatten().is_none()),
-            Self::IsNotNull(_) => Ok(true),
+            atom => Ok(atom.eval_tree_atom(ordinals, tree_values)?.unwrap_or(true)),
         }
     }
 
     fn specialize_tree_values(
         &self,
-        ordinal_by_field: &[Option<usize>],
+        ordinals: &[Option<NonZeroU8>; MAX_FIELDS],
         tree_values: &[Value],
     ) -> Result<NnfNode> {
         match self {
-            Self::And(children) => {
+            Self::And(children) | Self::Or(children) => {
+                let is_and = matches!(self, Self::And(_));
+                let absorbing = !is_and;
                 let mut residual = Vec::with_capacity(children.len());
-                for child in children {
-                    match child.specialize_tree_values(ordinal_by_field, tree_values)? {
-                        NnfNode::Const(false) => return Ok(NnfNode::Const(false)),
-                        NnfNode::Const(true) => {}
-                        NnfNode::Expr(Self::And(nested)) => residual.extend(nested.into_vec()),
-                        NnfNode::Expr(expr) => residual.push(expr),
+                for child in children.iter() {
+                    match child.specialize_tree_values(ordinals, tree_values)? {
+                        NnfNode::Const(c) if c == absorbing => {
+                            return Ok(NnfNode::Const(absorbing));
+                        }
+                        NnfNode::Const(_) => {}
+                        NnfNode::Expr(expr) => push_junction_child(&mut residual, is_and, expr),
                     }
                 }
-                Ok(finalize_and(residual))
+                Ok(finalize_junction(is_and, residual))
             }
-            Self::Or(children) => {
-                let mut residual = Vec::with_capacity(children.len());
-                for child in children {
-                    match child.specialize_tree_values(ordinal_by_field, tree_values)? {
-                        NnfNode::Const(true) => return Ok(NnfNode::Const(true)),
-                        NnfNode::Const(false) => {}
-                        NnfNode::Expr(Self::Or(nested)) => residual.extend(nested.into_vec()),
-                        NnfNode::Expr(expr) => residual.push(expr),
-                    }
-                }
-                Ok(finalize_or(residual))
-            }
-            Self::Compare {
-                field, op, value, ..
-            } => match ordinal_by_field.get(*field).copied().flatten() {
-                Some(ordinal) => {
-                    let stored = tree_values.get(ordinal).ok_or_else(corrupt)?;
-                    Ok(NnfNode::Const(compare(stored, value, *op)?))
-                }
-                None => Ok(NnfNode::Expr(self.clone())),
-            },
-            Self::In { field, values } => match ordinal_by_field.get(*field).copied().flatten() {
-                Some(ordinal) => {
-                    let stored = tree_values.get(ordinal).ok_or_else(corrupt)?;
-                    Ok(NnfNode::Const(values.contains(stored)?))
-                }
-                None => Ok(NnfNode::Expr(self.clone())),
-            },
-            Self::NotIn { field, values } => {
-                match ordinal_by_field.get(*field).copied().flatten() {
-                    Some(ordinal) => {
-                        let stored = tree_values.get(ordinal).ok_or_else(corrupt)?;
-                        Ok(NnfNode::Const(!values.contains(stored)?))
-                    }
-                    None => Ok(NnfNode::Expr(self.clone())),
-                }
-            }
-            Self::IsNull(field) => match ordinal_by_field.get(*field).copied().flatten() {
-                Some(_) => Ok(NnfNode::Const(false)),
-                None => Ok(NnfNode::Expr(self.clone())),
-            },
-            Self::IsNotNull(field) => match ordinal_by_field.get(*field).copied().flatten() {
-                Some(_) => Ok(NnfNode::Const(true)),
+            atom => match atom.eval_tree_atom(ordinals, tree_values)? {
+                Some(constant) => Ok(NnfNode::Const(constant)),
                 None => Ok(NnfNode::Expr(self.clone())),
             },
         }
     }
 
-    /// Evaluates one NNF node with SQL three-valued truth tables.
-    ///
-    /// Field indexes were bounded against the schema at compile time and the
-    /// caller checked the projection length, so indexing stays in bounds.
-    fn evaluate(&self, fields: &[Value]) -> Result<TruthValue> {
-        match self {
-            Self::And(children) => {
-                let mut result = TruthValue::True;
-                for child in children {
-                    match child.evaluate(fields)? {
-                        TruthValue::False => return Ok(TruthValue::False),
-                        TruthValue::Unknown => result = TruthValue::Unknown,
-                        TruthValue::True => {}
-                    }
-                }
-                Ok(result)
-            }
-            Self::Or(children) => {
-                let mut result = TruthValue::False;
-                for child in children {
-                    match child.evaluate(fields)? {
-                        TruthValue::True => return Ok(TruthValue::True),
-                        TruthValue::Unknown => result = TruthValue::Unknown,
-                        TruthValue::False => {}
-                    }
-                }
-                Ok(result)
-            }
+    /// Evaluates one NNF node directly against compact columnar non-Tree-Key
+    /// fields under SQL three-valued truth tables.
+    #[inline]
+    fn evaluate_columnar(&self, columns: &LeafColumns, row: usize) -> Result<TruthValue> {
+        eval_nnf(self, &|atom| match atom {
             Self::Compare {
-                field, op, value, ..
-            } => {
-                let stored = &fields[*field];
-                if matches!(stored, Value::Null) {
-                    return Ok(TruthValue::Unknown);
-                }
-                Ok(TruthValue::from_bool(compare(stored, value, *op)?))
+                leaf_col,
+                op,
+                value,
+                ..
+            } => value.eval_column(leaf_column(columns, *leaf_col)?, row, *op),
+            Self::In {
+                leaf_col, values, ..
             }
-            Self::In { field, values } => values.evaluate(&fields[*field], false),
-            Self::NotIn { field, values } => values.evaluate(&fields[*field], true),
-            Self::IsNull(field) => Ok(TruthValue::from_bool(matches!(fields[*field], Value::Null))),
-            Self::IsNotNull(field) => Ok(TruthValue::from_bool(!matches!(
-                fields[*field],
-                Value::Null
-            ))),
-        }
+            | Self::NotIn {
+                leaf_col, values, ..
+            } => values.values.eval_column(
+                leaf_column(columns, *leaf_col)?,
+                row,
+                matches!(atom, Self::NotIn { .. }),
+            ),
+            Self::IsNull { leaf_col, .. } | Self::IsNotNull { leaf_col, .. } => {
+                let is_null = leaf_column(columns, *leaf_col)?.is_null(row);
+                Ok(TruthValue::from_bool(
+                    is_null ^ matches!(atom, Self::IsNotNull { .. }),
+                ))
+            }
+            Self::And(_) | Self::Or(_) => Err(corrupt()),
+        })
     }
 
-    /// Evaluates this NNF expression over every truth value allowed by `synopsis`.
-    ///
-    /// Tree Key fields are omitted from `PartitionSynopsis` (`synopsis_ordinals[field] == None`)
-    /// and folded out before traversal by [`CompiledFilter::specialize_for_tree`]; if an
-    /// unspecialized predicate references a non-nullable Tree Key field directly in tests,
-    /// classification stays conservative (`{True, False}` for comparisons/membership).
-    fn possible_truths(
-        &self,
-        synopsis: &PartitionSynopsis,
-        synopsis_ordinals: &[Option<NonZeroU8>; MAX_FIELDS],
-    ) -> Result<TruthSet> {
-        let slot_for = |field: usize| {
-            synopsis_ordinals
-                .get(field)
-                .copied()
-                .flatten()
-                .map(|ordinal| usize::from(ordinal.get() - 1))
-        };
+    /// Evaluates this NNF expression over every truth value allowed by `fields`.
+    fn possible_truths(&self, fields: &[FieldSynopsis]) -> Result<TruthSet> {
         match self {
             Self::And(children) => children.iter().try_fold(TruthSet::TRUE, |left, child| {
-                Ok(left.and(child.possible_truths(synopsis, synopsis_ordinals)?))
+                Ok(left.and(child.possible_truths(fields)?))
             }),
             Self::Or(children) => children.iter().try_fold(TruthSet::FALSE, |left, child| {
-                Ok(left.or(child.possible_truths(synopsis, synopsis_ordinals)?))
+                Ok(left.or(child.possible_truths(fields)?))
             }),
             Self::Compare {
-                field,
+                slot,
                 op,
                 value,
                 bloom_probes,
-            } => match slot_for(*field) {
-                Some(slot) => {
-                    let field_synopsis = synopsis_field(synopsis, slot)?;
-                    compare_truths(field_synopsis, *op, value, bloom_probes.as_ref())
-                }
-                None => Ok(TruthSet::TRUE_OR_FALSE),
+                ..
+            } => match *slot {
+                SynopsisSlot::Slot(index) => compare_truths(
+                    synopsis_field(fields, index)?,
+                    *op,
+                    value,
+                    bloom_probes.as_deref(),
+                ),
+                SynopsisSlot::Unindexed { nullable } => Ok(unindexed_compare_truths(nullable)),
             },
-            Self::In { field, values } => match slot_for(*field) {
-                Some(slot) => {
-                    let field_synopsis = synopsis_field(synopsis, slot)?;
-                    in_truths(field_synopsis, values, false)
-                }
-                None => Ok(TruthSet::TRUE_OR_FALSE),
+            Self::In { slot, values, .. } | Self::NotIn { slot, values, .. } => match *slot {
+                SynopsisSlot::Slot(index) => in_truths(
+                    synopsis_field(fields, index)?,
+                    values,
+                    matches!(self, Self::NotIn { .. }),
+                ),
+                SynopsisSlot::Unindexed { nullable } => Ok(unindexed_compare_truths(nullable)),
             },
-            Self::NotIn { field, values } => match slot_for(*field) {
-                Some(slot) => {
-                    let field_synopsis = synopsis_field(synopsis, slot)?;
-                    in_truths(field_synopsis, values, true)
+            Self::IsNull { slot, .. } | Self::IsNotNull { slot, .. } => match *slot {
+                SynopsisSlot::Slot(index) => {
+                    let field = synopsis_field(fields, index)?;
+                    let has_non_null = field.minimum().is_some();
+                    Ok(if matches!(self, Self::IsNull { .. }) {
+                        presence_truths(field.has_null(), has_non_null)
+                    } else {
+                        presence_truths(has_non_null, field.has_null())
+                    })
                 }
-                None => Ok(TruthSet::TRUE_OR_FALSE),
-            },
-            Self::IsNull(field) => match slot_for(*field) {
-                Some(slot) => {
-                    let field_synopsis = synopsis_field(synopsis, slot)?;
-                    presence_truths(
-                        field_synopsis.has_null(),
-                        field_synopsis.minimum().is_some(),
-                    )
-                }
-                None => Ok(TruthSet::FALSE),
-            },
-            Self::IsNotNull(field) => match slot_for(*field) {
-                Some(slot) => {
-                    let field_synopsis = synopsis_field(synopsis, slot)?;
-                    presence_truths(
-                        field_synopsis.minimum().is_some(),
-                        field_synopsis.has_null(),
-                    )
-                }
-                None => Ok(TruthSet::TRUE),
+                SynopsisSlot::Unindexed { .. } => Ok(TruthSet::TRUE_OR_FALSE),
             },
         }
+    }
+}
+
+const fn unindexed_compare_truths(nullable: bool) -> TruthSet {
+    if nullable {
+        TruthSet::ALL
+    } else {
+        TruthSet::TRUE_OR_FALSE
     }
 }
 
 /// A non-empty, typed, sorted, deduplicated membership set with optional
 /// flat precomputed multi-probe Bloom coordinates (`values.len() * bloom_hash_count`).
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct CompiledIn {
-    values: Box<[Value]>,
-    bloom_probes: Option<Box<[BloomBit]>>,
+    values: TypedSet,
+    bloom_probes: Option<Box<[BloomProbe]>>,
     bloom_hash_count: u8,
 }
 
 impl CompiledIn {
-    /// Builds a compiled membership set from non-empty sorted deduplicated values.
-    fn from_sorted(
-        values: Vec<Value>,
-        data_type: DataType,
-        parameters: Option<BloomParameters>,
-    ) -> Self {
-        let (bloom_probes, bloom_hash_count) = match parameters {
-            Some(parameters) => {
-                let hash_count = parameters.hash_count();
-                let mut raw = Vec::with_capacity(values.len() * usize::from(hash_count));
-                for value in &values {
-                    append_bloom_probes(value, data_type, parameters, &mut raw);
-                }
-                let bits = raw
-                    .into_iter()
-                    .map(|(byte_idx, mask)| BloomBit { byte_idx, mask })
-                    .collect::<Vec<_>>()
-                    .into_boxed_slice();
-                (Some(bits), hash_count)
-            }
+    fn from_parts(values: TypedSet, bloom: Option<(Box<[BloomProbe]>, u8)>) -> Self {
+        let (bloom_probes, bloom_hash_count) = match bloom {
+            Some((probes, hash_count)) => (Some(probes), hash_count),
             None => (None, 0),
         };
         Self {
-            values: values.into_boxed_slice(),
+            values,
             bloom_probes,
             bloom_hash_count,
         }
     }
 
-    /// Returns the sorted, deduplicated non-NULL values.
+    /// Returns the sorted, deduplicated monomorphic scalar set.
     #[must_use]
-    pub(crate) fn values(&self) -> &[Value] {
+    pub(crate) const fn values(&self) -> &TypedSet {
         &self.values
     }
-
-    /// Evaluates `stored IN self` (or `NOT IN` when `negated`) against one
-    /// schema-validated stored field.
-    fn evaluate(&self, stored: &Value, negated: bool) -> Result<TruthValue> {
-        if matches!(stored, Value::Null) {
-            return Ok(TruthValue::Unknown);
-        }
-        let present = self.contains(stored)?;
-        Ok(TruthValue::from_bool(if negated {
-            !present
-        } else {
-            present
-        }))
-    }
-
-    /// Fail-closed binary search over the sorted scalar domain.
-    fn contains(&self, target: &Value) -> Result<bool> {
-        let mut lo = 0_usize;
-        let mut hi = self.values.len();
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            match stored_order(&self.values[mid], target)? {
-                Ordering::Less => lo = mid + 1,
-                Ordering::Greater => hi = mid,
-                Ordering::Equal => return Ok(true),
-            }
-        }
-        Ok(false)
-    }
-}
-
-fn synopsis_field(synopsis: &PartitionSynopsis, index: usize) -> Result<&FieldSynopsis> {
-    let field_synopsis = synopsis.fields().get(index).ok_or_else(corrupt)?;
-    if !field_synopsis.has_null() && field_synopsis.minimum().is_none() {
-        return Err(corrupt());
-    }
-    Ok(field_synopsis)
-}
-
-/// Seeds the possible truths with UNKNOWN from NULL presence and returns the
-/// MinMax bounds, which a synopsis holds exactly when a non-NULL value exists.
-fn null_seeded_bounds(synopsis: &FieldSynopsis) -> (TruthSet, Option<(&Value, &Value)>) {
-    let mut truths = TruthSet::EMPTY;
-    if synopsis.has_null() {
-        truths.insert(TruthValue::Unknown);
-    }
-    let bounds = match (synopsis.minimum(), synopsis.maximum()) {
-        (Some(minimum), Some(maximum)) => Some((minimum, maximum)),
-        _ => None,
-    };
-    (truths, bounds)
 }
 
 /// Computes every comparison truth value still possible under `synopsis`.
@@ -948,22 +1451,26 @@ fn null_seeded_bounds(synopsis: &FieldSynopsis) -> (TruthSet, Option<(&Value, &V
 fn compare_truths(
     synopsis: &FieldSynopsis,
     op: CompareOp,
-    value: &Value,
-    bloom_probes: Option<&BloomProbes>,
+    value: &TypedLiteral,
+    bloom_probes: Option<&[BloomProbe]>,
 ) -> Result<TruthSet> {
-    let (mut truths, bounds) = null_seeded_bounds(synopsis);
-    let Some((minimum, maximum)) = bounds else {
-        return Ok(truths);
+    let base = if synopsis.has_null() {
+        TruthSet::UNKNOWN
+    } else {
+        TruthSet::EMPTY
     };
-    let minimum_order = typed_order(minimum, value).ok_or_else(corrupt)?;
-    let maximum_order = typed_order(maximum, value).ok_or_else(corrupt)?;
+    let (Some(minimum), Some(maximum)) = (synopsis.minimum(), synopsis.maximum()) else {
+        return Ok(base);
+    };
+    let minimum_order = value.cmp_stored(minimum)?;
+    let maximum_order = value.cmp_stored(maximum)?;
 
     let (true_possible, false_possible) = match op {
         CompareOp::Eq | CompareOp::NotEq => {
             let in_bounds = minimum_order != Ordering::Greater && maximum_order != Ordering::Less;
             let equality_possible = in_bounds
                 && match bloom_probes {
-                    Some(probes) => probes.might_contain(synopsis)?,
+                    Some(probes) => might_contain_probes(probes, synopsis.bloom())?,
                     None => true,
                 };
             let equality_certain =
@@ -991,62 +1498,39 @@ fn compare_truths(
             minimum_order == Ordering::Less,
         ),
     };
-    if true_possible {
-        truths.insert(TruthValue::True);
-    }
-    if false_possible {
-        truths.insert(TruthValue::False);
-    }
-    Ok(truths)
+    Ok(base.union(presence_truths(true_possible, false_possible)))
 }
 
 /// Bounds non-empty `IN` / `NOT IN` results using null presence, `O(1)`
 /// disjoint range rejection, `partition_point` binary search, and precomputed
 /// Bloom probes without losing SQL `UNKNOWN`.
 fn in_truths(synopsis: &FieldSynopsis, compiled: &CompiledIn, negated: bool) -> Result<TruthSet> {
-    let (mut truths, bounds) = null_seeded_bounds(synopsis);
-    let Some((minimum, maximum)) = bounds else {
-        return Ok(truths);
-    };
-    let values = &compiled.values;
-    let first = values.first().ok_or_else(corrupt)?;
-    let last = values.last().ok_or_else(corrupt)?;
-    let max_vs_first = typed_order(maximum, first).ok_or_else(corrupt)?;
-    let min_vs_last = typed_order(minimum, last).ok_or_else(corrupt)?;
-
-    let (in_possible, in_certain) = if max_vs_first == Ordering::Less
-        || min_vs_last == Ordering::Greater
-    {
-        (false, false)
+    let base = if synopsis.has_null() {
+        TruthSet::UNKNOWN
     } else {
-        // `typed_order` against `first` and `last` already proved `minimum`
-        // and `maximum` share the compiled values' scalar domain.
-        let start = values
-            .partition_point(|candidate| typed_order(candidate, minimum) == Some(Ordering::Less));
-        let end = start
-            + values[start..].partition_point(|candidate| {
-                typed_order(candidate, maximum) != Some(Ordering::Greater)
-            });
-        let in_possible = if start >= end {
-            false
-        } else if let Some(probes) = compiled.bloom_probes.as_deref() {
-            let stride = usize::from(compiled.bloom_hash_count);
-            let mut hit = false;
-            for index in start..end {
-                let literal_probes = &probes[index * stride..(index + 1) * stride];
-                if might_contain_bits(literal_probes, synopsis)? {
-                    hit = true;
-                    break;
-                }
+        TruthSet::EMPTY
+    };
+    let (Some(minimum), Some(maximum)) = (synopsis.minimum(), synopsis.maximum()) else {
+        return Ok(base);
+    };
+    let (start, end, in_certain) = compiled.values.range_for_values(minimum, maximum)?;
+
+    let in_possible = if start >= end {
+        false
+    } else if let Some(probes) = compiled.bloom_probes.as_deref() {
+        let stride = usize::from(compiled.bloom_hash_count);
+        let bloom_bytes = synopsis.bloom();
+        let mut hit = false;
+        for index in start..end {
+            let literal_probes = &probes[index * stride..(index + 1) * stride];
+            if might_contain_probes(literal_probes, bloom_bytes)? {
+                hit = true;
+                break;
             }
-            hit
-        } else {
-            true
-        };
-        let in_certain = start < end
-            && typed_order(minimum, maximum) == Some(Ordering::Equal)
-            && typed_order(&values[start], minimum) == Some(Ordering::Equal);
-        (in_possible, in_certain)
+        }
+        hit
+    } else {
+        true
     };
 
     let (true_possible, false_possible) = if negated {
@@ -1054,27 +1538,18 @@ fn in_truths(synopsis: &FieldSynopsis, compiled: &CompiledIn, negated: bool) -> 
     } else {
         (in_possible, !in_certain)
     };
-    if true_possible {
-        truths.insert(TruthValue::True);
-    }
-    if false_possible {
-        truths.insert(TruthValue::False);
-    }
-    Ok(truths)
+    Ok(base.union(presence_truths(true_possible, false_possible)))
 }
 
-fn presence_truths(true_possible: bool, false_possible: bool) -> Result<TruthSet> {
-    let mut truths = TruthSet::EMPTY;
+const fn presence_truths(true_possible: bool, false_possible: bool) -> TruthSet {
+    let mut bits = 0_u8;
     if true_possible {
-        truths.insert(TruthValue::True);
+        bits |= TruthSet::TRUE_BIT;
     }
     if false_possible {
-        truths.insert(TruthValue::False);
+        bits |= TruthSet::FALSE_BIT;
     }
-    if truths == TruthSet::EMPTY {
-        return Err(corrupt());
-    }
-    Ok(truths)
+    TruthSet(bits)
 }
 
 /// A 3-bit set of SQL truth values possible for entries in one leaf.
@@ -1087,11 +1562,15 @@ struct TruthSet(u8);
 impl TruthSet {
     const EMPTY: Self = Self(0);
 
-    const FALSE: Self = Self(1 << TruthValue::False as u8);
+    const FALSE: Self = Self(Self::FALSE_BIT);
 
-    const TRUE: Self = Self(1 << TruthValue::True as u8);
+    const TRUE: Self = Self(Self::TRUE_BIT);
+
+    const UNKNOWN: Self = Self(Self::UNKNOWN_BIT);
 
     const TRUE_OR_FALSE: Self = Self(Self::TRUE_BIT | Self::FALSE_BIT);
+
+    const ALL: Self = Self(Self::TRUE_BIT | Self::FALSE_BIT | Self::UNKNOWN_BIT);
 
     const FALSE_BIT: u8 = 1 << TruthValue::False as u8;
 
@@ -1099,21 +1578,12 @@ impl TruthSet {
 
     const UNKNOWN_BIT: u8 = 1 << TruthValue::Unknown as u8;
 
-    const fn insert(&mut self, truth: TruthValue) {
-        self.0 |= 1 << truth as u8;
+    const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
     }
 
     const fn contains(self, truth: TruthValue) -> bool {
         self.0 & (1 << truth as u8) != 0
-    }
-
-    /// Branchless 3-bit SQL `NOT` over all possible truth values.
-    #[cfg(test)]
-    const fn not(self) -> Self {
-        let swapped_true = (self.0 & Self::FALSE_BIT) << 1;
-        let swapped_false = (self.0 & Self::TRUE_BIT) >> 1;
-        let kept_unknown = self.0 & Self::UNKNOWN_BIT;
-        Self(swapped_true | swapped_false | kept_unknown)
     }
 
     /// Branchless 3-bit SQL `AND` over `{x AND y | x in self, y in right}`.
@@ -1178,22 +1648,15 @@ impl TruthValue {
     }
 }
 
-/// Applies one typed comparison after NULL handling.
-fn compare(left: &Value, right: &Value, op: CompareOp) -> Result<bool> {
-    let ordering = stored_order(left, right)?;
-    Ok(match op {
-        CompareOp::Eq => ordering == Ordering::Equal,
-        CompareOp::NotEq => ordering != Ordering::Equal,
-        CompareOp::Lt => ordering == Ordering::Less,
-        CompareOp::LessOrEqual => ordering != Ordering::Greater,
-        CompareOp::Gt => ordering == Ordering::Greater,
-        CompareOp::GreaterOrEqual => ordering != Ordering::Less,
-    })
-}
-
-/// Orders two same-domain non-NULL values using the persistent scalar contract.
-fn stored_order(left: &Value, right: &Value) -> Result<Ordering> {
-    typed_order(left, right).ok_or_else(corrupt)
+const fn apply_op(ordering: Ordering, op: CompareOp) -> bool {
+    match op {
+        CompareOp::Eq => matches!(ordering, Ordering::Equal),
+        CompareOp::NotEq => !matches!(ordering, Ordering::Equal),
+        CompareOp::Lt => matches!(ordering, Ordering::Less),
+        CompareOp::LessOrEqual => !matches!(ordering, Ordering::Greater),
+        CompareOp::Gt => matches!(ordering, Ordering::Greater),
+        CompareOp::GreaterOrEqual => !matches!(ordering, Ordering::Less),
+    }
 }
 
 const fn corrupt() -> Error {
@@ -1204,16 +1667,141 @@ const fn corrupt() -> Error {
 mod tests {
     use std::num::NonZeroU32;
 
+    use bytes::Bytes;
     use proptest::prelude::*;
 
     use crate::api::{
         CompareOp, DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, LogicalIndexId, Metric,
-        Predicate, SynopsisConfig, Value,
+        Predicate, Result, SynopsisConfig, Value,
     };
+    use crate::search::cache::{LeafColumns, LeafColumnsBuilder};
     use crate::storage::keys::TreeKey;
-    use crate::storage::values::{IndexLifecycle, IndexManifest, PartitionSynopsis};
+    use crate::storage::values::{
+        IndexLifecycle, IndexManifest, PartitionSynopsis, PersistentValue, ValueCodec,
+    };
 
-    use super::{CompiledFilter, SynopsisClassification, TruthSet, TruthValue};
+    use super::{
+        CompiledExpression, CompiledFilter, CompiledPredicate, SynopsisClassification, TruthSet,
+        TruthValue, apply_op, canonical_f64, corrupt, eval_nnf,
+    };
+
+    impl CompiledFilter {
+        /// Evaluates whether exact stored fields satisfy this filter (test helper
+        /// shared with `search::rerank` tests).
+        pub(crate) fn matches(&self, fields: &[Value]) -> Result<bool> {
+            match self {
+                Self::Unsatisfiable => Ok(false),
+                Self::MatchAll => Ok(true),
+                Self::Expr(predicate) => predicate.matches(fields),
+            }
+        }
+
+        fn evaluate_truth(&self, fields: &[Value]) -> Result<TruthValue> {
+            match self {
+                Self::Unsatisfiable => Ok(TruthValue::False),
+                Self::MatchAll => Ok(TruthValue::True),
+                Self::Expr(predicate) => predicate.evaluate_truth(fields),
+            }
+        }
+
+        fn classify(
+            &self,
+            synopsis: &PartitionSynopsis,
+            entry_count: u32,
+        ) -> Result<SynopsisClassification> {
+            match self {
+                Self::Unsatisfiable => Ok(SynopsisClassification::NoMatch),
+                Self::MatchAll if entry_count == 0 => Ok(SynopsisClassification::NoMatch),
+                Self::MatchAll => Ok(SynopsisClassification::AllMatch),
+                Self::Expr(predicate) => predicate.classify(synopsis, entry_count),
+            }
+        }
+
+        fn matches_leaf_row(&self, columns: &LeafColumns, row: usize) -> Result<bool> {
+            match self {
+                Self::Unsatisfiable => Ok(false),
+                Self::MatchAll => Ok(true),
+                Self::Expr(predicate) => predicate.matches_leaf_row(columns, row),
+            }
+        }
+    }
+
+    impl CompiledPredicate {
+        fn matches(&self, fields: &[Value]) -> Result<bool> {
+            Ok(self.evaluate_truth(fields)? == TruthValue::True)
+        }
+
+        fn evaluate_truth(&self, fields: &[Value]) -> Result<TruthValue> {
+            if fields.len() != self.field_count {
+                return Err(corrupt());
+            }
+            let mut result = TruthValue::True;
+            for expr in self.conjuncts() {
+                match expr.evaluate_values(fields)? {
+                    TruthValue::False => return Ok(TruthValue::False),
+                    TruthValue::Unknown => result = TruthValue::Unknown,
+                    TruthValue::True => {}
+                }
+            }
+            Ok(result)
+        }
+    }
+
+    impl CompiledExpression {
+        fn evaluate_values(&self, fields: &[Value]) -> Result<TruthValue> {
+            eval_nnf(self, &|atom| match atom {
+                Self::Compare {
+                    field, op, value, ..
+                } => {
+                    let stored = &fields[*field];
+                    if matches!(stored, Value::Null) {
+                        return Ok(TruthValue::Unknown);
+                    }
+                    Ok(TruthValue::from_bool(apply_op(
+                        value.cmp_stored(stored)?,
+                        *op,
+                    )))
+                }
+                Self::In { field, values, .. } | Self::NotIn { field, values, .. } => {
+                    let stored = &fields[*field];
+                    if matches!(stored, Value::Null) {
+                        return Ok(TruthValue::Unknown);
+                    }
+                    let present = values.values.contains_stored(stored)?;
+                    Ok(TruthValue::from_bool(
+                        present ^ matches!(atom, Self::NotIn { .. }),
+                    ))
+                }
+                Self::IsNull { field, .. } | Self::IsNotNull { field, .. } => {
+                    let is_null = matches!(fields[*field], Value::Null);
+                    Ok(TruthValue::from_bool(
+                        is_null ^ matches!(atom, Self::IsNotNull { .. }),
+                    ))
+                }
+                Self::And(_) | Self::Or(_) => Err(corrupt()),
+            })
+        }
+    }
+
+    impl TruthSet {
+        const fn insert(&mut self, truth: TruthValue) {
+            self.0 |= 1 << truth as u8;
+        }
+    }
+
+    fn leaf_columns_from_row(leaf_schemas: &[FieldSchema], row: &[Value]) -> LeafColumns {
+        let mut builder = LeafColumnsBuilder::new(leaf_schemas, 1);
+        for (col_idx, value) in row.iter().enumerate() {
+            match value {
+                Value::Null => builder.push_null(col_idx, 0),
+                Value::Bool(v) => builder.push_bool(col_idx, *v).unwrap(),
+                Value::I64(v) => builder.push_i64(col_idx, *v).unwrap(),
+                Value::F64(v) => builder.push_f64(col_idx, canonical_f64(*v)).unwrap(),
+                Value::String(s) => builder.push_str_bytes(col_idx, s.as_bytes()).unwrap(),
+            }
+        }
+        builder.finish(1)
+    }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum OracleTruth {
@@ -1225,11 +1813,6 @@ mod tests {
     #[test]
     fn truth_set_3bit_ops_match_exhaustive_sql_3vl_definition() {
         const VALUES: [TruthValue; 3] = [TruthValue::False, TruthValue::True, TruthValue::Unknown];
-        let sql_not = |v: TruthValue| match v {
-            TruthValue::False => TruthValue::True,
-            TruthValue::True => TruthValue::False,
-            TruthValue::Unknown => TruthValue::Unknown,
-        };
         let sql_and = |l: TruthValue, r: TruthValue| match (l, r) {
             (TruthValue::False, _) | (_, TruthValue::False) => TruthValue::False,
             (TruthValue::Unknown, _) | (_, TruthValue::Unknown) => TruthValue::Unknown,
@@ -1243,14 +1826,6 @@ mod tests {
 
         for a_bits in 0_u8..8 {
             let a = TruthSet(a_bits);
-            let mut expected_not = TruthSet::EMPTY;
-            for v in VALUES {
-                if a.contains(v) {
-                    expected_not.insert(sql_not(v));
-                }
-            }
-            assert_eq!(a.not(), expected_not, "not({a_bits:#05b})");
-
             for b_bits in 0_u8..8 {
                 let b = TruthSet(b_bits);
                 let mut expected_and = TruthSet::EMPTY;
@@ -1366,6 +1941,43 @@ mod tests {
     }
 
     #[test]
+    fn single_pass_compile_validates_siblings_after_absorbing_constants() {
+        let manifest = test_manifest(vec![FieldSchema::new("num", DataType::I64).unwrap()]);
+        let invalid_after_and_false = Predicate::And(vec![
+            Predicate::In {
+                field: FieldId(0),
+                values: vec![],
+            },
+            Predicate::Compare {
+                field: FieldId(99),
+                op: CompareOp::Eq,
+                value: Value::I64(1),
+            },
+        ]);
+        assert_eq!(
+            CompiledFilter::compile(invalid_after_and_false, &manifest)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidArgument
+        );
+
+        let invalid_after_or_true = Predicate::Or(vec![
+            Predicate::And(vec![]),
+            Predicate::Compare {
+                field: FieldId(0),
+                op: CompareOp::Eq,
+                value: Value::Bool(true),
+            },
+        ]);
+        assert_eq!(
+            CompiledFilter::compile(invalid_after_or_true, &manifest)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidArgument
+        );
+    }
+
+    #[test]
     fn constant_folding_collapses_static_tautologies_and_contradictions() {
         let manifest = test_manifest(vec![
             FieldSchema::new("flag", DataType::Bool).unwrap(),
@@ -1433,8 +2045,6 @@ mod tests {
             .unwrap(),
             CompiledFilter::Unsatisfiable
         ));
-        // Nullable field `opt` must NOT collapse `opt < i64::MIN` to Unsatisfiable via Const(False)
-        // because `evaluate_truth(Null)` is UNKNOWN, whereas non-nullable `num` does collapse.
         assert!(matches!(
             CompiledFilter::compile(
                 Predicate::Compare {
@@ -1462,6 +2072,33 @@ mod tests {
     }
 
     #[test]
+    fn top_level_and_split_avoids_mixed_specialization_for_tree_and_leaf_conjuncts() {
+        let fields = vec![
+            FieldSchema::new("tenant", DataType::I64).unwrap(),
+            FieldSchema::new("score", DataType::I64).unwrap().nullable(),
+        ];
+        let manifest = test_manifest_with_tree_keys(fields, vec![FieldId(0)]);
+        let pred = Predicate::And(vec![
+            Predicate::In {
+                field: FieldId(0),
+                values: vec![Value::I64(1), Value::I64(2), Value::I64(3)],
+            },
+            Predicate::Compare {
+                field: FieldId(1),
+                op: CompareOp::Gt,
+                value: Value::I64(10),
+            },
+        ]);
+        let filter = CompiledFilter::compile(pred, &manifest).unwrap();
+        assert!(filter.references_tree_key());
+        assert!(!filter.has_mixed_tree_leaf());
+        let shared = filter.into_shared_leaf_predicate().expect("leaf predicate");
+        assert!(!shared.references_tree_key());
+        assert!(shared.matches(&[Value::I64(999), Value::I64(11)]).unwrap());
+        assert!(!shared.matches(&[Value::I64(1), Value::I64(10)]).unwrap());
+    }
+
+    #[test]
     fn per_tree_specialization_collapses_tree_key_terms_and_prunes_cross_field_mismatches() {
         let fields = vec![
             FieldSchema::new("tenant", DataType::I64).unwrap(),
@@ -1470,9 +2107,8 @@ mod tests {
         ];
         let manifest = test_manifest_with_tree_keys(fields, vec![FieldId(0), FieldId(1)]);
         let types = [DataType::I64, DataType::String];
-        let ordinals = [Some(0), Some(1), None];
+        let ordinals = manifest.tree_key_ordinals();
 
-        // Pure Tree Key filter: `(tenant = 1 AND region = 'us') OR (tenant = 2 AND region = 'eu')`
         let cross = Predicate::Or(vec![
             Predicate::And(vec![
                 Predicate::Compare {
@@ -1501,6 +2137,7 @@ mod tests {
         ]);
         let filter = CompiledFilter::compile(cross, &manifest).unwrap();
         assert!(filter.references_tree_key());
+        assert!(!filter.has_mixed_tree_leaf());
 
         let tk_1_us =
             TreeKey::encode(&types, &[Value::I64(1), Value::String("us".into())]).unwrap();
@@ -1536,7 +2173,6 @@ mod tests {
             CompiledFilter::MatchAll
         ));
 
-        // Mixed predicate: `(tenant = 1) OR (tenant = 2 AND score > 5)`
         let mixed = Predicate::Or(vec![
             Predicate::Compare {
                 field: FieldId(0),
@@ -1557,6 +2193,7 @@ mod tests {
             ]),
         ]);
         let mixed_filter = CompiledFilter::compile(mixed, &manifest).unwrap();
+        assert!(mixed_filter.has_mixed_tree_leaf());
         assert!(matches!(
             mixed_filter
                 .specialize_for_tree(&tk_1_us, &types, &ordinals)
@@ -1583,6 +2220,97 @@ mod tests {
                 .matches(&[Value::I64(2), Value::String("eu".into()), Value::Null])
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn synopsis_config_none_stays_conservative_and_prunes_indexed_siblings() {
+        let fields = vec![
+            FieldSchema::new("indexed", DataType::I64).unwrap(),
+            FieldSchema::new("unindexed_opt", DataType::String)
+                .unwrap()
+                .nullable()
+                .with_synopsis(SynopsisConfig::None)
+                .unwrap(),
+        ];
+        let manifest = test_manifest(fields);
+        assert!(manifest.has_synopsis());
+        assert_eq!(manifest.synopsis_field_indices(), &[0]);
+
+        let mut synopsis = PartitionSynopsis::empty(&manifest);
+        assert_eq!(synopsis.fields().len(), 1);
+        synopsis
+            .expand(&manifest, &[Value::I64(10), Value::Null])
+            .unwrap();
+
+        // Pure unindexed predicate stays conservative `MayMatch`.
+        let unindexed_eq = CompiledFilter::compile(
+            Predicate::Compare {
+                field: FieldId(1),
+                op: CompareOp::Eq,
+                value: Value::String("x".to_owned()),
+            },
+            &manifest,
+        )
+        .unwrap();
+        assert_eq!(
+            unindexed_eq.classify(&synopsis, 1).unwrap(),
+            SynopsisClassification::MayMatch
+        );
+
+        // Conjunction with an indexed field that proves FALSE still prunes to `NoMatch`.
+        let pruned = CompiledFilter::compile(
+            Predicate::And(vec![
+                Predicate::Compare {
+                    field: FieldId(0),
+                    op: CompareOp::Gt,
+                    value: Value::I64(20),
+                },
+                Predicate::Compare {
+                    field: FieldId(1),
+                    op: CompareOp::Eq,
+                    value: Value::String("x".to_owned()),
+                },
+            ]),
+            &manifest,
+        )
+        .unwrap();
+        assert_eq!(
+            pruned.classify(&synopsis, 1).unwrap(),
+            SynopsisClassification::NoMatch
+        );
+
+        // Disjunction with an indexed field that proves TRUE still proves `AllMatch`.
+        let all_match = CompiledFilter::compile(
+            Predicate::Or(vec![
+                Predicate::Compare {
+                    field: FieldId(0),
+                    op: CompareOp::Eq,
+                    value: Value::I64(10),
+                },
+                Predicate::Compare {
+                    field: FieldId(1),
+                    op: CompareOp::Eq,
+                    value: Value::String("x".to_owned()),
+                },
+            ]),
+            &manifest,
+        )
+        .unwrap();
+        assert_eq!(
+            all_match.classify(&synopsis, 1).unwrap(),
+            SynopsisClassification::AllMatch
+        );
+
+        // Schema where EVERY non-Tree-Key field has `SynopsisConfig::None` persists no synopsis.
+        let all_none = test_manifest(vec![
+            FieldSchema::new("a", DataType::I64)
+                .unwrap()
+                .with_synopsis(SynopsisConfig::None)
+                .unwrap(),
+        ]);
+        assert!(!all_none.has_synopsis());
+        assert!(all_none.synopsis_field_indices().is_empty());
+        assert_eq!(all_none.maximum_synopsis_encoded_len(), 0);
     }
 
     #[test]
@@ -1619,6 +2347,57 @@ mod tests {
                 .kind(),
             ErrorKind::Corruption
         );
+
+        // Columnar `matches_leaf_row` also fails closed on column-count,
+        // column-type, and unspecialized Tree Key mismatches.
+        let wrong_count = LeafColumnsBuilder::new(&[], 1).finish(1);
+        assert_eq!(
+            compiled
+                .matches_leaf_row(&wrong_count, 0)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
+        let bool_schema = [FieldSchema::new("flag", DataType::Bool).unwrap()];
+        let wrong_type = leaf_columns_from_row(&bool_schema, &[Value::Bool(true)]);
+        assert_eq!(
+            compiled
+                .matches_leaf_row(&wrong_type, 0)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
+        assert_eq!(
+            in_compiled
+                .matches_leaf_row(&wrong_type, 0)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
+        let tk_manifest = test_manifest_with_tree_keys(
+            vec![
+                FieldSchema::new("tenant", DataType::I64).unwrap(),
+                FieldSchema::new("score", DataType::I64).unwrap(),
+            ],
+            vec![FieldId(0)],
+        );
+        let unspecialized = CompiledFilter::compile(
+            Predicate::Compare {
+                field: FieldId(0),
+                op: CompareOp::Eq,
+                value: Value::I64(1),
+            },
+            &tk_manifest,
+        )
+        .unwrap();
+        let leaf_cols = leaf_columns_from_row(tk_manifest.leaf_field_schemas(), &[Value::I64(1)]);
+        assert_eq!(
+            unspecialized
+                .matches_leaf_row(&leaf_cols, 0)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
     }
 
     proptest! {
@@ -1630,9 +2409,14 @@ mod tests {
             let manifest = test_manifest(test_schema());
             let expected = oracle_evaluate(&predicate, &fields);
             let compiled = CompiledFilter::compile(predicate, &manifest).unwrap();
+            let leaf_cols = leaf_columns_from_row(manifest.leaf_field_schemas(), &fields);
 
             prop_assert_eq!(compiled.evaluate_truth(&fields).unwrap(), to_compiled_truth(expected));
             prop_assert_eq!(compiled.matches(&fields).unwrap(), expected == OracleTruth::True);
+            prop_assert_eq!(
+                compiled.matches_leaf_row(&leaf_cols, 0).unwrap(),
+                expected == OracleTruth::True
+            );
         }
 
         #[test]
@@ -1651,16 +2435,22 @@ mod tests {
             ];
             let manifest = test_manifest_with_tree_keys(schema, vec![FieldId(0), FieldId(1)]);
             let types = [DataType::I64, DataType::String];
-            let ordinals = [Some(0), Some(1), None, None];
+            let ordinals = manifest.tree_key_ordinals();
+            let leaf_row = vec![non_tk_bool.clone(), non_tk_f64.clone()];
             let row = vec![tk_i64.clone(), tk_str.clone(), non_tk_bool, non_tk_f64];
             let tree_key = TreeKey::encode(&types, &[tk_i64, tk_str]).unwrap();
 
             let expected = oracle_evaluate(&predicate, &row);
             let compiled = CompiledFilter::compile(predicate, &manifest).unwrap();
             let specialized = compiled.specialize_for_tree(&tree_key, &types, &ordinals).unwrap();
+            let leaf_cols = leaf_columns_from_row(manifest.leaf_field_schemas(), &leaf_row);
 
             prop_assert_eq!(
                 specialized.matches(&row).unwrap(),
+                expected == OracleTruth::True
+            );
+            prop_assert_eq!(
+                specialized.matches_leaf_row(&leaf_cols, 0).unwrap(),
                 expected == OracleTruth::True
             );
             prop_assert_eq!(
@@ -1670,13 +2460,14 @@ mod tests {
         }
 
         #[test]
-        fn historical_synopsis_classification_is_sound_after_deletes_and_moves(
+        fn historical_synopsis_classification_is_sound_across_encode_decode(
             predicate in predicate_strategy(),
             entries in prop::collection::vec(stored_fields_strategy(), 0..12),
             first_cut in 0_usize..12,
             second_cut in 0_usize..12,
         ) {
             let manifest = test_manifest(test_bloom_schema());
+            let codec = ValueCodec::for_index(&manifest);
             let compiled = CompiledFilter::compile(predicate, &manifest).unwrap();
             let first = first_cut.min(second_cut).min(entries.len());
             let second = first_cut.max(second_cut).min(entries.len());
@@ -1688,10 +2479,17 @@ mod tests {
             for fields in &entries[first..] {
                 source.expand(&manifest, fields).unwrap();
             }
-            assert_classification_is_sound(
-                compiled.classify(&manifest, &source, retained.len() as u32).unwrap(),
-                &compiled,
-                retained,
+            let decoded_class = compiled.classify(&source, retained.len() as u32).unwrap();
+            assert_classification_is_sound(decoded_class, &compiled, retained);
+
+            let raw = codec
+                .encode(&PersistentValue::PartitionSynopsis(source.clone()))
+                .unwrap();
+            let round_tripped =
+                PartitionSynopsis::decode_raw(Bytes::from(raw), &manifest).unwrap();
+            prop_assert_eq!(
+                compiled.classify(&round_tripped, retained.len() as u32).unwrap(),
+                decoded_class
             );
 
             let mut target = PartitionSynopsis::empty(&manifest);
@@ -1706,12 +2504,93 @@ mod tests {
                 rebuilt_target.expand(&manifest, fields).unwrap();
             }
             prop_assert_eq!(&target, &rebuilt_target);
-            assert_classification_is_sound(
-                compiled.classify(&manifest, &target, second as u32).unwrap(),
-                &compiled,
-                &entries[..second],
+            let target_class = compiled.classify(&target, second as u32).unwrap();
+            assert_classification_is_sound(target_class, &compiled, &entries[..second]);
+
+            let raw = codec
+                .encode(&PersistentValue::PartitionSynopsis(target))
+                .unwrap();
+            let round_tripped =
+                PartitionSynopsis::decode_raw(Bytes::from(raw), &manifest).unwrap();
+            prop_assert_eq!(
+                compiled.classify(&round_tripped, second as u32).unwrap(),
+                target_class
             );
         }
+    }
+
+    #[test]
+    fn decode_raw_rejects_malformed_wire_framing_fail_closed() {
+        let manifest = test_manifest(test_bloom_schema());
+        let codec = ValueCodec::for_index(&manifest);
+        let mut synopsis = PartitionSynopsis::empty(&manifest);
+        synopsis
+            .expand(
+                &manifest,
+                &[
+                    Value::Bool(true),
+                    Value::I64(42),
+                    Value::F64(1.5),
+                    Value::String("alpha".to_owned()),
+                ],
+            )
+            .unwrap();
+        let encoded = codec
+            .encode(&PersistentValue::PartitionSynopsis(synopsis))
+            .unwrap();
+        let CompiledFilter::Expr(pred) = CompiledFilter::compile(
+            Predicate::Compare {
+                field: FieldId(1),
+                op: CompareOp::Eq,
+                value: Value::I64(42),
+            },
+            &manifest,
+        )
+        .unwrap() else {
+            panic!("expected Expr");
+        };
+
+        let decoded =
+            PartitionSynopsis::decode_raw(Bytes::from(encoded.clone()), &manifest).unwrap();
+        assert_eq!(
+            pred.classify(&decoded, 1).unwrap(),
+            SynopsisClassification::AllMatch
+        );
+
+        // Wrong tag, truncated buffer, trailing byte, and bad flags all fail closed.
+        let mut bad_tag = encoded.clone();
+        bad_tag[0] = 0x07;
+        assert_eq!(
+            PartitionSynopsis::decode_raw(Bytes::from(bad_tag), &manifest)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
+        assert_eq!(
+            PartitionSynopsis::decode_raw(
+                Bytes::copy_from_slice(&encoded[..encoded.len() - 1]),
+                &manifest
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::Corruption
+        );
+        let mut trailing = encoded.clone();
+        trailing.push(0x00);
+        assert_eq!(
+            PartitionSynopsis::decode_raw(Bytes::from(trailing), &manifest)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
+        let mut bad_flags = encoded;
+        bad_flags[3] = 0x80;
+        assert_eq!(
+            PartitionSynopsis::decode_raw(Bytes::from(bad_flags), &manifest)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
     }
 
     #[test]
@@ -1748,12 +2627,11 @@ mod tests {
         assert_eq!(
             CompiledFilter::compile(predicate.clone(), &roomy_manifest)
                 .unwrap()
-                .classify(&roomy_manifest, &synopsis, 2)
+                .classify(&synopsis, 2)
                 .unwrap(),
             SynopsisClassification::NoMatch
         );
 
-        // Multi-value IN with all values absent from Bloom also prunes via precomputed probes.
         let second_absent = (1..1_000)
             .map(Value::I64)
             .find(|value| {
@@ -1772,14 +2650,14 @@ mod tests {
         assert_eq!(
             CompiledFilter::compile(in_absent.clone(), &roomy_manifest)
                 .unwrap()
-                .classify(&roomy_manifest, &synopsis, 2)
+                .classify(&synopsis, 2)
                 .unwrap(),
             SynopsisClassification::NoMatch
         );
         assert_eq!(
             CompiledFilter::compile(Predicate::Not(Box::new(in_absent)), &roomy_manifest)
                 .unwrap()
-                .classify(&roomy_manifest, &synopsis, 2)
+                .classify(&synopsis, 2)
                 .unwrap(),
             SynopsisClassification::AllMatch
         );
@@ -1826,7 +2704,7 @@ mod tests {
         assert_eq!(
             CompiledFilter::compile(predicate, &saturated_manifest)
                 .unwrap()
-                .classify(&saturated_manifest, &saturated, entry_count)
+                .classify(&saturated, entry_count)
                 .unwrap(),
             SynopsisClassification::MayMatch
         );
@@ -1851,14 +2729,9 @@ mod tests {
 
         let mut synopsis = PartitionSynopsis::empty(&manifest);
         assert_eq!(synopsis.fields().len(), 1);
-        synopsis
-            .expand(&manifest, &[Value::I64(7), Value::I64(10)])
-            .unwrap();
-        synopsis
-            .expand(&manifest, &[Value::I64(7), Value::I64(1_000)])
-            .unwrap();
+        synopsis.expand(&manifest, &[Value::I64(10)]).unwrap();
+        synopsis.expand(&manifest, &[Value::I64(1_000)]).unwrap();
 
-        // Precomputed multi-probe equality and IN on non-Tree-Key field `tag` (FieldId(1)).
         let absent = (11..1_000)
             .map(Value::I64)
             .find(|value| {
@@ -1875,7 +2748,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            eq_present.classify(&manifest, &synopsis, 2).unwrap(),
+            eq_present.classify(&synopsis, 2).unwrap(),
             SynopsisClassification::MayMatch
         );
 
@@ -1883,17 +2756,16 @@ mod tests {
             Predicate::Compare {
                 field: FieldId(1),
                 op: CompareOp::Eq,
-                value: absent.clone(),
+                value: absent,
             },
             &manifest,
         )
         .unwrap();
         assert_eq!(
-            eq_absent.classify(&manifest, &synopsis, 2).unwrap(),
+            eq_absent.classify(&synopsis, 2).unwrap(),
             SynopsisClassification::NoMatch
         );
 
-        // Unspecialized Tree Key predicate stays conservative without touching a nonexistent slot.
         let unspecialized_tk = CompiledFilter::compile(
             Predicate::Compare {
                 field: FieldId(0),
@@ -1904,7 +2776,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            unspecialized_tk.classify(&manifest, &synopsis, 2).unwrap(),
+            unspecialized_tk.classify(&synopsis, 2).unwrap(),
             SynopsisClassification::MayMatch
         );
     }
@@ -1925,14 +2797,14 @@ mod tests {
         assert_eq!(
             CompiledFilter::compile(equals_five.clone(), &manifest)
                 .unwrap()
-                .classify(&manifest, &synopsis, 2)
+                .classify(&synopsis, 2)
                 .unwrap(),
             SynopsisClassification::MayMatch
         );
         assert_eq!(
             CompiledFilter::compile(Predicate::Not(Box::new(equals_five.clone())), &manifest)
                 .unwrap()
-                .classify(&manifest, &synopsis, 2)
+                .classify(&synopsis, 2)
                 .unwrap(),
             SynopsisClassification::NoMatch
         );
@@ -1942,7 +2814,7 @@ mod tests {
                 &manifest,
             )
             .unwrap()
-            .classify(&manifest, &synopsis, 2)
+            .classify(&synopsis, 2)
             .unwrap(),
             SynopsisClassification::MayMatch
         );
@@ -1959,14 +2831,14 @@ mod tests {
                 &manifest,
             )
             .unwrap()
-            .classify(&manifest, &only_five, 1)
+            .classify(&only_five, 1)
             .unwrap(),
             SynopsisClassification::AllMatch
         );
         assert_eq!(
             CompiledFilter::compile(Predicate::IsNotNull(FieldId(0)), &manifest)
                 .unwrap()
-                .classify(&manifest, &synopsis, 0)
+                .classify(&synopsis, 0)
                 .unwrap(),
             SynopsisClassification::NoMatch
         );
@@ -2054,103 +2926,56 @@ mod tests {
     }
 
     fn predicate_strategy() -> impl Strategy<Value = Predicate> {
-        let comparisons = prop_oneof![
-            (compare_op(), bool_value()).prop_map(|(op, value)| Predicate::Compare {
-                field: FieldId(0),
-                op,
-                value,
-            }),
-            (compare_op(), i64_value()).prop_map(|(op, value)| Predicate::Compare {
-                field: FieldId(1),
-                op,
-                value,
-            }),
-            (compare_op(), f64_value()).prop_map(|(op, value)| Predicate::Compare {
-                field: FieldId(2),
-                op,
-                value,
-            }),
-            (compare_op(), string_value()).prop_map(|(op, value)| Predicate::Compare {
-                field: FieldId(3),
-                op,
-                value,
-            }),
-        ];
-        let membership = prop_oneof![
-            prop::collection::vec(bool_value(), 0..=4).prop_map(|values| Predicate::In {
-                field: FieldId(0),
-                values,
-            }),
-            prop::collection::vec(i64_value(), 0..=4).prop_map(|values| Predicate::In {
-                field: FieldId(1),
-                values,
-            }),
-            prop::collection::vec(f64_value(), 0..=4).prop_map(|values| Predicate::In {
-                field: FieldId(2),
-                values,
-            }),
-            prop::collection::vec(string_value(), 0..=4).prop_map(|values| Predicate::In {
-                field: FieldId(3),
-                values,
-            }),
-        ];
-        let null_checks = (0_u16..4, any::<bool>()).prop_map(|(field, is_null)| {
-            if is_null {
-                Predicate::IsNull(FieldId(field))
-            } else {
-                Predicate::IsNotNull(FieldId(field))
-            }
-        });
-
-        prop_oneof![comparisons, membership, null_checks].prop_recursive(4, 64, 4, |inner| {
-            prop_oneof![
-                inner
-                    .clone()
-                    .prop_map(|child| Predicate::Not(Box::new(child))),
-                prop::collection::vec(inner.clone(), 0..=4).prop_map(Predicate::And),
-                prop::collection::vec(inner, 0..=4).prop_map(Predicate::Or),
-            ]
-        })
+        predicate_strategy_for(FieldId(0), FieldId(1), FieldId(2), FieldId(3))
     }
 
     fn predicate_strategy_with_tree_keys() -> impl Strategy<Value = Predicate> {
+        predicate_strategy_for(FieldId(2), FieldId(0), FieldId(3), FieldId(1))
+    }
+
+    fn predicate_strategy_for(
+        bool_field: FieldId,
+        i64_field: FieldId,
+        f64_field: FieldId,
+        str_field: FieldId,
+    ) -> impl Strategy<Value = Predicate> {
         let comparisons = prop_oneof![
-            (compare_op(), i64_value()).prop_map(|(op, value)| Predicate::Compare {
-                field: FieldId(0),
+            (compare_op(), bool_value()).prop_map(move |(op, value)| Predicate::Compare {
+                field: bool_field,
                 op,
                 value,
             }),
-            (compare_op(), string_value()).prop_map(|(op, value)| Predicate::Compare {
-                field: FieldId(1),
+            (compare_op(), i64_value()).prop_map(move |(op, value)| Predicate::Compare {
+                field: i64_field,
                 op,
                 value,
             }),
-            (compare_op(), bool_value()).prop_map(|(op, value)| Predicate::Compare {
-                field: FieldId(2),
+            (compare_op(), f64_value()).prop_map(move |(op, value)| Predicate::Compare {
+                field: f64_field,
                 op,
                 value,
             }),
-            (compare_op(), f64_value()).prop_map(|(op, value)| Predicate::Compare {
-                field: FieldId(3),
+            (compare_op(), string_value()).prop_map(move |(op, value)| Predicate::Compare {
+                field: str_field,
                 op,
                 value,
             }),
         ];
         let membership = prop_oneof![
-            prop::collection::vec(i64_value(), 0..=4).prop_map(|values| Predicate::In {
-                field: FieldId(0),
+            prop::collection::vec(bool_value(), 0..=4).prop_map(move |values| Predicate::In {
+                field: bool_field,
                 values,
             }),
-            prop::collection::vec(string_value(), 0..=4).prop_map(|values| Predicate::In {
-                field: FieldId(1),
+            prop::collection::vec(i64_value(), 0..=4).prop_map(move |values| Predicate::In {
+                field: i64_field,
                 values,
             }),
-            prop::collection::vec(bool_value(), 0..=4).prop_map(|values| Predicate::In {
-                field: FieldId(2),
+            prop::collection::vec(f64_value(), 0..=4).prop_map(move |values| Predicate::In {
+                field: f64_field,
                 values,
             }),
-            prop::collection::vec(f64_value(), 0..=4).prop_map(|values| Predicate::In {
-                field: FieldId(3),
+            prop::collection::vec(string_value(), 0..=4).prop_map(move |values| Predicate::In {
+                field: str_field,
                 values,
             }),
         ];

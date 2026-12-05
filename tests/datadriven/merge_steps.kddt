@@ -66,7 +66,7 @@ search k=3 vector=[0,0]
 r000003: 1.7065
 r000009: 1.7424
 r000000: 1.7913
-usage: scanned_tree_keys=1 visited_partitions=3 visited_leaf_entries=9 exact_rerank_candidates=3
+usage: scanned_tree_keys=1 visited_partitions=3 visited_leaf_entries=9 exact_rerank_candidates=9
 
 validate
 ----
@@ -355,7 +355,7 @@ search k=3 vector=[0,0]
 r000003: 1.7065
 r000009: 1.7424
 r000000: 1.7913
-usage: scanned_tree_keys=1 visited_partitions=3 visited_leaf_entries=9 exact_rerank_candidates=3
+usage: scanned_tree_keys=1 visited_partitions=3 visited_leaf_entries=9 exact_rerank_candidates=9
 
 merge-step tree=1 partition=2
 ----
@@ -584,7 +584,7 @@ search k=2 vector=[0,0]
 ----
 r01: 0.0000
 r02: 1.0000
-usage: scanned_tree_keys=1 visited_partitions=6 visited_leaf_entries=12 exact_rerank_candidates=3
+usage: scanned_tree_keys=1 visited_partitions=6 visited_leaf_entries=12 exact_rerank_candidates=12
 
 validate
 ----

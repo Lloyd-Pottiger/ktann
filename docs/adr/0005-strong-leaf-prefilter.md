@@ -1,10 +1,11 @@
 # Keep exact filter projections and strong leaf synopses
 
-Status: Amended. `PartitionSynopsis` tracks only non-Tree-Key
-fields in ascending schema order; `IndexConfig::validate` rejects `MinMaxBloom`
-on Tree Key fields because per-tree predicate specialization folds Tree Key
-fields away before leaf traversal. Pure-vector and Tree-Key-only indexes (zero
-non-Tree-Key fields) persist neither `Synopsis` nor `DrainSynopsis` keys, and
+Status: Amended (2026-12-05). `PartitionSynopsis` tracks only synopsis-tracked
+non-Tree-Key fields (`MinMax` or `MinMaxBloom`, excluding `SynopsisConfig::None`
+and Tree Key fields) in ascending schema order; `IndexConfig::validate` rejects
+`MinMaxBloom` on Tree Key fields because per-tree predicate specialization folds
+Tree Key fields away before leaf traversal. Schemas with zero synopsis-tracked
+non-Tree-Key fields persist neither `Synopsis` nor `DrainSynopsis` keys, and
 stray synopsis keys fail closed as `Corruption`. Multi-probe Bloom bit/hash
 counts are derived deterministically from `IndexConfig` (without persisting
 them redundantly in `IndexManifest`), using enhanced double hashing
@@ -13,6 +14,27 @@ them redundantly in `IndexManifest`), using enhanced double hashing
 across `IndexConfig` and `IndexManifest`; see
 [Filtering Design](../design/filtering.md#5-partition-synopsis-classification)
 and [Storage Design](../design/storage.md#62-deterministic-persistent-algorithms).
+
+## Amendment (2026-12-05)
+
+- **Persisted `LeafEntry` omits Tree Key fields**: Format v1 `LeafEntry` stores
+  only non-Tree-Key declared fields in ascending schema order without a count
+  prefix (including `SynopsisConfig::None` fields; zero field bytes on
+  pure-vector and Tree-Key-only indexes), because Tree Key values are already
+  encoded in the enclosing `LogicalKey::LeafEntry` and folded away per tree by
+  predicate specialization. `Index::verify` cross-checks both non-Tree-Key
+  `LeafEntry` fields and `LogicalKey::LeafEntry` Tree Key against `VectorRecord`.
+- **`SynopsisConfig::None` opt-out**: non-Tree-Key fields may configure
+  `SynopsisConfig::None` (wire tag `2`) to opt out of `PartitionSynopsis` /
+  `DrainSynopsis` maintenance while keeping exact values in `LeafEntry` for
+  exact filtering; terms over `None` fields bind to
+  `SynopsisSlot::Unindexed { nullable }` and never prune unsafely.
+- **`DrainSynopsis` retained**: level-1 `ReceivingSplit` leaves retain the
+  `DrainSynopsis` sidecar (subkey `0x09`) whenever the schema has at least one
+  synopsis-tracked non-Tree-Key field so background split draining stays
+  conflict-isolated from foreground writes to primary `Synopsis` and folds
+  atomically on split completion. See
+  [Storage Design](../design/storage.md#61-manifests-and-serving-values).
 
 Each Leaf Entry duplicates the record's exact typed filter fields, while each leaf stores a strong conservative synopsis using NULL flags, per-field persisted min-max configuration, and at most four explicitly configured Bloom filters. Values have one explicit NULL representation; strings compare by raw UTF-8 bytes without collation or normalization, and finite f64 values canonicalize negative zero so comparison, Tree Key encoding, and Bloom hashing agree within an index. A schema-ordered binary codec stores each field's synopsis kind, NULL flags, canonical typed extrema, and optional Bloom parameters and bits. Predicate evaluation and synopsis extrema share the same typed comparator: `false < true`, numeric order for i64 and finite f64, raw UTF-8 byte order for strings, and no min/max value for NULL.
 

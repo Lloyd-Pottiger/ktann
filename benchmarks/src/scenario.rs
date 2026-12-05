@@ -412,11 +412,6 @@ pub(crate) fn search_budget_configuration(
             request_override: options.visited_partitions(),
             effective_limit: effective.visited_partitions(),
         },
-        exact_rerank_candidates: BudgetConfiguration {
-            runtime_default: defaults.exact_rerank_candidates(),
-            request_override: None,
-            effective_limit: effective.exact_rerank_candidates(),
-        },
     })
 }
 
@@ -495,15 +490,17 @@ mod tests {
     }
 
     #[test]
-    fn report_exposes_the_k_derived_effective_rerank_limit() {
+    fn report_exposes_default_search_budget_limits() {
         let budgets =
             search_budget_configuration(SearchBudgets::default(), SearchOptions::default(), 10)
                 .expect("default search budgets resolve");
 
-        let rerank = budgets.exact_rerank_candidates;
-        assert_eq!(rerank.runtime_default, 65_536);
-        assert_eq!(rerank.request_override, None);
-        assert_eq!(rerank.effective_limit, 64);
+        assert_eq!(budgets.scanned_tree_keys.runtime_default, 4_096);
+        assert_eq!(budgets.scanned_tree_keys.request_override, None);
+        assert_eq!(budgets.scanned_tree_keys.effective_limit, 4_096);
+        assert_eq!(budgets.visited_partitions.runtime_default, 4_096);
+        assert_eq!(budgets.visited_partitions.request_override, None);
+        assert_eq!(budgets.visited_partitions.effective_limit, 4_096);
     }
 
     #[test]
@@ -515,7 +512,7 @@ mod tests {
             .expect("overridden search budgets resolve");
 
         let partitions = budgets.visited_partitions;
-        assert_eq!(partitions.runtime_default, 1_024);
+        assert_eq!(partitions.runtime_default, 4_096);
         assert_eq!(partitions.request_override, Some(64));
         assert_eq!(partitions.effective_limit, 64);
     }
@@ -559,7 +556,6 @@ mod tests {
                     .resolve(defaults.default_search_budgets(), 100)
                     .expect("default search budgets resolve")
             );
-            assert_eq!(budgets.exact_rerank_candidates(), 125);
             assert_eq!(
                 super::index_config(&scenario).expect("large index config"),
                 ktann::api::IndexConfig::new(scenario.dimension, scenario.metric)

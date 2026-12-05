@@ -43,6 +43,8 @@
 //! - `0x05` `BuildState`: unified Bulk Build request identity, phase, writer
 //!   fence, failure state, and sealed validation inventory.
 //! - `0x06` `BuildUnit`: `[stage: u8][unit: u32 BE]` per-unit lease and digests.
+//! - `0x07` `MaintenanceHint`: canonical Tree Key and big-endian Partition Key
+//!   identifying a partition with pending Structure Maintenance work.
 //!
 //! # Fail closed
 //!
@@ -60,7 +62,7 @@
 use std::fmt;
 use std::ops::Bound;
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::api::{DataType, Error, ErrorKind, IndexName, LogicalIndexId, PartitionKey, Result};
 
@@ -93,6 +95,7 @@ const KIND_TREE_MANIFEST: u8 = 0x03;
 const KIND_PARTITION: u8 = 0x04;
 const KIND_BUILD_STATE: u8 = 0x05;
 const KIND_BUILD_UNIT: u8 = 0x06;
+const KIND_MAINTENANCE_HINT: u8 = 0x07;
 
 const RECORD_VALUE: u8 = 0x00;
 const RECORD_LOCATION: u8 = 0x01;
@@ -264,6 +267,15 @@ pub enum LogicalKey {
         /// The child Partition Key.
         child: PartitionKey,
     },
+    /// A lightweight persistent Structure Maintenance hint for one partition.
+    MaintenanceHint {
+        /// The owning Logical Index ID.
+        index: LogicalIndexId,
+        /// The canonical Tree Key.
+        tree_key: TreeKey,
+        /// The Partition Key.
+        partition: PartitionKey,
+    },
 }
 
 impl LogicalKey {
@@ -287,7 +299,8 @@ impl LogicalKey {
             | Self::LeafEntry { index, .. }
             | Self::GraphDescriptor { index, .. }
             | Self::GraphChunk { index, .. }
-            | Self::ChildEntry { index, .. } => Some(*index),
+            | Self::ChildEntry { index, .. }
+            | Self::MaintenanceHint { index, .. } => Some(*index),
         }
     }
 
@@ -304,7 +317,8 @@ impl LogicalKey {
             | Self::LeafEntry { tree_key, .. }
             | Self::GraphDescriptor { tree_key, .. }
             | Self::GraphChunk { tree_key, .. }
-            | Self::ChildEntry { tree_key, .. } => Some(tree_key),
+            | Self::ChildEntry { tree_key, .. }
+            | Self::MaintenanceHint { tree_key, .. } => Some(tree_key),
             Self::IndexIdAllocator
             | Self::IndexNameDirectory(_)
             | Self::Manifest(_)
@@ -440,6 +454,14 @@ impl fmt::Debug for LogicalKey {
                 .field("tree_key", &"[REDACTED]")
                 .field("partition", partition)
                 .field("child", &"[REDACTED]")
+                .finish(),
+            Self::MaintenanceHint {
+                index, partition, ..
+            } => formatter
+                .debug_struct("MaintenanceHint")
+                .field("index", index)
+                .field("tree_key", &"[REDACTED]")
+                .field("partition", partition)
                 .finish(),
         }
     }
@@ -702,6 +724,53 @@ pub fn record_key(index: LogicalIndexId, id: &Bytes) -> Result<Vec<u8>> {
     record_group_key(index, id, RECORD_VALUE)
 }
 
+/// Encodes a batch of Vector Record keys into one contiguous `BytesMut` slab,
+/// returning one zero-copy `Bytes` slice per input ID in input order.
+pub(crate) fn encode_record_keys<'a>(
+    index: LogicalIndexId,
+    ids: impl ExactSizeIterator<Item = &'a Bytes> + Clone,
+) -> Result<Vec<Bytes>> {
+    let count = ids.len();
+    let mut encoded = Vec::new();
+    encoded
+        .try_reserve_exact(count)
+        .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
+    if count == 0 {
+        return Ok(encoded);
+    }
+    let mut slab_bytes = 0_usize;
+    for id in ids.clone() {
+        check_record_id(id)?;
+        let zeros = id.iter().filter(|&&byte| byte == 0x00).count();
+        let key_len = INDEX_PREFIX_BYTES + 1 + id.len() + zeros + 2 + 1;
+        slab_bytes = slab_bytes
+            .checked_add(key_len)
+            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+    }
+    let mut slab = BytesMut::with_capacity(slab_bytes);
+    let mut prefix = [0_u8; INDEX_PREFIX_BYTES + 1];
+    prefix[0] = SCOPE_INDEX;
+    prefix[1..1 + LOGICAL_INDEX_ID_BYTES].copy_from_slice(&index.get().to_be_bytes());
+    prefix[INDEX_PREFIX_BYTES] = KIND_RECORD_GROUP;
+    for id in ids {
+        slab.extend_from_slice(&prefix);
+        if !id.contains(&0x00) {
+            slab.extend_from_slice(id);
+        } else {
+            for &byte in id.iter() {
+                if byte == 0x00 {
+                    slab.extend_from_slice(&[0x00, 0xFF]);
+                } else {
+                    slab.put_u8(byte);
+                }
+            }
+        }
+        slab.extend_from_slice(&[0x00, 0x00, RECORD_VALUE]);
+        encoded.push(slab.split().freeze());
+    }
+    Ok(encoded)
+}
+
 /// The Record Location key for `id` in `index`.
 pub fn location_key(index: LogicalIndexId, id: &Bytes) -> Result<Vec<u8>> {
     record_group_key(index, id, RECORD_LOCATION)
@@ -858,6 +927,27 @@ pub fn child_entry_key(
     bytes
 }
 
+/// The persistent Structure Maintenance hint key for `partition` in `tree_key`.
+#[must_use]
+pub fn maintenance_hint_key(
+    index: LogicalIndexId,
+    tree_key: &TreeKey,
+    partition: PartitionKey,
+) -> Vec<u8> {
+    let tree_key_bytes = tree_key.as_bytes();
+    let mut bytes = index_prefix_with_extra(index, 1 + tree_key_bytes.len() + PARTITION_KEY_BYTES);
+    bytes.push(KIND_MAINTENANCE_HINT);
+    bytes.extend_from_slice(tree_key_bytes);
+    bytes.extend_from_slice(&partition.get().to_be_bytes());
+    bytes
+}
+
+/// Returns one persistent Structure Maintenance hint key's exact encoded length.
+pub(crate) fn maintenance_hint_key_len(tree_key: &TreeKey) -> usize {
+    // Index prefix, maintenance-hint kind, canonical Tree Key, and Partition Key.
+    1 + LOGICAL_INDEX_ID_BYTES + 1 + tree_key.as_bytes().len() + PARTITION_KEY_BYTES
+}
+
 /// Encodes one typed Logical Key to canonical bytes.
 pub(crate) fn encode_key(key: &LogicalKey) -> Result<Vec<u8>> {
     match key {
@@ -924,6 +1014,11 @@ pub(crate) fn encode_key(key: &LogicalKey) -> Result<Vec<u8>> {
             partition,
             child,
         } => Ok(child_entry_key(*index, tree_key, *partition, *child)),
+        LogicalKey::MaintenanceHint {
+            index,
+            tree_key,
+            partition,
+        } => Ok(maintenance_hint_key(*index, tree_key, *partition)),
     }
 }
 
@@ -987,6 +1082,7 @@ fn decode_index_key(types: &[DataType], key: &Bytes, offset: usize) -> Result<Lo
             tree_key: TreeKey::from_encoded(types, key.slice(rest..))?,
         }),
         KIND_PARTITION => decode_partition_key(types, index, key, rest),
+        KIND_MAINTENANCE_HINT => decode_maintenance_hint_key(types, index, key, rest),
         _ => Err(corrupt()),
     }
 }
@@ -1095,6 +1191,29 @@ fn decode_partition_key(
     }
 }
 
+/// Decodes the remainder of a persistent Structure Maintenance hint key starting
+/// at `offset` in `key`.
+fn decode_maintenance_hint_key(
+    types: &[DataType],
+    index: LogicalIndexId,
+    key: &Bytes,
+    offset: usize,
+) -> Result<LogicalKey> {
+    let rest = key.slice(offset..);
+    let (tree_key, tree_key_len) = TreeKey::from_prefix(types, &rest)?;
+    let after = &rest[tree_key_len..];
+    if after.len() != PARTITION_KEY_BYTES {
+        return Err(corrupt());
+    }
+    let partition =
+        PartitionKey::new(u64::from_be_bytes(take_array::<8>(after)?)).map_err(|_| corrupt())?;
+    Ok(LogicalKey::MaintenanceHint {
+        index,
+        tree_key,
+        partition,
+    })
+}
+
 /// Namespace-owned workspace records strictly after the supplied index ID.
 pub(crate) fn build_workspace_range(after: Option<LogicalIndexId>) -> KeyRange {
     namespace_build_range(NS_BUILD_WORKSPACE, after)
@@ -1122,6 +1241,14 @@ pub fn index_range(index: LogicalIndexId) -> KeyRange {
 pub fn tree_manifest_range(index: LogicalIndexId) -> KeyRange {
     let mut start = index_prefix_with_extra(index, 1);
     start.push(KIND_TREE_MANIFEST);
+    KeyRange::for_prefix(start)
+}
+
+/// The contiguous range of every persistent Structure Maintenance hint in one index.
+#[must_use]
+pub fn maintenance_hint_range(index: LogicalIndexId) -> KeyRange {
+    let mut start = index_prefix_with_extra(index, 1);
+    start.push(KIND_MAINTENANCE_HINT);
     KeyRange::for_prefix(start)
 }
 
@@ -1380,6 +1507,7 @@ mod tests {
             leaf_entry_key(index, &tree_key, partition, &plain_id).expect("leaf"),
             leaf_entry_key(index, &tree_key, partition, &zero_id).expect("leaf zeros"),
             child_entry_key(index, &tree_key, partition, child),
+            maintenance_hint_key(index, &tree_key, partition),
         ];
 
         for key in exact_keys {

@@ -1,25 +1,22 @@
-//! Canonical contiguous `i8` RaBitQ encoding, approximate scores, and conservative bounds.
+//! Canonical contiguous `i8` RaBitQ encoding and integer approximate scoring.
 //!
 //! This module is the single seam for the persistent signed `i8`
-//! (`[-127, 127]`) code, integer approximate scoring, and conservative
-//! intervals. Callers do not need to know the wire layout or the
-//! directed-rounding rules that keep its intervals conservative.
+//! (`[-127, 127]`) code and its exact-`i32` approximate dot scoring. Callers
+//! do not need to know the wire layout or query quantization details.
 
 mod codec;
-mod interval;
-mod rounding;
+mod score;
 
 #[cfg(test)]
 mod tests;
 
 use std::fmt;
-use std::ops::Range;
 
 use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, MAX_DIMENSION, Result};
 
-pub(crate) use interval::{IntervalParams, RaBitQQuery, RoughScore, score_rough_batch4};
+pub(crate) use score::{RaBitQQuery, score_rough, score_rough_batch4};
 
 // ValidatedRaBitQ packs the proven vector dimension in a compact u16.
 const _: () = assert!(MAX_DIMENSION <= u16::MAX as usize);
@@ -64,98 +61,55 @@ impl fmt::Debug for ValidatedRaBitQ {
 
 /// One borrowed canonical absolute RaBitQ payload.
 ///
-/// Layout: 12-byte little-endian header (`scale: f32`, `code_norm_squared: u32`,
-/// `reconstruction_error_upper: f32`) followed by `dimension` contiguous signed
-/// `i8` codes in `[-127, 127]` (`-128` is rejected fail-closed on decode).
+/// Layout: 8-byte little-endian header (`scale: f32`, `code_norm_squared: u32`)
+/// followed by `dimension` contiguous signed `i8` codes in `[-127, 127]`
+/// (`-128` is rejected fail-closed on decode).
 pub(crate) struct RaBitQ<'a> {
     header: CodeHeader,
     codes: &'a [u8],
 }
 
 /// Numeric metadata shared by persistent storage and the decoded cache form.
-#[derive(Clone, Copy)]
-struct CodeHeader {
-    scale: f32,
-    code_norm_squared: u32,
-    reconstruction_error_upper: f32,
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CodeHeader {
+    pub(crate) scale: f32,
+    pub(crate) code_norm_squared: u32,
 }
 
-/// A validated code stored in an immutable cached leaf body's shared `i8` slab.
-pub(crate) struct DecodedRaBitQ<C> {
-    header: CodeHeader,
-    codes: C,
-}
-
-impl DecodedRaBitQ<Range<usize>> {
-    /// Validates a persistent RaBitQ payload and appends its signed `i8`
-    /// components directly into `codes_out`.
-    pub(crate) fn decode_and_append(
-        encoded: &[u8],
-        dimension: usize,
-        codes_out: &mut Vec<i8>,
-    ) -> Result<Self> {
-        let decoded = codec::decode(encoded, dimension)?;
-        let start = codes_out.len();
-        codes_out.extend(decoded.codes.iter().map(|&byte| byte as i8));
-        Ok(Self {
-            header: decoded.header,
-            codes: start..codes_out.len(),
-        })
-    }
-
-    /// Appends a payload already validated for `dimension` into `codes_out`.
-    #[cfg(test)]
-    pub(crate) fn append_validated_leaf_bytes(
-        encoded: &[u8],
-        dimension: usize,
-        codes_out: &mut Vec<i8>,
-    ) -> Self {
-        let decoded = RaBitQ::from_validated_leaf_bytes(encoded, dimension);
-        let start = codes_out.len();
-        codes_out.extend(decoded.codes.iter().map(|&byte| byte as i8));
-        Self {
-            header: decoded.header,
-            codes: start..codes_out.len(),
-        }
-    }
-
-    /// Borrows this entry's components from the owning immutable leaf body.
-    pub(crate) fn view<'a>(&self, codes: &'a [i8]) -> DecodedRaBitQ<&'a [i8]> {
-        DecodedRaBitQ {
-            header: self.header,
-            codes: &codes[self.codes.clone()],
-        }
-    }
-
-    /// Computes conservative interval bounds from a previously computed rough score.
-    pub(crate) fn finish_interval(
-        &self,
-        params: &IntervalParams,
-        score: RoughScore,
-    ) -> Result<ApproximateDistance> {
-        interval::finish_interval(&self.header, params, score)
+impl CodeHeader {
+    /// Precomputed `f64` reconstructed squared norm (`scale^2 * code_norm_squared`)
+    /// used by L2 rough scoring to avoid recomputing it per query.
+    #[inline]
+    pub(crate) fn recon_norm_sq(self) -> f64 {
+        let scale = f64::from(self.scale);
+        scale * scale * f64::from(self.code_norm_squared)
     }
 }
 
-impl DecodedRaBitQ<&[i8]> {
-    /// Scores one code, skipping interval construction above a full pool's cutoff.
-    #[cfg(test)]
-    pub(crate) fn score(
-        &self,
-        query: &RaBitQQuery,
-        cutoff: Option<f64>,
-    ) -> Result<Option<ApproximateDistance>> {
-        interval::score(self, query, cutoff)
-    }
+/// Validates a persistent RaBitQ payload and appends its signed `i8` codes
+/// directly into `codes_out` in a single fused pass.
+pub(crate) fn decode_into(
+    encoded: &[u8],
+    dimension: usize,
+    codes_out: &mut Vec<i8>,
+) -> Result<CodeHeader> {
+    codec::decode_into(encoded, dimension, codes_out)
+}
 
-    /// Computes only the rough distance and scaled dot for deferred interval pruning.
-    pub(crate) fn score_rough(&self, query: &RaBitQQuery) -> Result<RoughScore> {
-        interval::score_rough(self, query)
-    }
+/// Appends a payload already validated for `dimension` into `codes_out`.
+#[cfg(test)]
+pub(crate) fn append_validated_leaf_bytes(
+    encoded: &[u8],
+    dimension: usize,
+    codes_out: &mut Vec<i8>,
+) -> CodeHeader {
+    let decoded = RaBitQ::from_validated_leaf_bytes(encoded, dimension);
+    codes_out.extend(decoded.codes.iter().map(|&byte| byte as i8));
+    decoded.header
 }
 
 impl<'a> RaBitQ<'a> {
-    /// Returns the exact payload length (`12 + dimension`) for a dimension.
+    /// Returns the exact payload length (`8 + dimension`) for a dimension.
     pub(crate) fn encoded_len(dimension: usize) -> Result<usize> {
         codec::encoded_len(dimension)
     }
@@ -202,10 +156,10 @@ impl<'a> RaBitQ<'a> {
         codec::from_validated_bytes(encoded, dimension)
     }
 
-    /// Computes an integer-dot rough distance and conservative interval.
+    /// Computes the integer-dot rough distance directly on a borrowed payload.
     #[cfg(test)]
-    pub(crate) fn approximate_distance(&self, query: &RaBitQQuery) -> Result<ApproximateDistance> {
-        interval::approximate_distance(self, query)
+    pub(crate) fn approximate_distance(&self, query: &RaBitQQuery) -> f64 {
+        score::approximate_distance(self, query)
     }
 }
 
@@ -213,46 +167,4 @@ impl fmt::Debug for RaBitQ<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("RaBitQ([REDACTED])")
     }
-}
-
-/// A rough ranking value and a conservative interval around the exact value.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct ApproximateDistance {
-    rough: f64,
-    lower: f64,
-    upper: f64,
-}
-
-impl ApproximateDistance {
-    fn from_conservative_bounds(rough: f64, lower: f64, upper: f64) -> Result<Self> {
-        interval::validate_distance(rough, lower, upper)?;
-        Ok(Self {
-            rough,
-            lower,
-            upper,
-        })
-    }
-
-    /// Returns the rough ranking value.
-    #[cfg(test)]
-    pub(crate) const fn rough(self) -> f64 {
-        self.rough
-    }
-
-    /// Returns the conservative lower endpoint.
-    pub(crate) const fn lower(self) -> f64 {
-        self.lower
-    }
-
-    /// Returns the conservative upper endpoint.
-    pub(crate) const fn upper(self) -> f64 {
-        self.upper
-    }
-}
-
-/// Builds a degenerate conservative interval for tests outside this module.
-#[cfg(test)]
-pub(crate) fn test_approximate_distance(rough: f64) -> ApproximateDistance {
-    ApproximateDistance::from_conservative_bounds(rough, rough, rough)
-        .expect("a finite rough value forms a valid degenerate interval")
 }

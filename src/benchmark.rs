@@ -93,13 +93,13 @@ pub async fn search_diagnostics<B: Backend>(
     let prepared = index.prepare_search(request)?;
     let manifest = index.manifest_arc();
     let cache = index.partition_cache();
-    let (outcome, diagnostics, maintenance) = index
+    let (outcome, diagnostics) = index
         .run_foreground(
             Operation::Search,
             OperationOptions::default(),
             move |mut context| async move {
                 let mut observer = DiagnosticObserver::new(truth);
-                let (outcome, maintenance) =
+                let outcome =
                     search_with_observer(&mut context, &cache, &manifest, prepared, &mut observer)
                         .await?;
                 let scanned_leaves: HashSet<PartitionKey> =
@@ -117,11 +117,10 @@ pub async fn search_diagnostics<B: Backend>(
                     neighbors_reranked: observer.neighbors_reranked,
                     leaves: observer.leaves,
                 };
-                Ok((outcome, diagnostics, maintenance))
+                Ok((outcome, diagnostics))
             },
         )
         .await?;
-    index.offer_fixups(maintenance);
     Ok((outcome, diagnostics))
 }
 

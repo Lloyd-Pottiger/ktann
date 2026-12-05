@@ -73,8 +73,7 @@ pub(super) async fn run_lifecycle_case<B: Backend>(
         (runtime, index)
     };
     let (topology, maintenance_drain_seconds) =
-        settle_and_drain_topology(&index, dataset, spec, metric_capture, convergence_deadline)
-            .await?;
+        settle_and_drain_topology(&index, spec, metric_capture, convergence_deadline).await?;
     let convergence_completed = Instant::now();
     let convergence_wall_seconds = convergence_completed
         .duration_since(convergence_started)
@@ -319,8 +318,6 @@ async fn run_search_phase<B: Backend>(
             .fold(SearchTruncation::default(), |mut summary, (outcome, _)| {
                 summary.scanned_tree_keys += u64::from(outcome.exhausted.scanned_tree_keys);
                 summary.visited_partitions += u64::from(outcome.exhausted.visited_partitions);
-                summary.exact_rerank_candidates +=
-                    u64::from(outcome.exhausted.exact_rerank_candidates);
                 summary
             });
     let phase = SearchPhase {

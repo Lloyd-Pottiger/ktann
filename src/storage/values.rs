@@ -41,8 +41,8 @@
 //! 07 PartitionHeader    u32 level, u32 count, u64 epoch, u8 state
 //! 08 PartitionCentroid  [f32 LE; dim], f64 dispersion
 //! 09 ChildEntry         u64 child, [f32 LE; dim], f64 dispersion
-//! 0a LeafEntry          sized16<u8 record_id>, sized16<TypedValue>,
-//!                       [u8; 12 + dim] RaBitQ
+//! 0a LeafEntry          sized16<u8 record_id>, [TypedValue; leaf_fields],
+//!                       [u8; 8 + dim] RaBitQ
 //! 0b PartitionSynopsis  sized16<FieldSynopsis>   (non-Tree-Key fields only)
 //! 0c PartitionState     u8 state, u64 started_at_unix_millis,
 //!                       state-specific u64 keys
@@ -63,23 +63,27 @@
 //!                       bytes16 binding, bytes16 checksum
 //! 13 GraphChunk         sized<u8>
 //! 14 DrainHeader        u32 count, u64 epoch
+//! -- MaintenanceHint    (0-byte empty payload, no tag byte)
 //! ```
 //!
 //! A zero `started_at_unix_millis` denotes unavailable wall time.
 //! Vector lengths (`dim` little-endian `f32` components) and RaBitQ payload
-//! lengths (`12 + dim` bytes) are fixed by `IndexManifest::dimension()` without
+//! lengths (`8 + dim` bytes) are fixed by `IndexManifest::dimension()` without
 //! repeating a length prefix. A typed value uses tag `0=NULL`, `1=Bool`,
 //! `2=I64`, `3=F64`, or `4=String`; Bool has one canonical byte and String is
 //! `sized<u8>`. A Field Schema stores its `sized8<u8>` name, type, nullable
 //! byte, synopsis tag, and configured Bloom input (`expected_distinct`,
 //! `false_positive_rate`); exact Bloom bit/probe parameters are derived
 //! deterministically from the configuration rather than persisted redundantly.
-//! A Field Synopsis stores canonical NULL/non-NULL flags, optional typed
-//! extrema, and the schema-governed fixed-size multi-probe Bloom byte string
-//! for non-Tree-Key fields only; indexes with zero non-Tree-Key fields persist
-//! no `Synopsis` or `DrainSynopsis` keys. The nested RaBitQ payload
-//! is a 12-byte little-endian header followed by `dim` contiguous `i8` codes
-//! in `[-127, 127]` (`-128` is rejected fail-closed).
+//! A Leaf Entry omits declared Tree Key fields and stores only non-Tree-Key
+//! typed values in ascending schema order without a count prefix (0 field bytes
+//! on pure-vector and Tree-Key-only indexes). A Field Synopsis stores canonical
+//! NULL/non-NULL flags, optional typed extrema, and the schema-governed
+//! fixed-size multi-probe Bloom byte string for synopsis-tracked non-Tree-Key
+//! fields only; indexes with zero synopsis-tracked fields persist no `Synopsis`
+//! or `DrainSynopsis` keys. The nested RaBitQ payload is an 8-byte
+//! little-endian header followed by `dim` contiguous `i8` codes in
+//! `[-127, 127]` (`-128` is rejected fail-closed).
 
 use bytes::Bytes;
 
@@ -222,30 +226,34 @@ pub enum ValueKind {
     PartitionSynopsis,
     /// A persistent Partition State.
     PartitionState,
+    /// An empty persistent Structure Maintenance hint marker.
+    MaintenanceHint,
 }
 
 impl ValueKind {
-    const fn tag(self) -> u8 {
+    const fn tag(self) -> Option<u8> {
         match self {
-            Self::GraphDescriptor => TAG_GRAPH_DESCRIPTOR,
-            Self::GraphChunk => TAG_GRAPH_CHUNK,
-            Self::BuildState => TAG_BUILD_STATE,
-            Self::BuildWorkspace => TAG_BUILD_WORKSPACE,
-            Self::BuildUnit => TAG_BUILD_UNIT,
-            Self::IndexIdAllocator => TAG_INDEX_ID_ALLOCATOR,
-            Self::IndexNameEntry => TAG_INDEX_NAME_ENTRY,
-            Self::IndexManifest => TAG_INDEX_MANIFEST,
-            Self::TreeManifest => TAG_TREE_MANIFEST,
-            Self::VectorRecord => TAG_VECTOR_RECORD,
-            Self::OpaquePayload => TAG_OPAQUE_PAYLOAD,
-            Self::RecordLocation => TAG_RECORD_LOCATION,
-            Self::PartitionHeader => TAG_PARTITION_HEADER,
-            Self::DrainHeader => TAG_DRAIN_HEADER,
-            Self::PartitionCentroid => TAG_PARTITION_CENTROID,
-            Self::ChildEntry => TAG_CHILD_ENTRY,
-            Self::LeafEntry => TAG_LEAF_ENTRY,
-            Self::PartitionSynopsis => TAG_PARTITION_SYNOPSIS,
-            Self::PartitionState => TAG_PARTITION_STATE,
+            Self::GraphDescriptor => Some(TAG_GRAPH_DESCRIPTOR),
+            Self::GraphChunk => Some(TAG_GRAPH_CHUNK),
+            Self::BuildState => Some(TAG_BUILD_STATE),
+            Self::BuildWorkspace => Some(TAG_BUILD_WORKSPACE),
+            Self::BuildUnit => Some(TAG_BUILD_UNIT),
+            Self::IndexIdAllocator => Some(TAG_INDEX_ID_ALLOCATOR),
+            Self::IndexNameEntry => Some(TAG_INDEX_NAME_ENTRY),
+            Self::IndexManifest => Some(TAG_INDEX_MANIFEST),
+            Self::TreeManifest => Some(TAG_TREE_MANIFEST),
+            Self::VectorRecord => Some(TAG_VECTOR_RECORD),
+            Self::OpaquePayload => Some(TAG_OPAQUE_PAYLOAD),
+            Self::RecordLocation => Some(TAG_RECORD_LOCATION),
+            Self::PartitionHeader => Some(TAG_PARTITION_HEADER),
+            Self::DrainHeader => Some(TAG_DRAIN_HEADER),
+            Self::PartitionCentroid => Some(TAG_PARTITION_CENTROID),
+            Self::ChildEntry => Some(TAG_CHILD_ENTRY),
+            Self::LeafEntry => Some(TAG_LEAF_ENTRY),
+            Self::PartitionSynopsis => Some(TAG_PARTITION_SYNOPSIS),
+            Self::PartitionState => Some(TAG_PARTITION_STATE),
+            // Maintenance hints encode as a 0-byte empty payload with no tag byte.
+            Self::MaintenanceHint => None,
         }
     }
 }
@@ -259,17 +267,17 @@ pub enum PersistentValue {
     /// Local graph topology chunk.
     GraphChunk(GraphChunk),
     /// Unified Bulk Build request identity, phase, fence, and sealed inventory.
-    BuildState(BuildState),
+    BuildState(Box<BuildState>),
     /// Bulk Build workspace ownership metadata.
     BuildWorkspace(BuildWorkspace),
     /// Per-unit Bulk Build lease and digest record.
-    BuildUnit(BuildUnit),
+    BuildUnit(Box<BuildUnit>),
     /// The namespace Logical Index ID allocator.
     IndexIdAllocator(IndexIdAllocator),
     /// An Index Name directory mapping.
     IndexNameEntry(IndexNameEntry),
     /// An Index Manifest.
-    IndexManifest(IndexManifest),
+    IndexManifest(Box<IndexManifest>),
     /// A Tree Manifest.
     TreeManifest(TreeManifest),
     /// A Vector Record body.
@@ -292,6 +300,8 @@ pub enum PersistentValue {
     PartitionSynopsis(PartitionSynopsis),
     /// A persistent Partition State.
     PartitionState(PartitionTransition),
+    /// An empty persistent Structure Maintenance hint marker (0-byte wire value).
+    MaintenanceHint,
 }
 
 impl PersistentValue {
@@ -318,6 +328,7 @@ impl PersistentValue {
             Self::LeafEntry(_) => ValueKind::LeafEntry,
             Self::PartitionSynopsis(_) => ValueKind::PartitionSynopsis,
             Self::PartitionState(_) => ValueKind::PartitionState,
+            Self::MaintenanceHint => ValueKind::MaintenanceHint,
         }
     }
 }
@@ -373,12 +384,6 @@ impl ValueCodec<'static> {
     }
 }
 
-/// Decoded filter fields and slab-indexed RaBitQ metadata for one Leaf Entry.
-pub(crate) type DecodedLeafParts = (
-    Box<[crate::api::Value]>,
-    crate::search::rabitq::DecodedRaBitQ<std::ops::Range<usize>>,
-);
-
 impl<'a> ValueCodec<'a> {
     /// Creates a codec bound to a supported Index Manifest.
     #[must_use]
@@ -393,6 +398,10 @@ impl<'a> ValueCodec<'a> {
     /// Index-owned values other than the Index Manifest require a codec made
     /// with [`ValueCodec::for_index`].
     pub fn encode(self, value: &PersistentValue) -> Result<Vec<u8>> {
+        if matches!(value, PersistentValue::MaintenanceHint) {
+            self.require_manifest()?;
+            return Ok(Vec::new());
+        }
         let mut encoder = Encoder::new(value.kind());
         match value {
             PersistentValue::GraphDescriptor(value) => {
@@ -453,6 +462,9 @@ impl<'a> ValueCodec<'a> {
                 self.require_manifest()?;
                 authority::encode_partition_state(&mut encoder, *value)?;
             }
+            PersistentValue::MaintenanceHint => {
+                unreachable!("MaintenanceHint returns early before constructing Encoder");
+            }
         }
         encoder.finish()
     }
@@ -478,16 +490,29 @@ impl<'a> ValueCodec<'a> {
     /// of `bytes`.
     pub fn decode(self, key: &LogicalKey, bytes: Bytes) -> Result<PersistentValue> {
         let expected = value_kind_for_key(key);
+        if expected == ValueKind::MaintenanceHint {
+            self.require_manifest()?;
+            if !bytes.is_empty() {
+                return Err(corrupt());
+            }
+            let value = PersistentValue::MaintenanceHint;
+            validate_key_identity(key, &value, self.manifest)?;
+            return Ok(value);
+        }
         if expected == ValueKind::PartitionSynopsis && bytes.len() > MAX_SYNOPSIS_BYTES {
             return Err(corrupt());
         }
         let mut decoder = Decoder::framed(expected, bytes)?;
         let value = match expected {
-            ValueKind::BuildState => PersistentValue::BuildState(build::decode(&mut decoder)?),
+            ValueKind::BuildState => {
+                PersistentValue::BuildState(Box::new(build::decode(&mut decoder)?))
+            }
             ValueKind::BuildWorkspace => {
                 PersistentValue::BuildWorkspace(workspace::decode(&mut decoder)?)
             }
-            ValueKind::BuildUnit => PersistentValue::BuildUnit(unit::decode(&mut decoder)?),
+            ValueKind::BuildUnit => {
+                PersistentValue::BuildUnit(Box::new(unit::decode(&mut decoder)?))
+            }
             ValueKind::GraphDescriptor => {
                 PersistentValue::GraphDescriptor(graph::decode_descriptor(&mut decoder)?)
             }
@@ -500,9 +525,9 @@ impl<'a> ValueCodec<'a> {
             ValueKind::IndexNameEntry => {
                 PersistentValue::IndexNameEntry(manifest::decode_index_name_entry(&mut decoder)?)
             }
-            ValueKind::IndexManifest => {
-                PersistentValue::IndexManifest(manifest::decode_index_manifest(&mut decoder)?)
-            }
+            ValueKind::IndexManifest => PersistentValue::IndexManifest(Box::new(
+                manifest::decode_index_manifest(&mut decoder)?,
+            )),
             ValueKind::TreeManifest => {
                 self.require_manifest()?;
                 PersistentValue::TreeManifest(authority::decode_tree_manifest(&mut decoder)?)
@@ -544,31 +569,45 @@ impl<'a> ValueCodec<'a> {
                 self.require_manifest()?;
                 PersistentValue::PartitionState(authority::decode_partition_state(&mut decoder)?)
             }
+            ValueKind::MaintenanceHint => {
+                unreachable!("MaintenanceHint returns early before constructing Decoder");
+            }
         };
         decoder.finish()?;
         validate_key_identity(key, &value, self.manifest)?;
         Ok(value)
     }
 
-    /// Decodes a canonical `VectorRecord` into caller-provided `vector_out`,
-    /// validating its frame, embedded Record ID against `expected_id`,
-    /// canonical vector components, trailing filter fields, and exact byte
-    /// exhaustion without allocating a `VectorRecord` or filter values.
-    pub(crate) fn decode_vector_record_into(
+    /// Validates a canonical `VectorRecord` frame, embedded Record ID against
+    /// `expected_id` without cloning `Bytes`, vector byte length, trailing
+    /// filter fields, and exact byte exhaustion, then invokes `f` on the raw
+    /// little-endian `f32` vector byte slice.
+    pub(crate) fn decode_vector_record_with<R>(
         self,
         expected_id: &[u8],
         bytes: Bytes,
-        vector_out: &mut [f32],
-    ) -> Result<()> {
+        f: impl FnOnce(&[u8]) -> Result<R>,
+    ) -> Result<R> {
         let manifest = self.require_manifest()?;
         let mut decoder = Decoder::framed(ValueKind::VectorRecord, bytes)?;
-        let record_id = record::decode_record_id(&mut decoder)?;
-        if record_id.as_ref() != expected_id {
+        let id_len = usize::from(decoder.u16()?);
+        if id_len == 0 || id_len > super::keys::MAX_RECORD_ID_BYTES {
             return Err(corrupt());
         }
-        data::decode_vector_into(&mut decoder, manifest.config().dimension(), vector_out)?;
+        if decoder.take(id_len)? != expected_id {
+            return Err(corrupt());
+        }
+        let byte_count = manifest
+            .config()
+            .dimension()
+            .checked_mul(4)
+            .ok_or_else(corrupt)?;
+        let vec_start = decoder.position();
+        let _ = decoder.take(byte_count)?;
+        let vec_end = decoder.position();
         data::validate_fields(&mut decoder, manifest.config().fields())?;
-        decoder.finish()
+        let bytes = decoder.into_finished_bytes()?;
+        f(&bytes[vec_start..vec_end])
     }
 
     /// Decodes a canonical `ChildEntry` into caller-provided `centroid_out`,
@@ -600,16 +639,22 @@ impl<'a> ValueCodec<'a> {
         Ok(if dispersion == 0.0 { 0.0 } else { dispersion })
     }
 
-    /// Decodes a canonical `LeafEntry` directly into `codes_out`, validating
-    /// its frame, embedded Record ID against `expected_id`, typed filter
-    /// fields, canonical contiguous `i8` RaBitQ payload, and exact
-    /// byte exhaustion without allocating an intermediate `LeafEntry`.
+    /// Decodes a canonical `LeafEntry` directly into columnar non-Tree-Key
+    /// buffers (`columns_out`) and `codes_out` in a single fused pass,
+    /// validating its frame, embedded Record ID against `expected_id`,
+    /// non-Tree-Key typed fields, canonical contiguous `i8` RaBitQ payload,
+    /// and exact byte exhaustion without allocating intermediate `LeafEntry`,
+    /// `Value`, or `String` buffers.
     pub(crate) fn decode_leaf_entry_into(
         self,
         expected_id: &[u8],
         bytes: Bytes,
+        row: usize,
+        columns_out: &mut crate::search::cache::LeafColumnsBuilder,
         codes_out: &mut Vec<i8>,
-    ) -> Result<DecodedLeafParts> {
+    ) -> Result<crate::search::rabitq::CodeHeader> {
+        use crate::api::{DataType, MAX_STRING_BYTES};
+
         let manifest = self.require_manifest()?;
         let total_len = bytes.len();
         let mut decoder = Decoder::framed(ValueKind::LeafEntry, bytes)?;
@@ -621,7 +666,26 @@ impl<'a> ValueCodec<'a> {
         if record_id != expected_id {
             return Err(corrupt());
         }
-        let fields = data::decode_fields(&mut decoder, manifest.config().fields())?;
+        for (col_idx, field) in manifest.leaf_field_schemas().iter().enumerate() {
+            match decoder.u8()? {
+                0 if field.is_nullable() => columns_out.push_null(col_idx, row),
+                1 if field.data_type() == DataType::Bool => {
+                    columns_out.push_bool(col_idx, decoder.bool()?)?;
+                }
+                2 if field.data_type() == DataType::I64 => {
+                    columns_out.push_i64(col_idx, decoder.i64()?)?;
+                }
+                3 if field.data_type() == DataType::F64 => {
+                    columns_out.push_f64(col_idx, decoder.canonical_f64()?)?;
+                }
+                4 if field.data_type() == DataType::String => {
+                    let raw = decoder.sized_slice(MAX_STRING_BYTES)?;
+                    std::str::from_utf8(raw).map_err(|_| corrupt())?;
+                    columns_out.push_str_bytes(col_idx, raw)?;
+                }
+                _ => return Err(corrupt()),
+            }
+        }
         let dimension = manifest.config().dimension();
         let expected_len =
             crate::search::rabitq::RaBitQ::encoded_len(dimension).map_err(|_| corrupt())?;
@@ -629,10 +693,9 @@ impl<'a> ValueCodec<'a> {
             return Err(corrupt());
         }
         let payload = decoder.take(expected_len)?;
-        let code =
-            crate::search::rabitq::DecodedRaBitQ::decode_and_append(payload, dimension, codes_out)?;
+        let header = crate::search::rabitq::decode_into(payload, dimension, codes_out)?;
         decoder.finish()?;
-        Ok((fields, code))
+        Ok(header)
     }
 
     fn require_manifest(self) -> Result<&'a IndexManifest> {
@@ -663,6 +726,7 @@ const fn value_kind_for_key(key: &LogicalKey) -> ValueKind {
         LogicalKey::Centroid { .. } => ValueKind::PartitionCentroid,
         LogicalKey::LeafEntry { .. } => ValueKind::LeafEntry,
         LogicalKey::ChildEntry { .. } => ValueKind::ChildEntry,
+        LogicalKey::MaintenanceHint { .. } => ValueKind::MaintenanceHint,
     }
 }
 
@@ -709,4 +773,18 @@ fn validate_key_identity(
 
 fn corrupt() -> Error {
     Error::new(ErrorKind::Corruption)
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::PersistentValue;
+
+    #[test]
+    fn persistent_value_stays_compact_with_boxed_large_variants() {
+        assert!(
+            size_of::<PersistentValue>() <= 96,
+            "PersistentValue grew to {} bytes",
+            size_of::<PersistentValue>()
+        );
+    }
 }

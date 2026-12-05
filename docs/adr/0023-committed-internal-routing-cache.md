@@ -1,5 +1,26 @@
 # Reuse committed internal bodies during foreground routing
 
+Status: Accepted; amended (2026-12-05) to unify body loading onto
+`scan_bodies_lockstep` and shared `Arc<InternalBody>` projections.
+
+## Amendment (2026-12-05)
+
+- **Unified `scan_bodies_lockstep`**: the separate streaming-without-caching
+  and body-load paths (`BodyScan::read`, `load_bodies_lockstep`,
+  `visit_internal_bodies`) are replaced by one unified `scan_bodies_lockstep`
+  pipeline (`BODY_PREFETCH_BATCH = 64` misses per wave, soft decoded-byte cap
+  `BODY_PREFETCH_MAX_BYTES = 16 MiB`, `batch_scan_raw_validated` across
+  continuation pages, yielding cooperatively only on synchronous multi-page
+  ready-only scans). When cache retention is disabled or a body exceeds cache
+  capacity, the same bounded lockstep scan decodes and validates the body and
+  serves it without cache installation.
+- **Shared `Arc<InternalBody>`**: loaded internal projections are wrapped in
+  `Arc<InternalBody>` and shared across `Internal -> InternalGraph` cache
+  upgrades and maintenance transition sources without deep-cloning centroids.
+
+See [Search Design §6.2](../design/search.md#62-bounded-io-and-prefetching) and
+[Maintenance Design §1](../design/maintenance.md#1-foreground-mutation-protocol).
+
 The Foreground Mutation preparation phase may reuse and fill the Runtime's
 existing Partition Cache for internal bodies. It still reads each partition's
 Header and State from its own consistent transaction snapshot, and reuses a

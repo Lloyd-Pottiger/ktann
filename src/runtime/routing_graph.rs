@@ -1,11 +1,9 @@
 //! Foreground-owned graph loading and flat-CSR HNSW query execution for traversal.
 
-use std::any::Any;
-use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::{OperationContext, check_control, compute::controlled_compute};
+use super::{KeepAliveProvider, OperationContext, check_control, compute::controlled_compute};
 use crate::api::{OperationOptions, Result};
 use crate::search::cache::PartitionCache;
 use crate::search::cache::graph::{
@@ -15,30 +13,53 @@ use crate::storage::ReadLogicalTxn;
 use crate::storage::backend::{Backend, ReadOps};
 use crate::storage::values::IndexManifest;
 
-/// Warm internal bodies strictly below this child count run inline without a
-/// `spawn_blocking` hop when total float work also stays within the cap.
-const INLINE_GRAPH_MAX_NODES: usize = 256;
+/// Bounds inline float-comparison work on an async worker thread for warm
+/// pure-Rust HNSW routing (~1 ms cap at SIMD throughput), eliminating
+/// `spawn_blocking` thread hops and child `CancellationToken` allocations on
+/// typical 1M-scale serving queries while still offloading pathological high-dim
+/// or high-ef searches.
+const INLINE_GRAPH_MAX_FLOATS: usize = 8 * 1024 * 1024;
 
-/// Bounds inline float-comparison work on an async worker thread (~100 µs cap).
-const INLINE_GRAPH_MAX_FLOATS: usize = 256 * 1024;
+/// Returns whether warm pure-Rust HNSW routing over a graph of `n` nodes and
+/// connectivity `m` fits within the inline async-worker budget, estimating
+/// actual HNSW work (`min(n, effective_ef * m) * dim`) rather than exact-scan
+/// `n * dim`.
+pub(crate) fn should_run_hnsw_inline(
+    n: usize,
+    m: usize,
+    query_dim: usize,
+    beam: usize,
+    ef_search: usize,
+    query_count: usize,
+) -> bool {
+    let est_distances = if beam >= n {
+        n
+    } else {
+        ef_search.max(beam).saturating_mul(m).min(n)
+    };
+    est_distances
+        .saturating_mul(query_dim)
+        .saturating_mul(query_count)
+        <= INLINE_GRAPH_MAX_FLOATS
+}
 
 /// Concrete execution context for traversal control, working-memory admission,
 /// and off-executor local-graph HNSW work.
 ///
-/// Production search constructs this from [`OperationContext`], retaining the
-/// foreground admission handle through actual blocking-task exit. Unit tests
-/// use [`SearchExecution::inline_for_tests`] to execute the exact same routing
-/// logic inline without spawning a runtime.
-pub(crate) struct SearchExecution {
+/// Production search constructs this from [`OperationContext`], lazily promoting
+/// the foreground admission handle only when blocking compute is actually
+/// scheduled. Unit tests use [`SearchExecution::inline_for_tests`] to execute
+/// the exact same routing logic inline without spawning a runtime.
+pub(crate) struct SearchExecution<'a> {
     options: OperationOptions,
-    keep_alive: Option<Arc<dyn Any + Send + Sync>>,
+    keep_alive: Option<&'a (dyn KeepAliveProvider + Sync)>,
     working_bytes: usize,
     offload: bool,
     #[cfg(test)]
     graph_visits: AtomicUsize,
 }
 
-impl SearchExecution {
+impl SearchExecution<'static> {
     /// Constructs an inline test execution context with no blocking-pool hop.
     #[cfg(test)]
     pub(crate) fn inline_for_tests(working_bytes: usize) -> Self {
@@ -50,7 +71,9 @@ impl SearchExecution {
             graph_visits: AtomicUsize::new(0),
         }
     }
+}
 
+impl SearchExecution<'_> {
     /// Returns how many local-graph internal routing visits completed through
     /// this execution context.
     #[cfg(test)]
@@ -74,9 +97,10 @@ impl SearchExecution {
         check_control(&self.options)
     }
 
-    /// Loads one local graph through the query's snapshot, executing small warm
-    /// parents inline and fusing cold restoration + HNSW search into one
-    /// blocking task before publishing into `cache`.
+    /// Loads one local graph through the query's snapshot, executing bounded
+    /// warm HNSW searches inline on the Tokio worker and fusing cold
+    /// restoration + HNSW search into one blocking task before publishing into
+    /// `cache`.
     pub(crate) async fn route_graph<T: ReadOps>(
         &self,
         txn: &mut ReadLogicalTxn<'_, T>,
@@ -105,14 +129,14 @@ impl SearchExecution {
         let output = match input {
             GraphRead::Cached(graph) => {
                 self.checkpoint()?;
-                if !self.offload || can_run_inline(&graph, query.len(), beam) {
+                if !self.offload || can_run_inline(&graph, query.len(), beam, ef_search) {
                     execute_graph_routing(graph, &query, beam, ef_search, workspace, &|| {
                         self.checkpoint()
                     })?
                 } else {
                     controlled_compute(
                         self.options.clone(),
-                        self.keep_alive.clone(),
+                        self.keep_alive.and_then(KeepAliveProvider::keep_alive),
                         move |options| {
                             execute_graph_routing(
                                 graph,
@@ -146,7 +170,7 @@ impl SearchExecution {
                 } else {
                     controlled_compute(
                         self.options.clone(),
-                        self.keep_alive.clone(),
+                        self.keep_alive.and_then(KeepAliveProvider::keep_alive),
                         move |options| {
                             let check = || check_control(options);
                             let (key, body, graph) = load.restore_uninstalled(&check)?;
@@ -175,15 +199,12 @@ impl SearchExecution {
 }
 
 impl<B: Backend> OperationContext<B> {
-    /// Builds a concrete traversal execution context sharing this operation's
-    /// control options, foreground admission keep-alive, and working-byte limit.
-    pub(crate) fn search_execution(&self) -> SearchExecution {
+    /// Builds a concrete traversal execution context borrowing this operation's
+    /// lazy admission keep-alive provider without allocating an `Arc`.
+    pub(crate) fn search_execution(&self) -> SearchExecution<'_> {
         SearchExecution {
             options: self.options.clone(),
-            keep_alive: self
-                .cpu_admission
-                .clone()
-                .map(|admission| admission as Arc<dyn Any + Send + Sync>),
+            keep_alive: Some(self),
             working_bytes: self.routing_working_bytes,
             offload: true,
             #[cfg(test)]
@@ -192,10 +213,15 @@ impl<B: Backend> OperationContext<B> {
     }
 }
 
-fn can_run_inline(graph: &RoutingGraph, query_dim: usize, beam: usize) -> bool {
-    let n = graph.children().len();
-    let floats = n.saturating_mul(query_dim);
-    (n < INLINE_GRAPH_MAX_NODES || beam >= n) && floats <= INLINE_GRAPH_MAX_FLOATS
+fn can_run_inline(graph: &RoutingGraph, query_dim: usize, beam: usize, ef_search: usize) -> bool {
+    should_run_hnsw_inline(
+        graph.children().len(),
+        graph.connectivity(),
+        query_dim,
+        beam,
+        ef_search,
+        1,
+    )
 }
 
 fn execute_graph_routing(

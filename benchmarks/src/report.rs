@@ -281,8 +281,6 @@ pub struct SearchBudgetConfiguration {
     pub scanned_tree_keys: BudgetConfiguration,
     /// Visited partition limit configuration.
     pub visited_partitions: BudgetConfiguration,
-    /// Exact-rerank candidate limit configuration.
-    pub exact_rerank_candidates: BudgetConfiguration,
 }
 
 /// Identity and size of one fixed public or synthetic dataset.
@@ -667,8 +665,6 @@ pub struct SearchTruncation {
     pub scanned_tree_keys: u64,
     /// Searches exhausting the visited-partition budget.
     pub visited_partitions: u64,
-    /// Searches exhausting the exact-rerank-candidate budget.
-    pub exact_rerank_candidates: u64,
 }
 
 /// Time and resources required to verify a stable topology.

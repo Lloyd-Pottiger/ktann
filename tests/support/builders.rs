@@ -103,7 +103,7 @@ pub async fn seed_named_index(
         ),
         (
             LogicalKey::Manifest(logical_index_id),
-            PersistentValue::IndexManifest(manifest.clone()),
+            PersistentValue::IndexManifest(Box::new(manifest.clone())),
         ),
     ] {
         let raw = backend.begin_write().await.expect("begin write");

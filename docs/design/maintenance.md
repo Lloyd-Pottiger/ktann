@@ -16,7 +16,8 @@ The atomic commit changes:
 - Vector Record and Record Location;
 - old/new Leaf Entries;
 - exact source/target Header counts and cache epochs;
-- affected non-Tree-Key Partition Synopses (when the schema declares non-Tree-Key fields).
+- affected synopsis-tracked non-Tree-Key Partition Synopses (when the schema declares at least one non-Tree-Key field with `MinMax` or `MinMaxBloom`, excluding `SynopsisConfig::None`);
+- persistent `MaintenanceHint` keys when a touched leaf crosses into or out of an actionable threshold state.
 
 Tree Key changes are an atomic move between trees. A vector-changing upsert
 re-encodes RaBitQ; structural movement copies the absolute code unchanged.
@@ -28,24 +29,30 @@ only actionable final Headers: oversized Ready partitions, undersized
 non-root Ready partitions, and durable split/merge source states. Healthy
 Ready partitions and ReceivingSplit targets are not offered because their
 current state cannot advance independently. Failure to enqueue never changes
-the mutation result or correctness.
+the mutation result or correctness; any dropped offer is recovered from the
+index's persisted `MaintenanceHint` prefix.
 
 Graph-enabled indexes use the [foreground write routing policy](partition-local-hnsw.md#foreground-write-routing).
 Approximate selection preserves exact membership, complete child ownership
 validation, and final mutation fences. Indexes without local graphs route
 exactly. Foreground write routing, split training, drain placement, and merge
-target selection all use [`VectorKernel::clustering_metric`](../../src/search/numeric.rs)
-(squared Euclidean `L2` over unnormalized routing vectors for both `L2` and
-`InnerProduct`, negated dot product for `Cosine`), while preserving
-unnormalized arithmetic mean centroids for `InnerProduct` MIPS queries.
+target selection all use [`MetricKernel::clustering_metric`](../../src/search/numeric.rs)
+via `placement_distances_validated` (ADR 0031 bit-deterministic fixed
+eight-chain non-FMA `f32` with `f64` fallback: squared Euclidean `L2` over
+unnormalized routing vectors for both `L2` and `InnerProduct`, negated dot
+product for `Cosine`), while preserving unnormalized arithmetic mean centroids
+for `InnerProduct` MIPS queries.
 
 Grouped foreground routing may reuse committed internal bodies from the shared
-Partition Cache (ADR 0023). It reads Header and State in the current transaction,
-checks the body epoch, and still update-protects the selected leaf and incoming
-edge. Cache fills happen only in preparation before internal changes are staged;
-lazy creation writes only a leaf root. Aborting the mutation cannot publish
-uncommitted body data. One wave's fill buffers share the existing cache byte
-capacity; disabled and oversized bodies retain bounded streaming scans.
+Partition Cache ([ADR 0023](../adr/0023-committed-internal-routing-cache.md)).
+It reads Header and State in the current transaction, checks the body epoch, and
+still update-protects the selected leaf and incoming edge. Cache fills happen
+only in preparation before internal changes are staged; lazy creation writes
+only a leaf root. Aborting the mutation cannot publish uncommitted body data.
+Misses load via unified `scan_bodies_lockstep` (`BODY_PREFETCH_BATCH = 64`,
+`BODY_PREFETCH_MAX_BYTES = 16 MiB`); when the cache is disabled or a body
+exceeds capacity, the same bounded lockstep scan serves it without cache
+installation.
 
 ## 2. Tree shape
 
@@ -109,7 +116,7 @@ One exposure transaction then
 unique-creates both targets as `ReceivingSplit { source }` with their persisted
 centroids (and, for level-1 leaves, an empty `DrainHeader` alongside the primary
 `Header`, plus primary `Synopsis` and empty `DrainSynopsis` when the schema
-declares non-Tree-Key fields), installs both Child
+declares synopsis-tracked non-Tree-Key fields), installs both Child
 Entries into the source's current parent (for a non-root split), and advances
 the source to `DrainingSplit { left, right }` atomically, so no committed state
 holds a partially exposed split. Exposure
@@ -127,7 +134,7 @@ write transaction and re-reads each entry and its authoritative routing data.
 For every remaining entry it deterministically chooses a target, uniquely
 inserts the target entry, deletes the source entry, and updates both exact
 counts and cache epochs. Leaf movement also updates Record Location and (when
-the schema has non-Tree-Key fields) target Synopsis. For level-1 split draining,
+the schema has synopsis-tracked non-Tree-Key fields) target Synopsis. For level-1 split draining,
 target updates write to each `ReceivingSplit` target's `DrainHeader` (and
 `DrainSynopsis` when present) sidecars while validating target state through
 `State` alone — leaving the target's primary `Header` and `Synopsis` uncontended
@@ -174,7 +181,7 @@ atomically folds each target's `DrainHeader` into its primary `Header`
 (`entry_count = header.entry_count + drain.entry_count`,
 `cache_epoch = header.cache_epoch + drain.cache_epoch + 1`), merges
 `DrainSynopsis` into `Synopsis` (exact semilattice union) when the schema has
-non-Tree-Key fields, and deletes the sidecar keys as both targets become `Ready`. With transactional range clear,
+synopsis-tracked non-Tree-Key fields, and deletes the sidecar keys as both targets become `Ready`. With transactional range clear,
 one final transaction switches topology, promotes both targets to Ready, and
 removes the source prefix. Without that capability, the exact zero count proves
 the entry ranges empty without a rescan — the source prefix holds only its
@@ -228,10 +235,17 @@ A progressing worker continues without that delay. `FixupExecution::Stalled`
 reports a merge execution with no available target; it does not imply a lease or
 an exclusive owner.
 
-Conditional convergence requires rediscovery, repeated admission, eventual
-backend success, and a legal merge target; correctness does not require
-convergence. Runtime owns the timestamp rules, diagnostic age metrics, and
-process-local scheduling policy.
+Split and merge transitions maintain `MaintenanceHint` keys atomically in the
+same transaction: `begin_split`, `expose_split_targets`, and `begin_merge`
+ensure the source's hint is persisted; `expose_split_targets`, merge target
+relocation, and split/merge completion update parent and target hints on
+actionable boundary crossings; and completion removes the retired source's hint
+across both transactional range-clear and point-delete capability branches.
+
+Conditional convergence requires repeated admission, eventual backend success,
+and a legal merge target; correctness does not require convergence. Runtime
+owns the timestamp rules, diagnostic age metrics, bounded hint-prefix recovery
+scans, and process-local scheduling policy.
 
 Natural mismatches—wrong location, missing authoritative entry, duplicate
 incoming reference, impossible count, or malformed state—return Corruption and
@@ -268,12 +282,15 @@ parents are neither co-locked nor update-protected together. A waiting plan
 refreshes its snapshot after guard acquisition and re-resolves ownership in
 that snapshot. When a guarded internal body's snapshot Header epoch and
 `GraphDescriptor` binding match an already-validated cached body, planning
-reuses those immutable projections and clones the validated flat-CSR topology
-under the same working-memory admission instead of rescanning persisted entries
-and chunks; misses fall back to full snapshot scans. Exact publication fences
-remain the write authority across runtimes. Prepared immutable bodies enter the
-bounded cache only after known successful commit, with the committed Header
-epoch. Failed, cancelled or unknown-outcome publications cannot seed the cache.
+reuses its shared `Arc<InternalBody>` projections and clones the validated
+flat-CSR topology under `GraphMemoryModel` working-memory admission instead of
+rescanning persisted entries and chunks (running full centroid `identity()` and
+layer-0 reachability checks first when the cached entry came from a cold search
+load under [ADR 0019](../adr/0019-fail-closed-and-verify-offline.md)); misses
+fall back to full snapshot scans. Exact publication fences remain the write
+authority across runtimes. Prepared immutable bodies enter the bounded cache
+only after known successful commit, with the committed Header epoch. Failed,
+cancelled or unknown-outcome publications cannot seed the cache.
 
 The [partition-local graph contract](partition-local-hnsw.md) owns the combined
 transaction/memory envelope, below-threshold representation (`GRAPH_MIN_NODES`)

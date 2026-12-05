@@ -1,27 +1,40 @@
-//! Snapshot metadata validation, partition visit accounting and maintenance discovery.
+//! Snapshot metadata validation, partition visit accounting, and synopsis pruning.
 //!
 //! Root transitions are applied before empty-body or Synopsis pruning so every
 //! committed topology remains searchable, even when the source body is skipped.
+//! Search is strictly read-only and never collects or enqueues maintenance work.
+
+use std::sync::Arc;
+
+use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
-use crate::maintenance::fixup;
+use crate::search::cache::CachedSynopsisInstall;
 use crate::search::predicate::{CompiledPredicate, SynopsisClassification};
-use crate::storage::ReadLogicalTxn;
 use crate::storage::backend::ReadOps;
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
     DrainHeader, IndexManifest, PartitionHeader, PartitionState, PartitionSynopsis,
-    PartitionTransition, PersistentValue, expect_drain_header, expect_header, expect_synopsis,
+    PartitionTransition, PersistentValue,
 };
+use crate::storage::{PartitionMetaKey, PartitionMetaKind, ReadLogicalTxn};
 
 use super::VisitContext;
 use super::frontier::{Frontier, FrontierEntry};
 
+/// Snapshot-consistent synopsis material prefetched for one leaf visit.
+pub(super) enum PrefetchedSynopsis {
+    /// Epoch-matched persisted `PartitionSynopsis` served from `PartitionCache`.
+    Cached(Arc<PartitionSynopsis>),
+    /// Raw persisted `PartitionSynopsis` bytes fetched from the search snapshot.
+    Raw(Bytes),
+}
+
 /// Snapshot-consistent metadata prefetched in a batch for one funded visit.
 pub(super) struct PrefetchedMetadata {
     pub(super) header: PartitionHeader,
-    pub(super) synopsis: Option<PartitionSynopsis>,
-    pub(super) drain: Option<(DrainHeader, Option<PartitionSynopsis>)>,
+    pub(super) synopsis: Option<PrefetchedSynopsis>,
+    pub(super) drain: Option<(DrainHeader, Option<Bytes>)>,
 }
 
 /// A funded, metadata-validated visit whose body survived Synopsis pruning.
@@ -31,11 +44,17 @@ pub(super) struct PreparedVisit<'a> {
     pub(super) predicate: Option<&'a CompiledPredicate>,
 }
 
+/// Resolved leaf synopsis ready for classification (and optional cache install).
+enum ResolvedSynopsis {
+    Cached(Arc<PartitionSynopsis>),
+    Decoded(PartitionSynopsis),
+    Raw(Bytes),
+}
+
 /// Owns the effects of admitted metadata reads, including visits pruned without a body.
 #[derive(Default)]
 pub(super) struct PartitionReader {
     visited_partitions: u32,
-    maintenance: Vec<(TreeKey, PartitionKey)>,
 }
 
 impl PartitionReader {
@@ -43,11 +62,8 @@ impl PartitionReader {
         self.visited_partitions
     }
 
-    pub(super) fn into_maintenance(self) -> Vec<(TreeKey, PartitionKey)> {
-        self.maintenance
-    }
-
-    /// Charges a visit and validates metadata before any body prefetch.
+    /// Charges a visit, validates metadata, applies root transitions, and
+    /// evaluates conservative `PartitionSynopsis` pruning before any body load.
     pub(super) async fn prepare<'a, T: ReadOps>(
         &mut self,
         txn: &mut ReadLogicalTxn<'_, T>,
@@ -55,6 +71,7 @@ impl PartitionReader {
         frontier: &mut Frontier,
         entry: FrontierEntry,
         prefetched_metadata: Option<PrefetchedMetadata>,
+        synopses_to_install: &mut Vec<CachedSynopsisInstall>,
     ) -> Result<Option<PreparedVisit<'a>>> {
         self.visited_partitions = self
             .visited_partitions
@@ -62,39 +79,87 @@ impl PartitionReader {
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
         let index = context.manifest.logical_index_id();
         let tree_key = &context.request.trees[entry.tree as usize];
-        let need_synopsis = context.manifest.has_synopsis() && context.request.predicate.is_some();
+        let predicate = context.predicate_for_tree(entry.tree);
+        let need_synopsis = context.manifest.has_synopsis() && predicate.is_some();
 
         // Single-partition visits also pair the Synopsis with its Header when
-        // the referencing edge proves a leaf and the request needs a predicate.
+        // the referencing edge proves a leaf and the request needs a predicate
+        // (unless the synopsis is already warm in PartitionCache).
         let (header, synopsis, prefetched_drain) = if let Some(metadata) = prefetched_metadata {
             (metadata.header, metadata.synopsis, metadata.drain)
-        } else {
-            let header_key = LogicalKey::Header {
-                index,
-                tree_key: tree_key.clone(),
-                partition: entry.partition,
-            };
-            if need_synopsis && entry.is_leaf() {
-                let mut values = txn
-                    .batch_get(vec![
-                        header_key,
-                        LogicalKey::Synopsis {
+        } else if need_synopsis && entry.is_leaf() {
+            let likely_warm = context
+                .cache
+                .has_synopsis_batch(index, &[(tree_key, entry.partition)])[0];
+            if likely_warm {
+                let header_bytes = txn
+                    .get_raw(PartitionMetaKey {
+                        tree_key,
+                        partition: entry.partition,
+                        kind: PartitionMetaKind::Header,
+                    })
+                    .await?
+                    .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+                let header = PartitionHeader::decode_raw(header_bytes)?;
+                if !header.has_drain_sidecar()
+                    && let Some(cached) = context
+                        .cache
+                        .peek_synopsis_batch(
                             index,
-                            tree_key: tree_key.clone(),
+                            &[(tree_key, entry.partition, header.cache_epoch())],
+                        )
+                        .pop()
+                        .flatten()
+                {
+                    (header, Some(PrefetchedSynopsis::Cached(cached)), None)
+                } else {
+                    let synopsis_bytes = txn
+                        .get_raw(PartitionMetaKey {
+                            tree_key,
                             partition: entry.partition,
+                            kind: PartitionMetaKind::Synopsis,
+                        })
+                        .await?
+                        .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+                    (header, Some(PrefetchedSynopsis::Raw(synopsis_bytes)), None)
+                }
+            } else {
+                let mut values = txn
+                    .batch_get_raw(&[
+                        PartitionMetaKey {
+                            tree_key,
+                            partition: entry.partition,
+                            kind: PartitionMetaKind::Header,
+                        },
+                        PartitionMetaKey {
+                            tree_key,
+                            partition: entry.partition,
+                            kind: PartitionMetaKind::Synopsis,
                         },
                     ])
                     .await?;
-                let synopsis = expect_synopsis(values.pop().flatten())?
+                let synopsis_bytes = values
+                    .pop()
+                    .flatten()
                     .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-                let header = expect_header(values.pop().flatten())?
+                let header_bytes = values
+                    .pop()
+                    .flatten()
                     .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-                (header, Some(synopsis), None)
-            } else {
-                let header = expect_header(txn.get(header_key).await?)?
-                    .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-                (header, None, None)
+                let header = PartitionHeader::decode_raw(header_bytes)?;
+                (header, Some(PrefetchedSynopsis::Raw(synopsis_bytes)), None)
             }
+        } else {
+            let header_bytes = txn
+                .get_raw(PartitionMetaKey {
+                    tree_key,
+                    partition: entry.partition,
+                    kind: PartitionMetaKind::Header,
+                })
+                .await?
+                .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+            let header = PartitionHeader::decode_raw(header_bytes)?;
+            (header, None, None)
         };
 
         // Every Child Entry descends exactly one level, so a referenced
@@ -106,10 +171,6 @@ impl PartitionReader {
             return Err(Error::new(ErrorKind::Corruption));
         }
         let level = header.level();
-        // A visit rediscovers only work the committed Header can advance.
-        if fixup::is_actionable(context.manifest.config(), entry.partition, header) {
-            self.maintenance.push((tree_key.clone(), entry.partition));
-        }
 
         if entry.is_root() {
             Self::apply_root_state(txn, frontier, index, tree_key, entry, &header).await?;
@@ -121,10 +182,11 @@ impl PartitionReader {
             return Ok(None);
         }
 
-        let (header, predicate) = if level > 1 {
+        let (header, effective_predicate) = if level > 1 {
             (header, None)
         } else {
-            let (header, synopsis) = if header.has_drain_sidecar() {
+            frontier.record_leaf_visit(entry.tree);
+            let (header, resolved_synopsis) = if header.has_drain_sidecar() {
                 if let Some((drain_header, drain_synopsis)) = prefetched_drain {
                     Self::merge_prefetched_drain(
                         context.manifest,
@@ -147,26 +209,52 @@ impl PartitionReader {
                     .await?
                 }
             } else {
-                (header, synopsis)
+                let resolved = synopsis.map(|syn| match syn {
+                    PrefetchedSynopsis::Cached(arc) => ResolvedSynopsis::Cached(arc),
+                    PrefetchedSynopsis::Raw(raw) => ResolvedSynopsis::Raw(raw),
+                });
+                (header, resolved)
             };
 
-            let effective_predicate = match context.request.predicate {
+            let effective_predicate = match predicate {
                 Some(predicate) if context.manifest.has_synopsis() => {
-                    let synopsis = match synopsis {
-                        Some(synopsis) => synopsis,
+                    let resolved = match resolved_synopsis {
+                        Some(resolved) => resolved,
                         None => {
-                            let value = txn
-                                .get(LogicalKey::Synopsis {
+                            // Only reachable for a level-1 root whose Synopsis was not prefetched.
+                            if let Some(cached) = context
+                                .cache
+                                .peek_synopsis_batch(
                                     index,
-                                    tree_key: tree_key.clone(),
-                                    partition: entry.partition,
-                                })
-                                .await?;
-                            expect_synopsis(value)?
-                                .ok_or_else(|| Error::new(ErrorKind::Corruption))?
+                                    &[(tree_key, entry.partition, header.cache_epoch())],
+                                )
+                                .pop()
+                                .flatten()
+                            {
+                                ResolvedSynopsis::Cached(cached)
+                            } else {
+                                let raw = txn
+                                    .get_raw(PartitionMetaKey {
+                                        tree_key,
+                                        partition: entry.partition,
+                                        kind: PartitionMetaKind::Synopsis,
+                                    })
+                                    .await?
+                                    .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+                                ResolvedSynopsis::Raw(raw)
+                            }
                         }
                     };
-                    match predicate.classify(context.manifest, &synopsis, header.entry_count())? {
+                    let classification = Self::classify_and_cache_synopsis(
+                        context,
+                        tree_key,
+                        entry.partition,
+                        header,
+                        predicate,
+                        resolved,
+                        synopses_to_install,
+                    )?;
+                    match classification {
                         // The synopsis proves no entry can satisfy the
                         // predicate: prune the leaf without charging entries.
                         SynopsisClassification::NoMatch => return Ok(None),
@@ -189,8 +277,38 @@ impl PartitionReader {
         Ok(Some(PreparedVisit {
             entry,
             header,
-            predicate,
+            predicate: effective_predicate,
         }))
+    }
+
+    /// Classifies `resolved` against `predicate`, decoding raw bytes once and
+    /// queueing a validated cache install whenever `PartitionCache` is enabled.
+    fn classify_and_cache_synopsis(
+        context: &VisitContext<'_>,
+        tree_key: &TreeKey,
+        partition: PartitionKey,
+        header: PartitionHeader,
+        predicate: &CompiledPredicate,
+        resolved: ResolvedSynopsis,
+        synopses_to_install: &mut Vec<CachedSynopsisInstall>,
+    ) -> Result<SynopsisClassification> {
+        let entry_count = header.entry_count();
+        let synopsis = match resolved {
+            ResolvedSynopsis::Cached(arc) => return predicate.classify(&arc, entry_count),
+            ResolvedSynopsis::Decoded(synopsis) => synopsis,
+            ResolvedSynopsis::Raw(raw) => PartitionSynopsis::decode_raw(raw, context.manifest)?,
+        };
+        let classification = predicate.classify(&synopsis, entry_count)?;
+        if context.cache.capacity_bytes() > 0 {
+            synopses_to_install.push(CachedSynopsisInstall {
+                index: context.manifest.logical_index_id(),
+                tree_key: tree_key.clone(),
+                partition,
+                epoch: header.cache_epoch(),
+                synopsis: Arc::new(synopsis),
+            });
+        }
+        Ok(classification)
     }
 
     /// Combines a prefetched `DrainHeader` (and `DrainSynopsis` when filtering)
@@ -198,80 +316,87 @@ impl PartitionReader {
     fn merge_prefetched_drain(
         manifest: &IndexManifest,
         header: PartitionHeader,
-        synopsis: Option<PartitionSynopsis>,
+        synopsis: Option<PrefetchedSynopsis>,
         drain_header: DrainHeader,
-        drain_synopsis: Option<PartitionSynopsis>,
+        drain_synopsis_raw: Option<Bytes>,
         need_synopsis: bool,
-    ) -> Result<(PartitionHeader, Option<PartitionSynopsis>)> {
+    ) -> Result<(PartitionHeader, Option<ResolvedSynopsis>)> {
         let combined = header.with_drain(drain_header)?;
         if !need_synopsis {
-            return Ok((combined, synopsis));
+            return Ok((combined, None));
         }
-        let mut base = synopsis.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-        let drain = drain_synopsis.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+        let mut base = match synopsis.ok_or_else(|| Error::new(ErrorKind::Corruption))? {
+            PrefetchedSynopsis::Cached(arc) => (*arc).clone(),
+            PrefetchedSynopsis::Raw(raw) => PartitionSynopsis::decode_raw(raw, manifest)?,
+        };
+        let drain_raw = drain_synopsis_raw.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+        let drain = PartitionSynopsis::decode_raw(drain_raw, manifest)?;
         base.merge(manifest, &drain)
             .map_err(|_| Error::new(ErrorKind::Corruption))?;
-        Ok((combined, Some(base)))
+        Ok((combined, Some(ResolvedSynopsis::Decoded(base))))
     }
 
-    /// Combines a level-1 `ReceivingSplit` leaf's `DrainHeader` (and
-    /// `DrainSynopsis` when filtering) with its primary metadata in one read.
+    /// Fetches a level-1 `ReceivingSplit` leaf's `DrainHeader` (and
+    /// `DrainSynopsis` when filtering) in one read and delegates to
+    /// [`Self::merge_prefetched_drain`].
+    ///
+    /// A root can never be `ReceivingSplit` (rejected above), so whenever
+    /// `need_synopsis` is true the primary `Synopsis` was already fetched.
     async fn apply_drain_sidecar<T: ReadOps>(
         txn: &mut ReadLogicalTxn<'_, T>,
         manifest: &IndexManifest,
         tree_key: &TreeKey,
         partition: PartitionKey,
         header: PartitionHeader,
-        synopsis: Option<PartitionSynopsis>,
+        synopsis: Option<PrefetchedSynopsis>,
         need_synopsis: bool,
-    ) -> Result<(PartitionHeader, Option<PartitionSynopsis>)> {
-        let index = manifest.logical_index_id();
-        let drain_header_key = LogicalKey::DrainHeader {
-            index,
-            tree_key: tree_key.clone(),
-            partition,
-        };
-        if !need_synopsis {
-            let drain_header = expect_drain_header(txn.get(drain_header_key).await?)?
+    ) -> Result<(PartitionHeader, Option<ResolvedSynopsis>)> {
+        let (drain_header, drain_synopsis_raw) = if !need_synopsis {
+            let raw = txn
+                .get_raw(PartitionMetaKey {
+                    tree_key,
+                    partition,
+                    kind: PartitionMetaKind::DrainHeader,
+                })
+                .await?
                 .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-            return Ok((header.with_drain(drain_header)?, synopsis));
-        }
-        let mut keys = Vec::with_capacity(if synopsis.is_some() { 2 } else { 3 });
-        keys.push(drain_header_key);
-        keys.push(LogicalKey::DrainSynopsis {
-            index,
-            tree_key: tree_key.clone(),
-            partition,
-        });
-        if synopsis.is_none() {
-            keys.push(LogicalKey::Synopsis {
-                index,
-                tree_key: tree_key.clone(),
-                partition,
-            });
-        }
-        let mut values = txn.batch_get(keys).await?.into_iter();
-        let (Some(drain_header_val), Some(drain_synopsis_val)) = (values.next(), values.next())
-        else {
-            return Err(Error::new(ErrorKind::Backend));
+            (DrainHeader::decode_raw(raw)?, None)
+        } else {
+            let mut values = txn
+                .batch_get_raw(&[
+                    PartitionMetaKey {
+                        tree_key,
+                        partition,
+                        kind: PartitionMetaKind::DrainHeader,
+                    },
+                    PartitionMetaKey {
+                        tree_key,
+                        partition,
+                        kind: PartitionMetaKind::DrainSynopsis,
+                    },
+                ])
+                .await?;
+            let drain_synopsis_raw = values
+                .pop()
+                .flatten()
+                .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+            let drain_header_raw = values
+                .pop()
+                .flatten()
+                .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+            (
+                DrainHeader::decode_raw(drain_header_raw)?,
+                Some(drain_synopsis_raw),
+            )
         };
-        let drain_header = expect_drain_header(drain_header_val)?
-            .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-        let drain_synopsis = expect_synopsis(drain_synopsis_val)?
-            .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-        let mut base_synopsis = match synopsis {
-            Some(base) => base,
-            None => {
-                let Some(base_val) = values.next() else {
-                    return Err(Error::new(ErrorKind::Backend));
-                };
-                expect_synopsis(base_val)?.ok_or_else(|| Error::new(ErrorKind::Corruption))?
-            }
-        };
-        base_synopsis
-            .merge(manifest, &drain_synopsis)
-            .map_err(|_| Error::new(ErrorKind::Corruption))?;
-        Ok((header.with_drain(drain_header)?, Some(base_synopsis)))
+        Self::merge_prefetched_drain(
+            manifest,
+            header,
+            synopsis,
+            drain_header,
+            drain_synopsis_raw,
+            need_synopsis,
+        )
     }
 
     /// Applies the root-only intermediate topology rules.

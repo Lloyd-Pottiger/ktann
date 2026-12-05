@@ -17,8 +17,8 @@ use crate::runtime::RetryPolicy;
 use crate::runtime::reads;
 use crate::storage::backend::Backend;
 use crate::storage::keys::TreeKey;
-use crate::storage::topology;
 use crate::storage::values::{IndexManifest, PartitionHeader, PartitionState, PartitionTransition};
+use crate::storage::{maintenance_hints, topology};
 
 use super::{merge, split};
 
@@ -31,16 +31,29 @@ pub(super) enum Action {
 
 /// One directly dispatched Fixup step.
 pub(crate) enum Advance {
-    /// The partition no longer has actionable work.
-    Idle,
+    /// The partition is absent or no longer actionable; `hint_present` reports
+    /// whether a stale persistent hint exists in the read snapshot.
+    Stale { hint_present: bool },
+    /// An in-flight split or merge is younger than `stalled_timeout`; keep its
+    /// persistent hint and re-check after `wait`.
+    Deferred { wait: Duration },
+    /// A graph split exposure is waiting on its parent's own topology
+    /// transition; keep its persistent hint, offer `followup` if actionable,
+    /// and rescan once any topology transition completes.
+    WaitingOnTopology { followup: Option<PartitionKey> },
     /// The split state machine ran one bounded step, plus any actionable
     /// post-completion follow-up keys.
     Split {
         step: Result<split::Advance>,
         followups: [Option<PartitionKey>; 3],
     },
-    /// The merge state machine ran one bounded step.
-    Merge(Result<merge::Advance>),
+    /// The merge state machine ran one bounded step, plus any actionable
+    /// follow-up targets/parent and whether no legal `Ready` target existed.
+    Merge {
+        step: Result<merge::Advance>,
+        followups: Vec<PartitionKey>,
+        no_ready_target: bool,
+    },
 }
 
 impl Advance {
@@ -58,6 +71,21 @@ impl Advance {
                 followups,
             },
             Err(err) => Self::split(Err(err)),
+        }
+    }
+
+    pub(super) fn from_merge(result: Result<merge::MergeObserved>) -> Self {
+        match result {
+            Ok(observed) => Self::Merge {
+                step: Ok(observed.step),
+                followups: observed.followups,
+                no_ready_target: observed.no_ready_target,
+            },
+            Err(err) => Self::Merge {
+                step: Err(err),
+                followups: Vec::new(),
+                no_ready_target: false,
+            },
         }
     }
 }
@@ -85,13 +113,13 @@ pub(super) fn split_followups(
 ///
 /// The stable root never merges. Intermediate source states remain eligible
 /// regardless of their current count so queue loss or worker retirement can
-/// be recovered by a later relevant access.
+/// be recovered by a later hint scan or access.
 pub(crate) fn is_actionable(
     config: &IndexConfig,
     partition: PartitionKey,
     header: PartitionHeader,
 ) -> bool {
-    action(config, partition, header).is_some()
+    maintenance_hints::is_actionable(config, partition, header)
 }
 
 /// Timing and retry policy for one maintenance step.
@@ -103,17 +131,30 @@ pub(crate) struct StepPolicy<'a> {
     pub(crate) retry: &'a RetryPolicy,
 }
 
-/// Unknown time permits recovery; a known future state waits for the clock.
-fn recovery_due(state: PartitionTransition, now: u64, timeout: Duration) -> bool {
+/// Returns `None` when recovery is due now, or `Some(wait)` when a persisted
+/// intermediate state is younger than `timeout`.
+///
+/// Unknown time (`0`) permits immediate recovery; a known future timestamp
+/// waits until the clock catches up plus `timeout`.
+fn recovery_remaining(state: PartitionTransition, now: u64, timeout: Duration) -> Option<Duration> {
     if state.state() == PartitionState::Ready {
-        return true;
+        return None;
     }
     let started = state.started_at_unix_millis();
-    now == 0
-        || started == 0
-        || now
-            .checked_sub(started)
-            .is_some_and(|age| Duration::from_millis(age) >= timeout)
+    if now == 0 || started == 0 {
+        return None;
+    }
+    match now.checked_sub(started) {
+        Some(age_ms) => {
+            let age = Duration::from_millis(age_ms);
+            if age >= timeout {
+                None
+            } else {
+                Some(timeout - age)
+            }
+        }
+        None => Some(Duration::from_millis(started - now).saturating_add(timeout)),
+    }
 }
 
 /// Reads one authority pair and runs the matching state machine directly.
@@ -124,21 +165,28 @@ pub(crate) async fn advance<B: Backend>(
     partition: PartitionKey,
     policy: StepPolicy<'_>,
 ) -> Result<Advance> {
-    let Some(authority) =
-        reads::open_authority_read(backend, manifest, tree_key, partition).await?
+    let index = manifest.logical_index_id();
+    let mut txn = reads::open_validated_read(backend, manifest).await?;
+    let Some((header, state)) =
+        topology::read_authority_pair(&mut txn, index, tree_key, partition).await?
     else {
-        return Ok(Advance::Idle);
+        let hint_present = maintenance_hints::exists(&mut txn, index, tree_key, partition).await?;
+        return Ok(Advance::Stale { hint_present });
     };
-    let header = authority.header;
-    if policy.recovery.is_some_and(|runtime| {
-        !recovery_due(
-            authority.state,
+    let Some(selected) = action(manifest.config(), partition, header) else {
+        let hint_present = maintenance_hints::exists(&mut txn, index, tree_key, partition).await?;
+        return Ok(Advance::Stale { hint_present });
+    };
+    if let Some(wait) = policy.recovery.and_then(|runtime| {
+        recovery_remaining(
+            state,
             policy.now_unix_millis,
             runtime.stalled_timeout(manifest.config(), header.level()),
         )
     }) {
-        return Ok(Advance::Idle);
+        return Ok(Advance::Deferred { wait });
     }
+    let authority = reads::PartitionRead { txn, header, state };
     if manifest.config().local_graph().is_some() {
         return super::graph_topology::advance_observed(
             backend, manifest, tree_key, partition, policy, authority,
@@ -148,8 +196,8 @@ pub(crate) async fn advance<B: Backend>(
     let started_at_unix_millis = policy.now_unix_millis;
     let retry = policy.retry;
 
-    match action(manifest.config(), partition, header) {
-        Some(Action::Split) => Ok(Advance::from_split(
+    match selected {
+        Action::Split => Ok(Advance::from_split(
             split::advance_observed(
                 backend,
                 manifest,
@@ -161,7 +209,7 @@ pub(crate) async fn advance<B: Backend>(
             )
             .await,
         )),
-        Some(Action::Merge) => Ok(Advance::Merge(
+        Action::Merge => Ok(Advance::from_merge(
             merge::advance_observed(
                 backend,
                 manifest,
@@ -173,7 +221,6 @@ pub(crate) async fn advance<B: Backend>(
             )
             .await,
         )),
-        None => Ok(Advance::Idle),
     }
 }
 
@@ -245,26 +292,42 @@ mod tests {
                 },
             ] {
                 assert_eq!(
-                    recovery_due(state, now, timeout),
+                    recovery_remaining(state, now, timeout).is_none(),
                     due,
                     "{state:?}, now={now}"
                 );
             }
         }
-        assert!(recovery_due(
-            PartitionTransition::Ready {
-                started_at_unix_millis: 1000
-            },
-            1000,
-            timeout,
-        ));
-        assert!(!recovery_due(
-            PartitionTransition::Merging {
-                started_at_unix_millis: 1000
-            },
-            1000,
-            Duration::from_nanos(1),
-        ));
+        assert!(
+            recovery_remaining(
+                PartitionTransition::Ready {
+                    started_at_unix_millis: 1000
+                },
+                1000,
+                timeout,
+            )
+            .is_none()
+        );
+        assert_eq!(
+            recovery_remaining(
+                PartitionTransition::Merging {
+                    started_at_unix_millis: 1000
+                },
+                1000,
+                Duration::from_nanos(1),
+            ),
+            Some(Duration::from_nanos(1)),
+        );
+        assert_eq!(
+            recovery_remaining(
+                PartitionTransition::Merging {
+                    started_at_unix_millis: 1000
+                },
+                1099,
+                timeout,
+            ),
+            Some(Duration::from_millis(1)),
+        );
     }
 
     #[test]

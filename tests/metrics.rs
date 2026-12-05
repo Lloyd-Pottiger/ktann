@@ -237,7 +237,7 @@ async fn operations_record_the_documented_series() {
     // of one that must report exhaustion.
     index
         .search(
-            SearchRequest::new(Arc::from([3.1_f32]), 1)
+            SearchRequest::new([3.1_f32], 1)
                 .expect("request")
                 .with_options(
                     SearchOptions::default()
@@ -249,7 +249,7 @@ async fn operations_record_the_documented_series() {
         .expect("search");
     let tight = index
         .search(
-            SearchRequest::new(Arc::from([3.1_f32]), 1)
+            SearchRequest::new([3.1_f32], 1)
                 .expect("request")
                 .with_options(
                     SearchOptions::default()
@@ -354,12 +354,13 @@ async fn operations_record_the_documented_series() {
 
     // Exactly one budget exhaustion across all dimensions: the tight
     // partition-limited search. The settle polls run with default budgets.
-    for dimension in ["scanned_tree_keys", "exact_rerank_candidates"] {
-        assert_eq!(
-            bumped("ktann.search.budget.exhausted", &[("dimension", dimension)]),
-            0
-        );
-    }
+    assert_eq!(
+        bumped(
+            "ktann.search.budget.exhausted",
+            &[("dimension", "scanned_tree_keys")]
+        ),
+        0
+    );
     assert_eq!(
         bumped(
             "ktann.search.budget.exhausted",

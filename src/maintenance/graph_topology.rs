@@ -4,9 +4,12 @@
 //! before opening a write transaction; exact source fences then protect both
 //! topology and graph publication. A stale plan is discarded and rediscovered.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
 use crate::observe::labels::Operation;
 use crate::runtime::{GraphMaintenance, reads, writes};
+use crate::search::cache::InternalBody;
 use crate::storage::backend::{Backend, ReadOps, ScanLimits, WriteTxn};
 use crate::storage::graph_transitions::{
     GraphTransitionSource, PreparedGraphTransition, protect_sources, publish_batch,
@@ -21,11 +24,13 @@ use crate::storage::{LogicalRange, ReadLogicalTxn, WriteLogicalTxn, topology};
 
 use super::{fixup, merge, routing, split, training};
 
-/// One changed body together with its exact final authority header.
+/// One changed body together with its exact final authority header and sparse
+/// topology edits applied directly over the shared `Arc<InternalBody>`.
 struct BodyPlan {
     source: GraphTransitionSource,
     header: Option<PartitionHeader>,
-    children: Vec<ChildEntry>,
+    added: BTreeMap<PartitionKey, PartitionCentroid>,
+    removed: BTreeSet<PartitionKey>,
 }
 
 impl BodyPlan {
@@ -45,15 +50,7 @@ impl BodyPlan {
             &|| Ok(()),
         )
         .await?;
-        let next_bytes = source
-            .children()
-            .iter()
-            .try_fold(0_usize, |bytes, entry| {
-                bytes.checked_add(
-                    std::mem::size_of::<ChildEntry>() + entry.centroid().len() * 4 + 64,
-                )
-            })
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+        let next_bytes = source.projection_bytes(source.internal_body().len())?;
         *working_bytes = working_bytes
             .checked_sub(
                 source
@@ -64,7 +61,8 @@ impl BodyPlan {
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
         Ok(Self {
             header: source.header(),
-            children: source.children().to_vec(),
+            added: BTreeMap::new(),
+            removed: BTreeSet::new(),
             source,
         })
     }
@@ -75,31 +73,61 @@ impl BodyPlan {
         centroid: &PartitionCentroid,
         working_bytes: &mut usize,
     ) -> Result<()> {
-        let position = self
-            .children
-            .binary_search_by_key(&child, ChildEntry::child)
-            .err()
-            .ok_or_else(corrupt)?;
+        let in_base = self
+            .source
+            .internal_body()
+            .keys()
+            .binary_search(&child)
+            .is_ok()
+            && !self.removed.contains(&child);
+        if in_base || self.added.contains_key(&child) {
+            return Err(corrupt());
+        }
         let header = added_entry(self.header.ok_or_else(corrupt)?)?;
-        admit_plan_entry(
-            &mut self.children,
-            centroid.components().len(),
-            working_bytes,
-        )?;
-        self.children
-            .insert(position, ChildEntry::from_centroid(child, centroid.clone()));
+        let entry_bytes = centroid
+            .components()
+            .len()
+            .checked_mul(4)
+            .and_then(|bytes| bytes.checked_add(std::mem::size_of::<PartitionCentroid>() + 64))
+            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+        *working_bytes = working_bytes
+            .checked_sub(entry_bytes)
+            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+        self.added.insert(child, centroid.clone());
         self.header = Some(header);
         Ok(())
     }
 
     fn remove(&mut self, partition: PartitionKey) -> Result<()> {
-        let position = self
-            .children
-            .binary_search_by_key(&partition, ChildEntry::child)
-            .map_err(|_| corrupt())?;
-        self.children.remove(position);
+        if self.added.remove(&partition).is_none()
+            && (self
+                .source
+                .internal_body()
+                .keys()
+                .binary_search(&partition)
+                .is_err()
+                || !self.removed.insert(partition))
+        {
+            return Err(corrupt());
+        }
         self.header = Some(removed_entry(self.header.ok_or_else(corrupt)?)?);
         Ok(())
+    }
+
+    /// Applies sparse additions and removals to produce the next shared
+    /// `Arc<InternalBody>` without materializing `Vec<ChildEntry>`.
+    fn into_target(
+        self,
+    ) -> Result<(
+        GraphTransitionSource,
+        Option<PartitionHeader>,
+        std::sync::Arc<InternalBody>,
+    )> {
+        let next = self
+            .source
+            .internal_body()
+            .with_edits(&self.removed, &self.added)?;
+        Ok((self.source, self.header, next))
     }
 }
 
@@ -278,9 +306,11 @@ pub async fn advance<B: Backend>(
     )
     .await?;
     match outcome {
-        fixup::Advance::Idle => Ok(()),
+        fixup::Advance::Stale { .. }
+        | fixup::Advance::Deferred { .. }
+        | fixup::Advance::WaitingOnTopology { .. } => Ok(()),
         fixup::Advance::Split { step, .. } => step.map(|_| ()),
-        fixup::Advance::Merge(result) => result.map(|_| ()),
+        fixup::Advance::Merge { step, .. } => step.map(|_| ()),
     }
 }
 
@@ -305,11 +335,13 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
                 split::advance_observed(backend, manifest, tree, partition, now, retry, authority)
                     .await,
             )),
-            Some(fixup::Action::Merge) => Ok(fixup::Advance::Merge(
+            Some(fixup::Action::Merge) => Ok(fixup::Advance::from_merge(
                 merge::advance_observed(backend, manifest, tree, partition, now, retry, authority)
                     .await,
             )),
-            None => Ok(fixup::Advance::Idle),
+            None => Ok(fixup::Advance::Stale {
+                hint_present: false,
+            }),
         };
     }
     // Graph publication owns in-flight steps that bypass the ordinary drivers.
@@ -340,17 +372,36 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
                 ));
             }
             PartitionTransition::Merging { .. } => {
-                return Ok(fixup::Advance::Merge(
-                    merge::drain_observed(backend, manifest, tree, partition, retry, authority)
-                        .await
-                        .map(|step| match step {
-                            merge::DrainStep::Drained { moved, remaining } => {
-                                merge::Advance::Drained { moved, remaining }
+                return Ok(
+                    match merge::drain_observed(
+                        backend, manifest, tree, partition, retry, authority,
+                    )
+                    .await
+                    {
+                        Ok((merge::DrainStep::Drained { moved, remaining }, followups)) => {
+                            fixup::Advance::Merge {
+                                step: Ok(merge::Advance::Drained { moved, remaining }),
+                                followups,
+                                no_ready_target: false,
                             }
-                            merge::DrainStep::NoReadyTarget => merge::Advance::Stalled,
-                            _ => merge::Advance::Idle,
-                        }),
-                ));
+                        }
+                        Ok((merge::DrainStep::NoReadyTarget, _)) => fixup::Advance::Merge {
+                            step: Ok(merge::Advance::Stalled),
+                            followups: Vec::new(),
+                            no_ready_target: true,
+                        },
+                        Ok((_, followups)) => fixup::Advance::Merge {
+                            step: Ok(merge::Advance::Idle),
+                            followups,
+                            no_ready_target: false,
+                        },
+                        Err(err) => fixup::Advance::Merge {
+                            step: Err(err),
+                            followups: Vec::new(),
+                            no_ready_target: false,
+                        },
+                    },
+                );
             }
             _ => {}
         }
@@ -379,7 +430,9 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
                 let Some(observed) =
                     reads::open_authority_read(backend, manifest, tree, partition).await?
                 else {
-                    return Ok(fixup::Advance::Idle);
+                    return Ok(fixup::Advance::Stale {
+                        hint_present: false,
+                    });
                 };
                 observed
             }
@@ -391,7 +444,9 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
         } = observed;
         if trained_split.is_some() && state != initial_state {
             // Another worker advanced the split. Its new phase owns the next step.
-            return Ok(fixup::Advance::Idle);
+            return Ok(fixup::Advance::Stale {
+                hint_present: false,
+            });
         }
         let participants =
             body_participants(&mut read, manifest, tree, partition, header, &state).await?;
@@ -428,7 +483,10 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
                     ) || parent_header.entry_count()
                         > manifest.config().max_internal_partition_entries()
                     {
-                        return Ok(fixup::Advance::Idle);
+                        let followup =
+                            fixup::is_actionable(manifest.config(), parent, parent_header)
+                                .then_some(parent);
+                        return Ok(fixup::Advance::WaitingOnTopology { followup });
                     }
                     body.add(left, centroids.left(), &mut read_bytes)?;
                     body.add(right, centroids.right(), &mut read_bytes)?;
@@ -512,7 +570,7 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
                     manifest.config().min_partition_entries(header.level()),
                 );
                 let moves = split_drain_moves(
-                    &source_body.children,
+                    source_body.source.internal_body(),
                     &kernel,
                     [(left, &left_centroid), (right, &right_centroid)],
                     balance,
@@ -550,14 +608,15 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
                 let kernel = routing::kernel_for(manifest)?;
                 let mut moves = Vec::new();
                 let mut receiver = None;
-                for entry in source_body
-                    .children
-                    .iter()
-                    .take(super::drain::DRAIN_BATCH_INTERNAL)
-                {
+                let source_internal = source_body.source.internal_body();
+                let limit = source_internal
+                    .len()
+                    .min(super::drain::DRAIN_BATCH_INTERNAL);
+                for ordinal in 0..limit {
+                    let centroid_slice = source_internal.centroid(ordinal);
                     let Some((_, target)) = routing::nearest_ready_candidate(
                         &kernel,
-                        entry.centroid(),
+                        centroid_slice,
                         partition,
                         &candidates,
                     )?
@@ -577,12 +636,17 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
                     if body.header.ok_or_else(corrupt)?.entry_count() >= ceiling {
                         break;
                     }
+                    let entry = source_internal.child_entry(ordinal);
                     body.add(entry.child(), entry.model(), &mut read_bytes)?;
-                    admit_plan_entry(&mut moves, entry.centroid().len(), &mut read_bytes)?;
-                    moves.push((entry.clone(), target));
+                    admit_plan_entry(&mut moves, centroid_slice.len(), &mut read_bytes)?;
+                    moves.push((entry, target));
                 }
                 if moves.is_empty() {
-                    return Ok(fixup::Advance::Merge(Ok(merge::Advance::Stalled)));
+                    return Ok(fixup::Advance::Merge {
+                        step: Ok(merge::Advance::Stalled),
+                        followups: Vec::new(),
+                        no_ready_target: true,
+                    });
                 }
                 for (entry, _) in &moves {
                     source_body.remove(entry.child())?;
@@ -597,7 +661,11 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
                     other_target: None,
                 }
             }
-            _ => return Ok(fixup::Advance::Idle),
+            _ => {
+                return Ok(fixup::Advance::Stale {
+                    hint_present: false,
+                });
+            }
         };
         drop(read);
         let (partitions, body_guards) = locked_bodies.take().ok_or_else(corrupt)?;
@@ -628,14 +696,11 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
                 let bytes = bytes
                     .checked_sub(edit_bytes)
                     .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-                let prepared = GraphTransitionSource::prepare_batch(
-                    bodies
-                        .into_iter()
-                        .map(|body| (body.source, body.header, body.children))
-                        .collect(),
-                    bytes,
-                    check,
-                )?;
+                let targets = bodies
+                    .into_iter()
+                    .map(BodyPlan::into_target)
+                    .collect::<Result<Vec<_>>>()?;
+                let prepared = GraphTransitionSource::prepare_batch_bodies(targets, bytes, check)?;
                 Ok((prepared, body_guards))
             })
             .await?;
@@ -678,12 +743,13 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
                     crate::observe::labels::FixupKind::Split,
                     *moved,
                 ),
-                fixup::Advance::Merge(Ok(merge::Advance::Drained { moved, .. })) => {
-                    crate::observe::metrics::fixup_drain_step(
-                        crate::observe::labels::FixupKind::Merge,
-                        *moved,
-                    )
-                }
+                fixup::Advance::Merge {
+                    step: Ok(merge::Advance::Drained { moved, .. }),
+                    ..
+                } => crate::observe::metrics::fixup_drain_step(
+                    crate::observe::labels::FixupKind::Merge,
+                    *moved,
+                ),
                 _ => {}
             }
             return Ok(outcome);
@@ -696,7 +762,7 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
 /// Selects one receiver from a bounded candidate page. Skipped candidates stay
 /// in the source and do not consume the split's minimum-occupancy reservation.
 fn split_drain_moves(
-    children: &[ChildEntry],
+    children: &InternalBody,
     kernel: &crate::search::numeric::VectorKernel,
     targets: [(PartitionKey, &crate::storage::values::PartitionCentroid); 2],
     mut balance: split::SplitBalance,
@@ -704,11 +770,13 @@ fn split_drain_moves(
 ) -> Result<Vec<(ChildEntry, PartitionKey)>> {
     let [(left, left_centroid), (right, right_centroid)] = targets;
     let mut moves = Vec::new();
-    for entry in children.iter().take(super::drain::DRAIN_BATCH_INTERNAL) {
+    let limit = children.len().min(super::drain::DRAIN_BATCH_INTERNAL);
+    for ordinal in 0..limit {
+        let centroid_slice = children.centroid(ordinal);
         let mut trial = balance;
         let target = split::nearer_target(
             kernel,
-            entry.centroid(),
+            centroid_slice,
             left,
             left_centroid,
             right,
@@ -722,8 +790,8 @@ fn split_drain_moves(
             continue;
         }
         balance = trial;
-        admit_plan_entry(&mut moves, entry.centroid().len(), working_bytes)?;
-        moves.push((entry.clone(), target));
+        admit_plan_entry(&mut moves, centroid_slice.len(), working_bytes)?;
+        moves.push((children.child_entry(ordinal), target));
     }
     Ok(moves)
 }
@@ -818,19 +886,28 @@ async fn apply<T: WriteTxn>(
             remaining,
             ..
         } => {
-            let moved =
-                topology::relocate_child_entries(txn, tree, source, moves.clone(), *movement)
-                    .await?;
+            let (moved, followups) = topology::relocate_child_entries_with_followups(
+                txn,
+                tree,
+                source,
+                moves.clone(),
+                *movement,
+            )
+            .await?;
             if matches!(movement, topology::Movement::Split) {
                 fixup::Advance::split(Ok(split::Advance::Drained {
                     moved,
                     remaining: *remaining,
                 }))
             } else {
-                fixup::Advance::Merge(Ok(merge::Advance::Drained {
-                    moved,
-                    remaining: *remaining,
-                }))
+                fixup::Advance::Merge {
+                    step: Ok(merge::Advance::Drained {
+                        moved,
+                        remaining: *remaining,
+                    }),
+                    followups,
+                    no_ready_target: false,
+                }
             }
         }
         Edit::SplitComplete { left, right } => {
@@ -859,9 +936,29 @@ async fn apply<T: WriteTxn>(
         }
         Edit::MergeComplete => {
             match topology::finalize_merge_with_parent(txn, tree, source, removal, parent).await? {
-                topology::MergeCompletion::Completed => {
-                    fixup::Advance::Merge(Ok(merge::Advance::Completed))
+                topology::FinalizeMergeOutcome::Finalized {
+                    updated_parent: (parent, parent_header),
+                } => {
+                    let followups = if fixup::is_actionable(
+                        txn.require_manifest()?.config(),
+                        parent,
+                        parent_header,
+                    ) {
+                        vec![parent]
+                    } else {
+                        Vec::new()
+                    };
+                    fixup::Advance::Merge {
+                        step: Ok(merge::Advance::Completed),
+                        followups,
+                        no_ready_target: false,
+                    }
                 }
+                topology::FinalizeMergeOutcome::AlreadyCompleted => fixup::Advance::Merge {
+                    step: Ok(merge::Advance::Completed),
+                    followups: Vec::new(),
+                    no_ready_target: false,
+                },
                 _ => return Ok(None),
             }
         }
@@ -923,10 +1020,13 @@ mod tests {
             PartitionCentroid::new(vec![0.0; dimensions]),
             PartitionCentroid::new(vec![1.0; dimensions]),
         ];
-        let children = vec![ChildEntry::new(
-            PartitionKey::new(10).unwrap(),
-            vec![0.0; dimensions],
-        )];
+        let children = InternalBody::from_child_entries(
+            &[ChildEntry::new(
+                PartitionKey::new(10).unwrap(),
+                vec![0.0; dimensions],
+            )],
+            dimensions,
+        );
         let kernel =
             crate::search::numeric::VectorKernel::new(dimensions, Metric::L2, [7; 32]).unwrap();
         let mut remaining = dimensions * 4 - 1;
@@ -955,14 +1055,17 @@ mod tests {
         ];
         let kernel = crate::search::numeric::VectorKernel::new(1, Metric::L2, [7; 32]).unwrap();
         for count in [8, super::super::drain::DRAIN_BATCH_INTERNAL + 4] {
-            let children: Vec<_> = (0..count)
-                .map(|i| {
-                    ChildEntry::new(
-                        PartitionKey::new(i as u64 + 10).unwrap(),
-                        vec![if i % 2 == 0 { 0.0 } else { 10.0 }],
-                    )
-                })
-                .collect();
+            let children = InternalBody::from_child_entries(
+                &(0..count)
+                    .map(|i| {
+                        ChildEntry::new(
+                            PartitionKey::new(i as u64 + 10).unwrap(),
+                            vec![if i % 2 == 0 { 0.0 } else { 10.0 }],
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+                1,
+            );
             let mut working_bytes = usize::MAX;
             let moves = split_drain_moves(
                 &children,

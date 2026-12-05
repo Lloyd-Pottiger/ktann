@@ -3,7 +3,7 @@
 /// Inline test execution + cache pair isolating traversal scheduling without a runtime.
 struct GraphExecution {
     cache: PartitionCache,
-    execution: SearchExecution,
+    execution: SearchExecution<'static>,
 }
 
 /// A shallow tree's leaf sorts before a taller tree's non-root graph body.
@@ -391,8 +391,8 @@ fn tree_ref(key: &TreeKey) -> TreeKey {
     key.clone()
 }
 
-fn budgets(partitions: u32, rerank: u32) -> SearchBudgets {
-    SearchBudgets::new(1_024, partitions, rerank).expect("valid budgets")
+fn budgets(partitions: u32, _rerank: u32) -> SearchBudgets {
+    SearchBudgets::new(1_024, partitions).expect("valid budgets")
 }
 
 fn encode(manifest: &IndexManifest, value: &PersistentValue) -> Vec<u8> {
@@ -464,12 +464,12 @@ impl<'a> Fixture<'a> {
         );
     }
 
-    /// Installs the exact incremental Synopsis for rows `[tree_value, x]`.
-    fn synopsis(&mut self, tree: &TreeKey, tree_value: i64, partition: u64, xs: &[i64]) {
+    /// Installs the exact incremental Synopsis for non-Tree-Key leaf field values `x`.
+    fn synopsis(&mut self, tree: &TreeKey, _tree_value: i64, partition: u64, xs: &[i64]) {
         let mut synopsis = PartitionSynopsis::empty(self.manifest);
         for &x in xs {
             synopsis
-                .expand(self.manifest, &[Value::I64(tree_value), Value::I64(x)])
+                .expand(self.manifest, &[Value::I64(x)])
                 .expect("expand synopsis");
         }
         self.push(
@@ -481,7 +481,7 @@ impl<'a> Fixture<'a> {
     fn entry(
         &mut self,
         tree: &TreeKey,
-        tree_value: i64,
+        _tree_value: i64,
         partition: u64,
         record_id: &str,
         x: i64,
@@ -489,11 +489,7 @@ impl<'a> Fixture<'a> {
     ) {
         let record_id = Bytes::copy_from_slice(record_id.as_bytes());
         let code = RaBitQ::quantize(&vector).expect("quantize");
-        let entry = LeafEntry::new(
-            record_id.clone(),
-            vec![Value::I64(tree_value), Value::I64(x)],
-            code,
-        );
+        let entry = LeafEntry::new(record_id.clone(), vec![Value::I64(x)], code);
         self.push(
             keys::leaf_entry_key(
                 self.manifest.logical_index_id(),
@@ -705,7 +701,7 @@ async fn metadata_batches_are_bounded_and_read_each_key_once() {
         let kernel = VectorKernel::new(DIMENSION, Metric::L2, SEED).expect("valid kernel");
         for capacity in [0, 1 << 20] {
             let cache = PartitionCache::new(capacity);
-            for _ in 0..2 {
+            for pass in 0..2 {
                 let mut txn =
                     ReadLogicalTxn::for_index(MockReadTxn::new(fixture.items.clone()), &manifest);
                 let outcome = traverse(
@@ -732,7 +728,13 @@ async fn metadata_batches_are_bounded_and_read_each_key_once() {
                         .all(|&size| { size <= super::BODY_PREFETCH_BATCH })
                 );
                 assert_eq!(raw.gets, 1, "only the root needs an individual Header read");
-                let keys_per_partition = if predicate.is_some() { 2 } else { 1 };
+                // Cold/uncached filtered waves pair (Header, Synopsis); warm cached
+                // passes skip KV Synopsis reads via epoch-validated PartitionCache hits.
+                let keys_per_partition = if predicate.is_some() && (capacity == 0 || pass == 0) {
+                    2
+                } else {
+                    1
+                };
                 assert_eq!(
                     raw.batch_sizes.iter().sum::<usize>(),
                     children as usize * keys_per_partition
@@ -1203,21 +1205,33 @@ async fn candidate_cap_preserves_record_id_ties_and_reports_truncation() {
     fixture.entry(&tree, 1, 1, "a", 0, [1.0, 0.0]);
     fixture.entry(&tree, 1, 1, "c", 0, [3.0, 0.0]);
 
-    // A single-candidate global rerank budget reports budget exhaustion,
-    // without reporting an interval-overlap cutoff.
-    let outcome = run(
-        fixture.items,
-        &manifest,
-        &[tree_ref(&tree)],
-        None,
-        budgets(16, 1),
-        DEFAULT_LEAF_BEAM,
+    // A single-candidate global rerank cap retains the deterministic tie winner.
+    let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(fixture.items), &manifest);
+    let kernel = VectorKernel::new(DIMENSION, Metric::L2, SEED).expect("valid kernel");
+    let cache = PartitionCache::new(1 << 20);
+    let trees = [tree_ref(&tree)];
+    let outcome = traverse(
+        &mut txn,
+        &cache,
+        &kernel,
+        TraversalRequest::new(
+            std::sync::Arc::from(QUERY),
+            &trees,
+            None,
+            budgets(16, 1),
+            DEFAULT_LEAF_BEAM,
+        )
+        .expect("valid request")
+        .with_rerank_capacity(1)
+        .expect("positive capacity"),
     )
     .await
     .expect("traverse");
     assert_eq!(candidate_ids(&outcome), vec![b"a".as_slice()]);
     assert_eq!(outcome.visited_leaf_entries(), 3);
-    assert!(outcome.into_candidates().select(1).unwrap().1);
+    let selected = outcome.into_candidates().select(1).unwrap();
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].record_id().as_ref(), b"a");
 }
 
 #[tokio::test]
@@ -1535,7 +1549,7 @@ async fn malformed_entry_values_are_corruption() {
         &manifest,
         &PersistentValue::LeafEntry(LeafEntry::new(
             Bytes::from_static(b"x"),
-            vec![Value::I64(1), Value::I64(0)],
+            vec![Value::I64(0)],
             RaBitQ::quantize(&[1.0, 0.0]).expect("quantize"),
         )),
     );
@@ -2073,12 +2087,11 @@ mod filtered_tests {
             TraversalRequest::new(
                 std::sync::Arc::from(QUERY),
                 &trees,
-                None,
+                super::super::TraversalPredicates::PerTree(&per_tree),
                 budgets(16, 16),
                 DEFAULT_LEAF_BEAM,
             )
-            .expect("valid request")
-            .with_tree_predicates(Some(&per_tree)),
+            .expect("valid request"),
         )
         .await
         .expect("per-tree traversal succeeds without reading MatchAll synopsis");
@@ -2420,6 +2433,1159 @@ mod filtered_tests {
             raw.batch_sizes,
             vec![2],
             "only the two leaf Headers are fetched"
+        );
+    }
+
+    /// ReadOps wrapper around `MockReadTxn` that records every raw key passed
+    /// to `batch_get` so tests can verify FDB consecutive-key adjacency directly.
+    struct RecordingReadTxn {
+        inner: MockReadTxn,
+        batch_keys: Vec<Vec<Vec<u8>>>,
+    }
+
+    impl RecordingReadTxn {
+        fn new(items: impl IntoIterator<Item = (Vec<u8>, Vec<u8>)>) -> Self {
+            Self {
+                inner: MockReadTxn::new(items),
+                batch_keys: Vec::new(),
+            }
+        }
+    }
+
+    impl ReadOps for RecordingReadTxn {
+        async fn get(&mut self, key: bytes::Bytes) -> Result<Option<bytes::Bytes>> {
+            self.inner.get(key).await
+        }
+
+        async fn batch_get(
+            &mut self,
+            keys: Vec<bytes::Bytes>,
+        ) -> Result<Vec<Option<bytes::Bytes>>> {
+            self.batch_keys
+                .push(keys.iter().map(|k| k.to_vec()).collect());
+            self.inner.batch_get(keys).await
+        }
+
+        async fn scan(
+            &mut self,
+            range: &crate::storage::keys::KeyRange,
+            limits: crate::storage::backend::ScanLimits,
+        ) -> Result<crate::storage::backend::ScanPage> {
+            self.inner.scan(range, limits).await
+        }
+
+        async fn batch_scan(
+            &mut self,
+            ranges: &[crate::storage::keys::KeyRange],
+            limits: crate::storage::backend::ScanLimits,
+        ) -> Result<Vec<crate::storage::backend::ScanPage>> {
+            self.inner.batch_scan(ranges, limits).await
+        }
+    }
+
+    #[tokio::test]
+    async fn synopsis_cache_hit_stale_epoch_and_cold_fdb_coalescing_parity() {
+        let manifest = manifest();
+        let mut fixture = Fixture::new(&manifest);
+        let tree = fixture.tree(1);
+        fixture.header(&tree, 1, 2, 4, PartitionState::Ready);
+        // Leaves 2 & 4 are NoMatch (value=10); leaf 3 & 5 match (value=100).
+        for (leaf, val, dist) in [(2, 10, 1.0), (3, 100, 2.0), (4, 10, 3.0), (5, 100, 4.0)] {
+            fixture.child(&tree, 1, leaf, [dist, 0.0]);
+            fixture.header(&tree, leaf, 1, 1, PartitionState::Ready);
+            fixture.synopsis(&tree, 1, leaf, &[val]);
+            fixture.entry(&tree, 1, leaf, &format!("r{leaf}"), val, [dist, 0.0]);
+        }
+        let predicate = compile_expr(
+            Predicate::Compare {
+                field: FieldId(1),
+                op: CompareOp::Eq,
+                value: Value::I64(100),
+            },
+            &manifest,
+        );
+        let trees = [tree_ref(&tree)];
+        let kernel = VectorKernel::new(DIMENSION, Metric::L2, SEED).unwrap();
+
+        // 1. Uncached cold baseline (`capacity = 0`) decodes raw synopses without caching.
+        let mut uncached_txn =
+            ReadLogicalTxn::for_index(RecordingReadTxn::new(fixture.items.clone()), &manifest);
+        let uncached_cache = PartitionCache::new(0);
+        let uncached = traverse(
+            &mut uncached_txn,
+            &uncached_cache,
+            &kernel,
+            TraversalRequest::new(
+                std::sync::Arc::from(QUERY),
+                &trees,
+                Some(&predicate),
+                budgets(16, 16),
+                4,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let uncached_raw = uncached_txn.into_raw();
+        assert_eq!(candidate_ids(&uncached), vec![b"r3".as_slice(), b"r5"]);
+        assert_eq!(uncached.visited_partitions(), 5);
+        assert_eq!(uncached.visited_leaf_entries(), 2);
+        // Cold batch_get_raw must place (Header, Synopsis) immediately adjacent
+        // for every leaf so FDB coalesces each pair into one range read.
+        assert_eq!(uncached_raw.batch_keys.len(), 1);
+        assert_eq!(uncached_raw.batch_keys[0].len(), 8);
+        for (idx, leaf) in [2_u64, 3, 4, 5].into_iter().enumerate() {
+            assert_eq!(
+                uncached_raw.batch_keys[0][idx * 2],
+                keys::header_key(id(1), &tree, pk(leaf))
+            );
+            assert_eq!(
+                uncached_raw.batch_keys[0][idx * 2 + 1],
+                keys::synopsis_key(id(1), &tree, pk(leaf))
+            );
+        }
+
+        // 2. Cold caching pass installs all 4 synopses (including NoMatch leaves).
+        let cache = PartitionCache::new(1 << 20);
+        let mut cold_txn =
+            ReadLogicalTxn::for_index(RecordingReadTxn::new(fixture.items.clone()), &manifest);
+        let cold = traverse(
+            &mut cold_txn,
+            &cache,
+            &kernel,
+            TraversalRequest::new(
+                std::sync::Arc::from(QUERY),
+                &trees,
+                Some(&predicate),
+                budgets(16, 16),
+                4,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(candidate_ids(&cold), candidate_ids(&uncached));
+        assert_eq!(cold.visited_partitions(), uncached.visited_partitions());
+        assert_eq!(cold.visited_leaf_entries(), uncached.visited_leaf_entries());
+        assert_eq!(cold_txn.into_raw().batch_keys[0].len(), 8);
+
+        // 3. Warm pass skips ALL KV Synopsis reads (only 4 Headers fetched!).
+        let mut warm_txn =
+            ReadLogicalTxn::for_index(RecordingReadTxn::new(fixture.items.clone()), &manifest);
+        let warm = traverse(
+            &mut warm_txn,
+            &cache,
+            &kernel,
+            TraversalRequest::new(
+                std::sync::Arc::from(QUERY),
+                &trees,
+                Some(&predicate),
+                budgets(16, 16),
+                4,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let warm_raw = warm_txn.into_raw();
+        assert_eq!(candidate_ids(&warm), candidate_ids(&uncached));
+        assert_eq!(warm.visited_partitions(), uncached.visited_partitions());
+        assert_eq!(warm.visited_leaf_entries(), uncached.visited_leaf_entries());
+        assert_eq!(warm_raw.batch_keys.len(), 1);
+        assert_eq!(warm_raw.batch_keys[0].len(), 4);
+        for (idx, leaf) in [2_u64, 3, 4, 5].into_iter().enumerate() {
+            assert_eq!(
+                warm_raw.batch_keys[0][idx],
+                keys::header_key(id(1), &tree, pk(leaf))
+            );
+        }
+        assert_eq!(warm_raw.inner.scans, 0);
+        assert!(warm_raw.inner.batch_scan_sizes.is_empty());
+
+        // 4. Stale epoch on leaf 2: bump leaf 2 epoch to 1 and make it match.
+        let mut updated = fixture.items.clone();
+        let codec = ValueCodec::for_index(&manifest);
+        let h2_key = keys::header_key(id(1), &tree, pk(2));
+        let s2_key = keys::synopsis_key(id(1), &tree, pk(2));
+        let e2_key = keys::leaf_entry_key(id(1), &tree, pk(2), &Bytes::from_static(b"r2")).unwrap();
+        let new_h2 = codec
+            .encode(&PersistentValue::PartitionHeader(
+                PartitionHeader::new(1, 1, 1, PartitionState::Ready).unwrap(),
+            ))
+            .unwrap();
+        let mut new_s2 = PartitionSynopsis::empty(&manifest);
+        new_s2.expand(&manifest, &[Value::I64(100)]).unwrap();
+        let new_s2 = codec
+            .encode(&PersistentValue::PartitionSynopsis(new_s2))
+            .unwrap();
+        let new_e2 = codec
+            .encode(&PersistentValue::LeafEntry(LeafEntry::new(
+                Bytes::from_static(b"r2"),
+                vec![Value::I64(100)],
+                RaBitQ::quantize(&[1.0, 0.0]).unwrap(),
+            )))
+            .unwrap();
+        for (k, v) in &mut updated {
+            if *k == h2_key {
+                *v = new_h2.clone();
+            } else if *k == s2_key {
+                *v = new_s2.clone();
+            } else if *k == e2_key {
+                *v = new_e2.clone();
+            }
+        }
+        let mut stale_txn =
+            ReadLogicalTxn::for_index(RecordingReadTxn::new(updated.clone()), &manifest);
+        let stale = traverse(
+            &mut stale_txn,
+            &cache,
+            &kernel,
+            TraversalRequest::new(
+                std::sync::Arc::from(QUERY),
+                &trees,
+                Some(&predicate),
+                budgets(16, 16),
+                4,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let stale_raw = stale_txn.into_raw();
+        assert_eq!(candidate_ids(&stale), vec![b"r2".as_slice(), b"r3", b"r5"]);
+        // Primary batch fetches 4 Headers; follow-up batch fetches ONLY stale leaf 2's Synopsis!
+        assert_eq!(stale_raw.batch_keys.len(), 2);
+        assert_eq!(stale_raw.batch_keys[0].len(), 4);
+        assert_eq!(stale_raw.batch_keys[1], vec![s2_key]);
+
+        // 5. Subsequent search hits the refreshed epoch-1 synopsis with zero KV Synopsis reads.
+        let mut refreshed_txn =
+            ReadLogicalTxn::for_index(RecordingReadTxn::new(updated), &manifest);
+        let refreshed = traverse(
+            &mut refreshed_txn,
+            &cache,
+            &kernel,
+            TraversalRequest::new(
+                std::sync::Arc::from(QUERY),
+                &trees,
+                Some(&predicate),
+                budgets(16, 16),
+                4,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(candidate_ids(&refreshed), candidate_ids(&stale));
+        assert_eq!(refreshed_txn.into_raw().batch_keys.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn hnsw_non_root_internal_headers_batch_and_warm_beam_shortcut() {
+        use crate::api::LocalGraphConfig;
+        use crate::search::local_hnsw::{
+            Centroids,
+            persistence::{GraphSource, build_records},
+        };
+        use crate::storage::values::GRAPH_MIN_NODES;
+
+        let base = manifest();
+        let manifest = IndexManifest::new(
+            IndexLifecycle::Active,
+            id(1),
+            base.config()
+                .clone()
+                .with_local_graph(LocalGraphConfig::new(4, 32, SEED).unwrap()),
+            SEED,
+        )
+        .unwrap();
+        let kernel = VectorKernel::new(DIMENSION, Metric::L2, SEED).unwrap();
+        let mut fixture = Fixture::new(&manifest);
+        let tree = fixture.tree(1);
+        // 3-level tree: root (level 3) -> 4 graph-bearing level-2 internals -> 64 leaves each.
+        fixture.header(&tree, 1, 3, 4, PartitionState::Ready);
+        let mut next_pk = 10_u64;
+        for parent_idx in 0..4_u64 {
+            let parent = 2 + parent_idx;
+            let parent_dist = (parent_idx + 1) as f32;
+            fixture.child(&tree, 1, parent, [parent_dist, 0.0]);
+            let p_header =
+                PartitionHeader::new(2, GRAPH_MIN_NODES, 0, PartitionState::Ready).unwrap();
+            fixture.header(&tree, parent, 2, GRAPH_MIN_NODES, PartitionState::Ready);
+            let mut children = Vec::with_capacity(GRAPH_MIN_NODES as usize);
+            for offset in 0..u64::from(GRAPH_MIN_NODES) {
+                let leaf = next_pk;
+                next_pk += 1;
+                let dist = parent_dist * 10.0 + offset as f32;
+                children.push(ChildEntry::new(pk(leaf), vec![dist, 0.0]));
+                fixture.child(&tree, parent, leaf, [dist, 0.0]);
+                fixture.header(&tree, leaf, 1, 1, PartitionState::Ready);
+                fixture.entry(
+                    &tree,
+                    1,
+                    leaf,
+                    &format!("p{parent}_l{leaf}"),
+                    1,
+                    [dist, 0.0],
+                );
+            }
+            let records = build_records(
+                Centroids::new(&kernel, &children, GRAPH_MIN_NODES as usize, &|| Ok(())).unwrap(),
+                GraphSource {
+                    index: id(1),
+                    tree: &tree,
+                    parent: pk(parent),
+                    header: p_header,
+                    parameters: manifest.config().local_graph().unwrap().parameters(),
+                },
+                16 << 20,
+                &|| Ok(()),
+            )
+            .unwrap()
+            .records;
+            fixture.push(
+                keys::graph_descriptor_key(id(1), &tree, pk(parent)),
+                PersistentValue::GraphDescriptor(records.descriptor.clone()),
+            );
+            for (ordinal, chunk) in records.chunks() {
+                fixture.push(
+                    keys::graph_chunk_key(id(1), &tree, pk(parent), ordinal),
+                    PersistentValue::GraphChunk(chunk),
+                );
+            }
+        }
+
+        let cache = PartitionCache::new(32 << 20);
+        let execution = SearchExecution::inline_for_tests(32 << 20);
+        let trees = [tree_ref(&tree)];
+
+        // Cold HNSW search with leaf_beam=8 (level-2 beam=4, level-1 beam=8 < 64):
+        // all 4 level-2 internal Headers MUST be fetched in ONE batch_get (size 4),
+        // not 4 serial point gets!
+        let mut cold_txn =
+            ReadLogicalTxn::for_index(MockReadTxn::new(fixture.items.clone()), &manifest);
+        let mut coop = super::super::CoopBudget::new();
+        let cold = super::super::traverse(
+            &mut cold_txn,
+            &cache,
+            &kernel,
+            TraversalRequest::new(
+                std::sync::Arc::from(QUERY),
+                &trees,
+                None,
+                budgets(64, 64),
+                8,
+            )
+            .unwrap()
+            .with_routing_mode(RoutingMode::PartitionLocalHnsw { ef_search: 32 }),
+            &execution,
+            &mut coop,
+        )
+        .await
+        .unwrap();
+        assert_eq!(execution.graph_visits(), 4);
+        assert_eq!(cold.visited_partitions(), 1 + 4 + 8);
+        let cold_raw = cold_txn.into_raw();
+        // Gets = 1 root Header + 4 cold GraphDescriptors = 5 (ZERO serial level-2 Header gets!).
+        assert_eq!(cold_raw.gets, 5);
+        assert_eq!(cold_raw.batch_sizes, vec![4, 8]);
+
+        // Warm HNSW search: 1 root get, 0 GraphDescriptor gets, 1 level-2 Header batch(4), 1 leaf Header batch(8).
+        execution.reset_graph_visits();
+        let mut warm_txn =
+            ReadLogicalTxn::for_index(MockReadTxn::new(fixture.items.clone()), &manifest);
+        let warm = super::super::traverse(
+            &mut warm_txn,
+            &cache,
+            &kernel,
+            TraversalRequest::new(
+                std::sync::Arc::from(QUERY),
+                &trees,
+                None,
+                budgets(64, 64),
+                8,
+            )
+            .unwrap()
+            .with_routing_mode(RoutingMode::PartitionLocalHnsw { ef_search: 32 }),
+            &execution,
+            &mut coop,
+        )
+        .await
+        .unwrap();
+        assert_eq!(candidate_ids(&warm), candidate_ids(&cold));
+        assert_eq!(execution.graph_visits(), 4);
+        let warm_raw = warm_txn.into_raw();
+        assert_eq!(
+            warm_raw.gets, 1,
+            "only root Header uses single get when warm"
+        );
+        assert_eq!(warm_raw.batch_sizes, vec![4, 8]);
+        assert_eq!(warm_raw.scans, 0);
+
+        // Warm `beam >= n` shortcut: leaf_beam=128 >= GRAPH_MIN_NODES(64) on warm
+        // `InternalGraph` bodies routes directly via `visit_internal` with 0 graph visits!
+        execution.reset_graph_visits();
+        let mut wide_txn = ReadLogicalTxn::for_index(MockReadTxn::new(fixture.items), &manifest);
+        let wide = super::super::traverse(
+            &mut wide_txn,
+            &cache,
+            &kernel,
+            TraversalRequest::new(
+                std::sync::Arc::from(QUERY),
+                &trees,
+                None,
+                budgets(512, 64),
+                128,
+            )
+            .unwrap()
+            .with_routing_mode(RoutingMode::PartitionLocalHnsw { ef_search: 32 }),
+            &execution,
+            &mut coop,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            execution.graph_visits(),
+            0,
+            "warm InternalGraph with beam >= n must take direct visit_internal shortcut"
+        );
+        assert_eq!(wide.visited_partitions(), 1 + 4 + 128);
+    }
+
+    #[tokio::test]
+    async fn multi_tree_root_batch_coalesces_ready_body_scans() {
+        let manifest = manifest();
+        let mut fixture = Fixture::new(&manifest);
+        let mut trees = Vec::new();
+        for t in 1..=16_i64 {
+            let tree = fixture.tree(t);
+            fixture.header(&tree, 1, 1, 1, PartitionState::Ready);
+            fixture.entry(&tree, t, 1, &format!("t{t}"), 1, [t as f32, 0.0]);
+            trees.push(tree);
+        }
+        let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(fixture.items), &manifest);
+        let kernel = VectorKernel::new(DIMENSION, Metric::L2, SEED).unwrap();
+        let cache = PartitionCache::new(1 << 20);
+        let outcome = traverse(
+            &mut txn,
+            &cache,
+            &kernel,
+            TraversalRequest::new(
+                std::sync::Arc::from(QUERY),
+                &trees,
+                None,
+                budgets(64, 64),
+                DEFAULT_LEAF_BEAM,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.visited_partitions(), 16);
+        assert_eq!(outcome.candidates().len(), 16);
+        let raw = txn.into_raw();
+        assert_eq!(raw.gets, 0, "all 16 root Headers must batch");
+        assert_eq!(raw.batch_sizes, vec![16]);
+        assert_eq!(raw.batch_scan_sizes, vec![16]);
+        assert_eq!(
+            raw.scans, 16,
+            "every cold Ready root body scan must come from that single batch_scan"
+        );
+    }
+
+    #[tokio::test]
+    async fn lazy_hnsw_first_filtered_search_and_exact_fallback() {
+        use crate::api::LocalGraphConfig;
+        use crate::search::local_hnsw::{
+            Centroids,
+            persistence::{GraphSource, build_records},
+        };
+        use crate::storage::values::GRAPH_MIN_NODES;
+
+        let base = manifest();
+        let manifest = IndexManifest::new(
+            IndexLifecycle::Active,
+            id(1),
+            base.config()
+                .clone()
+                .with_local_graph(LocalGraphConfig::new(4, 32, SEED).unwrap()),
+            SEED,
+        )
+        .unwrap();
+        let kernel = VectorKernel::new(DIMENSION, Metric::L2, SEED).unwrap();
+        let node_count = GRAPH_MIN_NODES;
+
+        // Build a graph root where leaf 2 (nearest, dist=1) has value=10,
+        // leaf 3 (dist=10) has value=100, and leaves 4..66 (dist=100+) have value=0.
+        let mut fixture = Fixture::new(&manifest);
+        let tree = fixture.tree(1);
+        let header = PartitionHeader::new(2, node_count, 0, PartitionState::Ready).unwrap();
+        fixture.header(&tree, 1, 2, node_count, PartitionState::Ready);
+        let mut children = Vec::with_capacity(node_count as usize);
+        for (leaf, value, dist) in [(2_u64, 10_i64, 1.0_f32), (3, 100, 10.0)] {
+            children.push(ChildEntry::new(pk(leaf), vec![dist, 0.0]));
+            fixture.child(&tree, 1, leaf, [dist, 0.0]);
+            fixture.header(&tree, leaf, 1, 1, PartitionState::Ready);
+            fixture.synopsis(&tree, 1, leaf, &[value]);
+            fixture.entry(&tree, 1, leaf, &format!("r{leaf}"), value, [dist, 0.0]);
+        }
+        for extra in 4..(2 + u64::from(node_count)) {
+            let dist = 100.0 + extra as f32;
+            children.push(ChildEntry::new(pk(extra), vec![dist, 0.0]));
+            fixture.child(&tree, 1, extra, [dist, 0.0]);
+            fixture.header(&tree, extra, 1, 1, PartitionState::Ready);
+            fixture.synopsis(&tree, 1, extra, &[0]);
+            fixture.entry(&tree, 1, extra, &format!("r{extra}"), 0, [dist, 0.0]);
+        }
+        let records = build_records(
+            Centroids::new(&kernel, &children, node_count as usize, &|| Ok(())).unwrap(),
+            GraphSource {
+                index: id(1),
+                tree: &tree,
+                parent: pk(1),
+                header,
+                parameters: manifest.config().local_graph().unwrap().parameters(),
+            },
+            16 << 20,
+            &|| Ok(()),
+        )
+        .unwrap()
+        .records;
+        fixture.push(
+            keys::graph_descriptor_key(id(1), &tree, pk(1)),
+            PersistentValue::GraphDescriptor(records.descriptor.clone()),
+        );
+        for (ordinal, chunk) in records.chunks() {
+            fixture.push(
+                keys::graph_chunk_key(id(1), &tree, pk(1), ordinal),
+                PersistentValue::GraphChunk(chunk),
+            );
+        }
+
+        let trees = [tree_ref(&tree)];
+        let cache = PartitionCache::new(16 << 20);
+        let execution = SearchExecution::inline_for_tests(16 << 20);
+        let mut coop = super::super::CoopBudget::new();
+
+        // 1. High-selectivity filter (matches nearest HNSW leaf 2): completes via
+        //    HNSW in 2 visits with ZERO Exact fallback!
+        let high_sel = compile_expr(
+            Predicate::Compare {
+                field: FieldId(1),
+                op: CompareOp::Eq,
+                value: Value::I64(10),
+            },
+            &manifest,
+        );
+        let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(fixture.items.clone()), &manifest);
+        let hit = super::super::traverse(
+            &mut txn,
+            &cache,
+            &kernel,
+            TraversalRequest::new(
+                std::sync::Arc::from(QUERY),
+                &trees,
+                Some(&high_sel),
+                budgets(10, 16),
+                1,
+            )
+            .unwrap()
+            .with_routing_mode(super::super::TraversalRouting::LazyHnswFallback { ef_search: 8 }),
+            &execution,
+            &mut coop,
+        )
+        .await
+        .unwrap();
+        assert_eq!(execution.graph_visits(), 1);
+        assert_eq!(candidate_ids(&hit), vec![b"r2".as_slice()]);
+        assert_eq!(hit.visited_partitions(), 2);
+        assert!(!hit.partition_budget_exhausted());
+
+        // 2. Selective filter (misses nearest HNSW leaf 2, matches leaf 3):
+        //    HNSW runs first, leaf 2 runs dry, lazy Exact fallback reuses the
+        //    warm cached InternalGraph (0 extra KV scans for root!), skips leaf 2
+        //    without revisiting or false Corruption, and finds r3 in 3 visits!
+        let low_sel = compile_expr(
+            Predicate::Compare {
+                field: FieldId(1),
+                op: CompareOp::Eq,
+                value: Value::I64(100),
+            },
+            &manifest,
+        );
+        execution.reset_graph_visits();
+        let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(fixture.items), &manifest);
+        let fallback = super::super::traverse(
+            &mut txn,
+            &cache,
+            &kernel,
+            TraversalRequest::new(
+                std::sync::Arc::from(QUERY),
+                &trees,
+                Some(&low_sel),
+                budgets(10, 16),
+                1,
+            )
+            .unwrap()
+            .with_routing_mode(super::super::TraversalRouting::LazyHnswFallback { ef_search: 8 }),
+            &execution,
+            &mut coop,
+        )
+        .await
+        .unwrap();
+        assert_eq!(execution.graph_visits(), 1);
+        assert_eq!(candidate_ids(&fallback), vec![b"r3".as_slice()]);
+        assert_eq!(
+            fallback.visited_partitions(),
+            3,
+            "root must not be double-charged during lazy Exact fallback"
+        );
+        assert!(!fallback.partition_budget_exhausted());
+        let raw = txn.into_raw();
+        assert_eq!(
+            raw.scans, 1,
+            "warm InternalGraph avoids rescanning root; only cold leaf 3 scans"
+        );
+    }
+
+    #[tokio::test]
+    async fn effective_leaves_wave_floor_and_anti_starvation() {
+        let manifest = manifest();
+        let predicate = compile_expr(
+            Predicate::Compare {
+                field: FieldId(1),
+                op: CompareOp::Eq,
+                value: Value::I64(100),
+            },
+            &manifest,
+        );
+        let kernel = VectorKernel::new(DIMENSION, Metric::L2, SEED).unwrap();
+
+        // 1. Wave floor prevents geometric Zeno collapse on 50% selectivity:
+        //    100 leaves, every odd leaf matches; leaf_beam = 40.
+        let mut fixture = Fixture::new(&manifest);
+        let tree = fixture.tree(1);
+        fixture.header(&tree, 1, 2, 100, PartitionState::Ready);
+        for i in 0..100_u64 {
+            let leaf = 2 + i;
+            let val = if i % 2 == 1 { 100 } else { 0 };
+            fixture.child(&tree, 1, leaf, [(i + 1) as f32, 0.0]);
+            fixture.header(&tree, leaf, 1, 1, PartitionState::Ready);
+            fixture.synopsis(&tree, 1, leaf, &[0, 200]);
+            fixture.entry(
+                &tree,
+                1,
+                leaf,
+                &format!("r{leaf}"),
+                val,
+                [(i + 1) as f32, 0.0],
+            );
+        }
+        let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(fixture.items), &manifest);
+        let cache = PartitionCache::new(1 << 20);
+        let outcome = traverse(
+            &mut txn,
+            &cache,
+            &kernel,
+            TraversalRequest::new(
+                std::sync::Arc::from(QUERY),
+                &[tree_ref(&tree)],
+                Some(&predicate),
+                budgets(200, 64),
+                40,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.candidates().len(), 40);
+        // Exact 40 matching leaves are at ordinals 1,3,...,79 -> 80 leaf visits + 1 root = 81.
+        assert_eq!(outcome.visited_partitions(), 81);
+        assert_eq!(outcome.visited_leaf_entries(), 80);
+        assert!(!outcome.partition_budget_exhausted());
+        let raw = txn.into_raw();
+        // Old geometric shrinking (40->20->10->5->3->1->1) took 7 batches;
+        // adaptive wave floor finishes in 2 metadata batches!
+        assert!(
+            raw.batch_sizes.len() <= 2,
+            "expected <= 2 metadata batches, got {:?}",
+            raw.batch_sizes
+        );
+
+        // 2. Anti-starvation: parent 2 (dist=1) has 20 non-matching leaves (dist=1..20),
+        //    parent 3 (dist=2.5) has a matching leaf (dist=2.6). With leaf_beam=2,
+        //    parent 3 MUST expand before draining all 20 far leaves of parent 2!
+        let mut fixture = Fixture::new(&manifest);
+        let tree = fixture.tree(1);
+        fixture.header(&tree, 1, 3, 2, PartitionState::Ready);
+        fixture.child(&tree, 1, 2, [1.0, 0.0]);
+        fixture.header(&tree, 2, 2, 20, PartitionState::Ready);
+        for i in 0..20_u64 {
+            let leaf = 10 + i;
+            let dist = 1.0 + i as f32;
+            fixture.child(&tree, 2, leaf, [dist, 0.0]);
+            fixture.header(&tree, leaf, 1, 1, PartitionState::Ready);
+            fixture.synopsis(&tree, 1, leaf, &[0]);
+            fixture.entry(&tree, 1, leaf, &format!("miss{i}"), 0, [dist, 0.0]);
+        }
+        fixture.child(&tree, 1, 3, [2.5, 0.0]);
+        fixture.header(&tree, 3, 2, 1, PartitionState::Ready);
+        fixture.child(&tree, 3, 100, [2.6, 0.0]);
+        fixture.header(&tree, 100, 1, 1, PartitionState::Ready);
+        fixture.synopsis(&tree, 1, 100, &[100]);
+        fixture.entry(&tree, 1, 100, "near_hit", 100, [2.6, 0.0]);
+
+        let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(fixture.items), &manifest);
+        let cache = PartitionCache::new(1 << 20);
+        let outcome = traverse(
+            &mut txn,
+            &cache,
+            &kernel,
+            TraversalRequest::new(
+                std::sync::Arc::from(QUERY),
+                &[tree_ref(&tree)],
+                Some(&predicate),
+                budgets(10, 16),
+                2,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(candidate_ids(&outcome), vec![b"near_hit".as_slice()]);
+    }
+
+    #[tokio::test]
+    async fn traversal_tags_ready_leaf_provenance_only_for_ready_leaves() {
+        let manifest = manifest();
+        let mut fixture = Fixture::new(&manifest);
+        let tree = fixture.tree(1);
+        fixture.header(&tree, 1, 2, 2, PartitionState::Ready);
+        fixture.child(&tree, 1, 2, [1.0, 0.0]);
+        fixture.header(&tree, 2, 1, 1, PartitionState::Merging);
+        fixture.entry(&tree, 1, 2, "m1", 1, [1.0, 0.0]);
+        fixture.child(&tree, 1, 3, [2.0, 0.0]);
+        fixture.header(&tree, 3, 1, 1, PartitionState::Ready);
+        fixture.entry(&tree, 1, 3, "m2", 1, [2.0, 0.0]);
+
+        let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(fixture.items), &manifest);
+        let kernel = VectorKernel::new(DIMENSION, Metric::L2, SEED).unwrap();
+        let cache = PartitionCache::new(1 << 20);
+        let outcome = traverse(
+            &mut txn,
+            &cache,
+            &kernel,
+            TraversalRequest::new(
+                std::sync::Arc::from(QUERY),
+                &[tree_ref(&tree)],
+                None,
+                budgets(16, 16),
+                DEFAULT_LEAF_BEAM,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let selected = outcome.into_candidates().select(2).unwrap();
+        assert_eq!(selected.len(), 2);
+        let m1 = selected
+            .iter()
+            .find(|c| c.record_id().as_ref() == b"m1")
+            .expect("merging leaf candidate");
+        let m2 = selected
+            .iter()
+            .find(|c| c.record_id().as_ref() == b"m2")
+            .expect("ready leaf candidate");
+        assert_eq!(
+            m1.ready_leaf(),
+            None,
+            "Merging leaf candidates must bypass record caching"
+        );
+        assert_eq!(
+            m2.ready_leaf(),
+            Some(crate::search::candidates::ReadyLeafRef {
+                tree: 0,
+                partition: pk(3),
+                epoch: 0,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn lazy_hnsw_three_level_root_fallback_avoids_starvation() {
+        use crate::api::LocalGraphConfig;
+        use crate::search::local_hnsw::{
+            Centroids,
+            persistence::{GraphSource, build_records},
+        };
+        use crate::storage::values::GRAPH_MIN_NODES;
+
+        let base = manifest();
+        let manifest = IndexManifest::new(
+            IndexLifecycle::Active,
+            id(1),
+            base.config()
+                .clone()
+                .with_local_graph(LocalGraphConfig::new(4, 32, SEED).unwrap()),
+            SEED,
+        )
+        .unwrap();
+        let kernel = VectorKernel::new(DIMENSION, Metric::L2, SEED).unwrap();
+        let node_count = GRAPH_MIN_NODES;
+
+        // 3-level LocalGraphIndex:
+        // - Root (pk=1, level=3, 64 children with HNSW graph):
+        //   * pk=10 (dist=1.0): 40 non-matching leaves (dist=1.0..40.0, x=10).
+        //     (< GRAPH_MIN_NODES, so pk=10 has NO level-1 fallback; only Root has
+        //     a level-2 fallback parent!)
+        //   * pk=11 (centroid dist=20.0, farther than pk=10's next remaining leaf
+        //     at 17.0, so `drained_cap` — not just distance comparison — must
+        //     promote it): holds 1 matching boundary leaf pk=2000 at dist=10.0
+        //     (closer than pk=10's 24 remaining far leaves 17.0..40.0).
+        //   * pk=12..74 (dist=100+): distant siblings to meet GRAPH_MIN_NODES.
+        let mut fixture = Fixture::new(&manifest);
+        let tree = fixture.tree(1);
+        let root_header = PartitionHeader::new(3, node_count, 0, PartitionState::Ready).unwrap();
+        fixture.header(&tree, 1, 3, node_count, PartitionState::Ready);
+
+        let mut root_children = Vec::with_capacity(node_count as usize);
+        // pk=10 (nearest level-2 parent, 40 non-matching leaves at dist=1..40).
+        root_children.push(ChildEntry::new(pk(10), vec![1.0, 0.0]));
+        fixture.child(&tree, 1, 10, [1.0, 0.0]);
+        fixture.header(&tree, 10, 2, 40, PartitionState::Ready);
+        for i in 0..40_u64 {
+            let leaf = 1_000 + i;
+            let dist = 1.0 + i as f32;
+            fixture.child(&tree, 10, leaf, [dist, 0.0]);
+            fixture.header(&tree, leaf, 1, 1, PartitionState::Ready);
+            fixture.synopsis(&tree, 1, leaf, &[10]);
+            fixture.entry(&tree, 1, leaf, &format!("miss{i}"), 10, [dist, 0.0]);
+        }
+
+        // pk=11 (second level-2 parent, centroid 20.0 > 17.0, near leaf at 10.0).
+        root_children.push(ChildEntry::new(pk(11), vec![20.0, 0.0]));
+        fixture.child(&tree, 1, 11, [20.0, 0.0]);
+        fixture.header(&tree, 11, 2, 1, PartitionState::Ready);
+        fixture.child(&tree, 11, 2_000, [10.0, 0.0]);
+        fixture.header(&tree, 2_000, 1, 1, PartitionState::Ready);
+        fixture.synopsis(&tree, 1, 2_000, &[100]);
+        fixture.entry(&tree, 1, 2_000, "target", 100, [10.0, 0.0]);
+
+        // Remaining 62 distant level-2 siblings.
+        for extra in 2..u64::from(node_count) {
+            let parent_pk = 10 + extra;
+            let leaf_pk = 3_000 + extra;
+            let dist = 100.0 + extra as f32;
+            root_children.push(ChildEntry::new(pk(parent_pk), vec![dist, 0.0]));
+            fixture.child(&tree, 1, parent_pk, [dist, 0.0]);
+            fixture.header(&tree, parent_pk, 2, 1, PartitionState::Ready);
+            fixture.child(&tree, parent_pk, leaf_pk, [dist, 0.0]);
+            fixture.header(&tree, leaf_pk, 1, 1, PartitionState::Ready);
+            fixture.synopsis(&tree, 1, leaf_pk, &[0]);
+            fixture.entry(&tree, 1, leaf_pk, &format!("far{extra}"), 0, [dist, 0.0]);
+        }
+
+        let records = build_records(
+            Centroids::new(&kernel, &root_children, node_count as usize, &|| Ok(())).unwrap(),
+            GraphSource {
+                index: id(1),
+                tree: &tree,
+                parent: pk(1),
+                header: root_header,
+                parameters: manifest.config().local_graph().unwrap().parameters(),
+            },
+            16 << 20,
+            &|| Ok(()),
+        )
+        .unwrap()
+        .records;
+        fixture.push(
+            keys::graph_descriptor_key(id(1), &tree, pk(1)),
+            PersistentValue::GraphDescriptor(records.descriptor.clone()),
+        );
+        for (ordinal, chunk) in records.chunks() {
+            fixture.push(
+                keys::graph_chunk_key(id(1), &tree, pk(1), ordinal),
+                PersistentValue::GraphChunk(chunk),
+            );
+        }
+
+        let predicate = compile_expr(
+            Predicate::Compare {
+                field: FieldId(1),
+                op: CompareOp::Eq,
+                value: Value::I64(100),
+            },
+            &manifest,
+        );
+        let cache = PartitionCache::new(1 << 20);
+        let execution = SearchExecution::inline_for_tests(16 << 20);
+        let mut coop = super::super::CoopBudget::new();
+        let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(fixture.items), &manifest);
+
+        // With budget=25 (< 1 + 1 + 40 = 42), draining all 40 leaves under pk=10
+        // before triggering Root's level-2 fallback would exhaust the budget and
+        // miss "target". Anti-starvation must trigger Root's fallback after Wave 1
+        // (16 non-matching leaves) and immediately promote pk=11!
+        let outcome = super::super::traverse(
+            &mut txn,
+            &cache,
+            &kernel,
+            TraversalRequest::new(
+                std::sync::Arc::from(QUERY),
+                &[tree_ref(&tree)],
+                Some(&predicate),
+                budgets(25, 16),
+                1,
+            )
+            .unwrap()
+            .with_routing_mode(super::super::TraversalRouting::LazyHnswFallback { ef_search: 1 }),
+            &execution,
+            &mut coop,
+        )
+        .await
+        .unwrap();
+        assert_eq!(candidate_ids(&outcome), vec![b"target".as_slice()]);
+        assert!(!outcome.partition_budget_exhausted());
+        assert_eq!(
+            outcome.visited_partitions(),
+            18,
+            "Root fallback must expand pk=11 before draining all 40 leaves under pk=10"
+        );
+    }
+
+    #[test]
+    fn hnsw_internal_cache_lookup_records_single_metric_per_visit() {
+        use crate::api::LocalGraphConfig;
+        use crate::search::local_hnsw::{
+            Centroids,
+            persistence::{GraphSource, build_records},
+        };
+        use crate::storage::values::GRAPH_MIN_NODES;
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+        let base = manifest();
+        let manifest = IndexManifest::new(
+            IndexLifecycle::Active,
+            id(1),
+            base.config()
+                .clone()
+                .with_local_graph(LocalGraphConfig::new(4, 32, SEED).unwrap()),
+            SEED,
+        )
+        .unwrap();
+        let kernel = VectorKernel::new(DIMENSION, Metric::L2, SEED).unwrap();
+        let node_count = GRAPH_MIN_NODES;
+        let mut fixture = Fixture::new(&manifest);
+        let tree = fixture.tree(1);
+        fixture.header(&tree, 1, 3, 2, PartitionState::Ready);
+        for parent_idx in 0..2_u64 {
+            let parent_pk = 10 + parent_idx;
+            fixture.child(&tree, 1, parent_pk, [1.0 + parent_idx as f32, 0.0]);
+            let header = PartitionHeader::new(2, node_count, 0, PartitionState::Ready).unwrap();
+            fixture.header(&tree, parent_pk, 2, node_count, PartitionState::Ready);
+            let mut children = Vec::with_capacity(node_count as usize);
+            for i in 0..u64::from(node_count) {
+                let leaf_pk = (parent_idx + 1) * 1_000 + i;
+                let dist = 1.0 + (i as f32) * 0.5;
+                children.push(ChildEntry::new(pk(leaf_pk), vec![dist, 0.0]));
+                fixture.child(&tree, parent_pk, leaf_pk, [dist, 0.0]);
+                fixture.header(&tree, leaf_pk, 1, 1, PartitionState::Ready);
+                fixture.entry(&tree, 1, leaf_pk, &format!("r_{leaf_pk}"), 1, [dist, 0.0]);
+            }
+            let records = build_records(
+                Centroids::new(&kernel, &children, node_count as usize, &|| Ok(())).unwrap(),
+                GraphSource {
+                    index: id(1),
+                    tree: &tree,
+                    parent: pk(parent_pk),
+                    header,
+                    parameters: manifest.config().local_graph().unwrap().parameters(),
+                },
+                16 << 20,
+                &|| Ok(()),
+            )
+            .unwrap()
+            .records;
+            fixture.push(
+                keys::graph_descriptor_key(id(1), &tree, pk(parent_pk)),
+                PersistentValue::GraphDescriptor(records.descriptor.clone()),
+            );
+            for (ordinal, chunk) in records.chunks() {
+                fixture.push(
+                    keys::graph_chunk_key(id(1), &tree, pk(parent_pk), ordinal),
+                    PersistentValue::GraphChunk(chunk),
+                );
+            }
+        }
+
+        let internal_lookups = |recorder: &DebuggingRecorder| -> (u64, u64) {
+            let snapshot = recorder.snapshotter().snapshot().into_vec();
+            let mut hits = 0_u64;
+            let mut misses = 0_u64;
+            for (key, _, _, value) in snapshot {
+                if key.key().name() != "ktann.cache.lookup" {
+                    continue;
+                }
+                let mut is_internal = false;
+                let mut result = "";
+                for label in key.key().labels() {
+                    match label.key() {
+                        "level" if label.value() == "internal" => is_internal = true,
+                        "result" => result = label.value(),
+                        _ => {}
+                    }
+                }
+                if is_internal && let DebugValue::Counter(count) = value {
+                    match result {
+                        "hit" => hits += count,
+                        "miss" => misses += count,
+                        _ => {}
+                    }
+                }
+            }
+            (hits, misses)
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cache = PartitionCache::new(16 << 20);
+        let execution = SearchExecution::inline_for_tests(16 << 20);
+
+        // Pass 1 (cold, beam=4 < 64): 1 root (exact, miss) + 2 HNSW internals (1 miss each) = 3 misses, 0 hits.
+        let rec1 = DebuggingRecorder::new();
+        metrics::with_local_recorder(&rec1, || {
+            rt.block_on(async {
+                let mut txn =
+                    ReadLogicalTxn::for_index(MockReadTxn::new(fixture.items.clone()), &manifest);
+                let mut coop = super::super::CoopBudget::new();
+                super::super::traverse(
+                    &mut txn,
+                    &cache,
+                    &kernel,
+                    TraversalRequest::new(
+                        std::sync::Arc::from(QUERY),
+                        &[tree_ref(&tree)],
+                        None,
+                        budgets(64, 16),
+                        4,
+                    )
+                    .unwrap()
+                    .with_routing_mode(RoutingMode::PartitionLocalHnsw { ef_search: 8 }),
+                    &execution,
+                    &mut coop,
+                )
+                .await
+                .unwrap();
+            });
+        });
+        assert_eq!(
+            internal_lookups(&rec1),
+            (0, 3),
+            "cold HNSW wave must emit exactly 1 internal cache miss per internal partition"
+        );
+
+        // Pass 2 (warm, beam=4 < 64): 1 root hit + 2 HNSW internal hits = 3 hits, 0 misses.
+        let rec2 = DebuggingRecorder::new();
+        metrics::with_local_recorder(&rec2, || {
+            rt.block_on(async {
+                let mut txn =
+                    ReadLogicalTxn::for_index(MockReadTxn::new(fixture.items.clone()), &manifest);
+                let mut coop = super::super::CoopBudget::new();
+                super::super::traverse(
+                    &mut txn,
+                    &cache,
+                    &kernel,
+                    TraversalRequest::new(
+                        std::sync::Arc::from(QUERY),
+                        &[tree_ref(&tree)],
+                        None,
+                        budgets(64, 16),
+                        4,
+                    )
+                    .unwrap()
+                    .with_routing_mode(RoutingMode::PartitionLocalHnsw { ef_search: 8 }),
+                    &execution,
+                    &mut coop,
+                )
+                .await
+                .unwrap();
+            });
+        });
+        assert_eq!(
+            internal_lookups(&rec2),
+            (3, 0),
+            "warm HNSW wave must emit exactly 1 internal cache hit per internal partition"
+        );
+
+        // Pass 3 (warm, beam=128 >= 64 shortcut): 1 root hit + 2 shortcut hits = 3 hits, 0 misses.
+        let rec3 = DebuggingRecorder::new();
+        metrics::with_local_recorder(&rec3, || {
+            rt.block_on(async {
+                let mut txn =
+                    ReadLogicalTxn::for_index(MockReadTxn::new(fixture.items.clone()), &manifest);
+                let mut coop = super::super::CoopBudget::new();
+                super::super::traverse(
+                    &mut txn,
+                    &cache,
+                    &kernel,
+                    TraversalRequest::new(
+                        std::sync::Arc::from(QUERY),
+                        &[tree_ref(&tree)],
+                        None,
+                        budgets(256, 16),
+                        128,
+                    )
+                    .unwrap()
+                    .with_routing_mode(RoutingMode::PartitionLocalHnsw { ef_search: 8 }),
+                    &execution,
+                    &mut coop,
+                )
+                .await
+                .unwrap();
+            });
+        });
+        assert_eq!(
+            internal_lookups(&rec3),
+            (3, 0),
+            "warm beam >= n shortcut must emit exactly 1 internal cache hit per internal partition"
+        );
+
+        // Pass 4 (cold cache, beam=128 >= 64 fallthrough): lookup_internal_graph_hit misses silently
+        // and read_graph records the single miss per HNSW internal -> 3 misses, 0 hits.
+        let cold_cache = PartitionCache::new(16 << 20);
+        let rec4 = DebuggingRecorder::new();
+        metrics::with_local_recorder(&rec4, || {
+            rt.block_on(async {
+                let mut txn =
+                    ReadLogicalTxn::for_index(MockReadTxn::new(fixture.items.clone()), &manifest);
+                let mut coop = super::super::CoopBudget::new();
+                super::super::traverse(
+                    &mut txn,
+                    &cold_cache,
+                    &kernel,
+                    TraversalRequest::new(
+                        std::sync::Arc::from(QUERY),
+                        &[tree_ref(&tree)],
+                        None,
+                        budgets(256, 16),
+                        128,
+                    )
+                    .unwrap()
+                    .with_routing_mode(RoutingMode::PartitionLocalHnsw { ef_search: 8 }),
+                    &execution,
+                    &mut coop,
+                )
+                .await
+                .unwrap();
+            });
+        });
+        assert_eq!(
+            internal_lookups(&rec4),
+            (0, 3),
+            "cold beam >= n fallthrough must not double-count internal cache misses"
         );
     }
 }

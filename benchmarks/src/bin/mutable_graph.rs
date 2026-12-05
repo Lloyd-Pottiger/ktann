@@ -70,7 +70,7 @@ async fn settle<B: Backend>(index: &Index<B>, raw: &B, metrics: &MetricCapture) 
         }
         index
             .search(
-                SearchRequest::new(probe.clone(), 1)
+                SearchRequest::new(probe.as_ref(), 1)
                     .unwrap()
                     .with_options(SearchOptions::default().with_leaf_beam_size(16384).unwrap()),
             )
@@ -146,7 +146,7 @@ async fn quality<B: Backend>(
     for query in queries.iter().take(10) {
         index
             .search(
-                SearchRequest::new(query.clone(), 100)
+                SearchRequest::new(query.as_ref(), 100)
                     .unwrap()
                     .with_options(options),
             )
@@ -159,7 +159,7 @@ async fn quality<B: Backend>(
         let start = Instant::now();
         let outcome = index
             .search(
-                SearchRequest::new(query.clone(), 100)
+                SearchRequest::new(query.as_ref(), 100)
                     .unwrap()
                     .with_options(options),
             )
@@ -181,7 +181,7 @@ async fn quality<B: Backend>(
     for (query, expected) in queries.iter().zip(truth) {
         let (_, diagnostic) = ktann::benchmark::search_diagnostics(
             index,
-            SearchRequest::new(query.clone(), 100)
+            SearchRequest::new(query.as_ref(), 100)
                 .unwrap()
                 .with_options(options),
             expected.iter().cloned().collect(),
@@ -280,7 +280,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (raw, counters) = MeasuredBackend::new(raw);
     let runtime_config = RuntimeConfig::default()
         .with_maintenance(2, 1024)?
-        .with_default_search_budgets(SearchBudgets::new(65536, 16384, 125)?)?;
+        .with_default_search_budgets(SearchBudgets::new(65536, 16384)?)?;
     let runtime = Runtime::new(raw.clone(), runtime_config)?;
     let metric = if args[0] == "cohere-1m" {
         Metric::Cosine

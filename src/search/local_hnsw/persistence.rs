@@ -1,5 +1,7 @@
 //! Snapshot-bound graph envelopes; callers supply entries from one snapshot.
 
+use std::cmp::Ordering;
+
 use bytes::Bytes;
 use xxhash_rust::xxh3::Xxh3;
 
@@ -84,7 +86,9 @@ pub(super) fn identity(
     // by the authoritative body and its cache epoch, not by geometric edge construction.
     let mut coordinates = [0_u8; 1024];
     for idx in 0..centroids.len() {
-        check()?;
+        if idx % 64 == 0 {
+            check()?;
+        }
         hash.update(&centroids.child_key(idx).get().to_be_bytes());
         for chunk in centroids
             .centroid(idx)
@@ -142,7 +146,7 @@ pub(crate) fn build_records(
     if !header_matches(source.header, centroids.len()) {
         return Err(Error::invalid_argument());
     }
-    let (graph, identity) = build_graph(
+    let (graph, identity, peak_bytes) = build_graph(
         centroids,
         source.parameters,
         source.tree,
@@ -150,8 +154,7 @@ pub(crate) fn build_records(
         working_bytes,
         check,
     )?;
-    ::metrics::histogram!("ktann.routing.native_build_peak_bytes")
-        .record(graph.peak_bytes() as f64);
+    ::metrics::histogram!("ktann.routing.native_build_peak_bytes").record(peak_bytes as f64);
     finish_records(
         centroids,
         graph,
@@ -180,7 +183,7 @@ pub(crate) fn update_records(
     check: &dyn Fn() -> Result<()>,
 ) -> Result<PreparedGraphRecords> {
     let (mapping_bytes, restore_budget) =
-        prepare_update_budget(source, next, next_header, working_bytes)?;
+        validate_update_envelope(source, next, next_header, working_bytes)?;
     let (graph, _) = restore_graph(old, source, descriptor, chunks, restore_budget, check)?;
     apply_graph_update(
         old,
@@ -195,7 +198,7 @@ pub(crate) fn update_records(
 }
 
 /// Prepares one complete replacement from a snapshot-validated cached internal
-/// graph body under identical working-memory admission as [`update_records`].
+/// graph body under identical integrity and memory guarantees as [`update_records`].
 #[expect(
     clippy::too_many_arguments,
     reason = "snapshot-bound source and proposed body with operation admission"
@@ -211,8 +214,9 @@ pub(crate) fn update_cached_records(
     check: &dyn Fn() -> Result<()>,
 ) -> Result<PreparedGraphRecords> {
     let (mapping_bytes, restore_budget) =
-        prepare_update_budget(source, next, next_header, working_bytes)?;
-    let available = admit_cached_source(old, source, descriptor, body, restore_budget, check)?;
+        validate_update_envelope(source, next, next_header, working_bytes)?;
+    let available =
+        verify_and_admit_cached(old, source, descriptor, body, restore_budget, true, check)?;
     let graph = body.graph().try_clone(available, check)?;
     apply_graph_update(
         old,
@@ -226,7 +230,30 @@ pub(crate) fn update_cached_records(
     )
 }
 
-fn prepare_update_budget(
+/// Validates snapshot metadata, descriptor binding, reachability (for
+/// search-restored entries), and pure-Rust validation admission for a cached
+/// internal graph body when no clone or restore is needed (removal/rebuild).
+pub(crate) fn admit_cached_validation(
+    centroids: Centroids<'_>,
+    source: GraphSource<'_>,
+    descriptor: &GraphDescriptor,
+    body: &super::body::InternalGraphBody,
+    working_bytes: usize,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    let _ = verify_and_admit_cached(
+        centroids,
+        source,
+        descriptor,
+        body,
+        working_bytes,
+        false,
+        check,
+    )?;
+    Ok(())
+}
+
+fn validate_update_envelope(
     source: GraphSource<'_>,
     next: Centroids<'_>,
     next_header: PartitionHeader,
@@ -249,6 +276,56 @@ fn prepare_update_budget(
     Ok((mapping_bytes, restore_budget))
 }
 
+fn verify_and_admit_cached(
+    centroids: Centroids<'_>,
+    source: GraphSource<'_>,
+    descriptor: &GraphDescriptor,
+    body: &super::body::InternalGraphBody,
+    working_bytes: usize,
+    for_clone: bool,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<usize> {
+    check()?;
+    let length = validate_descriptor_envelope(source, centroids.len(), descriptor)?;
+    if !body.matches_descriptor(source, descriptor) {
+        return Err(corrupt());
+    }
+    let model = GraphMemoryModel::new(
+        centroids.len(),
+        centroids.kernel.dimension(),
+        source.parameters.m,
+    )?;
+    let required = if for_clone {
+        model.restore_bytes(centroids.bytes, length)?
+    } else {
+        model.validate_only(centroids.bytes, length)?
+    };
+    if required > working_bytes {
+        return Err(limit());
+    }
+    let available = working_bytes
+        .checked_sub(centroids.bytes)
+        .ok_or_else(limit)?;
+    // Search-restored cache entries defer 50 MiB centroid hashing and full
+    // reachability DFS; maintenance verifies both before deriving or deleting.
+    if body.verified_identity().is_none() {
+        let id = identity(
+            centroids,
+            source.parameters,
+            source.tree,
+            source.parent,
+            check,
+        )?;
+        if descriptor.binding != binding(id, source.index, source.header) {
+            return Err(corrupt());
+        }
+        if !body.graph().is_fully_reachable(check)? {
+            return Err(corrupt());
+        }
+    }
+    Ok(available)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "restored source topology and admitted replacement buffers"
@@ -263,21 +340,29 @@ fn apply_graph_update(
     working_bytes: usize,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<PreparedGraphRecords> {
-    // Maintenance removes old child edges without changing surviving centroids.
+    // Pure deletion: linear two-pointer match over strictly sorted keys.
     if next.len() < old.len() {
         let mut survivors = Vec::new();
         survivors
             .try_reserve_exact(next.len())
             .map_err(|_| limit())?;
-        for idx in 0..next.len() {
-            check()?;
-            let slot = old
-                .binary_search_child(next.child_key(idx))
-                .map_err(|_| Error::invalid_argument())?;
-            if old.centroid(slot) != next.centroid(idx) {
+        let mut old_idx = 0_usize;
+        for next_idx in 0..next.len() {
+            if next_idx % 64 == 0 {
+                check()?;
+            }
+            let target_key = next.child_key(next_idx);
+            while old_idx < old.len() && old.child_key(old_idx) < target_key {
+                old_idx += 1;
+            }
+            if old_idx >= old.len()
+                || old.child_key(old_idx) != target_key
+                || old.centroid(old_idx) != next.centroid(next_idx)
+            {
                 return Err(Error::invalid_argument());
             }
-            survivors.push(slot as u32);
+            survivors.push(old_idx as u32);
+            old_idx += 1;
         }
         let aug_bytes = BuildGeometry::bytes(next)?;
         let retained = old
@@ -292,7 +377,7 @@ fn apply_graph_update(
             centroids: next,
             geometry: &geometry,
         };
-        let graph = graph.retain(
+        let (graph, _) = graph.retain(
             &survivors,
             source.parameters.ef_construction,
             available,
@@ -313,24 +398,45 @@ fn apply_graph_update(
             check,
         );
     }
+
+    // Pure insertion: single O(next_n) two-pointer merge over strictly sorted keys.
     let mut mapping = Vec::new();
     mapping.try_reserve_exact(next.len()).map_err(|_| limit())?;
-    for idx in 0..old.len() {
-        check()?;
-        let target = next
-            .binary_search_child(old.child_key(idx))
-            .map_err(|_| Error::invalid_argument())?;
-        if old.centroid(idx) != next.centroid(target) {
-            return Err(Error::invalid_argument());
+    let mut inserted = Vec::new();
+    inserted
+        .try_reserve_exact(next.len() - old.len())
+        .map_err(|_| limit())?;
+    let mut old_idx = 0_usize;
+    for next_idx in 0..next.len() {
+        if next_idx % 64 == 0 {
+            check()?;
         }
-        mapping.push(target as u32);
-    }
-    for target in 0..next.len() {
-        check()?;
-        if old.binary_search_child(next.child_key(target)).is_err() {
-            mapping.push(target as u32);
+        if old_idx < old.len() {
+            match old.child_key(old_idx).cmp(&next.child_key(next_idx)) {
+                Ordering::Equal => {
+                    if old.centroid(old_idx) != next.centroid(next_idx) {
+                        return Err(Error::invalid_argument());
+                    }
+                    mapping.push(next_idx as u32);
+                    old_idx += 1;
+                }
+                Ordering::Greater => {
+                    inserted.push(next_idx as u32);
+                }
+                Ordering::Less => {
+                    return Err(Error::invalid_argument());
+                }
+            }
+        } else {
+            inserted.push(next_idx as u32);
         }
     }
+    if old_idx != old.len() {
+        return Err(Error::invalid_argument());
+    }
+    mapping.extend_from_slice(&inserted);
+    drop(inserted);
+
     // For InnerProduct, incremental `insert` relies on the existing parent's
     // Local-M_p sphere radius. If any newly inserted child exceeds old M_p,
     // rebuild this single parent partition cleanly at the new M_p.
@@ -360,7 +466,7 @@ fn apply_graph_update(
             drop(graph);
             drop(mapping);
             let build_budget = working_bytes.checked_sub(old.bytes).ok_or_else(limit)?;
-            let (graph, identity) = build_graph(
+            let (graph, identity, _) = build_graph(
                 next,
                 source.parameters,
                 source.tree,
@@ -393,7 +499,7 @@ fn apply_graph_update(
         geometry: &geometry,
         mapping: &mapping,
     };
-    let graph = graph.insert(
+    let (graph, _) = graph.insert(
         &mapping,
         source.parameters.ef_construction,
         partition_seed(source.parameters.seed, source.tree, source.parent)
@@ -496,83 +602,6 @@ pub(crate) fn validate_descriptor_envelope(
     Ok(length)
 }
 
-fn admit_restore_budget(
-    centroids: Centroids<'_>,
-    source: GraphSource<'_>,
-    descriptor: &GraphDescriptor,
-    working_bytes: usize,
-    charge_input_copy: bool,
-) -> Result<(usize, usize)> {
-    let length = validate_descriptor_envelope(source, centroids.len(), descriptor)?;
-    let extra = if charge_input_copy {
-        length.checked_add(1024).ok_or_else(limit)?
-    } else {
-        1024
-    };
-    let available = working_bytes
-        .checked_sub(centroids.bytes)
-        .and_then(|v| v.checked_sub(extra))
-        .ok_or_else(limit)?;
-    if codec::decode_bound(centroids.len(), source.parameters.m, length)? > available {
-        return Err(limit());
-    }
-    Ok((length, available))
-}
-
-fn admit_validate_budget(
-    centroids: Centroids<'_>,
-    source: GraphSource<'_>,
-    descriptor: &GraphDescriptor,
-    working_bytes: usize,
-) -> Result<(usize, usize)> {
-    let length = validate_descriptor_envelope(source, centroids.len(), descriptor)?;
-    let extra = length.checked_add(1024).ok_or_else(limit)?;
-    let available = working_bytes
-        .checked_sub(centroids.bytes)
-        .and_then(|v| v.checked_sub(extra))
-        .ok_or_else(limit)?;
-    if codec::validate_bound(centroids.len(), source.parameters.m, length)? > available {
-        return Err(limit());
-    }
-    Ok((length, available))
-}
-
-/// Validates snapshot metadata, descriptor binding, and the exact `restore_graph`
-/// working-memory envelope for an already-validated cached internal graph body.
-pub(crate) fn admit_cached_source(
-    centroids: Centroids<'_>,
-    source: GraphSource<'_>,
-    descriptor: &GraphDescriptor,
-    body: &super::body::InternalGraphBody,
-    working_bytes: usize,
-    check: &dyn Fn() -> Result<()>,
-) -> Result<usize> {
-    check()?;
-    if !body.matches(source, descriptor) {
-        return Err(corrupt());
-    }
-    Ok(admit_restore_budget(centroids, source, descriptor, working_bytes, true)?.1)
-}
-
-/// Validates snapshot metadata, descriptor binding, and pure-Rust validation
-/// admission for an already-validated cached internal graph body when no clone
-/// or restore is needed (e.g. graph removal or full rebuild).
-pub(crate) fn admit_cached_validation(
-    centroids: Centroids<'_>,
-    source: GraphSource<'_>,
-    descriptor: &GraphDescriptor,
-    body: &super::body::InternalGraphBody,
-    working_bytes: usize,
-    check: &dyn Fn() -> Result<()>,
-) -> Result<()> {
-    check()?;
-    if !body.matches(source, descriptor) {
-        return Err(corrupt());
-    }
-    let _ = admit_validate_budget(centroids, source, descriptor, working_bytes)?;
-    Ok(())
-}
-
 /// Assembles ordered graph chunks, verifying ordinals, chunk lengths, exact
 /// total length, and XXH3-128 checksum against `descriptor`.
 fn assemble_verified_chunks(
@@ -603,12 +632,11 @@ fn assemble_verified_chunks(
 }
 
 /// Validates persisted graph bytes completely in pure Rust without allocating a
-/// flat-CSR graph instance.
+/// flat-CSR graph instance (`Index::verify` and graph-removal transitions).
 ///
-/// Enforces the exact same source identity, snapshot binding, chunk ordinal and
-/// length coverage, XXH3-128 checksum, compact layout, strictly ascending
-/// adjacency invariants, and reachability checks as [`restore_graph`], under the
-/// smaller pure-Rust validation memory bound.
+/// Enforces full source identity (all centroid coordinates), snapshot binding,
+/// chunk ordinal/length coverage, XXH3-128 payload checksum, compact layout,
+/// strictly ascending adjacency invariants, and directed layer-0 reachability.
 pub(crate) fn validate_encoded(
     centroids: Centroids<'_>,
     source: GraphSource<'_>,
@@ -618,7 +646,18 @@ pub(crate) fn validate_encoded(
     check: &dyn Fn() -> Result<()>,
 ) -> Result<[u8; 16]> {
     check()?;
-    let (length, available) = admit_validate_budget(centroids, source, descriptor, working_bytes)?;
+    let length = validate_descriptor_envelope(source, centroids.len(), descriptor)?;
+    let model = GraphMemoryModel::new(
+        centroids.len(),
+        centroids.kernel.dimension(),
+        source.parameters.m,
+    )?;
+    if model.validate_only(centroids.bytes, length)? > working_bytes {
+        return Err(limit());
+    }
+    let available = working_bytes
+        .checked_sub(centroids.bytes)
+        .ok_or_else(limit)?;
     let identity = identity(
         centroids,
         source.parameters,
@@ -640,30 +679,23 @@ pub(crate) fn validate_encoded(
     Ok(identity)
 }
 
-/// Restores a complete graph directly from an already-assembled encoded buffer
-/// without duplicating chunk storage or double-counting `encoded.len()`.
+/// Restores a complete graph for cold search loading directly from an assembled
+/// encoded buffer under ADR 0019.
+///
+/// Enforces descriptor envelope, exact length, payload XXH3-128 checksum, and
+/// all structural CSR invariants fail-closed (panic-free decoding), while
+/// deferring 50 MiB centroid identity hashing and full layer-0 reachability DFS
+/// to `Index::verify`.
 pub(crate) fn restore_graph_from_bytes(
-    centroids: Centroids<'_>,
     source: GraphSource<'_>,
+    nodes: usize,
     descriptor: &GraphDescriptor,
     encoded: &[u8],
-    working_bytes: usize,
     check: &dyn Fn() -> Result<()>,
-) -> Result<(Graph, [u8; 16])> {
+) -> Result<Graph> {
     check()?;
-    let (length, available) =
-        admit_restore_budget(centroids, source, descriptor, working_bytes, false)?;
+    let length = validate_descriptor_envelope(source, nodes, descriptor)?;
     if encoded.len() != length {
-        return Err(corrupt());
-    }
-    let identity = identity(
-        centroids,
-        source.parameters,
-        source.tree,
-        source.parent,
-        check,
-    )?;
-    if descriptor.binding != binding(identity, source.index, source.header) {
         return Err(corrupt());
     }
     let mut hash = Xxh3::with_seed(PAYLOAD_CHECKSUM_SEED);
@@ -674,23 +706,12 @@ pub(crate) fn restore_graph_from_bytes(
     if hash.digest128().to_le_bytes() != descriptor.checksum {
         return Err(corrupt());
     }
-    let graph = Graph::decode(
-        encoded,
-        centroids.len(),
-        source.parameters.m,
-        available,
-        check,
-    )?;
-    Ok((graph, identity))
+    Graph::decode_for_search(encoded, nodes, source.parameters.m, check)
 }
 
-/// Loads a complete ordered chunk stream. The caller must use the same
-/// snapshot for Header, Child Entries, descriptor, and chunks, and scan the
-/// entire chunk range so extra keys cannot be hidden by a point-read list.
-///
-/// Budget charges both retained chunk input and the assembled buffer, child
-/// projections, validation scratch, and CSR restore allocations. Encoding
-/// corruption is never repaired or routed through an exact fallback.
+/// Loads and fully verifies an ordered chunk stream for maintenance transitions
+/// and tests, checking centroid source identity, snapshot binding, payload
+/// checksum, structural CSR invariants, and full layer-0 reachability.
 pub(crate) fn restore_graph(
     centroids: Centroids<'_>,
     source: GraphSource<'_>,
@@ -700,8 +721,15 @@ pub(crate) fn restore_graph(
     check: &dyn Fn() -> Result<()>,
 ) -> Result<(Graph, [u8; 16])> {
     check()?;
-    let (length, available) =
-        admit_restore_budget(centroids, source, descriptor, working_bytes, true)?;
+    let length = validate_descriptor_envelope(source, centroids.len(), descriptor)?;
+    let model = GraphMemoryModel::new(
+        centroids.len(),
+        centroids.kernel.dimension(),
+        source.parameters.m,
+    )?;
+    if model.restore_bytes(centroids.bytes, length)? > working_bytes {
+        return Err(limit());
+    }
     let identity = identity(
         centroids,
         source.parameters,
@@ -713,12 +741,6 @@ pub(crate) fn restore_graph(
         return Err(corrupt());
     }
     let body = assemble_verified_chunks(descriptor, length, chunks, check)?;
-    let graph = Graph::decode(
-        &body,
-        centroids.len(),
-        source.parameters.m,
-        available,
-        check,
-    )?;
+    let graph = Graph::decode_verified(&body, centroids.len(), source.parameters.m, check)?;
     Ok((graph, identity))
 }

@@ -143,11 +143,13 @@ boundaries regardless of local `memory_bytes`.
      HNSW graphs under the worker-wide `graph_memory_bytes` ceiling directly
      from in-memory child slices, and emits `TreeManifest` and internal
      partition keys.
-   - *Leaves (`32`)*: computes contiguous `i8` `RaBitQ` codes inline (and
-     non-Tree-Key `PartitionSynopsis` when the schema declares non-Tree-Key
-     fields), emits leaf `Header`, optional `Synopsis`, `State`, `Centroid`, and
-     `LeafEntry` keys in ascending `(tree_key, partition_key)` order, and
-     reclaims final shard state at the barrier.
+   - *Leaves (`32`)*: computes 8-byte-header contiguous `i8` `RaBitQ` codes
+     inline (and synopsis-tracked non-Tree-Key `PartitionSynopsis` when the
+     schema declares at least one non-Tree-Key field with `MinMax` or
+     `MinMaxBloom`, excluding `SynopsisConfig::None`), emits leaf `Header`,
+     optional `Synopsis`, `State`, `Centroid`, and `LeafEntry` (persisting only
+     non-Tree-Key fields) keys in ascending `(tree_key, partition_key)` order,
+     and reclaims final shard state at the barrier.
 
 ### 3.3 Transaction sizing and fenced pipelining
 

@@ -29,6 +29,7 @@ use super::numeric::{MetricKernel, compare_finite};
 const PARTITION_SEED_DOMAIN: u64 = 0x4b54_414e_4e01_6700;
 
 /// An ordinal into the canonical Child Entries and its retained routing score.
+#[cfg(test)]
 pub(crate) use graph::Candidate;
 /// Immutable flat-CSR partition-local HNSW topology.
 pub(crate) use graph::Graph;
@@ -39,13 +40,9 @@ pub(crate) use graph::Workspace;
 
 /// Single source of truth for internal partition graph working-memory admission.
 ///
-/// Accounts for distinct lifecycle phases without double-counting centroids,
-/// encoded payloads, or workspace scratch:
-/// - Warm hits charge only the already-resident cached body, query workspace,
-///   query vector, and output buffers — never `decode_bound`.
-/// - Cold restores charge the peak across restoration (`projections + decode_bound`)
-///   and post-restore query execution without summing sequential phases.
-/// - Pure-Rust validation charges only projections plus `validate_bound`.
+/// Checked once at each lifecycle boundary using three coarse phase bounds
+/// (`warm_search`, `cold_restore`, `build_or_update`) plus a CSR-free
+/// `validate_only` bound for offline `Index::verify`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct GraphMemoryModel {
     nodes: usize,
@@ -53,20 +50,13 @@ pub(crate) struct GraphMemoryModel {
     m: usize,
 }
 
-/// Admitted cold-restore budget split into the restoration sub-budget passed to
-/// `InternalGraphBody::restore_from_bytes` and the total working bytes required.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct ColdRestoreAdmission {
-    pub(crate) restore_bytes: usize,
-    pub(crate) total_required: usize,
-}
-
 impl GraphMemoryModel {
     /// Creates a memory model for one internal partition graph shape.
     pub(crate) fn new(nodes: usize, dimension: usize, m: usize) -> Result<Self> {
-        if nodes == 0 || nodes > crate::api::MAX_PARTITION_ENTRIES as usize {
+        if nodes > crate::api::MAX_PARTITION_ENTRIES as usize {
             return Err(Error::invalid_argument());
         }
+        codec::validate_shape(nodes, m)?;
         Ok(Self {
             nodes,
             dimension,
@@ -79,12 +69,12 @@ impl GraphMemoryModel {
         InternalBody::checked_bytes(self.nodes, self.dimension).ok_or_else(limit)
     }
 
-    /// Conservative worst-case query workspace bound for `(nodes, m)`.
+    /// Conservative worst-case query workspace bound for `nodes`.
     pub(crate) fn workspace_bytes(self) -> Result<usize> {
-        graph::workspace_bound(self.nodes, self.m)
+        graph::workspace_bound(self.nodes)
     }
 
-    /// Query vector, worst-case candidate outputs, and small frame metadata.
+    /// Query vector, worst-case mapped candidate output, and small frame metadata.
     pub(crate) fn query_overhead_bytes(self, tree_bytes: usize) -> Result<usize> {
         let query = self
             .dimension
@@ -92,7 +82,7 @@ impl GraphMemoryModel {
             .ok_or_else(limit)?;
         let outputs = self
             .nodes
-            .checked_mul(size_of::<Candidate>() + size_of::<(PartitionKey, f64)>())
+            .checked_mul(size_of::<(PartitionKey, f64)>())
             .ok_or_else(limit)?;
         query
             .checked_add(outputs)
@@ -103,8 +93,8 @@ impl GraphMemoryModel {
 
     /// Total working bytes required to query an already-cached `InternalGraph`.
     ///
-    /// Never charges `decode_bound` or double-counts `workspace_bound`.
-    pub(crate) fn warm_query_bytes(
+    /// Never charges cold decode buffers or encoded chunk payloads.
+    pub(crate) fn warm_search(
         self,
         resident_body_bytes: usize,
         tree_bytes: usize,
@@ -117,45 +107,79 @@ impl GraphMemoryModel {
             .ok_or_else(limit)
     }
 
-    /// Admission required before reading `GraphDescriptor` on a cache miss:
-    /// covers loading the SoA child projections and request metadata.
-    pub(crate) fn cold_scan_preflight_bytes(self, tree_bytes: usize) -> Result<usize> {
+    /// Preflight admission required before scanning a cold partition's projections.
+    pub(crate) fn cold_preflight(self, tree_bytes: usize) -> Result<usize> {
         self.projections_bytes()?
             .checked_add(tree_bytes)
             .and_then(|v| v.checked_add(4096))
             .ok_or_else(limit)
     }
 
-    /// Admission required to cold-restore a graph from assembled `encoded_bytes`
-    /// and subsequently query it, taking the peak of sequential phases without
-    /// double-counting `encoded_bytes`, `workspace_bound`, or centroids.
-    pub(crate) fn cold_restore_admission(
+    /// Working bytes required to restore an encoded graph into resident CSR
+    /// slices (without query scratch), shared by cold search restores and
+    /// maintenance transitions.
+    pub(crate) fn restore_bytes(
         self,
+        projections_bytes: usize,
         encoded_bytes: usize,
-        tree_bytes: usize,
-    ) -> Result<ColdRestoreAdmission> {
-        let projections = self.projections_bytes()?;
-        let decode = codec::decode_bound(self.nodes, self.m, encoded_bytes)?;
-        let restore_bytes = projections
-            .checked_add(decode)
+    ) -> Result<usize> {
+        let csr = codec::csr_resident_bound(self.nodes, self.m)?;
+        let scratch = codec::validate_scratch_bytes(self.nodes)?;
+        projections_bytes
+            .checked_add(encoded_bytes)
+            .and_then(|v| v.checked_add(scratch.max(csr)))
             .and_then(|v| v.checked_add(1024))
-            .ok_or_else(limit)?;
-        let restore_phase = restore_bytes
+            .ok_or_else(limit)
+    }
+
+    /// Total working bytes required to cold-restore a graph from `encoded_bytes`
+    /// and subsequently query it, taking the peak across the restore and query
+    /// phases without double-counting sequential buffers.
+    pub(crate) fn cold_restore(self, encoded_bytes: usize, tree_bytes: usize) -> Result<usize> {
+        let projections = self.projections_bytes()?;
+        let csr = codec::csr_resident_bound(self.nodes, self.m)?;
+        let restore_phase = self
+            .restore_bytes(projections, encoded_bytes)?
             .checked_add(tree_bytes)
-            .and_then(|v| v.checked_add(4096))
+            .and_then(|v| v.checked_add(3072))
             .ok_or_else(limit)?;
-        let resident = codec::csr_resident_bound(self.nodes, self.m)?;
-        let workspace = self.workspace_bytes()?;
-        let query_phase = projections
+        let resident_body = projections
             .checked_add(size_of::<body::InternalGraphBody>() + 128)
-            .and_then(|v| v.checked_add(resident))
-            .and_then(|v| v.checked_add(workspace))
-            .and_then(|v| v.checked_add(self.query_overhead_bytes(tree_bytes).ok()?))
+            .and_then(|v| v.checked_add(csr))
             .ok_or_else(limit)?;
-        Ok(ColdRestoreAdmission {
-            restore_bytes,
-            total_required: restore_phase.max(query_phase),
-        })
+        let query_phase = self.warm_search(resident_body, tree_bytes)?;
+        Ok(restore_phase.max(query_phase))
+    }
+
+    /// Total working bytes required for offline pure-Rust graph validation
+    /// (excluding CSR allocation).
+    pub(crate) fn validate_only(
+        self,
+        projections_bytes: usize,
+        encoded_bytes: usize,
+    ) -> Result<usize> {
+        let scratch = codec::validate_scratch_bytes(self.nodes)?;
+        projections_bytes
+            .checked_add(encoded_bytes)
+            .and_then(|v| v.checked_add(scratch))
+            .and_then(|v| v.checked_add(1024))
+            .ok_or_else(limit)
+    }
+
+    /// Total working bytes required to build, insert into, or retain a graph
+    /// (including projections, optional `InnerProduct` norm augmentation, and
+    /// mutable/CSR builder buffers).
+    pub(crate) fn build_or_update(self, projections_bytes: usize, metric: Metric) -> Result<usize> {
+        let aug = if metric == Metric::InnerProduct {
+            self.nodes.checked_mul(size_of::<f64>()).ok_or_else(limit)?
+        } else {
+            0
+        };
+        let build = graph::build_bound(self.nodes, self.m)?;
+        projections_bytes
+            .checked_add(aug)
+            .and_then(|v| v.checked_add(build))
+            .ok_or_else(limit)
     }
 }
 
@@ -166,7 +190,7 @@ pub(crate) enum SearchMode {
     /// and Cosine leaf dispersion penalty.
     Query,
     /// Foreground write placement: uses the clustering metric (`L2` for
-    /// `InnerProduct`), no dispersion penalty, and batched 2..=4 neighbor scoring.
+    /// `InnerProduct`) and no dispersion penalty.
     Write,
 }
 
@@ -244,113 +268,9 @@ impl BuildGeometry {
             }
         }
     }
-
-    /// Evaluates `2..=4` symmetric graph-construction distances from `a` to `bs`
-    /// using batched eight-chain `f64` distance kernels.
-    #[inline]
-    pub(super) fn distance_batch(
-        &self,
-        centroids: Centroids<'_>,
-        a: usize,
-        bs: &[usize],
-        out: &mut [f64],
-    ) {
-        let ca = centroids.centroid(a);
-        match self {
-            Self::Direct => match *bs {
-                [b0, b1] => {
-                    let raw = centroids.kernel.routing_distances_validated(
-                        [centroids.centroid(b0), centroids.centroid(b1)],
-                        ca,
-                    );
-                    out[0] = raw[0];
-                    out[1] = raw[1];
-                }
-                [b0, b1, b2] => {
-                    let raw = centroids.kernel.routing_distances_validated(
-                        [
-                            centroids.centroid(b0),
-                            centroids.centroid(b1),
-                            centroids.centroid(b2),
-                        ],
-                        ca,
-                    );
-                    out[0] = raw[0];
-                    out[1] = raw[1];
-                    out[2] = raw[2];
-                }
-                [b0, b1, b2, b3] => {
-                    let raw = centroids.kernel.routing_distances_validated(
-                        [
-                            centroids.centroid(b0),
-                            centroids.centroid(b1),
-                            centroids.centroid(b2),
-                            centroids.centroid(b3),
-                        ],
-                        ca,
-                    );
-                    out.copy_from_slice(&raw);
-                }
-                _ => {
-                    for (&b, dst) in bs.iter().zip(out) {
-                        *dst = self.distance(centroids, a, b);
-                    }
-                }
-            },
-            Self::InnerProductAugL2 { z } => {
-                let za = z[a];
-                match *bs {
-                    [b0, b1] => {
-                        let raw = centroids.kernel.placement_distances_validated(
-                            [centroids.centroid(b0), centroids.centroid(b1)],
-                            ca,
-                        );
-                        let d0 = za - z[b0];
-                        let d1 = za - z[b1];
-                        out[0] = raw[0] + d0 * d0;
-                        out[1] = raw[1] + d1 * d1;
-                    }
-                    [b0, b1, b2] => {
-                        let raw = centroids.kernel.placement_distances_validated(
-                            [
-                                centroids.centroid(b0),
-                                centroids.centroid(b1),
-                                centroids.centroid(b2),
-                            ],
-                            ca,
-                        );
-                        for (lane, &b) in [b0, b1, b2].iter().enumerate() {
-                            let dz = za - z[b];
-                            out[lane] = raw[lane] + dz * dz;
-                        }
-                    }
-                    [b0, b1, b2, b3] => {
-                        let raw = centroids.kernel.placement_distances_validated(
-                            [
-                                centroids.centroid(b0),
-                                centroids.centroid(b1),
-                                centroids.centroid(b2),
-                                centroids.centroid(b3),
-                            ],
-                            ca,
-                        );
-                        for (lane, &b) in [b0, b1, b2, b3].iter().enumerate() {
-                            let dz = za - z[b];
-                            out[lane] = raw[lane] + dz * dz;
-                        }
-                    }
-                    _ => {
-                        for (&b, dst) in bs.iter().zip(out) {
-                            *dst = self.distance(centroids, a, b);
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
 
-/// Inlined distance evaluator for `build` and `retain`.
+/// Inlined scalar distance evaluator for `build` and `retain`.
 pub(super) struct BuildDistance<'a> {
     pub(super) centroids: Centroids<'a>,
     pub(super) geometry: &'a BuildGeometry,
@@ -362,24 +282,9 @@ impl graph::DistanceEval for BuildDistance<'_> {
         self.geometry
             .distance(self.centroids, a as usize, b as usize)
     }
-
-    #[inline]
-    fn distance_batch(&self, a: u32, nodes: &[u32], out: &mut [f64]) {
-        let mut mapped = [0_usize; 4];
-        let count = nodes.len().min(4);
-        for (dst, &n) in mapped[..count].iter_mut().zip(&nodes[..count]) {
-            *dst = n as usize;
-        }
-        self.geometry.distance_batch(
-            self.centroids,
-            a as usize,
-            &mapped[..count],
-            &mut out[..count],
-        );
-    }
 }
 
-/// Inlined distance evaluator for incremental `insert` using pre-permutation slots.
+/// Inlined scalar distance evaluator for incremental `insert` using pre-permutation slots.
 pub(super) struct MappedBuildDistance<'a> {
     pub(super) centroids: Centroids<'a>,
     pub(super) geometry: &'a BuildGeometry,
@@ -395,31 +300,70 @@ impl graph::DistanceEval for MappedBuildDistance<'_> {
             self.mapping[b as usize] as usize,
         )
     }
+}
 
+/// Zero-branch serving query distance evaluator over contiguous SoA centroids
+/// when no Cosine leaf dispersion correction applies (all L2, InnerProduct, and
+/// upper-level Cosine partitions).
+struct SoaRoutingDistance<'a> {
+    body: &'a InternalBody,
+    kernel: MetricKernel,
+    query: &'a [f32],
+}
+
+impl graph::DistanceEval for SoaRoutingDistance<'_> {
     #[inline]
-    fn distance_batch(&self, a: u32, nodes: &[u32], out: &mut [f64]) {
-        let mut mapped = [0_usize; 4];
-        let count = nodes.len().min(4);
-        for (dst, &n) in mapped[..count].iter_mut().zip(&nodes[..count]) {
-            *dst = self.mapping[n as usize] as usize;
-        }
-        self.geometry.distance_batch(
-            self.centroids,
-            self.mapping[a as usize] as usize,
-            &mapped[..count],
-            &mut out[..count],
-        );
+    fn distance(&self, _a: u32, node: u32) -> f64 {
+        self.kernel
+            .routing_distances_validated([self.query], self.body.centroid(node as usize))[0]
     }
 }
 
-/// Inlined distance evaluator for serving queries and foreground write routing.
-struct QueryDistance<'a> {
+/// Zero-branch serving query distance evaluator for Cosine level-2 partitions
+/// carrying non-zero leaf dispersion penalties.
+struct SoaCosineLeafDistance<'a> {
+    body: &'a InternalBody,
+    kernel: MetricKernel,
+    query: &'a [f32],
+}
+
+impl graph::DistanceEval for SoaCosineLeafDistance<'_> {
+    #[inline]
+    fn distance(&self, _a: u32, node: u32) -> f64 {
+        let idx = node as usize;
+        let raw = self
+            .kernel
+            .routing_distances_validated([self.query], self.body.centroid(idx))[0];
+        self.kernel
+            .leaf_routing_score(raw, self.body.dispersion(idx))
+    }
+}
+
+/// Zero-branch foreground write placement distance evaluator over contiguous SoA centroids.
+struct SoaWriteDistance<'a> {
+    body: &'a InternalBody,
+    kernel: MetricKernel,
+    query: &'a [f32],
+}
+
+impl graph::DistanceEval for SoaWriteDistance<'_> {
+    #[inline]
+    fn distance(&self, _a: u32, node: u32) -> f64 {
+        self.kernel
+            .placement_distances_validated([self.query], self.body.centroid(node as usize))[0]
+    }
+}
+
+/// Scalar distance evaluator over borrowed `Centroids` slice for isolated tests.
+#[cfg(test)]
+struct SliceQueryDistance<'a> {
     centroids: Centroids<'a>,
     query: &'a [f32],
     mode: SearchMode,
 }
 
-impl graph::DistanceEval for QueryDistance<'_> {
+#[cfg(test)]
+impl graph::DistanceEval for SliceQueryDistance<'_> {
     #[inline]
     fn distance(&self, _a: u32, node: u32) -> f64 {
         let idx = node as usize;
@@ -435,95 +379,6 @@ impl graph::DistanceEval for QueryDistance<'_> {
                 .placement_distances_validated([self.query], centroid)[0],
         }
     }
-
-    #[inline]
-    fn distance_batch(&self, _a: u32, nodes: &[u32], out: &mut [f64]) {
-        match self.mode {
-            SearchMode::Query => match *nodes {
-                [a, b] => {
-                    let raw = self.centroids.kernel.routing_distances_validated(
-                        [
-                            self.centroids.centroid(a as usize),
-                            self.centroids.centroid(b as usize),
-                        ],
-                        self.query,
-                    );
-                    out[0] = self.centroids.leaf_routing_score(raw[0], a as usize);
-                    out[1] = self.centroids.leaf_routing_score(raw[1], b as usize);
-                }
-                [a, b, c] => {
-                    let raw = self.centroids.kernel.routing_distances_validated(
-                        [
-                            self.centroids.centroid(a as usize),
-                            self.centroids.centroid(b as usize),
-                            self.centroids.centroid(c as usize),
-                        ],
-                        self.query,
-                    );
-                    out[0] = self.centroids.leaf_routing_score(raw[0], a as usize);
-                    out[1] = self.centroids.leaf_routing_score(raw[1], b as usize);
-                    out[2] = self.centroids.leaf_routing_score(raw[2], c as usize);
-                }
-                [a, b, c, d] => {
-                    let raw = self.centroids.kernel.routing_distances_validated(
-                        [
-                            self.centroids.centroid(a as usize),
-                            self.centroids.centroid(b as usize),
-                            self.centroids.centroid(c as usize),
-                            self.centroids.centroid(d as usize),
-                        ],
-                        self.query,
-                    );
-                    out[0] = self.centroids.leaf_routing_score(raw[0], a as usize);
-                    out[1] = self.centroids.leaf_routing_score(raw[1], b as usize);
-                    out[2] = self.centroids.leaf_routing_score(raw[2], c as usize);
-                    out[3] = self.centroids.leaf_routing_score(raw[3], d as usize);
-                }
-                _ => {
-                    for (&node, dst) in nodes.iter().zip(out) {
-                        *dst = self.distance(_a, node);
-                    }
-                }
-            },
-            SearchMode::Write => match *nodes {
-                [a, b] => {
-                    out.copy_from_slice(&self.centroids.kernel.placement_distances_validated(
-                        [
-                            self.centroids.centroid(a as usize),
-                            self.centroids.centroid(b as usize),
-                        ],
-                        self.query,
-                    ))
-                }
-                [a, b, c] => {
-                    out.copy_from_slice(&self.centroids.kernel.placement_distances_validated(
-                        [
-                            self.centroids.centroid(a as usize),
-                            self.centroids.centroid(b as usize),
-                            self.centroids.centroid(c as usize),
-                        ],
-                        self.query,
-                    ))
-                }
-                [a, b, c, d] => {
-                    out.copy_from_slice(&self.centroids.kernel.placement_distances_validated(
-                        [
-                            self.centroids.centroid(a as usize),
-                            self.centroids.centroid(b as usize),
-                            self.centroids.centroid(c as usize),
-                            self.centroids.centroid(d as usize),
-                        ],
-                        self.query,
-                    ))
-                }
-                _ => {
-                    for (&node, dst) in nodes.iter().zip(out) {
-                        *dst = self.distance(_a, node);
-                    }
-                }
-            },
-        }
-    }
 }
 
 /// Immutable construction quality and graph identity parameters.
@@ -534,18 +389,18 @@ pub(crate) struct Parameters {
     pub(crate) seed: [u8; 32],
 }
 
-/// Backing storage borrowed by [`Centroids`] without copying vectors.
+/// Backing storage borrowed by [`Centroids`] without copying centroids.
 #[derive(Clone, Copy)]
-enum CentroidStorage<'a> {
-    Slice(&'a [ChildEntry]),
-    Soa(&'a InternalBody),
+enum CentroidSource<'a> {
+    Entries(&'a [ChildEntry]),
+    Body(&'a InternalBody),
 }
 
 /// Validated canonical child projections, borrowed without copying centroids.
 #[derive(Clone, Copy)]
 pub(crate) struct Centroids<'a> {
     kernel: MetricKernel,
-    storage: CentroidStorage<'a>,
+    source: CentroidSource<'a>,
     bytes: usize,
 }
 
@@ -577,8 +432,10 @@ impl<'a> Centroids<'a> {
         }
         check()?;
         let mut previous = None;
-        for child in children {
-            check()?;
+        for (index, child) in children.iter().enumerate() {
+            if index % 64 == 0 {
+                check()?;
+            }
             if previous.is_some_and(|key| key >= child.child()) {
                 return Err(Error::invalid_argument());
             }
@@ -594,7 +451,7 @@ impl<'a> Centroids<'a> {
             .ok_or_else(limit)?;
         Ok(Self {
             kernel,
-            storage: CentroidStorage::Slice(children),
+            source: CentroidSource::Entries(children),
             bytes,
         })
     }
@@ -638,18 +495,19 @@ impl<'a> Centroids<'a> {
             .ok_or_else(limit)?;
         Ok(Self {
             kernel,
-            storage: CentroidStorage::Slice(children),
+            source: CentroidSource::Entries(children),
             bytes,
         })
     }
 
-    /// Creates a borrowed view over an SoA [`InternalBody`] decoded by raw
-    /// canonical body decoding (`canonical_f32s_into`), validating capacity,
-    /// dimension, and strictly ascending keys without re-checking every float.
-    pub(crate) fn from_canonical_soa(
+    /// Creates a borrowed view directly over a contiguous SoA [`InternalBody`]
+    /// without materializing `Vec<ChildEntry>`, validating capacity, dimension,
+    /// strictly ascending keys, and (when `validate_coords` is true) finite coordinates.
+    pub(crate) fn from_internal_body(
         kernel: impl Into<MetricKernel>,
         body: &'a InternalBody,
         capacity: usize,
+        validate_coords: bool,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Self> {
         let kernel = kernel.into();
@@ -669,123 +527,58 @@ impl<'a> Centroids<'a> {
             if previous.is_some_and(|prev| prev >= key) {
                 return Err(Error::invalid_argument());
             }
-            debug_assert!(body.centroid(index).iter().all(|v| v.is_finite()));
+            if validate_coords {
+                kernel.validate_routing(body.centroid(index))?;
+            } else {
+                debug_assert!(body.centroid(index).iter().all(|v| v.is_finite()));
+            }
             previous = Some(key);
         }
         let bytes =
             InternalBody::checked_bytes(body.len(), kernel.dimension()).ok_or_else(limit)?;
         Ok(Self {
             kernel,
-            storage: CentroidStorage::Soa(body),
+            source: CentroidSource::Body(body),
             bytes,
         })
-    }
-
-    /// Validates an untrusted SoA [`InternalBody`] view, checking every float.
-    #[cfg(test)]
-    pub(crate) fn from_soa(
-        kernel: impl Into<MetricKernel>,
-        body: &'a InternalBody,
-        capacity: usize,
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<Self> {
-        let kernel = kernel.into();
-        if capacity == 0
-            || capacity > crate::api::MAX_PARTITION_ENTRIES as usize
-            || body.len() > capacity
-            || body.dimension() != kernel.dimension()
-        {
-            return Err(Error::invalid_argument());
-        }
-        check()?;
-        let mut previous = None;
-        for (index, &key) in body.keys().iter().enumerate() {
-            if index % 64 == 0 {
-                check()?;
-            }
-            if previous.is_some_and(|prev| prev >= key) {
-                return Err(Error::invalid_argument());
-            }
-            kernel.validate_routing(body.centroid(index))?;
-            previous = Some(key);
-        }
-        let bytes =
-            InternalBody::checked_bytes(body.len(), kernel.dimension()).ok_or_else(limit)?;
-        Ok(Self {
-            kernel,
-            storage: CentroidStorage::Soa(body),
-            bytes,
-        })
-    }
-
-    /// Creates a borrowed view over an already-validated [`InternalBody`].
-    #[inline]
-    pub(super) const fn from_validated_soa(
-        kernel: MetricKernel,
-        body: &'a InternalBody,
-        bytes: usize,
-    ) -> Self {
-        Self {
-            kernel,
-            storage: CentroidStorage::Soa(body),
-            bytes,
-        }
     }
 
     /// Number of child entries in this view.
     #[inline]
     pub(super) fn len(self) -> usize {
-        match self.storage {
-            CentroidStorage::Slice(children) => children.len(),
-            CentroidStorage::Soa(body) => body.len(),
+        match self.source {
+            CentroidSource::Entries(children) => children.len(),
+            CentroidSource::Body(body) => body.len(),
         }
     }
 
     /// Returns the child Partition Key at `index`.
     #[inline]
     pub(super) fn child_key(self, index: usize) -> PartitionKey {
-        match self.storage {
-            CentroidStorage::Slice(children) => children[index].child(),
-            CentroidStorage::Soa(body) => body.keys()[index],
+        match self.source {
+            CentroidSource::Entries(children) => children[index].child(),
+            CentroidSource::Body(body) => body.keys()[index],
         }
     }
 
     /// Returns the centroid slice at `index`.
     #[inline]
     pub(super) fn centroid(self, index: usize) -> &'a [f32] {
-        match self.storage {
-            CentroidStorage::Slice(children) => children[index].centroid(),
-            CentroidStorage::Soa(body) => body.centroid(index),
-        }
-    }
-
-    /// Returns the training-time cosine dispersion at `index`.
-    #[inline]
-    fn dispersion(self, index: usize) -> f64 {
-        match self.storage {
-            CentroidStorage::Slice(children) => children[index].model().dispersion(),
-            CentroidStorage::Soa(body) => body.dispersion(index),
-        }
-    }
-
-    /// Binary-searches the strictly ordered child keys for `target`.
-    pub(super) fn binary_search_child(
-        self,
-        target: PartitionKey,
-    ) -> std::result::Result<usize, usize> {
-        match self.storage {
-            CentroidStorage::Slice(children) => {
-                children.binary_search_by_key(&target, ChildEntry::child)
-            }
-            CentroidStorage::Soa(body) => body.keys().binary_search(&target),
+        match self.source {
+            CentroidSource::Entries(children) => children[index].centroid(),
+            CentroidSource::Body(body) => body.centroid(index),
         }
     }
 
     /// Applies the query-only cosine leaf dispersion penalty for `index`.
+    #[cfg(test)]
     #[inline]
     fn leaf_routing_score(self, distance: f64, index: usize) -> f64 {
-        self.kernel
-            .leaf_routing_score(distance, self.dispersion(index))
+        let dispersion = match self.source {
+            CentroidSource::Entries(children) => children[index].model().dispersion(),
+            CentroidSource::Body(body) => body.dispersion(index),
+        };
+        self.kernel.leaf_routing_score(distance, dispersion)
     }
 
     /// Maps a result ordinal to the authoritative child Partition Key.
@@ -808,55 +601,33 @@ impl<'a> Centroids<'a> {
         self.validate_query(query, beam)?;
         let n = self.len();
         let beam = beam.min(n);
-        admit(self.bytes, query.len() * 4, 2 * beam, 0, working_bytes)?;
+        let required = self
+            .bytes
+            .checked_add(std::mem::size_of_val(query))
+            .and_then(|b| b.checked_add(2 * beam * size_of::<Candidate>()))
+            .and_then(|b| b.checked_add(1024))
+            .ok_or_else(limit)?;
+        if required > working_bytes {
+            return Err(limit());
+        }
         check()?;
         let mut best = BinaryHeap::new();
         best.try_reserve_exact(beam).map_err(|_| limit())?;
-        let mut index = 0;
-        while index < n {
+        for index in 0..n {
             if index % 64 == 0 {
                 check()?;
             }
-            let remaining = n - index;
-            if remaining >= 4 {
-                let raw = self.kernel.routing_distances_validated(
-                    [
-                        self.centroid(index),
-                        self.centroid(index + 1),
-                        self.centroid(index + 2),
-                        self.centroid(index + 3),
-                    ],
-                    query,
-                );
-                for (lane, &distance) in raw.iter().enumerate() {
-                    let ordinal = index + lane;
-                    let hit = Ranked(Candidate {
-                        node: ordinal as u32,
-                        distance: self.leaf_routing_score(distance, ordinal),
-                    });
-                    if best.len() < beam {
-                        best.push(hit);
-                    } else if let Some(mut worst) = best.peek_mut()
-                        && hit < *worst
-                    {
-                        *worst = hit;
-                    }
-                }
-                index += 4;
-            } else {
-                let hit = Ranked(Candidate {
-                    node: index as u32,
-                    distance: self
-                        .leaf_routing_score(self.distance(query, self.centroid(index)), index),
-                });
-                if best.len() < beam {
-                    best.push(hit);
-                } else if let Some(mut worst) = best.peek_mut()
-                    && hit < *worst
-                {
-                    *worst = hit;
-                }
-                index += 1;
+            let hit = Ranked(Candidate {
+                node: index as u32,
+                distance: self
+                    .leaf_routing_score(self.distance(query, self.centroid(index)), index),
+            });
+            if best.len() < beam {
+                best.push(hit);
+            } else if let Some(mut worst) = best.peek_mut()
+                && hit < *worst
+            {
+                *worst = hit;
             }
         }
         let mut output = Vec::new();
@@ -872,6 +643,7 @@ impl<'a> Centroids<'a> {
         Ok(output)
     }
 
+    #[cfg(test)]
     fn validate_query(self, query: &[f32], beam: usize) -> Result<()> {
         if beam == 0 {
             return Err(Error::invalid_argument());
@@ -880,12 +652,14 @@ impl<'a> Centroids<'a> {
         Ok(())
     }
 
+    #[inline]
     fn distance(self, a: &[f32], b: &[f32]) -> f64 {
         self.kernel.routing_distances_validated([a], b)[0]
     }
 }
 
-/// Builds flat-CSR topology over borrowed projections using inlined `f64` scoring.
+/// Builds flat-CSR topology over borrowed projections using inlined `f64` scoring,
+/// returning `(graph, source_identity, peak_working_bytes)`.
 pub(crate) fn build_graph(
     centroids: Centroids<'_>,
     parameters: Parameters,
@@ -893,26 +667,23 @@ pub(crate) fn build_graph(
     parent: PartitionKey,
     working_bytes: usize,
     check: &dyn Fn() -> Result<()>,
-) -> Result<(Graph, [u8; 16])> {
+) -> Result<(Graph, [u8; 16], usize)> {
     if parameters.ef_construction < parameters.m {
         return Err(Error::invalid_argument());
     }
-    let aug_bytes = BuildGeometry::bytes(centroids)?;
-    let bound = graph::build_bound(centroids.len(), parameters.m)?;
-    let overhead = centroids.bytes.checked_add(aug_bytes).ok_or_else(limit)?;
-    if overhead
-        .checked_add(bound)
-        .is_none_or(|bytes| bytes > working_bytes)
-    {
+    let model = GraphMemoryModel::new(centroids.len(), centroids.kernel.dimension(), parameters.m)?;
+    if model.build_or_update(centroids.bytes, centroids.kernel.metric())? > working_bytes {
         return Err(limit());
     }
+    let aug_bytes = BuildGeometry::bytes(centroids)?;
+    let overhead = centroids.bytes.checked_add(aug_bytes).ok_or_else(limit)?;
     let geometry = BuildGeometry::prepare(centroids, check)?;
     let seed = partition_seed(parameters.seed, tree, parent);
     let distance = BuildDistance {
         centroids,
         geometry: &geometry,
     };
-    let graph = Graph::build(
+    let (graph, peak_bytes) = Graph::build(
         centroids.len(),
         parameters.m,
         parameters.ef_construction,
@@ -923,13 +694,128 @@ pub(crate) fn build_graph(
     )?;
     drop(geometry);
     let identity = persistence::identity(centroids, parameters, tree, parent, check)?;
-    Ok((graph, identity))
+    Ok((graph, identity, peak_bytes))
 }
 
-/// Executes graph routing against a validated borrowed view of a complete body.
+/// Exhaustive scalar scoring over contiguous SoA projections when `beam >= n`,
+/// writing mapped `(PartitionKey, f64)` results directly into `out`.
+pub(super) fn search_soa_exhaustive_into(
+    body: &InternalBody,
+    kernel: MetricKernel,
+    has_dispersion: bool,
+    query: &[f32],
+    mode: SearchMode,
+    out: &mut Vec<(PartitionKey, f64)>,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Stats> {
+    let n = body.len();
+    let keys = body.keys();
+    check()?;
+    out.clear();
+    out.try_reserve_exact(n).map_err(|_| limit())?;
+    match (mode, has_dispersion) {
+        (SearchMode::Query, false) => {
+            for (index, &key) in keys.iter().enumerate() {
+                if index % 64 == 0 {
+                    check()?;
+                }
+                let distance = kernel.routing_distances_validated([query], body.centroid(index))[0];
+                out.push((key, distance));
+            }
+        }
+        (SearchMode::Query, true) => {
+            for (index, &key) in keys.iter().enumerate() {
+                if index % 64 == 0 {
+                    check()?;
+                }
+                let raw = kernel.routing_distances_validated([query], body.centroid(index))[0];
+                let distance = kernel.leaf_routing_score(raw, body.dispersion(index));
+                out.push((key, distance));
+            }
+        }
+        (SearchMode::Write, _) => {
+            for (index, &key) in keys.iter().enumerate() {
+                if index % 64 == 0 {
+                    check()?;
+                }
+                let distance =
+                    kernel.placement_distances_validated([query], body.centroid(index))[0];
+                out.push((key, distance));
+            }
+        }
+    }
+    check()?;
+    out.sort_unstable_by(|a, b| compare_finite(a.1, b.1).then_with(|| a.0.cmp(&b.0)));
+    check()?;
+    Ok(Stats {
+        distances: n,
+        visits: 0,
+    })
+}
+
+/// Specialized zero-branch graph search directly over contiguous SoA projections,
+/// validating `query` once at entry and writing mapped `(PartitionKey, f64)`
+/// candidates directly into `out`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the existing search inputs plus the borrowed graph and centroids"
+    reason = "specialized SoA graph search avoiding enum dispatch and intermediate allocations"
+)]
+pub(super) fn search_soa_into(
+    body: &InternalBody,
+    kernel: MetricKernel,
+    has_dispersion: bool,
+    graph: &Graph,
+    query: &[f32],
+    beam: usize,
+    ef: usize,
+    mode: SearchMode,
+    scratch: &mut Workspace,
+    out: &mut Vec<(PartitionKey, f64)>,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Stats> {
+    if beam == 0 || ef == 0 || graph.node_count() != body.len() {
+        return Err(Error::invalid_argument());
+    }
+    kernel.validate_routing(query)?;
+    let beam = beam.min(body.len());
+    if beam == body.len() {
+        return search_soa_exhaustive_into(body, kernel, has_dispersion, query, mode, out, check);
+    }
+    let keys = body.keys();
+    let map = |node: u32, distance: f64| (keys[node as usize], distance);
+    match (mode, has_dispersion) {
+        (SearchMode::Query, false) => {
+            let distance = SoaRoutingDistance {
+                body,
+                kernel,
+                query,
+            };
+            graph.search_into(ef, beam, &distance, check, scratch, out, map)
+        }
+        (SearchMode::Query, true) => {
+            let distance = SoaCosineLeafDistance {
+                body,
+                kernel,
+                query,
+            };
+            graph.search_into(ef, beam, &distance, check, scratch, out, map)
+        }
+        (SearchMode::Write, _) => {
+            let distance = SoaWriteDistance {
+                body,
+                kernel,
+                query,
+            };
+            graph.search_into(ef, beam, &distance, check, scratch, out, map)
+        }
+    }
+}
+
+/// Executes graph routing against a validated borrowed slice view in unit tests.
+#[cfg(test)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test helper wrapping search_graph_scoring in Query mode"
 )]
 pub(crate) fn search_graph(
     centroids: Centroids<'_>,
@@ -954,87 +840,12 @@ pub(crate) fn search_graph(
     )
 }
 
-/// Exhaustive pure-Rust 4-way batched scoring when `beam >= n`.
-///
-/// Matches full-coverage ordering (`compare_finite` distance, then node
-/// ordinal) and `Stats { distances: n, visits: 0 }` without touching a
-/// `Workspace`.
-pub(super) fn search_exhaustive_scoring(
-    centroids: Centroids<'_>,
-    query: &[f32],
-    mode: SearchMode,
-    check: &dyn Fn() -> Result<()>,
-) -> Result<(Vec<Candidate>, Stats)> {
-    let n = centroids.len();
-    check()?;
-    let mut hits = Vec::new();
-    hits.try_reserve_exact(n).map_err(|_| limit())?;
-    let mut index = 0;
-    while index < n {
-        if index % 64 == 0 {
-            check()?;
-        }
-        let remaining = n - index;
-        if remaining >= 4 {
-            let vectors = [
-                centroids.centroid(index),
-                centroids.centroid(index + 1),
-                centroids.centroid(index + 2),
-                centroids.centroid(index + 3),
-            ];
-            let raw = match mode {
-                SearchMode::Query => centroids.kernel.routing_distances_validated(vectors, query),
-                SearchMode::Write => centroids
-                    .kernel
-                    .placement_distances_validated(vectors, query),
-            };
-            for (lane, &raw_distance) in raw.iter().enumerate() {
-                let ordinal = index + lane;
-                let distance = match mode {
-                    SearchMode::Query => centroids.leaf_routing_score(raw_distance, ordinal),
-                    SearchMode::Write => raw_distance,
-                };
-                hits.push(Candidate {
-                    node: ordinal as u32,
-                    distance,
-                });
-            }
-            index += 4;
-        } else {
-            let centroid = centroids.centroid(index);
-            let distance = match mode {
-                SearchMode::Query => {
-                    centroids.leaf_routing_score(centroids.distance(query, centroid), index)
-                }
-                SearchMode::Write => centroids
-                    .kernel
-                    .placement_distances_validated([query], centroid)[0],
-            };
-            hits.push(Candidate {
-                node: index as u32,
-                distance,
-            });
-            index += 1;
-        }
-    }
-    check()?;
-    hits.sort_unstable_by(|a, b| {
-        compare_finite(a.distance, b.distance).then_with(|| a.node.cmp(&b.node))
-    });
-    check()?;
-    Ok((
-        hits,
-        Stats {
-            distances: n,
-            visits: 0,
-        },
-    ))
-}
-
-/// Shares traversal admission between serving queries and foreground write routing.
+/// Executes graph routing against a validated borrowed slice view with explicit
+/// `SearchMode` in unit tests.
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "graph search inputs with caller-owned workspace and scoring mode"
+    reason = "test helper exercising Query and Write modes over Centroids slices"
 )]
 pub(crate) fn search_graph_scoring(
     centroids: Centroids<'_>,
@@ -1052,37 +863,62 @@ pub(crate) fn search_graph_scoring(
         return Err(Error::invalid_argument());
     }
     let beam = beam.min(centroids.len());
-    admit(
-        centroids.bytes,
-        query.len() * 4,
-        beam,
-        graph
-            .resident_bytes()
-            .checked_add(scratch.allocated_bytes())
-            .ok_or_else(limit)?,
-        working_bytes,
-    )?;
-    if beam == centroids.len() {
-        return search_exhaustive_scoring(centroids, query, mode, check);
-    }
-    let fixed = beam
-        .checked_mul(size_of::<Candidate>())
-        .and_then(|b| b.checked_add(centroids.bytes))
-        .and_then(|b| b.checked_add(query.len().checked_mul(size_of::<f32>())?))
+    let required = centroids
+        .bytes
+        .checked_add(std::mem::size_of_val(query))
+        .and_then(|b| b.checked_add(beam * size_of::<Candidate>()))
         .and_then(|b| b.checked_add(graph.resident_bytes()))
+        .and_then(|b| b.checked_add(scratch.allocated_bytes()))
         .and_then(|b| b.checked_add(1024))
         .ok_or_else(limit)?;
-    let ws_ceiling = working_bytes.checked_sub(fixed).ok_or_else(limit)?;
-    scratch.set_limit(ws_ceiling)?;
+    if required > working_bytes {
+        return Err(limit());
+    }
+    if beam == centroids.len() {
+        let n = centroids.len();
+        let mut hits = Vec::new();
+        hits.try_reserve_exact(n).map_err(|_| limit())?;
+        let distance = SliceQueryDistance {
+            centroids,
+            query,
+            mode,
+        };
+        for index in 0..n {
+            if index % 64 == 0 {
+                check()?;
+            }
+            let d = graph::DistanceEval::distance(&distance, n as u32, index as u32);
+            hits.push(Candidate {
+                node: index as u32,
+                distance: d,
+            });
+        }
+        hits.sort_unstable_by(|a, b| {
+            compare_finite(a.distance, b.distance).then_with(|| a.node.cmp(&b.node))
+        });
+        return Ok((
+            hits,
+            Stats {
+                distances: n,
+                visits: 0,
+            },
+        ));
+    }
     let mut hits = Vec::new();
-    hits.try_reserve_exact(beam).map_err(|_| limit())?;
-    hits.resize(beam, Candidate::default());
-    let distance = QueryDistance {
+    let distance = SliceQueryDistance {
         centroids,
         query,
         mode,
     };
-    let stats = graph.search(ef, &distance, check, scratch, &mut hits)?;
+    let stats = graph.search_into(
+        ef,
+        beam,
+        &distance,
+        check,
+        scratch,
+        &mut hits,
+        |node, distance| Candidate { node, distance },
+    )?;
     Ok((hits, stats))
 }
 
@@ -1099,26 +935,6 @@ fn partition_seed(seed: [u8; 32], tree: &TreeKey, parent: PartitionKey) -> u64 {
 
 fn limit() -> Error {
     Error::new(ErrorKind::LimitExceeded)
-}
-
-/// Charge retained inputs, graph/workspace allocations, and candidate buffers.
-fn admit(
-    centroids: usize,
-    query: usize,
-    candidate_slots: usize,
-    graph_and_scratch: usize,
-    ceiling: usize,
-) -> Result<()> {
-    let bytes = candidate_slots
-        .checked_mul(size_of::<Candidate>())
-        .and_then(|bytes| bytes.checked_add(centroids))
-        .and_then(|bytes| bytes.checked_add(query))
-        .and_then(|bytes| bytes.checked_add(graph_and_scratch))
-        .and_then(|bytes| bytes.checked_add(1024));
-    if bytes.is_none_or(|bytes| bytes > ceiling) {
-        return Err(limit());
-    }
-    Ok(())
 }
 
 /// A max-heap entry using the same finite-distance/key ordering as traversal.

@@ -6,8 +6,8 @@ use crate::api::{Error, IndexConfig, MAX_PAYLOAD_BYTES, Record, Result, Value, v
 use crate::storage::keys::TreeKey;
 
 use super::data::{
-    decode_fields, decode_vector, decode_vector_into, encode_fields, encode_vector,
-    validate_fields, validate_vector,
+    decode_fields, decode_vector, decode_vector_into, encode_fields, encode_leaf_fields,
+    encode_vector, validate_fields, validate_vector,
 };
 use super::record::{OpaquePayload, decode_record_id, encode_opaque_payload, encode_record_id};
 use super::wire::{Decoder, Encoder};
@@ -97,15 +97,36 @@ pub(crate) fn split_serving_bytes(
     let id = Bytes::copy_from_slice(&id_view);
     validate_vector(&mut decoder, config.dimension())?;
     let fields_start = decoder.position();
-    let tree_key = if config.tree_key_fields().is_empty() {
+    let (tree_key, decoded_fields) = if config.tree_key_fields().is_empty() {
         validate_fields(&mut decoder, config.fields())?;
-        TreeKey::encode(&[], &[]).map_err(|_| corrupt())?
+        (TreeKey::encode(&[], &[]).map_err(|_| corrupt())?, None)
     } else {
         let fields = decode_fields(&mut decoder, config.fields())?;
-        project_tree_key(manifest, &fields).map_err(|_| corrupt())?
+        let tk = project_tree_key(manifest, &fields).map_err(|_| corrupt())?;
+        (tk, Some(fields))
     };
     let vec_record_end = decoder.position();
-    let fields_bytes = Bytes::copy_from_slice(&bytes[fields_start..vec_record_end]);
+    // Match `LeafEntry::encoded_fields_slice`: canonical non-Tree-Key typed
+    // values without a count prefix (0 bytes on pure-vector / Tree-Key-only indexes).
+    let fields_bytes = if manifest.leaf_field_schemas().is_empty() {
+        Bytes::new()
+    } else if let Some(fields) = decoded_fields {
+        let leaf_fields = manifest
+            .project_leaf_fields(&fields)
+            .map_err(|_| corrupt())?;
+        let mut enc = Encoder::new(ValueKind::LeafEntry);
+        encode_leaf_fields(&mut enc, manifest.leaf_field_schemas(), &leaf_fields)
+            .map_err(|_| corrupt())?;
+        let encoded = enc.finish().map_err(|_| corrupt())?;
+        Bytes::copy_from_slice(&encoded[1..])
+    } else {
+        // Zero Tree Key fields: `VectorRecord` fields are `[u16 count][TypedValue...]`.
+        let payload_start = fields_start.checked_add(2).ok_or_else(corrupt)?;
+        if payload_start > vec_record_end {
+            return Err(corrupt());
+        }
+        Bytes::copy_from_slice(&bytes[payload_start..vec_record_end])
+    };
     let record_bytes = if bytes.len().saturating_sub(vec_record_end) > 64 {
         Bytes::copy_from_slice(&bytes[..vec_record_end])
     } else {

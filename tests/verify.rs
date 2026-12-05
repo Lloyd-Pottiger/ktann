@@ -8,14 +8,15 @@
 //! memory limit stops the audit with `complete: false`; cancellation and
 //! deadline surface as errors. Verification never writes persistent data.
 
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use ktann::api::{
     CompareOp, DataType, ErrorKind, FieldId, FieldSchema, Index, IndexConfig, Metric, Mutation,
-    OperationOptions, PartitionKey, Predicate, Record, RuntimeConfig, SearchRequest, Value,
-    VerifyIssueKind, VerifyOptions, VerifyReport,
+    OperationOptions, PartitionKey, Predicate, Record, RuntimeConfig, SearchRequest,
+    SynopsisConfig, Value, VerifyIssueKind, VerifyOptions, VerifyReport,
 };
 use ktann::maintenance::merge;
 use ktann::maintenance::split::{self, Advance};
@@ -615,7 +616,7 @@ async fn edited_leaf_projection_is_record_projection_mismatch() {
         },
         PersistentValue::LeafEntry(LeafEntry::new(
             rid(0),
-            vec![Value::I64(1), Value::I64(1)],
+            vec![Value::I64(1)],
             original.rabitq().clone(),
         )),
     )
@@ -1057,6 +1058,40 @@ async fn empty_and_tree_key_only_schemas_omit_synopses_and_reject_stray_synopsis
                 value: Value::I64(1),
             }),
         ),
+        (
+            "all-synopsis-none",
+            IndexConfig::new(1, Metric::L2)
+                .unwrap()
+                .without_local_graph()
+                .with_fields(vec![
+                    FieldSchema::new("tenant", DataType::I64).unwrap(),
+                    FieldSchema::new("label", DataType::String)
+                        .unwrap()
+                        .with_synopsis(SynopsisConfig::None)
+                        .unwrap(),
+                ])
+                .unwrap()
+                .with_tree_key_fields(vec![FieldId(0)])
+                .unwrap()
+                .with_leaf_partition_entries(2, 4)
+                .and_then(|c| c.with_internal_partition_entries(1, 2))
+                .unwrap(),
+            vec![DataType::I64],
+            tree_key(1),
+            vec![Value::I64(1), Value::string("alpha").unwrap()],
+            Some(Predicate::And(vec![
+                Predicate::Compare {
+                    field: FieldId(0),
+                    op: CompareOp::Eq,
+                    value: Value::I64(1),
+                },
+                Predicate::Compare {
+                    field: FieldId(1),
+                    op: CompareOp::Eq,
+                    value: Value::string("alpha").unwrap(),
+                },
+            ])),
+        ),
     ] {
         let (backend, runtime, index) = setup(cfg).await;
         let records: Vec<Record> = (0..6_u32)
@@ -1207,4 +1242,251 @@ async fn empty_and_tree_key_only_schemas_omit_synopses_and_reject_stray_synopsis
         }
         runtime.shutdown().await.expect("shutdown");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tampered_bloom_bits_detected_by_verify() {
+    let cfg = IndexConfig::new(1, Metric::L2)
+        .expect("config")
+        .without_local_graph()
+        .with_fields(vec![
+            FieldSchema::new("bucket", DataType::I64).expect("field"),
+            FieldSchema::new("tag", DataType::I64)
+                .expect("field")
+                .with_synopsis(SynopsisConfig::MinMaxBloom {
+                    expected_distinct: NonZeroU32::new(16).expect("nonzero"),
+                    false_positive_rate: 0.1,
+                })
+                .expect("bloom synopsis"),
+        ])
+        .expect("fields")
+        .with_tree_key_fields(vec![FieldId(0)])
+        .expect("tree key");
+    let (backend, runtime, index) = setup(cfg).await;
+    insert_all(&index, vec![record(0, 0.0, 1), record(1, 1.0, 1)]).await;
+    let manifest = support::read_manifest(&backend, index.logical_index_id()).await;
+
+    let clean = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify clean");
+    assert!(clean.complete && clean.issues.is_empty(), "{clean:?}");
+
+    // Zeroing the Bloom bitset stays wire-valid on hot-path decode (ADR 0019),
+    // and offline `Index::verify` catches the missing bits as SynopsisNotConservative.
+    let syn_key = keys::synopsis_key(index.logical_index_id(), &tree_key(1), pk(1));
+    let mut raw_read = backend.begin_read().await.expect("read");
+    let raw_bytes =
+        ktann::storage::backend::ReadOps::get(&mut raw_read, Bytes::from(syn_key.clone()))
+            .await
+            .expect("get synopsis")
+            .expect("synopsis exists");
+    drop(raw_read);
+
+    let bloom_bytes = usize::try_from(
+        manifest.bloom_parameters()[1]
+            .expect("tag Bloom")
+            .bit_count(),
+    )
+    .expect("u32 fits usize")
+    .div_ceil(8);
+    let bloom_start = raw_bytes.len() - bloom_bytes;
+
+    let mut zeroed = raw_bytes.to_vec();
+    zeroed[bloom_start..].fill(0);
+    raw_put(&backend, syn_key.clone(), Bytes::from(zeroed)).await;
+    let report = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify zeroed bloom");
+    assert_eq!(
+        kinds(&report),
+        vec![VerifyIssueKind::SynopsisNotConservative]
+    );
+
+    // Setting a single unrelated bit also fails verify with SynopsisNotConservative.
+    let mut unrelated = raw_bytes.to_vec();
+    let unrelated_bit = (0..manifest.bloom_parameters()[1]
+        .expect("tag Bloom")
+        .bit_count())
+        .map(|bit| usize::try_from(bit).expect("u32 fits usize"))
+        .find(|bit| raw_bytes[bloom_start + bit / 8] & (1 << (bit % 8)) == 0)
+        .expect("Bloom has an unset bit");
+    unrelated[bloom_start..].fill(0);
+    unrelated[bloom_start + unrelated_bit / 8] = 1 << (unrelated_bit % 8);
+    raw_put(&backend, syn_key, Bytes::from(unrelated)).await;
+    let report = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify unrelated bloom");
+    assert_eq!(
+        kinds(&report),
+        vec![VerifyIssueKind::SynopsisNotConservative]
+    );
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mixed_synopsis_none_and_minmax_searches_and_verifies_clean() {
+    let cfg = IndexConfig::new(1, Metric::L2)
+        .expect("config")
+        .without_local_graph()
+        .with_fields(vec![
+            FieldSchema::new("bucket", DataType::I64).expect("field"),
+            FieldSchema::new("unindexed", DataType::String)
+                .expect("field")
+                .nullable()
+                .with_synopsis(SynopsisConfig::None)
+                .expect("none synopsis"),
+            FieldSchema::new("score", DataType::I64).expect("field"),
+        ])
+        .expect("fields")
+        .with_tree_key_fields(vec![FieldId(0)])
+        .expect("tree key");
+    let (_backend, runtime, index) = setup(cfg).await;
+    insert_all(
+        &index,
+        vec![
+            Record::new(
+                rid(1),
+                Arc::from([1.0_f32]),
+                vec![
+                    Value::I64(1),
+                    Value::string("keep").expect("str"),
+                    Value::I64(10),
+                ],
+            )
+            .expect("rec"),
+            Record::new(
+                rid(2),
+                Arc::from([2.0_f32]),
+                vec![Value::I64(1), Value::Null, Value::I64(20)],
+            )
+            .expect("rec"),
+        ],
+    )
+    .await;
+
+    let hit_unindexed = index
+        .search(
+            SearchRequest::new(vec![1.0_f32], 5)
+                .expect("req")
+                .with_predicate(Predicate::Compare {
+                    field: FieldId(1),
+                    op: CompareOp::Eq,
+                    value: Value::string("keep").expect("str"),
+                }),
+        )
+        .await
+        .expect("search unindexed");
+    assert_eq!(hit_unindexed.hits.len(), 1);
+    assert_eq!(hit_unindexed.hits[0].id(), &rid(1));
+
+    let hit_null = index
+        .search(
+            SearchRequest::new(vec![1.0_f32], 5)
+                .expect("req")
+                .with_predicate(Predicate::IsNull(FieldId(1))),
+        )
+        .await
+        .expect("search null unindexed");
+    assert_eq!(hit_null.hits.len(), 1);
+    assert_eq!(hit_null.hits[0].id(), &rid(2));
+
+    let report = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify mixed");
+    assert!(report.complete && report.issues.is_empty(), "{report:?}");
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mismatched_record_tree_key_field_is_record_projection_mismatch() {
+    let (backend, runtime, index, manifest) = two_record_setup().await;
+    // Rewrite r0's VectorRecord with a different Tree Key field (`bucket = 99`)
+    // while leaving its non-Tree-Key field (`score = 0`), vector, and LeafEntry
+    // (under `bucket = 1`) untouched. Even though LeafEntry omits Tree Key
+    // fields, verify must check the TreeKey from LogicalKey::LeafEntry against
+    // the VectorRecord and flag RecordProjectionMismatch.
+    typed_put(
+        &backend,
+        &manifest,
+        LogicalKey::Record {
+            index: index.logical_index_id(),
+            id: rid(0),
+        },
+        PersistentValue::VectorRecord(ktann::storage::values::VectorRecord::new(
+            rid(0),
+            vec![0.0_f32],
+            vec![Value::I64(99), Value::I64(0)],
+        )),
+    )
+    .await;
+    let report = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify");
+    assert_eq!(
+        kinds(&report),
+        vec![VerifyIssueKind::RecordProjectionMismatch]
+    );
+    assert_eq!(report.issues[0].record_id, Some(rid(0)));
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn maintenance_hints_verify_clean_and_reject_corrupt_framing() {
+    // Oversized Ready root automatically persists a valid MaintenanceHint.
+    let (backend, runtime, index) = setup(config_with(1, Some((1, 2)))).await;
+    insert_all(
+        &index,
+        vec![record(0, 0.0, 1), record(1, 1.0, 1), record(2, 2.0, 1)],
+    )
+    .await;
+    let index_id = index.logical_index_id();
+
+    // Valid persisted hint on an actionable partition verifies complete with 0 issues.
+    let report = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify with active hint");
+    assert!(report.complete && report.issues.is_empty(), "{report:?}");
+    assert_eq!(report.topology.actionable_partitions, 1);
+
+    // An advisory stale hint (well-formed key + empty value for a non-existent
+    // partition) is tolerated cleanly by offline verify.
+    let stale_key = keys::maintenance_hint_key(index_id, &tree_key(1), pk(99));
+    raw_put(&backend, stale_key.clone(), Bytes::new()).await;
+    let report = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify with advisory stale hint");
+    assert!(report.complete && report.issues.is_empty(), "{report:?}");
+
+    // Non-empty value on a MaintenanceHint key fails closed as InvalidEncoding
+    // with redacted (tree_key_hash, partition) context.
+    raw_put(&backend, stale_key.clone(), Bytes::from_static(b"\x00")).await;
+    let report = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify corrupt hint value");
+    assert!(report.complete);
+    assert_eq!(kinds(&report), vec![VerifyIssueKind::InvalidEncoding]);
+    assert_eq!(report.issues[0].partition_key, pk(99));
+    raw_delete(&backend, stale_key).await;
+
+    // Truncated / trailing-byte MaintenanceHint keys fail closed as InvalidEncoding.
+    let mut trailing_key = keys::maintenance_hint_key(index_id, &tree_key(1), pk(42));
+    trailing_key.push(0x00);
+    raw_put(&backend, trailing_key.clone(), Bytes::new()).await;
+    let report = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify corrupt hint key");
+    assert!(report.complete);
+    assert_eq!(kinds(&report), vec![VerifyIssueKind::InvalidEncoding]);
+    raw_delete(&backend, trailing_key).await;
+
+    runtime.shutdown().await.expect("shutdown");
 }

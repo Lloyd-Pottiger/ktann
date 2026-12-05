@@ -99,7 +99,7 @@ fn record(n: u32, bucket: i64) -> Record {
 }
 
 fn search_request(k: usize) -> SearchRequest {
-    SearchRequest::new(Arc::from([1.0_f32, 0.5]), k)
+    SearchRequest::new([1.0_f32, 0.5], k)
         .expect("valid request")
         .with_predicate(Predicate::Compare {
             field: FieldId(1),
@@ -245,7 +245,7 @@ async fn redaction_audit_covers_all_paths() {
         .search(search_request(3))
         .await
         .expect("cached search");
-    let constrained = SearchRequest::new(Arc::from([1.0_f32, 0.5]), 3)
+    let constrained = SearchRequest::new([1.0_f32, 0.5], 3)
         .expect("valid request")
         .with_options(
             SearchOptions::default()

@@ -139,7 +139,7 @@ async fn put_manifest(backend: &MemoryBackend, manifest: IndexManifest) {
     let mut txn = WriteLogicalTxn::bootstrap(raw, limits, budget);
     txn.put(
         keys::LogicalKey::Manifest(manifest.logical_index_id()),
-        PersistentValue::IndexManifest(manifest),
+        PersistentValue::IndexManifest(Box::new(manifest)),
     )
     .await
     .expect("put manifest");
@@ -474,7 +474,7 @@ async fn unsupported_manifest_format_fails_reads_closed() {
 
     // Rewrite the Manifest bytes with an unsupported persistent format version.
     let mut bytes = ValueCodec::bootstrap()
-        .encode(&PersistentValue::IndexManifest(manifest.clone()))
+        .encode(&PersistentValue::IndexManifest(Box::new(manifest.clone())))
         .expect("encode manifest");
     bytes[1..3].copy_from_slice(&u16::MAX.to_be_bytes());
     put_raw(

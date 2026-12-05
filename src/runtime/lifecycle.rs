@@ -247,15 +247,15 @@ pub(crate) async fn reserve_index<B: Backend>(
             .await?;
             txn.put(
                 LogicalKey::Manifest(logical_index_id),
-                PersistentValue::IndexManifest(manifest.clone()),
+                PersistentValue::IndexManifest(Box::new(manifest.clone())),
             )
             .await?;
 
             if let Some(descriptor) = &descriptor {
                 txn.put(
                     LogicalKey::BuildState(logical_index_id),
-                    PersistentValue::BuildState(crate::storage::values::BuildState::reserved(
-                        descriptor.clone(),
+                    PersistentValue::BuildState(Box::new(
+                        crate::storage::values::BuildState::reserved(descriptor.clone()),
                     )),
                 )
                 .await?;
@@ -405,7 +405,7 @@ pub(crate) async fn drop_index<B: Backend>(
     context: &mut OperationContext<B>,
     name: IndexName,
     retry: RetryPolicy,
-) -> Result<()> {
+) -> Result<Option<LogicalIndexId>> {
     drop_index_bound(context, name, retry, None).await
 }
 
@@ -415,7 +415,7 @@ pub(crate) async fn drop_index_bound<B: Backend>(
     name: IndexName,
     retry: RetryPolicy,
     build_id: Option<LogicalIndexId>,
-) -> Result<()> {
+) -> Result<Option<LogicalIndexId>> {
     let name_key = LogicalKey::IndexNameDirectory(name);
     let mut cursor: Option<LogicalScanCursor> = None;
     let mut failed_attempts = 0_u32;
@@ -455,7 +455,7 @@ pub(crate) async fn drop_index_bound<B: Backend>(
                     let dropping = manifest.with_lifecycle(IndexLifecycle::Dropping);
                     txn.put(
                         LogicalKey::Manifest(manifest.logical_index_id()),
-                        PersistentValue::IndexManifest(dropping),
+                        PersistentValue::IndexManifest(Box::new(dropping)),
                     )
                     .await?;
                     (
@@ -506,7 +506,7 @@ pub(crate) async fn drop_index_bound<B: Backend>(
         }
         .await;
         match attempted {
-            Ok(DropAttempt::Complete) => return Ok(()),
+            Ok(DropAttempt::Complete) => return Ok(target_id),
             Ok(DropAttempt::Continue) => {}
             Err(error) if error.kind() == ErrorKind::RetryableAbort => {
                 retry
@@ -517,7 +517,8 @@ pub(crate) async fn drop_index_bound<B: Backend>(
                 cursor = None;
                 unknown_attempts += 1;
                 if unknown_attempts >= retry.attempts {
-                    return recover_drop_after_unknown(backend.as_ref(), &name_key, id).await;
+                    recover_drop_after_unknown(backend.as_ref(), &name_key, id).await?;
+                    return Ok(Some(id));
                 }
             }
             Err(error) => return Err(error),
@@ -684,7 +685,7 @@ async fn read_manifest<T: crate::storage::backend::ReadOps>(
     logical_index_id: LogicalIndexId,
 ) -> Result<IndexManifest> {
     match txn.get(LogicalKey::Manifest(logical_index_id)).await? {
-        Some(PersistentValue::IndexManifest(manifest)) => Ok(manifest),
+        Some(PersistentValue::IndexManifest(manifest)) => Ok(*manifest),
         _ => Err(Error::new(ErrorKind::Corruption)),
     }
 }
@@ -697,7 +698,7 @@ async fn read_manifest_for_update<T: WriteTxn>(
         .get_for_update(LogicalKey::Manifest(logical_index_id))
         .await?
     {
-        Some(PersistentValue::IndexManifest(manifest)) => Ok(manifest),
+        Some(PersistentValue::IndexManifest(manifest)) => Ok(*manifest),
         _ => Err(Error::new(ErrorKind::Corruption)),
     }
 }
@@ -810,9 +811,9 @@ pub(crate) async fn build_status<B: Backend>(
                     if u.epoch() != state.epoch {
                         return Err(Error::new(ErrorKind::Corruption));
                     }
-                    if let BuildUnit::Complete { kv_count, .. } = *u {
+                    if let BuildUnit::Complete { kv_count, .. } = u.as_ref() {
                         verified_entries = verified_entries
-                            .checked_add(kv_count)
+                            .checked_add(*kv_count)
                             .filter(|&sum| sum <= state.total_entries)
                             .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
                     }

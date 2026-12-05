@@ -1,44 +1,53 @@
 //! Complete snapshot-bound internal graph partitions, shared as one cached body.
 
+use std::sync::Arc;
+
 use super::persistence::{GraphSource, binding, restore_graph_from_bytes};
 use super::*;
+use crate::api::Metric;
 use crate::search::cache::InternalBody;
 use crate::storage::values::{GraphDescriptor, PartitionHeader};
 
-/// One internal graph body: authoritative SoA child projections, metric kernel,
-/// validated flat-CSR topology, and source identity have a single owner.
-/// No self-reference or vector copy is needed. Each query owns its scratch.
+/// One internal graph body: authoritative SoA child projections (shared via
+/// `Arc<InternalBody>`), metric kernel, validated flat-CSR topology, and
+/// descriptor metadata have a single owner. Each query owns its scratch.
 #[derive(Debug)]
 pub(crate) struct InternalGraphBody {
-    children: InternalBody,
+    children: Arc<InternalBody>,
     kernel: MetricKernel,
     graph: Graph,
-    identity: [u8; 16],
+    /// Present when constructed or fully verified by maintenance; `None` when
+    /// restored on the fast ADR-0019 cold-search path (which defers 50 MiB
+    /// centroid identity hashing and reachability DFS to `Index::verify`).
+    verified_identity: Option<[u8; 16]>,
     descriptor: GraphDescriptor,
     level: u32,
     centroid_bytes: usize,
+    has_dispersion: bool,
 }
 
 impl InternalGraphBody {
-    /// Takes the exact topology and projections already validated by preparation.
-    pub(crate) fn prepared(
-        children: Vec<ChildEntry>,
+    /// Takes the exact topology and shared SoA projections already validated by
+    /// preparation without copying centroids.
+    pub(crate) fn prepared_from_body(
+        children: Arc<InternalBody>,
         kernel: MetricKernel,
         graph: Graph,
         identity: [u8; 16],
         descriptor: GraphDescriptor,
         level: u32,
     ) -> Self {
-        let children = InternalBody::from_child_entries(&children, kernel.dimension());
         let centroid_bytes = children.heap_bytes();
+        let has_dispersion = has_nonzero_dispersion(kernel, &children);
         Self {
             children,
             kernel,
             graph,
-            identity,
+            verified_identity: Some(identity),
             descriptor,
             level,
             centroid_bytes,
+            has_dispersion,
         }
     }
 
@@ -47,47 +56,39 @@ impl InternalGraphBody {
         self.centroid_bytes + self.additional_bytes()
     }
 
-    /// Restores persisted topology directly from an assembled encoded buffer and
-    /// canonically decoded SoA child projections without copying centroids or
-    /// re-validating every float.
+    /// Restores persisted topology for cold search loading directly from an
+    /// assembled encoded buffer and canonically decoded SoA child projections.
+    ///
+    /// Enforces header/envelope bounds, strictly ascending child keys, payload
+    /// XXH3-128 checksum, and all structural CSR bounds fail-closed without
+    /// hashing centroid coordinates or running a full reachability DFS (both
+    /// audited by `Index::verify` per ADR 0019).
     pub(crate) fn restore_from_bytes(
-        children: InternalBody,
+        children: Arc<InternalBody>,
         kernel: MetricKernel,
         source: GraphSource<'_>,
         descriptor: GraphDescriptor,
         encoded: &[u8],
-        working_bytes: usize,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Self> {
-        let centroids = Centroids::from_canonical_soa(kernel, &children, children.len(), check)
-            .map_err(|error| {
-                if error.kind() == ErrorKind::InvalidArgument {
-                    corrupt()
-                } else {
-                    error
-                }
-            })?;
-        let centroid_bytes = centroids.bytes;
-        let (graph, identity) = restore_graph_from_bytes(
-            centroids,
-            source,
-            &descriptor,
-            encoded,
-            working_bytes,
-            check,
-        )?;
+        validate_canonical_internal_body(&children, kernel.dimension(), check)?;
+        let centroid_bytes = children.heap_bytes();
+        let graph = restore_graph_from_bytes(source, children.len(), &descriptor, encoded, check)?;
+        let has_dispersion = has_nonzero_dispersion(kernel, &children);
         Ok(Self {
             children,
             kernel,
             graph,
-            identity,
+            verified_identity: None,
             descriptor,
             level: source.header.level(),
             centroid_bytes,
+            has_dispersion,
         })
     }
 
-    /// Restores persisted topology from `ChildEntry` values and chunks in tests.
+    /// Restores and fully verifies persisted topology from `ChildEntry` values
+    /// and chunks in unit tests.
     #[cfg(test)]
     pub(crate) fn restore(
         children: Box<[ChildEntry]>,
@@ -98,15 +99,14 @@ impl InternalGraphBody {
         working_bytes: usize,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Self> {
-        let body = InternalBody::from_child_entries(&children, kernel.dimension());
-        let centroids = Centroids::from_soa(kernel, &body, body.len(), check).map_err(|error| {
-            if error.kind() == ErrorKind::InvalidArgument {
-                corrupt()
-            } else {
-                error
-            }
-        })?;
-        let centroid_bytes = centroids.bytes;
+        let centroids =
+            Centroids::new(kernel, &children, children.len(), check).map_err(|error| {
+                if error.kind() == ErrorKind::InvalidArgument {
+                    corrupt()
+                } else {
+                    error
+                }
+            })?;
         let (graph, identity) = persistence::restore_graph(
             centroids,
             source,
@@ -115,25 +115,43 @@ impl InternalGraphBody {
             working_bytes,
             check,
         )?;
+        let body = Arc::new(InternalBody::from_child_entries(
+            &children,
+            kernel.dimension(),
+        ));
+        let centroid_bytes = body.heap_bytes();
+        let has_dispersion = has_nonzero_dispersion(kernel, &body);
         Ok(Self {
             children: body,
             kernel,
             graph,
-            identity,
+            verified_identity: Some(identity),
             descriptor,
             level: source.header.level(),
             centroid_bytes,
+            has_dispersion,
         })
     }
 
     /// Authoritative SoA child projections used by routing and edge validation.
-    pub(crate) const fn body(&self) -> &InternalBody {
+    pub(crate) fn body(&self) -> &InternalBody {
+        &self.children
+    }
+
+    /// Shared `Arc<InternalBody>` handle for zero-copy cache upgrades and reuse.
+    pub(crate) const fn body_arc(&self) -> &Arc<InternalBody> {
         &self.children
     }
 
     /// Validated immutable flat-CSR graph topology owned by this body.
     pub(crate) const fn graph(&self) -> &Graph {
         &self.graph
+    }
+
+    /// Returns the verified source identity digest if this body was constructed
+    /// by preparation or full verified restoration.
+    pub(crate) const fn verified_identity(&self) -> Option<[u8; 16]> {
+        self.verified_identity
     }
 
     /// Fast warm-hit header consistency check under ADR 0019 / ADR 0029:
@@ -145,119 +163,132 @@ impl InternalGraphBody {
             && self.descriptor.epoch == header.cache_epoch()
     }
 
-    /// Validates the full snapshot descriptor binding for maintenance transitions
-    /// that already read `GraphDescriptor` for fencing.
-    pub(crate) fn matches(&self, source: GraphSource<'_>, descriptor: &GraphDescriptor) -> bool {
+    /// Validates snapshot level and descriptor metadata against `source` and
+    /// `descriptor`. When `verified_identity` is present, also validates the
+    /// snapshot binding; when absent (search-restored body), callers must
+    /// separately verify centroid binding and reachability before mutating.
+    pub(crate) fn matches_descriptor(
+        &self,
+        source: GraphSource<'_>,
+        descriptor: &GraphDescriptor,
+    ) -> bool {
         self.level == source.header.level()
             && self.descriptor == *descriptor
-            && descriptor.binding == binding(self.identity, source.index, source.header)
+            && self
+                .verified_identity
+                .is_none_or(|id| descriptor.binding == binding(id, source.index, source.header))
     }
 
     /// Resident ownership in addition to the SoA entries already charged by the reader.
     pub(crate) fn additional_bytes(&self) -> usize {
         size_of::<Self>()
-            .saturating_sub(size_of::<InternalBody>())
             .saturating_add(32)
             .saturating_add(self.graph.resident_bytes())
     }
 
-    fn centroids(&self) -> Centroids<'_> {
-        Centroids::from_validated_soa(self.kernel, &self.children, self.centroid_bytes)
-    }
-
-    /// Exhaustive query scoring when `beam >= children.len()`, skipping workspace allocation.
-    pub(crate) fn search_exhaustive(
+    /// Exhaustive query scoring when `beam >= children.len()`, skipping workspace
+    /// allocation and writing mapped `(PartitionKey, f64)` results directly into `out`.
+    pub(crate) fn search_exhaustive_into(
         &self,
         query: &[f32],
         beam: usize,
         ef: usize,
-        working_bytes: usize,
+        out: &mut Vec<(PartitionKey, f64)>,
         check: &dyn Fn() -> Result<()>,
-    ) -> Result<(Vec<Candidate>, Stats)> {
-        let centroids = self.centroids();
-        centroids.validate_query(query, beam)?;
-        if ef == 0 {
+    ) -> Result<Stats> {
+        if beam == 0 || ef == 0 {
             return Err(Error::invalid_argument());
         }
-        admit(
-            self.centroid_bytes,
-            query.len() * 4,
-            self.children.len(),
-            self.graph.resident_bytes(),
-            working_bytes,
-        )?;
-        super::search_exhaustive_scoring(centroids, query, super::SearchMode::Query, check)
-    }
-
-    /// Maximum workspace bytes that [`Self::search`] admits under `working_bytes`.
-    pub(crate) fn search_scratch_ceiling(
-        &self,
-        query: &[f32],
-        beam: usize,
-        ef: usize,
-        working_bytes: usize,
-    ) -> Result<usize> {
-        let centroids = self.centroids();
-        centroids.validate_query(query, beam)?;
-        if ef == 0 {
-            return Err(Error::invalid_argument());
-        }
-        let fixed = beam
-            .min(self.children.len())
-            .checked_mul(size_of::<Candidate>())
-            .and_then(|bytes| bytes.checked_add(self.centroid_bytes))
-            .and_then(|bytes| bytes.checked_add(query.len().checked_mul(size_of::<f32>())?))
-            .and_then(|bytes| bytes.checked_add(self.graph.resident_bytes()))
-            .and_then(|bytes| bytes.checked_add(1024))
-            .ok_or_else(limit)?;
-        working_bytes.checked_sub(fixed).ok_or_else(limit)
-    }
-
-    /// Admission by the owning reader includes the body and all query state.
-    pub(crate) fn search(
-        &self,
-        query: &[f32],
-        beam: usize,
-        ef: usize,
-        working_bytes: usize,
-        scratch: &mut Workspace,
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<(Vec<Candidate>, Stats)> {
-        search_graph(
-            self.centroids(),
-            &self.graph,
+        self.kernel.validate_routing(query)?;
+        super::search_soa_exhaustive_into(
+            &self.children,
+            self.kernel,
+            self.has_dispersion,
             query,
-            beam,
-            ef,
-            working_bytes,
-            scratch,
+            super::SearchMode::Query,
+            out,
             check,
         )
     }
 
-    /// Scores groups of two to four neighbors for foreground write placement without
-    /// padding, dispersion, or extra scores.
-    pub(crate) fn search_batched(
+    /// Serving query HNSW search writing mapped `(PartitionKey, f64)` directly
+    /// into `out` without intermediate `Vec<Candidate>` allocations.
+    pub(crate) fn search_into(
         &self,
         query: &[f32],
         beam: usize,
         ef: usize,
-        working_bytes: usize,
         scratch: &mut Workspace,
+        out: &mut Vec<(PartitionKey, f64)>,
         check: &dyn Fn() -> Result<()>,
-    ) -> Result<(Vec<Candidate>, Stats)> {
-        super::search_graph_scoring(
-            self.centroids(),
+    ) -> Result<Stats> {
+        super::search_soa_into(
+            &self.children,
+            self.kernel,
+            self.has_dispersion,
             &self.graph,
             query,
             beam,
             ef,
-            working_bytes,
+            super::SearchMode::Query,
             scratch,
+            out,
             check,
+        )
+    }
+
+    /// Foreground write placement HNSW search writing mapped `(PartitionKey, f64)`
+    /// directly into `out` using the clustering metric and no dispersion penalty.
+    pub(crate) fn write_search_into(
+        &self,
+        query: &[f32],
+        beam: usize,
+        ef: usize,
+        scratch: &mut Workspace,
+        out: &mut Vec<(PartitionKey, f64)>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Stats> {
+        super::search_soa_into(
+            &self.children,
+            self.kernel,
+            false,
+            &self.graph,
+            query,
+            beam,
+            ef,
             super::SearchMode::Write,
+            scratch,
+            out,
+            check,
         )
     }
+}
+
+fn has_nonzero_dispersion(kernel: MetricKernel, body: &InternalBody) -> bool {
+    kernel.metric() == Metric::Cosine && (0..body.len()).any(|i| body.dispersion(i) > 0.0)
+}
+
+fn validate_canonical_internal_body(
+    body: &InternalBody,
+    dimension: usize,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    if body.len() > crate::api::MAX_PARTITION_ENTRIES as usize || body.dimension() != dimension {
+        return Err(corrupt());
+    }
+    check()?;
+    let mut previous = None;
+    for (index, &key) in body.keys().iter().enumerate() {
+        if index % 64 == 0 {
+            check()?;
+        }
+        if previous.is_some_and(|prev| prev >= key) {
+            return Err(corrupt());
+        }
+        debug_assert!(body.centroid(index).iter().all(|v| v.is_finite()));
+        previous = Some(key);
+    }
+    Ok(())
 }
 
 fn corrupt() -> Error {

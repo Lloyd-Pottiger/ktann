@@ -524,9 +524,6 @@ impl Harness {
                 if outcome.exhausted.visited_partitions {
                     exhausted.push("visited_partitions");
                 }
-                if outcome.exhausted.exact_rerank_candidates {
-                    exhausted.push("exact_rerank_candidates");
-                }
                 if !exhausted.is_empty() {
                     out.push_str(&format!("exhausted: {}\n", exhausted.join(" ")));
                 }
@@ -1073,7 +1070,7 @@ impl Harness {
         k: usize,
         vector: Arc<[f32]>,
     ) -> (SearchRequest, ModelFilter) {
-        let mut request = SearchRequest::new(vector, k).expect("valid search request");
+        let mut request = SearchRequest::new(vector.as_ref(), k).expect("valid search request");
         let (predicate, filter) = self.predicate(directive);
         if let Some(predicate) = predicate {
             request = request.with_predicate(predicate);

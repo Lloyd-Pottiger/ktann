@@ -941,12 +941,13 @@ async fn completion_removes_exactly_the_source_prefix_with_and_without_range_cle
             .expect("complete");
         assert_eq!(completed, topology::MergeCompletion::Completed);
         // Exactly the source's four fixed metadata keys — Header, State,
-        // Centroid, Synopsis — plus its incoming Child Entry are removed, by
-        // one transactional range clear or by bounded point deletes.
+        // Centroid, Synopsis — plus its incoming Child Entry and retired
+        // MaintenanceHint are removed, by one transactional range clear or by
+        // bounded point deletes.
         assert_eq!(
             backend.db_key_count(),
-            keys_before - 5,
-            "exactly the source prefix and its incoming edge are removed"
+            keys_before - 6,
+            "exactly the source prefix, its incoming edge, and its maintenance hint are removed"
         );
         assert_eq!(edge_of(&backend, &manifest, &key, pk(1), pk(2)).await, None);
         assert_eq!(header_of(&backend, &manifest, &key, pk(2)).await, None);
@@ -1791,7 +1792,7 @@ async fn a_merging_source_stalls_searchable_until_a_ready_target_returns() {
     run_audit(&backend, &manifest, &records).await;
     let outcome = index
         .search(
-            SearchRequest::new(Arc::from([kept[0].1]), 1)
+            SearchRequest::new([kept[0].1], 1)
                 .expect("request")
                 .with_options(
                     ktann::api::SearchOptions::default()

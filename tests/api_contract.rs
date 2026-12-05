@@ -278,8 +278,8 @@ fn predicates_enforce_shape_and_types() -> ktann::api::Result<()> {
 
 #[test]
 fn search_rejects_invalid_k_dimension_and_budgets() -> ktann::api::Result<()> {
-    assert_invalid(SearchRequest::new(Arc::from([1.0_f32]), 0));
-    assert_invalid(SearchRequest::new(Arc::from([f32::INFINITY]), 1));
+    assert_invalid(SearchRequest::new([1.0_f32], 0));
+    assert_invalid(SearchRequest::new([f32::INFINITY], 1));
     assert_invalid(SearchOptions::default().with_visited_partitions(16_385));
     assert_invalid(SearchOptions::default().with_leaf_beam_size(0));
     assert_invalid(SearchOptions::default().with_leaf_beam_size(16_385));
@@ -295,43 +295,34 @@ fn search_rejects_invalid_k_dimension_and_budgets() -> ktann::api::Result<()> {
     let config = IndexConfig::new(2, Metric::L2)?;
     let graphless = config.clone().without_local_graph();
 
-    let tight_runtime_budgets = SearchBudgets::new(4_096, 1_024, 9)?;
-    let mut request = SearchRequest::new(Arc::from([1.0_f32, 2.0]), 10)?;
-    assert_invalid(request.validate(&config, tight_runtime_budgets));
-
-    for (k, expected) in [
-        (1, 64),
-        (10, 64),
-        (51, 64),
-        (52, 65),
-        (100, 125),
-        (101, 127),
-        (65_536, 65_536),
-    ] {
-        let mut request = SearchRequest::new(Arc::from([1.0_f32, 2.0]), k)?;
-        let budgets = request.validate(&config, SearchBudgets::default())?;
-        assert_eq!(budgets.exact_rerank_candidates(), expected);
+    let custom_budgets = SearchBudgets::new(512, 64)?;
+    assert_eq!(custom_budgets.scanned_tree_keys(), 512);
+    assert_eq!(custom_budgets.visited_partitions(), 64);
+    assert_eq!(SearchBudgets::default().scanned_tree_keys(), 4_096);
+    assert_eq!(SearchBudgets::default().visited_partitions(), 4_096);
+    assert_invalid(SearchBudgets::new(0, 64));
+    assert_invalid(SearchBudgets::new(512, 0));
+    let mut request = SearchRequest::new([1.0_f32, 2.0], 10)?;
+    assert_eq!(request.validate(&config, custom_budgets)?, custom_budgets);
+    for k in [1, 10, 51, 52, 100, 101, 65_536] {
+        let mut request = SearchRequest::new([1.0_f32, 2.0], k)?;
+        assert_eq!(
+            request.validate(&config, SearchBudgets::default())?,
+            SearchBudgets::default()
+        );
     }
-    let runtime_cap = SearchBudgets::new(4_096, 1_024, 12)?;
-    let mut request = SearchRequest::new(Arc::from([1.0_f32, 2.0]), 10)?;
-    assert_eq!(
-        request
-            .validate(&config, runtime_cap)?
-            .exact_rerank_candidates(),
-        12
-    );
 
     // Graphless indexes accept default (auto) routing and reject explicit HNSW.
-    let mut default_on_graphless = SearchRequest::new(Arc::from([1.0_f32, 2.0]), 4)?;
+    let mut default_on_graphless = SearchRequest::new([1.0_f32, 2.0], 4)?;
     default_on_graphless.validate(&graphless, SearchBudgets::default())?;
     let mut hnsw_on_graphless =
-        SearchRequest::new(Arc::from([1.0_f32, 2.0]), 4)?
+        SearchRequest::new([1.0_f32, 2.0], 4)?
             .with_options(SearchOptions::default().with_routing_mode(
                 ktann::api::RoutingMode::PartitionLocalHnsw { ef_search: 32 },
             )?);
     assert_invalid(hnsw_on_graphless.validate(&graphless, SearchBudgets::default()));
 
-    let mut wrong_dimension = SearchRequest::new(Arc::from([1.0_f32]), 1)?;
+    let mut wrong_dimension = SearchRequest::new([1.0_f32], 1)?;
     assert_invalid(wrong_dimension.validate(&config, SearchBudgets::default()));
     assert_invalid(SearchHit::new(Bytes::from_static(b"id"), f64::NAN));
     Ok(())

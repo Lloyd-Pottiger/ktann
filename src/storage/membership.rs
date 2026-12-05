@@ -19,6 +19,7 @@ use bytes::Bytes;
 use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result, Value};
 use crate::storage::backend::WriteTxn;
 use crate::storage::keys::{LogicalKey, TreeKey};
+use crate::storage::maintenance_hints;
 use crate::storage::values::{
     DrainHeader, IndexManifest, LeafEntry, OpaquePayload, PartitionHeader, PartitionSynopsis,
     PersistentValue, RecordLocation, VectorRecord, expect_drain_header, expect_header,
@@ -96,6 +97,7 @@ pub(crate) struct LeafAccumulator {
 
 /// One leaf's accumulated Header state and whether it changed in this batch.
 struct HeaderUpdate {
+    initial: PartitionHeader,
     header: PartitionHeader,
     dirty: bool,
 }
@@ -131,6 +133,7 @@ impl LeafAccumulator {
         self.headers.insert(
             key,
             HeaderUpdate {
+                initial: header,
                 header,
                 dirty: false,
             },
@@ -140,13 +143,21 @@ impl LeafAccumulator {
 
     /// Stores one item's adjusted Header as the leaf's current state.
     fn adjust_header(&mut self, location: &RecordLocation, header: PartitionHeader) {
-        self.headers.insert(
-            (location.tree_key().clone(), location.leaf()),
-            HeaderUpdate {
-                header,
-                dirty: true,
-            },
-        );
+        let key = (location.tree_key().clone(), location.leaf());
+        match self.headers.entry(key) {
+            Entry::Occupied(mut entry) => {
+                let update = entry.get_mut();
+                update.header = header;
+                update.dirty = true;
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(HeaderUpdate {
+                    initial: header,
+                    header,
+                    dirty: true,
+                });
+            }
+        }
     }
 
     /// Decrements one leaf's exact entry count on delete or cross-leaf move-out.
@@ -229,16 +240,27 @@ impl LeafAccumulator {
         txn: &WriteLogicalTxn<'_, T>,
         deferred: &mut MutationBuilder<'_>,
     ) -> Result<()> {
-        let index = txn.require_manifest()?.logical_index_id();
+        let manifest = txn.require_manifest()?;
+        let index = manifest.logical_index_id();
+        let config = manifest.config();
         for ((tree_key, partition), update) in self.headers {
             if update.dirty {
                 deferred.put(
                     LogicalKey::Header {
                         index,
-                        tree_key,
+                        tree_key: tree_key.clone(),
                         partition,
                     },
                     PersistentValue::PartitionHeader(update.header),
+                )?;
+                maintenance_hints::stage_transition(
+                    deferred,
+                    config,
+                    index,
+                    &tree_key,
+                    partition,
+                    update.initial,
+                    update.header,
                 )?;
             }
         }

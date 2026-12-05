@@ -121,7 +121,11 @@ transactions, retries, and unknown-outcome recovery. An absent name mapping or
 a mapping to another ID proves the original target was removed; the operation
 succeeds without touching a same-name replacement. Bulk Build abort additionally
 rejects an Active Manifest for its bound ID. All ordinary operations validate
-Active state; mutations update-protect that Manifest read.
+Active state; mutations update-protect that Manifest read. Each `IndexManifest`
+precomputes its canonical Active wire bytes (`expected_active_manifest_bytes`),
+so hot read paths validate the persisted Manifest with a zero-allocation
+`memcmp` and fall back to full decoding only on mismatch to classify
+`IndexDropping`, `IndexBuilding`, or `Corruption` accurately.
 
 FoundationDB may atomically clear the complete data range and remove the
 Dropping Manifest. Without transactional range clear, core deletes bounded
@@ -141,7 +145,8 @@ The core defines one logical namespace for:
 - Partition Header, immutable Centroid, Synopsis, transition State, and
   level-1 `ReceivingSplit` Drain Header and Drain Synopsis sidecars;
 - Leaf Entry and Child Entry;
-- partition-local Graph Descriptor and numbered Graph Chunks.
+- partition-local Graph Descriptor and numbered Graph Chunks;
+- persistent lightweight Maintenance Hint (`KIND_MAINTENANCE_HINT = 0x07`, `[Tree Key][Partition Key BE]`, tagless 0-byte empty value `b""`) marking actionable partitions for startup and overflow recovery without search-time writes.
 
 Every data key begins with Logical Index ID, so drop owns one contiguous logical
 range. Tree-local keys embed the canonical encoded Tree Key and Partition Key;
@@ -179,8 +184,12 @@ stored values, adapter physical keys, and algorithms that determine persisted
 bytes. Loading a Manifest validates its format version; an unsupported version
 returns `UnsupportedFormat`.
 
-Each stored value consists of a one-byte type tag followed by its payload.
-Wrong key/value pairings and malformed or noncanonical encodings return
+Each stored value consists of a one-byte type tag followed by its payload,
+except `MaintenanceHint`, which encodes canonically as the tagless 0-byte empty
+slice `b""` (any non-empty payload fails closed as `Corruption`). Large
+`PersistentValue` variants (`BuildState`, `BuildUnit`, `IndexManifest`) are
+heap-boxed (`Box<...>`) to keep the stack enum compact across hot read/write
+paths. Wrong key/value pairings and malformed or noncanonical encodings return
 `Corruption`, including in allocator and Index Name values.
 
 A Tree Manifest (`0x03` tag + 8-byte big-endian `partition_key_high_water`,
@@ -191,24 +200,28 @@ manifest; unused keys remain gaps.
 
 Partition Header stores level (1 for a leaf), exact entry count, cache epoch,
 and the small Partition State discriminator needed for traversal; level alone
-determines whether the partition contains Leaf or Child Entries. `Synopsis`
-(subkey `0x04`, value tag `0x0b`) and `DrainSynopsis` (subkey `0x09`, value tag
-`0x0b`) track only non-Tree-Key fields in ascending schema order and are
-persisted if and only if the schema declares at least one non-Tree-Key field;
-indexes with zero non-Tree-Key fields persist neither key, and any stray
-`Synopsis` or `DrainSynopsis` key fails closed as `Corruption`. A level-1
-`ReceivingSplit` leaf stores `DrainHeader` (subkey `0x08`, value tag `0x14`:
-big-endian `u32` entry count and `u64` cache epoch) alongside the primary
-`Header`, and stores `DrainSynopsis` alongside the primary `Synopsis` when the
-schema has non-Tree-Key fields. These sidecars exist if and only if `level == 1`
-and `state == ReceivingSplit` (with `DrainSynopsis` additionally conditioned on
-having non-Tree-Key fields): split exposure creates them empty, split draining
-updates them without conflicting against foreground writes to the primary
-`Header` and `Synopsis`, and split completion folds them into the primary
-`Header` and `Synopsis` and deletes the sidecar keys atomically. Presence on
-any other state or internal level, absence on a level-1 `ReceivingSplit` leaf
-when required, or presence of any synopsis key on a schema with no non-Tree-Key
-fields is `Corruption`. Transition
+determines whether the partition contains Leaf or Child Entries. `FieldSchema`
+encodes its synopsis policy with tag `0 = MinMax`, `1 = MinMaxBloom` (followed
+by `expected_distinct` and `false_positive_rate`), or `2 = None`. `Synopsis`
+(subkey `0x01`, value tag `0x0b`) and `DrainSynopsis` (subkey `0x09`, value tag
+`0x0b`) track only synopsis-tracked non-Tree-Key fields (`MinMax` or
+`MinMaxBloom`, excluding `SynopsisConfig::None` and Tree Key fields) in
+ascending schema order and are persisted if and only if the schema declares at
+least one synopsis-tracked non-Tree-Key field; indexes with zero
+synopsis-tracked fields persist neither key, and any stray `Synopsis` or
+`DrainSynopsis` key fails closed as `Corruption`. A level-1 `ReceivingSplit`
+leaf stores `DrainHeader` (subkey `0x08`, value tag `0x14`: big-endian `u32`
+entry count and `u64` cache epoch) alongside the primary `Header`, and retains
+`DrainSynopsis` alongside the primary `Synopsis` when the schema has
+synopsis-tracked fields for split-target write isolation. These sidecars exist
+if and only if `level == 1` and `state == ReceivingSplit` (with `DrainSynopsis`
+additionally conditioned on having synopsis-tracked fields): split exposure
+creates them empty, split draining updates them without conflicting against
+foreground writes to the primary `Header` and `Synopsis`, and split completion
+folds them into the primary `Header` and `Synopsis` and deletes the sidecar keys
+atomically. Presence on any other state or internal level, absence on a level-1
+`ReceivingSplit` leaf when required, or presence of any synopsis key on a schema
+with zero synopsis-tracked fields is `Corruption`. Transition
 payloads store the source/target references required to resume a transition and
 `started_at_unix_millis`, an unsigned 64-bit Unix-epoch millisecond timestamp
 used for recovery age checks and diagnostic metrics. Zero denotes an unavailable timestamp. Structural drain
@@ -217,9 +230,15 @@ current prefix beginning.
 Vector Records, Partition Centroids, Child Entries, and Input Snapshot source
 frames encode `f32` vector coordinates in little-endian without a redundant
 `u32` dimension prefix (dimension comes from `IndexManifest`).
-Leaf Entries contain Record ID, typed filter fields, and fixed-length absolute
-contiguous `i8` RaBitQ bytes (`12 + dimension` bytes, with no redundant `u32`
-byte-length prefix).
+Leaf Entries contain Record ID, only non-Tree-Key typed filter fields in
+ascending schema order without a count prefix (including `SynopsisConfig::None`
+fields; 0 field bytes on pure-vector and Tree-Key-only indexes — declared Tree
+Key fields are omitted because they are encoded in the enclosing
+`LogicalKey::LeafEntry`), and fixed-length absolute contiguous `i8` RaBitQ bytes
+(`8 + dimension` bytes: an 8-byte little-endian header of `scale: f32` and
+`code_norm_squared: u32` followed by `dimension` signed `i8` codes in
+`[-127, 127]` rejecting `0x80` fail-closed, with no `reconstruction_error_upper`
+and no redundant `u32` byte-length prefix).
 Partition Centroids are immutable after creation and encode little-endian `f32`
 coordinates followed by one finite big-endian `f64` dispersion in `[0, 1]`
 (negative zero is rejected).
@@ -353,11 +372,11 @@ keys, worker options, and ownership tokens. Canonical codecs belong to
 
 Only this module may compose raw logical keys. It exposes typed operations for:
 
-- validating/opening manifests and tree directory pages;
+- validating/opening manifests (including zero-allocation `expected_active_manifest_bytes` `memcmp` on hot reads) and tree directory pages;
 - reserving persistent IDs;
-- reading records, locations, headers, states, synopses, and entries;
-- atomically changing record membership and exact metadata;
-- installing and advancing split/merge states;
+- reading records, locations, headers, states, synopses, and entries (including raw batched metadata/record point reads `batch_get_raw` / `batch_get_raw_records` and validated multi-range scans `batch_scan_raw_validated`);
+- atomically changing record membership, exact metadata, and `MaintenanceHint` actionable-boundary transitions;
+- installing and advancing split/merge states and update-protected stale `MaintenanceHint` cleanup;
 - fencing source graph bodies and composing atomic graph replacements;
 - applying pre-encoded, strictly key-sorted Bulk Build serving KV batches via
   `WriteLogicalTxn::apply_sorted_blind_puts`, enforcing strict ascending key

@@ -86,7 +86,7 @@ A lowest-level partition containing derived index entries for a bounded region o
 _Avoid_: Shard, bucket
 
 **Leaf Entry**:
-A searchable derived projection of one Vector Record within a Leaf Partition.
+A searchable derived projection of one Vector Record within a Leaf Partition, persisting the Record ID, only non-Tree-Key declared fields (including `SynopsisConfig::None` fields; zero field bytes on pure-vector and Tree-Key-only indexes), and an 8-byte-header contiguous `i8` RaBitQ code.
 _Avoid_: Vector Record, search result
 
 **Local Graph Index**:
@@ -119,7 +119,7 @@ A successful search response containing Search Hits, actual budget usage, and wh
 _Avoid_: Exact top-k result, timeout error
 
 **Partition Synopsis**:
-A conservative summary over non-Tree-Key fields that propagates possible SQL truth values for a Filter Predicate and can prove that a Leaf Partition has no matches or that all its entries match.
+A conservative summary over synopsis-tracked non-Tree-Key fields (`MinMax` or `MinMaxBloom`, excluding `SynopsisConfig::None`) that propagates possible SQL truth values for a Filter Predicate and can prove that a Leaf Partition has no matches or that all its entries match.
 _Avoid_: Exact filter, statistics hint
 
 **Partition Header**:
@@ -127,16 +127,20 @@ Small mutable operational metadata associated with one partition.
 _Avoid_: Weak count hint, topology state
 
 **Partition Cache**:
-A runtime-owned shared cache of decoded partition search data.
+A runtime-owned 16-way sharded, byte-bounded S3-FIFO cache (XXH3-64 buckets with `u64` ghost digests) storing snapshot-epoch-validated decoded partition search data: columnar SoA `LeafBody` values, shared `Arc<InternalBody>` / `InternalGraphBody` values, persisted `PartitionSynopsis` values, and `Ready`-leaf `cache_epoch`-validated canonical `VectorRecord` raw little-endian vector bytes.
 _Avoid_: Persistent cache, pinned-root map
 
 **Fixup Worker**:
 A worker that advances Structure Maintenance.
 _Avoid_: Maintenance owner, leader
 
+**Maintenance Hint**:
+An advisory zero-value key persisted under an index-scoped prefix (`0x07`) atomically with actionable Header or State transitions so Fixup Workers recover pending Structure Maintenance across restarts and queue overflows while search remains strictly read-only.
+_Avoid_: Durable job queue, lease
+
 **Demand-Driven Maintenance**:
-Structure Maintenance rediscovered by relevant index access rather than by durable scheduled work.
-_Avoid_: Periodic repair scan, durable job queue
+Asynchronous Structure Maintenance driven from committed actionable state and advisory Maintenance Hints without any durable worker, leader, or lease.
+_Avoid_: Global maintenance owner, lease
 
 **Index Verification**:
 A bounded read-only audit of one Logical Index's persistent invariants that either completes within one backend snapshot or returns no cross-snapshot conclusion.
@@ -171,7 +175,7 @@ _Avoid_: Partition count, convergence state
 - A **Vector Record** belongs to exactly one tree selected by its **Tree Key**
 - A query may use **Tree Fan-out** without a separate tree-count limit, but Tree Key enumeration and tree search both consume one **Search Budget**
 - A **Search Outcome** contains zero or more **Search Hits** governed by one **Search Budget**
-- A **Leaf Partition** persists a **Partition Synopsis** only when its **Logical Index** declares at least one non-Tree-Key field (plus a Drain Synopsis sidecar while in `ReceivingSplit`)
+- A **Leaf Partition** persists a **Partition Synopsis** only when its **Logical Index** declares at least one synopsis-tracked non-Tree-Key field (`MinMax` or `MinMaxBloom`, excluding `SynopsisConfig::None`), plus a `DrainSynopsis` sidecar while in `ReceivingSplit` for split-target isolation
 - A **Leaf Partition** contains zero or more **Leaf Entries**
 - Every **Leaf Partition** is at tree level 1; partitions above level 1 contain **Child Entries**
 - Every non-root partition has exactly one corresponding **Child Entry** in one parent partition
@@ -182,7 +186,8 @@ _Avoid_: Partition count, convergence state
 - A **Leaf Partition** crossing its **Split Threshold** makes Structure Maintenance actionable without making the partition unsearchable
 - A **Search Outcome** may vary with searchable topology shape and Search Budget even when exact membership is unchanged
 - A filtered search returns at most its requested number of **Vector Records** within its **Search Budget**
-- With Exact routing and a predicate, the leaf beam targets leaves containing at least one exact match per **Tree Key**; empty filtered leaves are replaced through retained upper branches, under one shared **Search Budget**. Unfiltered and explicitly selected HNSW routing retain their level-scaled top-B policy.
+- With a predicate and Exact routing, or automatic routing on a **Local Graph Index** (lazy HNSW-first with per-parent Exact fallback only when HNSW-selected leaves run dry before reaching `leaf_beam`), the leaf beam targets leaves containing at least one exact match per **Tree Key** (`EffectiveLeaves` with anti-starvation and minimum refill wave floor `MIN_EFFECTIVE_LEAF_WAVE = 16`), under one shared **Search Budget** (`DEFAULT_VISITED_PARTITIONS = 4_096`). Unfiltered and explicitly selected `PartitionLocalHnsw` searches retain their level-scaled top-B policy.
+- Approximate leaf ranking uses 8-byte-header (`scale: f32`, `code_norm_squared: u32`) contiguous `i8` RaBitQ codes scored against signed `i8` quantized queries (`[-127, 127]`, exact overflow-free `i32` accumulation) with no conservative-interval pass. Exact rerank pool sizing is engine-owned (`M = max(16, k + ceil(k / 4))`, clamped at `65_536`); `SearchBudgetUsage::exact_rerank_candidates` is observational with no caller ceiling or exhaustion flag.
 
 ## Contract clarifications
 
@@ -191,7 +196,7 @@ _Avoid_: Partition count, convergence state
 - The Split Threshold triggers maintenance; it is not a synchronous hard bound
   on partition size. A mutation can retry after a topology conflict.
 - Every committed intermediate topology of an Active Logical Index remains searchable.
-  After a worker stops, maintenance resumes when a relevant access discovers pending work.
+  Search is strictly 100% read-only (zero writes, zero fixup enqueue or queue-mutex contention); after a worker stops or the process-local queue overflows, maintenance recovers from persisted index-scoped **Maintenance Hints** (`0x07`) when an index is opened or capacity frees up.
 - Online callers own bounded batch concurrency and result handling; there is no
   process-local session scheduler or whole-load atomicity contract.
 - A Vector Record is owned and encoded by KTANN, not a host application's

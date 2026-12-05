@@ -88,13 +88,6 @@ pub(crate) fn validate_scratch_bytes(n: usize) -> Result<usize> {
         .ok_or_else(limit)
 }
 
-/// Pure-Rust validation admission bound: encoded bytes plus traversal scratch.
-pub(crate) fn validate_bound(n: usize, m: usize, encoded_bytes: usize) -> Result<usize> {
-    validate_shape(n, m)?;
-    let scratch = validate_scratch_bytes(n)?;
-    encoded_bytes.checked_add(scratch).ok_or_else(limit)
-}
-
 /// Conservative upper bound on resident flat-CSR bytes for a valid `(n, m)`
 /// graph, including all boxed slices and `Graph` struct metadata.
 pub(crate) fn csr_resident_bound(n: usize, m: usize) -> Result<usize> {
@@ -126,19 +119,6 @@ pub(crate) fn csr_resident_bound(n: usize, m: usize) -> Result<usize> {
         .and_then(|v| v.checked_add(upper_base))
         .and_then(|v| v.checked_add(upper_offsets))
         .and_then(|v| v.checked_add(upper_edges))
-        .and_then(|v| v.checked_add(1024))
-        .ok_or_else(limit)
-}
-
-/// Admission bound for decoding an encoded stream into a resident flat-CSR
-/// `Graph`: covers the borrowed encoded bytes plus the peak of validation
-/// scratch and final CSR allocation (which do not coexist).
-pub(crate) fn decode_bound(n: usize, m: usize, encoded_bytes: usize) -> Result<usize> {
-    validate_shape(n, m)?;
-    let scratch = validate_scratch_bytes(n)?;
-    let csr = csr_resident_bound(n, m)?;
-    encoded_bytes
-        .checked_add(scratch.max(csr))
         .and_then(|v| v.checked_add(1024))
         .ok_or_else(limit)
 }
@@ -199,17 +179,29 @@ pub(crate) fn validate_encoded(
     budget: usize,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
-    let _ = validate_encoded_layout(bytes, n, m, false, budget, check)?;
+    validate_shape(n, m)?;
+    let required = bytes
+        .len()
+        .checked_add(validate_scratch_bytes(n)?)
+        .ok_or_else(limit)?;
+    if required > budget {
+        return Err(limit());
+    }
+    let _ = validate_encoded_layout(bytes, n, m, true, check)?;
     Ok(())
 }
 
-/// Shared validator used by both [`validate_encoded`] and [`Graph::decode`].
+/// Shared validator used by both [`validate_encoded`] and [`decode_graph`].
+///
+/// Always enforces every structural CSR invariant fail-closed so decoded graphs
+/// are panic-free. Directed layer-0 reachability DFS runs when
+/// `verify_reachability` is `true` (`Index::verify` and maintenance updates);
+/// cold search restores defer reachability auditing to `Index::verify` (ADR 0019).
 pub(super) fn validate_encoded_layout(
     bytes: &[u8],
     n: usize,
     m: usize,
-    include_decode: bool,
-    budget: usize,
+    verify_reachability: bool,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<ValidatedLayout> {
     check()?;
@@ -230,14 +222,6 @@ pub(super) fn validate_encoded_layout(
         if max_level != u8::MAX || entry_u32 != 0 || cursor.position != bytes.len() {
             return Err(corrupt());
         }
-        let required = if include_decode {
-            decode_bound(n, m, bytes.len())?
-        } else {
-            validate_bound(n, m, bytes.len())?
-        };
-        if required > budget {
-            return Err(limit());
-        }
         return Ok(ValidatedLayout {
             max_level: 0,
             entry: 0,
@@ -248,14 +232,6 @@ pub(super) fn validate_encoded_layout(
     }
     if max_level > max_allowed_level || (entry_u32 as usize) >= n {
         return Err(corrupt());
-    }
-    let required = if include_decode {
-        decode_bound(n, m, bytes.len())?
-    } else {
-        validate_bound(n, m, bytes.len())?
-    };
-    if required > budget {
-        return Err(limit());
     }
     let entry = u16::try_from(entry_u32).map_err(|_| corrupt())?;
 
@@ -284,7 +260,11 @@ pub(super) fn validate_encoded_layout(
     let max_neighbors = n - 1;
     let l0_cap = (2 * m).min(max_neighbors);
     let upper_cap = m.min(max_neighbors);
-    let mut l0_byte_offsets = reserved_vec::<usize>(n)?;
+    let mut l0_byte_offsets = if verify_reachability {
+        reserved_vec::<usize>(n)?
+    } else {
+        Vec::new()
+    };
     let mut total_l0_edges = 0_usize;
     let mut total_upper_edges = 0_usize;
 
@@ -292,7 +272,9 @@ pub(super) fn validate_encoded_layout(
         if node % 64 == 0 {
             check()?;
         }
-        l0_byte_offsets.push(cursor.position);
+        if verify_reachability {
+            l0_byte_offsets.push(cursor.position);
+        }
         for layer in 0..=node_level {
             let cap = if layer == 0 { l0_cap } else { upper_cap };
             let degree = usize::from(cursor.read_u8()?);
@@ -325,37 +307,39 @@ pub(super) fn validate_encoded_layout(
         return Err(corrupt());
     }
 
-    // Verify directed layer-0 reachability from `entry` directly over the
-    // validated encoded stream without allocating adjacency arrays.
-    let word_count = n.div_ceil(64);
-    let mut visited = reserved_vec::<u64>(word_count)?;
-    visited.resize(word_count, 0);
-    let mut stack = reserved_vec::<u16>(n)?;
-    let entry_idx = usize::from(entry);
-    visited[entry_idx / 64] |= 1_u64 << (entry_idx % 64);
-    stack.push(entry);
-    let mut reached = 0_usize;
-    while let Some(node) = stack.pop() {
-        if reached.is_multiple_of(64) {
-            check()?;
-        }
-        reached += 1;
-        let offset = l0_byte_offsets[usize::from(node)];
-        let degree = usize::from(bytes[offset]);
-        let start = offset + 1;
-        let end = start + degree * size_of::<u16>();
-        for &raw in bytes[start..end].as_chunks::<2>().0 {
-            let target = u16::from_le_bytes(raw);
-            let idx = usize::from(target);
-            let mask = 1_u64 << (idx % 64);
-            if visited[idx / 64] & mask == 0 {
-                visited[idx / 64] |= mask;
-                stack.push(target);
+    if verify_reachability {
+        // Verify directed layer-0 reachability from `entry` directly over the
+        // validated encoded stream without allocating adjacency arrays.
+        let word_count = n.div_ceil(64);
+        let mut visited = reserved_vec::<u64>(word_count)?;
+        visited.resize(word_count, 0);
+        let mut stack = reserved_vec::<u16>(n)?;
+        let entry_idx = usize::from(entry);
+        visited[entry_idx / 64] |= 1_u64 << (entry_idx % 64);
+        stack.push(entry);
+        let mut reached = 0_usize;
+        while let Some(node) = stack.pop() {
+            if reached.is_multiple_of(64) {
+                check()?;
+            }
+            reached += 1;
+            let offset = l0_byte_offsets[usize::from(node)];
+            let degree = usize::from(bytes[offset]);
+            let start = offset + 1;
+            let end = start + degree * size_of::<u16>();
+            for &raw in bytes[start..end].as_chunks::<2>().0 {
+                let target = u16::from_le_bytes(raw);
+                let idx = usize::from(target);
+                let mask = 1_u64 << (idx % 64);
+                if visited[idx / 64] & mask == 0 {
+                    visited[idx / 64] |= mask;
+                    stack.push(target);
+                }
             }
         }
-    }
-    if reached != n {
-        return Err(corrupt());
+        if reached != n {
+            return Err(corrupt());
+        }
     }
     check()?;
     Ok(ValidatedLayout {
@@ -427,10 +411,10 @@ pub(super) fn decode_graph(
     bytes: &[u8],
     n: usize,
     m: usize,
-    budget: usize,
+    verify_reachability: bool,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Graph> {
-    let layout = validate_encoded_layout(bytes, n, m, true, budget, check)?;
+    let layout = validate_encoded_layout(bytes, n, m, verify_reachability, check)?;
     if n == 0 {
         return Ok(Graph::empty(m));
     }
@@ -491,7 +475,7 @@ pub(super) fn decode_graph(
     debug_assert_eq!(pos, bytes.len());
     check()?;
 
-    let mut graph = Graph::from_csr_parts(
+    Ok(Graph::from_csr_parts(
         n,
         m,
         layout.max_level,
@@ -502,13 +486,7 @@ pub(super) fn decode_graph(
         upper_node_base.into_boxed_slice(),
         upper_offsets.into_boxed_slice(),
         upper_edges.into_boxed_slice(),
-        0,
-    );
-    let peak = bytes
-        .len()
-        .saturating_add(validate_scratch_bytes(n)?.max(graph.resident_bytes()));
-    graph.set_peak_bytes(peak);
-    Ok(graph)
+    ))
 }
 
 fn corrupt() -> Error {

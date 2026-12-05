@@ -58,16 +58,24 @@ search options. For initial datasets, see [Bulk Build](docs/design/bulk-build.md
   structure while keeping every committed state searchable.
 - **Search within the data that matters.** Combine vector similarity with typed
   metadata predicates using SQL `WHERE` semantics. Route by fields such as tenant
-  or collection, prune partitions using metadata summaries, and apply exact
-  filtering to returned hits. Filtered Exact search automatically replaces leaves
-  with no exact matches, continuing through upper branches until each Tree Key's
-  effective-leaf beam is met or the shared visit budget stops it. Unfiltered and
-  explicitly selected HNSW searches retain their existing traversal policy.
+  or collection, prune partitions using opt-in or default metadata summaries
+  (`MinMax`, `MinMaxBloom`, or `SynopsisConfig::None` opt-out), and apply exact
+  filtering to returned hits. Automatic filtered search uses lazy HNSW-first
+  routing on Local Graph Indexes (falling back per parent to Exact only when
+  HNSW leaves run dry) and Exact routing on graphless indexes, replacing empty
+  filtered leaves through retained upper branches with anti-starvation and a
+  minimum refill wave floor until each Tree Key's effective-leaf beam is met or
+  the shared visit budget stops it. Unfiltered and explicitly selected HNSW
+  searches retain level-scaled top-B traversal.
 - **Combine partitioned storage with graph-accelerated routing.** Optional local
   HNSW graphs make wider internal partitions practical to search, letting more
   child centroids compete at each routing step while keeping the routing structure
-  partitioned. Compact contiguous `i8` RaBitQ representations rank leaf candidates before exact
-  reranking. L2, cosine, and inner-product metrics are supported.
+  partitioned. Compact 8-byte-header contiguous `i8` RaBitQ codes scored against
+  signed `i8` quantized queries rank leaf candidates before exact `f64` reranking
+  over an engine-sized pool (`max(16, k + ceil(k / 4))`), backed by a 16-way
+  sharded S3-FIFO Partition Cache (columnar SoA leaves, shared internal/graph
+  bodies, persisted synopses, and `Ready`-leaf epoch-validated vector bytes). L2,
+  cosine, and inner-product metrics are supported.
 - **Choose storage to fit the application.** Use Memory for ephemeral indexes,
   RocksDB for embedded persistence, or FoundationDB for distributed transactional
   storage, through the same index API and logical transaction contract.
@@ -86,8 +94,10 @@ Build share the storage contract and use the selected backend.
 
 Records and index entries live in the same transactional backend. Foreground
 writes update them atomically; background maintenance splits and merges partitions
-without making committed data unsearchable. Queries use one consistent snapshot
-and do not perform structure maintenance. Bulk Build constructs and loads a
+without making committed data unsearchable. Queries run strictly read-only over
+one consistent snapshot with zero writes and zero fixup enqueue contention;
+pending maintenance recovers across restarts and queue overflows from persistent
+index-scoped `MaintenanceHint` keys. Bulk Build constructs and loads a
 hidden Logical Index directly from a segmented immutable Input Snapshot,
 verifies internal conservation digests (with optional pre-activation frozen
 backend validation), and atomically publishes it as Active.
@@ -107,8 +117,9 @@ distance and leaves hold vector entries.
 
 The diagram shows one tree with illustrative two-dimensional vectors. Each
 Child Entry holds a child Partition Key and its centroid; each Leaf Entry
-identifies a Vector Record and stores its search representation. The rows below
-the leaves show the associated records, not an additional tree level.
+identifies a Vector Record and stores only its non-Tree-Key filter fields (zero
+field bytes on pure-vector and Tree-Key-only indexes) and its RaBitQ code. The
+rows below the leaves show the associated records, not an additional tree level.
 
 The design combines
 [C-SPANN](https://www.cockroachlabs.com/blog/cspann-real-time-indexing-billions-vectors/)-style
@@ -125,9 +136,12 @@ graph belongs to one partition, preserving the tree as the storage and maintenan
 structure without requiring a single resident global graph. See the
 [partition-local HNSW design](docs/design/partition-local-hnsw.md) for details.
 
-Search is approximate: exact reranking gives exact distances for selected
-candidates, not guaranteed global top-k results. Query budgets bound traversal
-and reranking, and results report budget exhaustion. See the
+Search is approximate: exact reranking gives exact distances for an
+engine-sized candidate set (`max(16, k + ceil(k / 4))`), not guaranteed global
+top-k results. Caller-configurable `SearchBudgets` bound Tree Key enumeration
+and visited partitions (reporting exhaustion when pending work is prevented),
+while `SearchBudgetUsage::exact_rerank_candidates` reports actual rerank work
+observationally. See the
 [architecture overview](docs/design/overview.md) and
 [search design](docs/design/search.md) for details.
 
