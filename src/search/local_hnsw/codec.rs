@@ -4,7 +4,7 @@
 //! Wire layout (all integers little-endian, active edges only):
 //! - Header (`COMPACT_HEADER_BYTES = 12` bytes):
 //!   `[nodes: u32][m: u16][max_level: u8][reserved: u8 = 0][entry: u32]`
-//!   For an empty graph (`nodes == 0`), `max_level == u8::MAX` and `entry == 0`.
+//!   where `1 <= nodes <= MAX_ENGINE_NODES` (`64..=MAX_GRAPH_NODES` for persisted graphs).
 //! - Levels table: `nodes` bytes (`levels[u] <= max_level <= max_level_for_m(m)`).
 //! - Adjacency lists for each node `u` in `0..nodes` and each `layer` in
 //!   `0..=levels[u]`:
@@ -38,9 +38,10 @@ pub(super) struct ValidatedLayout {
     pub(super) total_upper_edges: usize,
 }
 
-/// Validates node count and upper-layer connectivity bounds for the CSR engine.
+/// Validates node count (`1..=MAX_ENGINE_NODES`) and upper-layer connectivity
+/// bounds for the CSR engine.
 pub(crate) fn validate_shape(n: usize, m: usize) -> Result<()> {
-    if n > MAX_ENGINE_NODES || !(MIN_CONNECTIVITY..=MAX_CONNECTIVITY).contains(&m) {
+    if n == 0 || n > MAX_ENGINE_NODES || !(MIN_CONNECTIVITY..=MAX_CONNECTIVITY).contains(&m) {
         return Err(Error::invalid_argument());
     }
     Ok(())
@@ -50,9 +51,6 @@ pub(crate) fn validate_shape(n: usize, m: usize) -> Result<()> {
 /// active edges only.
 pub(crate) fn encoded_bound(n: usize, m: usize) -> Result<usize> {
     validate_shape(n, m)?;
-    if n == 0 {
-        return Ok(COMPACT_HEADER_BYTES);
-    }
     let max_level = max_level_for_m(m) as usize;
     let max_neighbors = n - 1;
     let l0_cap = (2 * m).min(max_neighbors);
@@ -92,9 +90,6 @@ pub(crate) fn validate_scratch_bytes(n: usize) -> Result<usize> {
 /// graph, including all boxed slices and `Graph` struct metadata.
 pub(crate) fn csr_resident_bound(n: usize, m: usize) -> Result<usize> {
     validate_shape(n, m)?;
-    if n == 0 {
-        return Ok(size_of::<Graph>() + 256);
-    }
     let max_level = max_level_for_m(m) as usize;
     let max_neighbors = n - 1;
     let l0_edges = n
@@ -168,25 +163,21 @@ fn reserved_vec<T>(count: usize) -> Result<Vec<T>> {
 /// Validates an encoded compact flat-CSR topology stream in pure safe Rust
 /// without allocating a graph instance.
 ///
-/// Rejects truncated/trailing streams, header mismatches, non-zero reserved
-/// bytes, out-of-range levels/entries, degree overflows, out-of-bounds or self
-/// edges, missing target layers, duplicate or unsorted edges, non-maximal entry
-/// points, and unreachable layer-0 nodes.
+/// Rejects empty (`n == 0`), truncated/trailing streams, header mismatches,
+/// non-zero reserved bytes, out-of-range levels/entries, degree overflows,
+/// out-of-bounds or self edges, missing target layers, duplicate or unsorted
+/// edges, non-maximal entry points, and unreachable layer-0 nodes.
+/// Callers admit working memory via [`super::GraphMemoryModel::validate_only`].
 pub(crate) fn validate_encoded(
     bytes: &[u8],
     n: usize,
     m: usize,
-    budget: usize,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
-    validate_shape(n, m)?;
-    let required = bytes
-        .len()
-        .checked_add(validate_scratch_bytes(n)?)
-        .ok_or_else(limit)?;
-    if required > budget {
-        return Err(limit());
+    if n == 0 {
+        return Err(corrupt());
     }
+    validate_shape(n, m)?;
     let _ = validate_encoded_layout(bytes, n, m, true, check)?;
     Ok(())
 }
@@ -205,6 +196,9 @@ pub(super) fn validate_encoded_layout(
     check: &dyn Fn() -> Result<()>,
 ) -> Result<ValidatedLayout> {
     check()?;
+    if n == 0 {
+        return Err(corrupt());
+    }
     if bytes.len() > encoded_bound(n, m)? {
         return Err(corrupt());
     }
@@ -217,18 +211,6 @@ pub(super) fn validate_encoded_layout(
     let max_allowed_level = max_level_for_m(m) as u8;
     if encoded_nodes != n || encoded_m != m || reserved != 0 {
         return Err(corrupt());
-    }
-    if n == 0 {
-        if max_level != u8::MAX || entry_u32 != 0 || cursor.position != bytes.len() {
-            return Err(corrupt());
-        }
-        return Ok(ValidatedLayout {
-            max_level: 0,
-            entry: 0,
-            total_l0_edges: 0,
-            total_upper_lists: 0,
-            total_upper_edges: 0,
-        });
     }
     if max_level > max_allowed_level || (entry_u32 as usize) >= n {
         return Err(corrupt());
@@ -353,31 +335,14 @@ pub(super) fn validate_encoded_layout(
 
 /// Encodes an already-canonical flat-CSR [`Graph`] into its exact compact
 /// little-endian wire representation.
-pub(super) fn encode_graph(
-    graph: &Graph,
-    budget: usize,
-    check: &dyn Fn() -> Result<()>,
-) -> Result<Vec<u8>> {
+///
+/// Callers admit working memory via [`super::GraphMemoryModel`].
+pub(super) fn encode_graph(graph: &Graph, check: &dyn Fn() -> Result<()>) -> Result<Vec<u8>> {
     check()?;
     let length = graph.encoded_len();
-    let required = graph
-        .resident_bytes()
-        .checked_add(length)
-        .and_then(|v| v.checked_add(1024))
-        .ok_or_else(limit)?;
-    if required > budget {
-        return Err(limit());
-    }
     let mut out = reserved_vec::<u8>(length)?;
     out.extend_from_slice(&(graph.node_count() as u32).to_le_bytes());
     out.extend_from_slice(&(graph.connectivity() as u16).to_le_bytes());
-    if graph.node_count() == 0 {
-        out.push(u8::MAX);
-        out.push(0);
-        out.extend_from_slice(&0_u32.to_le_bytes());
-        debug_assert_eq!(out.len(), length);
-        return Ok(out);
-    }
     out.push(graph.max_level());
     out.push(0);
     out.extend_from_slice(&u32::from(graph.entry()).to_le_bytes());
@@ -415,9 +380,6 @@ pub(super) fn decode_graph(
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Graph> {
     let layout = validate_encoded_layout(bytes, n, m, verify_reachability, check)?;
-    if n == 0 {
-        return Ok(Graph::empty(m));
-    }
 
     let levels_slice = &bytes[COMPACT_HEADER_BYTES..COMPACT_HEADER_BYTES + n];
     let mut levels = reserved_vec::<u8>(n)?;

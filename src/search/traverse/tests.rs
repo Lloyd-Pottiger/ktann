@@ -19,10 +19,8 @@ const GRAPH_ROUTING_MODES: [RoutingMode; 2] = [RoutingMode::Exact, RoutingMode::
 impl MixedDepthGraph {
     fn new() -> Self {
         use crate::api::LocalGraphConfig;
-        use crate::search::local_hnsw::{
-            Centroids,
-            persistence::{GraphSource, build_records},
-        };
+        use crate::search::cache::InternalBody;
+        use crate::search::local_hnsw::persistence::{GraphSource, build_records};
         use crate::storage::values::GRAPH_MIN_NODES;
 
         let base = manifest();
@@ -57,8 +55,11 @@ impl MixedDepthGraph {
                 children.push(ChildEntry::new(pk(sibling_pk), vec![sibling_dist, 0.0]));
                 fixture.child(tree, parent, sibling_pk, [sibling_dist, 0.0]);
             }
+            let body =
+                InternalBody::try_from_child_entries(&children, DIMENSION, &|| Ok(())).unwrap();
             let records = build_records(
-                Centroids::new(&kernel, &children, node_count as usize, &|| Ok(())).unwrap(),
+                &body,
+                kernel.metric_kernel(),
                 GraphSource {
                     index: id(1),
                     tree,
@@ -1732,10 +1733,8 @@ async fn filtered_pending_growth_obeys_routing_working_bytes() {
 #[tokio::test]
 async fn graph_exact_filtering_retains_children_for_replacement() {
     use crate::api::LocalGraphConfig;
-    use crate::search::local_hnsw::{
-        Centroids,
-        persistence::{GraphSource, build_records},
-    };
+    use crate::search::cache::InternalBody;
+    use crate::search::local_hnsw::persistence::{GraphSource, build_records};
     use crate::storage::values::GRAPH_MIN_NODES;
 
     let base = manifest();
@@ -1770,8 +1769,10 @@ async fn graph_exact_filtering_retains_children_for_replacement() {
         fixture.synopsis(&tree, 1, extra, &[0]);
         fixture.entry(&tree, 1, extra, &format!("r{extra}"), 0, [distance, 0.0]);
     }
+    let body = InternalBody::try_from_child_entries(&children, DIMENSION, &|| Ok(())).unwrap();
     let records = build_records(
-        Centroids::new(&kernel, &children, node_count as usize, &|| Ok(())).unwrap(),
+        &body,
+        kernel.metric_kernel(),
         GraphSource {
             index: id(1),
             tree: &tree,
@@ -2705,10 +2706,8 @@ mod filtered_tests {
     #[tokio::test]
     async fn hnsw_non_root_internal_headers_batch_and_warm_beam_shortcut() {
         use crate::api::LocalGraphConfig;
-        use crate::search::local_hnsw::{
-            Centroids,
-            persistence::{GraphSource, build_records},
-        };
+        use crate::search::cache::InternalBody;
+        use crate::search::local_hnsw::persistence::{GraphSource, build_records};
         use crate::storage::values::GRAPH_MIN_NODES;
 
         let base = manifest();
@@ -2751,8 +2750,11 @@ mod filtered_tests {
                     [dist, 0.0],
                 );
             }
+            let body =
+                InternalBody::try_from_child_entries(&children, DIMENSION, &|| Ok(())).unwrap();
             let records = build_records(
-                Centroids::new(&kernel, &children, GRAPH_MIN_NODES as usize, &|| Ok(())).unwrap(),
+                &body,
+                kernel.metric_kernel(),
                 GraphSource {
                     index: id(1),
                     tree: &tree,
@@ -2959,10 +2961,8 @@ mod filtered_tests {
     #[tokio::test]
     async fn lazy_hnsw_first_filtered_search_and_exact_fallback() {
         use crate::api::LocalGraphConfig;
-        use crate::search::local_hnsw::{
-            Centroids,
-            persistence::{GraphSource, build_records},
-        };
+        use crate::search::cache::InternalBody;
+        use crate::search::local_hnsw::persistence::{GraphSource, build_records};
         use crate::storage::values::GRAPH_MIN_NODES;
 
         let base = manifest();
@@ -3000,8 +3000,10 @@ mod filtered_tests {
             fixture.synopsis(&tree, 1, extra, &[0]);
             fixture.entry(&tree, 1, extra, &format!("r{extra}"), 0, [dist, 0.0]);
         }
+        let body = InternalBody::try_from_child_entries(&children, DIMENSION, &|| Ok(())).unwrap();
         let records = build_records(
-            Centroids::new(&kernel, &children, node_count as usize, &|| Ok(())).unwrap(),
+            &body,
+            kernel.metric_kernel(),
             GraphSource {
                 index: id(1),
                 tree: &tree,
@@ -3281,10 +3283,8 @@ mod filtered_tests {
     #[tokio::test]
     async fn lazy_hnsw_three_level_root_fallback_avoids_starvation() {
         use crate::api::LocalGraphConfig;
-        use crate::search::local_hnsw::{
-            Centroids,
-            persistence::{GraphSource, build_records},
-        };
+        use crate::search::cache::InternalBody;
+        use crate::search::local_hnsw::persistence::{GraphSource, build_records};
         use crate::storage::values::GRAPH_MIN_NODES;
 
         let base = manifest();
@@ -3352,8 +3352,11 @@ mod filtered_tests {
             fixture.entry(&tree, 1, leaf_pk, &format!("far{extra}"), 0, [dist, 0.0]);
         }
 
+        let body =
+            InternalBody::try_from_child_entries(&root_children, DIMENSION, &|| Ok(())).unwrap();
         let records = build_records(
-            Centroids::new(&kernel, &root_children, node_count as usize, &|| Ok(())).unwrap(),
+            &body,
+            kernel.metric_kernel(),
             GraphSource {
                 index: id(1),
                 tree: &tree,
@@ -3426,10 +3429,8 @@ mod filtered_tests {
     #[test]
     fn hnsw_internal_cache_lookup_records_single_metric_per_visit() {
         use crate::api::LocalGraphConfig;
-        use crate::search::local_hnsw::{
-            Centroids,
-            persistence::{GraphSource, build_records},
-        };
+        use crate::search::cache::InternalBody;
+        use crate::search::local_hnsw::persistence::{GraphSource, build_records};
         use crate::storage::values::GRAPH_MIN_NODES;
         use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 
@@ -3462,8 +3463,11 @@ mod filtered_tests {
                 fixture.header(&tree, leaf_pk, 1, 1, PartitionState::Ready);
                 fixture.entry(&tree, 1, leaf_pk, &format!("r_{leaf_pk}"), 1, [dist, 0.0]);
             }
+            let body =
+                InternalBody::try_from_child_entries(&children, DIMENSION, &|| Ok(())).unwrap();
             let records = build_records(
-                Centroids::new(&kernel, &children, node_count as usize, &|| Ok(())).unwrap(),
+                &body,
+                kernel.metric_kernel(),
                 GraphSource {
                     index: id(1),
                     tree: &tree,
@@ -3669,10 +3673,8 @@ mod filtered_tests {
     #[tokio::test]
     async fn lazy_hnsw_high_selectivity_multi_parent_drains_queued_leaves_without_fallback() {
         use crate::api::LocalGraphConfig;
-        use crate::search::local_hnsw::{
-            Centroids,
-            persistence::{GraphSource, build_records},
-        };
+        use crate::search::cache::InternalBody;
+        use crate::search::local_hnsw::persistence::{GraphSource, build_records};
         use crate::storage::values::GRAPH_MIN_NODES;
 
         let base = manifest();
@@ -3725,8 +3727,11 @@ mod filtered_tests {
                     [dist, 0.0],
                 );
             }
+            let body =
+                InternalBody::try_from_child_entries(&children, DIMENSION, &|| Ok(())).unwrap();
             let records = build_records(
-                Centroids::new(&kernel, &children, node_count as usize, &|| Ok(())).unwrap(),
+                &body,
+                kernel.metric_kernel(),
                 GraphSource {
                     index: id(1),
                     tree: &tree,
@@ -3805,10 +3810,8 @@ mod filtered_tests {
     #[tokio::test]
     async fn lazy_hnsw_low_selectivity_triggers_incremental_nearest_first_fallback() {
         use crate::api::LocalGraphConfig;
-        use crate::search::local_hnsw::{
-            Centroids,
-            persistence::{GraphSource, build_records},
-        };
+        use crate::search::cache::InternalBody;
+        use crate::search::local_hnsw::persistence::{GraphSource, build_records};
         use crate::storage::values::GRAPH_MIN_NODES;
 
         let base = manifest();
@@ -3869,8 +3872,11 @@ mod filtered_tests {
                         [dist, 0.0],
                     );
                 }
+                let body =
+                    InternalBody::try_from_child_entries(&children, DIMENSION, &|| Ok(())).unwrap();
                 let records = build_records(
-                    Centroids::new(&kernel, &children, node_count as usize, &|| Ok(())).unwrap(),
+                    &body,
+                    kernel.metric_kernel(),
                     GraphSource {
                         index: id(1),
                         tree: &tree,

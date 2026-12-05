@@ -2646,7 +2646,6 @@ pub(crate) fn encode_upper_tree_nodes(
                     acc.push(c_kv);
                 }
 
-                let mut typed_children = Vec::with_capacity(node_children.len());
                 for (child_pk, child_centroid) in node_children {
                     let ce = ChildEntry::from_centroid(*child_pk, child_centroid.clone());
                     let ce_kv = encode_kv(
@@ -2658,7 +2657,7 @@ pub(crate) fn encode_upper_tree_nodes(
                             partition: *pk,
                             child: *child_pk,
                         },
-                        PersistentValue::ChildEntry(ce.clone()),
+                        PersistentValue::ChildEntry(ce),
                     )?;
                     ref_lt.add_assign(LtHash::from_edge(
                         tree_key.as_bytes(),
@@ -2666,21 +2665,32 @@ pub(crate) fn encode_upper_tree_nodes(
                         ChildEntry::encoded_centroid_slice(&ce_kv.1)?,
                     ));
                     acc.push(ce_kv);
-                    typed_children.push(ce);
                 }
 
-                build_internal_graph(
-                    manifest,
-                    &kernel,
-                    tree_key,
-                    *pk,
-                    header,
-                    &typed_children,
-                    graph_budget,
-                    hard_limits,
-                    check,
-                    |gkv| acc.push(gkv),
-                )?;
+                if manifest.config().local_graph().is_some()
+                    && crate::storage::values::requires_persisted_graph(
+                        header.level(),
+                        header.entry_count(),
+                    )
+                {
+                    let body = crate::search::cache::InternalBody::try_from_centroids(
+                        node_children,
+                        manifest.config().dimension(),
+                        check,
+                    )?;
+                    build_internal_graph(
+                        manifest,
+                        &kernel,
+                        tree_key,
+                        *pk,
+                        header,
+                        &body,
+                        graph_budget,
+                        hard_limits,
+                        check,
+                        |gkv| acc.push(gkv),
+                    )?;
+                }
             }
             Ok((acc.kvs, acc.kv_lthash, def_lt, ref_lt))
         })?;

@@ -402,6 +402,7 @@ impl InternalBody {
     }
 
     /// Converts validated `ChildEntry` values into contiguous SoA storage.
+    #[cfg(test)]
     pub(crate) fn from_child_entries(entries: &[ChildEntry], dimension: usize) -> Self {
         let count = entries.len();
         let mut keys = Vec::with_capacity(count);
@@ -413,6 +414,78 @@ impl InternalBody {
             push_lazy_dispersion(&mut dispersions, index, entry.model().dispersion());
         }
         Self::from_parts(dimension, keys, centroids, dispersions)
+    }
+
+    /// Validates dimension, strictly ascending child Partition Keys, and finite
+    /// centroid coordinates, converting `entries` into contiguous SoA storage.
+    pub(crate) fn try_from_child_entries(
+        entries: &[ChildEntry],
+        dimension: usize,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Self> {
+        Self::try_from_centroid_iter(
+            entries.len(),
+            dimension,
+            entries
+                .iter()
+                .map(|entry| (entry.child(), entry.centroid(), entry.model().dispersion())),
+            check,
+        )
+    }
+
+    /// Validates dimension, strictly ascending child Partition Keys, and finite
+    /// centroid coordinates, converting `(PartitionKey, PartitionCentroid)` pairs
+    /// directly into contiguous SoA storage without materializing `Vec<ChildEntry>`.
+    pub(crate) fn try_from_centroids(
+        entries: &[(PartitionKey, PartitionCentroid)],
+        dimension: usize,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Self> {
+        Self::try_from_centroid_iter(
+            entries.len(),
+            dimension,
+            entries
+                .iter()
+                .map(|(child, centroid)| (*child, centroid.components(), centroid.dispersion())),
+            check,
+        )
+    }
+
+    fn try_from_centroid_iter<'a>(
+        count: usize,
+        dimension: usize,
+        entries: impl Iterator<Item = (PartitionKey, &'a [f32], f64)>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Self> {
+        check()?;
+        let centroid_len = count
+            .checked_mul(dimension)
+            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+        let mut keys = Vec::new();
+        keys.try_reserve_exact(count)
+            .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
+        let mut centroids = Vec::new();
+        centroids
+            .try_reserve_exact(centroid_len)
+            .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
+        let mut dispersions = Vec::new();
+        let mut previous: Option<PartitionKey> = None;
+        for (index, (child, coords, dispersion)) in entries.enumerate() {
+            if index % 64 == 0 {
+                check()?;
+            }
+            if previous.is_some_and(|prev| prev >= child)
+                || coords.len() != dimension
+                || !coords.iter().all(|v| v.is_finite())
+            {
+                return Err(Error::invalid_argument());
+            }
+            previous = Some(child);
+            keys.push(child);
+            centroids.extend_from_slice(coords);
+            push_lazy_dispersion(&mut dispersions, index, dispersion);
+        }
+        Ok(Self::from_parts(dimension, keys, centroids, dispersions))
     }
 
     /// Produces a new `Arc<InternalBody>` by applying canonical sorted removals
@@ -609,9 +682,10 @@ fn push_lazy_dispersion(dispersions: &mut Vec<f64>, index: usize, dispersion: f6
 /// Incremental SoA decoder accumulating one internal partition's validated
 /// Child Entries across bounded raw-scan pages.
 ///
-/// Shared by ordinary internal body scans (`BodyDecoder`) and pipelined cold
-/// graph loads (`cache::graph::read_graph`).
-pub(super) struct InternalBodyBuilder {
+/// Shared by ordinary internal body scans (`BodyDecoder`), pipelined cold
+/// graph loads (`cache::graph::read_graph`), and maintenance transitions
+/// (`storage::graph_transitions`).
+pub(crate) struct InternalBodyBuilder {
     dimension: usize,
     keys: Vec<PartitionKey>,
     centroids: Vec<f32>,
@@ -619,7 +693,7 @@ pub(super) struct InternalBodyBuilder {
 }
 
 impl InternalBodyBuilder {
-    pub(super) fn new(dimension: usize, initial_items: usize) -> Self {
+    pub(crate) fn new(dimension: usize, initial_items: usize) -> Self {
         Self {
             dimension,
             keys: Vec::with_capacity(initial_items),
@@ -628,7 +702,7 @@ impl InternalBodyBuilder {
         }
     }
 
-    pub(super) fn push_raw_page(
+    pub(crate) fn push_raw_page(
         &mut self,
         prefix: &[u8],
         codec: ValueCodec<'_>,
@@ -658,7 +732,7 @@ impl InternalBodyBuilder {
         Ok(())
     }
 
-    pub(super) fn finish(self, expected_count: usize) -> Result<InternalBody> {
+    pub(crate) fn finish(self, expected_count: usize) -> Result<InternalBody> {
         if self.keys.len() != expected_count {
             return Err(Error::new(ErrorKind::Corruption));
         }
@@ -3999,7 +4073,7 @@ mod tests {
 
     fn cached_multi_mib_internal_graph(epoch: u64, partition: PartitionKey) -> Arc<CachedBody> {
         use super::super::local_hnsw::{
-            Centroids, Parameters,
+            Parameters,
             body::InternalGraphBody,
             persistence::{GraphSource, build_records},
         };
@@ -4023,8 +4097,10 @@ mod tests {
             seed: [9; 32],
         };
         let tree = tree_key();
+        let body = Arc::new(InternalBody::from_child_entries(&children, dim));
         let prepared = build_records(
-            Centroids::new(kernel, &children, count as usize, &|| Ok(())).expect("centroids"),
+            &body,
+            kernel,
             GraphSource {
                 index: index(),
                 tree: &tree,
@@ -4036,7 +4112,6 @@ mod tests {
             &|| Ok(()),
         )
         .expect("build_records");
-        let body = Arc::new(InternalBody::from_child_entries(&children, dim));
         let graph = InternalGraphBody::prepared_from_body(
             body,
             kernel,

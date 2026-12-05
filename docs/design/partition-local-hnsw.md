@@ -70,8 +70,8 @@ The graph core is a pure-Rust flat-CSR HNSW engine inside
 [`src/search/local_hnsw/graph.rs`](../../src/search/local_hnsw/graph.rs) with
 zero `unsafe` code and zero C++ dependencies. Immutable topologies store node
 levels and strictly ascending `u16` neighbor ordinals in contiguous flat boxed
-slices with no per-node heap allocations and no runtime locks, supporting direct
-flat-slice cloning without codec round-trips. `InternalGraphBody` wraps the
+slices with no per-node heap allocations and no runtime locks, borrowed directly
+by incremental updates and shared via `Arc<Graph>` without cloning. `InternalGraphBody` wraps the
 partition's columnar SoA projections in shared `Arc<InternalBody>` (shared
 across `Internal -> InternalGraph` cache upgrades and maintenance transition
 sources without deep-cloning centroids). Zero-branch specialized query and write scorers evaluate scalar
@@ -108,7 +108,7 @@ The algorithm has the following constraints:
 - Serial construction and an XXH3-derived seed from the configured seed, Tree
   Key and owning Partition Key produce deterministic output. Level sampling uses
   a fixed SplitMix64 integer random stream and caps levels at
-  `floor(log_M(65536))` (`<= 4` for `M = 16`). The cap also bounds serialization
+  `floor(log_M(16386))` (`<= 3` for `M = 16`). The cap also bounds serialization
   and restoration allocations.
 - Relative Neighborhood Graph (RNG) heuristic neighbor selection, incremental
   insertion, physical node retention/refresh (using `O(n)` linear merges in
@@ -230,8 +230,9 @@ valid creation sources; crossing `GRAPH_MIN_NODES` upward builds and publishes a
 new graph, while dropping below `GRAPH_MIN_NODES` validates the existing graph
 and deletes its descriptor and chunks atomically. When the planning snapshot's
 Header epoch and `GraphDescriptor` binding match an already-validated cached
-`InternalGraphBody`, private preparation clones that validated flat-CSR topology
-directly without rescanning or re-decoding persisted chunks. Uncached existing
+`InternalGraphBody`, private preparation borrows that validated flat-CSR
+topology directly (reusing its `Arc<Graph>` on unchanged-topology epoch updates)
+without cloning or rescanning persisted chunks. Uncached existing
 graph bytes are validated even when the target removes the graph, so deletion
 cannot hide corruption.
 
@@ -284,13 +285,13 @@ value limit is insufficient.
 
 The [compact encoding bound](../../src/search/local_hnsw/codec.rs) is
 `12 + n * (1 + (h + 1) + 2 * (2*M + h*M))` bytes, where
-`h = floor(log_M(65536))`. Across the supported `2 <= M <= 16`, the maximum is
-`12 + 198*n` at `M=16`, `h=4`. A split drain keeps the source/receiver combined
+`h = floor(log_M(16386))`. Across the supported `2 <= M <= 16`, the maximum is
+`12 + 165*n` at `M=16`, `h=3`. A split drain keeps the source/receiver combined
 count at most 16,386. A merge drain can combine a source below minimum occupancy
 (at most 127 nodes) and a receiver up to 16,386 nodes. The latter bounds both
-replacement streams by `2*12 + (127 + 16386)*198 = 3,269,598` compact payload
+replacement streams by `2*12 + (127 + 16386)*165 = 2,724,669` compact payload
 bytes. At 99,995 payload bytes per complete 100,000-byte chunk value this uses
-at most 34 chunks across both streams (at most 1 chunk for the source and 33 for
+at most 29 chunks across both streams (at most 1 chunk for the source and 28 for
 the receiver). Graph metadata and obsolete tail deletes remain inside the shared
 authority envelope.
 
@@ -301,7 +302,8 @@ make an arbitrary topology plan or wider keyspace fit.
 Unified [`GraphMemoryModel`](../../src/search/local_hnsw.rs) is the single
 source of truth for internal partition graph working-memory admission, checked
 at coarse lifecycle boundaries (`warm_search`, `cold_preflight`, `restore_bytes`,
-`cold_restore`, `build_or_update`, and CSR-free `validate_only`) instead of
+`cold_restore`, `build_or_update`, `encode_bytes`, `build_and_encode`, and
+CSR-free `validate_only`) instead of
 per-allocation micro-accounting or byte-throttled workspace growth. Persistent
 `Graph::peak_bytes` is omitted, while `build_graph` continues reporting peak
 construction memory to `ktann.routing.native_build_peak_bytes`. Construction,

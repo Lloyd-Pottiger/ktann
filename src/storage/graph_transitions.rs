@@ -7,35 +7,44 @@
 use std::fmt;
 use std::sync::Arc;
 
+use bytes::Bytes;
+
 use super::backend::{ReadOps, ScanLimits, WriteTxn};
 use super::keys::{LogicalKey, TreeKey};
 use super::values::{
-    ChildEntry, GraphChunk, GraphDescriptor, IndexLifecycle, IndexManifest, PartitionHeader,
-    PersistentValue, requires_persisted_graph,
+    ChildEntry, GRAPH_CHUNK_BYTES, GraphChunk, GraphDescriptor, IndexLifecycle, IndexManifest,
+    PartitionHeader, PersistentValue, ValueCodec, requires_persisted_graph,
 };
 use super::{LogicalRange, LogicalReader, MutationBuilder, ReadLogicalTxn, WriteLogicalTxn};
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
 use crate::search::cache::{
-    BodyEntries, CacheKeyRef, CachedBody, InternalBody, PartitionCache, PartitionKind,
+    BodyEntries, CacheKeyRef, CachedBody, InternalBody, InternalBodyBuilder, PartitionCache,
+    PartitionKind,
 };
 use crate::search::local_hnsw::{
-    Centroids,
     persistence::{
         GraphRecords, GraphSource, admit_cached_validation, build_records, update_cached_records,
         update_records, validate_descriptor_envelope, validate_encoded,
     },
+    validate_body,
 };
 use crate::search::numeric::MetricKernel;
 
 fn corrupt() -> Error {
     Error::new(ErrorKind::Corruption)
 }
+
 fn stale() -> Error {
     Error::new(ErrorKind::RetryableAbort)
 }
+
 fn limit() -> Error {
     Error::new(ErrorKind::LimitExceeded)
 }
+
+/// Canonical persistent wire tag for [`PersistentValue::GraphChunk`] (`0x13`).
+const TAG_GRAPH_CHUNK: u8 = 0x13;
+
 // Covers bounded Manifest/schema clones, vector headers, descriptors, and plans.
 const METADATA_BYTES: usize = 16 * 1024;
 const PAGE: ScanLimits = ScanLimits {
@@ -84,6 +93,36 @@ impl fmt::Debug for SourceBody {
                 .finish(),
         }
     }
+}
+
+/// Parses raw `(key, value)` `GraphChunk` entries from a validated range scan
+/// into zero-copy `(ordinal, GraphChunk)` pairs without `LogicalKey` or
+/// `PersistentValue` decode allocations.
+fn append_raw_graph_chunks(
+    prefix: &[u8],
+    items: Vec<(Bytes, Bytes)>,
+    chunk_count: u32,
+    chunks: &mut Vec<(u32, GraphChunk)>,
+) -> Result<()> {
+    for (raw_key, raw_value) in items {
+        let suffix = raw_key.strip_prefix(prefix).ok_or_else(corrupt)?;
+        let ord_bytes: [u8; 4] = suffix.try_into().map_err(|_| corrupt())?;
+        let ordinal = u32::from_be_bytes(ord_bytes);
+        if ordinal as usize != chunks.len() || ordinal >= chunk_count {
+            return Err(corrupt());
+        }
+        if raw_value.len() < 5 || raw_value[0] != TAG_GRAPH_CHUNK {
+            return Err(corrupt());
+        }
+        let len_bytes: [u8; 4] = raw_value[1..5].try_into().map_err(|_| corrupt())?;
+        let payload_len = u32::from_be_bytes(len_bytes) as usize;
+        if payload_len == 0 || payload_len > GRAPH_CHUNK_BYTES || raw_value.len() != 5 + payload_len
+        {
+            return Err(corrupt());
+        }
+        chunks.push((ordinal, GraphChunk(raw_value.slice(5..))));
+    }
+    Ok(())
 }
 
 async fn scan_graph_chunks<R: LogicalReader, C: Fn() -> Result<()> + ?Sized>(
@@ -319,51 +358,61 @@ impl GraphTransitionSource {
             }
         }
         let dim = manifest.config().dimension();
-        let mut keys = Vec::new();
-        keys.try_reserve_exact(count as usize)
+        let chunk_count = descriptor.as_ref().map_or(0, GraphDescriptor::chunks);
+        let mut chunks = Vec::new();
+        chunks
+            .try_reserve_exact(chunk_count as usize)
             .map_err(|_| limit())?;
-        let mut centroids = Vec::new();
-        centroids
-            .try_reserve_exact((count as usize).checked_mul(dim).ok_or_else(limit)?)
-            .map_err(|_| limit())?;
-        let mut dispersions = Vec::new();
-        let mut cursor = None;
-        let range = LogicalRange::child_entries(&manifest, tree, partition)?;
-        loop {
+        let child_range = LogicalRange::child_entries(&manifest, tree, partition)?;
+        let chunk_range = LogicalRange::graph_chunks(&manifest, tree, partition)?;
+        let mut builder = InternalBodyBuilder::new(dim, (count as usize).min(PAGE.item_limit));
+        let codec = ValueCodec::for_index(&manifest);
+        let mut child_cursor = None;
+        let mut chunk_cursor = None;
+        let mut child_done = false;
+        let mut chunk_done = false;
+        while !child_done || !chunk_done {
             check()?;
-            let (items, next) = txn.scan(&range, cursor.as_ref(), PAGE).await?.into_parts();
-            for item in items {
-                if keys.len() == count as usize {
-                    return Err(corrupt());
+            let (child_page, chunk_page) = match (child_done, chunk_done) {
+                (false, false) => {
+                    let legs = [
+                        (&child_range, child_cursor.as_ref()),
+                        (&chunk_range, chunk_cursor.as_ref()),
+                    ];
+                    let mut pages = txn.batch_scan_raw_validated(&legs, PAGE).await?.into_iter();
+                    let child_page = pages.next().ok_or_else(|| Error::new(ErrorKind::Backend))?;
+                    let chunk_page = pages.next().ok_or_else(|| Error::new(ErrorKind::Backend))?;
+                    (Some(child_page), Some(chunk_page))
                 }
-                let PersistentValue::ChildEntry(child) = item.into_value() else {
-                    return Err(corrupt());
-                };
-                if child.centroid().len() != dim {
-                    return Err(corrupt());
+                (false, true) => {
+                    let page = txn
+                        .scan_raw_validated(&child_range, child_cursor.as_ref(), PAGE)
+                        .await?;
+                    (Some(page), None)
                 }
-                let idx = keys.len();
-                keys.push(child.child());
-                centroids.extend_from_slice(child.centroid());
-                let dispersion = child.model().dispersion();
-                if !dispersions.is_empty() {
-                    dispersions.push(dispersion);
-                } else if dispersion != 0.0 {
-                    dispersions.resize(idx, 0.0);
-                    dispersions.push(dispersion);
+                (true, false) => {
+                    let page = txn
+                        .scan_raw_validated(&chunk_range, chunk_cursor.as_ref(), PAGE)
+                        .await?;
+                    (None, Some(page))
                 }
+                (true, true) => break,
+            };
+            if let Some((items, next)) = child_page {
+                builder.push_raw_page(child_range.prefix(), codec, count as usize, items)?;
+                child_cursor = next;
+                child_done = child_cursor.is_none();
             }
-            cursor = next;
-            if cursor.is_none() {
-                break;
+            if let Some((items, next)) = chunk_page {
+                append_raw_graph_chunks(chunk_range.prefix(), items, chunk_count, &mut chunks)?;
+                chunk_cursor = next;
+                chunk_done = chunk_cursor.is_none();
             }
         }
-        if keys.len() != count as usize {
+        if chunks.len() != chunk_count as usize {
             return Err(corrupt());
         }
-        let body = Arc::new(InternalBody::from_parts(dim, keys, centroids, dispersions));
-        let chunk_count = descriptor.as_ref().map_or(0, GraphDescriptor::chunks);
-        let chunks = scan_graph_chunks(txn, &manifest, tree, partition, chunk_count, check).await?;
+        let body = Arc::new(builder.finish(count as usize)?);
         Ok(Self {
             manifest,
             tree: tree.clone(),
@@ -448,12 +497,7 @@ impl GraphTransitionSource {
             .into_iter()
             .map(|(source, header, next)| {
                 let dim = source.manifest.config().dimension();
-                for entry in &next {
-                    if entry.centroid().len() != dim {
-                        return Err(Error::invalid_argument());
-                    }
-                }
-                let next_body = Arc::new(InternalBody::from_child_entries(&next, dim));
+                let next_body = Arc::new(InternalBody::try_from_child_entries(&next, dim, check)?);
                 Ok((source, header, next_body))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -489,12 +533,7 @@ impl GraphTransitionSource {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<PreparedGraphTransition> {
         let dim = self.manifest.config().dimension();
-        for entry in &next {
-            if entry.centroid().len() != dim {
-                return Err(Error::invalid_argument());
-            }
-        }
-        let next_body = Arc::new(InternalBody::from_child_entries(&next, dim));
+        let next_body = Arc::new(InternalBody::try_from_child_entries(&next, dim, check)?);
         self.prepare_body(next_header, next_body, working_bytes, check)
     }
 
@@ -542,14 +581,13 @@ impl GraphTransitionSource {
                     + METADATA_BYTES,
             )
             .ok_or_else(limit)?;
-        let old = Centroids::from_internal_body(kernel, &old_body, capacity, false, check)
-            .map_err(|e| {
-                if e.kind() == ErrorKind::InvalidArgument {
-                    corrupt()
-                } else {
-                    e
-                }
-            })?;
+        validate_body(kernel, &old_body, capacity, false, check).map_err(|e| {
+            if e.kind() == ErrorKind::InvalidArgument {
+                corrupt()
+            } else {
+                e
+            }
+        })?;
         let target_count = next_header
             .filter(|h| h.level() > 1)
             .map_or(0, |h| h.entry_count()) as usize;
@@ -561,7 +599,7 @@ impl GraphTransitionSource {
         {
             return Err(Error::invalid_argument());
         }
-        let target = Centroids::from_internal_body(kernel, &next, capacity, true, check)?;
+        validate_body(kernel, &next, capacity, true, check)?;
         let target_needs_graph =
             next_header.is_some_and(|h| requires_persisted_graph(h.level(), h.entry_count()));
         let parameters = config.local_graph().ok_or_else(corrupt)?.parameters();
@@ -591,8 +629,9 @@ impl GraphTransitionSource {
                 let next_header = next_header.ok_or_else(corrupt)?;
                 let updated = match cached_graph {
                     Some(graph) => update_cached_records(
-                        old,
-                        target,
+                        &old_body,
+                        &next,
+                        kernel,
                         source,
                         descriptor,
                         graph,
@@ -601,8 +640,9 @@ impl GraphTransitionSource {
                         check,
                     )?,
                     None => update_records(
-                        old,
-                        target,
+                        &old_body,
+                        &next,
+                        kernel,
                         source,
                         descriptor,
                         loaded_chunks,
@@ -617,7 +657,8 @@ impl GraphTransitionSource {
                 match cached_graph {
                     Some(graph) => {
                         admit_cached_validation(
-                            old,
+                            &old_body,
+                            kernel,
                             source,
                             descriptor,
                             graph,
@@ -627,7 +668,8 @@ impl GraphTransitionSource {
                     }
                     None => {
                         let _ = validate_encoded(
-                            old,
+                            &old_body,
+                            kernel,
                             source,
                             descriptor,
                             loaded_chunks,
@@ -638,7 +680,8 @@ impl GraphTransitionSource {
                 }
                 if target_needs_graph && !unchanged {
                     Some(build_records(
-                        target,
+                        &next,
+                        kernel,
                         GraphSource {
                             header: next_header.ok_or_else(corrupt)?,
                             ..source
@@ -652,7 +695,8 @@ impl GraphTransitionSource {
             }
         } else if target_needs_graph {
             Some(build_records(
-                target,
+                &next,
+                kernel,
                 GraphSource {
                     index: manifest.logical_index_id(),
                     tree: &tree,
@@ -704,10 +748,6 @@ impl GraphTransitionSource {
 /// Complete graph action after source validation. A replacement owns both its
 /// persistent records and the exact body that can enter the cache after commit.
 #[derive(Debug)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "bounded per-body publication retains its replacement without another allocation"
-)]
 enum GraphPublication {
     Preserve {
         header: PartitionHeader,
@@ -1735,5 +1775,37 @@ mod tests {
             .kind(),
             ErrorKind::Corruption
         );
+    }
+
+    #[test]
+    fn prepare_and_prepare_batch_reject_unsorted_or_duplicate_child_keys() {
+        use super::super::values::PartitionState;
+
+        let unsorted = vec![
+            ChildEntry::new(PartitionKey::new(5).unwrap(), vec![1.0, 2.0]),
+            ChildEntry::new(PartitionKey::new(3).unwrap(), vec![3.0, 4.0]),
+        ];
+        let duplicate = vec![
+            ChildEntry::new(PartitionKey::new(4).unwrap(), vec![1.0, 2.0]),
+            ChildEntry::new(PartitionKey::new(4).unwrap(), vec![3.0, 4.0]),
+        ];
+        for bad in [unsorted, duplicate] {
+            let hdr = Some(header(bad.len() as u32, 2, PartitionState::Ready));
+            assert_eq!(
+                source()
+                    .prepare(hdr, bad.clone(), MEMORY, &|| Ok(()))
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::InvalidArgument
+            );
+            assert_eq!(
+                GraphTransitionSource::prepare_batch(vec![(source(), hdr, bad)], MEMORY, &|| {
+                    Ok(())
+                })
+                .unwrap_err()
+                .kind(),
+                ErrorKind::InvalidArgument
+            );
+        }
     }
 }

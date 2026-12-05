@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use super::*;
 use crate::api::{IndexConfig, LocalGraphConfig, LogicalIndexId, Metric};
-use crate::search::local_hnsw::{Centroids, persistence::build_records, tests::TestGraph};
+use crate::search::local_hnsw::{exact_search, persistence::build_records, tests::TestGraph};
 use crate::storage::keys;
 use crate::storage::test_support::{MockReadTxn, pk};
 use crate::storage::values::expect_header;
@@ -123,8 +123,10 @@ impl Fixture {
             })
             .collect();
         let kernel = MetricKernel::new(dim, metric).unwrap();
+        let body = InternalBody::try_from_child_entries(&children, dim, &|| Ok(())).unwrap();
         let records = build_records(
-            Centroids::new(kernel, &children, count as usize, &|| Ok(())).unwrap(),
+            &body,
+            kernel,
             GraphSource {
                 index: manifest.logical_index_id(),
                 tree: &tree,
@@ -404,8 +406,10 @@ async fn restored_queries_match_native_search_for_all_metrics() {
             .local_graph()
             .unwrap()
             .parameters();
+        let body = InternalBody::try_from_child_entries(&fixture.children, 3, &|| Ok(())).unwrap();
         let core = TestGraph::build(
-            Centroids::new(kernel, &fixture.children, 64, &|| Ok(())).unwrap(),
+            body,
+            kernel,
             parameters,
             &fixture.tree,
             pk(1),
@@ -754,7 +758,7 @@ async fn warm_hit_skips_descriptor_and_binding_tampering_is_caught_by_verify_and
     let restored = fixture.load(&cold_cache).await;
     assert_eq!(cold_cache.len(), 1);
     let kernel = MetricKernel::new(3, Metric::L2).unwrap();
-    let centroids = Centroids::new(kernel, &fixture.children, 64, &|| Ok(())).unwrap();
+    let body = InternalBody::try_from_child_entries(&fixture.children, 3, &|| Ok(())).unwrap();
     let source = GraphSource {
         index: fixture.index(),
         tree: &fixture.tree,
@@ -769,7 +773,8 @@ async fn warm_hit_skips_descriptor_and_binding_tampering_is_caught_by_verify_and
     };
     assert_eq!(
         crate::search::local_hnsw::persistence::admit_cached_validation(
-            centroids,
+            &body,
+            kernel,
             source,
             &descriptor,
             restored.partition(),
@@ -874,14 +879,16 @@ async fn query_workspace_reuses_and_grows_across_graphs_and_skips_exhaustive() {
         workspace.inner.is_none(),
         "exhaustive beam >= n must not allocate a Workspace"
     );
-    let exact_expected: Vec<_> = Centroids::new(
+    let medium_body =
+        InternalBody::try_from_child_entries(&medium.children, 3, &|| Ok(())).unwrap();
+    let exact_expected: Vec<_> = exact_search(
+        &medium_body,
         MetricKernel::new(3, Metric::L2).unwrap(),
-        &medium.children,
-        medium.children.len(),
+        &query,
+        128,
+        W,
         &|| Ok(()),
     )
-    .unwrap()
-    .exact(&query, 128, W, &|| Ok(()))
     .unwrap()
     .into_iter()
     .map(|hit| {

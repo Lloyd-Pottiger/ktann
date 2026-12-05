@@ -15,7 +15,7 @@ use crate::storage::values::{GraphDescriptor, PartitionHeader};
 pub(crate) struct InternalGraphBody {
     children: Arc<InternalBody>,
     kernel: MetricKernel,
-    graph: Graph,
+    graph: Arc<Graph>,
     /// Present when constructed or fully verified by maintenance; `None` when
     /// restored on the fast ADR-0019 cold-search path (which defers 50 MiB
     /// centroid identity hashing and reachability DFS to `Index::verify`).
@@ -31,7 +31,7 @@ impl InternalGraphBody {
     pub(crate) fn prepared_from_body(
         children: Arc<InternalBody>,
         kernel: MetricKernel,
-        graph: Graph,
+        graph: Arc<Graph>,
         identity: [u8; 16],
         descriptor: GraphDescriptor,
         level: u32,
@@ -68,9 +68,7 @@ impl InternalGraphBody {
         encoded: &[u8],
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Self> {
-        if children.len() > crate::api::MAX_PARTITION_ENTRIES as usize
-            || children.dimension() != kernel.dimension()
-        {
+        if children.len() > graph::MAX_ENGINE_NODES || children.dimension() != kernel.dimension() {
             return Err(corrupt());
         }
         debug_assert!(children.keys().windows(2).all(|pair| pair[0] < pair[1]));
@@ -82,7 +80,7 @@ impl InternalGraphBody {
         Ok(Self {
             children,
             kernel,
-            graph,
+            graph: Arc::new(graph),
             verified_identity: None,
             descriptor,
             level: source.header.level(),
@@ -94,7 +92,7 @@ impl InternalGraphBody {
     /// and chunks in unit tests.
     #[cfg(test)]
     pub(crate) fn restore(
-        children: Box<[ChildEntry]>,
+        children: Box<[crate::storage::values::ChildEntry]>,
         kernel: MetricKernel,
         source: GraphSource<'_>,
         descriptor: GraphDescriptor,
@@ -102,8 +100,8 @@ impl InternalGraphBody {
         working_bytes: usize,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Self> {
-        let centroids =
-            Centroids::new(kernel, &children, children.len(), check).map_err(|error| {
+        let body = InternalBody::try_from_child_entries(&children, kernel.dimension(), check)
+            .map_err(|error| {
                 if error.kind() == ErrorKind::InvalidArgument {
                     corrupt()
                 } else {
@@ -111,22 +109,19 @@ impl InternalGraphBody {
                 }
             })?;
         let (graph, identity) = persistence::restore_graph(
-            centroids,
+            &body,
+            kernel,
             source,
             &descriptor,
             chunks,
             working_bytes,
             check,
         )?;
-        let body = Arc::new(InternalBody::from_child_entries(
-            &children,
-            kernel.dimension(),
-        ));
         let has_dispersion = kernel.metric() == Metric::Cosine && body.has_dispersions();
         Ok(Self {
-            children: body,
+            children: Arc::new(body),
             kernel,
-            graph,
+            graph: Arc::new(graph),
             verified_identity: Some(identity),
             descriptor,
             level: source.header.level(),
@@ -145,7 +140,12 @@ impl InternalGraphBody {
     }
 
     /// Validated immutable flat-CSR graph topology owned by this body.
-    pub(crate) const fn graph(&self) -> &Graph {
+    pub(crate) fn graph(&self) -> &Graph {
+        &self.graph
+    }
+
+    /// Shared `Arc<Graph>` handle for zero-copy reuse on unchanged-topology epochs.
+    pub(crate) const fn graph_arc(&self) -> &Arc<Graph> {
         &self.graph
     }
 
