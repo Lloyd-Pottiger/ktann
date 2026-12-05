@@ -4,10 +4,9 @@
 //!
 //! Bodies contain Child Entries or Leaf Entries, including empty partitions.
 //! Explicit graph-index reads can attach a restored graph sharing the Child
-//! Entries (`Arc<InternalBody>`). Persisted Partition Synopses (including
-//! merged `Synopsis ∪ DrainSynopsis` for `ReceivingSplit` leaves keyed by the
-//! effective combined epoch) are cached under [`PartitionKind::Synopsis`] and
-//! are never synthesized from cached `LeafEntry`s (ADR 0010). Validated
+//! Entries (`Arc<InternalBody>`). Persisted Partition Synopses for non-draining
+//! leaves are cached under [`PartitionKind::Synopsis`] and are never
+//! synthesized from cached `LeafEntry`s (ADR 0010). Validated
 //! canonical raw little-endian `f32` vector slices from `Ready` leaves are
 //! cached under [`PartitionKind::Record`] keyed by `(index, tree_key,
 //! partition, record_id)` and validated against the leaf's monotonic `Ready`
@@ -113,7 +112,7 @@ impl PartitionKind {
     /// Derives the body kind from the snapshot Header level; leaves are level
     /// one.
     #[must_use]
-    const fn from_level(level: u32) -> Self {
+    pub(super) const fn from_level(level: u32) -> Self {
         if level == 1 {
             Self::Leaf
         } else {
@@ -373,6 +372,7 @@ pub(crate) struct InternalBody {
 impl InternalBody {
     /// Wraps validated SoA arrays produced by raw-scan decoding.
     ///
+    /// Callers must supply strictly ascending child `PartitionKey`s.
     /// `dispersions` may be empty (all `0.0`) or aligned with `keys`. All-zero
     /// dispersions are canonicalized to an empty slice to avoid retaining unused
     /// memory.
@@ -384,6 +384,10 @@ impl InternalBody {
     ) -> Self {
         debug_assert!(dispersions.is_empty() || keys.len() == dispersions.len());
         debug_assert_eq!(keys.len().saturating_mul(dimension), centroids.len());
+        debug_assert!(
+            keys.windows(2).all(|pair| pair[0] < pair[1]),
+            "InternalBody keys must be strictly ascending"
+        );
         let dispersions = if dispersions.iter().all(|&d| d == 0.0) {
             Box::new([])
         } else {
@@ -472,11 +476,18 @@ impl InternalBody {
             };
             let out_idx = keys.len();
             if take_old {
-                keys.push(self.keys[old_idx]);
+                let key = self.keys[old_idx];
+                if keys.last().is_some_and(|&prev| prev >= key) {
+                    return Err(Error::new(ErrorKind::Corruption));
+                }
+                keys.push(key);
                 centroids.extend_from_slice(self.centroid(old_idx));
                 push_lazy_dispersion(&mut dispersions, out_idx, self.dispersion(old_idx));
                 old_idx += 1;
             } else if let Some((&add_key, add_centroid)) = added_iter.next() {
+                if keys.last().is_some_and(|&prev| prev >= add_key) {
+                    return Err(Error::new(ErrorKind::Corruption));
+                }
                 keys.push(add_key);
                 centroids.extend_from_slice(add_centroid.components());
                 push_lazy_dispersion(&mut dispersions, out_idx, add_centroid.dispersion());
@@ -532,7 +543,6 @@ impl InternalBody {
     }
 
     /// Returns whether this internal body stores any non-zero dispersions.
-    #[cfg(test)]
     #[inline]
     #[must_use]
     pub(crate) fn has_dispersions(&self) -> bool {
@@ -631,6 +641,9 @@ impl InternalBodyBuilder {
                 return Err(Error::new(ErrorKind::Corruption));
             }
             let child = parse_raw_child_key(prefix, &raw_key)?;
+            if self.keys.last().is_some_and(|&prev| prev >= child) {
+                return Err(Error::new(ErrorKind::Corruption));
+            }
             let start = self.centroids.len();
             self.centroids.resize(start + dim, 0.0_f32);
             let dispersion = codec.decode_child_entry_into(
@@ -1221,37 +1234,6 @@ impl PartitionCache {
         hit
     }
 
-    /// Looks up an epoch-matched `BodyEntries::InternalGraph` hit for the warm
-    /// `beam >= n` direct-routing shortcut.
-    ///
-    /// Emits `ktann.cache.lookup{level="internal", result="hit"}` ONLY when an
-    /// `InternalGraph` hit is returned; emits no metric on miss, stale epoch,
-    /// or projections-only `Internal` body so the subsequent `read_graph` call
-    /// records the single authoritative lookup metric.
-    #[must_use]
-    pub(crate) fn lookup_internal_graph_hit(
-        &self,
-        key: CacheKeyRef<'_>,
-        epoch: u64,
-    ) -> Option<Arc<CachedBody>> {
-        if self.capacity_bytes == 0 || key.kind != PartitionKind::Internal {
-            return None;
-        }
-        let hash = key.hash_u64();
-        let shard = self.read_shard(shard_index(hash));
-        let (hit, _) = shard.lookup_payload(hash, key, epoch, |payload| match payload {
-            CachePayload::Body(body) if matches!(body.entries(), BodyEntries::InternalGraph(_)) => {
-                Some(Arc::clone(body))
-            }
-            _ => None,
-        });
-        drop(shard);
-        if hit.is_some() {
-            metrics::cache_lookup(PartitionKind::Internal, CacheLookupResult::Hit);
-        }
-        hit
-    }
-
     /// Looks up a batch of bodies, locking each touched shard at most once and
     /// emitting one batched `ktann.cache.lookup` counter increment per observed
     /// `(level, result)` pair.
@@ -1336,9 +1318,9 @@ impl PartitionCache {
 
     /// Looks up a batch of epoch-validated persisted `PartitionSynopsis` values.
     ///
-    /// Callers MUST supply the effective snapshot Header epoch (`header.cache_epoch()`
-    /// for `Ready`/`Splitting`/`DrainingSplit`/`Merging`, or
-    /// `header.with_drain(drain_header)?.cache_epoch()` for `ReceivingSplit`).
+    /// Callers MUST supply the snapshot `PartitionHeader::cache_epoch()` for
+    /// non-`ReceivingSplit` leaves (`ReceivingSplit` leaves bypass synopsis
+    /// caching and are evaluated conservatively on search).
     #[must_use]
     pub(crate) fn peek_synopsis_batch(
         &self,
@@ -1358,9 +1340,8 @@ impl PartitionCache {
         )
     }
 
-    /// Publishes a batch of persisted (or merged `ReceivingSplit`)
-    /// `PartitionSynopsis` entries validated against their effective snapshot
-    /// Header epochs.
+    /// Publishes a batch of persisted `PartitionSynopsis` entries validated
+    /// against their snapshot Header epochs.
     pub(crate) fn install_synopsis_batch(&self, items: Vec<CachedSynopsisInstall>) {
         self.install_payload_batch(items.into_iter().map(|item| InstallItem {
             key: CacheKey::new(
@@ -2319,13 +2300,6 @@ pub(crate) struct BodyRequest<'a> {
     pub(crate) header: &'a PartitionHeader,
 }
 
-/// A validated cache hit or a pending cold body scan.
-/// No incomplete body is published to the cache.
-pub(super) enum BodyRead {
-    Cached(Arc<CachedBody>),
-    Scan(BodyScan),
-}
-
 /// Cold-read descriptor carrying only the cache key, snapshot Header, and raw scan range.
 pub(super) struct BodyScan {
     key: CacheKey,
@@ -2361,44 +2335,6 @@ impl BodyScan {
             header: *request.header,
             range,
         })
-    }
-}
-
-impl BodyRead {
-    /// Validates the cache epoch before choosing a snapshot body scan.
-    pub(super) fn start(
-        cache: &PartitionCache,
-        manifest: &IndexManifest,
-        request: &BodyRequest<'_>,
-    ) -> Result<Self> {
-        let kind = PartitionKind::from_level(request.header.level());
-        let key_ref = CacheKeyRef::new(
-            manifest.logical_index_id(),
-            request.tree_key,
-            request.partition,
-            kind,
-        );
-        if let Some(body) = cache.lookup_ref(key_ref, request.header.cache_epoch()) {
-            return Ok(Self::Cached(body));
-        }
-        Ok(Self::Scan(BodyScan::new(manifest, request, kind)?))
-    }
-
-    /// Streams the rest of one body, validates its count, and publishes it.
-    pub(super) async fn finish<T: ReadOps>(
-        self,
-        txn: &mut ReadLogicalTxn<'_, T>,
-        cache: &PartitionCache,
-        manifest: &IndexManifest,
-        check: &(impl Fn() -> Result<()> + Sync),
-    ) -> Result<Arc<CachedBody>> {
-        match self {
-            Self::Cached(body) => Ok(body),
-            Self::Scan(scan) => load_bodies_lockstep(txn, cache, manifest, vec![scan], check)
-                .await?
-                .pop()
-                .ok_or_else(|| Error::new(ErrorKind::Backend)),
-        }
     }
 }
 
@@ -2523,8 +2459,8 @@ async fn await_observing_readiness<F: std::future::Future>(future: F) -> (F::Out
     .await
 }
 
-/// Unified lockstep raw-scan loader used by `load_body`, `load_bodies_lockstep`,
-/// and `visit_internal_bodies`.
+/// Unified lockstep raw-scan loader used by `load_bodies_lockstep` and
+/// `visit_internal_bodies`.
 ///
 /// Validates every body's exact entry count against its snapshot Header before
 /// returning any completed `Arc<CachedBody>`. Real async I/O yields naturally
@@ -2535,7 +2471,6 @@ async fn scan_bodies_lockstep<R: LogicalReader>(
     manifest: &IndexManifest,
     scans: Vec<BodyScan>,
     limits: ScanLimits,
-    prefer_batch_scan: bool,
     check: &(impl Fn() -> Result<()> + Sync),
 ) -> Result<Vec<(CacheKey, Arc<CachedBody>)>> {
     if scans.is_empty() {
@@ -2549,7 +2484,7 @@ async fn scan_bodies_lockstep<R: LogicalReader>(
     let mut next_active = Vec::new();
     while !active.is_empty() {
         check()?;
-        let (pages, resolved_immediately) = if active.len() == 1 && !prefer_batch_scan {
+        let (pages, resolved_immediately) = if active.len() == 1 {
             let decoder = &decoders[active[0]];
             let (page, ready) = await_observing_readiness(reader.scan_raw_validated(
                 &decoder.range,
@@ -2604,8 +2539,7 @@ pub(super) async fn load_bodies_lockstep<T: ReadOps>(
     if scans.is_empty() {
         return Ok(Vec::new());
     }
-    let completed =
-        scan_bodies_lockstep(txn, manifest, scans, BODY_SCAN_LIMITS, false, check).await?;
+    let completed = scan_bodies_lockstep(txn, manifest, scans, BODY_SCAN_LIMITS, check).await?;
     let bodies: Vec<Arc<CachedBody>> = completed.iter().map(|(_, body)| Arc::clone(body)).collect();
     cache.install_batch(completed);
     Ok(bodies)
@@ -2668,8 +2602,7 @@ pub(crate) async fn visit_internal_bodies<R: LogicalReader>(
         return Ok(());
     }
 
-    let completed =
-        scan_bodies_lockstep(reader, manifest, miss_scans, limits, true, &|| Ok(())).await?;
+    let completed = scan_bodies_lockstep(reader, manifest, miss_scans, limits, &|| Ok(())).await?;
     let mut to_install = Vec::new();
     let capacity = cache.map_or(0, PartitionCache::capacity_bytes);
     for (index, (key, body)) in miss_indices.into_iter().zip(completed) {
@@ -2708,37 +2641,6 @@ fn visit_cached_internal_body(
     Ok(())
 }
 
-/// Loads one partition's decoded search body, validated against the snapshot
-/// Header and cached under its cache epoch.
-///
-/// The caller must supply the Header already decoded for this exact Logical
-/// Index, Tree Key, and partition from `txn`'s snapshot. An equal cached epoch
-/// is served without touching the body. On a miss the same transaction scans
-/// and decodes the complete body, whose entry count must equal that Header's
-/// exact count before publishing. Any disagreement is Corruption and nothing
-/// is cached. The body is returned even when it is too large to cache.
-pub(super) async fn load_body<T: ReadOps>(
-    txn: &mut ReadLogicalTxn<'_, T>,
-    cache: &PartitionCache,
-    manifest: &IndexManifest,
-    tree_key: &TreeKey,
-    partition: PartitionKey,
-    header: &PartitionHeader,
-    check: &(impl Fn() -> Result<()> + Sync),
-) -> Result<Arc<CachedBody>> {
-    BodyRead::start(
-        cache,
-        manifest,
-        &BodyRequest {
-            tree_key,
-            partition,
-            header,
-        },
-    )?
-    .finish(txn, cache, manifest, check)
-    .await
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
@@ -2762,9 +2664,9 @@ mod tests {
 
     use super::super::rabitq::RaBitQ;
     use super::{
-        BodyEntries, CacheKey, CacheKeyRef, CachedBody, CachedRecordInstall, CachedSynopsisInstall,
-        InternalBody, LeafBody, NUM_SHARDS, PartitionCache, PartitionKind, load_body,
-        record_entry_bytes, shard_index,
+        BodyEntries, BodyRequest, BodyScan, CacheKey, CacheKeyRef, CachedBody, CachedRecordInstall,
+        CachedSynopsisInstall, InternalBody, InternalBodyBuilder, LeafBody, NUM_SHARDS,
+        PartitionCache, PartitionKind, load_bodies_lockstep, record_entry_bytes, shard_index,
     };
 
     fn index() -> LogicalIndexId {
@@ -3459,25 +3361,35 @@ mod tests {
         partition: u64,
     ) -> Result<(Arc<CachedBody>, MockReadTxn)> {
         let mut txn = ReadLogicalTxn::for_index(mock, manifest);
+        let tree = tree_key();
         let header = expect_header(
             txn.get(LogicalKey::Header {
                 index: manifest.logical_index_id(),
-                tree_key: tree_key(),
+                tree_key: tree.clone(),
                 partition: pk(partition),
             })
             .await?,
         )?
         .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-        let body = load_body(
-            &mut txn,
-            cache,
-            manifest,
-            &tree_key(),
-            pk(partition),
-            &header,
-            &|| Ok(()),
-        )
-        .await?;
+        let kind = PartitionKind::from_level(header.level());
+        let key_ref = CacheKeyRef::new(manifest.logical_index_id(), &tree, pk(partition), kind);
+        let body = if let Some(hit) = cache.lookup_ref(key_ref, header.cache_epoch()) {
+            hit
+        } else {
+            let scan = BodyScan::new(
+                manifest,
+                &BodyRequest {
+                    tree_key: &tree,
+                    partition: pk(partition),
+                    header: &header,
+                },
+                kind,
+            )?;
+            load_bodies_lockstep(&mut txn, cache, manifest, vec![scan], &|| Ok(()))
+                .await?
+                .pop()
+                .ok_or_else(|| Error::new(ErrorKind::Backend))?
+        };
         Ok((body, txn.into_raw()))
     }
 
@@ -3501,18 +3413,21 @@ mod tests {
                 Ok(())
             }
         };
-        let error = load_body(
-            &mut txn,
-            &cache,
+        let tree = tree_key();
+        let scan = BodyScan::new(
             &manifest,
-            &tree_key(),
-            pk(1),
-            &header,
-            &check,
+            &BodyRequest {
+                tree_key: &tree,
+                partition: pk(1),
+                header: &header,
+            },
+            PartitionKind::Leaf,
         )
-        .await
-        .err()
-        .unwrap();
+        .expect("scan");
+        let error = load_bodies_lockstep(&mut txn, &cache, &manifest, vec![scan], &check)
+            .await
+            .err()
+            .unwrap();
         assert_eq!(error.kind(), ErrorKind::Cancelled);
         assert_eq!(txn.into_raw().scans, 1, "stop before the continuation read");
         assert_eq!(cache.len(), 0);
@@ -3779,15 +3694,12 @@ mod tests {
         let tree = tree_key();
         let mut scans = Vec::new();
         for (i, header) in headers.iter().enumerate() {
-            let req = super::BodyRequest {
+            let req = BodyRequest {
                 tree_key: &tree,
                 partition: pk(i as u64 + 1),
                 header,
             };
-            match super::BodyRead::start(&cache, &manifest, &req).expect("start") {
-                super::BodyRead::Scan(scan) => scans.push(scan),
-                super::BodyRead::Cached(_) => panic!("expected miss"),
-            }
+            scans.push(BodyScan::new(&manifest, &req, PartitionKind::Leaf).expect("scan"));
         }
         let mut txn = ReadLogicalTxn::for_index(mock_txn(data), &manifest);
         let bodies = super::load_bodies_lockstep(&mut txn, &cache, &manifest, scans, &|| Ok(()))
@@ -3840,15 +3752,12 @@ mod tests {
         let tree = tree_key();
         let mut scans = Vec::new();
         for (i, header) in headers.iter().enumerate() {
-            let req = super::BodyRequest {
+            let req = BodyRequest {
                 tree_key: &tree,
                 partition: pk(i as u64 + 1),
                 header,
             };
-            match super::BodyRead::start(&cache, &manifest, &req).expect("start") {
-                super::BodyRead::Scan(scan) => scans.push(scan),
-                super::BodyRead::Cached(_) => panic!("expected miss"),
-            }
+            scans.push(BodyScan::new(&manifest, &req, PartitionKind::Leaf).expect("scan"));
         }
         let mut txn = ReadLogicalTxn::for_index(mock_txn(data), &manifest);
         let error = super::load_bodies_lockstep(&mut txn, &cache, &manifest, scans, &|| Ok(()))
@@ -4238,9 +4147,13 @@ mod tests {
         }
 
         assert!(
-            cache
-                .lookup_internal_graph_hit(graph_key.as_ref(), 7)
-                .is_some(),
+            matches!(
+                cache
+                    .lookup(&graph_key, 7)
+                    .as_deref()
+                    .map(CachedBody::entries),
+                Some(BodyEntries::InternalGraph(_))
+            ),
             "multi-MiB InternalGraph must survive Leaf and Record churn"
         );
         assert!(
@@ -4537,5 +4450,50 @@ mod tests {
         assert!(rec_cache.read_shard(target_shard).main.len >= 1);
         assert!(rec_cache.total_bytes() <= rec_cap);
         rec_cache.assert_invariants();
+    }
+
+    #[test]
+    fn internal_body_builder_rejects_duplicate_and_unsorted_child_keys() {
+        let manifest = manifest();
+        let tree = tree_key();
+        let range = crate::storage::LogicalRange::child_entries(&manifest, &tree, pk(1))
+            .expect("child range");
+        let codec = ValueCodec::for_index(&manifest);
+        let (k2, v2) = child_item(&manifest, 1, 2);
+        let (k3, v3) = child_item(&manifest, 1, 3);
+
+        // Duplicate child key fails closed as Corruption.
+        let mut dup = InternalBodyBuilder::new(1, 2);
+        let err = dup
+            .push_raw_page(
+                range.prefix(),
+                codec,
+                2,
+                vec![
+                    (Bytes::from(k2.clone()), Bytes::from(v2.clone())),
+                    (Bytes::from(k2.clone()), Bytes::from(v2.clone())),
+                ],
+            )
+            .expect_err("duplicate child key must fail closed");
+        assert_eq!(err.kind(), ErrorKind::Corruption);
+
+        // Descending child key across or within a page fails closed as Corruption.
+        let mut desc = InternalBodyBuilder::new(1, 2);
+        desc.push_raw_page(
+            range.prefix(),
+            codec,
+            2,
+            vec![(Bytes::from(k3), Bytes::from(v3))],
+        )
+        .expect("first page");
+        let err = desc
+            .push_raw_page(
+                range.prefix(),
+                codec,
+                2,
+                vec![(Bytes::from(k2), Bytes::from(v2))],
+            )
+            .expect_err("descending child key must fail closed");
+        assert_eq!(err.kind(), ErrorKind::Corruption);
     }
 }

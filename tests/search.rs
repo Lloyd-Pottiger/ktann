@@ -720,8 +720,9 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
     assert_eq!(outcome.usage.visited_leaf_entries, 3);
     assert_no_budget_exhaustion(&outcome);
 
-    // Synopsis pruning applies to the crafted targets: only the root body
-    // holds a score of 2, so the targets are provably skipped uncharged.
+    // Level-1 ReceivingSplit targets are treated as conservative MayMatch on
+    // search (skipping DrainSynopsis reads) and filtered exactly via their leaf
+    // bodies; the DrainingSplit root still prunes via its PartitionSynopsis.
     let request = search_request(10).with_predicate(Predicate::Compare {
         field: FieldId(1),
         op: CompareOp::Eq,
@@ -733,8 +734,24 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
         brute_force(&rows, 0.0, 10, |row| row.3 == Some(2))
     );
     assert_eq!(outcome.usage.visited_partitions, 3);
-    assert_eq!(outcome.usage.visited_leaf_entries, 1);
+    assert_eq!(outcome.usage.visited_leaf_entries, 3);
     assert_no_budget_exhaustion(&outcome);
+
+    // Querying a score outside the DrainingSplit root's monotonic Synopsis
+    // (`[1, 3]`) still prunes the root without charging its entry (leaving
+    // only the two conservatively-scanned ReceivingSplit targets).
+    let root_pruned = index
+        .search(search_request(10).with_predicate(Predicate::Compare {
+            field: FieldId(1),
+            op: CompareOp::Eq,
+            value: Value::I64(99),
+        }))
+        .await
+        .expect("root pruned search");
+    assert!(root_pruned.hits.is_empty());
+    assert_eq!(root_pruned.usage.visited_partitions, 3);
+    assert_eq!(root_pruned.usage.visited_leaf_entries, 2);
+    assert_no_budget_exhaustion(&root_pruned);
     runtime.shutdown().await.expect("shutdown");
 }
 

@@ -22,7 +22,6 @@ pub(crate) struct InternalGraphBody {
     verified_identity: Option<[u8; 16]>,
     descriptor: GraphDescriptor,
     level: u32,
-    centroid_bytes: usize,
     has_dispersion: bool,
 }
 
@@ -37,8 +36,7 @@ impl InternalGraphBody {
         descriptor: GraphDescriptor,
         level: u32,
     ) -> Self {
-        let centroid_bytes = children.heap_bytes();
-        let has_dispersion = has_nonzero_dispersion(kernel, &children);
+        let has_dispersion = kernel.metric() == Metric::Cosine && children.has_dispersions();
         Self {
             children,
             kernel,
@@ -46,23 +44,22 @@ impl InternalGraphBody {
             verified_identity: Some(identity),
             descriptor,
             level,
-            centroid_bytes,
             has_dispersion,
         }
     }
 
     /// Complete owned allocation charge while waiting for commit.
     pub(crate) fn retained_bytes(&self) -> usize {
-        self.centroid_bytes + self.additional_bytes()
+        self.children.heap_bytes() + self.additional_bytes()
     }
 
     /// Restores persisted topology for cold search loading directly from an
     /// assembled encoded buffer and canonically decoded SoA child projections.
     ///
-    /// Enforces header/envelope bounds, strictly ascending child keys, payload
-    /// XXH3-128 checksum, and all structural CSR bounds fail-closed without
-    /// hashing centroid coordinates or running a full reachability DFS (both
-    /// audited by `Index::verify` per ADR 0019).
+    /// Enforces header/envelope bounds, payload XXH3-128 checksum, and all
+    /// structural CSR bounds fail-closed while relying on `InternalBody`
+    /// construction for strictly ascending child keys and deferring centroid
+    /// hashing and full reachability DFS to `Index::verify` (ADR 0019).
     pub(crate) fn restore_from_bytes(
         children: Arc<InternalBody>,
         kernel: MetricKernel,
@@ -71,10 +68,17 @@ impl InternalGraphBody {
         encoded: &[u8],
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Self> {
-        validate_canonical_internal_body(&children, kernel.dimension(), check)?;
-        let centroid_bytes = children.heap_bytes();
+        if children.len() > crate::api::MAX_PARTITION_ENTRIES as usize
+            || children.dimension() != kernel.dimension()
+        {
+            return Err(corrupt());
+        }
+        debug_assert!(children.keys().windows(2).all(|pair| pair[0] < pair[1]));
+        debug_assert!(
+            (0..children.len()).all(|i| children.centroid(i).iter().all(|v| v.is_finite()))
+        );
         let graph = restore_graph_from_bytes(source, children.len(), &descriptor, encoded, check)?;
-        let has_dispersion = has_nonzero_dispersion(kernel, &children);
+        let has_dispersion = kernel.metric() == Metric::Cosine && children.has_dispersions();
         Ok(Self {
             children,
             kernel,
@@ -82,7 +86,6 @@ impl InternalGraphBody {
             verified_identity: None,
             descriptor,
             level: source.header.level(),
-            centroid_bytes,
             has_dispersion,
         })
     }
@@ -119,8 +122,7 @@ impl InternalGraphBody {
             &children,
             kernel.dimension(),
         ));
-        let centroid_bytes = body.heap_bytes();
-        let has_dispersion = has_nonzero_dispersion(kernel, &body);
+        let has_dispersion = kernel.metric() == Metric::Cosine && body.has_dispersions();
         Ok(Self {
             children: body,
             kernel,
@@ -128,7 +130,6 @@ impl InternalGraphBody {
             verified_identity: Some(identity),
             descriptor,
             level: source.header.level(),
-            centroid_bytes,
             has_dispersion,
         })
     }
@@ -262,33 +263,6 @@ impl InternalGraphBody {
             check,
         )
     }
-}
-
-fn has_nonzero_dispersion(kernel: MetricKernel, body: &InternalBody) -> bool {
-    kernel.metric() == Metric::Cosine && (0..body.len()).any(|i| body.dispersion(i) > 0.0)
-}
-
-fn validate_canonical_internal_body(
-    body: &InternalBody,
-    dimension: usize,
-    check: &dyn Fn() -> Result<()>,
-) -> Result<()> {
-    if body.len() > crate::api::MAX_PARTITION_ENTRIES as usize || body.dimension() != dimension {
-        return Err(corrupt());
-    }
-    check()?;
-    let mut previous = None;
-    for (index, &key) in body.keys().iter().enumerate() {
-        if index % 64 == 0 {
-            check()?;
-        }
-        if previous.is_some_and(|prev| prev >= key) {
-            return Err(corrupt());
-        }
-        debug_assert!(body.centroid(index).iter().all(|v| v.is_finite()));
-        previous = Some(key);
-    }
-    Ok(())
 }
 
 fn corrupt() -> Error {

@@ -2099,12 +2099,12 @@ mod filtered_tests {
             candidate_ids(&outcome),
             vec![b"a1".as_slice(), b"b1".as_slice()]
         );
-        // 1 root batch (Header(A,1), Header(B,1), speculative Synopsis(B,1))
-        // + 1 leaf batch (Header(A,2), Header(B,2), Synopsis(B,2)): zero Synopsis
-        // reads for MatchAll tree A.
+        // 1 root batch (Header(A,1), Header(B,1) — zero speculative Synopsis reads
+        // on internal roots!) + 1 leaf batch (Header(A,2), Header(B,2), Synopsis(B,2)):
+        // zero Synopsis reads for MatchAll tree A or internal root B.
         let raw = txn.into_raw();
         assert_eq!(raw.gets, 0);
-        assert_eq!(raw.batch_sizes, vec![3, 3]);
+        assert_eq!(raw.batch_sizes, vec![2, 3]);
     }
 
     #[tokio::test]
@@ -2209,10 +2209,11 @@ mod filtered_tests {
         let raw = txn.into_raw();
         // Only the two DrainingSplit State reads use single `get`.
         assert_eq!(raw.gets, 2);
-        // Batches: 1 root batch (2 Header + 2 speculative Synopsis = 4),
-        // then for A's 2 targets: primary (4) + batched drain sidecars (4),
-        // then for B's 2 targets: primary (4) + batched drain sidecars (4).
-        assert_eq!(raw.batch_sizes, vec![4, 4, 4, 4, 4]);
+        // Batches: 1 root Header batch (2) + 1 level-1 root Synopsis batch (2),
+        // then for A's 2 targets: primary (Header+Synopsis = 4) + DrainHeader batch (2, no DrainSynopsis),
+        // then for B's 2 targets: primary (4) + DrainHeader batch (2).
+        // Tree B's prefetched root metadata carries over without re-reading.
+        assert_eq!(raw.batch_sizes, vec![2, 2, 4, 2, 4, 2]);
     }
 
     #[tokio::test]
@@ -2280,7 +2281,7 @@ mod filtered_tests {
         assert_eq!(raw.batch_sizes, vec![3, 2]);
 
         // Filtered: 1 root get, 1 primary (Header+Synopsis) batch (6),
-        // 1 combined (DrainHeader+DrainSynopsis) batch (4).
+        // 1 combined DrainHeader batch (2; ReceivingSplit skips DrainSynopsis on search).
         let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(fixture.items), &manifest);
         let cache = PartitionCache::new(1 << 20);
         let filtered = traverse(
@@ -2304,7 +2305,7 @@ mod filtered_tests {
         );
         let raw = txn.into_raw();
         assert_eq!(raw.gets, 1);
-        assert_eq!(raw.batch_sizes, vec![6, 4]);
+        assert_eq!(raw.batch_sizes, vec![6, 2]);
     }
 
     #[tokio::test]
@@ -2441,6 +2442,7 @@ mod filtered_tests {
     /// FDB consecutive-key adjacency and exact fallback scan counts directly.
     struct RecordingReadTxn {
         inner: MockReadTxn,
+        get_keys: Vec<Vec<u8>>,
         batch_keys: Vec<Vec<Vec<u8>>>,
         scanned_starts: Vec<Vec<u8>>,
     }
@@ -2449,6 +2451,7 @@ mod filtered_tests {
         fn new(items: impl IntoIterator<Item = (Vec<u8>, Vec<u8>)>) -> Self {
             Self {
                 inner: MockReadTxn::new(items),
+                get_keys: Vec::new(),
                 batch_keys: Vec::new(),
                 scanned_starts: Vec::new(),
             }
@@ -2464,6 +2467,7 @@ mod filtered_tests {
 
     impl ReadOps for RecordingReadTxn {
         async fn get(&mut self, key: bytes::Bytes) -> Result<Option<bytes::Bytes>> {
+            self.get_keys.push(key.to_vec());
             self.inner.get(key).await
         }
 
@@ -2667,10 +2671,14 @@ mod filtered_tests {
         .unwrap();
         let stale_raw = stale_txn.into_raw();
         assert_eq!(candidate_ids(&stale), vec![b"r2".as_slice(), b"r3", b"r5"]);
-        // Primary batch fetches 4 Headers; follow-up batch fetches ONLY stale leaf 2's Synopsis!
-        assert_eq!(stale_raw.batch_keys.len(), 2);
+        // Primary batch fetches 4 Headers; single stale follow-up dispatches to
+        // `get_raw` for ONLY stale leaf 2's Synopsis!
+        assert_eq!(stale_raw.batch_keys.len(), 1);
         assert_eq!(stale_raw.batch_keys[0].len(), 4);
-        assert_eq!(stale_raw.batch_keys[1], vec![s2_key]);
+        assert_eq!(
+            stale_raw.get_keys,
+            vec![keys::header_key(id(1), &tree, pk(1)), s2_key]
+        );
 
         // 5. Subsequent search hits the refreshed epoch-1 synopsis with zero KV Synopsis reads.
         let mut refreshed_txn =
@@ -2836,10 +2844,12 @@ mod filtered_tests {
         assert_eq!(warm_raw.batch_sizes, vec![4, 8]);
         assert_eq!(warm_raw.scans, 0);
 
-        // Warm `beam >= n` shortcut: leaf_beam=128 >= GRAPH_MIN_NODES(64) on warm
-        // `InternalGraph` bodies routes directly via `visit_internal` with 0 graph visits!
+        // Warm `beam >= n`: leaf_beam=128 >= GRAPH_MIN_NODES(64) routes through
+        // `route_graph` (which enforces `routing_working_bytes` admission and
+        // delegates to `RoutingGraph::search_with_workspace`'s exhaustive path).
         execution.reset_graph_visits();
-        let mut wide_txn = ReadLogicalTxn::for_index(MockReadTxn::new(fixture.items), &manifest);
+        let mut wide_txn =
+            ReadLogicalTxn::for_index(MockReadTxn::new(fixture.items.clone()), &manifest);
         let wide = super::super::traverse(
             &mut wide_txn,
             &cache,
@@ -2860,10 +2870,41 @@ mod filtered_tests {
         .unwrap();
         assert_eq!(
             execution.graph_visits(),
-            0,
-            "warm InternalGraph with beam >= n must take direct visit_internal shortcut"
+            4,
+            "warm InternalGraph with beam >= n must route through route_graph"
         );
         assert_eq!(wide.visited_partitions(), 1 + 4 + 128);
+        let wide_raw = wide_txn.into_raw();
+        assert_eq!(wide_raw.gets, 1, "zero GraphDescriptor gets on warm graphs");
+        assert_eq!(wide_raw.batch_sizes, vec![4, 128]);
+        assert_eq!(
+            wide_raw.scans, 120,
+            "only the 120 newly reached leaves scan; all 4 warm InternalGraphs and 8 warm leaves hit cache"
+        );
+
+        // Warm `beam >= n` MUST enforce `routing_working_bytes` admission instead
+        // of bypassing `GraphMemoryModel::warm_search`.
+        let tight_execution = SearchExecution::inline_for_tests(1_024);
+        let mut tight_txn = ReadLogicalTxn::for_index(MockReadTxn::new(fixture.items), &manifest);
+        let err = super::super::traverse(
+            &mut tight_txn,
+            &cache,
+            &kernel,
+            TraversalRequest::new(
+                std::sync::Arc::from(QUERY),
+                &trees,
+                None,
+                budgets(512, 64),
+                128,
+            )
+            .unwrap()
+            .with_routing_mode(RoutingMode::PartitionLocalHnsw { ef_search: 32 }),
+            &tight_execution,
+            &mut coop,
+        )
+        .await
+        .expect_err("tight routing_working_bytes must fail closed on warm beam >= n");
+        assert_eq!(err.kind(), ErrorKind::LimitExceeded);
     }
 
     #[tokio::test]
@@ -3534,7 +3575,7 @@ mod filtered_tests {
             "warm HNSW wave must emit exactly 1 internal cache hit per internal partition"
         );
 
-        // Pass 3 (warm, beam=128 >= 64 shortcut): 1 root hit + 2 shortcut hits = 3 hits, 0 misses.
+        // Pass 3 (warm, beam=128 >= 64 via route_graph): 1 root hit + 2 graph hits = 3 hits, 0 misses.
         let rec3 = DebuggingRecorder::new();
         metrics::with_local_recorder(&rec3, || {
             rt.block_on(async {
@@ -3564,11 +3605,11 @@ mod filtered_tests {
         assert_eq!(
             internal_lookups(&rec3),
             (3, 0),
-            "warm beam >= n shortcut must emit exactly 1 internal cache hit per internal partition"
+            "warm beam >= n via route_graph must emit exactly 1 internal cache hit per internal partition"
         );
 
-        // Pass 4 (cold cache, beam=128 >= 64 fallthrough): lookup_internal_graph_hit misses silently
-        // and read_graph records the single miss per HNSW internal -> 3 misses, 0 hits.
+        // Pass 4 (cold cache, beam=128 >= 64 via route_graph): read_graph records the
+        // single miss per HNSW internal -> 3 misses, 0 hits.
         let cold_cache = PartitionCache::new(16 << 20);
         let rec4 = DebuggingRecorder::new();
         metrics::with_local_recorder(&rec4, || {
@@ -4005,5 +4046,337 @@ mod filtered_tests {
             "expected root + A + A1 + 4 wave-1 leaves + B + B1 + leaf 200 = 10 visits"
         );
         assert!(!outcome.partition_budget_exhausted());
+    }
+
+    #[tokio::test]
+    async fn receiving_split_leaf_is_may_match_without_drain_synopsis_and_uses_two_rtts_when_single()
+     {
+        let manifest = manifest();
+        let mut fixture = Fixture::new(&manifest);
+        let tree = fixture.tree(1);
+        fixture.header(&tree, 1, 2, 2, PartitionState::Ready);
+
+        // Leaf 2: ReceivingSplit with 0 primary entries, 1 drained entry (x=100),
+        // primary Synopsis proving x=10 (would be NoMatch!), and NO DrainSynopsis key.
+        fixture.child(&tree, 1, 2, [1.0, 0.0]);
+        fixture.push(
+            keys::header_key(id(1), &tree, pk(2)),
+            PersistentValue::PartitionHeader(
+                PartitionHeader::new(1, 0, 5, PartitionState::ReceivingSplit).unwrap(),
+            ),
+        );
+        fixture.push(
+            keys::drain_header_key(id(1), &tree, pk(2)),
+            PersistentValue::DrainHeader(DrainHeader::new(1, 2)),
+        );
+        fixture.synopsis(&tree, 1, 2, &[10]);
+        fixture.entry(&tree, 1, 2, "drained_match", 100, [1.0, 0.0]);
+
+        // Leaf 3: empty ReceivingSplit (0 primary + 0 drained) must still skip its body scan.
+        fixture.child(&tree, 1, 3, [2.0, 0.0]);
+        fixture.push(
+            keys::header_key(id(1), &tree, pk(3)),
+            PersistentValue::PartitionHeader(
+                PartitionHeader::new(1, 0, 1, PartitionState::ReceivingSplit).unwrap(),
+            ),
+        );
+        fixture.push(
+            keys::drain_header_key(id(1), &tree, pk(3)),
+            PersistentValue::DrainHeader(DrainHeader::empty()),
+        );
+        fixture.synopsis(&tree, 1, 3, &[100]);
+
+        let predicate = compile_expr(
+            Predicate::Compare {
+                field: FieldId(1),
+                op: CompareOp::Eq,
+                value: Value::I64(100),
+            },
+            &manifest,
+        );
+        let kernel = VectorKernel::new(DIMENSION, Metric::L2, SEED).unwrap();
+        let cache = PartitionCache::new(1 << 20);
+
+        let mut txn =
+            ReadLogicalTxn::for_index(RecordingReadTxn::new(fixture.items.clone()), &manifest);
+        let outcome = traverse(
+            &mut txn,
+            &cache,
+            &kernel,
+            TraversalRequest::new(
+                std::sync::Arc::from(QUERY),
+                &[tree_ref(&tree)],
+                Some(&predicate),
+                budgets(16, 16),
+                DEFAULT_LEAF_BEAM,
+            )
+            .unwrap(),
+        )
+        .await
+        .expect("ReceivingSplit must not read DrainSynopsis");
+        assert_eq!(candidate_ids(&outcome), vec![b"drained_match".as_slice()]);
+        assert_eq!(outcome.visited_partitions(), 3);
+        assert_eq!(outcome.visited_leaf_entries(), 1);
+        let raw = txn.into_raw();
+        // Empty leaf 3 body must NOT be scanned.
+        assert_eq!(
+            raw.scan_count_with_prefix(keys::leaf_entry_range(id(1), &tree, pk(3)).start()),
+            0,
+            "empty ReceivingSplit leaf must skip body scan after folding DrainHeader"
+        );
+        // Zero merged synopsis installed into PartitionCache for ReceivingSplit leaves.
+        assert_eq!(
+            cache.has_synopsis_batch(id(1), &[(&tree, pk(2)), (&tree, pk(3))]),
+            vec![false, false],
+            "ReceivingSplit leaves must not install merged synopses into PartitionCache"
+        );
+
+        // Single warm-synopsis ReceivingSplit leaf (VisitBatch::Single): must take
+        // exactly 2 single gets (`Header`, then `DrainHeader`) and ZERO `Synopsis` or
+        // `DrainSynopsis` reads (fixing the prior 3-RTT regression).
+        let mut single_fixture = Fixture::new(&manifest);
+        let single_tree = single_fixture.tree(1);
+        single_fixture.header(&single_tree, 1, 2, 1, PartitionState::Ready);
+        single_fixture.child(&single_tree, 1, 2, [1.0, 0.0]);
+        single_fixture.push(
+            keys::header_key(id(1), &single_tree, pk(2)),
+            PersistentValue::PartitionHeader(
+                PartitionHeader::new(1, 0, 5, PartitionState::ReceivingSplit).unwrap(),
+            ),
+        );
+        single_fixture.push(
+            keys::drain_header_key(id(1), &single_tree, pk(2)),
+            PersistentValue::DrainHeader(DrainHeader::new(1, 2)),
+        );
+        single_fixture.entry(&single_tree, 1, 2, "single_match", 100, [1.0, 0.0]);
+
+        let warm_cache = PartitionCache::new(1 << 20);
+        let mut seeded_syn = PartitionSynopsis::empty(&manifest);
+        seeded_syn.expand(&manifest, &[Value::I64(10)]).unwrap();
+        warm_cache.install_synopsis_batch(vec![crate::search::cache::CachedSynopsisInstall {
+            index: id(1),
+            tree_key: single_tree.clone(),
+            partition: pk(2),
+            epoch: 4,
+            synopsis: std::sync::Arc::new(seeded_syn),
+        }]);
+        let mut single_txn =
+            ReadLogicalTxn::for_index(RecordingReadTxn::new(single_fixture.items), &manifest);
+        let single_out = traverse(
+            &mut single_txn,
+            &warm_cache,
+            &kernel,
+            TraversalRequest::new(
+                std::sync::Arc::from(QUERY),
+                &[tree_ref(&single_tree)],
+                Some(&predicate),
+                budgets(16, 16),
+                DEFAULT_LEAF_BEAM,
+            )
+            .unwrap(),
+        )
+        .await
+        .expect("single warm-synopsis ReceivingSplit succeeds without Synopsis/DrainSynopsis");
+        assert_eq!(candidate_ids(&single_out), vec![b"single_match".as_slice()]);
+        let single_raw = single_txn.into_raw();
+        assert!(
+            single_raw.batch_keys.is_empty(),
+            "single-leaf ReceivingSplit uses single get_raw per round"
+        );
+        assert_eq!(
+            single_raw.get_keys,
+            vec![
+                keys::header_key(id(1), &single_tree, pk(1)),
+                keys::header_key(id(1), &single_tree, pk(2)),
+                keys::drain_header_key(id(1), &single_tree, pk(2)),
+            ],
+            "single warm ReceivingSplit leaf must read only Header then DrainHeader (2 RTTs, no Synopsis)"
+        );
+    }
+
+    #[test]
+    fn root_batch_batches_stale_level1_synopses_without_double_miss_or_internal_synopsis() {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+        let manifest = manifest();
+        let mut fixture = Fixture::new(&manifest);
+        let t_internal = fixture.tree(1);
+        let t_warm = fixture.tree(2);
+        let t_stale_a = fixture.tree(3);
+        let t_stale_b = fixture.tree(4);
+
+        // Tree 1: level-2 internal root (NO Synopsis key on root).
+        fixture.header(&t_internal, 1, 2, 1, PartitionState::Ready);
+        fixture.child(&t_internal, 1, 2, [1.0, 0.0]);
+        fixture.header(&t_internal, 2, 1, 1, PartitionState::Ready);
+        fixture.synopsis(&t_internal, 1, 2, &[100]);
+        fixture.entry(&t_internal, 1, 2, "int_match", 100, [1.0, 0.0]);
+
+        // Trees 2, 3, 4: level-1 leaf roots.
+        for (tree, tv, epoch, name, dist) in [
+            (&t_warm, 2, 1_u64, "warm_match", 2.0),
+            (&t_stale_a, 3, 2_u64, "stale_a_match", 3.0),
+            (&t_stale_b, 4, 2_u64, "stale_b_match", 4.0),
+        ] {
+            fixture.push(
+                keys::header_key(id(1), tree, pk(1)),
+                PersistentValue::PartitionHeader(
+                    PartitionHeader::new(1, 1, epoch, PartitionState::Ready).unwrap(),
+                ),
+            );
+            fixture.synopsis(tree, tv, 1, &[100]);
+            fixture.entry(tree, tv, 1, name, 100, [dist, 0.0]);
+        }
+
+        let cache = PartitionCache::new(1 << 20);
+        let mut matching_syn = PartitionSynopsis::empty(&manifest);
+        matching_syn.expand(&manifest, &[Value::I64(100)]).unwrap();
+        let mut old_syn = PartitionSynopsis::empty(&manifest);
+        old_syn.expand(&manifest, &[Value::I64(10)]).unwrap();
+        cache.install_synopsis_batch(vec![
+            crate::search::cache::CachedSynopsisInstall {
+                index: id(1),
+                tree_key: t_warm.clone(),
+                partition: pk(1),
+                epoch: 1,
+                synopsis: std::sync::Arc::new(matching_syn),
+            },
+            crate::search::cache::CachedSynopsisInstall {
+                index: id(1),
+                tree_key: t_stale_a.clone(),
+                partition: pk(1),
+                epoch: 1,
+                synopsis: std::sync::Arc::new(old_syn.clone()),
+            },
+            crate::search::cache::CachedSynopsisInstall {
+                index: id(1),
+                tree_key: t_stale_b.clone(),
+                partition: pk(1),
+                epoch: 1,
+                synopsis: std::sync::Arc::new(old_syn),
+            },
+        ]);
+
+        let predicate = compile_expr(
+            Predicate::Compare {
+                field: FieldId(1),
+                op: CompareOp::Eq,
+                value: Value::I64(100),
+            },
+            &manifest,
+        );
+        let kernel = VectorKernel::new(DIMENSION, Metric::L2, SEED).unwrap();
+        let trees = [
+            tree_ref(&t_internal),
+            tree_ref(&t_warm),
+            tree_ref(&t_stale_a),
+            tree_ref(&t_stale_b),
+        ];
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let recorder = DebuggingRecorder::new();
+        let (outcome, raw) = metrics::with_local_recorder(&recorder, || {
+            rt.block_on(async {
+                let mut txn = ReadLogicalTxn::for_index(
+                    RecordingReadTxn::new(fixture.items.clone()),
+                    &manifest,
+                );
+                let out = traverse(
+                    &mut txn,
+                    &cache,
+                    &kernel,
+                    TraversalRequest::new(
+                        std::sync::Arc::from(QUERY),
+                        &trees,
+                        Some(&predicate),
+                        budgets(32, 32),
+                        DEFAULT_LEAF_BEAM,
+                    )
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+                (out, txn.into_raw())
+            })
+        });
+
+        assert_eq!(
+            candidate_ids(&outcome),
+            vec![
+                b"int_match".as_slice(),
+                b"warm_match",
+                b"stale_a_match",
+                b"stale_b_match",
+            ]
+        );
+        // Zero single `get`s for stale root synopses!
+        assert!(
+            raw.get_keys.is_empty(),
+            "stale root synopses must batch instead of issuing serial get_raw: {:?}",
+            raw.get_keys
+        );
+        // Batch 0: 4 root Headers only (NO speculative Synopsis for internal root!).
+        // Batch 1: 2 stale level-1 root Synopses coalesced into ONE batch_get!
+        // Batch 2: single leaf (Header + Synopsis) for t_internal's child pk(2).
+        assert_eq!(raw.batch_keys.len(), 3);
+        assert_eq!(
+            raw.batch_keys[0],
+            vec![
+                keys::header_key(id(1), &t_internal, pk(1)),
+                keys::header_key(id(1), &t_warm, pk(1)),
+                keys::header_key(id(1), &t_stale_a, pk(1)),
+                keys::header_key(id(1), &t_stale_b, pk(1)),
+            ]
+        );
+        assert_eq!(
+            raw.batch_keys[1],
+            vec![
+                keys::synopsis_key(id(1), &t_stale_a, pk(1)),
+                keys::synopsis_key(id(1), &t_stale_b, pk(1)),
+            ]
+        );
+        assert_eq!(
+            raw.batch_keys[2],
+            vec![
+                keys::header_key(id(1), &t_internal, pk(2)),
+                keys::synopsis_key(id(1), &t_internal, pk(2)),
+            ]
+        );
+
+        // Verify synopsis lookup metrics: exactly 1 hit (t_warm) and 2 stale_misses
+        // (t_stale_a, t_stale_b) — zero double-miss and zero lookup for internal root!
+        let mut syn_hits = 0_u64;
+        let mut syn_stale = 0_u64;
+        let mut syn_miss = 0_u64;
+        for (key, _, _, value) in recorder.snapshotter().snapshot().into_vec() {
+            if key.key().name() != "ktann.cache.lookup" {
+                continue;
+            }
+            let mut is_synopsis = false;
+            let mut result = "";
+            for label in key.key().labels() {
+                match label.key() {
+                    "level" if label.value() == "synopsis" => is_synopsis = true,
+                    "result" => result = label.value(),
+                    _ => {}
+                }
+            }
+            if is_synopsis && let DebugValue::Counter(count) = value {
+                match result {
+                    "hit" => syn_hits += count,
+                    "stale_miss" => syn_stale += count,
+                    "miss" => syn_miss += count,
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(
+            (syn_hits, syn_stale, syn_miss),
+            (1, 2, 0),
+            "expected exactly 1 hit and 2 stale_misses with zero double-miss"
+        );
     }
 }

@@ -862,7 +862,6 @@ pub(crate) enum PartitionMetaKind {
     Header,
     Synopsis,
     DrainHeader,
-    DrainSynopsis,
 }
 
 impl PartitionMetaKind {
@@ -871,7 +870,6 @@ impl PartitionMetaKind {
             Self::Header => 0x00,
             Self::Synopsis => 0x01,
             Self::DrainHeader => 0x08,
-            Self::DrainSynopsis => 0x09,
         }
     }
 }
@@ -890,9 +888,6 @@ fn encode_partition_meta_key(index: LogicalIndexId, key: PartitionMetaKey<'_>) -
         PartitionMetaKind::Synopsis => keys::synopsis_key(index, key.tree_key, key.partition),
         PartitionMetaKind::DrainHeader => {
             keys::drain_header_key(index, key.tree_key, key.partition)
-        }
-        PartitionMetaKind::DrainSynopsis => {
-            keys::drain_synopsis_key(index, key.tree_key, key.partition)
         }
     })
 }
@@ -936,9 +931,9 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
         Ok(values)
     }
 
-    /// Reads one raw partition-metadata value (`Header`, `Synopsis`,
-    /// `DrainHeader`, or `DrainSynopsis`) from this transaction's snapshot
-    /// without allocating `LogicalKey` or `PersistentValue` wrappers.
+    /// Reads one raw partition-metadata value (`Header`, `Synopsis`, or
+    /// `DrainHeader`) from this transaction's snapshot without allocating
+    /// `LogicalKey` or `PersistentValue` wrappers.
     pub(crate) async fn get_raw(&mut self, key: PartitionMetaKey<'_>) -> Result<Option<Bytes>> {
         let index = match self.binding.manifest {
             Some(manifest) => manifest.logical_index_id(),
