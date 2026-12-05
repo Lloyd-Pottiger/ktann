@@ -15,9 +15,10 @@ and workers do not retain public ownership, so they cannot prevent final-handle
 shutdown. Explicit shutdown closes admission for all associated public handles.
 
 Admission acquires the relevant bounded permit before starting work. Hot
-foreground admission avoids a global lifecycle mutex by tracking live operations
-with a lock-free `AtomicUsize` activity counter and pre-allocated `AtomicU8`
-permit-handoff slots. A foreground in-flight guard is registered before an
+foreground admission avoids a global lifecycle mutex by packing lifecycle phase
+and active-operation count into one lock-free `AtomicUsize`, using borrowed
+`InlineAdmission` guards for non-blocking reads and `Arc<OwnedAdmission>` for
+spawned mutations and blocking-capable operations. A foreground in-flight guard is registered before an
 operation can begin commit and is held by the owned completion path until the
 backend commit finishes, even if the caller drops its future. This is required
 because RocksDB commits cannot be interrupted and any backend may produce an

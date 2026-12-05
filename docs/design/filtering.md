@@ -169,8 +169,7 @@ possible truth value; it must not simply invert a boolean pruning decision.
 An empty partition is `NoMatch`.
 
 Under [ADR 0019](../adr/0019-fail-closed-and-verify-offline.md), read-path
-`PartitionSynopsis::decode_raw` and zero-allocation streaming
-`PartitionSynopsis::classify_raw` validate wire framing, nullability, canonical
+`PartitionSynopsis::decode_raw` validates wire framing, nullability, canonical
 extrema order, and Bloom byte length / trailing zero padding fail-closed without
 read-path popcount scans or `XXH3-128` Bloom re-hashing. Offline `Index::verify`
 audits full Bloom-vs-extrema consistency (`validate_bloom_consistency`) and

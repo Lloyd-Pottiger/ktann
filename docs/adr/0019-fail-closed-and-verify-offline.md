@@ -18,12 +18,11 @@ subsystems:
   full directed layer-0 reachability DFS to offline `Index::verify` and
   maintenance transitions (`validate_encoded`, `restore_graph`,
   `admit_cached_validation`).
-- **Read-path `PartitionSynopsis` decode & streaming classification
-  (`decode_raw`, `classify_raw`)**: fail closed on wire framing, nullability,
-  canonical extrema ordering, and Bloom byte length / trailing zero padding,
-  while deferring `XXH3-128` extrema-in-Bloom and emptiness-vs-popcount checks
-  (`validate_bloom_consistency`) and full leaf-entry recomputation to
-  `Index::verify`.
+- **Read-path `PartitionSynopsis` decode (`decode_raw`)**: fails closed on wire
+  framing, nullability, canonical extrema ordering, and Bloom byte length /
+  trailing zero padding, while deferring `XXH3-128` extrema-in-Bloom and
+  emptiness-vs-popcount checks (`validate_bloom_consistency`) and full
+  leaf-entry recomputation to `Index::verify`.
 - **Zero-Tree-Key search startup (`open_zero_tree_key_search`)**: batches only
   `Manifest` (validated first via `expected_active_manifest_bytes` `memcmp`)
   and speculative root `Header`, omitting the discarded empty `TreeManifest`

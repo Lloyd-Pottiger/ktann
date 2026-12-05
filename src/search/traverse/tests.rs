@@ -2507,7 +2507,7 @@ mod filtered_tests {
         let trees = [tree_ref(&tree)];
         let kernel = VectorKernel::new(DIMENSION, Metric::L2, SEED).unwrap();
 
-        // 1. Uncached cold baseline (`capacity = 0`) uses zero-alloc `classify_raw`.
+        // 1. Uncached cold baseline (`capacity = 0`) decodes raw synopses without caching.
         let mut uncached_txn =
             ReadLogicalTxn::for_index(RecordingReadTxn::new(fixture.items.clone()), &manifest);
         let uncached_cache = PartitionCache::new(0);

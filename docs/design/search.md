@@ -273,11 +273,9 @@ filtered leaf visits on schemas with synopsis-tracked fields:
   from batch #1 and validate by epoch via `PartitionCache::peek_synopsis_batch`,
   while cold leaves place `(Header = 0x00, Synopsis = 0x01)` immediately
   adjacent so FoundationDB coalesces each pair into one range read;
-- for cold persisted synopses, handling branches on `cache.capacity_bytes()`:
-  when caching is disabled (`0`), raw bytes classify zero-allocation via
-  `PartitionSynopsis::classify_raw`; when caching is enabled (`> 0`), raw bytes
-  decode via `PartitionSynopsis::decode_raw`, classify, and batch-install into
-  `PartitionCache` via `install_synopsis_batch`;
+- cold persisted synopses decode once via `PartitionSynopsis::decode_raw`,
+  classify against the predicate, and batch-install into `PartitionCache` via
+  `install_synopsis_batch` whenever caching is enabled (`capacity_bytes > 0`);
 - any stale synopsis misses and level-1 `ReceivingSplit` drain sidecars
   (`DrainHeader = 0x08`, `DrainSynopsis = 0x09`, kept adjacent for FDB
   coalescing) coalesce into at most one follow-up `batch_get_raw` per wave in
@@ -573,9 +571,9 @@ visited child body consumes its ordinary visit.
   signed `i8` query quantization and overflow-free `i32` dot products, zero
   vectors, malformed payloads, ADR 0031 routing bit-determinism, and exact `f64`
   distance.
-- Predicate properties compare compiled monomorphic evaluation and streaming
-  synopsis truth sets with a simple SQL three-valued oracle over boundary values
-  and NULLs.
+- Predicate properties compare compiled monomorphic evaluation and synopsis
+  truth sets with a simple SQL three-valued oracle over boundary values and
+  NULLs.
 - Deterministic tests cover bounded DNF Tree Key planning, scan budgets,
   traversal ordering, `LazyHnswFallback`, `EffectiveLeaves` wave floor and
   anti-starvation, every exhaustion dimension, and intermediate topology
