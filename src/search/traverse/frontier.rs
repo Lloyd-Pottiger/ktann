@@ -14,7 +14,7 @@ use std::num::NonZeroU32;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
 use crate::runtime::routing_graph::SearchGraphRequest;
-use crate::search::cache::graph::QueryWorkspace;
+use crate::search::cache::graph::{GraphRead, QueryWorkspace};
 use crate::search::cache::{BodyEntries, BodyRequest, CachedBody};
 use crate::search::numeric::compare_finite;
 use crate::search::{CoopBudget, beam_width};
@@ -394,6 +394,69 @@ impl Frontier {
         Ok(())
     }
 
+    /// Accounted heap bytes currently held by this traversal's reusable HNSW
+    /// query workspace and candidate buffer.
+    pub(super) fn workspace_allocated_bytes(&self) -> usize {
+        self.workspace.allocated_bytes()
+    }
+
+    /// Lower-bound retained bytes currently held by frontier, pending buckets,
+    /// inputs, and candidates before admitting additional children.
+    pub(super) fn base_retained_bytes(
+        &self,
+        context: &VisitContext<'_>,
+        candidate_bytes: usize,
+    ) -> Result<usize> {
+        self.total_retained_bytes(context, 0, 0, candidate_bytes)
+    }
+
+    /// Conservative upper bound on caller retained bytes across a contiguous
+    /// sub-wave of graph-routed parent `headers`.
+    ///
+    /// For a 1-element slice (`&[header]`), this matches the exact single-parent
+    /// retained accounting passed to [`RoutingExecution::route_search_graph`].
+    pub(super) fn graph_subwave_retained_bytes(
+        &self,
+        context: &VisitContext<'_>,
+        headers: &[PartitionHeader],
+        remaining: u32,
+        candidate_bytes: usize,
+    ) -> Result<usize> {
+        let retain_fallback = self.retains_branches();
+        let multi = headers.len() > 1;
+        let mut admitted = 0_usize;
+        let mut fallback_extra = 0_usize;
+        for header in headers {
+            let child_level = child_level_of(header)?;
+            let beam = beam_width(context.request.leaf_beam, child_level.get()) as usize;
+            let cap = self
+                .pending
+                .cap_for(child_level.get(), context.request.leaf_beam, remaining);
+            let expected_emitted = (header.entry_count() as usize).min(beam);
+            admitted = admitted
+                .checked_add(expected_emitted.min(cap))
+                .ok_or_else(limit)?;
+            if retain_fallback {
+                // Multi-parent subwaves also reserve 2x `HnswFallbackParent`
+                // slot growth for `Vec::push` doubling in `fallback_parents`.
+                let per_parent = if multi {
+                    2 * size_of::<HnswFallbackParent>()
+                } else {
+                    size_of::<HnswFallbackParent>()
+                };
+                let extra = per_parent
+                    .saturating_add(expected_emitted.saturating_mul(size_of::<PartitionKey>()));
+                fallback_extra = fallback_extra.checked_add(extra).ok_or_else(limit)?;
+            }
+        }
+        let extra_buckets = headers.len().saturating_sub(1);
+        self.routing_bytes_for_admitted(admitted, extra_buckets)?
+            .checked_add(candidate_bytes)
+            .and_then(|bytes| bytes.checked_add(context.input_bytes))
+            .and_then(|bytes| bytes.checked_add(fallback_extra))
+            .ok_or_else(limit)
+    }
+
     /// Exposes one internal partition's local-HNSW candidates to the next depth.
     ///
     /// Under filtered `PartitionLocalHnsw` routing (`self.retains_branches()`),
@@ -401,11 +464,16 @@ impl Frontier {
     /// lightweight [`HnswFallbackParent`] so Exact fallback can inspect the
     /// remaining children ONLY if the HNSW leaves run dry before hitting
     /// `leaf_beam` effective leaves.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal graph visit binds transaction, context, visit metadata, optional prefetched read, remaining budget, candidate bytes, and coop budget"
+    )]
     pub(super) async fn visit_graph<T: ReadOps>(
         &mut self,
         txn: &mut ReadLogicalTxn<'_, T>,
         context: &VisitContext<'_>,
         visit: &PreparedVisit<'_>,
+        prefetched: Option<GraphRead>,
         remaining: u32,
         candidate_bytes: usize,
         coop: &mut CoopBudget,
@@ -419,39 +487,50 @@ impl Frontier {
         let cap = self
             .pending
             .cap_for(child_level.get(), context.request.leaf_beam, remaining);
-        let expected_emitted = (header.entry_count() as usize).min(beam);
-        let fallback_extra = if retain_fallback {
-            size_of::<HnswFallbackParent>()
-                .saturating_add(expected_emitted.saturating_mul(size_of::<PartitionKey>()))
-        } else {
-            0
+        self.workspace = match prefetched {
+            Some(read) => {
+                context
+                    .execution
+                    .route_search_graph_read(
+                        context.cache,
+                        read,
+                        context.request.routing,
+                        beam,
+                        ef_search,
+                        std::mem::take(&mut self.workspace),
+                    )
+                    .await?
+            }
+            None => {
+                let retained = self.graph_subwave_retained_bytes(
+                    context,
+                    std::slice::from_ref(header),
+                    remaining,
+                    candidate_bytes,
+                )?;
+                context
+                    .execution
+                    .route_search_graph(
+                        txn,
+                        context.cache,
+                        context.manifest,
+                        SearchGraphRequest {
+                            body: BodyRequest {
+                                tree_key: &context.request.trees[entry.tree as usize],
+                                partition: entry.partition,
+                                header,
+                            },
+                            retained_bytes: retained,
+                            query: context.request.routing,
+                            beam,
+                            ef_search,
+                        },
+                        std::mem::take(&mut self.workspace),
+                    )
+                    .await?
+            }
         };
-        let retained = self
-            .total_retained_bytes(context, expected_emitted, cap, candidate_bytes)?
-            .checked_add(fallback_extra)
-            .ok_or_else(limit)?;
-        let output = context
-            .execution
-            .route_search_graph(
-                txn,
-                context.cache,
-                context.manifest,
-                SearchGraphRequest {
-                    body: BodyRequest {
-                        tree_key: &context.request.trees[entry.tree as usize],
-                        partition: entry.partition,
-                        header,
-                    },
-                    retained_bytes: retained,
-                    query: context.request.routing,
-                    beam,
-                    ef_search,
-                },
-                std::mem::take(&mut self.workspace),
-            )
-            .await?;
-        self.workspace = output.workspace;
-        let emitted_count = output.candidates.len();
+        let emitted_count = self.workspace.candidates().len();
         let mut hnsw_emitted = if retain_fallback && emitted_count < header.entry_count() as usize {
             let mut ids = Vec::new();
             ids.try_reserve_exact(emitted_count).map_err(|_| limit())?;
@@ -460,9 +539,12 @@ impl Frontier {
             None
         };
         if emitted_count > 0 {
-            let mut bucket = self.pending.open_bucket(child_level.get(), entry.tree);
+            let Self {
+                pending, workspace, ..
+            } = self;
+            let mut bucket = pending.open_bucket(child_level.get(), entry.tree);
             let mut uncharged = 0_usize;
-            for (child, distance) in output.candidates {
+            for &(child, distance) in workspace.candidates() {
                 if uncharged >= 64 {
                     coop.consume(uncharged * 64, &|| context.execution.checkpoint())
                         .await?;
@@ -610,7 +692,10 @@ impl Frontier {
     /// selected-edge reference set, and growth for up to `min(children, cap)`
     /// newly admitted candidates.
     fn routing_bytes(&self, children: usize, cap: usize) -> Result<usize> {
-        let admitted = children.min(cap);
+        self.routing_bytes_for_admitted(children.min(cap), 0)
+    }
+
+    fn routing_bytes_for_admitted(&self, admitted: usize, extra_buckets: usize) -> Result<usize> {
         let identities = self
             .referenced
             .len()
@@ -623,10 +708,23 @@ impl Frontier {
         let referenced_bytes = identities
             .checked_mul(2 * (size_of::<(u32, PartitionKey)>() + 1))
             .ok_or_else(limit)?;
+        // For multi-parent subwaves (`extra_buckets > 0`), earlier parents in
+        // the subwave can double existing `PendingBucket` capacities (`2x`) and
+        // initialize newly touched buckets at `MIN_NON_ZERO_CAP = 4`, so bound
+        // `pending_capacity` conservatively on top of the 2x admitted growth.
+        let pending_entries = if extra_buckets > 0 {
+            self.pending
+                .pending_capacity
+                .checked_mul(2)
+                .and_then(|cap| cap.checked_add(extra_buckets.saturating_add(1).saturating_mul(4)))
+                .ok_or_else(limit)?
+        } else {
+            self.pending.pending_capacity
+        };
         let existing_entries = self
             .frontier
             .capacity()
-            .checked_add(self.pending.pending_capacity)
+            .checked_add(pending_entries)
             .ok_or_else(limit)?;
         // Account for up to 2x transient buffer coexistence while one bucket grows.
         let entry_bytes = admitted
@@ -639,6 +737,7 @@ impl Frontier {
             .buckets
             .len()
             .checked_add(1)
+            .and_then(|buckets| buckets.checked_add(extra_buckets))
             .and_then(|buckets| buckets.checked_mul(size_of::<((u32, u32), PendingBucket)>() + 32))
             .ok_or_else(limit)?;
         referenced_bytes

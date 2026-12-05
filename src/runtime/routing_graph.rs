@@ -10,13 +10,11 @@ use super::{
     AdmissionToken, LazyAdmission, OperationContext, check_control, compute::controlled_compute,
 };
 use crate::api::{Error, ErrorKind, OperationOptions, PartitionKey, Result};
-use crate::search::cache::graph::{
-    GraphRead, GraphRoutingOutput, GraphRoutingRequest, QueryWorkspace, RoutingGraph, read_graph,
-};
+use crate::search::cache::graph::{GraphRead, QueryWorkspace, RoutingGraph, read_graph};
 use crate::search::cache::{BodyRequest, PartitionCache};
+use crate::storage::ReadLogicalTxn;
 use crate::storage::backend::{Backend, ReadOps};
 use crate::storage::values::IndexManifest;
-use crate::storage::{LogicalReader, ReadLogicalTxn};
 
 /// Bounds inline float-comparison work on an async worker thread for warm
 /// pure-Rust HNSW routing (~1 ms cap at SIMD throughput), eliminating
@@ -49,26 +47,6 @@ fn should_run_hnsw_inline(
         .saturating_mul(query_dim)
         .saturating_mul(query_count)
         <= INLINE_GRAPH_MAX_FLOATS
-}
-
-/// Borrowed read metadata and workspace threaded into [`RoutingExecution::execute_graph_read`].
-struct GraphReadContext<'a> {
-    cache: &'a PartitionCache,
-    manifest: &'a IndexManifest,
-    body: BodyRequest<'a>,
-    retained_bytes: usize,
-    workspace: QueryWorkspace,
-}
-
-/// Borrowed wave inputs and reusable scratch for foreground write routing over
-/// one local-graph body.
-pub(crate) struct WriteGraphWave<'a> {
-    pub(crate) body: BodyRequest<'a>,
-    pub(crate) retained_bytes: usize,
-    pub(crate) routings: &'a [&'a [f32]],
-    pub(crate) members: &'a [(usize, usize)],
-    pub(crate) beam: usize,
-    pub(crate) workspace: QueryWorkspace,
 }
 
 /// Borrowed search-routing inputs avoiding `Arc<[f32]>` allocation on inline hits.
@@ -164,14 +142,20 @@ impl RoutingExecution<'_> {
         .await
     }
 
-    /// Loads one local graph through `reader` and resolves whether execution
-    /// stays inline on the current task (on warm inline-sized hits or when
-    /// offloading is disabled) or runs on the blocking pool, publishing any
-    /// cold-restored body into `cache` after checking caller control.
-    async fn execute_graph_read<R, S, T, F>(
+    /// Executes one admitted [`GraphRead`] inline (on warm inline-sized hits
+    /// or when offloading is disabled) or on the blocking pool, dropping any
+    /// retained [`QueryWorkspace`] ahead of cold restoration whenever keeping
+    /// it would exceed `load.restore_headroom_bytes()`, and publishing any
+    /// restored body into `cache` after checking caller control.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "unified inline/offload graph execution binds cache, admitted read, workspace, caller state, and dispatch closures"
+    )]
+    async fn execute_prefetched_graph<S, T, F>(
         &self,
-        reader: &mut R,
-        ctx: GraphReadContext<'_>,
+        cache: &PartitionCache,
+        input: GraphRead,
+        mut workspace: QueryWorkspace,
         state: S,
         can_inline: impl FnOnce(&RoutingGraph) -> bool,
         run_inline: impl FnOnce(
@@ -183,40 +167,33 @@ impl RoutingExecution<'_> {
         prepare_offload: impl FnOnce(S) -> Result<F>,
     ) -> Result<T>
     where
-        R: LogicalReader,
         T: Send + 'static,
         F: FnOnce(RoutingGraph, QueryWorkspace, &(dyn Fn() -> Result<()> + Sync)) -> Result<T>
             + Send
             + 'static,
     {
         let check = || self.checkpoint();
-        let input = read_graph(
-            reader,
-            ctx.cache,
-            ctx.manifest,
-            ctx.body,
-            self.working_bytes,
-            ctx.retained_bytes,
-            &check,
-        )
-        .await?;
         match input {
             GraphRead::Cached(graph) if !self.offload || can_inline(&graph) => {
                 self.checkpoint()?;
-                run_inline(state, graph, ctx.workspace, &check)
+                run_inline(state, graph, workspace, &check)
             }
             GraphRead::Load(load) if !self.offload => {
+                if workspace.allocated_bytes() > load.restore_headroom_bytes() {
+                    workspace = QueryWorkspace::default();
+                }
                 let (key, cached_body, graph) = load.restore_uninstalled(&check)?;
-                let output = run_inline(state, graph, ctx.workspace, &check)?;
+                let output = run_inline(state, graph, workspace, &check)?;
                 self.checkpoint()?;
-                ctx.cache.install(key, cached_body);
+                cache.install(key, cached_body);
                 Ok(output)
             }
             input => {
-                // Keep `ctx.workspace` reusable across cold graph loads;
-                // `RoutingGraph::prepare_workspace` enforces `working_bytes`
-                // and drops or reallocates only if it no longer fits.
-                let scratch = ctx.workspace;
+                if let GraphRead::Load(load) = &input
+                    && workspace.allocated_bytes() > load.restore_headroom_bytes()
+                {
+                    workspace = QueryWorkspace::default();
+                }
                 let work = prepare_offload(state)?;
                 let (installed, output) = self
                     .run_compute(move |check| {
@@ -227,49 +204,37 @@ impl RoutingExecution<'_> {
                                 (Some((key, cached_body)), graph)
                             }
                         };
-                        let output = work(graph, scratch, check)?;
+                        let output = work(graph, workspace, check)?;
                         Ok((installed, output))
                     })
                     .await?;
                 if let Some((key, cached_body)) = installed {
                     self.checkpoint()?;
-                    ctx.cache.install(key, cached_body);
+                    cache.install(key, cached_body);
                 }
                 Ok(output)
             }
         }
     }
 
-    /// Loads one local graph through the query's snapshot, borrowing `query`
-    /// without allocating `Arc<[f32]>` on inline hits and fusing cold
-    /// restoration + HNSW search into one blocking task before publishing into
-    /// `cache`.
-    pub(crate) async fn route_search_graph<T: ReadOps>(
+    /// Executes search routing over one already-prefetched [`GraphRead`]
+    /// (from [`read_graph`] or a multi-parent [`GraphBatch`]), returning the
+    /// reused [`QueryWorkspace`] populated with mapped candidates.
+    pub(crate) async fn route_search_graph_read(
         &self,
-        txn: &mut ReadLogicalTxn<'_, T>,
         cache: &PartitionCache,
-        manifest: &IndexManifest,
-        request: SearchGraphRequest<'_>,
+        read: GraphRead,
+        query: &[f32],
+        beam: usize,
+        ef_search: usize,
         workspace: QueryWorkspace,
-    ) -> Result<GraphRoutingOutput> {
-        let SearchGraphRequest {
-            body,
-            retained_bytes,
-            query,
-            beam,
-            ef_search,
-        } = request;
+    ) -> Result<QueryWorkspace> {
         let query_dim = query.len();
-        let output = self
-            .execute_graph_read(
-                txn,
-                GraphReadContext {
-                    cache,
-                    manifest,
-                    body,
-                    retained_bytes,
-                    workspace,
-                },
+        let workspace = self
+            .execute_prefetched_graph(
+                cache,
+                read,
+                workspace,
                 query,
                 |graph| {
                     should_run_hnsw_inline(
@@ -296,81 +261,67 @@ impl RoutingExecution<'_> {
             .await?;
         #[cfg(test)]
         self.graph_visits.fetch_add(1, Ordering::Relaxed);
-        Ok(output)
+        Ok(workspace)
     }
 
-    /// Compatibility entry point accepting [`GraphRoutingRequest`] for
-    /// `search::cache::graph::tests`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "used by search::cache::graph::tests until GraphRoutingRequest borrows &[f32]"
-        )
-    )]
-    pub(crate) async fn route_graph<T: ReadOps>(
+    /// Loads one local graph through the query's snapshot, borrowing `query`
+    /// without allocating `Arc<[f32]>` on inline hits and fusing cold
+    /// restoration + HNSW search into one blocking task before publishing into
+    /// `cache`.
+    pub(crate) async fn route_search_graph<T: ReadOps>(
         &self,
         txn: &mut ReadLogicalTxn<'_, T>,
         cache: &PartitionCache,
         manifest: &IndexManifest,
-        request: GraphRoutingRequest<'_>,
+        request: SearchGraphRequest<'_>,
         workspace: QueryWorkspace,
-    ) -> Result<GraphRoutingOutput> {
-        let GraphRoutingRequest {
+    ) -> Result<QueryWorkspace> {
+        let SearchGraphRequest {
             body,
             retained_bytes,
             query,
             beam,
             ef_search,
         } = request;
-        self.route_search_graph(
+        let check = || self.checkpoint();
+        let read = read_graph(
             txn,
             cache,
             manifest,
-            SearchGraphRequest {
-                body,
-                retained_bytes,
-                query: &query,
-                beam,
-                ef_search,
-            },
-            workspace,
+            body,
+            self.working_bytes,
+            retained_bytes,
+            &check,
         )
-        .await
+        .await?;
+        self.route_search_graph_read(cache, read, query, beam, ef_search, workspace)
+            .await
     }
 
-    /// Loads one local graph through a write transaction's snapshot and routes
-    /// `wave.members` (`(member_index, repetitions)`) against `wave.routings`,
-    /// executing bounded warm batches inline and fusing cold restoration +
-    /// routing into one blocking task before publishing into `cache`.
-    pub(crate) async fn route_write_graph<R: LogicalReader>(
+    /// Executes foreground write routing over one already-prefetched
+    /// [`GraphRead`] (from [`read_graph`] or a multi-parent [`GraphBatch`]),
+    /// reusing `workspace` (HNSW scratch and candidate buffer) across every
+    /// member and parent.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "batched write routing binds cache, dimension, prefetched read, query slices, member specs, beam, workspace, and hit callback"
+    )]
+    pub(crate) async fn route_write_graph_read(
         &self,
-        reader: &mut R,
         cache: &PartitionCache,
-        manifest: &IndexManifest,
-        wave: WriteGraphWave<'_>,
-        candidate_buf: &mut Vec<(PartitionKey, f64)>,
+        dimension: usize,
+        read: GraphRead,
+        routings: &[&[f32]],
+        members: &[(usize, usize)],
+        beam: usize,
+        workspace: QueryWorkspace,
         mut on_hit: impl FnMut(usize, usize, PartitionKey, f64),
     ) -> Result<(RoutingGraph, QueryWorkspace)> {
-        let WriteGraphWave {
-            body,
-            retained_bytes,
-            routings,
-            members,
-            beam,
-            workspace,
-        } = wave;
-        let dimension = manifest.config().dimension();
         let (graph, workspace, offloaded_hits) = self
-            .execute_graph_read(
-                reader,
-                GraphReadContext {
-                    cache,
-                    manifest,
-                    body,
-                    retained_bytes,
-                    workspace,
-                },
+            .execute_prefetched_graph(
+                cache,
+                read,
+                workspace,
                 (),
                 |graph| {
                     should_run_hnsw_inline(
@@ -389,10 +340,9 @@ impl RoutingExecution<'_> {
                             beam,
                             WRITE_HNSW_EF,
                             &mut workspace,
-                            candidate_buf,
                             check,
                         )?;
-                        for &(child, distance) in candidate_buf.iter() {
+                        for &(child, distance) in workspace.candidates() {
                             on_hit(member, repetitions, child, distance);
                         }
                     }
@@ -421,7 +371,6 @@ impl RoutingExecution<'_> {
                             hit_counts
                                 .try_reserve_exact(member_specs.len())
                                 .map_err(|_| limit())?;
-                            let mut local_buf = Vec::new();
                             for (slot, &(member, repetitions)) in member_specs.iter().enumerate() {
                                 let start = slot * dimension;
                                 let query = &packed_queries[start..start + dimension];
@@ -430,11 +379,11 @@ impl RoutingExecution<'_> {
                                     beam,
                                     WRITE_HNSW_EF,
                                     &mut scratch,
-                                    &mut local_buf,
                                     check,
                                 )?;
-                                hit_counts.push((member, repetitions, local_buf.len()));
-                                flat_hits.extend_from_slice(&local_buf);
+                                let hits = scratch.candidates();
+                                hit_counts.push((member, repetitions, hits.len()));
+                                flat_hits.extend_from_slice(hits);
                             }
                             Ok((graph, scratch, Some((hit_counts, flat_hits))))
                         },
@@ -492,11 +441,10 @@ fn execute_graph_routing(
     ef_search: usize,
     mut workspace: QueryWorkspace,
     check: &(dyn Fn() -> Result<()> + Sync),
-) -> Result<GraphRoutingOutput> {
+) -> Result<QueryWorkspace> {
     #[cfg(feature = "benchmark")]
     let started = std::time::Instant::now();
-    let (candidates, stats) =
-        graph.search_with_workspace(query, beam, ef_search, &mut workspace, check)?;
+    let stats = graph.search_with_workspace(query, beam, ef_search, &mut workspace, check)?;
     #[cfg(feature = "benchmark")]
     {
         ::metrics::counter!("ktann.routing.distances").increment(stats.distances as u64);
@@ -506,8 +454,5 @@ fn execute_graph_routing(
     }
     #[cfg(not(feature = "benchmark"))]
     let _ = stats;
-    Ok(GraphRoutingOutput {
-        candidates,
-        workspace,
-    })
+    Ok(workspace)
 }

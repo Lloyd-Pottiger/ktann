@@ -69,9 +69,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
-use crate::runtime::routing_graph::{RoutingExecution, WriteGraphWave};
+use crate::runtime::routing_graph::RoutingExecution;
 use crate::search::beam_width;
-use crate::search::cache::graph::QueryWorkspace;
+use crate::search::cache::graph::{GraphBatch, GraphBatchRequest, QueryWorkspace, read_graph};
 use crate::search::cache::{BodyRequest, PartitionCache, visit_internal_bodies};
 use crate::search::numeric::{VectorKernel, compare_finite};
 #[cfg(any(test, feature = "test-support"))]
@@ -775,33 +775,84 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
 
                 // Read committed pre-mutation inputs only.
                 // Keep complete-body ownership checks and the normal final validation.
-                let mut candidate_buf = Vec::new();
-                for (index, (body, header)) in bodies.iter().enumerate() {
-                    if header.entry_count() < WRITE_HNSW_MIN_NODES {
-                        continue;
-                    }
+                let graph_indices: Vec<usize> = bodies
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, (_, header))| {
+                        (header.entry_count() >= WRITE_HNSW_MIN_NODES).then_some(index)
+                    })
+                    .collect();
+                let mut graph_batch = if graph_indices.len() >= 2 {
+                    let requests: Vec<_> = graph_indices
+                        .iter()
+                        .map(|&index| {
+                            let (partition, header) = bodies[index];
+                            GraphBatchRequest {
+                                tree_key,
+                                partition,
+                                header,
+                            }
+                        })
+                        .collect();
+                    let check = || control.checkpoint();
+                    Some(
+                        GraphBatch::prepare(
+                            reader,
+                            cache,
+                            manifest,
+                            &requests,
+                            control.working_byte_limit(),
+                            bookkeeping,
+                            &check,
+                        )
+                        .await?,
+                    )
+                } else {
+                    None
+                };
+                for (slot, &index) in graph_indices.iter().enumerate() {
+                    let (body, header) = &bodies[index];
                     let members = &body_members[index];
                     let beam = members
                         .first()
                         .map_or(1, |&(member, _)| nearest[member].beam);
-                    let (graph, returned_workspace) = control
-                        .route_write_graph(
+                    let check = || control.checkpoint();
+                    let read = if let Some(batch) = &mut graph_batch {
+                        batch
+                            .next_read(
+                                reader,
+                                control.working_byte_limit(),
+                                write_workspace.allocated_bytes(),
+                                graph_indices.len() - slot,
+                                |_| Ok(bookkeeping),
+                                &check,
+                            )
+                            .await?
+                    } else {
+                        read_graph(
                             reader,
                             cache,
                             manifest,
-                            WriteGraphWave {
-                                body: BodyRequest {
-                                    tree_key,
-                                    partition: *body,
-                                    header,
-                                },
-                                retained_bytes: bookkeeping,
-                                routings,
-                                members,
-                                beam,
-                                workspace: std::mem::take(&mut write_workspace),
+                            BodyRequest {
+                                tree_key,
+                                partition: *body,
+                                header,
                             },
-                            &mut candidate_buf,
+                            control.working_byte_limit(),
+                            bookkeeping,
+                            &check,
+                        )
+                        .await?
+                    };
+                    let (graph, returned_workspace) = control
+                        .route_write_graph_read(
+                            cache,
+                            dimension,
+                            read,
+                            routings,
+                            members,
+                            beam,
+                            std::mem::take(&mut write_workspace),
                             |member, repetitions, child, distance| {
                                 for _ in 0..repetitions {
                                     nearest[member].consider(distance, child, *body);

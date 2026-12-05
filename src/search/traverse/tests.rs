@@ -2663,9 +2663,12 @@ mod filtered_tests {
         assert_eq!(execution.graph_visits(), 4);
         assert_eq!(cold.visited_partitions(), 1 + 4 + 8);
         let cold_raw = cold_txn.into_raw();
-        // Gets = 1 root Header + 4 cold GraphDescriptors = 5 (ZERO serial level-2 Header gets!).
-        assert_eq!(cold_raw.gets, 5);
-        assert_eq!(cold_raw.batch_sizes, vec![4, 8]);
+        // Gets = 1 root Header (ZERO serial level-2 Header or GraphDescriptor gets!).
+        // Batches = 4 level-2 Headers + 4 cold GraphDescriptors + 8 leaf Headers.
+        // Batch scans = 8 legs (4 * (ChildEntry, GraphChunk)) + 8 leaves.
+        assert_eq!(cold_raw.gets, 1);
+        assert_eq!(cold_raw.batch_sizes, vec![4, 4, 8]);
+        assert_eq!(cold_raw.batch_scan_sizes, vec![8, 8]);
 
         // Warm HNSW search: 1 root get, 0 GraphDescriptor gets, 1 level-2 Header batch(4), 1 leaf Header batch(8).
         execution.reset_graph_visits();
@@ -2696,7 +2699,7 @@ mod filtered_tests {
         assert_eq!(warm_raw.scans, 0);
 
         // Warm `beam >= n`: leaf_beam=128 >= GRAPH_MIN_NODES(64) routes through
-        // `route_graph` (which enforces `routing_working_bytes` admission and
+        // `route_search_graph` (which enforces `routing_working_bytes` admission and
         // delegates to `RoutingGraph::search_with_workspace`'s exhaustive path).
         execution.reset_graph_visits();
         let mut wide_txn =
@@ -2718,7 +2721,7 @@ mod filtered_tests {
         assert_eq!(
             execution.graph_visits(),
             4,
-            "warm InternalGraph with beam >= n must route through route_graph"
+            "warm InternalGraph with beam >= n must route through route_search_graph"
         );
         assert_eq!(wide.visited_partitions(), 1 + 4 + 128);
         let wide_raw = wide_txn.into_raw();
@@ -3284,7 +3287,7 @@ mod filtered_tests {
             "warm HNSW wave must emit exactly 1 internal cache hit per internal partition"
         );
 
-        // Pass 3 (warm, beam=128 >= 64 via route_graph): 1 root hit + 2 graph hits = 3 hits, 0 misses.
+        // Pass 3 (warm, beam=128 >= 64 via route_search_graph): 1 root hit + 2 graph hits = 3 hits, 0 misses.
         let rec3 = DebuggingRecorder::new();
         metrics::with_local_recorder(&rec3, || {
             rt.block_on(async {
@@ -3310,10 +3313,10 @@ mod filtered_tests {
         assert_eq!(
             internal_lookups(&rec3),
             (3, 0),
-            "warm beam >= n via route_graph must emit exactly 1 internal cache hit per internal partition"
+            "warm beam >= n via route_search_graph must emit exactly 1 internal cache hit per internal partition"
         );
 
-        // Pass 4 (cold cache, beam=128 >= 64 via route_graph): read_graph records the
+        // Pass 4 (cold cache, beam=128 >= 64 via route_search_graph): read_graph records the
         // single miss per HNSW internal -> 3 misses, 0 hits.
         let cold_cache = PartitionCache::new(16 << 20);
         let rec4 = DebuggingRecorder::new();
@@ -4221,5 +4224,381 @@ mod filtered_tests {
             .filter(|key| syn_keys.contains(key))
             .count();
         assert_eq!(read_syn_count, 2);
+    }
+
+    #[test]
+    fn multi_parent_cold_graph_wave_batches_descriptors_scans_and_respects_bounds() {
+        use std::sync::Arc;
+
+        use crate::search::cache::{CacheKey, CachedBody, PartitionKind};
+        use crate::storage::values::GRAPH_MIN_NODES;
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+        let manifest = local_graph_manifest();
+        let kernel = VectorKernel::new(DIMENSION, Metric::L2, SEED).unwrap();
+        let mut fixture = Fixture::new(&manifest);
+        let tree = fixture.tree(1);
+        fixture.header(&tree, 1, 3, 4, PartitionState::Ready);
+        let mut parent_children: Vec<Vec<ChildEntry>> = Vec::new();
+        let mut next_pk = 10_u64;
+        for parent_idx in 0..4_u64 {
+            let parent = 2 + parent_idx;
+            let parent_dist = (parent_idx + 1) as f32;
+            fixture.child(&tree, 1, parent, [parent_dist, 0.0]);
+            fixture.header(&tree, parent, 2, GRAPH_MIN_NODES, PartitionState::Ready);
+            let mut children = Vec::with_capacity(GRAPH_MIN_NODES as usize);
+            for offset in 0..u64::from(GRAPH_MIN_NODES) {
+                let leaf = next_pk;
+                next_pk += 1;
+                let dist = parent_dist * 10.0 + offset as f32;
+                children.push(ChildEntry::new(pk(leaf), vec![dist, 0.0]));
+                fixture.child(&tree, parent, leaf, [dist, 0.0]);
+                fixture.header(&tree, leaf, 1, 1, PartitionState::Ready);
+                fixture.entry(
+                    &tree,
+                    1,
+                    leaf,
+                    &format!("p{parent}_l{leaf}"),
+                    1,
+                    [dist, 0.0],
+                );
+            }
+            fixture.persist_local_graph(&tree, parent, 2, &children, &kernel);
+            parent_children.push(children);
+        }
+
+        let internal_lookups = |recorder: &DebuggingRecorder| -> (u64, u64) {
+            let mut hits = 0_u64;
+            let mut misses = 0_u64;
+            for (key, _, _, value) in recorder.snapshotter().snapshot().into_vec() {
+                if key.key().name() != "ktann.cache.lookup" {
+                    continue;
+                }
+                let mut is_internal = false;
+                let mut result = "";
+                for label in key.key().labels() {
+                    match label.key() {
+                        "level" if label.value() == "internal" => is_internal = true,
+                        "result" => result = label.value(),
+                        _ => {}
+                    }
+                }
+                if is_internal && let DebugValue::Counter(count) = value {
+                    match result {
+                        "hit" => hits += count,
+                        "miss" => misses += count,
+                        _ => {}
+                    }
+                }
+            }
+            (hits, misses)
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let trees = [tree_ref(&tree)];
+        let run_once =
+            |items: Vec<(Vec<u8>, Vec<u8>)>, cache: &PartitionCache, working_bytes: usize| {
+                rt.block_on(async {
+                    let execution = RoutingExecution::inline_for_tests(working_bytes);
+                    let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(items), &manifest);
+                    let mut coop = super::super::CoopBudget::new();
+                    let outcome = super::super::traverse(
+                        &mut txn,
+                        cache,
+                        &kernel,
+                        TraversalRequest::new(&QUERY, &trees, None, budgets(64, 64), 8)
+                            .unwrap()
+                            .with_routing_mode(RoutingMode::PartitionLocalHnsw)
+                            .with_ef_search(32)
+                            .unwrap(),
+                        &execution,
+                        &mut coop,
+                    )
+                    .await;
+                    (outcome, txn.into_raw(), execution.graph_visits())
+                })
+            };
+
+        // 1. Mixed cold wave: parent pk=2 pre-populated as `Internal` projections
+        //    only (reused without re-scanning ChildEntry) + 3 full misses.
+        //    All 4 GraphDescriptors batch into ONE batch_get(4), all 7 missing
+        //    ranges (1 GraphChunk + 3*(ChildEntry+GraphChunk)) pipeline in ONE
+        //    batch_scan(7), and internal lookup metrics record 1 hit + 4 misses.
+        let mixed_cache = PartitionCache::new(32 << 20);
+        mixed_cache.install(
+            CacheKey::new(id(1), tree.clone(), pk(2), PartitionKind::Internal),
+            Arc::new(CachedBody::internal(0, parent_children[0].clone())),
+        );
+        let rec = DebuggingRecorder::new();
+        let (mixed_res, mixed_raw, mixed_visits) = metrics::with_local_recorder(&rec, || {
+            run_once(fixture.items.clone(), &mixed_cache, 32 << 20)
+        });
+        let mixed_out = mixed_res.expect("mixed cold graph batch succeeds");
+        let expected_ids = candidate_ids(&mixed_out);
+        assert_eq!(mixed_visits, 4);
+        assert_eq!(mixed_raw.gets, 1, "only root Header uses point get");
+        assert_eq!(mixed_raw.batch_sizes, vec![4, 4, 8]);
+        assert_eq!(
+            mixed_raw.batch_scan_sizes,
+            vec![7, 8],
+            "1 Internal upgrade + 3 full misses must coalesce into one 7-leg batch_scan"
+        );
+        assert_eq!(
+            internal_lookups(&rec),
+            (1, 4),
+            "1 Internal hit (upgraded) + 1 root miss + 3 cold graph misses, zero double-counting"
+        );
+
+        // 2. Tight `routing_working_bytes`: binary-search the exact single-graph
+        //    minimum where traversal succeeds. At `min_working`, all 4 descriptors
+        //    still batch in ONE batch_get(4) while cold scans split cleanly into
+        //    working-memory-bounded sub-waves (<= 2 legs each) with identical hits.
+        let mut lo = 1_usize;
+        let mut hi = 256 * 1024_usize;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let probe_cache = PartitionCache::new(0);
+            match run_once(fixture.items.clone(), &probe_cache, mid).0 {
+                Ok(_) => hi = mid,
+                Err(err) => {
+                    assert_eq!(err.kind(), ErrorKind::LimitExceeded);
+                    lo = mid + 1;
+                }
+            }
+        }
+        let tight_cache = PartitionCache::new(32 << 20);
+        let (tight_res, tight_raw, tight_visits) =
+            run_once(fixture.items.clone(), &tight_cache, lo);
+        let tight_out = tight_res.expect("minimum working_bytes succeeds via sub-waves");
+        assert_eq!(tight_visits, 4);
+        assert_eq!(candidate_ids(&tight_out), expected_ids);
+        assert_eq!(tight_raw.gets, 1);
+        assert_eq!(tight_raw.batch_sizes, vec![4, 4, 8]);
+        assert_eq!(
+            tight_raw.batch_scan_sizes,
+            vec![2, 2, 2, 2, 8],
+            "tight working_bytes must split cold scans into single-graph sub-waves"
+        );
+        // 1 byte below `lo` fails closed with LimitExceeded and caches 0 level-2 graphs.
+        let fail_cache = PartitionCache::new(32 << 20);
+        let (limit_err, _, _) = run_once(fixture.items.clone(), &fail_cache, lo - 1);
+        assert_eq!(limit_err.unwrap_err().kind(), ErrorKind::LimitExceeded);
+
+        // 3. Fail-closed Corruption: missing GraphDescriptor or tampered GraphChunk
+        //    on a later parent fails closed and publishes zero level-2 graphs.
+        for tamper_chunk in [false, true] {
+            let mut bad_items = fixture.items.clone();
+            if tamper_chunk {
+                let chunk_key = keys::graph_chunk_key(id(1), &tree, pk(4), 0);
+                let (_, val) = bad_items
+                    .iter_mut()
+                    .find(|(k, _)| *k == chunk_key)
+                    .expect("chunk key present");
+                *val.last_mut().unwrap() ^= 1;
+            } else {
+                let desc_key = keys::graph_descriptor_key(id(1), &tree, pk(4));
+                bad_items.retain(|(k, _)| *k != desc_key);
+            }
+            let corrupt_cache = PartitionCache::new(32 << 20);
+            let (err, _, _) = run_once(bad_items, &corrupt_cache, 32 << 20);
+            assert_eq!(err.unwrap_err().kind(), ErrorKind::Corruption);
+            for parent_pk in 2..=5_u64 {
+                assert!(
+                    corrupt_cache
+                        .lookup(
+                            &CacheKey::new(
+                                id(1),
+                                tree.clone(),
+                                pk(parent_pk),
+                                PartitionKind::Internal
+                            ),
+                            0,
+                        )
+                        .is_none(),
+                    "failed cold batch must not publish graph pk={parent_pk}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_parent_cold_graph_wave_never_spurious_limits_under_pending_vec_growth() {
+        use crate::storage::values::GRAPH_MIN_NODES;
+
+        let manifest = local_graph_manifest();
+        let kernel = VectorKernel::new(DIMENSION, Metric::L2, SEED).unwrap();
+        let predicate = compile_expr(
+            Predicate::Compare {
+                field: FieldId(1),
+                op: CompareOp::Eq,
+                value: Value::I64(100),
+            },
+            &manifest,
+        );
+
+        // Scenario A: 4 trees with level-2 HNSW roots (`leaf_beam = 1`, filtered):
+        // all 4 cold roots batch in one RootBatch and each opens a brand-new
+        // `(1, tree)` `PendingBucket` pushing 1 child (`MIN_NON_ZERO_CAP = 4`).
+        let mut multi_tree_fixture = Fixture::new(&manifest);
+        let mut multi_trees = Vec::new();
+        for tree_idx in 0..4_i64 {
+            let tree = multi_tree_fixture.tree(tree_idx + 1);
+            multi_tree_fixture.header(&tree, 1, 2, GRAPH_MIN_NODES, PartitionState::Ready);
+            let mut children = Vec::with_capacity(GRAPH_MIN_NODES as usize);
+            for offset in 0..u64::from(GRAPH_MIN_NODES) {
+                let leaf = 10 + offset;
+                let dist = (tree_idx + 1) as f32 * 10.0 + offset as f32;
+                children.push(ChildEntry::new(pk(leaf), vec![dist, 0.0]));
+                multi_tree_fixture.child(&tree, 1, leaf, [dist, 0.0]);
+                multi_tree_fixture.header(&tree, leaf, 1, 1, PartitionState::Ready);
+                multi_tree_fixture.synopsis(&tree, 1, leaf, &[100]);
+                multi_tree_fixture.entry(
+                    &tree,
+                    1,
+                    leaf,
+                    &format!("t{tree_idx}_l{leaf}"),
+                    100,
+                    [dist, 0.0],
+                );
+            }
+            multi_tree_fixture.persist_local_graph(&tree, 1, 2, &children, &kernel);
+            multi_trees.push(tree);
+        }
+        let multi_tree_refs: Vec<_> = multi_trees.iter().map(tree_ref).collect();
+
+        // Scenario B: 1 tree with level-3 root -> 4 level-2 HNSW parents
+        // (`leaf_beam = 10`, filtered `EffectiveLeaves`): all 4 parents push 10
+        // leaves into the same `(1, 0)` `PendingBucket` (`0->4->8->16->32->64`,
+        // hitting the exact `C=32, admitted=10 -> +768 B` doubling jump) AND push
+        // 4 `HnswFallbackParent`s into `fallback_parents`.
+        let mut single_tree_fixture = Fixture::new(&manifest);
+        let single_tree = single_tree_fixture.tree(1);
+        single_tree_fixture.header(&single_tree, 1, 3, 4, PartitionState::Ready);
+        let mut next_pk = 10_u64;
+        for parent_idx in 0..4_u64 {
+            let parent = 2 + parent_idx;
+            let parent_dist = (parent_idx + 1) as f32;
+            single_tree_fixture.child(&single_tree, 1, parent, [parent_dist, 0.0]);
+            single_tree_fixture.header(
+                &single_tree,
+                parent,
+                2,
+                GRAPH_MIN_NODES,
+                PartitionState::Ready,
+            );
+            let mut children = Vec::with_capacity(GRAPH_MIN_NODES as usize);
+            for offset in 0..u64::from(GRAPH_MIN_NODES) {
+                let leaf = next_pk;
+                next_pk += 1;
+                let dist = parent_dist * 10.0 + offset as f32;
+                children.push(ChildEntry::new(pk(leaf), vec![dist, 0.0]));
+                single_tree_fixture.child(&single_tree, parent, leaf, [dist, 0.0]);
+                single_tree_fixture.header(&single_tree, leaf, 1, 1, PartitionState::Ready);
+                single_tree_fixture.synopsis(&single_tree, 1, leaf, &[100]);
+                single_tree_fixture.entry(
+                    &single_tree,
+                    1,
+                    leaf,
+                    &format!("p{parent}_l{leaf}"),
+                    100,
+                    [dist, 0.0],
+                );
+            }
+            single_tree_fixture.persist_local_graph(&single_tree, parent, 2, &children, &kernel);
+        }
+        let single_tree_refs = [tree_ref(&single_tree)];
+
+        let scenarios = [
+            (
+                "multi_tree_min_cap_4",
+                multi_tree_fixture.items.as_slice(),
+                multi_tree_refs.as_slice(),
+                1_u32,
+            ),
+            (
+                "single_tree_bucket_doubling",
+                single_tree_fixture.items.as_slice(),
+                single_tree_refs.as_slice(),
+                10_u32,
+            ),
+        ];
+
+        for (label, fixture_items, trees_slice, leaf_beam) in scenarios {
+            let run_with_limit = |working_bytes: usize| {
+                let items = fixture_items.to_vec();
+                let manifest = &manifest;
+                let kernel = &kernel;
+                let pred = Some(&predicate);
+                async move {
+                    let cache = PartitionCache::new(0);
+                    let execution = RoutingExecution::inline_for_tests(working_bytes);
+                    let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(items), manifest);
+                    let mut coop = super::super::CoopBudget::new();
+                    let outcome = super::super::traverse(
+                        &mut txn,
+                        &cache,
+                        kernel,
+                        TraversalRequest::new(
+                            &QUERY,
+                            trees_slice,
+                            pred,
+                            budgets(128, 32),
+                            leaf_beam,
+                        )
+                        .unwrap()
+                        .with_routing_mode(RoutingMode::PartitionLocalHnsw)
+                        .with_ef_search(16)
+                        .unwrap(),
+                        &execution,
+                        &mut coop,
+                    )
+                    .await;
+                    (outcome, txn.into_raw())
+                }
+            };
+
+            let baseline = run_with_limit(32 << 20).await.0.unwrap();
+            let baseline_ids = candidate_ids(&baseline);
+
+            // Find exact minimum working_bytes where traversal succeeds (sub-wave size 1).
+            let mut lo = 1_usize;
+            let mut hi = 256 * 1024_usize;
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                match run_with_limit(mid).await.0 {
+                    Ok(_) => hi = mid,
+                    Err(err) => {
+                        assert_eq!(err.kind(), ErrorKind::LimitExceeded);
+                        lo = mid + 1;
+                    }
+                }
+            }
+
+            // Sweep budgets from `lo` upward across the 1->2->3->4 sub-wave packing
+            // transitions in 128-byte increments: every budget >= `lo` must succeed
+            // monotonically (zero spurious `LimitExceeded` when speculative trailing
+            // `ColdReady` buffers overlap `PendingBucket` / `fallback_parents` growth).
+            let mut saw_batched_scan = false;
+            for delta in (0..=40_960_usize).step_by(128) {
+                let budget = lo + delta;
+                let (res, raw) = run_with_limit(budget).await;
+                let out = res.unwrap_or_else(|err| {
+                    panic!(
+                        "{label}: spurious {err:?} at working_bytes={budget} (min={lo}, +{delta})"
+                    )
+                });
+                assert_eq!(candidate_ids(&out), baseline_ids);
+                if raw.batch_scan_sizes.iter().any(|&legs| legs >= 4) {
+                    saw_batched_scan = true;
+                }
+            }
+            assert!(
+                saw_batched_scan,
+                "{label}: sweep must cross into multi-parent batched cold scans"
+            );
+        }
     }
 }

@@ -37,6 +37,7 @@ use crate::storage::values::{
 use crate::storage::{PartitionMetaKey, PartitionMetaKind, ReadLogicalTxn};
 
 use super::CoopBudget;
+use super::cache::graph::{GraphBatch, GraphBatchRequest, GraphRead};
 use super::cache::{
     BODY_PREFETCH_BATCH, BODY_PREFETCH_MAX_BYTES, BodyEntries, BodyRequest, BodyScan, CacheKeyRef,
     CachedBody, CachedSynopsisInstall, PartitionCache, PartitionKind, estimated_body_bytes,
@@ -1009,7 +1010,7 @@ impl Traversal<'_> {
             .await
     }
 
-    /// Routes a graph-enabled internal partition through `route_graph` so
+    /// Routes a graph-enabled internal partition through `RoutingExecution` so
     /// working-memory admission, inline/blocking dispatch, and cache lookup
     /// accounting stay single-path even when `beam >= n`.
     async fn visit_graph_partition<T: ReadOps>(
@@ -1017,6 +1018,7 @@ impl Traversal<'_> {
         txn: &mut ReadLogicalTxn<'_, T>,
         context: &VisitContext<'_>,
         visit: &PreparedVisit<'_>,
+        prefetched: Option<GraphRead>,
         coop: &mut CoopBudget,
     ) -> Result<()> {
         let remaining = self.remaining_partition_budget(context);
@@ -1025,6 +1027,7 @@ impl Traversal<'_> {
                 txn,
                 context,
                 visit,
+                prefetched,
                 remaining,
                 self.candidates.heap_bytes()?,
                 coop,
@@ -1050,9 +1053,10 @@ impl Traversal<'_> {
         Ok(())
     }
 
-    /// Executes a batch of metadata-validated visits through one batched
-    /// `PartitionCache::lookup_batch`, coalescing cache misses into lockstep
-    /// `batch_scan` waves and routing `PartitionLocalHnsw` internals in order.
+    /// Executes a batch of metadata-validated visits through batched
+    /// `PartitionCache` lookups, coalescing non-graph misses into lockstep
+    /// `batch_scan` waves and multi-parent (`>= 2`) local-graph waves through
+    /// [`GraphBatch`] while preserving exact deterministic frontier order.
     async fn execute_prepared_wave<'a, T: ReadOps>(
         &mut self,
         txn: &mut ReadLogicalTxn<'_, T>,
@@ -1067,6 +1071,14 @@ impl Traversal<'_> {
         let use_hnsw = context.request.routing_mode == RoutingMode::PartitionLocalHnsw;
         let is_graph_routed = |visit: &PreparedVisit<'_>| {
             use_hnsw && requires_persisted_graph(visit.header.level(), visit.header.entry_count())
+        };
+        let graph_count = if use_hnsw {
+            prepared
+                .iter()
+                .filter(|visit| is_graph_routed(visit))
+                .count()
+        } else {
+            0
         };
         let lookup_keys: Vec<_> = prepared
             .iter()
@@ -1086,6 +1098,48 @@ impl Traversal<'_> {
             .collect();
         let mut cached_hits = context.cache.lookup_batch(&lookup_keys).into_iter();
 
+        // Multi-parent (`>= 2`) graph waves probe cache once, batch cold
+        // `GraphDescriptor` reads, and pipeline cold `(ChildEntry, GraphChunk)`
+        // scans within `routing_working_bytes` & `BODY_PREFETCH_MAX_BYTES`;
+        // 1-parent waves stay on the lean single-parent fast path.
+        let mut graph_positions = Vec::new();
+        let mut graph_headers = Vec::new();
+        let mut graph_batch = if graph_count >= 2 {
+            let mut requests = Vec::with_capacity(graph_count);
+            graph_positions.reserve_exact(graph_count);
+            graph_headers.reserve_exact(graph_count);
+            for (pos, visit) in prepared.iter().enumerate() {
+                if is_graph_routed(visit) {
+                    graph_positions.push(pos);
+                    graph_headers.push(visit.header);
+                    requests.push(GraphBatchRequest {
+                        tree_key: &context.request.trees[visit.entry.tree as usize],
+                        partition: visit.entry.partition,
+                        header: visit.header,
+                    });
+                }
+            }
+            let base_retained = self
+                .frontier
+                .base_retained_bytes(context, self.candidates.heap_bytes()?)?;
+            let check = || context.execution.checkpoint();
+            Some(
+                GraphBatch::prepare(
+                    txn,
+                    context.cache,
+                    context.manifest,
+                    &requests,
+                    context.execution.working_byte_limit(),
+                    base_retained,
+                    &check,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        let mut graph_slot = 0_usize;
+
         let dimension = context.manifest.config().dimension();
         let wave_byte_limit = BODY_PREFETCH_MAX_BYTES.min(context.execution.working_byte_limit());
         let mut wave = PendingWave::new(wave_byte_limit);
@@ -1093,7 +1147,40 @@ impl Traversal<'_> {
         for visit in prepared {
             if is_graph_routed(&visit) {
                 self.flush_wave(txn, context, &mut wave, coop).await?;
-                self.visit_graph_partition(txn, context, &visit, coop)
+                let prefetched = if let Some(batch) = &mut graph_batch {
+                    let mut span = 1_usize;
+                    while graph_slot + span < graph_positions.len()
+                        && graph_positions[graph_slot + span]
+                            == graph_positions[graph_slot + span - 1] + 1
+                    {
+                        span += 1;
+                    }
+                    let remaining = self.remaining_partition_budget(context);
+                    let candidate_bytes = self.candidates.heap_bytes()?;
+                    let check = || context.execution.checkpoint();
+                    let read = batch
+                        .next_read(
+                            txn,
+                            context.execution.working_byte_limit(),
+                            self.frontier.workspace_allocated_bytes(),
+                            span,
+                            |slot_idx| {
+                                self.frontier.graph_subwave_retained_bytes(
+                                    context,
+                                    &graph_headers[graph_slot..=slot_idx],
+                                    remaining,
+                                    candidate_bytes,
+                                )
+                            },
+                            &check,
+                        )
+                        .await?;
+                    graph_slot += 1;
+                    Some(read)
+                } else {
+                    None
+                };
+                self.visit_graph_partition(txn, context, &visit, prefetched, coop)
                     .await?;
                 continue;
             }
