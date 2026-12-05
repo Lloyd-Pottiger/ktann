@@ -170,6 +170,61 @@ impl BackendHarness for FoundationDbHarness {
     }
 }
 
+/// Proves that pages above the old 80 KiB ceiling fit in one scan page while
+/// unbounded scan requests still cap at the adapter's 1 MiB ceiling.
+async fn check_scan_page_cap(backend: &FoundationDbBackend) {
+    let mut seed = backend.begin_write().await.expect("begin scan cap seed");
+    let value = Bytes::from(vec![5_u8; 90_000]);
+    for idx in 0_u8..12 {
+        seed.put(Bytes::from(format!("cap/{idx:02}")), value.clone())
+            .await
+            .expect("seed cap key");
+    }
+    seed.commit().await.expect("commit scan cap seed");
+
+    let mut read = backend.begin_read().await.expect("begin scan cap read");
+    let medium_page = read
+        .scan(
+            &range(b"cap/00", b"cap/02"),
+            ScanLimits {
+                item_limit: 10,
+                byte_limit: usize::MAX,
+            },
+        )
+        .await
+        .expect("medium scan fits in 1 MiB");
+    assert_eq!(medium_page.items().len(), 2);
+    assert!(medium_page.is_terminal());
+
+    let capped_page = read
+        .scan(
+            &range(b"cap/", b"cap0"),
+            ScanLimits {
+                item_limit: 20,
+                byte_limit: usize::MAX,
+            },
+        )
+        .await
+        .expect("adapter-capped scan");
+    assert_eq!(capped_page.items().len(), 11);
+    let next_start = capped_page.next_start().expect("adapter cursor");
+    assert_eq!(next_start.as_ref(), b"cap/10\x00");
+
+    let tail_page = read
+        .scan(
+            &range(next_start.as_ref(), b"cap0"),
+            ScanLimits {
+                item_limit: 20,
+                byte_limit: usize::MAX,
+            },
+        )
+        .await
+        .expect("tail scan");
+    assert_eq!(tail_page.items().len(), 1);
+    assert_eq!(tail_page.items()[0].key().as_ref(), b"cap/11");
+    assert!(tail_page.is_terminal());
+}
+
 /// Proves that FoundationDB's native transaction-size rejection is preserved.
 async fn check_native_transaction_limit(cluster_file: Option<&str>) {
     let database = Database::new(cluster_file).expect("open size-limited database");
@@ -225,6 +280,7 @@ async fn foundationdb_adapter_preserves_the_backend_contract() {
 
     check_native_transaction_limit(cluster_file.as_deref()).await;
     check_paired_reads(&primary).await;
+    check_scan_page_cap(&primary).await;
 
     // Adapter-specific: two namespaces over one cluster are isolated.
     let mut write = primary.begin_write().await.expect("begin write");

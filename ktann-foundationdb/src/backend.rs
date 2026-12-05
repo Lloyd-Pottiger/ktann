@@ -21,7 +21,7 @@ const FDB_MAX_KEY_BYTES: usize = 10_000;
 const FDB_MAX_VALUE_BYTES: usize = 100_000;
 const DEFAULT_MAX_MUTATIONS: usize = 10_000;
 const DEFAULT_MAX_MUTATION_BYTES: usize = 9_000_000;
-const MAX_SCAN_PAGE_BYTES: usize = 80 << 10;
+const MAX_SCAN_PAGE_BYTES: usize = 1 << 20;
 const MAX_CONCURRENT_READS: usize = 1_024;
 const PHYSICAL_PREFIX_HEADER: &[u8] = b"\0ktann";
 
@@ -658,5 +658,10 @@ mod tests {
             map_commit_error(FdbError::from_code(1021)).kind(),
             ErrorKind::CommitOutcomeUnknown,
         );
+    }
+
+    #[test]
+    fn scan_page_byte_cap_is_one_mib() {
+        assert_eq!(MAX_SCAN_PAGE_BYTES, 1 << 20);
     }
 }

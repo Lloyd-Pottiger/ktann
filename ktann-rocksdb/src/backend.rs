@@ -11,8 +11,9 @@ use ktann::storage::backend::{
 };
 use ktann::storage::keys::KeyRange;
 use rocksdb::{
-    DBAccess, Error as RocksError, ErrorKind as RocksErrorKind, OptimisticTransactionDB,
-    OptimisticTransactionOptions, ReadOptions, SnapshotWithThreadMode, Transaction, WriteOptions,
+    DBAccess, DBRawIteratorWithThreadMode, Error as RocksError, ErrorKind as RocksErrorKind,
+    OptimisticTransactionDB, OptimisticTransactionOptions, ReadOptions, SnapshotWithThreadMode,
+    Transaction, WriteOptions,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -394,8 +395,24 @@ impl ReadOps for RocksDbReadTxn<'_> {
         if physical_ranges.is_empty() {
             return Ok(Vec::new());
         }
+        if physical_ranges
+            .iter()
+            .all(|range| range.start.as_ref() >= range.end.as_ref())
+        {
+            return (0..physical_ranges.len())
+                .map(|_| empty_scan_page(limits))
+                .collect();
+        }
         let permit = self.blocking.acquire().await?;
-        permit.run(|| batch_scan(&self.snapshot, self.prefix, &physical_ranges, limits))
+        permit.run(|| {
+            batch_scan(
+                &self.snapshot,
+                self.prefix,
+                &physical_ranges,
+                limits,
+                || false,
+            )
+        })
     }
 }
 
@@ -585,10 +602,17 @@ fn write_actor(
                 ranges,
                 limits,
                 response,
-            } => respond(response, || {
-                let snapshot = transaction.snapshot();
-                batch_scan(&snapshot, &prefix, &ranges, limits)
-            }),
+            } => {
+                if response.is_closed() {
+                    false
+                } else {
+                    let result = {
+                        let snapshot = transaction.snapshot();
+                        batch_scan(&snapshot, &prefix, &ranges, limits, || response.is_closed())
+                    };
+                    response.send(result).is_ok()
+                }
+            }
             WriteCommand::GetForUpdate { key, response } => respond(response, || {
                 let snapshot = transaction.snapshot();
                 let mut read_options = ReadOptions::default();
@@ -778,28 +802,65 @@ fn scan<D: DBAccess>(
     limits: ScanLimits,
 ) -> Result<ScanPage> {
     let byte_limit = limits.byte_limit.min(MAX_SCAN_PAGE_BYTES);
-    let mut page = ScanPageBuilder::new(ScanLimits {
-        byte_limit,
-        ..limits
-    })?;
+    limits.validate()?;
     if range.start.as_ref() >= range.end.as_ref() {
-        return Ok(page.terminal());
+        return empty_scan_page(limits);
     }
     let mut read_options = ReadOptions::default();
     read_options.set_iterate_lower_bound(range.start.to_vec());
     read_options.set_iterate_upper_bound(range.end.to_vec());
     read_options.set_total_order_seek(true);
     let mut iterator = snapshot.raw_iterator_opt(read_options);
+    let mut spans = Vec::new();
+    scan_range_with_iterator(
+        &mut iterator,
+        prefix,
+        range,
+        limits,
+        byte_limit,
+        &mut spans,
+        &|| false,
+    )
+}
+
+/// Scans one non-empty half-open physical range using an already-open RocksDB
+/// iterator whose bounds cover `[range.start, range.end)`.
+///
+/// Packs admitted key/value pairs for the page into one contiguous `BytesMut`
+/// slab, enforces `range.end` before decoding or charging limits, and checks
+/// `iterator.status()` fail-closed after iteration stops.
+fn scan_range_with_iterator<D: DBAccess>(
+    iterator: &mut DBRawIteratorWithThreadMode<'_, D>,
+    prefix: &PhysicalPrefix,
+    range: &PhysicalRange,
+    limits: ScanLimits,
+    byte_limit: usize,
+    spans: &mut Vec<(usize, usize)>,
+    is_cancelled: &impl Fn() -> bool,
+) -> Result<ScanPage> {
+    const CANCEL_CHECK_INTERVAL: usize = 256;
+
+    let mut page = ScanPageBuilder::new(ScanLimits {
+        byte_limit,
+        ..limits
+    })?;
+    spans.clear();
     iterator.seek(&range.start);
 
     // Pack all admitted key/value pairs for this page into one contiguous
     // BytesMut slab while uniquely owned, then freeze and split zero-copy
     // instead of allocating twice per scanned KV pair.
     let mut slab = BytesMut::new();
-    let mut spans: Vec<(usize, usize)> = Vec::new();
     let mut total_bytes = 0_usize;
     let mut continued = false;
     while let Some((physical_key, value)) = iterator.item() {
+        if physical_key >= range.end.as_ref() {
+            break;
+        }
+        if !spans.is_empty() && spans.len().is_multiple_of(CANCEL_CHECK_INTERVAL) && is_cancelled()
+        {
+            return Err(Error::new(ErrorKind::Cancelled));
+        }
         let logical_key = prefix.decode_key(physical_key)?;
         if spans.len() >= limits.item_limit {
             continued = true;
@@ -820,11 +881,9 @@ fn scan<D: DBAccess>(
         total_bytes = next_bytes;
         iterator.next();
     }
-    if !continued {
-        iterator.status().map_err(map_operation_error)?;
-    }
+    iterator.status().map_err(map_operation_error)?;
     let mut frozen = slab.freeze();
-    for (key_len, value_len) in spans {
+    for &(key_len, value_len) in spans.iter() {
         let key = frozen.split_to(key_len);
         let value = frozen.split_to(value_len);
         if !page.try_push(key, value)? {
@@ -838,19 +897,112 @@ fn scan<D: DBAccess>(
     }
 }
 
-/// Serves every range of one batched scan in the single actor round trip,
-/// keeping the per-range paging rules of `scan` and the input order.
+/// Serves every range of one batched scan in sorted physical-key order using
+/// one snapshot-bound RocksDB raw iterator, deduplicating identical ranges and
+/// keeping the per-range paging rules of `scan` and the caller's input order.
 fn batch_scan<D: DBAccess>(
     snapshot: &SnapshotWithThreadMode<'_, D>,
     prefix: &PhysicalPrefix,
     ranges: &[PhysicalRange],
     limits: ScanLimits,
+    is_cancelled: impl Fn() -> bool,
 ) -> Result<Vec<ScanPage>> {
-    let mut pages = Vec::with_capacity(ranges.len());
-    for range in ranges {
-        pages.push(scan(snapshot, prefix, range, limits)?);
+    limits.validate()?;
+    if ranges.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(pages)
+    if ranges.len() == 1 {
+        if is_cancelled() {
+            return Err(Error::new(ErrorKind::Cancelled));
+        }
+        return Ok(vec![scan(snapshot, prefix, &ranges[0], limits)?]);
+    }
+
+    let byte_limit = limits.byte_limit.min(MAX_SCAN_PAGE_BYTES);
+    let mut pages: Vec<Option<ScanPage>> = vec![None; ranges.len()];
+    let mut non_empty = Vec::with_capacity(ranges.len());
+    for (index, range) in ranges.iter().enumerate() {
+        if range.start.as_ref() >= range.end.as_ref() {
+            pages[index] = Some(empty_scan_page(limits)?);
+        } else {
+            non_empty.push(index);
+        }
+    }
+
+    if let Some(&first_index) = non_empty.first() {
+        if non_empty.len() == 1 {
+            if is_cancelled() {
+                return Err(Error::new(ErrorKind::Cancelled));
+            }
+            pages[first_index] = Some(scan(snapshot, prefix, &ranges[first_index], limits)?);
+        } else {
+            non_empty.sort_unstable_by(|&left, &right| {
+                ranges[left]
+                    .start
+                    .as_ref()
+                    .cmp(ranges[right].start.as_ref())
+                    .then_with(|| ranges[left].end.as_ref().cmp(ranges[right].end.as_ref()))
+            });
+
+            // Bound the shared iterator to the convex hull of all non-empty
+            // ranges; each per-range scan enforces its own `range.end`.
+            let min_start = ranges[non_empty[0]].start.as_ref();
+            let mut max_end = ranges[non_empty[0]].end.as_ref();
+            for &index in &non_empty[1..] {
+                let end = ranges[index].end.as_ref();
+                if end > max_end {
+                    max_end = end;
+                }
+            }
+
+            let mut read_options = ReadOptions::default();
+            read_options.set_iterate_lower_bound(min_start.to_vec());
+            read_options.set_iterate_upper_bound(max_end.to_vec());
+            read_options.set_total_order_seek(true);
+            let mut iterator = snapshot.raw_iterator_opt(read_options);
+            let mut spans = Vec::new();
+
+            let mut group_start = 0;
+            while group_start < non_empty.len() {
+                if is_cancelled() {
+                    return Err(Error::new(ErrorKind::Cancelled));
+                }
+                let index = non_empty[group_start];
+                let range = &ranges[index];
+                let mut group_end = group_start + 1;
+                while group_end < non_empty.len() {
+                    let next = &ranges[non_empty[group_end]];
+                    if next.start == range.start && next.end == range.end {
+                        group_end += 1;
+                    } else {
+                        break;
+                    }
+                }
+
+                let page = scan_range_with_iterator(
+                    &mut iterator,
+                    prefix,
+                    range,
+                    limits,
+                    byte_limit,
+                    &mut spans,
+                    &is_cancelled,
+                )?;
+                if let Some((&last, duplicates)) = non_empty[group_start..group_end].split_last() {
+                    for &duplicate_index in duplicates {
+                        pages[duplicate_index] = Some(page.clone());
+                    }
+                    pages[last] = Some(page);
+                }
+                group_start = group_end;
+            }
+        }
+    }
+
+    pages
+        .into_iter()
+        .map(|page| page.ok_or_else(|| Error::new(ErrorKind::Backend)))
+        .collect()
 }
 
 fn map_operation_error(error: RocksError) -> Error {
@@ -1019,5 +1171,81 @@ mod tests {
             assert_eq!(item.value().as_ptr() as usize, expected_addr);
             expected_addr += item.value().len();
         }
+    }
+
+    #[tokio::test]
+    async fn batch_scan_packs_each_page_into_one_slab_and_honors_cancellation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = OptimisticTransactionDB::open_default(dir.path()).expect("open rocksdb");
+        let namespace = BackendNamespace::new("batch-slab-test").expect("namespace");
+        let backend = RocksDbBackend::new(db, namespace);
+
+        let mut writer = backend.begin_write().await.expect("begin write");
+        for prefix in ["a", "b"] {
+            for idx in 0_u8..3 {
+                writer
+                    .put(
+                        Bytes::from(format!("{prefix}-{idx:02}")),
+                        Bytes::from(format!("val-{prefix}-{idx:02}")),
+                    )
+                    .await
+                    .expect("put");
+            }
+        }
+        writer.commit().await.expect("commit");
+
+        let mut reader = backend.begin_read().await.expect("begin read");
+        let pages = reader
+            .batch_scan(
+                &[
+                    KeyRange::new(b"b-".to_vec(), b"b.".to_vec()),
+                    KeyRange::new(b"a-".to_vec(), b"a.".to_vec()),
+                ],
+                ScanLimits {
+                    item_limit: 16,
+                    byte_limit: 4096,
+                },
+            )
+            .await
+            .expect("batch scan");
+        assert_eq!(pages.len(), 2);
+        for page in &pages {
+            assert!(page.is_terminal());
+            assert_eq!(page.items().len(), 3);
+            let mut expected_addr = page.items()[0].key().as_ptr() as usize;
+            for item in page.items() {
+                assert_eq!(item.key().as_ptr() as usize, expected_addr);
+                expected_addr += item.key().len();
+                assert_eq!(item.value().as_ptr() as usize, expected_addr);
+                expected_addr += item.value().len();
+            }
+        }
+
+        // Verify internal cancellation hook aborts mid-batch before scanning
+        // subsequent ranges.
+        let physical_ranges = vec![
+            backend
+                .prefix
+                .encode_range(&KeyRange::new(b"a-".to_vec(), b"a.".to_vec()))
+                .expect("encode a"),
+            backend
+                .prefix
+                .encode_range(&KeyRange::new(b"b-".to_vec(), b"b.".to_vec()))
+                .expect("encode b"),
+        ];
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        let error = batch_scan(
+            &reader.snapshot,
+            &backend.prefix,
+            &physical_ranges,
+            ScanLimits {
+                item_limit: 16,
+                byte_limit: 4096,
+            },
+            || checks.fetch_add(1, Ordering::Relaxed) >= 1,
+        )
+        .expect_err("cancelled mid-batch");
+        assert_eq!(error.kind(), ErrorKind::Cancelled);
+        assert_eq!(checks.load(Ordering::Relaxed), 2);
     }
 }

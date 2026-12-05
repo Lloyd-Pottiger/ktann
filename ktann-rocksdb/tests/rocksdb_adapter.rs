@@ -612,6 +612,279 @@ async fn scan_uses_total_order_with_a_hash_memtable() {
         vec![&b"a/item"[..], &b"b/item"[..]],
     );
     assert!(page.next_start().is_none());
+
+    let batched = read
+        .batch_scan(
+            &[range(b"b/", b"c/"), range(b"a/", b"b/")],
+            ScanLimits {
+                item_limit: 10,
+                byte_limit: 1_024,
+            },
+        )
+        .await
+        .expect("batch scan across prefixes with hash memtable");
+    assert_eq!(batched.len(), 2);
+    assert_eq!(batched[0].items().len(), 1);
+    assert_eq!(batched[0].items()[0].key().as_ref(), b"b/item");
+    assert_eq!(batched[1].items().len(), 1);
+    assert_eq!(batched[1].items()[0].key().as_ref(), b"a/item");
     drop(read);
+    backend.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batch_scan_matches_single_scan_oracle_across_edge_cases() {
+    let directory = tempfile::tempdir().expect("temporary database directory");
+    let namespace = BackendNamespace::new("ktann-batch-scan-oracle").expect("namespace");
+    let backend = RocksDbBackend::new(open_database(directory.path()), namespace);
+
+    {
+        let mut seed = backend.begin_write().await.expect("begin seed");
+        for i in 0_u8..6 {
+            seed.put(
+                Bytes::from(format!("p0/{i}")),
+                Bytes::from(vec![b'0' + i; usize::from(i + 1) * 4]),
+            )
+            .await
+            .expect("put p0");
+            seed.put(
+                Bytes::from(format!("p1/{i}")),
+                Bytes::from(vec![b'a' + i; usize::from(i + 1) * 5]),
+            )
+            .await
+            .expect("put p1");
+        }
+        for i in 0_u8..4 {
+            seed.put(
+                Bytes::from(format!("p2/{i}")),
+                Bytes::from(format!("v2-{i:02}")),
+            )
+            .await
+            .expect("put p2");
+        }
+        for i in 0_u8..3 {
+            seed.put(
+                Bytes::from(format!("p4/{i}")),
+                Bytes::from(format!("v4-{i:02}")),
+            )
+            .await
+            .expect("put p4");
+        }
+        seed.put(key(b"p5/big"), Bytes::from(vec![0xab; 200]))
+            .await
+            .expect("put big");
+        seed.put(key(b"p5/next"), key(b"tail"))
+            .await
+            .expect("put tail");
+        seed.commit().await.expect("commit seed");
+    }
+
+    // Unsorted, duplicate, overlapping, nested, adjacent (exact boundary key
+    // `p0/3`), same-start/different-end, empty, inverted, gap, out-of-bounds,
+    // and oversized-item ranges.
+    let ranges = vec![
+        range(b"p4/", b"p5/"),
+        range(b"p0/1", b"p2/2"),
+        range(b"p1/2", b"p1/2"),
+        range(b"p0/0", b"p0/3"),
+        range(b"p0/3", b"p1/0"),
+        range(b"p2/3", b"p2/0"),
+        range(b"p0/1", b"p2/2"),
+        range(b"p0/1", b"p1/1"),
+        range(b"p3/", b"p4/"),
+        range(b"a/", b"b/"),
+        range(b"z/", b"zz/"),
+        range(b"p5/", b"p6/"),
+        range(b"p0/3", b"p1/0"),
+    ];
+
+    let limit_cases = [
+        ScanLimits {
+            item_limit: 100,
+            byte_limit: 1 << 20,
+        },
+        ScanLimits {
+            item_limit: 1,
+            byte_limit: 1_024,
+        },
+        ScanLimits {
+            item_limit: 2,
+            byte_limit: 1_024,
+        },
+        ScanLimits {
+            item_limit: 10,
+            byte_limit: 24,
+        },
+        ScanLimits {
+            item_limit: 10,
+            byte_limit: 100,
+        },
+    ];
+
+    let mut read = backend.begin_read().await.expect("begin read");
+
+    // Zero limits fail closed even for empty or all-empty range slices.
+    for invalid in [
+        ScanLimits {
+            item_limit: 0,
+            byte_limit: 64,
+        },
+        ScanLimits {
+            item_limit: 4,
+            byte_limit: 0,
+        },
+    ] {
+        assert_eq!(
+            read.batch_scan(&[], invalid)
+                .await
+                .expect_err("zero limit on empty batch")
+                .kind(),
+            ErrorKind::InvalidArgument,
+        );
+        assert_eq!(
+            read.batch_scan(&[range(b"p1/2", b"p1/2")], invalid)
+                .await
+                .expect_err("zero limit on empty range")
+                .kind(),
+            ErrorKind::InvalidArgument,
+        );
+    }
+
+    // All-empty/inverted batch returns matching empty terminal pages.
+    let valid_limits = ScanLimits {
+        item_limit: 4,
+        byte_limit: 256,
+    };
+    let all_empty = read
+        .batch_scan(
+            &[range(b"b", b"b"), range(b"z", b"a"), range(b"", b"")],
+            valid_limits,
+        )
+        .await
+        .expect("all empty batch");
+    assert_eq!(all_empty.len(), 3);
+    assert!(
+        all_empty
+            .iter()
+            .all(|page| page.items().is_empty() && page.is_terminal())
+    );
+
+    // One non-empty range mixed with empty/inverted ranges matches single scan.
+    let single_non_empty = [
+        range(b"z", b"a"),
+        range(b"p0/1", b"p0/4"),
+        range(b"p1/0", b"p1/0"),
+    ];
+    let mixed_pages = read
+        .batch_scan(&single_non_empty, valid_limits)
+        .await
+        .expect("mixed single non-empty");
+    assert!(mixed_pages[0].items().is_empty() && mixed_pages[0].is_terminal());
+    assert_eq!(
+        mixed_pages[1],
+        read.scan(&single_non_empty[1], valid_limits)
+            .await
+            .expect("oracle single scan"),
+    );
+    assert!(mixed_pages[2].items().is_empty() && mixed_pages[2].is_terminal());
+
+    // Exact page-by-page parity against single-range `scan()` across all limits.
+    for limits in limit_cases {
+        let batched = read
+            .batch_scan(&ranges, limits)
+            .await
+            .expect("read batch_scan");
+        assert_eq!(batched.len(), ranges.len());
+        for (idx, r) in ranges.iter().enumerate() {
+            let expected = read.scan(r, limits).await.expect("oracle scan");
+            assert_eq!(
+                batched[idx], expected,
+                "read batch_scan mismatch at index {idx} under limits {limits:?}"
+            );
+        }
+
+        // Full multi-page lockstep pagination via `batch_scan` must collect the
+        // exact same complete stream per leg as single-range pagination.
+        let mut active: Vec<(usize, KeyRange)> = ranges.iter().cloned().enumerate().collect();
+        let mut collected: Vec<Vec<(Bytes, Bytes)>> = vec![Vec::new(); ranges.len()];
+        while !active.is_empty() {
+            let wave: Vec<KeyRange> = active.iter().map(|(_, r)| r.clone()).collect();
+            let pages = read
+                .batch_scan(&wave, limits)
+                .await
+                .expect("paginated batch_scan");
+            let mut next_active = Vec::new();
+            for ((orig_idx, r), page) in active.into_iter().zip(pages) {
+                collected[orig_idx].extend(
+                    page.items()
+                        .iter()
+                        .map(|item| (item.key().clone(), item.value().clone())),
+                );
+                if let Some(next_start) = page.next_start() {
+                    next_active.push((
+                        orig_idx,
+                        KeyRange::new(next_start.to_vec(), r.end().to_vec()),
+                    ));
+                }
+            }
+            active = next_active;
+        }
+        for (idx, r) in ranges.iter().enumerate() {
+            let full = read
+                .scan(
+                    r,
+                    ScanLimits {
+                        item_limit: 1_000,
+                        byte_limit: 1 << 20,
+                    },
+                )
+                .await
+                .expect("full oracle scan");
+            assert!(full.is_terminal());
+            let expected: Vec<(Bytes, Bytes)> = full
+                .items()
+                .iter()
+                .map(|item| (item.key().clone(), item.value().clone()))
+                .collect();
+            assert_eq!(
+                collected[idx], expected,
+                "paginated batch_scan stream mismatch at index {idx} under limits {limits:?}"
+            );
+        }
+    }
+    drop(read);
+
+    // Write transaction read-your-writes parity (uncommitted puts, overwrites,
+    // and deletes across unsorted, overlapping, adjacent, duplicate, and empty
+    // ranges).
+    let mut write = backend.begin_write().await.expect("begin write");
+    write
+        .put(key(b"p0/2"), key(b"overwritten"))
+        .await
+        .expect("overwrite p0/2");
+    write.delete(key(b"p0/3")).await.expect("delete boundary");
+    write
+        .put(key(b"p3/1"), key(b"staged-gap"))
+        .await
+        .expect("stage gap key");
+    write
+        .put(key(b"p5/mid"), key(b"staged-mid"))
+        .await
+        .expect("stage mid key");
+    for limits in [limit_cases[0], limit_cases[2], limit_cases[4]] {
+        let batched = write
+            .batch_scan(&ranges, limits)
+            .await
+            .expect("write batch_scan");
+        assert_eq!(batched.len(), ranges.len());
+        for (idx, r) in ranges.iter().enumerate() {
+            let expected = write.scan(r, limits).await.expect("write oracle scan");
+            assert_eq!(
+                batched[idx], expected,
+                "write batch_scan mismatch at index {idx} under limits {limits:?}"
+            );
+        }
+    }
+    write.rollback().await;
     backend.shutdown().await;
 }
