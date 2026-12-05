@@ -379,7 +379,7 @@ impl ReadOps for RocksDbReadTxn<'_> {
             return empty_scan_page(limits);
         }
         let permit = self.blocking.acquire().await?;
-        permit.run(|| scan(&self.snapshot, self.prefix, &range, limits))
+        permit.run(|| scan(&self.snapshot, self.prefix, &range, limits, &|| false))
     }
 
     async fn batch_scan(
@@ -387,22 +387,10 @@ impl ReadOps for RocksDbReadTxn<'_> {
         ranges: &[KeyRange],
         limits: ScanLimits,
     ) -> Result<Vec<ScanPage>> {
-        limits.validate()?;
-        let mut physical_ranges = Vec::with_capacity(ranges.len());
-        for range in ranges {
-            physical_ranges.push(self.prefix.encode_range(range)?);
-        }
-        if physical_ranges.is_empty() {
-            return Ok(Vec::new());
-        }
-        if physical_ranges
-            .iter()
-            .all(|range| range.start.as_ref() >= range.end.as_ref())
-        {
-            return (0..physical_ranges.len())
-                .map(|_| empty_scan_page(limits))
-                .collect();
-        }
+        let physical_ranges = match prepare_batch_scan_ranges(self.prefix, ranges, limits)? {
+            PreparedBatchScan::Immediate(pages) => return Ok(pages),
+            PreparedBatchScan::Execute(ranges) => ranges,
+        };
         let permit = self.blocking.acquire().await?;
         permit.run(|| {
             batch_scan(
@@ -410,7 +398,7 @@ impl ReadOps for RocksDbReadTxn<'_> {
                 self.prefix,
                 &physical_ranges,
                 limits,
-                || false,
+                &|| false,
             )
         })
     }
@@ -427,13 +415,23 @@ impl ReadOps for RocksDbWriteTxn<'_> {
     }
 
     async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        for key in &keys {
+            self.prefix.check_key_len(key)?;
+        }
         self.worker
             .request(|response| WriteCommand::BatchGet { keys, response })
             .await
     }
 
     async fn scan(&mut self, range: &KeyRange, limits: ScanLimits) -> Result<ScanPage> {
+        limits.validate()?;
         let range = self.prefix.encode_range(range)?;
+        if range.start.as_ref() >= range.end.as_ref() {
+            return empty_scan_page(limits);
+        }
         self.worker
             .request(|response| WriteCommand::Scan {
                 range,
@@ -448,11 +446,10 @@ impl ReadOps for RocksDbWriteTxn<'_> {
         ranges: &[KeyRange],
         limits: ScanLimits,
     ) -> Result<Vec<ScanPage>> {
-        limits.validate()?;
-        let mut physical_ranges = Vec::with_capacity(ranges.len());
-        for range in ranges {
-            physical_ranges.push(self.prefix.encode_range(range)?);
-        }
+        let physical_ranges = match prepare_batch_scan_ranges(self.prefix, ranges, limits)? {
+            PreparedBatchScan::Immediate(pages) => return Ok(pages),
+            PreparedBatchScan::Execute(ranges) => ranges,
+        };
         self.worker
             .request(|response| WriteCommand::BatchScan {
                 ranges: physical_ranges,
@@ -480,6 +477,14 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
     }
 
     async fn batch_get_for_update(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Validate every key before acquiring any optimistic conflict locks in
+        // the write actor so an oversized later key leaves the transaction clean.
+        for key in &keys {
+            self.prefix.check_key_len(key)?;
+        }
         self.worker
             .request(|response| WriteCommand::BatchGetForUpdate { keys, response })
             .await
@@ -594,25 +599,18 @@ fn write_actor(
                 range,
                 limits,
                 response,
-            } => respond(response, || {
+            } => respond_cancellable(response, |is_cancelled| {
                 let snapshot = transaction.snapshot();
-                scan(&snapshot, &prefix, &range, limits)
+                scan(&snapshot, &prefix, &range, limits, is_cancelled)
             }),
             WriteCommand::BatchScan {
                 ranges,
                 limits,
                 response,
-            } => {
-                if response.is_closed() {
-                    false
-                } else {
-                    let result = {
-                        let snapshot = transaction.snapshot();
-                        batch_scan(&snapshot, &prefix, &ranges, limits, || response.is_closed())
-                    };
-                    response.send(result).is_ok()
-                }
-            }
+            } => respond_cancellable(response, |is_cancelled| {
+                let snapshot = transaction.snapshot();
+                batch_scan(&snapshot, &prefix, &ranges, limits, is_cancelled)
+            }),
             WriteCommand::GetForUpdate { key, response } => respond(response, || {
                 let snapshot = transaction.snapshot();
                 let mut read_options = ReadOptions::default();
@@ -697,6 +695,52 @@ fn respond<T>(response: oneshot::Sender<Result<T>>, operation: impl FnOnce() -> 
         return false;
     }
     response.send(operation()).is_ok()
+}
+
+/// Runs a cancellable command only while its caller still owns the response future.
+fn respond_cancellable<T>(
+    response: oneshot::Sender<Result<T>>,
+    operation: impl FnOnce(&dyn Fn() -> bool) -> Result<T>,
+) -> bool {
+    if response.is_closed() {
+        return false;
+    }
+    let result = operation(&|| response.is_closed());
+    response.send(result).is_ok()
+}
+
+/// Result of prevalidating a batched scan before acquiring a blocking slot or
+/// dispatching to the write actor.
+enum PreparedBatchScan {
+    Immediate(Vec<ScanPage>),
+    Execute(Vec<PhysicalRange>),
+}
+
+/// Validates limits and every logical range, short-circuiting empty or
+/// all-empty batches without touching RocksDB.
+fn prepare_batch_scan_ranges(
+    prefix: &PhysicalPrefix,
+    ranges: &[KeyRange],
+    limits: ScanLimits,
+) -> Result<PreparedBatchScan> {
+    limits.validate()?;
+    let mut physical_ranges = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        physical_ranges.push(prefix.encode_range(range)?);
+    }
+    if physical_ranges.is_empty() {
+        return Ok(PreparedBatchScan::Immediate(Vec::new()));
+    }
+    if physical_ranges
+        .iter()
+        .all(|range| range.start.as_ref() >= range.end.as_ref())
+    {
+        let pages = (0..physical_ranges.len())
+            .map(|_| empty_scan_page(limits))
+            .collect::<Result<Vec<_>>>()?;
+        return Ok(PreparedBatchScan::Immediate(pages));
+    }
+    Ok(PreparedBatchScan::Execute(physical_ranges))
 }
 
 /// Applies a prevalidated point mutation inside the native write actor.
@@ -800,6 +844,7 @@ fn scan<D: DBAccess>(
     prefix: &PhysicalPrefix,
     range: &PhysicalRange,
     limits: ScanLimits,
+    is_cancelled: &(impl Fn() -> bool + ?Sized),
 ) -> Result<ScanPage> {
     let byte_limit = limits.byte_limit.min(MAX_SCAN_PAGE_BYTES);
     limits.validate()?;
@@ -819,7 +864,7 @@ fn scan<D: DBAccess>(
         limits,
         byte_limit,
         &mut spans,
-        &|| false,
+        is_cancelled,
     )
 }
 
@@ -836,7 +881,7 @@ fn scan_range_with_iterator<D: DBAccess>(
     limits: ScanLimits,
     byte_limit: usize,
     spans: &mut Vec<(usize, usize)>,
-    is_cancelled: &impl Fn() -> bool,
+    is_cancelled: &(impl Fn() -> bool + ?Sized),
 ) -> Result<ScanPage> {
     const CANCEL_CHECK_INTERVAL: usize = 256;
 
@@ -905,7 +950,7 @@ fn batch_scan<D: DBAccess>(
     prefix: &PhysicalPrefix,
     ranges: &[PhysicalRange],
     limits: ScanLimits,
-    is_cancelled: impl Fn() -> bool,
+    is_cancelled: &(impl Fn() -> bool + ?Sized),
 ) -> Result<Vec<ScanPage>> {
     limits.validate()?;
     if ranges.is_empty() {
@@ -915,7 +960,13 @@ fn batch_scan<D: DBAccess>(
         if is_cancelled() {
             return Err(Error::new(ErrorKind::Cancelled));
         }
-        return Ok(vec![scan(snapshot, prefix, &ranges[0], limits)?]);
+        return Ok(vec![scan(
+            snapshot,
+            prefix,
+            &ranges[0],
+            limits,
+            is_cancelled,
+        )?]);
     }
 
     let byte_limit = limits.byte_limit.min(MAX_SCAN_PAGE_BYTES);
@@ -934,7 +985,13 @@ fn batch_scan<D: DBAccess>(
             if is_cancelled() {
                 return Err(Error::new(ErrorKind::Cancelled));
             }
-            pages[first_index] = Some(scan(snapshot, prefix, &ranges[first_index], limits)?);
+            pages[first_index] = Some(scan(
+                snapshot,
+                prefix,
+                &ranges[first_index],
+                limits,
+                is_cancelled,
+            )?);
         } else {
             non_empty.sort_unstable_by(|&left, &right| {
                 ranges[left]
@@ -986,7 +1043,7 @@ fn batch_scan<D: DBAccess>(
                     limits,
                     byte_limit,
                     &mut spans,
-                    &is_cancelled,
+                    is_cancelled,
                 )?;
                 if let Some((&last, duplicates)) = non_empty[group_start..group_end].split_last() {
                     for &duplicate_index in duplicates {
@@ -1242,7 +1299,7 @@ mod tests {
                 item_limit: 16,
                 byte_limit: 4096,
             },
-            || checks.fetch_add(1, Ordering::Relaxed) >= 1,
+            &|| checks.fetch_add(1, Ordering::Relaxed) >= 1,
         )
         .expect_err("cancelled mid-batch");
         assert_eq!(error.kind(), ErrorKind::Cancelled);

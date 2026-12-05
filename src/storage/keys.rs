@@ -841,10 +841,84 @@ pub fn drain_synopsis_key(
     partition_subkind_key(index, tree_key, partition, SUB_DRAIN_SYNOPSIS)
 }
 
+/// Terminal subkind of a partition metadata key read via zero-wrapper raw reads.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PartitionMetaKind {
+    Header,
+    Synopsis,
+    DrainHeader,
+}
+
+impl PartitionMetaKind {
+    const fn subkind_byte(self) -> u8 {
+        match self {
+            Self::Header => SUB_HEADER,
+            Self::Synopsis => SUB_SYNOPSIS,
+            Self::DrainHeader => SUB_DRAIN_HEADER,
+        }
+    }
+}
+
+/// Borrowed partition metadata key specification for zero-wrapper raw reads.
+#[derive(Clone, Copy)]
+pub(crate) struct PartitionMetaKey<'a> {
+    pub(crate) tree_key: &'a TreeKey,
+    pub(crate) partition: PartitionKey,
+    pub(crate) kind: PartitionMetaKind,
+}
+
 /// Returns one partition metadata key's exact encoded length.
 pub(crate) fn partition_metadata_key_len(tree_key: &TreeKey) -> usize {
     // Index prefix, partition kind, Tree Key, Partition Key, and metadata subkind.
     1 + LOGICAL_INDEX_ID_BYTES + 1 + tree_key.as_bytes().len() + PARTITION_KEY_BYTES + 1
+}
+
+/// Encodes one partition metadata key without constructing a [`LogicalKey`].
+pub(crate) fn encode_partition_meta_key(index: LogicalIndexId, key: PartitionMetaKey<'_>) -> Bytes {
+    Bytes::from(partition_subkind_key(
+        index,
+        key.tree_key,
+        key.partition,
+        key.kind.subkind_byte(),
+    ))
+}
+
+/// Packs `meta_keys` into one contiguous `BytesMut` slab and splits out zero-copy
+/// `Bytes` keys in input order without per-key heap allocations.
+pub(crate) fn encode_partition_meta_keys_slab(
+    index: LogicalIndexId,
+    meta_keys: &[PartitionMetaKey<'_>],
+    slab_bytes: usize,
+) -> Result<Vec<Bytes>> {
+    let mut encoded = Vec::new();
+    encoded
+        .try_reserve_exact(meta_keys.len())
+        .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
+    let mut slab = bytes::BytesMut::with_capacity(slab_bytes);
+    let mut prefix = [0_u8; 1 + LOGICAL_INDEX_ID_BYTES + 1];
+    prefix[0] = SCOPE_INDEX;
+    prefix[1..1 + LOGICAL_INDEX_ID_BYTES].copy_from_slice(&index.get().to_be_bytes());
+    prefix[1 + LOGICAL_INDEX_ID_BYTES] = KIND_PARTITION;
+    for meta in meta_keys {
+        slab.extend_from_slice(&prefix);
+        slab.extend_from_slice(meta.tree_key.as_bytes());
+        slab.extend_from_slice(&meta.partition.get().to_be_bytes());
+        slab.extend_from_slice(&[meta.kind.subkind_byte()]);
+    }
+    let mut frozen = slab.freeze();
+    for meta in meta_keys {
+        let len = partition_metadata_key_len(meta.tree_key);
+        encoded.push(frozen.split_to(len));
+    }
+    Ok(encoded)
+}
+
+/// Validates one raw `GraphChunk` key against its range prefix and returns the
+/// big-endian `u32` chunk ordinal without allocating a [`LogicalKey`].
+pub(crate) fn parse_raw_graph_chunk_key(prefix: &[u8], raw_key: &[u8]) -> Result<u32> {
+    let suffix = raw_key.strip_prefix(prefix).ok_or_else(corrupt)?;
+    let bytes: [u8; 4] = suffix.try_into().map_err(|_| corrupt())?;
+    Ok(u32::from_be_bytes(bytes))
 }
 
 /// The partition State key.

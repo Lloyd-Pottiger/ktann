@@ -65,32 +65,26 @@ async fn publish_inner<B: Backend>(
     bulk.checkpoint()?;
     let id = index.logical_index_id();
     let backend = bulk.backend();
-    let initial = retry_read(
-        bulk.options(),
-        Operation::PublishBulkBuild,
-        bulk.retry(),
-        || {
-            let backend = Arc::clone(&backend);
-            let expected = &index;
-            let expected_desc = &descriptor;
-            async move {
-                let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
-                if let Some(active) = read_active(&mut txn, expected).await? {
-                    return Ok((Some(active), None, None));
-                }
-                let state = match txn.get(LogicalKey::BuildState(id)).await? {
-                    Some(PersistentValue::BuildState(s)) if &s.descriptor == expected_desc => *s,
-                    _ => return Err(corrupt()),
-                };
-                if state.epoch == 0 {
-                    return Err(Error::new(ErrorKind::BulkBuildBusy));
-                }
-                let ws =
-                    bulk_worker::expect_workspace(txn.get(LogicalKey::BuildWorkspace(id)).await?)?;
-                Ok((None, Some(state), ws))
+    let initial = retry_read(bulk.options(), bulk.retry(), || {
+        let backend = Arc::clone(&backend);
+        let expected = &index;
+        let expected_desc = &descriptor;
+        async move {
+            let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
+            if let Some(active) = read_active(&mut txn, expected).await? {
+                return Ok((Some(active), None, None));
             }
-        },
-    )
+            let state = match txn.get(LogicalKey::BuildState(id)).await? {
+                Some(PersistentValue::BuildState(s)) if &s.descriptor == expected_desc => *s,
+                _ => return Err(corrupt()),
+            };
+            if state.epoch == 0 {
+                return Err(Error::new(ErrorKind::BulkBuildBusy));
+            }
+            let ws = bulk_worker::expect_workspace(txn.get(LogicalKey::BuildWorkspace(id)).await?)?;
+            Ok((None, Some(state), ws))
+        }
+    })
     .await?;
 
     let (initial_state, ws_opt) = match initial {
@@ -357,18 +351,13 @@ pub(super) async fn already_active_retry<B: Backend>(
     expected: &IndexManifest,
 ) -> Result<Option<IndexManifest>> {
     let backend = bulk.backend();
-    retry_read(
-        bulk.options(),
-        Operation::PublishBulkBuild,
-        bulk.retry(),
-        || {
-            let backend = Arc::clone(&backend);
-            async move {
-                let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
-                read_active(&mut txn, expected).await
-            }
-        },
-    )
+    retry_read(bulk.options(), bulk.retry(), || {
+        let backend = Arc::clone(&backend);
+        async move {
+            let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
+            read_active(&mut txn, expected).await
+        }
+    })
     .await
 }
 
@@ -544,34 +533,29 @@ async fn scan_validation_slice<B: Backend>(
 
     loop {
         let start_cursor = cursor.as_ref();
-        let (raw_items, next_cursor) = retry_read(
-            &env.control,
-            Operation::PublishBulkBuild,
-            env.retry,
-            || async {
-                let opened = Instant::now();
-                let boot = open_fenced_read(env.backend.as_ref(), &env.manifest, fence).await?;
-                let mut active_rtxn = ReadLogicalTxn::for_index(boot.into_raw(), &env.manifest);
-                let (mut gathered, mut gathered_bytes) = (Vec::new(), 0_usize);
-                let mut cur_cursor = start_cursor.cloned();
-                loop {
-                    let (mut items, nc) = active_rtxn
-                        .scan_raw_validated(&range, cur_cursor.as_ref(), page_limits)
-                        .await?;
-                    gathered_bytes = items.iter().fold(gathered_bytes, |acc, (k, v)| {
-                        acc.saturating_add(k.len() + v.len())
-                    });
-                    gathered.append(&mut items);
-                    if nc.is_none()
-                        || gathered_bytes >= VALIDATION_BATCH_BYTES
-                        || opened.elapsed() >= READ_SNAPSHOT_ROTATE_INTERVAL
-                    {
-                        return Ok((gathered, nc));
-                    }
-                    cur_cursor = nc;
+        let (raw_items, next_cursor) = retry_read(&env.control, env.retry, || async {
+            let opened = Instant::now();
+            let boot = open_fenced_read(env.backend.as_ref(), &env.manifest, fence).await?;
+            let mut active_rtxn = ReadLogicalTxn::for_index(boot.into_raw(), &env.manifest);
+            let (mut gathered, mut gathered_bytes) = (Vec::new(), 0_usize);
+            let mut cur_cursor = start_cursor.cloned();
+            loop {
+                let (mut items, nc) = active_rtxn
+                    .scan_raw_validated(&range, cur_cursor.as_ref(), page_limits)
+                    .await?;
+                gathered_bytes = items.iter().fold(gathered_bytes, |acc, (k, v)| {
+                    acc.saturating_add(k.len() + v.len())
+                });
+                gathered.append(&mut items);
+                if nc.is_none()
+                    || gathered_bytes >= VALIDATION_BATCH_BYTES
+                    || opened.elapsed() >= READ_SNAPSHOT_ROTATE_INTERVAL
+                {
+                    return Ok((gathered, nc));
                 }
-            },
-        )
+                cur_cursor = nc;
+            }
+        })
         .await?;
 
         if !raw_items.is_empty() {

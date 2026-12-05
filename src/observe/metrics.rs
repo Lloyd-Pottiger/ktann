@@ -17,7 +17,7 @@ use crate::search::cache::PartitionKind;
 use super::labels::{
     ALL_VERIFY_ISSUES, BudgetDimension, CacheInstallResult, CacheLookupResult, FixupAdmission,
     FixupExecution, FixupKind, FixupStepResult, MutationStage, Operation, OperationOutcome,
-    SearchStage, VerifyCompletion, WriteAttemptOutcome, cache_level_index, verify_issue_index,
+    SearchStage, VerifyCompletion, WriteAttemptOutcome, verify_issue_index,
 };
 
 /// The metric names of the `ktann.*` namespace; the inventory table in
@@ -87,10 +87,9 @@ mod keys {
     use crate::search::cache::PartitionKind;
 
     use super::super::labels::{
-        ALL_CACHE_LEVELS, ALL_VERIFY_ISSUES, BudgetDimension, CacheInstallResult,
-        CacheLookupResult, FixupAdmission, FixupExecution, FixupKind, FixupStepResult,
-        MutationStage, Operation, OperationOutcome, SearchStage, VerifyCompletion,
-        WriteAttemptOutcome, cache_level, key, verify_issue,
+        ALL_VERIFY_ISSUES, BudgetDimension, CacheInstallResult, CacheLookupResult, FixupAdmission,
+        FixupExecution, FixupKind, FixupStepResult, MutationStage, Operation, OperationOutcome,
+        SearchStage, VerifyCompletion, WriteAttemptOutcome, cache_level, key, verify_issue,
     };
     use super::names;
 
@@ -160,10 +159,10 @@ mod keys {
     ];
 
     static CACHE_LOOKUP_LABELS: [[[Label; 2]; 3]; 4] = [
-        cache_row(ALL_CACHE_LEVELS[0], CACHE_LOOKUP_RESULTS),
-        cache_row(ALL_CACHE_LEVELS[1], CACHE_LOOKUP_RESULTS),
-        cache_row(ALL_CACHE_LEVELS[2], CACHE_LOOKUP_RESULTS),
-        cache_row(ALL_CACHE_LEVELS[3], CACHE_LOOKUP_RESULTS),
+        cache_row(PartitionKind::ALL[0], CACHE_LOOKUP_RESULTS),
+        cache_row(PartitionKind::ALL[1], CACHE_LOOKUP_RESULTS),
+        cache_row(PartitionKind::ALL[2], CACHE_LOOKUP_RESULTS),
+        cache_row(PartitionKind::ALL[3], CACHE_LOOKUP_RESULTS),
     ];
 
     pub(super) static CACHE_LOOKUP: [[Key; 3]; 4] = [
@@ -180,10 +179,10 @@ mod keys {
     ];
 
     static CACHE_INSTALL_LABELS: [[[Label; 2]; 3]; 4] = [
-        cache_row(ALL_CACHE_LEVELS[0], CACHE_INSTALL_RESULTS),
-        cache_row(ALL_CACHE_LEVELS[1], CACHE_INSTALL_RESULTS),
-        cache_row(ALL_CACHE_LEVELS[2], CACHE_INSTALL_RESULTS),
-        cache_row(ALL_CACHE_LEVELS[3], CACHE_INSTALL_RESULTS),
+        cache_row(PartitionKind::ALL[0], CACHE_INSTALL_RESULTS),
+        cache_row(PartitionKind::ALL[1], CACHE_INSTALL_RESULTS),
+        cache_row(PartitionKind::ALL[2], CACHE_INSTALL_RESULTS),
+        cache_row(PartitionKind::ALL[3], CACHE_INSTALL_RESULTS),
     ];
 
     pub(super) static CACHE_INSTALL: [[Key; 3]; 4] = [
@@ -246,7 +245,7 @@ mod keys {
     fn operation_outcome_table(name: &'static str) -> KeyTable2D {
         KeyTable2D::new(
             name,
-            &Operation::ALL,
+            Operation::ALL,
             key::OPERATION,
             Operation::as_str,
             &OperationOutcome::ALL,
@@ -258,10 +257,10 @@ mod keys {
     fn write_attempt_table(name: &'static str) -> KeyTable2D {
         KeyTable2D::new(
             name,
-            &Operation::ALL,
+            Operation::ALL,
             key::OPERATION,
             Operation::as_str,
-            &WriteAttemptOutcome::ALL,
+            WriteAttemptOutcome::ALL,
             key::OUTCOME,
             WriteAttemptOutcome::as_str,
         )
@@ -292,7 +291,7 @@ mod keys {
     pub(super) static WRITE_RETRIES: LazyLock<Box<[Key]>> = LazyLock::new(|| {
         keys_1d(
             names::WRITE_RETRIES,
-            &Operation::ALL,
+            Operation::ALL,
             key::OPERATION,
             Operation::as_str,
         )
@@ -313,7 +312,7 @@ mod keys {
     pub(super) static MUTATION_STAGE_DURATION: LazyLock<Box<[Key]>> = LazyLock::new(|| {
         keys_1d(
             names::MUTATION_STAGE_DURATION,
-            &MutationStage::ALL,
+            MutationStage::ALL,
             key::STAGE,
             MutationStage::as_str,
         )
@@ -322,7 +321,7 @@ mod keys {
     pub(super) static FIXUP_ADMISSION: LazyLock<Box<[Key]>> = LazyLock::new(|| {
         keys_1d(
             names::FIXUP_ADMISSION,
-            &FixupAdmission::ALL,
+            FixupAdmission::ALL,
             key::OUTCOME,
             FixupAdmission::as_str,
         )
@@ -331,7 +330,7 @@ mod keys {
     pub(super) static FIXUP_EXECUTION: LazyLock<Box<[Key]>> = LazyLock::new(|| {
         keys_1d(
             names::FIXUP_EXECUTION,
-            &FixupExecution::ALL,
+            FixupExecution::ALL,
             key::OUTCOME,
             FixupExecution::as_str,
         )
@@ -340,10 +339,10 @@ mod keys {
     pub(super) static FIXUP_STEPS: LazyLock<KeyTable2D> = LazyLock::new(|| {
         KeyTable2D::new(
             names::FIXUP_STEPS,
-            &FixupKind::ALL,
+            FixupKind::ALL,
             key::KIND,
             FixupKind::as_str,
-            &FixupStepResult::ALL,
+            FixupStepResult::ALL,
             key::RESULT,
             FixupStepResult::as_str,
         )
@@ -352,7 +351,7 @@ mod keys {
     pub(super) static FIXUP_DRAIN_ENTRIES: LazyLock<Box<[Key]>> = LazyLock::new(|| {
         keys_1d(
             names::FIXUP_DRAIN_ENTRIES,
-            &FixupKind::ALL,
+            FixupKind::ALL,
             key::KIND,
             FixupKind::as_str,
         )
@@ -361,7 +360,7 @@ mod keys {
     pub(super) static FIXUP_STATE_AGE: LazyLock<Box<[Key]>> = LazyLock::new(|| {
         keys_1d(
             names::FIXUP_STATE_AGE,
-            &FixupKind::ALL,
+            FixupKind::ALL,
             key::KIND,
             FixupKind::as_str,
         )
@@ -370,7 +369,7 @@ mod keys {
     pub(super) static VERIFY_REPORTS: LazyLock<Box<[Key]>> = LazyLock::new(|| {
         keys_1d(
             names::VERIFY_REPORTS,
-            &VerifyCompletion::ALL,
+            VerifyCompletion::ALL,
             key::OUTCOME,
             VerifyCompletion::as_str,
         )
@@ -530,10 +529,7 @@ pub(crate) fn cache_lookup_batch(level: PartitionKind, result: CacheLookupResult
     if count == 0 {
         return;
     }
-    increment_counter(
-        &keys::CACHE_LOOKUP[cache_level_index(level)][result.index()],
-        count,
-    );
+    increment_counter(&keys::CACHE_LOOKUP[level.index()][result.index()], count);
 }
 
 /// Counts one Partition Cache install by level and result.
@@ -546,14 +542,10 @@ pub(crate) fn cache_install_batch(level: PartitionKind, result: CacheInstallResu
     if count == 0 {
         return;
     }
-    increment_counter(
-        &keys::CACHE_INSTALL[cache_level_index(level)][result.index()],
-        count,
-    );
+    increment_counter(&keys::CACHE_INSTALL[level.index()][result.index()], count);
 }
 
 /// Publishes the currently accounted bytes of all cached bodies.
-#[allow(clippy::cast_precision_loss)]
 pub(crate) fn cache_bytes(bytes: u64) {
     set_gauge(&keys::CACHE_BYTES, bytes as f64);
 }
@@ -564,7 +556,6 @@ pub(crate) fn fixup_admission(result: FixupAdmission, count: u64) {
 }
 
 /// Publishes the current Fixup backlog: pending plus running.
-#[allow(clippy::cast_precision_loss)]
 pub(crate) fn fixup_backlog(backlog: usize) {
     set_gauge(&keys::FIXUP_BACKLOG, backlog as f64);
 }
@@ -631,7 +622,7 @@ mod tests {
     use metrics::{Key, Label};
     use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
 
-    use super::super::labels::{ALL_CACHE_LEVELS, cache_level, key, verify_issue};
+    use super::super::labels::{cache_level, key, verify_issue};
     use super::*;
     use crate::api::{VerifyIssue, VerifyIssueKind, VerifyObjectCounts};
 
@@ -671,7 +662,7 @@ mod tests {
         assert_key_matches(&keys::FIXUP_BACKLOG, names::FIXUP_BACKLOG, &[]);
         assert_key_matches(&keys::BLOOM_FILL_RATIO, names::BLOOM_FILL_RATIO, &[]);
 
-        for operation in Operation::ALL {
+        for &operation in Operation::ALL {
             let op_idx = operation.index();
             assert_key_matches(
                 &keys::FOREGROUND_ADMISSION[op_idx],
@@ -703,7 +694,7 @@ mod tests {
                     &labels,
                 );
             }
-            for outcome in WriteAttemptOutcome::ALL {
+            for &outcome in WriteAttemptOutcome::ALL {
                 let labels = [
                     (key::OPERATION, operation.as_str()),
                     (key::OUTCOME, outcome.as_str()),
@@ -732,7 +723,7 @@ mod tests {
             }
         }
 
-        for stage in SearchStage::ALL {
+        for &stage in SearchStage::ALL {
             assert_key_matches(
                 &keys::SEARCH_STAGE_DURATION[stage.index()],
                 names::SEARCH_STAGE_DURATION,
@@ -740,7 +731,7 @@ mod tests {
             );
         }
 
-        for stage in MutationStage::ALL {
+        for &stage in MutationStage::ALL {
             assert_key_matches(
                 &keys::MUTATION_STAGE_DURATION[stage.index()],
                 names::MUTATION_STAGE_DURATION,
@@ -748,7 +739,7 @@ mod tests {
             );
         }
 
-        for dimension in BudgetDimension::ALL {
+        for &dimension in BudgetDimension::ALL {
             let labels = [(key::DIMENSION, dimension.as_str())];
             assert_key_matches(
                 &keys::SEARCH_BUDGET_USAGE[dimension.index()],
@@ -762,9 +753,9 @@ mod tests {
             );
         }
 
-        for level in ALL_CACHE_LEVELS {
-            let level_idx = cache_level_index(level);
-            for result in CacheLookupResult::ALL {
+        for level in PartitionKind::ALL {
+            let level_idx = level.index();
+            for &result in CacheLookupResult::ALL {
                 assert_key_matches(
                     &keys::CACHE_LOOKUP[level_idx][result.index()],
                     names::CACHE_LOOKUP,
@@ -774,7 +765,7 @@ mod tests {
                     ],
                 );
             }
-            for result in CacheInstallResult::ALL {
+            for &result in CacheInstallResult::ALL {
                 assert_key_matches(
                     &keys::CACHE_INSTALL[level_idx][result.index()],
                     names::CACHE_INSTALL,
@@ -786,7 +777,7 @@ mod tests {
             }
         }
 
-        for admission in FixupAdmission::ALL {
+        for &admission in FixupAdmission::ALL {
             assert_key_matches(
                 &keys::FIXUP_ADMISSION[admission.index()],
                 names::FIXUP_ADMISSION,
@@ -794,7 +785,7 @@ mod tests {
             );
         }
 
-        for execution in FixupExecution::ALL {
+        for &execution in FixupExecution::ALL {
             assert_key_matches(
                 &keys::FIXUP_EXECUTION[execution.index()],
                 names::FIXUP_EXECUTION,
@@ -802,7 +793,7 @@ mod tests {
             );
         }
 
-        for kind in FixupKind::ALL {
+        for &kind in FixupKind::ALL {
             let kind_idx = kind.index();
             assert_key_matches(
                 &keys::FIXUP_DRAIN_ENTRIES[kind_idx],
@@ -814,7 +805,7 @@ mod tests {
                 names::FIXUP_STATE_AGE,
                 &[(key::KIND, kind.as_str())],
             );
-            for result in FixupStepResult::ALL {
+            for &result in FixupStepResult::ALL {
                 assert_key_matches(
                     keys::FIXUP_STEPS.get(kind_idx, result.index()),
                     names::FIXUP_STEPS,
@@ -823,7 +814,7 @@ mod tests {
             }
         }
 
-        for completion in VerifyCompletion::ALL {
+        for &completion in VerifyCompletion::ALL {
             assert_key_matches(
                 &keys::VERIFY_REPORTS[completion.index()],
                 names::VERIFY_REPORTS,

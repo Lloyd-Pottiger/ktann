@@ -154,11 +154,7 @@ impl<'a> Cursor<'a> {
     }
 }
 
-fn reserved_vec<T>(count: usize) -> Result<Vec<T>> {
-    let mut values = Vec::new();
-    values.try_reserve_exact(count).map_err(|_| limit())?;
-    Ok(values)
-}
+use super::{limit, reserved_vec};
 
 /// Validates an encoded compact flat-CSR topology stream in pure safe Rust
 /// without allocating a graph instance.
@@ -453,8 +449,4 @@ pub(super) fn decode_graph(
 
 fn corrupt() -> Error {
     Error::new(ErrorKind::Corruption)
-}
-
-fn limit() -> Error {
-    Error::new(ErrorKind::LimitExceeded)
 }

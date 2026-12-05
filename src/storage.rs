@@ -21,13 +21,12 @@ pub mod tree_manifest;
 pub mod values;
 
 pub use backend::TransactionSize;
+pub(crate) use keys::{PartitionMetaKey, PartitionMetaKind};
 pub use operations::{
     LogicalRange, LogicalScanCursor, LogicalScanItem, LogicalScanPage, MutationBuilder,
     ReadLogicalTxn, RecordGroupRead, WriteLogicalTxn,
 };
-pub(crate) use operations::{
-    LogicalReader, PartitionMetaKey, PartitionMetaKind, mutation_affected_bytes,
-};
+pub(crate) use operations::{LogicalReader, mutation_affected_bytes};
 
 /// Shared format of index storage and bulk artifacts emitted and accepted by this build.
 pub const FORMAT_VERSION: u16 = 1;

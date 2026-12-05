@@ -344,7 +344,7 @@ impl ShardPlan {
     }
 
     /// Routes a flat batch of preprocessed vectors belonging to `heavy_idx` into their
-    /// global coarse shard IDs using tiled `f32` SIMD (with fail-closed `f64` fallback).
+    /// global coarse shard IDs using eight-chain `f32` (with fail-closed `f64` fallback).
     ///
     /// For `shard_count < SUPER_INDEX_MIN_CENTERS (256)` this scores all coarse centers
     /// directly; for `shard_count >= 256` it probes the top two nearest super-centers.
@@ -1325,7 +1325,7 @@ fn build_super_index(
             let d = if use_f32 {
                 f64::from(clustering::placement_distance_f32(kernel, c, sc))
             } else {
-                kernel.placement_distance_validated(c, sc)
+                kernel.placement_distance_f64(c, sc)
             };
             if compare_finite(d, best[2].0).is_lt() {
                 let pos = best.partition_point(|&(bd, _)| compare_finite(bd, d).is_le());

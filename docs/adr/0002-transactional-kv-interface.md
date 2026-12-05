@@ -62,7 +62,7 @@ charge such as FoundationDB conflict ranges. Backend-native size rejection
 maps to TransactionTooLarge and remains final authority. Caller batches remain
 atomic and are never split automatically, while structural maintenance chooses
 bounded chunks before opening each write transaction. FoundationDB defaults to
-a 1 MiB mutation-byte budget, 10,000 mutations, and an 80 KiB scan page rather
+a 9 MB mutation-byte budget, 10,000 mutations, and a 1 MiB scan page cap rather
 than treating its 10 MB affected-data ceiling as a safe working target.
 
 Adapters also expose hard maximum encoded key and value sizes. Create uses only

@@ -50,7 +50,9 @@ impl InternalGraphBody {
 
     /// Complete owned allocation charge while waiting for commit.
     pub(crate) fn retained_bytes(&self) -> usize {
-        self.children.heap_bytes() + self.additional_bytes()
+        self.children
+            .heap_bytes()
+            .saturating_add(self.additional_bytes())
     }
 
     /// Restores persisted topology for cold search loading directly from an

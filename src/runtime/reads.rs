@@ -21,7 +21,9 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
-use crate::api::{Error, ErrorKind, PartitionKey, PayloadProjection, Result, StoredRecord};
+use crate::api::{
+    Error, ErrorKind, OperationOptions, PartitionKey, PayloadProjection, Result, StoredRecord,
+};
 use crate::storage::backend::{Backend, ReadOps, WriteTxn};
 use crate::storage::keys::{self, LogicalKey, TreeKey};
 use crate::storage::values::{
@@ -33,7 +35,7 @@ use crate::storage::{ReadLogicalTxn, RecordGroupRead, WriteLogicalTxn, topology}
 use super::OperationContext;
 use super::lifecycle::RetryPolicy;
 
-/// Runs one foreground read operation as bounded whole-snapshot attempts.
+/// Runs one read-only operation as bounded whole-snapshot attempts.
 ///
 /// Each attempt checks caller cancellation and deadline first. A definite
 /// [`ErrorKind::RetryableAbort`] discards the attempt's snapshot, rechecks
@@ -42,23 +44,22 @@ use super::lifecycle::RetryPolicy;
 /// error — including [`ErrorKind::Backend`] (such as FoundationDB `1007
 /// transaction_too_old`), [`ErrorKind::Corruption`], and lifecycle or control
 /// errors — propagates immediately without retrying.
-pub(crate) async fn retry_read<B, T, F, Fut>(
-    context: &OperationContext<B>,
+pub(crate) async fn retry_read<T, F, Fut>(
+    control: &OperationOptions,
     retry: RetryPolicy,
     mut attempt: F,
 ) -> Result<T>
 where
-    B: Backend,
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T>>,
 {
     let mut failed_attempts = 0_u32;
     loop {
-        context.checkpoint()?;
+        super::check_control(control)?;
         match attempt().await {
             Ok(value) => return Ok(value),
             Err(error) if error.kind() == ErrorKind::RetryableAbort => {
-                context.checkpoint()?;
+                super::check_control(control)?;
                 if retry.would_exhaust(failed_attempts) {
                     return Err(Error::new(ErrorKind::ContentionExhausted));
                 }
@@ -78,10 +79,9 @@ pub(crate) async fn get_record<B: Backend>(
     include_payload: bool,
     retry: RetryPolicy,
 ) -> Result<Option<StoredRecord>> {
-    let backend = context.backend();
-    let backend = backend.as_ref();
+    let backend = context.backend_ref();
     let id = &id;
-    retry_read(context, retry, || async move {
+    retry_read(&context.options, retry, || async move {
         let mut txn = open_validated_read(backend, handle_manifest).await?;
         let group = txn.read_record_group(id.clone(), include_payload).await?;
         context.checkpoint()?;
@@ -98,12 +98,11 @@ pub(crate) async fn batch_get_records<B: Backend>(
     include_payload: bool,
     retry: RetryPolicy,
 ) -> Result<Vec<Option<StoredRecord>>> {
-    let backend = context.backend();
-    let backend = backend.as_ref();
+    let backend = context.backend_ref();
     let ids = &ids;
-    retry_read(context, retry, || async move {
+    retry_read(&context.options, retry, || async move {
         let mut txn = open_validated_read(backend, handle_manifest).await?;
-        let groups = txn.read_record_groups(ids.clone(), include_payload).await?;
+        let groups = txn.read_record_groups(ids, include_payload).await?;
         context.checkpoint()?;
         Ok(groups
             .into_iter()

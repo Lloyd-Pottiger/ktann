@@ -885,6 +885,88 @@ async fn batch_scan_matches_single_scan_oracle_across_edge_cases() {
             );
         }
     }
+    assert!(
+        write
+            .batch_scan(&[], valid_limits)
+            .await
+            .expect("empty write batch_scan")
+            .is_empty()
+    );
+    let write_all_empty = write
+        .batch_scan(&[range(b"z", b"a"), range(b"m", b"m")], valid_limits)
+        .await
+        .expect("all-empty write batch_scan");
+    assert_eq!(write_all_empty.len(), 2);
+    assert!(
+        write_all_empty
+            .iter()
+            .all(|p| p.items().is_empty() && p.is_terminal())
+    );
+    let invalid_write = write
+        .batch_scan(
+            &[],
+            ScanLimits {
+                item_limit: 0,
+                byte_limit: 16,
+            },
+        )
+        .await
+        .expect_err("zero item_limit rejected on write batch_scan");
+    assert_eq!(invalid_write.kind(), ErrorKind::InvalidArgument);
     write.rollback().await;
+    backend.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batch_get_for_update_rejects_oversized_key_without_registering_earlier_locks() {
+    let directory = tempfile::tempdir().expect("temporary database directory");
+    let namespace = BackendNamespace::new("ktann-bgfu-prevalidate").expect("namespace");
+    let backend = RocksDbBackend::new(open_database(directory.path()), namespace);
+
+    {
+        let mut seed = backend.begin_write().await.expect("begin seed");
+        seed.put(key(b"lock-target"), key(b"v1"))
+            .await
+            .expect("seed target");
+        seed.commit().await.expect("commit seed");
+    }
+
+    let oversized = Bytes::from(vec![b'x'; backend.hard_limits().max_key_bytes + 1]);
+    let mut txn_a = backend.begin_write().await.expect("begin txn_a");
+    let err = txn_a
+        .batch_get_for_update(vec![key(b"lock-target"), oversized])
+        .await
+        .expect_err("oversized second key must fail");
+    assert_eq!(err.kind(), ErrorKind::LimitExceeded);
+
+    // Concurrently update `lock-target` in txn_b. Because txn_a validated all
+    // keys before locking any key, txn_a must still commit an unrelated write
+    // without observing a spurious conflict on `lock-target`.
+    let mut txn_b = backend.begin_write().await.expect("begin txn_b");
+    txn_b
+        .put(key(b"lock-target"), key(b"v2"))
+        .await
+        .expect("txn_b put");
+    txn_b.commit().await.expect("txn_b commit");
+
+    txn_a
+        .put(key(b"unrelated"), key(b"ok"))
+        .await
+        .expect("txn_a put");
+    txn_a
+        .commit()
+        .await
+        .expect("txn_a must commit cleanly without spurious conflict lock");
+
+    let mut read = backend.begin_read().await.expect("begin read");
+    assert_eq!(
+        read.get(key(b"lock-target")).await.expect("read target"),
+        Some(key(b"v2")),
+    );
+    assert_eq!(
+        read.get(key(b"unrelated")).await.expect("read unrelated"),
+        Some(key(b"ok")),
+    );
+    drop(read);
     backend.shutdown().await;
 }

@@ -24,11 +24,11 @@ sharing among that Runtime's operations; separate Runtimes have separate caches.
   maintenance transition plans without deep-cloning centroids.
 - **Persisted `PartitionSynopsis` caching (`level = "synopsis"`)**: the original
   statement that Synopses are never cached is superseded for persisted KV
-  synopses. `PartitionCache` caches epoch-validated persisted
-  `PartitionSynopsis` values (and merged `Synopsis ∪ DrainSynopsis` for level-1
-  `ReceivingSplit` leaves keyed by `header.cache_epoch + drain.cache_epoch`)
-  under `PartitionKind::Synopsis`, strictly from persisted KV rows and never
-  synthesized from cached `LeafBody` entries.
+  synopses of non-draining leaves (`header.state() != ReceivingSplit`, keyed by
+  `header.cache_epoch`) under `PartitionKind::Synopsis`, strictly from persisted
+  KV rows and never synthesized from cached `LeafBody` entries. Level-1
+  `ReceivingSplit` leaves treat predicates conservatively as `MayMatch` without
+  reading `DrainSynopsis` or caching merged synopses.
 - **`Ready`-leaf `VectorRecord` raw LE vector caching (`level = "record"`)**:
   the original statement that Vector Records are never cached is superseded for
   validated canonical raw little-endian vector bytes (`dim * 4` bytes; never

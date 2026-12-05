@@ -17,11 +17,11 @@ routing ranks a partition's Child Entries by the routing distance between the
 preprocessed query and each persisted centroid: squared Euclidean distance for
 L2, negated dot product for inner product, and negated dot product for cosine.
 Under [ADR 0031](../adr/0031-intra-shard-bulk-refinement-and-fixed-f32-clustering.md),
-internal centroid routing and placement (`routing_distances_validated`,
-`placement_distances_validated`) use the bit-deterministic fixed eight-chain
+internal centroid routing and placement (`routing_distance_validated`,
+`placement_distance_validated`) use the bit-deterministic fixed eight-chain
 non-FMA `f32` reduction (two contiguous `[f32; 4]` SIMD accumulators), falling
 back fail-closed to fixed eight-chain `f64` on overflow or subnormal-risk
-magnitudes so scalar and batched callers stay bit-identical across ISAs. For
+magnitudes so all callers stay bit-identical across ISAs. For
 cosine leaf selection, both Exact and HNSW query routing add `0.1 * sigma` to the
 negated dot product. HNSW uses this score during navigation, not as a second
 candidate rerank. `sigma = sqrt(clamp(1 - ||mean(unit members)||², 0, 1))` is
@@ -291,22 +291,25 @@ filtered leaf visits on schemas with synopsis-tracked fields:
 - cold persisted synopses decode once via `PartitionSynopsis::decode_raw`,
   classify against the predicate, and batch-install into `PartitionCache` via
   `install_synopsis_batch` whenever caching is enabled (`capacity_bytes > 0`);
-- any stale synopsis misses and level-1 `ReceivingSplit` drain sidecars
-  (`DrainHeader = 0x08`, `DrainSynopsis = 0x09`, kept adjacent for FDB
-  coalescing) coalesce into at most one follow-up `batch_get_raw` per wave in
-  the same snapshot, deriving exact combined entry counts
-  (`header.entry_count + drain.entry_count`), strictly monotonic cache epochs
-  (`header.cache_epoch + drain.cache_epoch`), and cached merged
-  `Synopsis ∪ DrainSynopsis`.
+- any stale synopsis misses, filtered level-1 roots (resolved after reading
+  their round-#1 Headers), and level-1 `ReceivingSplit` `DrainHeader = 0x08`
+  sidecars coalesce into at most one follow-up `batch_get_raw` per wave in the
+  same snapshot. Level-1 `ReceivingSplit` leaves fold `DrainHeader` for exact
+  combined entry counts (`header.entry_count + drain.entry_count`) and
+  strictly monotonic cache epochs (`header.cache_epoch + drain.cache_epoch`),
+  treat predicates conservatively as `MayMatch`, and neither read
+  `DrainSynopsis` nor cache merged synopses.
 
 Pure-vector, Tree-Key-only, and all-`SynopsisConfig::None` schemas persist no
 synopses and perform zero synopsis reads. During multi-tree fan-out, consecutive
 guaranteed-funded roots (`VisitBatch::RootBatch`,
-`2..=min(remaining_roots, remaining_visits / 3)`) batch root Headers (plus
-speculative Synopses for cold residual filters) AND coalesce `Ready | Splitting`
-root body scans together while visiting roots and any injected root-split
-targets in exact deterministic order. Batching changes backend scheduling, not
-selected partitions or recall policy.
+`2..=min(remaining_roots, remaining_visits / 3)`) batch root Headers in
+round #1 (deferring any filtered level-1 root `Synopsis` resolution to the
+batched round #2 cache peek / follow-up read so internal roots incur zero
+speculative `Synopsis` reads) AND coalesce `Ready | Splitting` root body scans
+together while visiting roots and any injected root-split targets in exact
+deterministic order. Batching changes backend scheduling, not selected
+partitions or recall policy.
 
 For `PartitionLocalHnsw` internal bodies, warm pure-Rust
 HNSW searches whose estimated work (`min(n, max(ef_search, beam) * m) * dim`)
@@ -328,8 +331,8 @@ in lockstep across initial and continuation pages (`BODY_SCAN_LIMITS`: 256 items
 / 1 MiB per leg), validating complete body counts before batch-installing into
 `PartitionCache` via `install_batch`.
 
-Ordinary search uses `CoopBudget` (lazy `Instant::now()` after
-`COOP_TIME_CHECK_THRESHOLD = 65_536` work units, yielding at
+Ordinary search uses `CoopBudget` (polling `Instant::now()` every
+`COOP_TIME_CHECK_THRESHOLD = 65_536` work units and yielding at
 `COOP_YIELD_INTERVAL = 350 µs` or `COOP_WORK_BUDGET = 1_000_000`) to yield
 cooperatively between bounded CPU batches and synchronous multi-page ready-only
 scans. Operation control is checked around yields; cancellation fails the whole
@@ -445,7 +448,8 @@ disables all caching):
 - **SoA `LeafBody` (`level = "leaf"`)**: compact columnar representation
   ([`src/search/cache/leaf.rs`](../../src/search/cache/leaf.rs)) storing packed
   Record IDs `(id_bytes, id_offsets)` (cloned into `Bytes` only on candidate
-  admission), fixed-stride `i8` RaBitQ codes decoded in one fused pass,
+  admission), fixed-stride `i8` RaBitQ codes validated via flat SIMD scans
+  before appending,
   `scales: Box<[f32]>`, L2-only precomputed `recon_norm_sq: Box<[f64]>` (0 bytes
   for Cosine/InnerProduct), and typed columnar non-Tree-Key `LeafColumns`
   (`Bool`, `I64`, `F64`, `String` with lazy `NullBitmap`s; 0 bytes on
@@ -462,10 +466,10 @@ disables all caching):
   using unified `scan_bodies_lockstep`. Graph-aware maintenance seeds complete
   immutable internal graph bodies only after known successful commit.
 - **Persisted `PartitionSynopsis` (`level = "synopsis"`)**: caches decoded
-  persisted synopses (and merged `Synopsis ∪ DrainSynopsis` for level-1
-  `ReceivingSplit` leaves keyed by `header.cache_epoch + drain.cache_epoch`).
-  Synopses are cached strictly from persisted KV rows and are never synthesized
-  from cached `LeafBody` entries ([ADR 0010](../adr/0010-snapshot-validated-partition-cache.md)).
+  persisted synopses for non-draining leaves (`header.state() != ReceivingSplit`,
+  keyed by `header.cache_epoch`). Synopses are cached strictly from persisted KV
+  rows and are never synthesized from cached `LeafBody` entries
+  ([ADR 0010](../adr/0010-snapshot-validated-partition-cache.md)).
 - **`Ready`-leaf `VectorRecord` raw LE vectors (`PartitionKind::Record`,
   `level = "record"`)**: caches ONLY validated canonical little-endian vector
   bytes (`Arc<[u8]>`, `dim * 4` bytes; never `OpaquePayload`, never filter

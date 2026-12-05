@@ -125,13 +125,14 @@ impl<B: Backend> Runtime<B> {
     ) -> Result<crate::api::BulkBuildJob<B>> {
         let name = IndexName::new(name)?;
         let request_name = name.clone();
+        let retry = lifecycle::RetryPolicy::from_config(self.config());
         let (manifest, descriptor) = self
             .run_foreground(
                 Operation::OpenBulkBuild,
                 None,
                 options,
                 move |mut context| async move {
-                    lifecycle::open_build(&mut context, request_name).await
+                    lifecycle::open_build(&mut context, request_name, retry).await
                 },
             )
             .await?;
@@ -273,12 +274,15 @@ impl<B: Backend> Runtime<B> {
     ) -> Result<Index<B>> {
         let name = IndexName::new(name)?;
         let handle_name = name.clone();
+        let retry = lifecycle::RetryPolicy::from_config(self.config());
         let manifest = self
             .run_foreground(
                 Operation::OpenIndex,
                 None,
                 options,
-                move |mut context| async move { lifecycle::open_index(&mut context, name).await },
+                move |mut context| async move {
+                    lifecycle::open_index(&mut context, name, retry).await
+                },
             )
             .await?;
         Index::new(Arc::clone(&self.handle), handle_name, manifest)
@@ -396,9 +400,6 @@ impl<B: Backend> Drop for RuntimeHandle<B> {
         self.inner.begin_shutdown();
     }
 }
-
-/// Owned routing execution context retained across foreground write retries.
-pub(crate) type WriteRoutingControl = routing_graph::RoutingExecution<'static>;
 
 /// Type-erased shared foreground admission guard kept alive by offloaded CPU work.
 pub(crate) type AdmissionToken = Arc<dyn std::any::Any + Send + Sync>;

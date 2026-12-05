@@ -150,8 +150,12 @@ impl SearchOptions {
     }
 
     /// Validates routing and `ef_search` compatibility against whether the
-    /// index stores partition-local graphs.
-    pub(crate) const fn validate_routing_for_index(self, has_local_graph: bool) -> Result<()> {
+    /// index stores partition-local graphs, returning the effective internal
+    /// routing mode and HNSW exploration width.
+    pub(crate) const fn resolve_routing(
+        self,
+        has_local_graph: bool,
+    ) -> Result<(RoutingMode, usize)> {
         if !has_local_graph
             && (matches!(self.routing_mode, Some(RoutingMode::PartitionLocalHnsw))
                 || self.ef_search.is_some())
@@ -161,19 +165,16 @@ impl SearchOptions {
         if matches!(self.routing_mode, Some(RoutingMode::Exact)) && self.ef_search.is_some() {
             return Err(Error::invalid_argument());
         }
-        Ok(())
-    }
-
-    /// Resolves the effective internal routing mode and HNSW exploration width
-    /// after validating index compatibility.
-    pub(crate) fn resolve_routing(self, has_local_graph: bool) -> Result<(RoutingMode, usize)> {
-        self.validate_routing_for_index(has_local_graph)?;
-        let mode = self.routing_mode.unwrap_or(if has_local_graph {
-            RoutingMode::PartitionLocalHnsw
-        } else {
-            RoutingMode::Exact
-        });
-        Ok((mode, self.ef_search.unwrap_or(DEFAULT_EF_SEARCH)))
+        let mode = match self.routing_mode {
+            Some(mode) => mode,
+            None if has_local_graph => RoutingMode::PartitionLocalHnsw,
+            None => RoutingMode::Exact,
+        };
+        let ef_search = match self.ef_search {
+            Some(ef) => ef,
+            None => DEFAULT_EF_SEARCH,
+        };
+        Ok((mode, ef_search))
     }
 
     /// Overrides the positive scanned Tree Key budget.
@@ -314,7 +315,8 @@ impl SearchRequest {
         config: &IndexConfig,
         defaults: SearchBudgets,
     ) -> Result<SearchBudgets> {
-        let budgets = Self::validate_shape(self.vector.len(), self.options, config, defaults)?;
+        let (budgets, _, _) =
+            Self::validate_shape(self.vector.len(), self.options, config, defaults)?;
         if let Some(predicate) = &mut self.predicate {
             predicate.validate(config.fields())?;
         }
@@ -322,20 +324,20 @@ impl SearchRequest {
     }
 
     /// Validates index-dependent request invariants shared by [`Self::validate`]
-    /// and search preparation.
+    /// and search preparation, returning effective budgets and resolved routing.
     pub(crate) fn validate_shape(
         vector_len: usize,
         options: SearchOptions,
         config: &IndexConfig,
         defaults: SearchBudgets,
-    ) -> Result<SearchBudgets> {
+    ) -> Result<(SearchBudgets, RoutingMode, usize)> {
         // Vector finiteness and `1..=MAX_K` are guaranteed by
         // `SearchRequest::new`; only index-dependent shape remains.
         if vector_len != config.dimension() {
             return Err(Error::invalid_argument());
         }
-        options.validate_routing_for_index(config.local_graph().is_some())?;
-        Ok(options.resolve(defaults))
+        let (routing_mode, ef_search) = options.resolve_routing(config.local_graph().is_some())?;
+        Ok((options.resolve(defaults), routing_mode, ef_search))
     }
 
     /// Consumes this request into its raw owned fields so search preparation

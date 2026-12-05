@@ -83,7 +83,7 @@ computes:
     (squared Euclidean `L2` for both `L2` and `InnerProduct`, negated dot
     product for `Cosine`) using deterministic K-means++ seeding (medoid closest
     to global `f64` mean followed by `xxh3_64` $D^2$-weighted draws) and
-    fixed-order non-FMA `f32` `4x2` tiled Lloyd passes with exact `f64`
+    fixed-order eight-chain non-FMA `f32` Lloyd passes with exact `f64`
     centroid updates (unnormalized arithmetic means for `L2`/`InnerProduct`,
     unit-normalized for `Cosine`, plus two global Lloyd passes when `k > 64`,
     failing closed to `f64` if inputs exceed safe `f32` bounds). When `k < 256`, scatter scores all coarse centers
@@ -113,7 +113,7 @@ boundaries regardless of local `memory_bytes`.
    shards (`0 < rows < min_leaf`) into their nearest sibling center (in `f64`
    under `clustering_metric`),
    builds recursive multi-center leaves in parallel (farthest-first seeding
-   with fixed-order `f32` `4x2` tiled Lloyd and deterministic margin-based
+   with fixed-order eight-chain `f32` Lloyd and deterministic margin-based
    rebalancing to preserve balanced leaf fill and capacity bounds), runs
    `refinement_rounds` (`0..=5`, default `4`) rounds of **intra-shard flat
    balanced Lloyd** for every shard (both heavy and light) under
@@ -121,11 +121,13 @@ boundaries regardless of local `memory_bytes`.
    `InnerProduct` MIPS queries), and reclaims scatter vector runs at the stage
    barrier.
    - Intra-shard neighbor discovery runs in pure safe Rust with no native HNSW:
-     exhaustive for `L_s <= 64`, exact tiled `f32` top-48 for `64 < L_s <= 4,096`,
-     and pure-Rust 2-level coarse bucketing for `L_s > 4,096`.
+     exhaustive for `L_s <= 64`, exact fixed-order `f32` top-48 for
+     `64 < L_s <= 4,096`, and pure-Rust 2-level coarse bucketing for
+     `L_s > 4,096`.
    - Each round scores active leaves against packed `[src, neighbors...]`
-     centers in `4x2` `f32` tiles (falling back to `f64` when magnitudes exceed
-     safe `f32` bounds), verifies positive exact `f64` gain on candidate movers,
+     centers with fixed-order eight-chain `f32` (falling back to `f64` when
+     magnitudes exceed safe `f32` bounds), verifies positive exact `f64` gain
+     on candidate movers,
      applies Pass 1 capacity-safe greedy moves (trying best target `d1`, then
      fallback `d2`) followed by Pass 2 capacity-neutral 2-way mutual swaps
      (`g_a + g_b > 0`), updates in-place ownership and dirty `f64` centroids,

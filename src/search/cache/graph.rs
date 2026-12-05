@@ -7,44 +7,10 @@ use crate::search::local_hnsw::{
     persistence::{GraphSource, validate_descriptor_envelope},
 };
 use crate::search::numeric::MetricKernel;
-use crate::storage::keys::LogicalKey;
+use crate::storage::keys::{LogicalKey, parse_raw_graph_chunk_key};
 use crate::storage::values::{
-    GRAPH_CHUNK_BYTES, GraphDescriptor, PersistentValue, requires_persisted_graph,
+    GRAPH_CHUNK_BYTES, GraphChunk, GraphDescriptor, PersistentValue, requires_persisted_graph,
 };
-
-/// Canonical persistent wire tag for [`PersistentValue::GraphChunk`] (`0x13`).
-const TAG_GRAPH_CHUNK: u8 = 0x13;
-
-/// Allocates a fresh HNSW [`Workspace`] bounded by `available` bytes.
-fn alloc_workspace(n: usize, ef: usize, available: usize) -> Result<Workspace> {
-    let ws = Workspace::new(n, ef)?;
-    if ws.allocated_bytes() > available {
-        return Err(limit());
-    }
-    Ok(ws)
-}
-
-/// Reuses `*slot` when it already satisfies `(n, available)`, otherwise drops
-/// any existing workspace before allocating a fresh one so peak scratch stays
-/// within `available`.
-fn reuse_or_alloc_workspace(
-    slot: &mut Option<Workspace>,
-    n: usize,
-    ef: usize,
-    available: usize,
-) -> Result<&mut Workspace> {
-    let reusable = slot
-        .as_ref()
-        .is_some_and(|ws| ws.max_nodes() >= n && ws.allocated_bytes() <= available);
-    if !reusable {
-        *slot = None;
-        return Ok(slot.insert(alloc_workspace(n, ef, available)?));
-    }
-    let Some(ws) = slot.as_mut() else {
-        unreachable!("reusable check guarantees an initialized workspace")
-    };
-    Ok(ws)
-}
 
 /// Query-owned reusable `ef`-sized HNSW workspace shared across internal visits.
 ///
@@ -58,9 +24,22 @@ pub(crate) struct QueryWorkspace {
 
 impl QueryWorkspace {
     /// Returns a workspace meeting `(n, ef)` within `available` bytes, reusing
-    /// the existing allocation whenever it already fits.
+    /// the existing allocation whenever it already fits or dropping it before
+    /// allocating a fresh one so peak scratch stays within `available`.
     fn get_or_alloc(&mut self, n: usize, ef: usize, available: usize) -> Result<&mut Workspace> {
-        reuse_or_alloc_workspace(&mut self.inner, n, ef, available)
+        let reusable = self
+            .inner
+            .as_ref()
+            .is_some_and(|ws| ws.max_nodes() >= n && ws.allocated_bytes() <= available);
+        if !reusable {
+            self.inner = None;
+            let ws = Workspace::new(n, ef)?;
+            if ws.allocated_bytes() > available {
+                return Err(limit());
+            }
+            return Ok(self.inner.insert(ws));
+        }
+        self.inner.as_mut().ok_or_else(limit)
     }
 }
 
@@ -125,9 +104,8 @@ impl RoutingGraph {
     }
 
     fn available_workspace_bytes(&self) -> Result<usize> {
-        self.working_bytes
-            .checked_sub(self.body.bytes as usize)
-            .ok_or_else(limit)
+        let body_bytes = usize::try_from(self.body.bytes).map_err(|_| limit())?;
+        self.working_bytes.checked_sub(body_bytes).ok_or_else(limit)
     }
 
     fn prepare_workspace<'a>(
@@ -275,26 +253,114 @@ impl GraphLoad {
     }
 }
 
-/// Validates one raw `GraphChunk` key against its range prefix, returning the
-/// big-endian `u32` chunk ordinal without allocating a `LogicalKey`.
-fn parse_raw_graph_chunk_key(prefix: &[u8], raw_key: &[u8]) -> Result<u32> {
-    let suffix = raw_key.strip_prefix(prefix).ok_or_else(corrupt)?;
-    let bytes: [u8; 4] = suffix.try_into().map_err(|_| corrupt())?;
-    Ok(u32::from_be_bytes(bytes))
-}
+/// Scans an internal partition's `ChildEntry` range (unless `cached_children`
+/// is already supplied) and `GraphChunk` range in lockstep via
+/// `batch_scan_raw_validated`, streaming each decoded `(ordinal, GraphChunk)`
+/// into `on_chunk` without allocating `LogicalKey` or `PersistentValue` wrappers.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared raw child+chunk lockstep scanner binds transaction, manifest, partition identity, optional cached body, limits, control check, and chunk sink"
+)]
+pub(crate) async fn scan_internal_and_graph_chunks<
+    T: LogicalReader,
+    C: Fn() -> Result<()> + ?Sized,
+>(
+    txn: &mut T,
+    manifest: &IndexManifest,
+    tree: &TreeKey,
+    parent: PartitionKey,
+    expected_children: usize,
+    cached_children: Option<Arc<InternalBody>>,
+    limits: ScanLimits,
+    check: &C,
+    mut on_chunk: impl FnMut(u32, GraphChunk) -> Result<()>,
+) -> Result<Arc<InternalBody>> {
+    struct ChildScanState {
+        range: LogicalRange,
+        cursor: Option<LogicalScanCursor>,
+        done: bool,
+        builder: InternalBodyBuilder,
+    }
 
-/// Validates one raw `GraphChunk` value envelope (`[0x13][len: u32 BE][payload]`)
-/// and borrows its payload slice without allocating a `GraphChunk` wrapper.
-fn decode_raw_graph_chunk_value(raw_value: &[u8]) -> Result<&[u8]> {
-    if raw_value.len() < 5 || raw_value[0] != TAG_GRAPH_CHUNK {
-        return Err(corrupt());
+    enum ChildSource {
+        Cached(Arc<InternalBody>),
+        Scanning(Box<ChildScanState>),
     }
-    let len_bytes: [u8; 4] = raw_value[1..5].try_into().map_err(|_| corrupt())?;
-    let payload_len = u32::from_be_bytes(len_bytes) as usize;
-    if payload_len == 0 || payload_len > GRAPH_CHUNK_BYTES || raw_value.len() != 5 + payload_len {
-        return Err(corrupt());
+
+    let dim = manifest.config().dimension();
+    let codec = ValueCodec::for_index(manifest);
+    let mut children = match cached_children {
+        Some(cached) => ChildSource::Cached(cached),
+        None => ChildSource::Scanning(Box::new(ChildScanState {
+            range: LogicalRange::child_entries(manifest, tree, parent)?,
+            cursor: None,
+            done: false,
+            builder: InternalBodyBuilder::new(dim, expected_children.min(limits.item_limit)),
+        })),
+    };
+    let chunk_range = LogicalRange::graph_chunks(manifest, tree, parent)?;
+    let mut chunk_cursor = None;
+    let mut chunk_done = false;
+
+    loop {
+        let child_done = match &children {
+            ChildSource::Cached(_) => true,
+            ChildSource::Scanning(scan) => scan.done,
+        };
+        if child_done && chunk_done {
+            break;
+        }
+        check()?;
+        let (child_page, chunk_page) = match (&children, chunk_done) {
+            (ChildSource::Scanning(scan), false) if !scan.done => {
+                let legs = [
+                    (&scan.range, scan.cursor.as_ref()),
+                    (&chunk_range, chunk_cursor.as_ref()),
+                ];
+                let mut pages = txn
+                    .batch_scan_raw_validated(&legs, limits)
+                    .await?
+                    .into_iter();
+                let child_page = pages.next().ok_or_else(|| Error::new(ErrorKind::Backend))?;
+                let chunk_page = pages.next().ok_or_else(|| Error::new(ErrorKind::Backend))?;
+                (Some(child_page), Some(chunk_page))
+            }
+            (ChildSource::Scanning(scan), true) if !scan.done => {
+                let page = txn
+                    .scan_raw_validated(&scan.range, scan.cursor.as_ref(), limits)
+                    .await?;
+                (Some(page), None)
+            }
+            (_, false) => {
+                let page = txn
+                    .scan_raw_validated(&chunk_range, chunk_cursor.as_ref(), limits)
+                    .await?;
+                (None, Some(page))
+            }
+            (_, true) => break,
+        };
+        if let (Some((items, next)), ChildSource::Scanning(scan)) = (child_page, &mut children) {
+            scan.builder
+                .push_raw_page(scan.range.prefix(), codec, expected_children, items)?;
+            scan.cursor = next;
+            scan.done = scan.cursor.is_none();
+        }
+        if let Some((items, next)) = chunk_page {
+            let prefix = chunk_range.prefix();
+            for (raw_key, raw_value) in items {
+                let ordinal = parse_raw_graph_chunk_key(prefix, &raw_key)?;
+                let chunk = GraphChunk::decode_raw(raw_value)?;
+                on_chunk(ordinal, chunk)?;
+            }
+            chunk_cursor = next;
+            chunk_done = chunk_cursor.is_none();
+        }
     }
-    Ok(&raw_value[5..])
+
+    match children {
+        ChildSource::Cached(cached) => Ok(cached),
+        ChildSource::Scanning(scan) => Ok(Arc::new(scan.builder.finish(expected_children)?)),
+    }
 }
 
 /// Reads authority and complete input from the caller's existing snapshot.
@@ -366,7 +432,7 @@ pub(crate) async fn read_graph<T: LogicalReader>(
                 if internal.len() != n || internal.dimension() != d {
                     return Err(corrupt());
                 }
-                Some((Arc::clone(internal), body.bytes))
+                Some(Arc::clone(internal))
             }
             BodyEntries::Leaf { .. } => return Err(corrupt()),
         },
@@ -399,93 +465,39 @@ pub(crate) async fn read_graph<T: LogicalReader>(
         return Err(limit());
     }
 
-    let chunk_range = LogicalRange::graph_chunks(manifest, tree, parent)?;
     let expected_chunks = descriptor.chunks();
     let mut encoded = Vec::new();
     encoded.try_reserve_exact(length).map_err(|_| limit())?;
     let mut seen_chunks = 0_u32;
 
-    // On cold misses, pipeline ChildEntry and GraphChunk raw scans in lockstep
-    // via `batch_scan_raw_validated`; on warm projections upgrades, skip the
-    // ChildEntry leg and scan only GraphChunk pages.
-    let mut child_scan = if cached_projections.is_none() {
-        Some((
-            LogicalRange::child_entries(manifest, tree, parent)?,
-            None,
-            InternalBodyBuilder::new(d, n.min(BODY_SCAN_LIMITS.item_limit)),
-        ))
-    } else {
-        None
-    };
-    let mut child_done = child_scan.is_none();
-    let mut chunk_cursor = None;
-    let mut chunk_done = false;
-    let codec = ValueCodec::for_index(manifest);
-
-    while !child_done || !chunk_done {
-        check()?;
-        let (child_page, chunk_page) = match (&mut child_scan, child_done, chunk_done) {
-            (Some((child_range, child_cursor, _)), false, false) => {
-                let legs = [
-                    (&*child_range, child_cursor.as_ref()),
-                    (&chunk_range, chunk_cursor.as_ref()),
-                ];
-                let mut pages = txn
-                    .batch_scan_raw_validated(&legs, BODY_SCAN_LIMITS)
-                    .await?
-                    .into_iter();
-                let child_page = pages.next().ok_or_else(|| Error::new(ErrorKind::Backend))?;
-                let chunk_page = pages.next().ok_or_else(|| Error::new(ErrorKind::Backend))?;
-                (Some(child_page), Some(chunk_page))
+    let children = scan_internal_and_graph_chunks(
+        txn,
+        manifest,
+        tree,
+        parent,
+        n,
+        cached_projections,
+        BODY_SCAN_LIMITS,
+        check,
+        |ordinal, chunk| {
+            let payload = chunk.bytes();
+            let remaining = length.checked_sub(encoded.len()).ok_or_else(corrupt)?;
+            let expected = remaining.min(GRAPH_CHUNK_BYTES);
+            if ordinal != seen_chunks || seen_chunks >= expected_chunks || payload.len() != expected
+            {
+                return Err(corrupt());
             }
-            (Some((child_range, child_cursor, _)), false, true) => {
-                let page = txn
-                    .scan_raw_validated(child_range, child_cursor.as_ref(), BODY_SCAN_LIMITS)
-                    .await?;
-                (Some(page), None)
-            }
-            (_, _, false) => {
-                let page = txn
-                    .scan_raw_validated(&chunk_range, chunk_cursor.as_ref(), BODY_SCAN_LIMITS)
-                    .await?;
-                (None, Some(page))
-            }
-            _ => break,
-        };
-        if let (Some((items, next)), Some((child_range, child_cursor, builder))) =
-            (child_page, child_scan.as_mut())
-        {
-            builder.push_raw_page(child_range.prefix(), codec, n, items)?;
-            *child_cursor = next;
-            child_done = child_cursor.is_none();
-        }
-        if let Some((items, next)) = chunk_page {
-            append_raw_chunks(
-                chunk_range.prefix(),
-                items,
-                length,
-                expected_chunks,
-                &mut seen_chunks,
-                &mut encoded,
-            )?;
-            chunk_cursor = next;
-            chunk_done = chunk_cursor.is_none();
-        }
-    }
-
-    let (children, body_bytes) = match (cached_projections, child_scan) {
-        (Some(projections), _) => projections,
-        (None, Some((_, _, builder))) => {
-            let body = builder.finish(n)?;
-            let bytes = (size_of::<CachedBody>() as u64).saturating_add(body.heap_bytes() as u64);
-            (Arc::new(body), bytes)
-        }
-        (None, None) => unreachable!("cold read always initializes child_scan"),
-    };
+            encoded.extend_from_slice(payload);
+            seen_chunks += 1;
+            Ok(())
+        },
+    )
+    .await?;
 
     if seen_chunks != expected_chunks || encoded.len() != length {
         return Err(corrupt());
     }
+    let body_bytes = (size_of::<CachedBody>() as u64).saturating_add(children.heap_bytes() as u64);
     check()?;
     Ok(GraphRead::Load(Box::new(GraphLoad {
         key: key_ref.to_owned(),
@@ -498,27 +510,6 @@ pub(crate) async fn read_graph<T: LogicalReader>(
         encoded,
         working_bytes,
     })))
-}
-
-fn append_raw_chunks(
-    prefix: &[u8],
-    items: Vec<(Bytes, Bytes)>,
-    total_length: usize,
-    expected_chunks: u32,
-    seen_chunks: &mut u32,
-    encoded: &mut Vec<u8>,
-) -> Result<()> {
-    for (raw_key, raw_value) in items {
-        let ordinal = parse_raw_graph_chunk_key(prefix, &raw_key)?;
-        let payload = decode_raw_graph_chunk_value(&raw_value)?;
-        let expected = (total_length - encoded.len()).min(GRAPH_CHUNK_BYTES);
-        if ordinal != *seen_chunks || *seen_chunks >= expected_chunks || payload.len() != expected {
-            return Err(corrupt());
-        }
-        encoded.extend_from_slice(payload);
-        *seen_chunks += 1;
-    }
-    Ok(())
 }
 
 fn corrupt() -> Error {

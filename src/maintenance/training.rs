@@ -245,7 +245,7 @@ struct TrainedSplit {
     left: PartitionCentroid,
     right: PartitionCentroid,
     /// The rounds actually run; consumed by the in-module training tests.
-    #[allow(dead_code)]
+    #[cfg(test)]
     rounds: usize,
 }
 
@@ -281,6 +281,7 @@ fn train<I: Ord>(
             return Ok(TrainedSplit {
                 left: PartitionCentroid::new(zero.clone()),
                 right: PartitionCentroid::new(zero),
+                #[cfg(test)]
                 rounds: 0,
             });
         }
@@ -289,6 +290,7 @@ fn train<I: Ord>(
             return Ok(TrainedSplit {
                 left: PartitionCentroid::new(vector.clone()),
                 right: PartitionCentroid::new(vector.clone()),
+                #[cfg(test)]
                 rounds: 0,
             });
         }
@@ -296,44 +298,51 @@ fn train<I: Ord>(
     }
     entries.sort_by(|left, right| left.0.cmp(&right.0));
 
-    // Every input is persistent training data validated above, so the
-    // kernel's caller-versus-persistent error distinction collapses to
-    // Corruption here. Split training uses the clustering metric (`L2` for
-    // InnerProduct) while keeping unnormalized arithmetic means for MIPS.
-    let distance = |vector: &[f32], centroid: &[f32]| -> Result<f64> {
-        Ok(kernel.placement_distance_validated(vector, centroid))
+    // Split training uses the clustering metric (`L2` for InnerProduct) while
+    // keeping unnormalized arithmetic means for MIPS.
+    let distance = |vector: &[f32], centroid: &[f32]| -> f64 {
+        kernel.placement_distance_validated(vector, centroid)
     };
 
     let source = centroid_mean_raw(kernel.dimension(), entries.iter().map(|entry| &*entry.1))?;
-    let left_seed = farthest(&entries, &source, &distance)?;
-    let right_seed = farthest(&entries, &entries[left_seed].1, &distance)?;
+    let left_seed = farthest(&entries, &source, &distance);
+    let right_seed = farthest(&entries, &entries[left_seed].1, &distance);
 
     let mut left = PartitionCentroid::new(entries[left_seed].1.clone());
     let mut right = PartitionCentroid::new(entries[right_seed].1.clone());
     let half = entries.len() / 2;
-    let mut previous: Option<Vec<bool>> = None;
+    let mut differences = Vec::with_capacity(entries.len());
+    let mut order = Vec::with_capacity(entries.len());
+    let mut assignment = vec![false; entries.len()];
+    let mut previous = vec![false; entries.len()];
+    let mut has_previous = false;
     let mut rounds = 0_usize;
     loop {
-        let assignment = assign(
+        assign_into(
             kernel,
             &entries,
             left.components(),
             right.components(),
             half,
-        )?;
-        let stable = previous.as_ref() == Some(&assignment);
+            &mut differences,
+            &mut order,
+            &mut assignment,
+        );
+        let stable = has_previous && previous == assignment;
         // The same canonical membership produces byte-identical means. The
         // confirming round still counts, but has no centroid work to repeat.
         if !stable {
             left = cluster_mean(kernel, level, &entries, &assignment, true)?;
             right = cluster_mean(kernel, level, &entries, &assignment, false)?;
         }
-        previous = Some(assignment);
+        std::mem::swap(&mut previous, &mut assignment);
+        has_previous = true;
         rounds += 1;
         if stable || rounds == MAX_TRAINING_ROUNDS {
             return Ok(TrainedSplit {
                 left,
                 right,
+                #[cfg(test)]
                 rounds,
             });
         }
@@ -341,56 +350,63 @@ fn train<I: Ord>(
 }
 
 /// Orders entries by their distance difference to the two centroids and
-/// assigns exactly `half` of them to the left cluster.
+/// assigns exactly `half` of them to the left cluster, reusing caller scratch.
 ///
 /// Entries are in canonical ID order, so the position tie-break on equal
-/// differences is the Child or Record ID tie-break. The returned mask marks
+/// differences is the Child or Record ID tie-break. The written mask marks
 /// left membership per entry position.
-fn assign<I>(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "reuses hoisted training scratch buffers across Lloyd rounds"
+)]
+fn assign_into<I>(
     kernel: &VectorKernel,
     entries: &[(I, Box<[f32]>)],
     left: &[f32],
     right: &[f32],
     half: usize,
-) -> Result<Vec<bool>> {
-    let mut differences = Vec::with_capacity(entries.len());
+    differences: &mut Vec<f64>,
+    order: &mut Vec<usize>,
+    assignment: &mut [bool],
+) {
+    differences.clear();
     for (_, vector) in entries {
         let left_distance = kernel.placement_distance_validated(vector, left);
         let right_distance = kernel.placement_distance_validated(vector, right);
         differences.push(left_distance - right_distance);
     }
-    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.clear();
+    order.extend(0..entries.len());
     // Only the left membership matters. The canonical position makes this
     // a total order even on ties; mean accumulation still follows ID order.
     order.select_nth_unstable_by(half, |&a, &b| {
         compare_finite(differences[a], differences[b]).then_with(|| a.cmp(&b))
     });
-    let mut assignment = vec![false; entries.len()];
+    assignment.fill(false);
     for &member in &order[..half] {
         assignment[member] = true;
     }
-    Ok(assignment)
 }
 
 /// Returns the position of the entry farthest from `from`.
 ///
 /// Entries are in canonical ID order and a strictly greater distance is
 /// required to win, so a distance tie keeps the smaller Child or Record ID.
-fn farthest<I, D: Fn(&[f32], &[f32]) -> Result<f64>>(
+fn farthest<I, D: Fn(&[f32], &[f32]) -> f64>(
     entries: &[(I, Box<[f32]>)],
     from: &[f32],
     distance: &D,
-) -> Result<usize> {
+) -> usize {
     let mut farthest = 0_usize;
-    let mut best = distance(&entries[0].1, from)?;
+    let mut best = distance(&entries[0].1, from);
     for (index, (_, vector)) in entries.iter().enumerate().skip(1) {
-        let candidate = distance(vector, from)?;
+        let candidate = distance(vector, from);
         if candidate > best {
             best = candidate;
             farthest = index;
         }
     }
-    Ok(farthest)
+    farthest
 }
 
 /// Trains one cluster's routing model from an assignment mask and partition level.
@@ -475,8 +491,19 @@ mod tests {
         // Identical centroids make every distance difference zero, so the
         // balanced left cluster is exactly the first floor(n/2) canonical IDs.
         let entries = entries(&[&[0.0], &[1.0], &[2.0], &[10.0], &[4.5]]);
-        let assignment =
-            assign(&kernel(1, Metric::L2), &entries, &[0.0], &[0.0], 2).expect("assigned");
+        let mut differences = Vec::new();
+        let mut order = Vec::new();
+        let mut assignment = vec![false; entries.len()];
+        assign_into(
+            &kernel(1, Metric::L2),
+            &entries,
+            &[0.0],
+            &[0.0],
+            2,
+            &mut differences,
+            &mut order,
+            &mut assignment,
+        );
         assert_eq!(assignment, vec![true, true, false, false, false]);
     }
 
@@ -484,20 +511,20 @@ mod tests {
     fn seed_distance_ties_choose_the_smaller_id() {
         let kernel = kernel(1, Metric::L2);
         let distance = |vector: &[f32], centroid: &[f32]| {
-            Ok(kernel
+            kernel
                 .metric_kernel()
-                .routing_distance_validated(vector, centroid))
+                .routing_distance_validated(vector, centroid)
         };
 
         // Entries 10.0 ("a") and 0.0 ("b") tie at distance 25 from 5.0; the
         // smaller ID wins even though it holds the larger value.
         let tied = entries(&[&[10.0], &[0.0], &[5.0]]);
-        assert_eq!(farthest(&tied, &[5.0], &distance).expect("farthest"), 0);
+        assert_eq!(farthest(&tied, &[5.0], &distance), 0);
 
         // Swapping the values between the same IDs moves the winner with the
         // ID, proving the tie-break is the ID rather than the value.
         let swapped = entries(&[&[0.0], &[10.0], &[5.0]]);
-        assert_eq!(farthest(&swapped, &[5.0], &distance).expect("farthest"), 0);
+        assert_eq!(farthest(&swapped, &[5.0], &distance), 0);
     }
 
     #[test]
@@ -696,13 +723,13 @@ mod tests {
         // Every input is persistent training data validated above, so the
         // kernel's caller-versus-persistent error distinction collapses to
         // Corruption here.
-        let distance = |vector: &[f32], centroid: &[f32]| -> Result<f64> {
-            Ok(kernel.placement_distance_validated(vector, centroid))
+        let distance = |vector: &[f32], centroid: &[f32]| {
+            kernel.placement_distance_validated(vector, centroid)
         };
 
         let source = centroid_mean_raw(kernel.dimension(), entries.iter().map(|entry| &*entry.1))?;
-        let left_seed = farthest(&entries, &source, &distance)?;
-        let right_seed = farthest(&entries, &entries[left_seed].1, &distance)?;
+        let left_seed = farthest(&entries, &source, &distance);
+        let right_seed = farthest(&entries, &entries[left_seed].1, &distance);
 
         let mut left = PartitionCentroid::new(entries[left_seed].1.clone());
         let mut right = PartitionCentroid::new(entries[right_seed].1.clone());
@@ -716,7 +743,7 @@ mod tests {
                 right.components(),
                 half,
                 &distance,
-            )?;
+            );
             let stable = previous.as_ref() == Some(&assignment);
             left = cluster_mean(kernel, level, &entries, &assignment, true)?;
             right = cluster_mean(kernel, level, &entries, &assignment, false)?;
@@ -732,16 +759,16 @@ mod tests {
         }
     }
 
-    fn reference_assign<I, D: Fn(&[f32], &[f32]) -> Result<f64>>(
+    fn reference_assign<I, D: Fn(&[f32], &[f32]) -> f64>(
         entries: &[(I, Box<[f32]>)],
         left: &[f32],
         right: &[f32],
         half: usize,
         distance: &D,
-    ) -> Result<Vec<bool>> {
+    ) -> Vec<bool> {
         let mut differences = Vec::with_capacity(entries.len());
         for (_, vector) in entries {
-            differences.push(distance(vector, left)? - distance(vector, right)?);
+            differences.push(distance(vector, left) - distance(vector, right));
         }
         let mut order: Vec<usize> = (0..entries.len()).collect();
         order.sort_by(|&a, &b| {
@@ -751,7 +778,7 @@ mod tests {
         for &member in &order[..half] {
             assignment[member] = true;
         }
-        Ok(assignment)
+        assignment
     }
 
     #[test]

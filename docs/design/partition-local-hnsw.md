@@ -75,8 +75,8 @@ by incremental updates and shared via `Arc<Graph>` without cloning. `InternalGra
 partition's columnar SoA projections in shared `Arc<InternalBody>` (shared
 across `Internal -> InternalGraph` cache upgrades and maintenance transition
 sources without deep-cloning centroids). Zero-branch specialized query and write scorers evaluate scalar
-`DistanceEval::distance` backed by `MetricKernel::routing_distances_validated` /
-`placement_distances_validated` (scalar `distance_validated` in `numeric.rs`,
+`DistanceEval::distance` backed by `MetricKernel::routing_distance_validated` /
+`placement_distance_validated` (scalar `distance_validated` in `numeric.rs`,
 using [ADR 0031](../adr/0031-intra-shard-bulk-refinement-and-fixed-f32-clustering.md)'s
 bit-deterministic fixed eight-chain non-FMA `f32` reduction with `f64` fallback
 — no 4-way distance batching), writing mapped `(PartitionKey, f64)` candidates
@@ -169,7 +169,7 @@ strictly ascending in-bounds loop-free edge targets, upper-layer target level
 membership, and `< beam` search validation for panic-free execution), while
 deferring the 50 MiB centroid `identity()` hash and full layer-0 reachability
 DFS to offline `Index::verify` and maintenance transitions (`validate_encoded`,
-`restore_graph`, `admit_cached_validation`). Loading performs no construction,
+`restore_graph_admitted`, `admit_cached_validation`). Loading performs no construction,
 repair, or distance computation.
 
 Missing mandatory graph records (for internal partitions with `>= 64` entries)
@@ -192,7 +192,7 @@ stray graph keys on those partitions are `Corruption`.
 
 [Bulk Build](bulk-build.md) finalizes leaf membership and centroids across Coarse
 Shards before constructing upper-tree internal partitions and their local HNSW
-graphs directly from the final in-memory `ChildEntry` slices. No membership or
+graphs directly from the final in-memory `InternalBody` projections. No membership or
 centroid edits follow graph construction. Serving graph descriptors and chunks
 are loaded under writer-lane fences and verified via internal conservation
 digests (plus opt-in pre-activation frozen backend validation when enabled)
@@ -212,8 +212,8 @@ using actual HNSW distance work (`min(n, max(ef_search, beam) * m) * dim * queri
 against `INLINE_GRAPH_MAX_FLOATS` (`8 * 1024 * 1024` floats): typical 1M-scale
 warm serving queries run inline on the Tokio worker without `spawn_blocking`
 hops, while larger warm searches and fused cold restore + search offload to the
-blocking pool. Foreground write routing uses `placement_distances_validated` and
-reuses one write `Workspace` across batch queries.
+blocking pool. Foreground write routing uses `placement_distance_validated` and
+reuses one `QueryWorkspace` across batch queries.
 
 [Search traversal](search.md#61-snapshot-and-traversal-order) owns the shared
 snapshot, global candidate merge, selected-edge uniqueness checks and budget
@@ -227,8 +227,9 @@ out-of-band corruption without an epoch change.
 ## Local graph transitions
 
 [`storage::graph_transitions`](../../src/storage/graph_transitions.rs) prepares
-replacements from complete source bodies and exact proposed Headers and Child
-Entries. Absent, empty, and below-threshold (`< GRAPH_MIN_NODES`) bodies are
+replacements from shared `Arc<InternalBody>` source projections and exact
+proposed Headers and `InternalBody` edits. Absent, empty, and below-threshold
+(`< GRAPH_MIN_NODES`) bodies are
 valid creation sources; crossing `GRAPH_MIN_NODES` upward builds and publishes a
 new graph, while dropping below `GRAPH_MIN_NODES` validates the existing graph
 and deletes its descriptor and chunks atomically. When the planning snapshot's

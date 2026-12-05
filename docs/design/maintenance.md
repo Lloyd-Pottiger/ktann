@@ -37,7 +37,7 @@ Approximate selection preserves exact membership, complete child ownership
 validation, and final mutation fences. Indexes without local graphs route
 exactly. Foreground write routing, split training, drain placement, and merge
 target selection all use [`MetricKernel::clustering_metric`](../../src/search/numeric.rs)
-via `placement_distances_validated` (ADR 0031 bit-deterministic fixed
+via `placement_distance_validated` (ADR 0031 bit-deterministic fixed
 eight-chain non-FMA `f32` with `f64` fallback: squared Euclidean `L2` over
 unnormalized routing vectors for both `L2` and `InnerProduct`, negated dot
 product for `Cosine`), while preserving unnormalized arithmetic mean centroids

@@ -97,29 +97,41 @@ pub(super) fn identity(
     hash.update(&(body.len() as u64).to_be_bytes());
     // Topology depends only on geometric coordinates. Query dispersion is carried
     // by the authoritative body and its cache epoch, not by geometric edge construction.
-    let mut coordinates = [0_u8; 4096];
     let keys = body.keys();
     for (idx, &child_key) in keys.iter().enumerate() {
         if idx % 64 == 0 {
             check()?;
         }
         hash.update(&child_key.get().to_be_bytes());
-        for chunk in body
-            .centroid(idx)
-            .chunks(coordinates.len() / size_of::<f32>())
-        {
-            for (value, encoded) in chunk.iter().zip(coordinates.as_chunks_mut::<4>().0) {
-                let bits = value.to_bits();
-                let canonical = if bits == 0x8000_0000 { 0 } else { bits };
-                encoded.copy_from_slice(&canonical.to_le_bytes());
-            }
-            hash.update(&coordinates[..std::mem::size_of_val(chunk)]);
-        }
+        hash_canonical_f32_slice(&mut hash, body.centroid(idx));
     }
     Ok(hash.digest128().to_le_bytes())
 }
 
-/// Combines source identity with the owning Logical Index ID and Header authority.
+/// Feeds `values` into `hash` as canonical little-endian `f32` words
+/// (normalizing `-0.0` to `+0.0`).
+pub(crate) fn hash_canonical_f32_slice(hash: &mut Xxh3, values: &[f32]) {
+    let mut coordinates = [0_u8; 4096];
+    for chunk in values.chunks(coordinates.len() / size_of::<f32>()) {
+        for (value, encoded) in chunk.iter().zip(coordinates.as_chunks_mut::<4>().0) {
+            let bits = value.to_bits();
+            let canonical = if bits == 0x8000_0000 { 0 } else { bits };
+            encoded.copy_from_slice(&canonical.to_le_bytes());
+        }
+        hash.update(&coordinates[..std::mem::size_of_val(chunk)]);
+    }
+}
+
+/// Computes the domain-separated XXH3-128 checksum of an encoded graph payload
+/// in chunk-sized slices with cancellation checks.
+fn payload_checksum(payload: &[u8], check: &dyn Fn() -> Result<()>) -> Result<[u8; 16]> {
+    let mut hash = Xxh3::with_seed(PAYLOAD_CHECKSUM_SEED);
+    for chunk in payload.chunks(GRAPH_CHUNK_BYTES) {
+        check()?;
+        hash.update(chunk);
+    }
+    Ok(hash.digest128().to_le_bytes())
+}
 pub(super) fn binding(
     identity: [u8; 16],
     index: LogicalIndexId,
@@ -548,61 +560,58 @@ fn apply_graph_update(
                 norms[idx] = norm;
             }
             if max_norm_grew {
-                drop(source_graph);
-                drop(mapping);
-                drop(norms);
-                let (graph, id, _) = build_graph(
-                    next,
-                    kernel,
-                    source.parameters,
-                    source.tree,
-                    source.parent,
-                    encode_budget,
-                    check,
-                )?;
-                return finish_records(
-                    next,
-                    kernel,
-                    Arc::new(graph),
-                    id,
-                    source.index,
-                    next_header,
-                    encode_budget,
-                    check,
-                );
+                None
+            } else {
+                Some(BuildGeometry::from_norms(norms, old_max_norm, check)?)
             }
-            BuildGeometry::from_norms(norms, old_max_norm, check)?
         } else {
-            BuildGeometry::Direct
+            Some(BuildGeometry::Direct)
         };
 
-        let distance = MappedBuildDistance {
-            body: next,
-            kernel,
-            geometry: &geometry,
-            mapping: &mapping,
-        };
-        let ef = source.parameters.ef_construction;
-        let seed = partition_seed(source.parameters.seed, source.tree, source.parent)
-            ^ next_header.cache_epoch();
-        let (graph, _) = match source_graph {
-            SourceGraph::Owned(owned) => {
-                let pending = owned.start_insert(&mapping, ef, seed, check)?;
-                drop(owned);
-                pending.finish(&mapping, ef, &distance, check)?
-            }
-            SourceGraph::Cached(cached) => cached.insert(&mapping, ef, seed, &distance, check)?,
-        };
-        drop(geometry);
-        let id = identity(
-            next,
-            kernel,
-            source.parameters,
-            source.tree,
-            source.parent,
-            check,
-        )?;
-        (Arc::new(graph), id)
+        if let Some(geometry) = geometry {
+            let distance = MappedBuildDistance {
+                body: next,
+                kernel,
+                geometry: &geometry,
+                mapping: &mapping,
+            };
+            let ef = source.parameters.ef_construction;
+            let seed = partition_seed(source.parameters.seed, source.tree, source.parent)
+                ^ next_header.cache_epoch();
+            let (graph, _) = match source_graph {
+                SourceGraph::Owned(owned) => {
+                    let pending = owned.start_insert(&mapping, ef, seed, check)?;
+                    drop(owned);
+                    pending.finish(&mapping, ef, &distance, check)?
+                }
+                SourceGraph::Cached(cached) => {
+                    cached.insert(&mapping, ef, seed, &distance, check)?
+                }
+            };
+            drop(geometry);
+            let id = identity(
+                next,
+                kernel,
+                source.parameters,
+                source.tree,
+                source.parent,
+                check,
+            )?;
+            (Arc::new(graph), id)
+        } else {
+            drop(source_graph);
+            drop(mapping);
+            let (graph, id, _) = build_graph(
+                next,
+                kernel,
+                source.parameters,
+                source.tree,
+                source.parent,
+                encode_budget,
+                check,
+            )?;
+            (Arc::new(graph), id)
+        }
     };
     finish_records(
         next,
@@ -672,17 +681,13 @@ pub(super) fn persist_graph(
         return Err(limit());
     }
     let payload = Bytes::from(graph.encode(check)?);
-    let mut hash = Xxh3::with_seed(PAYLOAD_CHECKSUM_SEED);
-    for chunk in payload.chunks(GRAPH_CHUNK_BYTES) {
-        check()?;
-        hash.update(chunk);
-    }
+    let checksum = payload_checksum(&payload, check)?;
     let descriptor = GraphDescriptor {
         nodes: body.len() as u32,
         epoch: header.cache_epoch(),
         bytes: payload.len() as u64,
         binding: binding(identity, index, header),
-        checksum: hash.digest128().to_le_bytes(),
+        checksum,
     };
     Ok(GraphRecords {
         descriptor,
@@ -801,12 +806,7 @@ pub(crate) fn restore_graph_from_bytes(
     if encoded.len() != length {
         return Err(corrupt());
     }
-    let mut hash = Xxh3::with_seed(PAYLOAD_CHECKSUM_SEED);
-    for chunk in encoded.chunks(GRAPH_CHUNK_BYTES) {
-        check()?;
-        hash.update(chunk);
-    }
-    if hash.digest128().to_le_bytes() != descriptor.checksum {
+    if payload_checksum(encoded, check)? != descriptor.checksum {
         return Err(corrupt());
     }
     Graph::decode_for_search(encoded, nodes, source.parameters.m, check)

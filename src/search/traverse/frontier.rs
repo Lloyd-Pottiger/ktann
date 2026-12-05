@@ -395,28 +395,24 @@ impl Frontier {
 
     /// Exposes one internal partition's local-HNSW candidates to the next depth.
     ///
-    /// When `retain_fallback` is true (filtered `PartitionLocalHnsw` routing)
-    /// and HNSW returned fewer children than `header.entry_count()`, retains a
+    /// Under filtered `PartitionLocalHnsw` routing (`self.retains_branches()`),
+    /// when HNSW returns fewer children than `header.entry_count()`, retains a
     /// lightweight [`HnswFallbackParent`] so Exact fallback can inspect the
     /// remaining children ONLY if the HNSW leaves run dry before hitting
     /// `leaf_beam` effective leaves.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal routing helper avoids allocating a wrapper struct on the hot path"
-    )]
     pub(super) async fn visit_graph<T: ReadOps>(
         &mut self,
         txn: &mut ReadLogicalTxn<'_, T>,
         context: &VisitContext<'_>,
         visit: &PreparedVisit<'_>,
-        ef_search: usize,
-        retain_fallback: bool,
         remaining: u32,
         candidate_bytes: usize,
         coop: &mut CoopBudget,
     ) -> Result<()> {
         let entry = visit.entry;
         let header = &visit.header;
+        let ef_search = context.request.ef_search;
+        let retain_fallback = self.retains_branches();
         let child_level = child_level_of(header)?;
         let beam = beam_width(context.request.leaf_beam, child_level.get()) as usize;
         let cap = self
@@ -558,17 +554,24 @@ impl Frontier {
             return Ok(());
         }
         let keys = entries.keys();
+        debug_assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
+        debug_assert!(skip_sorted.windows(2).all(|pair| pair[0] <= pair[1]));
         let query = &context.request.routing;
         let kernel = context.kernel;
         let child_work = 64 + kernel.dimension().saturating_mul(2);
         let mut uncharged = 0_usize;
+        let mut skip_idx = 0_usize;
         for (idx, &partition) in keys.iter().enumerate() {
             if uncharged >= 64 {
                 coop.consume(uncharged * child_work, &|| context.execution.checkpoint())
                     .await?;
                 uncharged = 0;
             }
-            if !skip_sorted.is_empty() && skip_sorted.binary_search(&partition).is_ok() {
+            while skip_idx < skip_sorted.len() && skip_sorted[skip_idx] < partition {
+                skip_idx += 1;
+            }
+            if skip_idx < skip_sorted.len() && skip_sorted[skip_idx] == partition {
+                skip_idx += 1;
                 uncharged += 1;
                 continue;
             }
@@ -869,22 +872,12 @@ impl PendingLevels {
         }
     }
 
-    /// Extracts deferred HNSW fallback parents incrementally (nearest parent
-    /// first) for unfinished trees whose HNSW-supplied candidates at
-    /// `child_level` have drained, fallen short of remaining effective-leaf
-    /// need, or hit the non-effective anti-starvation drain cap.
-    fn take_needed_fallback_parents(&mut self) -> Vec<HnswFallbackParent> {
-        let Some(state) = &mut self.effective else {
-            return Vec::new();
-        };
-        if state.fallback_parents.is_empty() {
-            return Vec::new();
-        }
-        // Index each tree's deepest and second-deepest pending bucket levels
-        // once in O(buckets) rather than scanning `buckets` per fallback tree.
-        let mut bucket_levels: BTreeMap<u32, (u32, Option<u32>)> = BTreeMap::new();
+    /// Indexes each tree's deepest and second-deepest pending bucket levels in
+    /// one `O(buckets)` pass.
+    fn bucket_levels(&self) -> BTreeMap<u32, (u32, Option<u32>)> {
+        let mut levels: BTreeMap<u32, (u32, Option<u32>)> = BTreeMap::new();
         for &(level, tree) in self.buckets.keys() {
-            bucket_levels
+            levels
                 .entry(tree)
                 .and_modify(|(_, upper)| {
                     if upper.is_none() {
@@ -893,6 +886,25 @@ impl PendingLevels {
                 })
                 .or_insert((level, None));
         }
+        levels
+    }
+
+    /// Extracts deferred HNSW fallback parents incrementally (nearest parent
+    /// first) for unfinished trees whose HNSW-supplied candidates at
+    /// `child_level` have drained, fallen short of remaining effective-leaf
+    /// need, or hit the non-effective anti-starvation drain cap.
+    fn take_needed_fallback_parents(&mut self) -> Vec<HnswFallbackParent> {
+        if self
+            .effective
+            .as_ref()
+            .is_none_or(|state| state.fallback_parents.is_empty())
+        {
+            return Vec::new();
+        }
+        let bucket_levels = self.bucket_levels();
+        let Some(state) = &mut self.effective else {
+            return Vec::new();
+        };
 
         // For each unfinished tree's smallest fallback level `fb_level`:
         // - For `fb_level == 1`: trigger only when queued level-1 leaves are
@@ -1058,31 +1070,24 @@ impl PendingLevels {
         referenced: &mut HashSet<(u32, PartitionKey)>,
         global_cap: usize,
     ) -> Result<()> {
-        let Some(state) = &mut self.effective else {
-            return Ok(());
-        };
         // Collect each unfinished tree's deepest pending level (plus optional
         // upper level for anti-starvation checks) so shallower trees never
         // starve deeper trees in mixed-height forests.
-        let mut tree_levels: BTreeMap<u32, (u32, Option<u32>)> = BTreeMap::new();
-        for &(level, tree) in self.buckets.keys() {
-            debug_assert!(!state.is_satisfied(tree));
-            tree_levels
-                .entry(tree)
-                .and_modify(|(_, upper)| {
-                    if upper.is_none() {
-                        *upper = Some(level);
-                    }
-                })
-                .or_insert((level, None));
-        }
+        let tree_levels = self.bucket_levels();
+        let Some(state) = &mut self.effective else {
+            return Ok(());
+        };
         if tree_levels.is_empty() {
             return Ok(());
         }
+        debug_assert!(tree_levels.keys().all(|&tree| !state.is_satisfied(tree)));
 
         // Decide the active level and bounded wave width per unfinished tree.
         let leaf_beam = state.leaf_beam;
-        let mut targets: Vec<(u32, u32, usize)> = Vec::with_capacity(tree_levels.len());
+        let mut targets: Vec<(u32, u32, usize)> = Vec::new();
+        targets
+            .try_reserve_exact(tree_levels.len())
+            .map_err(|_| limit())?;
         for (tree, (min_level, upper_level)) in tree_levels {
             let progress = &mut state.trees[tree as usize];
             let chosen_level = if min_level == 1
@@ -1146,9 +1151,13 @@ impl PendingLevels {
             // K-way merge across unfinished trees bounded globally by
             // `global_cap = remaining + 1`, leaving any unpromoted entries
             // safely inside their buckets for later waves.
-            let mut heap: BinaryHeap<Reverse<(FrontierEntry, usize)>> =
-                BinaryHeap::with_capacity(targets.len());
-            let mut remaining_for_target: Vec<usize> = targets.iter().map(|&(_, _, w)| w).collect();
+            let mut heap: BinaryHeap<Reverse<(FrontierEntry, usize)>> = BinaryHeap::new();
+            heap.try_reserve_exact(targets.len()).map_err(|_| limit())?;
+            let mut remaining_for_target: Vec<usize> = Vec::new();
+            remaining_for_target
+                .try_reserve_exact(targets.len())
+                .map_err(|_| limit())?;
+            remaining_for_target.extend(targets.iter().map(|&(_, _, w)| w));
             for (slot, &(level, tree, width)) in targets.iter().enumerate() {
                 if width > 0
                     && let Some(min_entry) = self

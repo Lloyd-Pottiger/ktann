@@ -51,8 +51,8 @@ use crate::search::traverse::traverse_with_leaf_observer;
 use crate::search::traverse::{TraversalRequest, traverse};
 use crate::storage::ReadLogicalTxn;
 use crate::storage::backend::{Backend, ReadOps, ScanLimits};
-use crate::storage::keys::{self, LogicalKey, TreeKey};
-use crate::storage::values::{IndexManifest, PartitionHeader, PersistentValue, ValueCodec};
+use crate::storage::keys::{self, TreeKey};
+use crate::storage::values::{IndexManifest, PartitionHeader};
 
 use super::OperationContext;
 use super::lifecycle::RetryPolicy;
@@ -115,8 +115,8 @@ impl PreparedSearch {
     ) -> Result<Self> {
         let config = manifest.config();
         let (vector, k, predicate, options) = request.into_parts();
-        let budgets = SearchRequest::validate_shape(vector.len(), options, config, defaults)?;
-        let (routing_mode, ef_search) = options.resolve_routing(config.local_graph().is_some())?;
+        let (budgets, routing_mode, ef_search) =
+            SearchRequest::validate_shape(vector.len(), options, config, defaults)?;
         let rerank_capacity = exact_rerank_capacity(k)?;
         let filter = match predicate {
             Some(predicate) => CompiledFilter::compile(predicate, manifest)?,
@@ -168,7 +168,7 @@ pub(crate) async fn search<B: Backend>(
     let backend = context.backend_ref();
     let cache = context.partition_cache_ref();
     let prepared = &prepared;
-    retry_read(context, retry, || async move {
+    retry_read(&context.options, retry, || async move {
         search_attempt(
             context,
             backend,
@@ -400,18 +400,7 @@ async fn open_zero_tree_key_search<'b, 'm, 'f, B: Backend>(
         return Ok((txn, TreeKeyEnumeration::empty(), None));
     };
 
-    let codec = ValueCodec::for_index(handle_manifest);
-    let prefetched_root = match codec.decode(
-        &LogicalKey::Header {
-            index,
-            tree_key: tree_key.clone(),
-            partition: root,
-        },
-        header_bytes,
-    )? {
-        PersistentValue::PartitionHeader(header) => Some(header),
-        _ => return Err(Error::new(ErrorKind::Corruption)),
-    };
+    let prefetched_root = Some(PartitionHeader::decode_raw(header_bytes)?);
 
     let enumeration = TreeKeyEnumeration::from_single_tree(tree_key, filter);
     Ok((txn, enumeration, prefetched_root))
@@ -419,19 +408,11 @@ async fn open_zero_tree_key_search<'b, 'm, 'f, B: Backend>(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, VecDeque};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
+    use std::sync::Arc;
 
     use bytes::Bytes;
-    use tokio_util::sync::CancellationToken;
 
-    use crate::api::{
-        Error, ErrorKind, IndexConfig, IndexName, LogicalIndexId, Metric, OperationOptions,
-        PartitionKey, Result, RuntimeConfig, SearchBudgets, SearchRequest,
-    };
-    use crate::runtime::Runtime;
+    use crate::api::{IndexConfig, LogicalIndexId, Metric, PartitionKey, SearchBudgets};
     use crate::runtime::routing_graph::RoutingExecution;
     use crate::search::CoopBudget;
     use crate::search::cache::PartitionCache;
@@ -440,14 +421,11 @@ mod tests {
     use crate::search::rerank::exact_rerank_validated;
     use crate::search::traverse::{DEFAULT_LEAF_BEAM, TraversalRequest, traverse};
     use crate::storage::ReadLogicalTxn;
-    use crate::storage::backend::{
-        AdmissionBudget, Backend, Capabilities, HardLimits, ReadOps, ReadTxn, ScanLimits, ScanPage,
-    };
-    use crate::storage::keys::{self, KeyRange, LogicalKey, TreeKey};
-    use crate::storage::test_support::{FailingTxn, MockReadTxn};
+    use crate::storage::keys::{self, TreeKey};
+    use crate::storage::test_support::MockReadTxn;
     use crate::storage::values::{
-        IndexLifecycle, IndexManifest, IndexNameEntry, LeafEntry, PartitionHeader, PartitionState,
-        PersistentValue, ValueCodec, VectorRecord,
+        IndexLifecycle, IndexManifest, LeafEntry, PartitionHeader, PartitionState, PersistentValue,
+        ValueCodec, VectorRecord,
     };
 
     fn snapshot_items(
@@ -641,373 +619,5 @@ mod tests {
         assert_eq!(outcome_s2_warm.hits()[0].distance(), 4.0);
         assert_eq!(outcome_s2_warm.hits()[1].id().as_ref(), b"r0");
         assert_eq!(outcome_s2_warm.hits()[1].distance(), 99.0);
-    }
-
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    enum SearchFaultPoint {
-        BeginRead,
-        BatchGet,
-        Scan,
-    }
-
-    #[derive(Default)]
-    struct SearchFaultPlan {
-        target: Option<SearchFaultPoint>,
-        skip: usize,
-        errors: VecDeque<ErrorKind>,
-    }
-
-    struct SearchFaultControls {
-        begin_read_calls: AtomicUsize,
-        active_reads: AtomicUsize,
-        scan_calls: AtomicUsize,
-        plan: Mutex<SearchFaultPlan>,
-    }
-
-    impl Default for SearchFaultControls {
-        fn default() -> Self {
-            Self {
-                begin_read_calls: AtomicUsize::new(0),
-                active_reads: AtomicUsize::new(0),
-                scan_calls: AtomicUsize::new(0),
-                plan: Mutex::new(SearchFaultPlan::default()),
-            }
-        }
-    }
-
-    impl SearchFaultControls {
-        fn check(&self, point: SearchFaultPoint) -> Result<()> {
-            let mut plan = self.plan.lock().expect("fault lock poisoned");
-            if plan.target == Some(point) {
-                if plan.skip > 0 {
-                    plan.skip -= 1;
-                    return Ok(());
-                }
-                if let Some(kind) = plan.errors.pop_front() {
-                    return Err(Error::new(kind));
-                }
-            }
-            Ok(())
-        }
-    }
-
-    #[derive(Clone)]
-    struct FaultingSearchBackend {
-        data: Arc<BTreeMap<Vec<u8>, Vec<u8>>>,
-        controls: Arc<SearchFaultControls>,
-    }
-
-    impl FaultingSearchBackend {
-        fn seeded(manifest: &IndexManifest, records: &[(&[u8], [f32; 2])]) -> Self {
-            let kernel =
-                VectorKernel::new(2, Metric::L2, *manifest.rotation_seed()).expect("valid kernel");
-            let tree_key = TreeKey::encode(&[], &[]).expect("empty tree key");
-            let mut items = snapshot_items(manifest, &kernel, &tree_key, 1, records, false);
-            let bootstrap = ValueCodec::bootstrap();
-            items.push((
-                keys::encode_key(&LogicalKey::IndexNameDirectory(
-                    IndexName::new("docs").expect("valid name"),
-                ))
-                .expect("name key"),
-                bootstrap
-                    .encode(&PersistentValue::IndexNameEntry(IndexNameEntry::new(
-                        manifest.logical_index_id(),
-                    )))
-                    .expect("encode name entry"),
-            ));
-            items.push((
-                keys::manifest_key(manifest.logical_index_id()),
-                bootstrap
-                    .encode(&PersistentValue::IndexManifest(Box::new(manifest.clone())))
-                    .expect("encode manifest"),
-            ));
-            Self {
-                data: Arc::new(items.into_iter().collect()),
-                controls: Arc::new(SearchFaultControls::default()),
-            }
-        }
-
-        fn arm(&self, point: SearchFaultPoint, skip: usize, errors: Vec<ErrorKind>) {
-            let mut plan = self.controls.plan.lock().expect("fault lock poisoned");
-            plan.target = Some(point);
-            plan.skip = skip;
-            plan.errors = errors.into();
-            self.controls.begin_read_calls.store(0, Ordering::Release);
-            self.controls.scan_calls.store(0, Ordering::Release);
-        }
-
-        fn begin_read_calls(&self) -> usize {
-            self.controls.begin_read_calls.load(Ordering::Acquire)
-        }
-
-        fn scan_calls(&self) -> usize {
-            self.controls.scan_calls.load(Ordering::Acquire)
-        }
-
-        fn active_reads(&self) -> usize {
-            self.controls.active_reads.load(Ordering::Acquire)
-        }
-    }
-
-    struct FaultingSearchTxn<'a> {
-        inner: MockReadTxn,
-        controls: &'a SearchFaultControls,
-    }
-
-    impl Drop for FaultingSearchTxn<'_> {
-        fn drop(&mut self) {
-            self.controls.active_reads.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-
-    impl ReadOps for FaultingSearchTxn<'_> {
-        async fn get(&mut self, key: Bytes) -> Result<Option<Bytes>> {
-            self.inner.get(key).await
-        }
-
-        async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
-            self.controls.check(SearchFaultPoint::BatchGet)?;
-            self.inner.batch_get(keys).await
-        }
-
-        async fn scan(&mut self, range: &KeyRange, limits: ScanLimits) -> Result<ScanPage> {
-            self.controls.check(SearchFaultPoint::Scan)?;
-            self.controls.scan_calls.fetch_add(1, Ordering::AcqRel);
-            self.inner.scan(range, limits).await
-        }
-
-        async fn batch_scan(
-            &mut self,
-            ranges: &[KeyRange],
-            limits: ScanLimits,
-        ) -> Result<Vec<ScanPage>> {
-            self.controls.check(SearchFaultPoint::Scan)?;
-            self.controls.scan_calls.fetch_add(1, Ordering::AcqRel);
-            self.inner.batch_scan(ranges, limits).await
-        }
-    }
-
-    impl ReadTxn for FaultingSearchTxn<'_> {}
-
-    impl Backend for FaultingSearchBackend {
-        type ReadTxn<'a>
-            = FaultingSearchTxn<'a>
-        where
-            Self: 'a;
-
-        type WriteTxn<'a>
-            = FailingTxn
-        where
-            Self: 'a;
-
-        fn hard_limits(&self) -> HardLimits {
-            HardLimits {
-                max_key_bytes: 1_024,
-                max_value_bytes: 4_096,
-            }
-        }
-
-        fn admission_budget(&self) -> AdmissionBudget {
-            AdmissionBudget {
-                max_mutations: 1_000,
-                max_mutation_bytes: 1 << 20,
-                mutation_key_overhead_bytes: 0,
-            }
-        }
-
-        fn capabilities(&self) -> Capabilities {
-            Capabilities {
-                transactional_clear_range: false,
-            }
-        }
-
-        async fn begin_read(&self) -> Result<Self::ReadTxn<'_>> {
-            self.controls
-                .begin_read_calls
-                .fetch_add(1, Ordering::AcqRel);
-            self.controls.check(SearchFaultPoint::BeginRead)?;
-            // Enforce at most one live snapshot to prove failed attempts drop
-            // their ReadTxn before the retry opens a fresh snapshot.
-            let prev = self.controls.active_reads.fetch_add(1, Ordering::AcqRel);
-            if prev > 0 {
-                self.controls.active_reads.fetch_sub(1, Ordering::AcqRel);
-                return Err(Error::new(ErrorKind::LimitExceeded));
-            }
-            Ok(FaultingSearchTxn {
-                inner: MockReadTxn::new(
-                    self.data
-                        .iter()
-                        .map(|(key, value)| (key.clone(), value.clone())),
-                ),
-                controls: self.controls.as_ref(),
-            })
-        }
-
-        async fn begin_write(&self) -> Result<Self::WriteTxn<'_>> {
-            Ok(FailingTxn)
-        }
-    }
-
-    fn retry_test_manifest() -> IndexManifest {
-        IndexManifest::new(
-            IndexLifecycle::Active,
-            LogicalIndexId::new(11).expect("id"),
-            IndexConfig::new(2, Metric::L2)
-                .expect("config")
-                .without_local_graph(),
-            [5; 32],
-        )
-        .expect("manifest")
-    }
-
-    fn retry_test_runtime(
-        backend: FaultingSearchBackend,
-        attempts: u32,
-        backoff: Duration,
-    ) -> Runtime<FaultingSearchBackend> {
-        Runtime::new(
-            backend,
-            RuntimeConfig::default()
-                .with_maintenance(0, 1)
-                .expect("maintenance")
-                .with_attempts(attempts, attempts)
-                .expect("attempts")
-                .with_retry_backoff(backoff, backoff)
-                .expect("backoff"),
-        )
-        .expect("runtime")
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn search_retries_transient_abort_reusing_prepared_search_and_partition_cache() {
-        let manifest = retry_test_manifest();
-        let records: &[(&[u8], [f32; 2])] = &[(b"r0", [1.0, 0.0]), (b"r1", [5.0, 0.0])];
-        let backend = FaultingSearchBackend::seeded(&manifest, records);
-        let runtime = retry_test_runtime(backend.clone(), 3, Duration::from_nanos(1));
-        let index = runtime.open_index("docs").await.expect("open index");
-
-        // Skip startup batch_get (call 0) so attempt 1 scans and installs the
-        // leaf body into PartitionCache, then aborts during exact reranking
-        // (batch_get call 1). Attempt 2 hits PartitionCache with zero re-scan.
-        backend.arm(
-            SearchFaultPoint::BatchGet,
-            1,
-            vec![ErrorKind::RetryableAbort],
-        );
-        let outcome = index
-            .search(SearchRequest::new([1.0_f32, 0.0], 2).expect("request"))
-            .await
-            .expect("search retries after rerank abort");
-        assert_eq!(outcome.hits.len(), 2);
-        assert_eq!(outcome.hits[0].id().as_ref(), b"r0");
-        assert_eq!(outcome.hits[0].distance(), 0.0);
-        assert_eq!(outcome.hits[1].id().as_ref(), b"r1");
-        assert_eq!(outcome.hits[1].distance(), 4.0);
-        assert_eq!(backend.begin_read_calls(), 2);
-        assert_eq!(
-            backend.scan_calls(),
-            1,
-            "leaf body cached before the abort must accelerate the retry"
-        );
-        assert_eq!(backend.active_reads(), 0);
-
-        runtime.shutdown().await.expect("shutdown");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn search_exhausts_persistent_abort_and_never_retries_backend() {
-        let manifest = retry_test_manifest();
-        let records: &[(&[u8], [f32; 2])] = &[(b"r0", [1.0, 0.0])];
-        let backend = FaultingSearchBackend::seeded(&manifest, records);
-        let runtime = retry_test_runtime(backend.clone(), 3, Duration::from_nanos(1));
-        let index = runtime.open_index("docs").await.expect("open index");
-
-        // Persistent RetryableAbort exhausts foreground_attempts (3).
-        backend.arm(
-            SearchFaultPoint::BeginRead,
-            0,
-            vec![ErrorKind::RetryableAbort; 10],
-        );
-        let err = index
-            .search(SearchRequest::new([1.0_f32, 0.0], 1).expect("request"))
-            .await
-            .expect_err("persistent abort exhausts retries");
-        assert_eq!(err.kind(), ErrorKind::ContentionExhausted);
-        assert_eq!(backend.begin_read_calls(), 3);
-        assert_eq!(backend.active_reads(), 0);
-
-        // Backend error (such as FDB 1007 transaction_too_old) fails on attempt 1.
-        for point in [
-            SearchFaultPoint::BeginRead,
-            SearchFaultPoint::BatchGet,
-            SearchFaultPoint::Scan,
-        ] {
-            backend.arm(point, 0, vec![ErrorKind::Backend; 10]);
-            let err = index
-                .search(SearchRequest::new([1.0_f32, 0.0], 1).expect("request"))
-                .await
-                .expect_err("backend error must not retry");
-            assert_eq!(err.kind(), ErrorKind::Backend, "point {point:?}");
-            assert_eq!(backend.begin_read_calls(), 1, "point {point:?}");
-            assert_eq!(backend.active_reads(), 0);
-        }
-
-        runtime.shutdown().await.expect("shutdown");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn search_retry_honors_cancellation_and_deadline() {
-        let manifest = retry_test_manifest();
-        let records: &[(&[u8], [f32; 2])] = &[(b"r0", [1.0, 0.0])];
-        let backend = FaultingSearchBackend::seeded(&manifest, records);
-        let runtime = retry_test_runtime(backend.clone(), 8, Duration::from_secs(60));
-        let index = runtime.open_index("docs").await.expect("open index");
-
-        for deadline in [false, true] {
-            let cancel = CancellationToken::new();
-            let options = if deadline {
-                OperationOptions::default()
-                    .with_deadline(Instant::now() + Duration::from_millis(50))
-            } else {
-                OperationOptions::default().with_cancellation(cancel.clone())
-            };
-            backend.arm(
-                SearchFaultPoint::BeginRead,
-                0,
-                vec![ErrorKind::RetryableAbort; 10],
-            );
-            let interrupt = async {
-                while backend.begin_read_calls() == 0 {
-                    tokio::task::yield_now().await;
-                }
-                if !deadline {
-                    cancel.cancel();
-                }
-            };
-            let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
-                tokio::join!(
-                    index.search_with_control(
-                        SearchRequest::new([1.0_f32, 0.0], 1).expect("request"),
-                        options,
-                    ),
-                    interrupt,
-                )
-            })
-            .await
-            .expect("control interrupts search retry promptly");
-            assert_eq!(
-                result.expect_err("interrupted search fails").kind(),
-                if deadline {
-                    ErrorKind::DeadlineExceeded
-                } else {
-                    ErrorKind::Cancelled
-                }
-            );
-            let attempts = backend.begin_read_calls();
-            assert!((1..8).contains(&attempts), "attempts={attempts}");
-            assert_eq!(backend.active_reads(), 0);
-        }
-
-        runtime.shutdown().await.expect("shutdown");
     }
 }

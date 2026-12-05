@@ -1765,15 +1765,7 @@ fn eval_one<D: DistanceEval>(
     Ok(value)
 }
 
-fn reserved_vec<T>(count: usize) -> Result<Vec<T>> {
-    let mut values = Vec::new();
-    values.try_reserve_exact(count).map_err(|_| limit())?;
-    Ok(values)
-}
-
-fn limit() -> Error {
-    Error::new(ErrorKind::LimitExceeded)
-}
+use super::{limit, reserved_vec};
 
 #[cfg(test)]
 mod unit_tests {

@@ -114,6 +114,17 @@ impl MetricKernel {
         distance_validated(self.clustering_metric(), routing, centroid)
     }
 
+    /// Scores one validated finite vector pair directly in fixed eight-chain
+    /// non-FMA `f64` order under [`Self::clustering_metric`], without running
+    /// the `f32` fast path first.
+    ///
+    /// Used by bulk `!use_f32` overflow/subnormal fallback paths, underfull
+    /// shard remapping, and exact `f64` Lloyd mover verification (ADR 0031).
+    #[inline]
+    pub(crate) fn placement_distance_f64(self, routing: &[f32], centroid: &[f32]) -> f64 {
+        distance_validated_f64(self.clustering_metric(), routing, centroid)
+    }
+
     /// Computes the deterministic `f64` Euclidean norm of a validated finite vector.
     ///
     /// Because every component is a finite `f32` and `dimension <= MAX_DIMENSION`,
@@ -328,6 +339,13 @@ impl VectorKernel {
     #[inline]
     pub(crate) fn placement_distance_validated(&self, routing: &[f32], centroid: &[f32]) -> f64 {
         self.metric.placement_distance_validated(routing, centroid)
+    }
+
+    /// Scores one validated finite vector pair directly in fixed eight-chain
+    /// non-FMA `f64` order under [`Self::clustering_metric`].
+    #[inline]
+    pub(crate) fn placement_distance_f64(&self, routing: &[f32], centroid: &[f32]) -> f64 {
+        self.metric.placement_distance_f64(routing, centroid)
     }
 }
 

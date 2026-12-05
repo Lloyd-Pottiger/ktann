@@ -86,8 +86,8 @@ impl CodeHeader {
     }
 }
 
-/// Validates a persistent RaBitQ payload and appends its signed `i8` codes
-/// directly into `codes_out` in a single fused pass.
+/// Validates a persistent RaBitQ payload via flat SIMD scans and appends its
+/// signed `i8` codes directly into `codes_out`.
 pub(crate) fn decode_into(
     encoded: &[u8],
     dimension: usize,

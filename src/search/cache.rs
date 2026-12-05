@@ -74,17 +74,6 @@ const SMALL_QUEUE_DIVISOR: u64 = 10;
 /// The maximum value of a slot's 2-bit S3-FIFO frequency counter.
 const MAX_FREQUENCY: u8 = 3;
 
-/// Number of [`PartitionKind`] variants for compact metric counter arrays.
-const PARTITION_KIND_COUNT: usize = 4;
-
-/// All [`PartitionKind`] variants in discriminant order for batched metric emission.
-const ALL_KINDS: [PartitionKind; PARTITION_KIND_COUNT] = [
-    PartitionKind::Leaf,
-    PartitionKind::Internal,
-    PartitionKind::Synopsis,
-    PartitionKind::Record,
-];
-
 /// Maximum cache misses batched together in one lockstep `batch_scan` wave.
 pub(super) const BODY_PREFETCH_BATCH: usize = 64;
 
@@ -101,7 +90,7 @@ pub(crate) enum PartitionKind {
     Leaf = 0,
     /// A partition above level one holding Child Entries (or an attached graph).
     Internal = 1,
-    /// A persisted `PartitionSynopsis` (or merged `ReceivingSplit` synopsis).
+    /// A persisted `PartitionSynopsis` for a non-draining leaf partition.
     Synopsis = 2,
     /// Validated canonical raw little-endian `f32` vector bytes for one
     /// `VectorRecord` belonging to a `Ready` leaf epoch.
@@ -109,6 +98,9 @@ pub(crate) enum PartitionKind {
 }
 
 impl PartitionKind {
+    /// All [`PartitionKind`] variants in discriminant order.
+    pub(crate) const ALL: [Self; 4] = [Self::Leaf, Self::Internal, Self::Synopsis, Self::Record];
+
     /// Derives the body kind from the snapshot Header level; leaves are level
     /// one.
     #[must_use]
@@ -120,9 +112,9 @@ impl PartitionKind {
         }
     }
 
-    /// Returns the dense array index for metric batching.
+    /// Returns the dense ordinal of this variant in [`Self::ALL`].
     #[inline]
-    const fn index(self) -> usize {
+    pub(crate) const fn index(self) -> usize {
         self as usize
     }
 }
@@ -418,6 +410,7 @@ impl InternalBody {
 
     /// Validates dimension, strictly ascending child Partition Keys, and finite
     /// centroid coordinates, converting `entries` into contiguous SoA storage.
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn try_from_child_entries(
         entries: &[ChildEntry],
         dimension: usize,
@@ -657,7 +650,8 @@ impl InternalBody {
             .saturating_add(self.dispersions.len().saturating_mul(size_of::<f64>()))
     }
 
-    /// Materializes all `ChildEntry` values for compatibility test APIs.
+    /// Materializes all `ChildEntry` values for test and test-support callers.
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn to_child_entries(&self) -> Vec<ChildEntry> {
         (0..self.keys.len())
             .map(|index| self.child_entry(index))
@@ -1493,19 +1487,19 @@ impl PartitionCache {
         let mut out = Vec::with_capacity(len);
         out.resize_with(len, || None);
         if self.capacity_bytes == 0 {
-            let mut misses = [0_u64; PARTITION_KIND_COUNT];
+            let mut misses = [0_u64; PartitionKind::ALL.len()];
             for i in 0..len {
                 misses[req_at(i).0.kind.index()] += 1;
             }
-            for kind in ALL_KINDS {
+            for kind in PartitionKind::ALL {
                 metrics::cache_lookup_batch(kind, CacheLookupResult::Miss, misses[kind.index()]);
             }
             return out;
         }
 
-        let mut hits = [0_u64; PARTITION_KIND_COUNT];
-        let mut stale_misses = [0_u64; PARTITION_KIND_COUNT];
-        let mut misses = [0_u64; PARTITION_KIND_COUNT];
+        let mut hits = [0_u64; PartitionKind::ALL.len()];
+        let mut stale_misses = [0_u64; PartitionKind::ALL.len()];
+        let mut misses = [0_u64; PartitionKind::ALL.len()];
 
         ShardGroups::build(len, |i| Some(req_at(i).0.hash_u64())).for_each(|s, group| {
             let shard = self.read_shard(s);
@@ -1522,7 +1516,7 @@ impl PartitionCache {
             }
         });
 
-        for kind in ALL_KINDS {
+        for kind in PartitionKind::ALL {
             let k = kind.index();
             metrics::cache_lookup_batch(kind, CacheLookupResult::Hit, hits[k]);
             metrics::cache_lookup_batch(kind, CacheLookupResult::StaleMiss, stale_misses[k]);
@@ -1543,11 +1537,11 @@ impl PartitionCache {
             _ => {}
         }
         if self.capacity_bytes == 0 {
-            let mut oversized = [0_u64; PARTITION_KIND_COUNT];
+            let mut oversized = [0_u64; PartitionKind::ALL.len()];
             for item in items {
                 oversized[item.key.kind.index()] += 1;
             }
-            for kind in ALL_KINDS {
+            for kind in PartitionKind::ALL {
                 metrics::cache_install_batch(
                     kind,
                     CacheInstallResult::SkippedOversized,
@@ -1568,14 +1562,13 @@ impl PartitionCache {
     /// resolves any remaining global excess round-robin across shards, and
     /// drops evicted payloads and emits metrics outside every lock.
     fn install_slots(&self, slots: &mut [Option<InstallItem>]) {
-        let mut oversized = [0_u64; PARTITION_KIND_COUNT];
-        let mut installed = [0_u64; PARTITION_KIND_COUNT];
-        let mut skipped_stale = [0_u64; PARTITION_KIND_COUNT];
+        let mut oversized = [0_u64; PartitionKind::ALL.len()];
+        let mut installed = [0_u64; PartitionKind::ALL.len()];
+        let mut skipped_stale = [0_u64; PartitionKind::ALL.len()];
 
         let small_target_bytes = self.small_target_bytes();
         let mut evicted = Vec::new();
         let mut protected = BatchProtected::new();
-        let mut total_after = 0_u64;
         let mut any_installed = false;
         let mut touched_shards = 0_usize;
         let mut last_shard = 0_usize;
@@ -1627,8 +1620,8 @@ impl PartitionCache {
                 if added_small_bytes > 0 || removed_small_bytes > 0 {
                     apply_atomic_delta(&self.small_bytes, added_small_bytes, removed_small_bytes);
                 }
-                total_after = apply_atomic_delta(&self.total_bytes, added_bytes, removed_bytes);
-                total_after = self.evict_local_shard(
+                let total_after = apply_atomic_delta(&self.total_bytes, added_bytes, removed_bytes);
+                self.evict_local_shard(
                     &mut shard,
                     total_after,
                     &|slot_idx, slot| protected.is_protected(s, slot_idx, slot),
@@ -1637,6 +1630,11 @@ impl PartitionCache {
             }
         });
 
+        let mut total_after = if any_installed {
+            self.total_bytes.load(Ordering::Acquire)
+        } else {
+            0
+        };
         if any_installed && total_after > self.capacity_bytes {
             let defer = (touched_shards == 1).then_some(last_shard);
             total_after = self.evict_global_excess(defer, &protected, &mut evicted);
@@ -1644,7 +1642,7 @@ impl PartitionCache {
         // Drop evicted payloads outside every lock.
         drop(evicted);
 
-        for kind in ALL_KINDS {
+        for kind in PartitionKind::ALL {
             let k = kind.index();
             metrics::cache_install_batch(kind, CacheInstallResult::Installed, installed[k]);
             metrics::cache_install_batch(kind, CacheInstallResult::SkippedOversized, oversized[k]);
@@ -1652,6 +1650,32 @@ impl PartitionCache {
         }
         if any_installed {
             metrics::cache_bytes(total_after);
+        }
+    }
+
+    /// Updates global byte counters after one shard eviction or graduation step.
+    ///
+    /// Returns `Some(freed_bytes)` on eviction (updating `*total`), or `None`
+    /// on demotion/graduation without byte removal.
+    fn apply_evict_step(&self, step: EvictStep, total: &mut u64) -> Option<u64> {
+        match step {
+            EvictStep::Evicted { bytes, from_small } => {
+                if from_small {
+                    self.small_bytes.fetch_sub(bytes, Ordering::AcqRel);
+                }
+                *total = self.total_bytes.fetch_sub(bytes, Ordering::AcqRel) - bytes;
+                Some(bytes)
+            }
+            EvictStep::Demoted {
+                graduated_small_bytes,
+            } => {
+                if graduated_small_bytes > 0 {
+                    self.small_bytes
+                        .fetch_sub(graduated_small_bytes, Ordering::AcqRel);
+                }
+                None
+            }
+            EvictStep::Empty => None,
         }
     }
 
@@ -1666,7 +1690,7 @@ impl PartitionCache {
         mut total: u64,
         is_protected: &impl Fn(usize, &CacheSlot) -> bool,
         evicted: &mut Vec<CachePayload>,
-    ) -> u64 {
+    ) {
         let small_target = self.small_target_bytes();
         while total > self.capacity_bytes {
             let global_small = self.small_bytes.load(Ordering::Acquire);
@@ -1677,30 +1701,16 @@ impl PartitionCache {
                 total.saturating_sub(global_small) > shard.main.bytes
             };
             let allow_fallback = !other_shards_have_primary;
-            match shard.evict_step(prefer_small, allow_fallback, is_protected, evicted) {
-                EvictStep::Evicted { bytes, from_small } => {
-                    if from_small {
-                        self.small_bytes.fetch_sub(bytes, Ordering::AcqRel);
-                    }
-                    total = self.total_bytes.fetch_sub(bytes, Ordering::AcqRel) - bytes;
-                }
-                EvictStep::Demoted {
-                    graduated_small_bytes,
-                } => {
-                    if graduated_small_bytes > 0 {
-                        self.small_bytes
-                            .fetch_sub(graduated_small_bytes, Ordering::AcqRel);
-                    }
-                    // When all bytes live in this single shard, keep stepping to
-                    // complete exact S3-FIFO graduation/eviction without extra locks.
-                    if shard.total_bytes() < total {
-                        break;
-                    }
-                }
-                EvictStep::Empty => break,
+            let step = shard.evict_step(prefer_small, allow_fallback, is_protected, evicted);
+            if matches!(step, EvictStep::Empty) {
+                break;
+            }
+            if self.apply_evict_step(step, &mut total).is_none() && shard.total_bytes() < total {
+                // When peer shards also hold entries, stop stepping locally to
+                // avoid repeatedly demoting hot entries in one shard.
+                break;
             }
         }
-        total
     }
 
     /// Evicts global excess across shards round-robin without ever holding more
@@ -1759,33 +1769,20 @@ impl PartitionCache {
                 } else {
                     shard.evict_step(prefer_small, allow_fallback, &|_, _| false, evicted)
                 };
-                match step {
-                    EvictStep::Evicted { bytes, from_small } => {
-                        if from_small {
-                            self.small_bytes.fetch_sub(bytes, Ordering::AcqRel);
-                        }
-                        total = self.total_bytes.fetch_sub(bytes, Ordering::AcqRel) - bytes;
-                        freed = freed.saturating_add(bytes);
-                        progressed = true;
+                if matches!(step, EvictStep::Empty) {
+                    break;
+                }
+                progressed = true;
+                if let Some(bytes) = self.apply_evict_step(step, &mut total) {
+                    freed = freed.saturating_add(bytes);
+                } else {
+                    demotions += 1;
+                    // Give peer shards a chance to yield cold entries before
+                    // repeatedly demoting hot entries or cycling back onto
+                    // an entry just demoted in a small shard.
+                    if (demotions >= 2 || demotions >= shard.len) && shard.total_bytes() < total {
+                        break;
                     }
-                    EvictStep::Demoted {
-                        graduated_small_bytes,
-                    } => {
-                        if graduated_small_bytes > 0 {
-                            self.small_bytes
-                                .fetch_sub(graduated_small_bytes, Ordering::AcqRel);
-                        }
-                        progressed = true;
-                        demotions += 1;
-                        // Give peer shards a chance to yield cold entries before
-                        // repeatedly demoting hot entries or cycling back onto
-                        // an entry just demoted in a small shard.
-                        if (demotions >= 2 || demotions >= shard.len) && shard.total_bytes() < total
-                        {
-                            break;
-                        }
-                    }
-                    EvictStep::Empty => break,
                 }
             }
             drop(shard);
@@ -2614,6 +2611,24 @@ pub(super) async fn load_bodies_lockstep<T: ReadOps>(
         return Ok(Vec::new());
     }
     let completed = scan_bodies_lockstep(txn, manifest, scans, BODY_SCAN_LIMITS, check).await?;
+    if cache.capacity_bytes() == 0 {
+        let mut oversized = [0_u64; PartitionKind::ALL.len()];
+        let bodies = completed
+            .into_iter()
+            .map(|(key, body)| {
+                oversized[key.kind.index()] += 1;
+                body
+            })
+            .collect();
+        for kind in PartitionKind::ALL {
+            metrics::cache_install_batch(
+                kind,
+                CacheInstallResult::SkippedOversized,
+                oversized[kind.index()],
+            );
+        }
+        return Ok(bodies);
+    }
     let bodies: Vec<Arc<CachedBody>> = completed.iter().map(|(_, body)| Arc::clone(body)).collect();
     cache.install_batch(completed);
     Ok(bodies)
@@ -2621,8 +2636,11 @@ pub(super) async fn load_bodies_lockstep<T: ReadOps>(
 
 /// Loads a wave of internal partition bodies in lockstep raw-scan rounds,
 /// reusing cached `Internal` or `InternalGraph` bodies on epoch match and
-/// batch-installing newly scanned bodies when `cache` is enabled and the body
-/// fits within `cache`'s byte capacity (ADR 0023).
+/// batch-installing newly scanned bodies when `cache` is enabled (ADR 0023).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "wave reader binds logical reader, manifest, tree key, body headers, optional cache, scan limits, control check, and visitor callback"
+)]
 pub(crate) async fn visit_internal_bodies<R: LogicalReader>(
     reader: &mut R,
     manifest: &IndexManifest,
@@ -2630,6 +2648,7 @@ pub(crate) async fn visit_internal_bodies<R: LogicalReader>(
     bodies: &[(PartitionKey, PartitionHeader)],
     cache: Option<&PartitionCache>,
     limits: ScanLimits,
+    check: &(impl Fn() -> Result<()> + Sync),
     visit: &mut impl FnMut(usize, PartitionKey, &[f32]) -> Result<()>,
 ) -> Result<()> {
     if bodies.is_empty() {
@@ -2676,13 +2695,12 @@ pub(crate) async fn visit_internal_bodies<R: LogicalReader>(
         return Ok(());
     }
 
-    let completed = scan_bodies_lockstep(reader, manifest, miss_scans, limits, &|| Ok(())).await?;
+    let completed = scan_bodies_lockstep(reader, manifest, miss_scans, limits, check).await?;
     let mut to_install = Vec::new();
-    let capacity = cache.map_or(0, PartitionCache::capacity_bytes);
     for (index, (key, body)) in miss_indices.into_iter().zip(completed) {
         let (_, header) = bodies[index];
         visit_cached_internal_body(index, header, &body, visit)?;
-        if cache.is_some() && body.bytes <= capacity {
+        if cache.is_some() {
             to_install.push((key, body));
         }
     }

@@ -49,7 +49,7 @@ snapshot consistency and bounded approximate outcomes remain in force.
   (`Exact` and `PartitionLocalHnsw`) applies an adaptive refill wave floor
   `MIN_EFFECTIVE_LEAF_WAVE = 16` (clamped by `leaf_beam` and remaining visits)
   to prevent geometric wave collapse on moderate-selectivity filters, plus
-  per-tree anti-starvation (`leaves_since_expand >= leaf_beam`) so deeper
+  per-tree anti-starvation (`wasted_leaves_since_expand >= leaf_beam`) so deeper
   subtrees and root HNSW fallbacks do not starve behind distant leaves under
   one branch. See
   [Search Design §6.1](../design/search.md#61-snapshot-and-traversal-order),

@@ -168,7 +168,7 @@ async fn apply_all<T: WriteTxn>(
     prepared: &[Option<PreparedRecord>],
     write_beam_size: u32,
     cache: &crate::search::cache::PartitionCache,
-    control: Option<&crate::runtime::WriteRoutingControl>,
+    control: Option<&crate::runtime::routing_graph::RoutingExecution<'_>>,
 ) -> Result<ApplyOutcome> {
     debug_assert_eq!(mutations.len(), prepared.len());
     let started_at = now_unix_millis();
@@ -275,7 +275,7 @@ async fn route_all<T: WriteTxn>(
     started_at: u64,
     write_beam_size: u32,
     cache: &crate::search::cache::PartitionCache,
-    control: Option<&crate::runtime::WriteRoutingControl>,
+    control: Option<&crate::runtime::routing_graph::RoutingExecution<'_>>,
 ) -> Result<RouteAll> {
     let mut targets: Vec<Option<RecordLocation>> = vec![None; prepared.len()];
     let mut draining_sources = Vec::new();

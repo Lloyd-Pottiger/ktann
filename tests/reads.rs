@@ -872,6 +872,7 @@ struct ReadFaultState {
 #[derive(Default)]
 struct ReadFaultControls {
     begin_read_calls: AtomicUsize,
+    scan_calls: AtomicUsize,
     state: Mutex<ReadFaultState>,
 }
 
@@ -933,6 +934,7 @@ impl FaultingReadBackend {
         state.errors = errors.into();
         state.pause_on_begin_read = None;
         self.controls.begin_read_calls.store(0, Ordering::Release);
+        self.controls.scan_calls.store(0, Ordering::Release);
     }
 
     fn pause_before_begin_read(
@@ -947,6 +949,10 @@ impl FaultingReadBackend {
 
     fn begin_read_calls(&self) -> usize {
         self.controls.begin_read_calls.load(Ordering::Acquire)
+    }
+
+    fn scan_calls(&self) -> usize {
+        self.controls.scan_calls.load(Ordering::Acquire)
     }
 
     fn active_transactions(&self) -> usize {
@@ -971,6 +977,7 @@ impl ReadOps for FaultingReadTxn<'_> {
     }
 
     async fn scan(&mut self, range: &KeyRange, limits: ScanLimits) -> ktann::api::Result<ScanPage> {
+        self.controls.scan_calls.fetch_add(1, Ordering::AcqRel);
         self.controls.check(ReadFaultPoint::Scan)?;
         self.inner.scan(range, limits).await
     }
@@ -1140,6 +1147,17 @@ async fn get_and_batch_get_retry_transient_retryable_abort_on_fresh_snapshot() {
         assert_eq!(backend.begin_read_calls(), 2, "stage {stage:?}");
         assert_eq!(backend.active_transactions(), 0);
 
+        if matches!(stage, ReadFaultPoint::BeginRead | ReadFaultPoint::Get) {
+            backend.arm(stage, 1, ErrorKind::RetryableAbort);
+            let reopened = runtime
+                .open_index("docs")
+                .await
+                .expect("open_index retries transient RetryableAbort");
+            assert_eq!(reopened.name().as_str(), "docs");
+            assert_eq!(backend.begin_read_calls(), 2, "open_index stage {stage:?}");
+            assert_eq!(backend.active_transactions(), 0);
+        }
+
         runtime.shutdown().await.expect("shutdown");
     }
 
@@ -1223,6 +1241,43 @@ async fn search_retries_transient_retryable_abort_on_fresh_snapshot() {
         assert_eq!(outcome.hits[1].id().as_ref(), b"far");
         assert_eq!(outcome.hits[1].distance(), 9.0);
         assert_eq!(backend.begin_read_calls(), 2, "flat stage {stage:?}");
+        assert_eq!(backend.active_transactions(), 0);
+
+        runtime.shutdown().await.expect("shutdown");
+    }
+
+    // Exact-rerank `BatchGet` (#2) aborting after traversal already populated
+    // `PartitionCache`: retry succeeds on attempt 2 and reuses the warm cached
+    // leaf body without re-scanning (`scan_calls == 1`).
+    {
+        let backend = FaultingReadBackend::new(single_txn_memory_backend());
+        let runtime = retry_runtime(backend.clone(), 3, Duration::from_nanos(1));
+        let index = runtime
+            .create_index("flat-cache", flat_config())
+            .await
+            .expect("create flat-cache index");
+        index
+            .insert(flat_record(b"near", [1.0, 0.0], None))
+            .await
+            .expect("insert near");
+        index
+            .insert(flat_record(b"far", [10.0, 0.0], None))
+            .await
+            .expect("insert far");
+
+        backend.arm_after(ReadFaultPoint::BatchGet, 1, vec![ErrorKind::RetryableAbort]);
+        let outcome = index
+            .search(SearchRequest::new([1.0_f32, 0.0], 2).expect("request"))
+            .await
+            .expect("rerank abort retries and reuses PartitionCache");
+        assert_eq!(outcome.hits.len(), 2);
+        assert_eq!(outcome.hits[0].id().as_ref(), b"near");
+        assert_eq!(backend.begin_read_calls(), 2);
+        assert_eq!(
+            backend.scan_calls(),
+            1,
+            "second search attempt must reuse the cached leaf body installed on attempt 1"
+        );
         assert_eq!(backend.active_transactions(), 0);
 
         runtime.shutdown().await.expect("shutdown");
@@ -1330,6 +1385,16 @@ async fn reads_and_search_exhaust_persistent_abort_and_never_retry_backend() {
             assert_eq!(backend.active_transactions(), 0);
         }
     }
+
+    // Non-retryable `Backend` error during leaf `Scan` fails immediately on attempt 1.
+    backend.arm(ReadFaultPoint::Scan, 10, ErrorKind::Backend);
+    let err = index
+        .search(SearchRequest::new([1.0_f32, 0.0], 1).expect("request"))
+        .await
+        .expect_err("scan backend error fails without retry");
+    assert_eq!(err.kind(), ErrorKind::Backend);
+    assert_eq!(backend.begin_read_calls(), 1);
+    assert_eq!(backend.active_transactions(), 0);
 
     // Index::verify remains strictly non-retrying even on RetryableAbort.
     backend.arm(ReadFaultPoint::BeginRead, 10, ErrorKind::RetryableAbort);

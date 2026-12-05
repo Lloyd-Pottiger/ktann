@@ -7,19 +7,19 @@
 use std::fmt;
 use std::sync::Arc;
 
-use bytes::Bytes;
-
 use super::backend::{ReadOps, ScanLimits, WriteTxn};
 use super::keys::{LogicalKey, TreeKey};
+#[cfg(any(test, feature = "test-support"))]
+use super::values::ChildEntry;
 use super::values::{
-    ChildEntry, GRAPH_CHUNK_BYTES, GraphChunk, GraphDescriptor, IndexLifecycle, IndexManifest,
-    PartitionHeader, PersistentValue, ValueCodec, requires_persisted_graph,
+    GraphChunk, GraphDescriptor, IndexLifecycle, IndexManifest, PartitionHeader, PersistentValue,
+    requires_persisted_graph,
 };
-use super::{LogicalRange, LogicalReader, MutationBuilder, ReadLogicalTxn, WriteLogicalTxn};
+use super::{MutationBuilder, ReadLogicalTxn, WriteLogicalTxn};
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
+use crate::search::cache::graph::scan_internal_and_graph_chunks;
 use crate::search::cache::{
-    BodyEntries, CacheKeyRef, CachedBody, InternalBody, InternalBodyBuilder, PartitionCache,
-    PartitionKind,
+    BodyEntries, CacheKeyRef, CachedBody, InternalBody, PartitionCache, PartitionKind,
 };
 use crate::search::local_hnsw::{
     persistence::{
@@ -42,11 +42,12 @@ fn limit() -> Error {
     Error::new(ErrorKind::LimitExceeded)
 }
 
-/// Canonical persistent wire tag for [`PersistentValue::GraphChunk`] (`0x13`).
-const TAG_GRAPH_CHUNK: u8 = 0x13;
-
 // Covers bounded Manifest/schema clones, vector headers, descriptors, and plans.
 const METADATA_BYTES: usize = 16 * 1024;
+/// Joint authority envelope for non-payload topology edits, descriptors,
+/// protected reads, and obsolete chunk tail deletes before graph payloads
+/// (`docs/design/partition-local-hnsw.md`).
+const MAX_AUTHORITY_AFFECTED_BYTES: usize = 900_000;
 const PAGE: ScanLimits = ScanLimits {
     item_limit: 64,
     byte_limit: 256 * 1024,
@@ -95,77 +96,6 @@ impl fmt::Debug for SourceBody {
     }
 }
 
-/// Parses raw `(key, value)` `GraphChunk` entries from a validated range scan
-/// into zero-copy `(ordinal, GraphChunk)` pairs without `LogicalKey` or
-/// `PersistentValue` decode allocations.
-fn append_raw_graph_chunks(
-    prefix: &[u8],
-    items: Vec<(Bytes, Bytes)>,
-    chunk_count: u32,
-    chunks: &mut Vec<(u32, GraphChunk)>,
-) -> Result<()> {
-    for (raw_key, raw_value) in items {
-        let suffix = raw_key.strip_prefix(prefix).ok_or_else(corrupt)?;
-        let ord_bytes: [u8; 4] = suffix.try_into().map_err(|_| corrupt())?;
-        let ordinal = u32::from_be_bytes(ord_bytes);
-        if ordinal as usize != chunks.len() || ordinal >= chunk_count {
-            return Err(corrupt());
-        }
-        if raw_value.len() < 5 || raw_value[0] != TAG_GRAPH_CHUNK {
-            return Err(corrupt());
-        }
-        let len_bytes: [u8; 4] = raw_value[1..5].try_into().map_err(|_| corrupt())?;
-        let payload_len = u32::from_be_bytes(len_bytes) as usize;
-        if payload_len == 0 || payload_len > GRAPH_CHUNK_BYTES || raw_value.len() != 5 + payload_len
-        {
-            return Err(corrupt());
-        }
-        chunks.push((ordinal, GraphChunk(raw_value.slice(5..))));
-    }
-    Ok(())
-}
-
-async fn scan_graph_chunks<R: LogicalReader, C: Fn() -> Result<()> + ?Sized>(
-    txn: &mut R,
-    manifest: &IndexManifest,
-    tree: &TreeKey,
-    partition: PartitionKey,
-    chunk_count: u32,
-    check: &C,
-) -> Result<Vec<(u32, GraphChunk)>> {
-    let mut chunks = Vec::new();
-    chunks
-        .try_reserve_exact(chunk_count as usize)
-        .map_err(|_| limit())?;
-    let range = LogicalRange::graph_chunks(manifest, tree, partition)?;
-    let mut cursor = None;
-    loop {
-        check()?;
-        let (items, next) = txn.scan(&range, cursor.as_ref(), PAGE).await?.into_parts();
-        for item in items {
-            let LogicalKey::GraphChunk { chunk, .. } = item.key() else {
-                return Err(corrupt());
-            };
-            let ordinal = *chunk;
-            if ordinal as usize != chunks.len() || ordinal >= chunk_count {
-                return Err(corrupt());
-            }
-            let PersistentValue::GraphChunk(chunk) = item.into_value() else {
-                return Err(corrupt());
-            };
-            chunks.push((ordinal, chunk));
-        }
-        cursor = next;
-        if cursor.is_none() {
-            break;
-        }
-    }
-    if chunks.len() != chunk_count as usize {
-        return Err(corrupt());
-    }
-    Ok(chunks)
-}
-
 /// A complete existing partition body, including graph-free empty/leaf bodies.
 #[derive(Debug)]
 pub struct GraphTransitionSource {
@@ -179,6 +109,7 @@ pub struct GraphTransitionSource {
 
 impl GraphTransitionSource {
     /// Reads a bounded snapshot; an absent partition is a valid creation source.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn read<T: ReadOps, C: Fn() -> Result<()> + ?Sized>(
         txn: &mut ReadLogicalTxn<'_, T>,
         tree: &TreeKey,
@@ -224,9 +155,10 @@ impl GraphTransitionSource {
             ])
             .await?;
         let mut values = values.into_iter();
-        if values.next().flatten()
-            != Some(PersistentValue::IndexManifest(Box::new(manifest.clone())))
-        {
+        if !matches!(
+            values.next().flatten(),
+            Some(PersistentValue::IndexManifest(current)) if current.as_ref() == &manifest
+        ) {
             return Err(stale());
         }
         let header = match values.next().flatten() {
@@ -253,11 +185,14 @@ impl GraphTransitionSource {
             .and_then(|n| {
                 n.checked_add(usize::try_from(descriptor.as_ref().map_or(0, |d| d.bytes)).ok()?)
             })
-            .and_then(|n| n.checked_add(PAGE.byte_limit + tree.as_bytes().len() + METADATA_BYTES))
+            .and_then(|n| n.checked_add(PAGE.byte_limit))
+            .and_then(|n| n.checked_add(tree.as_bytes().len()))
+            .and_then(|n| n.checked_add(METADATA_BYTES))
             .ok_or_else(limit)?;
         if retained > working_bytes {
             return Err(limit());
         }
+        let mut cached_projections = None;
         if count > 0
             && let Some(cache) = cache
         {
@@ -303,27 +238,7 @@ impl GraphTransitionSource {
                             if cached_body.len() != count as usize {
                                 return Err(corrupt());
                             }
-                            let shared_body = Arc::clone(cached_body);
-                            let chunks = scan_graph_chunks(
-                                txn,
-                                &manifest,
-                                tree,
-                                partition,
-                                descriptor_val.chunks(),
-                                check,
-                            )
-                            .await?;
-                            return Ok(Self {
-                                manifest,
-                                tree: tree.clone(),
-                                partition,
-                                header,
-                                descriptor,
-                                body: SourceBody::Loaded {
-                                    body: shared_body,
-                                    chunks,
-                                },
-                            });
+                            cached_projections = Some(Arc::clone(cached_body));
                         }
                         BodyEntries::Leaf { .. } => return Err(corrupt()),
                     }
@@ -333,22 +248,9 @@ impl GraphTransitionSource {
                             if cached_body.len() != count as usize {
                                 return Err(corrupt());
                             }
-                            let shared_body = Arc::clone(cached_body);
-                            // Fail closed on any stray GraphChunk keys below GRAPH_MIN_NODES.
-                            let chunks =
-                                scan_graph_chunks(txn, &manifest, tree, partition, 0, check)
-                                    .await?;
-                            return Ok(Self {
-                                manifest,
-                                tree: tree.clone(),
-                                partition,
-                                header,
-                                descriptor,
-                                body: SourceBody::Loaded {
-                                    body: shared_body,
-                                    chunks,
-                                },
-                            });
+                            // Still scan `GraphChunk` range below to fail closed
+                            // on any stray chunks below `GRAPH_MIN_NODES`.
+                            cached_projections = Some(Arc::clone(cached_body));
                         }
                         BodyEntries::InternalGraph(_) | BodyEntries::Leaf { .. } => {
                             return Err(corrupt());
@@ -357,62 +259,32 @@ impl GraphTransitionSource {
                 }
             }
         }
-        let dim = manifest.config().dimension();
         let chunk_count = descriptor.as_ref().map_or(0, GraphDescriptor::chunks);
         let mut chunks = Vec::new();
         chunks
             .try_reserve_exact(chunk_count as usize)
             .map_err(|_| limit())?;
-        let child_range = LogicalRange::child_entries(&manifest, tree, partition)?;
-        let chunk_range = LogicalRange::graph_chunks(&manifest, tree, partition)?;
-        let mut builder = InternalBodyBuilder::new(dim, (count as usize).min(PAGE.item_limit));
-        let codec = ValueCodec::for_index(&manifest);
-        let mut child_cursor = None;
-        let mut chunk_cursor = None;
-        let mut child_done = false;
-        let mut chunk_done = false;
-        while !child_done || !chunk_done {
-            check()?;
-            let (child_page, chunk_page) = match (child_done, chunk_done) {
-                (false, false) => {
-                    let legs = [
-                        (&child_range, child_cursor.as_ref()),
-                        (&chunk_range, chunk_cursor.as_ref()),
-                    ];
-                    let mut pages = txn.batch_scan_raw_validated(&legs, PAGE).await?.into_iter();
-                    let child_page = pages.next().ok_or_else(|| Error::new(ErrorKind::Backend))?;
-                    let chunk_page = pages.next().ok_or_else(|| Error::new(ErrorKind::Backend))?;
-                    (Some(child_page), Some(chunk_page))
+        let body = scan_internal_and_graph_chunks(
+            txn,
+            &manifest,
+            tree,
+            partition,
+            count as usize,
+            cached_projections,
+            PAGE,
+            check,
+            |ordinal, chunk| {
+                if ordinal as usize != chunks.len() || ordinal >= chunk_count {
+                    return Err(corrupt());
                 }
-                (false, true) => {
-                    let page = txn
-                        .scan_raw_validated(&child_range, child_cursor.as_ref(), PAGE)
-                        .await?;
-                    (Some(page), None)
-                }
-                (true, false) => {
-                    let page = txn
-                        .scan_raw_validated(&chunk_range, chunk_cursor.as_ref(), PAGE)
-                        .await?;
-                    (None, Some(page))
-                }
-                (true, true) => break,
-            };
-            if let Some((items, next)) = child_page {
-                builder.push_raw_page(child_range.prefix(), codec, count as usize, items)?;
-                child_cursor = next;
-                child_done = child_cursor.is_none();
-            }
-            if let Some((items, next)) = chunk_page {
-                append_raw_graph_chunks(chunk_range.prefix(), items, chunk_count, &mut chunks)?;
-                chunk_cursor = next;
-                chunk_done = chunk_cursor.is_none();
-            }
-        }
+                chunks.push((ordinal, chunk));
+                Ok(())
+            },
+        )
+        .await?;
         if chunks.len() != chunk_count as usize {
             return Err(corrupt());
         }
-        let body = Arc::new(builder.finish(count as usize)?);
         Ok(Self {
             manifest,
             tree: tree.clone(),
@@ -426,10 +298,18 @@ impl GraphTransitionSource {
     /// Retained source bytes charged while preparing another partition.
     pub fn retained_bytes(&self) -> Result<usize> {
         let chunk_count = self.body.chunk_count(self.descriptor.as_ref());
+        let descriptor_bytes = self
+            .descriptor
+            .as_ref()
+            .map_or(Ok(0), |d| usize::try_from(d.bytes).map_err(|_| limit()))?;
+        let chunk_vec_bytes = chunk_count
+            .checked_mul(std::mem::size_of::<(u32, GraphChunk)>())
+            .ok_or_else(limit)?;
         self.projection_bytes(self.internal_body().len())?
-            .checked_add(self.descriptor.as_ref().map_or(0, |d| d.bytes as usize))
-            .and_then(|n| n.checked_add(chunk_count * std::mem::size_of::<(u32, GraphChunk)>()))
-            .and_then(|n| n.checked_add(self.tree.as_bytes().len() + METADATA_BYTES))
+            .checked_add(descriptor_bytes)
+            .and_then(|n| n.checked_add(chunk_vec_bytes))
+            .and_then(|n| n.checked_add(self.tree.as_bytes().len()))
+            .and_then(|n| n.checked_add(METADATA_BYTES))
             .ok_or_else(limit)
     }
 
@@ -486,24 +366,6 @@ impl GraphTransitionSource {
         Ok(prepared)
     }
 
-    /// Prepares all participant graphs under one retained-memory admission.
-    /// Pending sources/proposals and completed outputs reduce each native budget.
-    pub fn prepare_batch(
-        targets: Vec<(Self, Option<PartitionHeader>, Vec<ChildEntry>)>,
-        working_bytes: usize,
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<Vec<PreparedGraphTransition>> {
-        let body_targets = targets
-            .into_iter()
-            .map(|(source, header, next)| {
-                let dim = source.manifest.config().dimension();
-                let next_body = Arc::new(InternalBody::try_from_child_entries(&next, dim, check)?);
-                Ok((source, header, next_body))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Self::prepare_batch_bodies(body_targets, working_bytes, check)
-    }
-
     /// Partition whose body is replaced by this transition.
     pub(crate) fn partition(&self) -> PartitionKey {
         self.partition
@@ -520,11 +382,13 @@ impl GraphTransitionSource {
     }
 
     /// Materializes ordered authoritative child projections in the source snapshot.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn children(&self) -> Vec<ChildEntry> {
         self.body.internal_body().to_child_entries()
     }
 
     /// Prepares the exact final internal body from a `Vec<ChildEntry>` proposal.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn prepare(
         self,
         next_header: Option<PartitionHeader>,
@@ -574,13 +438,16 @@ impl GraphTransitionSource {
         let config = manifest.config();
         let capacity = config.max_internal_partition_entries() as usize + 2;
         let kernel = MetricKernel::new(config.dimension(), config.metric())?;
-        let available = working_bytes
-            .checked_sub(
-                tree.as_bytes().len()
-                    + chunk_count * std::mem::size_of::<(u32, GraphChunk)>()
-                    + METADATA_BYTES,
-            )
+        let chunk_vec_bytes = chunk_count
+            .checked_mul(std::mem::size_of::<(u32, GraphChunk)>())
             .ok_or_else(limit)?;
+        let overhead = tree
+            .as_bytes()
+            .len()
+            .checked_add(chunk_vec_bytes)
+            .and_then(|n| n.checked_add(METADATA_BYTES))
+            .ok_or_else(limit)?;
+        let available = working_bytes.checked_sub(overhead).ok_or_else(limit)?;
         validate_body(kernel, &old_body, capacity, false, check).map_err(|e| {
             if e.kind() == ErrorKind::InvalidArgument {
                 corrupt()
@@ -812,7 +679,7 @@ pub async fn publish_batch<T: WriteTxn>(
         .affected_bytes()
         .checked_add(builder.affected_bytes()?)
         .ok_or_else(limit)?
-        > 900_000
+        > MAX_AUTHORITY_AFFECTED_BYTES
     {
         return Err(limit());
     }
@@ -840,13 +707,17 @@ impl PreparedGraphTransition {
     /// Retained encoded output and cache body charged while preparing another partition.
     pub fn retained_bytes(&self) -> Result<usize> {
         let replacement_bytes = match &self.publication {
-            GraphPublication::Replace { records, body, .. } => (records.descriptor.bytes as usize)
-                .checked_add(body.retained_bytes())
-                .ok_or_else(limit)?,
+            GraphPublication::Replace { records, body, .. } => {
+                usize::try_from(records.descriptor.bytes)
+                    .map_err(|_| limit())?
+                    .checked_add(body.retained_bytes())
+                    .ok_or_else(limit)?
+            }
             GraphPublication::Preserve { .. } | GraphPublication::Remove { .. } => 0,
         };
         replacement_bytes
-            .checked_add(self.tree.as_bytes().len() + METADATA_BYTES)
+            .checked_add(self.tree.as_bytes().len())
+            .and_then(|n| n.checked_add(METADATA_BYTES))
             .ok_or_else(limit)
     }
 
@@ -869,11 +740,10 @@ impl PreparedGraphTransition {
             ])
             .await?;
         let mut values = values.into_iter();
-        if values.next().flatten()
-            != Some(PersistentValue::IndexManifest(Box::new(
-                self.manifest.clone(),
-            )))
-        {
+        if !matches!(
+            values.next().flatten(),
+            Some(PersistentValue::IndexManifest(current)) if current.as_ref() == &self.manifest
+        ) {
             return Err(stale());
         }
         let header = match values.next().flatten() {
@@ -1778,7 +1648,7 @@ mod tests {
     }
 
     #[test]
-    fn prepare_and_prepare_batch_reject_unsorted_or_duplicate_child_keys() {
+    fn prepare_rejects_unsorted_or_duplicate_child_keys() {
         use super::super::values::PartitionState;
 
         let unsorted = vec![
@@ -1793,17 +1663,9 @@ mod tests {
             let hdr = Some(header(bad.len() as u32, 2, PartitionState::Ready));
             assert_eq!(
                 source()
-                    .prepare(hdr, bad.clone(), MEMORY, &|| Ok(()))
+                    .prepare(hdr, bad, MEMORY, &|| Ok(()))
                     .unwrap_err()
                     .kind(),
-                ErrorKind::InvalidArgument
-            );
-            assert_eq!(
-                GraphTransitionSource::prepare_batch(vec![(source(), hdr, bad)], MEMORY, &|| {
-                    Ok(())
-                })
-                .unwrap_err()
-                .kind(),
                 ErrorKind::InvalidArgument
             );
         }

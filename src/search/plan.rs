@@ -385,10 +385,17 @@ pub(crate) async fn enumerate_tree_keys<'a, T: ReadOps>(
         EnumFilterMode::FilterTreeOnly
     };
 
-    let mut trees = Vec::new();
-    let mut per_tree: Vec<Option<CompiledPredicate>> = Vec::new();
-    let mut remaining = budget;
-    let mut exhausted = false;
+    let mut acc = EnumeratedTrees {
+        manifest,
+        filter,
+        mode,
+        tree_types,
+        ordinals: &ordinals,
+        trees: Vec::new(),
+        per_tree: Vec::new(),
+        remaining: budget,
+        exhausted: false,
+    };
 
     match plan {
         TreeKeyPlan::Empty => {}
@@ -403,8 +410,8 @@ pub(crate) async fn enumerate_tree_keys<'a, T: ReadOps>(
             // one key at a time.
             let mut sparse_floor = SPARSE_EXACT_MIN_BATCH.min(batch_cap);
             while cursor < keys.len() {
-                if remaining == 0 {
-                    exhausted = true;
+                if acc.remaining == 0 {
+                    acc.exhausted = true;
                     break;
                 }
                 if first_batch {
@@ -418,7 +425,7 @@ pub(crate) async fn enumerate_tree_keys<'a, T: ReadOps>(
                 let chunk_len = if left == 1 {
                     1
                 } else {
-                    (remaining as usize)
+                    (acc.remaining as usize)
                         .max(sparse_floor)
                         .min(batch_cap)
                         .min(left)
@@ -438,18 +445,7 @@ pub(crate) async fn enumerate_tree_keys<'a, T: ReadOps>(
                         let PersistentValue::TreeManifest(_) = value else {
                             return Err(Error::new(ErrorKind::Corruption));
                         };
-                        remaining = remaining
-                            .checked_sub(1)
-                            .ok_or_else(|| Error::new(ErrorKind::Backend))?;
-                        accept_enumerated_tree(
-                            tree_key,
-                            filter,
-                            mode,
-                            tree_types,
-                            &ordinals,
-                            &mut trees,
-                            &mut per_tree,
-                        )?;
+                        acc.accept_checked(tree_key)?;
                     }
                 } else {
                     let batch_keys = chunk
@@ -471,23 +467,12 @@ pub(crate) async fn enumerate_tree_keys<'a, T: ReadOps>(
                         let PersistentValue::TreeManifest(_) = value else {
                             return Err(Error::new(ErrorKind::Corruption));
                         };
-                        if remaining == 0 {
-                            exhausted = true;
+                        if !acc.try_accept(tree_key)? {
                             break;
                         }
-                        remaining -= 1;
                         present_in_chunk += 1;
-                        accept_enumerated_tree(
-                            tree_key,
-                            filter,
-                            mode,
-                            tree_types,
-                            &ordinals,
-                            &mut trees,
-                            &mut per_tree,
-                        )?;
                     }
-                    if exhausted {
+                    if acc.exhausted {
                         break;
                     }
                     if present_in_chunk == 0 {
@@ -501,8 +486,8 @@ pub(crate) async fn enumerate_tree_keys<'a, T: ReadOps>(
             let mut cursor: Option<LogicalScanCursor> = None;
             let mut first_page = true;
             loop {
-                if remaining == 0 {
-                    exhausted = true;
+                if acc.remaining == 0 {
+                    acc.exhausted = true;
                     break;
                 }
                 if first_page {
@@ -516,27 +501,12 @@ pub(crate) async fn enumerate_tree_keys<'a, T: ReadOps>(
                         &range,
                         cursor.as_ref(),
                         ScanLimits {
-                            item_limit: page_limits.item_limit.min(remaining as usize),
+                            item_limit: page_limits.item_limit.min(acc.remaining as usize),
                             byte_limit: page_limits.byte_limit,
                         },
                     )
                     .await?;
-                for (raw_key, raw_value) in items {
-                    let tree_key =
-                        decode_raw_tree_manifest(manifest, tree_types, raw_key, raw_value)?;
-                    remaining = remaining
-                        .checked_sub(1)
-                        .ok_or_else(|| Error::new(ErrorKind::Backend))?;
-                    accept_enumerated_tree(
-                        &tree_key,
-                        filter,
-                        mode,
-                        tree_types,
-                        &ordinals,
-                        &mut trees,
-                        &mut per_tree,
-                    )?;
-                }
+                acc.accept_raw_page_checked(items)?;
                 match next_cursor {
                     Some(next) => cursor = Some(next),
                     None => break,
@@ -546,8 +516,8 @@ pub(crate) async fn enumerate_tree_keys<'a, T: ReadOps>(
         TreeKeyPlan::Ranges(ranges) => {
             let mut first_step = true;
             'waves: for wave in ranges.chunks(DIRECTORY_BATCH_SCAN) {
-                if remaining == 0 {
-                    exhausted = true;
+                if acc.remaining == 0 {
+                    acc.exhausted = true;
                     break 'waves;
                 }
                 if first_step {
@@ -567,7 +537,7 @@ pub(crate) async fn enumerate_tree_keys<'a, T: ReadOps>(
                     .batch_scan_raw_validated(
                         &legs,
                         ScanLimits {
-                            item_limit: page_limits.item_limit.min(remaining as usize),
+                            item_limit: page_limits.item_limit.min(acc.remaining as usize),
                             byte_limit: page_limits.byte_limit,
                         },
                     )
@@ -582,27 +552,12 @@ pub(crate) async fn enumerate_tree_keys<'a, T: ReadOps>(
                     if range_idx > 0 {
                         super::cooperate(check).await?;
                     }
-                    for (raw_key, raw_value) in items {
-                        if remaining == 0 {
-                            exhausted = true;
-                            break 'waves;
-                        }
-                        let tree_key =
-                            decode_raw_tree_manifest(manifest, tree_types, raw_key, raw_value)?;
-                        remaining -= 1;
-                        accept_enumerated_tree(
-                            &tree_key,
-                            filter,
-                            mode,
-                            tree_types,
-                            &ordinals,
-                            &mut trees,
-                            &mut per_tree,
-                        )?;
+                    if !acc.accept_raw_page_bounded(items)? {
+                        break 'waves;
                     }
                     while let Some(cursor) = next_cursor {
-                        if remaining == 0 {
-                            exhausted = true;
+                        if acc.remaining == 0 {
+                            acc.exhausted = true;
                             break 'waves;
                         }
                         super::cooperate(check).await?;
@@ -611,33 +566,26 @@ pub(crate) async fn enumerate_tree_keys<'a, T: ReadOps>(
                                 range,
                                 Some(&cursor),
                                 ScanLimits {
-                                    item_limit: page_limits.item_limit.min(remaining as usize),
+                                    item_limit: page_limits.item_limit.min(acc.remaining as usize),
                                     byte_limit: page_limits.byte_limit,
                                 },
                             )
                             .await?;
-                        for (raw_key, raw_value) in cont_items {
-                            let tree_key =
-                                decode_raw_tree_manifest(manifest, tree_types, raw_key, raw_value)?;
-                            remaining = remaining
-                                .checked_sub(1)
-                                .ok_or_else(|| Error::new(ErrorKind::Backend))?;
-                            accept_enumerated_tree(
-                                &tree_key,
-                                filter,
-                                mode,
-                                tree_types,
-                                &ordinals,
-                                &mut trees,
-                                &mut per_tree,
-                            )?;
-                        }
+                        acc.accept_raw_page_checked(cont_items)?;
                         next_cursor = cont_cursor;
                     }
                 }
             }
         }
     }
+
+    let EnumeratedTrees {
+        trees,
+        per_tree,
+        remaining,
+        exhausted,
+        ..
+    } = acc;
 
     let predicates = if trees.is_empty() {
         TreePredicates::None
@@ -696,40 +644,94 @@ fn decode_raw_tree_manifest(
     Ok(tree_key)
 }
 
-/// Accepts one present enumerated Tree Key according to `mode`.
-fn accept_enumerated_tree(
-    tree_key: &TreeKey,
-    filter: &CompiledFilter,
+/// Bounded accumulator for present enumerated Tree Keys and optional residual
+/// per-tree predicates across point-get, single-range, and batched-range reads.
+struct EnumeratedTrees<'a> {
+    manifest: &'a IndexManifest,
+    filter: &'a CompiledFilter,
     mode: EnumFilterMode,
-    tree_types: &[DataType],
-    ordinals: &[Option<NonZeroU8>; MAX_FIELDS],
-    trees: &mut Vec<TreeKey>,
-    per_tree: &mut Vec<Option<CompiledPredicate>>,
-) -> Result<()> {
-    match mode {
-        EnumFilterMode::AcceptDirectly => {
-            trees.push(tree_key.clone());
-        }
-        EnumFilterMode::FilterTreeOnly => {
-            if filter.matches_tree_key(tree_key, tree_types, ordinals)? {
-                trees.push(tree_key.clone());
+    tree_types: &'a [DataType],
+    ordinals: &'a [Option<NonZeroU8>; MAX_FIELDS],
+    trees: Vec<TreeKey>,
+    per_tree: Vec<Option<CompiledPredicate>>,
+    remaining: u32,
+    exhausted: bool,
+}
+
+impl EnumeratedTrees<'_> {
+    fn accept(&mut self, tree_key: &TreeKey) -> Result<()> {
+        match self.mode {
+            EnumFilterMode::AcceptDirectly => {
+                self.trees.push(tree_key.clone());
             }
-        }
-        EnumFilterMode::SpecializeMixed => {
-            match filter.specialize_for_tree(tree_key, tree_types, ordinals)? {
-                CompiledFilter::Unsatisfiable => {}
-                CompiledFilter::MatchAll => {
-                    trees.push(tree_key.clone());
-                    per_tree.push(None);
-                }
-                CompiledFilter::Expr(residual) => {
-                    trees.push(tree_key.clone());
-                    per_tree.push(Some(residual));
+            EnumFilterMode::FilterTreeOnly => {
+                if self
+                    .filter
+                    .matches_tree_key(tree_key, self.tree_types, self.ordinals)?
+                {
+                    self.trees.push(tree_key.clone());
                 }
             }
+            EnumFilterMode::SpecializeMixed => {
+                match self
+                    .filter
+                    .specialize_for_tree(tree_key, self.tree_types, self.ordinals)?
+                {
+                    CompiledFilter::Unsatisfiable => {}
+                    CompiledFilter::MatchAll => {
+                        self.trees.push(tree_key.clone());
+                        self.per_tree.push(None);
+                    }
+                    CompiledFilter::Expr(residual) => {
+                        self.trees.push(tree_key.clone());
+                        self.per_tree.push(Some(residual));
+                    }
+                }
+            }
         }
+        Ok(())
     }
-    Ok(())
+
+    fn accept_checked(&mut self, tree_key: &TreeKey) -> Result<()> {
+        self.remaining = self
+            .remaining
+            .checked_sub(1)
+            .ok_or_else(|| Error::new(ErrorKind::Backend))?;
+        self.accept(tree_key)
+    }
+
+    fn try_accept(&mut self, tree_key: &TreeKey) -> Result<bool> {
+        if self.remaining == 0 {
+            self.exhausted = true;
+            return Ok(false);
+        }
+        self.remaining -= 1;
+        self.accept(tree_key)?;
+        Ok(true)
+    }
+
+    fn accept_raw_page_checked(&mut self, items: Vec<(Bytes, Bytes)>) -> Result<()> {
+        for (raw_key, raw_value) in items {
+            let tree_key =
+                decode_raw_tree_manifest(self.manifest, self.tree_types, raw_key, raw_value)?;
+            self.accept_checked(&tree_key)?;
+        }
+        Ok(())
+    }
+
+    fn accept_raw_page_bounded(&mut self, items: Vec<(Bytes, Bytes)>) -> Result<bool> {
+        for (raw_key, raw_value) in items {
+            if self.remaining == 0 {
+                self.exhausted = true;
+                return Ok(false);
+            }
+            let tree_key =
+                decode_raw_tree_manifest(self.manifest, self.tree_types, raw_key, raw_value)?;
+            self.remaining -= 1;
+            self.accept(&tree_key)?;
+        }
+        Ok(true)
+    }
 }
 
 /// One typed interval `(lo, hi)` over a single non-NULL Tree Key field domain.
@@ -828,13 +830,17 @@ impl Conjunction {
         Some(Self { fields })
     }
 
+    fn widen_with(&mut self, other: &Self) {
+        for (dst, src) in self.fields.iter_mut().zip(&other.fields) {
+            dst.hull_with(src);
+        }
+    }
+
     /// Computes the tightest single bounding conjunction covering all `branches`.
     fn hull(branches: &[Self]) -> Self {
         let mut acc = branches[0].clone();
         for branch in &branches[1..] {
-            for (dst, src) in acc.fields.iter_mut().zip(&branch.fields) {
-                dst.hull_with(src);
-            }
+            acc.widen_with(branch);
         }
         acc
     }
@@ -898,22 +904,18 @@ fn extract_dnf(
                     Dnf::Branches(branches) => {
                         if let Some(hull) = &mut widened {
                             for branch in &branches {
-                                for (dst, src) in hull.fields.iter_mut().zip(&branch.fields) {
-                                    dst.hull_with(src);
-                                }
+                                hull.widen_with(branch);
                             }
                             if hull.is_unconstrained() {
                                 return Dnf::Full;
                             }
                         } else if combined.len().saturating_add(branches.len()) > limit {
-                            let mut hull = if combined.is_empty() {
+                            let hull = if combined.is_empty() {
                                 Conjunction::hull(&branches)
                             } else {
                                 let mut base = Conjunction::hull(&combined);
                                 for branch in &branches {
-                                    for (dst, src) in base.fields.iter_mut().zip(&branch.fields) {
-                                        dst.hull_with(src);
-                                    }
+                                    base.widen_with(branch);
                                 }
                                 base
                             };
@@ -922,8 +924,7 @@ fn extract_dnf(
                                 return Dnf::Full;
                             }
                             // Collapse once to a tight single bounding box.
-                            widened =
-                                Some(std::mem::replace(&mut hull, Conjunction::unconstrained(0)));
+                            widened = Some(hull);
                         } else {
                             combined.extend(branches);
                         }
@@ -1069,27 +1070,20 @@ fn materialize_range(
 ) -> Result<Option<KeyRange>> {
     let prefix = TreeKey::encode(&types[..prefix_values.len()], prefix_values)?;
     let ty = types.get(prefix_values.len());
+    let encode_value = |value: &TypedLiteral| -> Result<Vec<u8>> {
+        let ty = ty.ok_or_else(Error::invalid_argument)?;
+        let scalar = value.to_value();
+        Ok(
+            TreeKey::encode(std::slice::from_ref(ty), std::slice::from_ref(&scalar))?
+                .as_bytes()
+                .to_vec(),
+        )
+    };
     let encode_bound = |bound: Bound<&TypedLiteral>| -> Result<Bound<Vec<u8>>> {
         match bound {
             Bound::Unbounded => Ok(Bound::Unbounded),
-            Bound::Included(value) => {
-                let ty = ty.ok_or_else(Error::invalid_argument)?;
-                let scalar = value.to_value();
-                Ok(Bound::Included(
-                    TreeKey::encode(std::slice::from_ref(ty), std::slice::from_ref(&scalar))?
-                        .as_bytes()
-                        .to_vec(),
-                ))
-            }
-            Bound::Excluded(value) => {
-                let ty = ty.ok_or_else(Error::invalid_argument)?;
-                let scalar = value.to_value();
-                Ok(Bound::Excluded(
-                    TreeKey::encode(std::slice::from_ref(ty), std::slice::from_ref(&scalar))?
-                        .as_bytes()
-                        .to_vec(),
-                ))
-            }
+            Bound::Included(value) => Ok(Bound::Included(encode_value(value)?)),
+            Bound::Excluded(value) => Ok(Bound::Excluded(encode_value(value)?)),
         }
     };
     let lower = encode_bound(lo)?;
@@ -1097,17 +1091,9 @@ fn materialize_range(
     Ok(keys::tree_manifest_plan_range(
         index,
         prefix.as_bytes(),
-        bound_as_slice(&lower),
-        bound_as_slice(&upper),
+        lower.as_ref().map(Vec::as_slice),
+        upper.as_ref().map(Vec::as_slice),
     ))
-}
-
-fn bound_as_slice(bound: &Bound<Vec<u8>>) -> Bound<&[u8]> {
-    match bound {
-        Bound::Unbounded => Bound::Unbounded,
-        Bound::Included(bytes) => Bound::Included(bytes.as_slice()),
-        Bound::Excluded(bytes) => Bound::Excluded(bytes.as_slice()),
-    }
 }
 
 /// Merges overlapping or adjacent sorted byte ranges, preserving order.
@@ -1362,8 +1348,8 @@ mod tests {
         keys::tree_manifest_plan_range(
             index,
             prefix.as_bytes(),
-            bound_as_slice(&lower),
-            bound_as_slice(&upper),
+            lower.as_ref().map(Vec::as_slice),
+            upper.as_ref().map(Vec::as_slice),
         )
         .expect("non-empty expected range")
     }

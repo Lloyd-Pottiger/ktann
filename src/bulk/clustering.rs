@@ -5,15 +5,12 @@
 //! They share [`crate::search::numeric::distance_f32_8`] (two contiguous
 //! `[f32; 4]` SIMD accumulators) after gating `f32` dispatch through
 //! [`safe_for_f32_pair`] so exact-zero self-distances stay in `f32`, and fall
-//! back to [`VectorKernel::placement_distance_validated`] whenever magnitudes
-//! fall outside the overflow/underflow-safe `f32` range.
+//! back directly to [`VectorKernel::placement_distance_f64`] whenever
+//! magnitudes fall outside the overflow/underflow-safe `f32` range.
 
 use std::cmp::Ordering;
 
-use crate::api::Metric;
-use crate::search::numeric::{
-    VectorKernel, compare_finite, distance_f32_8, distance_f32_8_l2, distance_f32_8_neg_dot,
-};
+use crate::search::numeric::{VectorKernel, compare_finite, distance_f32_8};
 
 /// Maximum finite component magnitude allowed for fixed-order `f32` bulk
 /// distance kernels. Together with `MAX_DIMENSION = 16,384`, worst-case L2
@@ -24,6 +21,73 @@ const F32_KERNEL_MAX_ABS: f32 = 1.0e16_f32;
 const F32_KERNEL_MIN_NONZERO_ABS: f32 = 1.0e-15_f32;
 /// Maximum worst-case L2 sum (`4 * max_abs^2 * dim`) permitted in `f32`.
 const F32_KERNEL_MAX_SUM_BOUND: f64 = 1.0e37;
+
+/// Scalar distance type (`f32` fast path or exact `f64` fallback) shared by
+/// monomorphized bulk clustering and intra-shard Lloyd refinement loops.
+pub(super) trait DistScalar: Copy {
+    /// Positive infinity sentinel for initial best-distance slots.
+    const INFINITY: Self;
+
+    /// Orders two finite distances so `-0.0` and `+0.0` compare equal.
+    fn cmp_finite(self, other: Self) -> Ordering;
+
+    /// Widens the scalar distance to `f64` for caller-facing output buffers.
+    fn to_f64(self) -> f64;
+}
+
+impl DistScalar for f32 {
+    const INFINITY: Self = Self::INFINITY;
+
+    #[inline(always)]
+    fn cmp_finite(self, other: Self) -> Ordering {
+        compare_finite_f32(self, other)
+    }
+
+    #[inline(always)]
+    fn to_f64(self) -> f64 {
+        f64::from(self)
+    }
+}
+
+impl DistScalar for f64 {
+    const INFINITY: Self = Self::INFINITY;
+
+    #[inline(always)]
+    fn cmp_finite(self, other: Self) -> Ordering {
+        compare_finite(self, other)
+    }
+
+    #[inline(always)]
+    fn to_f64(self) -> f64 {
+        self
+    }
+}
+
+/// Monomorphizes a bulk clustering or refinement body across the three
+/// clustering kernels: `f32` eight-chain L2, `f32` eight-chain negated dot,
+/// and direct eight-chain `f64` fallback.
+macro_rules! dispatch_clustering_metric {
+    ($kernel:expr, $use_f32:expr, |$dist:ident| $body:expr) => {{
+        let kernel = $kernel;
+        if $use_f32 {
+            match kernel.clustering_metric() {
+                crate::api::Metric::L2 => {
+                    let $dist = crate::search::numeric::distance_f32_8_l2;
+                    $body
+                }
+                crate::api::Metric::Cosine | crate::api::Metric::InnerProduct => {
+                    let $dist = crate::search::numeric::distance_f32_8_neg_dot;
+                    $body
+                }
+            }
+        } else {
+            let $dist = |a: &[f32], b: &[f32]| kernel.placement_distance_f64(a, b);
+            $body
+        }
+    }};
+}
+
+pub(super) use dispatch_clustering_metric;
 
 /// Orders two finite `f32` distances so `-0.0` and `+0.0` tie cleanly.
 #[inline]
@@ -98,7 +162,7 @@ pub(super) fn safe_for_f32_pair(kernel: &VectorKernel, max_abs_a: f32, max_abs_b
 /// Scores one validated clustering/placement pair in fixed eight-chain non-FMA `f32` order.
 ///
 /// Uses [`VectorKernel::clustering_metric`]. Callers must verify [`safe_for_f32_pair`]
-/// first and fall back to [`VectorKernel::placement_distance_validated`] when inputs
+/// first and fall back to [`VectorKernel::placement_distance_f64`] when inputs
 /// exceed safe `f32` range.
 #[inline]
 pub(super) fn placement_distance_f32(kernel: &VectorKernel, a: &[f32], b: &[f32]) -> f32 {
@@ -114,42 +178,25 @@ pub(super) fn nearest_center_flat(
     use_f32: bool,
 ) -> usize {
     let dim = kernel.dimension();
-    let k = centers.len() / dim;
-    if k <= 1 {
+    if centers.len() / dim <= 1 {
         return 0;
     }
-    if use_f32 {
-        match kernel.clustering_metric() {
-            Metric::L2 => nearest_center_flat_f32(dim, vec, centers, distance_f32_8_l2),
-            Metric::Cosine | Metric::InnerProduct => {
-                nearest_center_flat_f32(dim, vec, centers, distance_f32_8_neg_dot)
-            }
-        }
-    } else {
-        let mut best_d = f64::INFINITY;
-        let mut best_idx = 0_usize;
-        for (c, center) in centers.chunks_exact(dim).enumerate() {
-            let d = kernel.placement_distance_validated(center, vec);
-            if compare_finite(d, best_d).is_lt() {
-                best_d = d;
-                best_idx = c;
-            }
-        }
-        best_idx
-    }
+    dispatch_clustering_metric!(kernel, use_f32, |dist| {
+        nearest_center_flat_with(dim, vec, centers, dist)
+    })
 }
 
-fn nearest_center_flat_f32(
+fn nearest_center_flat_with<S: DistScalar>(
     dim: usize,
     vec: &[f32],
     centers: &[f32],
-    dist: impl Fn(&[f32], &[f32]) -> f32,
+    dist: impl Fn(&[f32], &[f32]) -> S,
 ) -> usize {
-    let mut best_d = f32::INFINITY;
+    let mut best_d = S::INFINITY;
     let mut best_idx = 0_usize;
     for (c, center) in centers.chunks_exact(dim).enumerate() {
         let d = dist(vec, center);
-        if d < best_d {
+        if d.cmp_finite(best_d).is_lt() {
             best_d = d;
             best_idx = c;
         }
@@ -179,28 +226,17 @@ pub(super) fn nearest_centers_flat(
         out_labels.fill(0);
         return;
     }
-    if !use_f32 {
-        for (row, label) in vecs.chunks_exact(dim).zip(out_labels.iter_mut()) {
-            *label = nearest_center_flat(kernel, row, centers, false);
-        }
-        return;
-    }
-    match kernel.clustering_metric() {
-        Metric::L2 => {
-            nearest_centers_flat_f32(dim, vecs, centers, out_labels, distance_f32_8_l2);
-        }
-        Metric::Cosine | Metric::InnerProduct => {
-            nearest_centers_flat_f32(dim, vecs, centers, out_labels, distance_f32_8_neg_dot);
-        }
-    }
+    dispatch_clustering_metric!(kernel, use_f32, |dist| {
+        nearest_centers_flat_with(dim, vecs, centers, out_labels, dist)
+    });
 }
 
-fn nearest_centers_flat_f32(
+fn nearest_centers_flat_with<S: DistScalar>(
     dim: usize,
     vecs: &[f32],
     centers: &[f32],
     out_labels: &mut [usize],
-    dist: impl Fn(&[f32], &[f32]) -> f32,
+    dist: impl Fn(&[f32], &[f32]) -> S,
 ) {
     const ROW_TILE: usize = 32;
     const COL_TILE: usize = 32;
@@ -209,7 +245,7 @@ fn nearest_centers_flat_f32(
     for r_start in (0..n).step_by(ROW_TILE) {
         let r_end = (r_start + ROW_TILE).min(n);
         let strip = r_end - r_start;
-        let mut best_d = [f32::INFINITY; ROW_TILE];
+        let mut best_d = [S::INFINITY; ROW_TILE];
         let mut best_idx = [0_usize; ROW_TILE];
 
         for c_start in (0..k).step_by(COL_TILE) {
@@ -221,7 +257,7 @@ fn nearest_centers_flat_f32(
                 let mut bi = best_idx[local_r];
                 for (offset, center) in col_centers.chunks_exact(dim).enumerate() {
                     let d = dist(row, center);
-                    if d < bd {
+                    if d.cmp_finite(bd).is_lt() {
                         bd = d;
                         bi = c_start + offset;
                     }
@@ -260,39 +296,17 @@ pub(super) fn top2_centers_flat(
         out_top2.fill([0, usize::MAX]);
         return;
     }
-    if !use_f32 {
-        for (row, slot) in vecs.chunks_exact(dim).zip(out_top2.iter_mut()) {
-            let mut best1 = (f64::INFINITY, usize::MAX);
-            let mut best2 = (f64::INFINITY, usize::MAX);
-            for (c, center) in centers.chunks_exact(dim).enumerate() {
-                let d = kernel.placement_distance_validated(center, row);
-                if compare_finite(d, best1.0).is_lt() {
-                    best2 = best1;
-                    best1 = (d, c);
-                } else if compare_finite(d, best2.0).is_lt() {
-                    best2 = (d, c);
-                }
-            }
-            *slot = [best1.1, best2.1];
-        }
-        return;
-    }
-    match kernel.clustering_metric() {
-        Metric::L2 => {
-            top2_centers_flat_f32(dim, vecs, centers, out_top2, distance_f32_8_l2);
-        }
-        Metric::Cosine | Metric::InnerProduct => {
-            top2_centers_flat_f32(dim, vecs, centers, out_top2, distance_f32_8_neg_dot);
-        }
-    }
+    dispatch_clustering_metric!(kernel, use_f32, |dist| {
+        top2_centers_flat_with(dim, vecs, centers, out_top2, dist)
+    });
 }
 
-fn top2_centers_flat_f32(
+fn top2_centers_flat_with<S: DistScalar>(
     dim: usize,
     vecs: &[f32],
     centers: &[f32],
     out_top2: &mut [[usize; 2]],
-    dist: impl Fn(&[f32], &[f32]) -> f32,
+    dist: impl Fn(&[f32], &[f32]) -> S,
 ) {
     const ROW_TILE: usize = 32;
     const COL_TILE: usize = 32;
@@ -302,9 +316,9 @@ fn top2_centers_flat_f32(
     for r_start in (0..n).step_by(ROW_TILE) {
         let r_end = (r_start + ROW_TILE).min(n);
         let strip = r_end - r_start;
-        let mut b1d = [f32::INFINITY; ROW_TILE];
+        let mut b1d = [S::INFINITY; ROW_TILE];
         let mut b1i = [usize::MAX; ROW_TILE];
-        let mut b2d = [f32::INFINITY; ROW_TILE];
+        let mut b2d = [S::INFINITY; ROW_TILE];
         let mut b2i = [usize::MAX; ROW_TILE];
 
         for c_start in (0..k).step_by(COL_TILE) {
@@ -316,7 +330,7 @@ fn top2_centers_flat_f32(
                 let (mut d2, mut i2) = (b2d[local_r], b2i[local_r]);
                 for (offset, center) in col_centers.chunks_exact(dim).enumerate() {
                     let d = dist(row, center);
-                    push_top2_f32(d, c_start + offset, &mut d1, &mut i1, &mut d2, &mut i2);
+                    push_top2(d, c_start + offset, &mut d1, &mut i1, &mut d2, &mut i2);
                 }
                 b1d[local_r] = d1;
                 b1i[local_r] = i1;
@@ -342,58 +356,27 @@ pub(super) fn nearest_center_from_two_lists(
     use_f32: bool,
 ) -> u32 {
     let dim = kernel.dimension();
-    if use_f32 {
-        match kernel.clustering_metric() {
-            Metric::L2 => nearest_center_from_two_lists_f32(
-                dim,
-                vec,
-                centers,
-                list0,
-                list1,
-                distance_f32_8_l2,
-            ),
-            Metric::Cosine | Metric::InnerProduct => nearest_center_from_two_lists_f32(
-                dim,
-                vec,
-                centers,
-                list0,
-                list1,
-                distance_f32_8_neg_dot,
-            ),
-        }
-    } else {
-        let mut best_d = f64::INFINITY;
-        let mut best_idx = u32::MAX;
-        for list in [list0, list1] {
-            for &i0 in list {
-                let c0 = &centers[i0 as usize * dim..(i0 as usize + 1) * dim];
-                let d = kernel.placement_distance_validated(c0, vec);
-                let ord = compare_finite(d, best_d);
-                if ord.is_lt() || (ord.is_eq() && i0 < best_idx) {
-                    best_d = d;
-                    best_idx = i0;
-                }
-            }
-        }
-        if best_idx == u32::MAX { 0 } else { best_idx }
-    }
+    dispatch_clustering_metric!(kernel, use_f32, |dist| {
+        nearest_center_from_two_lists_with(dim, vec, centers, list0, list1, dist)
+    })
 }
 
-fn nearest_center_from_two_lists_f32(
+fn nearest_center_from_two_lists_with<S: DistScalar>(
     dim: usize,
     vec: &[f32],
     centers: &[f32],
     list0: &[u32],
     list1: &[u32],
-    dist: impl Fn(&[f32], &[f32]) -> f32,
+    dist: impl Fn(&[f32], &[f32]) -> S,
 ) -> u32 {
-    let mut best_d = f32::INFINITY;
+    let mut best_d = S::INFINITY;
     let mut best_idx = u32::MAX;
     for list in [list0, list1] {
         for &i0 in list {
             let c0 = &centers[i0 as usize * dim..(i0 as usize + 1) * dim];
             let d = dist(vec, c0);
-            if d < best_d || (d == best_d && i0 < best_idx) {
+            let ord = d.cmp_finite(best_d);
+            if ord.is_lt() || (ord.is_eq() && i0 < best_idx) {
                 best_d = d;
                 best_idx = i0;
             }
@@ -413,42 +396,38 @@ pub(super) fn distances_to_center_flat(
 ) {
     let dim = kernel.dimension();
     debug_assert_eq!(vecs.len(), out_dists.len() * dim);
-    if use_f32 {
-        match kernel.clustering_metric() {
-            Metric::L2 => {
-                distances_to_center_flat_f32(dim, vecs, center, out_dists, distance_f32_8_l2);
-            }
-            Metric::Cosine | Metric::InnerProduct => {
-                distances_to_center_flat_f32(dim, vecs, center, out_dists, distance_f32_8_neg_dot);
-            }
-        }
-    } else {
-        for (row, dst) in vecs.chunks_exact(dim).zip(out_dists.iter_mut()) {
-            *dst = kernel.placement_distance_validated(row, center);
-        }
-    }
+    dispatch_clustering_metric!(kernel, use_f32, |dist| {
+        distances_to_center_flat_with(dim, vecs, center, out_dists, dist)
+    });
 }
 
-fn distances_to_center_flat_f32(
+fn distances_to_center_flat_with<S: DistScalar>(
     dim: usize,
     vecs: &[f32],
     center: &[f32],
     out_dists: &mut [f64],
-    dist: impl Fn(&[f32], &[f32]) -> f32,
+    dist: impl Fn(&[f32], &[f32]) -> S,
 ) {
     for (row, dst) in vecs.chunks_exact(dim).zip(out_dists.iter_mut()) {
-        *dst = f64::from(dist(row, center));
+        *dst = dist(row, center).to_f64();
     }
 }
 
 #[inline(always)]
-fn push_top2_f32(d: f32, c: usize, b1d: &mut f32, b1i: &mut usize, b2d: &mut f32, b2i: &mut usize) {
-    if d < *b1d {
+fn push_top2<S: DistScalar>(
+    d: S,
+    c: usize,
+    b1d: &mut S,
+    b1i: &mut usize,
+    b2d: &mut S,
+    b2i: &mut usize,
+) {
+    if d.cmp_finite(*b1d).is_lt() {
         *b2d = *b1d;
         *b2i = *b1i;
         *b1d = d;
         *b1i = c;
-    } else if d < *b2d {
+    } else if d.cmp_finite(*b2d).is_lt() {
         *b2d = d;
         *b2i = c;
     }
@@ -457,7 +436,7 @@ fn push_top2_f32(d: f32, c: usize, b1d: &mut f32, b1i: &mut usize, b2d: &mut f32
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::MAX_DIMENSION;
+    use crate::api::{MAX_DIMENSION, Metric};
 
     const SEED: [u8; 32] = [
         0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
@@ -516,7 +495,7 @@ mod tests {
                     assert_eq!(f32_dists[row].to_bits(), f64::from(got).to_bits());
                     assert_eq!(
                         f64_dists[row].to_bits(),
-                        kernel.placement_distance_validated(vec, &b).to_bits()
+                        kernel.placement_distance_f64(vec, &b).to_bits()
                     );
                 }
                 if kernel.clustering_metric() == Metric::L2 {
@@ -593,7 +572,7 @@ mod tests {
                             let d = if use_f32 {
                                 f64::from(placement_distance_f32(&kernel, row, ctr))
                             } else {
-                                kernel.placement_distance_validated(ctr, row)
+                                kernel.placement_distance_f64(ctr, row)
                             };
                             (d, c)
                         })
@@ -622,12 +601,12 @@ mod tests {
                         let da = if use_f32 {
                             f64::from(placement_distance_f32(&kernel, row, ca))
                         } else {
-                            kernel.placement_distance_validated(ca, row)
+                            kernel.placement_distance_f64(ca, row)
                         };
                         let db = if use_f32 {
                             f64::from(placement_distance_f32(&kernel, row, cb))
                         } else {
-                            kernel.placement_distance_validated(cb, row)
+                            kernel.placement_distance_f64(cb, row)
                         };
                         compare_finite(da, db).then_with(|| a.cmp(&b))
                     })

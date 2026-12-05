@@ -18,21 +18,9 @@ const GRAPH_ROUTING_MODES: [RoutingMode; 2] = [RoutingMode::Exact, RoutingMode::
 
 impl MixedDepthGraph {
     fn new() -> Self {
-        use crate::api::LocalGraphConfig;
-        use crate::search::cache::InternalBody;
-        use crate::search::local_hnsw::persistence::{GraphSource, build_records};
         use crate::storage::values::GRAPH_MIN_NODES;
 
-        let base = manifest();
-        let manifest = IndexManifest::new(
-            IndexLifecycle::Active,
-            id(1),
-            base.config()
-                .clone()
-                .with_local_graph(LocalGraphConfig::new(4, 32, SEED).unwrap()),
-            SEED,
-        )
-        .unwrap();
+        let manifest = local_graph_manifest();
         let kernel = VectorKernel::new(DIMENSION, Metric::L2, SEED).unwrap();
         let mut fixture = Fixture::new(&manifest);
         let a = fixture.tree(0);
@@ -44,7 +32,6 @@ impl MixedDepthGraph {
         for (tree, parent, level, child, distance) in
             [(&a, 1, 2, 2, 0.0), (&b, 1, 3, 2, 10.0), (&b, 2, 2, 3, 1.0)]
         {
-            let header = PartitionHeader::new(level, node_count, 0, PartitionState::Ready).unwrap();
             fixture.header(tree, parent, level, node_count, PartitionState::Ready);
             let mut children = Vec::with_capacity(node_count as usize);
             children.push(ChildEntry::new(pk(child), vec![distance, 0.0]));
@@ -55,33 +42,7 @@ impl MixedDepthGraph {
                 children.push(ChildEntry::new(pk(sibling_pk), vec![sibling_dist, 0.0]));
                 fixture.child(tree, parent, sibling_pk, [sibling_dist, 0.0]);
             }
-            let body =
-                InternalBody::try_from_child_entries(&children, DIMENSION, &|| Ok(())).unwrap();
-            let records = build_records(
-                &body,
-                kernel.metric_kernel(),
-                GraphSource {
-                    index: id(1),
-                    tree,
-                    parent: pk(parent),
-                    header,
-                    parameters: manifest.config().local_graph().unwrap().parameters(),
-                },
-                16 << 20,
-                &|| Ok(()),
-            )
-            .unwrap()
-            .records;
-            fixture.push(
-                keys::graph_descriptor_key(id(1), tree, pk(parent)),
-                PersistentValue::GraphDescriptor(records.descriptor.clone()),
-            );
-            for (ordinal, chunk) in records.chunks() {
-                fixture.push(
-                    keys::graph_chunk_key(id(1), tree, pk(parent), ordinal),
-                    PersistentValue::GraphChunk(chunk),
-                );
-            }
+            fixture.persist_local_graph(tree, parent, level, &children, &kernel);
         }
         fixture.header(&a, 2, 1, 1, PartitionState::Ready);
         fixture.entry(&a, 0, 2, "a", 0, [0.0, 0.0]);
@@ -378,6 +339,19 @@ fn manifest() -> IndexManifest {
     IndexManifest::new(IndexLifecycle::Active, id(1), config, SEED).expect("valid manifest")
 }
 
+fn local_graph_manifest() -> IndexManifest {
+    let base = manifest();
+    IndexManifest::new(
+        IndexLifecycle::Active,
+        id(1),
+        base.config()
+            .clone()
+            .with_local_graph(crate::api::LocalGraphConfig::new(4, 32, SEED).unwrap()),
+        SEED,
+    )
+    .expect("valid local-graph manifest")
+}
+
 fn tree_key(value: i64) -> TreeKey {
     TreeKey::encode(&[DataType::I64], &[Value::I64(value)]).expect("canonical tree key")
 }
@@ -512,6 +486,62 @@ impl<'a> Fixture<'a> {
             ),
             PersistentValue::ChildEntry(ChildEntry::new(pk(child), centroid)),
         );
+    }
+
+    /// Builds and persists a local-HNSW descriptor and chunks for a `Ready`
+    /// internal partition whose `children` have already been pushed via `child`.
+    fn persist_local_graph(
+        &mut self,
+        tree: &TreeKey,
+        parent: u64,
+        level: u32,
+        children: &[ChildEntry],
+        kernel: &VectorKernel,
+    ) {
+        let index = self.manifest.logical_index_id();
+        let header = PartitionHeader::new(
+            level,
+            u32::try_from(children.len()).expect("child count fits u32"),
+            0,
+            PartitionState::Ready,
+        )
+        .expect("valid header");
+        let body = crate::search::cache::InternalBody::try_from_child_entries(
+            children,
+            DIMENSION,
+            &|| Ok(()),
+        )
+        .expect("valid internal body");
+        let records = crate::search::local_hnsw::persistence::build_records(
+            &body,
+            kernel.metric_kernel(),
+            crate::search::local_hnsw::persistence::GraphSource {
+                index,
+                tree,
+                parent: pk(parent),
+                header,
+                parameters: self
+                    .manifest
+                    .config()
+                    .local_graph()
+                    .expect("local graph enabled")
+                    .parameters(),
+            },
+            16 << 20,
+            &|| Ok(()),
+        )
+        .expect("build local graph records")
+        .records;
+        self.push(
+            keys::graph_descriptor_key(index, tree, pk(parent)),
+            PersistentValue::GraphDescriptor(records.descriptor.clone()),
+        );
+        for (ordinal, chunk) in records.chunks() {
+            self.push(
+                keys::graph_chunk_key(index, tree, pk(parent), ordinal),
+                PersistentValue::GraphChunk(chunk),
+            );
+        }
     }
 
     fn raw_entry(&mut self, tree: &TreeKey, partition: u64, record_id: &str, value: Vec<u8>) {
@@ -1732,26 +1762,13 @@ async fn filtered_pending_growth_obeys_routing_working_bytes() {
 
 #[tokio::test]
 async fn graph_exact_filtering_retains_children_for_replacement() {
-    use crate::api::LocalGraphConfig;
-    use crate::search::cache::InternalBody;
-    use crate::search::local_hnsw::persistence::{GraphSource, build_records};
     use crate::storage::values::GRAPH_MIN_NODES;
 
-    let base = manifest();
-    let manifest = IndexManifest::new(
-        IndexLifecycle::Active,
-        id(1),
-        base.config()
-            .clone()
-            .with_local_graph(LocalGraphConfig::new(4, 32, SEED).unwrap()),
-        SEED,
-    )
-    .unwrap();
+    let manifest = local_graph_manifest();
     let kernel = VectorKernel::new(DIMENSION, Metric::L2, SEED).unwrap();
     let mut fixture = Fixture::new(&manifest);
     let tree = fixture.tree(1);
     let node_count = GRAPH_MIN_NODES;
-    let header = PartitionHeader::new(2, node_count, 0, PartitionState::Ready).unwrap();
     fixture.header(&tree, 1, 2, node_count, PartitionState::Ready);
     let mut children = Vec::with_capacity(node_count as usize);
     for (leaf, value, distance) in [(2, 0, 1.0), (3, 100, 10.0)] {
@@ -1769,32 +1786,7 @@ async fn graph_exact_filtering_retains_children_for_replacement() {
         fixture.synopsis(&tree, 1, extra, &[0]);
         fixture.entry(&tree, 1, extra, &format!("r{extra}"), 0, [distance, 0.0]);
     }
-    let body = InternalBody::try_from_child_entries(&children, DIMENSION, &|| Ok(())).unwrap();
-    let records = build_records(
-        &body,
-        kernel.metric_kernel(),
-        GraphSource {
-            index: id(1),
-            tree: &tree,
-            parent: pk(1),
-            header,
-            parameters: manifest.config().local_graph().unwrap().parameters(),
-        },
-        16 << 20,
-        &|| Ok(()),
-    )
-    .unwrap()
-    .records;
-    fixture.push(
-        keys::graph_descriptor_key(id(1), &tree, pk(1)),
-        PersistentValue::GraphDescriptor(records.descriptor.clone()),
-    );
-    for (ordinal, chunk) in records.chunks() {
-        fixture.push(
-            keys::graph_chunk_key(id(1), &tree, pk(1), ordinal),
-            PersistentValue::GraphChunk(chunk),
-        );
-    }
+    fixture.persist_local_graph(&tree, 1, 2, &children, &kernel);
     let result = filtered_search(
         &fixture,
         &[tree_ref(&tree)],
@@ -2705,21 +2697,9 @@ mod filtered_tests {
 
     #[tokio::test]
     async fn hnsw_non_root_internal_headers_batch_and_warm_beam_shortcut() {
-        use crate::api::LocalGraphConfig;
-        use crate::search::cache::InternalBody;
-        use crate::search::local_hnsw::persistence::{GraphSource, build_records};
         use crate::storage::values::GRAPH_MIN_NODES;
 
-        let base = manifest();
-        let manifest = IndexManifest::new(
-            IndexLifecycle::Active,
-            id(1),
-            base.config()
-                .clone()
-                .with_local_graph(LocalGraphConfig::new(4, 32, SEED).unwrap()),
-            SEED,
-        )
-        .unwrap();
+        let manifest = local_graph_manifest();
         let kernel = VectorKernel::new(DIMENSION, Metric::L2, SEED).unwrap();
         let mut fixture = Fixture::new(&manifest);
         let tree = fixture.tree(1);
@@ -2730,8 +2710,6 @@ mod filtered_tests {
             let parent = 2 + parent_idx;
             let parent_dist = (parent_idx + 1) as f32;
             fixture.child(&tree, 1, parent, [parent_dist, 0.0]);
-            let p_header =
-                PartitionHeader::new(2, GRAPH_MIN_NODES, 0, PartitionState::Ready).unwrap();
             fixture.header(&tree, parent, 2, GRAPH_MIN_NODES, PartitionState::Ready);
             let mut children = Vec::with_capacity(GRAPH_MIN_NODES as usize);
             for offset in 0..u64::from(GRAPH_MIN_NODES) {
@@ -2750,33 +2728,7 @@ mod filtered_tests {
                     [dist, 0.0],
                 );
             }
-            let body =
-                InternalBody::try_from_child_entries(&children, DIMENSION, &|| Ok(())).unwrap();
-            let records = build_records(
-                &body,
-                kernel.metric_kernel(),
-                GraphSource {
-                    index: id(1),
-                    tree: &tree,
-                    parent: pk(parent),
-                    header: p_header,
-                    parameters: manifest.config().local_graph().unwrap().parameters(),
-                },
-                16 << 20,
-                &|| Ok(()),
-            )
-            .unwrap()
-            .records;
-            fixture.push(
-                keys::graph_descriptor_key(id(1), &tree, pk(parent)),
-                PersistentValue::GraphDescriptor(records.descriptor.clone()),
-            );
-            for (ordinal, chunk) in records.chunks() {
-                fixture.push(
-                    keys::graph_chunk_key(id(1), &tree, pk(parent), ordinal),
-                    PersistentValue::GraphChunk(chunk),
-                );
-            }
+            fixture.persist_local_graph(&tree, parent, 2, &children, &kernel);
         }
 
         let cache = PartitionCache::new(32 << 20);
@@ -2960,21 +2912,9 @@ mod filtered_tests {
 
     #[tokio::test]
     async fn lazy_hnsw_first_filtered_search_and_exact_fallback() {
-        use crate::api::LocalGraphConfig;
-        use crate::search::cache::InternalBody;
-        use crate::search::local_hnsw::persistence::{GraphSource, build_records};
         use crate::storage::values::GRAPH_MIN_NODES;
 
-        let base = manifest();
-        let manifest = IndexManifest::new(
-            IndexLifecycle::Active,
-            id(1),
-            base.config()
-                .clone()
-                .with_local_graph(LocalGraphConfig::new(4, 32, SEED).unwrap()),
-            SEED,
-        )
-        .unwrap();
+        let manifest = local_graph_manifest();
         let kernel = VectorKernel::new(DIMENSION, Metric::L2, SEED).unwrap();
         let node_count = GRAPH_MIN_NODES;
 
@@ -2982,7 +2922,6 @@ mod filtered_tests {
         // leaf 3 (dist=10) has value=100, and leaves 4..66 (dist=100+) have value=0.
         let mut fixture = Fixture::new(&manifest);
         let tree = fixture.tree(1);
-        let header = PartitionHeader::new(2, node_count, 0, PartitionState::Ready).unwrap();
         fixture.header(&tree, 1, 2, node_count, PartitionState::Ready);
         let mut children = Vec::with_capacity(node_count as usize);
         for (leaf, value, dist) in [(2_u64, 10_i64, 1.0_f32), (3, 100, 10.0)] {
@@ -3000,32 +2939,7 @@ mod filtered_tests {
             fixture.synopsis(&tree, 1, extra, &[0]);
             fixture.entry(&tree, 1, extra, &format!("r{extra}"), 0, [dist, 0.0]);
         }
-        let body = InternalBody::try_from_child_entries(&children, DIMENSION, &|| Ok(())).unwrap();
-        let records = build_records(
-            &body,
-            kernel.metric_kernel(),
-            GraphSource {
-                index: id(1),
-                tree: &tree,
-                parent: pk(1),
-                header,
-                parameters: manifest.config().local_graph().unwrap().parameters(),
-            },
-            16 << 20,
-            &|| Ok(()),
-        )
-        .unwrap()
-        .records;
-        fixture.push(
-            keys::graph_descriptor_key(id(1), &tree, pk(1)),
-            PersistentValue::GraphDescriptor(records.descriptor.clone()),
-        );
-        for (ordinal, chunk) in records.chunks() {
-            fixture.push(
-                keys::graph_chunk_key(id(1), &tree, pk(1), ordinal),
-                PersistentValue::GraphChunk(chunk),
-            );
-        }
+        fixture.persist_local_graph(&tree, 1, 2, &children, &kernel);
 
         let trees = [tree_ref(&tree)];
         let cache = PartitionCache::new(16 << 20);
@@ -3282,21 +3196,9 @@ mod filtered_tests {
 
     #[tokio::test]
     async fn lazy_hnsw_three_level_root_fallback_avoids_starvation() {
-        use crate::api::LocalGraphConfig;
-        use crate::search::cache::InternalBody;
-        use crate::search::local_hnsw::persistence::{GraphSource, build_records};
         use crate::storage::values::GRAPH_MIN_NODES;
 
-        let base = manifest();
-        let manifest = IndexManifest::new(
-            IndexLifecycle::Active,
-            id(1),
-            base.config()
-                .clone()
-                .with_local_graph(LocalGraphConfig::new(4, 32, SEED).unwrap()),
-            SEED,
-        )
-        .unwrap();
+        let manifest = local_graph_manifest();
         let kernel = VectorKernel::new(DIMENSION, Metric::L2, SEED).unwrap();
         let node_count = GRAPH_MIN_NODES;
 
@@ -3312,7 +3214,6 @@ mod filtered_tests {
         //   * pk=12..74 (dist=100+): distant siblings to meet GRAPH_MIN_NODES.
         let mut fixture = Fixture::new(&manifest);
         let tree = fixture.tree(1);
-        let root_header = PartitionHeader::new(3, node_count, 0, PartitionState::Ready).unwrap();
         fixture.header(&tree, 1, 3, node_count, PartitionState::Ready);
 
         let mut root_children = Vec::with_capacity(node_count as usize);
@@ -3352,33 +3253,7 @@ mod filtered_tests {
             fixture.entry(&tree, 1, leaf_pk, &format!("far{extra}"), 0, [dist, 0.0]);
         }
 
-        let body =
-            InternalBody::try_from_child_entries(&root_children, DIMENSION, &|| Ok(())).unwrap();
-        let records = build_records(
-            &body,
-            kernel.metric_kernel(),
-            GraphSource {
-                index: id(1),
-                tree: &tree,
-                parent: pk(1),
-                header: root_header,
-                parameters: manifest.config().local_graph().unwrap().parameters(),
-            },
-            16 << 20,
-            &|| Ok(()),
-        )
-        .unwrap()
-        .records;
-        fixture.push(
-            keys::graph_descriptor_key(id(1), &tree, pk(1)),
-            PersistentValue::GraphDescriptor(records.descriptor.clone()),
-        );
-        for (ordinal, chunk) in records.chunks() {
-            fixture.push(
-                keys::graph_chunk_key(id(1), &tree, pk(1), ordinal),
-                PersistentValue::GraphChunk(chunk),
-            );
-        }
+        fixture.persist_local_graph(&tree, 1, 3, &root_children, &kernel);
 
         let predicate = compile_expr(
             Predicate::Compare {
@@ -3428,22 +3303,10 @@ mod filtered_tests {
 
     #[test]
     fn hnsw_internal_cache_lookup_records_single_metric_per_visit() {
-        use crate::api::LocalGraphConfig;
-        use crate::search::cache::InternalBody;
-        use crate::search::local_hnsw::persistence::{GraphSource, build_records};
         use crate::storage::values::GRAPH_MIN_NODES;
         use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 
-        let base = manifest();
-        let manifest = IndexManifest::new(
-            IndexLifecycle::Active,
-            id(1),
-            base.config()
-                .clone()
-                .with_local_graph(LocalGraphConfig::new(4, 32, SEED).unwrap()),
-            SEED,
-        )
-        .unwrap();
+        let manifest = local_graph_manifest();
         let kernel = VectorKernel::new(DIMENSION, Metric::L2, SEED).unwrap();
         let node_count = GRAPH_MIN_NODES;
         let mut fixture = Fixture::new(&manifest);
@@ -3452,7 +3315,6 @@ mod filtered_tests {
         for parent_idx in 0..2_u64 {
             let parent_pk = 10 + parent_idx;
             fixture.child(&tree, 1, parent_pk, [1.0 + parent_idx as f32, 0.0]);
-            let header = PartitionHeader::new(2, node_count, 0, PartitionState::Ready).unwrap();
             fixture.header(&tree, parent_pk, 2, node_count, PartitionState::Ready);
             let mut children = Vec::with_capacity(node_count as usize);
             for i in 0..u64::from(node_count) {
@@ -3463,33 +3325,7 @@ mod filtered_tests {
                 fixture.header(&tree, leaf_pk, 1, 1, PartitionState::Ready);
                 fixture.entry(&tree, 1, leaf_pk, &format!("r_{leaf_pk}"), 1, [dist, 0.0]);
             }
-            let body =
-                InternalBody::try_from_child_entries(&children, DIMENSION, &|| Ok(())).unwrap();
-            let records = build_records(
-                &body,
-                kernel.metric_kernel(),
-                GraphSource {
-                    index: id(1),
-                    tree: &tree,
-                    parent: pk(parent_pk),
-                    header,
-                    parameters: manifest.config().local_graph().unwrap().parameters(),
-                },
-                16 << 20,
-                &|| Ok(()),
-            )
-            .unwrap()
-            .records;
-            fixture.push(
-                keys::graph_descriptor_key(id(1), &tree, pk(parent_pk)),
-                PersistentValue::GraphDescriptor(records.descriptor.clone()),
-            );
-            for (ordinal, chunk) in records.chunks() {
-                fixture.push(
-                    keys::graph_chunk_key(id(1), &tree, pk(parent_pk), ordinal),
-                    PersistentValue::GraphChunk(chunk),
-                );
-            }
+            fixture.persist_local_graph(&tree, parent_pk, 2, &children, &kernel);
         }
 
         let internal_lookups = |recorder: &DebuggingRecorder| -> (u64, u64) {
@@ -3672,21 +3508,9 @@ mod filtered_tests {
 
     #[tokio::test]
     async fn lazy_hnsw_high_selectivity_multi_parent_drains_queued_leaves_without_fallback() {
-        use crate::api::LocalGraphConfig;
-        use crate::search::cache::InternalBody;
-        use crate::search::local_hnsw::persistence::{GraphSource, build_records};
         use crate::storage::values::GRAPH_MIN_NODES;
 
-        let base = manifest();
-        let manifest = IndexManifest::new(
-            IndexLifecycle::Active,
-            id(1),
-            base.config()
-                .clone()
-                .with_local_graph(LocalGraphConfig::new(4, 32, SEED).unwrap()),
-            SEED,
-        )
-        .unwrap();
+        let manifest = local_graph_manifest();
         let kernel = VectorKernel::new(DIMENSION, Metric::L2, SEED).unwrap();
         let node_count = GRAPH_MIN_NODES;
 
@@ -3703,7 +3527,6 @@ mod filtered_tests {
             let parent_pk = 2 + parent_idx;
             let base_dist = (parent_idx + 1) as f32 * 100.0;
             fixture.child(&tree, 1, parent_pk, [base_dist, 0.0]);
-            let p_header = PartitionHeader::new(2, node_count, 0, PartitionState::Ready).unwrap();
             fixture.header(&tree, parent_pk, 2, node_count, PartitionState::Ready);
             let mut children = Vec::with_capacity(node_count as usize);
             for offset in 0..u64::from(node_count) {
@@ -3727,33 +3550,7 @@ mod filtered_tests {
                     [dist, 0.0],
                 );
             }
-            let body =
-                InternalBody::try_from_child_entries(&children, DIMENSION, &|| Ok(())).unwrap();
-            let records = build_records(
-                &body,
-                kernel.metric_kernel(),
-                GraphSource {
-                    index: id(1),
-                    tree: &tree,
-                    parent: pk(parent_pk),
-                    header: p_header,
-                    parameters: manifest.config().local_graph().unwrap().parameters(),
-                },
-                16 << 20,
-                &|| Ok(()),
-            )
-            .unwrap()
-            .records;
-            fixture.push(
-                keys::graph_descriptor_key(id(1), &tree, pk(parent_pk)),
-                PersistentValue::GraphDescriptor(records.descriptor.clone()),
-            );
-            for (ordinal, chunk) in records.chunks() {
-                fixture.push(
-                    keys::graph_chunk_key(id(1), &tree, pk(parent_pk), ordinal),
-                    PersistentValue::GraphChunk(chunk),
-                );
-            }
+            fixture.persist_local_graph(&tree, parent_pk, 2, &children, &kernel);
         }
 
         let predicate = compile_expr(
@@ -3809,21 +3606,9 @@ mod filtered_tests {
 
     #[tokio::test]
     async fn lazy_hnsw_low_selectivity_triggers_incremental_nearest_first_fallback() {
-        use crate::api::LocalGraphConfig;
-        use crate::search::cache::InternalBody;
-        use crate::search::local_hnsw::persistence::{GraphSource, build_records};
         use crate::storage::values::GRAPH_MIN_NODES;
 
-        let base = manifest();
-        let manifest = IndexManifest::new(
-            IndexLifecycle::Active,
-            id(1),
-            base.config()
-                .clone()
-                .with_local_graph(LocalGraphConfig::new(4, 32, SEED).unwrap()),
-            SEED,
-        )
-        .unwrap();
+        let manifest = local_graph_manifest();
         let kernel = VectorKernel::new(DIMENSION, Metric::L2, SEED).unwrap();
         let node_count = GRAPH_MIN_NODES;
 
@@ -3843,8 +3628,6 @@ mod filtered_tests {
             ] {
                 let parent_pk = 2 + parent_idx;
                 fixture.child(&tree, 1, parent_pk, [base_dist, 0.0]);
-                let p_header =
-                    PartitionHeader::new(2, node_count, 0, PartitionState::Ready).unwrap();
                 fixture.header(&tree, parent_pk, 2, node_count, PartitionState::Ready);
                 let mut children = Vec::with_capacity(node_count as usize);
                 for offset in 0..u64::from(node_count) {
@@ -3872,33 +3655,7 @@ mod filtered_tests {
                         [dist, 0.0],
                     );
                 }
-                let body =
-                    InternalBody::try_from_child_entries(&children, DIMENSION, &|| Ok(())).unwrap();
-                let records = build_records(
-                    &body,
-                    kernel.metric_kernel(),
-                    GraphSource {
-                        index: id(1),
-                        tree: &tree,
-                        parent: pk(parent_pk),
-                        header: p_header,
-                        parameters: manifest.config().local_graph().unwrap().parameters(),
-                    },
-                    16 << 20,
-                    &|| Ok(()),
-                )
-                .unwrap()
-                .records;
-                fixture.push(
-                    keys::graph_descriptor_key(id(1), &tree, pk(parent_pk)),
-                    PersistentValue::GraphDescriptor(records.descriptor.clone()),
-                );
-                for (ordinal, chunk) in records.chunks() {
-                    fixture.push(
-                        keys::graph_chunk_key(id(1), &tree, pk(parent_pk), ordinal),
-                        PersistentValue::GraphChunk(chunk),
-                    );
-                }
+                fixture.persist_local_graph(&tree, parent_pk, 2, &children, &kernel);
             }
             (fixture, tree)
         };
@@ -4022,7 +3779,8 @@ mod filtered_tests {
         //   first 3 match (effective=3), 4th misses (wasted=1 < leaf_beam=4 so drained_cap=false),
         //   remaining leaves sit at dist 5.0..=20.0 (> B's dist 4.5).
         // - B -> B1 (pk=11, level 2, dist=4.5) -> leaf pk=200 at dist 4.6 (matches!).
-        // With upper_l == 3 generalized beyond 2, traversal expands B before A1's dist-5+ leaves.
+        // Any pending ancestor closer than the next queued leaf (including level >= 3)
+        // must expand before traversal scans A1's dist-5+ leaves.
         let mut fixture = Fixture::new(&manifest);
         let tree = fixture.tree(1);
         fixture.header(&tree, 1, 4, 2, PartitionState::Ready);
@@ -4167,7 +3925,7 @@ mod filtered_tests {
 
         // Single warm-synopsis ReceivingSplit leaf (VisitBatch::Single): must take
         // exactly 2 single gets (`Header`, then `DrainHeader`) and ZERO `Synopsis` or
-        // `DrainSynopsis` reads (fixing the prior 3-RTT regression).
+        // `DrainSynopsis` reads.
         let mut single_fixture = Fixture::new(&manifest);
         let single_tree = single_fixture.tree(1);
         single_fixture.header(&single_tree, 1, 2, 1, PartitionState::Ready);

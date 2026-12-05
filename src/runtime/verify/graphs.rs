@@ -8,10 +8,12 @@ use bytes::Bytes;
 use xxhash_rust::xxh3::Xxh3;
 
 use super::Context;
-use crate::api::{ErrorKind, PartitionKey, Result, VerifyIssueKind};
+use crate::api::{Error, ErrorKind, PartitionKey, Result, VerifyIssueKind};
 use crate::runtime::{OperationContext, check_control, compute::controlled_compute};
 use crate::search::cache::InternalBody;
-use crate::search::local_hnsw::persistence::{GraphSource, validate_encoded};
+use crate::search::local_hnsw::persistence::{
+    GraphSource, hash_canonical_f32_slice, validate_encoded,
+};
 use crate::search::numeric::MetricKernel;
 use crate::storage::backend::Backend;
 use crate::storage::keys::{LogicalKey, TreeKey};
@@ -139,7 +141,7 @@ impl GraphLedger {
             }
             PersistentValue::GraphChunk(chunk) => {
                 let LogicalKey::GraphChunk { chunk: ordinal, .. } = key else {
-                    unreachable!()
+                    return Err(Error::new(ErrorKind::Corruption));
                 };
                 if reserve_entry(
                     cx,
@@ -194,7 +196,9 @@ impl GraphLedger {
             return Ok(());
         }
         context.checkpoint()?;
-        let tree = self.tree.as_ref().unwrap();
+        let Some(tree) = self.tree.as_ref() else {
+            return Err(Error::new(ErrorKind::Corruption));
+        };
         match body.header {
             Some(header)
                 if header.level() > 1
@@ -230,8 +234,10 @@ impl GraphLedger {
                             let index = cx.index();
                             let tree_owned = tree.clone();
                             let metric = cx.manifest.config().metric();
-                            let parameters =
-                                cx.manifest.config().local_graph().unwrap().parameters();
+                            let Some(local_graph) = cx.manifest.config().local_graph() else {
+                                return Err(Error::new(ErrorKind::Corruption));
+                            };
+                            let parameters = local_graph.parameters();
                             let working_bytes = cx.limits.remaining_memory() as usize;
                             let result = controlled_compute(
                                 context.options.clone(),
@@ -349,22 +355,12 @@ impl GraphLedger {
     }
 }
 
-/// Canonical f32 coordinates, including the persistent spelling of signed zero.
+/// Canonical `f32` coordinates (normalizing `-0.0` to `+0.0`) paired with the
+/// exact dispersion bits for per-tree centroid projection verification.
 fn fingerprint(model: &crate::storage::values::PartitionCentroid) -> [u8; 16] {
     let mut hash = Xxh3::with_seed(CENTROID_FINGERPRINT_SEED);
     hash.update(&model.dispersion().to_bits().to_le_bytes());
-    let mut buf = [0_u8; 1024];
-    for chunk in model.components().chunks(buf.len() / size_of::<f32>()) {
-        for (&component, encoded) in chunk.iter().zip(buf.as_chunks_mut::<4>().0) {
-            let bits = if component == 0.0 {
-                0_u32
-            } else {
-                component.to_bits()
-            };
-            encoded.copy_from_slice(&bits.to_le_bytes());
-        }
-        hash.update(&buf[..std::mem::size_of_val(chunk)]);
-    }
+    hash_canonical_f32_slice(&mut hash, model.components());
     hash.digest128().to_le_bytes()
 }
 
@@ -381,14 +377,30 @@ fn reserve_child_soa(
     } else {
         0
     };
+    let Some(min_float_growth) = dim.checked_mul(4) else {
+        cx.truncated = true;
+        return false;
+    };
     let needed_floats = centroids.len().saturating_add(dim);
     let float_growth = if needed_floats > centroids.capacity() {
-        centroids.capacity().max(4 * dim).max(dim)
+        centroids.capacity().max(min_float_growth).max(dim)
     } else {
         0
     };
-    let bytes =
-        (2 * key_growth * size_of::<PartitionKey>() + 2 * float_growth * size_of::<f32>()) as u64;
+    let Some(bytes) = key_growth
+        .checked_mul(2)
+        .and_then(|n| n.checked_mul(size_of::<PartitionKey>()))
+        .and_then(|key_bytes| {
+            float_growth
+                .checked_mul(2)
+                .and_then(|n| n.checked_mul(size_of::<f32>()))
+                .and_then(|float_bytes| key_bytes.checked_add(float_bytes))
+        })
+        .and_then(|total| u64::try_from(total).ok())
+    else {
+        cx.truncated = true;
+        return false;
+    };
     if bytes != 0 {
         cx.charge_memory(bytes);
         if cx.truncated() {
@@ -400,7 +412,7 @@ fn reserve_child_soa(
             cx.truncated = true;
             return false;
         }
-        *charged += bytes;
+        *charged = charged.saturating_add(bytes);
     }
     true
 }
@@ -418,7 +430,15 @@ fn reserve_entry<T>(
     } else {
         0
     };
-    let bytes = (2 * growth * size_of::<T>() + payload) as u64;
+    let Some(bytes) = growth
+        .checked_mul(2)
+        .and_then(|n| n.checked_mul(size_of::<T>()))
+        .and_then(|vec_bytes| vec_bytes.checked_add(payload))
+        .and_then(|total| u64::try_from(total).ok())
+    else {
+        cx.truncated = true;
+        return false;
+    };
     cx.charge_memory(bytes);
     if cx.truncated() {
         return false;
@@ -427,6 +447,6 @@ fn reserve_entry<T>(
         cx.truncated = true;
         return false;
     }
-    *charged += bytes;
+    *charged = charged.saturating_add(bytes);
     true
 }

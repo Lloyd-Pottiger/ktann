@@ -69,7 +69,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
-use crate::runtime::routing_graph::RoutingExecution;
+use crate::runtime::routing_graph::{RoutingExecution, WriteGraphWave};
 use crate::search::beam_width;
 use crate::search::cache::graph::QueryWorkspace;
 use crate::search::cache::{BodyRequest, PartitionCache, visit_internal_bodies};
@@ -418,9 +418,6 @@ fn check_root_state(
 /// Descends from `root` to the write-accepting leaf nearest to `routing`,
 /// carrying the observed parent.
 ///
-/// The single-vector shape of the shared split-aware descent: each hop is
-/// resolved by [`resolve_hop`] and the nearest child is selected by a
-/// streaming argmin that never materializes a Child Entry.
 /// Adapts one exact low-level route to the shared grouped descent. Runtime
 /// writes supply cache and control directly to that same engine.
 #[cfg(any(test, feature = "test-support"))]
@@ -721,15 +718,14 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
                         .any(|(_, header)| header.entry_count() >= WRITE_HNSW_MIN_NODES)
             });
             // Keep the ordinary exact arm allocation-free beyond its existing
-            // wave state. Mixed waves scan their small bodies together so the
-            // quartet scorer and bounded lockstep reads remain shared.
+            // wave state. Mixed waves batch all exact-scored bodies (including
+            // empty split-family bodies) together in one lockstep scan.
             let exact_indices = graph_route.map(|_| {
                 bodies
                     .iter()
                     .enumerate()
                     .filter_map(|(index, (_, header))| {
-                        (header.entry_count() > 0 && header.entry_count() < WRITE_HNSW_MIN_NODES)
-                            .then_some(index)
+                        (header.entry_count() < WRITE_HNSW_MIN_NODES).then_some(index)
                     })
                     .collect::<Vec<_>>()
             });
@@ -745,20 +741,31 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
                 // to the one graph body/scratch admitted by read_graph.
                 let limit = || Error::new(ErrorKind::LimitExceeded);
                 let dimension = manifest.config().dimension();
+                let per_query = dimension
+                    .checked_mul(size_of::<f32>())
+                    .and_then(|bytes| {
+                        (write_beam_size as usize)
+                            .checked_mul(128)
+                            .and_then(|beam| bytes.checked_add(beam))
+                    })
+                    .and_then(|bytes| bytes.checked_add(256))
+                    .ok_or_else(limit)?;
                 let query_bytes = routings
                     .len()
-                    .checked_mul(dimension * 4 + write_beam_size as usize * 128 + 256)
-                    .ok_or_else(limit)?;
-                let query_bytes = query_bytes
-                    .checked_add(
-                        bodies.len()
-                            * (std::mem::size_of::<usize>()
-                                + std::mem::size_of::<(PartitionKey, PartitionHeader)>()),
-                    )
+                    .checked_mul(per_query)
+                    .and_then(|bytes| {
+                        let per_body = std::mem::size_of::<usize>()
+                            + std::mem::size_of::<(PartitionKey, PartitionHeader)>();
+                        bodies
+                            .len()
+                            .checked_mul(per_body)
+                            .and_then(|body_bytes| bytes.checked_add(body_bytes))
+                    })
                     .ok_or_else(limit)?;
                 let bookkeeping = bodies.iter().try_fold(query_bytes, |bytes, (_, header)| {
-                    bytes
-                        .checked_add(header.entry_count() as usize * 128)
+                    (header.entry_count() as usize)
+                        .checked_mul(128)
+                        .and_then(|entry_bytes| bytes.checked_add(entry_bytes))
                         .ok_or_else(limit)
                 })?;
                 control
@@ -770,21 +777,6 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
                 // Keep complete-body ownership checks and the normal final validation.
                 let mut candidate_buf = Vec::new();
                 for (index, (body, header)) in bodies.iter().enumerate() {
-                    if header.entry_count() == 0 {
-                        // Empty split-family bodies still require the original
-                        // exact count check; a stray entry is corruption.
-                        visit_internal_bodies(
-                            reader,
-                            manifest,
-                            tree_key,
-                            &[(*body, *header)],
-                            None,
-                            child_scan_limits(dimension)?,
-                            &mut |_, _, _| Err(Error::new(ErrorKind::Corruption)),
-                        )
-                        .await?;
-                        continue;
-                    }
                     if header.entry_count() < WRITE_HNSW_MIN_NODES {
                         continue;
                     }
@@ -797,16 +789,18 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
                             reader,
                             cache,
                             manifest,
-                            BodyRequest {
-                                tree_key,
-                                partition: *body,
-                                header,
+                            WriteGraphWave {
+                                body: BodyRequest {
+                                    tree_key,
+                                    partition: *body,
+                                    header,
+                                },
+                                retained_bytes: bookkeeping,
+                                routings,
+                                members,
+                                beam,
+                                workspace: std::mem::take(&mut write_workspace),
                             },
-                            bookkeeping,
-                            routings,
-                            members,
-                            beam,
-                            std::mem::take(&mut write_workspace),
                             &mut candidate_buf,
                             |member, repetitions, child, distance| {
                                 for _ in 0..repetitions {
@@ -831,6 +825,7 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
             }
             let scan = exact_bodies.as_deref().unwrap_or(&bodies);
             if !scan.is_empty() {
+                let check = || control.map_or(Ok(()), RoutingExecution::checkpoint);
                 visit_internal_bodies(
                     reader,
                     manifest,
@@ -838,6 +833,7 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
                     scan,
                     cache,
                     child_scan_limits(manifest.config().dimension())?,
+                    &check,
                     &mut |index, child, centroid| {
                         // Cache hits can score the whole small body without an
                         // await; retain operation control in the hybrid arm.
@@ -939,9 +935,10 @@ impl NearestChildren {
         };
         if self.best.len() < self.beam {
             self.best.push(candidate);
-        } else if self.best.peek().is_some_and(|worst| candidate < *worst) {
-            self.best.pop();
-            self.best.push(candidate);
+        } else if let Some(mut worst) = self.best.peek_mut()
+            && candidate < *worst
+        {
+            *worst = candidate;
         }
     }
 
