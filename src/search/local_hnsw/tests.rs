@@ -829,13 +829,10 @@ fn dispersion_changes_query_navigation_but_not_write_routing() {
 /// Returns `(min_degree, mean_degree, successor_cycle_edges)` across all `n` nodes.
 fn base_layer_topology_stats(encoded: &[u8], n: usize, m: usize) -> (usize, f64, usize) {
     assert_eq!(
-        u32::from_le_bytes(encoded[0..4].try_into().unwrap()) as usize,
+        usize::from(u16::from_le_bytes(encoded[0..2].try_into().unwrap())),
         n
     );
-    assert_eq!(
-        u16::from_le_bytes(encoded[4..6].try_into().unwrap()) as usize,
-        m
-    );
+    assert_eq!(usize::from(encoded[2]), m);
     let mut pos = codec::COMPACT_HEADER_BYTES;
     let levels = &encoded[pos..pos + n];
     pos += n;
@@ -1125,13 +1122,25 @@ fn compact_codec_rejects_malformed_noncanonical_and_disconnected_streams() {
         );
     };
 
+    let write_header = |buf: &mut Vec<u8>,
+                        nodes: u16,
+                        m: u8,
+                        max_level: u8,
+                        entry: u16,
+                        l0_edges: u32,
+                        upper_edges: u32| {
+        buf.extend_from_slice(&nodes.to_le_bytes());
+        buf.push(m);
+        buf.push(max_level);
+        buf.extend_from_slice(&entry.to_le_bytes());
+        buf.extend_from_slice(&0_u16.to_le_bytes());
+        buf.extend_from_slice(&l0_edges.to_le_bytes());
+        buf.extend_from_slice(&upper_edges.to_le_bytes());
+    };
+
     // Former n == 0 empty-graph wire sentinel (`max_level == u8::MAX`) is rejected fail-closed.
     let mut empty_sentinel = Vec::new();
-    empty_sentinel.extend_from_slice(&0_u32.to_le_bytes());
-    empty_sentinel.extend_from_slice(&(p.m as u16).to_le_bytes());
-    empty_sentinel.push(u8::MAX);
-    empty_sentinel.push(0);
-    empty_sentinel.extend_from_slice(&0_u32.to_le_bytes());
+    write_header(&mut empty_sentinel, 0, p.m as u8, u8::MAX, 0, 0, 0);
     assert_corrupt(&empty_sentinel, 0, p.m, "empty-graph n==0 sentinel");
     assert_corrupt(
         &empty_sentinel,
@@ -1141,7 +1150,7 @@ fn compact_codec_rejects_malformed_noncanonical_and_disconnected_streams() {
     );
 
     // Truncation, trailing garbage, and header mismatches.
-    assert_corrupt(&encoded[..8], rows.len(), p.m, "short header");
+    assert_corrupt(&encoded[..12], rows.len(), p.m, "short header");
     assert_corrupt(
         &encoded[..encoded.len() - 1],
         rows.len(),
@@ -1154,21 +1163,45 @@ fn compact_codec_rejects_malformed_noncanonical_and_disconnected_streams() {
     assert_corrupt(&encoded, rows.len() - 1, p.m, "node count mismatch");
     assert_corrupt(&encoded, rows.len(), p.m - 1, "m mismatch");
 
-    let mut bad_reserved = encoded.clone();
-    bad_reserved[7] = 1;
-    assert_corrupt(&bad_reserved, rows.len(), p.m, "non-zero reserved byte");
+    for reserved_offset in [6, 7] {
+        let mut bad_reserved = encoded.clone();
+        bad_reserved[reserved_offset] = 1;
+        assert_corrupt(&bad_reserved, rows.len(), p.m, "non-zero reserved byte");
+    }
 
     let mut bad_max_level = encoded.clone();
-    bad_max_level[6] = (graph::max_level_for_m(p.m) + 1) as u8;
+    bad_max_level[3] = (graph::max_level_for_m(p.m) + 1) as u8;
     assert_corrupt(&bad_max_level, rows.len(), p.m, "max_level above cap");
 
     let mut bad_entry = encoded.clone();
-    bad_entry[8..12].copy_from_slice(&(rows.len() as u32).to_le_bytes());
+    bad_entry[4..6].copy_from_slice(&(rows.len() as u16).to_le_bytes());
     assert_corrupt(&bad_entry, rows.len(), p.m, "out-of-bounds entry");
+
+    // Header edge count tampering (including u32::MAX and length-preserving l0/upper shifts)
+    // must fail closed as Corruption before allocating CSR slices.
+    let orig_l0 = u32::from_le_bytes(encoded[8..12].try_into().unwrap());
+    let orig_upper = u32::from_le_bytes(encoded[12..16].try_into().unwrap());
+    for (label, l0, upper) in [
+        ("l0_edges + 1", orig_l0 + 1, orig_upper),
+        ("l0_edges - 1", orig_l0.saturating_sub(1), orig_upper),
+        ("l0_edges u32::MAX", u32::MAX, orig_upper),
+        ("upper_edges + 1", orig_l0, orig_upper + 1),
+        ("upper_edges u32::MAX", orig_l0, u32::MAX),
+        (
+            "shifted l0/upper keeping byte length",
+            orig_l0 - 1,
+            orig_upper + 1,
+        ),
+    ] {
+        let mut bad_counts = encoded.clone();
+        bad_counts[8..12].copy_from_slice(&l0.to_le_bytes());
+        bad_counts[12..16].copy_from_slice(&upper.to_le_bytes());
+        assert_corrupt(&bad_counts, rows.len(), p.m, label);
+    }
 
     // Node level > max_level.
     let mut bad_level = encoded.clone();
-    let max_level = encoded[6];
+    let max_level = encoded[3];
     bad_level[codec::COMPACT_HEADER_BYTES] = max_level.saturating_add(1);
     assert_corrupt(&bad_level, rows.len(), p.m, "node level above max_level");
 
@@ -1211,11 +1244,7 @@ fn compact_codec_rejects_malformed_noncanonical_and_disconnected_streams() {
     // decode_for_search defers full DFS to `Index::verify` (ADR 0019) and fails
     // closed during search if fewer than `beam` nodes are reachable.
     let mut disconnected = Vec::new();
-    disconnected.extend_from_slice(&3_u32.to_le_bytes());
-    disconnected.extend_from_slice(&2_u16.to_le_bytes());
-    disconnected.push(0); // max_level
-    disconnected.push(0); // reserved
-    disconnected.extend_from_slice(&0_u32.to_le_bytes()); // entry
+    write_header(&mut disconnected, 3, 2, 0, 0, 0, 0);
     disconnected.extend_from_slice(&[0, 0, 0]); // levels
     disconnected.extend_from_slice(&[0, 0, 0]); // l0 deg=0 for all 3 nodes
     assert_eq!(
@@ -1255,13 +1284,15 @@ fn compact_codec_rejects_malformed_noncanonical_and_disconnected_streams() {
         "search must fail closed when disconnected graph yields fewer than beam nodes"
     );
 
+    // Non-zero upper edge count when max_level == 0.
+    let mut upper_on_flat = Vec::new();
+    write_header(&mut upper_on_flat, 2, 2, 0, 0, 1, 1);
+    upper_on_flat.extend_from_slice(&[0, 0, 1, 1, 0, 1, 0, 0]);
+    assert_corrupt(&upper_on_flat, 2, 2, "non-zero upper_edges on max_level=0");
+
     // Upper-layer edge pointing to a node whose level is below that layer.
     let mut bad_upper = Vec::new();
-    bad_upper.extend_from_slice(&2_u32.to_le_bytes());
-    bad_upper.extend_from_slice(&2_u16.to_le_bytes());
-    bad_upper.push(1); // max_level = 1
-    bad_upper.push(0); // reserved
-    bad_upper.extend_from_slice(&0_u32.to_le_bytes()); // entry = 0 (level 1)
+    write_header(&mut bad_upper, 2, 2, 1, 0, 2, 1);
     bad_upper.extend_from_slice(&[1, 0]); // node 0 at level 1, node 1 at level 0
     // Node 0: l0 = [1], l1 = [1] (illegal because node 1 has level 0 < 1).
     bad_upper.push(1);
@@ -1275,11 +1306,7 @@ fn compact_codec_rejects_malformed_noncanonical_and_disconnected_streams() {
 
     // Observed max node level strictly below header `max_level`.
     let mut observed_below_max = Vec::new();
-    observed_below_max.extend_from_slice(&2_u32.to_le_bytes());
-    observed_below_max.extend_from_slice(&2_u16.to_le_bytes());
-    observed_below_max.push(1); // header max_level = 1
-    observed_below_max.push(0); // reserved
-    observed_below_max.extend_from_slice(&0_u32.to_le_bytes()); // entry = 0
+    write_header(&mut observed_below_max, 2, 2, 1, 0, 2, 0);
     observed_below_max.extend_from_slice(&[0, 0]); // observed max = 0 < 1
     observed_below_max.push(1);
     observed_below_max.extend_from_slice(&1_u16.to_le_bytes());
@@ -1289,11 +1316,7 @@ fn compact_codec_rejects_malformed_noncanonical_and_disconnected_streams() {
 
     // Entry node level strictly below header `max_level` (while another node reaches `max_level`).
     let mut entry_below_max = Vec::new();
-    entry_below_max.extend_from_slice(&2_u32.to_le_bytes());
-    entry_below_max.extend_from_slice(&2_u16.to_le_bytes());
-    entry_below_max.push(1); // max_level = 1
-    entry_below_max.push(0); // reserved
-    entry_below_max.extend_from_slice(&1_u32.to_le_bytes()); // entry = 1 (level 0 < 1)
+    write_header(&mut entry_below_max, 2, 2, 1, 1, 2, 0);
     entry_below_max.extend_from_slice(&[1, 0]); // node 0 reaches max_level, entry 1 does not
     entry_below_max.push(1); // node 0 l0 = [1]
     entry_below_max.extend_from_slice(&1_u16.to_le_bytes());
@@ -1304,11 +1327,7 @@ fn compact_codec_rejects_malformed_noncanonical_and_disconnected_streams() {
 
     // Upper-layer degree exceeding `m` (m = 2, layer-1 degree = 3).
     let mut over_upper_deg = Vec::new();
-    over_upper_deg.extend_from_slice(&4_u32.to_le_bytes());
-    over_upper_deg.extend_from_slice(&2_u16.to_le_bytes());
-    over_upper_deg.push(1); // max_level = 1
-    over_upper_deg.push(0); // reserved
-    over_upper_deg.extend_from_slice(&0_u32.to_le_bytes()); // entry = 0
+    write_header(&mut over_upper_deg, 4, 2, 1, 0, 6, 6);
     over_upper_deg.extend_from_slice(&[1, 1, 1, 1]);
     // Node 0: l0 = [1, 2, 3], l1 = [1, 2, 3] (degree 3 > m = 2).
     over_upper_deg.push(3);
@@ -1319,12 +1338,11 @@ fn compact_codec_rejects_malformed_noncanonical_and_disconnected_streams() {
     for target in [1_u16, 2, 3] {
         over_upper_deg.extend_from_slice(&target.to_le_bytes());
     }
-    for node in 1_u16..4 {
+    for _ in 1_u16..4 {
         over_upper_deg.push(1);
         over_upper_deg.extend_from_slice(&0_u16.to_le_bytes());
         over_upper_deg.push(1);
         over_upper_deg.extend_from_slice(&0_u16.to_le_bytes());
-        let _ = node;
     }
     assert_corrupt(&over_upper_deg, 4, 2, "upper-layer degree > m");
 }

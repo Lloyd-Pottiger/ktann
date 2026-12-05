@@ -167,6 +167,13 @@ mod tests {
         };
         descriptor.validate().unwrap();
 
+        descriptor.bytes = COMPACT_HEADER_BYTES as u64 - 1;
+        assert_eq!(
+            descriptor.validate().unwrap_err().kind(),
+            crate::api::ErrorKind::Corruption
+        );
+        descriptor.bytes = COMPACT_HEADER_BYTES as u64;
+
         descriptor.nodes = GRAPH_MIN_NODES - 1;
         assert_eq!(
             descriptor.validate().unwrap_err().kind(),

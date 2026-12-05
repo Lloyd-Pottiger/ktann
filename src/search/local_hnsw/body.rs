@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use super::persistence::{GraphSource, binding, restore_graph_from_bytes};
+use super::persistence::{GraphPayload, GraphSource, binding, restore_graph_from_bytes};
 use super::*;
 use crate::api::Metric;
 use crate::search::cache::InternalBody;
@@ -56,18 +56,19 @@ impl InternalGraphBody {
     }
 
     /// Restores persisted topology for cold search loading directly from an
-    /// assembled encoded buffer and canonically decoded SoA child projections.
+    /// assembled encoded buffer (or checksum-verified [`persistence::VerifiedGraphPayload`])
+    /// and canonically decoded SoA child projections.
     ///
     /// Enforces header/envelope bounds, payload XXH3-128 checksum, and all
     /// structural CSR bounds fail-closed while relying on `InternalBody`
     /// construction for strictly ascending child keys and deferring centroid
     /// hashing and full reachability DFS to `Index::verify` (ADR 0019).
-    pub(crate) fn restore_from_bytes(
+    pub(crate) fn restore_from_bytes<P: GraphPayload + ?Sized>(
         children: Arc<InternalBody>,
         kernel: MetricKernel,
         source: GraphSource<'_>,
         descriptor: GraphDescriptor,
-        encoded: &[u8],
+        encoded: &P,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Self> {
         if children.len() > graph::MAX_ENGINE_NODES || children.dimension() != kernel.dimension() {
@@ -202,7 +203,6 @@ impl InternalGraphBody {
         if beam == 0 || ef == 0 {
             return Err(Error::invalid_argument());
         }
-        self.kernel.validate_routing(query)?;
         super::search_soa_exhaustive_into(
             &self.children,
             self.kernel,

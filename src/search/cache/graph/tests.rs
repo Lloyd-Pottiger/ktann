@@ -423,8 +423,12 @@ async fn restored_queries_match_native_search_for_all_metrics() {
             .search(&query, 7, 12, W, &mut scratch, &|| Ok(()))
             .unwrap();
         let (actual, restored_stats) = loaded.search(&query, 7, 12, &|| Ok(())).unwrap();
+        let mut actual_sorted = actual.clone();
+        actual_sorted.sort_unstable_by(|a, b| {
+            crate::search::numeric::compare_finite(a.1, b.1).then_with(|| a.0.cmp(&b.0))
+        });
         assert_eq!(
-            actual,
+            actual_sorted,
             expected
                 .iter()
                 .map(|hit| (fixture.children[hit.node as usize].child(), hit.distance))
@@ -870,9 +874,12 @@ async fn query_workspace_reuses_and_grows_across_graphs_and_skips_exhaustive() {
     let mut workspace = QueryWorkspace::default();
 
     // `beam >= n` must short-circuit without allocating a Workspace.
-    let (exhaustive, stats) = medium_graph
+    let (mut exhaustive, stats) = medium_graph
         .search_with_workspace(&query, 128, 12, &mut workspace, &|| Ok(()))
         .unwrap();
+    exhaustive.sort_unstable_by(|a, b| {
+        crate::search::numeric::compare_finite(a.1, b.1).then_with(|| a.0.cmp(&b.0))
+    });
     assert_eq!(stats.distances, 128);
     assert_eq!(stats.visits, 0);
     assert!(

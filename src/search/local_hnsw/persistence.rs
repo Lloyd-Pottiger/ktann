@@ -717,6 +717,148 @@ pub(crate) fn validate_descriptor_envelope(
     Ok(length)
 }
 
+/// Chunk-assembled graph topology bytes whose exact byte length and XXH3-128
+/// payload checksum have already been verified against a [`GraphDescriptor`].
+pub(crate) struct VerifiedGraphPayload {
+    bytes: Vec<u8>,
+    checksum: [u8; 16],
+}
+
+impl VerifiedGraphPayload {
+    /// Returns the verified canonical topology payload bytes.
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl std::fmt::Debug for VerifiedGraphPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifiedGraphPayload")
+            .field("bytes", &self.bytes.len())
+            .finish()
+    }
+}
+
+/// Streaming chunk assembler that validates contiguous ordinals and chunk
+/// lengths while fusing XXH3-128 payload checksum hashing into each append.
+pub(crate) struct ChunkAssembler {
+    expected_chunks: u32,
+    expected_bytes: usize,
+    expected_checksum: [u8; 16],
+    seen_chunks: u32,
+    payload: Vec<u8>,
+    hash: Xxh3,
+}
+
+impl ChunkAssembler {
+    /// Allocates an exact-capacity payload buffer for a `descriptor` whose
+    /// envelope has been validated to `length` bytes.
+    pub(crate) fn new(descriptor: &GraphDescriptor, length: usize) -> Result<Self> {
+        let mut payload = Vec::new();
+        payload.try_reserve_exact(length).map_err(|_| limit())?;
+        Ok(Self {
+            expected_chunks: descriptor.chunks(),
+            expected_bytes: length,
+            expected_checksum: descriptor.checksum,
+            seen_chunks: 0,
+            payload,
+            hash: Xxh3::with_seed(PAYLOAD_CHECKSUM_SEED),
+        })
+    }
+
+    /// Validates the next contiguous chunk ordinal and payload width, hashing
+    /// its bytes while hot in cache and appending them to the assembled buffer.
+    pub(crate) fn push(&mut self, ordinal: u32, chunk: &GraphChunk) -> Result<()> {
+        let bytes = chunk.bytes();
+        let remaining = self
+            .expected_bytes
+            .checked_sub(self.payload.len())
+            .ok_or_else(corrupt)?;
+        let expected = remaining.min(GRAPH_CHUNK_BYTES);
+        if ordinal != self.seen_chunks
+            || self.seen_chunks >= self.expected_chunks
+            || bytes.len() != expected
+        {
+            return Err(corrupt());
+        }
+        self.hash.update(bytes);
+        self.payload.extend_from_slice(bytes);
+        self.seen_chunks += 1;
+        Ok(())
+    }
+
+    /// Verifies complete chunk coverage, exact total length, and fused
+    /// XXH3-128 checksum, returning the verified payload bytes.
+    pub(crate) fn finish(self) -> Result<VerifiedGraphPayload> {
+        if self.seen_chunks != self.expected_chunks
+            || self.payload.len() != self.expected_bytes
+            || self.hash.digest128().to_le_bytes() != self.expected_checksum
+        {
+            return Err(corrupt());
+        }
+        Ok(VerifiedGraphPayload {
+            bytes: self.payload,
+            checksum: self.expected_checksum,
+        })
+    }
+}
+
+/// Encoded graph topology input accepted by [`restore_graph_from_bytes`].
+///
+/// Raw slices compute XXH3-128 before decoding; [`VerifiedGraphPayload`] reuses
+/// the checksum already fused during [`ChunkAssembler::push`] after verifying
+/// descriptor agreement fail-closed.
+pub(crate) trait GraphPayload {
+    /// Verifies length and checksum against `descriptor` bounds and returns the
+    /// encoded byte slice ready for single-pass CSR decoding.
+    fn verify_and_bytes(
+        &self,
+        expected_len: usize,
+        expected_checksum: [u8; 16],
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<&[u8]>;
+}
+
+impl GraphPayload for [u8] {
+    fn verify_and_bytes(
+        &self,
+        expected_len: usize,
+        expected_checksum: [u8; 16],
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<&[u8]> {
+        if self.len() != expected_len || payload_checksum(self, check)? != expected_checksum {
+            return Err(corrupt());
+        }
+        Ok(self)
+    }
+}
+
+impl GraphPayload for Vec<u8> {
+    fn verify_and_bytes(
+        &self,
+        expected_len: usize,
+        expected_checksum: [u8; 16],
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<&[u8]> {
+        self.as_slice()
+            .verify_and_bytes(expected_len, expected_checksum, check)
+    }
+}
+
+impl GraphPayload for VerifiedGraphPayload {
+    fn verify_and_bytes(
+        &self,
+        expected_len: usize,
+        expected_checksum: [u8; 16],
+        _check: &dyn Fn() -> Result<()>,
+    ) -> Result<&[u8]> {
+        if self.bytes.len() != expected_len || self.checksum != expected_checksum {
+            return Err(corrupt());
+        }
+        Ok(&self.bytes)
+    }
+}
+
 /// Assembles ordered graph chunks, verifying ordinals, chunk lengths, exact
 /// total length, and XXH3-128 checksum against `descriptor`.
 fn assemble_verified_chunks(
@@ -724,26 +866,13 @@ fn assemble_verified_chunks(
     length: usize,
     chunks: impl IntoIterator<Item = (u32, GraphChunk)>,
     check: &dyn Fn() -> Result<()>,
-) -> Result<Vec<u8>> {
-    let mut body = Vec::new();
-    body.try_reserve_exact(length).map_err(|_| limit())?;
-    let mut hash = Xxh3::with_seed(PAYLOAD_CHECKSUM_SEED);
-    for (count, (ordinal, chunk)) in chunks.into_iter().enumerate() {
+) -> Result<VerifiedGraphPayload> {
+    let mut assembler = ChunkAssembler::new(descriptor, length)?;
+    for (ordinal, chunk) in chunks {
         check()?;
-        if ordinal as usize != count || count >= descriptor.chunks() as usize {
-            return Err(corrupt());
-        }
-        let expected = (length - body.len()).min(GRAPH_CHUNK_BYTES);
-        if chunk.bytes().len() != expected {
-            return Err(corrupt());
-        }
-        hash.update(chunk.bytes());
-        body.extend_from_slice(chunk.bytes());
+        assembler.push(ordinal, &chunk)?;
     }
-    if body.len() != length || hash.digest128().to_le_bytes() != descriptor.checksum {
-        return Err(corrupt());
-    }
-    Ok(body)
+    assembler.finish()
 }
 
 /// Validates persisted graph bytes completely in pure Rust without allocating a
@@ -783,33 +912,28 @@ pub(crate) fn validate_encoded(
         return Err(corrupt());
     }
     let encoded = assemble_verified_chunks(descriptor, length, chunks, check)?;
-    codec::validate_encoded(&encoded, body.len(), source.parameters.m, check)?;
+    codec::validate_encoded(encoded.as_bytes(), body.len(), source.parameters.m, check)?;
     Ok(identity)
 }
 
 /// Restores a complete graph for cold search loading directly from an assembled
-/// encoded buffer under ADR 0019.
+/// encoded buffer or checksum-verified [`VerifiedGraphPayload`] under ADR 0019.
 ///
 /// Enforces descriptor envelope, exact length, payload XXH3-128 checksum, and
 /// all structural CSR invariants fail-closed (panic-free decoding), while
 /// deferring 50 MiB centroid identity hashing and full layer-0 reachability DFS
 /// to `Index::verify`.
-pub(crate) fn restore_graph_from_bytes(
+pub(crate) fn restore_graph_from_bytes<P: GraphPayload + ?Sized>(
     source: GraphSource<'_>,
     nodes: usize,
     descriptor: &GraphDescriptor,
-    encoded: &[u8],
+    encoded: &P,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Graph> {
     check()?;
     let length = validate_descriptor_envelope(source, nodes, descriptor)?;
-    if encoded.len() != length {
-        return Err(corrupt());
-    }
-    if payload_checksum(encoded, check)? != descriptor.checksum {
-        return Err(corrupt());
-    }
-    Graph::decode_for_search(encoded, nodes, source.parameters.m, check)
+    let bytes = encoded.verify_and_bytes(length, descriptor.checksum, check)?;
+    Graph::decode_for_search(bytes, nodes, source.parameters.m, check)
 }
 
 /// Loads and fully verifies an ordered chunk stream in unit tests, checking
@@ -859,6 +983,6 @@ fn restore_graph_admitted(
         return Err(corrupt());
     }
     let encoded = assemble_verified_chunks(descriptor, length, chunks, check)?;
-    let graph = Graph::decode_verified(&encoded, body.len(), source.parameters.m, check)?;
+    let graph = Graph::decode_verified(encoded.as_bytes(), body.len(), source.parameters.m, check)?;
     Ok((graph, identity))
 }

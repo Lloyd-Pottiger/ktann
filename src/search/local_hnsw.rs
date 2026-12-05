@@ -22,7 +22,9 @@ use crate::api::{Error, ErrorKind, Metric, PartitionKey, Result};
 use crate::search::cache::InternalBody;
 use crate::storage::keys::TreeKey;
 
-use super::numeric::{MetricKernel, compare_finite};
+#[cfg(test)]
+use super::numeric::compare_finite;
+use super::numeric::{MetricKernel, distance_f32_8_l2, distance_f32_8_neg_dot};
 
 /// Domain seed for deterministic per-partition HNSW level-sampler derivation.
 const PARTITION_SEED_DOMAIN: u64 = 0x4b54_414e_4e01_6700;
@@ -334,56 +336,65 @@ impl graph::DistanceEval for MappedBuildDistance<'_> {
     }
 }
 
-/// Zero-branch serving query distance evaluator over contiguous SoA centroids
-/// when no Cosine leaf dispersion correction applies (all L2, InnerProduct, and
-/// upper-level Cosine partitions).
-struct SoaRoutingDistance<'a> {
-    body: &'a InternalBody,
-    kernel: MetricKernel,
-    query: &'a [f32],
-}
+/// Minimum absolute `f32` distance magnitude accepted without falling back to
+/// exact `f64` accumulation (matching `search::numeric`).
+const F32_MIN_SAFE_RESULT_BITS: u32 = 1.0e-24_f32.to_bits();
+const F32_INFINITY_BITS: u32 = f32::INFINITY.to_bits();
 
-impl graph::DistanceEval for SoaRoutingDistance<'_> {
-    #[inline]
-    fn distance(&self, _a: u32, node: u32) -> f64 {
-        self.kernel
-            .routing_distance_validated(self.query, self.body.centroid(node as usize))
+/// Returns whether `(kernel, mode)` evaluates squared Euclidean (`L2`) distance
+/// rather than negated dot product.
+#[inline]
+const fn uses_l2_kernel(kernel: MetricKernel, mode: SearchMode) -> bool {
+    match mode {
+        SearchMode::Query => matches!(kernel.metric(), Metric::L2),
+        SearchMode::Write => matches!(kernel.clustering_metric(), Metric::L2),
     }
 }
 
-/// Zero-branch serving query distance evaluator for Cosine level-2 partitions
-/// carrying non-zero leaf dispersion penalties.
-struct SoaCosineLeafDistance<'a> {
+/// Compile-time specialized SoA centroid scorer hoisting both `L2`/`NegDot`
+/// kernel selection and Cosine leaf dispersion outside HNSW and exhaustive
+/// inner loops.
+struct SoaDistance<'a, const IS_L2: bool, const HAS_DISPERSION: bool> {
     body: &'a InternalBody,
-    kernel: MetricKernel,
     query: &'a [f32],
+    fallback_kernel: MetricKernel,
 }
 
-impl graph::DistanceEval for SoaCosineLeafDistance<'_> {
+impl<const IS_L2: bool, const HAS_DISPERSION: bool> graph::DistanceEval
+    for SoaDistance<'_, IS_L2, HAS_DISPERSION>
+{
     #[inline]
     fn distance(&self, _a: u32, node: u32) -> f64 {
         let idx = node as usize;
-        let raw = self
-            .kernel
-            .routing_distance_validated(self.query, self.body.centroid(idx));
-        self.kernel
-            .leaf_routing_score(raw, self.body.dispersion(idx))
+        let centroid = self.body.centroid(idx);
+        let approx = if IS_L2 {
+            distance_f32_8_l2(self.query, centroid)
+        } else {
+            distance_f32_8_neg_dot(self.query, centroid)
+        };
+        let mag_bits = approx.to_bits() & 0x7fff_ffff;
+        let raw = if (F32_MIN_SAFE_RESULT_BITS..F32_INFINITY_BITS).contains(&mag_bits) {
+            f64::from(approx)
+        } else {
+            soa_f64_fallback(self.fallback_kernel, self.query, centroid)
+        };
+        if HAS_DISPERSION {
+            let dispersion = self.body.dispersion(idx);
+            if dispersion > 0.0 {
+                raw + 0.1 * dispersion
+            } else {
+                raw
+            }
+        } else {
+            raw
+        }
     }
 }
 
-/// Zero-branch foreground write placement distance evaluator over contiguous SoA centroids.
-struct SoaWriteDistance<'a> {
-    body: &'a InternalBody,
-    kernel: MetricKernel,
-    query: &'a [f32],
-}
-
-impl graph::DistanceEval for SoaWriteDistance<'_> {
-    #[inline]
-    fn distance(&self, _a: u32, node: u32) -> f64 {
-        self.kernel
-            .placement_distance_validated(self.query, self.body.centroid(node as usize))
-    }
+#[cold]
+#[inline(never)]
+fn soa_f64_fallback(kernel: MetricKernel, query: &[f32], centroid: &[f32]) -> f64 {
+    kernel.placement_distance_f64(query, centroid)
 }
 
 /// Immutable construction quality and graph identity parameters.
@@ -471,108 +482,26 @@ pub(crate) fn build_graph(
     Ok((graph, identity, peak_bytes))
 }
 
-/// Dispatches an exhaustive or graph-walked SoA search across the three
-/// specialized `(SearchMode, has_dispersion)` scorers, mapping `(node, dist)`
-/// directly into `out`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal specialized SoA dispatch shared by production and test search entrypoints"
-)]
-fn dispatch_soa_search<T>(
-    body: &InternalBody,
-    kernel: MetricKernel,
-    has_dispersion: bool,
-    graph: &Graph,
-    query: &[f32],
-    beam: usize,
-    ef: usize,
-    mode: SearchMode,
-    scratch: &mut Workspace,
+/// Evaluates all `n` centroids sequentially using a compile-time specialized
+/// [`graph::DistanceEval`] and appends mapped results directly into `out`
+/// without sorting.
+fn score_exhaustive_loop<D: graph::DistanceEval, T>(
+    n: usize,
+    distance: &D,
     out: &mut Vec<T>,
     check: &dyn Fn() -> Result<()>,
-    map: impl Fn(u32, f64) -> T + Copy,
+    mut map: impl FnMut(u32, f64) -> T,
 ) -> Result<Stats> {
-    match (mode, has_dispersion) {
-        (SearchMode::Query, false) => {
-            let distance = SoaRoutingDistance {
-                body,
-                kernel,
-                query,
-            };
-            graph.search_into(ef, beam, &distance, check, scratch, out, map)
-        }
-        (SearchMode::Query, true) => {
-            let distance = SoaCosineLeafDistance {
-                body,
-                kernel,
-                query,
-            };
-            graph.search_into(ef, beam, &distance, check, scratch, out, map)
-        }
-        (SearchMode::Write, _) => {
-            let distance = SoaWriteDistance {
-                body,
-                kernel,
-                query,
-            };
-            graph.search_into(ef, beam, &distance, check, scratch, out, map)
-        }
-    }
-}
-
-/// Exhaustive scalar scoring over contiguous SoA projections when `beam >= n`,
-/// writing mapped results directly into `out`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared exhaustive SoA scorer mapping node ordinals directly into caller output"
-)]
-fn score_soa_exhaustive_into<T>(
-    body: &InternalBody,
-    kernel: MetricKernel,
-    has_dispersion: bool,
-    query: &[f32],
-    mode: SearchMode,
-    out: &mut Vec<T>,
-    check: &dyn Fn() -> Result<()>,
-    map: impl Fn(u32, f64) -> T,
-    cmp: impl Fn(&T, &T) -> std::cmp::Ordering,
-) -> Result<Stats> {
-    let n = body.len();
     check()?;
     out.clear();
     out.try_reserve_exact(n).map_err(|_| limit())?;
-    match (mode, has_dispersion) {
-        (SearchMode::Query, false) => {
-            for index in 0..n {
-                if index % 64 == 0 {
-                    check()?;
-                }
-                let distance = kernel.routing_distance_validated(query, body.centroid(index));
-                out.push(map(index as u32, distance));
-            }
+    for index in 0..n {
+        if index % 64 == 0 {
+            check()?;
         }
-        (SearchMode::Query, true) => {
-            for index in 0..n {
-                if index % 64 == 0 {
-                    check()?;
-                }
-                let raw = kernel.routing_distance_validated(query, body.centroid(index));
-                let distance = kernel.leaf_routing_score(raw, body.dispersion(index));
-                out.push(map(index as u32, distance));
-            }
-        }
-        (SearchMode::Write, _) => {
-            for index in 0..n {
-                if index % 64 == 0 {
-                    check()?;
-                }
-                let distance = kernel.placement_distance_validated(query, body.centroid(index));
-                out.push(map(index as u32, distance));
-            }
-        }
+        let d = distance.distance(n as u32, index as u32);
+        out.push(map(index as u32, d));
     }
-    check()?;
-    out.sort_unstable_by(cmp);
     check()?;
     Ok(Stats {
         distances: n,
@@ -580,8 +509,80 @@ fn score_soa_exhaustive_into<T>(
     })
 }
 
+/// Runs either a graph walk (`Some((graph, beam, ef, scratch))`) or an
+/// exhaustive scan (`None`) over `body` with a single compile-time
+/// `(IS_L2, HAS_DISPERSION)` dispatch, writing mapped results into `out`
+/// without sorting.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared compile-time specialized SoA dispatch for graph and exhaustive search"
+)]
+fn run_soa_search<T>(
+    body: &InternalBody,
+    kernel: MetricKernel,
+    has_dispersion: bool,
+    query: &[f32],
+    mode: SearchMode,
+    graph_args: Option<(&Graph, usize, usize, &mut Workspace)>,
+    out: &mut Vec<T>,
+    check: &dyn Fn() -> Result<()>,
+    map: impl Fn(u32, f64) -> T + Copy,
+) -> Result<Stats> {
+    fn execute<D: graph::DistanceEval, T>(
+        n: usize,
+        distance: &D,
+        graph_args: Option<(&Graph, usize, usize, &mut Workspace)>,
+        out: &mut Vec<T>,
+        check: &dyn Fn() -> Result<()>,
+        map: impl Fn(u32, f64) -> T + Copy,
+    ) -> Result<Stats> {
+        match graph_args {
+            Some((graph, beam, ef, scratch)) => {
+                graph.search_into(ef, beam, distance, check, scratch, out, map)
+            }
+            None => score_exhaustive_loop(n, distance, out, check, map),
+        }
+    }
+
+    let n = body.len();
+    let is_l2 = uses_l2_kernel(kernel, mode);
+    let use_dispersion = mode == SearchMode::Query && has_dispersion;
+    debug_assert!(!use_dispersion || !is_l2);
+    let fallback_kernel = MetricKernel::new(
+        kernel.dimension(),
+        if is_l2 { Metric::L2 } else { Metric::Cosine },
+    )?;
+    match (is_l2, use_dispersion) {
+        (true, _) => {
+            let distance = SoaDistance::<true, false> {
+                body,
+                query,
+                fallback_kernel,
+            };
+            execute(n, &distance, graph_args, out, check, map)
+        }
+        (false, false) => {
+            let distance = SoaDistance::<false, false> {
+                body,
+                query,
+                fallback_kernel,
+            };
+            execute(n, &distance, graph_args, out, check, map)
+        }
+        (false, true) => {
+            let distance = SoaDistance::<false, true> {
+                body,
+                query,
+                fallback_kernel,
+            };
+            execute(n, &distance, graph_args, out, check, map)
+        }
+    }
+}
+
 /// Exhaustive scalar scoring over contiguous SoA projections when `beam >= n`,
-/// writing mapped `(PartitionKey, f64)` results directly into `out`.
+/// writing mapped `(PartitionKey, f64)` results directly into `out` in key
+/// order (callers feed order-independent bounded heaps).
 pub(super) fn search_soa_exhaustive_into(
     body: &InternalBody,
     kernel: MetricKernel,
@@ -591,23 +592,27 @@ pub(super) fn search_soa_exhaustive_into(
     out: &mut Vec<(PartitionKey, f64)>,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Stats> {
+    if query.len() != kernel.dimension() {
+        return Err(Error::invalid_argument());
+    }
+    debug_assert!(query.iter().all(|v| v.is_finite()));
     let keys = body.keys();
-    score_soa_exhaustive_into(
+    run_soa_search(
         body,
         kernel,
         has_dispersion,
         query,
         mode,
+        None,
         out,
         check,
         |node, distance| (keys[node as usize], distance),
-        |a, b| compare_finite(a.1, b.1).then_with(|| a.0.cmp(&b.0)),
     )
 }
 
-/// Specialized zero-branch graph search directly over contiguous SoA projections,
-/// validating `query` once at entry and writing mapped `(PartitionKey, f64)`
-/// candidates directly into `out`.
+/// Specialized zero-branch graph search directly over contiguous SoA projections
+/// for already-validated routing queries, writing mapped `(PartitionKey, f64)`
+/// candidates directly into `out` in deterministic arbitrary order.
 #[expect(
     clippy::too_many_arguments,
     reason = "specialized SoA graph search avoiding enum dispatch and intermediate allocations"
@@ -625,25 +630,21 @@ pub(super) fn search_soa_into(
     out: &mut Vec<(PartitionKey, f64)>,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Stats> {
-    if beam == 0 || ef == 0 || graph.node_count() != body.len() {
+    if beam == 0 || ef == 0 || graph.node_count() != body.len() || query.len() != kernel.dimension()
+    {
         return Err(Error::invalid_argument());
     }
-    kernel.validate_routing(query)?;
+    debug_assert!(query.iter().all(|v| v.is_finite()));
     let beam = beam.min(body.len());
-    if beam == body.len() {
-        return search_soa_exhaustive_into(body, kernel, has_dispersion, query, mode, out, check);
-    }
+    let graph_args = (beam < body.len()).then_some((graph, beam, ef, scratch));
     let keys = body.keys();
-    dispatch_soa_search(
+    run_soa_search(
         body,
         kernel,
         has_dispersion,
-        graph,
         query,
-        beam,
-        ef,
         mode,
-        scratch,
+        graph_args,
         out,
         check,
         |node, distance| (keys[node as usize], distance),
@@ -784,34 +785,21 @@ pub(crate) fn search_graph_scoring(
     }
     let has_dispersion = kernel.metric() == Metric::Cosine && body.has_dispersions();
     let mut hits = Vec::new();
-    let stats = if beam == body.len() {
-        score_soa_exhaustive_into(
-            body,
-            kernel,
-            has_dispersion,
-            query,
-            mode,
-            &mut hits,
-            check,
-            |node, distance| Candidate { node, distance },
-            |a, b| compare_finite(a.distance, b.distance).then_with(|| a.node.cmp(&b.node)),
-        )?
-    } else {
-        dispatch_soa_search(
-            body,
-            kernel,
-            has_dispersion,
-            graph,
-            query,
-            beam,
-            ef,
-            mode,
-            scratch,
-            &mut hits,
-            check,
-            |node, distance| Candidate { node, distance },
-        )?
-    };
+    let graph_args = (beam < body.len()).then_some((graph, beam, ef, scratch));
+    let stats = run_soa_search(
+        body,
+        kernel,
+        has_dispersion,
+        query,
+        mode,
+        graph_args,
+        &mut hits,
+        check,
+        |node, distance| Candidate { node, distance },
+    )?;
+    hits.sort_unstable_by(|a, b| {
+        compare_finite(a.distance, b.distance).then_with(|| a.node.cmp(&b.node))
+    });
     Ok((hits, stats))
 }
 

@@ -163,10 +163,10 @@ concurrently via `batch_scan_raw_validated` (2 RTTs instead of 3) before
 restoring the persisted CSR topology (`restore_graph_from_bytes`). Under
 [ADR 0019](../adr/0019-fail-closed-and-verify-offline.md), cold search load
 enforces descriptor envelope checks (epoch, node count, exact byte length,
-configured `M`), payload XXH3-128 checksum, and all structural CSR invariants
-fail-closed (header sizes, reserved bytes, levels, entry point, degree limits,
-strictly ascending in-bounds loop-free edge targets, upper-layer target level
-membership, and `< beam` search validation for panic-free execution), while
+configured `M`), payload XXH3-128 checksum, and all structural CSR invariants fail-closed (header sizes, reserved bytes,
+exact edge counts, levels, entry point, degree limits, strictly ascending
+in-bounds loop-free edge targets, upper-layer target level membership, and
+`< beam` search validation for panic-free execution), while
 deferring the 50 MiB centroid `identity()` hash and full layer-0 reachability
 DFS to offline `Index::verify` and maintenance transitions (`validate_encoded`,
 `restore_graph_admitted`, `admit_cached_validation`). Loading performs no construction,
@@ -288,12 +288,12 @@ counts conflict ranges as well as mutation bytes; fitting each chunk under the
 value limit is insufficient.
 
 The [compact encoding bound](../../src/search/local_hnsw/codec.rs) is
-`12 + n * (1 + (h + 1) + 2 * (2*M + h*M))` bytes, where
+`16 + n * (1 + (h + 1) + 2 * (2*M + h*M))` bytes, where
 `h = floor(log_M(16386))`. Across the supported `2 <= M <= 16`, the maximum is
-`12 + 165*n` at `M=16`, `h=3`. A split drain keeps the source/receiver combined
+`16 + 165*n` at `M=16`, `h=3`. A split drain keeps the source/receiver combined
 count at most 16,386. A merge drain can combine a source below minimum occupancy
 (at most 127 nodes) and a receiver up to 16,386 nodes. The latter bounds both
-replacement streams by `2*12 + (127 + 16386)*165 = 2,724,669` compact payload
+replacement streams by `2*16 + (127 + 16386)*165 = 2,724,677` compact payload
 bytes. At 99,995 payload bytes per complete 100,000-byte chunk value this uses
 at most 29 chunks across both streams (at most 1 chunk for the source and 28 for
 the receiver). Graph metadata and obsolete tail deletes remain inside the shared
