@@ -37,8 +37,8 @@ floats) executes inline on the Tokio worker without `spawn_blocking` hops, while
 larger warm searches, cold graph restorations, and offline graph verification
 use the separate owned blocking-CPU boundary described below.
 
-Retained filtered traversal (`Exact` and `LazyHnswFallback`) and graph routing
-have a per-query working-byte ceiling configured by
+Retained filtered `EffectiveLeaves` traversal (`Exact` and `PartitionLocalHnsw`)
+and graph routing have a per-query working-byte ceiling configured by
 `RuntimeConfig::with_routing_working_bytes` (admitted via unified
 `GraphMemoryModel` coarse phase bounds); its accounting contract belongs to
 [Search](search.md#graph-index-bodies). Offloaded restore and query tasks,

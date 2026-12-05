@@ -174,16 +174,19 @@ repair, or distance computation.
 
 Missing mandatory graph records (for internal partitions with `>= 64` entries)
 or malformed/mismatched persisted data are `Corruption` for `PartitionLocalHnsw`
-and `LazyHnswFallback` queries and `Index::verify`; corruption never falls back
-to Exact routing. Per [ADR 0019](../adr/0019-fail-closed-and-verify-offline.md),
-explicit `RoutingMode::Exact` routes directly over SoA Child Entries—reusing
-cached `InternalGraph` projections (`Arc<InternalBody>`) on warm hits without
-reading `GraphDescriptor` or `GraphChunk` records or restoring CSR topology;
-automatic filtered `LazyHnswFallback` routes via HNSW first and falls back to
-Exact over the already-held `Arc<InternalBody>` only when valid HNSW leaves run
-dry before reaching `leaf_beam`. Internal partitions with fewer than
-`GRAPH_MIN_NODES` (64) entries must have neither a descriptor nor chunks and
-route via exact scan; stray graph keys on those partitions are `Corruption`.
+queries (both unfiltered and filtered, automatic or explicit) and
+`Index::verify`; corruption never falls back to Exact routing. Per
+[ADR 0019](../adr/0019-fail-closed-and-verify-offline.md), explicit
+`RoutingMode::Exact` routes directly over SoA Child Entries—reusing cached
+`InternalGraph` projections (`Arc<InternalBody>`) on warm hits without reading
+`GraphDescriptor` or `GraphChunk` records or restoring CSR topology; filtered
+`EffectiveLeaves` queries under `RoutingMode::PartitionLocalHnsw` (automatic or
+explicit, with default or custom `ef_search`) route via HNSW first and fall back
+lazily per parent to Exact over the already-held `Arc<InternalBody>` only when
+valid HNSW leaves run dry before reaching `leaf_beam` (or when anti-starvation
+triggers expansion). Internal partitions with fewer than `GRAPH_MIN_NODES` (64)
+entries must have neither a descriptor nor chunks and route via exact scan;
+stray graph keys on those partitions are `Corruption`.
 
 ## Initial construction
 

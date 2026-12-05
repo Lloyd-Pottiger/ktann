@@ -22,21 +22,31 @@ snapshot consistency and bounded approximate outcomes remain in force.
   `M = min(max(16, k + ceil(k / 4)), 65_536)` (`DEFAULT_EXACT_RERANK_FLOOR = 16`),
   and `SearchBudgetUsage::exact_rerank_candidates` reports actual reranked
   candidates observationally (identical cold vs warm).
-- **Default visited-partition budget and `RoutingMode`**:
+- **Default visited-partition budget, `RoutingMode`, and `ef_search`**:
   `DEFAULT_VISITED_PARTITIONS` increases from `1,024` to `4,096` (hard cap
-  `16,384`). `RoutingMode` has no `Default` impl; leaving
-  `SearchOptions::routing_mode` unset (`None`) selects automatic routing.
-- **Lazy HNSW-first filtered routing (`LazyHnswFallback`)**: on a Local Graph
-  Index, automatic filtered search (`routing_mode == None` with a residual leaf
-  predicate) routes internal partitions via HNSW first
-  (`ef_search = 64`, `effective_ef = min(n, max(ef_search, B))`), retaining
-  each HNSW-routed parent (`HnswFallbackParent` with sorted `hnsw_emitted`
-  child keys) and falling back lazily per parent to Exact SoA scan only when
-  HNSW-selected leaves run dry before reaching `leaf_beam` effective leaves
-  (skipping same-parent emitted children while still failing closed on
-  multi-parent DAG duplicates).
+  `16,384`). `RoutingMode` has two unit variants (`Exact` and
+  `PartitionLocalHnsw`) with no `Default` impl; leaving
+  `SearchOptions::routing_mode` unset (`None`) selects automatic routing
+  (`Exact` on graphless indexes, `PartitionLocalHnsw` on graph-enabled indexes).
+  `SearchOptions::ef_search` is an independent optional positive HNSW expansion
+  parameter defaulting to `64` when routing via `PartitionLocalHnsw` (rejected
+  on graphless indexes and when paired with explicit `RoutingMode::Exact`).
+- **Orthogonal filtered `EffectiveLeaves` and lazy HNSW fallback**: filtered vs
+  unfiltered traversal policy is strictly orthogonal to `RoutingMode`. Every
+  search with a residual leaf predicate uses `EffectiveLeaves` mode (under
+  either `Exact` or `PartitionLocalHnsw`, whether selected automatically or
+  explicitly, with default or custom `ef_search`), superseding the 2026-11-06
+  exception for explicit HNSW traversal. Under `PartitionLocalHnsw` with
+  `EffectiveLeaves`, internal partitions route via HNSW first
+  (`effective_ef = min(n, max(ef_search, B))`), retaining each HNSW-routed
+  parent (`HnswFallbackParent` with sorted `hnsw_emitted` child keys) and
+  falling back lazily per parent to Exact SoA scan only when HNSW-selected
+  leaves run dry before reaching `leaf_beam` effective leaves (or when
+  anti-starvation triggers expansion), skipping same-parent emitted children
+  while still failing closed on multi-parent DAG duplicates and corrupt
+  persisted graphs.
 - **`EffectiveLeaves` wave floor and anti-starvation**: filtered traversal
-  (`Exact` and `LazyHnswFallback`) applies an adaptive refill wave floor
+  (`Exact` and `PartitionLocalHnsw`) applies an adaptive refill wave floor
   `MIN_EFFECTIVE_LEAF_WAVE = 16` (clamped by `leaf_beam` and remaining visits)
   to prevent geometric wave collapse on moderate-selectivity filters, plus
   per-tree anti-starvation (`leaves_since_expand >= leaf_beam`) so deeper
