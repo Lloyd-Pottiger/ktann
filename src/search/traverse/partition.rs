@@ -281,9 +281,8 @@ impl PartitionReader {
         }))
     }
 
-    /// Classifies `resolved` against `predicate`, using zero-allocation
-    /// [`PartitionSynopsis::classify_raw`] when `PartitionCache` is disabled
-    /// and otherwise decoding once and queueing a validated cache install.
+    /// Classifies `resolved` against `predicate`, decoding raw bytes once and
+    /// queueing a validated cache install whenever `PartitionCache` is enabled.
     fn classify_and_cache_synopsis(
         context: &VisitContext<'_>,
         tree_key: &TreeKey,
@@ -293,40 +292,23 @@ impl PartitionReader {
         resolved: ResolvedSynopsis,
         synopses_to_install: &mut Vec<CachedSynopsisInstall>,
     ) -> Result<SynopsisClassification> {
-        let index = context.manifest.logical_index_id();
         let entry_count = header.entry_count();
-        match resolved {
-            ResolvedSynopsis::Cached(arc) => predicate.classify(&arc, entry_count),
-            ResolvedSynopsis::Decoded(synopsis) => {
-                let classification = predicate.classify(&synopsis, entry_count)?;
-                if context.cache.capacity_bytes() > 0 {
-                    synopses_to_install.push(CachedSynopsisInstall {
-                        index,
-                        tree_key: tree_key.clone(),
-                        partition,
-                        epoch: header.cache_epoch(),
-                        synopsis: Arc::new(synopsis),
-                    });
-                }
-                Ok(classification)
-            }
-            ResolvedSynopsis::Raw(raw) => {
-                if context.cache.capacity_bytes() == 0 {
-                    PartitionSynopsis::classify_raw(&raw, context.manifest, predicate, entry_count)
-                } else {
-                    let synopsis = PartitionSynopsis::decode_raw(raw, context.manifest)?;
-                    let classification = predicate.classify(&synopsis, entry_count)?;
-                    synopses_to_install.push(CachedSynopsisInstall {
-                        index,
-                        tree_key: tree_key.clone(),
-                        partition,
-                        epoch: header.cache_epoch(),
-                        synopsis: Arc::new(synopsis),
-                    });
-                    Ok(classification)
-                }
-            }
+        let synopsis = match resolved {
+            ResolvedSynopsis::Cached(arc) => return predicate.classify(&arc, entry_count),
+            ResolvedSynopsis::Decoded(synopsis) => synopsis,
+            ResolvedSynopsis::Raw(raw) => PartitionSynopsis::decode_raw(raw, context.manifest)?,
+        };
+        let classification = predicate.classify(&synopsis, entry_count)?;
+        if context.cache.capacity_bytes() > 0 {
+            synopses_to_install.push(CachedSynopsisInstall {
+                index: context.manifest.logical_index_id(),
+                tree_key: tree_key.clone(),
+                partition,
+                epoch: header.cache_epoch(),
+                synopsis: Arc::new(synopsis),
+            });
         }
+        Ok(classification)
     }
 
     /// Combines a prefetched `DrainHeader` (and `DrainSynopsis` when filtering)
