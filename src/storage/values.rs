@@ -636,37 +636,42 @@ impl<'a> ValueCodec<'a> {
         f(&bytes[vec_start..vec_end])
     }
 
-    /// Decodes a canonical `ChildEntry` from a borrowed slice into
-    /// caller-provided `centroid_out`, validating its frame, embedded child
-    /// Partition Key against `expected_child`, canonical centroid components,
-    /// canonical dispersion, and exact byte exhaustion without allocating a
-    /// `ChildEntry` or `Arc<[f32]>`.
+    /// Decodes a canonical `ChildEntry` from a borrowed slice by appending its
+    /// validated centroid components directly into `centroids_out` without
+    /// pre-zeroing, validating its frame, embedded child Partition Key against
+    /// `expected_child`, canonical centroid components, canonical dispersion,
+    /// and exact byte exhaustion. Leaves `centroids_out` unchanged on error.
     pub(crate) fn decode_child_entry_into(
         self,
         expected_child: crate::api::PartitionKey,
         bytes: impl AsRef<[u8]>,
-        centroid_out: &mut [f32],
+        centroids_out: &mut Vec<f32>,
     ) -> Result<f64> {
         let manifest = self.require_manifest()?;
-        if centroid_out.len() != manifest.config().dimension() {
-            return Err(corrupt());
-        }
+        let dim = manifest.config().dimension();
+        let start = centroids_out.len();
         let mut decoder = Decoder::framed(ValueKind::ChildEntry, bytes.as_ref())?;
         let child = decoder.partition_key()?;
         if child != expected_child {
             return Err(corrupt());
         }
-        decoder.canonical_f32s_into(centroid_out)?;
-        let bits = decoder.u64()?;
-        if bits == (-0.0_f64).to_bits() {
-            return Err(corrupt());
+        decoder.canonical_f32s_extend(dim, centroids_out)?;
+        let result = (|| {
+            let bits = decoder.u64()?;
+            if bits == (-0.0_f64).to_bits() {
+                return Err(corrupt());
+            }
+            let dispersion = f64::from_bits(bits);
+            if !dispersion.is_finite() || !(0.0..=1.0).contains(&dispersion) {
+                return Err(corrupt());
+            }
+            decoder.finish()?;
+            Ok(if dispersion == 0.0 { 0.0 } else { dispersion })
+        })();
+        if result.is_err() {
+            centroids_out.truncate(start);
         }
-        let dispersion = f64::from_bits(bits);
-        if !dispersion.is_finite() || !(0.0..=1.0).contains(&dispersion) {
-            return Err(corrupt());
-        }
-        decoder.finish()?;
-        Ok(if dispersion == 0.0 { 0.0 } else { dispersion })
+        result
     }
 
     /// Decodes a canonical `LeafEntry` from a borrowed slice directly into
@@ -853,12 +858,20 @@ mod size_tests {
         let centroid = PartitionCentroid::with_dispersion([0.25_f32, 0.75_f32], 0.5).unwrap();
         let child = ChildEntry::from_centroid(pk(9), centroid);
         let encoded_child = codec.encode(&PersistentValue::ChildEntry(child)).unwrap();
-        let mut centroid_out = [0.0_f32; 2];
+        let mut centroid_out = Vec::with_capacity(2);
         let dispersion = codec
             .decode_child_entry_into(pk(9), encoded_child.as_slice(), &mut centroid_out)
             .unwrap();
         assert_eq!(centroid_out, [0.25_f32, 0.75_f32]);
         assert_eq!(dispersion, 0.5);
+
+        let mut bad_child = encoded_child.clone();
+        bad_child.push(0);
+        let err = codec
+            .decode_child_entry_into(pk(9), bad_child.as_slice(), &mut centroid_out)
+            .unwrap_err();
+        assert_eq!(err.kind(), crate::api::ErrorKind::Corruption);
+        assert_eq!(centroid_out, [0.25_f32, 0.75_f32]);
 
         let code = crate::search::rabitq::RaBitQ::quantize(&[1.0_f32, 0.5_f32]).unwrap();
         let leaf = LeafEntry::new(

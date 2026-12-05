@@ -325,7 +325,10 @@ async fn pagination_and_snapshot_expiry_never_publish_partial_graphs() {
 async fn concurrent_cold_fills_and_shared_warm_queries_survive_eviction() {
     let fixture = Fixture::new(Metric::L2, 1, 1);
     let measure = PartitionCache::new(W as u64);
-    let bytes = fixture.load(&measure).await.body.bytes;
+    let bytes = body_entry_bytes(
+        fixture.tree.as_bytes().len(),
+        fixture.load(&measure).await.body.bytes,
+    );
     let cache = Arc::new(PartitionCache::new(bytes));
     let mut cold = Vec::new();
     for _ in 0..4 {
@@ -459,7 +462,7 @@ async fn restored_queries_match_native_search_for_all_metrics() {
         );
         assert_eq!(raw.scans, 0);
         let warm = warm.restore(&cache, &|| Ok(())).unwrap();
-        let bytes = warm.body.bytes;
+        let bytes = body_entry_bytes(fixture.tree.as_bytes().len(), warm.body.bytes);
         assert_eq!(cache.total_bytes(), bytes);
         assert_eq!(warm.search(&query, 7, 12, &|| Ok(())).unwrap().0, actual);
     }
@@ -576,7 +579,7 @@ async fn admission_charges_distinct_cold_and_warm_memory_models() {
         GraphRead::Cached(_)
     ));
 
-    let bytes = held.body.bytes;
+    let bytes = body_entry_bytes(fixture.tree.as_bytes().len(), held.body.bytes);
     let exact_capacity = PartitionCache::new(bytes);
     fixture.load(&exact_capacity).await;
     assert_eq!(exact_capacity.total_bytes(), bytes);
@@ -935,7 +938,28 @@ async fn query_workspace_reuses_and_grows_across_graphs_and_skips_exhaustive() {
         assert_eq!(ws.visited_ptr(), visited_ptr);
     }
 
-    // A larger graph reallocates cleanly and matches fresh-workspace search.
+    // Growing `n` within the same 64-node word boundary (70 -> 128) prepares
+    // in place via `Workspace::prepare` without reallocating the visited bitset.
+    let mid70 = Fixture::with_size(Metric::L2, 4, 1, 70, 4)
+        .load(&cache)
+        .await;
+    let mut inplace_ws = QueryWorkspace::default();
+    mid70
+        .search_with_workspace(&query, 7, 12, &mut inplace_ws, &|| Ok(()))
+        .unwrap();
+    let ptr_70 = inplace_ws.inner.as_ref().unwrap().visited_ptr();
+    assert_eq!(inplace_ws.inner.as_ref().unwrap().max_nodes(), 70);
+    medium_graph
+        .search_with_workspace(&query, 7, 12, &mut inplace_ws, &|| Ok(()))
+        .unwrap();
+    assert_eq!(inplace_ws.inner.as_ref().unwrap().max_nodes(), 128);
+    assert_eq!(
+        inplace_ws.inner.as_ref().unwrap().visited_ptr(),
+        ptr_70,
+        "Workspace::prepare must grow max_nodes in place without reallocating visited"
+    );
+
+    // A larger graph grows cleanly in place and matches fresh-workspace search.
     let (hits_large, _) = large_graph
         .search_with_workspace(&query, 7, 12, &mut workspace, &|| Ok(()))
         .unwrap();

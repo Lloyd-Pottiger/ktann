@@ -9,6 +9,7 @@
 
 use std::cmp::Ordering;
 use std::mem::size_of;
+use std::sync::Arc;
 
 use crate::api::{Error, ErrorKind, MAX_DIMENSION, Metric, Result};
 use crate::storage::values::PartitionCentroid;
@@ -635,9 +636,10 @@ impl ExactQuery<'_> {
 
     /// Scores a validated finite record of the query dimension, returning its
     /// deterministic exact ranking value.
-    #[cfg(test)]
     pub(crate) fn distance_validated(&self, record: &[f32]) -> Result<f64> {
-        debug_assert_eq!(record.len(), self.components.len());
+        if record.len() != self.components.len() {
+            return Err(Error::new(ErrorKind::Corruption));
+        }
         let (r_blocks, r_tail) = record.as_chunks::<8>();
         self.score_blocks(r_blocks.iter().copied(), r_tail.iter().copied())
     }
@@ -696,6 +698,15 @@ fn validate_canonical_le_f32s(raw_vector: &[u8], dim: usize) -> Result<()> {
         return Err(Error::new(ErrorKind::Corruption));
     }
     Ok(())
+}
+
+/// Validates that `raw_vector` holds `dim` canonical little-endian `f32`
+/// values (rejecting `NaN`, `±Inf`, and `-0.0` fail-closed as `Corruption`)
+/// and decodes them into an exact-sized `Arc<[f32]>` in one allocation.
+pub(crate) fn decode_canonical_le_f32s(raw_vector: &[u8], dim: usize) -> Result<Arc<[f32]>> {
+    validate_canonical_le_f32s(raw_vector, dim)?;
+    let (chunks, _) = raw_vector.as_chunks::<4>();
+    Ok(chunks.iter().copied().map(f32::from_le_bytes).collect())
 }
 
 #[inline(always)]

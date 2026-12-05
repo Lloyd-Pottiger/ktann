@@ -325,6 +325,7 @@ impl Workspace {
     }
 
     /// Maximum graph node count covered by the allocated visited bitset.
+    #[cfg(test)]
     #[must_use]
     pub(crate) const fn max_nodes(&self) -> usize {
         self.max_nodes

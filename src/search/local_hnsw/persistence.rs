@@ -767,9 +767,9 @@ impl ChunkAssembler {
     }
 
     /// Validates the next contiguous chunk ordinal and payload width, hashing
-    /// its bytes while hot in cache and appending them to the assembled buffer.
-    pub(crate) fn push(&mut self, ordinal: u32, chunk: &GraphChunk) -> Result<()> {
-        let bytes = chunk.bytes();
+    /// raw chunk bytes while hot in cache and appending them to the assembled
+    /// buffer without requiring a [`GraphChunk`] wrapper.
+    pub(crate) fn push_bytes(&mut self, ordinal: u32, bytes: &[u8]) -> Result<()> {
         let remaining = self
             .expected_bytes
             .checked_sub(self.payload.len())
@@ -785,6 +785,12 @@ impl ChunkAssembler {
         self.payload.extend_from_slice(bytes);
         self.seen_chunks += 1;
         Ok(())
+    }
+
+    /// Validates the next contiguous chunk ordinal and payload width, hashing
+    /// its bytes while hot in cache and appending them to the assembled buffer.
+    pub(crate) fn push(&mut self, ordinal: u32, chunk: &GraphChunk) -> Result<()> {
+        self.push_bytes(ordinal, chunk.bytes())
     }
 
     /// Verifies complete chunk coverage, exact total length, and fused

@@ -4,12 +4,14 @@ use super::*;
 use crate::search::local_hnsw::{
     GraphMemoryModel, Parameters, Stats, Workspace,
     body::InternalGraphBody,
-    persistence::{GraphSource, validate_descriptor_envelope},
+    persistence::{
+        ChunkAssembler, GraphSource, VerifiedGraphPayload, validate_descriptor_envelope,
+    },
 };
 use crate::search::numeric::MetricKernel;
 use crate::storage::keys::{LogicalKey, parse_raw_graph_chunk_key};
 use crate::storage::values::{
-    GRAPH_CHUNK_BYTES, GraphChunk, GraphDescriptor, PersistentValue, requires_persisted_graph,
+    GraphChunk, GraphDescriptor, PersistentValue, requires_persisted_graph,
 };
 
 /// Query-owned reusable `ef`-sized HNSW workspace shared across internal visits.
@@ -23,23 +25,24 @@ pub(crate) struct QueryWorkspace {
 }
 
 impl QueryWorkspace {
-    /// Returns a workspace meeting `(n, ef)` within `available` bytes, reusing
-    /// the existing allocation whenever it already fits or dropping it before
-    /// allocating a fresh one so peak scratch stays within `available`.
+    /// Returns a workspace meeting `(n, ef)` within `available` bytes,
+    /// preparing any existing allocation in place (growing `visited` and heaps
+    /// when the grown footprint fits `available`, or releasing oversized
+    /// buffers before re-reserving under a tighter ceiling).
     fn get_or_alloc(&mut self, n: usize, ef: usize, available: usize) -> Result<&mut Workspace> {
-        let reusable = self
-            .inner
-            .as_ref()
-            .is_some_and(|ws| ws.max_nodes() >= n && ws.allocated_bytes() <= available);
-        if !reusable {
-            self.inner = None;
-            let ws = Workspace::new(n, ef)?;
-            if ws.allocated_bytes() > available {
-                return Err(limit());
+        match self.inner.take() {
+            Some(mut ws) => {
+                ws.prepare(n, ef, available)?;
+                Ok(self.inner.insert(ws))
             }
-            return Ok(self.inner.insert(ws));
+            None => {
+                let ws = Workspace::new(n, ef)?;
+                if ws.allocated_bytes() > available {
+                    return Err(limit());
+                }
+                Ok(self.inner.insert(ws))
+            }
         }
-        self.inner.as_mut().ok_or_else(limit)
     }
 }
 
@@ -73,7 +76,7 @@ pub(crate) struct GraphLoad {
     children: Arc<InternalBody>,
     body_bytes: u64,
     descriptor: GraphDescriptor,
-    encoded: Vec<u8>,
+    encoded: VerifiedGraphPayload,
     working_bytes: usize,
 }
 
@@ -295,7 +298,7 @@ pub(crate) async fn scan_internal_and_graph_chunks<
             range: LogicalRange::child_entries(manifest, tree, parent)?,
             cursor: None,
             done: false,
-            builder: InternalBodyBuilder::new(dim, expected_children.min(limits.item_limit)),
+            builder: InternalBodyBuilder::try_with_exact_capacity(dim, expected_children)?,
         })),
     };
     let chunk_range = LogicalRange::graph_chunks(manifest, tree, parent)?;
@@ -465,10 +468,7 @@ pub(crate) async fn read_graph<T: LogicalReader>(
         return Err(limit());
     }
 
-    let expected_chunks = descriptor.chunks();
-    let mut encoded = Vec::new();
-    encoded.try_reserve_exact(length).map_err(|_| limit())?;
-    let mut seen_chunks = 0_u32;
+    let mut assembler = ChunkAssembler::new(&descriptor, length)?;
 
     let children = scan_internal_and_graph_chunks(
         txn,
@@ -479,24 +479,11 @@ pub(crate) async fn read_graph<T: LogicalReader>(
         cached_projections,
         BODY_SCAN_LIMITS,
         check,
-        |ordinal, chunk| {
-            let payload = chunk.bytes();
-            let remaining = length.checked_sub(encoded.len()).ok_or_else(corrupt)?;
-            let expected = remaining.min(GRAPH_CHUNK_BYTES);
-            if ordinal != seen_chunks || seen_chunks >= expected_chunks || payload.len() != expected
-            {
-                return Err(corrupt());
-            }
-            encoded.extend_from_slice(payload);
-            seen_chunks += 1;
-            Ok(())
-        },
+        |ordinal, chunk| assembler.push_bytes(ordinal, chunk.bytes()),
     )
     .await?;
 
-    if seen_chunks != expected_chunks || encoded.len() != length {
-        return Err(corrupt());
-    }
+    let encoded = assembler.finish()?;
     let body_bytes = (size_of::<CachedBody>() as u64).saturating_add(children.heap_bytes() as u64);
     check()?;
     Ok(GraphRead::Load(Box::new(GraphLoad {

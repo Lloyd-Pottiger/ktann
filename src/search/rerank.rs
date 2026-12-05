@@ -3,16 +3,16 @@
 //! Only SQL TRUE entries qualify. Following ADR 0019, reranking trusts
 //! atomically maintained projections: for candidates originating from a `Ready`
 //! Leaf Partition, it first batch-probes [`PartitionCache`] for validated
-//! canonical raw little-endian `f32` vector bytes keyed by `(index, tree_key,
-//! partition, record_id, ready_epoch)` (zero KV reads on warm hits). Cache
-//! misses and candidates from transitional leaf states batch-read only
-//! `LogicalKey::Record` from one snapshot and validate each `VectorRecord`'s
-//! frame, embedded Record ID (zero-copy), trailing filter fields, and exact
-//! exhaustion before validating canonical little-endian `f32` bits and exact
-//! eight-chain `f64` distance ranking directly over the raw vector bytes — and
-//! only after full fail-closed validation succeeds are `Ready`-leaf vector
-//! bytes published to [`PartitionCache`]. Ties use unsigned lexicographic
-//! Record ID order, and L2 square roots run only on the final `<= k` winners.
+//! canonical `f32` vectors keyed by `(index, tree_key, partition, record_id,
+//! ready_epoch)` (zero KV reads on warm hits). Cache misses and candidates from
+//! transitional leaf states batch-read only `LogicalKey::Record` from one
+//! snapshot and validate each `VectorRecord`'s frame, embedded Record ID
+//! (zero-copy), trailing filter fields, and exact exhaustion before validating
+//! canonical little-endian `f32` bits and exact eight-chain `f64` distance
+//! ranking — and only after full fail-closed validation succeeds are
+//! `Ready`-leaf vectors published to [`PartitionCache`]. Ties use unsigned
+//! lexicographic Record ID order, and L2 square roots run only on the final
+//! `<= k` winners.
 
 use std::sync::Arc;
 
@@ -29,7 +29,7 @@ use super::cache::{CachedRecordInstall, PartitionCache};
 use super::candidates::LeafCandidate;
 #[cfg(test)]
 use super::numeric::MetricKernel;
-use super::numeric::{ExactQuery, compare_finite};
+use super::numeric::{ExactQuery, compare_finite, decode_canonical_le_f32s};
 
 /// Target raw-record payload budget per backend rerank batch (4 MiB).
 const TARGET_RECORD_BATCH_BYTES: usize = 4 * 1024 * 1024;
@@ -138,7 +138,7 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
                 coop.yield_now(check).await?;
             }
 
-            let mut cached: Vec<Option<Arc<[u8]>>> = Vec::new();
+            let mut cached: Vec<Option<Arc<[f32]>>> = Vec::new();
             if cache_enabled {
                 ready_slots.clear();
                 let mut lookup_reqs = Vec::new();
@@ -197,8 +197,8 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
                     coop.consume(uncharged * record_work, check).await?;
                     uncharged = 0;
                 }
-                if let Some(vec_bytes) = cached.get_mut(slot).and_then(Option::take) {
-                    let ranking = exact_query.distance_le_bytes(&vec_bytes)?;
+                if let Some(vector) = cached.get_mut(slot).and_then(Option::take) {
+                    let ranking = exact_query.distance_validated(&vector)?;
                     scored.push((candidate.take_record_id(), ranking));
                 } else {
                     let raw = raw_misses
@@ -218,27 +218,30 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
                     };
                     // Validate frame, embedded Record ID, trailing filter fields,
                     // exact exhaustion, and canonical LE f32 vector bits before
-                    // copying vector bytes for cache publication (ADR 0019).
+                    // publishing validated `Arc<[f32]>` vectors (ADR 0019).
                     let (ranking, cached_vec) = codec.decode_vector_record_with(
                         candidate.record_id(),
                         raw,
                         |vec_bytes| {
-                            let ranking = exact_query.distance_le_bytes(vec_bytes)?;
-                            let cached_vec = ready_to_cache.map(|_| Arc::<[u8]>::from(vec_bytes));
-                            Ok((ranking, cached_vec))
+                            if ready_to_cache.is_some() {
+                                let vector = decode_canonical_le_f32s(vec_bytes, dimension)?;
+                                let ranking = exact_query.distance_validated(&vector)?;
+                                Ok((ranking, Some(vector)))
+                            } else {
+                                let ranking = exact_query.distance_le_bytes(vec_bytes)?;
+                                Ok((ranking, None))
+                            }
                         },
                     )?;
                     let id = candidate.take_record_id();
-                    if let Some(((tree_key, ready), vector_le_bytes)) =
-                        ready_to_cache.zip(cached_vec)
-                    {
+                    if let Some(((tree_key, ready), vector)) = ready_to_cache.zip(cached_vec) {
                         to_install.push(CachedRecordInstall {
                             index,
                             tree_key: tree_key.clone(),
                             partition: ready.partition,
                             record_id: id.clone(),
                             epoch: ready.epoch,
-                            vector_le_bytes,
+                            vector,
                         });
                     }
                     scored.push((id, ranking));
