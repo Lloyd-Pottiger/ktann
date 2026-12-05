@@ -26,7 +26,23 @@ pub(crate) mod key {
     pub(crate) const KIND: &str = "kind";
 }
 
+/// Verifies at compile time that every element of a dense variant list maps
+/// back to its exact ordinal slot.
+macro_rules! assert_dense_all {
+    ($all:expr, $index_fn:expr) => {
+        const _: () = {
+            let all = $all;
+            let mut i = 0;
+            while i < all.len() {
+                assert!($index_fn(all[i]) == i);
+                i += 1;
+            }
+        };
+    };
+}
+
 /// One measured search stage (key `stage`).
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SearchStage {
     /// Tree Key enumeration, tree traversal, and RaBitQ candidate selection.
@@ -36,6 +52,14 @@ pub(crate) enum SearchStage {
 }
 
 impl SearchStage {
+    /// Every variant in declaration order.
+    pub(crate) const ALL: [Self; 2] = [Self::ApproximateSelection, Self::ExactReranking];
+
+    /// Returns the dense ordinal of this variant in [`Self::ALL`].
+    pub(crate) const fn index(self) -> usize {
+        self as usize
+    }
+
     /// Returns the bounded metric label value.
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
@@ -45,7 +69,10 @@ impl SearchStage {
     }
 }
 
+assert_dense_all!(SearchStage::ALL, SearchStage::index);
+
 /// Disjoint phases of one foreground mutation attempt.
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum MutationStage {
     /// Snapshot routing and update-protected route validation.
@@ -57,6 +84,14 @@ pub(crate) enum MutationStage {
 }
 
 impl MutationStage {
+    /// Every variant in declaration order.
+    pub(crate) const ALL: [Self; 3] = [Self::Routing, Self::Prefetch, Self::Apply];
+
+    /// Returns the dense ordinal of this variant in [`Self::ALL`].
+    pub(crate) const fn index(self) -> usize {
+        self as usize
+    }
+
     /// Returns the bounded metric label value.
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
@@ -67,8 +102,11 @@ impl MutationStage {
     }
 }
 
+assert_dense_all!(MutationStage::ALL, MutationStage::index);
+
 /// One observed foreground operation or maintenance write step (key
 /// `operation`).
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Operation {
     /// `Runtime::create_index`.
@@ -114,6 +152,35 @@ pub(crate) enum Operation {
 }
 
 impl Operation {
+    /// Every variant in declaration order.
+    pub(crate) const ALL: [Self; 20] = [
+        Self::CreateIndex,
+        Self::AbortBulkBuild,
+        Self::BulkBuildStatus,
+        Self::OpenBulkBuild,
+        Self::StartBulkBuild,
+        Self::RunBulkBuild,
+        Self::PublishBulkBuild,
+        Self::CleanupBulkBuild,
+        Self::OpenIndex,
+        Self::DropIndex,
+        Self::Insert,
+        Self::Upsert,
+        Self::Delete,
+        Self::BatchMutate,
+        Self::Get,
+        Self::BatchGet,
+        Self::Search,
+        Self::Verify,
+        Self::SplitFixup,
+        Self::MergeFixup,
+    ];
+
+    /// Returns the dense ordinal of this variant in [`Self::ALL`].
+    pub(crate) const fn index(self) -> usize {
+        self as usize
+    }
+
     /// The bounded label value.
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
@@ -141,7 +208,10 @@ impl Operation {
     }
 }
 
+assert_dense_all!(Operation::ALL, Operation::index);
+
 /// The terminal result of one whole write attempt (key `outcome`).
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum WriteAttemptOutcome {
     /// The native commit completed successfully.
@@ -155,6 +225,19 @@ pub(crate) enum WriteAttemptOutcome {
 }
 
 impl WriteAttemptOutcome {
+    /// Every variant in declaration order.
+    pub(crate) const ALL: [Self; 4] = [
+        Self::Committed,
+        Self::RetryableAbort,
+        Self::CommitOutcomeUnknown,
+        Self::Failed,
+    ];
+
+    /// Returns the dense ordinal of this variant in [`Self::ALL`].
+    pub(crate) const fn index(self) -> usize {
+        self as usize
+    }
+
     /// Classifies one completed whole attempt.
     pub(crate) fn from_result<T>(result: &crate::api::Result<T>) -> Self {
         match result {
@@ -183,6 +266,8 @@ impl WriteAttemptOutcome {
     }
 }
 
+assert_dense_all!(WriteAttemptOutcome::ALL, WriteAttemptOutcome::index);
+
 /// The outcome of one operation (key `outcome`): success or the stable
 /// [`ErrorKind`] category.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -194,6 +279,64 @@ pub(crate) enum OperationOutcome {
 }
 
 impl OperationOutcome {
+    /// Every bounded outcome in canonical ordinal order.
+    pub(crate) const ALL: [Self; 23] = [
+        Self::Ok,
+        Self::Error(ErrorKind::InvalidArgument),
+        Self::Error(ErrorKind::IndexAlreadyExists),
+        Self::Error(ErrorKind::IndexBuilding),
+        Self::Error(ErrorKind::BulkBuildSuperseded),
+        Self::Error(ErrorKind::BulkBuildBusy),
+        Self::Error(ErrorKind::IndexNotFound),
+        Self::Error(ErrorKind::IndexDropping),
+        Self::Error(ErrorKind::RecordAlreadyExists),
+        Self::Error(ErrorKind::UnsupportedFormat),
+        Self::Error(ErrorKind::Unsupported),
+        Self::Error(ErrorKind::TransactionTooLarge),
+        Self::Error(ErrorKind::LimitExceeded),
+        Self::Error(ErrorKind::ContentionExhausted),
+        Self::Error(ErrorKind::RetryableAbort),
+        Self::Error(ErrorKind::CommitOutcomeUnknown),
+        Self::Error(ErrorKind::IdExhausted),
+        Self::Error(ErrorKind::DeadlineExceeded),
+        Self::Error(ErrorKind::Cancelled),
+        Self::Error(ErrorKind::RuntimeClosed),
+        Self::Error(ErrorKind::Backend),
+        Self::Error(ErrorKind::Other),
+        Self::Error(ErrorKind::Corruption),
+    ];
+
+    /// Returns the dense ordinal of this outcome in [`Self::ALL`].
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::Ok => 0,
+            Self::Error(kind) => match kind {
+                ErrorKind::InvalidArgument => 1,
+                ErrorKind::IndexAlreadyExists => 2,
+                ErrorKind::IndexBuilding => 3,
+                ErrorKind::BulkBuildSuperseded => 4,
+                ErrorKind::BulkBuildBusy => 5,
+                ErrorKind::IndexNotFound => 6,
+                ErrorKind::IndexDropping => 7,
+                ErrorKind::RecordAlreadyExists => 8,
+                ErrorKind::UnsupportedFormat => 9,
+                ErrorKind::Unsupported => 10,
+                ErrorKind::TransactionTooLarge => 11,
+                ErrorKind::LimitExceeded => 12,
+                ErrorKind::ContentionExhausted => 13,
+                ErrorKind::RetryableAbort => 14,
+                ErrorKind::CommitOutcomeUnknown => 15,
+                ErrorKind::IdExhausted => 16,
+                ErrorKind::DeadlineExceeded => 17,
+                ErrorKind::Cancelled => 18,
+                ErrorKind::RuntimeClosed => 19,
+                ErrorKind::Backend => 20,
+                ErrorKind::Other => 21,
+                ErrorKind::Corruption => 22,
+            },
+        }
+    }
+
     /// Classifies one operation result.
     pub(crate) fn from_result<T>(result: &crate::api::Result<T>) -> Self {
         match result {
@@ -210,6 +353,8 @@ impl OperationOutcome {
         }
     }
 }
+
+assert_dense_all!(OperationOutcome::ALL, OperationOutcome::index);
 
 /// The bounded label value of one stable error category.
 pub(crate) const fn error_kind(kind: ErrorKind) -> &'static str {
@@ -240,6 +385,7 @@ pub(crate) const fn error_kind(kind: ErrorKind) -> &'static str {
 }
 
 /// One Search Budget dimension (key `dimension`).
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum BudgetDimension {
     /// Tree Keys decoded and checked from the directory.
@@ -251,6 +397,18 @@ pub(crate) enum BudgetDimension {
 }
 
 impl BudgetDimension {
+    /// Every variant in declaration order.
+    pub(crate) const ALL: [Self; 3] = [
+        Self::ScannedTreeKeys,
+        Self::VisitedPartitions,
+        Self::ExactRerankCandidates,
+    ];
+
+    /// Returns the dense ordinal of this variant in [`Self::ALL`].
+    pub(crate) const fn index(self) -> usize {
+        self as usize
+    }
+
     /// The bounded label value.
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
@@ -260,6 +418,28 @@ impl BudgetDimension {
         }
     }
 }
+
+assert_dense_all!(BudgetDimension::ALL, BudgetDimension::index);
+
+/// Every Partition Cache level in canonical ordinal order.
+pub(crate) const ALL_CACHE_LEVELS: [PartitionKind; 4] = [
+    PartitionKind::Leaf,
+    PartitionKind::Internal,
+    PartitionKind::Synopsis,
+    PartitionKind::Record,
+];
+
+/// Returns the dense ordinal of one Partition Cache level in [`ALL_CACHE_LEVELS`].
+pub(crate) const fn cache_level_index(kind: PartitionKind) -> usize {
+    match kind {
+        PartitionKind::Leaf => 0,
+        PartitionKind::Internal => 1,
+        PartitionKind::Synopsis => 2,
+        PartitionKind::Record => 3,
+    }
+}
+
+assert_dense_all!(ALL_CACHE_LEVELS, cache_level_index);
 
 /// The bounded label value of one Partition Cache level (key `level`).
 pub(crate) const fn cache_level(kind: PartitionKind) -> &'static str {
@@ -272,6 +452,7 @@ pub(crate) const fn cache_level(kind: PartitionKind) -> &'static str {
 }
 
 /// The result of one Partition Cache lookup (key `result`).
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CacheLookupResult {
     /// The cached body matched the snapshot Header epoch.
@@ -284,6 +465,14 @@ pub(crate) enum CacheLookupResult {
 }
 
 impl CacheLookupResult {
+    /// Every variant in declaration order.
+    pub(crate) const ALL: [Self; 3] = [Self::Hit, Self::StaleMiss, Self::Miss];
+
+    /// Returns the dense ordinal of this variant in [`Self::ALL`].
+    pub(crate) const fn index(self) -> usize {
+        self as usize
+    }
+
     /// The bounded label value.
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
@@ -294,7 +483,10 @@ impl CacheLookupResult {
     }
 }
 
+assert_dense_all!(CacheLookupResult::ALL, CacheLookupResult::index);
+
 /// The result of one Partition Cache install (key `result`).
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CacheInstallResult {
     /// The body was published.
@@ -307,6 +499,14 @@ pub(crate) enum CacheInstallResult {
 }
 
 impl CacheInstallResult {
+    /// Every variant in declaration order.
+    pub(crate) const ALL: [Self; 3] = [Self::Installed, Self::SkippedOversized, Self::SkippedStale];
+
+    /// Returns the dense ordinal of this variant in [`Self::ALL`].
+    pub(crate) const fn index(self) -> usize {
+        self as usize
+    }
+
     /// The bounded label value.
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
@@ -317,7 +517,10 @@ impl CacheInstallResult {
     }
 }
 
+assert_dense_all!(CacheInstallResult::ALL, CacheInstallResult::index);
+
 /// One Fixup state machine (key `kind`).
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum FixupKind {
     /// The split state machine.
@@ -327,6 +530,14 @@ pub(crate) enum FixupKind {
 }
 
 impl FixupKind {
+    /// Every variant in declaration order.
+    pub(crate) const ALL: [Self; 2] = [Self::Split, Self::Merge];
+
+    /// Returns the dense ordinal of this variant in [`Self::ALL`].
+    pub(crate) const fn index(self) -> usize {
+        self as usize
+    }
+
     /// The bounded label value.
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
@@ -336,7 +547,10 @@ impl FixupKind {
     }
 }
 
+assert_dense_all!(FixupKind::ALL, FixupKind::index);
+
 /// The result of one Fixup state-machine advance call (key `result`).
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum FixupStepResult {
     /// The state machine found no work for the partition.
@@ -356,6 +570,22 @@ pub(crate) enum FixupStepResult {
 }
 
 impl FixupStepResult {
+    /// Every variant in declaration order.
+    pub(crate) const ALL: [Self; 7] = [
+        Self::Idle,
+        Self::Began,
+        Self::Exposed,
+        Self::Drained,
+        Self::Completed,
+        Self::Stalled,
+        Self::Failed,
+    ];
+
+    /// Returns the dense ordinal of this variant in [`Self::ALL`].
+    pub(crate) const fn index(self) -> usize {
+        self as usize
+    }
+
     /// Returns the bounded metric label value.
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
@@ -370,7 +600,10 @@ impl FixupStepResult {
     }
 }
 
+assert_dense_all!(FixupStepResult::ALL, FixupStepResult::index);
+
 /// The outcome of offering one Fixup key (key `outcome`).
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum FixupAdmission {
     /// The key took a queue slot.
@@ -382,6 +615,14 @@ pub(crate) enum FixupAdmission {
 }
 
 impl FixupAdmission {
+    /// Every variant in declaration order.
+    pub(crate) const ALL: [Self; 3] = [Self::Enqueued, Self::Duplicate, Self::Saturated];
+
+    /// Returns the dense ordinal of this variant in [`Self::ALL`].
+    pub(crate) const fn index(self) -> usize {
+        self as usize
+    }
+
     /// The bounded label value.
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
@@ -392,7 +633,10 @@ impl FixupAdmission {
     }
 }
 
+assert_dense_all!(FixupAdmission::ALL, FixupAdmission::index);
+
 /// The outcome of one Fixup execution (key `outcome`).
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum FixupExecution {
     /// The partition reached a state with no work for either state machine.
@@ -408,6 +652,14 @@ pub(crate) enum FixupExecution {
 }
 
 impl FixupExecution {
+    /// Every variant in declaration order.
+    pub(crate) const ALL: [Self; 4] = [Self::Settled, Self::Stalled, Self::Yielded, Self::Retired];
+
+    /// Returns the dense ordinal of this variant in [`Self::ALL`].
+    pub(crate) const fn index(self) -> usize {
+        self as usize
+    }
+
     /// The bounded label value.
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
@@ -419,7 +671,10 @@ impl FixupExecution {
     }
 }
 
+assert_dense_all!(FixupExecution::ALL, FixupExecution::index);
+
 /// The completeness outcome of one verification report (key `outcome`).
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum VerifyCompletion {
     /// The full Logical Index was verified.
@@ -429,6 +684,14 @@ pub(crate) enum VerifyCompletion {
 }
 
 impl VerifyCompletion {
+    /// Every variant in declaration order.
+    pub(crate) const ALL: [Self; 2] = [Self::Complete, Self::Incomplete];
+
+    /// Returns the dense ordinal of this variant in [`Self::ALL`].
+    pub(crate) const fn index(self) -> usize {
+        self as usize
+    }
+
     /// The bounded label value.
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
@@ -437,6 +700,33 @@ impl VerifyCompletion {
         }
     }
 }
+
+assert_dense_all!(VerifyCompletion::ALL, VerifyCompletion::index);
+
+/// Every verification issue kind in canonical ordinal order.
+pub(crate) const ALL_VERIFY_ISSUES: [VerifyIssueKind; 6] = [
+    VerifyIssueKind::InvalidEncoding,
+    VerifyIssueKind::Reachability,
+    VerifyIssueKind::Membership,
+    VerifyIssueKind::CountMismatch,
+    VerifyIssueKind::RecordProjectionMismatch,
+    VerifyIssueKind::SynopsisNotConservative,
+];
+
+/// Returns the dense ordinal of one verification issue kind in
+/// [`ALL_VERIFY_ISSUES`].
+pub(crate) const fn verify_issue_index(kind: VerifyIssueKind) -> usize {
+    match kind {
+        VerifyIssueKind::InvalidEncoding => 0,
+        VerifyIssueKind::Reachability => 1,
+        VerifyIssueKind::Membership => 2,
+        VerifyIssueKind::CountMismatch => 3,
+        VerifyIssueKind::RecordProjectionMismatch => 4,
+        VerifyIssueKind::SynopsisNotConservative => 5,
+    }
+}
+
+assert_dense_all!(ALL_VERIFY_ISSUES, verify_issue_index);
 
 /// The bounded label value of one verification issue kind (key `kind`).
 pub(crate) const fn verify_issue(kind: VerifyIssueKind) -> &'static str {
@@ -475,100 +765,21 @@ mod tests {
 
     #[test]
     fn label_values_are_bounded_snake_case() {
-        assert_bounded(&[
-            Operation::CreateIndex.as_str(),
-            Operation::StartBulkBuild.as_str(),
-            Operation::RunBulkBuild.as_str(),
-            Operation::PublishBulkBuild.as_str(),
-            Operation::CleanupBulkBuild.as_str(),
-            Operation::OpenBulkBuild.as_str(),
-            Operation::BulkBuildStatus.as_str(),
-            Operation::AbortBulkBuild.as_str(),
-            Operation::OpenIndex.as_str(),
-            Operation::DropIndex.as_str(),
-            Operation::Insert.as_str(),
-            Operation::Upsert.as_str(),
-            Operation::Delete.as_str(),
-            Operation::BatchMutate.as_str(),
-            Operation::Get.as_str(),
-            Operation::BatchGet.as_str(),
-            Operation::Search.as_str(),
-            Operation::Verify.as_str(),
-            Operation::SplitFixup.as_str(),
-            Operation::MergeFixup.as_str(),
-        ]);
-        assert_bounded(&[
-            WriteAttemptOutcome::Committed.as_str(),
-            WriteAttemptOutcome::RetryableAbort.as_str(),
-            WriteAttemptOutcome::CommitOutcomeUnknown.as_str(),
-            WriteAttemptOutcome::Failed.as_str(),
-        ]);
-        assert_bounded(&[
-            FixupStepResult::Idle.as_str(),
-            FixupStepResult::Began.as_str(),
-            FixupStepResult::Exposed.as_str(),
-            FixupStepResult::Drained.as_str(),
-            FixupStepResult::Completed.as_str(),
-            FixupStepResult::Stalled.as_str(),
-            FixupStepResult::Failed.as_str(),
-        ]);
-        assert_bounded(&[
-            OperationOutcome::Ok.as_str(),
-            error_kind(ErrorKind::InvalidArgument),
-            error_kind(ErrorKind::IndexAlreadyExists),
-            error_kind(ErrorKind::IndexBuilding),
-            error_kind(ErrorKind::BulkBuildSuperseded),
-            error_kind(ErrorKind::BulkBuildBusy),
-            error_kind(ErrorKind::IndexNotFound),
-            error_kind(ErrorKind::IndexDropping),
-            error_kind(ErrorKind::RecordAlreadyExists),
-            error_kind(ErrorKind::UnsupportedFormat),
-            error_kind(ErrorKind::Unsupported),
-            error_kind(ErrorKind::TransactionTooLarge),
-            error_kind(ErrorKind::LimitExceeded),
-            error_kind(ErrorKind::ContentionExhausted),
-            error_kind(ErrorKind::RetryableAbort),
-            error_kind(ErrorKind::CommitOutcomeUnknown),
-            error_kind(ErrorKind::IdExhausted),
-            error_kind(ErrorKind::DeadlineExceeded),
-            error_kind(ErrorKind::Cancelled),
-            error_kind(ErrorKind::RuntimeClosed),
-            error_kind(ErrorKind::Backend),
-            error_kind(ErrorKind::Other),
-            error_kind(ErrorKind::Corruption),
-        ]);
-        assert_bounded(&[
-            BudgetDimension::ScannedTreeKeys.as_str(),
-            BudgetDimension::VisitedPartitions.as_str(),
-            BudgetDimension::ExactRerankCandidates.as_str(),
-            cache_level(PartitionKind::Leaf),
-            cache_level(PartitionKind::Internal),
-            cache_level(PartitionKind::Synopsis),
-            cache_level(PartitionKind::Record),
-            CacheLookupResult::Hit.as_str(),
-            CacheLookupResult::StaleMiss.as_str(),
-            CacheLookupResult::Miss.as_str(),
-            CacheInstallResult::Installed.as_str(),
-            CacheInstallResult::SkippedOversized.as_str(),
-            CacheInstallResult::SkippedStale.as_str(),
-            FixupKind::Split.as_str(),
-            FixupKind::Merge.as_str(),
-            FixupAdmission::Enqueued.as_str(),
-            FixupAdmission::Duplicate.as_str(),
-            FixupAdmission::Saturated.as_str(),
-            FixupExecution::Settled.as_str(),
-            FixupExecution::Stalled.as_str(),
-            FixupExecution::Yielded.as_str(),
-            FixupExecution::Retired.as_str(),
-            VerifyCompletion::Complete.as_str(),
-            VerifyCompletion::Incomplete.as_str(),
-            verify_issue(VerifyIssueKind::InvalidEncoding),
-            verify_issue(VerifyIssueKind::Reachability),
-            verify_issue(VerifyIssueKind::Membership),
-            verify_issue(VerifyIssueKind::CountMismatch),
-            verify_issue(VerifyIssueKind::RecordProjectionMismatch),
-            verify_issue(VerifyIssueKind::SynopsisNotConservative),
-        ]);
+        assert_bounded(&SearchStage::ALL.map(SearchStage::as_str));
+        assert_bounded(&MutationStage::ALL.map(MutationStage::as_str));
+        assert_bounded(&Operation::ALL.map(Operation::as_str));
+        assert_bounded(&WriteAttemptOutcome::ALL.map(WriteAttemptOutcome::as_str));
+        assert_bounded(&OperationOutcome::ALL.map(OperationOutcome::as_str));
+        assert_bounded(&BudgetDimension::ALL.map(BudgetDimension::as_str));
+        assert_bounded(&ALL_CACHE_LEVELS.map(cache_level));
+        assert_bounded(&CacheLookupResult::ALL.map(CacheLookupResult::as_str));
+        assert_bounded(&CacheInstallResult::ALL.map(CacheInstallResult::as_str));
+        assert_bounded(&FixupKind::ALL.map(FixupKind::as_str));
+        assert_bounded(&FixupStepResult::ALL.map(FixupStepResult::as_str));
+        assert_bounded(&FixupAdmission::ALL.map(FixupAdmission::as_str));
+        assert_bounded(&FixupExecution::ALL.map(FixupExecution::as_str));
+        assert_bounded(&VerifyCompletion::ALL.map(VerifyCompletion::as_str));
+        assert_bounded(&ALL_VERIFY_ISSUES.map(verify_issue));
     }
 
     #[test]
