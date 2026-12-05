@@ -262,7 +262,7 @@ impl BuildGeometry {
         match self {
             Self::Direct => centroids.distance(ca, cb),
             Self::InnerProductAugL2 { z } => {
-                let l2 = centroids.kernel.placement_distances_validated([ca], cb)[0];
+                let l2 = centroids.kernel.placement_distance_validated(ca, cb);
                 let dz = z[a] - z[b];
                 l2 + dz * dz
             }
@@ -315,7 +315,7 @@ impl graph::DistanceEval for SoaRoutingDistance<'_> {
     #[inline]
     fn distance(&self, _a: u32, node: u32) -> f64 {
         self.kernel
-            .routing_distances_validated([self.query], self.body.centroid(node as usize))[0]
+            .routing_distance_validated(self.query, self.body.centroid(node as usize))
     }
 }
 
@@ -333,7 +333,7 @@ impl graph::DistanceEval for SoaCosineLeafDistance<'_> {
         let idx = node as usize;
         let raw = self
             .kernel
-            .routing_distances_validated([self.query], self.body.centroid(idx))[0];
+            .routing_distance_validated(self.query, self.body.centroid(idx));
         self.kernel
             .leaf_routing_score(raw, self.body.dispersion(idx))
     }
@@ -350,7 +350,7 @@ impl graph::DistanceEval for SoaWriteDistance<'_> {
     #[inline]
     fn distance(&self, _a: u32, node: u32) -> f64 {
         self.kernel
-            .placement_distances_validated([self.query], self.body.centroid(node as usize))[0]
+            .placement_distance_validated(self.query, self.body.centroid(node as usize))
     }
 }
 
@@ -376,7 +376,7 @@ impl graph::DistanceEval for SliceQueryDistance<'_> {
             SearchMode::Write => self
                 .centroids
                 .kernel
-                .placement_distances_validated([self.query], centroid)[0],
+                .placement_distance_validated(self.query, centroid),
         }
     }
 }
@@ -654,7 +654,7 @@ impl<'a> Centroids<'a> {
 
     #[inline]
     fn distance(self, a: &[f32], b: &[f32]) -> f64 {
-        self.kernel.routing_distances_validated([a], b)[0]
+        self.kernel.routing_distance_validated(a, b)
     }
 }
 
@@ -719,7 +719,7 @@ pub(super) fn search_soa_exhaustive_into(
                 if index % 64 == 0 {
                     check()?;
                 }
-                let distance = kernel.routing_distances_validated([query], body.centroid(index))[0];
+                let distance = kernel.routing_distance_validated(query, body.centroid(index));
                 out.push((key, distance));
             }
         }
@@ -728,7 +728,7 @@ pub(super) fn search_soa_exhaustive_into(
                 if index % 64 == 0 {
                     check()?;
                 }
-                let raw = kernel.routing_distances_validated([query], body.centroid(index))[0];
+                let raw = kernel.routing_distance_validated(query, body.centroid(index));
                 let distance = kernel.leaf_routing_score(raw, body.dispersion(index));
                 out.push((key, distance));
             }
@@ -738,8 +738,7 @@ pub(super) fn search_soa_exhaustive_into(
                 if index % 64 == 0 {
                     check()?;
                 }
-                let distance =
-                    kernel.placement_distances_validated([query], body.centroid(index))[0];
+                let distance = kernel.placement_distance_validated(query, body.centroid(index));
                 out.push((key, distance));
             }
         }

@@ -93,30 +93,25 @@ impl MetricKernel {
         validate_vector(vector, self.dimension, VectorSource::Caller)
     }
 
-    /// Scores finite vectors of this kernel's dimension without revalidating
+    /// Scores one finite vector pair of this kernel's dimension without revalidating
     /// each component for every distance. Callers must establish those input
     /// invariants through preprocessing, persistent decoding, or validation.
     ///
     /// Uses ADR 0031's bit-deterministic fixed eight-chain non-FMA `f32`
     /// reduction when the result is guaranteed free of overflow and material
     /// subnormal precision loss, falling back to fixed eight-chain `f64`
-    /// otherwise. Scalar and batched callers are bit-identical across ISAs.
-    pub(crate) fn routing_distances_validated<const N: usize>(
-        self,
-        routings: [&[f32]; N],
-        centroid: &[f32],
-    ) -> [f64; N] {
-        distances_validated(self.metric, routings, centroid)
+    /// otherwise. Bit-identical across ISAs.
+    #[inline]
+    pub(crate) fn routing_distance_validated(self, routing: &[f32], centroid: &[f32]) -> f64 {
+        distance_validated(self.metric, routing, centroid)
     }
 
-    /// Scores validated finite vectors under [`Self::clustering_metric`] using
-    /// the same fixed eight-chain reduction as [`Self::routing_distances_validated`].
-    pub(crate) fn placement_distances_validated<const N: usize>(
-        self,
-        routings: [&[f32]; N],
-        centroid: &[f32],
-    ) -> [f64; N] {
-        distances_validated(self.clustering_metric(), routings, centroid)
+    /// Scores one validated finite vector pair under [`Self::clustering_metric`]
+    /// using the same fixed eight-chain reduction as
+    /// [`Self::routing_distance_validated`].
+    #[inline]
+    pub(crate) fn placement_distance_validated(self, routing: &[f32], centroid: &[f32]) -> f64 {
+        distance_validated(self.clustering_metric(), routing, centroid)
     }
 
     /// Computes the deterministic `f64` Euclidean norm of a validated finite vector.
@@ -327,15 +322,12 @@ impl VectorKernel {
         Ok(norm)
     }
 
-    /// Scores validated finite vectors under [`Self::clustering_metric`] using
-    /// the same fixed eight-chain reduction as [`MetricKernel::routing_distances_validated`].
-    pub(crate) fn placement_distances_validated<const N: usize>(
-        &self,
-        routings: [&[f32]; N],
-        centroid: &[f32],
-    ) -> [f64; N] {
-        self.metric
-            .placement_distances_validated(routings, centroid)
+    /// Scores one validated finite vector pair under [`Self::clustering_metric`]
+    /// using the same fixed eight-chain reduction as
+    /// [`MetricKernel::routing_distance_validated`].
+    #[inline]
+    pub(crate) fn placement_distance_validated(&self, routing: &[f32], centroid: &[f32]) -> f64 {
+        self.metric.placement_distance_validated(routing, centroid)
     }
 }
 
@@ -361,17 +353,6 @@ fn reduce_f64_8(sums: [f64; 8]) -> f64 {
     ((sums[0] + sums[1]) + (sums[2] + sums[3])) + ((sums[4] + sums[5]) + (sums[6] + sums[7]))
 }
 
-/// Scores validated finite vectors under `metric` with the fixed eight-chain
-/// `f32` reduction and fail-closed `f64` fallback.
-#[inline]
-fn distances_validated<const N: usize>(
-    metric: Metric,
-    routings: [&[f32]; N],
-    centroid: &[f32],
-) -> [f64; N] {
-    routings.map(|routing| distance_validated(metric, routing, centroid))
-}
-
 /// Scores one validated pair under `metric` in ADR 0031's fixed eight-chain
 /// non-FMA `f32` order (structured as two contiguous `[f32; 4]` accumulators
 /// so LLVM emits clean 4-lane SIMD for both L2 and dot products), falling back
@@ -388,10 +369,15 @@ fn distance_validated(metric: Metric, routing: &[f32], centroid: &[f32]) -> f64 
     }
 }
 
-/// Fixed eight-chain non-FMA `f32` distance kernel matching ADR 0031's exact
-/// pairwise reduction order across x86 and ARM ISAs.
+/// Fixed eight-chain non-FMA `f32` squared Euclidean distance matching ADR 0031's
+/// exact pairwise reduction order across x86 and ARM ISAs.
+///
+/// Uses two contiguous `[f32; 4]` accumulators so LLVM emits 4-lane SIMD
+/// without cross-vector transposes. Callers must ensure finite inputs within
+/// overflow/subnormal-safe magnitude bounds or use
+/// [`MetricKernel::routing_distance_validated`]'s `f64` fallback gate.
 #[inline]
-fn distance_f32_8(metric: Metric, routing: &[f32], centroid: &[f32]) -> f32 {
+pub(crate) fn distance_f32_8_l2(routing: &[f32], centroid: &[f32]) -> f32 {
     let mut s0 = [0.0_f32; 4];
     let mut s1 = [0.0_f32; 4];
     let (r_blocks, r_tail) = routing.as_chunks::<8>();
@@ -400,55 +386,78 @@ fn distance_f32_8(metric: Metric, routing: &[f32], centroid: &[f32]) -> f32 {
     let tail = r_tail.len().min(c_tail.len());
     let (r_blocks, c_blocks) = (&r_blocks[..blocks], &c_blocks[..blocks]);
     let (r_tail, c_tail) = (&r_tail[..tail], &c_tail[..tail]);
+    for (a, b) in r_blocks.iter().zip(c_blocks) {
+        for k in 0..4 {
+            let d = a[k] - b[k];
+            s0[k] += d * d;
+        }
+        for k in 0..4 {
+            let d = a[k + 4] - b[k + 4];
+            s1[k] += d * d;
+        }
+    }
+    if tail != 0 {
+        let mut sums = [s0[0], s0[1], s0[2], s0[3], s1[0], s1[1], s1[2], s1[3]];
+        for k in 0..tail {
+            let d = r_tail[k] - c_tail[k];
+            sums[k] += d * d;
+        }
+        reduce_f32_8(
+            [sums[0], sums[1], sums[2], sums[3]],
+            [sums[4], sums[5], sums[6], sums[7]],
+        )
+    } else {
+        reduce_f32_8(s0, s1)
+    }
+}
+
+/// Fixed eight-chain non-FMA `f32` negated dot product matching ADR 0031's
+/// exact pairwise reduction order across x86 and ARM ISAs.
+///
+/// Uses two contiguous `[f32; 4]` accumulators so LLVM emits 4-lane SIMD
+/// without cross-vector transposes. Callers must ensure finite inputs within
+/// overflow/subnormal-safe magnitude bounds or use
+/// [`MetricKernel::routing_distance_validated`]'s `f64` fallback gate.
+#[inline]
+pub(crate) fn distance_f32_8_neg_dot(routing: &[f32], centroid: &[f32]) -> f32 {
+    let mut s0 = [0.0_f32; 4];
+    let mut s1 = [0.0_f32; 4];
+    let (r_blocks, r_tail) = routing.as_chunks::<8>();
+    let (c_blocks, c_tail) = centroid.as_chunks::<8>();
+    let blocks = r_blocks.len().min(c_blocks.len());
+    let tail = r_tail.len().min(c_tail.len());
+    let (r_blocks, c_blocks) = (&r_blocks[..blocks], &c_blocks[..blocks]);
+    let (r_tail, c_tail) = (&r_tail[..tail], &c_tail[..tail]);
+    for (a, b) in r_blocks.iter().zip(c_blocks) {
+        for k in 0..4 {
+            s0[k] += a[k] * b[k];
+        }
+        for k in 0..4 {
+            s1[k] += a[k + 4] * b[k + 4];
+        }
+    }
+    let dot = if tail != 0 {
+        let mut sums = [s0[0], s0[1], s0[2], s0[3], s1[0], s1[1], s1[2], s1[3]];
+        for k in 0..tail {
+            sums[k] += r_tail[k] * c_tail[k];
+        }
+        reduce_f32_8(
+            [sums[0], sums[1], sums[2], sums[3]],
+            [sums[4], sums[5], sums[6], sums[7]],
+        )
+    } else {
+        reduce_f32_8(s0, s1)
+    };
+    -dot
+}
+
+/// Fixed eight-chain non-FMA `f32` distance kernel matching ADR 0031's exact
+/// pairwise reduction order across x86 and ARM ISAs.
+#[inline]
+pub(crate) fn distance_f32_8(metric: Metric, routing: &[f32], centroid: &[f32]) -> f32 {
     match metric {
-        Metric::L2 => {
-            for (a, b) in r_blocks.iter().zip(c_blocks) {
-                for k in 0..4 {
-                    let d = a[k] - b[k];
-                    s0[k] += d * d;
-                }
-                for k in 0..4 {
-                    let d = a[k + 4] - b[k + 4];
-                    s1[k] += d * d;
-                }
-            }
-            if tail != 0 {
-                let mut sums = [s0[0], s0[1], s0[2], s0[3], s1[0], s1[1], s1[2], s1[3]];
-                for k in 0..tail {
-                    let d = r_tail[k] - c_tail[k];
-                    sums[k] += d * d;
-                }
-                reduce_f32_8(
-                    [sums[0], sums[1], sums[2], sums[3]],
-                    [sums[4], sums[5], sums[6], sums[7]],
-                )
-            } else {
-                reduce_f32_8(s0, s1)
-            }
-        }
-        Metric::Cosine | Metric::InnerProduct => {
-            for (a, b) in r_blocks.iter().zip(c_blocks) {
-                for k in 0..4 {
-                    s0[k] += a[k] * b[k];
-                }
-                for k in 0..4 {
-                    s1[k] += a[k + 4] * b[k + 4];
-                }
-            }
-            let dot = if tail != 0 {
-                let mut sums = [s0[0], s0[1], s0[2], s0[3], s1[0], s1[1], s1[2], s1[3]];
-                for k in 0..tail {
-                    sums[k] += r_tail[k] * c_tail[k];
-                }
-                reduce_f32_8(
-                    [sums[0], sums[1], sums[2], sums[3]],
-                    [sums[4], sums[5], sums[6], sums[7]],
-                )
-            } else {
-                reduce_f32_8(s0, s1)
-            };
-            -dot
-        }
+        Metric::L2 => distance_f32_8_l2(routing, centroid),
+        Metric::Cosine | Metric::InnerProduct => distance_f32_8_neg_dot(routing, centroid),
     }
 }
 
@@ -1087,7 +1096,7 @@ mod tests {
     }
 
     #[test]
-    fn routing_batches_preserve_scalar_bits_and_numerical_accuracy() {
+    fn routing_and_placement_preserve_symmetry_and_numerical_accuracy() {
         let mut random = ChaCha8::new(SEED);
         let extremes = [
             0.0,
@@ -1118,20 +1127,16 @@ mod tests {
                     let centroid: Vec<_> = (0..dimension).map(|_| component()).collect();
                     let vectors: [Vec<f32>; 4] =
                         std::array::from_fn(|_| (0..dimension).map(|_| component()).collect());
-                    let distances = kernel.metric_kernel().routing_distances_validated(
-                        vectors.each_ref().map(Vec::as_slice),
-                        &centroid,
-                    );
-                    let placement = kernel.placement_distances_validated(
-                        vectors.each_ref().map(Vec::as_slice),
-                        &centroid,
-                    );
-                    if metric != Metric::InnerProduct {
-                        assert_eq!(placement.map(f64::to_bits), distances.map(f64::to_bits));
-                    }
-                    for (vector, distance) in vectors.iter().zip(distances) {
+                    for vector in &vectors {
+                        let distance = kernel
+                            .metric_kernel()
+                            .routing_distance_validated(vector, &centroid);
+                        let placement = kernel.placement_distance_validated(vector, &centroid);
+                        if metric != Metric::InnerProduct {
+                            assert_eq!(placement.to_bits(), distance.to_bits());
+                        }
                         // An independent compensated sum checks numerical accuracy;
-                        // scalar/batch parity alone would share the same mistakes.
+                        // kernel parity alone would share the same mistakes.
                         let mut sum = 0.0_f64;
                         let mut correction = 0.0_f64;
                         let mut magnitude = 0.0_f64;
@@ -1153,11 +1158,10 @@ mod tests {
                         // Normal-range distances use fixed-order f32 accumulation;
                         // overflow and subnormal-risk results (< 1e-24) fall back
                         // to fixed-order f64.
-                        let used_f32 = {
-                            let approx = distance_f32_8(metric, vector, &centroid);
-                            let mag_bits = approx.to_bits() & 0x7fff_ffff;
-                            (F32_MIN_SAFE_RESULT_BITS..F32_INFINITY_BITS).contains(&mag_bits)
-                        };
+                        let approx = distance_f32_8(metric, vector, &centroid);
+                        let mag_bits = approx.to_bits() & 0x7fff_ffff;
+                        let used_f32 =
+                            (F32_MIN_SAFE_RESULT_BITS..F32_INFINITY_BITS).contains(&mag_bits);
                         let epsilon = if used_f32 {
                             f64::from(f32::EPSILON)
                         } else {
@@ -1170,7 +1174,9 @@ mod tests {
                             sum + correction,
                             (distance - (sum + correction)).abs()
                         );
-                        if !used_f32 {
+                        if used_f32 {
+                            assert_eq!(distance.to_bits(), f64::from(approx).to_bits());
+                        } else {
                             assert_eq!(
                                 distance.to_bits(),
                                 distance_validated_f64(metric, vector, &centroid).to_bits(),
@@ -1180,15 +1186,7 @@ mod tests {
                         assert_eq!(
                             kernel
                                 .metric_kernel()
-                                .routing_distances_validated([vector.as_slice()], &centroid)[0]
-                                .to_bits(),
-                            distance.to_bits(),
-                            "single lane metric={metric:?} dimension={dimension} trial={trial}"
-                        );
-                        assert_eq!(
-                            kernel
-                                .metric_kernel()
-                                .routing_distances_validated([centroid.as_slice()], vector)[0]
+                                .routing_distance_validated(&centroid, vector)
                                 .to_bits(),
                             distance.to_bits(),
                             "symmetric metric={metric:?} dimension={dimension} trial={trial}"
@@ -1202,20 +1200,18 @@ mod tests {
     #[test]
     fn routing_distance_uses_squared_l2_ranking() {
         let kernel = MetricKernel::new(3, Metric::L2).unwrap();
-        let distance = kernel.routing_distances_validated([&[1.0, 2.0, 3.0]], &[4.0, 6.0, 3.0])[0];
+        let distance = kernel.routing_distance_validated(&[1.0, 2.0, 3.0], &[4.0, 6.0, 3.0]);
         assert_eq!(distance, 25.0);
     }
 
     #[test]
     fn routing_distance_negates_dot_product_for_inner_product() {
         let kernel = MetricKernel::new(3, Metric::InnerProduct).unwrap();
-        let distance =
-            kernel.routing_distances_validated([&[1.0, -2.0, 3.0]], &[4.0, 5.0, -6.0])[0];
+        let distance = kernel.routing_distance_validated(&[1.0, -2.0, 3.0], &[4.0, 5.0, -6.0]);
         assert_eq!(distance, 24.0);
         // Clustering/placement separates geometry from query routing: IP uses L2.
         assert_eq!(kernel.clustering_metric(), Metric::L2);
-        let placement =
-            kernel.placement_distances_validated([&[1.0, -2.0, 3.0]], &[4.0, 5.0, -6.0])[0];
+        let placement = kernel.placement_distance_validated(&[1.0, -2.0, 3.0], &[4.0, 5.0, -6.0]);
         assert_eq!(placement, 9.0 + 49.0 + 81.0);
         assert_eq!(kernel.norm_validated(&[3.0, 4.0, 0.0]), 5.0);
     }
@@ -1233,7 +1229,7 @@ mod tests {
     #[test]
     fn cosine_routing_accepts_a_zero_centroid() {
         let kernel = MetricKernel::new(2, Metric::Cosine).unwrap();
-        let distance = kernel.routing_distances_validated([&[0.6, 0.8]], &[0.0, 0.0])[0];
+        let distance = kernel.routing_distance_validated(&[0.6, 0.8], &[0.0, 0.0]);
         assert_eq!(distance, 0.0);
     }
 
@@ -1284,7 +1280,7 @@ mod tests {
                 ([1.5, -2.5], [1.5, -2.5]),
             ];
             for (a, b) in cases {
-                let got = kernel.routing_distances_validated([a.as_slice()], b)[0];
+                let got = kernel.routing_distance_validated(a, b);
                 let exact_f64 = distance_validated_f64(metric, a, b);
                 assert!(got.is_finite(), "metric={metric:?} a={a:?} b={b:?}");
                 // When the f32 path is unsafe, the result must be bit-identical to f64.
@@ -1298,7 +1294,7 @@ mod tests {
                     );
                 }
                 // Symmetry holds across both f32 and f64 paths.
-                let rev = kernel.routing_distances_validated([b.as_slice()], a)[0];
+                let rev = kernel.routing_distance_validated(b, a);
                 assert_eq!(got.to_bits(), rev.to_bits());
             }
         }
@@ -1307,7 +1303,7 @@ mod tests {
         let neg_big = vec![-1.0e19_f32; 128];
         for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
             let kernel = MetricKernel::new(128, metric).unwrap();
-            let got = kernel.routing_distances_validated([big.as_slice()], &neg_big)[0];
+            let got = kernel.routing_distance_validated(&big, &neg_big);
             let expected = distance_validated_f64(metric, &big, &neg_big);
             assert!(got.is_finite());
             assert_eq!(got.to_bits(), expected.to_bits());
@@ -1315,7 +1311,29 @@ mod tests {
     }
 
     #[test]
-    fn metric_kernel_and_batched_f64_match_single_lane_bits() {
+    fn f32_eight_chain_helpers_match_adr_0031_reference_and_kernels() {
+        fn reference_f32_8(metric: Metric, a: &[f32], b: &[f32]) -> f32 {
+            let mut sums = [0.0_f32; 8];
+            for (idx, (&x, &y)) in a.iter().zip(b).enumerate() {
+                let lane = idx % 8;
+                match metric {
+                    Metric::L2 => {
+                        let d = x - y;
+                        sums[lane] += d * d;
+                    }
+                    Metric::Cosine | Metric::InnerProduct => {
+                        sums[lane] += x * y;
+                    }
+                }
+            }
+            let total = ((sums[0] + sums[1]) + (sums[2] + sums[3]))
+                + ((sums[4] + sums[5]) + (sums[6] + sums[7]));
+            match metric {
+                Metric::L2 => total,
+                Metric::Cosine | Metric::InnerProduct => -total,
+            }
+        }
+
         let mut state = 0x71ab_45cd_u32;
         let mut next = || {
             state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -1324,25 +1342,21 @@ mod tests {
         for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
             for dim in (0..=16).chain([17, 128, 768]) {
                 let shared: Vec<f32> = (0..dim).map(|_| next()).collect();
-                let lanes: [Vec<f32>; 4] =
-                    std::array::from_fn(|_| (0..dim).map(|_| next()).collect());
-                let refs = lanes.each_ref().map(Vec::as_slice);
+                let lane: Vec<f32> = (0..dim).map(|_| next()).collect();
 
-                let d4 = distances_validated(metric, refs, &shared);
-                let d3 = distances_validated(metric, [refs[0], refs[1], refs[2]], &shared);
-                let d2 = distances_validated(metric, [refs[0], refs[1]], &shared);
-                for lane in 0..4 {
-                    let d1 = distances_validated(metric, [refs[lane]], &shared)[0];
-                    assert_eq!(d4[lane].to_bits(), d1.to_bits());
-                    if lane < 3 {
-                        assert_eq!(d3[lane].to_bits(), d1.to_bits());
-                    }
-                    if lane < 2 {
-                        assert_eq!(d2[lane].to_bits(), d1.to_bits());
-                    }
-                    let single = distance_validated(metric, refs[lane], &shared);
-                    assert_eq!(d4[lane].to_bits(), single.to_bits());
-                }
+                let expected_f32 = reference_f32_8(metric, &lane, &shared);
+                let dispatched = distance_f32_8(metric, &lane, &shared);
+                let direct = match metric {
+                    Metric::L2 => distance_f32_8_l2(&lane, &shared),
+                    Metric::Cosine | Metric::InnerProduct => distance_f32_8_neg_dot(&lane, &shared),
+                };
+                assert_eq!(dispatched.to_bits(), expected_f32.to_bits());
+                assert_eq!(direct.to_bits(), expected_f32.to_bits());
+                assert_eq!(
+                    distance_f32_8(metric, &shared, &lane).to_bits(),
+                    expected_f32.to_bits()
+                );
+
                 if dim == 0 {
                     continue;
                 }
@@ -1353,13 +1367,15 @@ mod tests {
                 assert_eq!(mk.dimension(), dim);
                 assert_eq!(mk.metric(), metric);
 
-                let md4 = mk.routing_distances_validated(refs, &shared);
-                let p4 = mk.placement_distances_validated(refs, &shared);
-                for lane in 0..4 {
-                    assert_eq!(md4[lane].to_bits(), d4[lane].to_bits());
-                    let p1 = mk.placement_distances_validated([refs[lane]], &shared)[0];
-                    assert_eq!(p4[lane].to_bits(), p1.to_bits());
-                }
+                let routing = mk.routing_distance_validated(&lane, &shared);
+                assert_eq!(
+                    routing.to_bits(),
+                    distance_validated(metric, &lane, &shared).to_bits()
+                );
+                assert_eq!(
+                    vk.placement_distance_validated(&lane, &shared).to_bits(),
+                    mk.placement_distance_validated(&lane, &shared).to_bits()
+                );
             }
         }
     }
@@ -1404,15 +1420,10 @@ mod tests {
                 let dim = a.len();
                 for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
                     let kernel = MetricKernel::new(dim, metric).unwrap();
-                    let d_ab = kernel.routing_distances_validated([a.as_slice()], &b)[0];
-                    let d_ba = kernel.routing_distances_validated([b.as_slice()], &a)[0];
+                    let d_ab = kernel.routing_distance_validated(&a, &b);
+                    let d_ba = kernel.routing_distance_validated(&b, &a);
                     prop_assert!(d_ab.is_finite());
                     prop_assert_eq!(d_ab.to_bits(), d_ba.to_bits());
-
-                    let batch = kernel.routing_distances_validated([a.as_slice(), b.as_slice()], &b);
-                    prop_assert_eq!(batch[0].to_bits(), d_ab.to_bits());
-                    let d_bb = kernel.routing_distances_validated([b.as_slice()], &b)[0];
-                    prop_assert_eq!(batch[1].to_bits(), d_bb.to_bits());
 
                     let approx = distance_f32_8(metric, &a, &b);
                     let mag_bits = approx.to_bits() & 0x7fff_ffff;

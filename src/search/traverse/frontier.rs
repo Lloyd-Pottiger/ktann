@@ -572,7 +572,7 @@ impl Frontier {
                 uncharged += 1;
                 continue;
             }
-            let distance = kernel.routing_distances_validated([entries.centroid(idx)], query)[0];
+            let distance = kernel.routing_distance_validated(entries.centroid(idx), query);
             self.pending.push_bounded(
                 child_level.get(),
                 tree,

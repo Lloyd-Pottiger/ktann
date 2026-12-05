@@ -1025,20 +1025,9 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
                         // centroid dimensions and finite components before either
                         // streaming them or filling the epoch-validated body cache.
                         // Reuse those invariants across all distances in this body.
-                        let (groups, remainder) = body_members[index].as_chunks::<4>();
-                        for group in groups {
-                            let vectors =
-                                std::array::from_fn::<_, 4, _>(|lane| routings[group[lane].0]);
-                            let distances = kernel.placement_distances_validated(vectors, centroid);
-                            for (&(member, repetitions), distance) in group.iter().zip(distances) {
-                                for _ in 0..repetitions {
-                                    nearest[member].consider(distance, child, body);
-                                }
-                            }
-                        }
-                        for &(member, repetitions) in remainder {
-                            let [distance] =
-                                kernel.placement_distances_validated([routings[member]], centroid);
+                        for &(member, repetitions) in &body_members[index] {
+                            let distance =
+                                kernel.placement_distance_validated(routings[member], centroid);
                             for _ in 0..repetitions {
                                 nearest[member].consider(distance, child, body);
                             }
@@ -1392,10 +1381,8 @@ fn nearer_redirect_target<'a>(
     {
         return Err(Error::new(ErrorKind::Corruption));
     }
-    let left_distance =
-        kernel.placement_distances_validated([routing], left.centroid.components())[0];
-    let right_distance =
-        kernel.placement_distances_validated([routing], right.centroid.components())[0];
+    let left_distance = kernel.placement_distance_validated(routing, left.centroid.components());
+    let right_distance = kernel.placement_distance_validated(routing, right.centroid.components());
     Ok(
         if nearer_of_two(
             left.partition,
@@ -1508,7 +1495,7 @@ pub(crate) fn nearest_ready_candidate<'c>(
         if centroid.len() != dim {
             return Err(Error::new(ErrorKind::Corruption));
         }
-        let distance = kernel.placement_distances_validated([routing], centroid)[0];
+        let distance = kernel.placement_distance_validated(routing, centroid);
         if best
             .as_ref()
             .is_none_or(|&(best_distance, best_partition, _)| {

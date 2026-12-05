@@ -361,9 +361,8 @@ fn empty_singleton_small_and_exhaustive_queries_match_independent_oracle() {
                     hit.distance.to_bits(),
                     kernel
                         .metric_kernel()
-                        .routing_distances_validated([&query], rows[hit.node as usize].centroid())
-                        [0]
-                    .to_bits()
+                        .routing_distance_validated(&query, rows[hit.node as usize].centroid())
+                        .to_bits()
                 );
                 assert_eq!(graph.centroids.child(*hit), rows[hit.node as usize].child());
             }
@@ -404,9 +403,8 @@ fn numeric_range_zero_centroids_and_distance_ties_keep_kernel_semantics() {
                     hit.distance.to_bits(),
                     kernel
                         .metric_kernel()
-                        .routing_distances_validated([&query], rows[hit.node as usize].centroid())
-                        [0]
-                    .to_bits()
+                        .routing_distance_validated(&query, rows[hit.node as usize].centroid())
+                        .to_bits()
                 );
                 let oracle_hit = f64_oracle.iter().find(|h| h.node == hit.node).unwrap();
                 let scale = oracle_hit.distance.abs().max(1.0);
@@ -570,11 +568,10 @@ fn independent_queries_have_good_coverage_for_all_metrics_and_seeds() {
                 for hit in &hits {
                     assert_eq!(
                         hit.distance.to_bits(),
-                        kernel.metric_kernel().routing_distances_validated(
-                            [&query],
-                            rows[hit.node as usize].centroid(),
-                        )[0]
-                        .to_bits()
+                        kernel
+                            .metric_kernel()
+                            .routing_distance_validated(&query, rows[hit.node as usize].centroid())
+                            .to_bits()
                     );
                     correct += usize::from(truth.iter().any(|expected| hit.node == expected.node));
                 }
@@ -741,7 +738,9 @@ fn dispersion_changes_query_navigation_but_not_write_routing() {
         assert_eq!(writes[0].node, 0);
         assert_eq!(
             writes[0].distance.to_bits(),
-            kernel.placement_distances_validated([&query], rows[0].centroid())[0].to_bits()
+            kernel
+                .placement_distance_validated(&query, rows[0].centroid())
+                .to_bits()
         );
     }
 }
@@ -870,7 +869,7 @@ fn multi_shell_inner_product_hnsw_avoids_repair_collapse_and_preserves_query_and
                 hit.distance.to_bits(),
                 kernel
                     .metric_kernel()
-                    .routing_distances_validated([&query], rows[hit.node as usize].centroid())[0]
+                    .routing_distance_validated(&query, rows[hit.node as usize].centroid())
                     .to_bits()
             );
             query_hits += usize::from(exact.iter().any(|e| e.node == hit.node));
@@ -904,7 +903,7 @@ fn multi_shell_inner_product_hnsw_avoids_repair_collapse_and_preserves_query_and
                 .enumerate()
                 .map(|(idx, child)| {
                     (
-                        kernel.placement_distances_validated([&write_vec], child.centroid())[0],
+                        kernel.placement_distance_validated(&write_vec, child.centroid()),
                         idx as u32,
                     )
                 })
@@ -928,11 +927,12 @@ fn multi_shell_inner_product_hnsw_avoids_repair_collapse_and_preserves_query_and
             for hit in &hits {
                 assert_eq!(
                     hit.distance.to_bits(),
-                    kernel.placement_distances_validated(
-                        [&write_vec],
-                        rows[hit.node as usize].centroid(),
-                    )[0]
-                    .to_bits()
+                    kernel
+                        .placement_distance_validated(
+                            &write_vec,
+                            rows[hit.node as usize].centroid(),
+                        )
+                        .to_bits()
                 );
             }
             if hits[0].node == exact_l2[0].1 {
