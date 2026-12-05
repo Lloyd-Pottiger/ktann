@@ -15,6 +15,7 @@ use bytes::Bytes;
 #[cfg(test)]
 use crate::api::Value;
 use crate::api::{DataType, Error, ErrorKind, FieldSchema, Metric, Result};
+use crate::search::rabitq::CodeHeader;
 #[cfg(test)]
 use crate::storage::values::LeafEntry;
 use crate::storage::values::{IndexManifest, ValueCodec};
@@ -39,7 +40,50 @@ impl NullBitmap {
     }
 
     fn heap_bytes(&self) -> u64 {
-        (self.bits.len() * size_of::<u64>()) as u64
+        size_of_val(self.bits.as_ref()) as u64
+    }
+}
+
+/// Variable-length byte sequences packed into one contiguous buffer with
+/// checked `u32` `row + 1` offsets (empty offsets slice when `row_count == 0`).
+struct PackedBytesBuilder {
+    bytes: Vec<u8>,
+    offsets: Vec<u32>,
+}
+
+impl PackedBytesBuilder {
+    fn new(initial_rows: usize, initial_byte_capacity: usize) -> Self {
+        let mut offsets = Vec::with_capacity(initial_rows.saturating_add(1));
+        offsets.push(0);
+        Self {
+            bytes: Vec::with_capacity(initial_byte_capacity),
+            offsets,
+        }
+    }
+
+    fn push(&mut self, raw: &[u8]) -> Result<()> {
+        let next_end = self
+            .bytes
+            .len()
+            .checked_add(raw.len())
+            .and_then(|len| u32::try_from(len).ok())
+            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+        self.bytes.extend_from_slice(raw);
+        self.offsets.push(next_end);
+        Ok(())
+    }
+
+    fn push_empty(&mut self) {
+        self.offsets.push(self.bytes.len() as u32);
+    }
+
+    fn finish(self, row_count: usize) -> (Box<[u8]>, Box<[u32]>) {
+        let offsets = if row_count == 0 {
+            Box::new([])
+        } else {
+            self.offsets.into_boxed_slice()
+        };
+        (self.bytes.into_boxed_slice(), offsets)
     }
 }
 
@@ -81,24 +125,20 @@ impl LeafColumn {
     }
 
     fn heap_bytes(&self) -> u64 {
-        match self {
-            Self::Bool { values, nulls } => {
-                (values.len() as u64).saturating_add(nulls.heap_bytes())
-            }
-            Self::I64 { values, nulls } => {
-                ((values.len() * size_of::<i64>()) as u64).saturating_add(nulls.heap_bytes())
-            }
-            Self::F64 { values, nulls } => {
-                ((values.len() * size_of::<f64>()) as u64).saturating_add(nulls.heap_bytes())
-            }
+        let (data_bytes, nulls) = match self {
+            Self::Bool { values, nulls } => (size_of_val(values.as_ref()), nulls),
+            Self::I64 { values, nulls } => (size_of_val(values.as_ref()), nulls),
+            Self::F64 { values, nulls } => (size_of_val(values.as_ref()), nulls),
             Self::String {
                 bytes,
                 offsets,
                 nulls,
-            } => (bytes.len() as u64)
-                .saturating_add((offsets.len() * size_of::<u32>()) as u64)
-                .saturating_add(nulls.heap_bytes()),
-        }
+            } => (
+                bytes.len().saturating_add(size_of_val(offsets.as_ref())),
+                nulls,
+            ),
+        };
+        (data_bytes as u64).saturating_add(nulls.heap_bytes())
     }
 }
 
@@ -130,108 +170,84 @@ impl LeafColumns {
         if self.columns.is_empty() {
             return 0;
         }
-        let header = (self.columns.len() * size_of::<LeafColumn>()) as u64;
+        let header = size_of_val(self.columns.as_ref()) as u64;
         self.columns
             .iter()
             .fold(header, |acc, col| acc.saturating_add(col.heap_bytes()))
     }
 }
 
-enum LeafColumnBuilder {
-    Bool {
-        values: Vec<bool>,
-        nulls: Vec<u64>,
-    },
-    I64 {
-        values: Vec<i64>,
-        nulls: Vec<u64>,
-    },
-    F64 {
-        values: Vec<f64>,
-        nulls: Vec<u64>,
-    },
-    String {
-        bytes: Vec<u8>,
-        offsets: Vec<u32>,
-        nulls: Vec<u64>,
-    },
+enum ColumnDataBuilder {
+    Bool(Vec<bool>),
+    I64(Vec<i64>),
+    F64(Vec<f64>),
+    String(PackedBytesBuilder),
+}
+
+struct LeafColumnBuilder {
+    data: ColumnDataBuilder,
+    nulls: Vec<u64>,
 }
 
 impl LeafColumnBuilder {
     fn new(data_type: DataType, initial_rows: usize) -> Self {
-        match data_type {
-            DataType::Bool => Self::Bool {
-                values: Vec::with_capacity(initial_rows),
-                nulls: Vec::new(),
+        let data = match data_type {
+            DataType::Bool => ColumnDataBuilder::Bool(Vec::with_capacity(initial_rows)),
+            DataType::I64 => ColumnDataBuilder::I64(Vec::with_capacity(initial_rows)),
+            DataType::F64 => ColumnDataBuilder::F64(Vec::with_capacity(initial_rows)),
+            DataType::String => ColumnDataBuilder::String(PackedBytesBuilder::new(initial_rows, 0)),
+        };
+        Self {
+            data,
+            nulls: Vec::new(),
+        }
+    }
+
+    fn finish(mut self, row_count: usize) -> LeafColumn {
+        let nulls = if self.nulls.is_empty() {
+            NullBitmap { bits: Box::new([]) }
+        } else {
+            self.nulls.resize(row_count.div_ceil(64), 0);
+            NullBitmap {
+                bits: self.nulls.into_boxed_slice(),
+            }
+        };
+        match self.data {
+            ColumnDataBuilder::Bool(values) => LeafColumn::Bool {
+                values: values.into_boxed_slice(),
+                nulls,
             },
-            DataType::I64 => Self::I64 {
-                values: Vec::with_capacity(initial_rows),
-                nulls: Vec::new(),
+            ColumnDataBuilder::I64(values) => LeafColumn::I64 {
+                values: values.into_boxed_slice(),
+                nulls,
             },
-            DataType::F64 => Self::F64 {
-                values: Vec::with_capacity(initial_rows),
-                nulls: Vec::new(),
+            ColumnDataBuilder::F64(values) => LeafColumn::F64 {
+                values: values.into_boxed_slice(),
+                nulls,
             },
-            DataType::String => {
-                let mut offsets = Vec::with_capacity(initial_rows.saturating_add(1));
-                offsets.push(0);
-                Self::String {
-                    bytes: Vec::new(),
+            ColumnDataBuilder::String(packed) => {
+                let (bytes, offsets) = packed.finish(row_count);
+                LeafColumn::String {
+                    bytes,
                     offsets,
-                    nulls: Vec::new(),
+                    nulls,
                 }
             }
         }
     }
-
-    fn finish(self, row_count: usize) -> LeafColumn {
-        match self {
-            Self::Bool { values, nulls } => LeafColumn::Bool {
-                values: values.into_boxed_slice(),
-                nulls: finish_nulls(nulls, row_count),
-            },
-            Self::I64 { values, nulls } => LeafColumn::I64 {
-                values: values.into_boxed_slice(),
-                nulls: finish_nulls(nulls, row_count),
-            },
-            Self::F64 { values, nulls } => LeafColumn::F64 {
-                values: values.into_boxed_slice(),
-                nulls: finish_nulls(nulls, row_count),
-            },
-            Self::String {
-                bytes,
-                offsets,
-                nulls,
-            } => LeafColumn::String {
-                bytes: bytes.into_boxed_slice(),
-                offsets: if row_count == 0 {
-                    Box::new([])
-                } else {
-                    offsets.into_boxed_slice()
-                },
-                nulls: finish_nulls(nulls, row_count),
-            },
-        }
-    }
 }
 
-fn mark_null(nulls: &mut Vec<u64>, row: usize) {
-    let word = row >> 6;
-    if word >= nulls.len() {
-        nulls.resize(word + 1, 0);
-    }
-    nulls[word] |= 1_u64 << (row & 63);
-}
-
-fn finish_nulls(mut nulls: Vec<u64>, row_count: usize) -> NullBitmap {
-    if nulls.is_empty() {
-        NullBitmap { bits: Box::new([]) }
-    } else {
-        nulls.resize(row_count.div_ceil(64), 0);
-        NullBitmap {
-            bits: nulls.into_boxed_slice(),
+macro_rules! define_scalar_push {
+    ($(#[$meta:meta])* $method:ident, $variant:ident, $ty:ty) => {
+        $(#[$meta])*
+        pub(crate) fn $method(&mut self, col: usize, value: $ty) -> Result<()> {
+            let ColumnDataBuilder::$variant(values) = &mut self.columns[col].data else {
+                return Err(Error::new(ErrorKind::Corruption));
+            };
+            values.push(value);
+            Ok(())
         }
-    }
+    };
 }
 
 /// Incremental builder populated directly from canonical `LeafEntry` wire bytes
@@ -244,11 +260,6 @@ impl LeafColumnsBuilder {
     /// Creates one typed builder per non-Tree-Key schema field (allocates
     /// nothing when `leaf_schemas` is empty).
     pub(crate) fn new(leaf_schemas: &[FieldSchema], initial_rows: usize) -> Self {
-        if leaf_schemas.is_empty() {
-            return Self {
-                columns: Vec::new(),
-            };
-        }
         let columns = leaf_schemas
             .iter()
             .map(|field| LeafColumnBuilder::new(field.data_type(), initial_rows))
@@ -258,79 +269,51 @@ impl LeafColumnsBuilder {
 
     /// Appends a `NULL` value to column `col` at ordinal `row`.
     pub(crate) fn push_null(&mut self, col: usize, row: usize) {
-        match &mut self.columns[col] {
-            LeafColumnBuilder::Bool { values, nulls } => {
-                values.push(false);
-                mark_null(nulls, row);
-            }
-            LeafColumnBuilder::I64 { values, nulls } => {
-                values.push(0);
-                mark_null(nulls, row);
-            }
-            LeafColumnBuilder::F64 { values, nulls } => {
-                values.push(0.0);
-                mark_null(nulls, row);
-            }
-            LeafColumnBuilder::String {
-                bytes,
-                offsets,
-                nulls,
-            } => {
-                offsets.push(bytes.len() as u32);
-                mark_null(nulls, row);
-            }
+        let column = &mut self.columns[col];
+        match &mut column.data {
+            ColumnDataBuilder::Bool(values) => values.push(false),
+            ColumnDataBuilder::I64(values) => values.push(0),
+            ColumnDataBuilder::F64(values) => values.push(0.0),
+            ColumnDataBuilder::String(packed) => packed.push_empty(),
         }
+        let word = row >> 6;
+        if word >= column.nulls.len() {
+            column.nulls.resize(word + 1, 0);
+        }
+        column.nulls[word] |= 1_u64 << (row & 63);
     }
 
-    /// Appends a non-NULL `Bool` value to column `col`.
-    pub(crate) fn push_bool(&mut self, col: usize, value: bool) -> Result<()> {
-        let LeafColumnBuilder::Bool { values, .. } = &mut self.columns[col] else {
-            return Err(Error::new(ErrorKind::Corruption));
-        };
-        values.push(value);
-        Ok(())
-    }
+    define_scalar_push!(
+        /// Appends a non-NULL `Bool` value to column `col`.
+        push_bool,
+        Bool,
+        bool
+    );
 
-    /// Appends a non-NULL `I64` value to column `col`.
-    pub(crate) fn push_i64(&mut self, col: usize, value: i64) -> Result<()> {
-        let LeafColumnBuilder::I64 { values, .. } = &mut self.columns[col] else {
-            return Err(Error::new(ErrorKind::Corruption));
-        };
-        values.push(value);
-        Ok(())
-    }
+    define_scalar_push!(
+        /// Appends a non-NULL `I64` value to column `col`.
+        push_i64,
+        I64,
+        i64
+    );
 
-    /// Appends a non-NULL canonical finite `F64` value to column `col`.
-    pub(crate) fn push_f64(&mut self, col: usize, value: f64) -> Result<()> {
-        let LeafColumnBuilder::F64 { values, .. } = &mut self.columns[col] else {
-            return Err(Error::new(ErrorKind::Corruption));
-        };
-        values.push(value);
-        Ok(())
-    }
+    define_scalar_push!(
+        /// Appends a non-NULL canonical finite `F64` value to column `col`.
+        push_f64,
+        F64,
+        f64
+    );
 
     /// Appends validated UTF-8 string bytes to column `col`.
     pub(crate) fn push_str_bytes(&mut self, col: usize, raw: &[u8]) -> Result<()> {
-        let LeafColumnBuilder::String { bytes, offsets, .. } = &mut self.columns[col] else {
+        let ColumnDataBuilder::String(packed) = &mut self.columns[col].data else {
             return Err(Error::new(ErrorKind::Corruption));
         };
-        let next_len = bytes
-            .len()
-            .checked_add(raw.len())
-            .and_then(|len| u32::try_from(len).ok())
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-        bytes.extend_from_slice(raw);
-        offsets.push(next_len);
-        Ok(())
+        packed.push(raw)
     }
 
     /// Freezes all columns into compact immutable slices.
     pub(crate) fn finish(self, row_count: usize) -> LeafColumns {
-        if self.columns.is_empty() {
-            return LeafColumns {
-                columns: Box::new([]),
-            };
-        }
         let columns = self
             .columns
             .into_iter()
@@ -426,11 +409,11 @@ impl LeafBody {
     #[must_use]
     pub(crate) fn heap_bytes(&self) -> u64 {
         (size_of::<Self>() as u64)
-            .saturating_add(self.id_bytes.len() as u64)
-            .saturating_add((self.id_offsets.len() * size_of::<u32>()) as u64)
-            .saturating_add((self.scales.len() * size_of::<f32>()) as u64)
-            .saturating_add((self.recon_norm_sq.len() * size_of::<f64>()) as u64)
-            .saturating_add(self.codes.len() as u64)
+            .saturating_add(size_of_val(self.id_bytes.as_ref()) as u64)
+            .saturating_add(size_of_val(self.id_offsets.as_ref()) as u64)
+            .saturating_add(size_of_val(self.scales.as_ref()) as u64)
+            .saturating_add(size_of_val(self.recon_norm_sq.as_ref()) as u64)
+            .saturating_add(size_of_val(self.codes.as_ref()) as u64)
             .saturating_add(self.columns.heap_bytes())
     }
 
@@ -442,56 +425,38 @@ impl LeafBody {
         leaf_schemas: &[FieldSchema],
         entries: Vec<LeafEntry>,
     ) -> Self {
-        let count = entries.len();
-        let is_l2 = metric == Metric::L2;
-        let mut id_bytes = Vec::new();
-        let mut id_offsets = Vec::with_capacity(count.saturating_add(1));
-        id_offsets.push(0);
-        let mut scales = Vec::with_capacity(count);
-        let mut recon_norm_sq = if is_l2 {
-            Vec::with_capacity(count)
-        } else {
-            Vec::new()
-        };
-        let mut codes = Vec::with_capacity(count.saturating_mul(dimension));
-        let mut columns = LeafColumnsBuilder::new(leaf_schemas, count);
-
+        let mut builder =
+            LeafBodyBuilder::with_parts(dimension, metric, leaf_schemas, entries.len());
         for (row, entry) in entries.into_iter().enumerate() {
             let (record_id, fields, packed) = entry.into_parts();
             assert_eq!(fields.len(), leaf_schemas.len());
-            id_bytes.extend_from_slice(&record_id);
-            id_offsets.push(u32::try_from(id_bytes.len()).expect("test leaf id bytes fit u32"));
-            let header =
-                crate::search::rabitq::append_validated_leaf_bytes(&packed, dimension, &mut codes);
-            scales.push(header.scale);
-            if is_l2 {
-                recon_norm_sq.push(header.recon_norm_sq());
-            }
+            builder
+                .ids
+                .push(&record_id)
+                .expect("test leaf id bytes fit u32");
+            let header = crate::search::rabitq::append_validated_leaf_bytes(
+                &packed,
+                dimension,
+                &mut builder.codes,
+            );
+            builder.push_header(header);
             for (col, value) in fields.iter().enumerate() {
                 match value {
-                    Value::Null => columns.push_null(col, row),
-                    Value::Bool(v) => columns.push_bool(col, *v).expect("bool col"),
-                    Value::I64(v) => columns.push_i64(col, *v).expect("i64 col"),
-                    Value::F64(v) => columns
+                    Value::Null => builder.columns.push_null(col, row),
+                    Value::Bool(v) => builder.columns.push_bool(col, *v).expect("bool col"),
+                    Value::I64(v) => builder.columns.push_i64(col, *v).expect("i64 col"),
+                    Value::F64(v) => builder
+                        .columns
                         .push_f64(col, if *v == 0.0 { 0.0 } else { *v })
                         .expect("f64 col"),
-                    Value::String(s) => columns.push_str_bytes(col, s.as_bytes()).expect("str col"),
+                    Value::String(s) => builder
+                        .columns
+                        .push_str_bytes(col, s.as_bytes())
+                        .expect("str col"),
                 }
             }
         }
-        Self {
-            dimension,
-            id_bytes: id_bytes.into_boxed_slice(),
-            id_offsets: if count == 0 {
-                Box::new([])
-            } else {
-                id_offsets.into_boxed_slice()
-            },
-            scales: scales.into_boxed_slice(),
-            recon_norm_sq: recon_norm_sq.into_boxed_slice(),
-            codes: codes.into_boxed_slice(),
-            columns: columns.finish(count),
-        }
+        builder.finish()
     }
 }
 
@@ -500,8 +465,7 @@ impl LeafBody {
 pub(super) struct LeafBodyBuilder {
     dimension: usize,
     is_l2: bool,
-    id_bytes: Vec<u8>,
-    id_offsets: Vec<u32>,
+    ids: PackedBytesBuilder,
     scales: Vec<f32>,
     recon_norm_sq: Vec<f64>,
     codes: Vec<i8>,
@@ -509,16 +473,17 @@ pub(super) struct LeafBodyBuilder {
 }
 
 impl LeafBodyBuilder {
-    pub(super) fn new(manifest: &IndexManifest, initial_items: usize) -> Self {
-        let dimension = manifest.config().dimension();
-        let is_l2 = manifest.config().metric() == Metric::L2;
-        let mut id_offsets = Vec::with_capacity(initial_items.saturating_add(1));
-        id_offsets.push(0);
+    fn with_parts(
+        dimension: usize,
+        metric: Metric,
+        leaf_schemas: &[FieldSchema],
+        initial_items: usize,
+    ) -> Self {
+        let is_l2 = metric == Metric::L2;
         Self {
             dimension,
             is_l2,
-            id_bytes: Vec::with_capacity(initial_items.saturating_mul(16)),
-            id_offsets,
+            ids: PackedBytesBuilder::new(initial_items, initial_items.saturating_mul(16)),
             scales: Vec::with_capacity(initial_items),
             recon_norm_sq: if is_l2 {
                 Vec::with_capacity(initial_items)
@@ -526,12 +491,28 @@ impl LeafBodyBuilder {
                 Vec::new()
             },
             codes: Vec::with_capacity(initial_items.saturating_mul(dimension)),
-            columns: LeafColumnsBuilder::new(manifest.leaf_field_schemas(), initial_items),
+            columns: LeafColumnsBuilder::new(leaf_schemas, initial_items),
         }
+    }
+
+    pub(super) fn new(manifest: &IndexManifest, initial_items: usize) -> Self {
+        Self::with_parts(
+            manifest.config().dimension(),
+            manifest.config().metric(),
+            manifest.leaf_field_schemas(),
+            initial_items,
+        )
     }
 
     pub(super) fn len(&self) -> usize {
         self.scales.len()
+    }
+
+    fn push_header(&mut self, header: CodeHeader) {
+        self.scales.push(header.scale);
+        if self.is_l2 {
+            self.recon_norm_sq.push(header.recon_norm_sq());
+        }
     }
 
     pub(super) fn push_raw(
@@ -541,33 +522,20 @@ impl LeafBodyBuilder {
         codec: ValueCodec<'_>,
     ) -> Result<()> {
         let row = self.scales.len();
-        let next_id_end = self
-            .id_bytes
-            .len()
-            .checked_add(id.len())
-            .and_then(|len| u32::try_from(len).ok())
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+        self.ids.push(id)?;
         let header =
             codec.decode_leaf_entry_into(id, raw_value, row, &mut self.columns, &mut self.codes)?;
-        self.id_bytes.extend_from_slice(id);
-        self.id_offsets.push(next_id_end);
-        self.scales.push(header.scale);
-        if self.is_l2 {
-            self.recon_norm_sq.push(header.recon_norm_sq());
-        }
+        self.push_header(header);
         Ok(())
     }
 
     pub(super) fn finish(self) -> LeafBody {
         let count = self.scales.len();
+        let (id_bytes, id_offsets) = self.ids.finish(count);
         LeafBody {
             dimension: self.dimension,
-            id_bytes: self.id_bytes.into_boxed_slice(),
-            id_offsets: if count == 0 {
-                Box::new([])
-            } else {
-                self.id_offsets.into_boxed_slice()
-            },
+            id_bytes,
+            id_offsets,
             scales: self.scales.into_boxed_slice(),
             recon_norm_sq: self.recon_norm_sq.into_boxed_slice(),
             codes: self.codes.into_boxed_slice(),

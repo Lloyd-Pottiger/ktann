@@ -29,7 +29,7 @@ pub(crate) mod graph;
 mod leaf;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
-use std::hash::{BuildHasher, Hasher};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -61,6 +61,10 @@ const BODY_SCAN_LIMITS: ScanLimits = ScanLimits {
 
 /// Number of cache-line-aligned shards partitioning `PartitionCache`.
 const NUM_SHARDS: usize = 16;
+
+/// Stack-allocated link buffer limit for [`ShardGroups`], avoiding heap
+/// allocation for common search/rerank batch waves (`<= BODY_PREFETCH_BATCH`).
+const INLINE_SHARD_BATCH: usize = BODY_PREFETCH_BATCH;
 
 /// Sentinel for an absent intrusive queue link, hash bucket chain, or free list.
 const NONE_IDX: usize = usize::MAX;
@@ -282,9 +286,9 @@ impl CacheKey {
 
 /// Fast non-cryptographic XXH3-64 hash over cache key components.
 ///
-/// Avoids streaming state initialization on the common zero-Tree-Key paths
-/// (both partition keys and short Record IDs `<= 32` bytes) by hashing a single
-/// stack buffer directly.
+/// Hashes directly from a stack buffer for the common empty-Tree-Key and short
+/// key paths without initializing streaming `Xxh3` state, length-prefixing
+/// `tree_key` so variable-length `(tree_key, record_id)` pairs never collide.
 #[inline]
 fn hash_cache_key(
     index: LogicalIndexId,
@@ -293,34 +297,29 @@ fn hash_cache_key(
     kind: PartitionKind,
     record_id: &[u8],
 ) -> u64 {
-    let mut fixed = [0_u8; 17];
-    fixed[..8].copy_from_slice(&index.get().to_le_bytes());
-    fixed[8..16].copy_from_slice(&partition.get().to_le_bytes());
-    fixed[16] = kind as u8;
-    if tree_key.is_empty() {
-        if record_id.is_empty() {
-            xxh3_64(&fixed)
-        } else if record_id.len() <= 32 {
-            let mut buf = [0_u8; 49];
-            buf[..17].copy_from_slice(&fixed);
-            buf[17..17 + record_id.len()].copy_from_slice(record_id);
-            xxh3_64(&buf[..17 + record_id.len()])
-        } else {
-            let mut hasher = Xxh3::new();
-            hasher.update(&fixed);
-            hasher.update(record_id);
-            hasher.digest()
-        }
+    let mut buf = [0_u8; 64];
+    buf[..8].copy_from_slice(&index.get().to_le_bytes());
+    buf[8..16].copy_from_slice(&partition.get().to_le_bytes());
+    buf[16] = kind as u8;
+    if tree_key.is_empty() && record_id.is_empty() {
+        return xxh3_64(&buf[..17]);
+    }
+    let tree_len_bytes = (tree_key.len() as u32).to_le_bytes();
+    let total = 21_usize
+        .saturating_add(tree_key.len())
+        .saturating_add(record_id.len());
+    if total <= buf.len() {
+        buf[17..21].copy_from_slice(&tree_len_bytes);
+        let id_start = 21 + tree_key.len();
+        buf[21..id_start].copy_from_slice(tree_key);
+        buf[id_start..total].copy_from_slice(record_id);
+        xxh3_64(&buf[..total])
     } else {
         let mut hasher = Xxh3::new();
-        hasher.update(&fixed);
-        if !record_id.is_empty() {
-            hasher.update(&(tree_key.len() as u32).to_le_bytes());
-        }
+        hasher.update(&buf[..17]);
+        hasher.update(&tree_len_bytes);
         hasher.update(tree_key);
-        if !record_id.is_empty() {
-            hasher.update(record_id);
-        }
+        hasher.update(record_id);
         hasher.digest()
     }
 }
@@ -332,20 +331,8 @@ const fn shard_index(hash: u64) -> usize {
     ((hash >> 32) as usize) & (NUM_SHARDS - 1)
 }
 
-/// Identity hasher for pre-hashed `u64` XXH3 digests stored in S3-FIFO ghost sets.
-#[derive(Clone, Copy, Default)]
-struct PassThroughBuildHasher;
-
-impl BuildHasher for PassThroughBuildHasher {
-    type Hasher = PassThroughHasher;
-
-    #[inline]
-    fn build_hasher(&self) -> Self::Hasher {
-        PassThroughHasher(0)
-    }
-}
-
 /// Single-word pass-through `Hasher` for pre-hashed `u64` ghost digests.
+#[derive(Default)]
 struct PassThroughHasher(u64);
 
 impl Hasher for PassThroughHasher {
@@ -472,39 +459,27 @@ impl InternalBody {
                 old_idx += 1;
                 continue;
             }
-            match (self.keys.get(old_idx).copied(), added_iter.peek().copied()) {
-                (Some(old_key), Some((&add_key, add_centroid))) => {
+            let take_old = match (self.keys.get(old_idx), added_iter.peek().copied()) {
+                (Some(&old_key), Some((&add_key, _))) => {
                     if old_key == add_key {
                         return Err(Error::invalid_argument());
                     }
-                    let out_idx = keys.len();
-                    if old_key < add_key {
-                        keys.push(old_key);
-                        centroids.extend_from_slice(self.centroid(old_idx));
-                        push_lazy_dispersion(&mut dispersions, out_idx, self.dispersion(old_idx));
-                        old_idx += 1;
-                    } else {
-                        keys.push(add_key);
-                        centroids.extend_from_slice(add_centroid.components());
-                        push_lazy_dispersion(&mut dispersions, out_idx, add_centroid.dispersion());
-                        added_iter.next();
-                    }
+                    old_key < add_key
                 }
-                (Some(old_key), None) => {
-                    let out_idx = keys.len();
-                    keys.push(old_key);
-                    centroids.extend_from_slice(self.centroid(old_idx));
-                    push_lazy_dispersion(&mut dispersions, out_idx, self.dispersion(old_idx));
-                    old_idx += 1;
-                }
-                (None, Some((&add_key, add_centroid))) => {
-                    let out_idx = keys.len();
-                    keys.push(add_key);
-                    centroids.extend_from_slice(add_centroid.components());
-                    push_lazy_dispersion(&mut dispersions, out_idx, add_centroid.dispersion());
-                    added_iter.next();
-                }
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
                 (None, None) => break,
+            };
+            let out_idx = keys.len();
+            if take_old {
+                keys.push(self.keys[old_idx]);
+                centroids.extend_from_slice(self.centroid(old_idx));
+                push_lazy_dispersion(&mut dispersions, out_idx, self.dispersion(old_idx));
+                old_idx += 1;
+            } else if let Some((&add_key, add_centroid)) = added_iter.next() {
+                keys.push(add_key);
+                centroids.extend_from_slice(add_centroid.components());
+                push_lazy_dispersion(&mut dispersions, out_idx, add_centroid.dispersion());
             }
         }
         if removed_seen != removed.len() {
@@ -574,8 +549,8 @@ impl InternalBody {
         if dispersion == 0.0 {
             ChildEntry::new(key, centroid)
         } else {
-            let model = PartitionCentroid::with_dispersion(centroid.clone(), dispersion)
-                .unwrap_or_else(|_| PartitionCentroid::new(centroid));
+            let model = PartitionCentroid::with_dispersion(centroid, dispersion)
+                .unwrap_or_else(|_| PartitionCentroid::new(self.centroid(index).to_vec()));
             ChildEntry::from_centroid(key, model)
         }
     }
@@ -612,12 +587,74 @@ impl InternalBody {
 /// Keeps `dispersions` empty (0 heap allocations) until the first non-zero
 /// dispersion is encountered, backfilling `index` zeros only when needed.
 #[inline]
-pub(super) fn push_lazy_dispersion(dispersions: &mut Vec<f64>, index: usize, dispersion: f64) {
+fn push_lazy_dispersion(dispersions: &mut Vec<f64>, index: usize, dispersion: f64) {
     if !dispersions.is_empty() {
         dispersions.push(dispersion);
     } else if dispersion != 0.0 {
         dispersions.resize(index, 0.0);
         dispersions.push(dispersion);
+    }
+}
+
+/// Incremental SoA decoder accumulating one internal partition's validated
+/// Child Entries across bounded raw-scan pages.
+///
+/// Shared by ordinary internal body scans (`BodyDecoder`) and pipelined cold
+/// graph loads (`cache::graph::read_graph`).
+pub(super) struct InternalBodyBuilder {
+    dimension: usize,
+    keys: Vec<PartitionKey>,
+    centroids: Vec<f32>,
+    dispersions: Vec<f64>,
+}
+
+impl InternalBodyBuilder {
+    pub(super) fn new(dimension: usize, initial_items: usize) -> Self {
+        Self {
+            dimension,
+            keys: Vec::with_capacity(initial_items),
+            centroids: Vec::with_capacity(initial_items.saturating_mul(dimension)),
+            dispersions: Vec::new(),
+        }
+    }
+
+    pub(super) fn push_raw_page(
+        &mut self,
+        prefix: &[u8],
+        codec: ValueCodec<'_>,
+        expected_count: usize,
+        items: Vec<(Bytes, Bytes)>,
+    ) -> Result<()> {
+        let dim = self.dimension;
+        for (raw_key, raw_value) in items {
+            if self.keys.len() >= expected_count {
+                return Err(Error::new(ErrorKind::Corruption));
+            }
+            let child = parse_raw_child_key(prefix, &raw_key)?;
+            let start = self.centroids.len();
+            self.centroids.resize(start + dim, 0.0_f32);
+            let dispersion = codec.decode_child_entry_into(
+                child,
+                raw_value,
+                &mut self.centroids[start..start + dim],
+            )?;
+            let index = self.keys.len();
+            self.keys.push(child);
+            push_lazy_dispersion(&mut self.dispersions, index, dispersion);
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(self, expected_count: usize) -> Result<InternalBody> {
+        if self.keys.len() != expected_count {
+            return Err(Error::new(ErrorKind::Corruption));
+        }
+        Ok(InternalBody::from_parts(
+            self.dimension,
+            self.keys,
+            self.centroids,
+            self.dispersions,
+        ))
     }
 }
 
@@ -744,6 +781,32 @@ enum CachePayload {
     Record(Arc<[u8]>),
 }
 
+impl CachePayload {
+    #[inline]
+    fn as_body(&self) -> Option<Arc<CachedBody>> {
+        match self {
+            Self::Body(body) => Some(Arc::clone(body)),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn as_synopsis(&self) -> Option<Arc<PartitionSynopsis>> {
+        match self {
+            Self::Synopsis(syn) => Some(Arc::clone(syn)),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn as_record(&self) -> Option<Arc<[u8]>> {
+        match self {
+            Self::Record(vec) => Some(Arc::clone(vec)),
+            _ => None,
+        }
+    }
+}
+
 /// Cache-line-aligned wrapper around one shard's `RwLock<CacheShard>` to prevent
 /// false sharing across concurrent search threads.
 #[repr(align(64))]
@@ -801,7 +864,7 @@ struct CacheShard {
     small: IntrusiveQueue,
     main: IntrusiveQueue,
     /// Recent small-queue eviction history as compact 64-bit XXH3 key digests.
-    ghost_set: HashSet<u64, PassThroughBuildHasher>,
+    ghost_set: HashSet<u64, BuildHasherDefault<PassThroughHasher>>,
     ghost_order: VecDeque<u64>,
 }
 
@@ -814,7 +877,7 @@ impl CacheShard {
             free_head: NONE_IDX,
             small: IntrusiveQueue::new(),
             main: IntrusiveQueue::new(),
-            ghost_set: HashSet::with_hasher(PassThroughBuildHasher),
+            ghost_set: HashSet::with_hasher(BuildHasherDefault::default()),
             ghost_order: VecDeque::new(),
         }
     }
@@ -842,6 +905,85 @@ enum QueueKind {
     Main,
 }
 
+impl QueueKind {
+    #[inline]
+    const fn other(self) -> Self {
+        match self {
+            Self::Small => Self::Main,
+            Self::Main => Self::Small,
+        }
+    }
+}
+
+/// Iterator over `(item_index, precomputed_hash)` entries grouped into one shard.
+struct ShardGroupIter<'a> {
+    idx: usize,
+    links: &'a [(u64, usize)],
+}
+
+impl Iterator for ShardGroupIter<'_> {
+    type Item = (usize, u64);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.idx == NONE_IDX {
+            return None;
+        }
+        let idx = self.idx;
+        let (hash, next) = self.links[idx];
+        self.idx = next;
+        Some((idx, hash))
+    }
+}
+
+/// Groups `0..len` by `shard_index(hash)` using one flat link table so each
+/// touched shard is locked at most once per batch. Uses stack storage up to
+/// [`INLINE_SHARD_BATCH`] items to avoid per-wave heap allocations on hot paths.
+struct ShardGroups {
+    heads: [usize; NUM_SHARDS],
+    inline: [(u64, usize); INLINE_SHARD_BATCH],
+    heap: Vec<(u64, usize)>,
+}
+
+impl ShardGroups {
+    fn build(len: usize, mut hash_at: impl FnMut(usize) -> Option<u64>) -> Self {
+        let mut heads = [NONE_IDX; NUM_SHARDS];
+        let mut inline = [(0_u64, NONE_IDX); INLINE_SHARD_BATCH];
+        let mut heap = Vec::new();
+        let slice = if len <= INLINE_SHARD_BATCH {
+            &mut inline[..len]
+        } else {
+            heap.resize(len, (0, NONE_IDX));
+            heap.as_mut_slice()
+        };
+        for (i, slot) in slice.iter_mut().enumerate() {
+            if let Some(hash) = hash_at(i) {
+                let s = shard_index(hash);
+                *slot = (hash, heads[s]);
+                heads[s] = i;
+            }
+        }
+        Self {
+            heads,
+            inline,
+            heap,
+        }
+    }
+
+    fn for_each(&self, mut visit_shard: impl FnMut(usize, ShardGroupIter<'_>)) {
+        let links = if self.heap.is_empty() {
+            self.inline.as_slice()
+        } else {
+            self.heap.as_slice()
+        };
+        for (s, &head) in self.heads.iter().enumerate() {
+            if head != NONE_IDX {
+                visit_shard(s, ShardGroupIter { idx: head, links });
+            }
+        }
+    }
+}
+
 /// Outcome of one O(1) S3-FIFO eviction step inside a shard.
 enum EvictStep {
     /// Evicted one unreferenced slot, freeing its exact byte charge.
@@ -850,6 +992,14 @@ enum EvictStep {
     Demoted,
     /// No unprotected slot remained in this shard.
     Empty,
+}
+
+/// One validated entry ready for shard-local cache installation.
+struct InstallItem {
+    key: CacheKey,
+    epoch: u64,
+    bytes: u64,
+    payload: CachePayload,
 }
 
 /// Outcome of inserting one item into its owning shard.
@@ -901,7 +1051,7 @@ impl PartitionCache {
         }
         let hash = key.hash_u64();
         let shard = self.read_shard(shard_index(hash));
-        let (hit, result) = shard.lookup_body(hash, key, epoch);
+        let (hit, result) = shard.lookup_payload(hash, key, epoch, CachePayload::as_body);
         drop(shard);
         metrics::cache_lookup(key.kind, result);
         hit
@@ -925,19 +1075,12 @@ impl PartitionCache {
         }
         let hash = key.hash_u64();
         let shard = self.read_shard(shard_index(hash));
-        let hit = shard
-            .find_slot(hash, key)
-            .and_then(|slot_idx| shard.slot(slot_idx))
-            .filter(|slot| slot.epoch == epoch)
-            .and_then(|slot| match &slot.payload {
-                CachePayload::Body(body)
-                    if matches!(body.entries(), BodyEntries::InternalGraph(_)) =>
-                {
-                    bump_frequency(&slot.frequency);
-                    Some(Arc::clone(body))
-                }
-                _ => None,
-            });
+        let (hit, _) = shard.lookup_payload(hash, key, epoch, |payload| match payload {
+            CachePayload::Body(body) if matches!(body.entries(), BodyEntries::InternalGraph(_)) => {
+                Some(Arc::clone(body))
+            }
+            _ => None,
+        });
         drop(shard);
         if hit.is_some() {
             metrics::cache_lookup(PartitionKind::Internal, CacheLookupResult::Hit);
@@ -953,63 +1096,7 @@ impl PartitionCache {
         &self,
         requests: &[(CacheKeyRef<'_>, u64)],
     ) -> Vec<Option<Arc<CachedBody>>> {
-        let len = requests.len();
-        if len == 0 {
-            return Vec::new();
-        }
-        if self.capacity_bytes == 0 {
-            let mut misses = [0_u64; PARTITION_KIND_COUNT];
-            for (key, _) in requests {
-                misses[key.kind.index()] += 1;
-            }
-            for kind in ALL_KINDS {
-                metrics::cache_lookup_batch(kind, CacheLookupResult::Miss, misses[kind.index()]);
-            }
-            return vec![None; len];
-        }
-
-        let mut out = vec![None; len];
-        let mut shard_heads = [NONE_IDX; NUM_SHARDS];
-        let mut links = Vec::with_capacity(len);
-        for (i, (key, _)) in requests.iter().enumerate() {
-            let hash = key.hash_u64();
-            let s = shard_index(hash);
-            links.push((hash, shard_heads[s]));
-            shard_heads[s] = i;
-        }
-
-        let mut hits = [0_u64; PARTITION_KIND_COUNT];
-        let mut stale_misses = [0_u64; PARTITION_KIND_COUNT];
-        let mut misses = [0_u64; PARTITION_KIND_COUNT];
-
-        for (s, &head) in shard_heads.iter().enumerate() {
-            if head == NONE_IDX {
-                continue;
-            }
-            let shard = self.read_shard(s);
-            let mut idx = head;
-            while idx != NONE_IDX {
-                let (hash, next) = links[idx];
-                let (key, epoch) = requests[idx];
-                let (body, result) = shard.lookup_body(hash, key, epoch);
-                out[idx] = body;
-                let k = key.kind.index();
-                match result {
-                    CacheLookupResult::Hit => hits[k] += 1,
-                    CacheLookupResult::StaleMiss => stale_misses[k] += 1,
-                    CacheLookupResult::Miss => misses[k] += 1,
-                }
-                idx = next;
-            }
-        }
-
-        for kind in ALL_KINDS {
-            let k = kind.index();
-            metrics::cache_lookup_batch(kind, CacheLookupResult::Hit, hits[k]);
-            metrics::cache_lookup_batch(kind, CacheLookupResult::StaleMiss, stale_misses[k]);
-            metrics::cache_lookup_batch(kind, CacheLookupResult::Miss, misses[k]);
-        }
-        out
+        self.lookup_payload_batch(requests.len(), |i| requests[i], CachePayload::as_body)
     }
 
     /// Looks up a body for the snapshot-visible Header epoch.
@@ -1027,88 +1114,31 @@ impl PartitionCache {
     /// it. A complete graph body retains its projections against a racing
     /// projections-only fill at the same epoch.
     pub(crate) fn install(&self, key: CacheKey, body: Arc<CachedBody>) {
-        let kind = key.kind;
-        let bytes = body.bytes.max(1);
+        let (epoch, bytes) = (body.epoch, body.bytes.max(1));
         if self.capacity_bytes == 0 || bytes > self.capacity_bytes {
-            metrics::cache_install(kind, CacheInstallResult::SkippedOversized);
+            metrics::cache_install(key.kind, CacheInstallResult::SkippedOversized);
             return;
         }
-        let hash = key.hash_u64();
-        let target_shard = shard_index(hash);
-        let small_admit_bytes = self.capacity_bytes / SMALL_QUEUE_DIVISOR;
-        let epoch = body.epoch;
-        let mut evicted = Vec::new();
-        let mut total_after;
-        {
-            let mut shard = self.write_shard(target_shard);
-            match shard.insert_entry(
-                hash,
-                key,
-                epoch,
-                bytes,
-                CachePayload::Body(body),
-                small_admit_bytes,
-                &mut evicted,
-            ) {
-                InsertOutcome::SkippedStale => {
-                    drop(shard);
-                    drop(evicted);
-                    metrics::cache_install(kind, CacheInstallResult::SkippedStale);
-                    return;
-                }
-                InsertOutcome::Installed {
-                    slot_idx,
-                    added_bytes,
-                    removed_bytes,
-                } => {
-                    total_after = self.apply_delta(added_bytes, removed_bytes);
-                    total_after = self.evict_local_shard(
-                        &mut shard,
-                        total_after,
-                        &|idx| idx == slot_idx,
-                        &mut evicted,
-                    );
-                }
-            }
-        }
-        if total_after > self.capacity_bytes {
-            total_after = self.evict_global_excess(Some(target_shard), &mut evicted);
-        }
-        // Drop evicted payloads outside every lock.
-        drop(evicted);
-        metrics::cache_install(kind, CacheInstallResult::Installed);
-        metrics::cache_bytes(total_after);
+        self.install_slots(&mut [Some(InstallItem {
+            key,
+            epoch,
+            bytes,
+            payload: CachePayload::Body(body),
+        })]);
     }
 
     /// Publishes a batch of decoded bodies, locking each touched shard once per
     /// wave and emitting batched install and cache-byte metrics.
     pub(crate) fn install_batch(&self, items: Vec<(CacheKey, Arc<CachedBody>)>) {
-        if items.is_empty() {
-            return;
-        }
-        if self.capacity_bytes == 0 {
-            let mut oversized = [0_u64; PARTITION_KIND_COUNT];
-            for (key, _) in &items {
-                oversized[key.kind.index()] += 1;
+        self.install_payload_batch(items.into_iter().map(|(key, body)| {
+            let (epoch, bytes) = (body.epoch, body.bytes.max(1));
+            InstallItem {
+                key,
+                epoch,
+                bytes,
+                payload: CachePayload::Body(body),
             }
-            for kind in ALL_KINDS {
-                metrics::cache_install_batch(
-                    kind,
-                    CacheInstallResult::SkippedOversized,
-                    oversized[kind.index()],
-                );
-            }
-            return;
-        }
-        let entries = items
-            .into_iter()
-            .map(|(key, body)| {
-                let epoch = body.epoch;
-                let bytes = body.bytes.max(1);
-                (key, epoch, bytes, CachePayload::Body(body))
-            })
-            .collect();
-        self.install_payload_batch(entries);
+        }));
     }
 
     /// Reports which `(tree_key, partition)` pairs currently have a cached
@@ -1123,40 +1153,20 @@ impl PartitionCache {
         requests: &[(&TreeKey, PartitionKey)],
     ) -> Vec<bool> {
         let len = requests.len();
-        if len == 0 || self.capacity_bytes == 0 {
-            return vec![false; len];
-        }
-
         let mut out = vec![false; len];
-        let mut shard_heads = [NONE_IDX; NUM_SHARDS];
-        let mut links = Vec::with_capacity(len);
-        for (i, &(tree_key, partition)) in requests.iter().enumerate() {
-            let hash = hash_cache_key(
-                index,
-                tree_key.as_bytes(),
-                partition,
-                PartitionKind::Synopsis,
-                &[],
-            );
-            let s = shard_index(hash);
-            links.push((hash, shard_heads[s]));
-            shard_heads[s] = i;
+        if len == 0 || self.capacity_bytes == 0 {
+            return out;
         }
-
-        for (s, &head) in shard_heads.iter().enumerate() {
-            if head == NONE_IDX {
-                continue;
-            }
+        let key_at = |i: usize| {
+            let (tree_key, partition) = requests[i];
+            CacheKeyRef::new(index, tree_key, partition, PartitionKind::Synopsis)
+        };
+        ShardGroups::build(len, |i| Some(key_at(i).hash_u64())).for_each(|s, group| {
             let shard = self.read_shard(s);
-            let mut idx = head;
-            while idx != NONE_IDX {
-                let (hash, next) = links[idx];
-                let (tree_key, partition) = requests[idx];
-                let key = CacheKeyRef::new(index, tree_key, partition, PartitionKind::Synopsis);
-                out[idx] = shard.find_slot(hash, key).is_some();
-                idx = next;
+            for (idx, hash) in group {
+                out[idx] = shard.find_slot(hash, key_at(idx)).is_some();
             }
-        }
+        });
         out
     }
 
@@ -1171,104 +1181,34 @@ impl PartitionCache {
         index: LogicalIndexId,
         requests: &[(&TreeKey, PartitionKey, u64)],
     ) -> Vec<Option<Arc<PartitionSynopsis>>> {
-        let len = requests.len();
-        if len == 0 {
-            return Vec::new();
-        }
-        if self.capacity_bytes == 0 {
-            metrics::cache_lookup_batch(
-                PartitionKind::Synopsis,
-                CacheLookupResult::Miss,
-                len as u64,
-            );
-            return vec![None; len];
-        }
-
-        let mut out = vec![None; len];
-        let mut shard_heads = [NONE_IDX; NUM_SHARDS];
-        let mut links = Vec::with_capacity(len);
-        for (i, &(tree_key, partition, _)) in requests.iter().enumerate() {
-            let hash = hash_cache_key(
-                index,
-                tree_key.as_bytes(),
-                partition,
-                PartitionKind::Synopsis,
-                &[],
-            );
-            let s = shard_index(hash);
-            links.push((hash, shard_heads[s]));
-            shard_heads[s] = i;
-        }
-
-        let mut hits = 0_u64;
-        let mut stale_misses = 0_u64;
-        let mut misses = 0_u64;
-
-        for (s, &head) in shard_heads.iter().enumerate() {
-            if head == NONE_IDX {
-                continue;
-            }
-            let shard = self.read_shard(s);
-            let mut idx = head;
-            while idx != NONE_IDX {
-                let (hash, next) = links[idx];
-                let (tree_key, partition, epoch) = requests[idx];
-                let key = CacheKeyRef::new(index, tree_key, partition, PartitionKind::Synopsis);
-                let (syn, result) = shard.lookup_synopsis(hash, key, epoch);
-                out[idx] = syn;
-                match result {
-                    CacheLookupResult::Hit => hits += 1,
-                    CacheLookupResult::StaleMiss => stale_misses += 1,
-                    CacheLookupResult::Miss => misses += 1,
-                }
-                idx = next;
-            }
-        }
-
-        metrics::cache_lookup_batch(PartitionKind::Synopsis, CacheLookupResult::Hit, hits);
-        metrics::cache_lookup_batch(
-            PartitionKind::Synopsis,
-            CacheLookupResult::StaleMiss,
-            stale_misses,
-        );
-        metrics::cache_lookup_batch(PartitionKind::Synopsis, CacheLookupResult::Miss, misses);
-        out
+        self.lookup_payload_batch(
+            requests.len(),
+            |i| {
+                let (tree_key, partition, epoch) = requests[i];
+                (
+                    CacheKeyRef::new(index, tree_key, partition, PartitionKind::Synopsis),
+                    epoch,
+                )
+            },
+            CachePayload::as_synopsis,
+        )
     }
 
     /// Publishes a batch of persisted (or merged `ReceivingSplit`)
     /// `PartitionSynopsis` entries validated against their effective snapshot
     /// Header epochs.
     pub(crate) fn install_synopsis_batch(&self, items: Vec<CachedSynopsisInstall>) {
-        if items.is_empty() {
-            return;
-        }
-        if self.capacity_bytes == 0 {
-            metrics::cache_install_batch(
+        self.install_payload_batch(items.into_iter().map(|item| InstallItem {
+            key: CacheKey::new(
+                item.index,
+                item.tree_key,
+                item.partition,
                 PartitionKind::Synopsis,
-                CacheInstallResult::SkippedOversized,
-                items.len() as u64,
-            );
-            return;
-        }
-        let entries = items
-            .into_iter()
-            .map(|item| {
-                let bytes = item.synopsis.heap_bytes().max(1);
-                let key = CacheKey::new(
-                    item.index,
-                    item.tree_key,
-                    item.partition,
-                    PartitionKind::Synopsis,
-                );
-                (
-                    key,
-                    item.epoch,
-                    bytes,
-                    CachePayload::Synopsis(item.synopsis),
-                )
-            })
-            .collect();
-        self.install_payload_batch(entries);
+            ),
+            epoch: item.epoch,
+            bytes: item.synopsis.heap_bytes().max(1),
+            payload: CachePayload::Synopsis(item.synopsis),
+        }));
     }
 
     /// Looks up a batch of epoch-validated canonical raw LE `VectorRecord`
@@ -1287,190 +1227,197 @@ impl PartitionCache {
         index: LogicalIndexId,
         requests: &[(&TreeKey, PartitionKey, &[u8], u64)],
     ) -> Vec<Option<Arc<[u8]>>> {
-        let len = requests.len();
-        if len == 0 {
-            return Vec::new();
-        }
-        if self.capacity_bytes == 0 {
-            metrics::cache_lookup_batch(PartitionKind::Record, CacheLookupResult::Miss, len as u64);
-            return vec![None; len];
-        }
-
-        let mut out = vec![None; len];
-        let mut shard_heads = [NONE_IDX; NUM_SHARDS];
-        let mut links = Vec::with_capacity(len);
-        for (i, &(tree_key, partition, record_id, _)) in requests.iter().enumerate() {
-            let hash = hash_cache_key(
-                index,
-                tree_key.as_bytes(),
-                partition,
-                PartitionKind::Record,
-                record_id,
-            );
-            let s = shard_index(hash);
-            links.push((hash, shard_heads[s]));
-            shard_heads[s] = i;
-        }
-
-        let mut hits = 0_u64;
-        let mut stale_misses = 0_u64;
-        let mut misses = 0_u64;
-
-        for (s, &head) in shard_heads.iter().enumerate() {
-            if head == NONE_IDX {
-                continue;
-            }
-            let shard = self.read_shard(s);
-            let mut idx = head;
-            while idx != NONE_IDX {
-                let (hash, next) = links[idx];
-                let (tree_key, partition, record_id, epoch) = requests[idx];
-                let key = CacheKeyRef::record(index, tree_key, partition, record_id);
-                let (record, result) = shard.lookup_record(hash, key, epoch);
-                out[idx] = record;
-                match result {
-                    CacheLookupResult::Hit => hits += 1,
-                    CacheLookupResult::StaleMiss => stale_misses += 1,
-                    CacheLookupResult::Miss => misses += 1,
-                }
-                idx = next;
-            }
-        }
-
-        metrics::cache_lookup_batch(PartitionKind::Record, CacheLookupResult::Hit, hits);
-        metrics::cache_lookup_batch(
-            PartitionKind::Record,
-            CacheLookupResult::StaleMiss,
-            stale_misses,
-        );
-        metrics::cache_lookup_batch(PartitionKind::Record, CacheLookupResult::Miss, misses);
-        out
+        self.lookup_payload_batch(
+            requests.len(),
+            |i| {
+                let (tree_key, partition, record_id, epoch) = requests[i];
+                (
+                    CacheKeyRef::record(index, tree_key, partition, record_id),
+                    epoch,
+                )
+            },
+            CachePayload::as_record,
+        )
     }
 
     /// Publishes a batch of snapshot-validated canonical raw LE record vector
     /// slices from `Ready` leaves, sharing the global byte capacity and 16-way
     /// S3-FIFO shards with partition bodies and synopses.
     pub(crate) fn install_record_batch(&self, items: Vec<CachedRecordInstall>) {
-        if items.is_empty() {
-            return;
-        }
-        if self.capacity_bytes == 0 {
-            metrics::cache_install_batch(
-                PartitionKind::Record,
-                CacheInstallResult::SkippedOversized,
-                items.len() as u64,
-            );
-            return;
-        }
-        let entries = items
-            .into_iter()
-            .map(|item| {
-                let bytes = record_entry_bytes(
-                    item.tree_key.as_bytes().len(),
-                    item.record_id.len(),
-                    item.vector_le_bytes.len(),
-                )
-                .max(1);
-                let key =
-                    CacheKey::record(item.index, item.tree_key, item.partition, item.record_id);
-                (
-                    key,
-                    item.epoch,
-                    bytes,
-                    CachePayload::Record(item.vector_le_bytes),
-                )
-            })
-            .collect();
-        self.install_payload_batch(entries);
+        self.install_payload_batch(items.into_iter().map(|item| {
+            let bytes = record_entry_bytes(
+                item.tree_key.as_bytes().len(),
+                item.record_id.len(),
+                item.vector_le_bytes.len(),
+            )
+            .max(1);
+            InstallItem {
+                key: CacheKey::record(item.index, item.tree_key, item.partition, item.record_id),
+                epoch: item.epoch,
+                bytes,
+                payload: CachePayload::Record(item.vector_le_bytes),
+            }
+        }));
     }
 
-    /// Shared batched install path for decoded bodies, persisted synopses, and
-    /// `Ready`-leaf record vector slices. Locks each touched shard once, runs
-    /// bounded local eviction, and resolves any remaining global excess
-    /// round-robin across shards.
-    fn install_payload_batch(&self, items: Vec<(CacheKey, u64, u64, CachePayload)>) {
+    /// Shared batched lookup core locking each touched shard once and emitting
+    /// batched `ktann.cache.lookup` metrics outside locks.
+    fn lookup_payload_batch<'a, T>(
+        &self,
+        len: usize,
+        req_at: impl Fn(usize) -> (CacheKeyRef<'a>, u64),
+        extract: fn(&CachePayload) -> Option<T>,
+    ) -> Vec<Option<T>> {
+        if len == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(len);
+        out.resize_with(len, || None);
+        if self.capacity_bytes == 0 {
+            let mut misses = [0_u64; PARTITION_KIND_COUNT];
+            for i in 0..len {
+                misses[req_at(i).0.kind.index()] += 1;
+            }
+            for kind in ALL_KINDS {
+                metrics::cache_lookup_batch(kind, CacheLookupResult::Miss, misses[kind.index()]);
+            }
+            return out;
+        }
+
+        let mut hits = [0_u64; PARTITION_KIND_COUNT];
+        let mut stale_misses = [0_u64; PARTITION_KIND_COUNT];
+        let mut misses = [0_u64; PARTITION_KIND_COUNT];
+
+        ShardGroups::build(len, |i| Some(req_at(i).0.hash_u64())).for_each(|s, group| {
+            let shard = self.read_shard(s);
+            for (idx, hash) in group {
+                let (key, epoch) = req_at(idx);
+                let (value, result) = shard.lookup_payload(hash, key, epoch, extract);
+                out[idx] = value;
+                let k = key.kind.index();
+                match result {
+                    CacheLookupResult::Hit => hits[k] += 1,
+                    CacheLookupResult::StaleMiss => stale_misses[k] += 1,
+                    CacheLookupResult::Miss => misses[k] += 1,
+                }
+            }
+        });
+
+        for kind in ALL_KINDS {
+            let k = kind.index();
+            metrics::cache_lookup_batch(kind, CacheLookupResult::Hit, hits[k]);
+            metrics::cache_lookup_batch(kind, CacheLookupResult::StaleMiss, stale_misses[k]);
+            metrics::cache_lookup_batch(kind, CacheLookupResult::Miss, misses[k]);
+        }
+        out
+    }
+
+    /// Shared batched install entrypoint avoiding heap allocation on empty,
+    /// single-item, and zero-capacity batches.
+    fn install_payload_batch(&self, mut items: impl ExactSizeIterator<Item = InstallItem>) {
+        match items.len() {
+            0 => return,
+            1 => {
+                self.install_slots(&mut [items.next()]);
+                return;
+            }
+            _ => {}
+        }
+        if self.capacity_bytes == 0 {
+            let mut oversized = [0_u64; PARTITION_KIND_COUNT];
+            for item in items {
+                oversized[item.key.kind.index()] += 1;
+            }
+            for kind in ALL_KINDS {
+                metrics::cache_install_batch(
+                    kind,
+                    CacheInstallResult::SkippedOversized,
+                    oversized[kind.index()],
+                );
+            }
+            return;
+        }
+        let mut slots: Vec<_> = items.map(Some).collect();
+        self.install_slots(&mut slots);
+    }
+
+    /// Unified shard-batched install core for single and multi-item installs.
+    ///
+    /// Oversized items (and all items when `capacity_bytes == 0`) are dropped
+    /// before hashing or acquiring any shard lock. Locks each touched shard
+    /// once, runs bounded local eviction protecting newly installed slots,
+    /// resolves any remaining global excess round-robin across shards, and
+    /// drops evicted payloads and emits metrics outside every lock.
+    fn install_slots(&self, slots: &mut [Option<InstallItem>]) {
         let mut oversized = [0_u64; PARTITION_KIND_COUNT];
         let mut installed = [0_u64; PARTITION_KIND_COUNT];
         let mut skipped_stale = [0_u64; PARTITION_KIND_COUNT];
 
-        let mut slots: Vec<Option<(CacheKey, u64, u64, CachePayload)>> =
-            Vec::with_capacity(items.len());
-        let mut shard_heads = [NONE_IDX; NUM_SHARDS];
-        let mut links = Vec::with_capacity(items.len());
-
-        for (key, epoch, bytes, payload) in items {
-            if bytes > self.capacity_bytes {
-                oversized[key.kind.index()] += 1;
-                continue;
-            }
-            let hash = key.hash_u64();
-            let s = shard_index(hash);
-            let idx = slots.len();
-            slots.push(Some((key, epoch, bytes, payload)));
-            links.push((hash, shard_heads[s]));
-            shard_heads[s] = idx;
-        }
-
         let small_admit_bytes = self.capacity_bytes / SMALL_QUEUE_DIVISOR;
         let mut evicted = Vec::new();
-        let mut protected = Vec::new();
-        let mut total_after = self.total_bytes.load(Ordering::Acquire);
+        let mut extra_protected = Vec::new();
+        let mut total_after = 0_u64;
         let mut any_installed = false;
+        let mut touched_shards = 0_usize;
+        let mut last_shard = 0_usize;
 
-        for (s, &head) in shard_heads.iter().enumerate() {
-            if head == NONE_IDX {
-                continue;
+        let groups = ShardGroups::build(slots.len(), |i| {
+            let item = slots[i].as_ref()?;
+            if item.bytes > self.capacity_bytes {
+                oversized[item.key.kind.index()] += 1;
+                slots[i] = None;
+                return None;
             }
-            protected.clear();
+            Some(item.key.hash_u64())
+        });
+        groups.for_each(|s, group| {
+            touched_shards += 1;
+            last_shard = s;
+            let mut first_protected = NONE_IDX;
+            extra_protected.clear();
             let mut shard = self.write_shard(s);
             let mut added_bytes = 0_u64;
             let mut removed_bytes = 0_u64;
-            let mut idx = head;
-            while idx != NONE_IDX {
-                let (hash, next) = links[idx];
-                if let Some((key, epoch, bytes, payload)) = slots[idx].take() {
-                    let kind_idx = key.kind.index();
-                    match shard.insert_entry(
-                        hash,
-                        key,
-                        epoch,
-                        bytes,
-                        payload,
-                        small_admit_bytes,
-                        &mut evicted,
-                    ) {
-                        InsertOutcome::Installed {
-                            slot_idx,
-                            added_bytes: add,
-                            removed_bytes: rem,
-                        } => {
-                            added_bytes = added_bytes.saturating_add(add);
-                            removed_bytes = removed_bytes.saturating_add(rem);
-                            protected.push(slot_idx);
-                            installed[kind_idx] += 1;
-                            any_installed = true;
+            for (idx, hash) in group {
+                let Some(item) = slots[idx].take() else {
+                    continue;
+                };
+                let kind_idx = item.key.kind.index();
+                match shard.insert_entry(hash, item, small_admit_bytes, &mut evicted) {
+                    InsertOutcome::Installed {
+                        slot_idx,
+                        added_bytes: add,
+                        removed_bytes: rem,
+                    } => {
+                        added_bytes = added_bytes.saturating_add(add);
+                        removed_bytes = removed_bytes.saturating_add(rem);
+                        if first_protected == NONE_IDX {
+                            first_protected = slot_idx;
+                        } else {
+                            extra_protected.push(slot_idx);
                         }
-                        InsertOutcome::SkippedStale => {
-                            skipped_stale[kind_idx] += 1;
-                        }
+                        installed[kind_idx] += 1;
+                        any_installed = true;
                     }
+                    InsertOutcome::SkippedStale => skipped_stale[kind_idx] += 1,
                 }
-                idx = next;
             }
             if added_bytes > 0 || removed_bytes > 0 {
                 total_after = self.apply_delta(added_bytes, removed_bytes);
                 total_after = self.evict_local_shard(
                     &mut shard,
                     total_after,
-                    &|slot_idx| protected.contains(&slot_idx),
+                    &|slot_idx| slot_idx == first_protected || extra_protected.contains(&slot_idx),
                     &mut evicted,
                 );
             }
-        }
+        });
 
-        if total_after > self.capacity_bytes {
-            total_after = self.evict_global_excess(None, &mut evicted);
+        if any_installed && total_after > self.capacity_bytes {
+            let skip = (touched_shards == 1).then_some(last_shard);
+            total_after = self.evict_global_excess(skip, &mut evicted);
         }
+        // Drop evicted payloads outside every lock.
         drop(evicted);
 
         for kind in ALL_KINDS {
@@ -1704,122 +1651,51 @@ impl CacheShard {
         None
     }
 
-    /// Performs a read-locked body lookup and saturating 2-bit frequency bump.
-    fn lookup_body(
+    /// Performs a read-locked typed payload lookup with saturating 2-bit
+    /// frequency bump on epoch match.
+    fn lookup_payload<T>(
         &self,
         hash: u64,
         key: CacheKeyRef<'_>,
         epoch: u64,
-    ) -> (Option<Arc<CachedBody>>, CacheLookupResult) {
-        let Some(slot_idx) = self.find_slot(hash, key) else {
-            return (None, CacheLookupResult::Miss);
-        };
-        let Some(slot) = self.slot(slot_idx) else {
-            return (None, CacheLookupResult::Miss);
-        };
-        if slot.epoch == epoch {
-            if let CachePayload::Body(body) = &slot.payload {
-                bump_frequency(&slot.frequency);
-                return (Some(Arc::clone(body)), CacheLookupResult::Hit);
-            }
-            return (None, CacheLookupResult::Miss);
-        }
-        if slot.epoch < epoch {
-            (None, CacheLookupResult::StaleMiss)
-        } else {
-            (None, CacheLookupResult::Miss)
-        }
-    }
-
-    /// Performs a read-locked synopsis lookup and saturating 2-bit frequency bump.
-    fn lookup_synopsis(
-        &self,
-        hash: u64,
-        key: CacheKeyRef<'_>,
-        epoch: u64,
-    ) -> (Option<Arc<PartitionSynopsis>>, CacheLookupResult) {
-        let Some(slot_idx) = self.find_slot(hash, key) else {
-            return (None, CacheLookupResult::Miss);
-        };
-        let Some(slot) = self.slot(slot_idx) else {
+        extract: impl FnOnce(&CachePayload) -> Option<T>,
+    ) -> (Option<T>, CacheLookupResult) {
+        let Some(slot) = self.find_slot(hash, key).and_then(|idx| self.slot(idx)) else {
             return (None, CacheLookupResult::Miss);
         };
         if slot.epoch == epoch {
-            if let CachePayload::Synopsis(syn) = &slot.payload {
+            if let Some(value) = extract(&slot.payload) {
                 bump_frequency(&slot.frequency);
-                return (Some(Arc::clone(syn)), CacheLookupResult::Hit);
+                return (Some(value), CacheLookupResult::Hit);
             }
             return (None, CacheLookupResult::Miss);
         }
-        if slot.epoch < epoch {
-            (None, CacheLookupResult::StaleMiss)
+        let result = if slot.epoch < epoch {
+            CacheLookupResult::StaleMiss
         } else {
-            (None, CacheLookupResult::Miss)
-        }
-    }
-
-    /// Performs a read-locked canonical LE record vector lookup and saturating
-    /// 2-bit frequency bump.
-    fn lookup_record(
-        &self,
-        hash: u64,
-        key: CacheKeyRef<'_>,
-        epoch: u64,
-    ) -> (Option<Arc<[u8]>>, CacheLookupResult) {
-        let Some(slot_idx) = self.find_slot(hash, key) else {
-            return (None, CacheLookupResult::Miss);
+            CacheLookupResult::Miss
         };
-        let Some(slot) = self.slot(slot_idx) else {
-            return (None, CacheLookupResult::Miss);
-        };
-        if slot.epoch == epoch {
-            if let CachePayload::Record(vector_le_bytes) = &slot.payload {
-                bump_frequency(&slot.frequency);
-                return (Some(Arc::clone(vector_le_bytes)), CacheLookupResult::Hit);
-            }
-            return (None, CacheLookupResult::Miss);
-        }
-        if slot.epoch < epoch {
-            (None, CacheLookupResult::StaleMiss)
-        } else {
-            (None, CacheLookupResult::Miss)
-        }
+        (None, result)
     }
 
     /// Ensures the hash bucket table stays below 0.75 load factor.
     fn maybe_grow_buckets(&mut self) {
-        let needed = self.len.saturating_add(1);
-        if self.buckets.len() * 3 >= needed * 4 && !self.buckets.is_empty() {
+        if self.buckets.len() * 3 >= self.len.saturating_add(1) * 4 && !self.buckets.is_empty() {
             return;
         }
-        let new_cap = if self.buckets.is_empty() {
-            16
-        } else {
-            self.buckets.len() * 2
-        };
-        let mask = new_cap - 1;
+        let new_cap = (self.buckets.len() * 2).max(16);
         self.buckets.clear();
         self.buckets.resize(new_cap, NONE_IDX);
         for idx in 0..self.arena.len() {
-            let Some(hash) = self.slot(idx).map(|slot| slot.hash) else {
-                continue;
-            };
-            let bucket = (hash as usize) & mask;
-            let prev_head = self.buckets[bucket];
-            if let Some(slot) = self.slot_mut(idx) {
-                slot.bucket_next = prev_head;
+            if let Some(hash) = self.slot(idx).map(|slot| slot.hash) {
+                self.link_bucket(idx, hash);
             }
-            self.buckets[bucket] = idx;
         }
     }
 
     /// Links an occupied slot into its hash bucket chain in O(1).
-    fn link_bucket(&mut self, idx: usize) {
-        let Some(hash) = self.slot(idx).map(|slot| slot.hash) else {
-            return;
-        };
-        let mask = self.buckets.len() - 1;
-        let bucket = (hash as usize) & mask;
+    fn link_bucket(&mut self, idx: usize, hash: u64) {
+        let bucket = (hash as usize) & (self.buckets.len() - 1);
         let prev_head = self.buckets[bucket];
         if let Some(slot) = self.slot_mut(idx) {
             slot.bucket_next = prev_head;
@@ -1912,13 +1788,9 @@ impl CacheShard {
 
     /// Allocates a slot from the free list or grows the arena by one entry.
     fn alloc_slot(&mut self, slot: CacheSlot) -> usize {
-        if self.free_head != NONE_IDX {
+        if let Some(ArenaSlot::Vacant { next_free }) = self.arena.get(self.free_head) {
             let idx = self.free_head;
-            if let Some(ArenaSlot::Vacant { next_free }) = self.arena.get(idx) {
-                self.free_head = *next_free;
-            } else {
-                self.free_head = NONE_IDX;
-            }
+            self.free_head = *next_free;
             self.arena[idx] = ArenaSlot::Occupied(slot);
             idx
         } else {
@@ -1961,20 +1833,19 @@ impl CacheShard {
 
     /// Inserts or replaces an entry while enforcing epoch monotonicity and
     /// same-epoch `InternalGraph` preservation.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "shard-local insert takes precomputed hash, metadata, payload, and caller eviction sink"
-    )]
     fn insert_entry(
         &mut self,
         hash: u64,
-        key: CacheKey,
-        epoch: u64,
-        bytes: u64,
-        payload: CachePayload,
+        item: InstallItem,
         small_admit_bytes: u64,
         evicted: &mut Vec<CachePayload>,
     ) -> InsertOutcome {
+        let InstallItem {
+            key,
+            epoch,
+            bytes,
+            payload,
+        } = item;
         let mut removed_bytes = 0_u64;
         if let Some(existing_idx) = self.find_slot(hash, key.as_ref())
             && let Some(existing) = self.slot(existing_idx)
@@ -2018,7 +1889,7 @@ impl CacheShard {
         };
         let slot_idx = self.alloc_slot(slot);
         self.len += 1;
-        self.link_bucket(slot_idx);
+        self.link_bucket(slot_idx, hash);
         self.link_back(queue, slot_idx);
         InsertOutcome::Installed {
             slot_idx,
@@ -2052,45 +1923,38 @@ impl CacheShard {
         is_protected: &impl Fn(usize) -> bool,
         evicted: &mut Vec<CachePayload>,
     ) -> EvictStep {
-        let shard_small_cap = self.total_bytes() / SMALL_QUEUE_DIVISOR;
-        let idx = if self.small.bytes > shard_small_cap {
-            self.pick_unprotected_head(QueueKind::Small, is_protected)
-                .or_else(|| self.pick_unprotected_head(QueueKind::Main, is_protected))
+        let primary = if self.small.bytes > self.total_bytes() / SMALL_QUEUE_DIVISOR {
+            QueueKind::Small
         } else {
-            self.pick_unprotected_head(QueueKind::Main, is_protected)
-                .or_else(|| self.pick_unprotected_head(QueueKind::Small, is_protected))
+            QueueKind::Main
         };
-        let Some(idx) = idx else {
+        let Some(idx) = self
+            .pick_unprotected_head(primary, is_protected)
+            .or_else(|| self.pick_unprotected_head(primary.other(), is_protected))
+        else {
             return EvictStep::Empty;
         };
-        let Some(queue) = self.unlink(idx) else {
+        let Some(slot) = self.slot_mut(idx) else {
             return EvictStep::Empty;
         };
-        let frequency = match self.slot_mut(idx) {
-            Some(slot) => *slot.frequency.get_mut(),
-            None => return EvictStep::Empty,
-        };
-        if frequency == 0 {
-            if let Some(hash) = self.slot(idx).map(|slot| slot.hash) {
-                self.unlink_bucket(hash, idx);
+        let queue = slot.queue;
+        let freq = slot.frequency.get_mut();
+        if *freq == 0 {
+            let Some((hash, freed, payload)) = self.remove_slot(idx) else {
+                return EvictStep::Empty;
+            };
+            evicted.push(payload);
+            if queue == QueueKind::Small {
+                self.ghost_insert(hash);
             }
-            if let Some(slot) = self.recycle_slot(idx) {
-                self.len = self.len.saturating_sub(1);
-                let freed = slot.bytes;
-                evicted.push(slot.payload);
-                if queue == QueueKind::Small {
-                    self.ghost_insert(slot.hash);
-                }
-                return EvictStep::Evicted(freed);
-            }
-            return EvictStep::Empty;
+            return EvictStep::Evicted(freed);
         }
-        if let Some(slot) = self.slot_mut(idx) {
-            match queue {
-                QueueKind::Small => *slot.frequency.get_mut() = 0,
-                QueueKind::Main => *slot.frequency.get_mut() -= 1,
-            }
-        }
+        *freq = if queue == QueueKind::Small {
+            0
+        } else {
+            *freq - 1
+        };
+        self.unlink(idx);
         self.link_back(QueueKind::Main, idx);
         EvictStep::Demoted
     }
@@ -2275,16 +2139,10 @@ impl BodyRead {
     ) -> Result<Arc<CachedBody>> {
         match self {
             Self::Cached(body) => Ok(body),
-            Self::Scan(scan) => {
-                let mut completed =
-                    scan_bodies_lockstep(txn, manifest, vec![scan], BODY_SCAN_LIMITS, false, check)
-                        .await?;
-                let (key, body) = completed
-                    .pop()
-                    .ok_or_else(|| Error::new(ErrorKind::Backend))?;
-                cache.install(key, Arc::clone(&body));
-                Ok(body)
-            }
+            Self::Scan(scan) => load_bodies_lockstep(txn, cache, manifest, vec![scan], check)
+                .await?
+                .pop()
+                .ok_or_else(|| Error::new(ErrorKind::Backend)),
         }
     }
 }
@@ -2316,12 +2174,7 @@ fn parse_raw_child_key(prefix: &[u8], raw_key: &[u8]) -> Result<PartitionKey> {
 /// Typed incremental body accumulator owned by [`BodyDecoder`].
 enum DecoderBody {
     Leaf(LeafBodyBuilder),
-    Internal {
-        dimension: usize,
-        keys: Vec<PartitionKey>,
-        centroids: Vec<f32>,
-        dispersions: Vec<f64>,
-    },
+    Internal(InternalBodyBuilder),
 }
 
 /// Incremental raw-scan decoder shared by single-body scans, search miss
@@ -2331,7 +2184,6 @@ struct BodyDecoder {
     header: PartitionHeader,
     range: LogicalRange,
     cursor: Option<LogicalScanCursor>,
-    done: bool,
     body: DecoderBody,
 }
 
@@ -2343,12 +2195,9 @@ impl BodyDecoder {
         let initial_items = (scan.header.entry_count() as usize).min(limits.item_limit);
         let body = match scan.key.kind {
             PartitionKind::Leaf => DecoderBody::Leaf(LeafBodyBuilder::new(manifest, initial_items)),
-            PartitionKind::Internal => DecoderBody::Internal {
-                dimension,
-                keys: Vec::with_capacity(initial_items),
-                centroids: Vec::with_capacity(initial_items.saturating_mul(dimension)),
-                dispersions: Vec::new(),
-            },
+            PartitionKind::Internal => {
+                DecoderBody::Internal(InternalBodyBuilder::new(dimension, initial_items))
+            }
             PartitionKind::Synopsis | PartitionKind::Record => {
                 return Err(Error::new(ErrorKind::Corruption));
             }
@@ -2358,7 +2207,6 @@ impl BodyDecoder {
             header: scan.header,
             range: scan.range,
             cursor: None,
-            done: false,
             body,
         })
     }
@@ -2370,7 +2218,6 @@ impl BodyDecoder {
         manifest: &IndexManifest,
     ) -> Result<()> {
         self.cursor = next_cursor;
-        self.done = self.cursor.is_none();
         let codec = ValueCodec::for_index(manifest);
         let prefix = self.range.prefix();
         let expected_count = self.header.entry_count() as usize;
@@ -2384,29 +2231,8 @@ impl BodyDecoder {
                     builder.push_raw(id, raw_value, codec)?;
                 }
             }
-            DecoderBody::Internal {
-                dimension,
-                keys,
-                centroids,
-                dispersions,
-            } => {
-                let dim = *dimension;
-                for (raw_key, raw_value) in items {
-                    if keys.len() >= expected_count {
-                        return Err(Error::new(ErrorKind::Corruption));
-                    }
-                    let child = parse_raw_child_key(prefix, &raw_key)?;
-                    let start = centroids.len();
-                    centroids.resize(start + dim, 0.0_f32);
-                    let dispersion = codec.decode_child_entry_into(
-                        child,
-                        raw_value,
-                        &mut centroids[start..start + dim],
-                    )?;
-                    let index = keys.len();
-                    keys.push(child);
-                    push_lazy_dispersion(dispersions, index, dispersion);
-                }
+            DecoderBody::Internal(builder) => {
+                builder.push_raw_page(prefix, codec, expected_count, items)?;
             }
         }
         Ok(())
@@ -2422,19 +2248,8 @@ impl BodyDecoder {
                 }
                 CachedBody::from_leaf_body(epoch, builder.finish())
             }
-            DecoderBody::Internal {
-                dimension,
-                keys,
-                centroids,
-                dispersions,
-            } => {
-                if keys.len() != expected {
-                    return Err(Error::new(ErrorKind::Corruption));
-                }
-                CachedBody::from_internal_body(
-                    epoch,
-                    InternalBody::from_parts(dimension, keys, centroids, dispersions),
-                )
+            DecoderBody::Internal(builder) => {
+                CachedBody::from_internal_body(epoch, builder.finish(expected)?)
             }
         };
         Ok((self.key, Arc::new(body)))
@@ -2476,6 +2291,7 @@ async fn scan_bodies_lockstep<R: LogicalReader>(
         decoders.push(BodyDecoder::new(scan, manifest, limits)?);
     }
     let mut active: Vec<usize> = (0..decoders.len()).collect();
+    let mut next_active = Vec::new();
     while !active.is_empty() {
         check()?;
         let (pages, resolved_immediately) = if active.len() == 1 && !prefer_batch_scan {
@@ -2499,14 +2315,15 @@ async fn scan_bodies_lockstep<R: LogicalReader>(
         if pages.len() != active.len() {
             return Err(Error::new(ErrorKind::Backend));
         }
-        let mut next_active = Vec::new();
+        next_active.clear();
         for (&idx, (items, next_cursor)) in active.iter().zip(pages) {
+            let has_more = next_cursor.is_some();
             decoders[idx].push_raw_page(items, next_cursor, manifest)?;
-            if !decoders[idx].done {
+            if has_more {
                 next_active.push(idx);
             }
         }
-        active = next_active;
+        std::mem::swap(&mut active, &mut next_active);
         if resolved_immediately && !active.is_empty() {
             super::cooperate(check).await?;
         }
@@ -2534,13 +2351,8 @@ pub(super) async fn load_bodies_lockstep<T: ReadOps>(
     }
     let completed =
         scan_bodies_lockstep(txn, manifest, scans, BODY_SCAN_LIMITS, false, check).await?;
-    let mut bodies = Vec::with_capacity(completed.len());
-    let mut to_install = Vec::with_capacity(completed.len());
-    for (key, body) in completed {
-        to_install.push((key, Arc::clone(&body)));
-        bodies.push(body);
-    }
-    cache.install_batch(to_install);
+    let bodies: Vec<Arc<CachedBody>> = completed.iter().map(|(_, body)| Arc::clone(body)).collect();
+    cache.install_batch(completed);
     Ok(bodies)
 }
 
@@ -2561,10 +2373,11 @@ pub(crate) async fn visit_internal_bodies<R: LogicalReader>(
         return Ok(());
     }
     let cache = cache.filter(|cache| cache.capacity_bytes() > 0);
-    let cached = if let Some(cache) = cache {
-        let requests: Vec<_> = bodies
-            .iter()
-            .map(|&(partition, header)| {
+    let cached = match cache {
+        Some(cache) => cache.lookup_payload_batch(
+            bodies.len(),
+            |i| {
+                let (partition, header) = bodies[i];
                 (
                     CacheKeyRef::new(
                         manifest.logical_index_id(),
@@ -2574,11 +2387,10 @@ pub(crate) async fn visit_internal_bodies<R: LogicalReader>(
                     ),
                     header.cache_epoch(),
                 )
-            })
-            .collect();
-        cache.lookup_batch(&requests)
-    } else {
-        vec![None; bodies.len()]
+            },
+            CachePayload::as_body,
+        ),
+        None => vec![None; bodies.len()],
     };
 
     let mut miss_indices = Vec::new();

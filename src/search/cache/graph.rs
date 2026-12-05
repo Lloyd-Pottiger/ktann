@@ -15,6 +15,37 @@ use crate::storage::values::{
 /// Canonical persistent wire tag for [`PersistentValue::GraphChunk`] (`0x13`).
 const TAG_GRAPH_CHUNK: u8 = 0x13;
 
+/// Allocates a fresh HNSW [`Workspace`] bounded by `available` bytes.
+fn alloc_workspace(n: usize, ef: usize, available: usize) -> Result<Workspace> {
+    let ws = Workspace::new(n, ef)?;
+    if ws.allocated_bytes() > available {
+        return Err(limit());
+    }
+    Ok(ws)
+}
+
+/// Reuses `*slot` when it already satisfies `(n, available)`, otherwise drops
+/// any existing workspace before allocating a fresh one so peak scratch stays
+/// within `available`.
+fn reuse_or_alloc_workspace(
+    slot: &mut Option<Workspace>,
+    n: usize,
+    ef: usize,
+    available: usize,
+) -> Result<&mut Workspace> {
+    let reusable = slot
+        .as_ref()
+        .is_some_and(|ws| ws.max_nodes() >= n && ws.allocated_bytes() <= available);
+    if !reusable {
+        *slot = None;
+        return Ok(slot.insert(alloc_workspace(n, ef, available)?));
+    }
+    let Some(ws) = slot.as_mut() else {
+        unreachable!("reusable check guarantees an initialized workspace")
+    };
+    Ok(ws)
+}
+
 /// Query-owned reusable `ef`-sized HNSW workspace shared across internal visits.
 ///
 /// Owned exclusively by one traversal and moved across blocking execution
@@ -29,23 +60,7 @@ impl QueryWorkspace {
     /// Returns a workspace meeting `(n, ef)` within `available` bytes, reusing
     /// the existing allocation whenever it already fits.
     fn get_or_alloc(&mut self, n: usize, ef: usize, available: usize) -> Result<&mut Workspace> {
-        let reusable = self
-            .inner
-            .as_ref()
-            .is_some_and(|ws| ws.max_nodes() >= n && ws.allocated_bytes() <= available);
-        if !reusable {
-            // Drop any old workspace before allocating so peak scratch stays bounded.
-            self.inner = None;
-            let ws = Workspace::new(n, ef)?;
-            if ws.allocated_bytes() > available {
-                return Err(limit());
-            }
-            return Ok(self.inner.insert(ws));
-        }
-        let Some(ws) = self.inner.as_mut() else {
-            unreachable!("reusable check guarantees an initialized workspace")
-        };
-        Ok(ws)
+        reuse_or_alloc_workspace(&mut self.inner, n, ef, available)
     }
 }
 
@@ -109,6 +124,18 @@ impl RoutingGraph {
         partition
     }
 
+    fn available_workspace_bytes(&self) -> Result<usize> {
+        self.working_bytes
+            .checked_sub(self.body.bytes as usize)
+            .ok_or_else(limit)
+    }
+
+    fn write_workspace_params(&self, beam: usize) -> Result<(usize, usize, usize)> {
+        let n = self.children().len();
+        let ef = 64_usize.max(beam).min(n).max(1);
+        Ok((n, ef, self.available_workspace_bytes()?))
+    }
+
     /// Pure-Rust CSR query work; reuses `workspace` across internal visits,
     /// short-circuits `beam >= entries.len()` without allocating scratch, and
     /// writes mapped `(PartitionKey, f64)` candidates directly without an
@@ -132,10 +159,7 @@ impl RoutingGraph {
             let stats = graph.search_exhaustive_into(query, beam, ef, &mut candidates, check)?;
             return Ok((candidates, stats));
         }
-        let available = self
-            .working_bytes
-            .checked_sub(self.body.bytes as usize)
-            .ok_or_else(limit)?;
+        let available = self.available_workspace_bytes()?;
         let scratch = workspace.get_or_alloc(entries.len(), effective_ef.max(1), available)?;
         let stats = graph.search_into(query, beam, ef, scratch, &mut candidates, check)?;
         Ok((candidates, stats))
@@ -156,17 +180,8 @@ impl RoutingGraph {
 
     /// Reusable private `ef`-sized scratch for one foreground routing batch.
     pub(crate) fn write_workspace(&self, beam: usize) -> Result<Workspace> {
-        let n = self.children().len();
-        let ef = 64_usize.max(beam).min(n).max(1);
-        let available = self
-            .working_bytes
-            .checked_sub(self.body.bytes as usize)
-            .ok_or_else(limit)?;
-        let ws = Workspace::new(n, ef)?;
-        if ws.allocated_bytes() > available {
-            return Err(limit());
-        }
-        Ok(ws)
+        let (n, ef, available) = self.write_workspace_params(beam)?;
+        alloc_workspace(n, ef, available)
     }
 
     /// Ensures `workspace` can serve foreground write routing on this graph
@@ -176,27 +191,8 @@ impl RoutingGraph {
         beam: usize,
         slot: &'a mut Option<Workspace>,
     ) -> Result<&'a mut Workspace> {
-        let n = self.children().len();
-        let ef = 64_usize.max(beam).min(n).max(1);
-        let available = self
-            .working_bytes
-            .checked_sub(self.body.bytes as usize)
-            .ok_or_else(limit)?;
-        let reusable = slot
-            .as_ref()
-            .is_some_and(|ws| ws.max_nodes() >= n && ws.allocated_bytes() <= available);
-        if !reusable {
-            *slot = None;
-            let ws = Workspace::new(n, ef)?;
-            if ws.allocated_bytes() > available {
-                return Err(limit());
-            }
-            return Ok(slot.insert(ws));
-        }
-        let Some(ws) = slot.as_mut() else {
-            unreachable!("reusable check guarantees an initialized workspace")
-        };
-        Ok(ws)
+        let (n, ef, available) = self.write_workspace_params(beam)?;
+        reuse_or_alloc_workspace(slot, n, ef, available)
     }
 
     /// Write routing using caller-owned scratch, writing candidates directly
@@ -434,120 +430,82 @@ pub(crate) async fn read_graph<T: LogicalReader>(
     encoded.try_reserve_exact(length).map_err(|_| limit())?;
     let mut seen_chunks = 0_u32;
 
-    let (children, body_bytes) = match cached_projections {
-        Some(projections) => {
-            let mut chunk_cursor = None;
-            loop {
-                check()?;
-                let (items, next) = txn
+    // On cold misses, pipeline ChildEntry and GraphChunk raw scans in lockstep
+    // via `batch_scan_raw_validated`; on warm projections upgrades, skip the
+    // ChildEntry leg and scan only GraphChunk pages.
+    let mut child_scan = if cached_projections.is_none() {
+        Some((
+            LogicalRange::child_entries(manifest, tree, parent)?,
+            None,
+            InternalBodyBuilder::new(d, n.min(BODY_SCAN_LIMITS.item_limit)),
+        ))
+    } else {
+        None
+    };
+    let mut child_done = child_scan.is_none();
+    let mut chunk_cursor = None;
+    let mut chunk_done = false;
+    let codec = ValueCodec::for_index(manifest);
+
+    while !child_done || !chunk_done {
+        check()?;
+        let (child_page, chunk_page) = match (&mut child_scan, child_done, chunk_done) {
+            (Some((child_range, child_cursor, _)), false, false) => {
+                let legs = [
+                    (&*child_range, child_cursor.as_ref()),
+                    (&chunk_range, chunk_cursor.as_ref()),
+                ];
+                let mut pages = txn
+                    .batch_scan_raw_validated(&legs, BODY_SCAN_LIMITS)
+                    .await?
+                    .into_iter();
+                let child_page = pages.next().ok_or_else(|| Error::new(ErrorKind::Backend))?;
+                let chunk_page = pages.next().ok_or_else(|| Error::new(ErrorKind::Backend))?;
+                (Some(child_page), Some(chunk_page))
+            }
+            (Some((child_range, child_cursor, _)), false, true) => {
+                let page = txn
+                    .scan_raw_validated(child_range, child_cursor.as_ref(), BODY_SCAN_LIMITS)
+                    .await?;
+                (Some(page), None)
+            }
+            (_, _, false) => {
+                let page = txn
                     .scan_raw_validated(&chunk_range, chunk_cursor.as_ref(), BODY_SCAN_LIMITS)
                     .await?;
-                append_raw_chunks(
-                    chunk_range.prefix(),
-                    items,
-                    length,
-                    expected_chunks,
-                    &mut seen_chunks,
-                    &mut encoded,
-                )?;
-                chunk_cursor = next;
-                if chunk_cursor.is_none() {
-                    break;
-                }
+                (None, Some(page))
             }
-            projections
+            _ => break,
+        };
+        if let (Some((items, next)), Some((child_range, child_cursor, builder))) =
+            (child_page, child_scan.as_mut())
+        {
+            builder.push_raw_page(child_range.prefix(), codec, n, items)?;
+            *child_cursor = next;
+            child_done = child_cursor.is_none();
         }
-        None => {
-            // Pipeline ChildEntry and GraphChunk raw scans concurrently in
-            // lockstep so cold graph loads save an entire KV round-trip.
-            let child_range = LogicalRange::child_entries(manifest, tree, parent)?;
-            let codec = ValueCodec::for_index(manifest);
-            let initial_items = n.min(BODY_SCAN_LIMITS.item_limit);
-            let mut child_keys = Vec::with_capacity(initial_items);
-            let mut child_centroids = Vec::with_capacity(initial_items.saturating_mul(d));
-            let mut child_dispersions = Vec::new();
-            let mut child_cursor = None;
-            let mut child_done = false;
-            let mut chunk_cursor = None;
-            let mut chunk_done = false;
+        if let Some((items, next)) = chunk_page {
+            append_raw_chunks(
+                chunk_range.prefix(),
+                items,
+                length,
+                expected_chunks,
+                &mut seen_chunks,
+                &mut encoded,
+            )?;
+            chunk_cursor = next;
+            chunk_done = chunk_cursor.is_none();
+        }
+    }
 
-            while !child_done || !chunk_done {
-                check()?;
-                if !child_done && !chunk_done {
-                    let legs = [
-                        (&child_range, child_cursor.as_ref()),
-                        (&chunk_range, chunk_cursor.as_ref()),
-                    ];
-                    let pages = txn
-                        .batch_scan_raw_validated(&legs, BODY_SCAN_LIMITS)
-                        .await?;
-                    let mut pages = pages.into_iter();
-                    let (child_items, next_child) =
-                        pages.next().ok_or_else(|| Error::new(ErrorKind::Backend))?;
-                    let (chunk_items, next_chunk) =
-                        pages.next().ok_or_else(|| Error::new(ErrorKind::Backend))?;
-                    append_raw_children(
-                        child_range.prefix(),
-                        codec,
-                        d,
-                        n,
-                        child_items,
-                        &mut child_keys,
-                        &mut child_centroids,
-                        &mut child_dispersions,
-                    )?;
-                    append_raw_chunks(
-                        chunk_range.prefix(),
-                        chunk_items,
-                        length,
-                        expected_chunks,
-                        &mut seen_chunks,
-                        &mut encoded,
-                    )?;
-                    child_cursor = next_child;
-                    child_done = child_cursor.is_none();
-                    chunk_cursor = next_chunk;
-                    chunk_done = chunk_cursor.is_none();
-                } else if !child_done {
-                    let (child_items, next_child) = txn
-                        .scan_raw_validated(&child_range, child_cursor.as_ref(), BODY_SCAN_LIMITS)
-                        .await?;
-                    append_raw_children(
-                        child_range.prefix(),
-                        codec,
-                        d,
-                        n,
-                        child_items,
-                        &mut child_keys,
-                        &mut child_centroids,
-                        &mut child_dispersions,
-                    )?;
-                    child_cursor = next_child;
-                    child_done = child_cursor.is_none();
-                } else {
-                    let (chunk_items, next_chunk) = txn
-                        .scan_raw_validated(&chunk_range, chunk_cursor.as_ref(), BODY_SCAN_LIMITS)
-                        .await?;
-                    append_raw_chunks(
-                        chunk_range.prefix(),
-                        chunk_items,
-                        length,
-                        expected_chunks,
-                        &mut seen_chunks,
-                        &mut encoded,
-                    )?;
-                    chunk_cursor = next_chunk;
-                    chunk_done = chunk_cursor.is_none();
-                }
-            }
-
-            if child_keys.len() != n {
-                return Err(corrupt());
-            }
-            let body = InternalBody::from_parts(d, child_keys, child_centroids, child_dispersions);
+    let (children, body_bytes) = match (cached_projections, child_scan) {
+        (Some(projections), _) => projections,
+        (None, Some((_, _, builder))) => {
+            let body = builder.finish(n)?;
             let bytes = (size_of::<CachedBody>() as u64).saturating_add(body.heap_bytes() as u64);
             (Arc::new(body), bytes)
         }
+        (None, None) => unreachable!("cold read always initializes child_scan"),
     };
 
     if seen_chunks != expected_chunks || encoded.len() != length {
@@ -565,39 +523,6 @@ pub(crate) async fn read_graph<T: LogicalReader>(
         encoded,
         working_bytes,
     })))
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "decodes one raw ChildEntry scan page directly into SoA buffers"
-)]
-fn append_raw_children(
-    prefix: &[u8],
-    codec: ValueCodec<'_>,
-    dimension: usize,
-    expected_count: usize,
-    items: Vec<(Bytes, Bytes)>,
-    keys: &mut Vec<PartitionKey>,
-    centroids: &mut Vec<f32>,
-    dispersions: &mut Vec<f64>,
-) -> Result<()> {
-    for (raw_key, raw_value) in items {
-        if keys.len() >= expected_count {
-            return Err(corrupt());
-        }
-        let child = parse_raw_child_key(prefix, &raw_key)?;
-        let start = centroids.len();
-        centroids.resize(start + dimension, 0.0_f32);
-        let dispersion = codec.decode_child_entry_into(
-            child,
-            raw_value,
-            &mut centroids[start..start + dimension],
-        )?;
-        let index = keys.len();
-        keys.push(child);
-        push_lazy_dispersion(dispersions, index, dispersion);
-    }
-    Ok(())
 }
 
 fn append_raw_chunks(
