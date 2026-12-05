@@ -853,7 +853,8 @@ fn conservative(
         }
         if let Some(minimum) = recomputed.minimum() {
             let covered = stored.minimum().is_some_and(|stored_minimum| {
-                typed_order(stored_minimum, minimum).is_some_and(|order| order != Ordering::Greater)
+                typed_order(&stored_minimum, &minimum)
+                    .is_some_and(|order| order != Ordering::Greater)
             });
             if !covered {
                 return false;
@@ -861,7 +862,7 @@ fn conservative(
         }
         if let Some(maximum) = recomputed.maximum() {
             let covered = stored.maximum().is_some_and(|stored_maximum| {
-                typed_order(stored_maximum, maximum).is_some_and(|order| order != Ordering::Less)
+                typed_order(&stored_maximum, &maximum).is_some_and(|order| order != Ordering::Less)
             });
             if !covered {
                 return false;

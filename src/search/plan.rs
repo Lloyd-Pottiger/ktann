@@ -28,7 +28,12 @@ use crate::storage::keys::{self, KeyRange, LogicalKey, TreeKey};
 use crate::storage::values::{IndexManifest, PersistentValue, ValueCodec};
 use crate::storage::{LogicalRange, LogicalScanCursor, ReadLogicalTxn};
 
-use super::predicate::{CompiledExpression, CompiledFilter, CompiledPredicate, TypedLiteral};
+use super::predicate::{
+    CompiledExpression, CompiledFilter, CompiledPredicate, TypedLiteral, TypedSet,
+};
+
+/// High sign bit used by canonical memcomparable `I64`/`F64` Tree Key encoding.
+const TREE_KEY_SIGN: u64 = 0x8000_0000_0000_0000;
 
 /// Internal cap on expanded Tree Key points or directory scan ranges.
 ///
@@ -251,6 +256,13 @@ fn plan_tree_keys_with_limit(
     let limit = usize::try_from(range_limit).map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
 
     let (tree_only, mixed) = compiled.tree_plan_expressions();
+    if mixed.is_none()
+        && let Some(tree_expr) = tree_only
+        && let Some(plan) = try_fast_exact_plan(tree_expr, &ordinals, tree_types, limit)?
+    {
+        return Ok(plan);
+    }
+
     let dnf = match (tree_only, mixed) {
         (Some(t), Some(m)) => {
             let left = extract_dnf(t, &ordinals, field_count, limit);
@@ -273,22 +285,22 @@ fn plan_tree_keys_with_limit(
 
     if branches.iter().all(Conjunction::is_complete_point) {
         let mut exact_keys = Vec::with_capacity(branches.len());
-        let mut literals = Vec::with_capacity(field_count);
-        let mut values = Vec::with_capacity(field_count);
+        let mut literals: Vec<&TypedLiteral> = Vec::with_capacity(field_count);
         for branch in &branches {
             literals.clear();
             for interval in &branch.fields {
                 let Some(point) = interval.as_point() else {
                     return Err(Error::invalid_argument());
                 };
-                literals.push(point.clone());
+                literals.push(point);
             }
-            // Exact filter check prunes `NotEq`/`NotIn` exclusions left
-            // unbounded in DNF before issuing any KV lookup.
+            // Exact filter check prunes `NotEq`/`NotIn` exclusions and
+            // hull-widened `Or` intersections before issuing any KV lookup.
             if filter.can_match_tree_literals(&ordinals, &literals)? {
-                values.clear();
-                values.extend(literals.iter().map(TypedLiteral::to_value));
-                exact_keys.push(TreeKey::encode(tree_types, &values)?);
+                exact_keys.push(encode_literals_tree_key(
+                    tree_types,
+                    literals.iter().copied(),
+                )?);
             }
         }
         exact_keys.sort_unstable_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
@@ -301,23 +313,9 @@ fn plan_tree_keys_with_limit(
     }
 
     let mut ranges = Vec::with_capacity(branches.len());
-    let mut prefix = Vec::with_capacity(field_count);
+    let mut scratch = RangeScratch::default();
     for branch in &branches {
-        prefix.clear();
-        let mut next_interval = None;
-        for interval in &branch.fields {
-            if let Some(point) = interval.as_point() {
-                prefix.push(point.to_value());
-            } else {
-                next_interval = Some(interval);
-                break;
-            }
-        }
-        let (lo, hi) = match next_interval {
-            Some(interval) => (interval.lo.as_ref(), interval.hi.as_ref()),
-            None => (Bound::Unbounded, Bound::Unbounded),
-        };
-        if let Some(range) = materialize_range(index, tree_types, &prefix, lo, hi)? {
+        if let Some(range) = materialize_range(index, branch, &mut scratch)? {
             ranges.push(range);
         }
     }
@@ -1058,41 +1056,204 @@ fn dnf_and(left: Dnf, right: Dnf, limit: usize) -> Dnf {
     }
 }
 
-/// Materializes one expanded prefix and field interval as a directory byte range.
+/// Fast path for simple exclusion-free exact Tree Key plans (`Eq`, `In`, or
+/// a flat conjunction of `Eq` pinning every Tree Key field), bypassing DNF /
+/// `Conjunction` / `FieldInterval` allocations and redundant exact filtering.
+fn try_fast_exact_plan(
+    expr: &CompiledExpression,
+    ordinals: &[Option<NonZeroU8>; MAX_FIELDS],
+    tree_types: &[DataType],
+    limit: usize,
+) -> Result<Option<TreeKeyPlan>> {
+    let field_count = tree_types.len();
+    match expr {
+        CompiledExpression::Compare {
+            field,
+            op: CompareOp::Eq,
+            value,
+            ..
+        } if field_count == 1 && tree_ordinal(ordinals, *field) == Some(0) => {
+            let key = encode_literals_tree_key(tree_types, [value])?;
+            Ok(Some(TreeKeyPlan::ExactKeys(vec![key])))
+        }
+        CompiledExpression::In { field, values, .. }
+            if field_count == 1
+                && tree_ordinal(ordinals, *field) == Some(0)
+                && values.values().len() <= limit =>
+        {
+            let keys = encode_single_field_set_keys(tree_types, values.values())?;
+            Ok(Some(TreeKeyPlan::ExactKeys(keys)))
+        }
+        CompiledExpression::And(children) => {
+            let mut pinned: [Option<&TypedLiteral>; MAX_FIELDS] = [None; MAX_FIELDS];
+            let mut pinned_count = 0_usize;
+            for child in children.iter() {
+                let CompiledExpression::Compare {
+                    field,
+                    op: CompareOp::Eq,
+                    value,
+                    ..
+                } = child
+                else {
+                    return Ok(None);
+                };
+                let Some(ord) = tree_ordinal(ordinals, *field) else {
+                    return Ok(None);
+                };
+                match pinned[ord] {
+                    None => {
+                        pinned[ord] = Some(value);
+                        pinned_count += 1;
+                    }
+                    Some(existing) if literal_order(existing, value) == Ordering::Equal => {}
+                    Some(_) => return Ok(Some(TreeKeyPlan::Empty)),
+                }
+            }
+            if pinned_count != field_count {
+                return Ok(None);
+            }
+            let key = encode_literals_tree_key(
+                tree_types,
+                pinned[..field_count].iter().flatten().copied(),
+            )?;
+            Ok(Some(TreeKeyPlan::ExactKeys(vec![key])))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Encodes one canonical sorted, deduplicated single-field [`TypedSet`] directly
+/// into ordered [`TreeKey`] values without cloning strings or sorting again.
+fn encode_single_field_set_keys(tree_types: &[DataType], set: &TypedSet) -> Result<Vec<TreeKey>> {
+    let mut keys = Vec::with_capacity(set.len());
+    let mut push = |buf: Vec<u8>| -> Result<()> {
+        keys.push(finish_tree_key(tree_types, buf)?);
+        Ok(())
+    };
+    match set {
+        TypedSet::Bool(vs) => vs.iter().try_for_each(|&v| push(vec![u8::from(v)]))?,
+        TypedSet::I64(vs) => vs
+            .iter()
+            .try_for_each(|&v| push(((v as u64) ^ TREE_KEY_SIGN).to_be_bytes().to_vec()))?,
+        TypedSet::F64(vs) => vs
+            .iter()
+            .try_for_each(|&v| push(encode_canonical_f64_bytes(v).to_vec()))?,
+        TypedSet::String(vs) => vs.iter().try_for_each(|v| {
+            let mut buf = Vec::with_capacity(v.len().saturating_add(2));
+            keys::push_escaped_terminated(&mut buf, v.as_bytes());
+            push(buf)
+        })?,
+    }
+    debug_assert!(
+        keys.windows(2)
+            .all(|pair| pair[0].as_bytes() < pair[1].as_bytes()),
+        "TypedSet canonical order must match memcomparable TreeKey byte order"
+    );
+    Ok(keys)
+}
+
+fn finish_tree_key(tree_types: &[DataType], buf: Vec<u8>) -> Result<TreeKey> {
+    if buf.len() > keys::MAX_TREE_KEY_BYTES {
+        return Err(Error::invalid_argument());
+    }
+    TreeKey::from_encoded(tree_types, Bytes::from(buf))
+}
+
+fn encode_canonical_f64_bytes(value: f64) -> [u8; 8] {
+    debug_assert!(value.is_finite() && !(value == 0.0 && value.is_sign_negative()));
+    let bits = value.to_bits();
+    let encoded = if bits & TREE_KEY_SIGN != 0 {
+        !bits
+    } else {
+        bits | TREE_KEY_SIGN
+    };
+    encoded.to_be_bytes()
+}
+
+/// Appends the canonical memcomparable Tree Key bytes of one validated literal.
+fn push_literal_tree_bytes(literal: &TypedLiteral, out: &mut Vec<u8>) {
+    match literal {
+        TypedLiteral::Bool(v) => out.push(u8::from(*v)),
+        TypedLiteral::I64(v) => {
+            out.extend_from_slice(&((*v as u64) ^ TREE_KEY_SIGN).to_be_bytes());
+        }
+        TypedLiteral::F64(v) => {
+            out.extend_from_slice(&encode_canonical_f64_bytes(*v));
+        }
+        TypedLiteral::String(v) => keys::push_escaped_terminated(out, v.as_bytes()),
+    }
+}
+
+/// Encodes ordered validated literals directly into a canonical [`TreeKey`]
+/// without round-tripping through [`crate::api::Value`].
+fn encode_literals_tree_key<'a>(
+    tree_types: &[DataType],
+    literals: impl IntoIterator<Item = &'a TypedLiteral>,
+) -> Result<TreeKey> {
+    let mut buf = Vec::with_capacity(tree_types.len().saturating_mul(8));
+    for literal in literals {
+        push_literal_tree_bytes(literal, &mut buf);
+    }
+    finish_tree_key(tree_types, buf)
+}
+
+/// Reusable byte buffers for zero-churn directory range materialization.
+#[derive(Default)]
+struct RangeScratch {
+    prefix: Vec<u8>,
+    lo: Vec<u8>,
+    hi: Vec<u8>,
+}
+
+fn encode_bound<'a>(bound: Bound<&TypedLiteral>, buf: &'a mut Vec<u8>) -> Bound<&'a [u8]> {
+    buf.clear();
+    match bound {
+        Bound::Unbounded => Bound::Unbounded,
+        Bound::Included(value) => {
+            push_literal_tree_bytes(value, buf);
+            Bound::Included(buf.as_slice())
+        }
+        Bound::Excluded(value) => {
+            push_literal_tree_bytes(value, buf);
+            Bound::Excluded(buf.as_slice())
+        }
+    }
+}
+
+/// Materializes one DNF branch as a directory byte range directly from
+/// [`TypedLiteral`] bytes without allocating intermediate `Value`s or `TreeKey`s.
 ///
 /// Returns `None` when the resulting byte range is empty (`start >= end`).
 fn materialize_range(
     index: LogicalIndexId,
-    types: &[DataType],
-    prefix_values: &[crate::api::Value],
-    lo: Bound<&TypedLiteral>,
-    hi: Bound<&TypedLiteral>,
+    branch: &Conjunction,
+    scratch: &mut RangeScratch,
 ) -> Result<Option<KeyRange>> {
-    let prefix = TreeKey::encode(&types[..prefix_values.len()], prefix_values)?;
-    let ty = types.get(prefix_values.len());
-    let encode_value = |value: &TypedLiteral| -> Result<Vec<u8>> {
-        let ty = ty.ok_or_else(Error::invalid_argument)?;
-        let scalar = value.to_value();
-        Ok(
-            TreeKey::encode(std::slice::from_ref(ty), std::slice::from_ref(&scalar))?
-                .as_bytes()
-                .to_vec(),
-        )
-    };
-    let encode_bound = |bound: Bound<&TypedLiteral>| -> Result<Bound<Vec<u8>>> {
-        match bound {
-            Bound::Unbounded => Ok(Bound::Unbounded),
-            Bound::Included(value) => Ok(Bound::Included(encode_value(value)?)),
-            Bound::Excluded(value) => Ok(Bound::Excluded(encode_value(value)?)),
+    scratch.prefix.clear();
+    let mut next_interval = None;
+    for interval in &branch.fields {
+        if let Some(point) = interval.as_point() {
+            push_literal_tree_bytes(point, &mut scratch.prefix);
+        } else {
+            next_interval = Some(interval);
+            break;
         }
+    }
+    if scratch.prefix.len() > keys::MAX_TREE_KEY_BYTES {
+        return Err(Error::invalid_argument());
+    }
+    let (lo, hi) = match next_interval {
+        Some(interval) => (
+            encode_bound(interval.lo.as_ref(), &mut scratch.lo),
+            encode_bound(interval.hi.as_ref(), &mut scratch.hi),
+        ),
+        None => (Bound::Unbounded, Bound::Unbounded),
     };
-    let lower = encode_bound(lo)?;
-    let upper = encode_bound(hi)?;
     Ok(keys::tree_manifest_plan_range(
         index,
-        prefix.as_bytes(),
-        lower.as_ref().map(Vec::as_slice),
-        upper.as_ref().map(Vec::as_slice),
+        &scratch.prefix,
+        lo,
+        hi,
     ))
 }
 
@@ -2715,5 +2876,103 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fast_exact_plan_matches_canonical_tree_key_encoding_across_types() {
+        let single_cases: Vec<(DataType, Vec<Value>)> = vec![
+            (DataType::Bool, vec![Value::Bool(true)]),
+            (
+                DataType::I64,
+                vec![Value::I64(42), Value::I64(i64::MIN), Value::I64(0)],
+            ),
+            (
+                DataType::F64,
+                vec![Value::F64(1.5), Value::F64(-0.0), Value::F64(-2.25)],
+            ),
+            (
+                DataType::String,
+                vec![
+                    string_value("z"),
+                    string_value("a\0b"),
+                    string_value("a"),
+                    string_value(""),
+                ],
+            ),
+        ];
+        for (ty, values) in single_cases {
+            let manifest =
+                test_manifest(vec![FieldSchema::new("k", ty).unwrap()], vec![FieldId(0)]);
+            // Single Eq fast path
+            let (plan, _) = plan_for(
+                &manifest,
+                Some(&compare(0, CompareOp::Eq, values[0].clone())),
+                MAX_TREE_KEY_SCAN_RANGES,
+            )
+            .unwrap();
+            let expected_single = TreeKey::encode(&[ty], &[values[0].clone()]).unwrap();
+            assert_eq!(
+                plan.exact_keys(),
+                Some(std::slice::from_ref(&expected_single))
+            );
+
+            // Single In fast path (canonical sorted order matching TreeKey byte order)
+            let (plan, _) = plan_for(
+                &manifest,
+                Some(&Predicate::In {
+                    field: FieldId(0),
+                    values: values.clone(),
+                }),
+                MAX_TREE_KEY_SCAN_RANGES,
+            )
+            .unwrap();
+            let mut expected_in: Vec<TreeKey> = values
+                .iter()
+                .map(|v| {
+                    let canonical = match v {
+                        Value::F64(f) if *f == 0.0 => Value::F64(0.0),
+                        other => other.clone(),
+                    };
+                    TreeKey::encode(&[ty], &[canonical]).unwrap()
+                })
+                .collect();
+            expected_in.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+            expected_in.dedup_by(|a, b| a.as_bytes() == b.as_bytes());
+            assert_eq!(plan.exact_keys(), Some(expected_in.as_slice()));
+        }
+
+        // Multi-field flat And of Eq fast path (duplicate equal -> exact key, conflicting -> Empty).
+        let multi = test_manifest(
+            vec![i64_field("a"), string_field("b")],
+            vec![FieldId(0), FieldId(1)],
+        );
+        let (plan, _) = plan_for(
+            &multi,
+            Some(&Predicate::And(vec![
+                compare(1, CompareOp::Eq, string_value("us\0east")),
+                compare(0, CompareOp::Eq, i64_value(7)),
+                compare(0, CompareOp::Eq, i64_value(7)),
+            ])),
+            MAX_TREE_KEY_SCAN_RANGES,
+        )
+        .unwrap();
+        let expected = TreeKey::encode(
+            &[DataType::I64, DataType::String],
+            &[i64_value(7), string_value("us\0east")],
+        )
+        .unwrap();
+        assert_eq!(plan.exact_keys(), Some(std::slice::from_ref(&expected)));
+
+        let (conflict, _) = plan_for(
+            &multi,
+            Some(&Predicate::And(vec![
+                compare(0, CompareOp::Eq, i64_value(7)),
+                compare(0, CompareOp::Eq, i64_value(8)),
+                compare(1, CompareOp::Eq, string_value("us")),
+            ])),
+            MAX_TREE_KEY_SCAN_RANGES,
+        )
+        .unwrap();
+        assert!(conflict.is_empty());
     }
 }

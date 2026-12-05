@@ -2080,7 +2080,7 @@ pub(crate) fn encode_leaf_shard(
                 return Err(corrupt());
             };
             if let Some(syn) = synopsis.as_mut() {
-                syn.expand(manifest, &leaf_fields)?;
+                syn.expand_validated(manifest, &leaf_fields);
             }
             let rabitq = RaBitQ::quantize_validated(shard.rows.vector(row.vec_slot))?;
             let rabitq_len = rabitq.as_bytes().len();

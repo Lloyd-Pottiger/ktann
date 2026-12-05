@@ -229,7 +229,7 @@ impl LeafAccumulator {
                 })
             }
         };
-        expansion.changed |= expansion.synopsis.expand(manifest, projection)?;
+        expansion.changed |= expansion.synopsis.expand_validated(manifest, projection);
         Ok(())
     }
 

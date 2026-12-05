@@ -473,7 +473,7 @@ pub(crate) async fn relocate_leaf_entries_with_followups<T: WriteTxn>(
             let (synopsis, changed) = synopses
                 .get_mut(&target)
                 .expect("target collected from moves");
-            *changed |= synopsis.expand(manifest, drain.entry.fields())?;
+            *changed |= synopsis.expand_validated(manifest, drain.entry.fields());
         }
         stage_leaf_move(&mut mutations, index, tree_key, drain, target)?;
     }
@@ -632,7 +632,7 @@ async fn relocate_split_leaf_entries<T: WriteTxn>(
             let (drain_synopsis, changed) = drain_synopses
                 .get_mut(&target)
                 .expect("target collected from moves");
-            *changed |= drain_synopsis.expand(manifest, drain.entry.fields())?;
+            *changed |= drain_synopsis.expand_validated(manifest, drain.entry.fields());
         }
         stage_leaf_move(&mut mutations, index, tree_key, drain, target)?;
     }

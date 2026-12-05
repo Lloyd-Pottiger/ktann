@@ -113,6 +113,46 @@ pub(super) fn encode_typed_value(
     visit_typed_value_bytes(data_type, nullable, value, |bytes| encoder.bytes(bytes))
 }
 
+/// Borrowed validated canonical non-NULL scalar for wire encoding and Bloom hashing.
+#[derive(Clone, Copy)]
+pub(super) enum TypedScalarRef<'a> {
+    Bool(bool),
+    I64(i64),
+    F64(f64),
+    Str(&'a str),
+}
+
+/// Visits the canonical wire chunks for one validated non-NULL scalar.
+///
+/// Canonicalizes `-0.0` to `+0.0`; callers must pass finite `F64` values and
+/// UTF-8 strings bounded by [`MAX_STRING_BYTES`].
+pub(super) fn visit_scalar_bytes(scalar: TypedScalarRef<'_>, mut visit: impl FnMut(&[u8])) {
+    match scalar {
+        TypedScalarRef::Bool(value) => visit(&[1, u8::from(value)]),
+        TypedScalarRef::I64(value) => {
+            visit(&[2]);
+            visit(&value.to_be_bytes());
+        }
+        TypedScalarRef::F64(value) => {
+            debug_assert!(value.is_finite());
+            let bits = if value == 0.0 {
+                0.0_f64.to_bits()
+            } else {
+                value.to_bits()
+            };
+            visit(&[3]);
+            visit(&bits.to_be_bytes());
+        }
+        TypedScalarRef::Str(value) => {
+            debug_assert!(value.len() <= MAX_STRING_BYTES);
+            visit(&[4]);
+            let len = u32::try_from(value.len()).expect("validated string fits u32");
+            visit(&len.to_be_bytes());
+            visit(value.as_bytes());
+        }
+    }
+}
+
 /// Visits the canonical wire chunks for one schema-directed typed value.
 pub(super) fn visit_typed_value_bytes(
     data_type: DataType,
@@ -123,30 +163,35 @@ pub(super) fn visit_typed_value_bytes(
     match value {
         Value::Null if nullable => visit(&[0]),
         Value::Bool(value) if data_type == DataType::Bool => {
-            visit(&[1, u8::from(*value)]);
+            visit_scalar_bytes(TypedScalarRef::Bool(*value), visit);
         }
         Value::I64(value) if data_type == DataType::I64 => {
-            visit(&[2]);
-            visit(&value.to_be_bytes());
+            visit_scalar_bytes(TypedScalarRef::I64(*value), visit);
         }
         Value::F64(value) if data_type == DataType::F64 => {
-            let bits = canonical_f64_bits(*value)?;
-            visit(&[3]);
-            visit(&bits.to_be_bytes());
+            let _ = canonical_f64_bits(*value)?;
+            visit_scalar_bytes(TypedScalarRef::F64(*value), visit);
         }
         Value::String(value) if data_type == DataType::String => {
             if value.len() > MAX_STRING_BYTES {
                 return Err(Error::invalid_argument());
             }
-            visit(&[4]);
-            visit(
-                &u32::try_from(value.len())
-                    .map_err(|_| Error::invalid_argument())?
-                    .to_be_bytes(),
-            );
-            visit(value.as_bytes());
+            visit_scalar_bytes(TypedScalarRef::Str(value), visit);
         }
         _ => return Err(Error::invalid_argument()),
+    }
+    Ok(())
+}
+
+pub(super) fn expect_value_tag(decoder: &mut Decoder, data_type: DataType) -> Result<()> {
+    let expected = match data_type {
+        DataType::Bool => 1,
+        DataType::I64 => 2,
+        DataType::F64 => 3,
+        DataType::String => 4,
+    };
+    if decoder.u8()? != expected {
+        return Err(corrupt());
     }
     Ok(())
 }
