@@ -4,9 +4,7 @@ use std::fmt;
 
 use bytes::Bytes;
 
-#[cfg(debug_assertions)]
-use super::validate_id;
-use super::{Error, IndexConfig, Predicate, Result};
+use super::{Error, IndexConfig, Predicate, Result, validate_id};
 
 pub(crate) const MAX_K: usize = 65_536;
 const MAX_SCANNED_TREE_KEYS: u32 = 65_536;
