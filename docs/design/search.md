@@ -17,11 +17,11 @@ routing ranks a partition's Child Entries by the routing distance between the
 preprocessed query and each persisted centroid: squared Euclidean distance for
 L2, negated dot product for inner product, and negated dot product for cosine.
 Under [ADR 0031](../adr/0031-intra-shard-bulk-refinement-and-fixed-f32-clustering.md),
-internal centroid routing and placement (`routing_distances_validated`,
-`placement_distances_validated`) use the bit-deterministic fixed eight-chain
+internal centroid routing and placement (`routing_distance_validated`,
+`placement_distance_validated`) use the bit-deterministic fixed eight-chain
 non-FMA `f32` reduction (two contiguous `[f32; 4]` SIMD accumulators), falling
 back fail-closed to fixed eight-chain `f64` on overflow or subnormal-risk
-magnitudes so scalar and batched callers stay bit-identical across ISAs. For
+magnitudes so all callers stay bit-identical across ISAs. For
 cosine leaf selection, both Exact and HNSW query routing add `0.1 * sigma` to the
 negated dot product. HNSW uses this score during navigation, not as a second
 candidate rerank. `sigma = sqrt(clamp(1 - ||mean(unit members)||², 0, 1))` is
@@ -67,9 +67,9 @@ by the ranking value above, then unsigned lexicographic Record ID bytes.
 ## 2. Absolute RaBitQ format
 
 Each Leaf Entry stores an absolute, centroid-independent code. A fixed seeded
-orthogonal Givens rotation is defined by the Persistent Format.
-The storage design fixes its exact ChaCha8 permutation and three-round pair
-protocol.
+orthogonal dyadic FWHT rotation is defined by the Persistent Format.
+The storage design fixes its exact ChaCha8 sign-mask stream and randomized
+butterfly protocol.
 
 For each rotated component `x_i`, the codec stores one contiguous signed two's-complement
 `i8` code `c_i` in `-127..=127` (1 byte per dimension). The value `-128` (`0x80`)
@@ -176,9 +176,11 @@ snapshot as traversal and reranking.
 
 ### 6.1 Snapshot and traversal order
 
-One consistent snapshot performs:
+Request validation, query preprocessing, predicate NNF compilation, and Tree Key
+planning run once before snapshot execution in `PreparedSearch`. One consistent
+snapshot then performs:
 
-1. Active Manifest validation and request compilation;
+1. Active Manifest validation;
 2. bounded Tree Key enumeration;
 3. deterministic level-scaled beam traversal of every eligible tree under one
    global partition budget;
@@ -187,6 +189,15 @@ One consistent snapshot performs:
 6. original Vector Record batch loading and exact reranking;
 7. deterministic top-k ordering and budget report construction.
 
+Transient `ErrorKind::RetryableAbort` failures during snapshot execution discard
+the transaction and trigger bounded whole-read retry on a fresh snapshot (up to
+`RetryPolicy`, returning `ContentionExhausted` when exhausted), reusing
+`PreparedSearch` and any partitions already installed into `PartitionCache`.
+Non-retryable errors — including FoundationDB `1007 transaction_too_old` (5s
+snapshot expiry), which surfaces directly as `ErrorKind::Backend` — propagate
+immediately without retry amplification (matching
+[`storage.md`](storage.md#32-foundationdb)).
+
 A leaf whose Synopsis proves `NoMatch` consumes a partition visit but loads no
 body and counts no Leaf Entries. Otherwise the complete loaded body is decoded
 and validated, and every Leaf Entry is counted before exact predicate filtering
@@ -194,54 +205,58 @@ and RaBitQ scoring. Rejected entries consume no scoring work; predicate rejectio
 cannot hide malformed entries in a loaded body.
 
 `SearchOptions::routing_mode` defaults to `None` (automatic policy): graphless
-indexes resolve to `TraversalRouting::Exact`; graph-enabled indexes resolve to
-`TraversalRouting::ExplicitHnsw { ef_search: 64 }` when traversal has no
-residual leaf predicate (including pure Tree Key filters that specialize to
-`MatchAll`), and to `TraversalRouting::LazyHnswFallback { ef_search: 64 }` when
-a residual leaf predicate remains.
+indexes resolve to `RoutingMode::Exact`; graph-enabled indexes resolve to
+`RoutingMode::PartitionLocalHnsw`. `SearchOptions::ef_search` is an independent
+optional positive HNSW expansion parameter defaulting to `64` when routing via
+`PartitionLocalHnsw`. Explicit `PartitionLocalHnsw` or explicit `ef_search` on a
+graphless index, or explicit `Exact` paired with `ef_search`, fails closed with
+`InvalidArgument` before foreground admission.
 
-Under `LazyHnswFallback`, each internal partition routes via HNSW first
-(`effective_ef = min(n, max(ef_search, B))`), retaining a compact
-`HnswFallbackParent` record (parent entry, snapshot Header, and sorted
+Filtered vs unfiltered traversal policy is strictly orthogonal to `RoutingMode`:
+
+- Without a residual leaf predicate (including pure Tree Key filters that
+  specialize to `MatchAll`), traversal uses level-scaled top-B selection: each
+  parent contributes up to the full next-level `B`, followed by per-tree /
+  per-level top-B merging.
+- With a residual leaf predicate (under either `Exact` or `PartitionLocalHnsw`,
+  whether selected automatically or explicitly, with default or custom
+  `ef_search`), traversal uses `EffectiveLeaves` mode with `leaf_beam`
+  (defaulting to `RuntimeConfig::default_leaf_beam_size`, 384) as an
+  effective-leaf target **per Tree Key** under the shared visited-partition
+  budget (default `DEFAULT_VISITED_PARTITIONS = 4_096`). A leaf counts when at
+  least one entry passes the exact predicate, before rough candidate pruning.
+  `NoMatch` and `MayMatch` leaves with zero true entries consume visits but no
+  effective-leaf allowance. `EffectiveLeaves` retains unexpanded branches by
+  `(level, tree)` (bounded by `V` nearest candidates per group so omitted tails
+  cannot masquerade as natural exhaustion), sizes adaptive refill waves with a
+  minimum floor `MIN_EFFECTIVE_LEAF_WAVE = 16` (clamped by `leaf_beam` and
+  remaining visits) to prevent geometric wave collapse
+  (`384 -> 192 -> 96 -> ... -> 1`) on moderate-selectivity filters, and enforces
+  per-tree anti-starvation (`wasted_leaves_since_expand >= leaf_beam`) so a
+  deeper subtree or root HNSW fallback cannot starve behind far leaves under an
+  earlier branch. Completed trees cannot consume another tree's allowance.
+  Ordinary root transition beam bypass remains in force (mandatory root-split
+  targets are never early-stopped). Normal termination is only target
+  completion, retained-work exhaustion, or shared visit-budget exhaustion.
+  Reaching a quality target exactly on the visit cap is not budget truncation;
+  pending mandatory split targets still require funding. Bounded working-state
+  admission can independently return `LimitExceeded`.
+
+Under `PartitionLocalHnsw` with `EffectiveLeaves`, each internal partition
+routes via HNSW first (`effective_ef = min(n, max(ef_search, B))`), retaining a
+compact `HnswFallbackParent` record (parent entry, snapshot Header, and sorted
 `hnsw_emitted` child Partition Keys). Only if HNSW-selected leaves run dry
 before a Tree Key reaches its effective-leaf target (or when anti-starvation
 triggers upper-branch expansion) does traversal lazily fall back to an Exact
 SoA scan of that parent — skipping the children already emitted by that same
 parent's HNSW pass while still failing closed as `Corruption` on multi-parent
-DAG duplicates from distinct parents.
-
-With a residual leaf predicate under `Exact` or `LazyHnswFallback`, traversal
-uses `EffectiveLeaves` mode with `leaf_beam` (default 384) as an effective-leaf
-target **per Tree Key** under the shared visited-partition budget (default
-`DEFAULT_VISITED_PARTITIONS = 4_096`). A leaf counts when at least one entry
-passes the exact predicate, before rough candidate pruning. `NoMatch` and
-`MayMatch` leaves with zero true entries consume visits but no effective-leaf
-allowance. `EffectiveLeaves` retains unexpanded branches by `(level, tree)`
-(bounded by `V` nearest candidates per group so omitted tails cannot masquerade
-as natural exhaustion), sizes adaptive refill waves with a minimum floor
-`MIN_EFFECTIVE_LEAF_WAVE = 16` (clamped by `leaf_beam` and remaining visits) to
-prevent geometric wave collapse (`384 -> 192 -> 96 -> ... -> 1`) on
-moderate-selectivity filters, and enforces per-tree anti-starvation
-(`leaves_since_expand >= leaf_beam`) so a deeper subtree or root HNSW fallback
-cannot starve behind far leaves under an earlier branch. Completed trees cannot
-consume another tree's allowance. Ordinary root transition beam bypass remains
-in force (mandatory root-split targets are never early-stopped). Normal
-termination is only target completion, retained-work exhaustion, or shared
-visit-budget exhaustion. Reaching a quality target exactly on the visit cap is
-not budget truncation; pending mandatory split targets still require funding.
-Bounded working-state admission can independently return `LimitExceeded`.
-
-Without a predicate, traversal retains level-scaled top-B selection. Explicit
-`RoutingMode::PartitionLocalHnsw` (`TraversalRouting::ExplicitHnsw`) also
-retains level-scaled top-B selection with no Exact fallback: each parent
-contributes up to the full next-level `B`, followed by per-tree/per-level top-B
-merging. Per [ADR 0019](../adr/0019-fail-closed-and-verify-offline.md), explicit
+DAG duplicates from distinct parents or on corrupt persisted graphs. Per
+[ADR 0019](../adr/0019-fail-closed-and-verify-offline.md), explicit
 `RoutingMode::Exact` on graph-enabled indexes routes directly over the
 partition's SoA Child Entries—reusing warm cached `InternalGraph` projections
 (`Arc<InternalBody>`) without reading `GraphDescriptor` or `GraphChunk` records
 or restoring flat-CSR HNSW topology; persisted graph integrity is audited by
-`Index::verify` and HNSW queries. Indexes without graphs reject explicit
-`PartitionLocalHnsw` routing.
+`Index::verify` and HNSW queries.
 
 Search is strictly 100% read-only: traversal performs zero storage writes and
 never enqueues or acquires the process-local Fixup queue mutex. Pending
@@ -264,7 +279,7 @@ Traversal batches snapshot metadata reads via `ReadLogicalTxn::batch_get_raw`
 (returning raw bytes directly without intermediate `LogicalKey`/`PersistentValue`
 allocations) for a funded prefix of up to `PARTITION_METADATA_BATCH = 1_024`
 non-root partitions — coalescing both leaves and non-root internal partitions
-(including `PartitionLocalHnsw` and `LazyHnswFallback` internals) into
+(including `PartitionLocalHnsw` internals) into
 `VisitBatch::Prefetch` so their snapshot Headers are read in one batch. For
 filtered leaf visits on schemas with synopsis-tracked fields:
 
@@ -276,24 +291,27 @@ filtered leaf visits on schemas with synopsis-tracked fields:
 - cold persisted synopses decode once via `PartitionSynopsis::decode_raw`,
   classify against the predicate, and batch-install into `PartitionCache` via
   `install_synopsis_batch` whenever caching is enabled (`capacity_bytes > 0`);
-- any stale synopsis misses and level-1 `ReceivingSplit` drain sidecars
-  (`DrainHeader = 0x08`, `DrainSynopsis = 0x09`, kept adjacent for FDB
-  coalescing) coalesce into at most one follow-up `batch_get_raw` per wave in
-  the same snapshot, deriving exact combined entry counts
-  (`header.entry_count + drain.entry_count`), strictly monotonic cache epochs
-  (`header.cache_epoch + drain.cache_epoch`), and cached merged
-  `Synopsis ∪ DrainSynopsis`.
+- any stale synopsis misses, filtered level-1 roots (resolved after reading
+  their round-#1 Headers), and level-1 `ReceivingSplit` `DrainHeader = 0x08`
+  sidecars coalesce into at most one follow-up `batch_get_raw` per wave in the
+  same snapshot. Level-1 `ReceivingSplit` leaves fold `DrainHeader` for exact
+  combined entry counts (`header.entry_count + drain.entry_count`) and
+  strictly monotonic cache epochs (`header.cache_epoch + drain.cache_epoch`),
+  treat predicates conservatively as `MayMatch`, and neither read
+  `DrainSynopsis` nor cache merged synopses.
 
 Pure-vector, Tree-Key-only, and all-`SynopsisConfig::None` schemas persist no
 synopses and perform zero synopsis reads. During multi-tree fan-out, consecutive
 guaranteed-funded roots (`VisitBatch::RootBatch`,
-`2..=min(remaining_roots, remaining_visits / 3)`) batch root Headers (plus
-speculative Synopses for cold residual filters) AND coalesce `Ready | Splitting`
-root body scans together while visiting roots and any injected root-split
-targets in exact deterministic order. Batching changes backend scheduling, not
-selected partitions or recall policy.
+`2..=min(remaining_roots, remaining_visits / 3)`) batch root Headers in
+round #1 (deferring any filtered level-1 root `Synopsis` resolution to the
+batched round #2 cache peek / follow-up read so internal roots incur zero
+speculative `Synopsis` reads) AND coalesce `Ready | Splitting` root body scans
+together while visiting roots and any injected root-split targets in exact
+deterministic order. Batching changes backend scheduling, not selected
+partitions or recall policy.
 
-For `PartitionLocalHnsw` and `LazyHnswFallback` internal bodies, warm pure-Rust
+For `PartitionLocalHnsw` internal bodies, warm pure-Rust
 HNSW searches whose estimated work (`min(n, max(ef_search, beam) * m) * dim`)
 fits within `INLINE_GRAPH_MAX_FLOATS` (`8 * 1024 * 1024` floats via
 `should_run_hnsw_inline`) execute inline on the Tokio worker without
@@ -313,8 +331,8 @@ in lockstep across initial and continuation pages (`BODY_SCAN_LIMITS`: 256 items
 / 1 MiB per leg), validating complete body counts before batch-installing into
 `PartitionCache` via `install_batch`.
 
-Ordinary search uses `CoopBudget` (lazy `Instant::now()` after
-`COOP_TIME_CHECK_THRESHOLD = 65_536` work units, yielding at
+Ordinary search uses `CoopBudget` (polling `Instant::now()` every
+`COOP_TIME_CHECK_THRESHOLD = 65_536` work units and yielding at
 `COOP_YIELD_INTERVAL = 350 µs` or `COOP_WORK_BUDGET = 1_000_000`) to yield
 cooperatively between bounded CPU batches and synchronous multi-page ready-only
 scans. Operation control is checked around yields; cancellation fails the whole
@@ -430,7 +448,8 @@ disables all caching):
 - **SoA `LeafBody` (`level = "leaf"`)**: compact columnar representation
   ([`src/search/cache/leaf.rs`](../../src/search/cache/leaf.rs)) storing packed
   Record IDs `(id_bytes, id_offsets)` (cloned into `Bytes` only on candidate
-  admission), fixed-stride `i8` RaBitQ codes decoded in one fused pass,
+  admission), fixed-stride `i8` RaBitQ codes validated via flat SIMD scans
+  before appending,
   `scales: Box<[f32]>`, L2-only precomputed `recon_norm_sq: Box<[f64]>` (0 bytes
   for Cosine/InnerProduct), and typed columnar non-Tree-Key `LeafColumns`
   (`Bool`, `I64`, `F64`, `String` with lazy `NullBitmap`s; 0 bytes on
@@ -447,10 +466,10 @@ disables all caching):
   using unified `scan_bodies_lockstep`. Graph-aware maintenance seeds complete
   immutable internal graph bodies only after known successful commit.
 - **Persisted `PartitionSynopsis` (`level = "synopsis"`)**: caches decoded
-  persisted synopses (and merged `Synopsis ∪ DrainSynopsis` for level-1
-  `ReceivingSplit` leaves keyed by `header.cache_epoch + drain.cache_epoch`).
-  Synopses are cached strictly from persisted KV rows and are never synthesized
-  from cached `LeafBody` entries ([ADR 0010](../adr/0010-snapshot-validated-partition-cache.md)).
+  persisted synopses for non-draining leaves (`header.state() != ReceivingSplit`,
+  keyed by `header.cache_epoch`). Synopses are cached strictly from persisted KV
+  rows and are never synthesized from cached `LeafBody` entries
+  ([ADR 0010](../adr/0010-snapshot-validated-partition-cache.md)).
 - **`Ready`-leaf `VectorRecord` raw LE vectors (`PartitionKind::Record`,
   `level = "record"`)**: caches ONLY validated canonical little-endian vector
   bytes (`Arc<[u8]>`, `dim * 4` bytes; never `OpaquePayload`, never filter
@@ -515,7 +534,7 @@ its seed, construction parameters, adjacency or query distances. An
 immutable flat-CSR graph, descriptor metadata, and numeric kernel. An internal
 cache entry may contain ordinary SoA projections (`Arc<InternalBody>`) or the
 complete graph body (`InternalGraphBody`). Both foreground exact write routing
-and `RoutingMode::Exact` / `LazyHnswFallback` fallback routing reuse SoA
+and `RoutingMode::Exact` / filtered `PartitionLocalHnsw` lazy fallback reuse SoA
 projections from either representation. When projections were populated first,
 the graph reader upgrades that same-epoch body sharing the existing
 `Arc<InternalBody>` without deep-cloning centroids after loading and validating
@@ -529,7 +548,7 @@ epochs. Eviction does not invalidate handles still held by queries.
 routing state as well as graph work, independently of cache capacity.
 Before adding a parent's children, admission includes selected-edge reference
 hash growth, active and unified pending frontier capacities, `HnswFallbackParent`
-retention under `LazyHnswFallback`, tree counters, query inputs, and retained
+retention under filtered `PartitionLocalHnsw`, tree counters, query inputs, and retained
 candidate state. Before candidate admission from a filtered leaf, it
 conservatively bounds candidate-pool growth up to the engine-sized exact-rerank
 capacity `M` and retained Record IDs, without pinning decoded leaf bodies. This
@@ -551,13 +570,17 @@ searches within `INLINE_GRAPH_MAX_FLOATS` run inline on the Tokio worker; larger
 warm searches and fused cold restore + search run on the blocking pool, retain
 foreground admission through actual task exit, and honor cancellation/deadlines.
 Scratch (`QueryWorkspace`) is private to each query and reused across internal
-visits; flat-CSR graphs are immutable and shared. Snapshot expiry propagates to
-complete-query retry; neither graph reads nor CPU restoration open a new
-transaction. Traversal batches non-root internal Headers in `VisitBatch::Prefetch`
+visits; flat-CSR graphs are immutable and shared. Neither graph reads nor CPU
+restoration open a new transaction: transient `ErrorKind::RetryableAbort`
+triggers bounded whole-read retry on a fresh snapshot (up to `RetryPolicy`),
+whereas FoundationDB `1007 transaction_too_old` (5s snapshot expiry) surfaces
+directly as `ErrorKind::Backend` without retry amplification (matching
+[`storage.md`](storage.md#32-foundationdb)). Traversal batches non-root internal
+Headers in `VisitBatch::Prefetch`
 and passes each already-read snapshot Header into the reader, avoiding duplicate
-Header reads. Explicit `PartitionLocalHnsw` corruption never triggers a routing
-fallback; `LazyHnswFallback` falls back to Exact over the held `Arc<InternalBody>`
-only when valid HNSW leaves run dry under a residual filter. Incoming-edge
+Header reads. `PartitionLocalHnsw` corruption never triggers a routing
+fallback; under a residual filter, `PartitionLocalHnsw` falls back lazily to
+Exact over the held `Arc<InternalBody>` only when valid HNSW leaves run dry. Incoming-edge
 uniqueness and cycle detection run fail-closed on frontier-admitted children;
 unvisited multi-parent DAG edges and full persisted graph integrity are audited
 offline by `Index::verify`. Retained routing state, query inputs, and any leaf
@@ -575,7 +598,7 @@ visited child body consumes its ordinary visit.
   truth sets with a simple SQL three-valued oracle over boundary values and
   NULLs.
 - Deterministic tests cover bounded DNF Tree Key planning, scan budgets,
-  traversal ordering, `LazyHnswFallback`, `EffectiveLeaves` wave floor and
+  traversal ordering, filtered `PartitionLocalHnsw` lazy fallback, `EffectiveLeaves` wave floor and
   anti-starvation, every exhaustion dimension, and intermediate topology
   traversal.
 - Cache histories prove snapshot epoch validation across `leaf`, `internal`,

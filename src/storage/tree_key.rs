@@ -15,12 +15,15 @@
 //! two-byte String terminator sorts before every continuation, including an
 //! escaped NUL, and cannot consume bytes from the next field or key suffix.
 
+use std::borrow::Cow;
 use std::fmt;
 
 use bytes::Bytes;
 use xxhash_rust::xxh3::xxh3_128_with_seed;
 
-use crate::api::{DataType, Error, ErrorKind, Result, Value};
+use crate::api::{DataType, Error, ErrorKind, MAX_FIELDS, Result, Value};
+
+use super::values::TypedScalarRef;
 
 /// The maximum encoded length of a single String Tree Key field in bytes.
 pub const MAX_STRING_BYTES: usize = crate::api::MAX_STRING_BYTES;
@@ -117,6 +120,108 @@ impl TreeKey {
     pub(crate) fn from_encoded(types: &[DataType], bytes: Bytes) -> Result<Self> {
         check_complete(types, &bytes)?;
         Ok(Self(bytes))
+    }
+
+    /// Appends one pre-validated canonical scalar's memcomparable Tree Key bytes.
+    pub(crate) fn push_scalar(scalar: TypedScalarRef<'_>, out: &mut Vec<u8>) {
+        match scalar {
+            TypedScalarRef::Bool(v) => out.push(u8::from(v)),
+            TypedScalarRef::I64(v) => out.extend_from_slice(&((v as u64) ^ SIGN).to_be_bytes()),
+            TypedScalarRef::F64(v) => out.extend_from_slice(&encode_f64_bytes(v)),
+            TypedScalarRef::Str(v) => {
+                debug_assert!(v.len() <= MAX_STRING_BYTES);
+                push_escaped_terminated(out, v.as_bytes());
+            }
+        }
+    }
+
+    /// Encodes one pre-validated canonical scalar directly into a [`TreeKey`].
+    pub(crate) fn encode_scalar(ty: DataType, scalar: TypedScalarRef<'_>) -> Result<Self> {
+        if scalar.data_type() != ty {
+            return Err(Error::invalid_argument());
+        }
+        let bytes = match scalar {
+            TypedScalarRef::Bool(false) => Bytes::from_static(&[0x00]),
+            TypedScalarRef::Bool(true) => Bytes::from_static(&[0x01]),
+            TypedScalarRef::I64(v) => Bytes::copy_from_slice(&((v as u64) ^ SIGN).to_be_bytes()),
+            TypedScalarRef::F64(v) => Bytes::copy_from_slice(&encode_f64_bytes(v)),
+            TypedScalarRef::Str(v) => {
+                let mut buf = Vec::with_capacity(v.len().saturating_add(2));
+                Self::push_scalar(scalar, &mut buf);
+                if buf.len() > MAX_TREE_KEY_BYTES {
+                    return Err(Error::invalid_argument());
+                }
+                Bytes::from(buf)
+            }
+        };
+        debug_assert!(check_complete(&[ty], &bytes).is_ok());
+        Ok(Self(bytes))
+    }
+
+    /// Encodes pre-validated canonical scalars directly into a [`TreeKey`]
+    /// without round-tripping through [`Value`].
+    pub(crate) fn encode_scalars<'a>(
+        types: &[DataType],
+        scalars: impl IntoIterator<Item = TypedScalarRef<'a>>,
+    ) -> Result<Self> {
+        let mut iter = scalars.into_iter();
+        if let &[ty] = types {
+            let scalar = iter.next().ok_or_else(Error::invalid_argument)?;
+            if iter.next().is_some() {
+                return Err(Error::invalid_argument());
+            }
+            return Self::encode_scalar(ty, scalar);
+        }
+        let mut buf = Vec::with_capacity(types.len().saturating_mul(8));
+        for &ty in types {
+            let scalar = iter.next().ok_or_else(Error::invalid_argument)?;
+            if scalar.data_type() != ty {
+                return Err(Error::invalid_argument());
+            }
+            Self::push_scalar(scalar, &mut buf);
+        }
+        if iter.next().is_some() || buf.len() > MAX_TREE_KEY_BYTES {
+            return Err(Error::invalid_argument());
+        }
+        debug_assert!(check_complete(types, &buf).is_ok());
+        Ok(Self(Bytes::from(buf)))
+    }
+
+    /// Validates and decodes a complete encoded Tree Key slice into
+    /// stack-resident borrowed scalars (allocating only for strings containing
+    /// escaped NULs), then invokes `f` on the decoded slice.
+    pub(crate) fn with_decoded_bytes<R>(
+        types: &[DataType],
+        bytes: &[u8],
+        f: impl FnOnce(&[TypedScalarRef<'_>]) -> Result<R>,
+    ) -> Result<R> {
+        if bytes.len() > MAX_TREE_KEY_BYTES || types.len() > MAX_FIELDS {
+            return Err(corrupt());
+        }
+        let mut decoded = std::array::from_fn::<_, MAX_FIELDS, _>(|_| DecodedScalar::Bool(false));
+        let mut offset = 0_usize;
+        for (slot, &ty) in decoded.iter_mut().zip(types) {
+            let (scalar, consumed) = decode_scalar_borrowed(ty, &bytes[offset..])?;
+            *slot = scalar;
+            offset += consumed;
+        }
+        if offset != bytes.len() {
+            return Err(corrupt());
+        }
+        let mut refs = [TypedScalarRef::Bool(false); MAX_FIELDS];
+        for (dst, src) in refs.iter_mut().zip(&decoded[..types.len()]) {
+            *dst = src.as_ref();
+        }
+        f(&refs[..types.len()])
+    }
+
+    /// Validates and decodes this Tree Key into stack-resident borrowed scalars.
+    pub(crate) fn with_decoded<R>(
+        &self,
+        types: &[DataType],
+        f: impl FnOnce(&[TypedScalarRef<'_>]) -> Result<R>,
+    ) -> Result<R> {
+        Self::with_decoded_bytes(types, &self.0, f)
     }
 }
 
@@ -256,8 +361,8 @@ fn check_string(bytes: &[u8]) -> Result<usize> {
 }
 
 /// Validates one scalar Tree Key field without materializing its value,
-/// returning the consumed length. Byte-exact with [`decode_scalar`]: both
-/// accept exactly the canonical encodings.
+/// returning the consumed length. Byte-exact with [`decode_scalar_borrowed`]:
+/// both accept exactly the canonical encodings.
 fn check_scalar(ty: DataType, bytes: &[u8]) -> Result<usize> {
     match ty {
         DataType::Bool => match bytes.first() {
@@ -268,7 +373,7 @@ fn check_scalar(ty: DataType, bytes: &[u8]) -> Result<usize> {
             take_array::<8>(bytes)?;
             Ok(8)
         }
-        DataType::F64 => decode_scalar(ty, bytes).map(|(_, consumed)| consumed),
+        DataType::F64 => decode_scalar_borrowed(ty, bytes).map(|(_, consumed)| consumed),
         DataType::String => check_string(bytes),
     }
 }
@@ -298,43 +403,71 @@ fn check_complete(types: &[DataType], bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn encode_f64_bytes(value: f64) -> [u8; 8] {
+    debug_assert!(value.is_finite() && !(value == 0.0 && value.is_sign_negative()));
+    let bits = value.to_bits();
+    let encoded = if bits & SIGN != 0 { !bits } else { bits | SIGN };
+    encoded.to_be_bytes()
+}
+
 /// Encodes one scalar Tree Key field into `out`.
 fn encode_scalar(ty: DataType, value: &Value, out: &mut Vec<u8>) -> Result<()> {
-    match (ty, value) {
-        (DataType::Bool, Value::Bool(value)) => out.push(u8::from(*value)),
-        (DataType::I64, Value::I64(value)) => {
-            out.extend_from_slice(&((*value as u64) ^ SIGN).to_be_bytes());
+    let scalar = match (ty, value) {
+        (DataType::Bool, Value::Bool(v)) => TypedScalarRef::Bool(*v),
+        (DataType::I64, Value::I64(v)) => TypedScalarRef::I64(*v),
+        (DataType::F64, Value::F64(v)) if v.is_finite() && !(*v == 0.0 && v.is_sign_negative()) => {
+            TypedScalarRef::F64(*v)
         }
-        (DataType::F64, Value::F64(value)) => {
-            if !value.is_finite() || (*value == 0.0 && value.is_sign_negative()) {
-                return Err(Error::invalid_argument());
-            }
-            let bits = value.to_bits();
-            let encoded = if bits & SIGN != 0 { !bits } else { bits | SIGN };
-            out.extend_from_slice(&encoded.to_be_bytes());
-        }
-        (DataType::String, Value::String(value)) => {
-            if value.len() > MAX_STRING_BYTES {
-                return Err(Error::invalid_argument());
-            }
-            push_escaped_terminated(out, value.as_bytes());
+        (DataType::String, Value::String(v)) if v.len() <= MAX_STRING_BYTES => {
+            TypedScalarRef::Str(v)
         }
         _ => return Err(Error::invalid_argument()),
-    }
+    };
+    TreeKey::push_scalar(scalar, out);
     Ok(())
 }
 
-/// Decodes one scalar Tree Key field, returning its value and consumed bytes.
-fn decode_scalar(ty: DataType, bytes: &[u8]) -> Result<(Value, usize)> {
+enum DecodedScalar<'a> {
+    Bool(bool),
+    I64(i64),
+    F64(f64),
+    Str(Cow<'a, str>),
+}
+
+impl DecodedScalar<'_> {
+    fn as_ref(&self) -> TypedScalarRef<'_> {
+        match self {
+            Self::Bool(v) => TypedScalarRef::Bool(*v),
+            Self::I64(v) => TypedScalarRef::I64(*v),
+            Self::F64(v) => TypedScalarRef::F64(*v),
+            Self::Str(v) => TypedScalarRef::Str(v),
+        }
+    }
+
+    fn into_value(self) -> Value {
+        match self {
+            Self::Bool(v) => Value::Bool(v),
+            Self::I64(v) => Value::I64(v),
+            Self::F64(v) => Value::F64(v),
+            Self::Str(v) => Value::String(v.into_owned()),
+        }
+    }
+}
+
+/// Decodes one scalar Tree Key field, borrowing unescaped UTF-8 strings directly.
+fn decode_scalar_borrowed(ty: DataType, bytes: &[u8]) -> Result<(DecodedScalar<'_>, usize)> {
     match ty {
         DataType::Bool => match bytes.first() {
-            Some(0x00) => Ok((Value::Bool(false), 1)),
-            Some(0x01) => Ok((Value::Bool(true), 1)),
+            Some(0x00) => Ok((DecodedScalar::Bool(false), 1)),
+            Some(0x01) => Ok((DecodedScalar::Bool(true), 1)),
             _ => Err(corrupt()),
         },
         DataType::I64 => {
             let raw = take_array::<8>(bytes)?;
-            Ok((Value::I64((u64::from_be_bytes(raw) ^ SIGN) as i64), 8))
+            Ok((
+                DecodedScalar::I64((u64::from_be_bytes(raw) ^ SIGN) as i64),
+                8,
+            ))
         }
         DataType::F64 => {
             let encoded = u64::from_be_bytes(take_array::<8>(bytes)?);
@@ -347,39 +480,39 @@ fn decode_scalar(ty: DataType, bytes: &[u8]) -> Result<(Value, usize)> {
             if !value.is_finite() || (value == 0.0 && value.is_sign_negative()) {
                 return Err(corrupt());
             }
-            Ok((Value::F64(value), 8))
+            Ok((DecodedScalar::F64(value), 8))
         }
         DataType::String => {
             let scan = scan_escaped_terminated(bytes, MAX_STRING_BYTES)?;
-            let value = decode_escaped_terminated(bytes, &scan);
-            let string = String::from_utf8(value).map_err(|_| corrupt())?;
-            Ok((Value::String(string), scan.consumed))
+            let value = if !scan.escaped {
+                Cow::Borrowed(
+                    std::str::from_utf8(&bytes[..scan.decoded_len]).map_err(|_| corrupt())?,
+                )
+            } else {
+                let raw = decode_escaped_terminated(bytes, &scan);
+                Cow::Owned(String::from_utf8(raw).map_err(|_| corrupt())?)
+            };
+            Ok((DecodedScalar::Str(value), scan.consumed))
         }
     }
 }
 
 /// Decodes a complete Tree Key encoding, rejecting trailing bytes.
 fn decode_complete(types: &[DataType], bytes: &[u8]) -> Result<Vec<Value>> {
-    let (values, consumed) = decode_fields(types, bytes)?;
-    if consumed != bytes.len() {
-        return Err(corrupt());
-    }
-    Ok(values)
-}
-
-/// Decodes a Tree Key field sequence and reports the consumed prefix length.
-fn decode_fields(types: &[DataType], bytes: &[u8]) -> Result<(Vec<Value>, usize)> {
     if bytes.len() > MAX_TREE_KEY_BYTES {
         return Err(corrupt());
     }
     let mut values = Vec::with_capacity(types.len());
     let mut offset = 0;
-    for ty in types {
-        let (value, consumed) = decode_scalar(*ty, &bytes[offset..])?;
+    for &ty in types {
+        let (scalar, consumed) = decode_scalar_borrowed(ty, &bytes[offset..])?;
         offset += consumed;
-        values.push(value);
+        values.push(scalar.into_value());
     }
-    Ok((values, offset))
+    if offset != bytes.len() {
+        return Err(corrupt());
+    }
+    Ok(values)
 }
 
 #[cfg(test)]
@@ -394,7 +527,10 @@ mod tests {
                 ErrorKind::Corruption
             );
             assert_eq!(
-                decode_scalar(DataType::String, bytes).unwrap_err().kind(),
+                decode_scalar_borrowed(DataType::String, bytes)
+                    .err()
+                    .unwrap()
+                    .kind(),
                 ErrorKind::Corruption
             );
         };
@@ -411,8 +547,9 @@ mod tests {
             assert_corrupt(&bytes[..end]);
         }
         assert_eq!(check_string(bytes).unwrap(), bytes.len());
+        let (decoded, consumed) = decode_scalar_borrowed(DataType::String, bytes).unwrap();
         assert_eq!(
-            decode_scalar(DataType::String, bytes).unwrap(),
+            (decoded.into_value(), consumed),
             (Value::String("a\0b".into()), bytes.len())
         );
         assert!(check_complete(&[DataType::String], b"a\0\0x").is_err());

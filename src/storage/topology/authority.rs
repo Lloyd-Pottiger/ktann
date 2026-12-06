@@ -83,57 +83,6 @@ pub(crate) async fn read_authority_pair<R: LogicalReader>(
     decode_authority_pair(&mut values)
 }
 
-/// Reads one visited partition's Header and State in one batch, failing
-/// closed when either is missing, of the wrong kind, or in disagreement.
-///
-/// Every reachable partition carries both authority values in every committed
-/// state: creation installs them together, and completion removes them
-/// together with the partition's last incoming reference.
-pub(crate) async fn read_authority<R: LogicalReader>(
-    reader: &mut R,
-    index: LogicalIndexId,
-    tree_key: &TreeKey,
-    partition: PartitionKey,
-) -> Result<(PartitionHeader, PartitionTransition)> {
-    read_authority_pair(reader, index, tree_key, partition)
-        .await?
-        .ok_or_else(corrupt)
-}
-
-/// Reads the authority pairs for a distinct partition wave in one batched
-/// plain read.
-///
-/// The caller owns the wave and must pass each Partition Key at most once.
-/// Keeping the pairs aligned with that input lets a grouped foreground route
-/// inspect every partition at one level without issuing one backend call per
-/// partition. The read remains in the current transaction snapshot; it is a
-/// routing optimization, not a shared cache.
-pub(crate) async fn read_authority_batch<R: LogicalReader>(
-    reader: &mut R,
-    index: LogicalIndexId,
-    tree_key: &TreeKey,
-    partitions: &[PartitionKey],
-) -> Result<Vec<(PartitionHeader, PartitionTransition)>> {
-    if partitions.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut keys = Vec::with_capacity(partitions.len().saturating_mul(2));
-    for &partition in partitions {
-        let (header_key, state_key) = authority_keys(index, tree_key, partition);
-        keys.push(header_key);
-        keys.push(state_key);
-    }
-    let mut values = reader.batch_get(keys).await?.into_iter();
-    let mut authorities = Vec::with_capacity(partitions.len());
-    for _ in partitions {
-        authorities.push(decode_authority_pair(&mut values)?.ok_or_else(corrupt)?);
-    }
-    if values.next().is_some() {
-        return Err(Error::new(ErrorKind::Backend));
-    }
-    Ok(authorities)
-}
-
 /// Decodes matching Header and State values. Only a wholly absent pair is missing.
 fn decode_authority_pair(
     values: &mut impl Iterator<Item = Option<PersistentValue>>,

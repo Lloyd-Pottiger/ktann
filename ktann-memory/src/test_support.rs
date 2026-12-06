@@ -10,7 +10,7 @@ use ktann::storage::backend::{AdmissionBudget, Capabilities, HardLimits, ScanLim
 use ktann::storage::keys::KeyRange;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 /// Whether committed data survives a simulated process restart.
 ///
@@ -346,7 +346,7 @@ impl MemoryBackend {
             ..State::default()
         };
         Self {
-            state: Arc::new(Mutex::new(state)),
+            state: Arc::new(RwLock::new(state)),
             control,
         }
     }
@@ -421,13 +421,13 @@ impl MemoryBackend {
     /// Number of committed keys.
     #[must_use]
     pub fn db_key_count(&self) -> usize {
-        self.lock().expect("state lock poisoned").data.len()
+        self.read_state().expect("state lock poisoned").data.len()
     }
 
     /// Sum of committed key and value lengths.
     #[must_use]
     pub fn db_byte_count(&self) -> usize {
-        self.lock()
+        self.read_state()
             .expect("state lock poisoned")
             .diagnostics
             .db_bytes
@@ -436,7 +436,7 @@ impl MemoryBackend {
     /// Retained redacted commit outcomes in attempt order.
     #[must_use]
     pub fn history(&self) -> Vec<HistoryEntry> {
-        self.lock()
+        self.read_state()
             .expect("state lock poisoned")
             .diagnostics
             .entries
@@ -448,7 +448,7 @@ impl MemoryBackend {
     /// Whether any diagnostic history has been evicted.
     #[must_use]
     pub fn history_truncated(&self) -> bool {
-        self.lock()
+        self.read_state()
             .expect("state lock poisoned")
             .diagnostics
             .truncated
@@ -460,7 +460,7 @@ impl MemoryBackend {
     pub fn reopen(&self) -> Self {
         let reopened = Self::with_test_config(self.control.config);
         if self.control.config.durability == Durability::Durable {
-            let source = self.lock().expect("state lock poisoned");
+            let source = self.read_state().expect("state lock poisoned");
             let mut target = reopened.lock().expect("state lock poisoned");
             target.data = source.data.clone();
             target.diagnostics.db_bytes = source.diagnostics.db_bytes;

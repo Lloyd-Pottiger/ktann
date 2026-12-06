@@ -26,132 +26,144 @@ pub(crate) mod key {
     pub(crate) const KIND: &str = "kind";
 }
 
-/// One measured search stage (key `stage`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum SearchStage {
-    /// Tree Key enumeration, tree traversal, and RaBitQ candidate selection.
-    ApproximateSelection,
-    /// Original Vector Record loading and exact-distance reranking.
-    ExactReranking,
+/// Verifies at compile time that every element of a dense variant list maps
+/// back to its exact ordinal slot.
+macro_rules! assert_dense_all {
+    ($all:expr, $index_fn:expr) => {
+        const _: () = {
+            let all = $all;
+            let mut i = 0;
+            while i < all.len() {
+                assert!($index_fn(all[i]) == i);
+                i += 1;
+            }
+        };
+    };
 }
 
-impl SearchStage {
-    /// Returns the bounded metric label value.
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::ApproximateSelection => "approximate_selection",
-            Self::ExactReranking => "exact_reranking",
+/// Declares a closed `#[repr(u8)]` metric label enum with dense `ALL`,
+/// `index()`, `as_str()`, and a compile-time ordinal consistency check.
+macro_rules! define_label_enum {
+    (
+        $(#[$enum_meta:meta])*
+        pub(crate) enum $name:ident {
+            $(
+                $(#[$var_meta:meta])*
+                $variant:ident => $label:literal,
+            )+
         }
+    ) => {
+        $(#[$enum_meta])*
+        #[repr(u8)]
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub(crate) enum $name {
+            $(
+                $(#[$var_meta])*
+                $variant,
+            )+
+        }
+
+        impl $name {
+            /// Every variant in declaration order.
+            pub(crate) const ALL: &'static [Self] = &[$(Self::$variant,)+];
+
+            /// Returns the dense ordinal of this variant in [`Self::ALL`].
+            pub(crate) const fn index(self) -> usize {
+                self as usize
+            }
+
+            /// Returns the bounded metric label value.
+            pub(crate) const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $label,)+
+                }
+            }
+        }
+
+        assert_dense_all!($name::ALL, $name::index);
+    };
+}
+
+define_label_enum! {
+    /// One measured search stage (key `stage`).
+    pub(crate) enum SearchStage {
+        /// Tree Key enumeration, tree traversal, and RaBitQ candidate selection.
+        ApproximateSelection => "approximate_selection",
+        /// Original Vector Record loading and exact-distance reranking.
+        ExactReranking => "exact_reranking",
     }
 }
 
-/// Disjoint phases of one foreground mutation attempt.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum MutationStage {
-    /// Snapshot routing and update-protected route validation.
-    Routing,
-    /// Existing Location reads and advisory membership prefetch.
-    Prefetch,
-    /// Input-order membership construction, buffered writes and discoveries.
-    Apply,
-}
-
-impl MutationStage {
-    /// Returns the bounded metric label value.
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Routing => "routing",
-            Self::Prefetch => "prefetch",
-            Self::Apply => "apply",
-        }
+define_label_enum! {
+    /// Disjoint phases of one foreground mutation attempt.
+    pub(crate) enum MutationStage {
+        /// Snapshot routing and update-protected route validation.
+        Routing => "routing",
+        /// Existing Location reads and advisory membership prefetch.
+        Prefetch => "prefetch",
+        /// Input-order membership construction, buffered writes and discoveries.
+        Apply => "apply",
     }
 }
 
-/// One observed foreground operation or maintenance write step (key
-/// `operation`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Operation {
-    /// `Runtime::create_index`.
-    CreateIndex,
-    /// Bulk Build lifecycle operation.
-    AbortBulkBuild,
-    /// Bulk Build lifecycle operation.
-    BulkBuildStatus,
-    /// Bulk Build lifecycle operation.
-    OpenBulkBuild,
-    /// Bulk Build lifecycle operation.
-    StartBulkBuild,
-    /// Durable preparation and loading.
-    RunBulkBuild,
-    /// Sealed validation and atomic publication.
-    PublishBulkBuild,
-    /// Reclaim build-owned files.
-    CleanupBulkBuild,
-    /// `Runtime::open_index`.
-    OpenIndex,
-    /// `Runtime::drop_index`.
-    DropIndex,
-    /// `Index::insert`.
-    Insert,
-    /// `Index::upsert`.
-    Upsert,
-    /// `Index::delete`.
-    Delete,
-    /// `Index::batch_mutate`.
-    BatchMutate,
-    /// `Index::get`.
-    Get,
-    /// `Index::batch_get`.
-    BatchGet,
-    /// `Index::search`.
-    Search,
-    /// `Index::verify`.
-    Verify,
-    /// One split Fixup write step.
-    SplitFixup,
-    /// One merge Fixup write step.
-    MergeFixup,
-}
-
-impl Operation {
-    /// The bounded label value.
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::CreateIndex => "create_index",
-            Self::AbortBulkBuild => "abort_bulk_build",
-            Self::BulkBuildStatus => "bulk_build_status",
-            Self::OpenBulkBuild => "open_bulk_build",
-            Self::StartBulkBuild => "start_bulk_build",
-            Self::RunBulkBuild => "run_bulk_build",
-            Self::PublishBulkBuild => "publish_bulk_build",
-            Self::CleanupBulkBuild => "cleanup_bulk_build",
-            Self::OpenIndex => "open_index",
-            Self::DropIndex => "drop_index",
-            Self::Insert => "insert",
-            Self::Upsert => "upsert",
-            Self::Delete => "delete",
-            Self::BatchMutate => "batch_mutate",
-            Self::Get => "get",
-            Self::BatchGet => "batch_get",
-            Self::Search => "search",
-            Self::Verify => "verify",
-            Self::SplitFixup => "split_fixup",
-            Self::MergeFixup => "merge_fixup",
-        }
+define_label_enum! {
+    /// One observed foreground operation or maintenance write step (key `operation`).
+    pub(crate) enum Operation {
+        /// `Runtime::create_index`.
+        CreateIndex => "create_index",
+        /// Bulk Build lifecycle operation.
+        AbortBulkBuild => "abort_bulk_build",
+        /// Bulk Build lifecycle operation.
+        BulkBuildStatus => "bulk_build_status",
+        /// Bulk Build lifecycle operation.
+        OpenBulkBuild => "open_bulk_build",
+        /// Bulk Build lifecycle operation.
+        StartBulkBuild => "start_bulk_build",
+        /// Durable preparation and loading.
+        RunBulkBuild => "run_bulk_build",
+        /// Sealed validation and atomic publication.
+        PublishBulkBuild => "publish_bulk_build",
+        /// Reclaim build-owned files.
+        CleanupBulkBuild => "cleanup_bulk_build",
+        /// `Runtime::open_index`.
+        OpenIndex => "open_index",
+        /// `Runtime::drop_index`.
+        DropIndex => "drop_index",
+        /// `Index::insert`.
+        Insert => "insert",
+        /// `Index::upsert`.
+        Upsert => "upsert",
+        /// `Index::delete`.
+        Delete => "delete",
+        /// `Index::batch_mutate`.
+        BatchMutate => "batch_mutate",
+        /// `Index::get`.
+        Get => "get",
+        /// `Index::batch_get`.
+        BatchGet => "batch_get",
+        /// `Index::search`.
+        Search => "search",
+        /// `Index::verify`.
+        Verify => "verify",
+        /// One split Fixup write step.
+        SplitFixup => "split_fixup",
+        /// One merge Fixup write step.
+        MergeFixup => "merge_fixup",
     }
 }
 
-/// The terminal result of one whole write attempt (key `outcome`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum WriteAttemptOutcome {
-    /// The native commit completed successfully.
-    Committed,
-    /// The attempt definitely aborted and may be retried whole.
-    RetryableAbort,
-    /// The native commit outcome is unknown and must not be retried blindly.
-    CommitOutcomeUnknown,
-    /// The attempt ended with another terminal error.
-    Failed,
+define_label_enum! {
+    /// The terminal result of one whole write attempt (key `outcome`).
+    pub(crate) enum WriteAttemptOutcome {
+        /// The native commit completed successfully.
+        Committed => "committed",
+        /// The attempt definitely aborted and may be retried whole.
+        RetryableAbort => "retryable_abort",
+        /// The native commit outcome is unknown and must not be retried blindly.
+        CommitOutcomeUnknown => "commit_outcome_unknown",
+        /// The attempt ended with another terminal error.
+        Failed => "failed",
+    }
 }
 
 impl WriteAttemptOutcome {
@@ -171,16 +183,6 @@ impl WriteAttemptOutcome {
             _ => Self::Failed,
         }
     }
-
-    /// Returns the bounded metric label value.
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Committed => "committed",
-            Self::RetryableAbort => "retryable_abort",
-            Self::CommitOutcomeUnknown => "commit_outcome_unknown",
-            Self::Failed => "failed",
-        }
-    }
 }
 
 /// The outcome of one operation (key `outcome`): success or the stable
@@ -194,6 +196,64 @@ pub(crate) enum OperationOutcome {
 }
 
 impl OperationOutcome {
+    /// Every bounded outcome in canonical ordinal order.
+    pub(crate) const ALL: [Self; 23] = [
+        Self::Ok,
+        Self::Error(ErrorKind::InvalidArgument),
+        Self::Error(ErrorKind::IndexAlreadyExists),
+        Self::Error(ErrorKind::IndexBuilding),
+        Self::Error(ErrorKind::BulkBuildSuperseded),
+        Self::Error(ErrorKind::BulkBuildBusy),
+        Self::Error(ErrorKind::IndexNotFound),
+        Self::Error(ErrorKind::IndexDropping),
+        Self::Error(ErrorKind::RecordAlreadyExists),
+        Self::Error(ErrorKind::UnsupportedFormat),
+        Self::Error(ErrorKind::Unsupported),
+        Self::Error(ErrorKind::TransactionTooLarge),
+        Self::Error(ErrorKind::LimitExceeded),
+        Self::Error(ErrorKind::ContentionExhausted),
+        Self::Error(ErrorKind::RetryableAbort),
+        Self::Error(ErrorKind::CommitOutcomeUnknown),
+        Self::Error(ErrorKind::IdExhausted),
+        Self::Error(ErrorKind::DeadlineExceeded),
+        Self::Error(ErrorKind::Cancelled),
+        Self::Error(ErrorKind::RuntimeClosed),
+        Self::Error(ErrorKind::Backend),
+        Self::Error(ErrorKind::Other),
+        Self::Error(ErrorKind::Corruption),
+    ];
+
+    /// Returns the dense ordinal of this outcome in [`Self::ALL`].
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::Ok => 0,
+            Self::Error(kind) => match kind {
+                ErrorKind::InvalidArgument => 1,
+                ErrorKind::IndexAlreadyExists => 2,
+                ErrorKind::IndexBuilding => 3,
+                ErrorKind::BulkBuildSuperseded => 4,
+                ErrorKind::BulkBuildBusy => 5,
+                ErrorKind::IndexNotFound => 6,
+                ErrorKind::IndexDropping => 7,
+                ErrorKind::RecordAlreadyExists => 8,
+                ErrorKind::UnsupportedFormat => 9,
+                ErrorKind::Unsupported => 10,
+                ErrorKind::TransactionTooLarge => 11,
+                ErrorKind::LimitExceeded => 12,
+                ErrorKind::ContentionExhausted => 13,
+                ErrorKind::RetryableAbort => 14,
+                ErrorKind::CommitOutcomeUnknown => 15,
+                ErrorKind::IdExhausted => 16,
+                ErrorKind::DeadlineExceeded => 17,
+                ErrorKind::Cancelled => 18,
+                ErrorKind::RuntimeClosed => 19,
+                ErrorKind::Backend => 20,
+                ErrorKind::Other => 21,
+                ErrorKind::Corruption => 22,
+            },
+        }
+    }
+
     /// Classifies one operation result.
     pub(crate) fn from_result<T>(result: &crate::api::Result<T>) -> Self {
         match result {
@@ -210,6 +270,8 @@ impl OperationOutcome {
         }
     }
 }
+
+assert_dense_all!(OperationOutcome::ALL, OperationOutcome::index);
 
 /// The bounded label value of one stable error category.
 pub(crate) const fn error_kind(kind: ErrorKind) -> &'static str {
@@ -239,27 +301,19 @@ pub(crate) const fn error_kind(kind: ErrorKind) -> &'static str {
     }
 }
 
-/// One Search Budget dimension (key `dimension`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum BudgetDimension {
-    /// Tree Keys decoded and checked from the directory.
-    ScannedTreeKeys,
-    /// Distinct partition bodies logically visited.
-    VisitedPartitions,
-    /// Vector Records read and exactly reranked.
-    ExactRerankCandidates,
-}
-
-impl BudgetDimension {
-    /// The bounded label value.
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::ScannedTreeKeys => "scanned_tree_keys",
-            Self::VisitedPartitions => "visited_partitions",
-            Self::ExactRerankCandidates => "exact_rerank_candidates",
-        }
+define_label_enum! {
+    /// One Search Budget dimension (key `dimension`).
+    pub(crate) enum BudgetDimension {
+        /// Tree Keys decoded and checked from the directory.
+        ScannedTreeKeys => "scanned_tree_keys",
+        /// Distinct partition bodies logically visited.
+        VisitedPartitions => "visited_partitions",
+        /// Vector Records read and exactly reranked.
+        ExactRerankCandidates => "exact_rerank_candidates",
     }
 }
+
+assert_dense_all!(PartitionKind::ALL, PartitionKind::index);
 
 /// The bounded label value of one Partition Cache level (key `level`).
 pub(crate) const fn cache_level(kind: PartitionKind) -> &'static str {
@@ -271,172 +325,120 @@ pub(crate) const fn cache_level(kind: PartitionKind) -> &'static str {
     }
 }
 
-/// The result of one Partition Cache lookup (key `result`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum CacheLookupResult {
-    /// The cached body matched the snapshot Header epoch.
-    Hit,
-    /// A cached older epoch was evicted and reported as a miss.
-    StaleMiss,
-    /// Nothing usable was cached, or a cached newer epoch missed without
-    /// eviction.
-    Miss,
-}
-
-impl CacheLookupResult {
-    /// The bounded label value.
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Hit => "hit",
-            Self::StaleMiss => "stale_miss",
-            Self::Miss => "miss",
-        }
+define_label_enum! {
+    /// The result of one Partition Cache lookup (key `result`).
+    pub(crate) enum CacheLookupResult {
+        /// The cached body matched the snapshot Header epoch.
+        Hit => "hit",
+        /// A cached older epoch was evicted and reported as a miss.
+        StaleMiss => "stale_miss",
+        /// Nothing usable was cached, or a cached newer epoch missed without eviction.
+        Miss => "miss",
     }
 }
 
-/// The result of one Partition Cache install (key `result`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum CacheInstallResult {
-    /// The body was published.
-    Installed,
-    /// The body exceeded the cache capacity and was skipped.
-    SkippedOversized,
-    /// A racing fill already published a newer epoch; the stale body was
-    /// skipped.
-    SkippedStale,
-}
-
-impl CacheInstallResult {
-    /// The bounded label value.
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Installed => "installed",
-            Self::SkippedOversized => "skipped_oversized",
-            Self::SkippedStale => "skipped_stale",
-        }
+define_label_enum! {
+    /// The result of one Partition Cache install (key `result`).
+    pub(crate) enum CacheInstallResult {
+        /// The body was published.
+        Installed => "installed",
+        /// The body exceeded the cache capacity and was skipped.
+        SkippedOversized => "skipped_oversized",
+        /// A racing fill already published a newer epoch; the stale body was skipped.
+        SkippedStale => "skipped_stale",
     }
 }
 
-/// One Fixup state machine (key `kind`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum FixupKind {
-    /// The split state machine.
-    Split,
-    /// The merge state machine.
-    Merge,
-}
-
-impl FixupKind {
-    /// The bounded label value.
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Split => "split",
-            Self::Merge => "merge",
-        }
+define_label_enum! {
+    /// One Fixup state machine (key `kind`).
+    pub(crate) enum FixupKind {
+        /// The split state machine.
+        Split => "split",
+        /// The merge state machine.
+        Merge => "merge",
     }
 }
 
-/// The result of one Fixup state-machine advance call (key `result`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum FixupStepResult {
-    /// The state machine found no work for the partition.
-    Idle,
-    /// A durable split or merge transition began.
-    Began,
-    /// Both split targets became exposed and draining began.
-    Exposed,
-    /// One structural drain transaction committed.
-    Drained,
-    /// The durable split or merge transition completed.
-    Completed,
-    /// A merging source currently has no legal target.
-    Stalled,
-    /// The advance call returned an error.
-    Failed,
-}
-
-impl FixupStepResult {
-    /// Returns the bounded metric label value.
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Idle => "idle",
-            Self::Began => "began",
-            Self::Exposed => "exposed",
-            Self::Drained => "drained",
-            Self::Completed => "completed",
-            Self::Stalled => "stalled",
-            Self::Failed => "failed",
-        }
+define_label_enum! {
+    /// The result of one Fixup state-machine advance call (key `result`).
+    pub(crate) enum FixupStepResult {
+        /// The state machine found no work for the partition.
+        Idle => "idle",
+        /// A durable split or merge transition began.
+        Began => "began",
+        /// Both split targets became exposed and draining began.
+        Exposed => "exposed",
+        /// One structural drain transaction committed.
+        Drained => "drained",
+        /// The durable split or merge transition completed.
+        Completed => "completed",
+        /// A merging source currently has no legal target.
+        Stalled => "stalled",
+        /// The advance call returned an error.
+        Failed => "failed",
     }
 }
 
-/// The outcome of offering one Fixup key (key `outcome`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum FixupAdmission {
-    /// The key took a queue slot.
-    Enqueued,
-    /// The key was already pending or running; the offer coalesced.
-    Duplicate,
-    /// The queue was full; the offer was dropped.
-    Saturated,
-}
-
-impl FixupAdmission {
-    /// The bounded label value.
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Enqueued => "enqueued",
-            Self::Duplicate => "duplicate",
-            Self::Saturated => "saturated",
-        }
+define_label_enum! {
+    /// The outcome of offering one Fixup key (key `outcome`).
+    pub(crate) enum FixupAdmission {
+        /// The key took a queue slot.
+        Enqueued => "enqueued",
+        /// The key was already pending or running; the offer coalesced.
+        Duplicate => "duplicate",
+        /// The queue was full; the offer was dropped.
+        Saturated => "saturated",
     }
 }
 
-/// The outcome of one Fixup execution (key `outcome`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum FixupExecution {
-    /// The partition reached a state with no work for either state machine.
-    Settled,
-    /// The partition is `Merging` with no legal target.
-    Stalled,
-    /// The step budget was consumed by successful progress and work was
-    /// returned to the queue.
-    Yielded,
-    /// Execution stopped early because of an error, cancellation, or backend
-    /// release.
-    Retired,
-}
-
-impl FixupExecution {
-    /// The bounded label value.
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Settled => "settled",
-            Self::Stalled => "stalled",
-            Self::Yielded => "yielded",
-            Self::Retired => "retired",
-        }
+define_label_enum! {
+    /// The outcome of one Fixup execution (key `outcome`).
+    pub(crate) enum FixupExecution {
+        /// The partition reached a state with no work for either state machine.
+        Settled => "settled",
+        /// The partition is `Merging` with no legal target.
+        Stalled => "stalled",
+        /// The step budget was consumed by successful progress and work was returned to the queue.
+        Yielded => "yielded",
+        /// Execution stopped early because of an error, cancellation, or backend release.
+        Retired => "retired",
     }
 }
 
-/// The completeness outcome of one verification report (key `outcome`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum VerifyCompletion {
-    /// The full Logical Index was verified.
-    Complete,
-    /// A reached limit stopped the audit early.
-    Incomplete,
-}
-
-impl VerifyCompletion {
-    /// The bounded label value.
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Complete => "complete",
-            Self::Incomplete => "incomplete",
-        }
+define_label_enum! {
+    /// The completeness outcome of one verification report (key `outcome`).
+    pub(crate) enum VerifyCompletion {
+        /// The full Logical Index was verified.
+        Complete => "complete",
+        /// A reached limit stopped the audit early.
+        Incomplete => "incomplete",
     }
 }
+
+/// Every verification issue kind in canonical ordinal order.
+pub(crate) const ALL_VERIFY_ISSUES: [VerifyIssueKind; 6] = [
+    VerifyIssueKind::InvalidEncoding,
+    VerifyIssueKind::Reachability,
+    VerifyIssueKind::Membership,
+    VerifyIssueKind::CountMismatch,
+    VerifyIssueKind::RecordProjectionMismatch,
+    VerifyIssueKind::SynopsisNotConservative,
+];
+
+/// Returns the dense ordinal of one verification issue kind in
+/// [`ALL_VERIFY_ISSUES`].
+pub(crate) const fn verify_issue_index(kind: VerifyIssueKind) -> usize {
+    match kind {
+        VerifyIssueKind::InvalidEncoding => 0,
+        VerifyIssueKind::Reachability => 1,
+        VerifyIssueKind::Membership => 2,
+        VerifyIssueKind::CountMismatch => 3,
+        VerifyIssueKind::RecordProjectionMismatch => 4,
+        VerifyIssueKind::SynopsisNotConservative => 5,
+    }
+}
+
+assert_dense_all!(ALL_VERIFY_ISSUES, verify_issue_index);
 
 /// The bounded label value of one verification issue kind (key `kind`).
 pub(crate) const fn verify_issue(kind: VerifyIssueKind) -> &'static str {
@@ -473,102 +475,28 @@ mod tests {
         }
     }
 
+    fn assert_enum_bounded<T: Copy>(all: &[T], as_str: fn(T) -> &'static str) {
+        let values: Vec<&'static str> = all.iter().copied().map(as_str).collect();
+        assert_bounded(&values);
+    }
+
     #[test]
     fn label_values_are_bounded_snake_case() {
-        assert_bounded(&[
-            Operation::CreateIndex.as_str(),
-            Operation::StartBulkBuild.as_str(),
-            Operation::RunBulkBuild.as_str(),
-            Operation::PublishBulkBuild.as_str(),
-            Operation::CleanupBulkBuild.as_str(),
-            Operation::OpenBulkBuild.as_str(),
-            Operation::BulkBuildStatus.as_str(),
-            Operation::AbortBulkBuild.as_str(),
-            Operation::OpenIndex.as_str(),
-            Operation::DropIndex.as_str(),
-            Operation::Insert.as_str(),
-            Operation::Upsert.as_str(),
-            Operation::Delete.as_str(),
-            Operation::BatchMutate.as_str(),
-            Operation::Get.as_str(),
-            Operation::BatchGet.as_str(),
-            Operation::Search.as_str(),
-            Operation::Verify.as_str(),
-            Operation::SplitFixup.as_str(),
-            Operation::MergeFixup.as_str(),
-        ]);
-        assert_bounded(&[
-            WriteAttemptOutcome::Committed.as_str(),
-            WriteAttemptOutcome::RetryableAbort.as_str(),
-            WriteAttemptOutcome::CommitOutcomeUnknown.as_str(),
-            WriteAttemptOutcome::Failed.as_str(),
-        ]);
-        assert_bounded(&[
-            FixupStepResult::Idle.as_str(),
-            FixupStepResult::Began.as_str(),
-            FixupStepResult::Exposed.as_str(),
-            FixupStepResult::Drained.as_str(),
-            FixupStepResult::Completed.as_str(),
-            FixupStepResult::Stalled.as_str(),
-            FixupStepResult::Failed.as_str(),
-        ]);
-        assert_bounded(&[
-            OperationOutcome::Ok.as_str(),
-            error_kind(ErrorKind::InvalidArgument),
-            error_kind(ErrorKind::IndexAlreadyExists),
-            error_kind(ErrorKind::IndexBuilding),
-            error_kind(ErrorKind::BulkBuildSuperseded),
-            error_kind(ErrorKind::BulkBuildBusy),
-            error_kind(ErrorKind::IndexNotFound),
-            error_kind(ErrorKind::IndexDropping),
-            error_kind(ErrorKind::RecordAlreadyExists),
-            error_kind(ErrorKind::UnsupportedFormat),
-            error_kind(ErrorKind::Unsupported),
-            error_kind(ErrorKind::TransactionTooLarge),
-            error_kind(ErrorKind::LimitExceeded),
-            error_kind(ErrorKind::ContentionExhausted),
-            error_kind(ErrorKind::RetryableAbort),
-            error_kind(ErrorKind::CommitOutcomeUnknown),
-            error_kind(ErrorKind::IdExhausted),
-            error_kind(ErrorKind::DeadlineExceeded),
-            error_kind(ErrorKind::Cancelled),
-            error_kind(ErrorKind::RuntimeClosed),
-            error_kind(ErrorKind::Backend),
-            error_kind(ErrorKind::Other),
-            error_kind(ErrorKind::Corruption),
-        ]);
-        assert_bounded(&[
-            BudgetDimension::ScannedTreeKeys.as_str(),
-            BudgetDimension::VisitedPartitions.as_str(),
-            BudgetDimension::ExactRerankCandidates.as_str(),
-            cache_level(PartitionKind::Leaf),
-            cache_level(PartitionKind::Internal),
-            cache_level(PartitionKind::Synopsis),
-            cache_level(PartitionKind::Record),
-            CacheLookupResult::Hit.as_str(),
-            CacheLookupResult::StaleMiss.as_str(),
-            CacheLookupResult::Miss.as_str(),
-            CacheInstallResult::Installed.as_str(),
-            CacheInstallResult::SkippedOversized.as_str(),
-            CacheInstallResult::SkippedStale.as_str(),
-            FixupKind::Split.as_str(),
-            FixupKind::Merge.as_str(),
-            FixupAdmission::Enqueued.as_str(),
-            FixupAdmission::Duplicate.as_str(),
-            FixupAdmission::Saturated.as_str(),
-            FixupExecution::Settled.as_str(),
-            FixupExecution::Stalled.as_str(),
-            FixupExecution::Yielded.as_str(),
-            FixupExecution::Retired.as_str(),
-            VerifyCompletion::Complete.as_str(),
-            VerifyCompletion::Incomplete.as_str(),
-            verify_issue(VerifyIssueKind::InvalidEncoding),
-            verify_issue(VerifyIssueKind::Reachability),
-            verify_issue(VerifyIssueKind::Membership),
-            verify_issue(VerifyIssueKind::CountMismatch),
-            verify_issue(VerifyIssueKind::RecordProjectionMismatch),
-            verify_issue(VerifyIssueKind::SynopsisNotConservative),
-        ]);
+        assert_enum_bounded(SearchStage::ALL, SearchStage::as_str);
+        assert_enum_bounded(MutationStage::ALL, MutationStage::as_str);
+        assert_enum_bounded(Operation::ALL, Operation::as_str);
+        assert_enum_bounded(WriteAttemptOutcome::ALL, WriteAttemptOutcome::as_str);
+        assert_enum_bounded(&OperationOutcome::ALL, OperationOutcome::as_str);
+        assert_enum_bounded(BudgetDimension::ALL, BudgetDimension::as_str);
+        assert_enum_bounded(&PartitionKind::ALL, cache_level);
+        assert_enum_bounded(CacheLookupResult::ALL, CacheLookupResult::as_str);
+        assert_enum_bounded(CacheInstallResult::ALL, CacheInstallResult::as_str);
+        assert_enum_bounded(FixupKind::ALL, FixupKind::as_str);
+        assert_enum_bounded(FixupStepResult::ALL, FixupStepResult::as_str);
+        assert_enum_bounded(FixupAdmission::ALL, FixupAdmission::as_str);
+        assert_enum_bounded(FixupExecution::ALL, FixupExecution::as_str);
+        assert_enum_bounded(VerifyCompletion::ALL, VerifyCompletion::as_str);
+        assert_enum_bounded(&ALL_VERIFY_ISSUES, verify_issue);
     }
 
     #[test]

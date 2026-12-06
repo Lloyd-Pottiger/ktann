@@ -312,29 +312,7 @@ where
     }
 }
 
-/// Executes a read-only backend step with bounded `RetryableAbort` retries and control checks.
-pub(crate) async fn retry_read<T, F, Fut>(
-    control: &OperationOptions,
-    op: Operation,
-    retry: RetryPolicy,
-    mut step: F,
-) -> Result<T>
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = Result<T>>,
-{
-    let mut attempts = 0;
-    loop {
-        super::check_control(control)?;
-        match step().await {
-            Ok(v) => return Ok(v),
-            Err(e) if e.kind() == ErrorKind::RetryableAbort => {
-                retry.wait_or_exhaust(op, &mut attempts).await?;
-            }
-            Err(e) => return Err(e),
-        }
-    }
-}
+pub(crate) use super::reads::retry_read;
 
 /// Shared root advisory lock retained across native workspace IO; exclusive cleanup
 /// cannot delete directories while any local worker holds a shared lock.
@@ -444,33 +422,28 @@ async fn read_build_snapshot<B: Backend>(
 ) -> Result<Option<(IndexManifest, Option<PersistentValue>)>> {
     let id = expected.logical_index_id();
     let backend = bulk.backend();
-    retry_read(
-        bulk.options(),
-        Operation::RunBulkBuild,
-        bulk.retry(),
-        || {
-            let backend = Arc::clone(&backend);
-            async move {
-                let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
-                let mut fetched = txn
-                    .batch_get(vec![LogicalKey::Manifest(id), LogicalKey::BuildState(id)])
-                    .await?;
-                if fetched.len() != 2 {
-                    return Err(Error::new(ErrorKind::Backend));
-                }
-                let state = fetched.pop().unwrap();
-                match fetched.pop().unwrap() {
-                    None => Ok(None),
-                    Some(PersistentValue::IndexManifest(m))
-                        if m.has_same_immutable_identity(expected) =>
-                    {
-                        Ok(Some((*m, state)))
-                    }
-                    _ => Err(corrupt()),
-                }
+    retry_read(bulk.options(), bulk.retry(), || {
+        let backend = Arc::clone(&backend);
+        async move {
+            let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
+            let mut fetched = txn
+                .batch_get(vec![LogicalKey::Manifest(id), LogicalKey::BuildState(id)])
+                .await?;
+            if fetched.len() != 2 {
+                return Err(Error::new(ErrorKind::Backend));
             }
-        },
-    )
+            let state = fetched.pop().unwrap();
+            match fetched.pop().unwrap() {
+                None => Ok(None),
+                Some(PersistentValue::IndexManifest(m))
+                    if m.has_same_immutable_identity(expected) =>
+                {
+                    Ok(Some((*m, state)))
+                }
+                _ => Err(corrupt()),
+            }
+        }
+    })
     .await
 }
 
@@ -1573,7 +1546,7 @@ pub(crate) async fn cleanup_with_bulk<B: Backend>(
     let backend = bulk.backend();
     let retry = bulk.retry();
     let (active_manifest, state_opt, has_build_metadata) =
-        retry_read(bulk.options(), Operation::CleanupBulkBuild, retry, || {
+        retry_read(bulk.options(), retry, || {
             let backend = Arc::clone(&backend);
             async move {
                 let mut snapshot = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
@@ -1627,24 +1600,23 @@ pub(crate) async fn cleanup_with_bulk<B: Backend>(
         // Under the exclusive root lock, confirm in one read snapshot that the index is
         // non-Building, no collaborative peer holds an unexpired `BuildUnit` lease, and
         // `BuildWorkspace` still matches `state` before touching disk.
-        let workspace_present =
-            retry_read(bulk.options(), Operation::CleanupBulkBuild, retry, || {
-                let backend = Arc::clone(&backend);
-                async move {
-                    let mut snapshot = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
-                    let manifest_val = snapshot.get(LogicalKey::Manifest(id)).await?;
-                    check_non_building_manifest(manifest_val.as_ref(), id)?;
-                    if collab {
-                        ensure_no_active_build_unit_leases(&mut snapshot, id).await?;
-                    }
-                    match expect_workspace(snapshot.get(LogicalKey::BuildWorkspace(id)).await?)? {
-                        None => Ok(false),
-                        Some(w) if &w == state_ref => Ok(true),
-                        Some(_) => Err(corrupt()),
-                    }
+        let workspace_present = retry_read(bulk.options(), retry, || {
+            let backend = Arc::clone(&backend);
+            async move {
+                let mut snapshot = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
+                let manifest_val = snapshot.get(LogicalKey::Manifest(id)).await?;
+                check_non_building_manifest(manifest_val.as_ref(), id)?;
+                if collab {
+                    ensure_no_active_build_unit_leases(&mut snapshot, id).await?;
                 }
-            })
-            .await?;
+                match expect_workspace(snapshot.get(LogicalKey::BuildWorkspace(id)).await?)? {
+                    None => Ok(false),
+                    Some(w) if &w == state_ref => Ok(true),
+                    Some(_) => Err(corrupt()),
+                }
+            }
+        })
+        .await?;
 
         if workspace_present {
             // Execute recursive filesystem removal and parent-directory fsync outside any backend

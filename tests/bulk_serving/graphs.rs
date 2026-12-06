@@ -158,7 +158,7 @@ async fn graph_publication_preserves_membership_and_supports_mutations() {
                 assert_eq!(verification.objects.vector_records, count + 2);
                 for mode in [
                     ktann::api::RoutingMode::Exact,
-                    ktann::api::RoutingMode::PartitionLocalHnsw { ef_search: 64 },
+                    ktann::api::RoutingMode::PartitionLocalHnsw,
                 ] {
                     let result = index
                         .search(
@@ -168,8 +168,7 @@ async fn graph_publication_preserves_membership_and_supports_mutations() {
                                     ktann::api::SearchOptions::default()
                                         .with_leaf_beam_size(100)
                                         .unwrap()
-                                        .with_routing_mode(mode)
-                                        .unwrap(),
+                                        .with_routing_mode(mode),
                                 ),
                         )
                         .await

@@ -104,8 +104,10 @@ mod unit;
 mod wire;
 pub use graph::{
     GRAPH_CHUNK_BYTES, GRAPH_MIN_NODES, GraphChunk, GraphDescriptor, MAX_GRAPH_NODES,
-    MAX_GRAPH_VALUE_BYTES, graph_encoded_bound, requires_persisted_graph,
+    requires_persisted_graph,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use graph::{MAX_GRAPH_VALUE_BYTES, graph_encoded_bound};
 mod workspace;
 
 #[doc(inline)]
@@ -116,6 +118,9 @@ pub use authority::{
 pub(crate) use build::MAX_SPLIT_KEYS;
 #[doc(inline)]
 pub use build::{BuildDescriptor, BuildPhase, BuildState};
+pub(crate) use data::TypedScalarRef;
+#[cfg(test)]
+pub(crate) use data::canonical_f64;
 #[doc(inline)]
 pub use entry::{ChildEntry, LeafEntry};
 #[doc(inline)]
@@ -124,7 +129,7 @@ pub use manifest::{
 };
 #[doc(inline)]
 pub use record::{OpaquePayload, RecordLocation, VectorRecord};
-pub(crate) use synopsis::append_bloom_probes;
+pub(crate) use synopsis::{FieldExtrema, append_bloom_probes};
 #[doc(inline)]
 pub use synopsis::{FieldSynopsis, PartitionSynopsis};
 pub use unit::BuildUnit;
@@ -579,24 +584,19 @@ impl<'a> ValueCodec<'a> {
     }
 
     /// Validates a canonical `VectorRecord` frame, embedded Record ID against
-    /// `expected_id` without cloning `Bytes`, vector byte length, trailing
-    /// filter fields, and exact byte exhaustion, then invokes `f` on the raw
+    /// `expected_id`, vector byte length, trailing filter fields, and exact
+    /// byte exhaustion over a borrowed slice, then invokes `f` on the raw
     /// little-endian `f32` vector byte slice.
     pub(crate) fn decode_vector_record_with<R>(
         self,
         expected_id: &[u8],
-        bytes: Bytes,
+        bytes: impl AsRef<[u8]>,
         f: impl FnOnce(&[u8]) -> Result<R>,
     ) -> Result<R> {
         let manifest = self.require_manifest()?;
+        let bytes = bytes.as_ref();
         let mut decoder = Decoder::framed(ValueKind::VectorRecord, bytes)?;
-        let id_len = usize::from(decoder.u16()?);
-        if id_len == 0 || id_len > super::keys::MAX_RECORD_ID_BYTES {
-            return Err(corrupt());
-        }
-        if decoder.take(id_len)? != expected_id {
-            return Err(corrupt());
-        }
+        expect_record_id(&mut decoder, expected_id)?;
         let byte_count = manifest
             .config()
             .dimension()
@@ -606,90 +606,75 @@ impl<'a> ValueCodec<'a> {
         let _ = decoder.take(byte_count)?;
         let vec_end = decoder.position();
         data::validate_fields(&mut decoder, manifest.config().fields())?;
-        let bytes = decoder.into_finished_bytes()?;
+        decoder.finish()?;
         f(&bytes[vec_start..vec_end])
     }
 
-    /// Decodes a canonical `ChildEntry` into caller-provided `centroid_out`,
-    /// validating its frame, embedded child Partition Key against
+    /// Decodes a canonical `ChildEntry` from a borrowed slice by appending its
+    /// validated centroid components directly into `centroids_out` without
+    /// pre-zeroing, validating its frame, embedded child Partition Key against
     /// `expected_child`, canonical centroid components, canonical dispersion,
-    /// and exact byte exhaustion without allocating a `ChildEntry` or `Arc<[f32]>`.
+    /// and exact byte exhaustion. Leaves `centroids_out` unchanged on error.
     pub(crate) fn decode_child_entry_into(
         self,
         expected_child: crate::api::PartitionKey,
-        bytes: Bytes,
-        centroid_out: &mut [f32],
+        bytes: impl AsRef<[u8]>,
+        centroids_out: &mut Vec<f32>,
     ) -> Result<f64> {
         let manifest = self.require_manifest()?;
-        let mut decoder = Decoder::framed(ValueKind::ChildEntry, bytes)?;
-        let child = decoder.partition_key()?;
-        if child != expected_child {
+        let dim = manifest.config().dimension();
+        let start = centroids_out.len();
+        let mut decoder = Decoder::framed(ValueKind::ChildEntry, bytes.as_ref())?;
+        if decoder.partition_key()? != expected_child {
             return Err(corrupt());
         }
-        data::decode_vector_into(&mut decoder, manifest.config().dimension(), centroid_out)?;
-        let bits = decoder.u64()?;
-        if bits == (-0.0_f64).to_bits() {
-            return Err(corrupt());
+        decoder.canonical_f32s_extend(dim, centroids_out)?;
+        let result = (|| {
+            let dispersion = decoder.canonical_f64()?;
+            if !(0.0..=1.0).contains(&dispersion) {
+                return Err(corrupt());
+            }
+            decoder.finish()?;
+            Ok(dispersion)
+        })();
+        if result.is_err() {
+            centroids_out.truncate(start);
         }
-        let dispersion = f64::from_bits(bits);
-        if !dispersion.is_finite() || !(0.0..=1.0).contains(&dispersion) {
-            return Err(corrupt());
-        }
-        decoder.finish()?;
-        Ok(if dispersion == 0.0 { 0.0 } else { dispersion })
+        result
     }
 
-    /// Decodes a canonical `LeafEntry` directly into columnar non-Tree-Key
-    /// buffers (`columns_out`) and `codes_out` in a single fused pass,
-    /// validating its frame, embedded Record ID against `expected_id`,
-    /// non-Tree-Key typed fields, canonical contiguous `i8` RaBitQ payload,
-    /// and exact byte exhaustion without allocating intermediate `LeafEntry`,
-    /// `Value`, or `String` buffers.
+    /// Decodes a canonical `LeafEntry` from a borrowed slice directly into
+    /// columnar non-Tree-Key buffers (`columns_out`) and `codes_out` in a
+    /// single fused pass, validating its frame, embedded Record ID against
+    /// `expected_id`, non-Tree-Key typed fields, canonical contiguous `i8`
+    /// RaBitQ payload, and exact byte exhaustion without allocating
+    /// intermediate `LeafEntry`, `Value`, or `String` buffers.
     pub(crate) fn decode_leaf_entry_into(
         self,
         expected_id: &[u8],
-        bytes: Bytes,
+        bytes: impl AsRef<[u8]>,
         row: usize,
         columns_out: &mut crate::search::cache::LeafColumnsBuilder,
         codes_out: &mut Vec<i8>,
     ) -> Result<crate::search::rabitq::CodeHeader> {
-        use crate::api::{DataType, MAX_STRING_BYTES};
-
         let manifest = self.require_manifest()?;
-        let total_len = bytes.len();
+        let bytes = bytes.as_ref();
         let mut decoder = Decoder::framed(ValueKind::LeafEntry, bytes)?;
-        let id_len = usize::from(decoder.u16()?);
-        if id_len == 0 || id_len > super::keys::MAX_RECORD_ID_BYTES {
-            return Err(corrupt());
-        }
-        let record_id = decoder.take(id_len)?;
-        if record_id != expected_id {
-            return Err(corrupt());
-        }
+        expect_record_id(&mut decoder, expected_id)?;
         for (col_idx, field) in manifest.leaf_field_schemas().iter().enumerate() {
-            match decoder.u8()? {
-                0 if field.is_nullable() => columns_out.push_null(col_idx, row),
-                1 if field.data_type() == DataType::Bool => {
-                    columns_out.push_bool(col_idx, decoder.bool()?)?;
+            match data::decode_field_scalar(&mut decoder, field.data_type(), field.is_nullable())? {
+                None => columns_out.push_null(col_idx, row),
+                Some(TypedScalarRef::Bool(v)) => columns_out.push_bool(col_idx, v)?,
+                Some(TypedScalarRef::I64(v)) => columns_out.push_i64(col_idx, v)?,
+                Some(TypedScalarRef::F64(v)) => columns_out.push_f64(col_idx, v)?,
+                Some(TypedScalarRef::Str(v)) => {
+                    columns_out.push_str_bytes(col_idx, v.as_bytes())?
                 }
-                2 if field.data_type() == DataType::I64 => {
-                    columns_out.push_i64(col_idx, decoder.i64()?)?;
-                }
-                3 if field.data_type() == DataType::F64 => {
-                    columns_out.push_f64(col_idx, decoder.canonical_f64()?)?;
-                }
-                4 if field.data_type() == DataType::String => {
-                    let raw = decoder.sized_slice(MAX_STRING_BYTES)?;
-                    std::str::from_utf8(raw).map_err(|_| corrupt())?;
-                    columns_out.push_str_bytes(col_idx, raw)?;
-                }
-                _ => return Err(corrupt()),
             }
         }
         let dimension = manifest.config().dimension();
-        let expected_len =
-            crate::search::rabitq::RaBitQ::encoded_len(dimension).map_err(|_| corrupt())?;
-        if decoder.position().checked_add(expected_len) != Some(total_len) {
+        let expected_len = crate::search::rabitq::encoded_len(dimension).map_err(|_| corrupt())?;
+        if decoder.position().checked_add(expected_len) != Some(bytes.len()) {
             return Err(corrupt());
         }
         let payload = decoder.take(expected_len)?;
@@ -771,13 +756,24 @@ fn validate_key_identity(
     }
 }
 
+fn expect_record_id<B: AsRef<[u8]>>(decoder: &mut Decoder<B>, expected_id: &[u8]) -> Result<()> {
+    let id_len = usize::from(decoder.u16()?);
+    if id_len == 0 || id_len > super::keys::MAX_RECORD_ID_BYTES {
+        return Err(corrupt());
+    }
+    if decoder.take(id_len)? != expected_id {
+        return Err(corrupt());
+    }
+    Ok(())
+}
+
 fn corrupt() -> Error {
     Error::new(ErrorKind::Corruption)
 }
 
 #[cfg(test)]
 mod size_tests {
-    use super::PersistentValue;
+    use super::*;
 
     #[test]
     fn persistent_value_stays_compact_with_boxed_large_variants() {
@@ -786,5 +782,79 @@ mod size_tests {
             "PersistentValue grew to {} bytes",
             size_of::<PersistentValue>()
         );
+    }
+
+    #[test]
+    fn raw_slice_decoders_accept_borrowed_slices_directly() {
+        use crate::api::{DataType, FieldSchema, IndexConfig, Metric, Value};
+        use crate::storage::test_support::{id, pk};
+
+        let config = IndexConfig::new(2, Metric::L2)
+            .unwrap()
+            .with_fields(vec![
+                FieldSchema::new("flag", DataType::Bool).unwrap(),
+                FieldSchema::new("tag", DataType::String).unwrap(),
+            ])
+            .unwrap();
+        let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [7; 32]).unwrap();
+        let codec = ValueCodec::for_index(&manifest);
+
+        let record = VectorRecord::new(
+            Bytes::from_static(b"rec-1"),
+            [1.5_f32, -2.25_f32],
+            [Value::Bool(true), Value::String("ok".to_owned())],
+        );
+        let encoded_rec = codec
+            .encode(&PersistentValue::VectorRecord(record))
+            .unwrap();
+        let decoded_vec = codec
+            .decode_vector_record_with(b"rec-1", encoded_rec.as_slice(), |raw| {
+                Ok([
+                    f32::from_le_bytes(raw[0..4].try_into().unwrap()),
+                    f32::from_le_bytes(raw[4..8].try_into().unwrap()),
+                ])
+            })
+            .unwrap();
+        assert_eq!(decoded_vec, [1.5_f32, -2.25_f32]);
+
+        let centroid = PartitionCentroid::with_dispersion([0.25_f32, 0.75_f32], 0.5).unwrap();
+        let child = ChildEntry::from_centroid(pk(9), centroid);
+        let encoded_child = codec.encode(&PersistentValue::ChildEntry(child)).unwrap();
+        let mut centroid_out = Vec::with_capacity(2);
+        let dispersion = codec
+            .decode_child_entry_into(pk(9), encoded_child.as_slice(), &mut centroid_out)
+            .unwrap();
+        assert_eq!(centroid_out, [0.25_f32, 0.75_f32]);
+        assert_eq!(dispersion, 0.5);
+
+        let mut bad_child = encoded_child.clone();
+        bad_child.push(0);
+        let err = codec
+            .decode_child_entry_into(pk(9), bad_child.as_slice(), &mut centroid_out)
+            .unwrap_err();
+        assert_eq!(err.kind(), crate::api::ErrorKind::Corruption);
+        assert_eq!(centroid_out, [0.25_f32, 0.75_f32]);
+
+        let code = crate::search::rabitq::RaBitQ::quantize(&[1.0_f32, 0.5_f32]).unwrap();
+        let leaf = LeafEntry::new(
+            Bytes::from_static(b"rec-1"),
+            [Value::Bool(false), Value::String("leaf".to_owned())],
+            code,
+        );
+        let encoded_leaf = codec.encode(&PersistentValue::LeafEntry(leaf)).unwrap();
+        let mut columns =
+            crate::search::cache::LeafColumnsBuilder::new(manifest.leaf_field_schemas(), 1);
+        let mut codes = Vec::new();
+        let header = codec
+            .decode_leaf_entry_into(
+                b"rec-1",
+                encoded_leaf.as_slice(),
+                0,
+                &mut columns,
+                &mut codes,
+            )
+            .unwrap();
+        assert_eq!(codes.len(), 2);
+        assert!(header.scale > 0.0);
     }
 }

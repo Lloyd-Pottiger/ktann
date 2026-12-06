@@ -1,9 +1,34 @@
 # Fail closed and verify invariants outside hot paths
 
-Status: Accepted; amended (2026-12-05) to record explicit hot-path vs offline
-verification boundaries for cold local-graph loads, synopsis Bloom checks,
-zero-Tree-Key startup, `MaintenanceHint` framing, and `LeafEntry` projection
-auditing.
+Status: Accepted; amended (2026-12-05, 2026-12-06) to record explicit hot-path
+vs offline verification boundaries for cold local-graph loads, synopsis Bloom
+checks, zero-Tree-Key startup, `MaintenanceHint` framing, `LeafEntry` projection
+auditing, and foreground write routing.
+
+## Amendment (2026-12-06)
+
+Extending the hot-path fail-closed / offline-audit boundary to foreground write
+routing (`src/maintenance/routing.rs`), aligning it with search traversal:
+
+- **Steady-state `Ready` partition metadata (`read_routing_authority_batch`,
+  `read_routing_authority`, `read_tree_manifest_plain`)**: write routing reads
+  only `LogicalKey::Header` for each visited partition first (and prefetches
+  only `TreeManifest` + root `Header`). When `header.state() ==
+  PartitionState::Ready`, routing synthesizes `PartitionTransition::Ready`
+  without reading `LogicalKey::State`, halving steady-state write-path metadata
+  KV reads. Any partition whose `Header` reports a non-`Ready` state
+  (`Splitting`, `DrainingSplit`, `ReceivingSplit`, `Merging`) still reads
+  `LogicalKey::State` and validates `state.state() == header.state()`
+  fail-closed as `Corruption` (and a `ReceivingSplit` target whose source
+  reports a `Ready` Header fails closed immediately without reading source
+  `State`). `Ready`-Header vs non-`Ready`-State disagreements are audited
+  offline by `Index::verify`.
+- **HNSW write-routed internal bodies (`descend_grouped_with_beam`)**: bodies
+  routed via partition-local HNSW (`>= 1024` nodes) record and check
+  `incoming_owners` only for children actually selected by HNSW into `nearest`,
+  eliminating the per-body `O(N)` unselected-sibling scan. Exact-scanned bodies
+  still check every scanned child, and tree-wide unique parent/child ownership
+  is audited offline by `Index::verify`.
 
 ## Amendment (2026-12-05)
 
@@ -38,6 +63,7 @@ subsystems:
   code and `LogicalKey::LeafEntry` Tree Key against `VectorRecord`.
 
 See [Runtime Design §6](../design/runtime-operations.md#6-verification),
+[Foreground Mutation and Structure Maintenance §1](../design/maintenance.md#1-foreground-mutation-protocol),
 [Partition-local HNSW](../design/partition-local-hnsw.md#persistence-and-snapshot-binding),
 and [Filtering Design §5](../design/filtering.md#5-partition-synopsis-classification).
 

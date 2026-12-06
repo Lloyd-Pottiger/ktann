@@ -720,8 +720,9 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
     assert_eq!(outcome.usage.visited_leaf_entries, 3);
     assert_no_budget_exhaustion(&outcome);
 
-    // Synopsis pruning applies to the crafted targets: only the root body
-    // holds a score of 2, so the targets are provably skipped uncharged.
+    // Level-1 ReceivingSplit targets are treated as conservative MayMatch on
+    // search (skipping DrainSynopsis reads) and filtered exactly via their leaf
+    // bodies; the DrainingSplit root still prunes via its PartitionSynopsis.
     let request = search_request(10).with_predicate(Predicate::Compare {
         field: FieldId(1),
         op: CompareOp::Eq,
@@ -733,8 +734,24 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
         brute_force(&rows, 0.0, 10, |row| row.3 == Some(2))
     );
     assert_eq!(outcome.usage.visited_partitions, 3);
-    assert_eq!(outcome.usage.visited_leaf_entries, 1);
+    assert_eq!(outcome.usage.visited_leaf_entries, 3);
     assert_no_budget_exhaustion(&outcome);
+
+    // Querying a score outside the DrainingSplit root's monotonic Synopsis
+    // (`[1, 3]`) still prunes the root without charging its entry (leaving
+    // only the two conservatively-scanned ReceivingSplit targets).
+    let root_pruned = index
+        .search(search_request(10).with_predicate(Predicate::Compare {
+            field: FieldId(1),
+            op: CompareOp::Eq,
+            value: Value::I64(99),
+        }))
+        .await
+        .expect("root pruned search");
+    assert!(root_pruned.hits.is_empty());
+    assert_eq!(root_pruned.usage.visited_partitions, 3);
+    assert_eq!(root_pruned.usage.visited_leaf_entries, 2);
+    assert_no_budget_exhaustion(&root_pruned);
     runtime.shutdown().await.expect("shutdown");
 }
 
@@ -1403,9 +1420,7 @@ async fn receiving_split_leaf_merges_drain_sidecars_for_search_and_cache() {
     // unfiltered and filtered results without stale cache hits.
     let exact = || {
         search_request(10).with_options(
-            SearchOptions::default()
-                .with_routing_mode(ktann::api::RoutingMode::Exact)
-                .expect("exact routing"),
+            SearchOptions::default().with_routing_mode(ktann::api::RoutingMode::Exact),
         )
     };
     let initial = index.search(exact()).await.expect("initial");
@@ -1528,7 +1543,8 @@ async fn pure_tree_key_filters_use_point_reads_and_skip_leaf_synopses() {
     // Warm the Partition Cache once so subsequent reads isolate metadata I/O.
     let _ = index.search(search_request(8)).await.expect("warm cache");
 
-    // Single exact Tree Key uses point `get` for TreeManifest and 0 Synopsis reads.
+    // Single exact Tree Key coalesces [Manifest, TreeManifest, RootHeader] into
+    // one startup `batch_get` with 0 point gets, 0 directory scans, and 0 Synopsis reads.
     backend.reset_operation_counts();
     let eq_outcome = index
         .search(search_request(4).with_predicate(Predicate::Compare {
@@ -1545,11 +1561,14 @@ async fn pure_tree_key_filters_use_point_reads_and_skip_leaf_synopses() {
     assert_eq!(eq_outcome.usage.scanned_tree_keys, 1);
     let eq_counts = backend.operation_counts();
     assert_eq!(eq_counts.scan, 0, "exact Tree Key must not scan directory");
-    // 1 Manifest get + 1 TreeManifest get + 1 root Header get (0 Synopsis gets, 0 warm rerank batch_gets!).
-    assert_eq!(eq_counts.get, 3);
     assert_eq!(
-        eq_counts.batch_get, 0,
-        "warm exact rerank skips record batch_get"
+        eq_counts.get, 0,
+        "single exact Tree Key coalesces startup reads"
+    );
+    // 1 coalesced startup batch_get (0 Synopsis reads, 0 warm rerank batch_gets!).
+    assert_eq!(
+        eq_counts.batch_get, 1,
+        "single exact Tree Key uses 1 startup batch_get and warm rerank skips record batch_get"
     );
 
     // Multi-tenant IN uses `batch_get` for TreeManifests and 0 Synopsis reads.
@@ -2274,12 +2293,12 @@ async fn receiving_split_and_draining_split_leaves_bypass_record_cache() {
     backend.reset_operation_counts();
     let second = index.search(req()).await.expect("second search");
     assert_eq!(hit_parts(&second), brute_force(&rows, 0.0, 3, |_| true));
-    // Manifest(1 get) + TreeManifest(1 get) + root Header(1 get) + root State(1 get)
+    // Startup [Manifest, TreeManifest, root Header](1 batch_get) + root State(1 get)
     // + targets Header batch(1 batch_get) + targets DrainHeader batch(1 batch_get)
-    // + rerank Record batch(1 batch_get) => batch_get >= 3 (the 3rd is records).
+    // + rerank Record batch(1 batch_get) => 4 batch_gets (the 4th is records).
     assert_eq!(
         backend.operation_counts().batch_get,
-        3,
+        4,
         "DrainingSplit and ReceivingSplit leaves must bypass record cache"
     );
 
@@ -2331,6 +2350,126 @@ async fn corrupt_vector_record_fails_closed_and_is_never_cached() {
             .expect_err("corrupt record fails closed");
         assert_eq!(err.kind(), ErrorKind::Corruption);
     }
+
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_exact_tree_key_startup_coalescing_preserves_absence_lifecycle_and_mixed_specialization()
+ {
+    let (backend, runtime, index) = setup().await;
+    let rows = fanout_rows();
+    insert_all(&index, &rows).await;
+
+    // 1. Absent exact Tree Key: 1 coalesced startup batch_get, 0 gets, 0 scans,
+    //    empty hits, and scanned_tree_keys == 0.
+    backend.reset_operation_counts();
+    let absent = index
+        .search(search_request(4).with_predicate(Predicate::Compare {
+            field: FieldId(0),
+            op: CompareOp::Eq,
+            value: Value::I64(999),
+        }))
+        .await
+        .expect("absent exact tree key search");
+    assert!(absent.hits.is_empty());
+    assert_eq!(absent.usage.scanned_tree_keys, 0);
+    assert_eq!(absent.usage.visited_partitions, 0);
+    assert_no_budget_exhaustion(&absent);
+    let absent_counts = backend.operation_counts();
+    assert_eq!(absent_counts.batch_get, 1);
+    assert_eq!(absent_counts.get, 0);
+    assert_eq!(absent_counts.scan, 0);
+
+    // 2. Mixed Tree Key + leaf predicate collapsing to 1 exact Tree Key:
+    //    warm first, then verify 1 startup batch_get and exact oracle parity.
+    let mixed_pred = Predicate::And(vec![
+        Predicate::Compare {
+            field: FieldId(0),
+            op: CompareOp::Eq,
+            value: Value::I64(1),
+        },
+        Predicate::Or(vec![
+            Predicate::Compare {
+                field: FieldId(0),
+                op: CompareOp::Eq,
+                value: Value::I64(99),
+            },
+            Predicate::Compare {
+                field: FieldId(1),
+                op: CompareOp::Eq,
+                value: Value::I64(10),
+            },
+        ]),
+    ]);
+    let _ = index
+        .search(search_request(4).with_predicate(mixed_pred.clone()))
+        .await
+        .expect("warm mixed");
+    backend.reset_operation_counts();
+    let mixed = index
+        .search(search_request(4).with_predicate(mixed_pred))
+        .await
+        .expect("mixed exact tree key");
+    assert_eq!(
+        hit_parts(&mixed),
+        brute_force(&rows, 0.0, 4, |row| row.2 == 1 && row.3 == Some(10))
+    );
+    assert_eq!(mixed.usage.scanned_tree_keys, 1);
+    let mixed_counts = backend.operation_counts();
+    assert_eq!(mixed_counts.batch_get, 1);
+    assert_eq!(mixed_counts.get, 0);
+    assert_eq!(mixed_counts.scan, 0);
+
+    // 3. Present TreeManifest with missing RootHeader fails closed as Corruption.
+    let iid = index.logical_index_id();
+    let tree_1 = TreeKey::encode(&[DataType::I64], &[Value::I64(1)]).expect("tree key");
+    let root_header_key = keys::header_key(iid, &tree_1, pk(1));
+    {
+        let mut write = backend.begin_write().await.expect("write");
+        write
+            .delete(Bytes::from(root_header_key))
+            .await
+            .expect("delete header");
+        write.commit().await.expect("commit");
+    }
+    let corrupt_err = index
+        .search(search_request(4).with_predicate(Predicate::Compare {
+            field: FieldId(0),
+            op: CompareOp::Eq,
+            value: Value::I64(1),
+        }))
+        .await
+        .expect_err("missing root header under present TreeManifest is corruption");
+    assert_eq!(corrupt_err.kind(), ErrorKind::Corruption);
+
+    // 4. Manifest lifecycle error (IndexDropping) takes strict precedence over
+    //    the missing RootHeader in the same coalesced startup batch_get.
+    let manifest = support::read_manifest(&backend, iid).await;
+    let dropping = manifest.with_lifecycle(IndexLifecycle::Dropping);
+    let dropping_bytes = ktann::storage::values::ValueCodec::bootstrap()
+        .encode(&PersistentValue::IndexManifest(Box::new(dropping)))
+        .expect("encode dropping");
+    {
+        let mut write = backend.begin_write().await.expect("write");
+        write
+            .put(
+                Bytes::from(keys::manifest_key(iid)),
+                Bytes::from(dropping_bytes),
+            )
+            .await
+            .expect("put dropping");
+        write.commit().await.expect("commit");
+    }
+    let dropping_err = index
+        .search(search_request(4).with_predicate(Predicate::Compare {
+            field: FieldId(0),
+            op: CompareOp::Eq,
+            value: Value::I64(1),
+        }))
+        .await
+        .expect_err("IndexDropping must beat missing RootHeader");
+    assert_eq!(dropping_err.kind(), ErrorKind::IndexDropping);
 
     runtime.shutdown().await.expect("shutdown");
 }

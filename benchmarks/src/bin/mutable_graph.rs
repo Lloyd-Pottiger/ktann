@@ -3,11 +3,11 @@
 //! ```text
 //! ktann-mutable-graph DATASET NEW_OUTPUT_DIRECTORY [RECORDS] [ROUNDS] [INTERNAL_MIN:MAX]
 //! ```
-#[path = "../../../tests/support/audit.rs"]
-#[allow(dead_code)]
-mod audit;
 #[path = "../../../tests/support/oracle.rs"]
-#[expect(dead_code, reason = "shared audit helpers require the oracle model")]
+#[expect(
+    dead_code,
+    reason = "benchmark binary only needs oracle::exact_distance"
+)]
 mod oracle;
 use bytes::Bytes;
 use ktann::api::{
@@ -31,7 +31,7 @@ use std::{
 
 type Corpus = Vec<(Bytes, Arc<[f32]>)>;
 
-async fn settle<B: Backend>(index: &Index<B>, raw: &B, metrics: &MetricCapture) {
+async fn settle<B: Backend>(index: &Index<B>, metrics: &MetricCapture) {
     let deadline = Instant::now() + Duration::from_secs(600);
     let mut quiet = 0;
     // A unit vector is also valid for cosine; the probe only rediscovers work.
@@ -40,21 +40,13 @@ async fn settle<B: Backend>(index: &Index<B>, raw: &B, metrics: &MetricCapture) 
     let probe: Arc<[f32]> = probe.into();
     loop {
         if Instant::now() >= deadline {
-            let partitions = audit::list_partitions(raw, index.logical_index_id())
-                .await
-                .unwrap();
+            let settlement = ktann::benchmark::partition_settlement(index).await.unwrap();
             let snapshot = metrics.snapshot();
             eprintln!(
                 "maintenance timeout: backlog={} partitions={} unfinished={} steps={:?} retries={:?}",
                 metrics.fixup_backlog(),
-                partitions.len(),
-                partitions
-                    .iter()
-                    .filter(
-                        |(_, _, h)| h.state() != ktann::storage::values::PartitionState::Ready
-                            || h.entry_count() > index.config().max_partition_entries(h.level())
-                    )
-                    .count(),
+                settlement.partitions,
+                settlement.unfinished,
                 snapshot.counters_rendered("ktann.fixup.steps"),
                 snapshot.counters_rendered("ktann.write.retries"),
             );
@@ -76,14 +68,8 @@ async fn settle<B: Backend>(index: &Index<B>, raw: &B, metrics: &MetricCapture) 
             )
             .await
             .unwrap();
-        let partitions = audit::list_partitions(raw, index.logical_index_id())
-            .await
-            .unwrap();
-        let ready = partitions.iter().all(|(_, _, h)| {
-            h.state() == ktann::storage::values::PartitionState::Ready
-                && h.entry_count() <= index.config().max_partition_entries(h.level())
-        });
-        quiet = if ready && metrics.fixup_backlog() == 0 {
+        let settlement = ktann::benchmark::partition_settlement(index).await.unwrap();
+        quiet = if settlement.is_settled() && metrics.fixup_backlog() == 0 {
             quiet + 1
         } else {
             0
@@ -141,8 +127,7 @@ async fn quality<B: Backend>(
     let options = SearchOptions::default()
         .with_leaf_beam_size(beam)
         .unwrap()
-        .with_routing_mode(mode)
-        .unwrap();
+        .with_routing_mode(mode);
     for query in queries.iter().take(10) {
         index
             .search(
@@ -191,7 +176,6 @@ async fn quality<B: Backend>(
         let n = expected.len() as f64;
         diagnostic_coverage.push(json!({
             "true_neighbor_leaf_coverage": diagnostic.neighbors_in_leaves as f64/n,
-            "global_candidate_coverage": diagnostic.neighbors_in_global_pool as f64/n,
             "reranked_coverage": diagnostic.neighbors_reranked as f64/n,
             "leaves_scanned": diagnostic.leaves.len(),
         }));
@@ -223,7 +207,7 @@ async fn paired_quality<B: Backend>(
         &coverage,
         queries,
         beam,
-        RoutingMode::PartitionLocalHnsw { ef_search: 64 },
+        RoutingMode::PartitionLocalHnsw,
     )
     .await;
     let exact = quality(index, &truth, &coverage, queries, beam, RoutingMode::Exact).await;
@@ -280,7 +264,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (raw, counters) = MeasuredBackend::new(raw);
     let runtime_config = RuntimeConfig::default()
         .with_maintenance(2, 1024)?
-        .with_default_search_budgets(SearchBudgets::new(65536, 16384)?)?;
+        .with_default_search_budgets(SearchBudgets::new(65536, 16384)?);
     let runtime = Runtime::new(raw.clone(), runtime_config)?;
     let metric = if args[0] == "cohere-1m" {
         Metric::Cosine
@@ -314,7 +298,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .insert(Record::new(id.clone(), vector.clone(), vec![])?)
             .await?;
     }
-    settle(&index, &raw, &metrics).await;
+    settle(&index, &metrics).await;
     let initial_seconds = initial_started.elapsed().as_secs_f64();
     let initial_after = ResourceSnapshot::capture()?;
     let initial_io = counters.since(&initial_io);
@@ -330,7 +314,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &calibration_coverage,
                 &calibration_queries,
                 beam,
-                RoutingMode::PartitionLocalHnsw { ef_search: 64 },
+                RoutingMode::PartitionLocalHnsw,
             )
             .await;
             let recall = measured["recall_at_100"].as_f64().unwrap();
@@ -387,7 +371,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             touched.insert(id.clone());
             index.delete(id.clone()).await?;
         }
-        settle(&index, &raw, &metrics).await;
+        settle(&index, &metrics).await;
         for (ordinal, (_, vector)) in removed.into_iter().enumerate() {
             let id = Bytes::from(format!("replacement-{round}-{ordinal}"));
             index
@@ -396,7 +380,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             touched.insert(id.clone());
             corpus.push((id, vector));
         }
-        settle(&index, &raw, &metrics).await;
+        settle(&index, &metrics).await;
         let after = ResourceSnapshot::capture()?;
         let update_seconds = start.elapsed().as_secs_f64();
         let steps = metrics.snapshot().counters_rendered("ktann.fixup.steps");
@@ -418,7 +402,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .insert(Record::new(id.clone(), vector.clone(), vec![])?)
             .await?;
     }
-    settle(&rebuilt, &raw, &metrics).await;
+    settle(&rebuilt, &metrics).await;
     observations.push(json!({"phase": "rebuilt", "frozen_beam": beam,
         "quality": paired_quality(&rebuilt, &corpus, &data.queries, beam).await}));
     std::fs::write(

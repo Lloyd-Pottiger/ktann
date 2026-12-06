@@ -13,13 +13,47 @@ use std::fmt;
 
 use bytes::Bytes;
 
-use crate::api::{Error, ErrorKind, PartitionKey, Result};
+use crate::api::{Error, ErrorKind, Metric, PartitionKey, Result, SearchRequest};
 use crate::storage::keys::MAX_RECORD_ID_BYTES;
 
 use super::CoopBudget;
 use super::cache::LeafBody;
 use super::numeric::compare_finite;
 use super::rabitq::{RaBitQQuery, score_rough, score_rough_batch4};
+
+/// Small-query floor for the engine-sized exact-rerank candidate pool:
+/// `M = max(16, k + ceil(k / 4))`.
+const DEFAULT_EXACT_RERANK_FLOOR: usize = 16;
+
+/// Entries scored between cooperative async budget checkpoints during leaf scans.
+const COOP_QUANTUM: usize = 64;
+
+/// Compile-time metric tags hoisting `Metric` dispatch and L2-only
+/// `recon_norm_sq` loads out of per-chunk leaf scoring loops.
+const METRIC_L2: u8 = 0;
+const METRIC_COSINE: u8 = 1;
+const METRIC_IP: u8 = 2;
+
+#[inline(always)]
+const fn metric_from_tag(tag: u8) -> Metric {
+    match tag {
+        METRIC_L2 => Metric::L2,
+        METRIC_COSINE => Metric::Cosine,
+        _ => Metric::InnerProduct,
+    }
+}
+
+/// Returns the engine-sized exact-rerank candidate pool capacity for `k`.
+///
+/// Keeps 25% candidate headroom while retaining the small-query floor.
+pub(crate) fn exact_rerank_capacity(k: usize) -> Result<usize> {
+    if !(1..=SearchRequest::MAX_K).contains(&k) {
+        return Err(Error::invalid_argument());
+    }
+    Ok(k.checked_add(k.div_ceil(4))
+        .ok_or_else(Error::invalid_argument)?
+        .clamp(DEFAULT_EXACT_RERANK_FLOOR, SearchRequest::MAX_K))
+}
 
 /// Snapshot-validated `Ready` leaf provenance carried by admitted candidates so
 /// exact reranking can look up and install epoch-validated canonical record
@@ -52,11 +86,6 @@ impl LeafCandidate {
     /// Takes ownership of the candidate's Record ID without cloning.
     pub(crate) fn take_record_id(&mut self) -> Bytes {
         std::mem::take(&mut self.record_id)
-    }
-
-    /// Returns the rough ranking distance used for heap admission and final sort.
-    pub(crate) const fn rough(&self) -> f64 {
-        self.rough
     }
 
     /// Returns the `Ready` leaf `(tree, partition, cache_epoch)` provenance
@@ -135,7 +164,13 @@ impl GlobalCandidatePool {
         }
     }
 
-    /// Exposes the bounded pool for diagnostics, without guaranteeing order.
+    /// Returns how many candidates are currently retained in the bounded pool.
+    pub(crate) fn len(&self) -> usize {
+        self.candidates.len()
+    }
+
+    /// Exposes the bounded pool for unit tests, without guaranteeing order.
+    #[cfg(test)]
     pub(crate) fn candidates(&self) -> &[LeafCandidate] {
         self.candidates.as_slice()
     }
@@ -144,7 +179,7 @@ impl GlobalCandidatePool {
     #[inline]
     fn rough_cutoff(&self) -> Option<f64> {
         if self.candidates.len() == self.capacity {
-            self.candidates.peek().map(LeafCandidate::rough)
+            self.candidates.peek().map(|candidate| candidate.rough)
         } else {
             None
         }
@@ -164,14 +199,14 @@ impl GlobalCandidatePool {
     ) -> Result<()> {
         check()?;
         let dim = query.dimension();
-        if leaf.dimension() != dim || leaf.codes().len() != leaf.len().saturating_mul(dim) {
+        if dim == 0
+            || leaf.dimension() != dim
+            || leaf.codes().len() != leaf.len().saturating_mul(dim)
+        {
             return Err(Error::new(ErrorKind::Corruption));
         }
         let len = eligible.map_or(leaf.len(), <[usize]>::len);
-        if len == 0 {
-            return Ok(());
-        }
-        if self.capacity == 0 {
+        if len == 0 || self.capacity == 0 {
             return Ok(());
         }
         // Pre-size up to this leaf's maximum possible contribution so warm
@@ -184,72 +219,152 @@ impl GlobalCandidatePool {
                 .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
         }
 
-        let entry_at = |i| eligible.map_or(i, |ordinals| ordinals[i]);
-        let entry_work = 64 + dim;
-        let mut cutoff = self.rough_cutoff().unwrap_or(f64::INFINITY);
-        let mut uncharged = 0_usize;
-        let mut i = 0;
-        while i < len {
-            if uncharged >= 64 {
-                coop.consume(uncharged * entry_work, check).await?;
-                uncharged = 0;
+        match query.metric() {
+            Metric::L2 => {
+                self.push_leaf_metric::<METRIC_L2>(leaf, query, eligible, ready_leaf, coop, check)
+                    .await
             }
-            if i + 4 <= len {
-                let batch = [
-                    entry_at(i),
-                    entry_at(i + 1),
-                    entry_at(i + 2),
-                    entry_at(i + 3),
-                ];
-                let scores = score_rough_batch4(
-                    [
-                        leaf.scale(batch[0]),
-                        leaf.scale(batch[1]),
-                        leaf.scale(batch[2]),
-                        leaf.scale(batch[3]),
-                    ],
-                    [
-                        leaf.recon_norm_sq(batch[0]),
-                        leaf.recon_norm_sq(batch[1]),
-                        leaf.recon_norm_sq(batch[2]),
-                        leaf.recon_norm_sq(batch[3]),
-                    ],
-                    [
-                        leaf.code(batch[0]),
-                        leaf.code(batch[1]),
-                        leaf.code(batch[2]),
-                        leaf.code(batch[3]),
-                    ],
-                    query,
-                );
-                for lane in 0..4 {
-                    let score = scores[lane];
-                    if score > cutoff {
-                        continue;
-                    }
-                    if self.admit(leaf.record_id(batch[lane]), score, ready_leaf)? {
-                        cutoff = self.rough_cutoff().unwrap_or(f64::INFINITY);
-                    }
-                }
-                i += 4;
-                uncharged += 4;
-            } else {
-                let entry = entry_at(i);
-                let score = score_rough(
-                    leaf.scale(entry),
-                    leaf.recon_norm_sq(entry),
-                    leaf.code(entry),
-                    query,
-                );
-                if score <= cutoff && self.admit(leaf.record_id(entry), score, ready_leaf)? {
-                    cutoff = self.rough_cutoff().unwrap_or(f64::INFINITY);
-                }
-                i += 1;
-                uncharged += 1;
+            Metric::Cosine => {
+                self.push_leaf_metric::<METRIC_COSINE>(
+                    leaf, query, eligible, ready_leaf, coop, check,
+                )
+                .await
+            }
+            Metric::InnerProduct => {
+                self.push_leaf_metric::<METRIC_IP>(leaf, query, eligible, ready_leaf, coop, check)
+                    .await
             }
         }
-        if uncharged > 0 {
-            coop.consume(uncharged * entry_work, check).await?;
+    }
+
+    /// Runs cooperative 64-entry scoring quanta for a leaf under a hoisted
+    /// compile-time metric tag.
+    async fn push_leaf_metric<const METRIC: u8>(
+        &mut self,
+        leaf: &LeafBody,
+        query: &RaBitQQuery,
+        eligible: Option<&[usize]>,
+        ready_leaf: Option<ReadyLeafRef>,
+        coop: &mut CoopBudget,
+        check: &(impl Fn() -> Result<()> + Sync),
+    ) -> Result<()> {
+        let entry_work = 64 + query.dimension();
+        let mut cutoff = self.rough_cutoff().unwrap_or(f64::INFINITY);
+        let total = eligible.map_or(leaf.len(), <[usize]>::len);
+        let mut offset = 0;
+        while offset < total {
+            let end = (offset + COOP_QUANTUM).min(total);
+            self.score_window::<METRIC>(
+                leaf,
+                query,
+                eligible.map(|ordinals| &ordinals[offset..end]),
+                offset..end,
+                ready_leaf,
+                &mut cutoff,
+            )?;
+            coop.consume((end - offset) * entry_work, check).await?;
+            offset = end;
+        }
+        Ok(())
+    }
+
+    /// Synchronous leaf scoring kernel for one cooperative window; keeps the
+    /// unfiltered hot path on contiguous `4 * dim` code slabs without filter
+    /// checks or `row * dim` multiplications.
+    fn score_window<const METRIC: u8>(
+        &mut self,
+        leaf: &LeafBody,
+        query: &RaBitQQuery,
+        ordinals: Option<&[usize]>,
+        range: std::ops::Range<usize>,
+        ready_leaf: Option<ReadyLeafRef>,
+        cutoff: &mut f64,
+    ) -> Result<()> {
+        if let Some(ordinals) = ordinals {
+            let (batches, remainder) = ordinals.as_chunks::<4>();
+            for &rows in batches {
+                self.score_batch4::<METRIC>(
+                    leaf,
+                    query,
+                    rows,
+                    rows.map(|row| leaf.code(row)),
+                    ready_leaf,
+                    cutoff,
+                )?;
+            }
+            for &row in remainder {
+                self.score_one::<METRIC>(leaf, query, row, leaf.code(row), ready_leaf, cutoff)?;
+            }
+        } else {
+            let dim = query.dimension();
+            let (d2, d3) = (dim * 2, dim * 3);
+            let mut chunks = leaf.codes()[range.start * dim..range.end * dim].chunks_exact(4 * dim);
+            let mut row = range.start;
+            for chunk in &mut chunks {
+                self.score_batch4::<METRIC>(
+                    leaf,
+                    query,
+                    [row, row + 1, row + 2, row + 3],
+                    [&chunk[..dim], &chunk[dim..d2], &chunk[d2..d3], &chunk[d3..]],
+                    ready_leaf,
+                    cutoff,
+                )?;
+                row += 4;
+            }
+            for code in chunks.remainder().chunks_exact(dim) {
+                self.score_one::<METRIC>(leaf, query, row, code, ready_leaf, cutoff)?;
+                row += 1;
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn score_batch4<const METRIC: u8>(
+        &mut self,
+        leaf: &LeafBody,
+        query: &RaBitQQuery,
+        rows: [usize; 4],
+        codes: [&[i8]; 4],
+        ready_leaf: Option<ReadyLeafRef>,
+        cutoff: &mut f64,
+    ) -> Result<()> {
+        let scales = rows.map(|row| leaf.scale(row));
+        let recon = if METRIC == METRIC_L2 {
+            rows.map(|row| leaf.recon_norm_sq(row))
+        } else {
+            [0.0; 4]
+        };
+        for (lane, score) in
+            score_rough_batch4(metric_from_tag(METRIC), scales, recon, codes, query)
+                .into_iter()
+                .enumerate()
+        {
+            if score <= *cutoff && self.admit(leaf.record_id(rows[lane]), score, ready_leaf)? {
+                *cutoff = self.rough_cutoff().unwrap_or(f64::INFINITY);
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn score_one<const METRIC: u8>(
+        &mut self,
+        leaf: &LeafBody,
+        query: &RaBitQQuery,
+        row: usize,
+        code: &[i8],
+        ready_leaf: Option<ReadyLeafRef>,
+        cutoff: &mut f64,
+    ) -> Result<()> {
+        let recon = if METRIC == METRIC_L2 {
+            leaf.recon_norm_sq(row)
+        } else {
+            0.0
+        };
+        let score = score_rough(leaf.scale(row), recon, code, query);
+        if score <= *cutoff && self.admit(leaf.record_id(row), score, ready_leaf)? {
+            *cutoff = self.rough_cutoff().unwrap_or(f64::INFINITY);
         }
         Ok(())
     }
@@ -328,51 +443,31 @@ impl GlobalCandidatePool {
         let id_bytes = next_len
             .checked_mul(MAX_RECORD_ID_BYTES)
             .ok_or_else(limit)?;
-        let select_scratch = next_len.checked_mul(size_of::<&[u8]>()).ok_or_else(limit)?;
-        candidate_bytes
-            .checked_add(id_bytes)
-            .and_then(|bytes| bytes.checked_add(select_scratch))
-            .ok_or_else(limit)
+        candidate_bytes.checked_add(id_bytes).ok_or_else(limit)
     }
 
-    /// Charges the bounded candidate heap, retained Record ID payloads, and
-    /// transient selection scratch to routing working memory.
+    /// Charges the bounded candidate heap and retained Record ID payloads to
+    /// routing working memory.
     pub(crate) fn heap_bytes(&self) -> Result<usize> {
-        let select_scratch = self
-            .candidates
-            .len()
-            .checked_mul(size_of::<&[u8]>())
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
         self.candidates
             .capacity()
             .checked_mul(size_of::<LeafCandidate>())
             .and_then(|bytes| bytes.checked_add(self.id_bytes))
-            .and_then(|bytes| bytes.checked_add(select_scratch))
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))
     }
 
     /// Checks uniqueness over the `<= capacity` surviving candidates and orders
-    /// exact rerank work by rough distance and unsigned Record ID bytes.
-    pub(crate) fn select(self, k: usize) -> Result<Vec<LeafCandidate>> {
-        if k == 0 {
-            return Err(Error::invalid_argument());
-        }
+    /// exact rerank work by ascending unsigned Record ID bytes for KV batch
+    /// locality.
+    pub(crate) fn select(self) -> Result<Vec<LeafCandidate>> {
         let mut candidates = self.candidates.into_vec();
-        if candidates.len() > 1 {
-            let mut ids: Vec<&[u8]> = Vec::new();
-            ids.try_reserve_exact(candidates.len())
-                .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-            ids.extend(
-                candidates
-                    .iter()
-                    .map(|candidate| candidate.record_id.as_ref()),
-            );
-            ids.sort_unstable();
-            if ids.windows(2).any(|pair| pair[0] == pair[1]) {
-                return Err(Error::new(ErrorKind::Corruption));
-            }
+        candidates.sort_unstable_by(|left, right| left.record_id.cmp(&right.record_id));
+        if candidates
+            .windows(2)
+            .any(|pair| pair[0].record_id == pair[1].record_id)
+        {
+            return Err(Error::new(ErrorKind::Corruption));
         }
-        candidates.sort_unstable();
         Ok(candidates)
     }
 }
@@ -444,10 +539,12 @@ mod tests {
                 }
                 expected.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
                 expected.truncate(budget);
-                let actual = pool.select(1000).unwrap();
+                expected.sort_by(|a, b| a.1.cmp(&b.1));
+                let actual = pool.select().unwrap();
                 assert_eq!(actual.len(), expected.len());
                 for (actual, expected) in actual.iter().zip(&expected) {
                     assert_eq!(actual.record_id(), &expected.1);
+                    assert_eq!(actual.rough.to_bits(), expected.0.to_bits());
                 }
             }
         }
@@ -459,7 +556,7 @@ mod tests {
         let entries = leaf(0);
         let scored = [(0, 0.0), (1, -0.0)];
         push_scored(&mut pool, &entries, &scored).unwrap();
-        let selected = pool.select(1).unwrap();
+        let selected = pool.select().unwrap();
         assert_eq!(selected[0].record_id().as_ref(), entries.record_id(0));
     }
 
@@ -541,7 +638,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(pool.heap_bytes().unwrap(), before);
-        let selected = pool.select(1).unwrap();
+        let selected = pool.select().unwrap();
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].record_id().as_ref(), b"r0");
     }
@@ -572,7 +669,7 @@ mod tests {
                 );
                 push_scored(&mut pool, &entries, &[(0, ordinal as f64)]).unwrap();
             }
-            let result = pool.select(1);
+            let result = pool.select();
             if duplicate.is_some() {
                 assert_eq!(result.err().unwrap().kind(), ErrorKind::Corruption);
             } else {
@@ -689,19 +786,18 @@ mod tests {
                                 "dim={dimension}, metric={metric:?}, budget={budget}, filtered={filtered}, leaf={leaf_idx}"
                             );
                         }
-                        let k = budget.clamp(1, 5);
-                        let ref_selected = reference.select(k).unwrap();
-                        let scr_selected = screened.select(k).unwrap();
+                        let ref_selected = reference.select().unwrap();
+                        let scr_selected = screened.select().unwrap();
                         assert_eq!(
                             ref_selected
                                 .iter()
-                                .map(|c| (c.record_id().clone(), c.rough().to_bits()))
+                                .map(|c| (c.record_id().clone(), c.rough.to_bits()))
                                 .collect::<Vec<_>>(),
                             scr_selected
                                 .iter()
-                                .map(|c| (c.record_id().clone(), c.rough().to_bits()))
+                                .map(|c| (c.record_id().clone(), c.rough.to_bits()))
                                 .collect::<Vec<_>>(),
-                            "select({k}) mismatch dim={dimension}, metric={metric:?}, budget={budget}, filtered={filtered}"
+                            "select() mismatch dim={dimension}, metric={metric:?}, budget={budget}, filtered={filtered}"
                         );
                     }
                 }
@@ -740,5 +836,22 @@ mod tests {
                 "push_leaf must charge exact work for len={len}"
             );
         }
+    }
+
+    #[test]
+    fn exact_rerank_capacity_uses_floor_and_25_percent_headroom() {
+        assert_eq!(DEFAULT_EXACT_RERANK_FLOOR, 16);
+        assert!(exact_rerank_capacity(0).is_err());
+        assert_eq!(exact_rerank_capacity(1).unwrap(), 16);
+        assert_eq!(exact_rerank_capacity(10).unwrap(), 16);
+        assert_eq!(exact_rerank_capacity(12).unwrap(), 16);
+        assert_eq!(exact_rerank_capacity(13).unwrap(), 17);
+        assert_eq!(exact_rerank_capacity(20).unwrap(), 25);
+        assert_eq!(exact_rerank_capacity(100).unwrap(), 125);
+        assert_eq!(
+            exact_rerank_capacity(SearchRequest::MAX_K).unwrap(),
+            SearchRequest::MAX_K
+        );
+        assert!(exact_rerank_capacity(SearchRequest::MAX_K + 1).is_err());
     }
 }

@@ -302,8 +302,7 @@ async fn run_script(task: usize, script: Vec<Op>, index: Index<MemoryBackend>) -
                             .expect("valid search")
                             .with_options(
                                 ktann::api::SearchOptions::default()
-                                    .with_routing_mode(ktann::api::RoutingMode::Exact)
-                                    .unwrap(),
+                                    .with_routing_mode(ktann::api::RoutingMode::Exact),
                             ),
                     )
                     .await

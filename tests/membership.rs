@@ -202,8 +202,8 @@ async fn insert_commits_the_complete_record_group() {
 
     let synopsis = synopsis_of(&backend, &manifest, &key, pk(1)).await.unwrap();
     assert!(!synopsis.fields()[0].has_null());
-    assert_eq!(synopsis.fields()[0].minimum(), Some(&Value::I64(5)));
-    assert_eq!(synopsis.fields()[0].maximum(), Some(&Value::I64(5)));
+    assert_eq!(synopsis.fields()[0].minimum(), Some(Value::I64(5)));
+    assert_eq!(synopsis.fields()[0].maximum(), Some(Value::I64(5)));
 }
 
 #[tokio::test]
@@ -402,8 +402,8 @@ async fn cross_leaf_and_cross_tree_moves_retarget_membership_and_counts() {
         source_synopsis_before
     );
     let target_synopsis = synopsis_of(&backend, &manifest, &key, pk(3)).await.unwrap();
-    assert_eq!(target_synopsis.fields()[0].minimum(), Some(&Value::I64(5)));
-    assert_eq!(target_synopsis.fields()[0].maximum(), Some(&Value::I64(5)));
+    assert_eq!(target_synopsis.fields()[0].minimum(), Some(Value::I64(5)));
+    assert_eq!(target_synopsis.fields()[0].maximum(), Some(Value::I64(5)));
 
     // A cross-tree move carries a second record from the first tree's PK 2
     // leaf (now empty) into the second tree's root.
@@ -466,7 +466,7 @@ async fn cross_leaf_and_cross_tree_moves_retarget_membership_and_counts() {
             .unwrap()
             .fields()[0]
             .minimum(),
-        Some(&Value::I64(3))
+        Some(Value::I64(3))
     );
 
     // The first move's membership is undisturbed by the cross-tree move.

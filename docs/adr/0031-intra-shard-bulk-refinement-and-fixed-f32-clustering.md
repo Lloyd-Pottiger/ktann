@@ -86,12 +86,14 @@ RSS, and eliminating all cross-shard refinement coordination.
   internal centroid routing and placement**: item 2's bit-deterministic fixed
   eight-chain non-FMA `f32` reduction (structured as two contiguous `[f32; 4]`
   SIMD accumulators) with fail-closed fixed eight-chain `f64` fallback on
-  overflow or subnormal-risk magnitudes is extended from Bulk Build clustering
-  to `MetricKernel::routing_distances_validated` and
-  `MetricKernel::placement_distances_validated` (covering Exact internal search
+  overflow or subnormal-risk magnitudes is unified as one scalar kernel across
+  Bulk Build clustering and online routing/placement
+  (`MetricKernel::routing_distance_validated` and
+  `MetricKernel::placement_distance_validated`, covering Exact internal search
   routing, partition-local HNSW query and write routing, foreground write
-  routing, split training, drain placement, and merge target selection). Scalar
-  and batched callers remain bit-identical across x86 and ARM ISAs.
+  routing, split training, drain placement, and merge target selection, without
+  separate `4x2` tiled or const-N batch wrappers). All callers remain
+  bit-identical across x86 and ARM ISAs.
 - **Exact reranking remains strictly `f64`**: `ExactQuery` (including fused
   canonical little-endian `f32` decoding over raw `VectorRecord` vector bytes),
   Cosine query/vector normalization, vector preprocessing, RaBitQ quantization

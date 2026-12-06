@@ -7,18 +7,16 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
+use crate::search::cache::InternalBody;
 use crate::search::local_hnsw::{
-    Centroids,
-    codec::encoded_bound,
-    graph::build_bound,
+    GraphMemoryModel,
     persistence::{GraphSource, build_records},
 };
 use crate::search::numeric::VectorKernel;
 use crate::storage::backend::HardLimits;
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
-    ChildEntry, IndexManifest, PartitionHeader, PersistentValue, ValueCodec,
-    requires_persisted_graph,
+    IndexManifest, PartitionHeader, PersistentValue, ValueCodec, requires_persisted_graph,
 };
 
 use super::sharded::encode_kv;
@@ -56,10 +54,6 @@ impl GraphMemoryBudget {
             }),
             changed: Condvar::new(),
         }
-    }
-
-    pub(crate) const fn capacity(&self) -> usize {
-        self.capacity
     }
 
     fn acquire(
@@ -114,46 +108,14 @@ impl Drop for GraphMemoryPermit<'_> {
     }
 }
 
-/// Computes `(min_build_bytes, conservative_total_bytes)` for building and encoding
-/// one internal partition's local HNSW graph with `child_count` children.
-fn internal_graph_bounds(
-    index: &IndexManifest,
-    child_count: usize,
-    m: usize,
-) -> Result<(usize, usize)> {
-    let limit = || Error::new(ErrorKind::LimitExceeded);
-    let per_child = index
-        .config()
-        .dimension()
-        .checked_mul(4)
-        .and_then(|n| n.checked_add(std::mem::size_of::<ChildEntry>() + 64))
-        .and_then(|n| {
-            if index.config().metric() == crate::api::Metric::InnerProduct {
-                n.checked_add(std::mem::size_of::<f64>())
-            } else {
-                Some(n)
-            }
-        })
-        .ok_or_else(limit)?;
-    let centroid_bytes = child_count.checked_mul(per_child).ok_or_else(limit)?;
-    let build_bound = build_bound(child_count, m).map_err(|_| limit())?;
-    let min_need = centroid_bytes.checked_add(build_bound).ok_or_else(limit)?;
-    let encoded_bound = encoded_bound(child_count, m).map_err(|_| limit())?;
-    let reserve_need = min_need
-        .checked_add(encoded_bound)
-        .and_then(|n| n.checked_add(1024))
-        .unwrap_or(usize::MAX);
-    Ok((min_need, reserve_need))
-}
-
 /// Builds and streams one internal partition's local HNSW graph directly into encoded
 /// `(key, value)` KV bytes when configured and `entry_count >= GRAPH_MIN_NODES`.
 ///
-/// Operates directly on the final sorted [`ChildEntry`] slice in memory without
-/// serializing and re-decoding intermediate partition KV bytes or allocating an
-/// intermediate `Vec<(LogicalKey, PersistentValue)>`, reserving working memory
-/// dynamically from `budget` so total concurrent graph memory across worker
-/// threads stays within `graph_memory_bytes`.
+/// Operates directly on the final contiguous SoA [`InternalBody`] without
+/// serializing and re-decoding intermediate partition KV bytes or materializing
+/// `Vec<ChildEntry>`, reserving working memory dynamically from `budget` via
+/// [`GraphMemoryModel`] so total concurrent graph memory across worker threads
+/// stays within `graph_memory_bytes`.
 #[expect(
     clippy::too_many_arguments,
     reason = "internal graph construction takes manifest, kernel, partition identity, children, shared budget, limits, cancellation check, and KV sink"
@@ -164,7 +126,7 @@ pub(crate) fn build_internal_graph(
     tree_key: &TreeKey,
     partition: PartitionKey,
     header: PartitionHeader,
-    children: &[ChildEntry],
+    children: &InternalBody,
     budget: &GraphMemoryBudget,
     hard_limits: HardLimits,
     check: &(dyn Fn() -> Result<()> + Sync),
@@ -182,21 +144,22 @@ pub(crate) fn build_internal_graph(
     if !requires_persisted_graph(header.level(), header.entry_count()) {
         return Ok(());
     }
-    let (min_need, reserve_need) =
-        internal_graph_bounds(index, children.len(), local_graph.m() as usize)?;
-    if min_need > budget.capacity() {
-        return Err(Error::new(ErrorKind::LimitExceeded));
+    if children.len() > index.config().max_internal_partition_entries() as usize
+        || children.dimension() != kernel.dimension()
+    {
+        return Err(Error::invalid_argument());
     }
-    let permit = budget.acquire(reserve_need.min(budget.capacity()), check)?;
-    let centroids = Centroids::new(
-        kernel,
-        children,
-        index.config().max_internal_partition_entries() as usize,
-        check,
+    let model = GraphMemoryModel::new(
+        children.len(),
+        index.config().dimension(),
+        local_graph.m() as usize,
     )?;
+    let need = model.build_and_encode(index.config().metric())?;
+    let permit = budget.acquire(need, check)?;
     let started = Instant::now();
     let records = build_records(
-        centroids,
+        children,
+        kernel.metric_kernel(),
         GraphSource {
             index: index.logical_index_id(),
             tree: tree_key,

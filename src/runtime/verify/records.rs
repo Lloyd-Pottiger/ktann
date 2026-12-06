@@ -21,7 +21,7 @@ use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result, VerifyIssueKind};
 use crate::search::numeric::VectorKernel;
-use crate::search::rabitq::RaBitQ;
+use crate::search::rabitq::ValidatedRaBitQ;
 use crate::storage::keys::TreeKey;
 use crate::storage::values::{
     IndexManifest, LeafEntry, PersistentValue, RecordLocation, VectorRecord, source,
@@ -152,7 +152,7 @@ impl RecordLedger {
             let tree_key = source::project_tree_key(cx.manifest, record.fields())?;
             let leaf_fields = cx.manifest.project_leaf_fields(record.fields())?;
             let routing = self.kernel.preprocess(record.vector())?;
-            let rabitq = RaBitQ::quantize_validated(&routing)?;
+            let rabitq = ValidatedRaBitQ::quantize(&routing)?;
             let entry = LeafEntry::new_validated(id.clone(), leaf_fields, rabitq);
             let encoded = cx.codec.encode(&PersistentValue::LeafEntry(entry))?;
             Ok((encoded, entry_fingerprint(tree_key.as_bytes())))

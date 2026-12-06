@@ -85,6 +85,20 @@ async fn corrupted_sstable_surfaces_corruption_on_point_read_and_scan() {
         scan.expect_err("corrupted scan").kind(),
         ErrorKind::Corruption,
     );
+
+    let batch_scan = read
+        .batch_scan(
+            &[range(b"other/", b"other0"), range(b"corrupt/", b"corrupt0")],
+            ScanLimits {
+                item_limit: 10,
+                byte_limit: 1_024,
+            },
+        )
+        .await;
+    assert_eq!(
+        batch_scan.expect_err("corrupted batch_scan").kind(),
+        ErrorKind::Corruption,
+    );
     drop(read);
     backend.shutdown().await;
 }

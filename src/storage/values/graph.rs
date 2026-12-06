@@ -96,6 +96,22 @@ impl GraphChunk {
     pub fn bytes(&self) -> &Bytes {
         &self.0
     }
+
+    /// Validates one raw persisted `GraphChunk` value envelope
+    /// (`[TAG_GRAPH_CHUNK][len: u32 BE][payload]`) and returns a zero-copy
+    /// [`GraphChunk`] without allocating a `PersistentValue` wrapper.
+    pub(crate) fn decode_raw(raw_value: Bytes) -> Result<Self> {
+        if raw_value.len() < 5 || raw_value[0] != super::TAG_GRAPH_CHUNK {
+            return Err(corrupt());
+        }
+        let len_bytes: [u8; 4] = raw_value[1..5].try_into().map_err(|_| corrupt())?;
+        let payload_len = u32::from_be_bytes(len_bytes) as usize;
+        if payload_len == 0 || payload_len > GRAPH_CHUNK_BYTES || raw_value.len() != 5 + payload_len
+        {
+            return Err(corrupt());
+        }
+        Ok(Self(raw_value.slice(5..)))
+    }
 }
 
 pub(super) fn encode_descriptor(encoder: &mut Encoder, value: &GraphDescriptor) -> Result<()> {
@@ -150,6 +166,13 @@ mod tests {
             checksum: [0; 16],
         };
         descriptor.validate().unwrap();
+
+        descriptor.bytes = COMPACT_HEADER_BYTES as u64 - 1;
+        assert_eq!(
+            descriptor.validate().unwrap_err().kind(),
+            crate::api::ErrorKind::Corruption
+        );
+        descriptor.bytes = COMPACT_HEADER_BYTES as u64;
 
         descriptor.nodes = GRAPH_MIN_NODES - 1;
         assert_eq!(

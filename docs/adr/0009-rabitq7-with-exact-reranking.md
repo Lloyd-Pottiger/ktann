@@ -1,13 +1,33 @@
 # Use RaBitQ7 leaves with exact reranking
 
-Status: Amended (2026-12-05). Conservative approximate intervals,
-`reconstruction_error_upper`, 12-byte headers, `i16` query quantization, and the
-64-candidate rerank floor below are superseded by the 8-byte contiguous `i8`
-code format, signed `i8` query quantization, and engine-sized rerank floor of 16
-in [Search Design §2](../design/search.md#2-absolute-rabitq-format),
-[§3](../design/search.md#3-query-quantization-and-approximate-scoring), and
-[§6.3](../design/search.md#63-candidate-selection). Historical amendments and
-the original decision below are retained for context.
+Status: Amended (2026-12-06). Conservative approximate intervals,
+`reconstruction_error_upper`, 12-byte headers, `i16` query quantization, the
+64-candidate rerank floor, and the three-round Fisher-Yates Givens rotation
+below are superseded by the 8-byte contiguous `i8` code format, signed `i8`
+query quantization, engine-sized rerank floor of 16, and randomized dyadic
+FWHT rotation in [Search Design §2](../design/search.md#2-absolute-rabitq-format),
+[§3](../design/search.md#3-query-quantization-and-approximate-scoring),
+[§6.3](../design/search.md#63-candidate-selection), and
+[Storage Design §6.2](../design/storage.md#62-deterministic-persistent-algorithms).
+Historical amendments and the original decision below are retained for context.
+
+## Amendment (2026-12-06)
+
+- **Randomized dyadic FWHT rotation**: replaces the three-round ChaCha8
+  Fisher-Yates Givens pair schedule (`u16` pair tables) with a ChaCha8-seeded
+  orthogonal dyadic Fast Walsh-Hadamard Transform (exact identity at `d = 1`;
+  `3` rounds for small dimensions `2 <= d < 32` so tiny sign spaces cannot
+  collapse to a signed permutation; `2` rounds for `d >= 32`; contiguous `u8`
+  `0x00`/`0x80` sign masks fused with power-of-2 radix-4 WHT or orthogonal
+  half-butterfly + alternating left-to-right / right-to-left dyadic WHT blocks
+  for non-power-of-2 dimensions; strict non-FMA IEEE-754 `f32` arithmetic).
+  Schedule memory shrinks 3x (`256 B` at `d = 128`, `1,536 B` at `d = 768`,
+  `32 KiB` at `d = 16,384`), `Rotation::new` runs ~9–10x faster,
+  `Rotation::apply_in_place` runs ~1.2–1.5x faster across `d = 64..16,384`, and
+  global mixing materially flattens outlier/spiky dimensions (e.g. +3.97 dB
+  Cosine / +3.67 dB IP RaBitQ7 distance SNR and -34% peak-to-norm ratio on real
+  Cohere-1M `d = 768`, +0.13 dB SNR / +0.18 pp rough R@10 on real SIFT1M
+  `d = 128`, and +5.8–7.3 dB on adversarial spiky distributions).
 
 ## Amendment (2026-12-05)
 

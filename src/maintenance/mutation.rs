@@ -57,7 +57,7 @@ use crate::observe::metrics;
 use crate::runtime::lifecycle::{RetryPolicy, now_unix_millis};
 use crate::runtime::{OperationContext, writes};
 use crate::search::numeric::VectorKernel;
-use crate::search::rabitq::RaBitQ;
+use crate::search::rabitq::ValidatedRaBitQ;
 use crate::storage::backend::{Backend, WriteTxn};
 use crate::storage::keys::TreeKey;
 use crate::storage::values::{
@@ -168,7 +168,7 @@ async fn apply_all<T: WriteTxn>(
     prepared: &[Option<PreparedRecord>],
     write_beam_size: u32,
     cache: &crate::search::cache::PartitionCache,
-    control: Option<&crate::runtime::WriteRoutingControl>,
+    control: Option<&crate::runtime::routing_graph::RoutingExecution<'_>>,
 ) -> Result<ApplyOutcome> {
     debug_assert_eq!(mutations.len(), prepared.len());
     let started_at = now_unix_millis();
@@ -275,7 +275,7 @@ async fn route_all<T: WriteTxn>(
     started_at: u64,
     write_beam_size: u32,
     cache: &crate::search::cache::PartitionCache,
-    control: Option<&crate::runtime::WriteRoutingControl>,
+    control: Option<&crate::runtime::routing_graph::RoutingExecution<'_>>,
 ) -> Result<RouteAll> {
     let mut targets: Vec<Option<RecordLocation>> = vec![None; prepared.len()];
     let mut draining_sources = Vec::new();
@@ -573,7 +573,7 @@ impl PreparedRecord {
         let tree_key = source::project_tree_key(manifest, record.fields())?;
         let leaf_fields = manifest.project_leaf_fields(record.fields())?;
         let routing = kernel.preprocess(record.vector())?;
-        let rabitq = RaBitQ::quantize_validated(&routing)?;
+        let rabitq = ValidatedRaBitQ::quantize(&routing)?;
         Ok(Self {
             tree_key,
             routing,

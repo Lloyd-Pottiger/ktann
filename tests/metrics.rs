@@ -240,9 +240,7 @@ async fn operations_record_the_documented_series() {
             SearchRequest::new([3.1_f32], 1)
                 .expect("request")
                 .with_options(
-                    SearchOptions::default()
-                        .with_routing_mode(ktann::api::RoutingMode::Exact)
-                        .unwrap(),
+                    SearchOptions::default().with_routing_mode(ktann::api::RoutingMode::Exact),
                 ),
         )
         .await
@@ -254,7 +252,6 @@ async fn operations_record_the_documented_series() {
                 .with_options(
                     SearchOptions::default()
                         .with_routing_mode(ktann::api::RoutingMode::Exact)
-                        .unwrap()
                         .with_visited_partitions(1)
                         .expect("valid budget"),
                 ),

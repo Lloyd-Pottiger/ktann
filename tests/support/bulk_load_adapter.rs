@@ -189,19 +189,21 @@ async fn exercise_mode<B: Backend>(
     query_vec[1] = 1.0;
     let modes = if graph {
         vec![
-            ktann::api::RoutingMode::Exact,
-            ktann::api::RoutingMode::PartitionLocalHnsw {
-                ef_search: if updates { 128 } else { 1 },
-            },
+            (ktann::api::RoutingMode::Exact, None),
+            (
+                ktann::api::RoutingMode::PartitionLocalHnsw,
+                Some(if updates { 128 } else { 1 }),
+            ),
         ]
     } else {
-        vec![ktann::api::RoutingMode::Exact]
+        vec![(ktann::api::RoutingMode::Exact, None)]
     };
-    for mode in modes {
+    for (mode, ef_search) in modes {
         for _ in 0..2 {
-            let mut search_opts = ktann::api::SearchOptions::default()
-                .with_routing_mode(mode)
-                .unwrap();
+            let mut search_opts = ktann::api::SearchOptions::default().with_routing_mode(mode);
+            if let Some(ef_search) = ef_search {
+                search_opts = search_opts.with_ef_search(ef_search).unwrap();
+            }
             if updates {
                 search_opts = search_opts.with_leaf_beam_size(128).unwrap();
             }

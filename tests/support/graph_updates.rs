@@ -160,10 +160,7 @@ async fn query<B: Backend>(index: &Index<B>, dim: usize) -> Vec<(bytes::Bytes, f
                 .unwrap()
                 .with_options(
                     ktann::api::SearchOptions::default()
-                        .with_routing_mode(ktann::api::RoutingMode::PartitionLocalHnsw {
-                            ef_search: 64,
-                        })
-                        .unwrap(),
+                        .with_routing_mode(ktann::api::RoutingMode::PartitionLocalHnsw),
                 ),
         )
         .await

@@ -2,9 +2,9 @@
 //! partition-local flat-CSR HNSW graphs.
 //!
 //! Wire layout (all integers little-endian, active edges only):
-//! - Header (`COMPACT_HEADER_BYTES = 12` bytes):
-//!   `[nodes: u32][m: u16][max_level: u8][reserved: u8 = 0][entry: u32]`
-//!   For an empty graph (`nodes == 0`), `max_level == u8::MAX` and `entry == 0`.
+//! - Header (`COMPACT_HEADER_BYTES = 16` bytes):
+//!   `[nodes: u16][m: u8][max_level: u8][entry: u16][reserved: u16 = 0][total_l0_edges: u32][total_upper_edges: u32]`
+//!   where `1 <= nodes <= MAX_ENGINE_NODES` (`64..=MAX_GRAPH_NODES` for persisted graphs).
 //! - Levels table: `nodes` bytes (`levels[u] <= max_level <= max_level_for_m(m)`).
 //! - Adjacency lists for each node `u` in `0..nodes` and each `layer` in
 //!   `0..=levels[u]`:
@@ -14,9 +14,10 @@
 //!   in-bounds (`target < nodes`), loop-free (`target != u`), and present at
 //!   `layer` (`levels[target] >= layer`).
 //!
-//! All structural checks and base-layer reachability from `entry` run in pure
-//! safe Rust without allocating a graph instance so offline verification and
-//! graph-removal transitions validate zero-copy streams directly.
+//! Header edge counts let [`decode_graph`] validate and populate exact flat-CSR
+//! slices in a single pass over the adjacency payload, while [`validate_encoded`]
+//! runs all structural checks and base-layer reachability in pure safe Rust
+//! without allocating a graph instance.
 
 use std::mem::size_of;
 
@@ -25,22 +26,82 @@ use crate::api::{Error, ErrorKind, Result};
 use super::graph::{Graph, MAX_CONNECTIVITY, MAX_ENGINE_NODES, MIN_CONNECTIVITY, max_level_for_m};
 
 /// Fixed little-endian topology header length in bytes.
-pub(crate) const COMPACT_HEADER_BYTES: usize = 12;
+pub(crate) const COMPACT_HEADER_BYTES: usize = 16;
 
-/// Validated structural metadata returned by the shared pure-slice validator so
-/// [`Graph::decode`] can allocate exact flat-CSR buffers in one pass without
-/// duplicating validation rules.
-pub(super) struct ValidatedLayout {
-    pub(super) max_level: u8,
-    pub(super) entry: u16,
-    pub(super) total_l0_edges: usize,
-    pub(super) total_upper_lists: usize,
-    pub(super) total_upper_edges: usize,
+/// Validated header and levels metadata parsed before the adjacency pass so
+/// both [`validate_encoded`] and single-pass [`decode_graph`] share exact
+/// structural and byte-length checks.
+struct ParsedHeader<'a> {
+    max_level: u8,
+    entry: u16,
+    l0_cap: usize,
+    upper_cap: usize,
+    total_l0_edges: usize,
+    total_upper_lists: usize,
+    total_upper_edges: usize,
+    remaining_l0: usize,
+    remaining_upper: usize,
+    levels: &'a [u8],
+    rest: &'a [u8],
 }
 
-/// Validates node count and upper-layer connectivity bounds for the CSR engine.
+impl ParsedHeader<'_> {
+    /// Reads and validates one canonical `[degree: u8][neighbors: [u16; degree]]`
+    /// list, forwarding each validated target ordinal to `on_target`.
+    #[inline]
+    fn read_edge_list(
+        &mut self,
+        node: usize,
+        layer: u8,
+        mut on_target: impl FnMut(u16),
+    ) -> Result<()> {
+        let (cap, remaining) = if layer == 0 {
+            (self.l0_cap, &mut self.remaining_l0)
+        } else {
+            (self.upper_cap, &mut self.remaining_upper)
+        };
+        let n = self.levels.len();
+        let (&deg_byte, after_deg) = self.rest.split_first().ok_or_else(corrupt)?;
+        let degree = usize::from(deg_byte);
+        if degree > cap || degree > *remaining {
+            return Err(corrupt());
+        }
+        *remaining -= degree;
+        let (edge_bytes, tail) = after_deg
+            .split_at_checked(degree * size_of::<u16>())
+            .ok_or_else(corrupt)?;
+        self.rest = tail;
+        let mut prev: Option<u16> = None;
+        for &raw in edge_bytes.as_chunks::<2>().0 {
+            let target = u16::from_le_bytes(raw);
+            let target_idx = usize::from(target);
+            // Strictly increasing order proves both canonicality and uniqueness.
+            if target_idx >= n
+                || target_idx == node
+                || self.levels[target_idx] < layer
+                || prev.is_some_and(|p| target <= p)
+            {
+                return Err(corrupt());
+            }
+            prev = Some(target);
+            on_target(target);
+        }
+        Ok(())
+    }
+
+    /// Enforces exact EOF and header edge-count agreement after the adjacency pass.
+    fn finish(self) -> Result<()> {
+        if !self.rest.is_empty() || self.remaining_l0 != 0 || self.remaining_upper != 0 {
+            return Err(corrupt());
+        }
+        Ok(())
+    }
+}
+
+/// Validates node count (`1..=MAX_ENGINE_NODES`) and upper-layer connectivity
+/// bounds for the CSR engine.
 pub(crate) fn validate_shape(n: usize, m: usize) -> Result<()> {
-    if n > MAX_ENGINE_NODES || !(MIN_CONNECTIVITY..=MAX_CONNECTIVITY).contains(&m) {
+    if n == 0 || n > MAX_ENGINE_NODES || !(MIN_CONNECTIVITY..=MAX_CONNECTIVITY).contains(&m) {
         return Err(Error::invalid_argument());
     }
     Ok(())
@@ -50,9 +111,6 @@ pub(crate) fn validate_shape(n: usize, m: usize) -> Result<()> {
 /// active edges only.
 pub(crate) fn encoded_bound(n: usize, m: usize) -> Result<usize> {
     validate_shape(n, m)?;
-    if n == 0 {
-        return Ok(COMPACT_HEADER_BYTES);
-    }
     let max_level = max_level_for_m(m) as usize;
     let max_neighbors = n - 1;
     let l0_cap = (2 * m).min(max_neighbors);
@@ -92,9 +150,6 @@ pub(crate) fn validate_scratch_bytes(n: usize) -> Result<usize> {
 /// graph, including all boxed slices and `Graph` struct metadata.
 pub(crate) fn csr_resident_bound(n: usize, m: usize) -> Result<usize> {
     validate_shape(n, m)?;
-    if n == 0 {
-        return Ok(size_of::<Graph>() + 256);
-    }
     let max_level = max_level_for_m(m) as usize;
     let max_neighbors = n - 1;
     let l0_edges = n
@@ -123,120 +178,41 @@ pub(crate) fn csr_resident_bound(n: usize, m: usize) -> Result<usize> {
         .ok_or_else(limit)
 }
 
-/// Checked little-endian slice cursor with zero unchecked indexing.
-struct Cursor<'a> {
+use super::{limit, reserved_vec};
+
+/// Parses and validates the 16-byte wire header, `levels` table, header edge
+/// bounds, and exact stream byte length before touching the adjacency payload.
+fn parse_header_and_levels<'a>(
     bytes: &'a [u8],
-    position: usize,
-}
-
-impl<'a> Cursor<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, position: 0 }
-    }
-
-    fn take(&mut self, len: usize) -> Result<&'a [u8]> {
-        let end = self.position.checked_add(len).ok_or_else(corrupt)?;
-        if end > self.bytes.len() {
-            return Err(corrupt());
-        }
-        let slice = &self.bytes[self.position..end];
-        self.position = end;
-        Ok(slice)
-    }
-
-    fn read_u8(&mut self) -> Result<u8> {
-        Ok(self.take(1)?[0])
-    }
-
-    fn read_u16(&mut self) -> Result<u16> {
-        let raw: [u8; 2] = self.take(2)?.try_into().map_err(|_| corrupt())?;
-        Ok(u16::from_le_bytes(raw))
-    }
-
-    fn read_u32(&mut self) -> Result<u32> {
-        let raw: [u8; 4] = self.take(4)?.try_into().map_err(|_| corrupt())?;
-        Ok(u32::from_le_bytes(raw))
-    }
-}
-
-fn reserved_vec<T>(count: usize) -> Result<Vec<T>> {
-    let mut values = Vec::new();
-    values.try_reserve_exact(count).map_err(|_| limit())?;
-    Ok(values)
-}
-
-/// Validates an encoded compact flat-CSR topology stream in pure safe Rust
-/// without allocating a graph instance.
-///
-/// Rejects truncated/trailing streams, header mismatches, non-zero reserved
-/// bytes, out-of-range levels/entries, degree overflows, out-of-bounds or self
-/// edges, missing target layers, duplicate or unsorted edges, non-maximal entry
-/// points, and unreachable layer-0 nodes.
-pub(crate) fn validate_encoded(
-    bytes: &[u8],
     n: usize,
     m: usize,
-    budget: usize,
     check: &dyn Fn() -> Result<()>,
-) -> Result<()> {
-    validate_shape(n, m)?;
-    let required = bytes
-        .len()
-        .checked_add(validate_scratch_bytes(n)?)
-        .ok_or_else(limit)?;
-    if required > budget {
-        return Err(limit());
-    }
-    let _ = validate_encoded_layout(bytes, n, m, true, check)?;
-    Ok(())
-}
-
-/// Shared validator used by both [`validate_encoded`] and [`decode_graph`].
-///
-/// Always enforces every structural CSR invariant fail-closed so decoded graphs
-/// are panic-free. Directed layer-0 reachability DFS runs when
-/// `verify_reachability` is `true` (`Index::verify` and maintenance updates);
-/// cold search restores defer reachability auditing to `Index::verify` (ADR 0019).
-pub(super) fn validate_encoded_layout(
-    bytes: &[u8],
-    n: usize,
-    m: usize,
-    verify_reachability: bool,
-    check: &dyn Fn() -> Result<()>,
-) -> Result<ValidatedLayout> {
+) -> Result<ParsedHeader<'a>> {
     check()?;
-    if bytes.len() > encoded_bound(n, m)? {
+    if n == 0 || bytes.len() > encoded_bound(n, m)? {
         return Err(corrupt());
     }
-    let mut cursor = Cursor::new(bytes);
-    let encoded_nodes = cursor.read_u32()? as usize;
-    let encoded_m = usize::from(cursor.read_u16()?);
-    let max_level = cursor.read_u8()?;
-    let reserved = cursor.read_u8()?;
-    let entry_u32 = cursor.read_u32()?;
-    let max_allowed_level = max_level_for_m(m) as u8;
-    if encoded_nodes != n || encoded_m != m || reserved != 0 {
+    let Some((hdr, after_hdr)) = bytes.split_first_chunk::<COMPACT_HEADER_BYTES>() else {
+        return Err(corrupt());
+    };
+    let encoded_nodes = usize::from(u16::from_le_bytes([hdr[0], hdr[1]]));
+    let encoded_m = usize::from(hdr[2]);
+    let max_level = hdr[3];
+    let entry = u16::from_le_bytes([hdr[4], hdr[5]]);
+    let reserved = u16::from_le_bytes([hdr[6], hdr[7]]);
+    let total_l0_edges = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+    let total_upper_edges = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as usize;
+    if encoded_nodes != n
+        || encoded_m != m
+        || reserved != 0
+        || max_level > max_level_for_m(m) as u8
+        || usize::from(entry) >= n
+    {
         return Err(corrupt());
     }
-    if n == 0 {
-        if max_level != u8::MAX || entry_u32 != 0 || cursor.position != bytes.len() {
-            return Err(corrupt());
-        }
-        return Ok(ValidatedLayout {
-            max_level: 0,
-            entry: 0,
-            total_l0_edges: 0,
-            total_upper_lists: 0,
-            total_upper_edges: 0,
-        });
-    }
-    if max_level > max_allowed_level || (entry_u32 as usize) >= n {
-        return Err(corrupt());
-    }
-    let entry = u16::try_from(entry_u32).map_err(|_| corrupt())?;
 
     // Borrow the levels table zero-copy directly from the encoded slice.
-    let levels = cursor.take(n)?;
+    let (levels, rest) = after_hdr.split_at_checked(n).ok_or_else(corrupt)?;
     let mut observed_max = 0_u8;
     let mut total_upper_lists = 0_usize;
     for (idx, &level) in levels.iter().enumerate() {
@@ -246,9 +222,7 @@ pub(super) fn validate_encoded_layout(
         if level > max_level {
             return Err(corrupt());
         }
-        if level > observed_max {
-            observed_max = level;
-        }
+        observed_max = observed_max.max(level);
         total_upper_lists = total_upper_lists
             .checked_add(usize::from(level))
             .ok_or_else(corrupt)?;
@@ -260,140 +234,132 @@ pub(super) fn validate_encoded_layout(
     let max_neighbors = n - 1;
     let l0_cap = (2 * m).min(max_neighbors);
     let upper_cap = m.min(max_neighbors);
-    let mut l0_byte_offsets = if verify_reachability {
-        reserved_vec::<usize>(n)?
-    } else {
-        Vec::new()
-    };
-    let mut total_l0_edges = 0_usize;
-    let mut total_upper_edges = 0_usize;
-
-    for (node, &node_level) in levels.iter().enumerate() {
-        if node % 64 == 0 {
-            check()?;
-        }
-        if verify_reachability {
-            l0_byte_offsets.push(cursor.position);
-        }
-        for layer in 0..=node_level {
-            let cap = if layer == 0 { l0_cap } else { upper_cap };
-            let degree = usize::from(cursor.read_u8()?);
-            if degree > cap {
-                return Err(corrupt());
-            }
-            let edge_bytes = cursor.take(degree * size_of::<u16>())?;
-            let mut prev: Option<u16> = None;
-            for &raw in edge_bytes.as_chunks::<2>().0 {
-                let target = u16::from_le_bytes(raw);
-                let target_idx = usize::from(target);
-                // Strictly increasing order proves both canonicality and uniqueness.
-                if target_idx >= n
-                    || target_idx == node
-                    || levels[target_idx] < layer
-                    || prev.is_some_and(|p| target <= p)
-                {
-                    return Err(corrupt());
-                }
-                prev = Some(target);
-            }
-            if layer == 0 {
-                total_l0_edges = total_l0_edges.checked_add(degree).ok_or_else(corrupt)?;
-            } else {
-                total_upper_edges = total_upper_edges.checked_add(degree).ok_or_else(corrupt)?;
-            }
-        }
-    }
-    if cursor.position != bytes.len() {
+    let max_l0_edges = n.checked_mul(l0_cap).ok_or_else(corrupt)?;
+    let max_upper_edges = total_upper_lists
+        .checked_mul(upper_cap)
+        .ok_or_else(corrupt)?;
+    let expected_len = total_l0_edges
+        .checked_add(total_upper_edges)
+        .and_then(|edges| edges.checked_mul(size_of::<u16>()))
+        .and_then(|edge_bytes| edge_bytes.checked_add(total_upper_lists))
+        .and_then(|v| v.checked_add(n.checked_mul(2)?))
+        .and_then(|v| v.checked_add(COMPACT_HEADER_BYTES))
+        .ok_or_else(corrupt)?;
+    if total_l0_edges > max_l0_edges
+        || total_upper_edges > max_upper_edges
+        || bytes.len() != expected_len
+    {
         return Err(corrupt());
     }
 
-    if verify_reachability {
-        // Verify directed layer-0 reachability from `entry` directly over the
-        // validated encoded stream without allocating adjacency arrays.
-        let word_count = n.div_ceil(64);
-        let mut visited = reserved_vec::<u64>(word_count)?;
-        visited.resize(word_count, 0);
-        let mut stack = reserved_vec::<u16>(n)?;
-        let entry_idx = usize::from(entry);
-        visited[entry_idx / 64] |= 1_u64 << (entry_idx % 64);
-        stack.push(entry);
-        let mut reached = 0_usize;
-        while let Some(node) = stack.pop() {
-            if reached.is_multiple_of(64) {
-                check()?;
-            }
-            reached += 1;
-            let offset = l0_byte_offsets[usize::from(node)];
-            let degree = usize::from(bytes[offset]);
-            let start = offset + 1;
-            let end = start + degree * size_of::<u16>();
-            for &raw in bytes[start..end].as_chunks::<2>().0 {
-                let target = u16::from_le_bytes(raw);
-                let idx = usize::from(target);
-                let mask = 1_u64 << (idx % 64);
-                if visited[idx / 64] & mask == 0 {
-                    visited[idx / 64] |= mask;
-                    stack.push(target);
-                }
-            }
-        }
-        if reached != n {
-            return Err(corrupt());
-        }
-    }
-    check()?;
-    Ok(ValidatedLayout {
+    Ok(ParsedHeader {
         max_level,
         entry,
+        l0_cap,
+        upper_cap,
         total_l0_edges,
         total_upper_lists,
         total_upper_edges,
+        remaining_l0: total_l0_edges,
+        remaining_upper: total_upper_edges,
+        levels,
+        rest,
     })
+}
+
+/// Validates an encoded compact flat-CSR topology stream in pure safe Rust
+/// without allocating a graph instance.
+///
+/// Rejects empty (`n == 0`), truncated/trailing streams, header mismatches,
+/// non-zero reserved bytes, mismatched header edge counts, out-of-range
+/// levels/entries, degree overflows, out-of-bounds or self edges, missing
+/// target layers, duplicate or unsorted edges, non-maximal entry points, and
+/// unreachable layer-0 nodes. Callers admit working memory via
+/// [`super::GraphMemoryModel::validate_only`].
+pub(crate) fn validate_encoded(
+    bytes: &[u8],
+    n: usize,
+    m: usize,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    let mut header = parse_header_and_levels(bytes, n, m, check)?;
+    let mut l0_byte_offsets = reserved_vec::<usize>(n)?;
+    let entry = header.entry;
+
+    for (node, &node_level) in header.levels.iter().enumerate() {
+        if node % 64 == 0 {
+            check()?;
+        }
+        l0_byte_offsets.push(bytes.len() - header.rest.len());
+        header.read_edge_list(node, 0, |_| {})?;
+        for layer in 1..=node_level {
+            header.read_edge_list(node, layer, |_| {})?;
+        }
+    }
+    header.finish()?;
+
+    // Verify directed layer-0 reachability from `entry` directly over the
+    // validated encoded stream without allocating adjacency arrays.
+    let word_count = n.div_ceil(64);
+    let mut visited = reserved_vec::<u64>(word_count)?;
+    visited.resize(word_count, 0);
+    let mut stack = reserved_vec::<u16>(n)?;
+    let entry_idx = usize::from(entry);
+    visited[entry_idx / 64] |= 1_u64 << (entry_idx % 64);
+    stack.push(entry);
+    let mut reached = 0_usize;
+    while let Some(node) = stack.pop() {
+        if reached.is_multiple_of(64) {
+            check()?;
+        }
+        reached += 1;
+        let offset = l0_byte_offsets[usize::from(node)];
+        let degree = usize::from(bytes[offset]);
+        let start = offset + 1;
+        let end = start + degree * size_of::<u16>();
+        for &raw in bytes[start..end].as_chunks::<2>().0 {
+            let target = u16::from_le_bytes(raw);
+            let idx = usize::from(target);
+            let mask = 1_u64 << (idx % 64);
+            if visited[idx / 64] & mask == 0 {
+                visited[idx / 64] |= mask;
+                stack.push(target);
+            }
+        }
+    }
+    if reached != n {
+        return Err(corrupt());
+    }
+    check()?;
+    Ok(())
 }
 
 /// Encodes an already-canonical flat-CSR [`Graph`] into its exact compact
 /// little-endian wire representation.
-pub(super) fn encode_graph(
-    graph: &Graph,
-    budget: usize,
-    check: &dyn Fn() -> Result<()>,
-) -> Result<Vec<u8>> {
+///
+/// Callers admit working memory via [`super::GraphMemoryModel`].
+pub(super) fn encode_graph(graph: &Graph, check: &dyn Fn() -> Result<()>) -> Result<Vec<u8>> {
     check()?;
     let length = graph.encoded_len();
-    let required = graph
-        .resident_bytes()
-        .checked_add(length)
-        .and_then(|v| v.checked_add(1024))
-        .ok_or_else(limit)?;
-    if required > budget {
-        return Err(limit());
-    }
     let mut out = reserved_vec::<u8>(length)?;
-    out.extend_from_slice(&(graph.node_count() as u32).to_le_bytes());
-    out.extend_from_slice(&(graph.connectivity() as u16).to_le_bytes());
-    if graph.node_count() == 0 {
-        out.push(u8::MAX);
-        out.push(0);
-        out.extend_from_slice(&0_u32.to_le_bytes());
-        debug_assert_eq!(out.len(), length);
-        return Ok(out);
-    }
+    let nodes = u16::try_from(graph.node_count()).map_err(|_| corrupt())?;
+    let m = u8::try_from(graph.connectivity()).map_err(|_| corrupt())?;
+    let l0_edges = u32::try_from(graph.l0_edge_count()).map_err(|_| corrupt())?;
+    let upper_edges = u32::try_from(graph.upper_edge_count()).map_err(|_| corrupt())?;
+    out.extend_from_slice(&nodes.to_le_bytes());
+    out.push(m);
     out.push(graph.max_level());
-    out.push(0);
-    out.extend_from_slice(&u32::from(graph.entry()).to_le_bytes());
+    out.extend_from_slice(&graph.entry().to_le_bytes());
+    out.extend_from_slice(&0_u16.to_le_bytes());
+    out.extend_from_slice(&l0_edges.to_le_bytes());
+    out.extend_from_slice(&upper_edges.to_le_bytes());
     out.extend_from_slice(graph.levels());
-    for node in 0..graph.node_count() {
+    for (node, &node_level) in graph.levels().iter().enumerate() {
         if node % 64 == 0 {
             check()?;
         }
-        let l0 = graph.neighbors_l0(node);
-        out.push(u8::try_from(l0.len()).map_err(|_| corrupt())?);
-        for &target in l0 {
-            out.extend_from_slice(&target.to_le_bytes());
-        }
-        let node_level = usize::from(graph.levels()[node]);
-        for layer in 1..=node_level {
-            let neighbors = graph.neighbors_upper(node, layer);
+        for layer in 0..=usize::from(node_level) {
+            let neighbors = graph.neighbors(node, layer);
             out.push(u8::try_from(neighbors.len()).map_err(|_| corrupt())?);
             for &target in neighbors {
                 out.extend_from_slice(&target.to_le_bytes());
@@ -405,8 +371,14 @@ pub(super) fn encode_graph(
     Ok(out)
 }
 
-/// Decodes and validates a compact little-endian stream directly into exact
-/// flat-CSR arrays without reallocation or unused-slot slack.
+/// Validates and decodes a compact little-endian stream directly into exact
+/// flat-CSR arrays in a single pass over the adjacency payload.
+///
+/// Always enforces every structural CSR invariant and exact header edge counts
+/// fail-closed so decoded graphs are panic-free. Directed layer-0 reachability
+/// DFS runs when `verify_reachability` is `true` (`Index::verify` and
+/// maintenance updates); cold search restores defer reachability auditing to
+/// `Index::verify` (ADR 0019).
 pub(super) fn decode_graph(
     bytes: &[u8],
     n: usize,
@@ -414,85 +386,67 @@ pub(super) fn decode_graph(
     verify_reachability: bool,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Graph> {
-    let layout = validate_encoded_layout(bytes, n, m, verify_reachability, check)?;
-    if n == 0 {
-        return Ok(Graph::empty(m));
-    }
-
-    let levels_slice = &bytes[COMPACT_HEADER_BYTES..COMPACT_HEADER_BYTES + n];
+    let mut header = parse_header_and_levels(bytes, n, m, check)?;
+    let (max_level, entry) = (header.max_level, header.entry);
     let mut levels = reserved_vec::<u8>(n)?;
-    levels.extend_from_slice(levels_slice);
+    levels.extend_from_slice(header.levels);
 
     let mut l0_offsets = reserved_vec::<u32>(n + 1)?;
-    let mut l0_edges = reserved_vec::<u16>(layout.total_l0_edges)?;
-
-    let (mut upper_node_base, mut upper_offsets, mut upper_edges) = if layout.max_level > 0 {
+    let mut l0_edges = reserved_vec::<u16>(header.total_l0_edges)?;
+    let (mut upper_node_base, mut upper_offsets, mut upper_edges) = if max_level > 0 {
         (
             reserved_vec::<u32>(n)?,
-            reserved_vec::<u32>(layout.total_upper_lists + 1)?,
-            reserved_vec::<u16>(layout.total_upper_edges)?,
+            reserved_vec::<u32>(header.total_upper_lists + 1)?,
+            reserved_vec::<u16>(header.total_upper_edges)?,
         )
     } else {
         (Vec::new(), Vec::new(), Vec::new())
     };
 
-    let mut pos = COMPACT_HEADER_BYTES + n;
-    for (node, &node_level) in levels.iter().enumerate() {
+    for (node, &node_level) in header.levels.iter().enumerate() {
         if node % 64 == 0 {
             check()?;
         }
-        l0_offsets.push(u32::try_from(l0_edges.len()).map_err(|_| corrupt())?);
-        let l0_deg = usize::from(bytes[pos]);
-        pos += 1;
-        let l0_end = pos + l0_deg * size_of::<u16>();
-        for &raw in bytes[pos..l0_end].as_chunks::<2>().0 {
-            l0_edges.push(u16::from_le_bytes(raw));
-        }
-        pos = l0_end;
+        l0_offsets.push(l0_edges.len() as u32);
+        header.read_edge_list(node, 0, |target| l0_edges.push(target))?;
 
-        if layout.max_level > 0 {
+        if max_level > 0 {
             if node_level == 0 {
                 upper_node_base.push(u32::MAX);
             } else {
-                upper_node_base.push(u32::try_from(upper_offsets.len()).map_err(|_| corrupt())?);
-                for _ in 1..=node_level {
-                    upper_offsets.push(u32::try_from(upper_edges.len()).map_err(|_| corrupt())?);
-                    let deg = usize::from(bytes[pos]);
-                    pos += 1;
-                    let end = pos + deg * size_of::<u16>();
-                    for &raw in bytes[pos..end].as_chunks::<2>().0 {
-                        upper_edges.push(u16::from_le_bytes(raw));
-                    }
-                    pos = end;
+                upper_node_base.push(upper_offsets.len() as u32);
+                for layer in 1..=node_level {
+                    upper_offsets.push(upper_edges.len() as u32);
+                    header.read_edge_list(node, layer, |target| upper_edges.push(target))?;
                 }
             }
         }
     }
-    l0_offsets.push(u32::try_from(l0_edges.len()).map_err(|_| corrupt())?);
-    if layout.max_level > 0 {
-        upper_offsets.push(u32::try_from(upper_edges.len()).map_err(|_| corrupt())?);
+    header.finish()?;
+    l0_offsets.push(l0_edges.len() as u32);
+    if max_level > 0 {
+        upper_offsets.push(upper_edges.len() as u32);
     }
-    debug_assert_eq!(pos, bytes.len());
     check()?;
 
-    Ok(Graph::from_csr_parts(
+    let graph = Graph::from_csr_parts(
         n,
         m,
-        layout.max_level,
-        layout.entry,
+        max_level,
+        entry,
         levels.into_boxed_slice(),
         l0_offsets.into_boxed_slice(),
         l0_edges.into_boxed_slice(),
         upper_node_base.into_boxed_slice(),
         upper_offsets.into_boxed_slice(),
         upper_edges.into_boxed_slice(),
-    ))
+    );
+    if verify_reachability && !graph.is_fully_reachable(check)? {
+        return Err(corrupt());
+    }
+    Ok(graph)
 }
 
 fn corrupt() -> Error {
     Error::new(ErrorKind::Corruption)
-}
-
-fn limit() -> Error {
-    Error::new(ErrorKind::LimitExceeded)
 }

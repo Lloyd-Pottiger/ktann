@@ -24,6 +24,7 @@ use crate::storage::values::{
 use crate::storage::{LogicalRange, LogicalScanCursor, ReadLogicalTxn, WriteLogicalTxn};
 
 use super::OperationContext;
+use super::reads::retry_read;
 
 const ROTATION_SEED_DOMAIN: u64 = 0x4b54_414e_4e01_b101;
 const ROTATION_SEED_SECOND_DOMAIN: u64 = 0x4b54_414e_4e01_b102;
@@ -369,24 +370,28 @@ fn classify_existing(manifest: IndexManifest, config: &IndexConfig) -> Result<In
 pub(crate) async fn open_index<B: Backend>(
     context: &mut OperationContext<B>,
     name: IndexName,
+    retry: RetryPolicy,
 ) -> Result<IndexManifest> {
-    context.checkpoint()?;
-    let backend = context.backend();
-    let raw = backend.begin_read().await?;
-    let mut txn = ReadLogicalTxn::bootstrap(raw);
-    let name_key = LogicalKey::IndexNameDirectory(name);
-    let Some(existing) = txn.get(name_key).await? else {
-        return Err(Error::new(ErrorKind::IndexNotFound));
-    };
-    let PersistentValue::IndexNameEntry(entry) = existing else {
-        return Err(Error::new(ErrorKind::Corruption));
-    };
-    let manifest = read_manifest(&mut txn, entry.logical_index_id()).await?;
-    match manifest.lifecycle() {
-        IndexLifecycle::Active => Ok(manifest),
-        IndexLifecycle::Building => Err(Error::new(ErrorKind::IndexBuilding)),
-        IndexLifecycle::Dropping => Err(Error::new(ErrorKind::IndexDropping)),
-    }
+    let backend = context.backend_ref();
+    let name = &name;
+    retry_read(&context.options, retry, || async move {
+        let raw = backend.begin_read().await?;
+        let mut txn = ReadLogicalTxn::bootstrap(raw);
+        let name_key = LogicalKey::IndexNameDirectory(name.clone());
+        let Some(existing) = txn.get(name_key).await? else {
+            return Err(Error::new(ErrorKind::IndexNotFound));
+        };
+        let PersistentValue::IndexNameEntry(entry) = existing else {
+            return Err(Error::new(ErrorKind::Corruption));
+        };
+        let manifest = read_manifest(&mut txn, entry.logical_index_id()).await?;
+        match manifest.lifecycle() {
+            IndexLifecycle::Active => Ok(manifest),
+            IndexLifecycle::Building => Err(Error::new(ErrorKind::IndexBuilding)),
+            IndexLifecycle::Dropping => Err(Error::new(ErrorKind::IndexDropping)),
+        }
+    })
+    .await
 }
 
 /// Drops one Logical Index idempotently.
@@ -723,29 +728,36 @@ fn id_exhausted() -> Error {
 pub(crate) async fn open_build<B: Backend>(
     context: &mut OperationContext<B>,
     name: IndexName,
+    retry: RetryPolicy,
 ) -> Result<(IndexManifest, crate::storage::values::BuildDescriptor)> {
-    context.checkpoint()?;
-    let backend = context.backend();
-    let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
-    let entry = match txn.get(LogicalKey::IndexNameDirectory(name)).await? {
-        Some(PersistentValue::IndexNameEntry(entry)) => entry,
-        None => return Err(Error::new(ErrorKind::IndexNotFound)),
-        _ => return Err(Error::new(ErrorKind::Corruption)),
-    };
-    let manifest = read_manifest(&mut txn, entry.logical_index_id()).await?;
-    match manifest.lifecycle() {
-        IndexLifecycle::Dropping => return Err(Error::new(ErrorKind::IndexDropping)),
-        IndexLifecycle::Active => return Err(Error::invalid_argument()),
-        IndexLifecycle::Building => {}
-    }
-    let descriptor = match txn
-        .get(LogicalKey::BuildState(entry.logical_index_id()))
-        .await?
-    {
-        Some(PersistentValue::BuildState(state)) => state.descriptor,
-        _ => return Err(Error::new(ErrorKind::Corruption)),
-    };
-    Ok((manifest, descriptor))
+    let backend = context.backend_ref();
+    let name = &name;
+    retry_read(&context.options, retry, || async move {
+        let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
+        let entry = match txn
+            .get(LogicalKey::IndexNameDirectory(name.clone()))
+            .await?
+        {
+            Some(PersistentValue::IndexNameEntry(entry)) => entry,
+            None => return Err(Error::new(ErrorKind::IndexNotFound)),
+            _ => return Err(Error::new(ErrorKind::Corruption)),
+        };
+        let manifest = read_manifest(&mut txn, entry.logical_index_id()).await?;
+        match manifest.lifecycle() {
+            IndexLifecycle::Dropping => return Err(Error::new(ErrorKind::IndexDropping)),
+            IndexLifecycle::Active => return Err(Error::invalid_argument()),
+            IndexLifecycle::Building => {}
+        }
+        let descriptor = match txn
+            .get(LogicalKey::BuildState(entry.logical_index_id()))
+            .await?
+        {
+            Some(PersistentValue::BuildState(state)) => state.descriptor,
+            _ => return Err(Error::new(ErrorKind::Corruption)),
+        };
+        Ok((manifest, descriptor))
+    })
+    .await
 }
 
 /// Reads only the original identity; a reused name cannot retarget a job.
@@ -753,82 +765,87 @@ pub(crate) async fn build_status<B: Backend>(
     context: &mut OperationContext<B>,
     expected: IndexManifest,
     descriptor: crate::storage::values::BuildDescriptor,
+    retry: RetryPolicy,
 ) -> Result<crate::api::BulkBuildStatus> {
     use crate::api::BulkBuildStatus;
     use crate::storage::values::{BuildPhase, BuildUnit};
-    context.checkpoint()?;
-    let backend = context.backend();
-    let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
-    let id = expected.logical_index_id();
-    let manifest = match txn.get(LogicalKey::Manifest(id)).await? {
-        None => return Ok(BulkBuildStatus::Aborted),
-        Some(PersistentValue::IndexManifest(manifest)) => manifest,
-        _ => return Err(Error::new(ErrorKind::Corruption)),
-    };
-    if !manifest.has_same_immutable_identity(&expected) {
-        return Err(Error::new(ErrorKind::Corruption));
-    }
-    match manifest.lifecycle() {
-        IndexLifecycle::Dropping => return Ok(BulkBuildStatus::Dropping),
-        IndexLifecycle::Active => return Ok(BulkBuildStatus::Published),
-        IndexLifecycle::Building => {}
-    }
-    let state = match txn.get(LogicalKey::BuildState(id)).await? {
-        Some(PersistentValue::BuildState(state)) if state.descriptor == descriptor => state,
-        _ => return Err(Error::new(ErrorKind::Corruption)),
-    };
-    if let Some(kind) = state.failure {
-        return Ok(BulkBuildStatus::Failed { kind });
-    }
-    Ok(match state.phase {
-        BuildPhase::Preparing => BulkBuildStatus::Preparing,
-        BuildPhase::Loading => BulkBuildStatus::Loading,
-        BuildPhase::Loaded => BulkBuildStatus::Loaded {
-            entries: state.total_entries,
-        },
-        BuildPhase::Validating => {
-            let range = crate::storage::LogicalRange::build_units(
-                id,
-                crate::runtime::bulk_publish::STAGE_VALIDATE,
-            );
-            let mut cursor = None;
-            let mut verified_entries = 0_u64;
-            loop {
-                let page = txn
-                    .scan(
-                        &range,
-                        cursor.as_ref(),
-                        crate::storage::backend::ScanLimits {
-                            item_limit: 260,
-                            byte_limit: 256 * 1024,
-                        },
-                    )
-                    .await?;
-                for item in page.items() {
-                    let PersistentValue::BuildUnit(u) = item.value() else {
-                        return Err(Error::new(ErrorKind::Corruption));
-                    };
-                    if u.epoch() != state.epoch {
-                        return Err(Error::new(ErrorKind::Corruption));
-                    }
-                    if let BuildUnit::Complete { kv_count, .. } = u.as_ref() {
-                        verified_entries = verified_entries
-                            .checked_add(*kv_count)
-                            .filter(|&sum| sum <= state.total_entries)
-                            .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-                    }
-                }
-                cursor = page.into_next_cursor();
-                if cursor.is_none() {
-                    break;
-                }
-            }
-            BulkBuildStatus::Validating {
-                verified_entries,
-                total_entries: state.total_entries,
-            }
+    let backend = context.backend_ref();
+    let expected = &expected;
+    let descriptor = &descriptor;
+    retry_read(&context.options, retry, || async move {
+        let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
+        let id = expected.logical_index_id();
+        let manifest = match txn.get(LogicalKey::Manifest(id)).await? {
+            None => return Ok(BulkBuildStatus::Aborted),
+            Some(PersistentValue::IndexManifest(manifest)) => manifest,
+            _ => return Err(Error::new(ErrorKind::Corruption)),
+        };
+        if !manifest.has_same_immutable_identity(expected) {
+            return Err(Error::new(ErrorKind::Corruption));
         }
+        match manifest.lifecycle() {
+            IndexLifecycle::Dropping => return Ok(BulkBuildStatus::Dropping),
+            IndexLifecycle::Active => return Ok(BulkBuildStatus::Published),
+            IndexLifecycle::Building => {}
+        }
+        let state = match txn.get(LogicalKey::BuildState(id)).await? {
+            Some(PersistentValue::BuildState(state)) if &state.descriptor == descriptor => state,
+            _ => return Err(Error::new(ErrorKind::Corruption)),
+        };
+        if let Some(kind) = state.failure {
+            return Ok(BulkBuildStatus::Failed { kind });
+        }
+        Ok(match state.phase {
+            BuildPhase::Preparing => BulkBuildStatus::Preparing,
+            BuildPhase::Loading => BulkBuildStatus::Loading,
+            BuildPhase::Loaded => BulkBuildStatus::Loaded {
+                entries: state.total_entries,
+            },
+            BuildPhase::Validating => {
+                let range = crate::storage::LogicalRange::build_units(
+                    id,
+                    crate::runtime::bulk_publish::STAGE_VALIDATE,
+                );
+                let mut cursor = None;
+                let mut verified_entries = 0_u64;
+                loop {
+                    let page = txn
+                        .scan(
+                            &range,
+                            cursor.as_ref(),
+                            crate::storage::backend::ScanLimits {
+                                item_limit: 260,
+                                byte_limit: 256 * 1024,
+                            },
+                        )
+                        .await?;
+                    for item in page.items() {
+                        let PersistentValue::BuildUnit(u) = item.value() else {
+                            return Err(Error::new(ErrorKind::Corruption));
+                        };
+                        if u.epoch() != state.epoch {
+                            return Err(Error::new(ErrorKind::Corruption));
+                        }
+                        if let BuildUnit::Complete { kv_count, .. } = u.as_ref() {
+                            verified_entries = verified_entries
+                                .checked_add(*kv_count)
+                                .filter(|&sum| sum <= state.total_entries)
+                                .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+                        }
+                    }
+                    cursor = page.into_next_cursor();
+                    if cursor.is_none() {
+                        break;
+                    }
+                }
+                BulkBuildStatus::Validating {
+                    verified_entries,
+                    total_entries: state.total_entries,
+                }
+            }
+        })
     })
+    .await
 }
 
 #[cfg(test)]

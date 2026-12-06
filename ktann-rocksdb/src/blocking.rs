@@ -1,11 +1,13 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ktann::api::{Error, ErrorKind, Result};
 use tokio::runtime::{Handle, RuntimeFlavor};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{
+    Notify, OwnedSemaphorePermit, Semaphore, SemaphorePermit, TryAcquireError, mpsc, oneshot,
+};
 
 use crate::observe;
 
@@ -86,9 +88,10 @@ impl JobQueue {
 ///
 /// Write transactions reserve one permit from `start` through native cleanup
 /// and run their serialized actor lifecycle on one lazily spawned pooled thread.
-/// Read operations instead acquire a short-lived [`BlockingPermit`] via
+/// Read operations instead acquire a short-lived borrowed [`ReadPermit`] via
 /// [`BlockingPool::acquire`] only for the duration of each native call, without
-/// spawning or pinning a worker thread across `.await` points.
+/// spawning a worker thread, cloning admission `Arc`s, or pinning a slot across
+/// `.await` points.
 #[derive(Debug)]
 pub(crate) struct BlockingPool {
     state: Arc<AdmissionState>,
@@ -176,12 +179,22 @@ impl BlockingPool {
     {
         Handle::try_current()
             .map_err(|source| Error::with_source(ErrorKind::InvalidArgument, source))?;
-        let wait_started = Instant::now();
-        let permit = Arc::clone(&self.state.permits)
-            .acquire_owned()
-            .await
-            .map_err(|source| Error::with_source(ErrorKind::Backend, source))?;
-        observe::blocking_wait(wait_started.elapsed());
+        let permit = match Arc::clone(&self.state.permits).try_acquire_owned() {
+            Ok(permit) => {
+                observe::blocking_wait(Duration::ZERO);
+                permit
+            }
+            Err(TryAcquireError::NoPermits) => {
+                let wait_started = Instant::now();
+                let permit = Arc::clone(&self.state.permits)
+                    .acquire_owned()
+                    .await
+                    .map_err(|source| Error::with_source(ErrorKind::Backend, source))?;
+                observe::blocking_wait(wait_started.elapsed());
+                permit
+            }
+            Err(error) => return Err(Error::with_source(ErrorKind::Backend, error)),
+        };
         self.ensure_worker()?;
         self.state.active.fetch_add(1, Ordering::AcqRel);
         let permit = ActivePermit {
@@ -203,27 +216,38 @@ impl BlockingPool {
         Ok(NativeWorker { commands })
     }
 
-    /// Waits asynchronously for one blocking permit without spawning a worker thread.
+    /// Waits asynchronously for one borrowed blocking permit without spawning a
+    /// worker thread or cloning admission `Arc`s.
     ///
-    /// The returned [`BlockingPermit`] bounds one short native call executed via
-    /// [`BlockingPermit::run`] and is never retained across `.await` points.
-    pub(crate) async fn acquire(&self) -> Result<BlockingPermit> {
+    /// The returned [`ReadPermit`] bounds one short native call executed via
+    /// [`ReadPermit::run`] and is never retained across `.await` points.
+    pub(crate) async fn acquire(&self) -> Result<ReadPermit<'_>> {
         let handle = Handle::try_current()
             .map_err(|source| Error::with_source(ErrorKind::InvalidArgument, source))?;
-        let wait_started = Instant::now();
-        let permit = Arc::clone(&self.state.permits)
-            .acquire_owned()
-            .await
-            .map_err(|source| Error::with_source(ErrorKind::Backend, source))?;
-        observe::blocking_wait(wait_started.elapsed());
-        self.state.active.fetch_add(1, Ordering::AcqRel);
-        let active = ActivePermit {
-            _permit: permit,
-            state: Arc::clone(&self.state),
-            admitted_at: Instant::now(),
+        let (permit, admitted_at) = match self.state.permits.try_acquire() {
+            Ok(permit) => {
+                observe::blocking_wait(Duration::ZERO);
+                (permit, Instant::now())
+            }
+            Err(TryAcquireError::NoPermits) => {
+                let wait_started = Instant::now();
+                let permit = self
+                    .state
+                    .permits
+                    .acquire()
+                    .await
+                    .map_err(|source| Error::with_source(ErrorKind::Backend, source))?;
+                let admitted_at = Instant::now();
+                observe::blocking_wait(admitted_at.saturating_duration_since(wait_started));
+                (permit, admitted_at)
+            }
+            Err(error) => return Err(Error::with_source(ErrorKind::Backend, error)),
         };
-        Ok(BlockingPermit {
-            active,
+        self.state.active.fetch_add(1, Ordering::AcqRel);
+        Ok(ReadPermit {
+            _permit: permit,
+            state: &self.state,
+            admitted_at,
             flavor: handle.runtime_flavor(),
         })
     }
@@ -268,16 +292,28 @@ impl Drop for ActivePermit {
     }
 }
 
-/// A short-lived blocking permit for executing one synchronous native call.
+/// A borrowed, short-lived blocking permit for executing one synchronous native read.
 ///
-/// Dropping or finishing [`BlockingPermit::run`] releases the underlying
-/// semaphore permit, records held duration, and wakes idle waiters.
-pub(crate) struct BlockingPermit {
-    active: ActivePermit,
+/// Dropping or finishing [`ReadPermit::run`] records held duration, decrements
+/// the active count (waking idle waiters), and releases the underlying
+/// semaphore permit without any `Arc` reference-count traffic.
+pub(crate) struct ReadPermit<'a> {
+    _permit: SemaphorePermit<'a>,
+    state: &'a AdmissionState,
+    admitted_at: Instant,
     flavor: RuntimeFlavor,
 }
 
-impl BlockingPermit {
+impl Drop for ReadPermit<'_> {
+    fn drop(&mut self) {
+        observe::blocking_held(self.admitted_at.elapsed());
+        if self.state.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.state.idle.notify_one();
+        }
+    }
+}
+
+impl ReadPermit<'_> {
     /// Runs `operation` under this permit, releasing it when the call returns.
     ///
     /// Multi-threaded Tokio runtimes run through [`tokio::task::block_in_place`]
@@ -285,7 +321,6 @@ impl BlockingPermit {
     /// (`current_thread`) runtimes execute inline because `block_in_place` panics
     /// there.
     pub(crate) fn run<T>(self, operation: impl FnOnce() -> T) -> T {
-        let _active = self.active;
         match self.flavor {
             RuntimeFlavor::MultiThread => tokio::task::block_in_place(operation),
             _ => operation(),
@@ -724,6 +759,14 @@ mod tests {
         });
 
         started_rx.await.expect("blocking call started");
+        // Contended acquire must wait while the only slot is held.
+        let mut waiter = Box::pin(pool.acquire());
+        poll_fn(|context| match waiter.as_mut().poll(context) {
+            Poll::Pending => Poll::Ready(()),
+            Poll::Ready(_) => panic!("contended read acquired a held permit"),
+        })
+        .await;
+
         // Even with worker_threads = 1, block_in_place lets a sibling task run
         // on the runtime while the blocking call waits on `gate`.
         let sibling = tokio::spawn(async { 22_usize });
@@ -739,5 +782,13 @@ mod tests {
             .expect("blocker finishes after gate opens")
             .expect("blocker joins");
         assert_eq!(blocker_value, 11);
+
+        let waited_permit = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("contended waiter acquires after blocker finishes")
+            .expect("waited permit");
+        assert_eq!(waited_permit.run(|| 33_usize), 33);
+        assert_eq!(pool.state.permits.available_permits(), 1);
+        assert_eq!(pool.state.active.load(Ordering::Acquire), 0);
     }
 }

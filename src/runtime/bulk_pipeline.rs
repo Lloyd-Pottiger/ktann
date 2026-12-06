@@ -2508,20 +2508,15 @@ async fn read_completed_unit<B: Backend>(
     unit: u32,
 ) -> Result<Option<UnitOutput>> {
     let epoch = env.fence.epoch();
-    retry_read(
-        &env.control,
-        env.fence.operation(),
-        env.retry,
-        || async move {
-            let mut rtxn = env.open_read().await?;
-            match rtxn.get(env.unit_key(stage, unit)).await? {
-                Some(PersistentValue::BuildUnit(u)) if u.epoch() == epoch => {
-                    Ok(UnitOutput::from_completed(&u))
-                }
-                _ => Ok(None),
+    retry_read(&env.control, env.retry, || async move {
+        let mut rtxn = env.open_read().await?;
+        match rtxn.get(env.unit_key(stage, unit)).await? {
+            Some(PersistentValue::BuildUnit(u)) if u.epoch() == epoch => {
+                Ok(UnitOutput::from_completed(&u))
             }
-        },
-    )
+            _ => Ok(None),
+        }
+    })
     .await
 }
 
@@ -2533,7 +2528,7 @@ async fn scan_stage_initial<B: Backend>(
 ) -> Result<(Vec<(u32, UnitOutput)>, Vec<u32>)> {
     let epoch = env.fence.epoch();
     let range = LogicalRange::build_units(env.manifest.logical_index_id(), stage);
-    retry_read(&env.control, env.fence.operation(), env.retry, || {
+    retry_read(&env.control, env.retry, || {
         let range_ref = &range;
         async move {
             let now = now_ms()?;
@@ -2592,36 +2587,31 @@ async fn refresh_remaining_units<B: Backend>(
         return Ok((Vec::new(), Vec::new()));
     }
     let epoch = env.fence.epoch();
-    retry_read(
-        &env.control,
-        env.fence.operation(),
-        env.retry,
-        || async move {
-            let now = now_ms()?;
-            let mut rtxn = env.open_read().await?;
-            let (mut newly_done, mut claimable) = (Vec::new(), Vec::new());
-            for (batch_idx, chunk) in targets.chunks(REFRESH_BATCH_SIZE).enumerate() {
-                if batch_idx > 0 && batch_idx.is_multiple_of(8) {
-                    rtxn = env.open_read().await?;
-                }
-                let keys: Vec<LogicalKey> = chunk.iter().map(|&u| env.unit_key(stage, u)).collect();
-                let fetched = rtxn.batch_get(keys).await?;
-                if fetched.len() != chunk.len() {
-                    return Err(Error::new(ErrorKind::Backend));
-                }
-                for (&unit, value) in chunk.iter().zip(fetched) {
-                    match value {
-                        None => claimable.push(unit),
-                        Some(PersistentValue::BuildUnit(u)) => {
-                            classify_unit(&u, epoch, now, unit, &mut newly_done, &mut claimable)?;
-                        }
-                        Some(_) => return Err(corrupt()),
+    retry_read(&env.control, env.retry, || async move {
+        let now = now_ms()?;
+        let mut rtxn = env.open_read().await?;
+        let (mut newly_done, mut claimable) = (Vec::new(), Vec::new());
+        for (batch_idx, chunk) in targets.chunks(REFRESH_BATCH_SIZE).enumerate() {
+            if batch_idx > 0 && batch_idx.is_multiple_of(8) {
+                rtxn = env.open_read().await?;
+            }
+            let keys: Vec<LogicalKey> = chunk.iter().map(|&u| env.unit_key(stage, u)).collect();
+            let fetched = rtxn.batch_get(keys).await?;
+            if fetched.len() != chunk.len() {
+                return Err(Error::new(ErrorKind::Backend));
+            }
+            for (&unit, value) in chunk.iter().zip(fetched) {
+                match value {
+                    None => claimable.push(unit),
+                    Some(PersistentValue::BuildUnit(u)) => {
+                        classify_unit(&u, epoch, now, unit, &mut newly_done, &mut claimable)?;
                     }
+                    Some(_) => return Err(corrupt()),
                 }
             }
-            Ok((newly_done, claimable))
-        },
-    )
+        }
+        Ok((newly_done, claimable))
+    })
     .await
 }
 

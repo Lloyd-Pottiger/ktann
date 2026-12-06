@@ -546,10 +546,18 @@ impl<B: Backend> BulkBuildJob<B> {
 
     /// Reads status with explicit cancellation and deadline control.
     pub async fn status_with_control(&self, options: OperationOptions) -> Result<BulkBuildStatus> {
-        let (manifest, descriptor) = (self.manifest.clone(), self.descriptor.clone());
-        self.run_op(Operation::BulkBuildStatus, options, move |mut ctx| async move {
-            lifecycle::build_status(&mut ctx, manifest, descriptor).await
-        })
+        let (manifest, descriptor, retry) = (
+            self.manifest.clone(),
+            self.descriptor.clone(),
+            self.retry_policy(),
+        );
+        self.run_op(
+            Operation::BulkBuildStatus,
+            options,
+            move |mut ctx| async move {
+                lifecycle::build_status(&mut ctx, manifest, descriptor, retry).await
+            },
+        )
         .await
     }
 

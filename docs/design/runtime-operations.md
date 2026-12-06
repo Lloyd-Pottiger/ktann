@@ -26,8 +26,8 @@ unknown outcome. At most the configured foreground operation limit may run and
 the same number may wait for admission; further calls fail with `LimitExceeded`
 rather than creating an unbounded process-local queue.
 
-Ordinary search uses `CoopBudget` (lazy `Instant::now()` after
-`COOP_TIME_CHECK_THRESHOLD = 65_536` work units, yielding at
+Ordinary search uses `CoopBudget` (polling `Instant::now()` every
+`COOP_TIME_CHECK_THRESHOLD = 65_536` work units and yielding at
 `COOP_YIELD_INTERVAL = 350 µs` or `COOP_WORK_BUDGET = 1_000_000`) and explicit
 yields on synchronous multi-page ready-only scans so ready-only backend reads
 cannot monopolize the executor. Cancellation/deadline checks surround those
@@ -37,8 +37,8 @@ floats) executes inline on the Tokio worker without `spawn_blocking` hops, while
 larger warm searches, cold graph restorations, and offline graph verification
 use the separate owned blocking-CPU boundary described below.
 
-Retained filtered traversal (`Exact` and `LazyHnswFallback`) and graph routing
-have a per-query working-byte ceiling configured by
+Retained filtered `EffectiveLeaves` traversal (`Exact` and `PartitionLocalHnsw`)
+and graph routing have a per-query working-byte ceiling configured by
 `RuntimeConfig::with_routing_working_bytes` (admitted via unified
 `GraphMemoryModel` coarse phase bounds); its accounting contract belongs to
 [Search](search.md#graph-index-bodies). Offloaded restore and query tasks,

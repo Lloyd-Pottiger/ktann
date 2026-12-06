@@ -344,7 +344,7 @@ impl ShardPlan {
     }
 
     /// Routes a flat batch of preprocessed vectors belonging to `heavy_idx` into their
-    /// global coarse shard IDs using tiled `f32` SIMD (with fail-closed `f64` fallback).
+    /// global coarse shard IDs using eight-chain `f32` (with fail-closed `f64` fallback).
     ///
     /// For `shard_count < SUPER_INDEX_MIN_CENTERS (256)` this scores all coarse centers
     /// directly; for `shard_count >= 256` it probes the top two nearest super-centers.
@@ -811,7 +811,7 @@ pub(crate) enum CenterSeeding {
     FarthestFirst,
 }
 
-/// Deterministic K-means++ seeding plus flat `f32` `4x2` tiled Lloyd training
+/// Deterministic K-means++ seeding plus flat `f32` Lloyd training
 /// with exact `f64` centroid means (bit-identical across thread counts and ISAs).
 pub(crate) fn train_centers_flat(
     kernel: &VectorKernel,
@@ -833,7 +833,7 @@ pub(crate) fn train_centers_flat(
 }
 
 /// Trains `k` flat centroids using the chosen deterministic seeding strategy
-/// followed by flat `f32` `4x2` tiled Lloyd passes with exact `f64` centroid updates.
+/// followed by flat `f32` Lloyd passes with exact `f64` centroid updates.
 pub(crate) fn train_centers_flat_with_seeding(
     kernel: &VectorKernel,
     flat_vecs: &[f32],
@@ -1216,7 +1216,7 @@ fn run_super_lloyd_passes_flat(
                     let d = if use_f32_super {
                         f64::from(clustering::placement_distance_f32(kernel, row, sc))
                     } else {
-                        kernel.placement_distances_validated([sc], row)[0]
+                        kernel.placement_distance_validated(sc, row)
                     };
                     if compare_finite(d, top[PROBE_BUCKETS - 1].0).is_lt() {
                         let pos = top.partition_point(|&(bd, _)| compare_finite(bd, d).is_le());
@@ -1233,29 +1233,8 @@ fn run_super_lloyd_passes_flat(
                         continue;
                     }
                     let range = &bucket_center_ranges[b];
-                    let mut c = range.start;
                     if use_f32_centers {
-                        while c + 1 < range.end {
-                            let pair = clustering::placement_distances_1x2_f32(
-                                kernel,
-                                row,
-                                [
-                                    &centers_ref[c * dim..(c + 1) * dim],
-                                    &centers_ref[(c + 1) * dim..(c + 2) * dim],
-                                ],
-                            );
-                            for (lane, val) in pair.into_iter().enumerate() {
-                                let cand = c + lane;
-                                let d = f64::from(val);
-                                let ord = compare_finite(d, best_d);
-                                if ord.is_lt() || (ord.is_eq() && cand < best_c) {
-                                    best_d = d;
-                                    best_c = cand;
-                                }
-                            }
-                            c += 2;
-                        }
-                        if c < range.end {
+                        for c in range.start..range.end {
                             let d = f64::from(clustering::placement_distance_f32(
                                 kernel,
                                 row,
@@ -1268,17 +1247,16 @@ fn run_super_lloyd_passes_flat(
                             }
                         }
                     } else {
-                        while c < range.end {
-                            let d = kernel.placement_distances_validated(
-                                [&centers_ref[c * dim..(c + 1) * dim]],
+                        for c in range.start..range.end {
+                            let d = kernel.placement_distance_validated(
+                                &centers_ref[c * dim..(c + 1) * dim],
                                 row,
-                            )[0];
+                            );
                             let ord = compare_finite(d, best_d);
                             if ord.is_lt() || (ord.is_eq() && c < best_c) {
                                 best_d = d;
                                 best_c = c;
                             }
-                            c += 1;
                         }
                     }
                 }
@@ -1347,7 +1325,7 @@ fn build_super_index(
             let d = if use_f32 {
                 f64::from(clustering::placement_distance_f32(kernel, c, sc))
             } else {
-                kernel.placement_distances_validated([c], sc)[0]
+                kernel.placement_distance_f64(c, sc)
             };
             if compare_finite(d, best[2].0).is_lt() {
                 let pos = best.partition_point(|&(bd, _)| compare_finite(bd, d).is_le());

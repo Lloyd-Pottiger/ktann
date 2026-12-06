@@ -76,7 +76,7 @@ impl InputManifest {
         &self.digest
     }
 
-    /// Canonical 90-byte representation persisted in a [`crate::storage::values::BuildDescriptor`].
+    /// Canonical 90-byte representation persisted in Build State.
     #[must_use]
     pub fn encode(&self) -> [u8; INPUT_MANIFEST_BYTES] {
         let mut bytes = [0; INPUT_MANIFEST_BYTES];

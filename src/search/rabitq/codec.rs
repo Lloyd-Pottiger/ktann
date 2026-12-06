@@ -13,7 +13,9 @@ use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, MAX_DIMENSION, Result};
 
-use super::{CodeHeader, RaBitQ};
+use super::CodeHeader;
+#[cfg(test)]
+use super::RaBitQ;
 
 const HEADER_BYTES: usize = 8;
 const MAX_MAGNITUDE: u8 = 127;
@@ -81,15 +83,28 @@ pub(super) fn quantize(vector: &[f32]) -> Result<Bytes> {
 }
 
 /// Validates a persistent contiguous `i8` RaBitQ payload and appends its
-/// signed `i8` codes directly into `codes_out` in a single fused pass.
+/// signed `i8` codes directly into `codes_out`.
 ///
-/// On corruption `codes_out` is truncated back to its original length so no
-/// partial or unvalidated codes remain.
+/// Validation completes via [`validate`] before `codes_out` is extended, so a
+/// corrupt payload leaves `codes_out` untouched without zero-filling or
+/// rollback truncation.
 pub(super) fn decode_into(
     encoded: &[u8],
     dimension: usize,
     codes_out: &mut Vec<i8>,
 ) -> Result<CodeHeader> {
+    let header = validate(encoded, dimension)?;
+    let codes = &encoded[HEADER_BYTES..];
+    codes_out
+        .try_reserve(codes.len())
+        .map_err(|error| Error::with_source(ErrorKind::LimitExceeded, error))?;
+    codes_out.extend(codes.iter().map(|&byte| byte as i8));
+    Ok(header)
+}
+
+/// Validates the complete contiguous `i8` RaBitQ encoding using flat
+/// SIMD-friendly scans and returns its decoded [`CodeHeader`].
+pub(super) fn validate(encoded: &[u8], dimension: usize) -> Result<CodeHeader> {
     let expected_len = encoded_len(dimension).map_err(|_| corrupt())?;
     if encoded.len() != expected_len {
         return Err(corrupt());
@@ -106,80 +121,39 @@ pub(super) fn decode_into(
         return Err(corrupt());
     }
 
-    let raw_codes = &encoded[HEADER_BYTES..];
-    let start = codes_out.len();
-    codes_out.resize(start + dimension, 0);
-    let dst = &mut codes_out[start..start + dimension];
-
-    let mut forbidden = false;
-    let mut norm_acc = [0_i32; 8];
-    let (src_chunks, src_tail) = raw_codes.as_chunks::<8>();
-    let (dst_chunks, dst_tail) = dst.as_chunks_mut::<8>();
-    for (src_blk, dst_blk) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
-        for k in 0..8 {
-            let byte = src_blk[k];
-            forbidden |= byte == FORBIDDEN_CODE_BYTE;
-            let signed = byte as i8;
-            dst_blk[k] = signed;
-            let widened = i32::from(signed);
-            norm_acc[k] += widened * widened;
-        }
-    }
-    let mut actual_norm = ((norm_acc[0] + norm_acc[1]) + (norm_acc[2] + norm_acc[3]))
-        + ((norm_acc[4] + norm_acc[5]) + (norm_acc[6] + norm_acc[7]));
-    for (&byte, dst_slot) in src_tail.iter().zip(dst_tail.iter_mut()) {
-        forbidden |= byte == FORBIDDEN_CODE_BYTE;
-        let signed = byte as i8;
-        *dst_slot = signed;
-        let widened = i32::from(signed);
-        actual_norm += widened * widened;
-    }
-
-    if forbidden || actual_norm as u32 != header.code_norm_squared {
-        codes_out.truncate(start);
-        return Err(corrupt());
-    }
-    Ok(header)
-}
-
-/// Validates the complete contiguous `i8` RaBitQ encoding using flat
-/// SIMD-friendly scans before exposing the decoded header and borrowed codes.
-pub(super) fn decode(encoded: &[u8], dimension: usize) -> Result<RaBitQ<'_>> {
-    let expected_len = encoded_len(dimension).map_err(|_| corrupt())?;
-    if encoded.len() != expected_len {
-        return Err(corrupt());
-    }
-
-    let code = from_validated_bytes(encoded, dimension);
-    if !canonical_nonnegative(code.header.scale) {
-        return Err(corrupt());
-    }
-
+    let codes = &encoded[HEADER_BYTES..];
     // Reject -128 (0x80) via flat `memchr`-lowered scan, then verify the exact
     // squared norm with a flat signed `i32` sum (auto-vectorizes to NEON `sdot.4s`
     // and avoids outer-loop vectorization into strided scalar gathers).
-    if code.codes.contains(&FORBIDDEN_CODE_BYTE) {
+    if codes.contains(&FORBIDDEN_CODE_BYTE) {
         return Err(corrupt());
     }
-    let actual_norm: i32 = code
-        .codes
+    let actual_norm: i32 = codes
         .iter()
         .map(|&byte| {
             let signed = i32::from(byte as i8);
             signed * signed
         })
         .sum();
-    if actual_norm as u32 != code.header.code_norm_squared {
-        return Err(corrupt());
-    }
-    if code.header.code_norm_squared == 0 && code.header.scale.to_bits() != 0 {
+    if actual_norm as u32 != header.code_norm_squared {
         return Err(corrupt());
     }
 
-    Ok(code)
+    Ok(header)
+}
+
+/// Validates and borrows a persistent payload for unit tests.
+#[cfg(test)]
+pub(super) fn decode(encoded: &[u8], dimension: usize) -> Result<RaBitQ<'_>> {
+    let header = validate(encoded, dimension)?;
+    Ok(RaBitQ {
+        header,
+        codes: &encoded[HEADER_BYTES..],
+    })
 }
 
 /// Reads metadata and borrows contiguous code bytes after layout validation.
+#[cfg(test)]
 pub(super) fn from_validated_bytes(encoded: &[u8], dimension: usize) -> RaBitQ<'_> {
     debug_assert_eq!(encoded.len(), HEADER_BYTES + dimension);
     RaBitQ {
@@ -191,9 +165,9 @@ pub(super) fn from_validated_bytes(encoded: &[u8], dimension: usize) -> RaBitQ<'
     }
 }
 
+#[cfg(test)]
 impl RaBitQ<'_> {
     /// Iterates signed `i8` codes in dimension order.
-    #[cfg(test)]
     pub(super) fn signed_codes(&self) -> impl ExactSizeIterator<Item = i8> + '_ {
         self.codes.iter().map(|&byte| byte as i8)
     }

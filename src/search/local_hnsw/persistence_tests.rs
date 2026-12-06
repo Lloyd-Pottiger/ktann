@@ -8,7 +8,7 @@ use crate::storage::values::{
 };
 use bytes::Bytes;
 
-impl<'a> TestGraph<'a> {
+impl TestGraph {
     fn persist(
         &self,
         index: LogicalIndexId,
@@ -17,7 +17,8 @@ impl<'a> TestGraph<'a> {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<GraphRecords> {
         super::super::persistence::persist_graph(
-            self.centroids,
+            &self.body,
+            self.kernel,
             &self.graph,
             self.identity,
             index,
@@ -28,15 +29,18 @@ impl<'a> TestGraph<'a> {
     }
 
     fn restore(
-        centroids: Centroids<'a>,
+        body: InternalBody,
+        kernel: impl Into<MetricKernel>,
         source: GraphSource<'_>,
         descriptor: &crate::storage::values::GraphDescriptor,
         chunks: impl IntoIterator<Item = (u32, GraphChunk)>,
         working_bytes: usize,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Self> {
+        let kernel = kernel.into();
         let (graph, identity) = super::super::persistence::restore_graph(
-            centroids,
+            &body,
+            kernel,
             source,
             descriptor,
             chunks,
@@ -44,7 +48,8 @@ impl<'a> TestGraph<'a> {
             check,
         )?;
         Ok(Self {
-            centroids,
+            body,
+            kernel,
             graph,
             identity,
             peak_bytes: 0,
@@ -78,9 +83,9 @@ fn source(tree: &TreeKey, n: usize) -> GraphSource<'_> {
     }
 }
 
-fn records(graph: &TestGraph<'_>) -> GraphRecords {
+fn records(graph: &TestGraph) -> GraphRecords {
     graph
-        .persist(index(), header(graph.centroids.len()), MEMORY, &|| Ok(()))
+        .persist(index(), header(graph.body.len()), MEMORY, &|| Ok(()))
         .unwrap()
 }
 
@@ -104,7 +109,8 @@ fn topology_states_preserve_graph_binding_and_batched_body_epochs() {
         };
         // State changes neither replace the graph nor change its body identity.
         TestGraph::restore(
-            graph.centroids,
+            graph.body.clone(),
+            graph.kernel,
             source,
             &encoded.descriptor,
             encoded.chunks(),
@@ -113,12 +119,13 @@ fn topology_states_preserve_graph_binding_and_batched_body_epochs() {
         )
         .unwrap();
         let next = &rows[2..];
-        let centroids = Centroids::new(&kernel, next, 4096, &|| Ok(())).unwrap();
+        let next_body = body_from_entries(&kernel, next);
         for epoch in [41, 42, 44] {
             let header = PartitionHeader::new(2, next.len() as u32, epoch, state).unwrap();
             let updated = super::super::persistence::update_records(
-                graph.centroids,
-                centroids,
+                &graph.body,
+                &next_body,
+                graph.kernel,
                 source,
                 &encoded.descriptor,
                 encoded.chunks(),
@@ -131,7 +138,8 @@ fn topology_states_preserve_graph_binding_and_batched_body_epochs() {
             } else {
                 let updated = updated.unwrap().records;
                 TestGraph::restore(
-                    centroids,
+                    next_body.clone(),
+                    graph.kernel,
                     GraphSource { header, ..source },
                     &updated.descriptor,
                     updated.chunks(),
@@ -167,12 +175,13 @@ fn ordinary_updates_preserve_metric_scores_canonical_children_and_source_integri
                         next.drain(4..20);
                     }
                 }
-                let centroids = Centroids::new(&kernel, &next, 4096, &|| Ok(())).unwrap();
+                let next_body = body_from_entries(&kernel, &next);
                 let next_header =
                     PartitionHeader::new(2, next.len() as u32, 43, PartitionState::Ready).unwrap();
                 let updated = super::super::persistence::update_records(
-                    graph.centroids,
-                    centroids,
+                    &graph.body,
+                    &next_body,
+                    graph.kernel,
                     source(&tree(), rows.len()),
                     &encoded.descriptor,
                     encoded.chunks(),
@@ -183,7 +192,8 @@ fn ordinary_updates_preserve_metric_scores_canonical_children_and_source_integri
                 .unwrap()
                 .records;
                 let restored = TestGraph::restore(
-                    centroids,
+                    next_body.clone(),
+                    graph.kernel,
                     GraphSource {
                         header: next_header,
                         ..source(&tree(), next.len())
@@ -196,7 +206,9 @@ fn ordinary_updates_preserve_metric_scores_canonical_children_and_source_integri
                 .unwrap();
                 let mut scratch = Workspace::new(next.len(), parameters().m).unwrap();
                 for query in fixture(3, 8, 301) {
-                    let expected = centroids.exact(&query, 8, MEMORY, &|| Ok(())).unwrap();
+                    let expected =
+                        exact_search(&next_body, graph.kernel, &query, 8, MEMORY, &|| Ok(()))
+                            .unwrap();
                     let (actual, _) = restored
                         .search(&query, 8, next.len(), MEMORY, &mut scratch, &|| Ok(()))
                         .unwrap();
@@ -207,8 +219,9 @@ fn ordinary_updates_preserve_metric_scores_canonical_children_and_source_integri
                 }
                 assert_eq!(
                     super::super::persistence::update_records(
-                        graph.centroids,
-                        centroids,
+                        &graph.body,
+                        &next_body,
+                        graph.kernel,
                         source(&tree(), rows.len()),
                         &encoded.descriptor,
                         encoded.chunks(),
@@ -224,8 +237,9 @@ fn ordinary_updates_preserve_metric_scores_canonical_children_and_source_integri
                 corrupted.checksum[0] ^= 1;
                 assert_eq!(
                     super::super::persistence::update_records(
-                        graph.centroids,
-                        centroids,
+                        &graph.body,
+                        &next_body,
+                        graph.kernel,
                         source(&tree(), rows.len()),
                         &corrupted,
                         encoded.chunks(),
@@ -251,7 +265,8 @@ fn snapshot_roundtrip_preserves_topology_scores_and_queries() {
             let graph = build(&kernel, &rows, parameters());
             let encoded = records(&graph);
             let restored = TestGraph::restore(
-                graph.centroids,
+                graph.body.clone(),
+                graph.kernel,
                 source(&tree(), n),
                 &encoded.descriptor,
                 encoded.chunks(),
@@ -260,8 +275,8 @@ fn snapshot_roundtrip_preserves_topology_scores_and_queries() {
             )
             .unwrap();
             assert_eq!(
-                restored.graph.encode(MEMORY, &|| Ok(())).unwrap(),
-                graph.graph.encode(MEMORY, &|| Ok(())).unwrap()
+                restored.graph.encode(&|| Ok(())).unwrap(),
+                graph.graph.encode(&|| Ok(())).unwrap()
             );
             let rebuilt = build(&kernel, &rows, parameters());
             assert_eq!(
@@ -343,7 +358,8 @@ fn source_binding_covers_identity_header_configuration_and_centroids() {
     for source in cases {
         assert_eq!(
             TestGraph::restore(
-                graph.centroids,
+                graph.body.clone(),
+                graph.kernel,
                 source,
                 &encoded.descriptor,
                 encoded.chunks(),
@@ -361,10 +377,11 @@ fn source_binding_covers_identity_header_configuration_and_centroids() {
     ] {
         let mut changed = rows.clone();
         changed[0] = replacement;
-        let view = Centroids::new(&kernel, &changed, 64, &|| Ok(())).unwrap();
+        let changed_body = body_from_entries(&kernel, &changed);
         assert_eq!(
             TestGraph::restore(
-                view,
+                changed_body,
+                graph.kernel,
                 expected,
                 &encoded.descriptor,
                 encoded.chunks(),
@@ -377,10 +394,10 @@ fn source_binding_covers_identity_header_configuration_and_centroids() {
         );
     }
     let other = VectorKernel::new(3, Metric::InnerProduct, [0; 32]).unwrap();
-    let view = Centroids::new(&other, &rows, 64, &|| Ok(())).unwrap();
     assert_eq!(
         TestGraph::restore(
-            view,
+            graph.body.clone(),
+            &other,
             expected,
             &encoded.descriptor,
             encoded.chunks(),
@@ -438,7 +455,8 @@ fn numbered_chunks_are_bounded_complete_and_integrity_checked() {
     for chunks in bad {
         assert_eq!(
             TestGraph::restore(
-                graph.centroids,
+                graph.body.clone(),
+                graph.kernel,
                 source(&tree(), rows.len()),
                 &encoded.descriptor,
                 chunks,
@@ -451,7 +469,8 @@ fn numbered_chunks_are_bounded_complete_and_integrity_checked() {
         );
     }
     let restored = TestGraph::restore(
-        graph.centroids,
+        graph.body.clone(),
+        graph.kernel,
         source(&tree(), rows.len()),
         &encoded.descriptor,
         chunks,
@@ -469,7 +488,8 @@ fn numbered_chunks_are_bounded_complete_and_integrity_checked() {
     );
     assert_eq!(
         TestGraph::restore(
-            graph.centroids,
+            graph.body.clone(),
+            graph.kernel,
             source(&tree(), rows.len()),
             &encoded.descriptor,
             encoded.chunks(),
@@ -482,7 +502,8 @@ fn numbered_chunks_are_bounded_complete_and_integrity_checked() {
     );
     assert_eq!(
         TestGraph::restore(
-            graph.centroids,
+            graph.body.clone(),
+            graph.kernel,
             source(&tree(), rows.len()),
             &encoded.descriptor,
             encoded.chunks(),
@@ -609,9 +630,10 @@ async fn typed_snapshot_scan_restores_a_usable_body() {
             }
         }
     }
-    let view = Centroids::new(&kernel, &children, 4096, &|| Ok(())).unwrap();
+    let body = body_from_entries(&kernel, &children);
     let restored = TestGraph::restore(
-        view,
+        body,
+        &kernel,
         GraphSource {
             header,
             ..source(&tree(), rows.len())
@@ -670,10 +692,16 @@ fn snapshot_binding_has_golden_bytes_and_canonical_zero() {
 
     for zero in [0.0, -0.0] {
         let rows = children(vec![vec![1.0, zero, -2.0]]);
-        let view = Centroids::new(&kernel, &rows, 1, &|| Ok(())).unwrap();
-        let id =
-            super::super::persistence::identity(view, parameters(), &tree_key, key(1), &|| Ok(()))
-                .unwrap();
+        let body = body_from_entries(&kernel, &rows);
+        let id = super::super::persistence::identity(
+            &body,
+            kernel.metric_kernel(),
+            parameters(),
+            &tree_key,
+            key(1),
+            &|| Ok(()),
+        )
+        .unwrap();
         assert_eq!(id, expected_identity);
         assert_eq!(
             super::super::persistence::binding(id, index(), hdr),
@@ -723,11 +751,16 @@ fn source_identity_has_golden_bytes_across_coordinate_blocks() {
                     })
                     .collect(),
             );
-            let view = Centroids::new(&kernel, &rows, rows.len(), &|| Ok(())).unwrap();
+            let body = body_from_entries(&kernel, &rows);
             assert_eq!(
-                super::super::persistence::identity(view, parameters(), &tree_key, key(1), &|| Ok(
-                    ()
-                ))
+                super::super::persistence::identity(
+                    &body,
+                    kernel.metric_kernel(),
+                    parameters(),
+                    &tree_key,
+                    key(1),
+                    &|| Ok(())
+                )
                 .unwrap(),
                 expected
             );
@@ -750,7 +783,8 @@ fn below_graph_min_nodes_is_rejected_by_persistence_and_validation() {
     );
     assert_eq!(
         super::super::persistence::build_records(
-            graph.centroids,
+            &graph.body,
+            graph.kernel,
             source(&tree(), count),
             MEMORY,
             &|| Ok(()),
@@ -805,12 +839,13 @@ fn inner_product_updates_handle_in_ball_insert_norm_growth_rebuild_and_max_norm_
         .unwrap()
         .into_vec();
     in_ball.push(ChildEntry::new(key(2000), in_ball_vec));
-    let in_ball_view = Centroids::new(&kernel, &in_ball, 4096, &|| Ok(())).unwrap();
+    let in_ball_body = body_from_entries(&kernel, &in_ball);
     let in_ball_header =
         PartitionHeader::new(2, in_ball.len() as u32, 11, PartitionState::Ready).unwrap();
     let in_ball_updated = super::super::persistence::update_records(
-        base.centroids,
-        in_ball_view,
+        &base.body,
+        &in_ball_body,
+        base.kernel,
         make_source(rows.len(), 10),
         &base_records.descriptor,
         base_records.chunks(),
@@ -821,7 +856,8 @@ fn inner_product_updates_handle_in_ball_insert_norm_growth_rebuild_and_max_norm_
     .unwrap()
     .records;
     let in_ball_restored = TestGraph::restore(
-        in_ball_view,
+        in_ball_body.clone(),
+        base.kernel,
         make_source(in_ball.len(), 11),
         &in_ball_updated.descriptor,
         in_ball_updated.chunks(),
@@ -834,7 +870,7 @@ fn inner_product_updates_handle_in_ball_insert_norm_growth_rebuild_and_max_norm_
         let q = kernel
             .preprocess(&shell_vector(&mut rng, dim, 1.0))
             .unwrap();
-        let exact = in_ball_view.exact(&q, 8, MEMORY, &|| Ok(())).unwrap();
+        let exact = exact_search(&in_ball_body, base.kernel, &q, 8, MEMORY, &|| Ok(())).unwrap();
         let (actual, _) = in_ball_restored
             .search(&q, 8, in_ball.len(), MEMORY, &mut scratch, &|| Ok(()))
             .unwrap();
@@ -851,12 +887,13 @@ fn inner_product_updates_handle_in_ball_insert_norm_growth_rebuild_and_max_norm_
             .into_vec();
         grown.push(ChildEntry::new(key(3000 + extra), v));
     }
-    let grown_view = Centroids::new(&kernel, &grown, 4096, &|| Ok(())).unwrap();
+    let grown_body = body_from_entries(&kernel, &grown);
     let grown_header =
         PartitionHeader::new(2, grown.len() as u32, 12, PartitionState::Ready).unwrap();
     let grown_updated = super::super::persistence::update_records(
-        base.centroids,
-        grown_view,
+        &base.body,
+        &grown_body,
+        base.kernel,
         make_source(rows.len(), 10),
         &base_records.descriptor,
         base_records.chunks(),
@@ -879,7 +916,8 @@ fn inner_product_updates_handle_in_ball_insert_norm_growth_rebuild_and_max_norm_
         fresh_records.chunks().collect::<Vec<_>>()
     );
     let grown_restored = TestGraph::restore(
-        grown_view,
+        grown_body.clone(),
+        base.kernel,
         make_source(grown.len(), 12),
         &grown_updated.descriptor,
         grown_updated.chunks(),
@@ -893,7 +931,7 @@ fn inner_product_updates_handle_in_ball_insert_norm_growth_rebuild_and_max_norm_
         let q = kernel
             .preprocess(&shell_vector(&mut rng, dim, 1.0))
             .unwrap();
-        let exact = grown_view.exact(&q, 8, MEMORY, &|| Ok(())).unwrap();
+        let exact = exact_search(&grown_body, base.kernel, &q, 8, MEMORY, &|| Ok(())).unwrap();
         let (actual, _) = grown_restored
             .search(&q, 8, 64, MEMORY, &mut scratch, &|| Ok(()))
             .unwrap();
@@ -909,12 +947,13 @@ fn inner_product_updates_handle_in_ball_insert_norm_growth_rebuild_and_max_norm_
 
     // 3. Delete all 10x-norm children via `retain`: succeeds and stays exact at full ef.
     rows.pop();
-    let shrunk_view = Centroids::new(&kernel, &rows, 4096, &|| Ok(())).unwrap();
+    let shrunk_body = body_from_entries(&kernel, &rows);
     let shrunk_header =
         PartitionHeader::new(2, rows.len() as u32, 13, PartitionState::Ready).unwrap();
     let shrunk_updated = super::super::persistence::update_records(
-        grown_view,
-        shrunk_view,
+        &grown_body,
+        &shrunk_body,
+        base.kernel,
         make_source(grown.len(), 12),
         &grown_updated.descriptor,
         grown_updated.chunks(),
@@ -925,7 +964,8 @@ fn inner_product_updates_handle_in_ball_insert_norm_growth_rebuild_and_max_norm_
     .unwrap()
     .records;
     let shrunk_restored = TestGraph::restore(
-        shrunk_view,
+        shrunk_body.clone(),
+        base.kernel,
         make_source(rows.len(), 13),
         &shrunk_updated.descriptor,
         shrunk_updated.chunks(),
@@ -941,7 +981,7 @@ fn inner_product_updates_handle_in_ball_insert_norm_growth_rebuild_and_max_norm_
             .search(&q, 8, rows.len(), MEMORY, &mut scratch, &|| Ok(()))
             .unwrap()
             .0,
-        shrunk_view.exact(&q, 8, MEMORY, &|| Ok(())).unwrap()
+        exact_search(&shrunk_body, base.kernel, &q, 8, MEMORY, &|| Ok(())).unwrap()
     );
 
     // 4. Extreme finite coordinates (`f32::MAX`) never overflow `BuildGeometry` in `f64`.
@@ -967,14 +1007,16 @@ fn pure_rust_validate_encoded_checks_integrity_without_native_restore_budget() {
     let length = usize::try_from(encoded.descriptor.bytes).unwrap();
 
     // Exact pure-Rust validation budget excludes CSR decode allocation.
-    let model = super::super::GraphMemoryModel::new(rows.len(), 8, parameters().m).unwrap();
-    let validate_exact = model.validate_only(graph.centroids.bytes, length).unwrap();
-    let restore_exact = model.restore_bytes(graph.centroids.bytes, length).unwrap();
+    let model = super::super::GraphMemoryModel::new(rows.len(), 4, parameters().m).unwrap();
+    let projections = model.projections_bytes().unwrap();
+    let validate_exact = model.validate_only(projections, length).unwrap();
+    let restore_exact = model.restore_bytes(projections, length).unwrap();
     assert!(validate_exact < restore_exact);
 
     // Pure-Rust validation succeeds where native restore hits LimitExceeded.
     let id = super::super::persistence::validate_encoded(
-        graph.centroids,
+        &graph.body,
+        graph.kernel,
         src,
         &encoded.descriptor,
         encoded.chunks(),
@@ -985,7 +1027,8 @@ fn pure_rust_validate_encoded_checks_integrity_without_native_restore_budget() {
     assert_eq!(id, graph.identity);
     assert_eq!(
         TestGraph::restore(
-            graph.centroids,
+            graph.body.clone(),
+            graph.kernel,
             src,
             &encoded.descriptor,
             encoded.chunks(),
@@ -998,7 +1041,8 @@ fn pure_rust_validate_encoded_checks_integrity_without_native_restore_budget() {
     );
     assert_eq!(
         super::super::persistence::validate_encoded(
-            graph.centroids,
+            &graph.body,
+            graph.kernel,
             src,
             &encoded.descriptor,
             encoded.chunks(),
@@ -1015,7 +1059,8 @@ fn pure_rust_validate_encoded_checks_integrity_without_native_restore_budget() {
     bad_desc.binding[0] ^= 1;
     assert_eq!(
         super::super::persistence::validate_encoded(
-            graph.centroids,
+            &graph.body,
+            graph.kernel,
             src,
             &bad_desc,
             encoded.chunks(),
@@ -1032,7 +1077,8 @@ fn pure_rust_validate_encoded_checks_integrity_without_native_restore_budget() {
     bad_chunks[0].1 = GraphChunk::new(bytes.into()).unwrap();
     assert_eq!(
         super::super::persistence::validate_encoded(
-            graph.centroids,
+            &graph.body,
+            graph.kernel,
             src,
             &encoded.descriptor,
             bad_chunks,
@@ -1045,7 +1091,8 @@ fn pure_rust_validate_encoded_checks_integrity_without_native_restore_budget() {
     );
     assert_eq!(
         super::super::persistence::validate_encoded(
-            graph.centroids,
+            &graph.body,
+            graph.kernel,
             src,
             &encoded.descriptor,
             encoded.chunks(),
@@ -1056,4 +1103,134 @@ fn pure_rust_validate_encoded_checks_integrity_without_native_restore_budget() {
         .kind(),
         ErrorKind::Cancelled
     );
+}
+
+#[test]
+fn cached_zero_delta_epoch_update_reuses_arc_graph_without_rebuilding() {
+    use std::sync::Arc;
+
+    let kernel = VectorKernel::new(4, Metric::InnerProduct, [0; 32]).unwrap();
+    let rows = children(fixture(96, 4, 51));
+    let body = Arc::new(body_from_entries(&kernel, &rows));
+    let mk = kernel.metric_kernel();
+    let tree = tree();
+    let src = source(&tree, rows.len());
+    let built =
+        super::super::persistence::build_records(&body, mk, src, MEMORY, &|| Ok(())).unwrap();
+    let cached = super::super::body::InternalGraphBody::prepared_from_body(
+        Arc::clone(&body),
+        mk,
+        Arc::clone(&built.graph),
+        built.identity,
+        built.records.descriptor.clone(),
+        src.header.level(),
+    );
+
+    let next_header =
+        PartitionHeader::new(2, rows.len() as u32, 99, PartitionState::Ready).unwrap();
+    let updated = super::super::persistence::update_cached_records(
+        &body,
+        &body,
+        mk,
+        src,
+        &built.records.descriptor,
+        &cached,
+        next_header,
+        MEMORY,
+        &|| Ok(()),
+    )
+    .unwrap();
+    assert!(
+        Arc::ptr_eq(&updated.graph, cached.graph_arc()),
+        "0-delta cached epoch bump must reuse Arc<Graph> directly"
+    );
+    assert_eq!(updated.identity, built.identity);
+    assert_eq!(updated.records.descriptor.epoch, 99);
+    assert_eq!(
+        updated.records.chunks().collect::<Vec<_>>(),
+        built.records.chunks().collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn chunk_assembler_fuses_checksum_and_restores_verified_payload_fail_closed() {
+    use std::sync::Arc;
+
+    use super::super::body::InternalGraphBody;
+    use super::super::persistence::{ChunkAssembler, restore_graph_from_bytes};
+
+    let kernel = VectorKernel::new(4, Metric::L2, [0; 32]).unwrap();
+    let mk = kernel.metric_kernel();
+    let rows = children(fixture(6000, 4, 33));
+    let body = Arc::new(body_from_entries(&kernel, &rows));
+    let tree = tree();
+    let src = source(&tree, rows.len());
+    let built =
+        super::super::persistence::build_records(&body, mk, src, MEMORY, &|| Ok(())).unwrap();
+    let desc = &built.records.descriptor;
+    let length = usize::try_from(desc.bytes).unwrap();
+    let chunks: Vec<_> = built.records.chunks().collect();
+    assert!(chunks.len() > 1);
+
+    let mut assembler = ChunkAssembler::new(desc, length).unwrap();
+    for (ordinal, chunk) in &chunks {
+        assembler.push(*ordinal, chunk).unwrap();
+    }
+    let verified = assembler.finish().unwrap();
+
+    // Fused verified-payload restore matches raw-slice restore bit-for-bit.
+    let from_verified = InternalGraphBody::restore_from_bytes(
+        Arc::clone(&body),
+        mk,
+        src,
+        desc.clone(),
+        &verified,
+        &|| Ok(()),
+    )
+    .unwrap();
+    let from_slice = InternalGraphBody::restore_from_bytes(
+        Arc::clone(&body),
+        mk,
+        src,
+        desc.clone(),
+        verified.as_bytes(),
+        &|| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(
+        from_verified.graph().encode(&|| Ok(())).unwrap(),
+        from_slice.graph().encode(&|| Ok(())).unwrap()
+    );
+
+    // Mismatched descriptor checksum fails closed even with a VerifiedGraphPayload.
+    let mut other_desc = desc.clone();
+    other_desc.checksum[0] ^= 1;
+    assert_eq!(
+        restore_graph_from_bytes(src, rows.len(), &other_desc, &verified, &|| Ok(()))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Corruption
+    );
+
+    // Streaming ChunkAssembler rejects wrong ordinal, short, missing, extra, and bit-flipped chunks.
+    let assemble = |items: &[(u32, GraphChunk)]| -> Result<()> {
+        let mut a = ChunkAssembler::new(desc, length)?;
+        for (ord, chunk) in items {
+            a.push(*ord, chunk)?;
+        }
+        a.finish().map(|_| ())
+    };
+    let mut wrong_ord = chunks.clone();
+    wrong_ord[0].0 = 1;
+    let mut short = chunks.clone();
+    short[0].1 = GraphChunk::new(short[0].1.bytes().slice(1..)).unwrap();
+    let mut extra = chunks.clone();
+    extra.push((chunks.len() as u32, chunks[0].1.clone()));
+    let mut flipped = chunks.clone();
+    let mut corrupt_bytes = flipped[0].1.bytes().to_vec();
+    corrupt_bytes[0] ^= 1;
+    flipped[0].1 = GraphChunk::new(corrupt_bytes.into()).unwrap();
+    for bad in [wrong_ord, short, chunks[..1].to_vec(), extra, flipped] {
+        assert_eq!(assemble(&bad).unwrap_err().kind(), ErrorKind::Corruption);
+    }
 }

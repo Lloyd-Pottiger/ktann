@@ -11,7 +11,8 @@ use ktann::storage::backend::{
 };
 use ktann::storage::keys::KeyRange;
 use rocksdb::{
-    DBAccess, Error as RocksError, ErrorKind as RocksErrorKind, OptimisticTransactionDB,
+    ColumnFamily, DBAccess, DBRawIteratorWithThreadMode, DEFAULT_COLUMN_FAMILY_NAME,
+    Error as RocksError, ErrorKind as RocksErrorKind, OptimisticTransactionDB,
     OptimisticTransactionOptions, ReadOptions, SnapshotWithThreadMode, Transaction, WriteOptions,
 };
 use tokio::sync::{mpsc, oneshot};
@@ -192,6 +193,7 @@ impl fmt::Debug for RocksDbBackend {
 /// thread across `.await` points. Each short native read acquires a blocking
 /// permit only for the duration of the RocksDB call.
 pub struct RocksDbReadTxn<'backend> {
+    database: &'backend OptimisticTransactionDB,
     snapshot: SnapshotWithThreadMode<'backend, OptimisticTransactionDB>,
     prefix: &'backend PhysicalPrefix,
     blocking: &'backend BlockingPool,
@@ -330,10 +332,12 @@ impl Backend for RocksDbBackend {
     }
 
     async fn begin_read(&self) -> Result<RocksDbReadTxn<'_>> {
-        let permit = self.blocking.acquire().await?;
-        let snapshot = permit.run(|| self.database.snapshot());
+        // `OptimisticTransactionDB::snapshot()` only records the current
+        // sequence number under an in-memory mutex (~100 ns, zero disk I/O),
+        // so avoid `block_in_place` worker-core handoffs on read open.
         Ok(RocksDbReadTxn {
-            snapshot,
+            database: &self.database,
+            snapshot: self.database.snapshot(),
             prefix: &self.prefix,
             blocking: &self.blocking,
         })
@@ -368,7 +372,13 @@ impl ReadOps for RocksDbReadTxn<'_> {
             self.prefix.check_key_len(key)?;
         }
         let permit = self.blocking.acquire().await?;
-        permit.run(|| batch_get(&self.snapshot, self.prefix, keys))
+        permit.run(|| {
+            let batched_cf = self
+                .database
+                .cf_handle(DEFAULT_COLUMN_FAMILY_NAME)
+                .map(|cf| (self.database, cf));
+            batch_get(&self.snapshot, batched_cf, self.prefix, keys)
+        })
     }
 
     async fn scan(&mut self, range: &KeyRange, limits: ScanLimits) -> Result<ScanPage> {
@@ -378,7 +388,7 @@ impl ReadOps for RocksDbReadTxn<'_> {
             return empty_scan_page(limits);
         }
         let permit = self.blocking.acquire().await?;
-        permit.run(|| scan(&self.snapshot, self.prefix, &range, limits))
+        permit.run(|| scan(&self.snapshot, self.prefix, &range, limits, &|| false))
     }
 
     async fn batch_scan(
@@ -386,16 +396,20 @@ impl ReadOps for RocksDbReadTxn<'_> {
         ranges: &[KeyRange],
         limits: ScanLimits,
     ) -> Result<Vec<ScanPage>> {
-        limits.validate()?;
-        let mut physical_ranges = Vec::with_capacity(ranges.len());
-        for range in ranges {
-            physical_ranges.push(self.prefix.encode_range(range)?);
-        }
-        if physical_ranges.is_empty() {
-            return Ok(Vec::new());
-        }
+        let physical_ranges = match prepare_batch_scan_ranges(self.prefix, ranges, limits)? {
+            PreparedBatchScan::Immediate(pages) => return Ok(pages),
+            PreparedBatchScan::Execute(ranges) => ranges,
+        };
         let permit = self.blocking.acquire().await?;
-        permit.run(|| batch_scan(&self.snapshot, self.prefix, &physical_ranges, limits))
+        permit.run(|| {
+            batch_scan(
+                &self.snapshot,
+                self.prefix,
+                &physical_ranges,
+                limits,
+                &|| false,
+            )
+        })
     }
 }
 
@@ -410,13 +424,23 @@ impl ReadOps for RocksDbWriteTxn<'_> {
     }
 
     async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        for key in &keys {
+            self.prefix.check_key_len(key)?;
+        }
         self.worker
             .request(|response| WriteCommand::BatchGet { keys, response })
             .await
     }
 
     async fn scan(&mut self, range: &KeyRange, limits: ScanLimits) -> Result<ScanPage> {
+        limits.validate()?;
         let range = self.prefix.encode_range(range)?;
+        if range.start.as_ref() >= range.end.as_ref() {
+            return empty_scan_page(limits);
+        }
         self.worker
             .request(|response| WriteCommand::Scan {
                 range,
@@ -431,11 +455,10 @@ impl ReadOps for RocksDbWriteTxn<'_> {
         ranges: &[KeyRange],
         limits: ScanLimits,
     ) -> Result<Vec<ScanPage>> {
-        limits.validate()?;
-        let mut physical_ranges = Vec::with_capacity(ranges.len());
-        for range in ranges {
-            physical_ranges.push(self.prefix.encode_range(range)?);
-        }
+        let physical_ranges = match prepare_batch_scan_ranges(self.prefix, ranges, limits)? {
+            PreparedBatchScan::Immediate(pages) => return Ok(pages),
+            PreparedBatchScan::Execute(ranges) => ranges,
+        };
         self.worker
             .request(|response| WriteCommand::BatchScan {
                 ranges: physical_ranges,
@@ -463,6 +486,14 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
     }
 
     async fn batch_get_for_update(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Validate every key before acquiring any optimistic conflict locks in
+        // the write actor so an oversized later key leaves the transaction clean.
+        for key in &keys {
+            self.prefix.check_key_len(key)?;
+        }
         self.worker
             .request(|response| WriteCommand::BatchGetForUpdate { keys, response })
             .await
@@ -571,23 +602,23 @@ fn write_actor(
             }),
             WriteCommand::BatchGet { keys, response } => respond(response, || {
                 let snapshot = transaction.snapshot();
-                batch_get(&snapshot, &prefix, keys)
+                batch_get(&snapshot, None, &prefix, keys)
             }),
             WriteCommand::Scan {
                 range,
                 limits,
                 response,
-            } => respond(response, || {
+            } => respond_cancellable(response, |is_cancelled| {
                 let snapshot = transaction.snapshot();
-                scan(&snapshot, &prefix, &range, limits)
+                scan(&snapshot, &prefix, &range, limits, is_cancelled)
             }),
             WriteCommand::BatchScan {
                 ranges,
                 limits,
                 response,
-            } => respond(response, || {
+            } => respond_cancellable(response, |is_cancelled| {
                 let snapshot = transaction.snapshot();
-                batch_scan(&snapshot, &prefix, &ranges, limits)
+                batch_scan(&snapshot, &prefix, &ranges, limits, is_cancelled)
             }),
             WriteCommand::GetForUpdate { key, response } => respond(response, || {
                 let snapshot = transaction.snapshot();
@@ -675,6 +706,52 @@ fn respond<T>(response: oneshot::Sender<Result<T>>, operation: impl FnOnce() -> 
     response.send(operation()).is_ok()
 }
 
+/// Runs a cancellable command only while its caller still owns the response future.
+fn respond_cancellable<T>(
+    response: oneshot::Sender<Result<T>>,
+    operation: impl FnOnce(&dyn Fn() -> bool) -> Result<T>,
+) -> bool {
+    if response.is_closed() {
+        return false;
+    }
+    let result = operation(&|| response.is_closed());
+    response.send(result).is_ok()
+}
+
+/// Result of prevalidating a batched scan before acquiring a blocking slot or
+/// dispatching to the write actor.
+enum PreparedBatchScan {
+    Immediate(Vec<ScanPage>),
+    Execute(Vec<PhysicalRange>),
+}
+
+/// Validates limits and every logical range, short-circuiting empty or
+/// all-empty batches without touching RocksDB.
+fn prepare_batch_scan_ranges(
+    prefix: &PhysicalPrefix,
+    ranges: &[KeyRange],
+    limits: ScanLimits,
+) -> Result<PreparedBatchScan> {
+    limits.validate()?;
+    let mut physical_ranges = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        physical_ranges.push(prefix.encode_range(range)?);
+    }
+    if physical_ranges.is_empty() {
+        return Ok(PreparedBatchScan::Immediate(Vec::new()));
+    }
+    if physical_ranges
+        .iter()
+        .all(|range| range.start.as_ref() >= range.end.as_ref())
+    {
+        let pages = (0..physical_ranges.len())
+            .map(|_| empty_scan_page(limits))
+            .collect::<Result<Vec<_>>>()?;
+        return Ok(PreparedBatchScan::Immediate(pages));
+    }
+    Ok(PreparedBatchScan::Execute(physical_ranges))
+}
+
 /// Applies a prevalidated point mutation inside the native write actor.
 fn apply(
     transaction: &Transaction<'_, OptimisticTransactionDB>,
@@ -689,16 +766,44 @@ fn apply(
 
 fn get<D: DBAccess>(snapshot: &SnapshotWithThreadMode<'_, D>, key: &[u8]) -> Result<Option<Bytes>> {
     snapshot
-        .get(key)
-        .map(|value| value.map(Bytes::from))
+        .get_pinned(key)
+        .map(|value| value.map(|slice| Bytes::copy_from_slice(&slice)))
         .map_err(map_operation_error)
 }
 
+/// Scatters deduplicated native multi-get results back to caller positions.
+fn scatter_batch_values<V>(
+    values: &mut [Option<Bytes>],
+    order: &[usize],
+    groups: &[(usize, usize)],
+    results: impl IntoIterator<Item = std::result::Result<Option<V>, RocksError>>,
+    mut into_bytes: impl FnMut(V) -> Bytes,
+) -> Result<()> {
+    for (&(group_start, group_end), result) in groups.iter().zip(results) {
+        let value = result
+            .map(|value| value.map(&mut into_bytes))
+            .map_err(map_operation_error)?;
+        if let Some((&last, duplicates)) = order[group_start..group_end].split_last() {
+            for &index in duplicates {
+                values[index] = value.clone();
+            }
+            values[last] = value;
+        }
+    }
+    Ok(())
+}
+
 /// Reads `keys` from `snapshot` in sorted physical-key order for SST and
-/// block-cache locality, deduplicating repeated keys and mapping results back
-/// to the caller's original order.
+/// block-cache locality, packing each chunk's physical keys into one reusable
+/// slab, deduplicating repeated keys, and mapping results back to the caller's
+/// original order.
+///
+/// When `batched_cf` is available (read snapshots on databases opened with an
+/// explicit default column family handle), dispatches to RocksDB's
+/// `batched_multi_get_cf_opt(sorted_input = true)` with pinned value slices.
 fn batch_get<D: DBAccess>(
     snapshot: &SnapshotWithThreadMode<'_, D>,
+    batched_cf: Option<(&OptimisticTransactionDB, &ColumnFamily)>,
     prefix: &PhysicalPrefix,
     keys: Vec<Bytes>,
 ) -> Result<Vec<Option<Bytes>>> {
@@ -716,36 +821,61 @@ fn batch_get<D: DBAccess>(
 
     let mut values = vec![None; keys.len()];
     let chunk_capacity = keys.len().min(MAX_BATCH_POINT_READS);
-    let mut physical_keys = Vec::with_capacity(chunk_capacity);
+    let mut key_slab: Vec<u8> = Vec::new();
+    let mut key_spans: Vec<(usize, usize)> = Vec::with_capacity(chunk_capacity);
     let mut groups: Vec<(usize, usize)> = Vec::with_capacity(chunk_capacity);
+    let batched_read_options = batched_cf.map(|_| {
+        let mut options = ReadOptions::default();
+        options.set_snapshot(snapshot);
+        options
+    });
+
     let mut start = 0;
     while start < order.len() {
-        physical_keys.clear();
+        key_slab.clear();
+        key_spans.clear();
         groups.clear();
-        while start < order.len() && physical_keys.len() < MAX_BATCH_POINT_READS {
-            let key = &keys[order[start]];
-            physical_keys.push(prefix.encode_key(key)?);
-            let mut end = start + 1;
+        let mut chunk_bytes = 0_usize;
+        let mut scan = start;
+        while scan < order.len() && groups.len() < MAX_BATCH_POINT_READS {
+            let key = &keys[order[scan]];
+            prefix.check_key_len(key)?;
+            chunk_bytes = chunk_bytes
+                .checked_add(prefix.bytes.len() + key.len())
+                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+            let mut end = scan + 1;
             while end < order.len() && keys[order[end]] == *key {
                 end += 1;
             }
-            groups.push((start, end));
-            start = end;
+            groups.push((scan, end));
+            scan = end;
         }
-        for ((group_start, group_end), value) in groups
-            .iter()
-            .copied()
-            .zip(snapshot.multi_get(&physical_keys))
-        {
-            let value = value
-                .map(|value| value.map(Bytes::from))
-                .map_err(map_operation_error)?;
-            if let Some((&last, duplicates)) = order[group_start..group_end].split_last() {
-                for &index in duplicates {
-                    values[index] = value.clone();
-                }
-                values[last] = value;
-            }
+        key_slab.reserve(chunk_bytes);
+        for &(group_start, _) in &groups {
+            let span_start = key_slab.len();
+            key_slab.extend_from_slice(&prefix.bytes);
+            key_slab.extend_from_slice(&keys[order[group_start]]);
+            key_spans.push((span_start, key_slab.len()));
+        }
+        start = scan;
+
+        let key_slices = key_spans.iter().map(|&(s, e)| &key_slab[s..e]);
+        if let (Some((db, cf)), Some(read_options)) = (batched_cf, batched_read_options.as_ref()) {
+            scatter_batch_values(
+                &mut values,
+                &order,
+                &groups,
+                db.batched_multi_get_cf_opt(cf, key_slices, true, read_options),
+                |slice| Bytes::copy_from_slice(&slice),
+            )?;
+        } else {
+            scatter_batch_values(
+                &mut values,
+                &order,
+                &groups,
+                snapshot.multi_get(key_slices),
+                Bytes::from,
+            )?;
         }
     }
     Ok(values)
@@ -776,30 +906,68 @@ fn scan<D: DBAccess>(
     prefix: &PhysicalPrefix,
     range: &PhysicalRange,
     limits: ScanLimits,
+    is_cancelled: &(impl Fn() -> bool + ?Sized),
 ) -> Result<ScanPage> {
     let byte_limit = limits.byte_limit.min(MAX_SCAN_PAGE_BYTES);
-    let mut page = ScanPageBuilder::new(ScanLimits {
-        byte_limit,
-        ..limits
-    })?;
+    limits.validate()?;
     if range.start.as_ref() >= range.end.as_ref() {
-        return Ok(page.terminal());
+        return empty_scan_page(limits);
     }
     let mut read_options = ReadOptions::default();
     read_options.set_iterate_lower_bound(range.start.to_vec());
     read_options.set_iterate_upper_bound(range.end.to_vec());
     read_options.set_total_order_seek(true);
     let mut iterator = snapshot.raw_iterator_opt(read_options);
+    let mut spans = Vec::new();
+    scan_range_with_iterator(
+        &mut iterator,
+        prefix,
+        range,
+        limits,
+        byte_limit,
+        &mut spans,
+        is_cancelled,
+    )
+}
+
+/// Scans one non-empty half-open physical range using an already-open RocksDB
+/// iterator whose bounds cover `[range.start, range.end)`.
+///
+/// Packs admitted key/value pairs for the page into one contiguous `BytesMut`
+/// slab, enforces `range.end` before decoding or charging limits, and checks
+/// `iterator.status()` fail-closed after iteration stops.
+fn scan_range_with_iterator<D: DBAccess>(
+    iterator: &mut DBRawIteratorWithThreadMode<'_, D>,
+    prefix: &PhysicalPrefix,
+    range: &PhysicalRange,
+    limits: ScanLimits,
+    byte_limit: usize,
+    spans: &mut Vec<(usize, usize)>,
+    is_cancelled: &(impl Fn() -> bool + ?Sized),
+) -> Result<ScanPage> {
+    const CANCEL_CHECK_INTERVAL: usize = 256;
+
+    let mut page = ScanPageBuilder::new(ScanLimits {
+        byte_limit,
+        ..limits
+    })?;
+    spans.clear();
     iterator.seek(&range.start);
 
     // Pack all admitted key/value pairs for this page into one contiguous
     // BytesMut slab while uniquely owned, then freeze and split zero-copy
     // instead of allocating twice per scanned KV pair.
     let mut slab = BytesMut::new();
-    let mut spans: Vec<(usize, usize)> = Vec::new();
     let mut total_bytes = 0_usize;
     let mut continued = false;
     while let Some((physical_key, value)) = iterator.item() {
+        if physical_key >= range.end.as_ref() {
+            break;
+        }
+        if !spans.is_empty() && spans.len().is_multiple_of(CANCEL_CHECK_INTERVAL) && is_cancelled()
+        {
+            return Err(Error::new(ErrorKind::Cancelled));
+        }
         let logical_key = prefix.decode_key(physical_key)?;
         if spans.len() >= limits.item_limit {
             continued = true;
@@ -820,11 +988,10 @@ fn scan<D: DBAccess>(
         total_bytes = next_bytes;
         iterator.next();
     }
-    if !continued {
-        iterator.status().map_err(map_operation_error)?;
-    }
+    iterator.status().map_err(map_operation_error)?;
     let mut frozen = slab.freeze();
-    for (key_len, value_len) in spans {
+    page.reserve(spans.len());
+    for &(key_len, value_len) in spans.iter() {
         let key = frozen.split_to(key_len);
         let value = frozen.split_to(value_len);
         if !page.try_push(key, value)? {
@@ -838,19 +1005,124 @@ fn scan<D: DBAccess>(
     }
 }
 
-/// Serves every range of one batched scan in the single actor round trip,
-/// keeping the per-range paging rules of `scan` and the input order.
+/// Serves every range of one batched scan in sorted physical-key order using
+/// one snapshot-bound RocksDB raw iterator, deduplicating identical ranges and
+/// keeping the per-range paging rules of `scan` and the caller's input order.
 fn batch_scan<D: DBAccess>(
     snapshot: &SnapshotWithThreadMode<'_, D>,
     prefix: &PhysicalPrefix,
     ranges: &[PhysicalRange],
     limits: ScanLimits,
+    is_cancelled: &(impl Fn() -> bool + ?Sized),
 ) -> Result<Vec<ScanPage>> {
-    let mut pages = Vec::with_capacity(ranges.len());
-    for range in ranges {
-        pages.push(scan(snapshot, prefix, range, limits)?);
+    limits.validate()?;
+    if ranges.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(pages)
+    if ranges.len() == 1 {
+        if is_cancelled() {
+            return Err(Error::new(ErrorKind::Cancelled));
+        }
+        return Ok(vec![scan(
+            snapshot,
+            prefix,
+            &ranges[0],
+            limits,
+            is_cancelled,
+        )?]);
+    }
+
+    let byte_limit = limits.byte_limit.min(MAX_SCAN_PAGE_BYTES);
+    let mut pages: Vec<Option<ScanPage>> = vec![None; ranges.len()];
+    let mut non_empty = Vec::with_capacity(ranges.len());
+    for (index, range) in ranges.iter().enumerate() {
+        if range.start.as_ref() >= range.end.as_ref() {
+            pages[index] = Some(empty_scan_page(limits)?);
+        } else {
+            non_empty.push(index);
+        }
+    }
+
+    if let Some(&first_index) = non_empty.first() {
+        if non_empty.len() == 1 {
+            if is_cancelled() {
+                return Err(Error::new(ErrorKind::Cancelled));
+            }
+            pages[first_index] = Some(scan(
+                snapshot,
+                prefix,
+                &ranges[first_index],
+                limits,
+                is_cancelled,
+            )?);
+        } else {
+            non_empty.sort_unstable_by(|&left, &right| {
+                ranges[left]
+                    .start
+                    .as_ref()
+                    .cmp(ranges[right].start.as_ref())
+                    .then_with(|| ranges[left].end.as_ref().cmp(ranges[right].end.as_ref()))
+            });
+
+            // Bound the shared iterator to the convex hull of all non-empty
+            // ranges; each per-range scan enforces its own `range.end`.
+            let min_start = ranges[non_empty[0]].start.as_ref();
+            let mut max_end = ranges[non_empty[0]].end.as_ref();
+            for &index in &non_empty[1..] {
+                let end = ranges[index].end.as_ref();
+                if end > max_end {
+                    max_end = end;
+                }
+            }
+
+            let mut read_options = ReadOptions::default();
+            read_options.set_iterate_lower_bound(min_start.to_vec());
+            read_options.set_iterate_upper_bound(max_end.to_vec());
+            read_options.set_total_order_seek(true);
+            let mut iterator = snapshot.raw_iterator_opt(read_options);
+            let mut spans = Vec::new();
+
+            let mut group_start = 0;
+            while group_start < non_empty.len() {
+                if is_cancelled() {
+                    return Err(Error::new(ErrorKind::Cancelled));
+                }
+                let index = non_empty[group_start];
+                let range = &ranges[index];
+                let mut group_end = group_start + 1;
+                while group_end < non_empty.len() {
+                    let next = &ranges[non_empty[group_end]];
+                    if next.start == range.start && next.end == range.end {
+                        group_end += 1;
+                    } else {
+                        break;
+                    }
+                }
+
+                let page = scan_range_with_iterator(
+                    &mut iterator,
+                    prefix,
+                    range,
+                    limits,
+                    byte_limit,
+                    &mut spans,
+                    is_cancelled,
+                )?;
+                if let Some((&last, duplicates)) = non_empty[group_start..group_end].split_last() {
+                    for &duplicate_index in duplicates {
+                        pages[duplicate_index] = Some(page.clone());
+                    }
+                    pages[last] = Some(page);
+                }
+                group_start = group_end;
+            }
+        }
+    }
+
+    pages
+        .into_iter()
+        .map(|page| page.ok_or_else(|| Error::new(ErrorKind::Backend)))
+        .collect()
 }
 
 fn map_operation_error(error: RocksError) -> Error {
@@ -1019,5 +1291,135 @@ mod tests {
             assert_eq!(item.value().as_ptr() as usize, expected_addr);
             expected_addr += item.value().len();
         }
+    }
+
+    #[tokio::test]
+    async fn batch_scan_packs_each_page_into_one_slab_and_honors_cancellation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = OptimisticTransactionDB::open_default(dir.path()).expect("open rocksdb");
+        let namespace = BackendNamespace::new("batch-slab-test").expect("namespace");
+        let backend = RocksDbBackend::new(db, namespace);
+
+        let mut writer = backend.begin_write().await.expect("begin write");
+        for prefix in ["a", "b"] {
+            for idx in 0_u8..3 {
+                writer
+                    .put(
+                        Bytes::from(format!("{prefix}-{idx:02}")),
+                        Bytes::from(format!("val-{prefix}-{idx:02}")),
+                    )
+                    .await
+                    .expect("put");
+            }
+        }
+        writer.commit().await.expect("commit");
+
+        let mut reader = backend.begin_read().await.expect("begin read");
+        let pages = reader
+            .batch_scan(
+                &[
+                    KeyRange::new(b"b-".to_vec(), b"b.".to_vec()),
+                    KeyRange::new(b"a-".to_vec(), b"a.".to_vec()),
+                ],
+                ScanLimits {
+                    item_limit: 16,
+                    byte_limit: 4096,
+                },
+            )
+            .await
+            .expect("batch scan");
+        assert_eq!(pages.len(), 2);
+        for page in &pages {
+            assert!(page.is_terminal());
+            assert_eq!(page.items().len(), 3);
+            let mut expected_addr = page.items()[0].key().as_ptr() as usize;
+            for item in page.items() {
+                assert_eq!(item.key().as_ptr() as usize, expected_addr);
+                expected_addr += item.key().len();
+                assert_eq!(item.value().as_ptr() as usize, expected_addr);
+                expected_addr += item.value().len();
+            }
+        }
+
+        // Verify internal cancellation hook aborts mid-batch before scanning
+        // subsequent ranges.
+        let physical_ranges = vec![
+            backend
+                .prefix
+                .encode_range(&KeyRange::new(b"a-".to_vec(), b"a.".to_vec()))
+                .expect("encode a"),
+            backend
+                .prefix
+                .encode_range(&KeyRange::new(b"b-".to_vec(), b"b.".to_vec()))
+                .expect("encode b"),
+        ];
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        let error = batch_scan(
+            &reader.snapshot,
+            &backend.prefix,
+            &physical_ranges,
+            ScanLimits {
+                item_limit: 16,
+                byte_limit: 4096,
+            },
+            &|| checks.fetch_add(1, Ordering::Relaxed) >= 1,
+        )
+        .expect_err("cancelled mid-batch");
+        assert_eq!(error.kind(), ErrorKind::Cancelled);
+        assert_eq!(checks.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn batched_multi_get_cf_preserves_order_duplicates_missing_and_snapshot() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut opts = rocksdb::Options::default();
+        opts.create_if_missing(true);
+        let db: OptimisticTransactionDB =
+            OptimisticTransactionDB::open_cf(&opts, dir.path(), [DEFAULT_COLUMN_FAMILY_NAME])
+                .expect("open rocksdb with default cf");
+        assert!(db.cf_handle(DEFAULT_COLUMN_FAMILY_NAME).is_some());
+        let backend = RocksDbBackend::new(db, BackendNamespace::new("cf-batch").expect("ns"));
+
+        let mut writer = backend.begin_write().await.expect("begin write");
+        writer
+            .put(Bytes::from_static(b"k1"), Bytes::from_static(b"v1"))
+            .await
+            .expect("put k1");
+        writer
+            .put(Bytes::from_static(b"k2"), Bytes::from_static(b"v2"))
+            .await
+            .expect("put k2");
+        writer.commit().await.expect("commit");
+
+        let mut snapshot = backend.begin_read().await.expect("begin read");
+
+        // Commit a concurrent overwrite after opening `snapshot`.
+        let mut concurrent = backend.begin_write().await.expect("begin concurrent");
+        concurrent
+            .put(Bytes::from_static(b"k1"), Bytes::from_static(b"v1-new"))
+            .await
+            .expect("overwrite k1");
+        concurrent.commit().await.expect("commit concurrent");
+
+        let got = snapshot
+            .batch_get(vec![
+                Bytes::from_static(b"k2"),
+                Bytes::from_static(b"missing"),
+                Bytes::from_static(b"k1"),
+                Bytes::from_static(b"k2"),
+            ])
+            .await
+            .expect("batched_multi_get_cf");
+        assert_eq!(
+            got,
+            vec![
+                Some(Bytes::from_static(b"v2")),
+                None,
+                Some(Bytes::from_static(b"v1")),
+                Some(Bytes::from_static(b"v2")),
+            ]
+        );
+        drop(snapshot);
+        backend.shutdown().await;
     }
 }

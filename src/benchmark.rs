@@ -17,7 +17,8 @@ use crate::runtime::search::{SearchObserver, search_with_observer};
 use crate::search::candidates::LeafCandidate;
 use crate::storage::backend::{Backend, ReadOps, ScanLimits};
 use crate::storage::keys::{self, KeyRange, LogicalKey, TreeKey};
-use crate::storage::values::{PersistentValue, ValueCodec};
+use crate::storage::values::{PartitionState, PartitionTransition, PersistentValue, ValueCodec};
+use crate::storage::{LogicalRange, ReadLogicalTxn};
 
 /// Bounded point-read chunk size for untimed diagnostic lookups.
 const DIAGNOSTIC_BATCH: usize = 256;
@@ -30,8 +31,6 @@ const DIAGNOSTIC_BATCH: usize = 256;
 pub struct SearchDiagnostics {
     /// True neighbors present in scanned leaf bodies before RaBitQ selection.
     pub neighbors_in_leaves: usize,
-    /// True neighbors retained in the global bounded rough-distance pool.
-    pub neighbors_in_global_pool: usize,
     /// True neighbors admitted to exact reranking.
     pub neighbors_reranked: usize,
     /// Actual scanned leaf identities in deterministic traversal order.
@@ -42,7 +41,6 @@ pub struct SearchDiagnostics {
 struct DiagnosticObserver {
     truth: HashSet<Bytes>,
     leaves: Vec<PartitionKey>,
-    neighbors_in_global_pool: usize,
     neighbors_reranked: usize,
 }
 
@@ -51,7 +49,6 @@ impl DiagnosticObserver {
         Self {
             truth: truth.into_iter().collect(),
             leaves: Vec::new(),
-            neighbors_in_global_pool: 0,
             neighbors_reranked: 0,
         }
     }
@@ -60,13 +57,6 @@ impl DiagnosticObserver {
 impl SearchObserver for DiagnosticObserver {
     fn on_leaf(&mut self, partition: PartitionKey) {
         self.leaves.push(partition);
-    }
-
-    fn on_global_candidates(&mut self, candidates: &[LeafCandidate]) {
-        self.neighbors_in_global_pool = candidates
-            .iter()
-            .filter(|candidate| self.truth.contains(candidate.record_id()))
-            .count();
     }
 
     fn on_rerank_candidates(&mut self, candidates: &[LeafCandidate]) {
@@ -92,20 +82,18 @@ pub async fn search_diagnostics<B: Backend>(
     }
     let prepared = index.prepare_search(request)?;
     let manifest = index.manifest_arc();
-    let cache = index.partition_cache();
     let (outcome, diagnostics) = index
         .run_foreground(
             Operation::Search,
             OperationOptions::default(),
-            move |mut context| async move {
+            move |context| async move {
                 let mut observer = DiagnosticObserver::new(truth);
                 let outcome =
-                    search_with_observer(&mut context, &cache, &manifest, prepared, &mut observer)
-                        .await?;
+                    search_with_observer(&context, &manifest, prepared, &mut observer).await?;
                 let scanned_leaves: HashSet<PartitionKey> =
                     observer.leaves.iter().copied().collect();
                 let neighbors_in_leaves = count_truth_in_leaves(
-                    context.backend().as_ref(),
+                    context.backend_ref(),
                     &manifest,
                     &observer.truth,
                     &scanned_leaves,
@@ -113,7 +101,6 @@ pub async fn search_diagnostics<B: Backend>(
                 .await?;
                 let diagnostics = SearchDiagnostics {
                     neighbors_in_leaves,
-                    neighbors_in_global_pool: observer.neighbors_in_global_pool,
                     neighbors_reranked: observer.neighbors_reranked,
                     leaves: observer.leaves,
                 };
@@ -137,6 +124,39 @@ pub async fn truth_leaves<B: Backend>(
             OperationOptions::default(),
             move |context| async move {
                 truth_leaves_from_backend(context.backend().as_ref(), id, &ids).await
+            },
+        )
+        .await
+}
+
+/// Summary of reachable partition readiness for benchmark settlement polling.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PartitionSettlement {
+    /// Total reachable partitions across all trees.
+    pub partitions: usize,
+    /// Reachable partitions not yet `Ready` or still above their Split Threshold.
+    pub unfinished: usize,
+}
+
+impl PartitionSettlement {
+    /// Returns whether every reachable partition is `Ready` and within its
+    /// configured Split Threshold.
+    #[must_use]
+    pub const fn is_settled(self) -> bool {
+        self.unfinished == 0
+    }
+}
+
+/// Audits reachable partition readiness across an index's trees for benchmark
+/// settlement polling.
+pub async fn partition_settlement<B: Backend>(index: &Index<B>) -> Result<PartitionSettlement> {
+    let manifest = index.manifest_arc();
+    index
+        .run_foreground(
+            Operation::Search,
+            OperationOptions::default(),
+            move |context| async move {
+                partition_settlement_from_backend(context.backend().as_ref(), &manifest).await
             },
         )
         .await
@@ -437,4 +457,128 @@ async fn leaf_layout_fingerprint_from_backend<B: Backend>(
         start = end.saturating_add(1);
     }
     Ok(hash.finalize().into())
+}
+
+/// Walks every reachable partition in one snapshot to count total and
+/// unfinished partitions without scanning leaf entries.
+async fn partition_settlement_from_backend<B: Backend>(
+    backend: &B,
+    manifest: &crate::storage::values::IndexManifest,
+) -> Result<PartitionSettlement> {
+    const SCAN: ScanLimits = ScanLimits {
+        item_limit: 256,
+        byte_limit: 1 << 20,
+    };
+    let corrupt = || Error::new(ErrorKind::Corruption);
+    let raw = backend.begin_read().await?;
+    let mut txn = ReadLogicalTxn::for_index(raw, manifest);
+    let index = manifest.logical_index_id();
+    let config = manifest.config();
+
+    let mut trees = Vec::new();
+    let tree_range = LogicalRange::tree_manifests(manifest);
+    let mut cursor = None;
+    loop {
+        let page = txn.scan(&tree_range, cursor.as_ref(), SCAN).await?;
+        let (items, next) = page.into_parts();
+        for item in items {
+            match (item.key(), item.value()) {
+                (
+                    LogicalKey::TreeManifest { tree_key, .. },
+                    PersistentValue::TreeManifest(tree),
+                ) => trees.push((tree_key.clone(), tree.root())),
+                _ => return Err(corrupt()),
+            }
+        }
+        cursor = next;
+        if cursor.is_none() {
+            break;
+        }
+    }
+
+    let mut partitions = 0_usize;
+    let mut unfinished = 0_usize;
+    for (tree_key, root) in trees {
+        let mut seen = HashSet::new();
+        let mut stack = vec![root];
+        seen.insert(root);
+        while let Some(partition) = stack.pop() {
+            let Some(PersistentValue::PartitionHeader(header)) = txn
+                .get(LogicalKey::Header {
+                    index,
+                    tree_key: tree_key.clone(),
+                    partition,
+                })
+                .await?
+            else {
+                return Err(corrupt());
+            };
+            partitions += 1;
+            if header.state() != PartitionState::Ready
+                || header.entry_count() > config.max_partition_entries(header.level())
+            {
+                unfinished += 1;
+            }
+            if matches!(
+                header.state(),
+                PartitionState::Splitting | PartitionState::DrainingSplit
+            ) {
+                let Some(PersistentValue::PartitionState(transition)) = txn
+                    .get(LogicalKey::State {
+                        index,
+                        tree_key: tree_key.clone(),
+                        partition,
+                    })
+                    .await?
+                else {
+                    return Err(corrupt());
+                };
+                if let PartitionTransition::Splitting { left, right, .. }
+                | PartitionTransition::DrainingSplit { left, right, .. } = transition
+                {
+                    for target in [left, right] {
+                        if !seen.contains(&target)
+                            && txn
+                                .get(LogicalKey::Header {
+                                    index,
+                                    tree_key: tree_key.clone(),
+                                    partition: target,
+                                })
+                                .await?
+                                .is_some()
+                        {
+                            seen.insert(target);
+                            stack.push(target);
+                        }
+                    }
+                }
+            }
+            if header.level() > 1 {
+                let child_range = LogicalRange::child_entries(manifest, &tree_key, partition)?;
+                let mut child_cursor = None;
+                loop {
+                    let page = txn.scan(&child_range, child_cursor.as_ref(), SCAN).await?;
+                    let (items, next) = page.into_parts();
+                    for item in items {
+                        let PersistentValue::ChildEntry(entry) = item.value() else {
+                            return Err(corrupt());
+                        };
+                        let child = entry.child();
+                        if seen.insert(child) {
+                            stack.push(child);
+                        }
+                    }
+                    child_cursor = next;
+                    if child_cursor.is_none() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(PartitionSettlement {
+        partitions,
+        unfinished,
+    })
 }

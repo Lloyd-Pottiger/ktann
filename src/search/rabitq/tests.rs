@@ -68,6 +68,58 @@ fn malformed_payloads_fail_closed() {
 }
 
 #[test]
+fn decode_into_preserves_existing_output_on_corruption() {
+    let valid = RaBitQ::quantize(&[-1.0, 0.25, 0.0]).expect("fixture is encodable");
+    let expected_codes = independently_decode_codes(&valid, 3);
+    let prefix = [42_i8, -17_i8];
+
+    let mut trailing = valid.to_vec();
+    trailing.push(0);
+
+    let mut wrong_norm = valid.to_vec();
+    wrong_norm[4..8].copy_from_slice(&0_u32.to_le_bytes());
+
+    let mut non_finite_scale = valid.to_vec();
+    non_finite_scale[0..4].copy_from_slice(&f32::NAN.to_bits().to_le_bytes());
+
+    let mut negative_scale = valid.to_vec();
+    negative_scale[0..4].copy_from_slice(&(-1.0_f32).to_bits().to_le_bytes());
+
+    let mut negative_zero_scale = valid.to_vec();
+    negative_zero_scale[0..4].copy_from_slice(&(-0.0_f32).to_bits().to_le_bytes());
+
+    let mut noncanonical_zero = vec![0_u8; 8 + 3];
+    noncanonical_zero[0..4].copy_from_slice(&1.0_f32.to_bits().to_le_bytes());
+
+    let mut forbidden_code = vec![0_u8; 8 + 3];
+    forbidden_code[0..4].copy_from_slice(&1.0_f32.to_bits().to_le_bytes());
+    forbidden_code[4..8].copy_from_slice(&(128_u32 * 128_u32).to_le_bytes());
+    forbidden_code[8 + 1] = i8::MIN as u8;
+
+    let mut codes = prefix.to_vec();
+    for bad in [
+        &valid[..valid.len() - 1],
+        &trailing,
+        &wrong_norm,
+        &non_finite_scale,
+        &negative_scale,
+        &negative_zero_scale,
+        &noncanonical_zero,
+        &forbidden_code,
+    ] {
+        assert_corruption(super::decode_into(bad, 3, &mut codes));
+        assert_eq!(codes, prefix);
+    }
+
+    let decoded = RaBitQ::decode(&valid, 3).expect("fixture is canonical");
+    let header = super::decode_into(&valid, 3, &mut codes).expect("valid payload appends");
+    assert_eq!(header.scale.to_bits(), decoded.header.scale.to_bits());
+    assert_eq!(header.code_norm_squared, decoded.header.code_norm_squared);
+    assert_eq!(&codes[..prefix.len()], &prefix);
+    assert_eq!(&codes[prefix.len()..], expected_codes.as_slice());
+}
+
+#[test]
 fn decode_rejects_min_i8_at_every_position_even_with_matching_norm() {
     for dimension in [1, 4, 15, 16, 17, 32, 33] {
         let zero = independently_encode_payload(&vec![0; dimension], 0.0);
@@ -118,12 +170,12 @@ fn finite_subnormal_and_maximum_components_remain_encodable() {
         assert!(rough.is_finite());
     }
 
-    assert_eq!(RaBitQ::encoded_len(1).expect("valid dimension"), 9);
+    assert_eq!(super::encoded_len(1).expect("valid dimension"), 9);
     assert_eq!(
-        RaBitQ::encoded_len(MAX_DIMENSION).expect("maximum dimension"),
+        super::encoded_len(MAX_DIMENSION).expect("maximum dimension"),
         16_392
     );
-    assert_kind(RaBitQ::encoded_len(0), ErrorKind::InvalidArgument);
+    assert_kind(super::encoded_len(0), ErrorKind::InvalidArgument);
 }
 
 #[test]
@@ -245,7 +297,7 @@ fn decoded_scores_preserve_encoded_bits_at_numeric_and_layout_boundaries() {
             std::array::from_fn(|i| &components_buffer[i * dimension..(i + 1) * dimension]);
         for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
             let query = RaBitQQuery::new(&components, metric).unwrap();
-            let batch_rough = score_rough_batch4(scales, recons, slices, &query);
+            let batch_rough = score_rough_batch4(metric, scales, recons, slices, &query);
             for (lane, code) in codes.iter().enumerate() {
                 let encoded_dist = code.approximate_distance(&query);
                 let single_rough = score_rough(scales[lane], recons[lane], slices[lane], &query);
@@ -306,6 +358,7 @@ fn i8_query_quantization_bounds_memory_and_is_exact_at_max_dimension() {
             &query,
         );
         let batch = score_rough_batch4(
+            Metric::InnerProduct,
             [1.0; 4],
             [f64::from(127_u32 * 127 * MAX_DIMENSION as u32); 4],
             [&codes, &codes, &codes, &codes],
@@ -395,7 +448,7 @@ proptest! {
 
 /// Exercises the same trusted constructor used after a validated body load.
 fn assert_validated_parity(encoded: &[u8], components: &[f32]) {
-    RaBitQ::validate(encoded, components.len()).expect("fixture is canonical");
+    super::validate(encoded, components.len()).expect("fixture is canonical");
     let code = RaBitQ::from_validated_leaf_bytes(encoded, components.len());
     let mut expanded_codes = Vec::with_capacity(components.len());
     let header = super::decode_into(encoded, components.len(), &mut expanded_codes)

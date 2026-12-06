@@ -202,14 +202,17 @@ impl<B: Backend> Index<B> {
     /// Runs one bounded approximate search over one consistent snapshot.
     ///
     /// The request is validated against this index's immutable configuration
-    /// before admission: the vector dimension must match, the Filter Predicate
-    /// must be schema-correct, and the effective Search Budgets resolve from
-    /// the Runtime defaults and the request overrides within hard caps. Search
-    /// derives the exact-rerank budget from `k` under the Runtime ceiling and
-    /// keeps it at least `k`. Manifest validation, Tree Key
-    /// enumeration, traversal, filtering, Vector Record loading, and exact
-    /// reranking then read from one consistent backend snapshot, and partition
-    /// bodies are served by the Runtime's snapshot-validated Partition Cache.
+    /// before admission: the vector dimension must match, `RoutingMode` and
+    /// `ef_search` must be compatible with whether local graphs are enabled,
+    /// the Filter Predicate must be schema-correct, and the effective Search
+    /// Budgets resolve from the Runtime defaults and the request overrides
+    /// within hard caps. Search derives the exact-rerank candidate pool
+    /// capacity from `k` (`min(max(16, k + ceil(k / 4)), 65_536)`). Manifest
+    /// validation, Tree Key enumeration, traversal, filtering, Vector Record
+    /// loading, and exact reranking then read from one consistent backend
+    /// snapshot, while partition bodies, persisted synopses, and `Ready`-leaf
+    /// validated record vectors are served by the Runtime's snapshot-validated
+    /// Partition Cache.
     ///
     /// The outcome reports ordered exact-distance hits, actual budget usage,
     /// and every budget dimension that prevented eligible work. Success may return fewer than `k` hits and
@@ -217,7 +220,11 @@ impl<B: Backend> Index<B> {
     /// or monotonic-across-budgets guarantee: resubmitting the same request
     /// with larger caller-controlled traversal budgets asks for more work
     /// without promising a superset of earlier hits. Exact-rerank sizing
-    /// remains engine-owned for `k`. Cancellation and deadline apply to the
+    /// remains engine-owned for `k`. A transient
+    /// [`ErrorKind::RetryableAbort`] restarts the search on a fresh snapshot
+    /// under the Runtime's bounded retry policy without repeating query
+    /// preparation, whereas snapshot expiry surfaces directly as
+    /// [`ErrorKind::Backend`]. Cancellation and deadline apply to the
     /// whole operation; search never commits, so they surface as errors, never
     /// partial state.
     pub async fn search(&self, request: SearchRequest) -> Result<SearchOutcome> {
@@ -243,6 +250,7 @@ impl<B: Backend> Index<B> {
             &self.manifest,
             &self.kernel,
             config.default_search_budgets(),
+            config.default_leaf_beam_size(),
             request,
         )
     }
@@ -252,26 +260,19 @@ impl<B: Backend> Index<B> {
         Arc::clone(&self.manifest)
     }
 
-    /// Returns a cloned handle to the owning Runtime's Partition Cache.
-    pub(crate) fn partition_cache(&self) -> Arc<crate::search::cache::PartitionCache> {
-        self.runtime.inner.partition_cache()
-    }
-
     async fn execute_search(
         &self,
         prepared: search::PreparedSearch,
         operation_options: OperationOptions,
     ) -> Result<SearchOutcome> {
         let manifest = self.manifest_arc();
-        let cache = self.partition_cache();
+        let retry = lifecycle::RetryPolicy::from_config(self.runtime.inner.config());
         // Search is strictly read-only: pending Structure Maintenance is
         // tracked by persisted `MaintenanceHint` keys and Foreground Mutations.
         self.run_foreground(
             Operation::Search,
             operation_options,
-            move |mut context| async move {
-                search::search(&mut context, &cache, &manifest, prepared).await
-            },
+            move |context| async move { search::search(&context, &manifest, prepared, retry).await },
         )
         .await
     }
@@ -282,9 +283,9 @@ impl<B: Backend> Index<B> {
     /// consistent backend snapshot: canonical encodings, tree reachability
     /// and unique incoming references, exact Header counts and legal State
     /// references, Record–Location–Leaf membership, Leaf Entry projection
-    /// agreement, conservative Synopses, and allocator high-water marks. It
-    /// never mutates or repairs persistent data, and there is no
-    /// continuation, spill, sampling, or repair mode.
+    /// agreement, conservative Synopses, partition-local graphs, and allocator
+    /// high-water marks. It never mutates or repairs persistent data, and
+    /// there is no continuation, spill, sampling, or repair mode.
     ///
     /// [`VerifyOptions`] bounds the reported issues, the visited logical
     /// objects, and the resident memory independently, and carries the
@@ -395,7 +396,10 @@ impl<B: Backend> Index<B> {
     /// Manifest that no longer matches this handle fails with
     /// [`ErrorKind::Corruption`]; a Dropping Logical Index fails with
     /// [`ErrorKind::IndexDropping`] and a dropped one with
-    /// [`ErrorKind::IndexNotFound`]. The Opaque Payload projection is closed
+    /// [`ErrorKind::IndexNotFound`]. A transient [`ErrorKind::RetryableAbort`]
+    /// restarts the read on a fresh snapshot under the Runtime's bounded retry
+    /// policy; non-retryable errors including [`ErrorKind::Backend`] propagate
+    /// immediately. The Opaque Payload projection is closed
     /// by [`GetOptions`].
     pub async fn get(&self, id: Bytes, options: GetOptions) -> Result<Option<StoredRecord>> {
         self.get_with_control(id, options, OperationOptions::default())
@@ -411,11 +415,12 @@ impl<B: Backend> Index<B> {
     ) -> Result<Option<StoredRecord>> {
         validate_id(&id)?;
         let manifest = Arc::clone(&self.manifest);
+        let retry = lifecycle::RetryPolicy::from_config(self.runtime.inner.config());
         self.run_foreground(
             Operation::Get,
             operation_options,
-            move |mut context| async move {
-                reads::get_record(&mut context, &manifest, id, options.includes_payload()).await
+            move |context| async move {
+                reads::get_record(&context, &manifest, id, options.includes_payload(), retry).await
             },
         )
         .await
@@ -426,7 +431,9 @@ impl<B: Backend> Index<B> {
     /// The result is same-order and same-length with the input: `Ok(None)`
     /// marks an absent Record ID and duplicate Record IDs repeat their value.
     /// An empty batch succeeds with an empty result. All Record Groups and the
-    /// validated Manifest are read from one consistent backend snapshot, and
+    /// validated Manifest are read from one consistent backend snapshot, a
+    /// transient [`ErrorKind::RetryableAbort`] restarts the batch on a fresh
+    /// snapshot under the Runtime's bounded retry policy, and
     /// the backend's batch and key limits, cancellation, and deadline apply to
     /// the whole operation.
     pub async fn batch_get(
@@ -450,12 +457,19 @@ impl<B: Backend> Index<B> {
             return Ok(Vec::new());
         }
         let manifest = Arc::clone(&self.manifest);
+        let retry = lifecycle::RetryPolicy::from_config(self.runtime.inner.config());
         self.run_foreground(
             Operation::BatchGet,
             operation_options,
-            move |mut context| async move {
-                reads::batch_get_records(&mut context, &manifest, ids, options.includes_payload())
-                    .await
+            move |context| async move {
+                reads::batch_get_records(
+                    &context,
+                    &manifest,
+                    ids,
+                    options.includes_payload(),
+                    retry,
+                )
+                .await
             },
         )
         .await

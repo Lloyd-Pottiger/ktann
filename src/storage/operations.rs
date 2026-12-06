@@ -9,8 +9,8 @@ use bytes::Bytes;
 use crate::api::{DataType, Error, ErrorKind, LogicalIndexId, MAX_FIELDS, Result};
 
 use super::backend::{
-    AdmissionBudget, CommitStart, HardLimits, InsertOutcome, Mutation, ReadOps, ScanLimits,
-    ScanPage, TransactionSize, WriteTxn,
+    AdmissionBudget, CommitStart, HardLimits, InsertOutcome, Mutation, ReadOps, ScanItem,
+    ScanLimits, ScanPage, TransactionSize, WriteTxn,
 };
 use super::keys::{self, KeyRange, LogicalKey, TreeKey};
 use super::values::{
@@ -499,42 +499,67 @@ fn encode_input_key(binding: &LogicalBinding<'_>, key: &LogicalKey) -> Result<By
     keys::encode_key(key).map(Bytes::from)
 }
 
+/// Deduplicating `TreeKey` validator for batched logical key encoding.
+///
+/// Tracks the previous raw Tree Key in a single borrowed slice (avoiding any
+/// `HashSet` allocation on single-tree batches) and lazily promotes to a
+/// bounded `HashSet` once distinct Tree Keys appear in one batch.
+struct TreeKeyValidator<'a, 'b> {
+    binding: &'a LogicalBinding<'b>,
+    last: Option<&'a [u8]>,
+    seen: Option<HashSet<&'a [u8]>>,
+}
+
+impl<'a, 'b> TreeKeyValidator<'a, 'b> {
+    const fn new(binding: &'a LogicalBinding<'b>) -> Self {
+        Self {
+            binding,
+            last: None,
+            seen: None,
+        }
+    }
+
+    fn validate(&mut self, tree_key: &'a TreeKey) -> Result<()> {
+        let raw = tree_key.as_bytes();
+        let already_validated = match self.last {
+            Some(prev) if prev == raw => true,
+            Some(prev) => {
+                let seen = match &mut self.seen {
+                    Some(seen) => seen,
+                    None => {
+                        let mut set = HashSet::new();
+                        set.try_reserve(2)
+                            .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
+                        set.insert(prev);
+                        self.seen.insert(set)
+                    }
+                };
+                seen.contains(raw)
+            }
+            None => false,
+        };
+        if !already_validated {
+            self.binding.validate_tree_key(tree_key)?;
+            if let Some(seen) = &mut self.seen {
+                seen.try_reserve(1)
+                    .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
+                seen.insert(raw);
+            }
+        }
+        self.last = Some(raw);
+        Ok(())
+    }
+}
+
 /// Validates and encodes a batch of logical keys, running `TreeKey::validate`
 /// once per distinct `TreeKey` while still checking scope on every key.
 fn encode_input_keys(binding: &LogicalBinding<'_>, keys: &[LogicalKey]) -> Result<Vec<Bytes>> {
     let mut encoded = Vec::with_capacity(keys.len());
-    let mut last_tree_key: Option<&[u8]> = None;
-    let mut validated_tree_keys: Option<HashSet<&[u8]>> = None;
+    let mut tree_keys = TreeKeyValidator::new(binding);
     for key in keys {
         binding.validate_input_key_scope(key)?;
         if let Some(tree_key) = key.tree_key() {
-            let raw = tree_key.as_bytes();
-            let already_validated = match last_tree_key {
-                Some(prev) if prev == raw => true,
-                Some(prev) => {
-                    let seen = match &mut validated_tree_keys {
-                        Some(seen) => seen,
-                        None => {
-                            let mut set = HashSet::new();
-                            set.try_reserve(2)
-                                .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-                            set.insert(prev);
-                            validated_tree_keys.insert(set)
-                        }
-                    };
-                    seen.contains(raw)
-                }
-                None => false,
-            };
-            if !already_validated {
-                binding.validate_tree_key(tree_key)?;
-                if let Some(seen) = &mut validated_tree_keys {
-                    seen.try_reserve(1)
-                        .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-                    seen.insert(raw);
-                }
-            }
-            last_tree_key = Some(raw);
+            tree_keys.validate(tree_key)?;
         }
         encoded.push(Bytes::from(keys::encode_key(key)?));
     }
@@ -604,82 +629,98 @@ fn scan_raw_range(
     }
 }
 
+/// One validated raw key/value scan page and optional continuation cursor.
+pub(crate) type RawScanPage = (Vec<(Bytes, Bytes)>, Option<LogicalScanCursor>);
+
+/// Validates one raw page's range bounds, strict key monotonicity, and
+/// continuation cursor fail-closed over borrowed `&[u8]` slices, then
+/// moves its owned items and optional cursor out without cloning [`Bytes`].
+fn take_validated_scan_page(
+    range: &LogicalRange,
+    raw_range: &KeyRange,
+    raw_page: ScanPage,
+) -> Result<(Vec<ScanItem>, Option<LogicalScanCursor>)> {
+    let mut previous: Option<&[u8]> = None;
+    for (key, _) in raw_page.iter_slices() {
+        if key < raw_range.start()
+            || key >= raw_range.end()
+            || previous.is_some_and(|prev| prev >= key)
+        {
+            return Err(Error::new(ErrorKind::Backend));
+        }
+        previous = Some(key);
+    }
+    if let Some(next_start) = raw_page.next_start() {
+        let next_bytes = next_start.as_ref();
+        if !previous.is_some_and(|last| next_bytes > last) || next_bytes >= range.raw.end() {
+            return Err(Error::new(ErrorKind::Backend));
+        }
+    }
+    let (items, next_start) = raw_page.into_parts();
+    let next_cursor = next_start.map(|next_start| LogicalScanCursor {
+        range: range.clone(),
+        next_start,
+    });
+    Ok((items, next_cursor))
+}
+
 /// Decodes one raw page against its effective raw range and exact logical
-/// range, deriving the continuation fail-closed.
+/// range, deriving the continuation fail-closed without cloning values.
 fn decode_scan_page(
     binding: &LogicalBinding<'_>,
     range: &LogicalRange,
     raw_range: &KeyRange,
     raw_page: ScanPage,
 ) -> Result<LogicalScanPage> {
-    let mut items = Vec::with_capacity(raw_page.items().len());
-    let mut previous: Option<&Bytes> = None;
-    for item in raw_page.items() {
-        if item.key().as_ref() < raw_range.start()
-            || item.key().as_ref() >= raw_range.end()
-            || previous.is_some_and(|previous| previous >= item.key())
-        {
-            return Err(Error::new(ErrorKind::Backend));
-        }
-        let key = keys::decode_key(binding.tree_key_types(), item.key())?;
-        let value = binding.codec().decode(&key, item.value().clone())?;
+    let (raw_items, next_cursor) = take_validated_scan_page(range, raw_range, raw_page)?;
+    let mut items = Vec::with_capacity(raw_items.len());
+    let tree_key_types = binding.tree_key_types();
+    let codec = binding.codec();
+    for item in raw_items {
+        let (key_bytes, value_bytes) = item.into_parts();
+        let key = keys::decode_key(tree_key_types, &key_bytes)?;
+        let value = codec.decode(&key, value_bytes)?;
         items.push(LogicalScanItem { key, value });
-        previous = Some(item.key());
     }
-
-    let next_cursor = match raw_page.next_start() {
-        Some(next_start)
-            if previous.is_some_and(|last| next_start > last)
-                && next_start.as_ref() < range.raw.end() =>
-        {
-            Some(LogicalScanCursor {
-                range: range.clone(),
-                next_start: next_start.clone(),
-            })
-        }
-        Some(_) => return Err(Error::new(ErrorKind::Backend)),
-        None => None,
-    };
-
     Ok(LogicalScanPage { items, next_cursor })
 }
 
-/// One validated raw key/value scan page and optional continuation cursor.
-pub(crate) type RawScanPage = (Vec<(Bytes, Bytes)>, Option<LogicalScanCursor>);
-
 /// Validates one raw page against its effective range and logical range
-/// without decoding `LogicalKey` or `PersistentValue` wrappers.
+/// without decoding `LogicalKey` or `PersistentValue` wrappers and without
+/// cloning any [`Bytes`] items.
 fn validate_raw_scan_page(
     range: &LogicalRange,
     raw_range: &KeyRange,
     raw_page: ScanPage,
 ) -> Result<RawScanPage> {
-    let mut items = Vec::with_capacity(raw_page.items().len());
-    let mut previous: Option<&Bytes> = None;
-    for item in raw_page.items() {
-        if item.key().as_ref() < raw_range.start()
-            || item.key().as_ref() >= raw_range.end()
-            || previous.is_some_and(|prev| prev >= item.key())
-        {
-            return Err(Error::new(ErrorKind::Backend));
-        }
-        previous = Some(item.key());
-        items.push((item.key().clone(), item.value().clone()));
-    }
-    let next_cursor = match raw_page.next_start() {
-        Some(next_start)
-            if previous.is_some_and(|last| next_start > last)
-                && next_start.as_ref() < range.raw.end() =>
-        {
-            Some(LogicalScanCursor {
-                range: range.clone(),
-                next_start: next_start.clone(),
-            })
-        }
-        Some(_) => return Err(Error::new(ErrorKind::Backend)),
-        None => None,
-    };
+    let (raw_items, next_cursor) = take_validated_scan_page(range, raw_range, raw_page)?;
+    // `ScanItem` and `(Bytes, Bytes)` have identical size and alignment, so
+    // `IntoIter::map(..).collect()` transfers items in place without cloning
+    // any `Bytes` refcount or reallocating the backing buffer.
+    let items = raw_items.into_iter().map(ScanItem::into_parts).collect();
     Ok((items, next_cursor))
+}
+
+async fn batch_scan_mapped<T: ReadOps, P>(
+    raw: &mut T,
+    binding: &LogicalBinding<'_>,
+    legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
+    limits: ScanLimits,
+    mut map_page: impl FnMut(&LogicalRange, &KeyRange, ScanPage) -> Result<P>,
+) -> Result<Vec<P>> {
+    let mut raw_ranges = Vec::with_capacity(legs.len());
+    for (range, cursor) in legs {
+        raw_ranges.push(scan_raw_range(binding, range, *cursor)?);
+    }
+    let raw_pages = raw.batch_scan(&raw_ranges, limits).await?;
+    if raw_pages.len() != legs.len() {
+        return Err(Error::new(ErrorKind::Backend));
+    }
+    legs.iter()
+        .zip(&raw_ranges)
+        .zip(raw_pages)
+        .map(|((&(range, _), raw_range), raw_page)| map_page(range, raw_range, raw_page))
+        .collect()
 }
 
 async fn scan_raw_validated_logical<T: ReadOps>(
@@ -700,21 +741,7 @@ async fn batch_scan_raw_validated_logical<T: ReadOps>(
     legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
     limits: ScanLimits,
 ) -> Result<Vec<RawScanPage>> {
-    let mut raw_ranges = Vec::with_capacity(legs.len());
-    for (range, cursor) in legs {
-        raw_ranges.push(scan_raw_range(binding, range, *cursor)?);
-    }
-    let raw_pages = raw.batch_scan(&raw_ranges, limits).await?;
-    if raw_pages.len() != legs.len() {
-        return Err(Error::new(ErrorKind::Backend));
-    }
-    legs.iter()
-        .zip(&raw_ranges)
-        .zip(raw_pages)
-        .map(|((&(range, _), raw_range), raw_page)| {
-            validate_raw_scan_page(range, raw_range, raw_page)
-        })
-        .collect()
+    batch_scan_mapped(raw, binding, legs, limits, validate_raw_scan_page).await
 }
 
 async fn scan_logical<T: ReadOps>(
@@ -735,21 +762,10 @@ async fn batch_scan_logical<T: ReadOps>(
     legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
     limits: ScanLimits,
 ) -> Result<Vec<LogicalScanPage>> {
-    let mut raw_ranges = Vec::with_capacity(legs.len());
-    for (range, cursor) in legs {
-        raw_ranges.push(scan_raw_range(binding, range, *cursor)?);
-    }
-    let raw_pages = raw.batch_scan(&raw_ranges, limits).await?;
-    if raw_pages.len() != legs.len() {
-        return Err(Error::new(ErrorKind::Backend));
-    }
-    legs.iter()
-        .zip(&raw_ranges)
-        .zip(raw_pages)
-        .map(|((&(range, _), raw_range), raw_page)| {
-            decode_scan_page(binding, range, raw_range, raw_page)
-        })
-        .collect()
+    batch_scan_mapped(raw, binding, legs, limits, |range, raw_range, raw_page| {
+        decode_scan_page(binding, range, raw_range, raw_page)
+    })
+    .await
 }
 
 /// The closed read of one existing Vector Record group.
@@ -856,47 +872,6 @@ impl<'manifest, T> ReadLogicalTxn<'manifest, T> {
     }
 }
 
-/// Terminal subkind of a partition metadata key read via [`ReadLogicalTxn::batch_get_raw`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum PartitionMetaKind {
-    Header,
-    Synopsis,
-    DrainHeader,
-    DrainSynopsis,
-}
-
-impl PartitionMetaKind {
-    const fn subkind_byte(self) -> u8 {
-        match self {
-            Self::Header => 0x00,
-            Self::Synopsis => 0x01,
-            Self::DrainHeader => 0x08,
-            Self::DrainSynopsis => 0x09,
-        }
-    }
-}
-
-/// Borrowed partition metadata key specification for zero-wrapper raw reads.
-#[derive(Clone, Copy)]
-pub(crate) struct PartitionMetaKey<'a> {
-    pub(crate) tree_key: &'a TreeKey,
-    pub(crate) partition: crate::api::PartitionKey,
-    pub(crate) kind: PartitionMetaKind,
-}
-
-fn encode_partition_meta_key(index: LogicalIndexId, key: PartitionMetaKey<'_>) -> Bytes {
-    Bytes::from(match key.kind {
-        PartitionMetaKind::Header => keys::header_key(index, key.tree_key, key.partition),
-        PartitionMetaKind::Synopsis => keys::synopsis_key(index, key.tree_key, key.partition),
-        PartitionMetaKind::DrainHeader => {
-            keys::drain_header_key(index, key.tree_key, key.partition)
-        }
-        PartitionMetaKind::DrainSynopsis => {
-            keys::drain_synopsis_key(index, key.tree_key, key.partition)
-        }
-    })
-}
-
 impl<T: ReadOps> ReadLogicalTxn<'_, T> {
     /// Reads one typed value, returning `None` when the key is absent.
     pub async fn get(&mut self, key: LogicalKey) -> Result<Option<PersistentValue>> {
@@ -936,16 +911,19 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
         Ok(values)
     }
 
-    /// Reads one raw partition-metadata value (`Header`, `Synopsis`,
-    /// `DrainHeader`, or `DrainSynopsis`) from this transaction's snapshot
-    /// without allocating `LogicalKey` or `PersistentValue` wrappers.
-    pub(crate) async fn get_raw(&mut self, key: PartitionMetaKey<'_>) -> Result<Option<Bytes>> {
+    /// Reads one raw partition-metadata value (`Header`, `Synopsis`, or
+    /// `DrainHeader`) from this transaction's snapshot without allocating
+    /// `LogicalKey` or `PersistentValue` wrappers.
+    pub(crate) async fn get_raw(
+        &mut self,
+        key: keys::PartitionMetaKey<'_>,
+    ) -> Result<Option<Bytes>> {
         let index = match self.binding.manifest {
             Some(manifest) => manifest.logical_index_id(),
             None => return Err(Error::invalid_argument()),
         };
         self.binding.validate_tree_key(key.tree_key)?;
-        let encoded = encode_partition_meta_key(index, key);
+        let encoded = keys::encode_partition_meta_key(index, key);
         self.raw.get(encoded).await
     }
 
@@ -955,7 +933,7 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
     /// without allocating `LogicalKey` or `PersistentValue` wrappers.
     pub(crate) async fn batch_get_raw(
         &mut self,
-        meta_keys: &[PartitionMetaKey<'_>],
+        meta_keys: &[keys::PartitionMetaKey<'_>],
     ) -> Result<Vec<Option<Bytes>>> {
         let index = match self.binding.manifest {
             Some(manifest) => manifest.logical_index_id(),
@@ -964,63 +942,15 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
         if meta_keys.is_empty() {
             return Ok(Vec::new());
         }
-        let mut encoded = Vec::new();
-        encoded
-            .try_reserve_exact(meta_keys.len())
-            .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-        let mut last_tree_key: Option<&[u8]> = None;
-        let mut validated_tree_keys: Option<HashSet<&[u8]>> = None;
+        let mut tree_keys = TreeKeyValidator::new(&self.binding);
         let mut slab_bytes = 0_usize;
         for meta in meta_keys {
-            let raw = meta.tree_key.as_bytes();
-            let already_validated = match last_tree_key {
-                Some(prev) if prev == raw => true,
-                Some(prev) => {
-                    let seen = match &mut validated_tree_keys {
-                        Some(seen) => seen,
-                        None => {
-                            let mut set = HashSet::new();
-                            set.try_reserve(2)
-                                .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-                            set.insert(prev);
-                            validated_tree_keys.insert(set)
-                        }
-                    };
-                    seen.contains(raw)
-                }
-                None => false,
-            };
-            if !already_validated {
-                self.binding.validate_tree_key(meta.tree_key)?;
-                if let Some(seen) = &mut validated_tree_keys {
-                    seen.try_reserve(1)
-                        .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-                    seen.insert(raw);
-                }
-            }
-            last_tree_key = Some(raw);
+            tree_keys.validate(meta.tree_key)?;
             slab_bytes = slab_bytes
                 .checked_add(keys::partition_metadata_key_len(meta.tree_key))
                 .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
         }
-
-        let mut slab = bytes::BytesMut::with_capacity(slab_bytes);
-        let mut prefix = [0_u8; 1 + keys::LOGICAL_INDEX_ID_BYTES + 1];
-        prefix[0] = 0x01; // SCOPE_INDEX
-        prefix[1..1 + keys::LOGICAL_INDEX_ID_BYTES].copy_from_slice(&index.get().to_be_bytes());
-        prefix[1 + keys::LOGICAL_INDEX_ID_BYTES] = 0x04; // KIND_PARTITION
-        for meta in meta_keys {
-            slab.extend_from_slice(&prefix);
-            slab.extend_from_slice(meta.tree_key.as_bytes());
-            slab.extend_from_slice(&meta.partition.get().to_be_bytes());
-            slab.extend_from_slice(&[meta.kind.subkind_byte()]);
-        }
-        let mut frozen = slab.freeze();
-        for meta in meta_keys {
-            let len = keys::partition_metadata_key_len(meta.tree_key);
-            encoded.push(frozen.split_to(len));
-        }
-
+        let encoded = keys::encode_partition_meta_keys_slab(index, meta_keys, slab_bytes)?;
         let expected_len = encoded.len();
         let values = self.raw.batch_get(encoded).await?;
         if values.len() != expected_len {
@@ -1040,7 +970,9 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
         id: Bytes,
         include_payload: bool,
     ) -> Result<Option<RecordGroupRead>> {
-        let mut groups = self.read_record_groups(vec![id], include_payload).await?;
+        let mut groups = self
+            .read_record_groups(std::slice::from_ref(&id), include_payload)
+            .await?;
         Ok(groups
             .pop()
             .expect("one input Record ID yields exactly one group read"))
@@ -1055,7 +987,7 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
     /// [`ErrorKind::Corruption`] for any partial group.
     pub async fn read_record_groups(
         &mut self,
-        ids: Vec<Bytes>,
+        ids: &[Bytes],
         include_payload: bool,
     ) -> Result<Vec<Option<RecordGroupRead>>> {
         let index = match self.binding.manifest {
@@ -1068,7 +1000,7 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
             .checked_mul(keys_per_id)
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
         let mut keys = Vec::with_capacity(key_count);
-        for id in &ids {
+        for id in ids {
             keys.push(LogicalKey::Record {
                 index,
                 id: id.clone(),
@@ -1100,7 +1032,7 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
 
         let mut iter = values.into_iter();
         let mut groups = Vec::with_capacity(ids.len());
-        for _ in &ids {
+        for _ in ids {
             let record = iter
                 .next()
                 .expect("the decoded batch has one entry per input key");
@@ -1982,14 +1914,6 @@ pub(crate) trait LogicalReader {
         keys: Vec<LogicalKey>,
     ) -> impl Future<Output = Result<Vec<Option<PersistentValue>>>> + Send;
 
-    /// Scans one bounded page, preserving the backend's single-range semantics.
-    fn scan(
-        &mut self,
-        range: &LogicalRange,
-        cursor: Option<&LogicalScanCursor>,
-        limits: ScanLimits,
-    ) -> impl Future<Output = Result<LogicalScanPage>> + Send;
-
     /// Scans one bounded typed page from each `(range, cursor)` leg,
     /// preserving input order.
     fn batch_scan(
@@ -2028,15 +1952,6 @@ impl<T: ReadOps> LogicalReader for ReadLogicalTxn<'_, T> {
         keys: Vec<LogicalKey>,
     ) -> impl Future<Output = Result<Vec<Option<PersistentValue>>>> + Send {
         ReadLogicalTxn::batch_get(self, keys)
-    }
-
-    fn scan(
-        &mut self,
-        range: &LogicalRange,
-        cursor: Option<&LogicalScanCursor>,
-        limits: ScanLimits,
-    ) -> impl Future<Output = Result<LogicalScanPage>> + Send {
-        ReadLogicalTxn::scan(self, range, cursor, limits)
     }
 
     fn batch_scan(
@@ -2078,15 +1993,6 @@ impl<T: WriteTxn> LogicalReader for WriteLogicalTxn<'_, T> {
         keys: Vec<LogicalKey>,
     ) -> impl Future<Output = Result<Vec<Option<PersistentValue>>>> + Send {
         WriteLogicalTxn::batch_get(self, keys)
-    }
-
-    fn scan(
-        &mut self,
-        range: &LogicalRange,
-        cursor: Option<&LogicalScanCursor>,
-        limits: ScanLimits,
-    ) -> impl Future<Output = Result<LogicalScanPage>> + Send {
-        WriteLogicalTxn::scan(self, range, cursor, limits)
     }
 
     fn batch_scan(
@@ -2427,5 +2333,42 @@ mod tests {
                 .kind(),
             ErrorKind::InvalidArgument
         );
+    }
+
+    #[test]
+    fn validate_raw_scan_page_moves_items_without_cloning_or_reallocating() {
+        use crate::api::{IndexConfig, Metric};
+        use crate::storage::backend::ScanPageBuilder;
+        use crate::storage::test_support::id;
+
+        let config = IndexConfig::new(2, Metric::L2).expect("config");
+        let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [3; 32]).unwrap();
+        let range = LogicalRange::serving_data(&manifest);
+        let raw_range = range.raw.clone();
+
+        let mut builder = ScanPageBuilder::new(ScanLimits {
+            item_limit: 4,
+            byte_limit: 1024,
+        })
+        .unwrap();
+        let mut k1 = raw_range.start().to_vec();
+        k1.push(0x01);
+        let mut k2 = raw_range.start().to_vec();
+        k2.push(0x02);
+        let k1 = Bytes::from(k1);
+        let v1 = Bytes::from(b"val-1".to_vec());
+        let k2 = Bytes::from(k2);
+        let v2 = Bytes::from(b"val-2".to_vec());
+        assert!(builder.try_push(k1, v1).unwrap());
+        assert!(builder.try_push(k2, v2).unwrap());
+        let raw_page = builder.continued(1024).unwrap();
+        let items_ptr = raw_page.items().as_ptr() as usize;
+        let next_ptr = raw_page.next_start().unwrap().as_ptr() as usize;
+
+        let (items, cursor) = validate_raw_scan_page(&range, &raw_range, raw_page).unwrap();
+        assert_eq!(items.len(), 2);
+        // `in_place_collect` reuses the `Vec<ScanItem>` allocation as `Vec<(Bytes, Bytes)>`.
+        assert_eq!(items.as_ptr() as usize, items_ptr);
+        assert_eq!(cursor.unwrap().next_start.as_ptr() as usize, next_ptr);
     }
 }

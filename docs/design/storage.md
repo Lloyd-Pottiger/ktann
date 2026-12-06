@@ -89,23 +89,41 @@ native owner rather than copying value buffers.
 
 ### 3.3 RocksDB
 
-RocksDB uses `OptimisticTransactionDB`. ReadTxn owns a Snapshot. WriteTxn enables
-a transaction snapshot and binds every read option to it while retaining
-read-your-writes. Point `get_for_update` establishes conflicts; state machines
-never depend on range conflicts. WAL remains enabled and commits use
-`sync=true`. One permit-bounded native thread actor owns each live snapshot or
-write transaction from admission through native cleanup. Its capacity-one
-channel serializes every synchronous call, commit, rollback, and destruction;
-async tasks never run native cleanup or wait synchronously for it. Existing
-transactions reuse their actor rather than reacquiring admission, so saturating
-the configured live-actor limit delays only new transaction creation. Native
-workers are created lazily and reused up to that limit. If worker creation fails,
-opening the transaction returns a Backend error before queuing its actor and
-releases its admission permit; a later open can retry worker creation. Existing
-workers may be occupied by live transactions and cannot guarantee progress for
-another queued actor. A backend shutdown hook waits for detached cleanup before
-Runtime releases the adapter; direct users get the same barrier from consuming
-asynchronous adapter shutdown. RocksDB does not advertise transactional range clear.
+RocksDB uses `OptimisticTransactionDB` with one shared `BlockingPool` bounded
+by `RocksDbConfig::blocking_resource_limit`.
+
+`ReadTxn` directly owns an immutable native `SnapshotWithThreadMode` captured
+by `OptimisticTransactionDB::snapshot()` without pinning a pooled native thread
+across `.await` points. Each short native read (`get`, `batch_get`, `scan`,
+`batch_scan`) acquires a borrowed `ReadPermit` from `BlockingPool::acquire`
+only for the duration of the RocksDB call and executes via
+`tokio::task::block_in_place` on multi-threaded Tokio runtimes (or inline on
+`current_thread` runtimes), releasing the permit on return without spawning a
+worker thread.
+
+`WriteTxn` acquires one owned permit via `BlockingPool::start` and retains it
+from admission through native cleanup on a lazily spawned, reusable pooled
+native worker thread (`write_actor`). The actor creates the
+`OptimisticTransaction` with `set_snapshot(true)`, WAL enabled
+(`disable_wal(false)`), and `sync=true`, binding every read option to the
+transaction snapshot while retaining read-your-writes. Point `get_for_update`
+establishes conflicts; state machines never depend on range conflicts. Its
+capacity-one command channel serializes every synchronous call, commit,
+rollback, and destruction; async tasks never run write-transaction native
+cleanup or wait synchronously for it. Existing write transactions reuse their
+actor rather than reacquiring admission, so saturating the configured blocking
+limit delays only new blocking reads and new write transaction opens. Native
+write workers are created lazily and reused up to that limit; if worker
+creation fails, opening the write transaction returns a Backend error before
+queuing its actor and releases its admission permit so a later open can retry.
+Existing workers may be occupied by live write transactions and cannot
+guarantee progress for another queued actor.
+
+The backend shutdown hook (`BlockingPool::wait_for_idle`) waits for active
+blocking reads and detached write-actor cleanup before Runtime releases the
+adapter; direct users get the same barrier from consuming asynchronous
+`RocksDbBackend::shutdown`. RocksDB does not advertise transactional range
+clear.
 
 ## 4. Persistent identity and lifecycle
 
@@ -268,16 +286,28 @@ these records alone does not authorize serving publication.
 
 All persistent algorithms that affect bytes are format protocol:
 
-- the seeded Givens rotation uses the persisted 32 bytes as the ChaCha8 256-bit
-  key, with little-endian words, block counter zero, and stream identifier zero.
-  It generates three Fisher-Yates permutations of dimension indexes. For a
-  Fisher-Yates bound `n`, it consumes little-endian u32 output, sets
-  `zone = floor(2^32 / n) * n`, rejects values at least `zone`, and uses
-  `value % n`; thus bounded draws have no modulo bias. Adjacent indexes are
-  paired in generated order. Each pair applies
-  `(x, y) -> ((x + y) * c, (x - y) * c)` with
-  `c = f32::from_bits(0x3f3504f3)`; an odd final index is unchanged for that
-  round. Each arithmetic step rounds as IEEE-754 f32 without fused contraction;
+- the seeded orthogonal rotation uses the persisted 32 bytes as the ChaCha8
+  256-bit key, with little-endian words, block counter zero, and stream
+  identifier zero. Dimension `1` is the exact identity (`0` rounds). Dimensions
+  `2 <= d < 32` execute `3` rounds; dimensions `d >= 32` execute `2` rounds.
+  Each round draws `ceil(d / 64)` little-endian `u64` sign-mask words (two
+  consecutive `u32` ChaCha8 outputs per `u64`, low word first; bit `i` flips
+  coordinate `i`'s IEEE-754 sign bit via XOR with `0x80000000`). A normalized
+  power-of-2 Walsh-Hadamard transform of length `m = 2^e >= 2` applies
+  ascending radix-2 stages `half = 1, 2, ..., m / 2` — replacing each `(a, b)`
+  with `(a + b, a - b)` — and then multiplies every component by
+  `inv_sqrt_pow2(m)` (`2^{-(e/2)}` exact for even `e`, or
+  `f32::from_bits(0x3f3504f3 - ((e / 2) << 23))` for odd `e`). When `d` is a
+  power of two, each round applies its sign flips followed by the `d`-point WHT.
+  When `d` is not a power of two, each round applies its sign flips, an exact
+  orthogonal half-butterfly pairing `[0..floor(d/2)]` with `[ceil(d/2)..d]` via
+  `(x, y) -> ((x + y) * c, (x - y) * c)` where `c = f32::from_bits(0x3f3504f3)`
+  (leaving an odd middle index unmixed for that step), and normalized WHT blocks
+  over the binary (dyadic) decomposition of `d` — largest power-of-2 block
+  first, anchored at index `0` (left-to-right) in even rounds (`0`, `2`) and
+  anchored at `d` (right-to-left) in odd round `1` (leaving any trailing
+  length-1 remainder unchanged). Each arithmetic step rounds as IEEE-754 `f32`
+  without fused contraction;
 - Bloom uses XXH3-128 with the domain seed `0x4b54414e4e01b100`
   over the canonical non-NULL typed-value bytes. The low 64 digest bits are
   `h1` and the high 64 bits are `h2`; they drive enhanced double hashing

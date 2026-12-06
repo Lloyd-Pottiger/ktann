@@ -975,14 +975,14 @@ async fn deepen_tree(backend: &MemoryBackend, manifest: &IndexManifest, bucket: 
     seed_topology(backend, manifest, entries).await;
 }
 
-/// Widens the seeded three-level tree so each level-two body holds 130 Child
-/// Entries: at dimension 1 the 64-item scan page splits each body into three
+/// Widens the seeded three-level tree so each level-two body holds 520 Child
+/// Entries: at dimension 1 the 256-item scan page splits each body into three
 /// backend pages, so a two-body wave distinguishes batched lockstep rounds
 /// from serialized per-body page reads. Only the leaves the write beam can
 /// select are seeded as write-accepting; the remaining children exist as
 /// edges only.
 async fn widen_tree(backend: &MemoryBackend, manifest: &IndexManifest, bucket: i64) {
-    const BODY_CHILDREN: u64 = 130;
+    const BODY_CHILDREN: u64 = 520;
     let key = tree_key(bucket);
     let index = manifest.logical_index_id();
     let pk = |value: u64| PartitionKey::new(value).expect("valid partition key");
@@ -994,19 +994,19 @@ async fn widen_tree(backend: &MemoryBackend, manifest: &IndexManifest, bucket: i
         edge_entry(index, &key, pk(1), pk(3), 1_000.0),
     ];
     for i in 0..BODY_CHILDREN {
-        entries.push(edge_entry(index, &key, pk(2), pk(100 + i), i as f32));
+        entries.push(edge_entry(index, &key, pk(2), pk(1_000 + i), i as f32));
         entries.push(edge_entry(
             index,
             &key,
             pk(3),
-            pk(300 + i),
+            pk(2_000 + i),
             1_000.0 + i as f32,
         ));
     }
     // The inserted records can only select the nearest leaves at either end;
     // those need the full write-accepting seed.
     for i in 0..=8_u64 {
-        for leaf in [pk(100 + i), pk(300 + i)] {
+        for leaf in [pk(1_000 + i), pk(2_000 + i)] {
             entries.push(header_entry(index, &key, leaf, 1, 0));
             entries.push(state_entry(index, &key, leaf));
             if manifest.has_synopsis() {
@@ -1014,7 +1014,9 @@ async fn widen_tree(backend: &MemoryBackend, manifest: &IndexManifest, bucket: i
             }
         }
     }
-    seed_topology(backend, manifest, entries).await;
+    for chunk in entries.chunks(128) {
+        seed_topology(backend, manifest, chunk.iter().cloned()).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1050,13 +1052,13 @@ async fn batched_inserts_share_routing_and_apply_writes_once() {
 
     let counts = backend.operation_counts();
     // One grouped descent for the whole batch: one combined read for the
-    // Tree Manifest and root authority, one batched authority (Header+State) read for both
-    // leaves, and one batched Child Entry scan round, independent of the
-    // batch size.
+    // Tree Manifest and root Header, one batched Header read for both Ready
+    // leaves (skipping State reads under ADR 0019), and one standalone Child
+    // Entry scan for the single root body, independent of the batch size.
     assert_eq!(counts.get, 0, "plain reads: {counts:?}");
     assert_eq!(counts.batch_get, 2, "batched authority reads: {counts:?}");
-    assert_eq!(counts.scan, 0, "standalone scans: {counts:?}");
-    assert_eq!(counts.batch_scan, 1, "batched scan rounds: {counts:?}");
+    assert_eq!(counts.scan, 1, "single-body root scan: {counts:?}");
+    assert_eq!(counts.batch_scan, 0, "batched scan rounds: {counts:?}");
     // The whole attempt lands in one backend write call: every record-group
     // write plus one Header and one changed Synopsis per touched leaf join
     // the single deferred apply.
@@ -1151,11 +1153,18 @@ async fn batched_routing_reads_authority_once_per_tree_level() {
     // The route reads the root, both level-two candidates, and all level-one
     // candidates as three authority waves.
     assert_eq!(counts.batch_get, 3, "authority waves: {counts:?}");
-    // Each internal level's Child Entry bodies are scanned in batched
-    // lockstep rounds: the root wave and the two-body level-two wave each
-    // cost one batched scan instead of one serialized scan per body.
-    assert_eq!(counts.scan, 0, "standalone scans: {counts:?}");
-    assert_eq!(counts.batch_scan, 2, "lockstep scan rounds: {counts:?}");
+    // The single-body root wave uses one standalone scan, and the two-body
+    // level-two wave scans both bodies in one batched lockstep round instead
+    // of one serialized scan per body.
+    assert_eq!(counts.scan, 1, "single-body root scan: {counts:?}");
+    assert_eq!(
+        counts.batch_scan, 1,
+        "multi-body lockstep scan rounds: {counts:?}"
+    );
+    assert_eq!(
+        counts.batch_scan_ranges, 2,
+        "batched scan ranges: {counts:?}"
+    );
     for i in 0..16_u8 {
         assert!(
             index
@@ -1195,12 +1204,19 @@ async fn batched_routing_scans_wide_bodies_in_lockstep() {
         .expect("batch insert");
 
     let counts = backend.operation_counts();
-    // The root wave scans its one two-child body in a single round. Both
-    // level-two bodies hold 130 Child Entries — three 64-item pages each —
-    // and their wave completes in three lockstep rounds, one batched scan
-    // each, instead of six serialized page reads.
-    assert_eq!(counts.scan, 0, "standalone scans: {counts:?}");
-    assert_eq!(counts.batch_scan, 4, "lockstep scan rounds: {counts:?}");
+    // The single-body root wave scans its two-child body in one standalone
+    // scan. Both level-two bodies hold 520 Child Entries — three 256-item pages
+    // each — and their wave completes in three batched lockstep rounds (two
+    // ranges each) instead of six serialized page reads.
+    assert_eq!(counts.scan, 1, "single-body root scan: {counts:?}");
+    assert_eq!(
+        counts.batch_scan, 3,
+        "multi-body lockstep scan rounds: {counts:?}"
+    );
+    assert_eq!(
+        counts.batch_scan_ranges, 6,
+        "batched scan ranges: {counts:?}"
+    );
 
     for i in 0..8_u8 {
         assert!(
@@ -1385,8 +1401,8 @@ async fn batched_routing_scans_each_split_family_body_once() {
         (1, 6, 2),
         (1 << 20, 1, 2),
         (1 << 20, 6, 2),
-        (0, 6, 130),
-        (1 << 20, 6, 130),
+        (0, 6, 520),
+        (1 << 20, 6, 520),
     ] {
         let backend = backend(TestConfig::default());
         let runtime = Runtime::new(
@@ -1467,8 +1483,8 @@ async fn batched_routing_scans_each_split_family_body_once() {
         // so the topology remains valid even for a wider future beam.
         for offset in 2..body_entries {
             for (parent, child) in [
-                (pk(2), pk(100 + u64::from(offset))),
-                (pk(3), pk(300 + u64::from(offset))),
+                (pk(2), pk(1_000 + u64::from(offset))),
+                (pk(3), pk(2_000 + u64::from(offset))),
             ] {
                 entries.extend([
                     edge_entry(id, &key, parent, child, 1_000.0 + offset as f32),
@@ -1497,14 +1513,26 @@ async fn batched_routing_scans_each_split_family_body_once() {
                 .await
                 .expect("batch insert through split family");
             let counts = backend.operation_counts();
-            let expected_ranges = if pass == 1 && capacity > 1 {
-                0
-            } else {
-                // Root, empty target, and every page of both nonempty bodies.
-                2 + 2 * body_entries.div_ceil(64) as usize
-            };
+            let (expected_scans, expected_batch_scans, expected_batch_ranges) =
+                if pass == 1 && capacity > 1 {
+                    (0, 0, 0)
+                } else {
+                    let pages = body_entries.div_ceil(256) as usize;
+                    // One standalone scan for the single-body root wave, plus
+                    // batched lockstep rounds for the empty target and every
+                    // page of both nonempty split-family bodies.
+                    (1, pages, 1 + 2 * pages)
+                };
             assert_eq!(
-                counts.batch_scan_ranges, expected_ranges,
+                counts.scan, expected_scans,
+                "capacity={capacity}, beam={beam}, body_entries={body_entries}, pass={pass}: {counts:?}"
+            );
+            assert_eq!(
+                counts.batch_scan, expected_batch_scans,
+                "capacity={capacity}, beam={beam}, body_entries={body_entries}, pass={pass}: {counts:?}"
+            );
+            assert_eq!(
+                counts.batch_scan_ranges, expected_batch_ranges,
                 "capacity={capacity}, beam={beam}, body_entries={body_entries}, pass={pass}: {counts:?}"
             );
         }
@@ -1546,20 +1574,26 @@ async fn write_routing_cache_reuses_only_matching_committed_bodies() {
             .insert(record_1d(b"a", 0.5, 1))
             .await
             .expect("retry insert");
+        let counts = backend.operation_counts();
         assert_eq!(
-            backend.operation_counts().batch_scan,
-            if capacity <= 1 { 2 } else { 1 }
+            counts.scan,
+            if capacity <= 1 { 2 } else { 1 },
+            "capacity={capacity}: {counts:?}"
         );
+        assert_eq!(counts.batch_scan, 0, "capacity={capacity}: {counts:?}");
 
         backend.reset_operation_counts();
         index
             .insert(record_1d(b"b", 10.5, 1))
             .await
             .expect("warm insert");
+        let counts = backend.operation_counts();
         assert_eq!(
-            backend.operation_counts().batch_scan,
-            usize::from(capacity <= 1)
+            counts.scan,
+            usize::from(capacity <= 1),
+            "capacity={capacity}: {counts:?}"
         );
+        assert_eq!(counts.batch_scan, 0, "capacity={capacity}: {counts:?}");
         assert_eq!(
             leaf_member_ids(&backend, &manifest, &tree_key(1), pk(2)).await,
             BTreeSet::from([Bytes::from_static(b"a")])
@@ -1597,7 +1631,9 @@ async fn write_routing_cache_reuses_only_matching_committed_bodies() {
             .insert(record_1d(b"c", 20.0, 1))
             .await
             .expect("new child insert");
-        assert_eq!(backend.operation_counts().batch_scan, 1);
+        let counts = backend.operation_counts();
+        assert_eq!(counts.scan, 1, "capacity={capacity}: {counts:?}");
+        assert_eq!(counts.batch_scan, 0, "capacity={capacity}: {counts:?}");
         assert_eq!(
             leaf_member_ids(&backend, &manifest, &tree_key(1), pk(4)).await,
             BTreeSet::from([Bytes::from_static(b"c")])

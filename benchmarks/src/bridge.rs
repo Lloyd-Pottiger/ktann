@@ -562,9 +562,7 @@ impl<B: Backend> Service<B> {
                     .with_leaf_beam_size(leaf_beam)
                     .map_err(api_error)?;
                 if let Some(experiment) = &self.experiment {
-                    search = search
-                        .with_routing_mode(experiment.production_mode())
-                        .map_err(api_error)?;
+                    search = experiment.apply_search_options(search).map_err(api_error)?;
                 }
                 let mut state = self.state.write().await;
                 if state.dimension != 0 {
@@ -653,9 +651,7 @@ impl<B: Backend> Service<B> {
                 };
                 let mut search = SearchOptions::default();
                 if let Some(experiment) = &self.experiment {
-                    search = search
-                        .with_routing_mode(experiment.production_mode())
-                        .map_err(api_error)?;
+                    search = experiment.apply_search_options(search).map_err(api_error)?;
                 }
                 if let Some(beam) = leaf_beam {
                     search = search.with_leaf_beam_size(beam).map_err(api_error)?;
@@ -886,7 +882,7 @@ impl<B: Backend> Service<B> {
             "search_budgets": {
                 "scanned_tree_keys": runtime_config.default_search_budgets().scanned_tree_keys(),
                 "visited_partitions": runtime_config.default_search_budgets().visited_partitions(),
-                "leaf_beam": state.search.resolved_leaf_beam_size(),
+                "leaf_beam": state.search.resolved_leaf_beam_size(runtime_config.default_leaf_beam_size()),
                 "exact_rerank_candidates": "KTANN default derived from k"
             },
             "search_usage_totals": m.budget,

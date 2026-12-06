@@ -79,8 +79,7 @@ pub async fn run_scenario<B: Backend>(
     let maintenance_attempt_limit = primary_runtime_config.fixup_attempts();
     let index_config = index_config(spec)?;
     let default_search_budgets = primary_runtime_config.default_search_budgets();
-    let search_budgets =
-        search_budget_configuration(default_search_budgets, spec.search_options, spec.k)?;
+    let search_budgets = search_budget_configuration(default_search_budgets, spec.search_options);
     let (topology, measurements) = if spec.lifecycle && spec.leaf_beam_sweep.is_empty() {
         let (topology, lifecycle) = run_lifecycle_case(
             backend,

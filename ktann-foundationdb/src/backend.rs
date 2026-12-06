@@ -1,6 +1,6 @@
 use std::fmt;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use foundationdb::options::{StreamingMode, TransactionOption};
 use foundationdb::{Database, FdbError, RangeOption, Transaction};
 use futures_util::TryStreamExt;
@@ -21,7 +21,7 @@ const FDB_MAX_KEY_BYTES: usize = 10_000;
 const FDB_MAX_VALUE_BYTES: usize = 100_000;
 const DEFAULT_MAX_MUTATIONS: usize = 10_000;
 const DEFAULT_MAX_MUTATION_BYTES: usize = 9_000_000;
-const MAX_SCAN_PAGE_BYTES: usize = 80 << 10;
+const MAX_SCAN_PAGE_BYTES: usize = 1 << 20;
 const MAX_CONCURRENT_READS: usize = 1_024;
 const PHYSICAL_PREFIX_HEADER: &[u8] = b"\0ktann";
 
@@ -68,6 +68,37 @@ impl PhysicalPrefix {
         physical_key.extend_from_slice(&self.bytes);
         physical_key.extend_from_slice(logical_key);
         Ok(Bytes::from(physical_key))
+    }
+
+    /// Packs a batch of logical keys into one contiguous physical-key `BytesMut`
+    /// slab, validating every key against the logical key ceiling before
+    /// reserving or writing bytes.
+    fn encode_keys_slab(
+        &self,
+        logical_keys: &[Bytes],
+        slab: &mut BytesMut,
+        spans: &mut Vec<(usize, usize)>,
+    ) -> Result<()> {
+        slab.clear();
+        spans.clear();
+        let max_len = self.max_logical_key_bytes();
+        let mut total_bytes = 0_usize;
+        for key in logical_keys {
+            if key.len() > max_len {
+                return Err(Error::new(ErrorKind::LimitExceeded));
+            }
+            total_bytes = total_bytes
+                .checked_add(self.bytes.len() + key.len())
+                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+        }
+        slab.reserve(total_bytes);
+        for key in logical_keys {
+            let start = slab.len();
+            slab.extend_from_slice(&self.bytes);
+            slab.extend_from_slice(key);
+            spans.push((start, slab.len()));
+        }
+        Ok(())
     }
 
     fn decode_key<'a>(&self, physical_key: &'a [u8]) -> Result<&'a [u8]> {
@@ -379,22 +410,27 @@ async fn batch_get(
     keys: Vec<Bytes>,
     mode: ReadMode,
 ) -> Result<Vec<Option<Bytes>>> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut values = Vec::with_capacity(keys.len());
-    for keys in keys.chunks(MAX_CONCURRENT_READS) {
-        let keys = keys
-            .iter()
-            .map(|key| prefix.encode_key(key))
-            .collect::<Result<Vec<_>>>()?;
+    let mut slab = BytesMut::new();
+    let mut spans = Vec::with_capacity(keys.len().min(MAX_CONCURRENT_READS));
+    for chunk in keys.chunks(MAX_CONCURRENT_READS) {
+        prefix.encode_keys_slab(chunk, &mut slab, &mut spans)?;
+        let slab_bytes = slab.as_ref();
+        let key_slice = |span: (usize, usize)| &slab_bytes[span.0..span.1];
         // Keep native point futures small when no range coalescing applies,
         // especially on the update-protected path used by foreground writes.
         if !mode.is_snapshot()
-            || !keys
+            || !spans
                 .windows(2)
-                .any(|pair| consecutive_keys(&pair[0], &pair[1]))
+                .any(|pair| consecutive_keys(key_slice(pair[0]), key_slice(pair[1])))
         {
-            let reads = keys
+            let reads = spans
                 .iter()
-                .map(|key| transaction.get(key, mode.is_snapshot()));
+                .copied()
+                .map(|span| transaction.get(key_slice(span), mode.is_snapshot()));
             values.extend(
                 try_join_all(reads)
                     .await
@@ -404,27 +440,24 @@ async fn batch_get(
             );
             continue;
         }
-        let mut remaining = keys.as_slice();
+        let mut remaining = spans.as_slice();
         let reads = std::iter::from_fn(|| {
-            let first = remaining.first()?;
-            let count = if remaining
+            let &first_span = remaining.first()?;
+            let first = key_slice(first_span);
+            let second = remaining
                 .get(1)
-                .is_some_and(|second| consecutive_keys(first, second))
-            {
-                2
-            } else {
-                1
-            };
-            let (part, rest) = remaining.split_at(count);
-            remaining = rest;
+                .map(|&span| key_slice(span))
+                .filter(|second| consecutive_keys(first, second));
+            let count = if second.is_some() { 2 } else { 1 };
+            remaining = &remaining[count..];
             Some(async move {
-                if part.len() == 2 {
-                    read_snapshot_pair(transaction, &part[0], &part[1])
+                if let Some(second) = second {
+                    read_snapshot_pair(transaction, first, second)
                         .await
                         .map(|values| (values, 2))
                 } else {
                     let value = transaction
-                        .get(&part[0], true)
+                        .get(first, true)
                         .await
                         .map_err(map_operation_error)?;
                     Ok(([value.map(Bytes::from_owner), None], 1))
@@ -657,6 +690,46 @@ mod tests {
         assert_eq!(
             map_commit_error(FdbError::from_code(1021)).kind(),
             ErrorKind::CommitOutcomeUnknown,
+        );
+    }
+
+    #[test]
+    fn scan_page_byte_cap_is_one_mib() {
+        assert_eq!(MAX_SCAN_PAGE_BYTES, 1 << 20);
+    }
+
+    #[test]
+    fn encode_keys_slab_packs_physical_keys_contiguously_and_checks_limits() {
+        let prefix = PhysicalPrefix::new(&BackendNamespace::new("slab").expect("namespace"));
+        let logical = vec![
+            Bytes::from_static(b"k/0"),
+            Bytes::from_static(b"k/1"),
+            Bytes::from_static(b"long-key-entry"),
+        ];
+        let mut slab = BytesMut::new();
+        let mut spans = Vec::new();
+        prefix
+            .encode_keys_slab(&logical, &mut slab, &mut spans)
+            .expect("slab encode");
+        assert_eq!(spans.len(), logical.len());
+        let mut offset = 0;
+        for (key, &(start, end)) in logical.iter().zip(&spans) {
+            assert_eq!(start, offset);
+            assert_eq!(&slab[start..end], prefix.encode_key(key).unwrap().as_ref());
+            offset = end;
+        }
+        assert_eq!(offset, slab.len());
+
+        let oversized = vec![
+            Bytes::from_static(b"ok"),
+            Bytes::from(vec![0; prefix.max_logical_key_bytes() + 1]),
+        ];
+        assert_eq!(
+            prefix
+                .encode_keys_slab(&oversized, &mut slab, &mut spans)
+                .expect_err("oversized")
+                .kind(),
+            ErrorKind::LimitExceeded,
         );
     }
 }

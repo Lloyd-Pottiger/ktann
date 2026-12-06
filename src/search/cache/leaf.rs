@@ -31,12 +31,30 @@ pub(crate) struct NullBitmap {
 
 impl NullBitmap {
     /// Returns whether `row` is `NULL`.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn is_null(&self, row: usize) -> bool {
         if self.bits.is_empty() {
             return false;
         }
         (self.bits[row >> 6] >> (row & 63)) & 1 != 0
+    }
+
+    /// Extracts up to 64 null bits for rows `[start..start + len]` (`len <= 64`)
+    /// into a `u64` bitmask with bit `i` set iff row `start + i` is `NULL`.
+    #[inline]
+    pub(crate) fn word_mask(&self, start: usize, len: usize) -> u64 {
+        debug_assert!(len <= 64);
+        if len == 0 || self.bits.is_empty() {
+            return 0;
+        }
+        let word_idx = start >> 6;
+        let bit_off = start & 63;
+        let mut raw = self.bits.get(word_idx).copied().unwrap_or(0) >> bit_off;
+        if bit_off != 0 && bit_off + len > 64 {
+            raw |= self.bits.get(word_idx + 1).copied().unwrap_or(0) << (64 - bit_off);
+        }
+        raw & (u64::MAX >> (64 - len))
     }
 
     fn heap_bytes(&self) -> u64 {
@@ -114,6 +132,7 @@ pub(crate) enum LeafColumn {
 
 impl LeafColumn {
     /// Returns whether `row` is `NULL` in this column.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn is_null(&self, row: usize) -> bool {
         match self {
@@ -540,6 +559,46 @@ impl LeafBodyBuilder {
             recon_norm_sq: self.recon_norm_sq.into_boxed_slice(),
             codes: self.codes.into_boxed_slice(),
             columns: self.columns.finish(count),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NullBitmap;
+
+    #[test]
+    fn null_bitmap_word_mask_matches_is_null_across_boundaries() {
+        let empty = NullBitmap::default();
+        for (start, len) in [(0, 0), (0, 1), (0, 64), (63, 2), (128, 64)] {
+            assert_eq!(empty.word_mask(start, len), 0);
+        }
+
+        let total_rows = 135_usize;
+        let null_rows = [0_usize, 1, 31, 62, 63, 64, 65, 96, 127, 128, 134];
+        let mut words = vec![0_u64; total_rows.div_ceil(64)];
+        for &row in &null_rows {
+            words[row >> 6] |= 1_u64 << (row & 63);
+        }
+        let bitmap = NullBitmap {
+            bits: words.into_boxed_slice(),
+        };
+
+        for start in [0, 1, 31, 60, 63, 64, 65, 127, 128, 134] {
+            for len in [0, 1, 2, 7, 32, 63, 64] {
+                if start + len > total_rows {
+                    continue;
+                }
+                let mut expected = 0_u64;
+                for i in 0..len {
+                    expected |= u64::from(bitmap.is_null(start + i)) << i;
+                }
+                assert_eq!(
+                    bitmap.word_mask(start, len),
+                    expected,
+                    "word_mask mismatch at start={start}, len={len}"
+                );
+            }
         }
     }
 }

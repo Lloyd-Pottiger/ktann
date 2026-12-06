@@ -1796,8 +1796,7 @@ async fn a_merging_source_stalls_searchable_until_a_ready_target_returns() {
                 .expect("request")
                 .with_options(
                     ktann::api::SearchOptions::default()
-                        .with_routing_mode(ktann::api::RoutingMode::Exact)
-                        .unwrap(),
+                        .with_routing_mode(ktann::api::RoutingMode::Exact),
                 ),
         )
         .await

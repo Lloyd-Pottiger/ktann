@@ -578,19 +578,19 @@ async fn online_maintenance_creates_and_deletes_graph_across_min_nodes_threshold
     );
     let report = index.verify(VerifyOptions::default()).await.unwrap();
     assert!(report.complete && report.issues.is_empty(), "{report:?}");
-    for mode in [
-        RoutingMode::Exact,
-        RoutingMode::PartitionLocalHnsw { ef_search: 32 },
-    ] {
+    for mode in [RoutingMode::Exact, RoutingMode::PartitionLocalHnsw] {
+        let mut options = SearchOptions::default()
+            .with_routing_mode(mode)
+            .with_leaf_beam_size(8)
+            .unwrap();
+        if mode == RoutingMode::PartitionLocalHnsw {
+            options = options.with_ef_search(32).unwrap();
+        }
         let out = index
             .search(
-                SearchRequest::new(vec![0.0, 0.0], 4).unwrap().with_options(
-                    SearchOptions::default()
-                        .with_routing_mode(mode)
-                        .unwrap()
-                        .with_leaf_beam_size(8)
-                        .unwrap(),
-                ),
+                SearchRequest::new(vec![0.0, 0.0], 4)
+                    .unwrap()
+                    .with_options(options),
             )
             .await
             .unwrap();
@@ -633,19 +633,19 @@ async fn online_maintenance_creates_and_deletes_graph_across_min_nodes_threshold
     );
     let report = index.verify(VerifyOptions::default()).await.unwrap();
     assert!(report.complete && report.issues.is_empty(), "{report:?}");
-    for mode in [
-        RoutingMode::Exact,
-        RoutingMode::PartitionLocalHnsw { ef_search: 32 },
-    ] {
+    for mode in [RoutingMode::Exact, RoutingMode::PartitionLocalHnsw] {
+        let mut options = SearchOptions::default()
+            .with_routing_mode(mode)
+            .with_leaf_beam_size(8)
+            .unwrap();
+        if mode == RoutingMode::PartitionLocalHnsw {
+            options = options.with_ef_search(32).unwrap();
+        }
         let out = index
             .search(
-                SearchRequest::new(vec![0.0, 0.0], 4).unwrap().with_options(
-                    SearchOptions::default()
-                        .with_routing_mode(mode)
-                        .unwrap()
-                        .with_leaf_beam_size(8)
-                        .unwrap(),
-                ),
+                SearchRequest::new(vec![0.0, 0.0], 4)
+                    .unwrap()
+                    .with_options(options),
             )
             .await
             .unwrap();
@@ -698,19 +698,19 @@ async fn online_maintenance_creates_and_deletes_graph_across_min_nodes_threshold
     );
     let report = index.verify(VerifyOptions::default()).await.unwrap();
     assert!(report.complete && report.issues.is_empty(), "{report:?}");
-    for mode in [
-        RoutingMode::Exact,
-        RoutingMode::PartitionLocalHnsw { ef_search: 32 },
-    ] {
+    for mode in [RoutingMode::Exact, RoutingMode::PartitionLocalHnsw] {
+        let mut options = SearchOptions::default()
+            .with_routing_mode(mode)
+            .with_leaf_beam_size(8)
+            .unwrap();
+        if mode == RoutingMode::PartitionLocalHnsw {
+            options = options.with_ef_search(32).unwrap();
+        }
         let out = index
             .search(
-                SearchRequest::new(vec![0.0, 0.0], 4).unwrap().with_options(
-                    SearchOptions::default()
-                        .with_routing_mode(mode)
-                        .unwrap()
-                        .with_leaf_beam_size(8)
-                        .unwrap(),
-                ),
+                SearchRequest::new(vec![0.0, 0.0], 4)
+                    .unwrap()
+                    .with_options(options),
             )
             .await
             .unwrap();

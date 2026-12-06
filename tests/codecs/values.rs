@@ -1438,12 +1438,12 @@ fn graph_envelope_golden_bounds_and_malformed_values() {
         assert_corrupt(codec.decode(&descriptor_key, Bytes::copy_from_slice(&golden[..length])));
     }
     // Reject wrong value tag, nodes < GRAPH_MIN_NODES (0, 63), nodes > MAX_GRAPH_NODES,
-    // and bytes < COMPACT_HEADER_BYTES (12) or > encoded_bound.
+    // and bytes < COMPACT_HEADER_BYTES (16) or > encoded_bound.
     for (offset, value) in [
         (0, 0x13),
         (4, 0),
         (4, (GRAPH_MIN_NODES - 1) as u8),
-        (20, 11),
+        (20, 15),
         (1, 255),
         (13, 255),
     ] {

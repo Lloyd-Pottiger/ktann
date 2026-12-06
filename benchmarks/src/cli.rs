@@ -489,9 +489,8 @@ fn run_worker(options: WorkerOptions) -> Result<(), String> {
         if scenario.leaf_beam_sweep.is_empty() {
             return Err("--routing-experiment requires a quality scenario".into());
         }
-        scenario.search_options = scenario
-            .search_options
-            .with_routing_mode(experiment.production_mode())
+        scenario.search_options = experiment
+            .apply_search_options(scenario.search_options)
             .map_err(|e| e.to_string())?;
         scenario.maintenance_workers = 0;
         scenario.routing_experiment = Some(experiment.clone());

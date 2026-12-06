@@ -3,22 +3,22 @@
 //! Only SQL TRUE entries qualify. Following ADR 0019, reranking trusts
 //! atomically maintained projections: for candidates originating from a `Ready`
 //! Leaf Partition, it first batch-probes [`PartitionCache`] for validated
-//! canonical raw little-endian `f32` vector bytes keyed by `(index, tree_key,
-//! partition, record_id, ready_epoch)` (zero KV reads on warm hits). Cache
-//! misses and candidates from transitional leaf states batch-read only
-//! `LogicalKey::Record` from one snapshot and validate each `VectorRecord`'s
-//! frame, embedded Record ID (zero-copy), trailing filter fields, and exact
-//! exhaustion before fusing canonical little-endian `f32` validation with exact
-//! eight-chain `f64` distance ranking directly over the raw vector bytes — and
-//! only after full fail-closed validation succeeds are `Ready`-leaf vector
-//! bytes published to [`PartitionCache`]. Ties use unsigned lexicographic
-//! Record ID order, and L2 square roots run only on the final `<= k` winners.
+//! canonical `f32` vectors keyed by `(index, tree_key, partition, record_id,
+//! ready_epoch)` (zero KV reads on warm hits). Cache misses and candidates from
+//! transitional leaf states batch-read only `LogicalKey::Record` from one
+//! snapshot and validate each `VectorRecord`'s frame, embedded Record ID
+//! (zero-copy), trailing filter fields, and exact exhaustion before validating
+//! canonical little-endian `f32` bits and exact eight-chain `f64` distance
+//! ranking — and only after full fail-closed validation succeeds are
+//! `Ready`-leaf vectors published to [`PartitionCache`]. Ties use unsigned
+//! lexicographic Record ID order, and L2 square roots run only on the final
+//! `<= k` winners.
 
 use std::sync::Arc;
 
 use bytes::Bytes;
 
-use crate::api::{Error, ErrorKind, Result, SearchHit};
+use crate::api::{Error, ErrorKind, LogicalIndexId, Result, SearchHit};
 use crate::storage::ReadLogicalTxn;
 use crate::storage::backend::ReadOps;
 use crate::storage::keys::TreeKey;
@@ -26,10 +26,10 @@ use crate::storage::values::ValueCodec;
 
 use super::CoopBudget;
 use super::cache::{CachedRecordInstall, PartitionCache};
-use super::candidates::LeafCandidate;
+use super::candidates::{LeafCandidate, ReadyLeafRef};
 #[cfg(test)]
 use super::numeric::MetricKernel;
-use super::numeric::{ExactQuery, compare_finite};
+use super::numeric::{ExactQuery, compare_finite, decode_canonical_le_f32s};
 
 /// Target raw-record payload budget per backend rerank batch (4 MiB).
 const TARGET_RECORD_BATCH_BYTES: usize = 4 * 1024 * 1024;
@@ -85,9 +85,9 @@ impl ExactRerankOutcome {
 /// preparation.
 ///
 /// `candidates` are the filtered, globally selected candidates in deterministic
-/// rough order (rough distance, then Record ID); `exact_query` borrows the
-/// original unrotated caller vector. Every load reads only `LogicalKey::Record`
-/// from `txn`'s one consistent snapshot in bounded batches.
+/// ascending unsigned Record ID order; `exact_query` borrows the original
+/// unrotated caller vector. Every load reads only `LogicalKey::Record` from
+/// `txn`'s one consistent snapshot in bounded batches.
 ///
 /// Global candidate admission has already bounded this work by the rerank
 /// budget. Every supplied candidate is loaded exactly once.
@@ -131,106 +131,85 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
         let record_work = 64 + dimension.saturating_mul(2);
         let cache_enabled = cache.capacity_bytes() > 0;
         let mut ready_slots = Vec::new();
-        let mut cached_slots: Vec<Option<Arc<[u8]>>> = Vec::new();
+        let mut cached = Vec::new();
         let mut miss_indices = Vec::new();
         for (batch_index, batch) in candidates.chunks_mut(batch_size).enumerate() {
             check()?;
             if batch_index > 0 {
                 coop.yield_now(check).await?;
             }
-            cached_slots.clear();
-            cached_slots.resize(batch.len(), None);
-            miss_indices.clear();
 
             if cache_enabled {
-                ready_slots.clear();
-                let mut lookup_reqs = Vec::new();
-                for (slot, candidate) in batch.iter().enumerate() {
-                    if let Some(ready) = candidate.ready_leaf()
-                        && let Some(tree_key) = trees.get(ready.tree as usize)
-                    {
-                        ready_slots.push(slot);
-                        lookup_reqs.push((
-                            tree_key,
-                            ready.partition,
-                            candidate.record_id().as_ref(),
-                            ready.epoch,
-                        ));
-                    }
-                }
-                if !lookup_reqs.is_empty() {
-                    let hits = cache.lookup_record_batch(index, &lookup_reqs);
-                    for (&slot, hit) in ready_slots.iter().zip(hits) {
-                        cached_slots[slot] = hit;
-                    }
-                }
-            }
-
-            for (slot, cached) in cached_slots.iter().enumerate() {
-                if cached.is_none() {
-                    miss_indices.push(slot);
-                }
-            }
-
-            let mut raw_misses = if miss_indices.is_empty() {
-                Vec::new().into_iter()
+                probe_batch_cache(cache, index, trees, batch, &mut ready_slots, &mut cached);
             } else {
-                let fetched = txn
-                    .batch_get_raw_records(miss_indices.iter().map(|&i| batch[i].record_id()))
-                    .await?;
-                if fetched.len() != miss_indices.len() {
-                    return Err(Error::new(ErrorKind::Backend));
-                }
-                fetched.into_iter()
+                cached.clear();
+            }
+
+            let mut raw_misses = if cached.is_empty() {
+                fetch_raw_records(txn, batch.iter().map(LeafCandidate::record_id)).await?
+            } else {
+                miss_indices.clear();
+                miss_indices.extend(
+                    cached
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(slot, hit)| hit.is_none().then_some(slot)),
+                );
+                fetch_raw_records(txn, miss_indices.iter().map(|&i| batch[i].record_id())).await?
             };
 
-            let mut to_install: Vec<CachedRecordInstall> = Vec::new();
+            let mut to_install = if cached.is_empty() {
+                Vec::new()
+            } else {
+                Vec::with_capacity(miss_indices.len())
+            };
             let mut uncharged = 0_usize;
-            for (candidate, cached) in batch.iter_mut().zip(cached_slots.iter_mut()) {
+            for (slot, candidate) in batch.iter_mut().enumerate() {
                 if uncharged >= 32 {
                     coop.consume(uncharged * record_work, check).await?;
                     uncharged = 0;
                 }
-                if let Some(vec_bytes) = cached.take() {
-                    let ranking = exact_query.distance_le_bytes(&vec_bytes)?;
+                if let Some(vector) = cached.get_mut(slot).and_then(Option::take) {
+                    let ranking = exact_query.distance_validated(&vector)?;
                     scored.push((candidate.take_record_id(), ranking));
                 } else {
                     let raw = raw_misses
                         .next()
                         .flatten()
                         .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-                    let ready_to_cache = if cache_enabled {
-                        candidate.ready_leaf().and_then(|ready| {
-                            trees
-                                .get(ready.tree as usize)
-                                .map(|tree_key| (tree_key, ready))
-                        })
+                    // `cached` is non-empty iff caching is enabled and at least
+                    // one candidate in this batch carries valid `Ready` provenance.
+                    let ready_to_cache = if !cached.is_empty() {
+                        ready_provenance(candidate, trees)
                     } else {
                         None
                     };
                     // Validate frame, embedded Record ID, trailing filter fields,
                     // exact exhaustion, and canonical LE f32 vector bits before
-                    // copying vector bytes for cache publication (ADR 0019).
+                    // publishing validated `Arc<[f32]>` vectors (ADR 0019).
                     let (ranking, cached_vec) = codec.decode_vector_record_with(
                         candidate.record_id(),
                         raw,
                         |vec_bytes| {
-                            let ranking = exact_query.distance_le_bytes(vec_bytes)?;
-                            let cached_vec = ready_to_cache.map(|_| Arc::<[u8]>::from(vec_bytes));
-                            Ok((ranking, cached_vec))
+                            if ready_to_cache.is_some() {
+                                let vector = decode_canonical_le_f32s(vec_bytes, dimension)?;
+                                let ranking = exact_query.distance_validated(&vector)?;
+                                Ok((ranking, Some(vector)))
+                            } else {
+                                let ranking = exact_query.distance_le_bytes(vec_bytes)?;
+                                Ok((ranking, None))
+                            }
                         },
                     )?;
                     let id = candidate.take_record_id();
-                    if let Some(((tree_key, ready), vector_le_bytes)) =
-                        ready_to_cache.zip(cached_vec)
-                    {
+                    if let Some(((tree_key, ready), vector)) = ready_to_cache.zip(cached_vec) {
                         to_install.push(CachedRecordInstall {
                             index,
                             tree_key: tree_key.clone(),
                             partition: ready.partition,
                             record_id: id.clone(),
                             epoch: ready.epoch,
-                            vector_le_bytes,
+                            vector,
                         });
                     }
                     scored.push((id, ranking));
@@ -271,6 +250,75 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
         exact_rerank_candidates: u32::try_from(load_count)
             .map_err(|_| Error::new(ErrorKind::LimitExceeded))?,
     })
+}
+
+/// Resolves a candidate's `Ready`-leaf provenance against `trees`.
+fn ready_provenance<'a>(
+    candidate: &LeafCandidate,
+    trees: &'a [TreeKey],
+) -> Option<(&'a TreeKey, ReadyLeafRef)> {
+    let ready = candidate.ready_leaf()?;
+    let tree_key = trees.get(ready.tree as usize)?;
+    Some((tree_key, ready))
+}
+
+/// Batch-probes `cache` for all candidates in `batch` carrying valid `Ready`
+/// provenance, reusing `ready_slots` and `cached` across chunks.
+///
+/// Leaves `cached` empty when no candidate in `batch` has valid `Ready`
+/// provenance, and aligned 1:1 with `batch` otherwise.
+fn probe_batch_cache(
+    cache: &PartitionCache,
+    index: LogicalIndexId,
+    trees: &[TreeKey],
+    batch: &[LeafCandidate],
+    ready_slots: &mut Vec<usize>,
+    cached: &mut Vec<Option<Arc<[f32]>>>,
+) {
+    ready_slots.clear();
+    cached.clear();
+    let mut lookup_reqs = Vec::new();
+    for (slot, candidate) in batch.iter().enumerate() {
+        if let Some((tree_key, ready)) = ready_provenance(candidate, trees) {
+            if lookup_reqs.is_empty() {
+                lookup_reqs.reserve_exact(batch.len() - slot);
+            }
+            ready_slots.push(slot);
+            lookup_reqs.push((
+                tree_key,
+                ready.partition,
+                candidate.record_id().as_ref(),
+                ready.epoch,
+            ));
+        }
+    }
+    if lookup_reqs.is_empty() {
+        return;
+    }
+    let hits = cache.lookup_record_batch(index, &lookup_reqs);
+    if ready_slots.len() == batch.len() {
+        *cached = hits;
+    } else {
+        cached.resize(batch.len(), None);
+        for (&slot, hit) in ready_slots.iter().zip(hits) {
+            cached[slot] = hit;
+        }
+    }
+}
+
+async fn fetch_raw_records<'a, T: ReadOps>(
+    txn: &mut ReadLogicalTxn<'_, T>,
+    ids: impl ExactSizeIterator<Item = &'a Bytes> + Clone,
+) -> Result<std::vec::IntoIter<Option<Bytes>>> {
+    let expected = ids.len();
+    if expected == 0 {
+        return Ok(Vec::new().into_iter());
+    }
+    let fetched = txn.batch_get_raw_records(ids).await?;
+    if fetched.len() != expected {
+        return Err(Error::new(ErrorKind::Backend));
+    }
+    Ok(fetched.into_iter())
 }
 
 /// Validates `query` and runs exact reranking over `candidates`.
@@ -330,8 +378,8 @@ mod tests {
     use bytes::Bytes;
 
     use crate::api::{
-        CompareOp, DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, LogicalIndexId, Metric,
-        PartitionKey, Predicate, Result, Value,
+        DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, LogicalIndexId, Metric,
+        PartitionKey, Result, Value,
     };
     use crate::storage::ReadLogicalTxn;
     use crate::storage::keys::{self, TreeKey};
@@ -344,7 +392,6 @@ mod tests {
     use super::super::cache::PartitionCache;
     use super::super::candidates::ReadyLeafRef;
     use super::super::numeric::MetricKernel;
-    use super::super::predicate::CompiledFilter;
     use super::{ExactRerankOutcome, LeafCandidate, exact_rerank, exact_rerank_with_cache};
 
     const DIMENSION: usize = 3;
@@ -548,168 +595,6 @@ mod tests {
             let expected = oracle_topk(metric, &records.iter().collect::<Vec<_>>(), 5);
             assert_hits(&outcome, &expected);
             assert_eq!(outcome.exact_rerank_candidates(), expected_reads);
-        }
-    }
-
-    #[tokio::test]
-    async fn filtered_rerank_matches_the_filtered_oracle_for_every_metric() {
-        let records = fixture_records(24);
-        let predicates = [
-            // Numeric boundary: scores are exactly 0.0, 1.5, or -2.5.
-            (
-                Predicate::Compare {
-                    field: FieldId(2),
-                    op: CompareOp::GreaterOrEqual,
-                    value: Value::F64(1.5),
-                },
-                Box::new(|record: &TestRecord| record.score.is_some_and(|s| s >= 1.5))
-                    as Box<dyn Fn(&TestRecord) -> bool>,
-            ),
-            // Nested boolean: (tag = 'red' OR score < 0) AND score IS NOT NULL.
-            (
-                Predicate::And(vec![
-                    Predicate::Or(vec![
-                        Predicate::Compare {
-                            field: FieldId(1),
-                            op: CompareOp::Eq,
-                            value: Value::String("red".to_owned()),
-                        },
-                        Predicate::Compare {
-                            field: FieldId(2),
-                            op: CompareOp::Lt,
-                            value: Value::F64(0.0),
-                        },
-                    ]),
-                    Predicate::IsNotNull(FieldId(2)),
-                ]),
-                Box::new(|record: &TestRecord| {
-                    (record.tag == Some("red") || record.score.is_some_and(|s| s < 0.0))
-                        && record.score.is_some()
-                }),
-            ),
-        ];
-
-        for metric in [Metric::L2, Metric::InnerProduct, Metric::Cosine] {
-            let manifest = manifest(metric);
-            for (predicate, oracle) in &predicates {
-                let compiled =
-                    CompiledFilter::compile(predicate.clone(), &manifest).expect("compile");
-                let filtered: Vec<_> = records
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, record)| compiled.matches(&record.fields()).expect("filter"))
-                    .map(|(index, record)| candidate(record, index as f64))
-                    .collect();
-                let expected_reads = filtered.len() as u32;
-                let data = record_data(&manifest, &records);
-                let outcome = rerank(&manifest, mock_txn(data), filtered, 4)
-                    .await
-                    .expect("rerank succeeds");
-                let qualifying: Vec<&TestRecord> = records.iter().filter(|r| oracle(r)).collect();
-                let expected = oracle_topk(metric, &qualifying, 4);
-                assert_hits(&outcome, &expected);
-                assert_eq!(outcome.exact_rerank_candidates(), expected_reads);
-            }
-        }
-    }
-
-    #[test]
-    fn predicate_boundaries_match_a_three_valued_oracle() {
-        let manifest = manifest(Metric::L2);
-        let records = [
-            TestRecord {
-                id: "nulls".to_owned(),
-                vector: [1.0, 0.0, 0.0],
-                bucket: 0,
-                tag: None,
-                score: None,
-            },
-            TestRecord {
-                id: "empty".to_owned(),
-                vector: [0.0, 1.0, 0.0],
-                bucket: 1,
-                tag: Some(""),
-                score: Some(0.0),
-            },
-            TestRecord {
-                id: "red".to_owned(),
-                vector: [0.0, 0.0, 1.0],
-                bucket: 2,
-                tag: Some("red"),
-                score: Some(1.5),
-            },
-            TestRecord {
-                id: "blue".to_owned(),
-                vector: [1.0, 1.0, 0.0],
-                bucket: 3,
-                tag: Some("blue"),
-                score: Some(-1.5),
-            },
-            TestRecord {
-                id: "red-neg".to_owned(),
-                vector: [1.0, 0.0, 1.0],
-                bucket: 4,
-                tag: Some("red"),
-                score: Some(-1.5),
-            },
-        ];
-        let compare = |field: u16, op: CompareOp, value: Value| Predicate::Compare {
-            field: FieldId(field),
-            op,
-            value,
-        };
-        let cases: Vec<(Predicate, Vec<&str>)> = vec![
-            // Boundary equality and inequality include the exact boundary.
-            (
-                compare(2, CompareOp::LessOrEqual, Value::F64(0.0)),
-                vec!["empty", "blue", "red-neg"],
-            ),
-            (
-                compare(1, CompareOp::Eq, Value::String(String::new())),
-                vec!["empty"],
-            ),
-            (
-                compare(1, CompareOp::NotEq, Value::String(String::new())),
-                vec!["red", "blue", "red-neg"],
-            ),
-            // NOT over a NULL-comparing expression is still UNKNOWN.
-            (
-                Predicate::Not(Box::new(compare(
-                    1,
-                    CompareOp::Eq,
-                    Value::String("red".to_owned()),
-                ))),
-                vec!["empty", "blue"],
-            ),
-            (Predicate::IsNull(FieldId(2)), vec!["nulls"]),
-            (
-                Predicate::IsNotNull(FieldId(1)),
-                vec!["empty", "red", "blue", "red-neg"],
-            ),
-            // Nested boolean over both fields.
-            (
-                Predicate::And(vec![
-                    Predicate::Or(vec![
-                        compare(1, CompareOp::Eq, Value::String("red".to_owned())),
-                        compare(2, CompareOp::Lt, Value::F64(0.0)),
-                    ]),
-                    Predicate::IsNotNull(FieldId(2)),
-                ]),
-                vec!["red", "blue", "red-neg"],
-            ),
-        ];
-
-        for (predicate, expected) in cases {
-            let compiled = CompiledFilter::compile(predicate, &manifest).expect("compile");
-            let admitted: Vec<&[u8]> = records
-                .iter()
-                .filter(|record| compiled.matches(&record.fields()).expect("filter"))
-                .map(|record| record.id.as_bytes())
-                .collect();
-            assert_eq!(
-                admitted,
-                expected.iter().map(|id| id.as_bytes()).collect::<Vec<_>>()
-            );
         }
     }
 

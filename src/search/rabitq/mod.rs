@@ -23,8 +23,8 @@ const _: () = assert!(MAX_DIMENSION <= u16::MAX as usize);
 
 /// Canonical RaBitQ bytes already proven valid for one vector dimension.
 ///
-/// Values can only be minted inside this module by [`RaBitQ::quantize_validated`]
-/// or after full wire validation via [`RaBitQ::validate_bytes`], letting trusted
+/// Values can only be minted inside this module by [`Self::quantize`] or after
+/// full wire validation via [`Self::validate_bytes`], letting trusted
 /// `LeafEntry` producers avoid re-validating bytes they just quantized or decoded.
 #[derive(Clone, Eq, PartialEq)]
 pub(crate) struct ValidatedRaBitQ {
@@ -33,6 +33,25 @@ pub(crate) struct ValidatedRaBitQ {
 }
 
 impl ValidatedRaBitQ {
+    /// Quantizes one finite, metric-preprocessed, rotated vector and tags the
+    /// resulting canonical payload with its validated dimension.
+    pub(crate) fn quantize(vector: &[f32]) -> Result<Self> {
+        let bytes = codec::quantize(vector)?;
+        let dimension = u16::try_from(vector.len()).map_err(|_| Error::invalid_argument())?;
+        Ok(Self { dimension, bytes })
+    }
+
+    /// Validates an owned persistent payload for `dimension` and wraps it as
+    /// canonically valid for trusted re-encoding.
+    pub(crate) fn validate_bytes(encoded: Bytes, dimension: usize) -> Result<Self> {
+        codec::validate(&encoded, dimension)?;
+        let dimension = u16::try_from(dimension).map_err(|_| Error::new(ErrorKind::Corruption))?;
+        Ok(Self {
+            dimension,
+            bytes: encoded,
+        })
+    }
+
     /// Returns the dimension for which these RaBitQ bytes are canonically valid.
     pub(crate) const fn dimension(&self) -> usize {
         self.dimension as usize
@@ -44,6 +63,7 @@ impl ValidatedRaBitQ {
     }
 
     /// Consumes the wrapper and returns the canonical RaBitQ bytes.
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn into_bytes(self) -> Bytes {
         self.bytes
     }
@@ -57,16 +77,6 @@ impl fmt::Debug for ValidatedRaBitQ {
             .field("bytes", &"[REDACTED]")
             .finish()
     }
-}
-
-/// One borrowed canonical absolute RaBitQ payload.
-///
-/// Layout: 8-byte little-endian header (`scale: f32`, `code_norm_squared: u32`)
-/// followed by `dimension` contiguous signed `i8` codes in `[-127, 127]`
-/// (`-128` is rejected fail-closed on decode).
-pub(crate) struct RaBitQ<'a> {
-    header: CodeHeader,
-    codes: &'a [u8],
 }
 
 /// Numeric metadata shared by persistent storage and the decoded cache form.
@@ -86,14 +96,31 @@ impl CodeHeader {
     }
 }
 
-/// Validates a persistent RaBitQ payload and appends its signed `i8` codes
-/// directly into `codes_out` in a single fused pass.
+/// Returns the exact payload length (`8 + dimension`) for a dimension.
+pub(crate) fn encoded_len(dimension: usize) -> Result<usize> {
+    codec::encoded_len(dimension)
+}
+
+/// Validates a persistent RaBitQ payload without allocating or retaining a view.
+pub(crate) fn validate(encoded: &[u8], dimension: usize) -> Result<()> {
+    codec::validate(encoded, dimension).map(|_| ())
+}
+
+/// Validates a persistent RaBitQ payload via flat SIMD scans and appends its
+/// signed `i8` codes directly into `codes_out`.
 pub(crate) fn decode_into(
     encoded: &[u8],
     dimension: usize,
     codes_out: &mut Vec<i8>,
 ) -> Result<CodeHeader> {
     codec::decode_into(encoded, dimension, codes_out)
+}
+
+/// Test-only borrowed view over one canonical absolute RaBitQ payload.
+#[cfg(test)]
+pub(crate) struct RaBitQ<'a> {
+    header: CodeHeader,
+    codes: &'a [u8],
 }
 
 /// Appends a payload already validated for `dimension` into `codes_out`.
@@ -108,24 +135,11 @@ pub(crate) fn append_validated_leaf_bytes(
     decoded.header
 }
 
+#[cfg(test)]
 impl<'a> RaBitQ<'a> {
-    /// Returns the exact payload length (`8 + dimension`) for a dimension.
-    pub(crate) fn encoded_len(dimension: usize) -> Result<usize> {
-        codec::encoded_len(dimension)
-    }
-
     /// Quantizes one finite, metric-preprocessed, rotated vector.
-    #[cfg(test)]
     pub(crate) fn quantize(vector: &[f32]) -> Result<Bytes> {
-        Self::quantize_validated(vector).map(ValidatedRaBitQ::into_bytes)
-    }
-
-    /// Quantizes one finite, metric-preprocessed, rotated vector and tags the
-    /// resulting canonical payload with its validated dimension.
-    pub(crate) fn quantize_validated(vector: &[f32]) -> Result<ValidatedRaBitQ> {
-        let bytes = codec::quantize(vector)?;
-        let dimension = u16::try_from(vector.len()).map_err(|_| Error::invalid_argument())?;
-        Ok(ValidatedRaBitQ { dimension, bytes })
+        ValidatedRaBitQ::quantize(vector).map(ValidatedRaBitQ::into_bytes)
     }
 
     /// Borrows and validates one persistent payload without copying its codes.
@@ -133,36 +147,19 @@ impl<'a> RaBitQ<'a> {
         codec::decode(encoded, dimension)
     }
 
-    /// Validates a persistent payload without allocating or retaining a view.
-    pub(crate) fn validate(encoded: &'a [u8], dimension: usize) -> Result<()> {
-        Self::decode(encoded, dimension).map(|_| ())
-    }
-
-    /// Validates an owned persistent payload for `dimension` and wraps it as
-    /// canonically valid for trusted re-encoding.
-    pub(crate) fn validate_bytes(encoded: Bytes, dimension: usize) -> Result<ValidatedRaBitQ> {
-        codec::decode(&encoded, dimension)?;
-        let dimension = u16::try_from(dimension).map_err(|_| Error::new(ErrorKind::Corruption))?;
-        Ok(ValidatedRaBitQ {
-            dimension,
-            bytes: encoded,
-        })
-    }
-
     /// Borrows bytes validated by the Leaf Entry decoder for this Manifest dimension.
     /// A general `LeafEntry::new` does not establish that invariant.
-    #[cfg(test)]
     pub(super) fn from_validated_leaf_bytes(encoded: &'a [u8], dimension: usize) -> Self {
         codec::from_validated_bytes(encoded, dimension)
     }
 
     /// Computes the integer-dot rough distance directly on a borrowed payload.
-    #[cfg(test)]
     pub(crate) fn approximate_distance(&self, query: &RaBitQQuery) -> f64 {
         score::approximate_distance(self, query)
     }
 }
 
+#[cfg(test)]
 impl fmt::Debug for RaBitQ<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("RaBitQ([REDACTED])")
