@@ -532,11 +532,6 @@ pub(crate) fn cache_lookup_batch(level: PartitionKind, result: CacheLookupResult
     increment_counter(&keys::CACHE_LOOKUP[level.index()][result.index()], count);
 }
 
-/// Counts one Partition Cache install by level and result.
-pub(crate) fn cache_install(level: PartitionKind, result: CacheInstallResult) {
-    cache_install_batch(level, result, 1);
-}
-
 /// Counts a batch of Partition Cache installs by level and result.
 pub(crate) fn cache_install_batch(level: PartitionKind, result: CacheInstallResult, count: u64) {
     if count == 0 {
@@ -924,7 +919,7 @@ mod tests {
             routing_graph_restored(Duration::from_millis(2));
             drop(mutation_stage_started(MutationStage::Routing));
             cache_lookup(PartitionKind::Leaf, CacheLookupResult::Hit);
-            cache_install(PartitionKind::Internal, CacheInstallResult::SkippedStale);
+            cache_install_batch(PartitionKind::Internal, CacheInstallResult::SkippedStale, 1);
             cache_bytes(512);
             fixup_admission(FixupAdmission::Duplicate, 2);
             fixup_backlog(3);

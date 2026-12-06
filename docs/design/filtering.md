@@ -60,9 +60,9 @@ it into exact SQL three-valued Negation Normal Form (pushing `Not` down via De
 Morgan's laws, operator inversion, `NOT(In(nonempty)) = NotIn`, `NOT(In([])) = TRUE`,
 and `NOT(IsNull) = IsNotNull`), constant-folds into `Unsatisfiable`, `MatchAll`,
 or a residual `Expr(CompiledPredicate)`, decomposes top-level `And` into
-pure-Tree-Key, mixed, and pure-leaf conjuncts (so non-mixed queries borrow one
-`TreePredicates::Borrowed` or share one `TreePredicates::Shared` leaf residual
-without per-tree AST cloning), compiles
+pure-Tree-Key, mixed, and pure-leaf conjuncts (so non-mixed queries share one
+`TreePredicates::Shared` leaf residual, borrowing directly when no Tree Key
+terms are stripped, without per-tree AST cloning), compiles
 atomic terms into monomorphic typed predicates bound to dense non-Tree-Key
 `LeafColumns` ordinals and `SynopsisSlot`s with sorted deduplicated membership
 sets, and precomputes multi-probe `(byte_idx, mask)` Bloom probe coordinates for
@@ -120,10 +120,10 @@ Predicates not captured by exact keys or ranges remain part of exact evaluation.
 
 Because `CompiledFilter` decomposes top-level `And` into pure-Tree-Key, mixed,
 and pure-leaf conjuncts, non-mixed queries evaluate pure-Tree-Key conjuncts
-during directory acceptance and assign every surviving tree one borrowed
-`TreePredicates::Borrowed` or shared `TreePredicates::Shared` residual (or
-`TreePredicates::None` when no leaf conjunct remains) with zero per-tree AST
-cloning. Only genuinely mixed
+during directory acceptance and assign every surviving tree one shared
+`TreePredicates::Shared` residual (borrowing directly when no Tree Key terms are
+stripped, or `TreePredicates::None` when no leaf conjunct remains) with zero
+per-tree AST cloning. Only genuinely mixed
 expressions specialize per tree via `CompiledFilter::specialize_for_tree`
 (sharing immutable `Arc` subtrees and compiled membership sets), producing
 `TreePredicates::PerTree` when surviving trees yield distinct residuals: trees

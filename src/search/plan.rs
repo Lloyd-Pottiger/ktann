@@ -15,6 +15,7 @@
 //! `batch_scan_raw_validated` waves (multi-range). Non-mixed filters reuse a
 //! single `TreePredicates::Shared` residual without per-tree AST cloning.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fmt;
 use std::num::NonZeroU8;
@@ -45,26 +46,70 @@ const SPARSE_EXACT_MIN_BATCH: usize = 16;
 
 /// Residual per-leaf filter(s) after specializing the query filter for every
 /// enumerated Tree Key.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) enum TreePredicates<'a> {
     /// Every surviving tree needs no per-leaf filtering (unfiltered query,
     /// tautology, or every Tree Key specialized the filter to `MatchAll`).
+    #[default]
     None,
-    /// Every surviving tree shares one borrowed residual predicate without cloning.
-    Borrowed(&'a CompiledPredicate),
-    /// Every surviving tree shares one owned residual predicate (pure Tree Key
-    /// conjuncts stripped).
-    Shared(CompiledPredicate),
+    /// Every surviving tree shares one residual predicate (borrowed directly
+    /// from the query filter when no Tree Key terms were stripped, or owned
+    /// after stripping pure Tree Key conjuncts).
+    Shared(Cow<'a, CompiledPredicate>),
     /// Multiple surviving trees specialized to distinct per-tree residuals,
     /// aligned one-to-one with [`TreeKeyEnumeration::trees`].
     PerTree(Vec<Option<CompiledPredicate>>),
 }
 
-impl TreePredicates<'_> {
+impl<'a> TreePredicates<'a> {
+    /// Builds the shared leaf predicate for a non-mixed `filter`, borrowing
+    /// directly when no Tree Key terms need stripping.
+    fn from_shared_filter(filter: &'a CompiledFilter) -> Self {
+        if !filter.references_tree_key() {
+            match filter {
+                CompiledFilter::Expr(predicate) => Self::Shared(Cow::Borrowed(predicate)),
+                CompiledFilter::Unsatisfiable | CompiledFilter::MatchAll => Self::None,
+            }
+        } else {
+            match filter.clone().into_shared_leaf_predicate() {
+                Some(predicate) => Self::Shared(Cow::Owned(predicate)),
+                None => Self::None,
+            }
+        }
+    }
+
     /// Returns whether any surviving tree still requires per-leaf filtering.
     #[must_use]
-    pub(crate) const fn has_leaf_predicate(&self) -> bool {
-        !matches!(self, Self::None)
+    pub(crate) fn has_leaf_predicate(&self) -> bool {
+        match self {
+            Self::None => false,
+            Self::Shared(_) => true,
+            Self::PerTree(predicates) => predicates.iter().any(Option::is_some),
+        }
+    }
+
+    /// Returns whether any surviving tree's residual predicate can prune via
+    /// persisted `PartitionSynopsis` metadata.
+    #[must_use]
+    pub(crate) fn uses_any_synopsis(&self) -> bool {
+        match self {
+            Self::None => false,
+            Self::Shared(predicate) => predicate.uses_synopsis(),
+            Self::PerTree(predicates) => predicates
+                .iter()
+                .flatten()
+                .any(CompiledPredicate::uses_synopsis),
+        }
+    }
+
+    /// Returns the residual leaf predicate active for `tree`, if any.
+    #[must_use]
+    pub(crate) fn for_tree(&self, tree: u32) -> Option<&CompiledPredicate> {
+        match self {
+            Self::None => None,
+            Self::Shared(predicate) => Some(predicate.as_ref()),
+            Self::PerTree(per_tree) => per_tree.get(tree as usize).and_then(Option::as_ref),
+        }
     }
 
     /// Collapses a per-tree vector into the cheapest representation.
@@ -82,7 +127,7 @@ impl TreePredicates<'_> {
             });
         if all_equal_some {
             return match per_tree.into_iter().next() {
-                Some(Some(single)) => Self::Shared(single),
+                Some(Some(single)) => Self::Shared(Cow::Owned(single)),
                 _ => Self::None,
             };
         }
@@ -129,14 +174,12 @@ impl<'a> TreeKeyEnumeration<'a> {
     /// `TreeManifest` was already validated in the startup batch, borrowing
     /// `filter` directly with zero AST or `Arc` cloning.
     pub(crate) fn from_single_tree(tree: TreeKey, filter: &'a CompiledFilter) -> Self {
-        let predicates = match filter {
-            CompiledFilter::Unsatisfiable => return Self::empty(),
-            CompiledFilter::MatchAll => TreePredicates::None,
-            CompiledFilter::Expr(predicate) => TreePredicates::Borrowed(predicate),
-        };
+        if matches!(filter, CompiledFilter::Unsatisfiable) {
+            return Self::empty();
+        }
         Self {
             trees: vec![tree],
-            predicates,
+            predicates: TreePredicates::from_shared_filter(filter),
             scanned_tree_keys: 1,
             scanned_tree_key_budget_exhausted: false,
         }
@@ -154,25 +197,18 @@ impl<'a> TreeKeyEnumeration<'a> {
         if matches!(filter, CompiledFilter::Unsatisfiable) {
             return Ok(Self::empty());
         }
-        if !filter.references_tree_key() {
-            return Ok(Self::from_single_tree(tree, filter));
-        }
         let (trees, predicates) = if filter.has_mixed_tree_leaf() {
             let (tree_types_buf, field_count) = manifest.tree_key_types();
             let ordinals = manifest.tree_key_ordinals();
             match filter.specialize_for_tree(&tree, &tree_types_buf[..field_count], &ordinals)? {
                 CompiledFilter::Unsatisfiable => (Vec::new(), TreePredicates::None),
                 CompiledFilter::MatchAll => (vec![tree], TreePredicates::None),
-                CompiledFilter::Expr(residual) => (vec![tree], TreePredicates::Shared(residual)),
+                CompiledFilter::Expr(residual) => {
+                    (vec![tree], TreePredicates::Shared(Cow::Owned(residual)))
+                }
             }
         } else {
-            // Non-mixed `ExactKeys([tree])`: `plan_tree_keys` already proved `tree`
-            // matches all pure-Tree-Key conjuncts; retain only the shared leaf residual.
-            let pred = filter
-                .clone()
-                .into_shared_leaf_predicate()
-                .map_or(TreePredicates::None, TreePredicates::Shared);
-            (vec![tree], pred)
+            (vec![tree], TreePredicates::from_shared_filter(filter))
         };
         Ok(Self {
             trees,
@@ -488,7 +524,7 @@ pub(crate) async fn enumerate_tree_keys<'a, T: ReadOps>(
                         let PersistentValue::TreeManifest(_) = value else {
                             return Err(Error::new(ErrorKind::Corruption));
                         };
-                        acc.accept_checked(tree_key)?;
+                        let _ = acc.try_accept(tree_key)?;
                     }
                 } else {
                     let batch_keys = chunk
@@ -524,38 +560,6 @@ pub(crate) async fn enumerate_tree_keys<'a, T: ReadOps>(
                 }
             }
         }
-        TreeKeyPlan::Ranges(ranges) if ranges.len() == 1 => {
-            let range = LogicalRange::tree_manifest_plan(manifest, ranges[0].clone());
-            let mut cursor: Option<LogicalScanCursor> = None;
-            let mut first_page = true;
-            loop {
-                if acc.remaining == 0 {
-                    acc.exhausted = true;
-                    break;
-                }
-                if first_page {
-                    check()?;
-                } else {
-                    super::cooperate(check).await?;
-                }
-                first_page = false;
-                let (items, next_cursor) = txn
-                    .scan_raw_validated(
-                        &range,
-                        cursor.as_ref(),
-                        ScanLimits {
-                            item_limit: page_limits.item_limit.min(acc.remaining as usize),
-                            byte_limit: page_limits.byte_limit,
-                        },
-                    )
-                    .await?;
-                acc.accept_raw_page_checked(items)?;
-                match next_cursor {
-                    Some(next) => cursor = Some(next),
-                    None => break,
-                }
-            }
-        }
         TreeKeyPlan::Ranges(ranges) => {
             let mut first_step = true;
             'waves: for wave in ranges.chunks(DIRECTORY_BATCH_SCAN) {
@@ -585,9 +589,6 @@ pub(crate) async fn enumerate_tree_keys<'a, T: ReadOps>(
                         },
                     )
                     .await?;
-                if pages.len() != logical_ranges.len() {
-                    return Err(Error::new(ErrorKind::Backend));
-                }
 
                 for (range_idx, (range, (items, mut next_cursor))) in
                     logical_ranges.iter().zip(pages).enumerate()
@@ -614,7 +615,9 @@ pub(crate) async fn enumerate_tree_keys<'a, T: ReadOps>(
                                 },
                             )
                             .await?;
-                        acc.accept_raw_page_checked(cont_items)?;
+                        if !acc.accept_raw_page_bounded(cont_items)? {
+                            break 'waves;
+                        }
                         next_cursor = cont_cursor;
                     }
                 }
@@ -636,19 +639,7 @@ pub(crate) async fn enumerate_tree_keys<'a, T: ReadOps>(
         match mode {
             EnumFilterMode::SpecializeMixed => TreePredicates::from_per_tree(per_tree),
             EnumFilterMode::AcceptDirectly | EnumFilterMode::FilterTreeOnly => {
-                if !filter.references_tree_key() {
-                    match filter {
-                        CompiledFilter::Expr(predicate) => TreePredicates::Borrowed(predicate),
-                        CompiledFilter::Unsatisfiable | CompiledFilter::MatchAll => {
-                            TreePredicates::None
-                        }
-                    }
-                } else {
-                    match filter.clone().into_shared_leaf_predicate() {
-                        Some(predicate) => TreePredicates::Shared(predicate),
-                        None => TreePredicates::None,
-                    }
-                }
+                TreePredicates::from_shared_filter(filter)
             }
         }
     };
@@ -735,14 +726,6 @@ impl EnumeratedTrees<'_> {
         Ok(())
     }
 
-    fn accept_checked(&mut self, tree_key: &TreeKey) -> Result<()> {
-        self.remaining = self
-            .remaining
-            .checked_sub(1)
-            .ok_or_else(|| Error::new(ErrorKind::Backend))?;
-        self.accept(tree_key)
-    }
-
     fn try_accept(&mut self, tree_key: &TreeKey) -> Result<bool> {
         if self.remaining == 0 {
             self.exhausted = true;
@@ -751,15 +734,6 @@ impl EnumeratedTrees<'_> {
         self.remaining -= 1;
         self.accept(tree_key)?;
         Ok(true)
-    }
-
-    fn accept_raw_page_checked(&mut self, items: Vec<(Bytes, Bytes)>) -> Result<()> {
-        for (raw_key, raw_value) in items {
-            let tree_key =
-                decode_raw_tree_manifest(self.manifest, self.tree_types, raw_key, raw_value)?;
-            self.accept_checked(&tree_key)?;
-        }
-        Ok(())
     }
 
     fn accept_raw_page_bounded(&mut self, items: Vec<(Bytes, Bytes)>) -> Result<bool> {
@@ -2258,7 +2232,7 @@ mod tests {
         assert_eq!(enumeration.scanned_tree_keys(), 3);
         assert!(matches!(
             enumeration.predicates(),
-            TreePredicates::Shared(_) | TreePredicates::Borrowed(_)
+            TreePredicates::Shared(_)
         ));
         assert_eq!(
             tree_values(&enumeration, &types),

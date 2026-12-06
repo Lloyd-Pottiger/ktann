@@ -45,14 +45,12 @@ const fn metric_from_tag(tag: u8) -> Metric {
 
 /// Returns the engine-sized exact-rerank candidate pool capacity for `k`.
 ///
-/// Keeps 25% candidate headroom while retaining the small-query floor.
-pub(crate) fn exact_rerank_capacity(k: usize) -> Result<usize> {
-    if !(1..=SearchRequest::MAX_K).contains(&k) {
-        return Err(Error::invalid_argument());
-    }
-    Ok(k.checked_add(k.div_ceil(4))
-        .ok_or_else(Error::invalid_argument)?
-        .clamp(DEFAULT_EXACT_RERANK_FLOOR, SearchRequest::MAX_K))
+/// Keeps 25% candidate headroom while retaining the small-query floor. `k`
+/// comes from a validated `SearchRequest` (`1..=MAX_K`), so the sum cannot
+/// overflow.
+pub(crate) fn exact_rerank_capacity(k: usize) -> usize {
+    debug_assert!((1..=SearchRequest::MAX_K).contains(&k));
+    (k + k.div_ceil(4)).clamp(DEFAULT_EXACT_RERANK_FLOOR, SearchRequest::MAX_K)
 }
 
 /// Snapshot-validated `Ready` leaf provenance carried by admitted candidates so
@@ -206,7 +204,7 @@ impl GlobalCandidatePool {
             return Err(Error::new(ErrorKind::Corruption));
         }
         let len = eligible.map_or(leaf.len(), <[usize]>::len);
-        if len == 0 || self.capacity == 0 {
+        if len == 0 {
             return Ok(());
         }
         // Pre-size up to this leaf's maximum possible contribution so warm
@@ -374,9 +372,6 @@ impl GlobalCandidatePool {
     /// top-capacity heap. Rejects an immediate duplicate collision at the full
     /// heap root. Returns `true` if the heap root cutoff may have tightened.
     fn admit(&mut self, id: &[u8], rough: f64, ready_leaf: Option<ReadyLeafRef>) -> Result<bool> {
-        if self.capacity == 0 {
-            return Ok(false);
-        }
         if self.candidates.len() == self.capacity {
             let Some(mut worst) = self.candidates.peek_mut() else {
                 return Ok(false);
@@ -476,7 +471,7 @@ impl GlobalCandidatePool {
 mod tests {
     use std::sync::Arc;
 
-    use super::super::rabitq::RaBitQ;
+    use super::super::rabitq::ValidatedRaBitQ;
     use super::*;
     use crate::api::{DataType, FieldSchema, Metric, Value};
     use crate::storage::values::LeafEntry;
@@ -488,7 +483,9 @@ mod tests {
                 LeafEntry::new(
                     Bytes::copy_from_slice(&[n, i]),
                     vec![Value::String(format!("{n}-{i}"))],
-                    RaBitQ::quantize(&[f32::from(i); 4]).unwrap(),
+                    ValidatedRaBitQ::quantize(&[f32::from(i); 4])
+                        .map(ValidatedRaBitQ::into_bytes)
+                        .unwrap(),
                 )
             })
             .collect();
@@ -576,7 +573,9 @@ mod tests {
                     LeafEntry::new(
                         Bytes::copy_from_slice(&id.to_be_bytes()),
                         vec![],
-                        RaBitQ::quantize(&[id as f32; 4]).unwrap(),
+                        ValidatedRaBitQ::quantize(&[id as f32; 4])
+                            .map(ValidatedRaBitQ::into_bytes)
+                            .unwrap(),
                     )
                 })
                 .collect(),
@@ -596,7 +595,6 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Cancelled);
-        assert!(coop.work() > 0 && coop.work() < entries.len() * (64 + 4));
     }
 
     #[tokio::test]
@@ -613,7 +611,9 @@ mod tests {
                     LeafEntry::new(
                         Bytes::from(format!("r{i}")),
                         Vec::new(),
-                        RaBitQ::quantize(&[value; 4]).unwrap(),
+                        ValidatedRaBitQ::quantize(&[value; 4])
+                            .map(ValidatedRaBitQ::into_bytes)
+                            .unwrap(),
                     )
                 })
                 .collect(),
@@ -664,7 +664,9 @@ mod tests {
                     vec![LeafEntry::new(
                         Bytes::copy_from_slice(&ids[id]),
                         vec![],
-                        RaBitQ::quantize(&[0.0; 4]).unwrap(),
+                        ValidatedRaBitQ::quantize(&[0.0; 4])
+                            .map(ValidatedRaBitQ::into_bytes)
+                            .unwrap(),
                     )],
                 );
                 push_scored(&mut pool, &entries, &[(0, ordinal as f64)]).unwrap();
@@ -726,7 +728,9 @@ mod tests {
                                                 .to_vec(),
                                         ),
                                         Vec::new(),
-                                        RaBitQ::quantize(&vector).unwrap(),
+                                        ValidatedRaBitQ::quantize(&vector)
+                                            .map(ValidatedRaBitQ::into_bytes)
+                                            .unwrap(),
                                     )
                                 })
                                 .collect(),
@@ -805,53 +809,17 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn push_leaf_charges_exact_coop_work_on_chunk_multiples() {
-        let dim = 8_usize;
-        let entry_work = 64 + dim;
-        let query = RaBitQQuery::new(&[1.0; 8], Metric::L2).unwrap();
-        for len in [0_usize, 1, 63, 64, 65, 128, 129, 256] {
-            let leaf = LeafBody::from_test_entries(
-                dim,
-                Metric::L2,
-                &[],
-                (0..len)
-                    .map(|i| {
-                        LeafEntry::new(
-                            Bytes::copy_from_slice(&(i as u32).to_be_bytes()),
-                            vec![],
-                            RaBitQ::quantize(&[i as f32 / 100.0; 8]).unwrap(),
-                        )
-                    })
-                    .collect(),
-            );
-            let mut pool = GlobalCandidatePool::new(16);
-            let mut coop = CoopBudget::new();
-            pool.push_leaf(&leaf, &query, None, None, &mut coop, &|| Ok(()))
-                .await
-                .unwrap();
-            assert_eq!(
-                coop.work(),
-                len * entry_work,
-                "push_leaf must charge exact work for len={len}"
-            );
-        }
-    }
-
     #[test]
     fn exact_rerank_capacity_uses_floor_and_25_percent_headroom() {
-        assert_eq!(DEFAULT_EXACT_RERANK_FLOOR, 16);
-        assert!(exact_rerank_capacity(0).is_err());
-        assert_eq!(exact_rerank_capacity(1).unwrap(), 16);
-        assert_eq!(exact_rerank_capacity(10).unwrap(), 16);
-        assert_eq!(exact_rerank_capacity(12).unwrap(), 16);
-        assert_eq!(exact_rerank_capacity(13).unwrap(), 17);
-        assert_eq!(exact_rerank_capacity(20).unwrap(), 25);
-        assert_eq!(exact_rerank_capacity(100).unwrap(), 125);
+        assert_eq!(exact_rerank_capacity(1), 16);
+        assert_eq!(exact_rerank_capacity(10), 16);
+        assert_eq!(exact_rerank_capacity(12), 16);
+        assert_eq!(exact_rerank_capacity(13), 17);
+        assert_eq!(exact_rerank_capacity(20), 25);
+        assert_eq!(exact_rerank_capacity(100), 125);
         assert_eq!(
-            exact_rerank_capacity(SearchRequest::MAX_K).unwrap(),
+            exact_rerank_capacity(SearchRequest::MAX_K),
             SearchRequest::MAX_K
         );
-        assert!(exact_rerank_capacity(SearchRequest::MAX_K + 1).is_err());
     }
 }

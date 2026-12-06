@@ -95,8 +95,7 @@ an all-zero header and zero code bytes.
 The payload is a fixed `8 + dimension` bytes: an 8-byte little-endian header
 (`scale: f32`, `code_norm_squared: u32`) followed directly by `dimension`
 contiguous `i8` code bytes. Dimension comes from the Manifest, so `LeafEntry`
-carries no redundant `u32` RaBitQ byte-length prefix, and no
-`reconstruction_error_upper` field is stored. Wrong length, any `-128` (`0x80`)
+carries no redundant `u32` RaBitQ byte-length prefix. Wrong length, any `-128` (`0x80`)
 code byte, inconsistent norm, negative/non-finite metadata, or noncanonical zero
 is `Corruption`. Decoding into a cached SoA `LeafBody` uses single-pass fused
 validation (`decode_into`) writing signed `i8` codes directly into flat buffers
@@ -112,10 +111,10 @@ and scale are query scratch; the persistent vector codec and exact reranking are
 unchanged. For signed `i8` query and stored components both in `[-127, 127]`,
 `S = sum(a_i * c_i)` is exact and overflow-free in `i32` up to
 `MAX_DIMENSION = 16,384` (`127 * 127 * 16,384 = 264,257,536 <= i32::MAX`). The
-inner kernels (`dot_i8_i8` and 4-way `dot_i8_i8_4`) hold hoisted `[i32; 8]`
-accumulators in pure safe Rust so LLVM auto-vectorizes cleanly to ARM64 NEON
-`sdot.4s` / x86 AVX2 `vpdpbusd` without inner-loop horizontal reductions. The
-dot estimate is `D = f64(S) * query_scale * f64(code_scale)`.
+inner kernels are pure safe Rust: `dot_i8_i8` is a widening iterator sum, and
+the 4-way `dot_i8_i8_4` shares each query load across four independent scalar
+`i32` reductions so LLVM auto-vectorizes it (for example to ARM64 NEON
+`sdot.4s`). The dot estimate is `D = f64(S) * query_scale * f64(code_scale)`.
 
 | Metric | rough distance |
 | --- | --- |
@@ -123,9 +122,8 @@ dot estimate is `D = f64(S) * query_scale * f64(code_scale)`.
 | Cosine | `1.0 - D` |
 | Squared L2 | `max(0.0, norm(q)^2 + recon_norm_sq - 2.0 * D)` |
 
-Conservative interval arithmetic and `reconstruction_error_upper` have been
-removed; candidate ranking uses the rough score directly, and final Search Hit
-distances always use exact `f64` reranking over original vectors.
+Candidate ranking uses the rough score directly, and final Search Hit distances
+always use exact `f64` reranking over original vectors.
 
 ### 3.1 Admission against the global rough-distance heap
 
@@ -280,7 +278,7 @@ Traversal batches snapshot metadata reads via `ReadLogicalTxn::batch_get_raw`
 allocations) for a funded prefix of up to `PARTITION_METADATA_BATCH = 1_024`
 non-root partitions — coalescing both leaves and non-root internal partitions
 (including `PartitionLocalHnsw` internals) into
-`VisitBatch::Prefetch` so their snapshot Headers are read in one batch. For
+`BatchKind::Beam` so their snapshot Headers are read in one batch. For
 filtered leaf visits on schemas with synopsis-tracked fields:
 
 - before issuing `batch_get_raw`, traversal probes
@@ -302,8 +300,8 @@ filtered leaf visits on schemas with synopsis-tracked fields:
 
 Pure-vector, Tree-Key-only, and all-`SynopsisConfig::None` schemas persist no
 synopses and perform zero synopsis reads. During multi-tree fan-out, consecutive
-guaranteed-funded roots (`VisitBatch::RootBatch`,
-`2..=min(remaining_roots, remaining_visits / 3)`) batch root Headers in
+guaranteed-funded roots (`BatchKind::Roots`,
+`1..=max(1, remaining_visits / 3)`) batch root Headers in
 round #1 (deferring any filtered level-1 root `Synopsis` resolution to the
 batched round #2 cache peek / follow-up read so internal roots incur zero
 speculative `Synopsis` reads) AND coalesce `Ready | Splitting` root body scans
@@ -324,7 +322,7 @@ failure aborts the search, and detached CPU work retains admission until exit.
 Within each funded prefix, traversal validates metadata, applies Synopsis
 pruning, and probes `PartitionCache::lookup_batch` before scanning body misses.
 Cache hits do not scan. Cache misses are loaded by unified
-`scan_bodies_lockstep`: up to `BODY_PREFETCH_BATCH = 64` misses per wave
+`scan_bodies_lockstep`: up to `BODY_PREFETCH_BATCH = 256` misses per wave
 (capped by soft decoded-byte budget `BODY_PREFETCH_MAX_BYTES = 16 MiB`; a single
 larger partition always makes progress on its own) issue `batch_scan_raw_validated`
 in lockstep across initial and continuation pages (`BODY_SCAN_LIMITS`: 256 items
@@ -346,8 +344,7 @@ quantized `i8` `RaBitQQuery`. One global max-heap (`GlobalCandidatePool`) owns
 the engine-sized exact-rerank capacity
 `M = min(max(16, k + ceil(k / 4)), 65_536)` (`DEFAULT_EXACT_RERANK_FLOOR = 16`)
 and retains at most `M` entries ordered by rough distance and unsigned Record ID
-bytes. There is no per-leaf quota, no conservative-interval exclusion pass, and
-no `exact_rerank_candidates` exhaustion flag. Before reranking, the pool checks
+bytes. There is no per-leaf quota. Before reranking, the pool checks
 that all `<= M` surviving candidates have distinct Record IDs, failing closed
 with `Corruption` if a duplicate naturally appears among survivors (or collides
 with the full heap root). Intra-leaf uniqueness is enforced by strictly
@@ -368,8 +365,8 @@ projections and never reads `RecordLocation` or re-evaluates filter fields:
    first batch-probes `PartitionCache::lookup_record_batch` by
    `(index_id, tree_key, partition_key, record_id)` validated against
    `ready_epoch`. Cache hits compute exact `f64` ranking distance directly via
-   `ExactQuery::distance_le_bytes(&cached_le_bytes)` with zero
-   `LogicalKey::Record` KV read.
+   `ExactQuery::distance_validated` over the cached `Arc<[f32]>` vector with
+   zero `LogicalKey::Record` KV read.
 2. Cache misses and candidates from non-`Ready` leaves (`Splitting`,
    `ReceivingSplit`, `DrainingSplit`, `Merging`) batch-read only
    `LogicalKey::Record` from the same snapshot via `batch_get_raw_records`
@@ -380,9 +377,10 @@ projections and never reads `RecordLocation` or re-evaluates filter fields:
    little-endian `f32` validation directly with eight-chain `f64` ranking over
    raw vector bytes. Missing records, embedded Record ID mismatches, and
    malformed bytes fail closed as `Corruption` and are NEVER cached. For
-   `Ready`-leaf misses, validated canonical raw LE vector bytes (`dim * 4`
-   bytes; zero `OpaquePayload`, zero filter fields) are batch-installed into
-   `PartitionCache` via `install_record_batch`.
+   `Ready`-leaf misses, the validated canonical vector is decoded once into an
+   `Arc<[f32]>` (`dim` components; zero `OpaquePayload`, zero filter fields),
+   ranked from that buffer, and batch-installed into `PartitionCache` via
+   `install_record_batch`.
 3. Top-`k` selection uses `select_nth_unstable_by` + sort on `(ranking, id)`,
    deferring L2 square root to only the final `<= k` winners.
 
@@ -420,13 +418,11 @@ Leaf Entry usage is a 64-bit counter, not an exhaustion dimension.
 `SearchOptions` overrides nonzero bounds for `scanned_tree_keys` (default
 `4,096`, cap `65,536`) and `visited_partitions` (default
 `DEFAULT_VISITED_PARTITIONS = 4_096`, cap `16,384`), plus the leaf-level base
-beam width (`DEFAULT_LEAF_BEAM = 384`, cap `16,384`). Exact-rerank candidate
-capacity is strictly engine-owned: checked arithmetic computes
+beam width (`DEFAULT_LEAF_BEAM_SIZE = 384`, cap `16,384`). Exact-rerank
+candidate capacity is strictly engine-owned:
 `min(max(16, k + ceil(k / 4)), 65_536)` (`DEFAULT_EXACT_RERANK_FLOOR = 16`).
-There is no caller `exact_rerank_candidates` ceiling in `SearchBudgets` and no
-`exact_rerank_candidates` flag in `SearchBudgetExhaustion`; `SearchOutcome`
-reports `usage.exact_rerank_candidates` observationally alongside the two
-exhaustion flags (`scanned_tree_keys`, `visited_partitions`).
+`SearchOutcome` reports `usage.exact_rerank_candidates` observationally
+alongside the two exhaustion flags (`scanned_tree_keys`, `visited_partitions`).
 
 The API deliberately has no `complete` boolean: ANN search is approximate even
 when no logical budget is exhausted. It also has no quality score or
@@ -470,9 +466,9 @@ disables all caching):
   keyed by `header.cache_epoch`). Synopses are cached strictly from persisted KV
   rows and are never synthesized from cached `LeafBody` entries
   ([ADR 0010](../adr/0010-snapshot-validated-partition-cache.md)).
-- **`Ready`-leaf `VectorRecord` raw LE vectors (`PartitionKind::Record`,
-  `level = "record"`)**: caches ONLY validated canonical little-endian vector
-  bytes (`Arc<[u8]>`, `dim * 4` bytes; never `OpaquePayload`, never filter
+- **`Ready`-leaf `VectorRecord` vectors (`PartitionKind::Record`,
+  `level = "record"`)**: caches ONLY validated canonical decoded vectors
+  (`Arc<[f32]>`, `dim` components; never `OpaquePayload`, never filter
   fields) keyed by `(index_id, tree_key, partition_key, record_id)` and
   validated against a `Ready` leaf's `PartitionHeader::cache_epoch`. Soundness
   holds across all snapshots and processes (including distributed FoundationDB)
@@ -576,7 +572,7 @@ triggers bounded whole-read retry on a fresh snapshot (up to `RetryPolicy`),
 whereas FoundationDB `1007 transaction_too_old` (5s snapshot expiry) surfaces
 directly as `ErrorKind::Backend` without retry amplification (matching
 [`storage.md`](storage.md#32-foundationdb)). Traversal batches non-root internal
-Headers in `VisitBatch::Prefetch`
+Headers in `BatchKind::Beam`
 and passes each already-read snapshot Header into the reader, avoiding duplicate
 Header reads. `PartitionLocalHnsw` corruption never triggers a routing
 fallback; under a residual filter, `PartitionLocalHnsw` falls back lazily to

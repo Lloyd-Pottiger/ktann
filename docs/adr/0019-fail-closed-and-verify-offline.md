@@ -41,7 +41,7 @@ subsystems:
   bounds, levels, degrees, strictly ascending loop-free ordinals, `< beam`
   search validation), while deferring the 50 MiB centroid `identity()` hash and
   full directed layer-0 reachability DFS to offline `Index::verify` and
-  maintenance transitions (`validate_encoded`, `restore_graph`,
+  maintenance transitions (`validate_encoded`, `update_records`,
   `admit_cached_validation`).
 - **Read-path `PartitionSynopsis` decode (`decode_raw`)**: fails closed on wire
   framing, nullability, canonical extrema ordering, and Bloom byte length /

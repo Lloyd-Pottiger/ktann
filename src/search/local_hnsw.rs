@@ -1,19 +1,15 @@
 //! One internal partition's immutable, canonical local routing graph.
 //!
-//! This module performs no IO, normalization, or production traversal. It
-//! builds encoded flat-CSR records directly from contiguous SoA
-//! [`InternalBody`] projections and restores complete internal graph bodies
-//! using pure-Rust inlined `f64` metric kernels.
+//! This module performs no IO or normalization. It builds encoded flat-CSR
+//! records directly from contiguous SoA [`InternalBody`] projections, restores
+//! complete internal graph bodies, and scores routing queries over them using
+//! pure-Rust inlined `f64` metric kernels.
 
 pub(crate) mod body;
 pub(crate) mod codec;
 pub(crate) mod graph;
 pub(crate) mod persistence;
 
-#[cfg(test)]
-use std::cmp::Ordering;
-#[cfg(test)]
-use std::collections::BinaryHeap;
 use std::mem::size_of;
 
 use xxhash_rust::xxh3::Xxh3;
@@ -22,16 +18,11 @@ use crate::api::{Error, ErrorKind, Metric, PartitionKey, Result};
 use crate::search::cache::InternalBody;
 use crate::storage::keys::TreeKey;
 
-#[cfg(test)]
-use super::numeric::compare_finite;
 use super::numeric::{MetricKernel, distance_f32_8_l2, distance_f32_8_neg_dot};
 
 /// Domain seed for deterministic per-partition HNSW level-sampler derivation.
 const PARTITION_SEED_DOMAIN: u64 = 0x4b54_414e_4e01_6700;
 
-/// An ordinal into the canonical Child Entries and its retained routing score.
-#[cfg(test)]
-pub(crate) use graph::Candidate;
 /// Immutable flat-CSR partition-local HNSW topology.
 pub(crate) use graph::Graph;
 /// Logical graph work performed during one search.
@@ -580,39 +571,13 @@ fn run_soa_search<T>(
     }
 }
 
-/// Exhaustive scalar scoring over contiguous SoA projections when `beam >= n`,
-/// writing mapped `(PartitionKey, f64)` results directly into `out` in key
-/// order (callers feed order-independent bounded heaps).
-pub(super) fn search_soa_exhaustive_into(
-    body: &InternalBody,
-    kernel: MetricKernel,
-    has_dispersion: bool,
-    query: &[f32],
-    mode: SearchMode,
-    out: &mut Vec<(PartitionKey, f64)>,
-    check: &dyn Fn() -> Result<()>,
-) -> Result<Stats> {
-    if query.len() != kernel.dimension() {
-        return Err(Error::invalid_argument());
-    }
-    debug_assert!(query.iter().all(|v| v.is_finite()));
-    let keys = body.keys();
-    run_soa_search(
-        body,
-        kernel,
-        has_dispersion,
-        query,
-        mode,
-        None,
-        out,
-        check,
-        |node, distance| (keys[node as usize], distance),
-    )
-}
-
-/// Specialized zero-branch graph search directly over contiguous SoA projections
-/// for already-validated routing queries, writing mapped `(PartitionKey, f64)`
-/// candidates directly into `out` in deterministic arbitrary order.
+/// Specialized zero-branch graph or exhaustive search directly over contiguous
+/// SoA projections for already-validated routing queries, writing mapped
+/// `(PartitionKey, f64)` candidates directly into `out` in deterministic
+/// arbitrary order.
+///
+/// When `beam >= body.len()`, runs an exhaustive scan without touching
+/// `scratch`; otherwise requires `Some(scratch)` for flat-CSR HNSW traversal.
 #[expect(
     clippy::too_many_arguments,
     reason = "specialized SoA graph search avoiding enum dispatch and intermediate allocations"
@@ -626,7 +591,7 @@ pub(super) fn search_soa_into(
     beam: usize,
     ef: usize,
     mode: SearchMode,
-    scratch: &mut Workspace,
+    scratch: Option<&mut Workspace>,
     out: &mut Vec<(PartitionKey, f64)>,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Stats> {
@@ -636,7 +601,16 @@ pub(super) fn search_soa_into(
     }
     debug_assert!(query.iter().all(|v| v.is_finite()));
     let beam = beam.min(body.len());
-    let graph_args = (beam < body.len()).then_some((graph, beam, ef, scratch));
+    let graph_args = if beam < body.len() {
+        Some((
+            graph,
+            beam,
+            ef,
+            scratch.ok_or_else(Error::invalid_argument)?,
+        ))
+    } else {
+        None
+    };
     let keys = body.keys();
     run_soa_search(
         body,
@@ -649,158 +623,6 @@ pub(super) fn search_soa_into(
         check,
         |node, distance| (keys[node as usize], distance),
     )
-}
-
-/// Exact local top-k baseline over an [`InternalBody`], independent of graph
-/// construction, for unit tests.
-#[cfg(test)]
-pub(crate) fn exact_search(
-    body: &InternalBody,
-    kernel: MetricKernel,
-    query: &[f32],
-    beam: usize,
-    working_bytes: usize,
-    check: &dyn Fn() -> Result<()>,
-) -> Result<Vec<Candidate>> {
-    if beam == 0 || body.dimension() != kernel.dimension() {
-        return Err(Error::invalid_argument());
-    }
-    kernel.validate_routing(query)?;
-    let n = body.len();
-    let beam = beam.min(n);
-    let body_bytes = InternalBody::checked_bytes(n, kernel.dimension()).ok_or_else(limit)?;
-    let required = body_bytes
-        .checked_add(std::mem::size_of_val(query))
-        .and_then(|b| b.checked_add(2 * beam * size_of::<Candidate>()))
-        .and_then(|b| b.checked_add(1024))
-        .ok_or_else(limit)?;
-    if required > working_bytes {
-        return Err(limit());
-    }
-    check()?;
-    let has_dispersion = kernel.metric() == Metric::Cosine && body.has_dispersions();
-    let mut best = BinaryHeap::new();
-    best.try_reserve_exact(beam).map_err(|_| limit())?;
-    for index in 0..n {
-        if index % 64 == 0 {
-            check()?;
-        }
-        let raw = kernel.routing_distance_validated(query, body.centroid(index));
-        let distance = if has_dispersion {
-            kernel.leaf_routing_score(raw, body.dispersion(index))
-        } else {
-            raw
-        };
-        let hit = Ranked(Candidate {
-            node: index as u32,
-            distance,
-        });
-        if best.len() < beam {
-            best.push(hit);
-        } else if let Some(mut worst) = best.peek_mut()
-            && hit < *worst
-        {
-            *worst = hit;
-        }
-    }
-    let mut output = Vec::new();
-    output.try_reserve_exact(beam).map_err(|_| limit())?;
-    while let Some(Ranked(hit)) = best.pop() {
-        if output.len() % 64 == 0 {
-            check()?;
-        }
-        output.push(hit);
-    }
-    output.reverse();
-    check()?;
-    Ok(output)
-}
-
-/// Executes graph routing against a validated [`InternalBody`] in unit tests.
-#[cfg(test)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "test helper wrapping search_graph_scoring in Query mode"
-)]
-pub(crate) fn search_graph(
-    body: &InternalBody,
-    kernel: MetricKernel,
-    graph: &Graph,
-    query: &[f32],
-    beam: usize,
-    ef: usize,
-    working_bytes: usize,
-    scratch: &mut Workspace,
-    check: &dyn Fn() -> Result<()>,
-) -> Result<(Vec<Candidate>, Stats)> {
-    search_graph_scoring(
-        body,
-        kernel,
-        graph,
-        query,
-        beam,
-        ef,
-        working_bytes,
-        scratch,
-        check,
-        SearchMode::Query,
-    )
-}
-
-/// Executes graph routing against a validated [`InternalBody`] with explicit
-/// `SearchMode` in unit tests.
-#[cfg(test)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "test helper exercising Query and Write modes over InternalBody"
-)]
-pub(crate) fn search_graph_scoring(
-    body: &InternalBody,
-    kernel: MetricKernel,
-    graph: &Graph,
-    query: &[f32],
-    beam: usize,
-    ef: usize,
-    working_bytes: usize,
-    scratch: &mut Workspace,
-    check: &dyn Fn() -> Result<()>,
-    mode: SearchMode,
-) -> Result<(Vec<Candidate>, Stats)> {
-    if beam == 0 || ef == 0 || graph.node_count() != body.len() {
-        return Err(Error::invalid_argument());
-    }
-    kernel.validate_routing(query)?;
-    let beam = beam.min(body.len());
-    let body_bytes =
-        InternalBody::checked_bytes(body.len(), kernel.dimension()).ok_or_else(limit)?;
-    let required = body_bytes
-        .checked_add(std::mem::size_of_val(query))
-        .and_then(|b| b.checked_add(beam * size_of::<Candidate>()))
-        .and_then(|b| b.checked_add(graph.resident_bytes()))
-        .and_then(|b| b.checked_add(scratch.allocated_bytes()))
-        .and_then(|b| b.checked_add(1024))
-        .ok_or_else(limit)?;
-    if required > working_bytes {
-        return Err(limit());
-    }
-    let has_dispersion = kernel.metric() == Metric::Cosine && body.has_dispersions();
-    let mut hits = Vec::new();
-    let graph_args = (beam < body.len()).then_some((graph, beam, ef, scratch));
-    let stats = run_soa_search(
-        body,
-        kernel,
-        has_dispersion,
-        query,
-        mode,
-        graph_args,
-        &mut hits,
-        check,
-        |node, distance| Candidate { node, distance },
-    )?;
-    hits.sort_unstable_by(|a, b| {
-        compare_finite(a.distance, b.distance).then_with(|| a.node.cmp(&b.node))
-    });
-    Ok((hits, stats))
 }
 
 /// Domain-separated seed framing uses the canonical Tree Key bytes and parent ID.
@@ -823,35 +645,6 @@ pub(super) fn reserved_vec<T>(count: usize) -> Result<Vec<T>> {
 pub(super) fn limit() -> Error {
     Error::new(ErrorKind::LimitExceeded)
 }
-
-/// A max-heap entry using the same finite-distance/key ordering as traversal.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug)]
-struct Ranked(Candidate);
-
-#[cfg(test)]
-impl Ord for Ranked {
-    fn cmp(&self, other: &Self) -> Ordering {
-        compare_finite(self.0.distance, other.0.distance).then(self.0.node.cmp(&other.0.node))
-    }
-}
-
-#[cfg(test)]
-impl PartialOrd for Ranked {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-#[cfg(test)]
-impl PartialEq for Ranked {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
-    }
-}
-
-#[cfg(test)]
-impl Eq for Ranked {}
 
 #[cfg(test)]
 pub(crate) mod tests;

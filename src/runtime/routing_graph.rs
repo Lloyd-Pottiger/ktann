@@ -3,8 +3,6 @@
 
 use std::borrow::Cow;
 use std::sync::Arc;
-#[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{
     AdmissionToken, LazyAdmission, OperationContext, check_control, compute::controlled_compute,
@@ -61,46 +59,27 @@ enum ExecutionAdmission<'a> {
 /// Search borrows options and lazily promotes the foreground admission handle
 /// only when blocking compute is actually scheduled, avoiding `Arc` clones and
 /// heap allocations on inline hits. Foreground writes hold an owned `'static`
-/// instance across write retry attempts. Unit tests use
-/// [`RoutingExecution::inline_for_tests`] to run the exact same routing logic
-/// inline without spawning a runtime.
+/// instance across write retry attempts.
 pub(crate) struct RoutingExecution<'a> {
     options: Cow<'a, OperationOptions>,
     admission: ExecutionAdmission<'a>,
     working_bytes: usize,
-    offload: bool,
-    #[cfg(test)]
-    graph_visits: AtomicUsize,
 }
 
 impl RoutingExecution<'static> {
-    /// Constructs an inline test execution context with no blocking-pool hop.
+    /// Constructs a test execution context with default operation options and
+    /// no foreground admission, running the production inline/offload policy.
     #[cfg(test)]
-    pub(crate) fn inline_for_tests(working_bytes: usize) -> Self {
+    pub(crate) fn for_tests(working_bytes: usize) -> Self {
         Self {
             options: Cow::Owned(OperationOptions::default()),
             admission: ExecutionAdmission::None,
             working_bytes,
-            offload: false,
-            graph_visits: AtomicUsize::new(0),
         }
     }
 }
 
 impl RoutingExecution<'_> {
-    /// Returns how many local-graph internal routing visits completed through
-    /// this execution context.
-    #[cfg(test)]
-    pub(crate) fn graph_visits(&self) -> usize {
-        self.graph_visits.load(Ordering::Relaxed)
-    }
-
-    /// Resets the observed local-graph visit counter between test phases.
-    #[cfg(test)]
-    pub(crate) fn reset_graph_visits(&self) {
-        self.graph_visits.store(0, Ordering::Relaxed);
-    }
-
     /// Per-operation ceiling for retained routing state and graph work.
     pub(crate) const fn working_byte_limit(&self) -> usize {
         self.working_bytes
@@ -131,8 +110,8 @@ impl RoutingExecution<'_> {
         .await
     }
 
-    /// Executes one admitted [`GraphRead`] inline (on warm inline-sized hits
-    /// or when offloading is disabled) or on the blocking pool, dropping any
+    /// Executes one admitted [`GraphRead`] inline (on warm inline-sized hits)
+    /// or on the blocking pool, dropping any
     /// retained [`QueryWorkspace`] ahead of cold restoration whenever keeping
     /// it would exceed `load.restore_headroom_bytes()`, and publishing any
     /// restored body into `cache` after checking caller control.
@@ -168,16 +147,9 @@ impl RoutingExecution<'_> {
             workspace = QueryWorkspace::default();
         }
         match input {
-            GraphRead::Cached(graph) if !self.offload || can_inline(&graph) => {
+            GraphRead::Cached(graph) if can_inline(&graph) => {
                 self.checkpoint()?;
                 run_inline(state, graph, workspace, &check)
-            }
-            GraphRead::Load(load) if !self.offload => {
-                let (key, cached_body, graph) = load.restore_uninstalled(&check)?;
-                let output = run_inline(state, graph, workspace, &check)?;
-                self.checkpoint()?;
-                cache.install(key, cached_body);
-                Ok(output)
             }
             input => {
                 let work = prepare_offload(state)?;
@@ -204,8 +176,7 @@ impl RoutingExecution<'_> {
     }
 
     /// Executes search routing over one already-prefetched [`GraphRead`]
-    /// (from [`crate::search::cache::graph::read_graph`] or a multi-parent
-    /// [`crate::search::cache::graph::GraphBatch`]), returning the reused
+    /// (from [`crate::search::cache::graph::GraphBatch`]), returning the reused
     /// [`QueryWorkspace`] populated with mapped candidates.
     pub(crate) async fn route_search_graph_read(
         &self,
@@ -246,14 +217,11 @@ impl RoutingExecution<'_> {
                 },
             )
             .await?;
-        #[cfg(test)]
-        self.graph_visits.fetch_add(1, Ordering::Relaxed);
         Ok(workspace)
     }
 
     /// Executes foreground write routing over one already-prefetched
-    /// [`GraphRead`] (from [`crate::search::cache::graph::read_graph`] or a
-    /// multi-parent [`crate::search::cache::graph::GraphBatch`]), reusing
+    /// [`GraphRead`] (from [`crate::search::cache::graph::GraphBatch`]), reusing
     /// `workspace` (HNSW scratch and candidate buffer) across every member and
     /// parent.
     #[expect(
@@ -367,9 +335,6 @@ impl<B: Backend> OperationContext<B> {
             options: Cow::Borrowed(&self.options),
             admission: ExecutionAdmission::Lazy(self),
             working_bytes: self.routing_working_bytes(),
-            offload: true,
-            #[cfg(test)]
-            graph_visits: AtomicUsize::new(0),
         }
     }
 
@@ -382,9 +347,6 @@ impl<B: Backend> OperationContext<B> {
                 .admission_token()
                 .map_or(ExecutionAdmission::None, ExecutionAdmission::Owned),
             working_bytes: self.routing_working_bytes(),
-            offload: true,
-            #[cfg(test)]
-            graph_visits: AtomicUsize::new(0),
         }
     }
 }

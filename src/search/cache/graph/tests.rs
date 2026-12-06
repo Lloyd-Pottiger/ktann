@@ -2,13 +2,42 @@ use std::collections::BTreeMap;
 
 use super::*;
 use crate::api::{IndexConfig, LocalGraphConfig, LogicalIndexId, Metric};
-use crate::search::local_hnsw::{exact_search, persistence::build_records, tests::TestGraph};
+use crate::search::local_hnsw::persistence::build_records;
+use crate::search::local_hnsw::tests::{TestGraph, exact_search};
 use crate::storage::keys;
 use crate::storage::test_support::{MockReadTxn, pk};
 use crate::storage::values::expect_header;
 use crate::storage::values::{GraphChunk, IndexLifecycle, PartitionState, ValueCodec};
 
 const W: usize = 16 * 1024 * 1024;
+
+async fn read_graph<T: LogicalReader>(
+    txn: &mut T,
+    cache: &PartitionCache,
+    manifest: &IndexManifest,
+    request: BodyRequest<'_>,
+    working_bytes: usize,
+    retained_bytes: usize,
+    check: &(dyn Fn() -> Result<()> + Sync),
+) -> Result<GraphRead> {
+    let mut batch = GraphBatch::prepare(
+        txn,
+        cache,
+        manifest,
+        &[request],
+        working_bytes,
+        retained_bytes,
+        check,
+    )
+    .await?;
+    batch
+        .next_read(
+            txn,
+            BatchMemory::fixed(working_bytes, retained_bytes, 0),
+            check,
+        )
+        .await
+}
 
 impl RoutingGraph {
     fn search(
@@ -55,7 +84,6 @@ pub(crate) async fn exercise_runtime<B: crate::storage::backend::Backend>(
     let cache = context.partition_cache();
     let mut expected = None;
     let mut workspace = QueryWorkspace::default();
-    let mut first_candidates_ptr = None;
     for _ in 0..2 {
         let read = fixture
             .read(&cache, execution.working_byte_limit(), 1024)
@@ -64,11 +92,6 @@ pub(crate) async fn exercise_runtime<B: crate::storage::backend::Backend>(
             .route_search_graph_read(&cache, read, &query, 7, 12, workspace)
             .await?;
         let hits = workspace.candidates().to_vec();
-        if let Some(prev_ptr) = first_candidates_ptr {
-            assert_eq!(workspace.candidates_ptr(), prev_ptr);
-        } else {
-            first_candidates_ptr = Some(workspace.candidates_ptr());
-        }
         if let Some(expected) = &expected {
             assert_eq!(&hits, expected);
         }
@@ -439,7 +462,7 @@ async fn restored_queries_match_native_search_for_all_metrics() {
         let mut scratch = Workspace::new(64, 12).unwrap();
         let query = [0.3, 0.1, 0.2];
         let (expected, stats) = core
-            .search(&query, 7, 12, W, &mut scratch, &|| Ok(()))
+            .search(&query, 7, 12, &mut scratch, &|| Ok(()))
             .unwrap();
         let (actual, restored_stats) = loaded.search(&query, 7, 12, &|| Ok(())).unwrap();
         let mut actual_sorted = actual.clone();
@@ -857,13 +880,17 @@ async fn projection_cache_upgrades_to_graph_and_ignores_same_epoch_projection_fi
     cache.install(key.clone(), Arc::clone(&projections));
     let upgraded = fixture.load(&cache).await;
     assert_eq!(upgraded.children(), graph.children());
-    let complete = cache.lookup(&key, fixture.header.cache_epoch()).unwrap();
+    let complete = cache
+        .lookup_ref(key.as_ref(), fixture.header.cache_epoch())
+        .unwrap();
     assert!(matches!(&complete.entries, BodyEntries::InternalGraph(_)));
 
     // An exact-routing scan can have started before the graph was published.
     // Its later same-epoch fill must retain the complete graph and projections.
     cache.install(key.clone(), projections);
-    let retained = cache.lookup(&key, fixture.header.cache_epoch()).unwrap();
+    let retained = cache
+        .lookup_ref(key.as_ref(), fixture.header.cache_epoch())
+        .unwrap();
     assert!(Arc::ptr_eq(&complete, &retained));
     let loaded = fixture.read(&cache, W, 0).await.unwrap();
     assert!(matches!(loaded, GraphRead::Cached(_)));
@@ -876,7 +903,7 @@ async fn projection_cache_upgrades_to_graph_and_ignores_same_epoch_projection_fi
             graph.children().clone(),
         )),
     );
-    let newer = cache.lookup(&key, next_epoch).unwrap();
+    let newer = cache.lookup_ref(key.as_ref(), next_epoch).unwrap();
     assert!(matches!(&newer.entries, BodyEntries::Internal(_)));
 }
 
@@ -906,7 +933,6 @@ async fn query_workspace_reuses_and_grows_across_graphs_and_skips_exhaustive() {
         workspace.inner.is_none(),
         "exhaustive beam >= n must not allocate a Workspace"
     );
-    let candidates_ptr = workspace.candidates_ptr();
     let medium_body =
         InternalBody::try_from_child_entries(&medium.children, 3, &|| Ok(())).unwrap();
     let exact_expected: Vec<_> = exact_search(
@@ -914,10 +940,7 @@ async fn query_workspace_reuses_and_grows_across_graphs_and_skips_exhaustive() {
         MetricKernel::new(3, Metric::L2).unwrap(),
         &query,
         128,
-        W,
-        &|| Ok(()),
     )
-    .unwrap()
     .into_iter()
     .map(|hit| {
         (
@@ -928,17 +951,16 @@ async fn query_workspace_reuses_and_grows_across_graphs_and_skips_exhaustive() {
     .collect();
     assert_eq!(exhaustive, exact_expected);
 
-    // First non-exhaustive visit allocates one workspace and reuses the
-    // existing candidate buffer without reallocating.
+    // First non-exhaustive visit allocates one workspace.
     medium_graph
         .search_with_workspace(&query, 7, 12, &mut workspace, &|| Ok(()))
         .unwrap();
-    let (cap_n, visited_ptr) = {
-        let ws = workspace.inner.as_ref().expect("allocated workspace");
-        (ws.max_nodes(), ws.visited_ptr())
-    };
+    let cap_n = workspace
+        .inner
+        .as_ref()
+        .expect("allocated workspace")
+        .max_nodes();
     assert_eq!(cap_n, 128);
-    assert_eq!(workspace.candidates_ptr(), candidates_ptr);
     assert_eq!(
         workspace.candidates(),
         medium_graph.search(&query, 7, 12, &|| Ok(())).unwrap().0
@@ -951,16 +973,16 @@ async fn query_workspace_reuses_and_grows_across_graphs_and_skips_exhaustive() {
         workspace.candidates(),
         small_graph.search(&query, 5, 10, &|| Ok(())).unwrap().0
     );
-    assert_eq!(workspace.candidates_ptr(), candidates_ptr);
-    {
-        let ws = workspace.inner.as_ref().expect("reused workspace");
-        assert_eq!(ws.max_nodes(), cap_n);
-        assert_eq!(ws.visited_ptr(), visited_ptr);
-    }
+    assert_eq!(
+        workspace
+            .inner
+            .as_ref()
+            .expect("reused workspace")
+            .max_nodes(),
+        cap_n
+    );
 
-    // Growing `n` within the same 64-node word boundary (70 -> 128) prepares
-    // in place via `Workspace::prepare` without reallocating the visited bitset
-    // or candidate scratch buffer.
+    // Growing `n` (70 -> 128) prepares the retained workspace for the larger graph.
     let mid70 = Fixture::with_size(Metric::L2, 4, 1, 70, 4)
         .load(&cache)
         .await;
@@ -968,23 +990,11 @@ async fn query_workspace_reuses_and_grows_across_graphs_and_skips_exhaustive() {
     mid70
         .search_with_workspace(&query, 7, 12, &mut inplace_ws, &|| Ok(()))
         .unwrap();
-    let ptr_70 = inplace_ws.inner.as_ref().unwrap().visited_ptr();
-    let cand_ptr_70 = inplace_ws.candidates_ptr();
     assert_eq!(inplace_ws.inner.as_ref().unwrap().max_nodes(), 70);
     medium_graph
         .search_with_workspace(&query, 7, 12, &mut inplace_ws, &|| Ok(()))
         .unwrap();
     assert_eq!(inplace_ws.inner.as_ref().unwrap().max_nodes(), 128);
-    assert_eq!(
-        inplace_ws.inner.as_ref().unwrap().visited_ptr(),
-        ptr_70,
-        "Workspace::prepare must grow max_nodes in place without reallocating visited"
-    );
-    assert_eq!(
-        inplace_ws.candidates_ptr(),
-        cand_ptr_70,
-        "reusable candidates buffer must not reallocate on equal beam"
-    );
 
     // A larger graph grows cleanly in place and matches fresh-workspace search.
     large_graph
@@ -994,7 +1004,6 @@ async fn query_workspace_reuses_and_grows_across_graphs_and_skips_exhaustive() {
         workspace.candidates(),
         large_graph.search(&query, 7, 12, &|| Ok(())).unwrap().0
     );
-    assert_eq!(workspace.candidates_ptr(), candidates_ptr);
     let grown = workspace.inner.as_ref().expect("grown workspace");
     assert_eq!(grown.max_nodes(), 256);
 }
@@ -1096,7 +1105,6 @@ async fn cold_restore_drops_workspace_only_when_it_exceeds_restore_headroom() {
         .search_with_workspace(&query, 7, 256, &mut large_ws, &|| Ok(()))
         .unwrap();
     let large_ws_bytes = large_ws.allocated_bytes();
-    let large_visited_ptr = large_ws.inner.as_ref().unwrap().visited_ptr();
 
     let cold_cache = PartitionCache::new(0);
     let GraphRead::Load(probe) = small.read(&cold_cache, W, 0).await.unwrap() else {
@@ -1104,7 +1112,7 @@ async fn cold_restore_drops_workspace_only_when_it_exceeds_restore_headroom() {
     };
     let exact_fit = probe.restore_phase_bytes + large_ws_bytes;
     let run = |working_bytes, ws| {
-        let exec = RoutingExecution::inline_for_tests(working_bytes);
+        let exec = RoutingExecution::for_tests(working_bytes);
         let small = &small;
         let cold_cache = &cold_cache;
         async move {
@@ -1118,10 +1126,6 @@ async fn cold_restore_drops_workspace_only_when_it_exceeds_restore_headroom() {
     // Exact headroom retains the workspace in place; 1 byte tighter drops it before restore.
     let retained = run(exact_fit, large_ws).await;
     assert_eq!(retained.inner.as_ref().unwrap().max_nodes(), 1024);
-    assert_eq!(
-        retained.inner.as_ref().unwrap().visited_ptr(),
-        large_visited_ptr
-    );
 
     let dropped = run(exact_fit - 1, retained).await;
     assert_eq!(dropped.inner.as_ref().unwrap().max_nodes(), 64);

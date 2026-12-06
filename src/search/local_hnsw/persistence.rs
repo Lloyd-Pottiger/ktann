@@ -210,16 +210,10 @@ fn admit_graph_memory(
     source: GraphSource<'_>,
     length: usize,
     working_bytes: usize,
-    for_restore: bool,
 ) -> Result<()> {
     let model = GraphMemoryModel::new(body.len(), kernel.dimension(), source.parameters.m)?;
     let projections = model.projections_bytes()?;
-    let required = if for_restore {
-        model.restore_bytes(projections, length)?
-    } else {
-        model.validate_only(projections, length)?
-    };
-    if required > working_bytes {
+    if model.validate_only(projections, length)? > working_bytes {
         return Err(limit());
     }
     Ok(())
@@ -379,7 +373,7 @@ pub(crate) fn admit_cached_validation(
     if !body.matches_descriptor(source, descriptor) {
         return Err(corrupt());
     }
-    admit_graph_memory(old, kernel, source, length, working_bytes, false)?;
+    admit_graph_memory(old, kernel, source, length, working_bytes)?;
     let _ = verify_cached_body(old, kernel, source, descriptor, body, check)?;
     Ok(())
 }
@@ -866,7 +860,7 @@ pub(crate) fn validate_encoded(
         return Err(corrupt());
     }
     let length = validate_descriptor_envelope(source, body.len(), descriptor)?;
-    admit_graph_memory(body, kernel, source, length, working_bytes, false)?;
+    admit_graph_memory(body, kernel, source, length, working_bytes)?;
     let identity = verify_source_binding(body, kernel, source, descriptor, check)?;
     let encoded = assemble_verified_chunks(descriptor, length, chunks, check)?;
     codec::validate_encoded(encoded.as_bytes(), body.len(), source.parameters.m, check)?;
@@ -901,28 +895,6 @@ pub(crate) fn restore_graph_from_bytes<P: GraphPayload + ?Sized>(
         return Err(corrupt());
     }
     Graph::decode_for_search(bytes, nodes, source.parameters.m, check)
-}
-
-/// Loads and fully verifies an ordered chunk stream in unit tests, checking
-/// centroid source identity, snapshot binding, payload checksum, structural
-/// CSR invariants, and full layer-0 reachability.
-#[cfg(test)]
-pub(crate) fn restore_graph(
-    body: &InternalBody,
-    kernel: MetricKernel,
-    source: GraphSource<'_>,
-    descriptor: &GraphDescriptor,
-    chunks: impl IntoIterator<Item = (u32, GraphChunk)>,
-    working_bytes: usize,
-    check: &dyn Fn() -> Result<()>,
-) -> Result<(Graph, [u8; 16])> {
-    check()?;
-    if body.dimension() != kernel.dimension() {
-        return Err(corrupt());
-    }
-    let length = validate_descriptor_envelope(source, body.len(), descriptor)?;
-    admit_graph_memory(body, kernel, source, length, working_bytes, true)?;
-    restore_graph_admitted(body, kernel, source, descriptor, length, chunks, check)
 }
 
 fn restore_graph_admitted(

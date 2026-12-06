@@ -488,11 +488,6 @@ impl Default for RuntimeConfig {
 }
 
 impl RuntimeConfig {
-    /// Default leaf-level base beam width when a search request does not
-    /// override [`SearchOptions::leaf_beam_size`](super::SearchOptions::leaf_beam_size).
-    #[cfg(test)]
-    pub(crate) const DEFAULT_LEAF_BEAM_SIZE: u32 = DEFAULT_LEAF_BEAM_SIZE;
-
     /// Sets the per-query retained traversal and graph working-byte ceiling (default 256 MiB).
     /// Filtered searches also charge pending branches and candidate/identity
     /// state before growth; exceeding the ceiling returns `LimitExceeded`.

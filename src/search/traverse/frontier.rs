@@ -13,12 +13,10 @@ use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::num::NonZeroU32;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
-use crate::search::cache::graph::{BatchMemory, GraphRead, QueryWorkspace, read_graph};
-use crate::search::cache::{BodyEntries, BodyRequest, CachedBody};
+use crate::search::cache::graph::{BatchMemory, GraphRead, QueryWorkspace};
+use crate::search::cache::{BodyEntries, CachedBody};
 use crate::search::numeric::compare_finite;
 use crate::search::{CoopBudget, beam_width};
-use crate::storage::ReadLogicalTxn;
-use crate::storage::backend::ReadOps;
 use crate::storage::keys::TreeKey;
 use crate::storage::topology;
 use crate::storage::values::PartitionHeader;
@@ -90,22 +88,18 @@ impl PartialEq for FrontierEntry {
 
 impl Eq for FrontierEntry {}
 
-/// Next deterministic visit batch emitted by [`Frontier::next_batch`].
-pub(super) enum VisitBatch {
-    /// One visit (single root, or a funded batch of 1).
-    Single(FrontierEntry),
-    /// Guaranteed-funded multi-tree roots (`2..=min(remaining_roots, remaining / 3)`)
-    /// whose headers and `Ready | Splitting` bodies can be batched together.
-    RootBatch(Vec<FrontierEntry>),
+/// Kind of next deterministic visit batch filled by [`Frontier::next_batch`].
+#[derive(Clone, Copy)]
+pub(super) enum BatchKind {
+    /// One or more guaranteed-funded tree roots whose headers and
+    /// `Ready | Splitting` bodies can be batched together.
+    Roots,
     /// Funded non-root partitions (including `PartitionLocalHnsw` internals and
     /// leaves) whose headers are batched in one `batch_get_raw`.
     ///
     /// `allow_early_stop` is `true` only for promoted `EffectiveLeaves` waves
     /// (never for mandatory root-split targets or `TopB` beams).
-    Prefetch {
-        entries: Vec<FrontierEntry>,
-        allow_early_stop: bool,
-    },
+    Beam { allow_early_stop: bool },
 }
 
 /// An HNSW-routed internal parent retained for lazy Exact fallback when
@@ -188,19 +182,24 @@ impl Frontier {
         self.frontier.is_empty()
     }
 
-    fn drain_tail(&mut self, count: usize) -> Vec<FrontierEntry> {
+    fn drain_tail(&mut self, count: usize, out: &mut Vec<FrontierEntry>) {
+        out.clear();
         let start = self.frontier.len() - count;
-        self.frontier.drain(start..).rev().collect()
+        out.extend(self.frontier.drain(start..).rev());
     }
 
-    /// Selects the next funded batch in deterministic order.
+    /// Selects the next funded batch in deterministic order into `out`.
     ///
     /// All non-root entries (both leaves and internal partitions, including
-    /// `PartitionLocalHnsw` internals) coalesce into `VisitBatch::Prefetch` so
+    /// `PartitionLocalHnsw` internals) coalesce into [`BatchKind::Beam`] so
     /// their snapshot Headers are read in one `batch_get_raw`. Consecutive
-    /// guaranteed-funded roots (`remaining / 3 >= 2`) coalesce into
-    /// `VisitBatch::RootBatch`.
-    pub(super) fn next_batch(&mut self, remaining: u32) -> Result<Option<VisitBatch>> {
+    /// guaranteed-funded roots (`1..=max(1, remaining / 3)`) coalesce into
+    /// [`BatchKind::Roots`].
+    pub(super) fn next_batch(
+        &mut self,
+        remaining: u32,
+        out: &mut Vec<FrontierEntry>,
+    ) -> Result<Option<BatchKind>> {
         if remaining == 0 {
             return Ok(None);
         }
@@ -212,20 +211,16 @@ impl Frontier {
             return Ok(None);
         };
         if first.is_root() {
-            let max_roots = ((remaining / 3) as usize).min(super::PARTITION_METADATA_BATCH);
-            if max_roots >= 2 {
-                let contiguous = self
-                    .frontier
-                    .iter()
-                    .rev()
-                    .take(max_roots)
-                    .take_while(|entry| entry.is_root())
-                    .count();
-                if contiguous >= 2 {
-                    return Ok(Some(VisitBatch::RootBatch(self.drain_tail(contiguous))));
-                }
-            }
-            return Ok(self.frontier.pop().map(VisitBatch::Single));
+            let max_roots = ((remaining / 3) as usize).clamp(1, super::PARTITION_METADATA_BATCH);
+            let count = self
+                .frontier
+                .iter()
+                .rev()
+                .take(max_roots)
+                .take_while(|entry| entry.is_root())
+                .count();
+            self.drain_tail(count, out);
+            return Ok(Some(BatchKind::Roots));
         }
 
         let is_mandatory = self.mandatory_root_targets > 0;
@@ -243,18 +238,11 @@ impl Frontier {
             .take(limit)
             .take_while(|entry| !entry.is_root())
             .count();
-        if count <= 1 {
-            if is_mandatory && count == 1 {
-                self.mandatory_root_targets -= 1;
-            }
-            return Ok(self.frontier.pop().map(VisitBatch::Single));
-        }
-        let entries = self.drain_tail(count);
+        self.drain_tail(count, out);
         if is_mandatory {
-            self.mandatory_root_targets -= entries.len();
+            self.mandatory_root_targets -= count;
         }
-        Ok(Some(VisitBatch::Prefetch {
-            entries,
+        Ok(Some(BatchKind::Beam {
             allow_early_stop: !is_mandatory && self.pending.retains_branches(),
         }))
     }
@@ -473,18 +461,12 @@ impl Frontier {
     /// lightweight [`HnswFallbackParent`] so Exact fallback can inspect the
     /// remaining children ONLY if the HNSW leaves run dry before hitting
     /// `leaf_beam` effective leaves.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal graph visit binds transaction, context, visit metadata, optional prefetched read, remaining budget, candidate bytes, and coop budget"
-    )]
-    pub(super) async fn visit_graph<T: ReadOps>(
+    pub(super) async fn visit_graph(
         &mut self,
-        txn: &mut ReadLogicalTxn<'_, T>,
         context: &VisitContext<'_>,
         visit: &PreparedVisit<'_>,
-        prefetched: Option<GraphRead>,
+        read: GraphRead,
         remaining: u32,
-        candidate_bytes: usize,
         coop: &mut CoopBudget,
     ) -> Result<()> {
         let entry = visit.entry;
@@ -496,28 +478,6 @@ impl Frontier {
         let cap = self
             .pending
             .cap_for(child_level.get(), context.request.leaf_beam, remaining);
-        let read = match prefetched {
-            Some(read) => read,
-            None => {
-                let retained =
-                    self.graph_retained_bytes(context, header, remaining, candidate_bytes)?;
-                let check = || context.execution.checkpoint();
-                read_graph(
-                    txn,
-                    context.cache,
-                    context.manifest,
-                    BodyRequest {
-                        tree_key: &context.request.trees[entry.tree as usize],
-                        partition: entry.partition,
-                        header,
-                    },
-                    context.execution.working_byte_limit(),
-                    retained,
-                    &check,
-                )
-                .await?
-            }
-        };
         self.workspace = context
             .execution
             .route_search_graph_read(

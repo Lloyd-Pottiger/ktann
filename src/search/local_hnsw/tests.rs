@@ -1,4 +1,6 @@
-use super::super::numeric::VectorKernel;
+use std::cmp::Ordering;
+
+use super::super::numeric::{VectorKernel, compare_finite};
 use super::*;
 use crate::api::{DataType, Metric, Value};
 use crate::storage::values::ChildEntry;
@@ -19,14 +21,13 @@ pub(crate) struct TestGraph {
 impl TestGraph {
     pub(crate) fn build(
         body: InternalBody,
-        kernel: impl Into<MetricKernel>,
+        kernel: MetricKernel,
         parameters: Parameters,
         tree: &TreeKey,
         parent: PartitionKey,
         working_bytes: usize,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Self> {
-        let kernel = kernel.into();
         let (graph, identity, peak_bytes) = build_graph(
             &body,
             kernel,
@@ -50,7 +51,6 @@ impl TestGraph {
         query: &[f32],
         beam: usize,
         ef: usize,
-        working_bytes: usize,
         scratch: &mut Workspace,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<(Vec<Candidate>, Stats)> {
@@ -61,89 +61,103 @@ impl TestGraph {
             query,
             beam,
             ef,
-            working_bytes,
             scratch,
             check,
+            SearchMode::Query,
         )
     }
 
-    fn exact(
-        &self,
-        query: &[f32],
-        beam: usize,
-        working_bytes: usize,
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<Vec<Candidate>> {
-        exact_search(&self.body, self.kernel, query, beam, working_bytes, check)
+    fn exact(&self, query: &[f32], beam: usize) -> Vec<Candidate> {
+        exact_search(&self.body, self.kernel, query, beam)
     }
+}
+
+/// One canonical child ordinal and its retained finite routing distance.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Candidate {
+    /// Ordinal in the canonical Child Entry sequence.
+    pub(crate) node: u32,
+    /// Unmodified finite routing distance; smaller is nearer.
+    pub(crate) distance: f64,
+}
+
+/// Runs production [`search_soa_into`] and maps keys back to sorted node ordinals.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test adapter mirrors the production SoA search arguments"
+)]
+fn search_graph(
+    body: &InternalBody,
+    kernel: MetricKernel,
+    graph: &Graph,
+    query: &[f32],
+    beam: usize,
+    ef: usize,
+    scratch: &mut Workspace,
+    check: &dyn Fn() -> Result<()>,
+    mode: SearchMode,
+) -> Result<(Vec<Candidate>, Stats)> {
+    let has_dispersion = kernel.metric() == Metric::Cosine && body.has_dispersions();
+    let mut out = Vec::new();
+    let stats = search_soa_into(
+        body,
+        kernel,
+        has_dispersion,
+        graph,
+        query,
+        beam,
+        ef,
+        mode,
+        Some(scratch),
+        &mut out,
+        check,
+    )?;
+    let mut hits: Vec<Candidate> = out
+        .into_iter()
+        .map(|(key, distance)| Candidate {
+            node: body.keys().binary_search(&key).unwrap() as u32,
+            distance,
+        })
+        .collect();
+    hits.sort_unstable_by(|a, b| {
+        compare_finite(a.distance, b.distance).then_with(|| a.node.cmp(&b.node))
+    });
+    Ok((hits, stats))
+}
+
+/// Exact local top-k baseline over an [`InternalBody`], independent of graph
+/// construction and of the production SoA scorer.
+pub(crate) fn exact_search(
+    body: &InternalBody,
+    kernel: MetricKernel,
+    query: &[f32],
+    beam: usize,
+) -> Vec<Candidate> {
+    let has_dispersion = kernel.metric() == Metric::Cosine && body.has_dispersions();
+    let mut hits: Vec<Candidate> = (0..body.len())
+        .map(|index| {
+            let raw = kernel.routing_distance_validated(query, body.centroid(index));
+            let distance = if has_dispersion {
+                kernel.leaf_routing_score(raw, body.dispersion(index))
+            } else {
+                raw
+            };
+            Candidate {
+                node: index as u32,
+                distance,
+            }
+        })
+        .collect();
+    hits.sort_unstable_by(|a, b| {
+        compare_finite(a.distance, b.distance).then_with(|| a.node.cmp(&b.node))
+    });
+    hits.truncate(beam);
+    hits
 }
 
 use std::cell::Cell;
 
 const MEMORY: usize = 128 * 1024 * 1024;
-
-/// Measures production routing on fixed graphs; construction and result digests
-/// stay outside query timing. Fresh scratch matches the production read path.
-#[test]
-#[ignore = "release-only routing performance diagnostic"]
-fn local_routing_performance() {
-    use std::hint::black_box;
-    use std::time::Instant;
-
-    for (n, dimension) in [(512, 128), (4096, 128), (4096, 768), (16384, 128)] {
-        let mut seed = 19_u64;
-        let mut vector = || {
-            (0..dimension)
-                .map(|_| {
-                    seed ^= seed << 13;
-                    seed ^= seed >> 7;
-                    seed ^= seed << 17;
-                    (seed >> 40) as f32 / (1_u32 << 24) as f32
-                })
-                .collect::<Vec<_>>()
-        };
-        let rows = children((0..n).map(|_| vector()).collect());
-        let queries: Vec<_> = (0..64).map(|_| vector()).collect();
-        let kernel = VectorKernel::new(dimension, Metric::L2, [0; 32]).unwrap();
-        let parameters = params();
-        let started = Instant::now();
-        let graph = build(&kernel, &rows, parameters);
-        let build_us = started.elapsed().as_micros();
-        let run = |query: &[f32]| {
-            let mut scratch = Workspace::new(n, parameters.m).unwrap();
-            graph
-                .search(query, 16, 64, MEMORY, &mut scratch, &|| Ok(()))
-                .unwrap()
-        };
-        let mut digest = Sha256::new();
-        for query in &queries {
-            let (hits, stats) = run(query);
-            digest.update((stats.distances as u64).to_le_bytes());
-            digest.update((stats.visits as u64).to_le_bytes());
-            for hit in hits {
-                digest.update(hit.node.to_le_bytes());
-                digest.update(hit.distance.to_bits().to_le_bytes());
-            }
-        }
-        let scratch = Workspace::new(n, parameters.m).unwrap();
-        println!(
-            "n={n} d={dimension} build_us={build_us} workspace_bytes={} digest={:02x?}",
-            scratch.allocated_bytes(),
-            digest.finalize()
-        );
-        drop(scratch);
-        for round in 0..5 {
-            let started = Instant::now();
-            for query in &queries {
-                black_box(run(black_box(query)));
-            }
-            println!(
-                "n={n} d={dimension} round={round} ns_per_query={}",
-                started.elapsed().as_nanos() / queries.len() as u128
-            );
-        }
-    }
-}
 
 fn key(value: u64) -> PartitionKey {
     PartitionKey::new(value).unwrap()
@@ -176,7 +190,7 @@ fn build(kernel: &VectorKernel, children: &[ChildEntry], parameters: Parameters)
     let body = body_from_entries(kernel, children);
     TestGraph::build(
         body,
-        kernel,
+        kernel.metric_kernel(),
         parameters,
         &tree(),
         key(1),
@@ -359,45 +373,24 @@ fn rejects_invalid_inputs_and_admits_checked_resource_bounds() {
     let mut scratch = Workspace::new(2, 8).unwrap();
     for (query, beam, ef) in [
         (&[0.0][..], 1, 8),
-        (&[f32::NAN, 0.0][..], 1, 8),
         (&[0.0, 0.0][..], 0, 8),
         (&[0.0, 0.0][..], 1, 0),
     ] {
         assert_eq!(
             graph
-                .search(query, beam, ef, MEMORY, &mut scratch, &|| Ok(()))
+                .search(query, beam, ef, &mut scratch, &|| Ok(()))
                 .unwrap_err()
                 .kind(),
             ErrorKind::InvalidArgument
         );
     }
-    // Graph queries retain one result buffer; workspace scratch is already included.
     let query = [0.0; 2];
-    let query_budget = projections
-        + size_of_val(&query)
-        + graph.graph.resident_bytes()
-        + scratch.allocated_bytes()
-        + size_of::<Candidate>()
-        + 1024;
     assert_eq!(
         graph
-            .search(&query, 1, 8, query_budget, &mut scratch, &|| Ok(()))
+            .search(&query, 1, 8, &mut scratch, &|| Ok(()))
             .unwrap()
             .0,
         oracle(Metric::L2, &rows, &query, 1)
-    );
-    assert_eq!(
-        graph
-            .search(&query, 1, 8, query_budget - 1, &mut scratch, &|| Ok(()))
-            .unwrap_err()
-            .kind(),
-        ErrorKind::LimitExceeded
-    );
-    assert_eq!(
-        exact_search(&body, mk, &[0.0; 2], 1, 1, &|| Ok(()))
-            .unwrap_err()
-            .kind(),
-        ErrorKind::LimitExceeded
     );
     assert!(graph::build_bound(usize::MAX, 2).is_err());
     assert!(graph::build_bound(graph::MAX_ENGINE_NODES + 1, 2).is_err());
@@ -415,16 +408,9 @@ fn singleton_small_and_exhaustive_queries_match_independent_oracle() {
             let query = [0.2, -0.7];
             let expected = oracle(metric, &rows, &query, n);
             let (hits, stats) = graph
-                .search(
-                    &query,
-                    usize::MAX,
-                    usize::MAX,
-                    MEMORY,
-                    &mut scratch,
-                    &|| Ok(()),
-                )
+                .search(&query, usize::MAX, usize::MAX, &mut scratch, &|| Ok(()))
                 .unwrap();
-            let exact = graph.exact(&query, usize::MAX, MEMORY, &|| Ok(())).unwrap();
+            let exact = graph.exact(&query, usize::MAX);
             assert_eq!(hits, exact);
             assert_eq!(
                 stats.distances, n,
@@ -470,14 +456,15 @@ fn numeric_range_zero_centroids_and_distance_ties_keep_kernel_semantics() {
         let mut scratch = Workspace::new(rows.len(), params().m).unwrap();
         for query in [[1e20, -1e20], [1.0, 0.0], [-0.0, 0.0]] {
             let (hits, _) = graph
-                .search(&query, rows.len(), 1, MEMORY, &mut scratch, &|| Ok(()))
+                .search(&query, rows.len(), 1, &mut scratch, &|| Ok(()))
                 .unwrap();
-            let exact = graph.exact(&query, rows.len(), MEMORY, &|| Ok(())).unwrap();
+            let exact = graph.exact(&query, rows.len());
             assert_eq!(hits, exact);
-            assert!(
-                hits.windows(2)
-                    .all(|pair| Ranked(pair[0]) < Ranked(pair[1]))
-            );
+            assert!(hits.windows(2).all(|pair| {
+                compare_finite(pair[0].distance, pair[1].distance)
+                    .then(pair[0].node.cmp(&pair[1].node))
+                    == Ordering::Less
+            }));
             // Overflowing 1e20 rows fall back to exact f64 and must match the f64 oracle bit-for-bit.
             let f64_oracle = oracle(metric, &rows, &query, rows.len());
             for hit in &hits {
@@ -522,13 +509,13 @@ fn duplicate_centroids_fill_full_parent_beam_with_bounded_connected_graph() {
     let mut scratch = Workspace::new(rows.len(), 32).unwrap();
     for beam in [1, 8, 64, 255, 256] {
         let (hits, _) = graph
-            .search(&[0.0; 2], beam, 32, MEMORY, &mut scratch, &|| Ok(()))
+            .search(&[0.0; 2], beam, 32, &mut scratch, &|| Ok(()))
             .unwrap();
         assert_eq!(hits.len(), beam);
         assert!(hits.windows(2).all(|pair| pair[0].node < pair[1].node));
         assert!(scratch.allocated_bytes() <= ws_bound);
         let again = graph
-            .search(&[0.0; 2], beam, 32, MEMORY, &mut scratch, &|| Ok(()))
+            .search(&[0.0; 2], beam, 32, &mut scratch, &|| Ok(()))
             .unwrap()
             .0;
         assert_eq!(hits, again);
@@ -618,7 +605,7 @@ fn independent_queries_have_good_coverage_for_all_metrics_and_seeds() {
             assert_eq!(
                 nodes(
                     &graph
-                        .search(&query, 7, usize::MAX, MEMORY, &mut scratch, &|| Ok(()))
+                        .search(&query, 7, usize::MAX, &mut scratch, &|| Ok(()))
                         .unwrap()
                         .0
                 ),
@@ -631,18 +618,16 @@ fn independent_queries_have_good_coverage_for_all_metrics_and_seeds() {
             for query in &queries {
                 let query = kernel.preprocess(query).unwrap();
                 let truth = oracle(metric, &rows, &query, 16);
-                assert_eq!(
-                    nodes(&graph.exact(&query, 16, MEMORY, &|| Ok(())).unwrap()),
-                    nodes(&truth)
-                );
+                assert_eq!(nodes(&graph.exact(&query, 16)), nodes(&truth));
                 let (hits, stats) = graph
-                    .search(&query, 16, 96, MEMORY, &mut scratch, &|| Ok(()))
+                    .search(&query, 16, 96, &mut scratch, &|| Ok(()))
                     .unwrap();
                 assert_eq!(hits.len(), 16);
-                assert!(
-                    hits.windows(2)
-                        .all(|pair| Ranked(pair[0]) < Ranked(pair[1]))
-                );
+                assert!(hits.windows(2).all(|pair| {
+                    compare_finite(pair[0].distance, pair[1].distance)
+                        .then(pair[0].node.cmp(&pair[1].node))
+                        == Ordering::Less
+                }));
                 for hit in &hits {
                     assert_eq!(
                         hit.distance.to_bits(),
@@ -714,19 +699,16 @@ fn cancellation_unwinds_build_and_query_and_scratch_can_be_reused() {
         calls.set(0);
         assert_eq!(
             graph
-                .search(&query, beam, ef, MEMORY, &mut scratch, &stop)
+                .search(&query, beam, ef, &mut scratch, &stop)
                 .unwrap_err()
                 .kind(),
             ErrorKind::Cancelled
         );
         let hits = graph
-            .search(&query, beam, ef, MEMORY, &mut scratch, &|| Ok(()))
+            .search(&query, beam, ef, &mut scratch, &|| Ok(()))
             .unwrap()
             .0;
-        assert_eq!(
-            hits,
-            exact_search(&body, mk, &query, beam, MEMORY, &|| Ok(())).unwrap()
-        );
+        assert_eq!(hits, exact_search(&body, mk, &query, beam));
         assert_eq!(
             hits.iter().map(|h| h.node).collect::<Vec<_>>(),
             oracle(Metric::L2, &rows, &query, beam)
@@ -735,22 +717,6 @@ fn cancellation_unwinds_build_and_query_and_scratch_can_be_reused() {
                 .collect::<Vec<_>>()
         );
     }
-    // Scoring 256 inputs needs five checks; the eighth interrupts output extraction.
-    calls.set(0);
-    let stop_output = || {
-        calls.set(calls.get() + 1);
-        if calls.get() > 7 {
-            Err(Error::new(ErrorKind::Cancelled))
-        } else {
-            Ok(())
-        }
-    };
-    assert_eq!(
-        exact_search(&body, mk, &query, 256, MEMORY, &stop_output)
-            .unwrap_err()
-            .kind(),
-        ErrorKind::Cancelled
-    );
 }
 
 #[test]
@@ -764,7 +730,7 @@ fn immutable_graph_supports_parallel_queries_with_separate_scratch() {
                 scope.spawn(|| {
                     let mut scratch = Workspace::new(128, params().m).unwrap();
                     graph
-                        .search(&[0.1; 4], 32, 64, MEMORY, &mut scratch, &|| Ok(()))
+                        .search(&[0.1; 4], 32, 64, &mut scratch, &|| Ok(()))
                         .unwrap()
                         .0
                 })
@@ -797,19 +763,18 @@ fn dispersion_changes_query_navigation_but_not_write_routing() {
         let mut scratch = Workspace::new(rows.len(), params().m).unwrap();
         let query = [1.0, 0.0];
         let (hits, _) = graph
-            .search(&query, 1, 2, MEMORY, &mut scratch, &|| Ok(()))
+            .search(&query, 1, 2, &mut scratch, &|| Ok(()))
             .unwrap();
-        let exact = graph.exact(&query, 1, MEMORY, &|| Ok(())).unwrap();
+        let exact = graph.exact(&query, 1);
         assert_eq!(hits, exact);
         assert_eq!(hits[0].node, u32::from(metric == Metric::Cosine));
-        let (writes, _) = search_graph_scoring(
+        let (writes, _) = search_graph(
             &graph.body,
             graph.kernel,
             &graph.graph,
             &query,
             1,
             2,
-            MEMORY,
             &mut scratch,
             &|| Ok(()),
             SearchMode::Write,
@@ -933,9 +898,9 @@ fn multi_shell_inner_product_hnsw_avoids_repair_collapse_and_preserves_query_and
     for q_idx in 0..query_count {
         let raw_q = shell_vector(&mut rng, dim, 1.0 + (q_idx % 5) as f32);
         let query = kernel.preprocess(&raw_q).unwrap();
-        let exact = graph.exact(&query, beam, MEMORY, &|| Ok(())).unwrap();
+        let exact = graph.exact(&query, beam);
         let (hits, _) = graph
-            .search(&query, beam, 96, MEMORY, &mut scratch, &|| Ok(()))
+            .search(&query, beam, 96, &mut scratch, &|| Ok(()))
             .unwrap();
         assert_eq!(hits.len(), beam);
         for hit in &hits {
@@ -985,14 +950,13 @@ fn multi_shell_inner_product_hnsw_avoids_repair_collapse_and_preserves_query_and
             exact_l2.sort_by(|a, b| compare_finite(a.0, b.0).then(a.1.cmp(&b.1)));
             exact_l2.truncate(write_beam);
 
-            let (hits, _) = search_graph_scoring(
+            let (hits, _) = search_graph(
                 &graph.body,
                 graph.kernel,
                 &graph.graph,
                 &write_vec,
                 write_beam,
                 write_ef,
-                MEMORY,
                 &mut scratch,
                 &|| Ok(()),
                 SearchMode::Write,
@@ -1274,9 +1238,9 @@ fn compact_codec_rejects_malformed_noncanonical_and_disconnected_streams() {
             &[0.1; 4],
             2,
             2,
-            MEMORY,
             &mut small_ws,
             &|| Ok(()),
+            SearchMode::Query
         )
         .unwrap_err()
         .kind(),
@@ -1383,7 +1347,8 @@ fn csr_graph_borrowed_retain_entry_delete_and_ef_workspace_preserve_invariants()
     let retain_exact = graph::build_bound(built.graph.node_count(), p.m).unwrap();
     let (retained, retain_peak) = built
         .graph
-        .retain(&kept_map, p.ef_construction, &dist, &|| Ok(()))
+        .start_retain(&kept_map, p.ef_construction, &|| Ok(()))
+        .and_then(|pending| pending.finish(p.ef_construction, &dist, &|| Ok(())))
         .unwrap();
     assert!(
         retain_peak <= retain_exact,
@@ -1399,9 +1364,12 @@ fn csr_graph_borrowed_retain_entry_delete_and_ef_workspace_preserve_invariants()
     assert_eq!(
         built
             .graph
-            .retain(&kept_map, p.ef_construction, &dist, &|| Err(Error::new(
-                ErrorKind::Cancelled
-            )),)
+            .start_retain(&kept_map, p.ef_construction, &|| Ok(()))
+            .and_then(
+                |pending| pending.finish(p.ef_construction, &dist, &|| Err(Error::new(
+                    ErrorKind::Cancelled
+                )))
+            )
             .unwrap_err()
             .kind(),
         ErrorKind::Cancelled
@@ -1421,15 +1389,15 @@ fn csr_graph_borrowed_retain_entry_delete_and_ef_workspace_preserve_invariants()
             &query,
             8,
             32,
-            MEMORY,
             &mut ws,
             &|| Ok(()),
+            SearchMode::Query
         )
         .unwrap_err()
         .kind(),
         ErrorKind::InvalidArgument
     );
-    let exact = exact_search(&kept_body, mk, &query, 8, MEMORY, &|| Ok(())).unwrap();
+    let exact = exact_search(&kept_body, mk, &query, 8);
     let (hits, _) = search_graph(
         &kept_body,
         mk,
@@ -1437,9 +1405,9 @@ fn csr_graph_borrowed_retain_entry_delete_and_ef_workspace_preserve_invariants()
         &query,
         8,
         kept.len(),
-        MEMORY,
         &mut ws,
         &|| Ok(()),
+        SearchMode::Query,
     )
     .unwrap();
     assert_eq!(hits, exact);

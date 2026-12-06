@@ -1020,13 +1020,15 @@ mod tests {
             PartitionCentroid::new(vec![0.0; dimensions]),
             PartitionCentroid::new(vec![1.0; dimensions]),
         ];
-        let children = InternalBody::from_child_entries(
+        let children = InternalBody::try_from_child_entries(
             &[ChildEntry::new(
                 PartitionKey::new(10).unwrap(),
                 vec![0.0; dimensions],
             )],
             dimensions,
-        );
+            &|| Ok(()),
+        )
+        .unwrap();
         let kernel =
             crate::search::numeric::VectorKernel::new(dimensions, Metric::L2, [7; 32]).unwrap();
         let mut remaining = dimensions * 4 - 1;
@@ -1055,7 +1057,7 @@ mod tests {
         ];
         let kernel = crate::search::numeric::VectorKernel::new(1, Metric::L2, [7; 32]).unwrap();
         for count in [8, super::super::drain::DRAIN_BATCH_INTERNAL + 4] {
-            let children = InternalBody::from_child_entries(
+            let children = InternalBody::try_from_child_entries(
                 &(0..count)
                     .map(|i| {
                         ChildEntry::new(
@@ -1065,7 +1067,9 @@ mod tests {
                     })
                     .collect::<Vec<_>>(),
                 1,
-            );
+                &|| Ok(()),
+            )
+            .unwrap();
             let mut working_bytes = usize::MAX;
             let moves = split_drain_moves(
                 &children,

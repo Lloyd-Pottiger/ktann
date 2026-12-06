@@ -6,9 +6,6 @@ use std::fmt;
 use crate::api::{Error, Result};
 use crate::api::{MAX_DIMENSION, Metric};
 
-#[cfg(test)]
-use super::RaBitQ;
-
 // Integer coarse dots remain exact and overflow-free in `i32` over the public
 // dimension limit for signed `i8` query and stored codes in [-127, 127]:
 // `127 * 127 * 16_384 = 264_257_536 <= i32::MAX` (2_147_483_647).
@@ -40,12 +37,6 @@ impl RaBitQQuery {
     #[inline]
     pub(crate) const fn metric(&self) -> Metric {
         self.metric
-    }
-
-    /// Returns the symmetric signed `i8` quantized query components (`[-127, 127]`).
-    #[cfg(test)]
-    pub(super) fn components(&self) -> &[i8] {
-        &self.components
     }
 
     /// Quantizes a rotated query after validating its dimension and finiteness.
@@ -100,24 +91,6 @@ impl fmt::Debug for RaBitQQuery {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("RaBitQQuery([REDACTED])")
     }
-}
-
-#[cfg(test)]
-pub(super) fn approximate_distance(code: &RaBitQ<'_>, query: &RaBitQQuery) -> f64 {
-    debug_assert_eq!(query.components.len(), code.codes.len());
-    let sum: i32 = query
-        .components
-        .iter()
-        .zip(code.signed_codes())
-        .map(|(&query, code)| i32::from(query) * i32::from(code))
-        .sum();
-    let dot = f64::from(sum) * query.scale * f64::from(code.header.scale);
-    rough_distance(
-        query.metric,
-        query.norm_squared,
-        code.header.recon_norm_sq(),
-        dot,
-    )
 }
 
 /// Computes one rough score for a validated contiguous `i8` code matching
@@ -208,7 +181,7 @@ fn dot_i8_i8_4(query: &[i8], codes: [&[i8]; 4]) -> [i32; 4] {
     [s0, s1, s2, s3]
 }
 
-/// Metric-specific rough score shared by single-code, 4-way batch, and test scoring.
+/// Metric-specific rough score shared by single-code and 4-way batch scoring.
 #[inline(always)]
 fn rough_distance(metric: Metric, query_norm_sq: f64, recon_norm_sq: f64, dot: f64) -> f64 {
     match metric {

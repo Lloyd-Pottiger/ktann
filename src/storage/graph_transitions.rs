@@ -920,7 +920,7 @@ mod tests {
             header: Some(header),
             descriptor: Some(records.descriptor),
             body: SourceBody::Loaded {
-                body: Arc::new(InternalBody::from_child_entries(&next, 2)),
+                body: Arc::new(InternalBody::try_from_child_entries(&next, 2, &|| Ok(())).unwrap()),
                 chunks,
             },
             ..source()
@@ -958,29 +958,45 @@ mod tests {
         };
         assert!(prepared.retained_bytes().unwrap() >= body.retained_bytes());
         let kernel = MetricKernel::new(2, manifest.config().metric()).unwrap();
-        let restored = InternalGraphBody::restore(
-            rows().into_boxed_slice(),
+        let graph_source = GraphSource {
+            index: manifest.logical_index_id(),
+            tree: &tree,
+            parent,
+            header: header(count, 9, PartitionState::Ready),
+            parameters: manifest.config().local_graph().unwrap().parameters(),
+        };
+        let length = crate::search::local_hnsw::persistence::validate_descriptor_envelope(
+            graph_source,
+            rows().len(),
+            &records.descriptor,
+        )
+        .unwrap();
+        let mut assembler = crate::search::local_hnsw::persistence::ChunkAssembler::new(
+            &records.descriptor,
+            length,
+        )
+        .unwrap();
+        for (ordinal, chunk) in records.chunks() {
+            assembler.push(ordinal, &chunk).unwrap();
+        }
+        let restored = InternalGraphBody::restore_from_bytes(
+            std::sync::Arc::new(
+                InternalBody::try_from_child_entries(&rows(), 2, &|| Ok(())).unwrap(),
+            ),
             kernel,
-            GraphSource {
-                index: manifest.logical_index_id(),
-                tree: &tree,
-                parent,
-                header: header(count, 9, PartitionState::Ready),
-                parameters: manifest.config().local_graph().unwrap().parameters(),
-            },
+            graph_source,
             records.descriptor.clone(),
-            records.chunks().collect(),
-            MEMORY,
+            &assembler.finish().unwrap(),
             &|| Ok(()),
         )
         .unwrap();
         let cache = PartitionCache::new(MEMORY as u64);
-        assert!(cache.lookup(&key, 9).is_none());
+        assert!(cache.lookup_ref(key.as_ref(), 9).is_none());
         // A discarded/failed transition has no publication side effect.
         drop(prepare(8));
-        assert!(cache.lookup(&key, 8).is_none());
+        assert!(cache.lookup_ref(key.as_ref(), 8).is_none());
         prepared.cache_committed(&cache);
-        let body = cache.lookup(&key, 9).unwrap();
+        let body = cache.lookup_ref(key.as_ref(), 9).unwrap();
         let BodyEntries::InternalGraph(graph) = body.entries() else {
             panic!("expected prepared CSR topology")
         };
@@ -1000,11 +1016,11 @@ mod tests {
             assert_eq!(sa.distances, sb.distances);
         }
         prepare(8).cache_committed(&cache);
-        assert!(cache.lookup(&key, 8).is_none());
-        assert!(cache.lookup(&key, 9).is_some());
+        assert!(cache.lookup_ref(key.as_ref(), 8).is_none());
+        assert!(cache.lookup_ref(key.as_ref(), 9).is_some());
         let disabled = PartitionCache::new(0);
         prepare(9).cache_committed(&disabled);
-        assert!(disabled.lookup(&key, 9).is_none());
+        assert!(disabled.lookup_ref(key.as_ref(), 9).is_none());
     }
 
     #[test]
@@ -1357,7 +1373,10 @@ mod tests {
                 base.partition,
                 PartitionKind::Internal,
             ),
-            Arc::new(CachedBody::internal(5, initial_rows.clone())),
+            Arc::new(CachedBody::from_internal_body(
+                5,
+                InternalBody::try_from_child_entries(&initial_rows, 2, &|| Ok(())).unwrap(),
+            )),
         );
         let mut partial_txn =
             ReadLogicalTxn::for_index(MockReadTxn::new(encoded_rows.clone()), &base.manifest);
@@ -1423,7 +1442,10 @@ mod tests {
             header: Some(header(below, 2, PartitionState::Ready)),
             descriptor: None,
             body: SourceBody::Loaded {
-                body: Arc::new(InternalBody::from_child_entries(&rows_n(below as usize), 2)),
+                body: Arc::new(
+                    InternalBody::try_from_child_entries(&rows_n(below as usize), 2, &|| Ok(()))
+                        .unwrap(),
+                ),
                 chunks: vec![],
             },
             ..source()
@@ -1446,7 +1468,10 @@ mod tests {
             header: Some(header(below, 2, PartitionState::Ready)),
             descriptor: None,
             body: SourceBody::Loaded {
-                body: Arc::new(InternalBody::from_child_entries(&rows_n(below as usize), 2)),
+                body: Arc::new(
+                    InternalBody::try_from_child_entries(&rows_n(below as usize), 2, &|| Ok(()))
+                        .unwrap(),
+                ),
                 chunks: vec![],
             },
             ..source()
@@ -1599,7 +1624,10 @@ mod tests {
                 base.partition,
                 PartitionKind::Internal,
             ),
-            Arc::new(CachedBody::internal(4, below_rows.clone())),
+            Arc::new(CachedBody::from_internal_body(
+                4,
+                InternalBody::try_from_child_entries(&below_rows, 2, &|| Ok(())).unwrap(),
+            )),
         );
         let mut cached_txn =
             ReadLogicalTxn::for_index(MockReadTxn::new(encoded_stray_chunk), &base.manifest);

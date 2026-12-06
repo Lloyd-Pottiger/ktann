@@ -1,6 +1,8 @@
-//! Independent numeric reference shared by core search tests.
+//! Independent numeric reference and query fixtures shared by core search tests.
 
 use crate::api::Metric;
+
+use super::numeric::{ExactQuery, MetricKernel};
 
 /// The independent brute-force numeric oracle over original f32 vectors.
 pub(super) fn exact_distance(metric: Metric, query: &[f32], record: &[f32]) -> f64 {
@@ -29,4 +31,15 @@ pub(super) fn exact_distance(metric: Metric, query: &[f32], record: &[f32]) -> f
             1.0 - dot(query, record) / (norm(query) * norm(record))
         }
     }
+}
+
+/// Builds an [`ExactQuery`] the way search preparation does for an already
+/// validated caller vector.
+pub(super) fn exact_query(kernel: MetricKernel, query: &[f32]) -> ExactQuery<'_> {
+    let norm = if kernel.metric() == Metric::Cosine {
+        kernel.norm_validated(query)
+    } else {
+        0.0
+    };
+    kernel.exact_query_from_validated(query, norm)
 }
