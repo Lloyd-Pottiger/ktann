@@ -1,4 +1,11 @@
 //! Parallel slice validation of frozen backend bytes and atomic `Active` publication.
+//!
+//! Drives direct `Loaded -> Active` activation by default, or opt-in
+//! `Validating` (`STAGE_VALIDATE`) collaborative scans over
+//! `serving_data_range(id)` using short-lived rotating read snapshots (`4 MiB`
+//! / `2 s`) to verify exact entry counts and cryptographic SHA-512
+//! `LtHash::from_kv` digests before deleting `BuildState` and flipping the
+//! `IndexManifest` atomically.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

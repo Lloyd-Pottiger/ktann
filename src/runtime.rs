@@ -1,4 +1,21 @@
 //! Process-local foreground admission, maintenance scheduling, and orderly shutdown.
+//!
+//! # Ownership and admission
+//!
+//! `Runtime`, `Index`, and `BulkBuildJob` handles hold `Arc<RuntimeHandle>`,
+//! retaining `RuntimeInner` (backend, configuration, `PartitionCache`,
+//! bounded `FixupQueue`, retry policy, and shutdown state). Maintenance workers
+//! retain only `Weak` references so they cannot keep resources alive after the
+//! final public handle drops.
+//!
+//! Hot foreground admission packs the lifecycle phase and active-operation
+//! count into one lock-free `AtomicUsize` (bounded running and waiting limits,
+//! returning `ErrorKind::LimitExceeded` when saturated). Non-blocking reads
+//! borrow `InlineAdmission`; mutations and offloaded blocking work hold
+//! `Arc<OwnedAdmission>` through backend commit or blocking task exit, even if
+//! the caller drops its future. Explicit [`Runtime::shutdown`] stops new
+//! admission, drains admitted operations and detached completions, stops
+//! maintenance workers, and awaits the backend's native shutdown hook.
 
 use std::collections::HashMap;
 use std::fmt;

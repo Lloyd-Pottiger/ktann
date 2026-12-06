@@ -1,4 +1,11 @@
 //! Runtime-owned admission for private topology graph preparation.
+//!
+//! [`GraphMaintenance`] bounds concurrent private graph preparations to the
+//! configured maintenance worker count, enforces `routing_working_bytes`,
+//! serializes overlapping internal bodies via `PartitionKey`-ordered weak
+//! mutex guards (`GraphBodyGuards`), and retains semaphore permits until
+//! detached blocking CPU work exits. Storage source fencing remains the
+//! cross-runtime write authority.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};

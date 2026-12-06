@@ -1,4 +1,11 @@
 //! Deterministic coarse-shard and Record-ID-bucket planning from a bounded sample.
+//!
+//! Samples segments deterministically (`MAX_PLAN_SAMPLES = 131_072`, bounded by
+//! `memory_bytes / 2`) to build up to `4,096` quantile Record-ID buckets and
+//! up to `65,536` Coarse Shards (`HeavyTreePlan` via K-means++ + fixed-order
+//! eight-chain `f32` Lloyd with optional two-level `super_index` when
+//! `k >= 256`, plus hashed light Tree Keys). Serializes collaborative plans
+//! with magic `KTANNPL4`.
 
 use std::collections::{BTreeMap, BinaryHeap};
 use std::path::Path;

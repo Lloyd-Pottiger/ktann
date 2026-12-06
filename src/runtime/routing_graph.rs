@@ -1,5 +1,11 @@
 //! Foreground-owned inline/offloaded graph restoration and flat-CSR HNSW query
 //! execution shared by search traversal and foreground write routing.
+//!
+//! Warm pure-Rust HNSW queries whose estimated distance work fits within
+//! `INLINE_GRAPH_MAX_FLOATS` run inline on the Tokio worker without
+//! `spawn_blocking` hops; larger warm queries and cold graph restorations
+//! offload through [`controlled_compute`] while preserving `OwnedAdmission`
+//! until exit and reusing query-private `QueryWorkspace` scratch.
 
 use std::borrow::Cow;
 use std::sync::Arc;

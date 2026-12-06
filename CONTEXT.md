@@ -14,8 +14,6 @@ _Avoid_: Logical Index ID, Tree Key
 
 **Backend Namespace**:
 The caller-selected storage scope within which Index Names are unique and Logical Index IDs are allocated.
-For the Memory adapter, a newly created backend supplies this scope; clones
-share it, and its contents are ephemeral.
 _Avoid_: Logical Index, Tree Key
 
 **Index Manifest**:
@@ -23,7 +21,8 @@ The authoritative format, configuration, and lifecycle state of one existing Log
 _Avoid_: Tree root, process configuration
 
 **Persistent Format**:
-The canonical encoding contract for Logical Keys, stored values, adapter physical keys, and algorithms that determine persisted bytes. An Index Manifest identifies its format version.
+The versioned canonical encoding contract for Logical Keys, stored values, adapter physical keys, and byte-determining algorithms.
+_Avoid_: Interchange format, process wire protocol
 
 **Sharded Forest**:
 A set of disjoint K-means trees in one Logical Index where each Vector Record belongs to exactly one tree.
@@ -48,6 +47,14 @@ _Avoid_: Tree Key, record ID
 **KV Backend**:
 A storage implementation that satisfies KTANN's common transactional and ordered-key contract.
 _Avoid_: Database driver, storage engine
+
+**Backend Hard Limit**:
+A stable physical or transactional limit imposed by the underlying storage engine.
+_Avoid_: Admission budget, logical limit
+
+**Backend Admission Budget**:
+A conservative adapter policy used to bound KTANN transaction work early before hitting engine limits.
+_Avoid_: Hard limit, retry policy
 
 **Foreground Mutation**:
 A user-visible data change whose source data and required leaf-index changes commit atomically.
@@ -74,11 +81,11 @@ The configured entry count for a partition's level (leaf or internal) that makes
 _Avoid_: Hard partition limit, target partition size
 
 **Balanced Binary K-means Split**:
-A deterministic k=2 partition split that repeatedly assigns exactly half the entries to each cluster by their relative distance to the two centroids.
+A deterministic two-way partition split that repeatedly assigns half of the entries to each cluster by their relative distance to the two centroids.
 _Avoid_: Nearest-centroid split, random K-means initialization
 
 **Split Target**:
-A partition in ReceivingSplit state that is searchable and may receive redirected or migrated entries from its declared source, but cannot itself split or merge until that source is drained.
+A partition in `ReceivingSplit` state that is searchable and may receive redirected or migrated entries from its declared source, but cannot itself split or merge until that source is drained.
 _Avoid_: Ready partition, staging-only partition
 
 **Leaf Partition**:
@@ -86,28 +93,23 @@ A lowest-level partition containing derived index entries for a bounded region o
 _Avoid_: Shard, bucket
 
 **Leaf Entry**:
-A searchable derived projection of one Vector Record within a Leaf Partition, persisting the Record ID, only non-Tree-Key declared fields (including `SynopsisConfig::None` fields; zero field bytes on pure-vector and Tree-Key-only indexes), and an 8-byte-header contiguous `i8` RaBitQ code.
+A searchable derived projection of one Vector Record within a Leaf Partition, storing the record ID, non-Tree-Key filter fields, and an absolute RaBitQ code.
 _Avoid_: Vector Record, search result
 
 **Local Graph Index**:
-A Logical Index with partition-local HNSW graphs maintained atomically with
-internal membership changes. Internal partitions with fewer than 64 Child
-Entries (`GRAPH_MIN_NODES`) have no persisted graph and route via exact scan;
-internal partitions with at least 64 Child Entries in every searchable topology
-state have one snapshot-bound graph. Foreground writes score internal bodies
-below 1024 nodes exactly and use local HNSW at or above 1024 nodes, retaining
-the configured write beam and exact membership/fencing guarantees.
+A Logical Index with per-partition local HNSW routing graphs maintained atomically alongside internal Child Entry membership changes.
+_Avoid_: Global HNSW graph, staging graph
 
 **Child Entry**:
 An internal-partition entry containing one child Partition Key and its immutable centroid projection.
 _Avoid_: Parent pointer, Leaf Entry
 
 **Filter Predicate**:
-An arbitrarily nested boolean expression over typed fields that every returned Vector Record must satisfy under SQL WHERE-style NULL semantics.
+An arbitrarily nested boolean expression over typed fields that every returned Vector Record must satisfy under SQL `WHERE`-style three-valued logic.
 _Avoid_: Partition pruning hint, post-filter
 
 **Search Budget**:
-A hard per-query bound on Tree Key enumeration and ANN work under which the requested result count is an upper limit rather than a fill guarantee.
+A hard per-query bound on Tree Key enumeration and visited partitions under which the requested result count is an upper limit rather than a fill guarantee.
 _Avoid_: Exact top-k guarantee, timeout
 
 **Search Hit**:
@@ -115,27 +117,27 @@ A nearest-neighbor result containing only a Record ID and its exact distance.
 _Avoid_: Vector Record, payload projection
 
 **Search Outcome**:
-A successful search response containing Search Hits, actual budget usage, and which budget dimensions prevented pending work.
+A successful search response containing Search Hits, observational work usage, and which caller budget dimensions prevented pending work.
 _Avoid_: Exact top-k result, timeout error
 
 **Partition Synopsis**:
-A conservative summary over synopsis-tracked non-Tree-Key fields (`MinMax` or `MinMaxBloom`, excluding `SynopsisConfig::None`) that propagates possible SQL truth values for a Filter Predicate and can prove that a Leaf Partition has no matches or that all its entries match.
+A conservative leaf-level summary over synopsis-tracked non-Tree-Key fields that propagates possible SQL truth values to prove `NoMatch` or `AllMatch`.
 _Avoid_: Exact filter, statistics hint
 
 **Partition Header**:
-Small mutable operational metadata associated with one partition.
+Small mutable operational metadata recording a partition's level, exact entry count, monotonic cache epoch, and state discriminator.
 _Avoid_: Weak count hint, topology state
 
 **Partition Cache**:
-A runtime-owned 16-way sharded, byte-bounded S3-FIFO cache (XXH3-64 buckets with `u64` ghost digests) storing snapshot-epoch-validated decoded partition search data: columnar SoA `LeafBody` values, shared `Arc<InternalBody>` / `InternalGraphBody` values, persisted `PartitionSynopsis` values, and `Ready`-leaf `cache_epoch`-validated canonical `VectorRecord` raw little-endian vector bytes.
+A runtime-owned, byte-bounded cache of snapshot-epoch-validated decoded partition bodies, persisted synopses, and validated `Ready`-leaf record vectors.
 _Avoid_: Persistent cache, pinned-root map
 
 **Fixup Worker**:
-A worker that advances Structure Maintenance.
+A background worker that advances Structure Maintenance.
 _Avoid_: Maintenance owner, leader
 
 **Maintenance Hint**:
-An advisory zero-value key persisted under an index-scoped prefix (`0x07`) atomically with actionable Header or State transitions so Fixup Workers recover pending Structure Maintenance across restarts and queue overflows while search remains strictly read-only.
+An advisory index-scoped key maintained atomically with actionable Header or State transitions so Fixup Workers recover pending maintenance without search-time writes.
 _Avoid_: Durable job queue, lease
 
 **Demand-Driven Maintenance**:
@@ -143,83 +145,45 @@ Asynchronous Structure Maintenance driven from committed actionable state and ad
 _Avoid_: Global maintenance owner, lease
 
 **Index Verification**:
-A bounded read-only audit of one Logical Index's persistent invariants that either completes within one backend snapshot or returns no cross-snapshot conclusion.
+A bounded read-only audit of one Logical Index's persistent invariants that completes within one backend snapshot or returns no cross-snapshot conclusion.
 _Avoid_: Search-time validation, automatic repair
 
 **Input Snapshot**:
-A finite, immutable, caller-owned directory of segmented canonical source Records and an **Input Manifest**, bound to an Index Configuration and segment integrity digests for Bulk Build preparation. It is not a backend transaction snapshot or a serving Logical Index.
+A finite, immutable, caller-owned directory of segmented canonical source records and an Input Manifest bound to an Index Configuration for Bulk Build.
+_Avoid_: Backend snapshot, serving index
 
 **Coarse Shard**:
-A deterministic build-time partition of routing work produced from a bounded full-snapshot sample. Heavy Tree Keys split across multiple vector-space coarse centers; light Tree Keys hash into shared coarse shards. Coarse Shards exist only during Bulk Build and are not serving partitions.
+A deterministic build-time partition of routing work produced from a bounded sample, existing only during Bulk Build and not as a serving partition.
 _Avoid_: Leaf Partition, Tree Key
 
 **Fixup Backlog**:
 The process-local count of pending plus running actionable Fixups used to observe bounded Structure Maintenance work.
 _Avoid_: Partition count, convergence state
 
-## Relationships
-
-- A **Backend Hard Limit** is a stable storage-engine fact; a **Backend Admission Budget** is conservative adapter policy used to bound KTANN work early. Staying below a budget is not proof that FoundationDB's affected-data accounting will accept a transaction.
-
-- A **Logical Index** contains exactly one **Sharded Forest**
-- A **Backend Namespace** contains zero or more named **Logical Indexes**
-- An **Index Name** identifies at most one current **Logical Index** and may identify a new one after drop completes
-- A **Logical Index** has exactly one **Index Manifest** until its drop completes
-- A **Sharded Forest** contains zero or more trees identified by distinct **Tree Keys**
-- Each existing **Tree Key** has exactly one **Tree Manifest**
-- A **Logical Index** exclusively owns **Vector Records** of exactly one vector dimension
-- A **Logical Index** uses exactly one **KV Backend**
-- A **Foreground Mutation** changes a **Vector Record** and its required **Leaf Partition** entries atomically
-- A **Vector Record** has zero or one **Opaque Payload** committed in the same Foreground Mutation
-- A **Vector Record** has exactly one **Record Location** and exactly one corresponding **Leaf Entry**
-- A **Vector Record** belongs to exactly one tree selected by its **Tree Key**
-- A query may use **Tree Fan-out** without a separate tree-count limit, but Tree Key enumeration and tree search both consume one **Search Budget**
-- A **Search Outcome** contains zero or more **Search Hits** governed by one **Search Budget**
-- A **Leaf Partition** persists a **Partition Synopsis** only when its **Logical Index** declares at least one synopsis-tracked non-Tree-Key field (`MinMax` or `MinMaxBloom`, excluding `SynopsisConfig::None`), plus a `DrainSynopsis` sidecar while in `ReceivingSplit` for split-target isolation
-- A **Leaf Partition** contains zero or more **Leaf Entries**
-- Every **Leaf Partition** is at tree level 1; partitions above level 1 contain **Child Entries**
-- Every non-root partition has exactly one corresponding **Child Entry** in one parent partition
-- A **Fixup Worker** may advance **Structure Maintenance** for any **Logical Index**
-- **Demand-Driven Maintenance** may leave a cold partition in a searchable intermediate topology state indefinitely
-- **Index Verification** may run concurrently with Foreground Mutations and never changes persistent data
-- A **Fixup Backlog** is neither a durable maintenance queue nor evidence that topology has converged
-- A **Leaf Partition** crossing its **Split Threshold** makes Structure Maintenance actionable without making the partition unsearchable
-- A **Search Outcome** may vary with searchable topology shape and Search Budget even when exact membership is unchanged
-- A filtered search returns at most its requested number of **Vector Records** within its **Search Budget**
-- With a residual leaf predicate (under either `Exact` or `PartitionLocalHnsw` routing, whether selected automatically or explicitly, with default or custom `ef_search`), traversal uses `EffectiveLeaves` mode: the leaf beam targets leaves containing at least one exact match per **Tree Key** (with anti-starvation and minimum refill wave floor `MIN_EFFECTIVE_LEAF_WAVE = 16`), under one shared **Search Budget** (`DEFAULT_VISITED_PARTITIONS = 4_096`). Under `PartitionLocalHnsw`, filtered traversal routes each internal partition via HNSW first and lazily falls back per parent to Exact scan only when HNSW-selected leaves run dry before reaching `leaf_beam` (or when anti-starvation triggers expansion); corrupt persisted graphs always fail closed as `Corruption`. Unfiltered searches retain level-scaled top-B traversal.
-- Approximate leaf ranking uses 8-byte-header (`scale: f32`, `code_norm_squared: u32`) contiguous `i8` RaBitQ codes scored against signed `i8` quantized queries (`[-127, 127]`, exact overflow-free `i32` accumulation) with no conservative-interval pass. Exact rerank pool sizing is engine-owned (`M = max(16, k + ceil(k / 4))`, clamped at `65_536`); `SearchBudgetUsage::exact_rerank_candidates` is observational with no caller ceiling or exhaustion flag.
-
-## Contract clarifications
-
-- Foreground Mutations change records atomically; Structure Maintenance changes
-  topology asynchronously. Online loaders submit ordinary bounded atomic batches.
-- The Split Threshold triggers maintenance; it is not a synchronous hard bound
-  on partition size. A mutation can retry after a topology conflict.
-- Every committed intermediate topology of an Active Logical Index remains searchable.
-  Search is strictly 100% read-only (zero writes, zero fixup enqueue or queue-mutex contention); after a worker stops or the process-local queue overflows, maintenance recovers from persisted index-scoped **Maintenance Hints** (`0x07`) when an index is opened or capacity frees up.
-- Online callers own bounded batch concurrency and result handling; there is no
-  process-local session scheduler or whole-load atomicity contract.
-- A Vector Record is owned and encoded by KTANN, not a host application's
-  business row. An Opaque Payload is separate from searchable fields.
-- Exact Filter Predicates determine which hits qualify. Conservative Partition
-  Synopses only prune work and never replace exact filtering.
-- A Sharded Forest contains disjoint records, not replicated recall trees.
-- Structure Maintenance requires no global owner or lease.
-
-## Bulk Build coordination
-
-- An **Input Snapshot** is a finite, immutable, caller-owned segmented directory of full Vector Records in receipt order, bound to an Index Configuration via an **Input Manifest** retained by the caller.
-- Bulk Build emits canonical serving KV records directly into the hidden `Building` Logical Index without intermediate whole-index topology or serving files. Ample-memory single-worker builds keep coarse shards resident with zero workspace filesystem I/O; tight-memory or multi-worker builds exchange bounded coarse-shard files through a **Build Workspace**.
-
-### Bulk Build Reservation
-
-A durable name and never-reused Logical Index ID held by a Building Manifest, paired with an index-scoped **Build State** that embeds the immutable source identity and construction options alongside mutable execution state. Ordinary operations reject Building. Job handles bind the Logical Index ID; abort cannot follow a reused name or remove a published index. Reservation launches no work; callers drive completion explicitly, either in one process or collaboratively across processes through renewable **Build Unit** leases. Before atomic publication transitions the index to Active and deletes Build State, Bulk Build verifies exact record inventory, leaf membership, and tree closure via homomorphic multiset digests, with optional pre-activation frozen backend validation.
-
 **Build State**:
-The index-scoped authoritative state record for one `Building` Logical Index, combining its immutable request identity and construction options with the current execution phase, attempt epoch, writer fence token, optional terminal failure, topology counts, and optional validation digest and splitters. Deleted atomically on publication.
+The index-scoped authoritative record for one `Building` Logical Index combining its immutable request identity with mutable build phase, fencing, counts, and validation state.
+_Avoid_: Active manifest, durable work queue
 
 **Build Unit**:
-One stage-scoped unit of collaborative Bulk Build work or validation slice. Absent units are implicitly unclaimed; persisted units record either an active renewable worker lease or immutable completion counts and homomorphic conservation digests.
+One stage-scoped unit of collaborative Bulk Build work or validation whose persisted record tracks either a renewable worker lease or completion counts and digests.
+_Avoid_: Fixup task, serving partition
 
 **Build Workspace**:
-A namespace-scoped durable disk-scratch ledger naming one job's token-owned scratch directory and collaboration mode, persisted only when a build spills to disk or collaborates across multiple workers. It survives removal of the index prefix until exclusive-lock cleanup verifies no unexpired Build Unit leases remain and deletes both directory and ledger.
+A namespace-scoped disk-scratch ledger naming one job's token-owned directory so exclusive-lock cleanup can survive deletion of the index prefix.
+_Avoid_: Input Snapshot, serving directory
+
+## Relationships
+
+- A **Logical Index** contains exactly one **Sharded Forest**, uses one **KV Backend**, and owns **Vector Records** of one fixed dimension.
+- A **Backend Namespace** contains zero or more named **Logical Indexes**; an **Index Name** identifies at most one current **Logical Index** and may name a new one after drop completes.
+- A **Logical Index** has one **Index Manifest** until drop completes; **Persistent Format** version is bound in the manifest and never migrated in place.
+- A **Sharded Forest** contains zero or more disjoint trees identified by distinct **Tree Keys**; each existing **Tree Key** has one **Tree Manifest**.
+- A **Vector Record** belongs to one tree selected by its **Tree Key**, has zero or one **Opaque Payload**, and in every committed Active state has one **Record Location** and one corresponding **Leaf Entry** (**Foreground Mutations** update all of them atomically).
+- Every **Leaf Partition** is at level 1 and holds **Leaf Entries**; partitions above level 1 hold **Child Entries**. Every non-root partition has one incoming **Child Entry** in one parent partition (except an unexposed root **Split Target** held exclusively by the root state).
+- A **Partition Header** tracks an exact entry count; reaching zero is sufficient for structural removal without rescanning entries.
+- **Structure Maintenance** keeps every committed Active topology state searchable without a durable work queue, global owner, or lease; search is strictly read-only, and missed work recovers via **Maintenance Hints**.
+- A **Filter Predicate** enforces exact SQL three-valued eligibility on every returned hit; **Partition Synopses** only prune work conservatively and never replace exact filtering.
+- A **Local Graph Index** binds one snapshot-validated local HNSW graph to each sufficiently large internal partition while preserving the tree as the authoritative storage and maintenance structure.
+- A **Search Outcome** is governed by one **Search Budget** across **Tree Fan-out**, traversal, and exact reranking over one consistent backend snapshot; results depend only on the snapshot and budgets, not on **Partition Cache** warmth.
+- **Bulk Build** reserves a hidden `Building` **Logical Index** with a **Build State**, executes across **Coarse Shards** (and optional **Build Units** and **Build Workspace**), verifies exact membership and tree-closure digests, and atomically transitions the index to Active.
+- **Index Verification** runs read-only within one snapshot alongside foreground work and never mutates or repairs persistent state.

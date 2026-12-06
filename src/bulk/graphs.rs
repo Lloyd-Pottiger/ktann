@@ -1,4 +1,9 @@
 //! Direct partition-local HNSW graph construction from final in-memory Child Entries.
+//!
+//! Uses FIFO [`GraphMemoryBudget`] permits to keep worker-wide concurrent graph
+//! construction within `BulkWorkerOptions::graph_memory_bytes` while encoding
+//! `GraphDescriptor` and `GraphChunk` records directly from finalized
+//! `InternalBody` projections.
 
 use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex, PoisonError};

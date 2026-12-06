@@ -1,4 +1,9 @@
 //! Segmented immutable input files and atomic workspace file helpers.
+//!
+//! Owns the `KTANNBF` (`FORMAT_VERSION`) binary framing for `manifest.bin`,
+//! `segments.bin`, and `seg-{i:08x}.bin` files (rolling at `16,384` items or
+//! `64 MiB`), bounded open-segment LRU random-access frame reading with
+//! per-frame checksum checks, and temp-file atomic publish/sync utilities.
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};

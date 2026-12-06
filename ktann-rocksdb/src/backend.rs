@@ -1,3 +1,16 @@
+//! RocksDB mapping for KTANN's backend-neutral transactional KV seam.
+//!
+//! Each adapter instance isolates one [`BackendNamespace`] under the physical
+//! prefix `00 "ktann-rocksdb" <len: u8> <namespace> <logical-key>`.
+//! [`RocksDbReadTxn`] captures an immutable native snapshot without pinning a
+//! pooled worker thread across `.await`, acquiring a [`BlockingPool`] permit
+//! only across each short `block_in_place` read call. [`RocksDbWriteTxn`]
+//! reserves one [`BlockingPool`] slot from admission through native cleanup on a
+//! lazily spawned reusable `write_actor` thread running `OptimisticTransaction`
+//! with `set_snapshot(true)`, WAL enabled, and `sync=true`. Transactional range
+//! clear is unsupported; native errors classify into `RetryableAbort`,
+//! `Corruption`, `LimitExceeded`, and `Backend`.
+
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

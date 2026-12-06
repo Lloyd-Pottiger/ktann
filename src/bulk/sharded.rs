@@ -1,5 +1,10 @@
 //! Sharded segment ingestion, leaf construction, intra-shard flat balanced Lloyd,
 //! direct serving KV encoding, and checksummed scratch codecs.
+//!
+//! Executes Scatter, Dedup, Leaves (including underfull shard remapping,
+//! recursive balanced leaf building, and Stage 3 intra-shard flat balanced
+//! Lloyd refinement), and direct sorted serving KV emission (`Records`, `Trees`,
+//! `Leaves`) across either resident memory or bounded disk-scratch streams.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};

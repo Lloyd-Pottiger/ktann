@@ -44,9 +44,11 @@ let result = index
 ```
 
 To embed KTANN, use the `ktann` crate and a storage adapter from this checkout as
-path dependencies. Start with the [Memory adapter guide](ktann-memory/README.md),
-then see the [API guide](docs/design/api.md) for schemas, filters, updates, and
-search options. For initial datasets, see [Bulk Build](docs/design/bulk-build.md).
+path dependencies. Start with the [Memory](ktann-memory/README.md),
+[RocksDB](ktann-rocksdb/README.md), or [FoundationDB](ktann-foundationdb/README.md)
+adapter guide, then see the [API guide](docs/design/api.md) for schemas,
+filters, updates, and search options. For initial datasets, see
+[Bulk Build](docs/design/bulk-build.md).
 
 ## Capabilities
 
@@ -57,32 +59,24 @@ search options. For initial datasets, see [Bulk Build](docs/design/bulk-build.md
   and atomic batches work on a live index. Background splits and merges adapt its
   structure while keeping every committed state searchable.
 - **Search within the data that matters.** Combine vector similarity with typed
-  metadata predicates using SQL `WHERE` semantics. Route by fields such as tenant
-  or collection, prune partitions using opt-in or default metadata summaries
-  (`MinMax`, `MinMaxBloom`, or `SynopsisConfig::None` opt-out), and apply exact
-  filtering to returned hits. Filtered search uses `EffectiveLeaves` across both
-  `Exact` and `PartitionLocalHnsw` routing (on Local Graph Indexes, routing via
-  HNSW first and lazily falling back per parent to Exact only when HNSW leaves
-  run dry), replacing empty filtered leaves through retained upper branches with
-  anti-starvation and a minimum refill wave floor until each Tree Key's
-  effective-leaf beam is met or the shared visit budget stops it. Unfiltered
-  searches retain level-scaled top-B traversal.
-- **Combine partitioned storage with graph-accelerated routing.** Optional local
-  HNSW graphs make wider internal partitions practical to search, letting more
-  child centroids compete at each routing step while keeping the routing structure
-  partitioned. Compact 8-byte-header contiguous `i8` RaBitQ codes scored against
-  signed `i8` quantized queries rank leaf candidates before exact `f64` reranking
-  over an engine-sized pool (`max(16, k + ceil(k / 4))`), backed by a 16-way
-  sharded S3-FIFO Partition Cache (columnar SoA leaves, shared internal/graph
-  bodies, persisted synopses, and `Ready`-leaf epoch-validated vector bytes). L2,
-  cosine, and inner-product metrics are supported.
+  metadata predicates using SQL `WHERE` semantics. Route directly to trees via
+  **Tree Keys**, prune leaves conservatively with **Partition Synopses**
+  (`MinMax`, `MinMaxBloom`, or opt-out `None`), and evaluate exact filters before
+  candidate selection. Filtered traversal fills an effective-leaf beam per tree
+  while unfiltered searches use level-scaled beam traversal.
+- **Combine partitioned storage with graph-accelerated routing.** Optional
+  partition-local HNSW graphs make wider internal partitions practical to search
+  without maintaining a resident global graph. Compact signed `i8` RaBitQ codes
+  screen leaf candidates before exact `f64` reranking over original vectors,
+  backed by a runtime-owned **Partition Cache**. L2, cosine, and inner-product
+  metrics are supported.
 - **Choose storage to fit the application.** Use Memory for ephemeral indexes,
   RocksDB for embedded persistence, or FoundationDB for distributed transactional
   storage, through the same index API and logical transaction contract.
 - **Load existing datasets with resumable builds.** Bulk Build prepares an index
-  from an immutable input snapshot, verifies internal exact-membership and
-  tree-closure conservation digests, and publishes the index atomically (with
-  optional pre-activation frozen backend validation). Interrupted work can resume.
+  from an immutable `InputSnapshot`, verifies exact-membership and tree-closure
+  digests, and publishes the index atomically. Interrupted work can resume
+  across crashes or multiple workers.
 
 ## Architecture
 
@@ -95,12 +89,10 @@ Build share the storage contract and use the selected backend.
 Records and index entries live in the same transactional backend. Foreground
 writes update them atomically; background maintenance splits and merges partitions
 without making committed data unsearchable. Queries run strictly read-only over
-one consistent snapshot with zero writes and zero fixup enqueue contention;
-pending maintenance recovers across restarts and queue overflows from persistent
-index-scoped `MaintenanceHint` keys. Bulk Build constructs and loads a
-hidden Logical Index directly from a segmented immutable Input Snapshot,
-verifies internal conservation digests (with optional pre-activation frozen
-backend validation), and atomically publishes it as Active.
+one consistent snapshot while pending maintenance recovers from persistent
+advisory hints across restarts. Bulk Build loads a hidden `Building` Logical
+Index directly from an immutable `InputSnapshot`, verifies internal conservation
+digests, and atomically publishes it as `Active`.
 
 See the [architecture overview](docs/design/overview.md) for component ownership
 and the [runtime design](docs/design/runtime-operations.md) for execution and
@@ -109,39 +101,32 @@ resource boundaries.
 ## How indexing works
 
 KTANN organizes vectors in centroid-routing trees. Optional metadata fields called
-**Tree Keys** separate records into trees, so a query can first select the relevant
-tenant or collection. Within each tree, internal partitions route by centroid
-distance and leaves hold vector entries.
+**Tree Keys** separate records into disjoint trees, so a query can first select
+the relevant tenant or collection. Within each tree, internal partitions route
+by centroid distance and leaves hold vector entries.
 
 ![KTANN K-means tree: internal partitions route by child centroids to leaf partitions, whose entries identify Vector Records.](docs/images/k-means-tree.svg)
 
 The diagram shows one tree with illustrative two-dimensional vectors. Each
 Child Entry holds a child Partition Key and its centroid; each Leaf Entry
-identifies a Vector Record and stores only its non-Tree-Key filter fields (zero
-field bytes on pure-vector and Tree-Key-only indexes) and its RaBitQ code. The
-rows below the leaves show the associated records, not an additional tree level.
+identifies a Vector Record and stores its non-Tree-Key filter fields alongside its
+RaBitQ code. The rows below the leaves show the associated records, not an
+additional tree level.
 
 The design combines
 [C-SPANN](https://www.cockroachlabs.com/blog/cspann-real-time-indexing-billions-vectors/)-style
 partitioned trees with the broader centroid exploration of
 [SPANN](https://www.microsoft.com/en-us/research/wp-content/uploads/2021/11/SPANN_finalversion1.pdf)
-and [SPFresh](https://arxiv.org/html/2410.14452v1). Partitioned trees distribute
-routing and maintenance, but small internal partitions can exclude relevant
-branches early during bounded search. A global centroid graph offers broader
-exploration but is harder to distribute.
+and [SPFresh](https://arxiv.org/html/2410.14452v1). KTANN uses wider internal
+partitions with optional partition-local HNSW graphs so more child centroids
+compete at each routing step while keeping the tree as the storage and
+maintenance unit. See the [partition-local HNSW design](docs/design/partition-local-hnsw.md)
+for details.
 
-KTANN uses wider internal partitions to let more child centroids compete at each
-routing decision, with optional HNSW to reduce the cost of searching them. Each
-graph belongs to one partition, preserving the tree as the storage and maintenance
-structure without requiring a single resident global graph. See the
-[partition-local HNSW design](docs/design/partition-local-hnsw.md) for details.
-
-Search is approximate: exact reranking gives exact distances for an
-engine-sized candidate set (`max(16, k + ceil(k / 4))`), not guaranteed global
-top-k results. Caller-configurable `SearchBudgets` bound Tree Key enumeration
-and visited partitions (reporting exhaustion when pending work is prevented),
-while `SearchBudgetUsage::exact_rerank_candidates` reports actual rerank work
-observationally. See the
+Search is approximate: exact `f64` reranking scores an engine-sized candidate
+pool rather than guaranteeing global top-k results. Caller-configurable
+`SearchBudgets` bound Tree Key enumeration and visited partitions, reporting
+exhaustion when pending work is prevented. See the
 [architecture overview](docs/design/overview.md) and
 [search design](docs/design/search.md) for details.
 

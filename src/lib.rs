@@ -4,6 +4,23 @@
 //! key-value storage. The crate owns the backend-neutral API, algorithms,
 //! logical storage, and persistent codecs.
 //!
+//! # Public modules and handle lifecycle
+//!
+//! - [`api`]: configuration, record/schema/predicate types, errors, and
+//!   [`Index`](api::Index) / [`BulkBuildJob`](api::BulkBuildJob) handles.
+//! - [`runtime`]: process-local [`Runtime`](runtime::Runtime) admission,
+//!   lifecycle, maintenance scheduling, and orderly shutdown.
+//! - [`bulk`]: caller-owned segmented [`InputSnapshot`](bulk::InputSnapshot)
+//!   capture and Bulk Build verification helpers.
+//! - [`storage`]: the backend-neutral transactional KV seam
+//!   ([`storage::backend`], [`storage::TransactionSize`], and
+//!   [`storage::keys::KeyRange`]) implemented by storage adapters.
+//!
+//! Applications construct a [`Runtime`](runtime::Runtime) over a storage
+//! adapter, create or open [`Index`](api::Index) handles (which retain runtime
+//! ownership until dropped), and call [`Runtime::shutdown`](runtime::Runtime::shutdown)
+//! before tearing down the underlying backend.
+//!
 //! Public request values validate independently from storage and Search:
 //!
 //! ```

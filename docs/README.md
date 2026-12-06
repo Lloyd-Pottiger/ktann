@@ -2,9 +2,8 @@
 
 Start with the [design overview](design/overview.md) for system boundaries,
 invariants, and the end-to-end flow. The [domain glossary](../CONTEXT.md) defines
-shared terminology. Module designs describe the current contracts; ADRs record
-the decisions and rationale behind them. Later ADRs may explicitly supersede
-parts of earlier decisions.
+shared terminology. Module designs hold the authoritative current contracts;
+ADRs record the rationale behind hard-to-reverse architectural choices.
 
 KTANN has no stable release. Check public types and defaults against the current
 source; the [repository guide](../AGENTS.md) defines engineering and validation
@@ -28,7 +27,7 @@ requirements.
 
 Decision numbers are persistent identifiers and need not form a contiguous
 sequence. These records explain design choices, while the module designs above
-provide the consolidated current contract.
+are the single source of truth for current contracts and constants.
 
 | ADR | Decision |
 | --- | --- |
@@ -40,7 +39,7 @@ provide the consolidated current contract.
 | 0006 | [Maintain topology through searchable incremental states](adr/0006-incremental-searchable-topology.md) |
 | 0007 | [Keep exact child membership without reverse parent pointers](adr/0007-exact-internal-membership-without-parent-pointers.md) |
 | 0008 | [Reselect merge targets through same-level routing](adr/0008-reselect-merge-targets.md) |
-| 0009 | [Use RaBitQ7 leaves with exact reranking](adr/0009-rabitq7-with-exact-reranking.md) |
+| 0009 | [Use absolute RaBitQ leaves with exact reranking](adr/0009-rabitq-with-exact-reranking.md) |
 | 0010 | [Cache decoded search bodies with snapshot validation](adr/0010-snapshot-validated-partition-cache.md) |
 | 0011 | [Expose bounded approximate search](adr/0011-bounded-deterministic-approximate-search.md) |
 | 0012 | [Retry whole mutations without record revisions](adr/0012-retry-whole-mutations-without-record-revisions.md) |
@@ -52,12 +51,10 @@ provide the consolidated current contract.
 | 0018 | [Store the persistent format version in the Index Manifest](adr/0018-version-the-persistent-index-format.md) |
 | 0019 | [Fail closed and verify invariants outside hot paths](adr/0019-fail-closed-and-verify-offline.md) |
 | 0020 | [Use Tree Manifests as the forest directory](adr/0020-tree-manifest-directory.md) |
-| 0021 | [Use one-probe Bloom sizing for an explicit false-positive bound](adr/0021-one-probe-bloom-bound.md) (superseded) |
 | 0023 | [Reuse committed internal bodies during foreground routing](adr/0023-committed-internal-routing-cache.md) |
 | 0024 | [Support an ephemeral production Memory adapter](adr/0024-production-memory-adapter.md) |
 | 0026 | [Reserve Bulk Builds through the Index lifecycle](adr/0026-building-reservations.md) |
 | 0027 | [Durable workspace ownership and exact Bulk Build publication](adr/0027-bulk-workspace-and-publication.md) |
-| 0028 | [Renewable automatic Bulk Build scheduling](adr/0028-automatic-bulk-scheduling.md) (superseded) |
 | 0029 | [Publish bounded local graph replacements atomically](adr/0029-atomic-local-graph-updates.md) |
 | 0030 | [Sharded, direct-loading, and collaborative Bulk Build](adr/0030-sharded-collaborative-bulk-build.md) |
 | 0031 | [Intra-shard Bulk Build refinement and fixed-order f32 clustering](adr/0031-intra-shard-bulk-refinement-and-fixed-f32-clustering.md) |
@@ -66,4 +63,5 @@ provide the consolidated current contract.
 
 - [Project README](../README.md): setup, examples, and workspace crates.
 - [Benchmark guide](../benchmarks/README.md): datasets, profiles, and comparable reports.
+- [Test support](../tests/README.md): shared test doubles, invariants, and harness layout.
 - [Repository guide](../AGENTS.md): required checks and test entry points.

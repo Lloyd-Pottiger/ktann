@@ -28,15 +28,20 @@ infrastructure or claims of capacity without workload-specific evidence.
 Verify available APIs and behavior against the code. Resolve discrepancies among
 code, designs, and decisions explicitly; do not silently choose one as authority.
 
-- `CONTEXT.md`: canonical domain language and system-wide invariants.
-- `README.md`: product goals, design priorities, and current implementation status.
-- `docs/design/overview.md`: product boundary, authoritative invariants, target
-  architecture, end-to-end behavior, and validation.
-- `docs/design/`: detailed contracts for the public API, storage, search,
-  maintenance, and runtime/operations modules.
-- `docs/adr/`: accepted architectural decisions and their rationale. Add an ADR
-  only for a new hard-to-reverse decision; do not rewrite an accepted decision
-  silently in code.
+- `CONTEXT.md`: canonical domain terms and conceptual relationships only (no wire
+  layouts, tuning constants, or implementation types).
+- `README.md`: product goals, quick start, high-level capabilities, and setup
+  entry points.
+- `docs/design/overview.md`: product boundary, authoritative invariants, module
+  ownership, and end-to-end flow.
+- `docs/design/`: sole source of truth for detailed module contracts, constants,
+  formulas, wire formats, and state machines (`api`, `storage`, `filtering`,
+  `search`, `partition-local-hnsw`, `maintenance`, `runtime-operations`,
+  `bulk-build`). Other docs link here instead of repeating specifications.
+- `docs/adr/`: concise architectural rationale (*why*) for hard-to-reverse
+  choices. Update in place or remove superseded ADRs pre-release; do not stack
+  `Amendment` or changelog patches across any document, and do not rewrite
+  accepted rationale silently in code.
 
 Any local `refwiki/` material is background reading, not an authoritative KTANN
 contract. Do not edit or depend on it unless the task explicitly requires it.
@@ -56,8 +61,10 @@ requires its native client library. `make test-fdb` also needs a local cluster.
 
 Select checks by the changed contract. For Rust changes, run formatting, Clippy,
 and relevant tests; use workspace-wide checks for shared contracts or changes
-across crates. For documentation-only changes, check accuracy, links, and the
-diff; Cargo checks are unnecessary. After relevant checks pass, broaden testing
+across crates. For documentation-only changes, check accuracy, the diff, and
+run `python3 .github/scripts/check-docs.py`; run `RUSTDOCFLAGS='-Dwarnings'
+cargo doc` and `cargo test --doc` when touching Rustdoc or compiled README
+doctests (`ktann-memory/README.md`). After relevant checks pass, broaden testing
 only for unresolved risks or failures. Report what ran and any verification gaps.
 Never run Cargo commands concurrently: they contend on Cargo and target-directory
 locks. Use Rust Edition 2024 and the latest stable toolchain in development and CI.
@@ -68,9 +75,10 @@ Production code uses no nightly features.
 - Keep a blank line between adjacent functions, methods, and type or impl
   definitions. Run `cargo fmt --all`; stable rustfmt preserves this spacing
   but does not insert missing separators with its default configuration.
-- Document key internal types and functions as well as public APIs. Explain
-  their role, ownership, invariants, and failure or resource boundaries where
-  those are not obvious from the signature.
+- Document non-trivial modules (`//!` module header), key internal types and
+  functions, and public APIs. Explain their role, ownership, invariants, and
+  failure, concurrency, or resource boundaries where not obvious from the
+  signature, without duplicating volatile cross-module constants.
 - Comment non-obvious algorithmic and concurrency decisions. Keep comments
   accurate when editing code; avoid comments that only repeat names or syntax.
 
@@ -94,10 +102,11 @@ Production code uses no nightly features.
 - Use the domain terms from `CONTEXT.md` exactly. Do not introduce synonyms
   such as "table" for Logical Index or "partition key" for Tree Key.
 - Give each invariant and responsibility a clear owner.
-- Preserve behavior outside the requested change. Update affected designs and
-  tests when changing contracts, and `CONTEXT.md` when changing domain language or
-  system-wide invariants; explicitly supersede affected decisions and add ADRs only
-  for new hard-to-reverse decisions.
+- Preserve behavior outside the requested change. Update only the single owning
+  design doc in `docs/design/` when changing a module contract, `CONTEXT.md`
+  only when changing domain terms or conceptual relationships, and `docs/adr/`
+  in place (or removing obsolete ADRs) rather than stacking `Amendment` blocks;
+  add new ADRs only for hard-to-reverse decisions.
 - Keep commits and diffs scoped to one coherent outcome. Do not mix formatting,
   dependency churn, or unrelated cleanup into a behavioral change.
 - Continue authorized work through verification. Resolve routine choices from
@@ -197,7 +206,7 @@ Use these entry points for harness details and commands:
 | Metric labels/counts and telemetry privacy | `tests/metrics.rs`, `tests/observability.rs` |
 | Seeded crash/recovery replay and expanded profile | `tests/model_history.rs`, `.github/workflows/nightly.yml` |
 | Production-adapter recall parity | `ktann-rocksdb/tests/rocksdb_recall.rs`, `ktann-foundationdb/tests/foundationdb_recall.rs`, shared `tests/support/adapter_recall.rs` |
-| Benchmark profiles, FoundationDB setup, and report comparability | `benchmarks/README.md`; run optimized `full` profiles on an otherwise idle host |
+| Benchmark profiles, FoundationDB setup, and report comparability | `benchmarks/README.md`, `benchmarks/vdbbench.md`, `benchmarks/routing-experiments.md`; run optimized `full` profiles on an otherwise idle host |
 
 FoundationDB integration tests need a local cluster; follow the test's documented
 invocation, including `--ignored` where required. Benchmark results are empirical,

@@ -1,4 +1,10 @@
 //! Segmented finite source snapshots preserving complete records before index allocation.
+//!
+//! `InputSnapshotWriter` appends validated source records into rolling segments
+//! and seals `segments.bin` + `manifest.bin` (`InputManifest`). `InputSnapshot`
+//! binds the index configuration and verifies segment SHA-256 and per-frame
+//! `xxh3_64` checksums fail closed while keeping directory ownership with the
+//! caller.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
