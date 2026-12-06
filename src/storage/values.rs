@@ -116,6 +116,7 @@ pub use authority::{
 pub(crate) use build::MAX_SPLIT_KEYS;
 #[doc(inline)]
 pub use build::{BuildDescriptor, BuildPhase, BuildState};
+pub(crate) use data::{TypedScalarRef, canonical_f64};
 #[doc(inline)]
 pub use entry::{ChildEntry, LeafEntry};
 #[doc(inline)]
@@ -124,7 +125,7 @@ pub use manifest::{
 };
 #[doc(inline)]
 pub use record::{OpaquePayload, RecordLocation, VectorRecord};
-pub(crate) use synopsis::append_bloom_probes;
+pub(crate) use synopsis::{FieldExtrema, append_bloom_probes};
 #[doc(inline)]
 pub use synopsis::{FieldSynopsis, PartitionSynopsis};
 pub use unit::BuildUnit;
@@ -588,18 +589,10 @@ impl<'a> ValueCodec<'a> {
         bytes: impl AsRef<[u8]>,
         f: impl FnOnce(&[u8]) -> Result<R>,
     ) -> Result<R> {
-        use crate::api::{DataType, MAX_STRING_BYTES};
-
         let manifest = self.require_manifest()?;
         let bytes = bytes.as_ref();
         let mut decoder = Decoder::framed(ValueKind::VectorRecord, bytes)?;
-        let id_len = usize::from(decoder.u16()?);
-        if id_len == 0 || id_len > super::keys::MAX_RECORD_ID_BYTES {
-            return Err(corrupt());
-        }
-        if decoder.take(id_len)? != expected_id {
-            return Err(corrupt());
-        }
+        expect_record_id(&mut decoder, expected_id)?;
         let byte_count = manifest
             .config()
             .dimension()
@@ -608,30 +601,7 @@ impl<'a> ValueCodec<'a> {
         let vec_start = decoder.position();
         let _ = decoder.take(byte_count)?;
         let vec_end = decoder.position();
-
-        let schema = manifest.config().fields();
-        if usize::from(decoder.u16()?) != schema.len() {
-            return Err(corrupt());
-        }
-        for field in schema {
-            match decoder.u8()? {
-                0 if field.is_nullable() => {}
-                1 if field.data_type() == DataType::Bool => {
-                    let _ = decoder.bool()?;
-                }
-                2 if field.data_type() == DataType::I64 => {
-                    let _ = decoder.i64()?;
-                }
-                3 if field.data_type() == DataType::F64 => {
-                    let _ = decoder.canonical_f64()?;
-                }
-                4 if field.data_type() == DataType::String => {
-                    let raw = decoder.sized_slice(MAX_STRING_BYTES)?;
-                    std::str::from_utf8(raw).map_err(|_| corrupt())?;
-                }
-                _ => return Err(corrupt()),
-            }
-        }
+        data::validate_fields(&mut decoder, manifest.config().fields())?;
         decoder.finish()?;
         f(&bytes[vec_start..vec_end])
     }
@@ -651,22 +621,17 @@ impl<'a> ValueCodec<'a> {
         let dim = manifest.config().dimension();
         let start = centroids_out.len();
         let mut decoder = Decoder::framed(ValueKind::ChildEntry, bytes.as_ref())?;
-        let child = decoder.partition_key()?;
-        if child != expected_child {
+        if decoder.partition_key()? != expected_child {
             return Err(corrupt());
         }
         decoder.canonical_f32s_extend(dim, centroids_out)?;
         let result = (|| {
-            let bits = decoder.u64()?;
-            if bits == (-0.0_f64).to_bits() {
-                return Err(corrupt());
-            }
-            let dispersion = f64::from_bits(bits);
-            if !dispersion.is_finite() || !(0.0..=1.0).contains(&dispersion) {
+            let dispersion = decoder.canonical_f64()?;
+            if !(0.0..=1.0).contains(&dispersion) {
                 return Err(corrupt());
             }
             decoder.finish()?;
-            Ok(if dispersion == 0.0 { 0.0 } else { dispersion })
+            Ok(dispersion)
         })();
         if result.is_err() {
             centroids_out.truncate(start);
@@ -688,36 +653,19 @@ impl<'a> ValueCodec<'a> {
         columns_out: &mut crate::search::cache::LeafColumnsBuilder,
         codes_out: &mut Vec<i8>,
     ) -> Result<crate::search::rabitq::CodeHeader> {
-        use crate::api::{DataType, MAX_STRING_BYTES};
-
         let manifest = self.require_manifest()?;
         let bytes = bytes.as_ref();
         let mut decoder = Decoder::framed(ValueKind::LeafEntry, bytes)?;
-        let id_len = usize::from(decoder.u16()?);
-        if id_len == 0 || id_len > super::keys::MAX_RECORD_ID_BYTES {
-            return Err(corrupt());
-        }
-        if decoder.take(id_len)? != expected_id {
-            return Err(corrupt());
-        }
+        expect_record_id(&mut decoder, expected_id)?;
         for (col_idx, field) in manifest.leaf_field_schemas().iter().enumerate() {
-            match decoder.u8()? {
-                0 if field.is_nullable() => columns_out.push_null(col_idx, row),
-                1 if field.data_type() == DataType::Bool => {
-                    columns_out.push_bool(col_idx, decoder.bool()?)?;
+            match data::decode_field_scalar(&mut decoder, field.data_type(), field.is_nullable())? {
+                None => columns_out.push_null(col_idx, row),
+                Some(TypedScalarRef::Bool(v)) => columns_out.push_bool(col_idx, v)?,
+                Some(TypedScalarRef::I64(v)) => columns_out.push_i64(col_idx, v)?,
+                Some(TypedScalarRef::F64(v)) => columns_out.push_f64(col_idx, v)?,
+                Some(TypedScalarRef::Str(v)) => {
+                    columns_out.push_str_bytes(col_idx, v.as_bytes())?
                 }
-                2 if field.data_type() == DataType::I64 => {
-                    columns_out.push_i64(col_idx, decoder.i64()?)?;
-                }
-                3 if field.data_type() == DataType::F64 => {
-                    columns_out.push_f64(col_idx, decoder.canonical_f64()?)?;
-                }
-                4 if field.data_type() == DataType::String => {
-                    let raw = decoder.sized_slice(MAX_STRING_BYTES)?;
-                    std::str::from_utf8(raw).map_err(|_| corrupt())?;
-                    columns_out.push_str_bytes(col_idx, raw)?;
-                }
-                _ => return Err(corrupt()),
             }
         }
         let dimension = manifest.config().dimension();
@@ -803,6 +751,17 @@ fn validate_key_identity(
         }
         _ => Ok(()),
     }
+}
+
+fn expect_record_id<B: AsRef<[u8]>>(decoder: &mut Decoder<B>, expected_id: &[u8]) -> Result<()> {
+    let id_len = usize::from(decoder.u16()?);
+    if id_len == 0 || id_len > super::keys::MAX_RECORD_ID_BYTES {
+        return Err(corrupt());
+    }
+    if decoder.take(id_len)? != expected_id {
+        return Err(corrupt());
+    }
+    Ok(())
 }
 
 fn corrupt() -> Error {

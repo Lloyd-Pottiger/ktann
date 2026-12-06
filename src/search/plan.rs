@@ -25,15 +25,10 @@ use bytes::Bytes;
 use crate::api::{CompareOp, DataType, Error, ErrorKind, LogicalIndexId, MAX_FIELDS, Result};
 use crate::storage::backend::{ReadOps, ScanLimits};
 use crate::storage::keys::{self, KeyRange, LogicalKey, TreeKey};
-use crate::storage::values::{IndexManifest, PersistentValue, ValueCodec};
+use crate::storage::values::{IndexManifest, PersistentValue, TypedScalarRef, ValueCodec};
 use crate::storage::{LogicalRange, LogicalScanCursor, ReadLogicalTxn};
 
-use super::predicate::{
-    CompiledExpression, CompiledFilter, CompiledPredicate, TypedLiteral, TypedSet,
-};
-
-/// High sign bit used by canonical memcomparable `I64`/`F64` Tree Key encoding.
-const TREE_KEY_SIGN: u64 = 0x8000_0000_0000_0000;
+use super::predicate::{CompiledExpression, CompiledFilter, CompiledPredicate, TypedLiteral};
 
 /// Internal cap on expanded Tree Key points or directory scan ranges.
 ///
@@ -162,41 +157,25 @@ impl<'a> TreeKeyEnumeration<'a> {
         if !filter.references_tree_key() {
             return Ok(Self::from_single_tree(tree, filter));
         }
-        if filter.has_mixed_tree_leaf() {
+        let (trees, predicates) = if filter.has_mixed_tree_leaf() {
             let (tree_types_buf, field_count) = manifest.tree_key_types();
             let ordinals = manifest.tree_key_ordinals();
-            let specialized =
-                filter.specialize_for_tree(&tree, &tree_types_buf[..field_count], &ordinals)?;
-            return Ok(match specialized {
-                CompiledFilter::Unsatisfiable => Self {
-                    trees: Vec::new(),
-                    predicates: TreePredicates::None,
-                    scanned_tree_keys: 1,
-                    scanned_tree_key_budget_exhausted: false,
-                },
-                CompiledFilter::MatchAll => Self {
-                    trees: vec![tree],
-                    predicates: TreePredicates::None,
-                    scanned_tree_keys: 1,
-                    scanned_tree_key_budget_exhausted: false,
-                },
-                CompiledFilter::Expr(residual) => Self {
-                    trees: vec![tree],
-                    predicates: TreePredicates::Shared(residual),
-                    scanned_tree_keys: 1,
-                    scanned_tree_key_budget_exhausted: false,
-                },
-            });
-        }
-        // Non-mixed `ExactKeys([tree])`: `plan_tree_keys` already proved `tree`
-        // matches all pure-Tree-Key conjuncts; strip them to retain only the
-        // shared residual leaf predicate (or `None` for pure Tree-Key filters).
-        let predicates = match filter.clone().into_shared_leaf_predicate() {
-            Some(predicate) => TreePredicates::Shared(predicate),
-            None => TreePredicates::None,
+            match filter.specialize_for_tree(&tree, &tree_types_buf[..field_count], &ordinals)? {
+                CompiledFilter::Unsatisfiable => (Vec::new(), TreePredicates::None),
+                CompiledFilter::MatchAll => (vec![tree], TreePredicates::None),
+                CompiledFilter::Expr(residual) => (vec![tree], TreePredicates::Shared(residual)),
+            }
+        } else {
+            // Non-mixed `ExactKeys([tree])`: `plan_tree_keys` already proved `tree`
+            // matches all pure-Tree-Key conjuncts; retain only the shared leaf residual.
+            let pred = filter
+                .clone()
+                .into_shared_leaf_predicate()
+                .map_or(TreePredicates::None, TreePredicates::Shared);
+            (vec![tree], pred)
         };
         Ok(Self {
-            trees: vec![tree],
+            trees,
             predicates,
             scanned_tree_keys: 1,
             scanned_tree_key_budget_exhausted: false,
@@ -354,22 +333,19 @@ fn plan_tree_keys_with_limit(
 
     if branches.iter().all(Conjunction::is_complete_point) {
         let mut exact_keys = Vec::with_capacity(branches.len());
-        let mut literals: Vec<&TypedLiteral> = Vec::with_capacity(field_count);
+        let mut scalars = [TypedScalarRef::Bool(false); MAX_FIELDS];
         for branch in &branches {
-            literals.clear();
-            for interval in &branch.fields {
-                let Some(point) = interval.as_point() else {
-                    return Err(Error::invalid_argument());
-                };
-                literals.push(point);
+            for (dst, interval) in scalars.iter_mut().zip(&branch.fields) {
+                *dst = interval
+                    .as_point()
+                    .ok_or_else(Error::invalid_argument)?
+                    .as_scalar_ref();
             }
+            let row = &scalars[..field_count];
             // Exact filter check prunes `NotEq`/`NotIn` exclusions and
             // hull-widened `Or` intersections before issuing any KV lookup.
-            if filter.can_match_tree_literals(&ordinals, &literals)? {
-                exact_keys.push(encode_literals_tree_key(
-                    tree_types,
-                    literals.iter().copied(),
-                )?);
+            if filter.can_match_tree_scalars(&ordinals, row)? {
+                exact_keys.push(TreeKey::encode_scalars(tree_types, row.iter().copied())?);
             }
         }
         exact_keys.sort_unstable_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
@@ -840,15 +816,15 @@ impl FieldInterval {
 
     fn intersect(&self, other: &Self) -> Option<Self> {
         let candidate = Self {
-            lo: max_lo(&self.lo, &other.lo),
-            hi: min_hi(&self.hi, &other.hi),
+            lo: pick_bound(&self.lo, &other.lo, true, true),
+            hi: pick_bound(&self.hi, &other.hi, false, false),
         };
         (!interval_is_empty(&candidate)).then_some(candidate)
     }
 
     fn hull_with(&mut self, other: &Self) {
-        self.lo = min_lo(&self.lo, &other.lo);
-        self.hi = max_hi(&self.hi, &other.hi);
+        self.lo = pick_bound(&self.lo, &other.lo, true, false);
+        self.hi = pick_bound(&self.hi, &other.hi, false, true);
     }
 }
 
@@ -1042,7 +1018,12 @@ fn extract_dnf(
             }
             None => Dnf::Full,
         },
-        CompiledExpression::In { field, values, .. } => match tree_ordinal(ordinals, *field) {
+        CompiledExpression::In {
+            field,
+            values,
+            negated: false,
+            ..
+        } => match tree_ordinal(ordinals, *field) {
             Some(ordinal) => {
                 let set = values.values();
                 if set.len() <= limit {
@@ -1071,11 +1052,11 @@ fn extract_dnf(
             }
             None => Dnf::Full,
         },
-        // Leave `NotIn` unbounded in range planning; `IsNull`/`IsNotNull` never
-        // reference non-nullable Tree Key fields after NNF compilation.
-        CompiledExpression::NotIn { .. }
-        | CompiledExpression::IsNull { .. }
-        | CompiledExpression::IsNotNull { .. } => Dnf::Full,
+        // Leave `NotIn` unbounded in range planning; `NullCheck` never
+        // references non-nullable Tree Key fields after NNF compilation.
+        CompiledExpression::In { negated: true, .. } | CompiledExpression::NullCheck { .. } => {
+            Dnf::Full
+        }
     }
 }
 
@@ -1134,136 +1115,68 @@ fn try_fast_exact_plan(
     tree_types: &[DataType],
     limit: usize,
 ) -> Result<Option<TreeKeyPlan>> {
-    let field_count = tree_types.len();
-    match expr {
+    if let CompiledExpression::In {
+        field,
+        values,
+        negated: false,
+        ..
+    } = expr
+        && tree_types.len() == 1
+        && tree_ordinal(ordinals, *field) == Some(0)
+        && values.values().len() <= limit
+    {
+        let mut keys = Vec::with_capacity(values.values().len());
+        values.values().try_for_each_scalar(|scalar| {
+            keys.push(TreeKey::encode_scalar(tree_types[0], scalar)?);
+            Ok(())
+        })?;
+        debug_assert!(
+            keys.windows(2)
+                .all(|pair| pair[0].as_bytes() < pair[1].as_bytes()),
+            "TypedSet canonical order must match memcomparable TreeKey byte order"
+        );
+        return Ok(Some(TreeKeyPlan::ExactKeys(keys)));
+    }
+    let conjuncts = match expr {
+        CompiledExpression::And(children) => children.as_ref(),
         CompiledExpression::Compare {
+            op: CompareOp::Eq, ..
+        } => std::slice::from_ref(expr),
+        _ => return Ok(None),
+    };
+    let mut pinned = [None::<TypedScalarRef<'_>>; MAX_FIELDS];
+    let mut pinned_count = 0_usize;
+    for child in conjuncts {
+        let CompiledExpression::Compare {
             field,
             op: CompareOp::Eq,
             value,
             ..
-        } if field_count == 1 && tree_ordinal(ordinals, *field) == Some(0) => {
-            let key = encode_literals_tree_key(tree_types, [value])?;
-            Ok(Some(TreeKeyPlan::ExactKeys(vec![key])))
-        }
-        CompiledExpression::In { field, values, .. }
-            if field_count == 1
-                && tree_ordinal(ordinals, *field) == Some(0)
-                && values.values().len() <= limit =>
-        {
-            let keys = encode_single_field_set_keys(tree_types, values.values())?;
-            Ok(Some(TreeKeyPlan::ExactKeys(keys)))
-        }
-        CompiledExpression::And(children) => {
-            let mut pinned: [Option<&TypedLiteral>; MAX_FIELDS] = [None; MAX_FIELDS];
-            let mut pinned_count = 0_usize;
-            for child in children.iter() {
-                let CompiledExpression::Compare {
-                    field,
-                    op: CompareOp::Eq,
-                    value,
-                    ..
-                } = child
-                else {
-                    return Ok(None);
-                };
-                let Some(ord) = tree_ordinal(ordinals, *field) else {
-                    return Ok(None);
-                };
-                match pinned[ord] {
-                    None => {
-                        pinned[ord] = Some(value);
-                        pinned_count += 1;
-                    }
-                    Some(existing) if literal_order(existing, value) == Ordering::Equal => {}
-                    Some(_) => return Ok(Some(TreeKeyPlan::Empty)),
-                }
+        } = child
+        else {
+            return Ok(None);
+        };
+        let Some(ord) = tree_ordinal(ordinals, *field) else {
+            return Ok(None);
+        };
+        let scalar = value.as_scalar_ref();
+        match pinned[ord] {
+            None => {
+                pinned[ord] = Some(scalar);
+                pinned_count += 1;
             }
-            if pinned_count != field_count {
-                return Ok(None);
-            }
-            let key = encode_literals_tree_key(
-                tree_types,
-                pinned[..field_count].iter().flatten().copied(),
-            )?;
-            Ok(Some(TreeKeyPlan::ExactKeys(vec![key])))
+            Some(existing) if existing.cmp_same_domain(scalar) == Some(Ordering::Equal) => {}
+            Some(_) => return Ok(Some(TreeKeyPlan::Empty)),
         }
-        _ => Ok(None),
     }
-}
-
-/// Encodes one canonical sorted, deduplicated single-field [`TypedSet`] directly
-/// into ordered [`TreeKey`] values without cloning strings or sorting again.
-fn encode_single_field_set_keys(tree_types: &[DataType], set: &TypedSet) -> Result<Vec<TreeKey>> {
-    let mut keys = Vec::with_capacity(set.len());
-    let mut push = |buf: Vec<u8>| -> Result<()> {
-        keys.push(finish_tree_key(tree_types, buf)?);
-        Ok(())
-    };
-    match set {
-        TypedSet::Bool(vs) => vs.iter().try_for_each(|&v| push(vec![u8::from(v)]))?,
-        TypedSet::I64(vs) => vs
-            .iter()
-            .try_for_each(|&v| push(((v as u64) ^ TREE_KEY_SIGN).to_be_bytes().to_vec()))?,
-        TypedSet::F64(vs) => vs
-            .iter()
-            .try_for_each(|&v| push(encode_canonical_f64_bytes(v).to_vec()))?,
-        TypedSet::String(vs) => vs.iter().try_for_each(|v| {
-            let mut buf = Vec::with_capacity(v.len().saturating_add(2));
-            keys::push_escaped_terminated(&mut buf, v.as_bytes());
-            push(buf)
-        })?,
+    if pinned_count != tree_types.len() {
+        return Ok(None);
     }
-    debug_assert!(
-        keys.windows(2)
-            .all(|pair| pair[0].as_bytes() < pair[1].as_bytes()),
-        "TypedSet canonical order must match memcomparable TreeKey byte order"
-    );
-    Ok(keys)
-}
-
-fn finish_tree_key(tree_types: &[DataType], buf: Vec<u8>) -> Result<TreeKey> {
-    if buf.len() > keys::MAX_TREE_KEY_BYTES {
-        return Err(Error::invalid_argument());
-    }
-    TreeKey::from_encoded(tree_types, Bytes::from(buf))
-}
-
-fn encode_canonical_f64_bytes(value: f64) -> [u8; 8] {
-    debug_assert!(value.is_finite() && !(value == 0.0 && value.is_sign_negative()));
-    let bits = value.to_bits();
-    let encoded = if bits & TREE_KEY_SIGN != 0 {
-        !bits
-    } else {
-        bits | TREE_KEY_SIGN
-    };
-    encoded.to_be_bytes()
-}
-
-/// Appends the canonical memcomparable Tree Key bytes of one validated literal.
-fn push_literal_tree_bytes(literal: &TypedLiteral, out: &mut Vec<u8>) {
-    match literal {
-        TypedLiteral::Bool(v) => out.push(u8::from(*v)),
-        TypedLiteral::I64(v) => {
-            out.extend_from_slice(&((*v as u64) ^ TREE_KEY_SIGN).to_be_bytes());
-        }
-        TypedLiteral::F64(v) => {
-            out.extend_from_slice(&encode_canonical_f64_bytes(*v));
-        }
-        TypedLiteral::String(v) => keys::push_escaped_terminated(out, v.as_bytes()),
-    }
-}
-
-/// Encodes ordered validated literals directly into a canonical [`TreeKey`]
-/// without round-tripping through [`crate::api::Value`].
-fn encode_literals_tree_key<'a>(
-    tree_types: &[DataType],
-    literals: impl IntoIterator<Item = &'a TypedLiteral>,
-) -> Result<TreeKey> {
-    let mut buf = Vec::with_capacity(tree_types.len().saturating_mul(8));
-    for literal in literals {
-        push_literal_tree_bytes(literal, &mut buf);
-    }
-    finish_tree_key(tree_types, buf)
+    let key = TreeKey::encode_scalars(
+        tree_types,
+        pinned[..tree_types.len()].iter().flatten().copied(),
+    )?;
+    Ok(Some(TreeKeyPlan::ExactKeys(vec![key])))
 }
 
 /// Reusable byte buffers for zero-churn directory range materialization.
@@ -1279,11 +1192,11 @@ fn encode_bound<'a>(bound: Bound<&TypedLiteral>, buf: &'a mut Vec<u8>) -> Bound<
     match bound {
         Bound::Unbounded => Bound::Unbounded,
         Bound::Included(value) => {
-            push_literal_tree_bytes(value, buf);
+            TreeKey::push_scalar(value.as_scalar_ref(), buf);
             Bound::Included(buf.as_slice())
         }
         Bound::Excluded(value) => {
-            push_literal_tree_bytes(value, buf);
+            TreeKey::push_scalar(value.as_scalar_ref(), buf);
             Bound::Excluded(buf.as_slice())
         }
     }
@@ -1302,7 +1215,7 @@ fn materialize_range(
     let mut next_interval = None;
     for interval in &branch.fields {
         if let Some(point) = interval.as_point() {
-            push_literal_tree_bytes(point, &mut scratch.prefix);
+            TreeKey::push_scalar(point.as_scalar_ref(), &mut scratch.prefix);
         } else {
             next_interval = Some(interval);
             break;
@@ -1362,72 +1275,40 @@ fn interval_is_empty(interval: &FieldInterval) -> bool {
     }
 }
 
-/// Orders lower bounds, where `Unbounded` is below every value and
-/// `Included(v)` precedes `Excluded(v)`.
-fn cmp_lower(left: &Bound<TypedLiteral>, right: &Bound<TypedLiteral>) -> Ordering {
+/// Orders lower (`is_lower = true`: `Unbounded < Included < Excluded`) or upper
+/// (`is_lower = false`: `Excluded < Included < Unbounded`) interval bounds.
+fn cmp_bound(left: &Bound<TypedLiteral>, right: &Bound<TypedLiteral>, is_lower: bool) -> Ordering {
+    let unbounded_ord = if is_lower {
+        Ordering::Less
+    } else {
+        Ordering::Greater
+    };
     match (left, right) {
         (Bound::Unbounded, Bound::Unbounded) => Ordering::Equal,
-        (Bound::Unbounded, _) => Ordering::Less,
-        (_, Bound::Unbounded) => Ordering::Greater,
-        (Bound::Included(left), Bound::Included(right))
-        | (Bound::Excluded(left), Bound::Excluded(right)) => literal_order(left, right),
-        (Bound::Included(left), Bound::Excluded(right)) => {
-            literal_order(left, right).then(Ordering::Less)
+        (Bound::Unbounded, _) => unbounded_ord,
+        (_, Bound::Unbounded) => unbounded_ord.reverse(),
+        (Bound::Included(l), Bound::Included(r)) | (Bound::Excluded(l), Bound::Excluded(r)) => {
+            literal_order(l, r)
         }
-        (Bound::Excluded(left), Bound::Included(right)) => {
-            literal_order(left, right).then(Ordering::Greater)
-        }
-    }
-}
-
-/// Orders upper bounds, where `Unbounded` is above every value and
-/// `Excluded(v)` precedes `Included(v)`.
-fn cmp_upper(left: &Bound<TypedLiteral>, right: &Bound<TypedLiteral>) -> Ordering {
-    match (left, right) {
-        (Bound::Unbounded, Bound::Unbounded) => Ordering::Equal,
-        (Bound::Unbounded, _) => Ordering::Greater,
-        (_, Bound::Unbounded) => Ordering::Less,
-        (Bound::Included(left), Bound::Included(right))
-        | (Bound::Excluded(left), Bound::Excluded(right)) => literal_order(left, right),
-        (Bound::Excluded(left), Bound::Included(right)) => {
-            literal_order(left, right).then(Ordering::Less)
-        }
-        (Bound::Included(left), Bound::Excluded(right)) => {
-            literal_order(left, right).then(Ordering::Greater)
+        (Bound::Included(l), Bound::Excluded(r)) => literal_order(l, r).then(unbounded_ord),
+        (Bound::Excluded(l), Bound::Included(r)) => {
+            literal_order(l, r).then(unbounded_ord.reverse())
         }
     }
 }
 
-/// Returns the more restrictive (greater) lower bound.
-fn max_lo(left: &Bound<TypedLiteral>, right: &Bound<TypedLiteral>) -> Bound<TypedLiteral> {
-    if cmp_lower(left, right) == Ordering::Less {
-        right.clone()
+fn pick_bound(
+    left: &Bound<TypedLiteral>,
+    right: &Bound<TypedLiteral>,
+    is_lower: bool,
+    want_greater: bool,
+) -> Bound<TypedLiteral> {
+    let prefer_right = if want_greater {
+        Ordering::Less
     } else {
-        left.clone()
-    }
-}
-
-/// Returns the less restrictive (lesser) lower bound for conservative hulls.
-fn min_lo(left: &Bound<TypedLiteral>, right: &Bound<TypedLiteral>) -> Bound<TypedLiteral> {
-    if cmp_lower(left, right) == Ordering::Greater {
-        right.clone()
-    } else {
-        left.clone()
-    }
-}
-
-/// Returns the more restrictive (lesser) upper bound.
-fn min_hi(left: &Bound<TypedLiteral>, right: &Bound<TypedLiteral>) -> Bound<TypedLiteral> {
-    if cmp_upper(left, right) == Ordering::Greater {
-        right.clone()
-    } else {
-        left.clone()
-    }
-}
-
-/// Returns the less restrictive (greater) upper bound for conservative hulls.
-fn max_hi(left: &Bound<TypedLiteral>, right: &Bound<TypedLiteral>) -> Bound<TypedLiteral> {
-    if cmp_upper(left, right) == Ordering::Less {
+        Ordering::Greater
+    };
+    if cmp_bound(left, right, is_lower) == prefer_right {
         right.clone()
     } else {
         left.clone()
@@ -2953,7 +2834,7 @@ mod tests {
             (DataType::Bool, vec![Value::Bool(true)]),
             (
                 DataType::I64,
-                vec![Value::I64(42), Value::I64(i64::MIN), Value::I64(0)],
+                vec![i64_value(42), i64_value(i64::MIN), i64_value(0)],
             ),
             (
                 DataType::F64,
@@ -2969,24 +2850,28 @@ mod tests {
                 ],
             ),
         ];
+        let encode_canonical = |ty: DataType, v: &Value| {
+            let v = match v {
+                Value::F64(f) if *f == 0.0 => Value::F64(0.0),
+                other => other.clone(),
+            };
+            TreeKey::encode(&[ty], &[v]).unwrap()
+        };
         for (ty, values) in single_cases {
             let manifest =
                 test_manifest(vec![FieldSchema::new("k", ty).unwrap()], vec![FieldId(0)]);
-            // Single Eq fast path
-            let (plan, _) = plan_for(
+            let (eq_plan, _) = plan_for(
                 &manifest,
                 Some(&compare(0, CompareOp::Eq, values[0].clone())),
                 MAX_TREE_KEY_SCAN_RANGES,
             )
             .unwrap();
-            let expected_single = TreeKey::encode(&[ty], &[values[0].clone()]).unwrap();
             assert_eq!(
-                plan.exact_keys(),
-                Some(std::slice::from_ref(&expected_single))
+                eq_plan.exact_keys(),
+                Some([encode_canonical(ty, &values[0])].as_slice())
             );
 
-            // Single In fast path (canonical sorted order matching TreeKey byte order)
-            let (plan, _) = plan_for(
+            let (in_plan, _) = plan_for(
                 &manifest,
                 Some(&Predicate::In {
                     field: FieldId(0),
@@ -2995,26 +2880,22 @@ mod tests {
                 MAX_TREE_KEY_SCAN_RANGES,
             )
             .unwrap();
-            let mut expected_in: Vec<TreeKey> = values
-                .iter()
-                .map(|v| {
-                    let canonical = match v {
-                        Value::F64(f) if *f == 0.0 => Value::F64(0.0),
-                        other => other.clone(),
-                    };
-                    TreeKey::encode(&[ty], &[canonical]).unwrap()
-                })
-                .collect();
-            expected_in.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-            expected_in.dedup_by(|a, b| a.as_bytes() == b.as_bytes());
-            assert_eq!(plan.exact_keys(), Some(expected_in.as_slice()));
+            let mut expected: Vec<TreeKey> =
+                values.iter().map(|v| encode_canonical(ty, v)).collect();
+            expected.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+            expected.dedup_by(|a, b| a.as_bytes() == b.as_bytes());
+            assert_eq!(in_plan.exact_keys(), Some(expected.as_slice()));
         }
 
-        // Multi-field flat And of Eq fast path (duplicate equal -> exact key, conflicting -> Empty).
         let multi = test_manifest(
             vec![i64_field("a"), string_field("b")],
             vec![FieldId(0), FieldId(1)],
         );
+        let expected = TreeKey::encode(
+            &[DataType::I64, DataType::String],
+            &[i64_value(7), string_value("us\0east")],
+        )
+        .unwrap();
         let (plan, _) = plan_for(
             &multi,
             Some(&Predicate::And(vec![
@@ -3023,11 +2904,6 @@ mod tests {
                 compare(0, CompareOp::Eq, i64_value(7)),
             ])),
             MAX_TREE_KEY_SCAN_RANGES,
-        )
-        .unwrap();
-        let expected = TreeKey::encode(
-            &[DataType::I64, DataType::String],
-            &[i64_value(7), string_value("us\0east")],
         )
         .unwrap();
         assert_eq!(plan.exact_keys(), Some(std::slice::from_ref(&expected)));

@@ -10,7 +10,6 @@
 
 use std::cmp::Ordering;
 use std::fmt;
-use std::sync::Arc;
 
 use xxhash_rust::xxh3::Xxh3;
 
@@ -21,7 +20,7 @@ use super::MAX_SYNOPSIS_BYTES;
 use super::corrupt;
 #[cfg(test)]
 use super::data::visit_typed_value_bytes;
-use super::data::{TypedScalarRef, expect_value_tag, visit_scalar_bytes};
+use super::data::{TypedScalarRef, canonical_f64, visit_scalar_bytes};
 use super::manifest::{BloomParameters, IndexManifest};
 use super::wire::{Decoder, Encoder};
 
@@ -62,7 +61,7 @@ fn merge_bloom(dst: &mut [u8], src: &[u8]) -> bool {
 /// Storing both extrema behind one type tag eliminates half-present and
 /// mismatched-type states while shrinking [`FieldSynopsis`] from 88 to 64 bytes.
 #[derive(Clone, PartialEq)]
-enum FieldExtrema {
+pub(crate) enum FieldExtrema {
     Empty,
     Bool(bool, bool),
     I64(i64, i64),
@@ -75,7 +74,7 @@ impl FieldExtrema {
         matches!(self, Self::Empty)
     }
 
-    fn as_scalar_pair(&self) -> Option<(TypedScalarRef<'_>, TypedScalarRef<'_>)> {
+    pub(crate) fn as_scalar_pair(&self) -> Option<(TypedScalarRef<'_>, TypedScalarRef<'_>)> {
         match self {
             Self::Empty => None,
             Self::Bool(min, max) => Some((TypedScalarRef::Bool(*min), TypedScalarRef::Bool(*max))),
@@ -86,115 +85,94 @@ impl FieldExtrema {
     }
 
     fn validate(&self, data_type: DataType) -> Result<()> {
-        match (data_type, self) {
-            (_, Self::Empty) => Ok(()),
-            (DataType::Bool, Self::Bool(min, max)) if min <= max => Ok(()),
-            (DataType::I64, Self::I64(min, max)) if min <= max => Ok(()),
-            (DataType::F64, Self::F64(min, max))
-                if min.is_finite()
-                    && max.is_finite()
-                    && min.total_cmp(max) != Ordering::Greater =>
-            {
-                Ok(())
+        let Some((lo, hi)) = self.as_scalar_pair() else {
+            return Ok(());
+        };
+        if lo.data_type() != data_type || lo.cmp_same_domain(hi) == Some(Ordering::Greater) {
+            return Err(Error::invalid_argument());
+        }
+        match self {
+            Self::F64(a, b) if !a.is_finite() || !b.is_finite() => Err(Error::invalid_argument()),
+            Self::String(a, b) if a.len() > MAX_STRING_BYTES || b.len() > MAX_STRING_BYTES => {
+                Err(Error::invalid_argument())
             }
-            (DataType::String, Self::String(min, max))
-                if min.len() <= MAX_STRING_BYTES
-                    && max.len() <= MAX_STRING_BYTES
-                    && min.as_bytes() <= max.as_bytes() =>
-            {
-                Ok(())
-            }
-            _ => Err(Error::invalid_argument()),
+            _ => Ok(()),
         }
     }
 
-    fn expand_value(&mut self, value: &Value) -> bool {
-        match (self, value) {
-            (slot @ Self::Empty, Value::Bool(v)) => {
-                *slot = Self::Bool(*v, *v);
+    fn widen_pair(&mut self, lo: TypedScalarRef<'_>, hi: TypedScalarRef<'_>) -> bool {
+        match (self, lo, hi) {
+            (slot @ Self::Empty, TypedScalarRef::Bool(a), TypedScalarRef::Bool(b)) => {
+                *slot = Self::Bool(a, b);
                 true
             }
-            (Self::Bool(min, max), Value::Bool(v)) => widen_copy(min, max, *v, *v),
-            (slot @ Self::Empty, Value::I64(v)) => {
-                *slot = Self::I64(*v, *v);
+            (slot @ Self::Empty, TypedScalarRef::I64(a), TypedScalarRef::I64(b)) => {
+                *slot = Self::I64(a, b);
                 true
             }
-            (Self::I64(min, max), Value::I64(v)) => widen_copy(min, max, *v, *v),
-            (slot @ Self::Empty, Value::F64(v)) => {
-                let v = canonical_f64(*v);
-                *slot = Self::F64(v, v);
+            (slot @ Self::Empty, TypedScalarRef::F64(a), TypedScalarRef::F64(b)) => {
+                *slot = Self::F64(canonical_f64(a), canonical_f64(b));
                 true
             }
-            (Self::F64(min, max), Value::F64(v)) => {
-                let v = canonical_f64(*v);
-                widen_copy(min, max, v, v)
-            }
-            (slot @ Self::Empty, Value::String(v)) => {
-                *slot = Self::String(Box::from(v.as_str()), Box::from(v.as_str()));
+            (slot @ Self::Empty, TypedScalarRef::Str(a), TypedScalarRef::Str(b)) => {
+                *slot = Self::String(Box::from(a), Box::from(b));
                 true
             }
-            (Self::String(min, max), Value::String(v)) => {
-                widen_str(min, max, v.as_str(), v.as_str())
+            (Self::Bool(min, max), TypedScalarRef::Bool(a), TypedScalarRef::Bool(b)) => {
+                widen(min, max, a, b, Ord::cmp, |x| x)
             }
-            _ => unreachable!("validated synopsis extrema and projection match scalar domain"),
+            (Self::I64(min, max), TypedScalarRef::I64(a), TypedScalarRef::I64(b)) => {
+                widen(min, max, a, b, Ord::cmp, |x| x)
+            }
+            (Self::F64(min, max), TypedScalarRef::F64(a), TypedScalarRef::F64(b)) => widen(
+                min,
+                max,
+                canonical_f64(a),
+                canonical_f64(b),
+                f64::total_cmp,
+                |x| x,
+            ),
+            (Self::String(min, max), TypedScalarRef::Str(a), TypedScalarRef::Str(b)) => widen(
+                min,
+                max,
+                a,
+                b,
+                |s, cur| s.as_bytes().cmp(cur.as_bytes()),
+                Box::from,
+            ),
+            _ => unreachable!("validated synopsis extrema match scalar domain"),
         }
+    }
+
+    fn expand_scalar(&mut self, scalar: TypedScalarRef<'_>) -> bool {
+        self.widen_pair(scalar, scalar)
     }
 
     fn merge_from(&mut self, source: &Self) -> bool {
-        match (self, source) {
-            (_, Self::Empty) => false,
-            (slot @ Self::Empty, other) => {
-                *slot = other.clone();
-                true
-            }
-            (Self::Bool(min, max), Self::Bool(s_min, s_max)) => {
-                widen_copy(min, max, *s_min, *s_max)
-            }
-            (Self::I64(min, max), Self::I64(s_min, s_max)) => widen_copy(min, max, *s_min, *s_max),
-            (Self::F64(min, max), Self::F64(s_min, s_max)) => {
-                widen_copy(min, max, canonical_f64(*s_min), canonical_f64(*s_max))
-            }
-            (Self::String(min, max), Self::String(s_min, s_max)) => {
-                widen_str(min, max, s_min, s_max)
-            }
-            _ => unreachable!("validated merged synopses have the same scalar domain"),
-        }
+        source
+            .as_scalar_pair()
+            .is_some_and(|(lo, hi)| self.widen_pair(lo, hi))
     }
 }
 
-fn widen_copy<T: Copy + PartialOrd>(min: &mut T, max: &mut T, lo: T, hi: T) -> bool {
+fn widen<T, U: Copy>(
+    min: &mut T,
+    max: &mut T,
+    lo: U,
+    hi: U,
+    cmp: impl Fn(&U, &T) -> Ordering,
+    to_owned: impl Fn(U) -> T,
+) -> bool {
     let mut changed = false;
-    if lo < *min {
-        *min = lo;
+    if cmp(&lo, min) == Ordering::Less {
+        *min = to_owned(lo);
         changed = true;
     }
-    if hi > *max {
-        *max = hi;
+    if cmp(&hi, max) == Ordering::Greater {
+        *max = to_owned(hi);
         changed = true;
     }
     changed
-}
-
-fn widen_str(min: &mut Box<str>, max: &mut Box<str>, lo: &str, hi: &str) -> bool {
-    let mut changed = false;
-    if lo.as_bytes() < min.as_bytes() {
-        *min = Box::from(lo);
-        changed = true;
-    }
-    if hi.as_bytes() > max.as_bytes() {
-        *max = Box::from(hi);
-        changed = true;
-    }
-    changed
-}
-
-fn scalar_to_value(scalar: TypedScalarRef<'_>) -> Value {
-    match scalar {
-        TypedScalarRef::Bool(v) => Value::Bool(v),
-        TypedScalarRef::I64(v) => Value::I64(v),
-        TypedScalarRef::F64(v) => Value::F64(v),
-        TypedScalarRef::Str(v) => Value::String(v.to_owned()),
-    }
 }
 
 /// One field's conservative synopsis state.
@@ -221,55 +199,19 @@ impl FieldSynopsis {
     /// Returns the minimum observed non-NULL value.
     #[must_use]
     pub fn minimum(&self) -> Option<Value> {
-        self.extrema
-            .as_scalar_pair()
-            .map(|(min, _)| scalar_to_value(min))
+        self.extrema.as_scalar_pair().map(|(min, _)| min.to_value())
     }
 
     /// Returns the maximum observed non-NULL value.
     #[must_use]
     pub fn maximum(&self) -> Option<Value> {
-        self.extrema
-            .as_scalar_pair()
-            .map(|(_, max)| scalar_to_value(max))
+        self.extrema.as_scalar_pair().map(|(_, max)| max.to_value())
     }
 
-    /// Returns typed `Bool` extrema without constructing [`Value`], failing closed on domain mismatch.
-    pub(crate) fn extrema_bool(&self) -> Result<Option<(bool, bool)>> {
-        match self.extrema {
-            FieldExtrema::Empty => Ok(None),
-            FieldExtrema::Bool(min, max) => Ok(Some((min, max))),
-            _ => Err(corrupt()),
-        }
-    }
-
-    /// Returns typed `I64` extrema without constructing [`Value`], failing closed on domain mismatch.
-    pub(crate) fn extrema_i64(&self) -> Result<Option<(i64, i64)>> {
-        match self.extrema {
-            FieldExtrema::Empty => Ok(None),
-            FieldExtrema::I64(min, max) => Ok(Some((min, max))),
-            _ => Err(corrupt()),
-        }
-    }
-
-    /// Returns typed canonical finite `F64` extrema without constructing [`Value`].
-    pub(crate) fn extrema_f64(&self) -> Result<Option<(f64, f64)>> {
-        match self.extrema {
-            FieldExtrema::Empty => Ok(None),
-            FieldExtrema::F64(min, max) if min.is_finite() && max.is_finite() => {
-                Ok(Some((canonical_f64(min), canonical_f64(max))))
-            }
-            _ => Err(corrupt()),
-        }
-    }
-
-    /// Returns borrowed `String` extrema without allocating, failing closed on domain mismatch.
-    pub(crate) fn extrema_str(&self) -> Result<Option<(&str, &str)>> {
-        match &self.extrema {
-            FieldExtrema::Empty => Ok(None),
-            FieldExtrema::String(min, max) => Ok(Some((min.as_ref(), max.as_ref()))),
-            _ => Err(corrupt()),
-        }
+    /// Returns the compact typed extrema without constructing [`Value`].
+    #[must_use]
+    pub(crate) const fn extrema(&self) -> &FieldExtrema {
+        &self.extrema
     }
 
     /// Returns the optional fixed-size Bloom bytes.
@@ -577,52 +519,51 @@ pub(super) fn decode_partition_synopsis(
     Ok(PartitionSynopsis(fields.into_boxed_slice()))
 }
 
-fn decode_field_extrema(decoder: &mut Decoder, data_type: DataType) -> Result<FieldExtrema> {
-    let decode_str = |dec: &mut Decoder| -> Result<Box<str>> {
-        expect_value_tag(dec, DataType::String)?;
-        let bytes = dec.sized_slice(MAX_STRING_BYTES)?;
-        Ok(Box::from(
-            std::str::from_utf8(bytes).map_err(|_| corrupt())?,
-        ))
+fn decode_ordered_pair<T>(
+    decoder: &mut Decoder,
+    tag: u8,
+    mut read: impl FnMut(&mut Decoder) -> Result<T>,
+    ordered: impl FnOnce(&T, &T) -> bool,
+) -> Result<(T, T)> {
+    let mut one = || -> Result<T> {
+        if decoder.u8()? != tag {
+            return Err(corrupt());
+        }
+        read(decoder)
     };
+    let (lo, hi) = (one()?, one()?);
+    ordered(&lo, &hi).then_some((lo, hi)).ok_or_else(corrupt)
+}
+
+fn decode_field_extrema(decoder: &mut Decoder, data_type: DataType) -> Result<FieldExtrema> {
     match data_type {
         DataType::Bool => {
-            expect_value_tag(decoder, DataType::Bool)?;
-            let min = decoder.bool()?;
-            expect_value_tag(decoder, DataType::Bool)?;
-            let max = decoder.bool()?;
-            if min && !max {
-                return Err(corrupt());
-            }
-            Ok(FieldExtrema::Bool(min, max))
+            let (lo, hi) = decode_ordered_pair(decoder, 1, Decoder::bool, |a, b| a <= b)?;
+            Ok(FieldExtrema::Bool(lo, hi))
         }
         DataType::I64 => {
-            expect_value_tag(decoder, DataType::I64)?;
-            let min = decoder.i64()?;
-            expect_value_tag(decoder, DataType::I64)?;
-            let max = decoder.i64()?;
-            if min > max {
-                return Err(corrupt());
-            }
-            Ok(FieldExtrema::I64(min, max))
+            let (lo, hi) = decode_ordered_pair(decoder, 2, Decoder::i64, |a, b| a <= b)?;
+            Ok(FieldExtrema::I64(lo, hi))
         }
         DataType::F64 => {
-            expect_value_tag(decoder, DataType::F64)?;
-            let min = decoder.canonical_f64()?;
-            expect_value_tag(decoder, DataType::F64)?;
-            let max = decoder.canonical_f64()?;
-            if min.total_cmp(&max) == Ordering::Greater {
-                return Err(corrupt());
-            }
-            Ok(FieldExtrema::F64(min, max))
+            let (lo, hi) = decode_ordered_pair(decoder, 3, Decoder::canonical_f64, |a, b| {
+                a.total_cmp(b) != Ordering::Greater
+            })?;
+            Ok(FieldExtrema::F64(lo, hi))
         }
         DataType::String => {
-            let min = decode_str(decoder)?;
-            let max = decode_str(decoder)?;
-            if min.as_bytes() > max.as_bytes() {
-                return Err(corrupt());
-            }
-            Ok(FieldExtrema::String(min, max))
+            let (lo, hi) = decode_ordered_pair(
+                decoder,
+                4,
+                |d| {
+                    let raw = d.sized_slice(MAX_STRING_BYTES)?;
+                    Ok(Box::<str>::from(
+                        std::str::from_utf8(raw).map_err(|_| corrupt())?,
+                    ))
+                },
+                |a, b| a.as_bytes() <= b.as_bytes(),
+            )?;
+            Ok(FieldExtrema::String(lo, hi))
         }
     }
 }
@@ -649,10 +590,12 @@ fn validate_projection(projection: &[Value], fields: &[FieldSchema]) -> Result<(
         return Err(Error::invalid_argument());
     }
     for (value, field) in projection.iter().zip(fields) {
-        match value {
-            Value::Null if field.is_nullable() => {}
-            Value::Null => return Err(Error::invalid_argument()),
-            value => validate_non_null_value(value, field.data_type())?,
+        if matches!(value, Value::Null) {
+            if !field.is_nullable() {
+                return Err(Error::invalid_argument());
+            }
+        } else {
+            let _ = TypedScalarRef::from_value(field.data_type(), value)?;
         }
     }
     Ok(())
@@ -664,16 +607,20 @@ fn expand_field(
     value: &Value,
     bloom_parameters: Option<BloomParameters>,
 ) -> bool {
-    if matches!(value, Value::Null) {
-        let changed = !synopsis.has_null;
-        synopsis.has_null = true;
-        return changed;
-    }
-
-    let mut changed = synopsis.extrema.expand_value(value);
+    let scalar = match value {
+        Value::Null => {
+            let changed = !synopsis.has_null;
+            synopsis.has_null = true;
+            return changed;
+        }
+        Value::Bool(v) => TypedScalarRef::Bool(*v),
+        Value::I64(v) => TypedScalarRef::I64(*v),
+        Value::F64(v) => TypedScalarRef::F64(canonical_f64(*v)),
+        Value::String(v) => TypedScalarRef::Str(v),
+    };
+    let mut changed = synopsis.extrema.expand_scalar(scalar);
     if let (Some(parameters), Some(bloom)) = (bloom_parameters, synopsis.bloom.as_deref_mut()) {
-        let scalar = value_as_scalar_ref(value);
-        for bit in bloom_bits_from_digest(bloom_hash_scalar_ref(scalar), parameters) {
+        for bit in bloom_bits_from_digest(bloom_hash_scalar(scalar), parameters) {
             changed |= set_bloom_bit(bloom, bit);
         }
     }
@@ -696,55 +643,6 @@ fn merge_field(target: &mut FieldSynopsis, source: &FieldSynopsis) -> bool {
     changed
 }
 
-const fn canonical_f64(value: f64) -> f64 {
-    if value == 0.0 { 0.0 } else { value }
-}
-
-fn value_as_scalar_ref(value: &Value) -> TypedScalarRef<'_> {
-    match value {
-        Value::Bool(v) => TypedScalarRef::Bool(*v),
-        Value::I64(v) => TypedScalarRef::I64(*v),
-        Value::F64(v) => TypedScalarRef::F64(*v),
-        Value::String(v) => TypedScalarRef::Str(v.as_str()),
-        Value::Null => unreachable!("NULL values are handled before scalar hashing"),
-    }
-}
-
-/// A validated non-NULL canonical scalar that feeds canonical wire bytes into Bloom hashing.
-pub(crate) trait BloomScalar {
-    fn feed_bloom_hash(&self, hasher: &mut Xxh3);
-}
-
-impl BloomScalar for bool {
-    fn feed_bloom_hash(&self, hasher: &mut Xxh3) {
-        visit_scalar_bytes(TypedScalarRef::Bool(*self), |b| hasher.update(b));
-    }
-}
-
-impl BloomScalar for i64 {
-    fn feed_bloom_hash(&self, hasher: &mut Xxh3) {
-        visit_scalar_bytes(TypedScalarRef::I64(*self), |b| hasher.update(b));
-    }
-}
-
-impl BloomScalar for f64 {
-    fn feed_bloom_hash(&self, hasher: &mut Xxh3) {
-        visit_scalar_bytes(TypedScalarRef::F64(*self), |b| hasher.update(b));
-    }
-}
-
-impl BloomScalar for str {
-    fn feed_bloom_hash(&self, hasher: &mut Xxh3) {
-        visit_scalar_bytes(TypedScalarRef::Str(self), |b| hasher.update(b));
-    }
-}
-
-impl BloomScalar for Arc<str> {
-    fn feed_bloom_hash(&self, hasher: &mut Xxh3) {
-        self.as_ref().feed_bloom_hash(hasher);
-    }
-}
-
 #[cfg(test)]
 fn bloom_hash(value: &Value, data_type: DataType) -> u128 {
     let mut hasher = Xxh3::with_seed(BLOOM_XXH3_SEED);
@@ -753,15 +651,9 @@ fn bloom_hash(value: &Value, data_type: DataType) -> u128 {
     hasher.digest128()
 }
 
-fn bloom_hash_scalar_ref(scalar: TypedScalarRef<'_>) -> u128 {
+fn bloom_hash_scalar(scalar: TypedScalarRef<'_>) -> u128 {
     let mut hasher = Xxh3::with_seed(BLOOM_XXH3_SEED);
     visit_scalar_bytes(scalar, |bytes| hasher.update(bytes));
-    hasher.digest128()
-}
-
-fn bloom_hash_scalar(value: &(impl BloomScalar + ?Sized)) -> u128 {
-    let mut hasher = Xxh3::with_seed(BLOOM_XXH3_SEED);
-    value.feed_bloom_hash(&mut hasher);
     hasher.digest128()
 }
 
@@ -770,7 +662,7 @@ fn bloom_contains_scalar(
     scalar: TypedScalarRef<'_>,
     parameters: BloomParameters,
 ) -> bool {
-    bloom_bits_from_digest(bloom_hash_scalar_ref(scalar), parameters)
+    bloom_bits_from_digest(bloom_hash_scalar(scalar), parameters)
         .all(|bit| bloom[bit / 8] & (1_u8 << (bit % 8)) != 0)
 }
 
@@ -798,12 +690,12 @@ fn bloom_bits_from_digest(
 /// Appends the precomputed `(byte_index, bit_mask)` multi-probe coordinates
 /// for one validated non-NULL canonical scalar into `out`.
 pub(crate) fn append_bloom_probes(
-    value: &(impl BloomScalar + ?Sized),
+    scalar: TypedScalarRef<'_>,
     parameters: BloomParameters,
     out: &mut Vec<(u16, u8)>,
 ) {
     out.reserve(usize::from(parameters.hash_count()));
-    for bit in bloom_bits_from_digest(bloom_hash_scalar(value), parameters) {
+    for bit in bloom_bits_from_digest(bloom_hash_scalar(scalar), parameters) {
         let byte_idx = u16::try_from(bit / 8)
             .expect("Bloom byte index bounded by MAX_SYNOPSIS_BYTES fits u16");
         let mask = 1_u8 << (bit % 8);
@@ -827,22 +719,6 @@ fn validate_field_synopsis(
             validate_bloom_padding(bloom, parameters).map_err(|_| Error::invalid_argument())?;
         }
         _ => return Err(Error::invalid_argument()),
-    }
-    Ok(())
-}
-
-fn validate_non_null_value(value: &Value, data_type: DataType) -> Result<()> {
-    match (data_type, value) {
-        (DataType::Bool, Value::Bool(_))
-        | (DataType::I64, Value::I64(_))
-        | (DataType::String, Value::String(_)) => {}
-        (DataType::F64, Value::F64(value)) if value.is_finite() => {}
-        _ => return Err(Error::invalid_argument()),
-    }
-    if let Value::String(value) = value
-        && value.len() > MAX_STRING_BYTES
-    {
-        return Err(Error::invalid_argument());
     }
     Ok(())
 }
@@ -872,7 +748,9 @@ mod tests {
 
     use crate::storage::values::IndexLifecycle;
 
-    use super::{BloomParameters, IndexManifest, PartitionSynopsis, append_bloom_probes};
+    use super::{
+        BloomParameters, IndexManifest, PartitionSynopsis, TypedScalarRef, append_bloom_probes,
+    };
 
     #[test]
     fn expansion_is_atomic_and_canonical() {
@@ -1050,7 +928,7 @@ mod tests {
             let val = Value::I64(value);
             assert!(synopsis.fields()[0].bloom_might_contain(&val, DataType::I64, Some(params)));
             let mut probes = Vec::new();
-            append_bloom_probes(&value, params, &mut probes);
+            append_bloom_probes(TypedScalarRef::I64(value), params, &mut probes);
             assert_eq!(probes.len(), usize::from(params.hash_count()));
             assert!(
                 probes
@@ -1065,7 +943,7 @@ mod tests {
             let direct =
                 synopsis.fields()[0].bloom_might_contain(&val, DataType::I64, Some(params));
             let mut probes = Vec::new();
-            append_bloom_probes(&absent, params, &mut probes);
+            append_bloom_probes(TypedScalarRef::I64(absent), params, &mut probes);
             let via_probes = probes
                 .iter()
                 .all(|&(byte_idx, mask)| bloom_bytes[usize::from(byte_idx)] & mask != 0);
@@ -1229,34 +1107,27 @@ mod tests {
 
     #[test]
     fn bloom_hash_scalar_matches_value_hash_across_all_types() {
-        assert_eq!(
-            super::bloom_hash_scalar(&false),
-            super::bloom_hash(&Value::Bool(false), DataType::Bool)
-        );
-        assert_eq!(
-            super::bloom_hash_scalar(&true),
-            super::bloom_hash(&Value::Bool(true), DataType::Bool)
-        );
+        for v in [false, true] {
+            assert_eq!(
+                super::bloom_hash_scalar(TypedScalarRef::Bool(v)),
+                super::bloom_hash(&Value::Bool(v), DataType::Bool)
+            );
+        }
         for v in [i64::MIN, -1, 0, 42, i64::MAX] {
             assert_eq!(
-                super::bloom_hash_scalar(&v),
+                super::bloom_hash_scalar(TypedScalarRef::I64(v)),
                 super::bloom_hash(&Value::I64(v), DataType::I64)
             );
         }
         for v in [f64::MIN, -1.5, -0.0, 0.0, 3.25, f64::MAX] {
             assert_eq!(
-                super::bloom_hash_scalar(&v),
+                super::bloom_hash_scalar(TypedScalarRef::F64(v)),
                 super::bloom_hash(&Value::F64(v), DataType::F64)
             );
         }
         for s in ["", "alpha", "tenant/us-east-1", "日本語"] {
             assert_eq!(
-                super::bloom_hash_scalar(s),
-                super::bloom_hash(&Value::String(s.to_owned()), DataType::String)
-            );
-            let arc: std::sync::Arc<str> = std::sync::Arc::from(s);
-            assert_eq!(
-                super::bloom_hash_scalar(&arc),
+                super::bloom_hash_scalar(TypedScalarRef::Str(s)),
                 super::bloom_hash(&Value::String(s.to_owned()), DataType::String)
             );
         }
@@ -1264,12 +1135,8 @@ mod tests {
 
     #[test]
     fn field_synopsis_stays_within_64_bytes_and_expand_validated_matches_expand() {
-        assert!(
-            size_of::<super::FieldSynopsis>() <= 64,
-            "FieldSynopsis grew to {} bytes",
-            size_of::<super::FieldSynopsis>()
-        );
-        let fields = vec![
+        assert!(size_of::<super::FieldSynopsis>() <= 64);
+        let manifest = manifest(vec![
             FieldSchema::new("b", DataType::Bool).unwrap().nullable(),
             FieldSchema::new("i", DataType::I64)
                 .unwrap()
@@ -1281,40 +1148,42 @@ mod tests {
                 .unwrap(),
             FieldSchema::new("f", DataType::F64).unwrap().nullable(),
             FieldSchema::new("s", DataType::String).unwrap().nullable(),
-        ];
-        let manifest = manifest(fields);
+        ]);
         let rows = [
-            vec![
+            [
                 Value::Null,
                 Value::I64(10),
                 Value::F64(-0.0),
                 Value::String("b".into()),
             ],
-            vec![
+            [
                 Value::Bool(true),
                 Value::Null,
                 Value::F64(-2.5),
                 Value::String("a".into()),
             ],
-            vec![
+            [
                 Value::Bool(false),
                 Value::I64(-3),
                 Value::F64(4.0),
                 Value::String("z".into()),
             ],
-            vec![
+            [
                 Value::Bool(true),
                 Value::I64(10),
                 Value::F64(0.0),
                 Value::String("b".into()),
             ],
         ];
-        let mut checked = PartitionSynopsis::empty(&manifest);
-        let mut fast = PartitionSynopsis::empty(&manifest);
+        let (mut checked, mut fast) = (
+            PartitionSynopsis::empty(&manifest),
+            PartitionSynopsis::empty(&manifest),
+        );
         for row in &rows {
-            let c1 = checked.expand(&manifest, row).unwrap();
-            let c2 = fast.expand_validated(&manifest, row);
-            assert_eq!(c1, c2);
+            assert_eq!(
+                checked.expand(&manifest, row).unwrap(),
+                fast.expand_validated(&manifest, row)
+            );
         }
         assert_eq!(fast, checked);
     }
