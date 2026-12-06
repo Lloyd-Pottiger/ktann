@@ -16,7 +16,7 @@ use crate::storage::values::PartitionCentroid;
 
 use super::rotation::Rotation;
 
-// Prove the simultaneous preprocessing vector and Fisher-Yates workspace fit usize.
+// Prove the simultaneous preprocessing vector and compact index metadata fit usize.
 const _: () = assert!(
     MAX_DIMENSION
         .checked_mul(size_of::<f32>() + size_of::<u16>())
@@ -277,7 +277,7 @@ impl VectorKernel {
     ///
     /// Cosine is normalized using the deterministic eight-chain `f64` norm
     /// before conversion back to `f32`. L2 and inner product retain their
-    /// original scale. Rotation then applies format-fixed `f32` Givens passes.
+    /// original scale. Rotation then applies format-fixed `f32` FWHT rounds.
     pub(crate) fn preprocess_into(&self, vector: &[f32], out: &mut [f32]) -> Result<()> {
         let dimension = self.dimension();
         validate_vector(vector, dimension, VectorSource::Caller)?;

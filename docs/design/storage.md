@@ -286,16 +286,28 @@ these records alone does not authorize serving publication.
 
 All persistent algorithms that affect bytes are format protocol:
 
-- the seeded Givens rotation uses the persisted 32 bytes as the ChaCha8 256-bit
-  key, with little-endian words, block counter zero, and stream identifier zero.
-  It generates three Fisher-Yates permutations of dimension indexes. For a
-  Fisher-Yates bound `n`, it consumes little-endian u32 output, sets
-  `zone = floor(2^32 / n) * n`, rejects values at least `zone`, and uses
-  `value % n`; thus bounded draws have no modulo bias. Adjacent indexes are
-  paired in generated order. Each pair applies
-  `(x, y) -> ((x + y) * c, (x - y) * c)` with
-  `c = f32::from_bits(0x3f3504f3)`; an odd final index is unchanged for that
-  round. Each arithmetic step rounds as IEEE-754 f32 without fused contraction;
+- the seeded orthogonal rotation uses the persisted 32 bytes as the ChaCha8
+  256-bit key, with little-endian words, block counter zero, and stream
+  identifier zero. Dimension `1` is the exact identity (`0` rounds). Dimensions
+  `2 <= d < 32` execute `3` rounds; dimensions `d >= 32` execute `2` rounds.
+  Each round draws `ceil(d / 64)` little-endian `u64` sign-mask words (two
+  consecutive `u32` ChaCha8 outputs per `u64`, low word first; bit `i` flips
+  coordinate `i`'s IEEE-754 sign bit via XOR with `0x80000000`). A normalized
+  power-of-2 Walsh-Hadamard transform of length `m = 2^e >= 2` applies
+  ascending radix-2 stages `half = 1, 2, ..., m / 2` — replacing each `(a, b)`
+  with `(a + b, a - b)` — and then multiplies every component by
+  `inv_sqrt_pow2(m)` (`2^{-(e/2)}` exact for even `e`, or
+  `f32::from_bits(0x3f3504f3 - ((e / 2) << 23))` for odd `e`). When `d` is a
+  power of two, each round applies its sign flips followed by the `d`-point WHT.
+  When `d` is not a power of two, each round applies its sign flips, an exact
+  orthogonal half-butterfly pairing `[0..floor(d/2)]` with `[ceil(d/2)..d]` via
+  `(x, y) -> ((x + y) * c, (x - y) * c)` where `c = f32::from_bits(0x3f3504f3)`
+  (leaving an odd middle index unmixed for that step), and normalized WHT blocks
+  over the binary (dyadic) decomposition of `d` — largest power-of-2 block
+  first, anchored at index `0` (left-to-right) in even rounds (`0`, `2`) and
+  anchored at `d` (right-to-left) in odd round `1` (leaving any trailing
+  length-1 remainder unchanged). Each arithmetic step rounds as IEEE-754 `f32`
+  without fused contraction;
 - Bloom uses XXH3-128 with the domain seed `0x4b54414e4e01b100`
   over the canonical non-NULL typed-value bytes. The low 64 digest bits are
   `h1` and the high 64 bits are `h2`; they drive enhanced double hashing

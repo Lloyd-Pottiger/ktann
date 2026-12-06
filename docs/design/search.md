@@ -67,9 +67,9 @@ by the ranking value above, then unsigned lexicographic Record ID bytes.
 ## 2. Absolute RaBitQ format
 
 Each Leaf Entry stores an absolute, centroid-independent code. A fixed seeded
-orthogonal Givens rotation is defined by the Persistent Format.
-The storage design fixes its exact ChaCha8 permutation and three-round pair
-protocol.
+orthogonal dyadic FWHT rotation is defined by the Persistent Format.
+The storage design fixes its exact ChaCha8 sign-mask stream and randomized
+butterfly protocol.
 
 For each rotated component `x_i`, the codec stores one contiguous signed two's-complement
 `i8` code `c_i` in `-127..=127` (1 byte per dimension). The value `-128` (`0x80`)
