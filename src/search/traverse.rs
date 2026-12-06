@@ -37,7 +37,7 @@ use crate::storage::values::{
 use crate::storage::{PartitionMetaKey, PartitionMetaKind, ReadLogicalTxn};
 
 use super::CoopBudget;
-use super::cache::graph::{GraphBatch, GraphBatchRequest, GraphRead};
+use super::cache::graph::GraphBatch;
 use super::cache::{
     BODY_PREFETCH_BATCH, BODY_PREFETCH_MAX_BYTES, BodyEntries, BodyRequest, BodyScan, CacheKeyRef,
     CachedBody, CachedSynopsisInstall, PartitionCache, PartitionKind, estimated_body_bytes,
@@ -125,16 +125,10 @@ impl<'a> From<Option<&'a CompiledPredicate>> for TraversalPredicates<'a> {
     }
 }
 
-/// One pending entry in a hit-resolved, miss-batched traversal wave.
-enum WaveEntry {
-    Hit(Arc<CachedBody>),
-    Miss,
-}
-
 /// Iterator yielding resolved `(item, body)` pairs in exact wave order after a
 /// lockstep miss scan completes.
 struct LoadedWave<'a, T> {
-    entries: std::vec::Drain<'a, (T, WaveEntry)>,
+    entries: std::vec::Drain<'a, (T, Option<Arc<CachedBody>>)>,
     loaded: std::vec::IntoIter<Arc<CachedBody>>,
 }
 
@@ -142,10 +136,10 @@ impl<T> Iterator for LoadedWave<'_, T> {
     type Item = Result<(T, Arc<CachedBody>)>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let (item, slot) = self.entries.next()?;
-        let body = match slot {
-            WaveEntry::Hit(body) => Ok(body),
-            WaveEntry::Miss => self
+        let (item, hit) = self.entries.next()?;
+        let body = match hit {
+            Some(body) => Ok(body),
+            None => self
                 .loaded
                 .next()
                 .ok_or_else(|| Error::new(ErrorKind::Backend)),
@@ -156,7 +150,7 @@ impl<T> Iterator for LoadedWave<'_, T> {
 
 /// Accumulated cache hits and batched miss scans awaiting lockstep execution.
 struct PendingWave<T> {
-    entries: Vec<(T, WaveEntry)>,
+    entries: Vec<(T, Option<Arc<CachedBody>>)>,
     misses: Vec<BodyScan>,
     miss_bytes: usize,
     byte_limit: usize,
@@ -177,7 +171,7 @@ impl<T> PendingWave<T> {
     }
 
     fn push_hit(&mut self, item: T, body: Arc<CachedBody>) {
-        self.entries.push((item, WaveEntry::Hit(body)));
+        self.entries.push((item, Some(body)));
     }
 
     fn needs_flush_before(&self, estimated_bytes: usize) -> bool {
@@ -189,7 +183,7 @@ impl<T> PendingWave<T> {
     fn push_miss(&mut self, item: T, scan: BodyScan, estimated_bytes: usize) {
         self.misses.push(scan);
         self.miss_bytes = self.miss_bytes.saturating_add(estimated_bytes);
-        self.entries.push((item, WaveEntry::Miss));
+        self.entries.push((item, None));
     }
 
     fn is_full(&self) -> bool {
@@ -221,22 +215,6 @@ impl<T> PendingWave<T> {
     }
 }
 
-/// Single follow-up sidecar kind needed in wave round #2 for one slot.
-#[derive(Clone, Copy)]
-enum FollowupKind {
-    DrainHeader,
-    Synopsis,
-}
-
-impl FollowupKind {
-    const fn meta_kind(self) -> PartitionMetaKind {
-        match self {
-            Self::DrainHeader => PartitionMetaKind::DrainHeader,
-            Self::Synopsis => PartitionMetaKind::Synopsis,
-        }
-    }
-}
-
 /// Mutually exclusive sidecar progression for one slot across metadata rounds #1 and #2.
 enum SidecarState {
     None,
@@ -253,57 +231,44 @@ struct MetadataSlot {
     sidecar: SidecarState,
 }
 
-/// Reusable per-tree queued leaf counts for `EffectiveLeaves` sub-batches,
-/// avoiding per-wave `HashMap` allocations while keeping `clear` O(touched).
-enum SubBatchLeafCounts {
-    Single(u32),
-    Multi { counts: Vec<u32>, touched: Vec<u32> },
+/// Reusable per-tree queued leaf counts for `EffectiveLeaves` sub-batches
+/// (`single` keeps single-tree queries allocation-free; `touched` keeps `clear` O(touched)).
+#[derive(Default)]
+struct SubBatchLeafCounts {
+    single: u32,
+    counts: Vec<u32>,
+    touched: Vec<u32>,
 }
 
 impl SubBatchLeafCounts {
-    fn new(single_tree: bool) -> Self {
-        if single_tree {
-            Self::Single(0)
-        } else {
-            Self::Multi {
-                counts: Vec::new(),
-                touched: Vec::new(),
-            }
-        }
-    }
-
     fn clear(&mut self) {
-        match self {
-            Self::Single(count) => *count = 0,
-            Self::Multi { counts, touched } => {
-                for tree in touched.drain(..) {
-                    counts[tree as usize] = 0;
-                }
-            }
+        self.single = 0;
+        for tree in self.touched.drain(..) {
+            self.counts[tree as usize] = 0;
         }
     }
 
-    fn get(&self, tree: u32) -> u32 {
-        match self {
-            Self::Single(count) => *count,
-            Self::Multi { counts, .. } => counts.get(tree as usize).copied().unwrap_or(0),
+    fn get(&self, tree: u32, tree_count: usize) -> u32 {
+        if tree_count <= 1 {
+            self.single
+        } else {
+            self.counts.get(tree as usize).copied().unwrap_or(0)
         }
     }
 
     fn increment(&mut self, tree: u32, tree_count: usize) {
-        match self {
-            Self::Single(count) => *count = count.saturating_add(1),
-            Self::Multi { counts, touched } => {
-                if counts.len() < tree_count {
-                    counts.resize(tree_count, 0);
-                }
-                let slot = &mut counts[tree as usize];
-                if *slot == 0 {
-                    touched.push(tree);
-                }
-                *slot = slot.saturating_add(1);
-            }
+        if tree_count <= 1 {
+            self.single = self.single.saturating_add(1);
+            return;
         }
+        if self.counts.len() < tree_count {
+            self.counts.resize(tree_count, 0);
+        }
+        let slot = &mut self.counts[tree as usize];
+        if *slot == 0 {
+            self.touched.push(tree);
+        }
+        *slot = slot.saturating_add(1);
     }
 }
 
@@ -440,7 +405,7 @@ async fn fetch_metadata_wave<T: ReadOps>(
         }
         if header.has_drain_sidecar() {
             if !entry.is_root() {
-                followups.push((slot_idx, FollowupKind::DrainHeader));
+                followups.push((slot_idx, PartitionMetaKind::DrainHeader));
             }
         } else if fetch_synopses
             && context.uses_synopsis_for_tree(entry.tree)
@@ -463,7 +428,7 @@ async fn fetch_metadata_wave<T: ReadOps>(
         {
             match result {
                 Some(arc) => slots[slot_idx].sidecar = SidecarState::CachedSynopsis(arc),
-                None => followups.push((slot_idx, FollowupKind::Synopsis)),
+                None => followups.push((slot_idx, PartitionMetaKind::Synopsis)),
             }
         }
     }
@@ -479,7 +444,7 @@ async fn fetch_metadata_wave<T: ReadOps>(
                 PartitionMetaKey {
                     tree_key: &context.request.trees[entry.tree as usize],
                     partition: entry.partition,
-                    kind: kind.meta_kind(),
+                    kind,
                 }
             })
             .collect();
@@ -488,8 +453,9 @@ async fn fetch_metadata_wave<T: ReadOps>(
             .zip(fetch_meta_keys(txn, &followup_keys).await?)
         {
             slots[slot_idx].sidecar = match kind {
-                FollowupKind::DrainHeader => SidecarState::DrainHeader(raw),
-                FollowupKind::Synopsis => SidecarState::FollowupSynopsis(raw),
+                PartitionMetaKind::DrainHeader => SidecarState::DrainHeader(raw),
+                PartitionMetaKind::Synopsis => SidecarState::FollowupSynopsis(raw),
+                PartitionMetaKind::Header => return Err(Error::new(ErrorKind::Backend)),
             };
         }
     }
@@ -678,17 +644,6 @@ type LeafObserver<'a> = Option<&'a mut (dyn FnMut(PartitionKey) + Send)>;
 #[cfg(not(feature = "benchmark"))]
 type LeafObserver<'a> = std::marker::PhantomData<&'a ()>;
 
-fn empty_leaf_observer<'a>() -> LeafObserver<'a> {
-    #[cfg(feature = "benchmark")]
-    {
-        None
-    }
-    #[cfg(not(feature = "benchmark"))]
-    {
-        std::marker::PhantomData
-    }
-}
-
 /// Traverses every requested tree under one consistent snapshot.
 pub(crate) async fn traverse<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
@@ -705,7 +660,7 @@ pub(crate) async fn traverse<T: ReadOps>(
         request,
         execution,
         coop,
-        empty_leaf_observer(),
+        Default::default(),
     )
     .await
 }
@@ -842,8 +797,8 @@ impl Traversal<'_> {
             prefetched_root_header,
             prefetched_roots: VecDeque::new(),
             eligible_scratch: Vec::new(),
-            sub_batch_counts: SubBatchLeafCounts::new(trees.len() <= 1),
-            _on_leaf: empty_leaf_observer(),
+            sub_batch_counts: SubBatchLeafCounts::default(),
+            _on_leaf: Default::default(),
         })
     }
 
@@ -1010,45 +965,22 @@ impl Traversal<'_> {
             .await
     }
 
-    /// Routes a graph-enabled internal partition through `RoutingExecution` so
-    /// working-memory admission, inline/blocking dispatch, and cache lookup
-    /// accounting stay single-path even when `beam >= n`.
-    async fn visit_graph_partition<T: ReadOps>(
-        &mut self,
-        txn: &mut ReadLogicalTxn<'_, T>,
-        context: &VisitContext<'_>,
-        visit: &PreparedVisit<'_>,
-        prefetched: Option<GraphRead>,
-        coop: &mut CoopBudget,
-    ) -> Result<()> {
-        let remaining = self.remaining_partition_budget(context);
-        self.frontier
-            .visit_graph(
-                txn,
-                context,
-                visit,
-                prefetched,
-                remaining,
-                self.candidates.heap_bytes()?,
-                coop,
-            )
-            .await
-    }
-
     /// Flushes a hit-resolved, miss-batched wave in exact deterministic order.
     async fn flush_wave<'a, T: ReadOps>(
         &mut self,
         txn: &mut ReadLogicalTxn<'_, T>,
         context: &VisitContext<'a>,
-        wave: &mut PendingWave<PreparedVisit<'a>>,
+        prepared: &[PreparedVisit<'a>],
+        wave: &mut PendingWave<usize>,
         coop: &mut CoopBudget,
     ) -> Result<()> {
         let Some(loaded) = wave.load(txn, context).await? else {
             return Ok(());
         };
         for item in loaded {
-            let (visit, body) = item?;
-            self.visit_body(context, &visit, &body, coop).await?;
+            let (pos, body) = item?;
+            self.visit_body(context, &prepared[pos], &body, coop)
+                .await?;
         }
         Ok(())
     }
@@ -1072,63 +1004,46 @@ impl Traversal<'_> {
         let is_graph_routed = |visit: &PreparedVisit<'_>| {
             use_hnsw && requires_persisted_graph(visit.header.level(), visit.header.entry_count())
         };
-        let graph_count = if use_hnsw {
-            prepared
-                .iter()
-                .filter(|visit| is_graph_routed(visit))
-                .count()
-        } else {
-            0
-        };
-        let lookup_keys: Vec<_> = prepared
-            .iter()
-            .filter(|visit| !is_graph_routed(visit))
-            .map(|visit| {
-                let kind = PartitionKind::from_level(visit.header.level());
-                (
-                    CacheKeyRef::new(
-                        index,
-                        &context.request.trees[visit.entry.tree as usize],
-                        visit.entry.partition,
-                        kind,
-                    ),
-                    visit.header.cache_epoch(),
-                )
-            })
-            .collect();
-        let mut cached_hits = context.cache.lookup_batch(&lookup_keys).into_iter();
-
-        // Multi-parent (`>= 2`) graph waves probe cache once, batch cold
-        // `GraphDescriptor` reads, and pipeline cold `(ChildEntry, GraphChunk)`
-        // scans within `routing_working_bytes` & `BODY_PREFETCH_MAX_BYTES`;
-        // 1-parent waves stay on the lean single-parent fast path.
-        let mut graph_positions = Vec::new();
-        let mut graph_headers = Vec::new();
-        let mut graph_batch = if graph_count >= 2 {
-            let mut requests = Vec::with_capacity(graph_count);
-            graph_positions.reserve_exact(graph_count);
-            graph_headers.reserve_exact(graph_count);
-            for (pos, visit) in prepared.iter().enumerate() {
-                if is_graph_routed(visit) {
-                    graph_positions.push(pos);
-                    graph_headers.push(visit.header);
-                    requests.push(GraphBatchRequest {
-                        tree_key: &context.request.trees[visit.entry.tree as usize],
+        let mut graph_reqs = Vec::new();
+        let mut max_graph_nodes = 0_usize;
+        let mut lookup_keys = Vec::with_capacity(prepared.len());
+        let batch_graphs = use_hnsw && prepared.len() >= 2;
+        for visit in &prepared {
+            let tree_key = &context.request.trees[visit.entry.tree as usize];
+            if is_graph_routed(visit) {
+                if batch_graphs {
+                    max_graph_nodes = max_graph_nodes.max(visit.header.entry_count() as usize);
+                    graph_reqs.push(BodyRequest {
+                        tree_key,
                         partition: visit.entry.partition,
-                        header: visit.header,
+                        header: &visit.header,
                     });
                 }
+            } else {
+                lookup_keys.push((
+                    CacheKeyRef::new(
+                        index,
+                        tree_key,
+                        visit.entry.partition,
+                        PartitionKind::from_level(visit.header.level()),
+                    ),
+                    visit.header.cache_epoch(),
+                ));
             }
-            let base_retained = self
-                .frontier
-                .base_retained_bytes(context, self.candidates.heap_bytes()?)?;
+        }
+        let mut cached_hits = context.cache.lookup_batch(&lookup_keys).into_iter();
+
+        let mut graph_batch = if graph_reqs.len() >= 2 {
+            let base_retained =
+                self.frontier
+                    .total_retained_bytes(context, 0, 0, self.candidates.heap_bytes()?)?;
             let check = || context.execution.checkpoint();
             Some(
                 GraphBatch::prepare(
                     txn,
                     context.cache,
                     context.manifest,
-                    &requests,
+                    &graph_reqs,
                     context.execution.working_byte_limit(),
                     base_retained,
                     &check,
@@ -1138,58 +1053,54 @@ impl Traversal<'_> {
         } else {
             None
         };
-        let mut graph_slot = 0_usize;
 
         let dimension = context.manifest.config().dimension();
         let wave_byte_limit = BODY_PREFETCH_MAX_BYTES.min(context.execution.working_byte_limit());
         let mut wave = PendingWave::new(wave_byte_limit);
 
-        for visit in prepared {
-            if is_graph_routed(&visit) {
-                self.flush_wave(txn, context, &mut wave, coop).await?;
+        for (pos, visit) in prepared.iter().enumerate() {
+            if is_graph_routed(visit) {
+                self.flush_wave(txn, context, &prepared, &mut wave, coop)
+                    .await?;
+                let remaining = self.remaining_partition_budget(context);
+                let candidate_bytes = self.candidates.heap_bytes()?;
                 let prefetched = if let Some(batch) = &mut graph_batch {
-                    let mut span = 1_usize;
-                    while graph_slot + span < graph_positions.len()
-                        && graph_positions[graph_slot + span]
-                            == graph_positions[graph_slot + span - 1] + 1
-                    {
-                        span += 1;
-                    }
-                    let remaining = self.remaining_partition_budget(context);
-                    let candidate_bytes = self.candidates.heap_bytes()?;
+                    let max_run = prepared[pos..]
+                        .iter()
+                        .take_while(|v| is_graph_routed(v))
+                        .count();
+                    let mem = self.frontier.graph_batch_memory(
+                        context,
+                        &visit.header,
+                        max_graph_nodes,
+                        remaining,
+                        candidate_bytes,
+                        max_run,
+                    )?;
                     let check = || context.execution.checkpoint();
-                    let read = batch
-                        .next_read(
-                            txn,
-                            context.execution.working_byte_limit(),
-                            self.frontier.workspace_allocated_bytes(),
-                            span,
-                            |slot_idx| {
-                                self.frontier.graph_subwave_retained_bytes(
-                                    context,
-                                    &graph_headers[graph_slot..=slot_idx],
-                                    remaining,
-                                    candidate_bytes,
-                                )
-                            },
-                            &check,
-                        )
-                        .await?;
-                    graph_slot += 1;
-                    Some(read)
+                    Some(batch.next_read(txn, mem, &check).await?)
                 } else {
                     None
                 };
-                self.visit_graph_partition(txn, context, &visit, prefetched, coop)
+                self.frontier
+                    .visit_graph(
+                        txn,
+                        context,
+                        visit,
+                        prefetched,
+                        remaining,
+                        candidate_bytes,
+                        coop,
+                    )
                     .await?;
                 continue;
             }
 
             if let Some(body) = cached_hits.next().flatten() {
                 if wave.is_empty() {
-                    self.visit_body(context, &visit, &body, coop).await?;
+                    self.visit_body(context, visit, &body, coop).await?;
                 } else {
-                    wave.push_hit(visit, body);
+                    wave.push_hit(pos, body);
                 }
             } else {
                 let kind = PartitionKind::from_level(visit.header.level());
@@ -1201,15 +1112,18 @@ impl Traversal<'_> {
                 let scan = BodyScan::new(context.manifest, &request, kind)?;
                 let estimated = estimated_body_bytes(&visit.header, dimension);
                 if wave.needs_flush_before(estimated) {
-                    self.flush_wave(txn, context, &mut wave, coop).await?;
+                    self.flush_wave(txn, context, &prepared, &mut wave, coop)
+                        .await?;
                 }
-                wave.push_miss(visit, scan, estimated);
+                wave.push_miss(pos, scan, estimated);
                 if wave.is_full() {
-                    self.flush_wave(txn, context, &mut wave, coop).await?;
+                    self.flush_wave(txn, context, &prepared, &mut wave, coop)
+                        .await?;
                 }
             }
         }
-        self.flush_wave(txn, context, &mut wave, coop).await
+        self.flush_wave(txn, context, &prepared, &mut wave, coop)
+            .await
     }
 
     /// Loads and visits a funded non-root slice (1 or more entries) through
@@ -1245,7 +1159,7 @@ impl Traversal<'_> {
                 }
                 if allow_early_stop
                     && entry.is_leaf()
-                    && self.sub_batch_counts.get(entry.tree)
+                    && self.sub_batch_counts.get(entry.tree, tree_count)
                         >= self.frontier.remaining_effective_allowance(entry.tree)
                 {
                     break;

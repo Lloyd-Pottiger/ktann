@@ -71,7 +71,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
 use crate::runtime::routing_graph::RoutingExecution;
 use crate::search::beam_width;
-use crate::search::cache::graph::{GraphBatch, GraphBatchRequest, QueryWorkspace, read_graph};
+use crate::search::cache::graph::{BatchMemory, GraphBatch, QueryWorkspace, read_graph};
 use crate::search::cache::{BodyRequest, PartitionCache, visit_internal_bodies};
 use crate::search::numeric::{VectorKernel, compare_finite};
 #[cfg(any(test, feature = "test-support"))]
@@ -720,21 +720,8 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
             // Keep the ordinary exact arm allocation-free beyond its existing
             // wave state. Mixed waves batch all exact-scored bodies (including
             // empty split-family bodies) together in one lockstep scan.
-            let exact_indices = graph_route.map(|_| {
-                bodies
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, (_, header))| {
-                        (header.entry_count() < WRITE_HNSW_MIN_NODES).then_some(index)
-                    })
-                    .collect::<Vec<_>>()
-            });
-            let exact_bodies = exact_indices.as_ref().map(|indices| {
-                indices
-                    .iter()
-                    .map(|&index| bodies[index])
-                    .collect::<Vec<_>>()
-            });
+            let mut exact_indices = None;
+            let mut exact_bodies = None;
             if let Some((cache, control)) = graph_route {
                 control.checkpoint()?;
                 // Charge borrowed query vectors and wave bookkeeping in addition
@@ -773,28 +760,30 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
                     .checked_sub(bookkeeping)
                     .ok_or_else(limit)?;
 
-                // Read committed pre-mutation inputs only.
-                // Keep complete-body ownership checks and the normal final validation.
-                let graph_indices: Vec<usize> = bodies
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, (_, header))| {
-                        (header.entry_count() >= WRITE_HNSW_MIN_NODES).then_some(index)
-                    })
-                    .collect();
+                // Read committed pre-mutation inputs only; keep complete-body
+                // ownership checks and normal final validation.
+                let mut exact_idx = Vec::new();
+                let mut exact_body = Vec::new();
+                let mut graph_indices = Vec::new();
+                for (index, &(partition, header)) in bodies.iter().enumerate() {
+                    if header.entry_count() >= WRITE_HNSW_MIN_NODES {
+                        graph_indices.push(index);
+                    } else {
+                        exact_idx.push(index);
+                        exact_body.push((partition, header));
+                    }
+                }
+                exact_indices = Some(exact_idx);
+                exact_bodies = Some(exact_body);
+
+                let check = || control.checkpoint();
+                let body_req = |index: usize| BodyRequest {
+                    tree_key,
+                    partition: bodies[index].0,
+                    header: &bodies[index].1,
+                };
                 let mut graph_batch = if graph_indices.len() >= 2 {
-                    let requests: Vec<_> = graph_indices
-                        .iter()
-                        .map(|&index| {
-                            let (partition, header) = bodies[index];
-                            GraphBatchRequest {
-                                tree_key,
-                                partition,
-                                header,
-                            }
-                        })
-                        .collect();
-                    let check = || control.checkpoint();
+                    let requests: Vec<_> = graph_indices.iter().map(|&i| body_req(i)).collect();
                     Some(
                         GraphBatch::prepare(
                             reader,
@@ -810,34 +799,25 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
                 } else {
                     None
                 };
-                for (slot, &index) in graph_indices.iter().enumerate() {
-                    let (body, header) = &bodies[index];
+                for &index in &graph_indices {
+                    let body = bodies[index].0;
                     let members = &body_members[index];
                     let beam = members
                         .first()
                         .map_or(1, |&(member, _)| nearest[member].beam);
-                    let check = || control.checkpoint();
                     let read = if let Some(batch) = &mut graph_batch {
-                        batch
-                            .next_read(
-                                reader,
-                                control.working_byte_limit(),
-                                write_workspace.allocated_bytes(),
-                                graph_indices.len() - slot,
-                                |_| Ok(bookkeeping),
-                                &check,
-                            )
-                            .await?
+                        let mem = BatchMemory::fixed(
+                            control.working_byte_limit(),
+                            bookkeeping,
+                            write_workspace.allocated_bytes(),
+                        );
+                        batch.next_read(reader, mem, &check).await?
                     } else {
                         read_graph(
                             reader,
                             cache,
                             manifest,
-                            BodyRequest {
-                                tree_key,
-                                partition: *body,
-                                header,
-                            },
+                            body_req(index),
                             control.working_byte_limit(),
                             bookkeeping,
                             &check,
@@ -855,7 +835,7 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
                             std::mem::take(&mut write_workspace),
                             |member, repetitions, child, distance| {
                                 for _ in 0..repetitions {
-                                    nearest[member].consider(distance, child, *body);
+                                    nearest[member].consider(distance, child, body);
                                 }
                             },
                         )
@@ -866,8 +846,8 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
                             control.checkpoint()?;
                         }
                         if incoming_owners
-                            .insert(child, *body)
-                            .is_some_and(|owner| owner != *body)
+                            .insert(child, body)
+                            .is_some_and(|owner| owner != body)
                         {
                             return Err(Error::new(ErrorKind::Corruption));
                         }

@@ -10,11 +10,9 @@ use super::{
     AdmissionToken, LazyAdmission, OperationContext, check_control, compute::controlled_compute,
 };
 use crate::api::{Error, ErrorKind, OperationOptions, PartitionKey, Result};
-use crate::search::cache::graph::{GraphRead, QueryWorkspace, RoutingGraph, read_graph};
-use crate::search::cache::{BodyRequest, PartitionCache};
-use crate::storage::ReadLogicalTxn;
-use crate::storage::backend::{Backend, ReadOps};
-use crate::storage::values::IndexManifest;
+use crate::search::cache::PartitionCache;
+use crate::search::cache::graph::{GraphRead, QueryWorkspace, RoutingGraph};
+use crate::storage::backend::Backend;
 
 /// Bounds inline float-comparison work on an async worker thread for warm
 /// pure-Rust HNSW routing (~1 ms cap at SIMD throughput), eliminating
@@ -47,15 +45,6 @@ fn should_run_hnsw_inline(
         .saturating_mul(query_dim)
         .saturating_mul(query_count)
         <= INLINE_GRAPH_MAX_FLOATS
-}
-
-/// Borrowed search-routing inputs avoiding `Arc<[f32]>` allocation on inline hits.
-pub(crate) struct SearchGraphRequest<'a> {
-    pub(crate) body: BodyRequest<'a>,
-    pub(crate) retained_bytes: usize,
-    pub(crate) query: &'a [f32],
-    pub(crate) beam: usize,
-    pub(crate) ef_search: usize,
 }
 
 /// Foreground admission handoff attached to a [`RoutingExecution`].
@@ -173,15 +162,17 @@ impl RoutingExecution<'_> {
             + 'static,
     {
         let check = || self.checkpoint();
+        if let GraphRead::Load(load) = &input
+            && workspace.allocated_bytes() > load.restore_headroom_bytes()
+        {
+            workspace = QueryWorkspace::default();
+        }
         match input {
             GraphRead::Cached(graph) if !self.offload || can_inline(&graph) => {
                 self.checkpoint()?;
                 run_inline(state, graph, workspace, &check)
             }
             GraphRead::Load(load) if !self.offload => {
-                if workspace.allocated_bytes() > load.restore_headroom_bytes() {
-                    workspace = QueryWorkspace::default();
-                }
                 let (key, cached_body, graph) = load.restore_uninstalled(&check)?;
                 let output = run_inline(state, graph, workspace, &check)?;
                 self.checkpoint()?;
@@ -189,11 +180,6 @@ impl RoutingExecution<'_> {
                 Ok(output)
             }
             input => {
-                if let GraphRead::Load(load) = &input
-                    && workspace.allocated_bytes() > load.restore_headroom_bytes()
-                {
-                    workspace = QueryWorkspace::default();
-                }
                 let work = prepare_offload(state)?;
                 let (installed, output) = self
                     .run_compute(move |check| {
@@ -264,40 +250,6 @@ impl RoutingExecution<'_> {
         Ok(workspace)
     }
 
-    /// Loads one local graph through the query's snapshot, borrowing `query`
-    /// without allocating `Arc<[f32]>` on inline hits and fusing cold
-    /// restoration + HNSW search into one blocking task before publishing into
-    /// `cache`.
-    pub(crate) async fn route_search_graph<T: ReadOps>(
-        &self,
-        txn: &mut ReadLogicalTxn<'_, T>,
-        cache: &PartitionCache,
-        manifest: &IndexManifest,
-        request: SearchGraphRequest<'_>,
-        workspace: QueryWorkspace,
-    ) -> Result<QueryWorkspace> {
-        let SearchGraphRequest {
-            body,
-            retained_bytes,
-            query,
-            beam,
-            ef_search,
-        } = request;
-        let check = || self.checkpoint();
-        let read = read_graph(
-            txn,
-            cache,
-            manifest,
-            body,
-            self.working_bytes,
-            retained_bytes,
-            &check,
-        )
-        .await?;
-        self.route_search_graph_read(cache, read, query, beam, ef_search, workspace)
-            .await
-    }
-
     /// Executes foreground write routing over one already-prefetched
     /// [`GraphRead`] (from [`read_graph`] or a multi-parent [`GraphBatch`]),
     /// reusing `workspace` (HNSW scratch and candidate buffer) across every
@@ -354,14 +306,14 @@ impl RoutingExecution<'_> {
                     packed_queries
                         .try_reserve_exact(members.len().checked_mul(dimension).ok_or_else(limit)?)
                         .map_err(|_| limit())?;
+                    for &(member, _) in members {
+                        packed_queries.extend_from_slice(routings[member]);
+                    }
                     let mut member_specs = Vec::new();
                     member_specs
                         .try_reserve_exact(members.len())
                         .map_err(|_| limit())?;
-                    for &(member, repetitions) in members {
-                        packed_queries.extend_from_slice(routings[member]);
-                        member_specs.push((member, repetitions));
-                    }
+                    member_specs.extend_from_slice(members);
                     Ok(
                         move |graph: RoutingGraph,
                               mut scratch: QueryWorkspace,
@@ -371,9 +323,10 @@ impl RoutingExecution<'_> {
                             hit_counts
                                 .try_reserve_exact(member_specs.len())
                                 .map_err(|_| limit())?;
-                            for (slot, &(member, repetitions)) in member_specs.iter().enumerate() {
-                                let start = slot * dimension;
-                                let query = &packed_queries[start..start + dimension];
+                            for (&(member, repetitions), query) in member_specs
+                                .iter()
+                                .zip(packed_queries.chunks_exact(dimension))
+                            {
                                 let _stats = graph.write_search_with_workspace(
                                     query,
                                     beam,

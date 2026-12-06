@@ -10,6 +10,20 @@ use crate::storage::values::{GraphChunk, IndexLifecycle, PartitionState, ValueCo
 
 const W: usize = 16 * 1024 * 1024;
 
+impl RoutingGraph {
+    fn search(
+        &self,
+        query: &[f32],
+        beam: usize,
+        ef: usize,
+        check: &(dyn Fn() -> Result<()> + Sync),
+    ) -> Result<(Vec<(PartitionKey, f64)>, Stats)> {
+        let mut workspace = QueryWorkspace::default();
+        let stats = self.search_with_workspace(query, beam, ef, &mut workspace, check)?;
+        Ok((workspace.candidates, stats))
+    }
+}
+
 impl GraphRead {
     /// Unit tests execute pure restoration inline; the runtime test covers CPU dispatch.
     fn restore(
@@ -20,7 +34,12 @@ impl GraphRead {
         check()?;
         match self {
             Self::Cached(graph) => Ok(graph),
-            Self::Load(load) => load.restore(cache, check),
+            Self::Load(load) => {
+                let (key, body, routing) = load.restore_uninstalled(check)?;
+                check()?;
+                cache.install(key, body);
+                Ok(routing)
+            }
         }
     }
 }
@@ -38,24 +57,11 @@ pub(crate) async fn exercise_runtime<B: crate::storage::backend::Backend>(
     let mut workspace = QueryWorkspace::default();
     let mut first_candidates_ptr = None;
     for _ in 0..2 {
+        let read = fixture
+            .read(&cache, execution.working_byte_limit(), 1024)
+            .await?;
         workspace = execution
-            .route_search_graph(
-                &mut fixture.txn(),
-                &cache,
-                &fixture.manifest,
-                crate::runtime::routing_graph::SearchGraphRequest {
-                    body: BodyRequest {
-                        tree_key: &fixture.tree,
-                        partition: pk(1),
-                        header: &fixture.header,
-                    },
-                    retained_bytes: 1024,
-                    query: &query,
-                    beam: 7,
-                    ef_search: 12,
-                },
-                workspace,
-            )
+            .route_search_graph_read(&cache, read, &query, 7, 12, workspace)
             .await?;
         let hits = workspace.candidates().to_vec();
         if let Some(prev_ptr) = first_candidates_ptr {
@@ -127,23 +133,6 @@ impl Fixture {
                 ChildEntry::new(pk(u64::from(i) + 2), vec)
             })
             .collect();
-        let kernel = MetricKernel::new(dim, metric).unwrap();
-        let body = InternalBody::try_from_child_entries(&children, dim, &|| Ok(())).unwrap();
-        let records = build_records(
-            &body,
-            kernel,
-            GraphSource {
-                index: manifest.logical_index_id(),
-                tree: &tree,
-                parent: pk(1),
-                header,
-                parameters: manifest.config().local_graph().unwrap().parameters(),
-            },
-            W,
-            &|| Ok(()),
-        )
-        .unwrap()
-        .records;
         let mut fixture = Self {
             manifest,
             tree,
@@ -151,27 +140,49 @@ impl Fixture {
             children,
             data: BTreeMap::new(),
         };
-        fixture.put(
-            keys::header_key(fixture.index(), &fixture.tree, pk(1)),
-            PersistentValue::PartitionHeader(header),
+        fixture.add_parent(pk(1));
+        fixture
+    }
+
+    fn add_parent(&mut self, parent: PartitionKey) {
+        let dim = self.manifest.config().dimension();
+        let kernel = MetricKernel::new(dim, self.manifest.config().metric()).unwrap();
+        let body = InternalBody::try_from_child_entries(&self.children, dim, &|| Ok(())).unwrap();
+        let records = build_records(
+            &body,
+            kernel,
+            GraphSource {
+                index: self.index(),
+                tree: &self.tree,
+                parent,
+                header: self.header,
+                parameters: self.manifest.config().local_graph().unwrap().parameters(),
+            },
+            W,
+            &|| Ok(()),
+        )
+        .unwrap()
+        .records;
+        self.put(
+            keys::header_key(self.index(), &self.tree, parent),
+            PersistentValue::PartitionHeader(self.header),
         );
-        for entry in fixture.children.clone() {
-            fixture.put(
-                keys::child_entry_key(fixture.index(), &fixture.tree, pk(1), entry.child()),
+        for entry in self.children.clone() {
+            self.put(
+                keys::child_entry_key(self.index(), &self.tree, parent, entry.child()),
                 PersistentValue::ChildEntry(entry),
             );
         }
-        fixture.put(
-            keys::graph_descriptor_key(fixture.index(), &fixture.tree, pk(1)),
+        self.put(
+            keys::graph_descriptor_key(self.index(), &self.tree, parent),
             PersistentValue::GraphDescriptor(records.descriptor.clone()),
         );
         for (ordinal, chunk) in records.chunks() {
-            fixture.put(
-                keys::graph_chunk_key(fixture.index(), &fixture.tree, pk(1), ordinal),
+            self.put(
+                keys::graph_chunk_key(self.index(), &self.tree, parent, ordinal),
                 PersistentValue::GraphChunk(chunk),
             );
         }
-        fixture
     }
 
     fn index(&self) -> LogicalIndexId {
@@ -1072,92 +1083,48 @@ async fn oversized_query_workspace_shrinks_cleanly_under_tight_admit_ceiling() {
 
 #[tokio::test]
 async fn cold_restore_drops_workspace_only_when_it_exceeds_restore_headroom() {
-    use crate::runtime::routing_graph::{RoutingExecution, SearchGraphRequest};
+    use crate::runtime::routing_graph::RoutingExecution;
 
     let small = Fixture::with_size(Metric::L2, 1, 1, 64, 4);
     let large = Fixture::with_size(Metric::L2, 2, 1, 1024, 4);
     let query = [0.3_f32, 0.1, 0.2];
-    let beam = 7;
-    let ef = 12;
-
-    // Populate a large QueryWorkspace (1024 nodes, ef=256) and measure the
-    // exact cold-restore phase footprint of `small`.
-    let warm_large_cache = PartitionCache::new(W as u64);
-    let large_graph = large.load(&warm_large_cache).await;
+    let warm_cache = PartitionCache::new(W as u64);
     let mut large_ws = QueryWorkspace::default();
-    large_graph
-        .search_with_workspace(&query, beam, 256, &mut large_ws, &|| Ok(()))
+    large
+        .load(&warm_cache)
+        .await
+        .search_with_workspace(&query, 7, 256, &mut large_ws, &|| Ok(()))
         .unwrap();
     let large_ws_bytes = large_ws.allocated_bytes();
     let large_visited_ptr = large_ws.inner.as_ref().unwrap().visited_ptr();
 
     let cold_cache = PartitionCache::new(0);
-    let GraphRead::Load(probe_load) = small.read(&cold_cache, W, 0).await.unwrap() else {
+    let GraphRead::Load(probe) = small.read(&cold_cache, W, 0).await.unwrap() else {
         panic!("expected cold GraphLoad");
     };
-    let restore_phase = probe_load.restore_phase_bytes;
-    let exact_fit_working = restore_phase + large_ws_bytes;
+    let exact_fit = probe.restore_phase_bytes + large_ws_bytes;
+    let run = |working_bytes, ws| {
+        let exec = RoutingExecution::inline_for_tests(working_bytes);
+        let small = &small;
+        let cold_cache = &cold_cache;
+        async move {
+            let read = small.read(cold_cache, working_bytes, 0).await.unwrap();
+            exec.route_search_graph_read(cold_cache, read, &query, 7, 12, ws)
+                .await
+                .unwrap()
+        }
+    };
 
-    // 1. Exact headroom (`working_bytes == restore_phase + large_ws_bytes`):
-    //    workspace fits during restore_uninstalled and MUST be retained in place!
-    let exec_fit = RoutingExecution::inline_for_tests(exact_fit_working);
-    let retained_ws = exec_fit
-        .route_search_graph(
-            &mut small.txn(),
-            &cold_cache,
-            &small.manifest,
-            SearchGraphRequest {
-                body: BodyRequest {
-                    tree_key: &small.tree,
-                    partition: pk(1),
-                    header: &small.header,
-                },
-                retained_bytes: 0,
-                query: &query,
-                beam,
-                ef_search: ef,
-            },
-            large_ws,
-        )
-        .await
-        .unwrap();
-    assert_eq!(retained_ws.inner.as_ref().unwrap().max_nodes(), 1024);
+    // Exact headroom retains the workspace in place; 1 byte tighter drops it before restore.
+    let retained = run(exact_fit, large_ws).await;
+    assert_eq!(retained.inner.as_ref().unwrap().max_nodes(), 1024);
     assert_eq!(
-        retained_ws.inner.as_ref().unwrap().visited_ptr(),
-        large_visited_ptr,
-        "workspace fitting restore headroom must be retained across cold restore"
+        retained.inner.as_ref().unwrap().visited_ptr(),
+        large_visited_ptr
     );
 
-    // 2. 1 byte tighter (`working_bytes == restore_phase + large_ws_bytes - 1`):
-    //    retaining `large_ws` across restore_uninstalled would exceed
-    //    `routing_working_bytes`, so `execute_prefetched_graph` MUST drop it
-    //    before restoring and allocate a fresh 64-node workspace afterward!
-    let exec_tight = RoutingExecution::inline_for_tests(exact_fit_working - 1);
-    let dropped_ws = exec_tight
-        .route_search_graph(
-            &mut small.txn(),
-            &cold_cache,
-            &small.manifest,
-            SearchGraphRequest {
-                body: BodyRequest {
-                    tree_key: &small.tree,
-                    partition: pk(1),
-                    header: &small.header,
-                },
-                retained_bytes: 0,
-                query: &query,
-                beam,
-                ef_search: ef,
-            },
-            retained_ws,
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        dropped_ws.inner.as_ref().unwrap().max_nodes(),
-        64,
-        "oversized workspace exceeding restore headroom must be dropped before cold restore"
-    );
+    let dropped = run(exact_fit - 1, retained).await;
+    assert_eq!(dropped.inner.as_ref().unwrap().max_nodes(), 64);
 }
 
 #[tokio::test]
@@ -1192,67 +1159,24 @@ async fn below_graph_min_nodes_rejects_read_graph_fail_closed() {
 }
 
 #[tokio::test]
-async fn graph_batch_reclaims_trailing_cold_buffers_on_retained_growth() {
+async fn graph_batch_coalesces_cold_runs_and_falls_back_on_tight_headroom() {
     let mut fixture = Fixture::new(Metric::L2, 1, 1);
-    let dim = fixture.manifest.config().dimension();
-    let kernel = MetricKernel::new(dim, Metric::L2).unwrap();
-    let params = fixture
-        .manifest
-        .config()
-        .local_graph()
-        .unwrap()
-        .parameters();
-    let body = InternalBody::try_from_child_entries(&fixture.children, dim, &|| Ok(())).unwrap();
-    for parent in [pk(2), pk(3)] {
-        let records = build_records(
-            &body,
-            kernel,
-            GraphSource {
-                index: fixture.index(),
-                tree: &fixture.tree,
-                parent,
-                header: fixture.header,
-                parameters: params,
-            },
-            W,
-            &|| Ok(()),
-        )
-        .unwrap()
-        .records;
-        fixture.put(
-            keys::header_key(fixture.index(), &fixture.tree, parent),
-            PersistentValue::PartitionHeader(fixture.header),
-        );
-        for entry in fixture.children.clone() {
-            fixture.put(
-                keys::child_entry_key(fixture.index(), &fixture.tree, parent, entry.child()),
-                PersistentValue::ChildEntry(entry),
-            );
-        }
-        fixture.put(
-            keys::graph_descriptor_key(fixture.index(), &fixture.tree, parent),
-            PersistentValue::GraphDescriptor(records.descriptor.clone()),
-        );
-        for (ordinal, chunk) in records.chunks() {
-            fixture.put(
-                keys::graph_chunk_key(fixture.index(), &fixture.tree, parent, ordinal),
-                PersistentValue::GraphChunk(chunk),
-            );
-        }
-    }
-
+    fixture.add_parent(pk(2));
+    fixture.add_parent(pk(3));
     let requests: Vec<_> = [pk(1), pk(2), pk(3)]
         .into_iter()
-        .map(|partition| GraphBatchRequest {
+        .map(|partition| BodyRequest {
             tree_key: &fixture.tree,
             partition,
-            header: fixture.header,
+            header: &fixture.header,
         })
         .collect();
     let cold_cache = PartitionCache::new(0);
-    let mut probe_txn = fixture.txn();
-    let probe = GraphBatch::prepare(
-        &mut probe_txn,
+
+    // 1. Ample headroom: 1 batch_get(3) + 1 coalesced 6-leg batch_scan(6).
+    let mut txn = fixture.txn();
+    let mut batch = GraphBatch::prepare(
+        &mut txn,
         &cold_cache,
         &fixture.manifest,
         &requests,
@@ -1262,120 +1186,130 @@ async fn graph_batch_reclaims_trailing_cold_buffers_on_retained_growth() {
     )
     .await
     .unwrap();
-    let spec_metrics = |slot: &PreparedGraphSlot<'_>| -> (usize, usize) {
-        let PreparedGraphSlot::ColdPending(spec) = slot else {
-            panic!("expected ColdPending slot");
-        };
-        (spec.cold_restore_bytes, spec.buffered_bytes)
-    };
-    let (cold0, _) = spec_metrics(&probe.slots[0]);
-    let (cold1, buf1) = spec_metrics(&probe.slots[1]);
-    let (cold2, buf2) = spec_metrics(&probe.slots[2]);
-    let max_cold = cold0.max(cold1).max(cold2);
-    // Choose a working ceiling where all 3 cold graphs pack into one 6-leg
-    // batch_scan under `retained == 0`, while growing `retained_now` to
-    // `buf1 + buf2` on slot 1 fits serial slot 1 & slot 2 but forces slot 2's
-    // speculative buffer to be reclaimed back to `ColdPending`.
-    let working_limit = max_cold + buf1 + buf2;
-    let grown_retained = buf1 + buf2;
-    assert!(grown_retained + cold1 + buf2 > working_limit);
-
-    let mut txn = fixture.txn();
-    let mut batch = GraphBatch::prepare(
-        &mut txn,
-        &cold_cache,
-        &fixture.manifest,
-        &requests,
-        working_limit,
-        0,
-        &|| Ok(()),
-    )
-    .await
-    .unwrap();
-
-    // Slot 0 packs all 3 cold graphs into one 6-leg lockstep batch_scan.
-    let read0 = batch
-        .next_read(&mut txn, working_limit, 0, 3, |_| Ok(0), &|| Ok(()))
-        .await
+    let max_cold = batch
+        .slots
+        .iter()
+        .map(|slot| match slot {
+            GraphSlot::Cold(spec) => spec.cold_restore_bytes,
+            GraphSlot::Warm(..) => panic!("expected Cold slot"),
+        })
+        .max()
         .unwrap();
-    assert_eq!(batch.buffered_bytes, buf1 + buf2);
-    let _g0 = read0.restore(&cold_cache, &|| Ok(())).unwrap();
-
-    // Slot 1 observes unexpected caller retained growth: serial execution fits
-    // (`grown_retained + cold1 <= working_limit`), so `admit_or_reclaim` must
-    // drop trailing slot 2 back to `ColdPending` instead of returning LimitExceeded.
-    let read1 = batch
-        .next_read(
-            &mut txn,
-            working_limit,
-            0,
-            2,
-            |_| Ok(grown_retained),
-            &|| Ok(()),
-        )
-        .await
-        .unwrap();
-    assert_eq!(batch.buffered_bytes, 0);
-    assert!(matches!(batch.slots[2], PreparedGraphSlot::ColdPending(_)));
-    let _g1 = read1.restore(&cold_cache, &|| Ok(())).unwrap();
-
-    // Slot 2 rescans cleanly with zero extra GraphDescriptor reads.
-    let read2 = batch
-        .next_read(
-            &mut txn,
-            working_limit,
-            0,
-            1,
-            |_| Ok(grown_retained),
-            &|| Ok(()),
-        )
-        .await
-        .unwrap();
-    let _g2 = read2.restore(&cold_cache, &|| Ok(())).unwrap();
-
+    for _ in 0..3 {
+        let read = batch
+            .next_read(&mut txn, BatchMemory::fixed(W, 0, 0), &|| Ok(()))
+            .await
+            .unwrap();
+        assert!(matches!(read, GraphRead::Load(_)));
+        read.restore(&cold_cache, &|| Ok(())).unwrap();
+    }
     let raw = txn.into_raw();
-    assert_eq!(raw.gets, 0);
     assert_eq!(
-        raw.batch_sizes,
-        vec![3],
-        "reclaimed slot must reuse its prepared GraphDescriptor without re-reading it"
-    );
-    assert_eq!(
-        raw.batch_scan_sizes,
-        vec![6, 2],
-        "initial 3-graph subwave + 1 rescan of the reclaimed trailing slot"
+        (raw.gets, raw.batch_sizes, raw.batch_scan_sizes),
+        (0, vec![3], vec![6])
     );
 
-    // Genuine LimitExceeded (`retained_now + cold1 > working_limit`) still
-    // fails closed even after reclaiming all trailing speculative buffers.
-    let mut txn_fail = fixture.txn();
-    let mut batch_fail = GraphBatch::prepare(
-        &mut txn_fail,
+    // 2. Tight headroom (`working_limit == max_cold`): single batch_get(3) still
+    //    coalesces descriptors while scans fall back cleanly to 1-at-a-time.
+    let mut tight_txn = fixture.txn();
+    let mut tight = GraphBatch::prepare(
+        &mut tight_txn,
         &cold_cache,
         &fixture.manifest,
         &requests,
-        working_limit,
+        max_cold,
         0,
         &|| Ok(()),
     )
     .await
     .unwrap();
-    let _ = batch_fail
-        .next_read(&mut txn_fail, working_limit, 0, 3, |_| Ok(0), &|| Ok(()))
+    for _ in 0..3 {
+        tight
+            .next_read(&mut tight_txn, BatchMemory::fixed(max_cold, 0, 0), &|| {
+                Ok(())
+            })
+            .await
+            .unwrap()
+            .restore(&cold_cache, &|| Ok(()))
+            .unwrap();
+    }
+    let tight_raw = tight_txn.into_raw();
+    assert_eq!(tight_raw.batch_sizes, vec![3]);
+    assert_eq!(tight_raw.batch_scan_sizes, vec![2, 2, 2]);
+
+    // 3. Mixed warm/cold: warm pk(2) skips GraphDescriptor and breaks the run.
+    let warm_cache = PartitionCache::new(W as u64);
+    let warm_read = read_graph(
+        &mut fixture.txn(),
+        &warm_cache,
+        &fixture.manifest,
+        BodyRequest {
+            tree_key: &fixture.tree,
+            partition: pk(2),
+            header: &fixture.header,
+        },
+        W,
+        0,
+        &|| Ok(()),
+    )
+    .await
+    .unwrap();
+    warm_read.restore(&warm_cache, &|| Ok(())).unwrap();
+    let mut mixed_txn = fixture.txn();
+    let mut mixed = GraphBatch::prepare(
+        &mut mixed_txn,
+        &warm_cache,
+        &fixture.manifest,
+        &requests,
+        W,
+        0,
+        &|| Ok(()),
+    )
+    .await
+    .unwrap();
+    let r0 = mixed
+        .next_read(&mut mixed_txn, BatchMemory::fixed(W, 0, 0), &|| Ok(()))
         .await
         .unwrap();
-    let err = batch_fail
+    let r1 = mixed
+        .next_read(&mut mixed_txn, BatchMemory::fixed(W, 0, 0), &|| Ok(()))
+        .await
+        .unwrap();
+    let r2 = mixed
+        .next_read(&mut mixed_txn, BatchMemory::fixed(W, 0, 0), &|| Ok(()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        (r0, r1, r2),
+        (GraphRead::Load(_), GraphRead::Cached(_), GraphRead::Load(_))
+    ));
+    let mixed_raw = mixed_txn.into_raw();
+    assert_eq!(
+        (mixed_raw.batch_sizes, mixed_raw.batch_scan_sizes),
+        (vec![2], vec![2, 2])
+    );
+
+    // 4. Genuine LimitExceeded (`retained_now + cold > working_limit`) fails closed.
+    let mut fail_txn = fixture.txn();
+    let mut fail = GraphBatch::prepare(
+        &mut fail_txn,
+        &cold_cache,
+        &fixture.manifest,
+        &requests,
+        max_cold,
+        0,
+        &|| Ok(()),
+    )
+    .await
+    .unwrap();
+    let err = fail
         .next_read(
-            &mut txn_fail,
-            working_limit,
-            0,
-            2,
-            |_| Ok(working_limit - cold1 + 1),
+            &mut fail_txn,
+            BatchMemory::fixed(max_cold, 1, 0),
             &|| Ok(()),
         )
         .await
         .err()
         .unwrap();
     assert_eq!(err.kind(), ErrorKind::LimitExceeded);
-    assert_eq!(batch_fail.buffered_bytes, 0);
 }

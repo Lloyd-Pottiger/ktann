@@ -13,8 +13,7 @@ use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::num::NonZeroU32;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
-use crate::runtime::routing_graph::SearchGraphRequest;
-use crate::search::cache::graph::{GraphRead, QueryWorkspace};
+use crate::search::cache::graph::{BatchMemory, GraphRead, QueryWorkspace, read_graph};
 use crate::search::cache::{BodyEntries, BodyRequest, CachedBody};
 use crate::search::numeric::compare_finite;
 use crate::search::{CoopBudget, beam_width};
@@ -339,7 +338,7 @@ impl Frontier {
         Ok(())
     }
 
-    fn total_retained_bytes(
+    pub(super) fn total_retained_bytes(
         &self,
         context: &VisitContext<'_>,
         children: usize,
@@ -394,67 +393,77 @@ impl Frontier {
         Ok(())
     }
 
-    /// Accounted heap bytes currently held by this traversal's reusable HNSW
-    /// query workspace and candidate buffer.
-    pub(super) fn workspace_allocated_bytes(&self) -> usize {
-        self.workspace.allocated_bytes()
+    fn fallback_entry_bytes(&self, emitted: usize) -> usize {
+        if self.retains_branches() {
+            size_of::<HnswFallbackParent>()
+                .saturating_add(emitted.saturating_mul(size_of::<PartitionKey>()))
+        } else {
+            0
+        }
     }
 
-    /// Lower-bound retained bytes currently held by frontier, pending buckets,
-    /// inputs, and candidates before admitting additional children.
-    pub(super) fn base_retained_bytes(
+    /// Exact single-parent retained bytes for one local-graph visit.
+    fn graph_retained_bytes(
         &self,
         context: &VisitContext<'_>,
-        candidate_bytes: usize,
-    ) -> Result<usize> {
-        self.total_retained_bytes(context, 0, 0, candidate_bytes)
-    }
-
-    /// Conservative upper bound on caller retained bytes across a contiguous
-    /// sub-wave of graph-routed parent `headers`.
-    ///
-    /// For a 1-element slice (`&[header]`), this matches the exact single-parent
-    /// retained accounting passed to [`RoutingExecution::route_search_graph`].
-    pub(super) fn graph_subwave_retained_bytes(
-        &self,
-        context: &VisitContext<'_>,
-        headers: &[PartitionHeader],
+        header: &PartitionHeader,
         remaining: u32,
         candidate_bytes: usize,
     ) -> Result<usize> {
-        let retain_fallback = self.retains_branches();
-        let multi = headers.len() > 1;
-        let mut admitted = 0_usize;
-        let mut fallback_extra = 0_usize;
-        for header in headers {
-            let child_level = child_level_of(header)?;
-            let beam = beam_width(context.request.leaf_beam, child_level.get()) as usize;
-            let cap = self
-                .pending
-                .cap_for(child_level.get(), context.request.leaf_beam, remaining);
-            let expected_emitted = (header.entry_count() as usize).min(beam);
-            admitted = admitted
-                .checked_add(expected_emitted.min(cap))
-                .ok_or_else(limit)?;
-            if retain_fallback {
-                // Multi-parent subwaves also reserve 2x `HnswFallbackParent`
-                // slot growth for `Vec::push` doubling in `fallback_parents`.
-                let per_parent = if multi {
-                    2 * size_of::<HnswFallbackParent>()
-                } else {
-                    size_of::<HnswFallbackParent>()
-                };
-                let extra = per_parent
-                    .saturating_add(expected_emitted.saturating_mul(size_of::<PartitionKey>()));
-                fallback_extra = fallback_extra.checked_add(extra).ok_or_else(limit)?;
-            }
-        }
-        let extra_buckets = headers.len().saturating_sub(1);
-        self.routing_bytes_for_admitted(admitted, extra_buckets)?
-            .checked_add(candidate_bytes)
-            .and_then(|bytes| bytes.checked_add(context.input_bytes))
-            .and_then(|bytes| bytes.checked_add(fallback_extra))
+        let child_level = child_level_of(header)?;
+        let beam = beam_width(context.request.leaf_beam, child_level.get()) as usize;
+        let cap = self
+            .pending
+            .cap_for(child_level.get(), context.request.leaf_beam, remaining);
+        let emitted = (header.entry_count() as usize).min(beam);
+        self.total_retained_bytes(context, emitted, cap, candidate_bytes)?
+            .checked_add(self.fallback_entry_bytes(emitted))
             .ok_or_else(limit)
+    }
+
+    /// Working-memory bounds for [`crate::search::cache::graph::GraphBatch::next_read`]
+    /// from exact current retained state plus conservative per-parent growth.
+    pub(super) fn graph_batch_memory(
+        &self,
+        context: &VisitContext<'_>,
+        header: &PartitionHeader,
+        max_nodes: usize,
+        remaining: u32,
+        candidate_bytes: usize,
+        max_run: usize,
+    ) -> Result<BatchMemory> {
+        let retained_now =
+            self.graph_retained_bytes(context, header, remaining, candidate_bytes)?;
+        let max_emitted = (context.request.leaf_beam as usize).min(max_nodes);
+        let cap_max = self
+            .pending
+            .cap_for(1, context.request.leaf_beam, remaining);
+        let fallback = self.fallback_entry_bytes(max_emitted);
+        // Bound existing-bucket doubling once in the base and each extra parent's
+        // bucket/fallback growth per step; saturation falls back to 1-at-a-time.
+        let batch_base_retained = self
+            .total_retained_bytes(context, max_emitted, cap_max, candidate_bytes)
+            .unwrap_or(usize::MAX)
+            .saturating_add(fallback)
+            .saturating_add(
+                self.pending
+                    .pending_capacity
+                    .saturating_mul(size_of::<FrontierEntry>()),
+            );
+        let per_parent_growth = max_emitted
+            .saturating_mul(2)
+            .saturating_add(4)
+            .saturating_mul(size_of::<FrontierEntry>())
+            .saturating_add(size_of::<((u32, u32), PendingBucket)>() + 32)
+            .saturating_add(fallback);
+        Ok(BatchMemory {
+            working_limit: context.execution.working_byte_limit(),
+            retained_now,
+            batch_base_retained,
+            per_parent_growth,
+            workspace_bytes: self.workspace.allocated_bytes(),
+            max_run,
+        })
     }
 
     /// Exposes one internal partition's local-HNSW candidates to the next depth.
@@ -487,50 +496,49 @@ impl Frontier {
         let cap = self
             .pending
             .cap_for(child_level.get(), context.request.leaf_beam, remaining);
-        self.workspace = match prefetched {
-            Some(read) => {
-                context
-                    .execution
-                    .route_search_graph_read(
-                        context.cache,
-                        read,
-                        context.request.routing,
-                        beam,
-                        ef_search,
-                        std::mem::take(&mut self.workspace),
-                    )
-                    .await?
-            }
+        let read = match prefetched {
+            Some(read) => read,
             None => {
-                let retained = self.graph_subwave_retained_bytes(
-                    context,
-                    std::slice::from_ref(header),
-                    remaining,
-                    candidate_bytes,
-                )?;
-                context
-                    .execution
-                    .route_search_graph(
-                        txn,
-                        context.cache,
-                        context.manifest,
-                        SearchGraphRequest {
-                            body: BodyRequest {
-                                tree_key: &context.request.trees[entry.tree as usize],
-                                partition: entry.partition,
-                                header,
-                            },
-                            retained_bytes: retained,
-                            query: context.request.routing,
-                            beam,
-                            ef_search,
-                        },
-                        std::mem::take(&mut self.workspace),
-                    )
-                    .await?
+                let retained =
+                    self.graph_retained_bytes(context, header, remaining, candidate_bytes)?;
+                let check = || context.execution.checkpoint();
+                read_graph(
+                    txn,
+                    context.cache,
+                    context.manifest,
+                    BodyRequest {
+                        tree_key: &context.request.trees[entry.tree as usize],
+                        partition: entry.partition,
+                        header,
+                    },
+                    context.execution.working_byte_limit(),
+                    retained,
+                    &check,
+                )
+                .await?
             }
         };
+        self.workspace = context
+            .execution
+            .route_search_graph_read(
+                context.cache,
+                read,
+                context.request.routing,
+                beam,
+                ef_search,
+                std::mem::take(&mut self.workspace),
+            )
+            .await?;
         let emitted_count = self.workspace.candidates().len();
+        if emitted_count == 0 {
+            return Ok(());
+        }
+        let Self {
+            pending, workspace, ..
+        } = self;
+        let Some((bucket, before)) = pending.open_bucket(child_level.get(), entry.tree) else {
+            return Ok(());
+        };
         let mut hnsw_emitted = if retain_fallback && emitted_count < header.entry_count() as usize {
             let mut ids = Vec::new();
             ids.try_reserve_exact(emitted_count).map_err(|_| limit())?;
@@ -538,39 +546,32 @@ impl Frontier {
         } else {
             None
         };
-        if emitted_count > 0 {
-            let Self {
-                pending, workspace, ..
-            } = self;
-            let mut bucket = pending.open_bucket(child_level.get(), entry.tree);
-            let mut uncharged = 0_usize;
-            for &(child, distance) in workspace.candidates() {
-                if uncharged >= 64 {
-                    coop.consume(uncharged * 64, &|| context.execution.checkpoint())
-                        .await?;
-                    uncharged = 0;
-                }
-                if let Some(ids) = &mut hnsw_emitted {
-                    ids.push(child);
-                }
-                if let Some(bucket) = &mut bucket {
-                    bucket.push_bounded(
-                        FrontierEntry {
-                            distance,
-                            partition: child,
-                            tree: entry.tree,
-                            expected_level: Some(child_level),
-                        },
-                        cap,
-                    )?;
-                }
-                uncharged += 1;
-            }
-            drop(bucket);
-            if uncharged > 0 {
+        let mut uncharged = 0_usize;
+        for &(child, distance) in workspace.candidates() {
+            if uncharged >= 64 {
                 coop.consume(uncharged * 64, &|| context.execution.checkpoint())
                     .await?;
+                uncharged = 0;
             }
+            if let Some(ids) = &mut hnsw_emitted {
+                ids.push(child);
+            }
+            bucket.push_bounded(
+                FrontierEntry {
+                    distance,
+                    partition: child,
+                    tree: entry.tree,
+                    expected_level: Some(child_level),
+                },
+                cap,
+            )?;
+            uncharged += 1;
+        }
+        let (after, empty) = (bucket.capacity(), bucket.is_empty());
+        pending.close_bucket((child_level.get(), entry.tree), before, after, empty);
+        if uncharged > 0 {
+            coop.consume(uncharged * 64, &|| context.execution.checkpoint())
+                .await?;
         }
         if let Some(mut ids) = hnsw_emitted {
             ids.sort_unstable();
@@ -644,8 +645,9 @@ impl Frontier {
         let query = context.request.routing;
         let kernel = context.kernel;
         let child_work = 64 + kernel.dimension().saturating_mul(2);
-        let mut bucket = self.pending.open_bucket(child_level.get(), tree);
-        let mut pushed_any = false;
+        let Some((bucket, before)) = self.pending.open_bucket(child_level.get(), tree) else {
+            return Ok(());
+        };
         let mut uncharged = 0_usize;
         let mut skip_idx = 0_usize;
         for (idx, &partition) in keys.iter().enumerate() {
@@ -663,24 +665,20 @@ impl Frontier {
                 continue;
             }
             let distance = kernel.routing_distance_validated(entries.centroid(idx), query);
-            if let Some(bucket) = &mut bucket {
-                bucket.push_bounded(
-                    FrontierEntry {
-                        distance: kernel.leaf_routing_score(distance, entries.dispersion(idx)),
-                        partition,
-                        tree,
-                        expected_level: Some(child_level),
-                    },
-                    cap,
-                )?;
-                pushed_any = true;
-            }
+            bucket.push_bounded(
+                FrontierEntry {
+                    distance: kernel.leaf_routing_score(distance, entries.dispersion(idx)),
+                    partition,
+                    tree,
+                    expected_level: Some(child_level),
+                },
+                cap,
+            )?;
             uncharged += 1;
         }
-        drop(bucket);
-        if !pushed_any {
-            self.pending.remove_if_empty(&(child_level.get(), tree));
-        }
+        let (after, empty) = (bucket.capacity(), bucket.is_empty());
+        self.pending
+            .close_bucket((child_level.get(), tree), before, after, empty);
         if uncharged > 0 {
             coop.consume(uncharged * child_work, &|| context.execution.checkpoint())
                 .await?;
@@ -692,10 +690,7 @@ impl Frontier {
     /// selected-edge reference set, and growth for up to `min(children, cap)`
     /// newly admitted candidates.
     fn routing_bytes(&self, children: usize, cap: usize) -> Result<usize> {
-        self.routing_bytes_for_admitted(children.min(cap), 0)
-    }
-
-    fn routing_bytes_for_admitted(&self, admitted: usize, extra_buckets: usize) -> Result<usize> {
+        let admitted = children.min(cap);
         let identities = self
             .referenced
             .len()
@@ -708,23 +703,10 @@ impl Frontier {
         let referenced_bytes = identities
             .checked_mul(2 * (size_of::<(u32, PartitionKey)>() + 1))
             .ok_or_else(limit)?;
-        // For multi-parent subwaves (`extra_buckets > 0`), earlier parents in
-        // the subwave can double existing `PendingBucket` capacities (`2x`) and
-        // initialize newly touched buckets at `MIN_NON_ZERO_CAP = 4`, so bound
-        // `pending_capacity` conservatively on top of the 2x admitted growth.
-        let pending_entries = if extra_buckets > 0 {
-            self.pending
-                .pending_capacity
-                .checked_mul(2)
-                .and_then(|cap| cap.checked_add(extra_buckets.saturating_add(1).saturating_mul(4)))
-                .ok_or_else(limit)?
-        } else {
-            self.pending.pending_capacity
-        };
         let existing_entries = self
             .frontier
             .capacity()
-            .checked_add(pending_entries)
+            .checked_add(self.pending.pending_capacity)
             .ok_or_else(limit)?;
         // Account for up to 2x transient buffer coexistence while one bucket grows.
         let entry_bytes = admitted
@@ -737,7 +719,6 @@ impl Frontier {
             .buckets
             .len()
             .checked_add(1)
-            .and_then(|buckets| buckets.checked_add(extra_buckets))
             .and_then(|buckets| buckets.checked_mul(size_of::<((u32, u32), PendingBucket)>() + 32))
             .ok_or_else(limit)?;
         referenced_bytes
@@ -888,13 +869,6 @@ impl PendingLevels {
         }
     }
 
-    #[cfg(test)]
-    fn remove_bucket(&mut self, key: &(u32, u32)) {
-        if let Some(bucket) = self.buckets.remove(key) {
-            self.pending_capacity = self.pending_capacity.saturating_sub(bucket.capacity());
-        }
-    }
-
     fn remove_if_empty(&mut self, key: &(u32, u32)) {
         if let BTreeEntry::Occupied(entry) = self.buckets.entry(*key)
             && entry.get().is_empty()
@@ -905,32 +879,24 @@ impl PendingLevels {
     }
 
     /// Opens one `(level, tree)` bucket once via `BTreeMap::entry` for a batch
-    /// of child pushes, synchronizing `pending_capacity` when the guard drops.
-    fn open_bucket(&mut self, level: u32, tree: u32) -> Option<BucketGuard<'_>> {
+    /// of pushes; pair with [`Self::close_bucket`] to sync `pending_capacity`.
+    fn open_bucket(&mut self, level: u32, tree: u32) -> Option<(&mut PendingBucket, usize)> {
         if self.is_tree_satisfied(tree) {
             return None;
         }
         let bucket = self.buckets.entry((level, tree)).or_default();
-        let before_capacity = bucket.capacity();
-        Some(BucketGuard {
-            bucket,
-            pending_capacity: &mut self.pending_capacity,
-            before_capacity,
-        })
+        let before = bucket.capacity();
+        Some((bucket, before))
     }
 
-    #[cfg(test)]
-    fn push_bounded(
-        &mut self,
-        level: u32,
-        tree: u32,
-        entry: FrontierEntry,
-        cap: usize,
-    ) -> Result<()> {
-        let Some(mut bucket) = self.open_bucket(level, tree) else {
-            return Ok(());
-        };
-        bucket.push_bounded(entry, cap)
+    fn close_bucket(&mut self, key: (u32, u32), before: usize, after: usize, empty: bool) {
+        self.pending_capacity = self
+            .pending_capacity
+            .saturating_sub(before)
+            .saturating_add(after);
+        if empty {
+            self.remove_if_empty(&key);
+        }
     }
 
     fn push_fallback_parent(
@@ -1331,31 +1297,6 @@ impl PendingLevels {
     }
 }
 
-/// Scoped handle to one [`PendingBucket`] opened via `BTreeMap::entry`,
-/// syncing [`PendingLevels::pending_capacity`] once on drop.
-struct BucketGuard<'a> {
-    bucket: &'a mut PendingBucket,
-    pending_capacity: &'a mut usize,
-    before_capacity: usize,
-}
-
-impl BucketGuard<'_> {
-    #[inline]
-    fn push_bounded(&mut self, entry: FrontierEntry, cap: usize) -> Result<()> {
-        self.bucket.push_bounded(entry, cap)
-    }
-}
-
-impl Drop for BucketGuard<'_> {
-    fn drop(&mut self) {
-        let after = self.bucket.capacity();
-        *self.pending_capacity = self
-            .pending_capacity
-            .saturating_sub(self.before_capacity)
-            .saturating_add(after);
-    }
-}
-
 fn child_level_of(header: &PartitionHeader) -> Result<NonZeroU32> {
     header
         .level()
@@ -1517,6 +1458,30 @@ mod tests {
 
     use super::{ErrorKind, Frontier, FrontierEntry, PartitionKey, PendingBucket, PendingLevels};
     use crate::storage::test_support::pk;
+
+    impl PendingLevels {
+        fn push_bounded(
+            &mut self,
+            level: u32,
+            tree: u32,
+            entry: FrontierEntry,
+            cap: usize,
+        ) -> crate::api::Result<()> {
+            let Some((bucket, before)) = self.open_bucket(level, tree) else {
+                return Ok(());
+            };
+            let res = bucket.push_bounded(entry, cap);
+            let (after, empty) = (bucket.capacity(), bucket.is_empty());
+            self.close_bucket((level, tree), before, after, empty);
+            res
+        }
+
+        fn remove_bucket(&mut self, key: &(u32, u32)) {
+            if let Some(bucket) = self.buckets.remove(key) {
+                self.pending_capacity = self.pending_capacity.saturating_sub(bucket.capacity());
+            }
+        }
+    }
 
     fn entry(tree: u32, level: u32, partition: u64, distance: f64) -> FrontierEntry {
         FrontierEntry {
