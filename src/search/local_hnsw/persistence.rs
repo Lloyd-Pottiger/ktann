@@ -59,6 +59,22 @@ enum SourceGraph<'a> {
     Cached(&'a Arc<Graph>),
 }
 
+impl SourceGraph<'_> {
+    fn as_graph(&self) -> &Graph {
+        match self {
+            Self::Owned(graph) => graph,
+            Self::Cached(graph) => graph,
+        }
+    }
+
+    fn into_arc(self) -> Arc<Graph> {
+        match self {
+            Self::Owned(graph) => Arc::new(graph),
+            Self::Cached(graph) => Arc::clone(graph),
+        }
+    }
+}
+
 impl GraphRecords {
     /// Yields contiguous ordinals without copying or retaining a second body.
     pub(crate) fn chunks(&self) -> impl Iterator<Item = (u32, GraphChunk)> + '_ {
@@ -132,6 +148,7 @@ fn payload_checksum(payload: &[u8], check: &dyn Fn() -> Result<()>) -> Result<[u
     }
     Ok(hash.digest128().to_le_bytes())
 }
+
 pub(super) fn binding(
     identity: [u8; 16],
     index: LogicalIndexId,
@@ -155,6 +172,57 @@ fn header_matches(header: PartitionHeader, nodes: usize) -> bool {
     requires_persisted_graph(header.level(), header.entry_count())
         && nodes <= MAX_GRAPH_NODES as usize
         && header.entry_count() as usize == nodes
+}
+
+fn source_identity(
+    body: &InternalBody,
+    kernel: MetricKernel,
+    source: GraphSource<'_>,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<[u8; 16]> {
+    identity(
+        body,
+        kernel,
+        source.parameters,
+        source.tree,
+        source.parent,
+        check,
+    )
+}
+
+fn verify_source_binding(
+    body: &InternalBody,
+    kernel: MetricKernel,
+    source: GraphSource<'_>,
+    descriptor: &GraphDescriptor,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<[u8; 16]> {
+    let id = source_identity(body, kernel, source, check)?;
+    if descriptor.binding != binding(id, source.index, source.header) {
+        return Err(corrupt());
+    }
+    Ok(id)
+}
+
+fn admit_graph_memory(
+    body: &InternalBody,
+    kernel: MetricKernel,
+    source: GraphSource<'_>,
+    length: usize,
+    working_bytes: usize,
+    for_restore: bool,
+) -> Result<()> {
+    let model = GraphMemoryModel::new(body.len(), kernel.dimension(), source.parameters.m)?;
+    let projections = model.projections_bytes()?;
+    let required = if for_restore {
+        model.restore_bytes(projections, length)?
+    } else {
+        model.validate_only(projections, length)?
+    };
+    if required > working_bytes {
+        return Err(limit());
+    }
+    Ok(())
 }
 
 fn corrupt() -> Error {
@@ -183,16 +251,22 @@ pub(crate) fn build_records(
         check,
     )?;
     ::metrics::histogram!("ktann.routing.native_build_peak_bytes").record(peak_bytes as f64);
-    finish_records(
+    let graph = Arc::new(graph);
+    let records = persist_graph(
         body,
         kernel,
-        Arc::new(graph),
+        &graph,
         identity,
         source.index,
         source.header,
         working_bytes,
         check,
-    )
+    )?;
+    Ok(PreparedGraphRecords {
+        records,
+        graph,
+        identity,
+    })
 }
 
 /// Prepares one complete replacement for inserted or removed Child Entries.
@@ -305,11 +379,7 @@ pub(crate) fn admit_cached_validation(
     if !body.matches_descriptor(source, descriptor) {
         return Err(corrupt());
     }
-    let model = GraphMemoryModel::new(old.len(), kernel.dimension(), source.parameters.m)?;
-    let projections = model.projections_bytes()?;
-    if model.validate_only(projections, length)? > working_bytes {
-        return Err(limit());
-    }
+    admit_graph_memory(old, kernel, source, length, working_bytes, false)?;
     let _ = verify_cached_body(old, kernel, source, descriptor, body, check)?;
     Ok(())
 }
@@ -389,17 +459,7 @@ fn verify_cached_body(
     if let Some(id) = body.verified_identity() {
         return Ok(id);
     }
-    let id = identity(
-        old,
-        kernel,
-        source.parameters,
-        source.tree,
-        source.parent,
-        check,
-    )?;
-    if descriptor.binding != binding(id, source.index, source.header) {
-        return Err(corrupt());
-    }
+    let id = verify_source_binding(old, kernel, source, descriptor, check)?;
     if !body.graph().is_fully_reachable(check)? {
         return Err(corrupt());
     }
@@ -429,10 +489,7 @@ fn apply_graph_update(
     // Pure deletion, 0-delta no-op, or pure insertion; produce the next
     // `(Arc<Graph>, source_identity)` and encode once at the bottom.
     let (graph, identity) = if next.len() < old.len() {
-        let mut survivors = Vec::new();
-        survivors
-            .try_reserve_exact(next.len())
-            .map_err(|_| limit())?;
+        let mut survivors = reserved_vec::<u32>(next.len())?;
         let mut old_idx = 0_usize;
         for (next_idx, &target_key) in next_keys.iter().enumerate() {
             if next_idx % 64 == 0 {
@@ -457,24 +514,16 @@ fn apply_graph_update(
             geometry: &geometry,
         };
         let ef = source.parameters.ef_construction;
-        let (graph, _) = match source_graph {
-            SourceGraph::Owned(owned) => {
-                let pending = owned.start_retain(&survivors, ef, check)?;
-                drop(owned);
-                pending.finish(ef, &distance, check)?
-            }
-            SourceGraph::Cached(cached) => cached.retain(&survivors, ef, &distance, check)?,
-        };
+        let pending = source_graph
+            .as_graph()
+            .start_retain(&survivors, ef, check)?;
+        drop(source_graph);
+        let (graph, _) = pending.finish(ef, &distance, check)?;
         drop(geometry);
-        let id = identity(
-            next,
-            kernel,
-            source.parameters,
-            source.tree,
-            source.parent,
-            check,
-        )?;
-        (Arc::new(graph), id)
+        (
+            Arc::new(graph),
+            source_identity(next, kernel, source, check)?,
+        )
     } else if next.len() == old.len() {
         // 0-delta no-op (e.g., epoch advance with identical child set and centroids):
         // verify exact equality and reuse existing topology and source identity.
@@ -486,25 +535,26 @@ fn apply_graph_update(
                 return Err(Error::invalid_argument());
             }
         }
-        let graph = match source_graph {
-            SourceGraph::Owned(owned) => Arc::new(owned),
-            SourceGraph::Cached(cached) => Arc::clone(cached),
-        };
-        (graph, old_identity)
+        (source_graph.into_arc(), old_identity)
     } else {
-        // Pure insertion: single O(next_n) two-pointer merge over strictly sorted keys.
-        let mut mapping = Vec::new();
-        mapping.try_reserve_exact(next.len()).map_err(|_| limit())?;
-        let mut inserted = Vec::new();
-        inserted
-            .try_reserve_exact(next.len() - old.len())
-            .map_err(|_| limit())?;
+        // Pure insertion: single O(next_n) two-pointer merge over strictly sorted
+        // keys, collecting InnerProduct norms in the same sequential scan so
+        // growth past old M_p falls back to a clean rebuild without rescanning.
+        let mut mapping = reserved_vec::<u32>(next.len())?;
+        let mut inserted = reserved_vec::<u32>(next.len() - old.len())?;
+        let is_ip = kernel.metric() == Metric::InnerProduct;
+        let mut norms = if is_ip {
+            reserved_vec::<f64>(next.len())?
+        } else {
+            Vec::new()
+        };
+        let (mut old_max_norm, mut new_max_norm) = (0.0_f64, 0.0_f64);
         let mut old_idx = 0_usize;
         for (next_idx, &next_key) in next_keys.iter().enumerate() {
             if next_idx % 64 == 0 {
                 check()?;
             }
-            if old_idx < old_keys.len() {
+            let is_existing = if old_idx < old_keys.len() {
                 match old_keys[old_idx].cmp(&next_key) {
                     Ordering::Equal => {
                         if old.centroid(old_idx) != next.centroid(next_idx) {
@@ -512,12 +562,26 @@ fn apply_graph_update(
                         }
                         mapping.push(next_idx as u32);
                         old_idx += 1;
+                        true
                     }
-                    Ordering::Greater => inserted.push(next_idx as u32),
+                    Ordering::Greater => {
+                        inserted.push(next_idx as u32);
+                        false
+                    }
                     Ordering::Less => return Err(Error::invalid_argument()),
                 }
             } else {
                 inserted.push(next_idx as u32);
+                false
+            };
+            if is_ip {
+                let norm = kernel.norm_validated(next.centroid(next_idx));
+                norms.push(norm);
+                if is_existing {
+                    old_max_norm = old_max_norm.max(norm);
+                } else {
+                    new_max_norm = new_max_norm.max(norm);
+                }
             }
         }
         if old_idx != old_keys.len() {
@@ -526,46 +590,13 @@ fn apply_graph_update(
         mapping.extend_from_slice(&inserted);
         drop(inserted);
 
-        // For InnerProduct, incremental `insert` relies on the existing parent's
-        // Local-M_p sphere radius. Compute all `next` norms in a single pass: if
-        // any newly inserted child exceeds old M_p, rebuild cleanly at the new M_p;
-        // otherwise reuse those exact norms for `BuildGeometry` without rescanning.
-        let geometry = if kernel.metric() == Metric::InnerProduct {
-            let mut norms = Vec::new();
-            norms.try_reserve_exact(next.len()).map_err(|_| limit())?;
-            norms.resize(next.len(), 0.0_f64);
-            let mut old_max_norm = 0.0_f64;
-            for (slot, &target) in mapping[..old.len()].iter().enumerate() {
-                if slot % 64 == 0 {
-                    check()?;
-                }
-                let idx = target as usize;
-                let norm = kernel.norm_validated(next.centroid(idx));
-                norms[idx] = norm;
-                if norm > old_max_norm {
-                    old_max_norm = norm;
-                }
-            }
-            let mut max_norm_grew = false;
-            for (slot, &target) in mapping[old.len()..].iter().enumerate() {
-                if slot % 64 == 0 {
-                    check()?;
-                }
-                let idx = target as usize;
-                let norm = kernel.norm_validated(next.centroid(idx));
-                if norm > old_max_norm {
-                    max_norm_grew = true;
-                    break;
-                }
-                norms[idx] = norm;
-            }
-            if max_norm_grew {
-                None
-            } else {
-                Some(BuildGeometry::from_norms(norms, old_max_norm, check)?)
-            }
-        } else {
+        let geometry = if !is_ip {
             Some(BuildGeometry::Direct)
+        } else if new_max_norm > old_max_norm {
+            drop(norms);
+            None
+        } else {
+            Some(BuildGeometry::from_norms(norms, old_max_norm, check)?)
         };
 
         if let Some(geometry) = geometry {
@@ -578,26 +609,16 @@ fn apply_graph_update(
             let ef = source.parameters.ef_construction;
             let seed = partition_seed(source.parameters.seed, source.tree, source.parent)
                 ^ next_header.cache_epoch();
-            let (graph, _) = match source_graph {
-                SourceGraph::Owned(owned) => {
-                    let pending = owned.start_insert(&mapping, ef, seed, check)?;
-                    drop(owned);
-                    pending.finish(&mapping, ef, &distance, check)?
-                }
-                SourceGraph::Cached(cached) => {
-                    cached.insert(&mapping, ef, seed, &distance, check)?
-                }
-            };
+            let pending = source_graph
+                .as_graph()
+                .start_insert(&mapping, ef, seed, check)?;
+            drop(source_graph);
+            let (graph, _) = pending.finish(&mapping, ef, &distance, check)?;
             drop(geometry);
-            let id = identity(
-                next,
-                kernel,
-                source.parameters,
-                source.tree,
-                source.parent,
-                check,
-            )?;
-            (Arc::new(graph), id)
+            (
+                Arc::new(graph),
+                source_identity(next, kernel, source, check)?,
+            )
         } else {
             drop(source_graph);
             drop(mapping);
@@ -613,41 +634,14 @@ fn apply_graph_update(
             (Arc::new(graph), id)
         }
     };
-    finish_records(
+    let records = persist_graph(
         next,
         kernel,
-        graph,
+        &graph,
         identity,
         source.index,
         next_header,
         encode_budget,
-        check,
-    )
-}
-
-/// Retains prepared immutable topology for bounded cache publication after commit.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper pairing encoded records with prepared Arc<Graph> and identity"
-)]
-fn finish_records(
-    body: &InternalBody,
-    kernel: MetricKernel,
-    graph: Arc<Graph>,
-    identity: [u8; 16],
-    index: LogicalIndexId,
-    header: PartitionHeader,
-    working_bytes: usize,
-    check: &dyn Fn() -> Result<()>,
-) -> Result<PreparedGraphRecords> {
-    let records = persist_graph(
-        body,
-        kernel,
-        &graph,
-        identity,
-        index,
-        header,
-        working_bytes,
         check,
     )?;
     Ok(PreparedGraphRecords {
@@ -754,14 +748,12 @@ impl ChunkAssembler {
     /// Allocates an exact-capacity payload buffer for a `descriptor` whose
     /// envelope has been validated to `length` bytes.
     pub(crate) fn new(descriptor: &GraphDescriptor, length: usize) -> Result<Self> {
-        let mut payload = Vec::new();
-        payload.try_reserve_exact(length).map_err(|_| limit())?;
         Ok(Self {
             expected_chunks: descriptor.chunks(),
             expected_bytes: length,
             expected_checksum: descriptor.checksum,
             seen_chunks: 0,
-            payload,
+            payload: reserved_vec::<u8>(length)?,
             hash: Xxh3::with_seed(PAYLOAD_CHECKSUM_SEED),
         })
     }
@@ -815,53 +807,26 @@ impl ChunkAssembler {
 /// the checksum already fused during [`ChunkAssembler::push`] after verifying
 /// descriptor agreement fail-closed.
 pub(crate) trait GraphPayload {
-    /// Verifies length and checksum against `descriptor` bounds and returns the
-    /// encoded byte slice ready for single-pass CSR decoding.
-    fn verify_and_bytes(
-        &self,
-        expected_len: usize,
-        expected_checksum: [u8; 16],
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<&[u8]>;
-}
+    fn as_bytes(&self) -> &[u8];
 
-impl GraphPayload for [u8] {
-    fn verify_and_bytes(
-        &self,
-        expected_len: usize,
-        expected_checksum: [u8; 16],
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<&[u8]> {
-        if self.len() != expected_len || payload_checksum(self, check)? != expected_checksum {
-            return Err(corrupt());
-        }
-        Ok(self)
+    fn verified_checksum(&self) -> Option<[u8; 16]> {
+        None
     }
 }
 
-impl GraphPayload for Vec<u8> {
-    fn verify_and_bytes(
-        &self,
-        expected_len: usize,
-        expected_checksum: [u8; 16],
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<&[u8]> {
-        self.as_slice()
-            .verify_and_bytes(expected_len, expected_checksum, check)
+impl GraphPayload for [u8] {
+    fn as_bytes(&self) -> &[u8] {
+        self
     }
 }
 
 impl GraphPayload for VerifiedGraphPayload {
-    fn verify_and_bytes(
-        &self,
-        expected_len: usize,
-        expected_checksum: [u8; 16],
-        _check: &dyn Fn() -> Result<()>,
-    ) -> Result<&[u8]> {
-        if self.bytes.len() != expected_len || self.checksum != expected_checksum {
-            return Err(corrupt());
-        }
-        Ok(&self.bytes)
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    fn verified_checksum(&self) -> Option<[u8; 16]> {
+        Some(self.checksum)
     }
 }
 
@@ -901,22 +866,8 @@ pub(crate) fn validate_encoded(
         return Err(corrupt());
     }
     let length = validate_descriptor_envelope(source, body.len(), descriptor)?;
-    let model = GraphMemoryModel::new(body.len(), kernel.dimension(), source.parameters.m)?;
-    let projections = model.projections_bytes()?;
-    if model.validate_only(projections, length)? > working_bytes {
-        return Err(limit());
-    }
-    let identity = identity(
-        body,
-        kernel,
-        source.parameters,
-        source.tree,
-        source.parent,
-        check,
-    )?;
-    if descriptor.binding != binding(identity, source.index, source.header) {
-        return Err(corrupt());
-    }
+    admit_graph_memory(body, kernel, source, length, working_bytes, false)?;
+    let identity = verify_source_binding(body, kernel, source, descriptor, check)?;
     let encoded = assemble_verified_chunks(descriptor, length, chunks, check)?;
     codec::validate_encoded(encoded.as_bytes(), body.len(), source.parameters.m, check)?;
     Ok(identity)
@@ -938,7 +889,17 @@ pub(crate) fn restore_graph_from_bytes<P: GraphPayload + ?Sized>(
 ) -> Result<Graph> {
     check()?;
     let length = validate_descriptor_envelope(source, nodes, descriptor)?;
-    let bytes = encoded.verify_and_bytes(length, descriptor.checksum, check)?;
+    let bytes = encoded.as_bytes();
+    if bytes.len() != length {
+        return Err(corrupt());
+    }
+    let checksum = match encoded.verified_checksum() {
+        Some(checksum) => checksum,
+        None => payload_checksum(bytes, check)?,
+    };
+    if checksum != descriptor.checksum {
+        return Err(corrupt());
+    }
     Graph::decode_for_search(bytes, nodes, source.parameters.m, check)
 }
 
@@ -960,11 +921,7 @@ pub(crate) fn restore_graph(
         return Err(corrupt());
     }
     let length = validate_descriptor_envelope(source, body.len(), descriptor)?;
-    let model = GraphMemoryModel::new(body.len(), kernel.dimension(), source.parameters.m)?;
-    let projections = model.projections_bytes()?;
-    if model.restore_bytes(projections, length)? > working_bytes {
-        return Err(limit());
-    }
+    admit_graph_memory(body, kernel, source, length, working_bytes, true)?;
     restore_graph_admitted(body, kernel, source, descriptor, length, chunks, check)
 }
 
@@ -977,17 +934,7 @@ fn restore_graph_admitted(
     chunks: impl IntoIterator<Item = (u32, GraphChunk)>,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<(Graph, [u8; 16])> {
-    let identity = identity(
-        body,
-        kernel,
-        source.parameters,
-        source.tree,
-        source.parent,
-        check,
-    )?;
-    if descriptor.binding != binding(identity, source.index, source.header) {
-        return Err(corrupt());
-    }
+    let identity = verify_source_binding(body, kernel, source, descriptor, check)?;
     let encoded = assemble_verified_chunks(descriptor, length, chunks, check)?;
     let graph = Graph::decode_verified(encoded.as_bytes(), body.len(), source.parameters.m, check)?;
     Ok((graph, identity))

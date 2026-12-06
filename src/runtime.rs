@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::future::{Future, pending};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Instant;
 
 use tokio::runtime::{Handle, RuntimeFlavor};
@@ -628,50 +628,34 @@ struct Admitted<B: Backend> {
 struct ReadOperationGuard<'a, B: Backend> {
     operation: Operation,
     started: Instant,
+    /// `Some` until `finish` or `Drop` releases admission and observes the outcome.
     admission: Option<InlineAdmission<'a, B>>,
-    observed: bool,
 }
 
-impl<'a, B: Backend> ReadOperationGuard<'a, B> {
-    fn new(operation: Operation, started: Instant, admission: InlineAdmission<'a, B>) -> Self {
-        Self {
-            operation,
-            started,
-            admission: Some(admission),
-            observed: false,
-        }
-    }
-
+impl<B: Backend> ReadOperationGuard<'_, B> {
     fn finish<T>(mut self, result: &Result<T>) {
         drop(self.admission.take());
-        observe_operation(
-            self.operation,
-            OperationOutcome::from_result(result),
-            result.as_ref().err(),
-            self.started,
-        );
-        self.observed = true;
+        observe_result(self.operation, result, self.started);
     }
 }
 
 impl<B: Backend> Drop for ReadOperationGuard<'_, B> {
     fn drop(&mut self) {
-        drop(self.admission.take());
-        if !self.observed {
-            let kind = if std::thread::panicking() {
-                ErrorKind::Other
-            } else {
-                ErrorKind::Cancelled
-            };
-            let error = Error::new(kind);
-            observe_operation(
-                self.operation,
-                OperationOutcome::Error(kind),
-                Some(&error),
-                self.started,
-            );
-            self.observed = true;
-        }
+        let Some(admission) = self.admission.take() else {
+            return;
+        };
+        drop(admission);
+        let kind = if std::thread::panicking() {
+            ErrorKind::Other
+        } else {
+            ErrorKind::Cancelled
+        };
+        observe_operation(
+            self.operation,
+            OperationOutcome::Error(kind),
+            Some(&Error::new(kind)),
+            self.started,
+        );
     }
 }
 
@@ -714,6 +698,15 @@ fn observe_operation(
     if let Some(error) = error {
         trace::operation_failed(operation, error);
     }
+}
+
+fn observe_result<T>(operation: Operation, result: &Result<T>, started: Instant) {
+    observe_operation(
+        operation,
+        OperationOutcome::from_result(result),
+        result.as_ref().err(),
+        started,
+    );
 }
 
 async fn cancel_task_before_commit<T>(
@@ -834,32 +827,38 @@ impl<B: Backend> RuntimeInner<B> {
         }
     }
 
-    fn next_inline_admission_id(&self) -> u64 {
-        loop {
-            let id = self.next_inline_id.fetch_add(1, Ordering::Relaxed);
-            if id != 0 {
-                return id;
-            }
-        }
-    }
-
     /// Lazily promotes an inline read-only operation's stack-resident
     /// [`InlineAdmission`] into a shared `Arc<OwnedAdmission<B>>` on first
     /// blocking offload, reusing the same token across multiple offloads within
     /// one operation.
     fn promote_inline_admission(self: &Arc<Self>, inline_id: u64) -> AdmissionToken {
-        let mut guard = self
+        let mut promoted = self
             .promoted_inline_ids
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(existing) = guard.get(&inline_id) {
-            return Arc::clone(existing);
+            .unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(promoted.entry(inline_id).or_insert_with(|| {
+            self.promoted_inline_count.fetch_add(1, Ordering::Release);
+            Arc::new(OwnedAdmission {
+                inner: Arc::clone(self),
+            })
+        }))
+    }
+
+    /// Removes and returns the runner-side promoted token for `inline_id` when
+    /// an inline read-only operation previously promoted admission; skips the
+    /// mutex completely via a single `Acquire` load on the inline hot path.
+    fn take_promoted_inline(&self, inline_id: u64) -> Option<AdmissionToken> {
+        if inline_id == 0 || self.promoted_inline_count.load(Ordering::Acquire) == 0 {
+            return None;
         }
-        let token: AdmissionToken = Arc::new(OwnedAdmission {
-            inner: Arc::clone(self),
-        });
-        guard.insert(inline_id, Arc::clone(&token));
-        self.promoted_inline_count.fetch_add(1, Ordering::Release);
+        let mut promoted = self
+            .promoted_inline_ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let token = promoted.remove(&inline_id);
+        if token.is_some() {
+            self.promoted_inline_count.fetch_sub(1, Ordering::Release);
+        }
         token
     }
 
@@ -891,53 +890,47 @@ impl<B: Backend> RuntimeInner<B> {
         F: FnOnce(OperationContext<B>) -> Fut,
         Fut: Future<Output = Result<T>>,
     {
-        let Admitted {
-            operation,
-            index,
-            options,
-            started,
-            backend,
-        } = admitted;
-        let context_admission = if may_spawn_blocking(operation) {
-            let inline_id = self.next_inline_admission_id();
+        let context_admission = if may_spawn_blocking(admitted.operation) {
+            let inline_id = loop {
+                let id = self.next_inline_id.fetch_add(1, Ordering::Relaxed);
+                if id != 0 {
+                    break id;
+                }
+            };
             admission.inline_id = inline_id;
             ContextAdmission::LazyInline(inline_id)
         } else {
             ContextAdmission::None
         };
-        let span = trace::operation_span(operation, index);
+        let span = trace::operation_span(admitted.operation, admitted.index);
         async move {
             // Declare the observer guard before `context` and `work` so LIFO
             // drop order always drops the read future before releasing
             // foreground admission and observing the outcome.
-            let guard = ReadOperationGuard::new(operation, started, admission);
-            let cancellation = options.cancellation().cloned();
-            let deadline = options.deadline();
+            let guard = ReadOperationGuard {
+                operation: admitted.operation,
+                started: admitted.started,
+                admission: Some(admission),
+            };
+            let cancellation = admitted.options.cancellation().cloned();
+            let deadline = admitted.options.deadline();
             let context = self.build_context(
-                backend,
-                options,
+                admitted.backend,
+                admitted.options,
                 CommitBoundary::ReadOnly,
                 context_admission,
             );
-            let result = match context.checkpoint() {
-                Ok(()) => {
-                    if cancellation.is_none() && deadline.is_none() {
-                        work(context).await
-                    } else {
-                        let cancellation = wait_for_cancellation(cancellation.as_ref());
-                        let deadline = wait_for_deadline(deadline);
-                        let work_future = work(context);
-                        tokio::select! {
-                            biased;
-                            () = cancellation => Err(Error::new(ErrorKind::Cancelled)),
-                            () = deadline => Err(Error::new(ErrorKind::DeadlineExceeded)),
-                            result = work_future => result,
-                        }
-                    }
-                }
-                Err(error) => {
-                    drop(context);
-                    Err(error)
+            let result = if let Err(error) = context.checkpoint() {
+                drop(context);
+                Err(error)
+            } else if cancellation.is_none() && deadline.is_none() {
+                work(context).await
+            } else {
+                tokio::select! {
+                    biased;
+                    () = wait_for_cancellation(cancellation.as_ref()) => Err(Error::new(ErrorKind::Cancelled)),
+                    () = wait_for_deadline(deadline) => Err(Error::new(ErrorKind::DeadlineExceeded)),
+                    result = work(context) => result,
                 }
             };
             guard.finish(&result);
@@ -961,25 +954,20 @@ impl<B: Backend> RuntimeInner<B> {
         F: FnOnce(OperationContext<B>) -> Fut + Send + 'static,
         Fut: Future<Output = Result<T>> + Send + 'static,
     {
-        let Admitted {
-            operation,
-            index,
-            options,
-            started,
-            backend,
-        } = admitted;
+        let operation = admitted.operation;
+        let started = admitted.started;
         let shared: AdmissionToken = Arc::new(admission);
         let context_admission = if may_spawn_blocking(operation) {
             ContextAdmission::Shared(Arc::clone(&shared))
         } else {
             ContextAdmission::None
         };
-        let cancellation = options.cancellation().cloned();
-        let deadline = options.deadline();
+        let cancellation = admitted.options.cancellation().cloned();
+        let deadline = admitted.options.deadline();
         let (commit_cancellation, commit_start) = CommitCancellation::pair();
         let context = self.build_context(
-            backend,
-            options,
+            admitted.backend,
+            admitted.options,
             CommitBoundary::Armed(commit_start),
             context_admission,
         );
@@ -988,7 +976,7 @@ impl<B: Backend> RuntimeInner<B> {
         // cancellation race and the aborted task never reported.
         let observed = Arc::new(AtomicBool::new(false));
         let task_observed = Arc::clone(&observed);
-        let span = trace::operation_span(operation, index);
+        let span = trace::operation_span(operation, admitted.index);
         let mut task = self.executor.spawn(
             async move {
                 let mut guard_admission = Some(shared);
@@ -1000,12 +988,7 @@ impl<B: Backend> RuntimeInner<B> {
                     }
                 };
                 drop(guard_admission.take());
-                observe_operation(
-                    operation,
-                    OperationOutcome::from_result(&result),
-                    result.as_ref().err(),
-                    started,
-                );
+                observe_result(operation, &result, started);
                 task_observed.store(true, Ordering::Release);
                 result
             }
@@ -1019,18 +1002,16 @@ impl<B: Backend> RuntimeInner<B> {
         let result = if cancellation.is_none() && deadline.is_none() {
             join_task(&mut task).await
         } else {
-            let cancellation = wait_for_cancellation(cancellation.as_ref());
-            let deadline = wait_for_deadline(deadline);
             tokio::select! {
                 biased;
-                () = cancellation => {
+                () = wait_for_cancellation(cancellation.as_ref()) => {
                     cancel_task_before_commit(
                         &mut task,
                         &caller.commit_cancellation,
                         ErrorKind::Cancelled,
                     ).await
                 }
-                () = deadline => {
+                () = wait_for_deadline(deadline) => {
                     cancel_task_before_commit(
                         &mut task,
                         &caller.commit_cancellation,
@@ -1042,12 +1023,7 @@ impl<B: Backend> RuntimeInner<B> {
         };
         caller.disarm();
         if !observed.load(Ordering::Acquire) && result.is_err() {
-            observe_operation(
-                operation,
-                OperationOutcome::from_result(&result),
-                result.as_ref().err(),
-                started,
-            );
+            observe_result(operation, &result, started);
         }
         result
     }
@@ -1080,14 +1056,11 @@ impl<B: Backend> RuntimeInner<B> {
                         return Err(Error::new(ErrorKind::RuntimeClosed));
                     }
                 };
-                let acquired = self.foreground.acquire();
-                let cancellation = wait_for_cancellation(options.cancellation());
-                let deadline = wait_for_deadline(options.deadline());
                 let acquired = tokio::select! {
-                    permit = acquired => permit
+                    permit = self.foreground.acquire() => permit
                         .map_err(|_closed| Error::new(ErrorKind::RuntimeClosed)),
-                    () = cancellation => Err(Error::new(ErrorKind::Cancelled)),
-                    () = deadline => Err(Error::new(ErrorKind::DeadlineExceeded)),
+                    () = wait_for_cancellation(options.cancellation()) => Err(Error::new(ErrorKind::Cancelled)),
+                    () = wait_for_deadline(options.deadline()) => Err(Error::new(ErrorKind::DeadlineExceeded)),
                 };
                 match acquired {
                     Ok(permit) => permit,
@@ -1134,7 +1107,7 @@ impl<B: Backend> RuntimeInner<B> {
         let backend = self
             .backend
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .map(Arc::clone)
             .ok_or_else(|| Error::new(ErrorKind::RuntimeClosed))?;
@@ -1173,7 +1146,7 @@ impl<B: Backend> RuntimeInner<B> {
         }
         self.backend
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .map(Arc::clone)
     }
@@ -1194,7 +1167,7 @@ impl<B: Backend> RuntimeInner<B> {
         let backend = self
             .backend
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .take();
         debug_assert!(backend.is_some());
         if let Some(backend) = backend {
@@ -1267,31 +1240,15 @@ impl<B: Backend> Drop for InlineAdmission<'_, B> {
         let Some(permit) = self.permit.take() else {
             return;
         };
-        if self.inline_id != 0 && self.inner.promoted_inline_count.load(Ordering::Acquire) != 0 {
-            let promoted = {
-                let mut guard = self
-                    .inner
-                    .promoted_inline_ids
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let token = guard.remove(&self.inline_id);
-                if token.is_some() {
-                    self.inner
-                        .promoted_inline_count
-                        .fetch_sub(1, Ordering::Release);
-                }
-                token
-            };
-            if let Some(token) = promoted {
-                permit.forget();
-                // Drop outside the mutex so `OwnedAdmission::drop` never runs
-                // shutdown release while holding `promoted_inline_ids`.
-                drop(token);
-                return;
-            }
+        if let Some(token) = self.inner.take_promoted_inline(self.inline_id) {
+            permit.forget();
+            // Drop outside `promoted_inline_ids` so `OwnedAdmission::drop` never
+            // triggers shutdown release while holding that mutex.
+            drop(token);
+        } else {
+            drop(permit);
+            self.inner.finish_activity();
         }
-        drop(permit);
-        self.inner.finish_activity();
     }
 }
 
@@ -2592,18 +2549,14 @@ mod tests {
      {
         let (runtime, _drops) = test_runtime(2);
         let inner = &runtime.handle.inner;
+        let opts = OperationOptions::default;
 
         // 1. Pure inline Search never promotes InlineAdmission.
         runtime
-            .run_foreground(
-                Operation::Search,
-                None,
-                OperationOptions::default(),
-                |context| async move {
-                    let _exec = context.search_execution();
-                    Ok(())
-                },
-            )
+            .run_foreground(Operation::Search, None, opts(), |ctx| async move {
+                let _exec = ctx.search_execution();
+                Ok(())
+            })
             .await
             .expect("inline search succeeds");
         assert_eq!(inner.promoted_inline_count.load(Ordering::Acquire), 0);
@@ -2611,32 +2564,25 @@ mod tests {
         assert_eq!(inner.foreground.available_permits(), 2);
 
         // 2. Concurrent offloaded Search #1 + inline Search #2 under limit=2:
-        //    finishing Search #2 releases its own permit immediately without
-        //    disturbing Search #1's promoted permit, and a second offload in
-        //    Search #1 reuses the same promoted entry.
+        //    Search #2 returns its permit immediately without disturbing Search #1,
+        //    and a second offload in Search #1 reuses the same promoted entry.
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let search1 = tokio::spawn({
             let runtime = runtime.clone();
             async move {
                 runtime
-                    .run_foreground(
-                        Operation::Search,
-                        None,
-                        OperationOptions::default(),
-                        move |context| async move {
-                            context
-                                .compute(move |_options| {
-                                    entered_tx.send(()).expect("entered");
-                                    release_rx
-                                        .recv_timeout(Duration::from_secs(10))
-                                        .expect("release");
-                                    Ok(())
-                                })
-                                .await?;
-                            context.compute(|_options| Ok(42_usize)).await
-                        },
-                    )
+                    .run_foreground(Operation::Search, None, opts(), move |ctx| async move {
+                        ctx.compute(move |_| {
+                            entered_tx.send(()).expect("entered");
+                            release_rx
+                                .recv_timeout(Duration::from_secs(10))
+                                .expect("release");
+                            Ok(())
+                        })
+                        .await?;
+                        ctx.compute(|_| Ok(42_usize)).await
+                    })
                     .await
             }
         });
@@ -2645,19 +2591,10 @@ mod tests {
         assert_eq!(inner.foreground.available_permits(), 1);
 
         runtime
-            .run_foreground(
-                Operation::Search,
-                None,
-                OperationOptions::default(),
-                |_context| async move { Ok(()) },
-            )
+            .run_foreground(Operation::Search, None, opts(), |_| async { Ok(()) })
             .await
             .expect("inline search2 succeeds");
-        assert_eq!(
-            inner.foreground.available_permits(),
-            1,
-            "inline search2 must return its own permit while search1 stays offloaded"
-        );
+        assert_eq!(inner.foreground.available_permits(), 1);
         assert_eq!(inner.promoted_inline_count.load(Ordering::Acquire), 1);
 
         release_tx.send(()).expect("release search1");
@@ -2665,7 +2602,6 @@ mod tests {
         assert_eq!(inner.promoted_inline_count.load(Ordering::Acquire), 0);
         assert!(inner.promoted_inline_ids.lock().unwrap().is_empty());
         assert_eq!(inner.foreground.available_permits(), 2);
-
         runtime.shutdown().await.expect("shutdown succeeds");
     }
 }

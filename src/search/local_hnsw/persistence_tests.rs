@@ -1212,37 +1212,25 @@ fn chunk_assembler_fuses_checksum_and_restores_verified_payload_fail_closed() {
         ErrorKind::Corruption
     );
 
-    // Streaming ChunkAssembler rejects wrong ordinal, short chunk, missing chunk, extra chunk, and bit flip.
-    let mut bad_ord = ChunkAssembler::new(desc, length).unwrap();
-    assert_eq!(
-        bad_ord.push(1, &chunks[0].1).unwrap_err().kind(),
-        ErrorKind::Corruption
-    );
-
-    let mut missing = ChunkAssembler::new(desc, length).unwrap();
-    missing.push(0, &chunks[0].1).unwrap();
-    assert_eq!(missing.finish().unwrap_err().kind(), ErrorKind::Corruption);
-
-    let mut extra = ChunkAssembler::new(desc, length).unwrap();
-    for (ordinal, chunk) in &chunks {
-        extra.push(*ordinal, chunk).unwrap();
-    }
-    assert_eq!(
-        extra
-            .push(chunks.len() as u32, &chunks[0].1)
-            .unwrap_err()
-            .kind(),
-        ErrorKind::Corruption
-    );
-
-    let mut flipped = ChunkAssembler::new(desc, length).unwrap();
-    let mut corrupt_bytes = chunks[0].1.bytes().to_vec();
+    // Streaming ChunkAssembler rejects wrong ordinal, short, missing, extra, and bit-flipped chunks.
+    let assemble = |items: &[(u32, GraphChunk)]| -> Result<()> {
+        let mut a = ChunkAssembler::new(desc, length)?;
+        for (ord, chunk) in items {
+            a.push(*ord, chunk)?;
+        }
+        a.finish().map(|_| ())
+    };
+    let mut wrong_ord = chunks.clone();
+    wrong_ord[0].0 = 1;
+    let mut short = chunks.clone();
+    short[0].1 = GraphChunk::new(short[0].1.bytes().slice(1..)).unwrap();
+    let mut extra = chunks.clone();
+    extra.push((chunks.len() as u32, chunks[0].1.clone()));
+    let mut flipped = chunks.clone();
+    let mut corrupt_bytes = flipped[0].1.bytes().to_vec();
     corrupt_bytes[0] ^= 1;
-    flipped
-        .push(0, &GraphChunk::new(corrupt_bytes.into()).unwrap())
-        .unwrap();
-    for (ordinal, chunk) in &chunks[1..] {
-        flipped.push(*ordinal, chunk).unwrap();
+    flipped[0].1 = GraphChunk::new(corrupt_bytes.into()).unwrap();
+    for bad in [wrong_ord, short, chunks[..1].to_vec(), extra, flipped] {
+        assert_eq!(assemble(&bad).unwrap_err().kind(), ErrorKind::Corruption);
     }
-    assert_eq!(flipped.finish().unwrap_err().kind(), ErrorKind::Corruption);
 }

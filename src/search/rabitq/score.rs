@@ -112,7 +112,12 @@ pub(super) fn approximate_distance(code: &RaBitQ<'_>, query: &RaBitQQuery) -> f6
         .map(|(&query, code)| i32::from(query) * i32::from(code))
         .sum();
     let dot = f64::from(sum) * query.scale * f64::from(code.header.scale);
-    rough_distance(code.header.recon_norm_sq(), query, dot)
+    rough_distance(
+        query.metric,
+        query.norm_squared,
+        code.header.recon_norm_sq(),
+        dot,
+    )
 }
 
 /// Computes one rough score for a validated contiguous `i8` code matching
@@ -126,7 +131,7 @@ pub(crate) fn score_rough(scale: f32, recon_norm_sq: f64, code: &[i8], query: &R
     debug_assert_eq!(code.len(), query.components.len());
     let sum = dot_i8_i8(&query.components, code);
     let dot = f64::from(sum) * query.scale * f64::from(scale);
-    rough_distance(recon_norm_sq, query, dot)
+    rough_distance(query.metric, query.norm_squared, recon_norm_sq, dot)
 }
 
 /// Scores four contiguous leaf codes together under a caller-hoisted `metric`,
@@ -152,20 +157,11 @@ pub(crate) fn score_rough_batch4(
     );
     let sums = dot_i8_i8_4(&query.components, codes);
     let query_scale = query.scale;
-    let dots = [
-        f64::from(sums[0]) * query_scale * f64::from(scales[0]),
-        f64::from(sums[1]) * query_scale * f64::from(scales[1]),
-        f64::from(sums[2]) * query_scale * f64::from(scales[2]),
-        f64::from(sums[3]) * query_scale * f64::from(scales[3]),
-    ];
-    match metric {
-        Metric::InnerProduct => [-dots[0], -dots[1], -dots[2], -dots[3]],
-        Metric::Cosine => [1.0 - dots[0], 1.0 - dots[1], 1.0 - dots[2], 1.0 - dots[3]],
-        Metric::L2 => {
-            let norm_sq = query.norm_squared;
-            std::array::from_fn(|lane| (norm_sq + recon_norm_sq[lane] - 2.0 * dots[lane]).max(0.0))
-        }
-    }
+    let norm_sq = query.norm_squared;
+    std::array::from_fn(|lane| {
+        let dot = f64::from(sums[lane]) * query_scale * f64::from(scales[lane]);
+        rough_distance(metric, norm_sq, recon_norm_sq[lane], dot)
+    })
 }
 
 /// Exact `i8 × i8 -> i32` dot product structured as a single contiguous
@@ -212,12 +208,12 @@ fn dot_i8_i8_4(query: &[i8], codes: [&[i8]; 4]) -> [i32; 4] {
     [s0, s1, s2, s3]
 }
 
-/// Metric-specific rough score shared by single-code scoring and tests.
-#[inline]
-fn rough_distance(recon_norm_sq: f64, query: &RaBitQQuery, dot: f64) -> f64 {
-    match query.metric {
+/// Metric-specific rough score shared by single-code, 4-way batch, and test scoring.
+#[inline(always)]
+fn rough_distance(metric: Metric, query_norm_sq: f64, recon_norm_sq: f64, dot: f64) -> f64 {
+    match metric {
         Metric::InnerProduct => -dot,
         Metric::Cosine => 1.0 - dot,
-        Metric::L2 => (query.norm_squared + recon_norm_sq - 2.0 * dot).max(0.0),
+        Metric::L2 => (query_norm_sq + recon_norm_sq - 2.0 * dot).max(0.0),
     }
 }

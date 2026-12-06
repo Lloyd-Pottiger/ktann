@@ -234,32 +234,34 @@ async fn search_attempt<B: Backend>(
     #[cfg(feature = "benchmark")] mut observer: Option<&mut (dyn SearchObserver + Send)>,
 ) -> Result<SearchOutcome> {
     let approximate_started = Instant::now();
-    let (mut txn, enumeration, prefetched_root_header) = match &prepared.plan {
-        None => open_zero_tree_key_search(backend, handle_manifest, &prepared.filter).await?,
-        Some(plan) => match plan.single_exact_key() {
-            Some(tree_key) => {
-                debug_assert!(prepared.budgets.scanned_tree_keys() >= 1);
-                open_single_tree_key_search(backend, handle_manifest, tree_key, &prepared.filter)
-                    .await?
-            }
-            None => {
-                let mut txn = open_validated_read(backend, handle_manifest).await?;
-                context.checkpoint()?;
-                // Bounded Tree Key enumeration finishes before traversal so budget
-                // use and per-tree predicate specialization are deterministic.
-                let enumeration = enumerate_tree_keys(
-                    &mut txn,
-                    handle_manifest,
-                    plan,
-                    &prepared.filter,
-                    prepared.budgets.scanned_tree_keys(),
-                    DIRECTORY_SCAN_LIMITS,
-                    &|| context.checkpoint(),
-                )
-                .await?;
-                (txn, enumeration, None)
-            }
-        },
+    let (mut txn, enumeration, prefetched_root_header) = match prepared
+        .plan
+        .as_ref()
+        .map(|plan| (plan, plan.single_exact_key()))
+    {
+        None => open_coalesced_search(backend, handle_manifest, None, &prepared.filter).await?,
+        Some((_, Some(tree_key))) => {
+            debug_assert!(prepared.budgets.scanned_tree_keys() >= 1);
+            open_coalesced_search(backend, handle_manifest, Some(tree_key), &prepared.filter)
+                .await?
+        }
+        Some((plan, None)) => {
+            let mut txn = open_validated_read(backend, handle_manifest).await?;
+            context.checkpoint()?;
+            // Bounded Tree Key enumeration finishes before traversal so budget
+            // use and per-tree predicate specialization are deterministic.
+            let enumeration = enumerate_tree_keys(
+                &mut txn,
+                handle_manifest,
+                plan,
+                &prepared.filter,
+                prepared.budgets.scanned_tree_keys(),
+                DIRECTORY_SCAN_LIMITS,
+                &|| context.checkpoint(),
+            )
+            .await?;
+            (txn, enumeration, None)
+        }
     };
     context.checkpoint()?;
 
@@ -366,64 +368,18 @@ async fn search_attempt<B: Backend>(
     Ok(outcome)
 }
 
-/// Opens one read transaction for a zero-Tree-Key index, batching the Manifest
-/// and speculative root Header (`PartitionKey(1)`) in one two-key `batch_get`.
+/// Opens one read transaction and coalesces Manifest validation, optional
+/// `TreeManifest` lookup (`Some(tree_key)`), and speculative root
+/// `PartitionHeader` prefetch into one startup `batch_get`.
 ///
-/// The Manifest is validated first via zero-allocation `memcmp` (falling back
-/// to full decode on mismatch) so a dropped, dropping, building, or mismatched
-/// index fails closed with the exact same error as [`open_validated_read`].
-async fn open_zero_tree_key_search<'b, 'm, 'f, B: Backend>(
+/// Validates the persisted Manifest first via zero-allocation `memcmp`
+/// (falling back to full decode on mismatch) so lifecycle errors
+/// (`IndexNotFound` / `IndexDropping` / `IndexBuilding`) and identity
+/// mismatches always take strict precedence over missing or corrupt data keys.
+async fn open_coalesced_search<'b, 'm, 'f, B: Backend>(
     backend: &'b B,
     handle_manifest: &'m IndexManifest,
-    filter: &'f CompiledFilter,
-) -> Result<(
-    ReadLogicalTxn<'m, B::ReadTxn<'b>>,
-    TreeKeyEnumeration<'f>,
-    Option<PartitionHeader>,
-)> {
-    let mut raw = backend.begin_read().await?;
-    let tree_key = TreeKey::encode(&[], &[])?;
-    let root_header_key = handle_manifest
-        .zero_tree_root_header_key()
-        .ok_or_else(|| Error::new(ErrorKind::Backend))?;
-    let keys = vec![handle_manifest.manifest_key(), root_header_key];
-    let values = raw.batch_get(keys).await?;
-    if values.len() != 2 {
-        return Err(Error::new(ErrorKind::Backend));
-    }
-    let mut values = values.into_iter();
-    let manifest_raw = values.next().flatten();
-    let header_raw = values.next().flatten();
-
-    // Validate the persisted Manifest before decoding any data keys so
-    // lifecycle errors (IndexNotFound / IndexDropping / IndexBuilding) and
-    // identity mismatches take strict precedence over missing or corrupt data.
-    validate_raw_active_manifest(manifest_raw, handle_manifest)?;
-
-    let txn = ReadLogicalTxn::for_index(raw, handle_manifest);
-    let Some(header_bytes) = header_raw else {
-        return Ok((txn, TreeKeyEnumeration::empty(), None));
-    };
-
-    let prefetched_root = Some(PartitionHeader::decode_raw(header_bytes)?);
-
-    let enumeration = TreeKeyEnumeration::from_single_tree(tree_key, filter);
-    Ok((txn, enumeration, prefetched_root))
-}
-
-/// Opens one read transaction for a single-Tree-Key `ExactKeys([tree_key])`
-/// plan, coalescing `[Manifest, TreeManifest(tree_key), RootHeader(tree_key)]`
-/// into one three-key `batch_get`.
-///
-/// Validates the Manifest first so lifecycle errors take strict precedence,
-/// returns an empty enumeration with `scanned_tree_keys = 0` when the
-/// `TreeManifest` is absent, decodes and validates `TreeManifest` and
-/// `RootHeader` fail-closed when present, and preserves exact specialization
-/// and `scanned_tree_keys` accounting.
-async fn open_single_tree_key_search<'b, 'm, 'f, B: Backend>(
-    backend: &'b B,
-    handle_manifest: &'m IndexManifest,
-    tree_key: &TreeKey,
+    exact_tree_key: Option<&TreeKey>,
     filter: &'f CompiledFilter,
 ) -> Result<(
     ReadLogicalTxn<'m, B::ReadTxn<'b>>,
@@ -432,48 +388,71 @@ async fn open_single_tree_key_search<'b, 'm, 'f, B: Backend>(
 )> {
     let mut raw = backend.begin_read().await?;
     let index = handle_manifest.logical_index_id();
-    let keys = vec![
-        handle_manifest.manifest_key(),
-        keys::tree_manifest_key(index, tree_key).into(),
-        keys::header_key(index, tree_key, PartitionKey::ROOT).into(),
-    ];
+    let keys = match exact_tree_key {
+        None => vec![
+            handle_manifest.manifest_key(),
+            handle_manifest
+                .zero_tree_root_header_key()
+                .ok_or_else(|| Error::new(ErrorKind::Backend))?,
+        ],
+        Some(tree_key) => vec![
+            handle_manifest.manifest_key(),
+            keys::tree_manifest_key(index, tree_key).into(),
+            keys::header_key(index, tree_key, PartitionKey::ROOT).into(),
+        ],
+    };
+    let expected_len = keys.len();
     let values = raw.batch_get(keys).await?;
-    if values.len() != 3 {
+    if values.len() != expected_len {
         return Err(Error::new(ErrorKind::Backend));
     }
     let mut values = values.into_iter();
-    let manifest_raw = values.next().flatten();
-    let tree_manifest_raw = values.next().flatten();
-    let header_raw = values.next().flatten();
-
-    // Validate the persisted Manifest before decoding any TreeManifest or
-    // PartitionHeader so lifecycle errors take strict precedence.
-    validate_raw_active_manifest(manifest_raw, handle_manifest)?;
-
+    validate_raw_active_manifest(values.next().flatten(), handle_manifest)?;
     let txn = ReadLogicalTxn::for_index(raw, handle_manifest);
-    let Some(tree_manifest_bytes) = tree_manifest_raw else {
-        return Ok((txn, TreeKeyEnumeration::empty(), None));
-    };
-    let PersistentValue::TreeManifest(_) = ValueCodec::for_index(handle_manifest).decode(
-        &LogicalKey::TreeManifest {
-            index,
-            tree_key: tree_key.clone(),
-        },
-        tree_manifest_bytes,
-    )?
-    else {
-        return Err(Error::new(ErrorKind::Corruption));
+
+    let (enumeration, header_raw) = match exact_tree_key {
+        None => {
+            let Some(header_bytes) = values.next().flatten() else {
+                return Ok((txn, TreeKeyEnumeration::empty(), None));
+            };
+            (
+                TreeKeyEnumeration::from_single_tree(TreeKey::encode(&[], &[])?, filter),
+                Some(header_bytes),
+            )
+        }
+        Some(tree_key) => {
+            let Some(tree_manifest_bytes) = values.next().flatten() else {
+                return Ok((txn, TreeKeyEnumeration::empty(), None));
+            };
+            let header_raw = values.next().flatten();
+            let PersistentValue::TreeManifest(_) = ValueCodec::for_index(handle_manifest).decode(
+                &LogicalKey::TreeManifest {
+                    index,
+                    tree_key: tree_key.clone(),
+                },
+                tree_manifest_bytes,
+            )?
+            else {
+                return Err(Error::new(ErrorKind::Corruption));
+            };
+            let enumeration = TreeKeyEnumeration::from_single_exact_tree(
+                handle_manifest,
+                tree_key.clone(),
+                filter,
+            )?;
+            if enumeration.trees().is_empty() {
+                return Ok((txn, enumeration, None));
+            }
+            (enumeration, header_raw)
+        }
     };
 
-    let enumeration =
-        TreeKeyEnumeration::from_single_exact_tree(handle_manifest, tree_key.clone(), filter)?;
-    let prefetched_root = if enumeration.trees().is_empty() {
-        None
-    } else {
-        let header_bytes = header_raw.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-        Some(PartitionHeader::decode_raw(header_bytes)?)
-    };
-    Ok((txn, enumeration, prefetched_root))
+    let header_bytes = header_raw.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+    Ok((
+        txn,
+        enumeration,
+        Some(PartitionHeader::decode_raw(header_bytes)?),
+    ))
 }
 
 #[cfg(test)]

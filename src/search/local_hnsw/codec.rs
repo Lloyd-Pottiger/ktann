@@ -39,8 +39,10 @@ struct ParsedHeader<'a> {
     total_l0_edges: usize,
     total_upper_lists: usize,
     total_upper_edges: usize,
+    remaining_l0: usize,
+    remaining_upper: usize,
     levels: &'a [u8],
-    cursor: Cursor<'a>,
+    rest: &'a [u8],
 }
 
 impl ParsedHeader<'_> {
@@ -51,20 +53,24 @@ impl ParsedHeader<'_> {
         &mut self,
         node: usize,
         layer: u8,
-        remaining_edges: usize,
         mut on_target: impl FnMut(u16),
-    ) -> Result<usize> {
-        let cap = if layer == 0 {
-            self.l0_cap
+    ) -> Result<()> {
+        let (cap, remaining) = if layer == 0 {
+            (self.l0_cap, &mut self.remaining_l0)
         } else {
-            self.upper_cap
+            (self.upper_cap, &mut self.remaining_upper)
         };
         let n = self.levels.len();
-        let degree = usize::from(self.cursor.read_u8()?);
-        if degree > cap || degree > remaining_edges {
+        let (&deg_byte, after_deg) = self.rest.split_first().ok_or_else(corrupt)?;
+        let degree = usize::from(deg_byte);
+        if degree > cap || degree > *remaining {
             return Err(corrupt());
         }
-        let edge_bytes = self.cursor.take(degree * size_of::<u16>())?;
+        *remaining -= degree;
+        let (edge_bytes, tail) = after_deg
+            .split_at_checked(degree * size_of::<u16>())
+            .ok_or_else(corrupt)?;
+        self.rest = tail;
         let mut prev: Option<u16> = None;
         for &raw in edge_bytes.as_chunks::<2>().0 {
             let target = u16::from_le_bytes(raw);
@@ -80,7 +86,15 @@ impl ParsedHeader<'_> {
             prev = Some(target);
             on_target(target);
         }
-        Ok(degree)
+        Ok(())
+    }
+
+    /// Enforces exact EOF and header edge-count agreement after the adjacency pass.
+    fn finish(self) -> Result<()> {
+        if !self.rest.is_empty() || self.remaining_l0 != 0 || self.remaining_upper != 0 {
+            return Err(corrupt());
+        }
+        Ok(())
     }
 }
 
@@ -164,42 +178,6 @@ pub(crate) fn csr_resident_bound(n: usize, m: usize) -> Result<usize> {
         .ok_or_else(limit)
 }
 
-/// Checked little-endian slice cursor with zero unchecked indexing.
-struct Cursor<'a> {
-    bytes: &'a [u8],
-    position: usize,
-}
-
-impl<'a> Cursor<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, position: 0 }
-    }
-
-    fn take(&mut self, len: usize) -> Result<&'a [u8]> {
-        let end = self.position.checked_add(len).ok_or_else(corrupt)?;
-        if end > self.bytes.len() {
-            return Err(corrupt());
-        }
-        let slice = &self.bytes[self.position..end];
-        self.position = end;
-        Ok(slice)
-    }
-
-    fn read_u8(&mut self) -> Result<u8> {
-        Ok(self.take(1)?[0])
-    }
-
-    fn read_u16(&mut self) -> Result<u16> {
-        let raw: [u8; 2] = self.take(2)?.try_into().map_err(|_| corrupt())?;
-        Ok(u16::from_le_bytes(raw))
-    }
-
-    fn read_u32(&mut self) -> Result<u32> {
-        let raw: [u8; 4] = self.take(4)?.try_into().map_err(|_| corrupt())?;
-        Ok(u32::from_le_bytes(raw))
-    }
-}
-
 use super::{limit, reserved_vec};
 
 /// Parses and validates the 16-byte wire header, `levels` table, header edge
@@ -211,32 +189,30 @@ fn parse_header_and_levels<'a>(
     check: &dyn Fn() -> Result<()>,
 ) -> Result<ParsedHeader<'a>> {
     check()?;
-    if n == 0 {
+    if n == 0 || bytes.len() > encoded_bound(n, m)? {
         return Err(corrupt());
     }
-    if bytes.len() > encoded_bound(n, m)? {
+    let Some((hdr, after_hdr)) = bytes.split_first_chunk::<COMPACT_HEADER_BYTES>() else {
         return Err(corrupt());
-    }
-    let mut cursor = Cursor::new(bytes);
-    let encoded_nodes = usize::from(cursor.read_u16()?);
-    let encoded_m = usize::from(cursor.read_u8()?);
-    let max_level = cursor.read_u8()?;
-    let entry = cursor.read_u16()?;
-    let reserved = cursor.read_u16()?;
-    let total_l0_edges = cursor.read_u32()? as usize;
-    let total_upper_edges = cursor.read_u32()? as usize;
-    let max_allowed_level = max_level_for_m(m) as u8;
+    };
+    let encoded_nodes = usize::from(u16::from_le_bytes([hdr[0], hdr[1]]));
+    let encoded_m = usize::from(hdr[2]);
+    let max_level = hdr[3];
+    let entry = u16::from_le_bytes([hdr[4], hdr[5]]);
+    let reserved = u16::from_le_bytes([hdr[6], hdr[7]]);
+    let total_l0_edges = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+    let total_upper_edges = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as usize;
     if encoded_nodes != n
         || encoded_m != m
         || reserved != 0
-        || max_level > max_allowed_level
+        || max_level > max_level_for_m(m) as u8
         || usize::from(entry) >= n
     {
         return Err(corrupt());
     }
 
     // Borrow the levels table zero-copy directly from the encoded slice.
-    let levels = cursor.take(n)?;
+    let (levels, rest) = after_hdr.split_at_checked(n).ok_or_else(corrupt)?;
     let mut observed_max = 0_u8;
     let mut total_upper_lists = 0_usize;
     for (idx, &level) in levels.iter().enumerate() {
@@ -246,9 +222,7 @@ fn parse_header_and_levels<'a>(
         if level > max_level {
             return Err(corrupt());
         }
-        if level > observed_max {
-            observed_max = level;
-        }
+        observed_max = observed_max.max(level);
         total_upper_lists = total_upper_lists
             .checked_add(usize::from(level))
             .ok_or_else(corrupt)?;
@@ -264,9 +238,6 @@ fn parse_header_and_levels<'a>(
     let max_upper_edges = total_upper_lists
         .checked_mul(upper_cap)
         .ok_or_else(corrupt)?;
-    if total_l0_edges > max_l0_edges || total_upper_edges > max_upper_edges {
-        return Err(corrupt());
-    }
     let expected_len = total_l0_edges
         .checked_add(total_upper_edges)
         .and_then(|edges| edges.checked_mul(size_of::<u16>()))
@@ -274,7 +245,10 @@ fn parse_header_and_levels<'a>(
         .and_then(|v| v.checked_add(n.checked_mul(2)?))
         .and_then(|v| v.checked_add(COMPACT_HEADER_BYTES))
         .ok_or_else(corrupt)?;
-    if bytes.len() != expected_len {
+    if total_l0_edges > max_l0_edges
+        || total_upper_edges > max_upper_edges
+        || bytes.len() != expected_len
+    {
         return Err(corrupt());
     }
 
@@ -286,8 +260,10 @@ fn parse_header_and_levels<'a>(
         total_l0_edges,
         total_upper_lists,
         total_upper_edges,
+        remaining_l0: total_l0_edges,
+        remaining_upper: total_upper_edges,
         levels,
-        cursor,
+        rest,
     })
 }
 
@@ -308,31 +284,19 @@ pub(crate) fn validate_encoded(
 ) -> Result<()> {
     let mut header = parse_header_and_levels(bytes, n, m, check)?;
     let mut l0_byte_offsets = reserved_vec::<usize>(n)?;
-    let mut observed_l0_edges = 0_usize;
-    let mut observed_upper_edges = 0_usize;
+    let entry = header.entry;
 
     for (node, &node_level) in header.levels.iter().enumerate() {
         if node % 64 == 0 {
             check()?;
         }
-        l0_byte_offsets.push(header.cursor.position);
-        observed_l0_edges +=
-            header.read_edge_list(node, 0, header.total_l0_edges - observed_l0_edges, |_| {})?;
+        l0_byte_offsets.push(bytes.len() - header.rest.len());
+        header.read_edge_list(node, 0, |_| {})?;
         for layer in 1..=node_level {
-            observed_upper_edges += header.read_edge_list(
-                node,
-                layer,
-                header.total_upper_edges - observed_upper_edges,
-                |_| {},
-            )?;
+            header.read_edge_list(node, layer, |_| {})?;
         }
     }
-    if header.cursor.position != bytes.len()
-        || observed_l0_edges != header.total_l0_edges
-        || observed_upper_edges != header.total_upper_edges
-    {
-        return Err(corrupt());
-    }
+    header.finish()?;
 
     // Verify directed layer-0 reachability from `entry` directly over the
     // validated encoded stream without allocating adjacency arrays.
@@ -340,9 +304,9 @@ pub(crate) fn validate_encoded(
     let mut visited = reserved_vec::<u64>(word_count)?;
     visited.resize(word_count, 0);
     let mut stack = reserved_vec::<u16>(n)?;
-    let entry_idx = usize::from(header.entry);
+    let entry_idx = usize::from(entry);
     visited[entry_idx / 64] |= 1_u64 << (entry_idx % 64);
-    stack.push(header.entry);
+    stack.push(entry);
     let mut reached = 0_usize;
     while let Some(node) = stack.pop() {
         if reached.is_multiple_of(64) {
@@ -390,18 +354,12 @@ pub(super) fn encode_graph(graph: &Graph, check: &dyn Fn() -> Result<()>) -> Res
     out.extend_from_slice(&l0_edges.to_le_bytes());
     out.extend_from_slice(&upper_edges.to_le_bytes());
     out.extend_from_slice(graph.levels());
-    for node in 0..graph.node_count() {
+    for (node, &node_level) in graph.levels().iter().enumerate() {
         if node % 64 == 0 {
             check()?;
         }
-        let l0 = graph.neighbors_l0(node);
-        out.push(u8::try_from(l0.len()).map_err(|_| corrupt())?);
-        for &target in l0 {
-            out.extend_from_slice(&target.to_le_bytes());
-        }
-        let node_level = usize::from(graph.levels()[node]);
-        for layer in 1..=node_level {
-            let neighbors = graph.neighbors_upper(node, layer);
+        for layer in 0..=usize::from(node_level) {
+            let neighbors = graph.neighbors(node, layer);
             out.push(u8::try_from(neighbors.len()).map_err(|_| corrupt())?);
             for &target in neighbors {
                 out.extend_from_slice(&target.to_le_bytes());
@@ -429,13 +387,13 @@ pub(super) fn decode_graph(
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Graph> {
     let mut header = parse_header_and_levels(bytes, n, m, check)?;
+    let (max_level, entry) = (header.max_level, header.entry);
     let mut levels = reserved_vec::<u8>(n)?;
     levels.extend_from_slice(header.levels);
 
     let mut l0_offsets = reserved_vec::<u32>(n + 1)?;
     let mut l0_edges = reserved_vec::<u16>(header.total_l0_edges)?;
-
-    let (mut upper_node_base, mut upper_offsets, mut upper_edges) = if header.max_level > 0 {
+    let (mut upper_node_base, mut upper_offsets, mut upper_edges) = if max_level > 0 {
         (
             reserved_vec::<u32>(n)?,
             reserved_vec::<u32>(header.total_upper_lists + 1)?,
@@ -449,46 +407,33 @@ pub(super) fn decode_graph(
         if node % 64 == 0 {
             check()?;
         }
-        l0_offsets.push(u32::try_from(l0_edges.len()).map_err(|_| corrupt())?);
-        let _ =
-            header.read_edge_list(node, 0, header.total_l0_edges - l0_edges.len(), |target| {
-                l0_edges.push(target);
-            })?;
+        l0_offsets.push(l0_edges.len() as u32);
+        header.read_edge_list(node, 0, |target| l0_edges.push(target))?;
 
-        if header.max_level > 0 {
+        if max_level > 0 {
             if node_level == 0 {
                 upper_node_base.push(u32::MAX);
             } else {
-                upper_node_base.push(u32::try_from(upper_offsets.len()).map_err(|_| corrupt())?);
+                upper_node_base.push(upper_offsets.len() as u32);
                 for layer in 1..=node_level {
-                    upper_offsets.push(u32::try_from(upper_edges.len()).map_err(|_| corrupt())?);
-                    let _ = header.read_edge_list(
-                        node,
-                        layer,
-                        header.total_upper_edges - upper_edges.len(),
-                        |target| upper_edges.push(target),
-                    )?;
+                    upper_offsets.push(upper_edges.len() as u32);
+                    header.read_edge_list(node, layer, |target| upper_edges.push(target))?;
                 }
             }
         }
     }
-    if header.cursor.position != bytes.len()
-        || l0_edges.len() != header.total_l0_edges
-        || upper_edges.len() != header.total_upper_edges
-    {
-        return Err(corrupt());
-    }
-    l0_offsets.push(u32::try_from(l0_edges.len()).map_err(|_| corrupt())?);
-    if header.max_level > 0 {
-        upper_offsets.push(u32::try_from(upper_edges.len()).map_err(|_| corrupt())?);
+    header.finish()?;
+    l0_offsets.push(l0_edges.len() as u32);
+    if max_level > 0 {
+        upper_offsets.push(upper_edges.len() as u32);
     }
     check()?;
 
     let graph = Graph::from_csr_parts(
         n,
         m,
-        header.max_level,
-        header.entry,
+        max_level,
+        entry,
         levels.into_boxed_slice(),
         l0_offsets.into_boxed_slice(),
         l0_edges.into_boxed_slice(),

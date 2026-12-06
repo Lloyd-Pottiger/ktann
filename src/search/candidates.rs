@@ -28,28 +28,19 @@ const DEFAULT_EXACT_RERANK_FLOOR: usize = 16;
 /// Entries scored between cooperative async budget checkpoints during leaf scans.
 const COOP_QUANTUM: usize = 64;
 
-/// Compile-time metric tag hoisting `Metric` dispatch and L2-only
-/// `recon_norm_sq` reads out of per-chunk leaf scoring loops.
-trait RoughMetric {
-    const METRIC: Metric;
-}
+/// Compile-time metric tags hoisting `Metric` dispatch and L2-only
+/// `recon_norm_sq` loads out of per-chunk leaf scoring loops.
+const METRIC_L2: u8 = 0;
+const METRIC_COSINE: u8 = 1;
+const METRIC_IP: u8 = 2;
 
-struct L2Metric;
-
-struct CosineMetric;
-
-struct IpMetric;
-
-impl RoughMetric for L2Metric {
-    const METRIC: Metric = Metric::L2;
-}
-
-impl RoughMetric for CosineMetric {
-    const METRIC: Metric = Metric::Cosine;
-}
-
-impl RoughMetric for IpMetric {
-    const METRIC: Metric = Metric::InnerProduct;
+#[inline(always)]
+const fn metric_from_tag(tag: u8) -> Metric {
+    match tag {
+        METRIC_L2 => Metric::L2,
+        METRIC_COSINE => Metric::Cosine,
+        _ => Metric::InnerProduct,
+    }
 }
 
 /// Returns the engine-sized exact-rerank candidate pool capacity for `k`.
@@ -230,26 +221,25 @@ impl GlobalCandidatePool {
 
         match query.metric() {
             Metric::L2 => {
-                self.push_leaf_metric::<L2Metric>(leaf, query, eligible, ready_leaf, coop, check)
+                self.push_leaf_metric::<METRIC_L2>(leaf, query, eligible, ready_leaf, coop, check)
                     .await
             }
             Metric::Cosine => {
-                self.push_leaf_metric::<CosineMetric>(
+                self.push_leaf_metric::<METRIC_COSINE>(
                     leaf, query, eligible, ready_leaf, coop, check,
                 )
                 .await
             }
             Metric::InnerProduct => {
-                self.push_leaf_metric::<IpMetric>(leaf, query, eligible, ready_leaf, coop, check)
+                self.push_leaf_metric::<METRIC_IP>(leaf, query, eligible, ready_leaf, coop, check)
                     .await
             }
         }
     }
 
     /// Runs cooperative 64-entry scoring quanta for a leaf under a hoisted
-    /// compile-time metric, specializing the unfiltered whole-leaf scan to
-    /// iterate contiguous 4-vector code chunks without per-entry filter checks.
-    async fn push_leaf_metric<M: RoughMetric>(
+    /// compile-time metric tag.
+    async fn push_leaf_metric<const METRIC: u8>(
         &mut self,
         leaf: &LeafBody,
         query: &RaBitQQuery,
@@ -260,87 +250,77 @@ impl GlobalCandidatePool {
     ) -> Result<()> {
         let entry_work = 64 + query.dimension();
         let mut cutoff = self.rough_cutoff().unwrap_or(f64::INFINITY);
-        if let Some(ordinals) = eligible {
-            for chunk in ordinals.chunks(COOP_QUANTUM) {
-                self.score_filtered_chunk::<M>(leaf, query, chunk, ready_leaf, &mut cutoff)?;
-                coop.consume(chunk.len() * entry_work, check).await?;
+        let total = eligible.map_or(leaf.len(), <[usize]>::len);
+        let mut offset = 0;
+        while offset < total {
+            let end = (offset + COOP_QUANTUM).min(total);
+            self.score_window::<METRIC>(
+                leaf,
+                query,
+                eligible.map(|ordinals| &ordinals[offset..end]),
+                offset..end,
+                ready_leaf,
+                &mut cutoff,
+            )?;
+            coop.consume((end - offset) * entry_work, check).await?;
+            offset = end;
+        }
+        Ok(())
+    }
+
+    /// Synchronous leaf scoring kernel for one cooperative window; keeps the
+    /// unfiltered hot path on contiguous `4 * dim` code slabs without filter
+    /// checks or `row * dim` multiplications.
+    fn score_window<const METRIC: u8>(
+        &mut self,
+        leaf: &LeafBody,
+        query: &RaBitQQuery,
+        ordinals: Option<&[usize]>,
+        range: std::ops::Range<usize>,
+        ready_leaf: Option<ReadyLeafRef>,
+        cutoff: &mut f64,
+    ) -> Result<()> {
+        if let Some(ordinals) = ordinals {
+            let (batches, remainder) = ordinals.as_chunks::<4>();
+            for &rows in batches {
+                self.score_batch4::<METRIC>(
+                    leaf,
+                    query,
+                    rows,
+                    rows.map(|row| leaf.code(row)),
+                    ready_leaf,
+                    cutoff,
+                )?;
+            }
+            for &row in remainder {
+                self.score_one::<METRIC>(leaf, query, row, leaf.code(row), ready_leaf, cutoff)?;
             }
         } else {
-            let len = leaf.len();
-            let mut start = 0;
-            while start < len {
-                let end = (start + COOP_QUANTUM).min(len);
-                self.score_unfiltered_range::<M>(leaf, query, start, end, ready_leaf, &mut cutoff)?;
-                coop.consume((end - start) * entry_work, check).await?;
-                start = end;
+            let dim = query.dimension();
+            let (d2, d3) = (dim * 2, dim * 3);
+            let mut chunks = leaf.codes()[range.start * dim..range.end * dim].chunks_exact(4 * dim);
+            let mut row = range.start;
+            for chunk in &mut chunks {
+                self.score_batch4::<METRIC>(
+                    leaf,
+                    query,
+                    [row, row + 1, row + 2, row + 3],
+                    [&chunk[..dim], &chunk[dim..d2], &chunk[d2..d3], &chunk[d3..]],
+                    ready_leaf,
+                    cutoff,
+                )?;
+                row += 4;
             }
-        }
-        Ok(())
-    }
-
-    /// Unfiltered hot path: walks `leaf.codes()` in contiguous `4 * dim` slabs
-    /// with zero per-entry filter branches or `row * dim` multiplications.
-    fn score_unfiltered_range<M: RoughMetric>(
-        &mut self,
-        leaf: &LeafBody,
-        query: &RaBitQQuery,
-        start: usize,
-        end: usize,
-        ready_leaf: Option<ReadyLeafRef>,
-        cutoff: &mut f64,
-    ) -> Result<()> {
-        let dim = query.dimension();
-        let (d2, d3) = (dim * 2, dim * 3);
-        let codes = &leaf.codes()[start * dim..end * dim];
-        let mut chunks = codes.chunks_exact(4 * dim);
-        let mut row = start;
-        for chunk in &mut chunks {
-            self.score_batch4_rows::<M>(
-                leaf,
-                query,
-                [row, row + 1, row + 2, row + 3],
-                [&chunk[..dim], &chunk[dim..d2], &chunk[d2..d3], &chunk[d3..]],
-                ready_leaf,
-                cutoff,
-            )?;
-            row += 4;
-        }
-        for code in chunks.remainder().chunks_exact(dim) {
-            self.score_single_row::<M>(leaf, query, row, code, ready_leaf, cutoff)?;
-            row += 1;
-        }
-        Ok(())
-    }
-
-    /// Filtered path: scores matching ordinals in 4-way batches under the
-    /// hoisted metric.
-    fn score_filtered_chunk<M: RoughMetric>(
-        &mut self,
-        leaf: &LeafBody,
-        query: &RaBitQQuery,
-        ordinals: &[usize],
-        ready_leaf: Option<ReadyLeafRef>,
-        cutoff: &mut f64,
-    ) -> Result<()> {
-        let (batches, remainder) = ordinals.as_chunks::<4>();
-        for &rows in batches {
-            self.score_batch4_rows::<M>(
-                leaf,
-                query,
-                rows,
-                rows.map(|row| leaf.code(row)),
-                ready_leaf,
-                cutoff,
-            )?;
-        }
-        for &row in remainder {
-            self.score_single_row::<M>(leaf, query, row, leaf.code(row), ready_leaf, cutoff)?;
+            for code in chunks.remainder().chunks_exact(dim) {
+                self.score_one::<METRIC>(leaf, query, row, code, ready_leaf, cutoff)?;
+                row += 1;
+            }
         }
         Ok(())
     }
 
     #[inline(always)]
-    fn score_batch4_rows<M: RoughMetric>(
+    fn score_batch4<const METRIC: u8>(
         &mut self,
         leaf: &LeafBody,
         query: &RaBitQQuery,
@@ -350,14 +330,15 @@ impl GlobalCandidatePool {
         cutoff: &mut f64,
     ) -> Result<()> {
         let scales = rows.map(|row| leaf.scale(row));
-        let recon = if M::METRIC == Metric::L2 {
+        let recon = if METRIC == METRIC_L2 {
             rows.map(|row| leaf.recon_norm_sq(row))
         } else {
             [0.0; 4]
         };
-        for (lane, score) in score_rough_batch4(M::METRIC, scales, recon, codes, query)
-            .into_iter()
-            .enumerate()
+        for (lane, score) in
+            score_rough_batch4(metric_from_tag(METRIC), scales, recon, codes, query)
+                .into_iter()
+                .enumerate()
         {
             if score <= *cutoff && self.admit(leaf.record_id(rows[lane]), score, ready_leaf)? {
                 *cutoff = self.rough_cutoff().unwrap_or(f64::INFINITY);
@@ -367,7 +348,7 @@ impl GlobalCandidatePool {
     }
 
     #[inline(always)]
-    fn score_single_row<M: RoughMetric>(
+    fn score_one<const METRIC: u8>(
         &mut self,
         leaf: &LeafBody,
         query: &RaBitQQuery,
@@ -376,7 +357,7 @@ impl GlobalCandidatePool {
         ready_leaf: Option<ReadyLeafRef>,
         cutoff: &mut f64,
     ) -> Result<()> {
-        let recon = if M::METRIC == Metric::L2 {
+        let recon = if METRIC == METRIC_L2 {
             leaf.recon_norm_sq(row)
         } else {
             0.0
