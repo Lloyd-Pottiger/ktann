@@ -184,6 +184,27 @@ Choose the relevant coverage below; this is not a checklist for every change.
 Test observable contracts with deterministic, replayable inputs, using the
 owning design's evidence matrix to select the layer without duplicating coverage.
 
+Place each test at the smallest layer that can observe the contract, reusing
+the shared helpers in [tests/README.md](tests/README.md) instead of duplicating
+fixtures or happy-path checks across layers:
+
+- Core unit tests (`src/`): pure algorithms, codecs, numeric/3VL properties,
+  and low-level seams invisible end to end (cache, commit/cancel linearization,
+  batching, and working-memory bounds). Do not mirror `MemoryBackend` flows or
+  freeze trivial constants and private eviction internals.
+- Data-driven corpus (`tests/datadriven/*.kddt`): default home for new
+  user-visible capabilities and deterministic end-to-end flows (CRUD, filtering,
+  routing, Bulk Build, Local HNSW, split/merge/hint lifecycles).
+- Integration suites (`tests/`): add to an existing suite in
+  [tests/README.md](tests/README.md) instead of creating new top-level
+  `tests/*.rs` binaries or extra seeded model-history loops. Reserve these for
+  what `kddt` cannot express: fault/conflict/corruption injection, cancellation
+  and deadlines, KV-call and cache invariants, process-global telemetry
+  isolation (`tests/observability.rs`), seeded crash replay
+  (`tests/model_history.rs`), and backend adapter contracts.
+
+Coverage dimensions:
+
 - Backend semantics: run the shared contract suite unchanged on affected
   backends; shared-contract changes cover Memory, FoundationDB,
   and RocksDB. Cover conflicts, snapshots, read-your-writes, pagination, limits,
@@ -201,6 +222,7 @@ Use these entry points for harness details and commands:
 
 | Concern | Reference |
 | --- | --- |
+| Integration suite layout and shared test helpers | [tests/README.md](tests/README.md) |
 | Public API corpus and expectation regeneration | `tests/e2e/main.rs`, `tests/datadriven/*.kddt`; run `KTANN_REWRITE=1 cargo test --test e2e` only for intended expectation changes and review the diff |
 | Real-dataset provenance and ground truth | `tests/datadriven/data/README.md`, `tests/adapter_contract.rs` |
 | Metric labels/counts and telemetry privacy | `tests/observability.rs` |
