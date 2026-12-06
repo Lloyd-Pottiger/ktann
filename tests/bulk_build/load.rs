@@ -1,42 +1,40 @@
-//! Transaction fencing, chunk budget bounds, and recovery tests for Bulk Build workers.
+//! Transaction fencing, chunk budget bounds, cancellation, and recovery tests for Bulk Build workers.
 
+use std::fs;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use bytes::Bytes;
+use ktann::api::{
+    BulkBuildJob, BulkBuildStatus, BulkWorkerOptions, ErrorKind, Metric, OperationOptions, Result,
+    RuntimeConfig, VerifyOptions,
+};
+use ktann::bulk::InputSnapshot;
+use ktann::runtime::Runtime;
+use ktann::storage::backend::{
+    AdmissionBudget, Backend, Capabilities, CommitStart, HardLimits, InsertOutcome,
+    Mutation as RawMutation, ReadOps, ScanLimits, ScanPage, WriteTxn,
+};
+use ktann::storage::keys::{self, KeyRange};
+use ktann_memory::test_support::{CommitFault, CommitOutcome, TestConfig};
+use ktann_memory::{MemoryBackend, MemoryReadTxn, MemoryWriteTxn};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use super::*;
-use ktann::api::{BulkBuildJob, BulkBuildStatus, OperationOptions, Result};
-use ktann::storage::backend::{
-    AdmissionBudget, Capabilities, CommitStart, HardLimits, InsertOutcome, Mutation as RawMutation,
-    ScanLimits, ScanPage,
-};
-use ktann::storage::keys::KeyRange;
-use ktann_memory::test_support::{CommitFault, CommitOutcome, TestConfig};
-use ktann_memory::{MemoryReadTxn, MemoryWriteTxn};
+use crate::common::{assert_verified, config, construction_options, record, runtime};
 
-pub(super) const TEST_MAX_TXN_MUTATIONS: usize = 7;
-pub(super) const TEST_MAX_TXN_BYTES: usize = 2048;
+pub(crate) const TEST_MAX_TXN_MUTATIONS: usize = 7;
+pub(crate) const TEST_MAX_TXN_BYTES: usize = 2048;
 
-pub(super) async fn reservation<B: Backend>(
+pub(crate) async fn reservation<B: Backend>(
     runtime: &Runtime<B>,
     dir: &tempfile::TempDir,
     count: u64,
-) -> (BulkBuildJob<B>, InputSnapshot) {
-    reservation_config(runtime, dir, count, config(Metric::L2, true)).await
-}
-
-pub(super) async fn reservation_config<B: Backend>(
-    runtime: &Runtime<B>,
-    dir: &tempfile::TempDir,
-    count: u64,
-    config: IndexConfig,
 ) -> (BulkBuildJob<B>, InputSnapshot) {
     let input = InputSnapshot::create(
         &dir.path().join("source"),
-        config,
+        config(Metric::L2, true),
         1024 * 1024,
         (0..count).map(|id| Ok(record(id))),
     )
@@ -48,29 +46,21 @@ pub(super) async fn reservation_config<B: Backend>(
     (job, input)
 }
 
-// Pause one chosen commit or snapshot read without sleeps or scheduler assumptions.
+/// Pauses one chosen commit without sleeps or scheduler assumptions.
 #[derive(Default)]
-pub(super) struct Gate {
-    pub(super) remaining: AtomicUsize,
-    pub(super) read_remaining: AtomicUsize,
-    pub(super) commits: AtomicUsize,
-    pub(super) reached: Notify,
-    pub(super) release: Notify,
-    pub(super) write_slots: Option<Arc<tokio::sync::Semaphore>>,
-    pub(super) waiting_for_slot: Notify,
+pub(crate) struct Gate {
+    pub(crate) remaining: AtomicUsize,
+    pub(crate) commits: AtomicUsize,
+    pub(crate) reached: Notify,
+    pub(crate) release: Notify,
 }
 
 impl Gate {
-    pub(super) fn arm(&self, commit: usize) {
+    pub(crate) fn arm(&self, commit: usize) {
         self.remaining.store(commit, Ordering::SeqCst);
     }
 
-    #[allow(dead_code)]
-    pub(super) fn arm_read(&self, read: usize) {
-        self.read_remaining.store(read, Ordering::SeqCst);
-    }
-
-    pub(super) async fn wait(&self) {
+    pub(crate) async fn wait(&self) {
         tokio::time::timeout(Duration::from_secs(10), self.reached.notified())
             .await
             .unwrap();
@@ -88,15 +78,14 @@ impl Gate {
 }
 
 #[derive(Clone)]
-pub(super) struct Gated {
-    pub(super) memory: MemoryBackend,
-    pub(super) gate: Arc<Gate>,
+pub(crate) struct Gated {
+    pub(crate) memory: MemoryBackend,
+    pub(crate) gate: Arc<Gate>,
 }
 
-pub(super) struct GatedTxn<'a> {
+pub(crate) struct GatedTxn<'a> {
     inner: MemoryWriteTxn<'a>,
     gate: Arc<Gate>,
-    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl Backend for Gated {
@@ -116,34 +105,13 @@ impl Backend for Gated {
     }
 
     async fn begin_read(&self) -> Result<MemoryReadTxn> {
-        if self
-            .gate
-            .read_remaining
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
-            == Ok(1)
-        {
-            self.gate.pause().await;
-        }
         self.memory.begin_read().await
     }
 
     async fn begin_write(&self) -> Result<GatedTxn<'_>> {
-        let permit = if let Some(slots) = &self.gate.write_slots {
-            let permit = match slots.clone().try_acquire_owned() {
-                Ok(permit) => permit,
-                Err(_) => {
-                    self.gate.waiting_for_slot.notify_one();
-                    slots.clone().acquire_owned().await.unwrap()
-                }
-            };
-            Some(permit)
-        } else {
-            None
-        };
         Ok(GatedTxn {
             inner: self.memory.begin_write().await?,
             gate: self.gate.clone(),
-            _permit: permit,
         })
     }
 }
@@ -272,9 +240,7 @@ async fn claims_and_chunks_respect_budgets_and_recover_unknown_outcomes() {
                 assert!(h.mutation_bytes <= opts.max_txn_bytes());
             }
             let index = job.publish().await.unwrap();
-            let verified = index.verify(VerifyOptions::default()).await.unwrap();
-            assert!(verified.complete && verified.issues.is_empty());
-            assert_eq!(verified.objects.vector_records, 19);
+            assert_verified(&index, Some(19)).await;
             rt.shutdown().await.unwrap();
         }
     }
@@ -321,9 +287,7 @@ async fn cancellation_mid_load_recovers_cleanly_on_reopen() {
 
     let reopened = rt.open_bulk_build("bulk").await.unwrap();
     let index = reopened.complete(opts).await.unwrap();
-    let report = index.verify(VerifyOptions::default()).await.unwrap();
-    assert!(report.complete && report.issues.is_empty());
-    assert_eq!(report.objects.vector_records, 19);
+    assert_verified(&index, Some(19)).await;
     rt.shutdown().await.unwrap();
 }
 
@@ -394,9 +358,7 @@ async fn sub_millisecond_unit_lease_and_tight_load_options_round_trip_across_col
     }
 
     let index = job1.publish().await.unwrap();
-    let verified = index.verify(VerifyOptions::default()).await.unwrap();
-    assert!(verified.complete && verified.issues.is_empty());
-    assert_eq!(verified.objects.vector_records, 35);
+    assert_verified(&index, Some(35)).await;
     rt1.shutdown().await.unwrap();
     rt2.shutdown().await.unwrap();
 }
@@ -683,7 +645,7 @@ async fn dropping_in_flight_drop_index_abort_and_cleanup_cancels_remaining_txns(
 
         assert_eq!(gate.commits.load(Ordering::SeqCst), 2);
         assert!(!parent.is_cancelled());
-        let unit_range = keys::KeyRange::new(
+        let unit_range = KeyRange::new(
             keys::build_unit_key(id, 0, 0),
             keys::build_unit_key(id, u8::MAX, u32::MAX),
         );
@@ -807,6 +769,3 @@ async fn gate_pause_does_not_lose_immediate_notify_waiters_wakeup() {
             .unwrap();
     }
 }
-
-#[path = "complete.rs"]
-mod complete;

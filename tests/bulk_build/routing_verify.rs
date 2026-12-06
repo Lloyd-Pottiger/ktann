@@ -1,8 +1,19 @@
-//! Offline graph-index integrity, independent of candidate traversal and cache.
-use super::*;
-use ktann::api::{PartitionKey, VerifyIssueKind};
-use ktann::storage::backend::{ReadOps, ScanLimits};
-use ktann::storage::values::{GraphChunk, PartitionCentroid};
+//! Offline graph-index integrity verification, independent of candidate traversal and cache.
+
+use std::sync::{Arc, Mutex};
+
+use bytes::Bytes;
+use ktann::api::{Metric, PartitionKey, RuntimeConfig, VerifyIssueKind, VerifyOptions};
+use ktann::runtime::Runtime;
+use ktann::storage::ReadLogicalTxn;
+use ktann::storage::backend::{Backend, ReadOps, ScanLimits, WriteTxn};
+use ktann::storage::keys::{self, LogicalKey, TreeKey};
+use ktann::storage::values::{
+    ChildEntry, GRAPH_MIN_NODES, GraphChunk, PartitionCentroid, PersistentValue, ValueCodec,
+};
+use ktann_memory::MemoryBackend;
+
+use crate::routing::{HNSW, SnapshotCut, build_graph_bearing, request};
 
 async fn replace(memory: &MemoryBackend, key: Bytes, value: Option<Bytes>) {
     let mut txn = memory.begin_write().await.unwrap();
@@ -31,7 +42,7 @@ async fn every_graph_partition_is_audited_even_after_warming_search() {
         panic!()
     };
     let codec = ValueCodec::for_index(&manifest);
-    let tree = keys::TreeKey::encode(&[], &[]).unwrap();
+    let tree = TreeKey::encode(&[], &[]).unwrap();
     let mut raw = memory.begin_read().await.unwrap();
     let page = raw
         .scan(
@@ -54,7 +65,7 @@ async fn every_graph_partition_is_audited_even_after_warming_search() {
         let key = keys::decode_key(&[], item.key()).unwrap();
         match key {
             LogicalKey::GraphDescriptor { partition, .. } => {
-                descriptors.push((partition, item.clone()))
+                descriptors.push((partition, item.clone()));
             }
             LogicalKey::GraphChunk { partition, .. } => chunks.push((partition, item.clone())),
             LogicalKey::ChildEntry { partition, .. } => children.push((partition, item.clone())),
@@ -65,7 +76,7 @@ async fn every_graph_partition_is_audited_even_after_warming_search() {
                 {
                     if h.level() == 1 {
                         leaf = Some(partition);
-                    } else if h.entry_count() < ktann::storage::values::GRAPH_MIN_NODES {
+                    } else if h.entry_count() < GRAPH_MIN_NODES {
                         small_internal = Some(partition);
                     }
                 }
@@ -176,9 +187,10 @@ async fn every_graph_partition_is_audited_even_after_warming_search() {
         panic!()
     };
     let changed = codec
-        .encode(&PersistentValue::ChildEntry(
-            ktann::storage::values::ChildEntry::new(entry.child(), vec![900.0; 3]),
-        ))
+        .encode(&PersistentValue::ChildEntry(ChildEntry::new(
+            entry.child(),
+            vec![900.0; 3],
+        )))
         .unwrap();
     replace(&memory, child.key().clone(), Some(Bytes::from(changed))).await;
     let report = index.verify(VerifyOptions::default()).await.unwrap();
@@ -325,7 +337,7 @@ async fn every_graph_partition_is_audited_even_after_warming_search() {
 async fn graph_verify_is_snapshot_bound_and_read_only() {
     let memory = MemoryBackend::new();
     let builder = build_graph_bearing(memory.clone(), Metric::L2, 160, 64, 128).await;
-    let delete = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let delete = Arc::new(Mutex::new(None));
     let runtime = Runtime::new(
         SnapshotCut {
             memory: memory.clone(),
@@ -335,7 +347,7 @@ async fn graph_verify_is_snapshot_bound_and_read_only() {
     )
     .unwrap();
     let index = runtime.open_index("routing").await.unwrap();
-    let tree = keys::TreeKey::encode(&[], &[]).unwrap();
+    let tree = TreeKey::encode(&[], &[]).unwrap();
     let key = Bytes::from(keys::graph_chunk_key(
         index.logical_index_id(),
         &tree,

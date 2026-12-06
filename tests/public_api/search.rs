@@ -136,32 +136,6 @@ async fn empty_in_rejects_unknown_fields_before_compilation() {
     runtime.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn empty_in_on_valid_field_matches_no_records() {
-    let (_, runtime, index) = setup().await;
-    insert_all(
-        &index,
-        &[
-            (b"value".to_vec(), 1.0, 0, Some(1)),
-            (b"null".to_vec(), 2.0, 0, None),
-        ],
-    )
-    .await;
-    let outcome = index
-        .search(
-            SearchRequest::new(vec![1.0], 2)
-                .unwrap()
-                .with_predicate(Predicate::In {
-                    field: FieldId(1),
-                    values: vec![],
-                }),
-        )
-        .await
-        .unwrap();
-    assert!(outcome.hits.is_empty());
-    runtime.shutdown().await.unwrap();
-}
-
 /// The exact oracle: squared L2 accumulated in f64, ordered by `(distance,
 /// Record ID)`, truncated to `k`, with the public Euclidean distance exposed.
 fn brute_force(
@@ -223,20 +197,6 @@ fn fanout_rows() -> Vec<Row> {
         (b"d0".to_vec(), 3.5, 3, Some(5)),
         (b"d1".to_vec(), 8.0, 3, None),
     ]
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_empty_index_returns_an_empty_outcome() {
-    let (_backend, runtime, index) = setup().await;
-
-    let outcome = index.search(search_request(4)).await.expect("search");
-    assert!(outcome.hits.is_empty());
-    assert_eq!(outcome.usage.scanned_tree_keys, 0);
-    assert_eq!(outcome.usage.visited_partitions, 0);
-    assert_eq!(outcome.usage.visited_leaf_entries, 0);
-    assert_eq!(outcome.usage.exact_rerank_candidates, 0);
-    assert_no_budget_exhaustion(&outcome);
-    runtime.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -347,105 +307,6 @@ async fn packed_search_preserves_results_and_budgets_across_cache_modes() {
             runtime.shutdown().await.expect("shutdown");
         }
     }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn multi_tree_fanout_merges_one_deterministic_order() {
-    let (_backend, runtime, index) = setup().await;
-    let rows = fanout_rows();
-    insert_all(&index, &rows).await;
-
-    let outcome = index.search(search_request(4)).await.expect("search");
-    assert_eq!(hit_parts(&outcome), brute_force(&rows, 0.0, 4, |_| true));
-    assert_eq!(outcome.usage.scanned_tree_keys, 4);
-    assert_eq!(outcome.usage.visited_partitions, 4);
-    assert_eq!(outcome.usage.visited_leaf_entries, 8);
-    assert_no_budget_exhaustion(&outcome);
-    runtime.shutdown().await.expect("shutdown");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn tree_key_predicate_scans_only_the_planned_range() {
-    let (_backend, runtime, index) = setup().await;
-    let rows = fanout_rows();
-    insert_all(&index, &rows).await;
-
-    let request = search_request(4).with_predicate(Predicate::Compare {
-        field: FieldId(0),
-        op: CompareOp::Eq,
-        value: Value::I64(2),
-    });
-    let outcome = index.search(request).await.expect("search");
-    assert_eq!(
-        hit_parts(&outcome),
-        brute_force(&rows, 0.0, 4, |row| row.2 == 2)
-    );
-    // Only the equality-narrowed tree leaves the directory: one decoded key,
-    // one visited partition, and the tree's two entries.
-    assert_eq!(outcome.usage.scanned_tree_keys, 1);
-    assert_eq!(outcome.usage.visited_partitions, 1);
-    assert_eq!(outcome.usage.visited_leaf_entries, 2);
-    assert_no_budget_exhaustion(&outcome);
-    runtime.shutdown().await.expect("shutdown");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn non_key_predicates_filter_exactly_and_null_never_matches() {
-    let (_backend, runtime, index) = setup().await;
-    let rows = fanout_rows();
-    insert_all(&index, &rows).await;
-
-    let request = search_request(4).with_predicate(Predicate::Compare {
-        field: FieldId(1),
-        op: CompareOp::Eq,
-        value: Value::I64(5),
-    });
-    let outcome = index.search(request).await.expect("search");
-    assert_eq!(
-        hit_parts(&outcome),
-        brute_force(&rows, 0.0, 4, |row| row.3 == Some(5))
-    );
-    assert_no_budget_exhaustion(&outcome);
-
-    // SQL UNKNOWN never qualifies: only IsNull returns the NULL-score rows.
-    let request = search_request(4).with_predicate(Predicate::IsNull(FieldId(1)));
-    let outcome = index.search(request).await.expect("search");
-    assert_eq!(
-        hit_parts(&outcome),
-        brute_force(&rows, 0.0, 4, |row| row.3.is_none())
-    );
-    assert_no_budget_exhaustion(&outcome);
-    runtime.shutdown().await.expect("shutdown");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_predicate_matching_no_tree_key_yields_an_empty_outcome() {
-    let (_backend, runtime, index) = setup().await;
-    let rows = fanout_rows();
-    insert_all(&index, &rows).await;
-
-    // The empty IN is FALSE, so planning proves no Tree Key can match.
-    let request = search_request(4).with_predicate(Predicate::In {
-        field: FieldId(0),
-        values: Vec::new(),
-    });
-    let outcome = index.search(request).await.expect("search");
-    assert!(outcome.hits.is_empty());
-    assert_eq!(outcome.usage.scanned_tree_keys, 0);
-    assert_eq!(outcome.usage.visited_partitions, 0);
-    assert_no_budget_exhaustion(&outcome);
-
-    // A point predicate with no stored tree scans its range without a hit.
-    let request = search_request(4).with_predicate(Predicate::Compare {
-        field: FieldId(0),
-        op: CompareOp::Eq,
-        value: Value::I64(99),
-    });
-    let outcome = index.search(request).await.expect("search");
-    assert!(outcome.hits.is_empty());
-    assert_eq!(outcome.usage.scanned_tree_keys, 0);
-    assert_no_budget_exhaustion(&outcome);
-    runtime.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

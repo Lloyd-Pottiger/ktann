@@ -1,15 +1,24 @@
 //! End-to-end `Metric::InnerProduct` Option A+ (Metric-Separated MIPS) tests:
 //! multi-shell Bulk Build + Stage 3 flat balanced Lloyd and continuous 10x-norm
 //! online inserts with partition-local HNSW graph updates.
-use super::*;
-use ktann::api::{
-    BulkBuildOptions, BulkWorkerOptions, LocalGraphConfig, PartitionKey, RoutingMode,
-    SearchOptions, SearchRequest,
-};
-use ktann::storage::LogicalRange;
-use ktann::storage::values::PartitionState;
+
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use ktann::api::{
+    BulkBuildOptions, BulkWorkerOptions, IndexConfig, LocalGraphConfig, LogicalIndexId, Metric,
+    Mutation, PartitionKey, Record, RoutingMode, RuntimeConfig, SearchOptions, SearchRequest,
+};
+use ktann::bulk::InputSnapshot;
+use ktann::runtime::Runtime;
+use ktann::storage::backend::{Backend, ScanLimits};
+use ktann::storage::keys::LogicalKey;
+use ktann::storage::values::{ChildEntry, PartitionHeader, PartitionState, PersistentValue};
+use ktann::storage::{LogicalRange, ReadLogicalTxn};
+use ktann_memory::MemoryBackend;
+
+use crate::common::{assert_verified, runtime};
 
 fn next_unit(rng: &mut u64, dim: usize) -> Vec<f64> {
     let mut raw = Vec::with_capacity(dim);
@@ -61,15 +70,12 @@ fn exact_mips_top_k(dataset: &[(u64, Vec<f32>)], query: &[f32], k: usize) -> Vec
 }
 
 struct PersistedTreeState {
-    headers: BTreeMap<PartitionKey, ktann::storage::values::PartitionHeader>,
-    child_entries: BTreeMap<PartitionKey, Vec<ktann::storage::values::ChildEntry>>,
+    headers: BTreeMap<PartitionKey, PartitionHeader>,
+    child_entries: BTreeMap<PartitionKey, Vec<ChildEntry>>,
     leaf_members: BTreeMap<PartitionKey, Vec<u64>>,
 }
 
-async fn scan_tree_state(
-    memory: &MemoryBackend,
-    index_id: ktann::api::LogicalIndexId,
-) -> PersistedTreeState {
+async fn scan_tree_state(memory: &MemoryBackend, index_id: LogicalIndexId) -> PersistedTreeState {
     let mut boot = ReadLogicalTxn::bootstrap(memory.begin_read().await.unwrap());
     let Some(PersistentValue::IndexManifest(manifest)) =
         boot.get(LogicalKey::Manifest(index_id)).await.unwrap()
@@ -183,13 +189,7 @@ async fn varying_norm_inner_product_bulk_build_separates_shells_and_preserves_mi
         .await
         .unwrap();
 
-    let report = index.verify(VerifyOptions::default()).await.unwrap();
-    assert!(
-        report.complete && report.issues.is_empty(),
-        "verify issues: {:?}",
-        report.issues
-    );
-    assert_eq!(report.objects.vector_records, dataset.len() as u64);
+    assert_verified(&index, Some(dataset.len() as u64)).await;
 
     // Inspect persisted leaves: zero empty clusters and clean norm-shell separation.
     let state = scan_tree_state(&memory, index.logical_index_id()).await;
@@ -393,13 +393,7 @@ async fn continuous_online_inserts_at_10x_max_norm_after_bulk_build_maintain_mip
         "expected an internal partition with both original-norm and 10x-norm children after splits"
     );
 
-    let report = index.verify(VerifyOptions::default()).await.unwrap();
-    assert!(
-        report.complete && report.issues.is_empty(),
-        "post-10x-insert verify must find zero NaN/corruption: {:?}",
-        report.issues
-    );
-    assert_eq!(report.objects.vector_records, dataset.len() as u64);
+    assert_verified(&index, Some(dataset.len() as u64)).await;
 
     // Evaluate MIPS recall@10 with bounded non-exhaustive beam (16 out of >= 60 leaves)
     // across queries pointing toward both 10x-norm clusters and original-norm directions.
