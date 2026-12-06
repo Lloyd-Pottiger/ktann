@@ -8,27 +8,82 @@
 use std::collections::BTreeMap;
 
 use bytes::Bytes;
-use ktann::api::{ErrorKind, PartitionKey};
+use ktann::api::{ErrorKind, Index, IndexConfig, PartitionKey, Value, VerifyOptions};
 use ktann::maintenance::routing::route_leaf;
 use ktann::maintenance::split::{self, Advance};
 use ktann::maintenance::training::train_split_centroids;
+use ktann::runtime::Runtime;
 use ktann::storage::backend::{Backend, WriteTxn};
 use ktann::storage::keys::{self, LogicalKey, TreeKey};
 use ktann::storage::values::{
-    ChildEntry, DrainHeader, IndexManifest, LeafEntry, PartitionCentroid, PartitionHeader,
-    PartitionState, PartitionSynopsis, PartitionTransition, PersistentValue,
+    ChildEntry, DrainHeader, IndexManifest, LeafEntry, PartitionCentroid, PartitionState,
+    PartitionSynopsis, PartitionTransition, PersistentValue, RecordLocation, VectorRecord,
 };
-use ktann::storage::{topology, tree_manifest};
+use ktann::storage::{WriteLogicalTxn, membership, topology, tree_manifest};
 
 use crate::support::builders::{create_committed_tree, pk, read_txn, tree_key, write_txn};
 use crate::support::topology_probe::{
-    all_partitions, assert_exact_membership, assert_fault_kind, assert_searchable, backend,
-    backend_with_clear, centroid_of, config, drain_header_of, drain_synopsis_of,
+    TreeKeys, all_partitions, assert_exact_membership, assert_fault_kind, assert_searchable,
+    backend, backend_with_clear, centroid_of, config, drain_header_of, drain_synopsis_of,
     drive_split_to_completion, edge_of, header_of, leaf_entry_of, location_of, make_runtime,
-    reachable_leaves, record, retry, rid, scan_child_entries, scan_leaf_entries, seed_records,
-    stage_drained_branch, state_of, synopsis_of,
+    put_entries, reachable_leaves, record, retry, rid, scan_child_entries, scan_leaf_entries,
+    seed_records, stage_drained_branch, state_of, synopsis_of,
 };
-use crate::support::{CommitFault, MemoryBackend, TestConfig, read_manifest};
+use crate::support::{CommitFault, MemoryBackend, read_manifest};
+
+/// Opens a manual-maintenance Runtime and creates one index with `cfg`.
+async fn open_index(
+    backend: &MemoryBackend,
+    cfg: IndexConfig,
+) -> (
+    Runtime<MemoryBackend>,
+    Index<MemoryBackend>,
+    IndexManifest,
+    TreeKey,
+) {
+    let runtime = make_runtime(backend.clone());
+    let index = runtime.create_index("index", cfg).await.expect("create");
+    let manifest = read_manifest(backend, index.logical_index_id()).await;
+    (runtime, index, manifest, tree_key(1))
+}
+
+/// Inserts `(rid(n), x)` pairs into bucket 1 and keeps the caller's model in step.
+async fn insert_records(
+    index: &Index<MemoryBackend>,
+    records: &mut Vec<(Bytes, f32)>,
+    items: &[(u8, f32)],
+) {
+    for &(n, x) in items {
+        index.insert(record(&rid(n), x, 1)).await.expect("insert");
+        records.push((rid(n), x));
+    }
+}
+
+/// Begins a split and exposes its target pair on `source`.
+async fn begin_and_expose(
+    backend: &MemoryBackend,
+    manifest: &IndexManifest,
+    key: &TreeKey,
+    source: PartitionKey,
+) {
+    split::begin_split(backend, manifest, key, source, 1_000, &retry())
+        .await
+        .expect("begin");
+    split::expose_targets(backend, manifest, key, source, 1_100, &retry())
+        .await
+        .expect("expose");
+}
+
+/// Drives `split::advance` to completion and asserts the terminal outcome.
+async fn complete_split_via_advance(
+    backend: &MemoryBackend,
+    manifest: &IndexManifest,
+    key: &TreeKey,
+    partition: PartitionKey,
+) {
+    let outcomes = drive_split_to_completion(backend, manifest, key, partition).await;
+    assert!(matches!(outcomes.last(), Some(Advance::Completed { .. })));
+}
 
 /// Drains one split source to exact zero, one bounded batch at a time,
 /// returning the total moved entries.
@@ -55,448 +110,168 @@ async fn drain_to_zero(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Lifecycle: root leaf split, end to end, with foreground interleaving.
-// ---------------------------------------------------------------------------
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn root_leaf_split_runs_end_to_end_and_stays_searchable() {
-    let backend = backend();
-    let runtime = make_runtime(backend.clone());
-    let index = runtime
-        .create_index("index", config(1, 4))
+/// Reads one update-protected leaf drain candidate inside the caller's transaction.
+async fn read_drain_candidate<T: WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    key: &TreeKey,
+    leaf: PartitionKey,
+    id: Bytes,
+) -> topology::LeafDrainEntry {
+    topology::read_leaf_drain_candidates(txn, key, &[(leaf, id)])
         .await
-        .expect("create");
-    let manifest = read_manifest(&backend, index.logical_index_id()).await;
-    let key = tree_key(1);
-    let mut records = seed_records(&index, 1, 6).await;
-
-    // The leaf root is above the maximum of four entries.
-    let root_header = header_of(&backend, &manifest, &key, pk(1))
-        .await
-        .expect("root header");
-    assert_eq!(root_header.entry_count(), 6);
-    assert_eq!(root_header.state(), PartitionState::Ready);
-
-    // Begin reserves the target pair and persists Splitting.
-    let start = split::begin_split(&backend, &manifest, &key, pk(1), 1_000, &retry())
-        .await
-        .expect("begin");
-    let topology::SplitStart::Started { left, right } = start else {
-        panic!("split must start, got {start:?}");
-    };
-    assert_eq!((left, right), (pk(2), pk(3)));
-    assert_eq!(
-        state_of(&backend, &manifest, &key, pk(1)).await,
-        Some(PartitionTransition::Splitting {
-            left,
-            right,
-            started_at_unix_millis: 1_000,
-        })
-    );
-    // Every committed phase is searchable.
-    assert_searchable(&backend, &manifest, &key, &records).await;
-
-    // Re-driving begin is idempotent and never reserves a second pair.
-    let again = split::begin_split(&backend, &manifest, &key, pk(1), 1_001, &retry())
-        .await
-        .expect("begin again");
-    assert_eq!(
-        again,
-        topology::SplitStart::AlreadySplitting { left, right }
-    );
-
-    // While Splitting, inserts still land in the source.
-    index.insert(record(&rid(6), 6.0, 1)).await.expect("insert");
-    records.push((rid(6), 6.0));
-    assert_eq!(
-        location_of(&backend, &manifest, &rid(6))
-            .await
-            .expect("location")
-            .leaf(),
-        pk(1)
-    );
-    assert_searchable(&backend, &manifest, &key, &records).await;
-
-    // Exposure publishes both targets parentless — owned by the root's slot —
-    // and advances the source to DrainingSplit in the same transaction; the
-    // transition deliberately ignores the source's count.
-    let trained = train_split_centroids(read_txn(&backend, &manifest).await, &key, pk(1))
-        .await
-        .expect("train");
-    let exposed = split::expose_targets(&backend, &manifest, &key, pk(1), 1_100, &retry())
-        .await
-        .expect("expose");
-    assert_eq!(exposed, split::TargetExposure::Exposed { left, right });
-    for target in [left, right] {
-        let header = header_of(&backend, &manifest, &key, target)
-            .await
-            .expect("target header");
-        assert_eq!(header.level(), 1);
-        assert_eq!(header.entry_count(), 0);
-        assert_eq!(header.state(), PartitionState::ReceivingSplit);
-        assert_eq!(
-            state_of(&backend, &manifest, &key, target).await,
-            Some(PartitionTransition::ReceivingSplit {
-                source: pk(1),
-                started_at_unix_millis: 1_100,
-            })
-        );
-        // Root targets have no parent Child Entry yet.
-        assert_eq!(
-            edge_of(&backend, &manifest, &key, pk(1), target).await,
-            None
-        );
-    }
-    // The published centroids are the trained routing model in creation order.
-    assert_eq!(
-        centroid_of(&backend, &manifest, &key, left).await.as_ref(),
-        Some(trained.left())
-    );
-    assert_eq!(
-        centroid_of(&backend, &manifest, &key, right).await.as_ref(),
-        Some(trained.right())
-    );
-    assert_eq!(
-        state_of(&backend, &manifest, &key, pk(1)).await,
-        Some(PartitionTransition::DrainingSplit {
-            left,
-            right,
-            started_at_unix_millis: 1_100,
-        })
-    );
-    assert_searchable(&backend, &manifest, &key, &records).await;
-
-    // Snapshot the source entries to prove verbatim RaBitQ copies later.
-    let before: BTreeMap<Bytes, LeafEntry> = scan_leaf_entries(&backend, &manifest, &key, pk(1))
-        .await
-        .into_iter()
-        .map(|entry| (entry.record_id().clone(), entry))
-        .collect();
-
-    // During Draining: a new insert routes directly to the nearer target; an
-    // upsert whose Record Location names the source relocates atomically; a
-    // delete follows the exact location.
-    index.insert(record(&rid(7), 5.5, 1)).await.expect("insert");
-    records.push((rid(7), 5.5));
-    let insert_leaf = location_of(&backend, &manifest, &rid(7))
-        .await
-        .expect("location")
-        .leaf();
-    assert!(
-        insert_leaf == left || insert_leaf == right,
-        "inserts redirect"
-    );
-
-    index
-        .upsert(record(&rid(0), 0.25, 1))
-        .await
-        .expect("upsert");
-    records[0] = (rid(0), 0.25);
-    let upsert_leaf = location_of(&backend, &manifest, &rid(0))
-        .await
-        .expect("location")
-        .leaf();
-    assert!(
-        upsert_leaf == left || upsert_leaf == right,
-        "upsert relocates"
-    );
-
-    assert!(index.delete(rid(6)).await.expect("delete"));
-    records.retain(|(id, _)| *id != rid(6));
-    assert_eq!(location_of(&backend, &manifest, &rid(6)).await, None);
-    assert_searchable(&backend, &manifest, &key, &records).await;
-
-    // Drain to exact zero in bounded batches.
-    let mut moved_total = 0_usize;
-    loop {
-        match split::drain_batch(&backend, &manifest, &key, pk(1), &retry())
-            .await
-            .expect("drain")
-        {
-            split::DrainStep::Drained { moved, remaining } => {
-                moved_total += moved;
-                assert_searchable(&backend, &manifest, &key, &records).await;
-                if remaining == 0 {
-                    break;
-                }
-            }
-            other => panic!("unexpected drain outcome {other:?}"),
-        }
-    }
-    assert_eq!(
-        header_of(&backend, &manifest, &key, pk(1))
-            .await
-            .expect("root header")
-            .entry_count(),
-        0
-    );
-
-    // Completion converts Partition Key 1 in place into a Ready internal root.
-    let completed = split::complete_split(&backend, &manifest, &key, pk(1), 1_300, &retry())
-        .await
-        .expect("complete");
-    assert!(matches!(
-        completed,
-        topology::SplitCompletion::Completed { .. }
-    ));
-
-    let root_header = header_of(&backend, &manifest, &key, pk(1))
-        .await
-        .expect("root header");
-    assert_eq!(root_header.level(), 2);
-    assert_eq!(root_header.entry_count(), 2);
-    assert_eq!(root_header.state(), PartitionState::Ready);
-    assert_eq!(
-        state_of(&backend, &manifest, &key, pk(1)).await,
-        Some(PartitionTransition::Ready {
-            started_at_unix_millis: 1_300,
-        })
-    );
-    // The root holds both target Child Entries with their persisted centroids.
-    for target in [left, right] {
-        let edge = edge_of(&backend, &manifest, &key, pk(1), target)
-            .await
-            .expect("target edge");
-        let centroid = centroid_of(&backend, &manifest, &key, target)
-            .await
-            .expect("target centroid");
-        assert_eq!(edge.centroid(), centroid.components());
-        let target_header = header_of(&backend, &manifest, &key, target)
-            .await
-            .expect("target header");
-        assert_eq!(target_header.state(), PartitionState::Ready);
-    }
-    // The obsolete leaf root Synopsis is gone.
-    assert!(
-        read_txn(&backend, &manifest)
-            .await
-            .get(LogicalKey::Synopsis {
-                index: manifest.logical_index_id(),
-                tree_key: key.clone(),
-                partition: pk(1),
-            })
-            .await
-            .expect("read synopsis")
-            .is_none()
-    );
-
-    // Exact membership: every record moved to its nearer target with its
-    // Record Location repointed and its Leaf Entry bytes copied verbatim.
-    let left_centroid = centroid_of(&backend, &manifest, &key, left)
-        .await
-        .expect("left centroid");
-    let right_centroid = centroid_of(&backend, &manifest, &key, right)
-        .await
-        .expect("right centroid");
-    for (id, x) in &records {
-        let location = location_of(&backend, &manifest, id)
-            .await
-            .expect("location");
-        assert!(location.leaf() == left || location.leaf() == right);
-        // The nearer-target rule with the Partition Key tie-break.
-        let left_distance = (x - left_centroid.components()[0]).abs();
-        let right_distance = (x - right_centroid.components()[0]).abs();
-        let expected = if right_distance < left_distance {
-            right
-        } else {
-            left
-        };
-        assert_eq!(location.leaf(), expected, "nearer target for x = {x}");
-        let entry = leaf_entry_of(&backend, &manifest, &key, location.leaf(), id)
-            .await
-            .expect("entry");
-        // The upsert re-encoded r0's vector; every other entry moved with
-        // its absolute RaBitQ payload copied verbatim.
-        if id != &rid(0)
-            && let Some(before_entry) = before.get(id)
-        {
-            assert_eq!(&entry, before_entry, "RaBitQ payload copied verbatim");
-        }
-    }
-    // The drain moved every snapshotted source entry except the upsert's
-    // relocation and the delete.
-    assert_eq!(
-        moved_total,
-        before.len() - 2,
-        "drain moved every source entry"
-    );
-    assert_searchable(&backend, &manifest, &key, &records).await;
-
-    // Completion is idempotent: the source is no longer Draining.
-    let again = split::complete_split(&backend, &manifest, &key, pk(1), 1_400, &retry())
-        .await
-        .expect("complete again");
-    assert_eq!(again, topology::SplitCompletion::NotDraining);
-
-    runtime.shutdown().await.expect("shutdown");
+        .expect("read candidate")
+        .pop()
+        .expect("one slot")
+        .expect("candidate exists")
 }
 
-// ---------------------------------------------------------------------------
-// Lifecycle: non-root leaf split installs edges in the parent and completes.
-// ---------------------------------------------------------------------------
+/// Asserts full offline verification completes with zero issues.
+async fn assert_verify_clean(index: &Index<MemoryBackend>) {
+    let report = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify");
+    assert!(
+        report.complete && report.issues.is_empty(),
+        "{:?}",
+        report.issues
+    );
+}
 
-async fn split_root_into_two_leaves(
+/// Builds a committed over-maximum leaf root with six records and returns its
+/// manifest; the caller drives the split with explicit transactions.
+async fn seed_over_max_root(backend: &MemoryBackend) -> (IndexManifest, TreeKey) {
+    let (runtime, index, manifest, key) = open_index(backend, config(1, 4)).await;
+    seed_records(&index, 1, 6).await;
+    runtime.shutdown().await.expect("shutdown");
+    (manifest, key)
+}
+
+/// Installs a drained non-root split fixture: root PK 1 at level 2 with leaf
+/// children PK 2 (the drained source) and PK 3, and exposed targets PK 4 and
+/// PK 5. Returns after committing the fixture.
+async fn seed_completable_non_root_split(
     backend: &MemoryBackend,
     manifest: &IndexManifest,
     key: &TreeKey,
-) -> (PartitionKey, PartitionKey) {
-    split::begin_split(backend, manifest, key, pk(1), 1_000, &retry())
-        .await
-        .expect("begin");
-    split::expose_targets(backend, manifest, key, pk(1), 1_100, &retry())
-        .await
-        .expect("expose");
-    drain_to_zero(backend, manifest, key, pk(1)).await;
-    let completed = split::complete_split(backend, manifest, key, pk(1), 1_300, &retry())
-        .await
-        .expect("complete");
-    assert!(matches!(
-        completed,
-        topology::SplitCompletion::Completed { .. }
-    ));
-    (pk(2), pk(3))
-}
+) {
+    create_committed_tree(backend, manifest, key).await;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn non_root_leaf_split_installs_edges_and_removes_the_source() {
-    let backend = backend();
-    let runtime = make_runtime(backend.clone());
-    let index = runtime
-        .create_index("index", config(1, 4))
-        .await
-        .expect("create");
-    let manifest = read_manifest(&backend, index.logical_index_id()).await;
-    let key = tree_key(1);
-    let mut records = seed_records(&index, 1, 6).await;
-
-    // Root split: leaves pk 2 (x in {0,1,2}) and pk 3 (x in {3,4,5}).
-    let (left_leaf, _) = split_root_into_two_leaves(&backend, &manifest, &key).await;
-    assert_searchable(&backend, &manifest, &key, &records).await;
-
-    // Grow the left leaf past the maximum: x in {0.25, 0.75, 1.25} route left.
-    for (n, x) in [(10, 0.25), (11, 0.75), (12, 1.25)] {
-        index.insert(record(&rid(n), x, 1)).await.expect("insert");
-        records.push((rid(n), x));
+    let k = TreeKeys::new(manifest, key);
+    let mut txn = write_txn(backend, manifest).await;
+    stage_drained_branch(
+        &mut txn,
+        manifest,
+        key,
+        PartitionTransition::DrainingSplit {
+            left: pk(4),
+            right: pk(5),
+            started_at_unix_millis: 200,
+        },
+    )
+    .await;
+    let index = manifest.logical_index_id();
+    for target in [pk(4), pk(5)] {
+        put_entries(
+            &mut txn,
+            [
+                k.header(target, 1, 3, 1, PartitionState::ReceivingSplit),
+                k.state(
+                    target,
+                    PartitionTransition::ReceivingSplit {
+                        source: pk(2),
+                        started_at_unix_millis: 150,
+                    },
+                ),
+                k.centroid(target, 1.0),
+                (
+                    LogicalKey::Synopsis {
+                        index,
+                        tree_key: key.clone(),
+                        partition: target,
+                    },
+                    PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(manifest)),
+                ),
+                (
+                    LogicalKey::DrainHeader {
+                        index,
+                        tree_key: key.clone(),
+                        partition: target,
+                    },
+                    PersistentValue::DrainHeader(DrainHeader::empty()),
+                ),
+                (
+                    LogicalKey::DrainSynopsis {
+                        index,
+                        tree_key: key.clone(),
+                        partition: target,
+                    },
+                    PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(manifest)),
+                ),
+            ],
+        )
+        .await;
     }
-    let source_header = header_of(&backend, &manifest, &key, left_leaf)
-        .await
-        .expect("source header");
-    assert_eq!(source_header.entry_count(), 6);
-
-    // Begin: targets come from the never-reused allocator after the root
-    // split's reservations.
-    let start = split::begin_split(&backend, &manifest, &key, left_leaf, 2_000, &retry())
-        .await
-        .expect("begin");
-    let topology::SplitStart::Started { left, right } = start else {
-        panic!("split must start, got {start:?}");
-    };
-    assert_eq!((left, right), (pk(4), pk(5)));
-    assert_searchable(&backend, &manifest, &key, &records).await;
-
-    // Expose installs both targets' Child Entries in the source's parent and
-    // advances the source to DrainingSplit in the same transaction.
-    let exposed = split::expose_targets(&backend, &manifest, &key, left_leaf, 2_100, &retry())
-        .await
-        .expect("expose");
-    assert_eq!(exposed, split::TargetExposure::Exposed { left, right });
-    for target in [left, right] {
-        let edge = edge_of(&backend, &manifest, &key, pk(1), target)
-            .await
-            .expect("target edge in parent");
-        assert_eq!(edge.child(), target);
-    }
-    // The parent count grew exactly with the installed edges.
-    assert_eq!(
-        header_of(&backend, &manifest, &key, pk(1))
-            .await
-            .expect("root header")
-            .entry_count(),
-        4
-    );
-    assert_searchable(&backend, &manifest, &key, &records).await;
-
-    drain_to_zero(&backend, &manifest, &key, left_leaf).await;
-    assert_searchable(&backend, &manifest, &key, &records).await;
-
-    // Completion removes the source edge and the whole source prefix.
-    let completed = split::complete_split(&backend, &manifest, &key, left_leaf, 2_300, &retry())
-        .await
-        .expect("complete");
-    assert!(matches!(
-        completed,
-        topology::SplitCompletion::Completed { .. }
-    ));
-    assert_eq!(
-        edge_of(&backend, &manifest, &key, pk(1), left_leaf).await,
-        None,
-        "source edge removed"
-    );
-    assert_eq!(
-        header_of(&backend, &manifest, &key, pk(1))
-            .await
-            .expect("root header")
-            .entry_count(),
-        3,
-        "parent count decremented"
-    );
-    // The deterministic backend has no transactional range clear: the source
-    // prefix was removed by bounded point deletes.
-    assert_eq!(header_of(&backend, &manifest, &key, left_leaf).await, None);
-    assert_eq!(state_of(&backend, &manifest, &key, left_leaf).await, None);
-    assert_eq!(
-        centroid_of(&backend, &manifest, &key, left_leaf).await,
-        None
-    );
-    assert!(
-        scan_leaf_entries(&backend, &manifest, &key, left_leaf)
-            .await
-            .is_empty()
-    );
-    for target in [left, right] {
-        assert_eq!(
-            state_of(&backend, &manifest, &key, target).await,
-            Some(PartitionTransition::Ready {
-                started_at_unix_millis: 2_300,
-            })
-        );
-    }
-    assert_searchable(&backend, &manifest, &key, &records).await;
-
-    runtime.shutdown().await.expect("shutdown");
+    txn.commit().await.expect("commit fixture");
 }
 
 // ---------------------------------------------------------------------------
-// Lifecycle: completion with transactional range clear.
+// Lifecycle: completion under both backend capability branches.
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn completion_uses_range_clear_when_the_backend_supports_it() {
-    let backend = backend_with_clear();
-    let runtime = make_runtime(backend.clone());
-    let index = runtime
-        .create_index("index", config(1, 4))
-        .await
-        .expect("create");
-    let manifest = read_manifest(&backend, index.logical_index_id()).await;
-    let key = tree_key(1);
-    let records = seed_records(&index, 1, 6).await;
+    for backend in [backend(), backend_with_clear()] {
+        let (runtime, index, manifest, key) = open_index(&backend, config(1, 4)).await;
+        let mut records = seed_records(&index, 1, 6).await;
 
-    let (left_leaf, _) = split_root_into_two_leaves(&backend, &manifest, &key).await;
-    let mut records = records;
-    for (n, x) in [(10, 0.25), (11, 0.75), (12, 1.25)] {
-        index.insert(record(&rid(n), x, 1)).await.expect("insert");
-        records.push((rid(n), x));
+        complete_split_via_advance(&backend, &manifest, &key, pk(1)).await;
+        let left_leaf = pk(2);
+        insert_records(&index, &mut records, &[(10, 0.25), (11, 0.75), (12, 1.25)]).await;
+        complete_split_via_advance(&backend, &manifest, &key, left_leaf).await;
+
+        // Both point deletes and transactional range clear remove the source
+        // edge and full source prefix, decrement the parent count, and promote
+        // both targets to Ready.
+        assert_eq!(
+            edge_of(&backend, &manifest, &key, pk(1), left_leaf).await,
+            None
+        );
+        assert_eq!(
+            header_of(&backend, &manifest, &key, pk(1))
+                .await
+                .expect("root header")
+                .entry_count(),
+            3
+        );
+        assert_eq!(header_of(&backend, &manifest, &key, left_leaf).await, None);
+        assert_eq!(state_of(&backend, &manifest, &key, left_leaf).await, None);
+        assert_eq!(
+            centroid_of(&backend, &manifest, &key, left_leaf).await,
+            None
+        );
+        assert_eq!(
+            synopsis_of(&backend, &manifest, &key, left_leaf).await,
+            None
+        );
+        assert!(
+            scan_leaf_entries(&backend, &manifest, &key, left_leaf)
+                .await
+                .is_empty()
+        );
+        for target in [pk(4), pk(5)] {
+            assert_eq!(
+                header_of(&backend, &manifest, &key, target)
+                    .await
+                    .expect("target header")
+                    .state(),
+                PartitionState::Ready
+            );
+        }
+        assert_searchable(&backend, &manifest, &key, &records).await;
+
+        runtime.shutdown().await.expect("shutdown");
     }
-    let outcomes = drive_split_to_completion(&backend, &manifest, &key, left_leaf).await;
-    assert!(matches!(outcomes.last(), Some(Advance::Completed { .. })));
-
-    assert_eq!(header_of(&backend, &manifest, &key, left_leaf).await, None);
-    assert_eq!(state_of(&backend, &manifest, &key, left_leaf).await, None);
-    assert_searchable(&backend, &manifest, &key, &records).await;
-
-    runtime.shutdown().await.expect("shutdown");
 }
 
 // ---------------------------------------------------------------------------
@@ -506,66 +281,41 @@ async fn completion_uses_range_clear_when_the_backend_supports_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn root_internal_split_moves_child_entries_and_rises_one_level() {
     let backend = backend();
-    let runtime = make_runtime(backend.clone());
-    let index = runtime
-        .create_index("index", config(1, 4))
-        .await
-        .expect("create");
-    let manifest = read_manifest(&backend, index.logical_index_id()).await;
-    let key = tree_key(1);
+    let (runtime, index, manifest, key) = open_index(&backend, config(1, 4)).await;
     let mut records = seed_records(&index, 1, 6).await;
 
-    // Depth two, then grow the left leaf past the maximum twice so the root
-    // accumulates four children and the next leaf split pushes it over.
-    let (left_leaf, right_leaf) = split_root_into_two_leaves(&backend, &manifest, &key).await;
-    for (n, x) in [(10, 0.25), (11, 0.75), (12, 1.25)] {
-        index.insert(record(&rid(n), x, 1)).await.expect("insert");
-        records.push((rid(n), x));
-    }
-    let outcomes = drive_split_to_completion(&backend, &manifest, &key, left_leaf).await;
-    assert!(matches!(outcomes.last(), Some(Advance::Completed { .. })));
-    // Root children: {3, 4, 5}.
-    for (n, x) in [(13, 3.25), (14, 3.75), (15, 4.25)] {
-        index.insert(record(&rid(n), x, 1)).await.expect("insert");
-        records.push((rid(n), x));
-    }
-    let outcomes = drive_split_to_completion(&backend, &manifest, &key, right_leaf).await;
-    assert!(matches!(outcomes.last(), Some(Advance::Completed { .. })));
-    // Root children: {4, 5, 6, 7} — at the maximum, not above it.
-    let root_header = header_of(&backend, &manifest, &key, pk(1))
-        .await
-        .expect("root header");
-    assert_eq!(root_header.entry_count(), 4);
+    // Depth two, then split both leaves so the root holds four children and
+    // one more leaf split pushes it over the maximum.
+    complete_split_via_advance(&backend, &manifest, &key, pk(1)).await;
+    let (left_leaf, right_leaf) = (pk(2), pk(3));
+    insert_records(&index, &mut records, &[(10, 0.25), (11, 0.75), (12, 1.25)]).await;
+    complete_split_via_advance(&backend, &manifest, &key, left_leaf).await;
+    insert_records(&index, &mut records, &[(13, 3.25), (14, 3.75), (15, 4.25)]).await;
+    complete_split_via_advance(&backend, &manifest, &key, right_leaf).await;
+    assert_eq!(
+        header_of(&backend, &manifest, &key, pk(1))
+            .await
+            .expect("root header")
+            .entry_count(),
+        4
+    );
     assert_searchable(&backend, &manifest, &key, &records).await;
 
-    // One more leaf split makes the root exceed the maximum. Two inserts near
-    // x = 1.5 route to the same left-side leaf and push it over four entries.
-    for (n, x) in [(16, 1.5), (17, 1.625)] {
-        index.insert(record(&rid(n), x, 1)).await.expect("insert");
-        records.push((rid(n), x));
-    }
-    let over = {
-        let leaves = reachable_leaves(&backend, &manifest, &key).await;
-        leaves
-            .iter()
-            .find(|(_, header)| header.entry_count() > 4)
-            .map(|(partition, _)| *partition)
-            .expect("a leaf above the maximum")
-    };
-    let outcomes = drive_split_to_completion(&backend, &manifest, &key, over).await;
-    assert!(matches!(outcomes.last(), Some(Advance::Completed { .. })));
+    insert_records(&index, &mut records, &[(16, 1.5), (17, 1.625)]).await;
+    let over = reachable_leaves(&backend, &manifest, &key)
+        .await
+        .into_iter()
+        .find(|(_, header)| header.entry_count() > 4)
+        .map(|(partition, _)| partition)
+        .expect("a leaf above the maximum");
+    complete_split_via_advance(&backend, &manifest, &key, over).await;
     let root_header = header_of(&backend, &manifest, &key, pk(1))
         .await
         .expect("root header");
     assert_eq!(root_header.entry_count(), 5);
     assert_eq!(root_header.level(), 2);
 
-    split::begin_split(&backend, &manifest, &key, pk(1), 1_000, &retry())
-        .await
-        .expect("begin internal split");
-    split::expose_targets(&backend, &manifest, &key, pk(1), 1_100, &retry())
-        .await
-        .expect("expose internal targets");
+    begin_and_expose(&backend, &manifest, &key, pk(1)).await;
     let target = match state_of(&backend, &manifest, &key, pk(1)).await {
         Some(PartitionTransition::DrainingSplit { left, .. }) => left,
         state => panic!("expected draining split, got {state:?}"),
@@ -576,12 +326,7 @@ async fn root_internal_split_moves_child_entries_and_rises_one_level() {
         let moves = if existing {
             attempt
                 .put(
-                    LogicalKey::ChildEntry {
-                        index: manifest.logical_index_id(),
-                        tree_key: key.clone(),
-                        partition: target,
-                        child: child.child(),
-                    },
+                    TreeKeys::new(&manifest, &key).edge_key(target, child.child()),
                     PersistentValue::ChildEntry(child.clone()),
                 )
                 .await
@@ -609,8 +354,7 @@ async fn root_internal_split_moves_child_entries_and_rises_one_level() {
     // The root is an internal partition above the maximum: its split moves
     // Child Entries — no Record Location or Synopsis work — and converts
     // Partition Key 1 in place to level 3.
-    let outcomes = drive_split_to_completion(&backend, &manifest, &key, pk(1)).await;
-    assert!(matches!(outcomes.last(), Some(Advance::Completed { .. })));
+    complete_split_via_advance(&backend, &manifest, &key, pk(1)).await;
     let root_header = header_of(&backend, &manifest, &key, pk(1))
         .await
         .expect("root header");
@@ -642,20 +386,14 @@ async fn root_internal_split_moves_child_entries_and_rises_one_level() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn non_root_internal_split_moves_child_entries() {
     let backend = backend();
-    let runtime = make_runtime(backend.clone());
-    let index = runtime
-        .create_index("index", config(1, 4))
-        .await
-        .expect("create");
-    let manifest = read_manifest(&backend, index.logical_index_id()).await;
-    let key = tree_key(1);
+    let (runtime, _index, manifest, key) = open_index(&backend, config(1, 4)).await;
 
     // A depth-3 fixture with exact counts: root PK 1 at level 3 over two
     // level-2 internals; the left internal PK 2 holds five Child Entries —
     // above the maximum of four — and is the split subject. Internal split
     // training reads Child Entry centroids only, so no Vector Records exist.
-    let index_id = manifest.logical_index_id();
     {
+        let k = TreeKeys::new(&manifest, &key);
         let mut txn = write_txn(&backend, &manifest).await;
         tree_manifest::create_tree(&mut txn, &key, 100)
             .await
@@ -667,52 +405,18 @@ async fn non_root_internal_split_moves_child_entries() {
             .expect("reserve fixture keys");
         assert_eq!(reservation.last(), pk(18));
 
-        let mut puts: Vec<(LogicalKey, PersistentValue)> = Vec::new();
-        let header = |partition: PartitionKey, level: u32, count: u32| {
-            (
-                LogicalKey::Header {
-                    index: index_id,
-                    tree_key: key.clone(),
-                    partition,
-                },
-                PersistentValue::PartitionHeader(
-                    PartitionHeader::new(level, count, 0, PartitionState::Ready).expect("header"),
-                ),
-            )
-        };
-        let state = |partition: PartitionKey| {
-            (
-                LogicalKey::State {
-                    index: index_id,
-                    tree_key: key.clone(),
-                    partition,
-                },
-                PersistentValue::PartitionState(PartitionTransition::Ready {
-                    started_at_unix_millis: 100,
-                }),
-            )
-        };
-        let edge = |parent: PartitionKey, child: PartitionKey, centroid: f32| {
-            (
-                LogicalKey::ChildEntry {
-                    index: index_id,
-                    tree_key: key.clone(),
-                    partition: parent,
-                    child,
-                },
-                PersistentValue::ChildEntry(ChildEntry::new(child, vec![centroid])),
-            )
-        };
-        puts.push(header(pk(1), 3, 2));
-        puts.push(state(pk(1)));
-        puts.push(edge(pk(1), pk(2), 2.0));
-        puts.push(edge(pk(1), pk(3), 20.0));
-        puts.push(header(pk(2), 2, 5));
-        puts.push(state(pk(2)));
-        puts.push(header(pk(3), 2, 2));
-        puts.push(state(pk(3)));
-        puts.push(edge(pk(3), pk(15), 19.0));
-        puts.push(edge(pk(3), pk(16), 21.0));
+        let mut puts = vec![
+            k.ready_header(pk(1), 3, 2),
+            k.ready_state(pk(1)),
+            k.edge(pk(1), pk(2), 2.0),
+            k.edge(pk(1), pk(3), 20.0),
+            k.ready_header(pk(2), 2, 5),
+            k.ready_state(pk(2)),
+            k.ready_header(pk(3), 2, 2),
+            k.ready_state(pk(3)),
+            k.edge(pk(3), pk(15), 19.0),
+            k.edge(pk(3), pk(16), 21.0),
+        ];
         for (child, centroid) in [
             (pk(10), 0.0),
             (pk(11), 1.0),
@@ -720,15 +424,13 @@ async fn non_root_internal_split_moves_child_entries() {
             (pk(13), 3.0),
             (pk(14), 4.0),
         ] {
-            puts.push(edge(pk(2), child, centroid));
+            puts.push(k.edge(pk(2), child, centroid));
         }
         for leaf in [pk(10), pk(11), pk(12), pk(13), pk(14), pk(15), pk(16)] {
-            puts.push(header(leaf, 1, 0));
-            puts.push(state(leaf));
+            puts.push(k.ready_header(leaf, 1, 0));
+            puts.push(k.ready_state(leaf));
         }
-        for (key, value) in puts {
-            txn.put(key, value).await.expect("put fixture");
-        }
+        put_entries(&mut txn, puts).await;
         txn.commit().await.expect("commit fixture");
     }
 
@@ -828,20 +530,14 @@ async fn non_root_internal_split_moves_child_entries() {
 }
 
 // ---------------------------------------------------------------------------
-// Rediscovery: advance alone converges a cold split.
+// Rediscovery: advance alone converges a cold split, including shrunken sources.
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn advance_rediscovers_and_converges_a_cold_split() {
     let backend = backend();
-    let runtime = make_runtime(backend.clone());
-    let index = runtime
-        .create_index("index", config(1, 4))
-        .await
-        .expect("create");
-    let manifest = read_manifest(&backend, index.logical_index_id()).await;
-    let key = tree_key(1);
-    let records = seed_records(&index, 1, 6).await;
+    let (runtime, index, manifest, key) = open_index(&backend, config(1, 4)).await;
+    let mut records = seed_records(&index, 1, 6).await;
 
     // No worker has run: advance performs each bounded step in turn.
     let outcomes = drive_split_to_completion(&backend, &manifest, &key, pk(1)).await;
@@ -866,38 +562,68 @@ async fn advance_rediscovers_and_converges_a_cold_split() {
 
     // A ReceivingSplit target is never split-eligible while its source drains:
     // run a second split and stop midway, then probe the target.
-    let mut records = records;
-    for (n, x) in [(10, 0.25), (11, 0.75), (12, 1.25), (13, 1.5), (14, 0.5)] {
-        index.insert(record(&rid(n), x, 1)).await.expect("insert");
-        records.push((rid(n), x));
-    }
-    let leaves = reachable_leaves(&backend, &manifest, &key).await;
-    let (&over, _) = leaves
-        .iter()
+    insert_records(
+        &index,
+        &mut records,
+        &[(10, 0.25), (11, 0.75), (12, 1.25), (13, 1.5), (14, 0.5)],
+    )
+    .await;
+    let over = reachable_leaves(&backend, &manifest, &key)
+        .await
+        .into_iter()
         .find(|(_, header)| header.entry_count() > 4)
+        .map(|(partition, _)| partition)
         .expect("a leaf above the maximum");
-    split::begin_split(&backend, &manifest, &key, over, 30_000, &retry())
+    begin_and_expose(&backend, &manifest, &key, over).await;
+    let PartitionTransition::DrainingSplit { left, .. } = state_of(&backend, &manifest, &key, over)
         .await
-        .expect("begin");
-    split::expose_targets(&backend, &manifest, &key, over, 30_100, &retry())
-        .await
-        .expect("expose");
-    let state = state_of(&backend, &manifest, &key, over)
-        .await
-        .expect("source state");
-    let PartitionTransition::DrainingSplit { left, .. } = state else {
+        .expect("source state")
+    else {
         panic!("exposure leaves the source DrainingSplit");
     };
-    // The target is over-threshold-empty but ReceivingSplit: not eligible.
     assert_eq!(
         split::advance(&backend, &manifest, &key, left, 30_200, &retry())
             .await
             .expect("target advance"),
         Advance::Idle
     );
-    let outcomes = drive_split_to_completion(&backend, &manifest, &key, over).await;
-    assert!(matches!(outcomes.last(), Some(Advance::Completed { .. })));
+    complete_split_via_advance(&backend, &manifest, &key, over).await;
     assert_searchable(&backend, &manifest, &key, &records).await;
+
+    // A competing or recovering worker that re-drives any step on the removed
+    // non-root source observes a graceful no-op, never a spurious Corruption.
+    assert_eq!(header_of(&backend, &manifest, &key, over).await, None);
+    assert_eq!(state_of(&backend, &manifest, &key, over).await, None);
+    assert_eq!(
+        split::begin_split(&backend, &manifest, &key, over, 40_000, &retry())
+            .await
+            .expect("begin"),
+        topology::SplitStart::NotEligible
+    );
+    assert_eq!(
+        split::expose_targets(&backend, &manifest, &key, over, 40_000, &retry())
+            .await
+            .expect("expose"),
+        split::TargetExposure::SourceAdvanced
+    );
+    assert_eq!(
+        split::drain_batch(&backend, &manifest, &key, over, &retry())
+            .await
+            .expect("drain"),
+        split::DrainStep::SourceAdvanced
+    );
+    assert!(matches!(
+        split::complete_split(&backend, &manifest, &key, over, 40_000, &retry())
+            .await
+            .expect("complete"),
+        topology::SplitCompletion::Completed { .. }
+    ));
+    assert_eq!(
+        split::advance(&backend, &manifest, &key, over, 40_000, &retry())
+            .await
+            .expect("advance"),
+        Advance::Idle
+    );
 
     runtime.shutdown().await.expect("shutdown");
 }
@@ -905,13 +631,7 @@ async fn advance_rediscovers_and_converges_a_cold_split() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn advance_converges_a_split_whose_source_shrank_to_one_entry() {
     let backend = backend();
-    let runtime = make_runtime(backend.clone());
-    let index = runtime
-        .create_index("index", config(1, 4))
-        .await
-        .expect("create");
-    let manifest = read_manifest(&backend, index.logical_index_id()).await;
-    let key = tree_key(1);
+    let (runtime, index, manifest, key) = open_index(&backend, config(1, 4)).await;
     let records = seed_records(&index, 1, 6).await;
 
     // Begin the split while the root is over the maximum, then let foreground
@@ -933,8 +653,7 @@ async fn advance_converges_a_split_whose_source_shrank_to_one_entry() {
 
     // Exposure trains on the shrunken snapshot; the machine must advance on
     // this valid persistent state instead of reporting Corruption.
-    let outcomes = drive_split_to_completion(&backend, &manifest, &key, pk(1)).await;
-    assert!(matches!(outcomes.last(), Some(Advance::Completed { .. })));
+    complete_split_via_advance(&backend, &manifest, &key, pk(1)).await;
     assert_searchable(&backend, &manifest, &key, remaining).await;
 
     runtime.shutdown().await.expect("shutdown");
@@ -943,13 +662,7 @@ async fn advance_converges_a_split_whose_source_shrank_to_one_entry() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn advance_converges_a_split_whose_source_emptied_out() {
     let backend = backend();
-    let runtime = make_runtime(backend.clone());
-    let index = runtime
-        .create_index("index", config(1, 4))
-        .await
-        .expect("create");
-    let manifest = read_manifest(&backend, index.logical_index_id()).await;
-    let key = tree_key(1);
+    let (runtime, index, manifest, key) = open_index(&backend, config(1, 4)).await;
     let records = seed_records(&index, 1, 6).await;
 
     assert_eq!(
@@ -968,8 +681,7 @@ async fn advance_converges_a_split_whose_source_emptied_out() {
 
     // An empty Splitting source trains two zero centroids, drains nothing,
     // and completes through the ordinary zero-count completion.
-    let outcomes = drive_split_to_completion(&backend, &manifest, &key, pk(1)).await;
-    assert!(matches!(outcomes.last(), Some(Advance::Completed { .. })));
+    complete_split_via_advance(&backend, &manifest, &key, pk(1)).await;
     assert_searchable(&backend, &manifest, &key, &[]).await;
 
     runtime.shutdown().await.expect("shutdown");
@@ -978,20 +690,6 @@ async fn advance_converges_a_split_whose_source_emptied_out() {
 // ---------------------------------------------------------------------------
 // Crash and unknown-outcome recovery at every transition.
 // ---------------------------------------------------------------------------
-
-/// Builds a committed over-maximum leaf root with six records and returns its
-/// manifest; the caller drives the split with explicit transactions.
-async fn seed_over_max_root(backend: &MemoryBackend) -> (IndexManifest, TreeKey) {
-    let runtime = make_runtime(backend.clone());
-    let index = runtime
-        .create_index("index", config(1, 4))
-        .await
-        .expect("create");
-    seed_records(&index, 1, 6).await;
-    let manifest = read_manifest(backend, index.logical_index_id()).await;
-    runtime.shutdown().await.expect("shutdown");
-    (manifest, tree_key(1))
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn begin_split_recovers_from_every_commit_outcome() {
@@ -1126,12 +824,7 @@ async fn finalize_recovers_from_every_commit_outcome() {
     ] {
         let backend = backend();
         let (manifest, key) = seed_over_max_root(&backend).await;
-        split::begin_split(&backend, &manifest, &key, pk(1), 1_000, &retry())
-            .await
-            .expect("begin");
-        split::expose_targets(&backend, &manifest, &key, pk(1), 1_100, &retry())
-            .await
-            .expect("expose");
+        begin_and_expose(&backend, &manifest, &key, pk(1)).await;
 
         // Drain everything, then finalize under the injected fault.
         drain_to_zero(&backend, &manifest, &key, pk(1)).await;
@@ -1148,6 +841,7 @@ async fn finalize_recovers_from_every_commit_outcome() {
         .expect("finalize op");
         let error = txn.commit().await.expect_err("injected fault");
         assert_fault_kind(fault, &error);
+
         let mut retry_txn = write_txn(&backend, &manifest).await;
         let redriven = topology::finalize_split(
             &mut retry_txn,
@@ -1182,20 +876,9 @@ async fn finalize_recovers_from_every_commit_outcome() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drain_recovers_from_unknown_outcomes_without_losing_membership() {
     let backend = backend();
-    let runtime = make_runtime(backend.clone());
-    let index = runtime
-        .create_index("index", config(1, 4))
-        .await
-        .expect("create");
-    let manifest = read_manifest(&backend, index.logical_index_id()).await;
-    let key = tree_key(1);
+    let (runtime, index, manifest, key) = open_index(&backend, config(1, 4)).await;
     let records = seed_records(&index, 1, 6).await;
-    split::begin_split(&backend, &manifest, &key, pk(1), 1_000, &retry())
-        .await
-        .expect("begin");
-    split::expose_targets(&backend, &manifest, &key, pk(1), 1_100, &retry())
-        .await
-        .expect("expose");
+    begin_and_expose(&backend, &manifest, &key, pk(1)).await;
 
     // The first batch's commit reports an unknown outcome after applying.
     backend
@@ -1231,40 +914,6 @@ async fn drain_recovers_from_unknown_outcomes_without_losing_membership() {
     runtime.shutdown().await.expect("shutdown");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_restarted_process_rediscovers_the_durable_split_state() {
-    let durable = TestConfig {
-        durability: crate::support::Durability::Durable,
-        ..TestConfig::default()
-    };
-    let backend = MemoryBackend::with_test_config(durable);
-    let runtime = make_runtime(backend.clone());
-    let index = runtime
-        .create_index("index", config(1, 4))
-        .await
-        .expect("create");
-    let manifest = read_manifest(&backend, index.logical_index_id()).await;
-    let key = tree_key(1);
-    let records = seed_records(&index, 1, 6).await;
-    split::begin_split(&backend, &manifest, &key, pk(1), 1_000, &retry())
-        .await
-        .expect("begin");
-    split::expose_targets(&backend, &manifest, &key, pk(1), 1_100, &retry())
-        .await
-        .expect("expose");
-    split::drain_batch(&backend, &manifest, &key, pk(1), &retry())
-        .await
-        .expect("one batch");
-    runtime.shutdown().await.expect("shutdown");
-
-    // The process is gone; a reopened backend rediscovers the durable
-    // DrainingSplit state and converges it.
-    let reopened = backend.reopen();
-    let outcomes = drive_split_to_completion(&reopened, &manifest, &key, pk(1)).await;
-    assert!(matches!(outcomes.last(), Some(Advance::Completed { .. })));
-    assert_searchable(&reopened, &manifest, &key, &records).await;
-}
-
 // ---------------------------------------------------------------------------
 // Conflicts abort bounded steps and retry from fresh snapshots.
 // ---------------------------------------------------------------------------
@@ -1273,6 +922,7 @@ async fn a_restarted_process_rediscovers_the_durable_split_state() {
 async fn a_concurrent_source_write_aborts_begin_and_exposure() {
     let backend = backend();
     let (manifest, key) = seed_over_max_root(&backend).await;
+    let k = TreeKeys::new(&manifest, &key);
 
     // A concurrent insert into the source conflicts with begin's
     // update-protected Header read.
@@ -1280,24 +930,15 @@ async fn a_concurrent_source_write_aborts_begin_and_exposure() {
     topology::begin_split(&mut attempt, &key, pk(1), 1_000)
         .await
         .expect("begin op");
-    let mut concurrent = write_txn(&backend, &manifest).await;
     let header = header_of(&backend, &manifest, &key, pk(1))
         .await
         .expect("header");
-    concurrent
-        .put(
-            LogicalKey::Header {
-                index: manifest.logical_index_id(),
-                tree_key: key.clone(),
-                partition: pk(1),
-            },
-            PersistentValue::PartitionHeader(
-                PartitionHeader::new(1, header.entry_count() + 1, 1, PartitionState::Ready)
-                    .expect("header"),
-            ),
-        )
-        .await
-        .expect("concurrent write");
+    let mut concurrent = write_txn(&backend, &manifest).await;
+    put_entries(
+        &mut concurrent,
+        [k.header(pk(1), 1, header.entry_count() + 1, 1, PartitionState::Ready)],
+    )
+    .await;
     concurrent.commit().await.expect("concurrent commits");
     let error = attempt.commit().await.expect_err("begin conflicts");
     assert_eq!(error.kind(), ErrorKind::RetryableAbort);
@@ -1423,8 +1064,7 @@ async fn a_stale_worker_cannot_recreate_a_target_after_completion() {
     let trained = train_split_centroids(read_txn(&backend, &manifest).await, &key, pk(1))
         .await
         .expect("train");
-    let outcomes = drive_split_to_completion(&backend, &manifest, &key, pk(1)).await;
-    assert!(matches!(outcomes.last(), Some(Advance::Completed { .. })));
+    complete_split_via_advance(&backend, &manifest, &key, pk(1)).await;
     let key_count = backend.db_key_count();
 
     // The split is complete: the source State now says Ready (the root was
@@ -1447,31 +1087,14 @@ async fn a_stale_worker_cannot_recreate_a_target_after_completion() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_concurrent_drain_move_conflicts_with_a_foreground_delete() {
     let backend = backend();
-    let runtime = make_runtime(backend.clone());
-    let index = runtime
-        .create_index("index", config(1, 4))
-        .await
-        .expect("create");
-    let manifest = read_manifest(&backend, index.logical_index_id()).await;
-    let key = tree_key(1);
+    let (runtime, index, manifest, key) = open_index(&backend, config(1, 4)).await;
     let mut records = seed_records(&index, 1, 6).await;
-    split::begin_split(&backend, &manifest, &key, pk(1), 1_000, &retry())
-        .await
-        .expect("begin");
-    split::expose_targets(&backend, &manifest, &key, pk(1), 1_100, &retry())
-        .await
-        .expect("expose");
+    begin_and_expose(&backend, &manifest, &key, pk(1)).await;
 
     // The drain's update-protected entry read conflicts with a concurrent
     // delete of the same record; the batch retries and skips the moved entry.
     let mut attempt = write_txn(&backend, &manifest).await;
-    let candidate = topology::read_leaf_drain_candidates(&mut attempt, &key, &[(pk(1), rid(3))])
-        .await
-        .expect("read candidate")
-        .into_iter()
-        .next()
-        .expect("one slot")
-        .expect("candidate exists");
+    let candidate = read_drain_candidate(&mut attempt, &key, pk(1), rid(3)).await;
     assert!(index.delete(rid(3)).await.expect("delete"));
     records.retain(|(id, _)| *id != rid(3));
     topology::relocate_leaf_entries(
@@ -1492,128 +1115,21 @@ async fn a_concurrent_drain_move_conflicts_with_a_foreground_delete() {
 }
 
 // ---------------------------------------------------------------------------
-// Fail-closed corruption paths.
+// Fail-closed corruption and boundary paths.
 // ---------------------------------------------------------------------------
-
-/// Installs a drained non-root split fixture: root PK 1 at level 2 with leaf
-/// children PK 2 (the drained source) and PK 3, and exposed targets PK 4 and
-/// PK 5. Returns after committing the fixture.
-async fn seed_completable_non_root_split(
-    backend: &MemoryBackend,
-    manifest: &IndexManifest,
-    key: &TreeKey,
-) {
-    let mut txn = write_txn(backend, manifest).await;
-    tree_manifest::create_tree(&mut txn, key, 100)
-        .await
-        .expect("create tree");
-    txn.commit().await.expect("commit tree");
-
-    let index = manifest.logical_index_id();
-    let mut txn = write_txn(backend, manifest).await;
-    stage_drained_branch(
-        &mut txn,
-        manifest,
-        key,
-        PartitionTransition::DrainingSplit {
-            left: pk(4),
-            right: pk(5),
-            started_at_unix_millis: 200,
-        },
-    )
-    .await;
-    for target in [pk(4), pk(5)] {
-        txn.put(
-            LogicalKey::Header {
-                index,
-                tree_key: key.clone(),
-                partition: target,
-            },
-            PersistentValue::PartitionHeader(
-                PartitionHeader::new(1, 3, 1, PartitionState::ReceivingSplit).expect("header"),
-            ),
-        )
-        .await
-        .expect("put target header");
-        txn.put(
-            LogicalKey::State {
-                index,
-                tree_key: key.clone(),
-                partition: target,
-            },
-            PersistentValue::PartitionState(PartitionTransition::ReceivingSplit {
-                source: pk(2),
-                started_at_unix_millis: 150,
-            }),
-        )
-        .await
-        .expect("put target state");
-        txn.put(
-            LogicalKey::Centroid {
-                index,
-                tree_key: key.clone(),
-                partition: target,
-            },
-            PersistentValue::PartitionCentroid(PartitionCentroid::new(vec![1.0])),
-        )
-        .await
-        .expect("put target centroid");
-        txn.put(
-            LogicalKey::Synopsis {
-                index,
-                tree_key: key.clone(),
-                partition: target,
-            },
-            PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(manifest)),
-        )
-        .await
-        .expect("put target synopsis");
-        txn.put(
-            LogicalKey::DrainHeader {
-                index,
-                tree_key: key.clone(),
-                partition: target,
-            },
-            PersistentValue::DrainHeader(DrainHeader::empty()),
-        )
-        .await
-        .expect("put target drain header");
-        txn.put(
-            LogicalKey::DrainSynopsis {
-                index,
-                tree_key: key.clone(),
-                partition: target,
-            },
-            PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(manifest)),
-        )
-        .await
-        .expect("put target drain synopsis");
-    }
-    txn.commit().await.expect("commit fixture");
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn finalize_fails_closed_on_a_missing_or_duplicate_incoming_edge() {
     let backend = backend();
-    let runtime = make_runtime(backend.clone());
-    let index = runtime
-        .create_index("index", config(1, 4))
-        .await
-        .expect("create");
-    let manifest = read_manifest(&backend, index.logical_index_id()).await;
-    let key = tree_key(1);
+    let (runtime, _index, manifest, key) = open_index(&backend, config(1, 4)).await;
+    let k = TreeKeys::new(&manifest, &key);
     seed_completable_non_root_split(&backend, &manifest, &key).await;
 
     // Missing edge: remove the source's only incoming Child Entry.
     let mut txn = write_txn(&backend, &manifest).await;
-    txn.delete(LogicalKey::ChildEntry {
-        index: manifest.logical_index_id(),
-        tree_key: key.clone(),
-        partition: pk(1),
-        child: pk(2),
-    })
-    .await
-    .expect("delete edge");
+    txn.delete(k.edge_key(pk(1), pk(2)))
+        .await
+        .expect("delete edge");
     txn.commit().await.expect("commit");
     let mut txn = write_txn(&backend, &manifest).await;
     let error = topology::finalize_split(
@@ -1633,127 +1149,31 @@ async fn finalize_fails_closed_on_a_missing_or_duplicate_incoming_edge() {
     // bodies: root PK 1 at level 3 over internals PK 6 and PK 7, with the
     // source's real edge in PK 6 and a duplicate in PK 7.
     seed_completable_non_root_split(&backend, &manifest, &key).await;
-    let index_id = manifest.logical_index_id();
     let mut txn = write_txn(&backend, &manifest).await;
-    let fixture: Vec<(LogicalKey, PersistentValue)> = vec![
-        (
-            LogicalKey::Header {
-                index: index_id,
-                tree_key: key.clone(),
-                partition: pk(1),
-            },
-            PersistentValue::PartitionHeader(
-                PartitionHeader::new(3, 2, 0, PartitionState::Ready).expect("header"),
-            ),
-        ),
-        (
-            LogicalKey::Header {
-                index: index_id,
-                tree_key: key.clone(),
-                partition: pk(6),
-            },
-            PersistentValue::PartitionHeader(
-                PartitionHeader::new(2, 2, 0, PartitionState::Ready).expect("header"),
-            ),
-        ),
-        (
-            LogicalKey::State {
-                index: index_id,
-                tree_key: key.clone(),
-                partition: pk(6),
-            },
-            PersistentValue::PartitionState(PartitionTransition::Ready {
-                started_at_unix_millis: 100,
-            }),
-        ),
-        (
-            LogicalKey::Header {
-                index: index_id,
-                tree_key: key.clone(),
-                partition: pk(7),
-            },
-            PersistentValue::PartitionHeader(
-                PartitionHeader::new(2, 1, 0, PartitionState::Ready).expect("header"),
-            ),
-        ),
-        (
-            LogicalKey::State {
-                index: index_id,
-                tree_key: key.clone(),
-                partition: pk(7),
-            },
-            PersistentValue::PartitionState(PartitionTransition::Ready {
-                started_at_unix_millis: 100,
-            }),
-        ),
-        (
-            LogicalKey::ChildEntry {
-                index: index_id,
-                tree_key: key.clone(),
-                partition: pk(1),
-                child: pk(6),
-            },
-            PersistentValue::ChildEntry(ChildEntry::new(pk(6), vec![0.0])),
-        ),
-        (
-            LogicalKey::ChildEntry {
-                index: index_id,
-                tree_key: key.clone(),
-                partition: pk(1),
-                child: pk(7),
-            },
-            PersistentValue::ChildEntry(ChildEntry::new(pk(7), vec![10.0])),
-        ),
-        (
-            LogicalKey::ChildEntry {
-                index: index_id,
-                tree_key: key.clone(),
-                partition: pk(6),
-                child: pk(2),
-            },
-            PersistentValue::ChildEntry(ChildEntry::new(pk(2), vec![0.0])),
-        ),
-        (
-            LogicalKey::ChildEntry {
-                index: index_id,
-                tree_key: key.clone(),
-                partition: pk(6),
-                child: pk(3),
-            },
-            PersistentValue::ChildEntry(ChildEntry::new(pk(3), vec![10.0])),
-        ),
-        // The duplicate incoming reference.
-        (
-            LogicalKey::ChildEntry {
-                index: index_id,
-                tree_key: key.clone(),
-                partition: pk(7),
-                child: pk(2),
-            },
-            PersistentValue::ChildEntry(ChildEntry::new(pk(2), vec![0.5])),
-        ),
-    ];
-    for (key, value) in fixture {
-        txn.put(key, value).await.expect("put duplicate edge");
-    }
-    // The source's original level-2 parent edges are replaced by the depth-3
-    // shape.
-    txn.delete(LogicalKey::ChildEntry {
-        index: index_id,
-        tree_key: key.clone(),
-        partition: pk(1),
-        child: pk(2),
-    })
-    .await
-    .expect("delete level-2 edge");
-    txn.delete(LogicalKey::ChildEntry {
-        index: index_id,
-        tree_key: key.clone(),
-        partition: pk(1),
-        child: pk(3),
-    })
-    .await
-    .expect("delete level-2 sibling edge");
+    put_entries(
+        &mut txn,
+        [
+            k.ready_header(pk(1), 3, 2),
+            k.ready_header(pk(6), 2, 2),
+            k.ready_state(pk(6)),
+            k.ready_header(pk(7), 2, 1),
+            k.ready_state(pk(7)),
+            k.edge(pk(1), pk(6), 0.0),
+            k.edge(pk(1), pk(7), 10.0),
+            k.edge(pk(6), pk(2), 0.0),
+            k.edge(pk(6), pk(3), 10.0),
+            // The duplicate incoming reference.
+            k.edge(pk(7), pk(2), 0.5),
+        ],
+    )
+    .await;
+    // The source's original level-2 parent edges are replaced by the depth-3 shape.
+    txn.delete(k.edge_key(pk(1), pk(2)))
+        .await
+        .expect("delete level-2 edge");
+    txn.delete(k.edge_key(pk(1), pk(3)))
+        .await
+        .expect("delete level-2 sibling edge");
     txn.commit().await.expect("commit duplicate");
     let mut txn = write_txn(&backend, &manifest).await;
     let error = topology::finalize_split(
@@ -1774,29 +1194,17 @@ async fn finalize_fails_closed_on_a_missing_or_duplicate_incoming_edge() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn finalize_requires_exact_zero_count_and_draining_state() {
     let backend = backend();
-    let runtime = make_runtime(backend.clone());
-    let index = runtime
-        .create_index("index", config(1, 4))
-        .await
-        .expect("create");
-    let manifest = read_manifest(&backend, index.logical_index_id()).await;
-    let key = tree_key(1);
+    let (runtime, _index, manifest, key) = open_index(&backend, config(1, 4)).await;
+    let k = TreeKeys::new(&manifest, &key);
     seed_completable_non_root_split(&backend, &manifest, &key).await;
 
     // A nonzero exact count refuses completion without an entry rescan.
     let mut txn = write_txn(&backend, &manifest).await;
-    txn.put(
-        LogicalKey::Header {
-            index: manifest.logical_index_id(),
-            tree_key: key.clone(),
-            partition: pk(2),
-        },
-        PersistentValue::PartitionHeader(
-            PartitionHeader::new(1, 1, 3, PartitionState::DrainingSplit).expect("header"),
-        ),
+    put_entries(
+        &mut txn,
+        [k.header(pk(2), 1, 1, 3, PartitionState::DrainingSplit)],
     )
-    .await
-    .expect("put nonzero header");
+    .await;
     txn.commit().await.expect("commit");
     let mut txn = write_txn(&backend, &manifest).await;
     let outcome = topology::finalize_split(
@@ -1831,23 +1239,11 @@ async fn finalize_requires_exact_zero_count_and_draining_state() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drain_fails_closed_on_an_inconsistent_entry() {
     let backend = backend();
-    let runtime = make_runtime(backend.clone());
-    let index = runtime
-        .create_index("index", config(1, 4))
-        .await
-        .expect("create");
-    let manifest = read_manifest(&backend, index.logical_index_id()).await;
-    let key = tree_key(1);
+    let (runtime, index, manifest, key) = open_index(&backend, config(1, 4)).await;
     let records = seed_records(&index, 1, 6).await;
-    split::begin_split(&backend, &manifest, &key, pk(1), 1_000, &retry())
-        .await
-        .expect("begin");
-    split::expose_targets(&backend, &manifest, &key, pk(1), 1_100, &retry())
-        .await
-        .expect("expose");
+    begin_and_expose(&backend, &manifest, &key, pk(1)).await;
 
-    // Corrupt one Record Location through the raw seam: it names a leaf that
-    // is not the source.
+    // Corrupt one Record Location through the raw seam.
     let mut raw = backend.begin_write().await.expect("begin write");
     raw.put(
         Bytes::from(
@@ -1863,94 +1259,15 @@ async fn drain_fails_closed_on_an_inconsistent_entry() {
         .await
         .expect_err("malformed location");
     assert_eq!(error.kind(), ErrorKind::Corruption);
-    // The corrupted source stays put for offline diagnosis.
-    assert_searchable_present(&backend, &manifest, &key, &records, &[rid(2)]).await;
-
-    runtime.shutdown().await.expect("shutdown");
-}
-
-/// Membership assertion tolerant of one corrupted record: every other record
-/// keeps exact membership.
-async fn assert_searchable_present(
-    backend: &MemoryBackend,
-    manifest: &IndexManifest,
-    key: &TreeKey,
-    records: &[(Bytes, f32)],
-    except: &[Bytes],
-) {
-    let kept: Vec<(Bytes, f32)> = records
-        .iter()
-        .filter(|(id, _)| !except.contains(id))
-        .cloned()
-        .collect();
-    let leaves = reachable_leaves(backend, manifest, key).await;
-    for (id, _) in &kept {
-        let location = location_of(backend, manifest, id).await.expect("location");
+    // The corrupted source stays put for offline diagnosis; every other record
+    // keeps exact membership.
+    let leaves = reachable_leaves(&backend, &manifest, &key).await;
+    for (id, _) in records.iter().filter(|(id, _)| *id != rid(2)) {
+        let location = location_of(&backend, &manifest, id)
+            .await
+            .expect("location");
         assert!(leaves.contains_key(&location.leaf()));
     }
-}
-
-// ---------------------------------------------------------------------------
-// Recovery and fail-closed regressions.
-// ---------------------------------------------------------------------------
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn steps_on_a_completed_non_root_split_are_harmless_noops() {
-    let backend = backend();
-    let runtime = make_runtime(backend.clone());
-    let index = runtime
-        .create_index("index", config(1, 4))
-        .await
-        .expect("create");
-    let manifest = read_manifest(&backend, index.logical_index_id()).await;
-    let key = tree_key(1);
-    seed_completable_non_root_split(&backend, &manifest, &key).await;
-
-    // Complete the split: both targets promote and the source is removed.
-    let mut txn = write_txn(&backend, &manifest).await;
-    let completed = topology::finalize_split(
-        &mut txn,
-        &key,
-        pk(2),
-        300,
-        topology::SourceRemoval::PointDeletes,
-    )
-    .await
-    .expect("finalize op");
-    assert!(matches!(
-        completed,
-        topology::SplitCompletion::Completed { .. }
-    ));
-    txn.commit().await.expect("commit finalize");
-    assert!(state_of(&backend, &manifest, &key, pk(2)).await.is_none());
-    assert!(header_of(&backend, &manifest, &key, pk(2)).await.is_none());
-
-    // A competing or recovering worker that re-drives any step of the
-    // finished split observes the removal and gets a graceful outcome, never
-    // a spurious Corruption (maintenance.md §3).
-    let start = split::begin_split(&backend, &manifest, &key, pk(2), 400, &retry())
-        .await
-        .expect("begin");
-    assert_eq!(start, topology::SplitStart::NotEligible);
-    let exposure = split::expose_targets(&backend, &manifest, &key, pk(2), 400, &retry())
-        .await
-        .expect("expose");
-    assert_eq!(exposure, split::TargetExposure::SourceAdvanced);
-    let drained = split::drain_batch(&backend, &manifest, &key, pk(2), &retry())
-        .await
-        .expect("drain");
-    assert_eq!(drained, split::DrainStep::SourceAdvanced);
-    let completion = split::complete_split(&backend, &manifest, &key, pk(2), 400, &retry())
-        .await
-        .expect("complete");
-    assert!(matches!(
-        completion,
-        topology::SplitCompletion::Completed { .. }
-    ));
-    let advance = split::advance(&backend, &manifest, &key, pk(2), 400, &retry())
-        .await
-        .expect("advance");
-    assert_eq!(advance, Advance::Idle);
 
     runtime.shutdown().await.expect("shutdown");
 }
@@ -1958,13 +1275,7 @@ async fn steps_on_a_completed_non_root_split_are_harmless_noops() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn steps_on_a_dropped_index_report_the_lifecycle_error() {
     let backend = backend();
-    let runtime = make_runtime(backend.clone());
-    let index = runtime
-        .create_index("index", config(1, 4))
-        .await
-        .expect("create");
-    let manifest = read_manifest(&backend, index.logical_index_id()).await;
-    let key = tree_key(1);
+    let (runtime, _index, manifest, key) = open_index(&backend, config(1, 4)).await;
     runtime.drop_index("index").await.expect("drop");
 
     // The read phase validates the persisted Manifest like every other
@@ -1985,21 +1296,9 @@ async fn steps_on_a_dropped_index_report_the_lifecycle_error() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drain_moves_bounded_batches_and_refreshes_target_authority() {
     let backend = backend();
-    let runtime = make_runtime(backend.clone());
-    let index = runtime
-        .create_index("index", config(1, 4))
-        .await
-        .expect("create");
-    let manifest = read_manifest(&backend, index.logical_index_id()).await;
-    let key = tree_key(1);
+    let (runtime, index, manifest, key) = open_index(&backend, config(1, 4)).await;
     let records = seed_records(&index, 1, 10).await;
-
-    split::begin_split(&backend, &manifest, &key, pk(1), 1_000, &retry())
-        .await
-        .expect("begin");
-    split::expose_targets(&backend, &manifest, &key, pk(1), 1_100, &retry())
-        .await
-        .expect("expose");
+    begin_and_expose(&backend, &manifest, &key, pk(1)).await;
 
     // Newly exposed targets start empty with a zero epoch.
     for target in [pk(2), pk(3)] {
@@ -2010,38 +1309,26 @@ async fn drain_moves_bounded_batches_and_refreshes_target_authority() {
         assert_eq!(header.cache_epoch(), 0);
     }
 
+    // Snapshot the source entries to prove verbatim RaBitQ copies after drain.
+    let before: BTreeMap<Bytes, LeafEntry> = scan_leaf_entries(&backend, &manifest, &key, pk(1))
+        .await
+        .into_iter()
+        .map(|entry| (entry.record_id().clone(), entry))
+        .collect();
+
     // The configured threshold caps the batch at one partition's worth of
     // entries, so the exact count drives three bounded batches.
-    let first = split::drain_batch(&backend, &manifest, &key, pk(1), &retry())
-        .await
-        .expect("first batch");
-    assert_eq!(
-        first,
-        split::DrainStep::Drained {
-            moved: 4,
-            remaining: 6
-        }
-    );
-    let second = split::drain_batch(&backend, &manifest, &key, pk(1), &retry())
-        .await
-        .expect("second batch");
-    assert_eq!(
-        second,
-        split::DrainStep::Drained {
-            moved: 4,
-            remaining: 2
-        }
-    );
-    let third = split::drain_batch(&backend, &manifest, &key, pk(1), &retry())
-        .await
-        .expect("third batch");
-    assert_eq!(
-        third,
-        split::DrainStep::Drained {
-            moved: 2,
-            remaining: 0
-        }
-    );
+    for (expected_moved, expected_remaining) in [(4, 6), (4, 2), (2, 0)] {
+        assert_eq!(
+            split::drain_batch(&backend, &manifest, &key, pk(1), &retry())
+                .await
+                .expect("drain batch"),
+            split::DrainStep::Drained {
+                moved: expected_moved,
+                remaining: expected_remaining,
+            }
+        );
+    }
 
     // During ReceivingSplit, drained entries update the DrainHeader and
     // DrainSynopsis sidecars while leaving the primary Header and Synopsis
@@ -2089,9 +1376,12 @@ async fn drain_moves_bounded_batches_and_refreshes_target_authority() {
         completion,
         topology::SplitCompletion::Completed { .. }
     ));
-    // Split completion folds DrainHeader and DrainSynopsis into Header and
-    // Synopsis, bumps the epoch past the combined epoch, and deletes both
-    // sidecar keys.
+
+    // Root conversion deletes the obsolete leaf root Synopsis, installs target
+    // Child Entries matching persisted centroids, folds DrainHeader/DrainSynopsis
+    // into primary authority, bumps the epoch past the combined epoch, and
+    // deletes both sidecar keys.
+    assert_eq!(synopsis_of(&backend, &manifest, &key, pk(1)).await, None);
     for target in [pk(2), pk(3)] {
         let count = expected_counts[&target];
         let header = header_of(&backend, &manifest, &key, target)
@@ -2112,6 +1402,39 @@ async fn drain_moves_bounded_batches_and_refreshes_target_authority() {
             drain_synopsis_of(&backend, &manifest, &key, target).await,
             None
         );
+        let edge = edge_of(&backend, &manifest, &key, pk(1), target)
+            .await
+            .expect("target edge");
+        let centroid = centroid_of(&backend, &manifest, &key, target)
+            .await
+            .expect("target centroid");
+        assert_eq!(edge.centroid(), centroid.components());
+    }
+
+    // Every drained entry moved to its nearer target (Partition Key tie-break)
+    // with its absolute RaBitQ Leaf Entry bytes copied verbatim.
+    let left_centroid = centroid_of(&backend, &manifest, &key, pk(2))
+        .await
+        .expect("left centroid")
+        .components()[0];
+    let right_centroid = centroid_of(&backend, &manifest, &key, pk(3))
+        .await
+        .expect("right centroid")
+        .components()[0];
+    for (id, x) in &records {
+        let location = location_of(&backend, &manifest, id)
+            .await
+            .expect("location");
+        let expected = if (x - right_centroid).abs() < (x - left_centroid).abs() {
+            pk(3)
+        } else {
+            pk(2)
+        };
+        assert_eq!(location.leaf(), expected, "nearer target for x = {x}");
+        let entry = leaf_entry_of(&backend, &manifest, &key, location.leaf(), id)
+            .await
+            .expect("entry");
+        assert_eq!(&entry, &before[id], "RaBitQ payload copied verbatim");
     }
     assert_searchable(&backend, &manifest, &key, &records).await;
     runtime.shutdown().await.expect("shutdown");
@@ -2120,47 +1443,30 @@ async fn drain_moves_bounded_batches_and_refreshes_target_authority() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drain_fails_closed_when_the_count_disagrees_with_the_entries() {
     let backend = backend();
-    let runtime = make_runtime(backend.clone());
-    let index = runtime
-        .create_index("index", config(1, 4))
-        .await
-        .expect("create");
-    let manifest = read_manifest(&backend, index.logical_index_id()).await;
-    let key = tree_key(1);
+    let (runtime, _index, manifest, key) = open_index(&backend, config(1, 4)).await;
 
     // A DrainingSplit leaf root whose exact count claims one entry while the
     // entry range is empty: within one snapshot the two must agree. The
     // drain read phase fails before any target key is read, so the fixture
     // needs only the source's authority pair.
     create_committed_tree(&backend, &manifest, &key).await;
+    let k = TreeKeys::new(&manifest, &key);
     let mut txn = write_txn(&backend, &manifest).await;
-    let index_id = manifest.logical_index_id();
-    txn.put(
-        LogicalKey::Header {
-            index: index_id,
-            tree_key: key.clone(),
-            partition: pk(1),
-        },
-        PersistentValue::PartitionHeader(
-            PartitionHeader::new(1, 1, 0, PartitionState::DrainingSplit).expect("header"),
-        ),
+    put_entries(
+        &mut txn,
+        [
+            k.header(pk(1), 1, 1, 0, PartitionState::DrainingSplit),
+            k.state(
+                pk(1),
+                PartitionTransition::DrainingSplit {
+                    left: pk(2),
+                    right: pk(3),
+                    started_at_unix_millis: 200,
+                },
+            ),
+        ],
     )
-    .await
-    .expect("put source header");
-    txn.put(
-        LogicalKey::State {
-            index: index_id,
-            tree_key: key.clone(),
-            partition: pk(1),
-        },
-        PersistentValue::PartitionState(PartitionTransition::DrainingSplit {
-            left: pk(2),
-            right: pk(3),
-            started_at_unix_millis: 200,
-        }),
-    )
-    .await
-    .expect("put source state");
+    .await;
     txn.commit().await.expect("commit fixture");
 
     let error = split::drain_batch(&backend, &manifest, &key, pk(1), &retry())
@@ -2180,13 +1486,7 @@ async fn non_root_finalize_recovers_from_an_unknown_commit_outcome() {
             topology::SourceRemoval::TransactionalClear,
         ),
     ] {
-        let runtime = make_runtime(backend.clone());
-        let index = runtime
-            .create_index("index", config(1, 4))
-            .await
-            .expect("create");
-        let manifest = read_manifest(&backend, index.logical_index_id()).await;
-        let key = tree_key(1);
+        let (runtime, _index, manifest, key) = open_index(&backend, config(1, 4)).await;
         seed_completable_non_root_split(&backend, &manifest, &key).await;
 
         // Finalize under an injected applied-but-unknown commit outcome.
@@ -2233,31 +1533,24 @@ async fn non_root_finalize_recovers_from_an_unknown_commit_outcome() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exposure_validates_the_source_before_reporting_targets() {
     let backend = backend();
-    let runtime = make_runtime(backend.clone());
-    let index = runtime
-        .create_index("index", config(1, 4))
-        .await
-        .expect("create");
-    let manifest = read_manifest(&backend, index.logical_index_id()).await;
-    let key = tree_key(1);
+    let (runtime, _index, manifest, key) = open_index(&backend, config(1, 4)).await;
     create_committed_tree(&backend, &manifest, &key).await;
+    let k = TreeKeys::new(&manifest, &key);
 
     // Target exposure requires agreement between the source Header and State.
     let mut txn = write_txn(&backend, &manifest).await;
-    txn.put(
-        LogicalKey::State {
-            index: index.logical_index_id(),
-            tree_key: key.clone(),
-            partition: pk(1),
-        },
-        PersistentValue::PartitionState(PartitionTransition::DrainingSplit {
-            left: pk(2),
-            right: pk(3),
-            started_at_unix_millis: 200,
-        }),
+    put_entries(
+        &mut txn,
+        [k.state(
+            pk(1),
+            PartitionTransition::DrainingSplit {
+                left: pk(2),
+                right: pk(3),
+                started_at_unix_millis: 200,
+            },
+        )],
     )
-    .await
-    .expect("put state beside Ready header");
+    .await;
     txn.commit().await.expect("commit");
     let policy = retry();
     let expose = || split::expose_targets(&backend, &manifest, &key, pk(1), 400, &policy);
@@ -2267,13 +1560,9 @@ async fn exposure_validates_the_source_before_reporting_targets() {
     );
 
     let mut txn = write_txn(&backend, &manifest).await;
-    txn.delete(LogicalKey::Header {
-        index: index.logical_index_id(),
-        tree_key: key.clone(),
-        partition: pk(1),
-    })
-    .await
-    .expect("delete header");
+    txn.delete(k.header_key(pk(1)))
+        .await
+        .expect("delete header");
     txn.commit().await.expect("commit");
     assert_eq!(
         expose().await.expect_err("missing header").kind(),
@@ -2285,91 +1574,36 @@ async fn exposure_validates_the_source_before_reporting_targets() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exposure_fails_closed_on_a_torn_target_without_committing() {
     let backend = backend();
-    let runtime = make_runtime(backend.clone());
-    let index = runtime
-        .create_index("index", config(1, 4))
-        .await
-        .expect("create");
-    let manifest = read_manifest(&backend, index.logical_index_id()).await;
-    let key = tree_key(1);
+    let (runtime, _index, manifest, key) = open_index(&backend, config(1, 4)).await;
 
     // A Splitting leaf root whose left target carries only its State: Header
     // and Centroid are missing — a torn committed state.
     create_committed_tree(&backend, &manifest, &key).await;
+    let k = TreeKeys::new(&manifest, &key);
     let mut txn = write_txn(&backend, &manifest).await;
-    let index_id = manifest.logical_index_id();
-    txn.put(
-        LogicalKey::Header {
-            index: index_id,
-            tree_key: key.clone(),
-            partition: pk(1),
-        },
-        PersistentValue::PartitionHeader(
-            PartitionHeader::new(1, 6, 0, PartitionState::Splitting).expect("header"),
-        ),
-    )
-    .await
-    .expect("put source header");
-    txn.put(
-        LogicalKey::State {
-            index: index_id,
-            tree_key: key.clone(),
-            partition: pk(1),
-        },
-        PersistentValue::PartitionState(PartitionTransition::Splitting {
-            left: pk(2),
-            right: pk(3),
-            started_at_unix_millis: 200,
-        }),
-    )
-    .await
-    .expect("put source state");
-    txn.put(
-        LogicalKey::State {
-            index: index_id,
-            tree_key: key.clone(),
-            partition: pk(2),
-        },
-        PersistentValue::PartitionState(PartitionTransition::ReceivingSplit {
-            source: pk(1),
-            started_at_unix_millis: 200,
-        }),
-    )
-    .await
-    .expect("put torn target state");
-    for (key_part, value) in [
-        (
-            LogicalKey::Header {
-                index: index_id,
-                tree_key: key.clone(),
-                partition: pk(3),
-            },
-            PersistentValue::PartitionHeader(
-                PartitionHeader::new(1, 0, 0, PartitionState::ReceivingSplit).expect("header"),
+    let receiving = PartitionTransition::ReceivingSplit {
+        source: pk(1),
+        started_at_unix_millis: 200,
+    };
+    put_entries(
+        &mut txn,
+        [
+            k.header(pk(1), 1, 6, 0, PartitionState::Splitting),
+            k.state(
+                pk(1),
+                PartitionTransition::Splitting {
+                    left: pk(2),
+                    right: pk(3),
+                    started_at_unix_millis: 200,
+                },
             ),
-        ),
-        (
-            LogicalKey::State {
-                index: index_id,
-                tree_key: key.clone(),
-                partition: pk(3),
-            },
-            PersistentValue::PartitionState(PartitionTransition::ReceivingSplit {
-                source: pk(1),
-                started_at_unix_millis: 200,
-            }),
-        ),
-        (
-            LogicalKey::Centroid {
-                index: index_id,
-                tree_key: key.clone(),
-                partition: pk(3),
-            },
-            PersistentValue::PartitionCentroid(PartitionCentroid::new(vec![1.0])),
-        ),
-    ] {
-        txn.put(key_part, value).await.expect("put target");
-    }
+            k.state(pk(2), receiving),
+            k.header(pk(3), 1, 0, 0, PartitionState::ReceivingSplit),
+            k.state(pk(3), receiving),
+            k.centroid(pk(3), 1.0),
+        ],
+    )
+    .await;
     txn.commit().await.expect("commit fixture");
 
     // Exposure refuses to commit against a pre-existing target: under the
@@ -2409,36 +1643,19 @@ async fn exposure_fails_closed_on_a_torn_target_without_committing() {
 async fn leaf_relocation_rejects_duplicate_and_existing_destinations() {
     for existing in [false, true] {
         let backend = backend();
-        let runtime = make_runtime(backend.clone());
-        let index = runtime
-            .create_index("index", config(1, 4))
-            .await
-            .expect("create");
-        let manifest = read_manifest(&backend, index.logical_index_id()).await;
-        let key = tree_key(1);
+        let (runtime, index, manifest, key) = open_index(&backend, config(1, 4)).await;
         let records = seed_records(&index, 1, 6).await;
-        split::begin_split(&backend, &manifest, &key, pk(1), 1_000, &retry())
-            .await
-            .expect("begin");
-        split::expose_targets(&backend, &manifest, &key, pk(1), 1_100, &retry())
-            .await
-            .expect("expose");
+        begin_and_expose(&backend, &manifest, &key, pk(1)).await;
+
         let mut txn = write_txn(&backend, &manifest).await;
         let ids = if existing {
-            vec![rid(3)]
+            vec![(pk(1), rid(3))]
         } else {
-            vec![rid(3), rid(3)]
+            vec![(pk(1), rid(3)), (pk(1), rid(3))]
         };
-        let candidates = topology::read_leaf_drain_candidates(
-            &mut txn,
-            &key,
-            &ids.iter()
-                .cloned()
-                .map(|id| (pk(1), id))
-                .collect::<Vec<_>>(),
-        )
-        .await
-        .expect("read candidates");
+        let candidates = topology::read_leaf_drain_candidates(&mut txn, &key, &ids)
+            .await
+            .expect("read candidates");
         if existing {
             // Uncommitted writes must be visible to the uniqueness check.
             txn.put(
@@ -2475,19 +1692,10 @@ async fn leaf_relocation_rejects_duplicate_and_existing_destinations() {
 async fn leaf_relocation_conflicts_with_a_concurrent_destination_insert() {
     let backend = backend();
     let (manifest, key) = seed_over_max_root(&backend).await;
-    split::begin_split(&backend, &manifest, &key, pk(1), 1_000, &retry())
-        .await
-        .expect("begin");
-    split::expose_targets(&backend, &manifest, &key, pk(1), 1_100, &retry())
-        .await
-        .expect("expose");
+    begin_and_expose(&backend, &manifest, &key, pk(1)).await;
+
     let mut attempt = write_txn(&backend, &manifest).await;
-    let candidate = topology::read_leaf_drain_candidates(&mut attempt, &key, &[(pk(1), rid(3))])
-        .await
-        .expect("read candidate")
-        .pop()
-        .expect("slot")
-        .expect("candidate");
+    let candidate = read_drain_candidate(&mut attempt, &key, pk(1), rid(3)).await;
     let entry = candidate.entry().clone();
     topology::relocate_leaf_entries(
         &mut attempt,
@@ -2525,19 +1733,12 @@ async fn leaf_relocation_conflicts_with_a_concurrent_destination_insert() {
 async fn independent_capacities_govern_online_leaf_and_internal_splits() {
     for (leaf_min, leaf_max, internal_min, internal_max) in [(2, 4, 1, 2), (1, 2, 2, 8)] {
         let backend = backend();
-        let runtime = make_runtime(backend.clone());
-        let index = runtime
-            .create_index(
-                "capacity",
-                config(leaf_min, leaf_max)
-                    .with_internal_partition_entries(internal_min, internal_max)
-                    .unwrap(),
-            )
-            .await
+        let cfg = config(leaf_min, leaf_max)
+            .with_internal_partition_entries(internal_min, internal_max)
             .unwrap();
-        let manifest = read_manifest(&backend, index.logical_index_id()).await;
-        let key = tree_key(1);
+        let (runtime, index, manifest, key) = open_index(&backend, cfg).await;
         let records = seed_records(&index, 1, 48).await;
+
         for pass in 0..100 {
             let mut split_any = false;
             for partition in all_partitions(&backend, &manifest, &key).await {
@@ -2545,9 +1746,7 @@ async fn independent_capacities_govern_online_leaf_and_internal_splits() {
                     .await
                     .unwrap();
                 if header.entry_count() > index.config().max_partition_entries(header.level()) {
-                    let outcomes =
-                        drive_split_to_completion(&backend, &manifest, &key, partition).await;
-                    assert!(matches!(outcomes.last(), Some(Advance::Completed { .. })));
+                    complete_split_via_advance(&backend, &manifest, &key, partition).await;
                     split_any = true;
                 }
             }
@@ -2589,30 +1788,13 @@ async fn independent_capacities_govern_online_leaf_and_internal_splits() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_foreground_insert_and_split_drain_commit_without_conflict() {
     let backend = backend();
-    let runtime = make_runtime(backend.clone());
-    let index = runtime
-        .create_index("zero-conflict", config(1, 4))
-        .await
-        .expect("create");
-    let manifest = read_manifest(&backend, index.logical_index_id()).await;
-    let key = tree_key(1);
+    let (runtime, index, manifest, key) = open_index(&backend, config(1, 4)).await;
     let mut records = seed_records(&index, 1, 6).await;
-
-    split::begin_split(&backend, &manifest, &key, pk(1), 1_000, &retry())
-        .await
-        .expect("begin");
-    split::expose_targets(&backend, &manifest, &key, pk(1), 1_100, &retry())
-        .await
-        .expect("expose");
+    begin_and_expose(&backend, &manifest, &key, pk(1)).await;
 
     // Open a drain transaction moving record 0 from pk(1) to pk(2).
     let mut drain_txn = write_txn(&backend, &manifest).await;
-    let candidate = topology::read_leaf_drain_candidates(&mut drain_txn, &key, &[(pk(1), rid(0))])
-        .await
-        .expect("read candidate")
-        .pop()
-        .expect("slot")
-        .expect("candidate");
+    let candidate = read_drain_candidate(&mut drain_txn, &key, pk(1), rid(0)).await;
     let sample_entry = candidate.entry().clone();
     let sample_vec = candidate.record().vector().to_vec();
     topology::relocate_leaf_entries(
@@ -2627,23 +1809,21 @@ async fn concurrent_foreground_insert_and_split_drain_commit_without_conflict() 
     // While drain_txn is still open, execute and commit a foreground insert
     // directly into the same ReceivingSplit target pk(2).
     let new_id = rid(99);
-    let new_vec = sample_vec;
-    let new_fields = vec![ktann::api::Value::I64(1), ktann::api::Value::I64(99)];
-    let new_record = ktann::storage::values::VectorRecord::new(
+    let new_record = VectorRecord::new(
         new_id.clone(),
-        new_vec.clone(),
-        new_fields.clone(),
+        sample_vec.clone(),
+        vec![Value::I64(1), Value::I64(99)],
     );
     let new_entry = LeafEntry::new(
         new_id.clone(),
-        vec![ktann::api::Value::I64(99)],
+        vec![Value::I64(99)],
         sample_entry.rabitq().clone(),
     );
-    let target_loc = ktann::storage::values::RecordLocation::new(key.clone(), pk(2));
+    let target_loc = RecordLocation::new(key.clone(), pk(2));
     {
         let mut fg_txn = write_txn(&backend, &manifest).await;
         let mut deferred = fg_txn.mutations();
-        ktann::storage::membership::insert_record(
+        membership::insert_record(
             &mut fg_txn,
             &mut deferred,
             &new_record,
@@ -2657,13 +1837,13 @@ async fn concurrent_foreground_insert_and_split_drain_commit_without_conflict() 
         fg_txn.commit().await.expect("foreground insert commits");
     }
 
-    // The concurrent drain transaction must ALSO commit without RetryableAbort!
+    // The concurrent drain transaction must ALSO commit without RetryableAbort.
     drain_txn
         .commit()
         .await
         .expect("drain commits without conflicting on target Header/Synopsis");
 
-    records.push((new_id, new_vec[0]));
+    records.push((new_id, sample_vec[0]));
     assert_eq!(
         header_of(&backend, &manifest, &key, pk(2))
             .await
@@ -2679,17 +1859,9 @@ async fn concurrent_foreground_insert_and_split_drain_commit_without_conflict() 
         1
     );
     assert_searchable(&backend, &manifest, &key, &records).await;
-    let report = index
-        .verify(ktann::api::VerifyOptions::default())
-        .await
-        .expect("verify");
-    assert!(
-        report.complete && report.issues.is_empty(),
-        "{:?}",
-        report.issues
-    );
+    assert_verify_clean(&index).await;
 
-    drive_split_to_completion(&backend, &manifest, &key, pk(1)).await;
+    complete_split_via_advance(&backend, &manifest, &key, pk(1)).await;
     assert_searchable(&backend, &manifest, &key, &records).await;
     runtime.shutdown().await.expect("shutdown");
 }
@@ -2700,21 +1872,9 @@ async fn concurrent_foreground_insert_and_split_drain_commit_without_conflict() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn foreground_delete_and_cross_leaf_replace_fall_through_to_drain_header() {
     let backend = backend();
-    let runtime = make_runtime(backend.clone());
-    let index = runtime
-        .create_index("drain-delete", config(1, 4))
-        .await
-        .expect("create");
-    let manifest = read_manifest(&backend, index.logical_index_id()).await;
-    let key = tree_key(1);
+    let (runtime, index, manifest, key) = open_index(&backend, config(1, 4)).await;
     let mut records = seed_records(&index, 1, 6).await;
-
-    split::begin_split(&backend, &manifest, &key, pk(1), 1_000, &retry())
-        .await
-        .expect("begin");
-    split::expose_targets(&backend, &manifest, &key, pk(1), 1_100, &retry())
-        .await
-        .expect("expose");
+    begin_and_expose(&backend, &manifest, &key, pk(1)).await;
     drain_to_zero(&backend, &manifest, &key, pk(1)).await;
 
     // All 6 entries sit in DrainHeader (primary Header count is 0 on both targets).
@@ -2773,29 +1933,13 @@ async fn foreground_delete_and_cross_leaf_replace_fall_through_to_drain_header()
     assert_eq!(new_drain.entry_count(), old_drain.entry_count() - 1);
     assert_eq!(new_drain.cache_epoch(), old_drain.cache_epoch() + 1);
 
-    let report = index
-        .verify(ktann::api::VerifyOptions::default())
-        .await
-        .expect("verify mid-drain");
-    assert!(
-        report.complete && report.issues.is_empty(),
-        "{:?}",
-        report.issues
-    );
+    assert_verify_clean(&index).await;
 
     split::complete_split(&backend, &manifest, &key, pk(1), 1_300, &retry())
         .await
         .expect("complete");
     assert_searchable(&backend, &manifest, &key, &records).await;
-    let final_report = index
-        .verify(ktann::api::VerifyOptions::default())
-        .await
-        .expect("verify post-complete");
-    assert!(
-        final_report.complete && final_report.issues.is_empty(),
-        "{:?}",
-        final_report.issues
-    );
+    assert_verify_clean(&index).await;
     runtime.shutdown().await.expect("shutdown");
 }
 
@@ -2804,13 +1948,7 @@ async fn foreground_delete_and_cross_leaf_replace_fall_through_to_drain_header()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn batched_exposure_and_leaf_relocation_bound_backend_calls() {
     let backend = backend();
-    let runtime = make_runtime(backend.clone());
-    let index = runtime
-        .create_index("batched-ops", config(1, 8))
-        .await
-        .expect("create");
-    let manifest = read_manifest(&backend, index.logical_index_id()).await;
-    let key = tree_key(1);
+    let (runtime, index, manifest, key) = open_index(&backend, config(1, 8)).await;
     seed_records(&index, 1, 10).await;
 
     split::begin_split(&backend, &manifest, &key, pk(1), 1_000, &retry())
@@ -2879,14 +2017,8 @@ async fn batched_exposure_and_leaf_relocation_bound_backend_calls() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn relocate_child_entries_accumulates_multiple_target_headers_directly() {
     let backend = backend();
-    let runtime = make_runtime(backend.clone());
-    let index = runtime
-        .create_index("multi-target-child-reloc", config(1, 8))
-        .await
-        .expect("create");
-    let manifest = read_manifest(&backend, index.logical_index_id()).await;
-    let key = tree_key(1);
-    let index_id = manifest.logical_index_id();
+    let (runtime, _index, manifest, key) = open_index(&backend, config(1, 8)).await;
+    let k = TreeKeys::new(&manifest, &key);
 
     let source = pk(10);
     let targets = [pk(20), pk(30), pk(40)];
@@ -2905,51 +2037,23 @@ async fn relocate_child_entries_accumulates_multiple_target_headers_directly() {
 
     {
         let mut txn = write_txn(&backend, &manifest).await;
-        txn.put(
-            LogicalKey::Header {
-                index: index_id,
-                tree_key: key.clone(),
-                partition: source,
-            },
-            PersistentValue::PartitionHeader(
-                PartitionHeader::new(2, 6, 10, PartitionState::Merging).expect("source header"),
-            ),
-        )
-        .await
-        .expect("put source header");
+        let mut puts = vec![k.header(source, 2, 6, 10, PartitionState::Merging)];
         for (idx, &target) in targets.iter().enumerate() {
-            txn.put(
-                LogicalKey::Header {
-                    index: index_id,
-                    tree_key: key.clone(),
-                    partition: target,
-                },
-                PersistentValue::PartitionHeader(
-                    PartitionHeader::new(
-                        2,
-                        (idx + 1) as u32,
-                        (idx + 1) as u64,
-                        PartitionState::Ready,
-                    )
-                    .expect("target header"),
-                ),
-            )
-            .await
-            .expect("put target header");
+            puts.push(k.header(
+                target,
+                2,
+                (idx + 1) as u32,
+                (idx + 1) as u64,
+                PartitionState::Ready,
+            ));
         }
         for (entry, _) in &moved_children {
-            txn.put(
-                LogicalKey::ChildEntry {
-                    index: index_id,
-                    tree_key: key.clone(),
-                    partition: source,
-                    child: entry.child(),
-                },
+            puts.push((
+                k.edge_key(source, entry.child()),
                 PersistentValue::ChildEntry(entry.clone()),
-            )
-            .await
-            .expect("put source child");
+            ));
         }
+        put_entries(&mut txn, puts).await;
         txn.commit().await.expect("commit setup");
     }
 
@@ -2999,6 +2103,5 @@ async fn relocate_child_entries_accumulates_multiple_target_headers_directly() {
         assert_eq!(actual, expected_children);
     }
 
-    drop(index);
     runtime.shutdown().await.expect("shutdown");
 }

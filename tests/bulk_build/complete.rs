@@ -1,9 +1,33 @@
 //! Complete worker, multi-worker collaboration, publication, and reclamation tests.
 
-use super::*;
-use ktann::api::{BulkBuildJob, BulkWorkerOptions, Index, LogicalIndexId};
+use std::fs;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
-pub(super) fn worker_options(dir: &tempfile::TempDir) -> BulkWorkerOptions {
+use bytes::Bytes;
+use ktann::api::{
+    BulkBuildJob, BulkBuildOptions, BulkBuildStatus, BulkWorkerOptions, ErrorKind, GetOptions,
+    LocalGraphConfig, LogicalIndexId, Metric, Mutation, OperationOptions, PayloadProjection,
+    Result, RuntimeConfig, SearchRequest,
+};
+use ktann::bulk::InputSnapshot;
+use ktann::runtime::Runtime;
+use ktann::storage::ReadLogicalTxn;
+use ktann::storage::backend::{
+    AdmissionBudget, Backend, Capabilities, HardLimits, ReadOps, ReadTxn, ScanLimits, ScanPage,
+    WriteTxn,
+};
+use ktann::storage::keys::{self, KeyRange, LogicalKey};
+use ktann::storage::values::{BuildState, PersistentValue, ValueCodec, VectorRecord};
+use ktann_memory::test_support::{CommitFault, TestConfig};
+use ktann_memory::{MemoryBackend, MemoryReadTxn, MemoryWriteTxn};
+use tokio_util::sync::CancellationToken;
+
+use crate::common::{assert_verified, config, construction_options, record, runtime};
+use crate::load::{Gate, Gated, TEST_MAX_TXN_BYTES, TEST_MAX_TXN_MUTATIONS, reservation};
+
+fn worker_options(dir: &tempfile::TempDir) -> BulkWorkerOptions {
     let root = dir.path().join("work");
     if !root.exists() {
         fs::create_dir(&root).unwrap();
@@ -43,18 +67,6 @@ fn gated_runtime() -> (MemoryBackend, Arc<Gate>, Runtime<Gated>) {
     (memory, gate, rt)
 }
 
-async fn assert_verified<B: Backend>(index: &Index<B>, expected_records: Option<u64>) {
-    let report = index.verify(VerifyOptions::default()).await.unwrap();
-    assert!(
-        report.complete && report.issues.is_empty(),
-        "{:?}",
-        report.issues
-    );
-    if let Some(count) = expected_records {
-        assert_eq!(report.objects.vector_records, count);
-    }
-}
-
 async fn start_l2_build<B: Backend>(
     rt: &Runtime<B>,
     dir: &tempfile::TempDir,
@@ -77,7 +89,7 @@ async fn reset_build_state_reserved<B: Backend>(memory: &MemoryBackend, job: &Bu
     let mut wtxn = memory.begin_write().await.unwrap();
     let reserved = ValueCodec::bootstrap()
         .encode(&PersistentValue::BuildState(Box::new(
-            ktann::storage::values::BuildState::reserved(job.descriptor().clone()),
+            BuildState::reserved(job.descriptor().clone()),
         )))
         .unwrap();
     wtxn.put(
@@ -158,7 +170,7 @@ impl ReadOps for ScanCountingReadTxn {
     }
 }
 
-impl ktann::storage::backend::ReadTxn for ScanCountingReadTxn {}
+impl ReadTxn for ScanCountingReadTxn {}
 
 impl Backend for ScanCountingBackend {
     type ReadTxn<'a> = ScanCountingReadTxn;
@@ -216,12 +228,12 @@ async fn build_publish_reopen_cleanup_and_online_mutations_are_complete() {
         assert_eq!(index.logical_index_id(), id);
         assert_eq!(
             index.config().local_graph(),
-            Some(ktann::api::LocalGraphConfig::default())
+            Some(LocalGraphConfig::default())
         );
         let reopened = rt.open_index("bulk").await.unwrap();
         assert_eq!(reopened.logical_index_id(), id);
         let hits = reopened
-            .search(ktann::api::SearchRequest::new(record(0).vector().to_vec(), 1).unwrap())
+            .search(SearchRequest::new(record(0).vector().to_vec(), 1).unwrap())
             .await
             .unwrap();
         assert_eq!(hits.hits.len(), usize::from(count != 0));
@@ -301,13 +313,11 @@ async fn sealed_backend_damage_is_terminal_and_cannot_publish() {
             txn.delete(key).await.unwrap();
         } else {
             let payload = ValueCodec::for_index(job.index_manifest())
-                .encode(&PersistentValue::VectorRecord(
-                    ktann::storage::values::VectorRecord::new(
-                        target_id,
-                        record(999).vector().to_vec(),
-                        record(999).fields().to_vec(),
-                    ),
-                ))
+                .encode(&PersistentValue::VectorRecord(VectorRecord::new(
+                    target_id,
+                    record(999).vector().to_vec(),
+                    record(999).fields().to_vec(),
+                )))
                 .unwrap();
             txn.put(key, Bytes::from(payload)).await.unwrap();
         }
@@ -977,7 +987,7 @@ async fn collaborative_publish_before_cleanup_verifies_cleanly_on_non_clear_rang
     );
     drop(rtxn);
 
-    let unit_range = keys::KeyRange::new(
+    let unit_range = KeyRange::new(
         keys::build_unit_key(id, 0, 0),
         keys::build_unit_key(id, u8::MAX, u32::MAX),
     );

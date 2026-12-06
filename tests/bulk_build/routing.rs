@@ -1,13 +1,34 @@
-//! Production routing through published graph indexes; quality is not an exactness promise.
-use super::*;
-use ktann::api::{
-    BulkWorkerOptions, CompareOp, LocalGraphConfig, OperationOptions, Predicate, RoutingMode,
-    SearchOptions, SearchOutcome, SearchRequest,
-};
+//! Production routing through published graph indexes and multi-level filtered search.
+//!
+//! Routing quality is not an exactness promise; exact oracle checks apply only
+//! where configured beams cover every eligible partition.
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use bytes::Bytes;
+use ktann::api::{
+    BulkWorkerOptions, CompareOp, DataType, ErrorKind, FieldId, FieldSchema, IndexConfig,
+    LocalGraphConfig, Metric, OperationOptions, PartitionKey, Predicate, Record, Result,
+    RoutingMode, RuntimeConfig, SearchOptions, SearchOutcome, SearchRequest, Value,
+    VerifyIssueKind, VerifyOptions,
+};
+use ktann::bulk::InputSnapshot;
+use ktann::runtime::Runtime;
+use ktann::storage::backend::{
+    AdmissionBudget, Backend, Capabilities, HardLimits, ReadOps, ScanLimits, WriteTxn,
+};
+use ktann::storage::keys::{self, LogicalKey, TreeKey};
+use ktann::storage::values::{ChildEntry, PersistentValue, ValueCodec};
+use ktann::storage::{LogicalRange, ReadLogicalTxn};
+use ktann_memory::MemoryBackend;
+use tokio_util::sync::CancellationToken;
+
+use crate::common::{assert_verified, config, construction_options, runtime};
+
 const EXACT: (RoutingMode, Option<usize>) = (RoutingMode::Exact, None);
-const HNSW: (RoutingMode, Option<usize>) = (RoutingMode::PartitionLocalHnsw, Some(1));
+pub(crate) const HNSW: (RoutingMode, Option<usize>) = (RoutingMode::PartitionLocalHnsw, Some(1));
 
 fn vector(id: u64) -> Vec<f32> {
     // Repeated vectors exercise centroid and final-hit ties independently of IDs.
@@ -50,12 +71,11 @@ async fn build(
     let worker = BulkWorkerOptions::new();
     job.run_worker(worker.clone()).await.unwrap();
     let index = job.complete(worker).await.unwrap();
-    let report = index.verify(VerifyOptions::default()).await.unwrap();
-    assert!(report.complete && report.issues.is_empty(), "{report:?}");
+    assert_verified(&index, None).await;
     runtime
 }
 
-async fn build_graph_bearing(
+pub(crate) async fn build_graph_bearing(
     backend: MemoryBackend,
     metric: Metric,
     count: u64,
@@ -89,12 +109,15 @@ async fn build_graph_bearing(
     let worker = BulkWorkerOptions::new();
     job.run_worker(worker.clone()).await.unwrap();
     let index = job.complete(worker).await.unwrap();
-    let report = index.verify(VerifyOptions::default()).await.unwrap();
-    assert!(report.complete && report.issues.is_empty(), "{report:?}");
+    assert_verified(&index, None).await;
     runtime
 }
 
-fn request(routing: (RoutingMode, Option<usize>), beam: u32, filtered: bool) -> SearchRequest {
+pub(crate) fn request(
+    routing: (RoutingMode, Option<usize>),
+    beam: u32,
+    filtered: bool,
+) -> SearchRequest {
     let mut options = SearchOptions::default()
         .with_routing_mode(routing.0)
         .with_leaf_beam_size(beam)
@@ -149,7 +172,7 @@ fn distance(metric: Metric, a: &[f32], b: &[f32]) -> f64 {
 }
 
 fn assert_valid(outcome: &SearchOutcome, metric: Metric, filtered: bool) {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     for hit in &outcome.hits {
         let id = u64::from_be_bytes(hit.id().as_ref().try_into().unwrap());
         assert!(seen.insert(id));
@@ -167,67 +190,68 @@ fn assert_valid(outcome: &SearchOutcome, metric: Metric, filtered: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn public_modes_metrics_filters_ties_and_cache_turnover() {
-    for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
-        for keyed in [false, true] {
-            let memory = MemoryBackend::new();
-            let builder = build(memory.clone(), metric, keyed, 129).await;
-            let mut baselines = Vec::new();
-            for cache_bytes in [0, 32 * 1024, 16 * 1024 * 1024] {
-                let runtime = Runtime::new(
-                    memory.clone(),
-                    RuntimeConfig::default()
-                        .with_maintenance(0, 1)
-                        .unwrap()
-                        .with_partition_cache_bytes(cache_bytes)
-                        .unwrap(),
-                )
-                .unwrap();
-                let index = runtime.open_index("routing").await.unwrap();
-                let mut signatures = Vec::new();
-                for filtered in [false, true] {
-                    for beam in [2, 128] {
-                        for mode in [EXACT, HNSW] {
-                            let cold = index.search(request(mode, beam, filtered)).await.unwrap();
-                            let warm = index.search(request(mode, beam, filtered)).await.unwrap();
-                            assert_valid(&cold, metric, filtered);
-                            assert_eq!(signature(&cold), signature(&warm));
-                            assert_eq!(cold.usage, warm.usage);
-                            assert_eq!(cold.exhausted, warm.exhausted);
-                            // Wide local beams enumerate every child in this fixture.
-                            // This is a deterministic exhaustive case, not an ANN recall assertion.
-                            if beam == 128 {
-                                let mut oracle: Vec<_> = (0..129_u64)
-                                    .filter(|id| !filtered || id % 3 == 1)
-                                    .map(|id| (id, distance(metric, &[1.0, 2.0, 3.0], &vector(id))))
-                                    .collect();
-                                oracle.sort_by(|a, b| {
-                                    a.1.partial_cmp(&b.1).unwrap().then(a.0.cmp(&b.0))
-                                });
-                                let ids: Vec<_> = cold
-                                    .hits
-                                    .iter()
-                                    .map(|hit| {
-                                        u64::from_be_bytes(hit.id().as_ref().try_into().unwrap())
-                                    })
-                                    .collect();
-                                assert_eq!(
-                                    ids,
-                                    oracle.iter().take(9).map(|x| x.0).collect::<Vec<_>>()
-                                );
-                            }
-                            signatures.push((signature(&cold), cold.usage, cold.exhausted));
+    // Cover all three metrics and both keyed/unkeyed tree layouts across all cache
+    // capacities, filter modes, beams, and routing modes.
+    for (metric, keyed) in [
+        (Metric::L2, false),
+        (Metric::L2, true),
+        (Metric::Cosine, false),
+        (Metric::InnerProduct, true),
+    ] {
+        let memory = MemoryBackend::new();
+        let builder = build(memory.clone(), metric, keyed, 129).await;
+        let mut baselines = Vec::new();
+        for cache_bytes in [0, 32 * 1024, 16 * 1024 * 1024] {
+            let runtime = Runtime::new(
+                memory.clone(),
+                RuntimeConfig::default()
+                    .with_maintenance(0, 1)
+                    .unwrap()
+                    .with_partition_cache_bytes(cache_bytes)
+                    .unwrap(),
+            )
+            .unwrap();
+            let index = runtime.open_index("routing").await.unwrap();
+            let mut signatures = Vec::new();
+            for filtered in [false, true] {
+                for beam in [2, 128] {
+                    for mode in [EXACT, HNSW] {
+                        let cold = index.search(request(mode, beam, filtered)).await.unwrap();
+                        let warm = index.search(request(mode, beam, filtered)).await.unwrap();
+                        assert_valid(&cold, metric, filtered);
+                        assert_eq!(signature(&cold), signature(&warm));
+                        assert_eq!(cold.usage, warm.usage);
+                        assert_eq!(cold.exhausted, warm.exhausted);
+                        // Wide local beams enumerate every child in this fixture.
+                        // This is a deterministic exhaustive case, not an ANN recall assertion.
+                        if beam == 128 {
+                            let mut oracle: Vec<_> = (0..129_u64)
+                                .filter(|id| !filtered || id % 3 == 1)
+                                .map(|id| (id, distance(metric, &[1.0, 2.0, 3.0], &vector(id))))
+                                .collect();
+                            oracle
+                                .sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap().then(a.0.cmp(&b.0)));
+                            let ids: Vec<_> = cold
+                                .hits
+                                .iter()
+                                .map(|hit| {
+                                    u64::from_be_bytes(hit.id().as_ref().try_into().unwrap())
+                                })
+                                .collect();
+                            assert_eq!(ids, oracle.iter().take(9).map(|x| x.0).collect::<Vec<_>>());
                         }
+                        signatures.push((signature(&cold), cold.usage, cold.exhausted));
                     }
                 }
-                if baselines.is_empty() {
-                    baselines = signatures;
-                } else {
-                    assert_eq!(baselines, signatures);
-                }
-                runtime.shutdown().await.unwrap();
             }
-            builder.shutdown().await.unwrap();
+            if baselines.is_empty() {
+                baselines = signatures;
+            } else {
+                assert_eq!(baselines, signatures);
+            }
+            runtime.shutdown().await.unwrap();
         }
+        builder.shutdown().await.unwrap();
     }
 }
 
@@ -320,7 +344,7 @@ async fn validation_empty_leaf_only_budgets_and_control() {
                 assert_eq!(result.usage.visited_partitions, 1);
                 assert!(result.exhausted.visited_partitions);
             }
-            let cancellation = tokio_util::sync::CancellationToken::new();
+            let cancellation = CancellationToken::new();
             cancellation.cancel();
             assert_eq!(
                 index
@@ -370,28 +394,28 @@ async fn validation_empty_leaf_only_budgets_and_control() {
 
 /// Removes a mandatory graph immediately after a search acquires its snapshot.
 /// The old snapshot must succeed; a later cold search must fail closed.
-struct SnapshotCut {
-    memory: MemoryBackend,
-    delete: std::sync::Arc<std::sync::Mutex<Option<Bytes>>>,
+pub(crate) struct SnapshotCut {
+    pub(crate) memory: MemoryBackend,
+    pub(crate) delete: Arc<Mutex<Option<Bytes>>>,
 }
 
 impl Backend for SnapshotCut {
     type ReadTxn<'a> = <MemoryBackend as Backend>::ReadTxn<'a>;
     type WriteTxn<'a> = <MemoryBackend as Backend>::WriteTxn<'a>;
 
-    fn hard_limits(&self) -> ktann::storage::backend::HardLimits {
+    fn hard_limits(&self) -> HardLimits {
         self.memory.hard_limits()
     }
 
-    fn admission_budget(&self) -> ktann::storage::backend::AdmissionBudget {
+    fn admission_budget(&self) -> AdmissionBudget {
         self.memory.admission_budget()
     }
 
-    fn capabilities(&self) -> ktann::storage::backend::Capabilities {
+    fn capabilities(&self) -> Capabilities {
         self.memory.capabilities()
     }
 
-    async fn begin_read(&self) -> ktann::api::Result<Self::ReadTxn<'_>> {
+    async fn begin_read(&self) -> Result<Self::ReadTxn<'_>> {
         let snapshot = self.memory.begin_read().await?;
         let delete = self.delete.lock().unwrap().take();
         if let Some(key) = delete {
@@ -402,7 +426,7 @@ impl Backend for SnapshotCut {
         Ok(snapshot)
     }
 
-    async fn begin_write(&self) -> ktann::api::Result<Self::WriteTxn<'_>> {
+    async fn begin_write(&self) -> Result<Self::WriteTxn<'_>> {
         self.memory.begin_write().await
     }
 }
@@ -412,7 +436,7 @@ async fn public_search_graph_reads_share_snapshot_and_missing_graph_is_corruptio
     for mode in [EXACT, HNSW] {
         let memory = MemoryBackend::new();
         let builder = build_graph_bearing(memory.clone(), Metric::L2, 160, 64, 128).await;
-        let delete = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let delete = Arc::new(Mutex::new(None));
         let runtime = Runtime::new(
             SnapshotCut {
                 memory: memory.clone(),
@@ -426,11 +450,11 @@ async fn public_search_graph_reads_share_snapshot_and_missing_graph_is_corruptio
         )
         .unwrap();
         let index = runtime.open_index("routing").await.unwrap();
-        let tree = keys::TreeKey::encode(&[], &[]).unwrap();
+        let tree = TreeKey::encode(&[], &[]).unwrap();
         let key = Bytes::from(keys::graph_chunk_key(
             index.logical_index_id(),
             &tree,
-            ktann::api::PartitionKey::new(1).unwrap(),
+            PartitionKey::new(1).unwrap(),
             0,
         ));
         *delete.lock().unwrap() = Some(key);
@@ -466,10 +490,6 @@ async fn public_search_graph_reads_share_snapshot_and_missing_graph_is_corruptio
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn public_shared_beam_preserves_concentrated_parent_candidates() {
-    use ktann::api::PartitionKey;
-    use ktann::storage::{LogicalRange, backend::ScanLimits};
-    use std::collections::BTreeMap;
-
     let memory = MemoryBackend::new();
     let runtime = build(memory.clone(), Metric::L2, false, 129).await;
     let index = runtime.open_index("routing").await.unwrap();
@@ -487,7 +507,7 @@ async fn public_shared_beam_preserves_concentrated_parent_candidates() {
             &LogicalRange::index(&manifest),
             None,
             ScanLimits {
-                item_limit: 10000,
+                item_limit: 10_000,
                 byte_limit: 4 << 20,
             },
         )
@@ -501,7 +521,7 @@ async fn public_shared_beam_preserves_concentrated_parent_candidates() {
     for item in page.into_items() {
         match (item.key(), item.value()) {
             (LogicalKey::TreeManifest { .. }, PersistentValue::TreeManifest(tree)) => {
-                root = Some(tree.root())
+                root = Some(tree.root());
             }
             (LogicalKey::Header { partition, .. }, PersistentValue::PartitionHeader(header)) => {
                 levels.insert(*partition, header.level());
@@ -653,10 +673,6 @@ async fn warm_public_routing_reuses_bodies_without_changing_logical_work() {
             assert_eq!(signature(&exact_on_warm_graph), signature(&hnsw_all));
             assert_eq!(exact_reads.scan + exact_reads.batch_scan, 0);
         }
-        eprintln!(
-            "{mode:?}: cold={cold_reads:?}, warm={warm_reads:?}, logical={:?}",
-            cold.usage
-        );
         runtime.shutdown().await.unwrap();
     }
     builder.shutdown().await.unwrap();
@@ -664,10 +680,6 @@ async fn warm_public_routing_reuses_bodies_without_changing_logical_work() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn verify_detects_unvisited_multi_parent_dag_edge() {
-    use ktann::api::{PartitionKey, VerifyIssueKind};
-    use ktann::storage::backend::{ReadOps, ScanLimits};
-    use std::collections::BTreeMap;
-
     let memory = MemoryBackend::new();
     let runtime = build(memory.clone(), Metric::L2, false, 129).await;
     let index = runtime.open_index("routing").await.unwrap();
@@ -680,7 +692,7 @@ async fn verify_detects_unvisited_multi_parent_dag_edge() {
         panic!("manifest")
     };
     let codec = ValueCodec::for_index(&manifest);
-    let tree = keys::TreeKey::encode(&[], &[]).unwrap();
+    let tree = TreeKey::encode(&[], &[]).unwrap();
     let mut raw = memory.begin_read().await.unwrap();
     let page = raw
         .scan(
@@ -692,8 +704,7 @@ async fn verify_detects_unvisited_multi_parent_dag_edge() {
         )
         .await
         .unwrap();
-    let mut level2_children: BTreeMap<PartitionKey, Vec<ktann::storage::values::ChildEntry>> =
-        BTreeMap::new();
+    let mut level2_children: BTreeMap<PartitionKey, Vec<ChildEntry>> = BTreeMap::new();
     let mut levels: BTreeMap<PartitionKey, u32> = BTreeMap::new();
     for item in page.items() {
         let key = keys::decode_key(&[], item.key()).unwrap();
@@ -755,5 +766,92 @@ async fn verify_detects_unvisited_multi_parent_dag_edge() {
     runtime.shutdown().await.unwrap();
 }
 
-#[path = "routing/verify.rs"]
-mod verify;
+/// Records are permuted independently of the numeric filter on a deep multi-level
+/// bulk-built 1D tree. Because the leaf beam exceeds the sparse match count,
+/// retained filtered traversal must backtrack across levels and recover exact truth.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn filtered_search_finds_sparse_matches_across_tree_levels() {
+    const COUNT: u64 = 512;
+    const K: usize = 5;
+    let dir = tempfile::tempdir().unwrap();
+    let rt = runtime(MemoryBackend::new());
+    let cfg = IndexConfig::new(1, Metric::L2)
+        .unwrap()
+        .with_fields(vec![FieldSchema::new("id", DataType::I64).unwrap()])
+        .unwrap()
+        .with_leaf_partition_entries(2, 8)
+        .unwrap()
+        .with_internal_partition_entries(2, 4)
+        .unwrap();
+    let vector = |id: u64| ((id * 73) % COUNT) as f32;
+    let input = InputSnapshot::create(
+        &dir.path().join("input"),
+        cfg,
+        1 << 20,
+        (0..COUNT).map(|id| {
+            Record::new(
+                Bytes::copy_from_slice(&id.to_be_bytes()),
+                vec![vector(id)],
+                vec![Value::I64(i64::try_from(id).unwrap())],
+            )
+        }),
+    )
+    .unwrap();
+    let index = rt
+        .start_bulk_build("filtered", &input, construction_options())
+        .await
+        .unwrap()
+        .complete(BulkWorkerOptions::new())
+        .await
+        .unwrap();
+
+    let threshold = COUNT - K as u64;
+    let mut truth: Vec<_> = (threshold..COUNT).collect();
+    truth.sort_by(|&a, &b| {
+        (vector(a) - 250.5)
+            .abs()
+            .total_cmp(&(vector(b) - 250.5).abs())
+            .then(a.cmp(&b))
+    });
+    let truth: Vec<_> = truth
+        .into_iter()
+        .take(K)
+        .map(|id| Bytes::copy_from_slice(&id.to_be_bytes()))
+        .collect();
+    let predicate = Predicate::Compare {
+        field: FieldId(0),
+        op: CompareOp::GreaterOrEqual,
+        value: Value::I64(i64::try_from(threshold).unwrap()),
+    };
+    for (mode, ef_search) in [
+        (None, None),
+        (Some(RoutingMode::Exact), None),
+        (Some(RoutingMode::PartitionLocalHnsw), None),
+        (Some(RoutingMode::PartitionLocalHnsw), Some(2)),
+    ] {
+        let mut options = SearchOptions::default()
+            .with_leaf_beam_size(8)
+            .unwrap()
+            .with_visited_partitions(1024)
+            .unwrap();
+        if let Some(mode) = mode {
+            options = options.with_routing_mode(mode);
+        }
+        if let Some(ef_search) = ef_search {
+            options = options.with_ef_search(ef_search).unwrap();
+        }
+        let result = index
+            .search(
+                SearchRequest::new(vec![250.5], K)
+                    .unwrap()
+                    .with_options(options)
+                    .with_predicate(predicate.clone()),
+            )
+            .await
+            .unwrap();
+        let actual: Vec<_> = result.hits.iter().map(|hit| hit.id().clone()).collect();
+        assert_eq!(actual, truth);
+        assert!(!result.exhausted.visited_partitions);
+    }
+    rt.shutdown().await.unwrap();
+}

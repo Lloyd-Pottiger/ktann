@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use ktann::api::{
-    DataType, ErrorKind, FieldId, FieldSchema, Index, IndexConfig, Metric, PartitionKey, Record,
-    RuntimeConfig, Value,
+    DataType, ErrorKind, FieldId, FieldSchema, Index, IndexConfig, LogicalIndexId, Metric,
+    PartitionKey, Record, RuntimeConfig, Value,
 };
 use ktann::maintenance::routing::route_leaf;
 use ktann::maintenance::{merge, split};
@@ -797,5 +797,128 @@ pub async fn stage_drained_branch<T: WriteTxn>(
         )
         .await
         .unwrap();
+    }
+}
+
+/// Typed `LogicalKey`/`PersistentValue` constructors scoped to one `(index, tree_key)`
+/// so hand-staged fixtures keep their topology and transaction boundaries explicit.
+pub struct TreeKeys<'a> {
+    index: LogicalIndexId,
+    key: &'a TreeKey,
+}
+
+impl<'a> TreeKeys<'a> {
+    pub fn new(manifest: &IndexManifest, key: &'a TreeKey) -> Self {
+        Self {
+            index: manifest.logical_index_id(),
+            key,
+        }
+    }
+
+    pub fn header_key(&self, partition: PartitionKey) -> LogicalKey {
+        LogicalKey::Header {
+            index: self.index,
+            tree_key: self.key.clone(),
+            partition,
+        }
+    }
+
+    pub fn state_key(&self, partition: PartitionKey) -> LogicalKey {
+        LogicalKey::State {
+            index: self.index,
+            tree_key: self.key.clone(),
+            partition,
+        }
+    }
+
+    pub fn edge_key(&self, parent: PartitionKey, child: PartitionKey) -> LogicalKey {
+        LogicalKey::ChildEntry {
+            index: self.index,
+            tree_key: self.key.clone(),
+            partition: parent,
+            child,
+        }
+    }
+
+    pub fn header(
+        &self,
+        partition: PartitionKey,
+        level: u32,
+        count: u32,
+        epoch: u64,
+        state: PartitionState,
+    ) -> (LogicalKey, PersistentValue) {
+        (
+            self.header_key(partition),
+            PersistentValue::PartitionHeader(
+                PartitionHeader::new(level, count, epoch, state).expect("header"),
+            ),
+        )
+    }
+
+    pub fn ready_header(
+        &self,
+        partition: PartitionKey,
+        level: u32,
+        count: u32,
+    ) -> (LogicalKey, PersistentValue) {
+        self.header(partition, level, count, 0, PartitionState::Ready)
+    }
+
+    pub fn state(
+        &self,
+        partition: PartitionKey,
+        transition: PartitionTransition,
+    ) -> (LogicalKey, PersistentValue) {
+        (
+            self.state_key(partition),
+            PersistentValue::PartitionState(transition),
+        )
+    }
+
+    pub fn ready_state(&self, partition: PartitionKey) -> (LogicalKey, PersistentValue) {
+        self.state(
+            partition,
+            PartitionTransition::Ready {
+                started_at_unix_millis: 100,
+            },
+        )
+    }
+
+    pub fn edge(
+        &self,
+        parent: PartitionKey,
+        child: PartitionKey,
+        centroid: f32,
+    ) -> (LogicalKey, PersistentValue) {
+        (
+            self.edge_key(parent, child),
+            PersistentValue::ChildEntry(ChildEntry::new(child, vec![centroid])),
+        )
+    }
+
+    pub fn centroid(
+        &self,
+        partition: PartitionKey,
+        centroid: f32,
+    ) -> (LogicalKey, PersistentValue) {
+        (
+            LogicalKey::Centroid {
+                index: self.index,
+                tree_key: self.key.clone(),
+                partition,
+            },
+            PersistentValue::PartitionCentroid(PartitionCentroid::new(vec![centroid])),
+        )
+    }
+}
+
+/// Applies a sequence of typed puts inside the caller's explicit transaction.
+pub async fn put_entries<T: WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    entries: impl IntoIterator<Item = (LogicalKey, PersistentValue)>,
+) {
+    for (key, value) in entries {
+        txn.put(key, value).await.expect("put fixture entry");
     }
 }

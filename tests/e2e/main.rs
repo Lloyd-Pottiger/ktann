@@ -20,16 +20,17 @@ use bytes::Bytes;
 use ktann::api::{
     BulkBuildJob, BulkBuildOptions, BulkWorkerOptions, DataType, ErrorKind, FieldId, FieldSchema,
     GetOptions, Index, IndexConfig, LocalGraphConfig, LogicalIndexId, Metric, Mutation,
-    MutationOutcome, PayloadProjection, Predicate, Record, RoutingMode, RuntimeConfig,
-    SearchOptions, SearchRequest, SynopsisConfig, UpsertResult, Value, VerifyOptions,
+    MutationOutcome, PartitionKey, PayloadProjection, Predicate, Record, RoutingMode,
+    RuntimeConfig, SearchOptions, SearchRequest, SynopsisConfig, UpsertResult, Value,
+    VerifyOptions,
 };
 use ktann::bulk::InputSnapshot;
 use ktann::maintenance::merge::{self, Advance as MergeAdvance};
 use ktann::maintenance::split::{self, Advance as SplitAdvance};
-use ktann::runtime::{RetryPolicy, Runtime};
-use ktann::storage::backend::{Backend, HardLimits, ReadOps, ScanLimits};
-use ktann::storage::keys::{self, KeyRange, LogicalKey, TreeKey};
-use ktann::storage::values::PartitionState;
+use ktann::runtime::Runtime;
+use ktann::storage::LogicalRange;
+use ktann::storage::backend::HardLimits;
+use ktann::storage::keys::{LogicalKey, TreeKey};
 
 #[path = "../support/mod.rs"]
 #[allow(dead_code)]
@@ -38,12 +39,14 @@ mod support;
 mod datadriven;
 #[path = "../support/dataset.rs"]
 mod dataset;
+// `dataset.rs` resolves `super::{Rng, fixtures}` from the mounting root module.
 #[path = "../support/fixtures.rs"]
 mod fixtures;
 mod predicate;
 
 use datadriven::{Directive, Mismatch};
 use support::oracle::{Model, ModelRecord};
+use support::topology_probe::{self, Work};
 use support::{CommitFault, Durability, MemoryBackend, Rng, TestConfig};
 
 /// The corpus directory, relative to the crate root.
@@ -159,11 +162,7 @@ async fn run_corpus_file(stem: &str) {
 
 /// Pending Bulk Build reservation held across `leave-building` directives.
 struct PendingBulkBuild {
-    name: String,
     job: BulkBuildJob<MemoryBackend>,
-    worker_opts: BulkWorkerOptions,
-    expect_disk: bool,
-    records: Vec<Record>,
     _temp_dir: tempfile::TempDir,
 }
 
@@ -220,11 +219,26 @@ impl Harness {
             .expect("directive requires an open active index")
     }
 
+    fn record_in_model(&mut self, id: Bytes, vector: &[f32], fields: &[Value]) {
+        self.model.insert(
+            id,
+            ModelRecord {
+                vector: Arc::from(vector),
+                fields: fields.to_vec().into_boxed_slice(),
+            },
+        );
+    }
+
+    fn accept_model_chunk(&mut self, chunk: &[Record]) {
+        for record in chunk {
+            self.record_in_model(record.id().clone(), record.vector(), record.fields());
+        }
+    }
+
     async fn execute(&mut self, directive: &Directive) -> String {
         match directive.command() {
             "new-index" => self.new_index(directive).await,
             "bulk-build" => self.bulk_build(directive).await,
-            "complete-bulk-build" => self.complete_bulk_build(directive).await,
             "abort-bulk-build" => self.abort_bulk_build(directive).await,
             "open-index" => self.open_index(directive).await,
             "load" => self.load(directive).await,
@@ -239,12 +253,10 @@ impl Harness {
             "split-step" => self.split_step(directive).await,
             "split" => self.split_full(directive).await,
             "merge-step" => self.merge_step(directive).await,
-            "merge" => self.merge_full(directive).await,
             "format-tree" => self.format_tree(directive).await,
             "inject-fault" => self.inject_fault(directive),
             "restart" => self.restart(directive).await,
             "drop-index" => self.drop_index(directive).await,
-            "shutdown" => self.shutdown_runtime(directive).await,
             other => panic!("unknown directive `{other}` at line {}", directive.line),
         }
     }
@@ -361,6 +373,33 @@ impl Harness {
             })
             .expect("valid bulk build options");
 
+        if !reuse_runtime {
+            let backend = durable_backend();
+            let runtime = Runtime::new(backend.clone(), runtime_config(0)).expect("runtime");
+            self.backend = Some(backend);
+            self.runtime = Some(runtime);
+            self.workers = 0;
+        }
+
+        let job = match self
+            .runtime()
+            .start_bulk_build(&name, &input, build_opts)
+            .await
+        {
+            Ok(job) => job,
+            Err(error) => return format!("error: {:?}\n", error.kind()),
+        };
+
+        if directive.flag("leave-building") {
+            let status = job.status().await.expect("bulk build status");
+            self.name = name.clone();
+            self.pending_bulk = Some(PendingBulkBuild {
+                job,
+                _temp_dir: temp_dir,
+            });
+            return format!("reserved index {name:?} status={status:?}\n");
+        }
+
         let expect_disk = directive.flag("disk");
         let distributed_workers = directive.arg_usize("distributed-workers", 1);
         let mut worker_opts =
@@ -385,37 +424,6 @@ impl Harness {
                 .expect("disk spill memory budget");
         }
 
-        if !reuse_runtime {
-            let backend = durable_backend();
-            let runtime = Runtime::new(backend.clone(), runtime_config(0)).expect("runtime");
-            self.backend = Some(backend);
-            self.runtime = Some(runtime);
-            self.workers = 0;
-        }
-
-        let job = match self
-            .runtime()
-            .start_bulk_build(&name, &input, build_opts)
-            .await
-        {
-            Ok(job) => job,
-            Err(error) => return format!("error: {:?}\n", error.kind()),
-        };
-
-        if directive.flag("leave-building") {
-            let status = job.status().await.expect("bulk build status");
-            self.name = name.clone();
-            self.pending_bulk = Some(PendingBulkBuild {
-                name: name.clone(),
-                job,
-                worker_opts,
-                expect_disk,
-                records,
-                _temp_dir: temp_dir,
-            });
-            return format!("reserved index {name:?} status={status:?}\n");
-        }
-
         match job
             .complete_with_report(worker_opts, Default::default())
             .await
@@ -434,42 +442,6 @@ impl Harness {
                 self.accept_model_chunk(&records);
                 format!(
                     "published index {name:?} records={} trees={} partitions={} in_memory={}\n",
-                    report.records(),
-                    report.trees(),
-                    report.partitions(),
-                    report.in_memory_mode()
-                )
-            }
-            Err(error) => format!("error: {:?}\n", error.kind()),
-        }
-    }
-
-    async fn complete_bulk_build(&mut self, directive: &Directive) -> String {
-        directive.validate_args(&[], &[], &[]);
-        let pending = self
-            .pending_bulk
-            .take()
-            .expect("complete-bulk-build requires bulk-build with leave-building");
-        match pending
-            .job
-            .complete_with_report(pending.worker_opts, Default::default())
-            .await
-        {
-            Ok((index, report)) => {
-                if pending.expect_disk {
-                    assert!(
-                        !report.in_memory_mode() && report.scratch_written_bytes() > 0,
-                        "complete-bulk-build disk mode at line {} did not spill",
-                        directive.line
-                    );
-                }
-                self.index = Some(index);
-                self.name = pending.name.clone();
-                self.model.clear();
-                self.accept_model_chunk(&pending.records);
-                format!(
-                    "published index {:?} records={} trees={} partitions={} in_memory={}\n",
-                    pending.name,
                     report.records(),
                     report.trees(),
                     report.partitions(),
@@ -517,27 +489,8 @@ impl Harness {
         let batch_size = directive.arg_usize("batch", 100);
         assert!(batch_size > 0, "load batch= must be positive");
         let config = self.index().config().clone();
-        let data = dataset::generate(spec, config.dimension(), seed);
-        let count = data.len();
-        let tree = TreeRule::parse(directive, &config);
-
-        let records: Vec<Record> = (0..count)
-            .map(|ordinal| {
-                let fields = fill_fields(
-                    &config,
-                    tree.as_ref().map(|rule| rule.value(ordinal)).as_deref(),
-                    ordinal,
-                    &[],
-                    directive.line,
-                );
-                Record::new(
-                    data.ids[ordinal].clone(),
-                    data.vectors[ordinal].clone(),
-                    fields,
-                )
-                .expect("dataset record")
-            })
-            .collect();
+        let records = build_dataset_records(directive, &config, spec, seed);
+        let count = records.len();
 
         for chunk in records.chunks(batch_size) {
             let result = if batch_size == 1 {
@@ -561,18 +514,6 @@ impl Harness {
         format!("loaded {count} records (dataset={spec}, seed={seed})\n")
     }
 
-    fn accept_model_chunk(&mut self, chunk: &[Record]) {
-        for record in chunk {
-            self.model.insert(
-                record.id().clone(),
-                ModelRecord {
-                    vector: Arc::from(record.vector()),
-                    fields: record.fields().to_vec().into_boxed_slice(),
-                },
-            );
-        }
-    }
-
     async fn mutate_lines(&mut self, directive: &Directive) -> String {
         directive.validate_args(&["tree"], &[], &[]);
         let upsert = directive.command() == "upsert";
@@ -580,19 +521,9 @@ impl Harness {
         let tree = TreeRule::parse(directive, &config);
         let mut out = String::new();
         for (ordinal, line) in directive.input.iter().enumerate() {
-            let parsed = parse_record_line(line, directive.line);
-            let fields = fill_fields(
-                &config,
-                tree.as_ref().map(|rule| rule.value(ordinal)).as_deref(),
-                ordinal,
-                &parsed.fields,
-                directive.line,
-            );
-            let mut record = Record::new(parsed.id.clone(), parsed.vector, fields).expect("record");
-            if let Some(payload) = parsed.payload {
-                record = record.with_payload(payload).expect("payload");
-            }
-            let id = parsed.id;
+            let record =
+                build_record_from_line(&config, tree.as_ref(), ordinal, line, directive.line);
+            let id = record.id().clone();
             let result = if upsert {
                 self.index()
                     .upsert(record.clone())
@@ -607,13 +538,7 @@ impl Harness {
             };
             match result {
                 Ok(label) => {
-                    self.model.insert(
-                        id.clone(),
-                        ModelRecord {
-                            vector: record.vector().into(),
-                            fields: record.fields().to_vec().into_boxed_slice(),
-                        },
-                    );
+                    self.record_in_model(id.clone(), record.vector(), record.fields());
                     out.push_str(&format!("{}: {label}\n", datadriven::show_id(&id)));
                 }
                 Err(error) => out.push_str(&self.mutation_error_line(&id, &error).await),
@@ -638,20 +563,14 @@ impl Harness {
             });
             match op {
                 "insert" | "upsert" => {
-                    let parsed = parse_record_line(rest.trim(), directive.line);
-                    let fields = fill_fields(
+                    let record = build_record_from_line(
                         &config,
-                        tree.as_ref().map(|rule| rule.value(ordinal)).as_deref(),
+                        tree.as_ref(),
                         ordinal,
-                        &parsed.fields,
+                        rest.trim(),
                         directive.line,
                     );
-                    let mut record =
-                        Record::new(parsed.id.clone(), parsed.vector, fields).expect("record");
-                    if let Some(payload) = parsed.payload {
-                        record = record.with_payload(payload).expect("payload");
-                    }
-                    ids.push(parsed.id);
+                    ids.push(record.id().clone());
                     mutations.push(if op == "upsert" {
                         Mutation::Upsert(record)
                     } else {
@@ -676,13 +595,7 @@ impl Harness {
                 for ((mutation, id), outcome) in mutations.iter().zip(&ids).zip(outcomes) {
                     match mutation {
                         Mutation::Insert(record) | Mutation::Upsert(record) => {
-                            self.model.insert(
-                                id.clone(),
-                                ModelRecord {
-                                    vector: Arc::from(record.vector()),
-                                    fields: record.fields().to_vec().into_boxed_slice(),
-                                },
-                            );
+                            self.record_in_model(id.clone(), record.vector(), record.fields());
                         }
                         Mutation::Delete(_) => {
                             self.model.remove(id);
@@ -735,14 +648,7 @@ impl Harness {
     }
 
     async fn get_lines(&mut self, directive: &Directive) -> String {
-        directive.validate_args(&[], &["payload", "verbose"], &[]);
-        let include_payload = directive.flag("payload");
-        let verbose = directive.flag("verbose");
-        let opts = if include_payload {
-            GetOptions::default().with_payload()
-        } else {
-            GetOptions::default()
-        };
+        let (include_payload, verbose, opts) = parse_get_flags(directive);
         let mut out = String::new();
         for line in &directive.input {
             let id = Bytes::from(line.trim().to_string());
@@ -766,14 +672,7 @@ impl Harness {
     }
 
     async fn batch_get_lines(&mut self, directive: &Directive) -> String {
-        directive.validate_args(&[], &["payload", "verbose"], &[]);
-        let include_payload = directive.flag("payload");
-        let verbose = directive.flag("verbose");
-        let opts = if include_payload {
-            GetOptions::default().with_payload()
-        } else {
-            GetOptions::default()
-        };
+        let (include_payload, verbose, opts) = parse_get_flags(directive);
         let ids: Vec<Bytes> = directive
             .input
             .iter()
@@ -804,13 +703,7 @@ impl Harness {
             .expect("recovery read");
         match stored {
             Some(stored) => {
-                self.model.insert(
-                    id.clone(),
-                    ModelRecord {
-                        vector: Arc::from(stored.vector()),
-                        fields: stored.fields().to_vec().into_boxed_slice(),
-                    },
-                );
+                self.record_in_model(id.clone(), stored.vector(), stored.fields());
                 "present"
             }
             None => {
@@ -986,12 +879,8 @@ impl Harness {
             report.topology.max_level.unwrap_or(0),
         );
         if self.index().config().local_graph().is_some() {
-            let graphs = count_persisted_graphs(
-                self.backend(),
-                self.index().logical_index_id(),
-                self.index().config(),
-            )
-            .await;
+            let graphs =
+                count_persisted_graphs(self.backend(), self.index().logical_index_id()).await;
             line.push_str(&format!(" graphs={graphs}"));
         }
         if directive.flag("hints") {
@@ -1056,7 +945,7 @@ impl Harness {
 
     async fn split_step(&mut self, directive: &Directive) -> String {
         directive.validate_args(&["tree", "partition"], &[], &[]);
-        let Some((tree_key, source)) = self.split_source(directive).await else {
+        let Some((tree_key, source)) = self.maintenance_source(directive, Work::Split).await else {
             return "idle: nothing to split\n".to_string();
         };
         match self.advance_split_once(&tree_key, source).await {
@@ -1067,7 +956,7 @@ impl Harness {
 
     async fn split_full(&mut self, directive: &Directive) -> String {
         directive.validate_args(&["tree", "partition"], &[], &[]);
-        let Some((tree_key, source)) = self.split_source(directive).await else {
+        let Some((tree_key, source)) = self.maintenance_source(directive, Work::Split).await else {
             return "idle: nothing to split\n".to_string();
         };
         match self.run_split(&tree_key, source).await {
@@ -1076,63 +965,42 @@ impl Harness {
         }
     }
 
-    async fn split_source(
-        &self,
-        directive: &Directive,
-    ) -> Option<(TreeKey, ktann::api::PartitionKey)> {
-        let tree_key = self.tree_key_arg(directive);
-        if let Some(raw) = directive.arg("partition") {
-            let key = ktann::api::PartitionKey::new(raw.parse().expect("partition key"))
-                .expect("split source Partition Key is nonzero");
-            return Some((tree_key, key));
+    async fn merge_step(&mut self, directive: &Directive) -> String {
+        directive.validate_args(&["tree", "partition"], &[], &[]);
+        let Some((tree_key, source)) = self.maintenance_source(directive, Work::Merge).await else {
+            return "idle: nothing to merge\n".to_string();
+        };
+        match self.advance_merge_once(&tree_key, source).await {
+            Ok(outcome) => format!("pk={}: {}\n", source.get(), describe_merge(&outcome)),
+            Err(error) => format!("pk={}: error {:?}\n", source.get(), error.kind()),
         }
-        self.split_candidate(&tree_key)
-            .await
-            .map(|source| (tree_key, source))
     }
 
-    async fn split_candidate(&self, tree_key: &TreeKey) -> Option<ktann::api::PartitionKey> {
-        let backend = self.backend();
-        let index = self.index().logical_index_id();
-        let manifest = support::read_manifest(backend, index).await;
-        let listing = support::audit::list_partitions(backend, index)
-            .await
-            .expect("partition listing");
-        let in_flight = listing
-            .iter()
-            .filter(|(key, _, header)| {
-                key == tree_key
-                    && matches!(
-                        header.state(),
-                        PartitionState::Splitting | PartitionState::DrainingSplit
-                    )
-            })
-            .map(|(_, partition, _)| *partition)
-            .min();
-        if in_flight.is_some() {
-            return in_flight;
+    async fn maintenance_source(
+        &self,
+        directive: &Directive,
+        work: Work,
+    ) -> Option<(TreeKey, PartitionKey)> {
+        let tree_key = self.tree_key_arg(directive);
+        if let Some(raw) = directive.arg("partition") {
+            let key = PartitionKey::new(raw.parse().expect("partition key"))
+                .expect("maintenance source Partition Key is nonzero");
+            return Some((tree_key, key));
         }
-        listing
+        let listing =
+            support::audit::list_partitions(self.backend(), self.index().logical_index_id())
+                .await
+                .expect("partition listing");
+        topology_probe::collect_candidates(&listing, self.index().config())
             .into_iter()
-            .filter(|(key, _, header)| {
-                key == tree_key
-                    && header.state() == PartitionState::Ready
-                    && header.entry_count()
-                        > manifest.config().max_partition_entries(header.level())
-            })
-            .max_by(|left, right| {
-                left.2
-                    .entry_count()
-                    .cmp(&right.2.entry_count())
-                    .then_with(|| right.1.cmp(&left.1))
-            })
-            .map(|(_, partition, _)| partition)
+            .find(|(key, _, kind)| key == &tree_key && *kind == work)
+            .map(|(_, partition, _)| (tree_key, partition))
     }
 
     async fn run_split(
         &mut self,
         tree_key: &TreeKey,
-        source: ktann::api::PartitionKey,
+        source: PartitionKey,
     ) -> ktann::api::Result<String> {
         let mut targets = None;
         for _ in 0..4_096 {
@@ -1168,7 +1036,7 @@ impl Harness {
     async fn advance_split_once(
         &mut self,
         tree_key: &TreeKey,
-        source: ktann::api::PartitionKey,
+        source: PartitionKey,
     ) -> ktann::api::Result<SplitAdvance> {
         let started_at = self.maintenance_clock;
         self.maintenance_clock += 100;
@@ -1180,110 +1048,15 @@ impl Harness {
             tree_key,
             source,
             started_at,
-            &retry_policy(),
+            &topology_probe::retry(),
         )
         .await
-    }
-
-    async fn merge_step(&mut self, directive: &Directive) -> String {
-        directive.validate_args(&["tree", "partition"], &[], &[]);
-        let Some((tree_key, source)) = self.merge_source(directive).await else {
-            return "idle: nothing to merge\n".to_string();
-        };
-        match self.advance_merge_once(&tree_key, source).await {
-            Ok(outcome) => format!("pk={}: {}\n", source.get(), describe_merge(&outcome)),
-            Err(error) => format!("pk={}: error {:?}\n", source.get(), error.kind()),
-        }
-    }
-
-    async fn merge_full(&mut self, directive: &Directive) -> String {
-        directive.validate_args(&["tree", "partition"], &[], &[]);
-        let Some((tree_key, source)) = self.merge_source(directive).await else {
-            return "idle: nothing to merge\n".to_string();
-        };
-        match self.run_merge(&tree_key, source).await {
-            Ok(summary) => summary,
-            Err(error) => format!("pk={}: error {:?}\n", source.get(), error.kind()),
-        }
-    }
-
-    async fn merge_source(
-        &self,
-        directive: &Directive,
-    ) -> Option<(TreeKey, ktann::api::PartitionKey)> {
-        let tree_key = self.tree_key_arg(directive);
-        if let Some(raw) = directive.arg("partition") {
-            let key = ktann::api::PartitionKey::new(raw.parse().expect("partition key"))
-                .expect("merge source Partition Key is nonzero");
-            return Some((tree_key, key));
-        }
-        self.merge_candidate(&tree_key)
-            .await
-            .map(|source| (tree_key, source))
-    }
-
-    async fn merge_candidate(&self, tree_key: &TreeKey) -> Option<ktann::api::PartitionKey> {
-        let backend = self.backend();
-        let index = self.index().logical_index_id();
-        let manifest = support::read_manifest(backend, index).await;
-        let listing = support::audit::list_partitions(backend, index)
-            .await
-            .expect("partition listing");
-        let in_flight = listing
-            .iter()
-            .filter(|(key, _, header)| key == tree_key && header.state() == PartitionState::Merging)
-            .map(|(_, partition, _)| *partition)
-            .min();
-        if in_flight.is_some() {
-            return in_flight;
-        }
-        listing
-            .into_iter()
-            .filter(|(key, partition, header)| {
-                key == tree_key
-                    && partition.get() != 1
-                    && header.state() == PartitionState::Ready
-                    && header.entry_count()
-                        < manifest.config().min_partition_entries(header.level())
-            })
-            .min_by(|left, right| {
-                left.2
-                    .entry_count()
-                    .cmp(&right.2.entry_count())
-                    .then_with(|| left.1.cmp(&right.1))
-            })
-            .map(|(_, partition, _)| partition)
-    }
-
-    async fn run_merge(
-        &mut self,
-        tree_key: &TreeKey,
-        source: ktann::api::PartitionKey,
-    ) -> ktann::api::Result<String> {
-        let mut began = false;
-        for _ in 0..4_096 {
-            match self.advance_merge_once(tree_key, source).await? {
-                MergeAdvance::Idle => {
-                    assert!(!began, "merge idled mid-machine");
-                    return Ok(format!("pk={}: idle\n", source.get()));
-                }
-                MergeAdvance::Stalled => return Ok(format!("pk={}: stalled\n", source.get())),
-                MergeAdvance::Began => began = true,
-                MergeAdvance::Drained { .. } => {}
-                MergeAdvance::Completed => return Ok(format!("pk={}: merged\n", source.get())),
-                other => panic!("unexpected merge outcome {other:?}"),
-            }
-        }
-        panic!(
-            "merge of pk={} did not complete within 4096 steps",
-            source.get()
-        );
     }
 
     async fn advance_merge_once(
         &mut self,
         tree_key: &TreeKey,
-        source: ktann::api::PartitionKey,
+        source: PartitionKey,
     ) -> ktann::api::Result<MergeAdvance> {
         let started_at = self.maintenance_clock;
         self.maintenance_clock += 100;
@@ -1295,7 +1068,7 @@ impl Harness {
             tree_key,
             source,
             started_at,
-            &retry_policy(),
+            &topology_probe::retry(),
         )
         .await
     }
@@ -1317,20 +1090,7 @@ impl Harness {
             .iter()
             .map(|fid| config.fields()[usize::from(fid.0)].data_type())
             .collect();
-        let parts: Vec<&str> = if tree_fields.len() == 1 {
-            vec![raw]
-        } else {
-            let split: Vec<&str> = raw.split('/').collect();
-            assert_eq!(
-                split.len(),
-                tree_fields.len(),
-                "directive `{}` at line {}: composite `tree=` needs {} `/`-separated parts, got `{raw}`",
-                directive.raw_header,
-                directive.line,
-                tree_fields.len()
-            );
-            split
-        };
+        let parts = split_tree_key_parts(raw, tree_fields.len(), directive.line);
         let values: Vec<Value> = types
             .iter()
             .zip(parts)
@@ -1405,15 +1165,6 @@ impl Harness {
             Err(error) => format!("error: {:?}\n", error.kind()),
         }
     }
-
-    async fn shutdown_runtime(&mut self, directive: &Directive) -> String {
-        directive.validate_args(&[], &[], &[]);
-        self.pending_bulk = None;
-        if let Some(runtime) = self.runtime.take() {
-            runtime.shutdown().await.expect("runtime shutdown");
-        }
-        "shutdown\n".to_string()
-    }
 }
 
 fn durable_backend() -> MemoryBackend {
@@ -1435,6 +1186,24 @@ fn runtime_config(workers: usize) -> RuntimeConfig {
             .with_maintenance(workers, 256)
             .expect("valid maintenance config")
     }
+}
+
+fn parse_get_flags(directive: &Directive) -> (bool, bool, GetOptions) {
+    directive.validate_args(&[], &["payload", "verbose"], &[]);
+    let include_payload = directive.flag("payload");
+    let verbose = directive.flag("verbose");
+    let opts = if include_payload {
+        GetOptions::default().with_payload()
+    } else {
+        GetOptions::default()
+    };
+    (include_payload, verbose, opts)
+}
+
+fn parse_bounds(directive: &Directive, min_key: &str, max_key: &str) -> (u32, u32) {
+    let min: u32 = directive.require(min_key).parse().expect(min_key);
+    let max: u32 = directive.require(max_key).parse().expect(max_key);
+    (min, max)
 }
 
 fn parse_index_config(directive: &Directive) -> ktann::api::Result<IndexConfig> {
@@ -1488,32 +1257,17 @@ fn parse_index_config(directive: &Directive) -> ktann::api::Result<IndexConfig> 
     );
 
     if has_shared {
-        let min: u32 = directive
-            .require("min-entries")
-            .parse()
-            .expect("min-entries");
-        let max: u32 = directive
-            .require("max-entries")
-            .parse()
-            .expect("max-entries");
+        let (min, max) = parse_bounds(directive, "min-entries", "max-entries");
         config = config
             .with_leaf_partition_entries(min, max)?
             .with_internal_partition_entries(min, max)?;
     }
     if directive.arg("leaf-min").is_some() || directive.arg("leaf-max").is_some() {
-        let min: u32 = directive.require("leaf-min").parse().expect("leaf-min");
-        let max: u32 = directive.require("leaf-max").parse().expect("leaf-max");
+        let (min, max) = parse_bounds(directive, "leaf-min", "leaf-max");
         config = config.with_leaf_partition_entries(min, max)?;
     }
     if directive.arg("internal-min").is_some() || directive.arg("internal-max").is_some() {
-        let min: u32 = directive
-            .require("internal-min")
-            .parse()
-            .expect("internal-min");
-        let max: u32 = directive
-            .require("internal-max")
-            .parse()
-            .expect("internal-max");
+        let (min, max) = parse_bounds(directive, "internal-min", "internal-max");
         config = config.with_internal_partition_entries(min, max)?;
     }
 
@@ -1567,6 +1321,33 @@ fn parse_fields(directive: &Directive) -> ktann::api::Result<Vec<FieldSchema>> {
     Ok(result)
 }
 
+fn build_dataset_records(
+    directive: &Directive,
+    config: &IndexConfig,
+    spec: &str,
+    seed: u64,
+) -> Vec<Record> {
+    let data = dataset::generate(spec, config.dimension(), seed);
+    let tree = TreeRule::parse(directive, config);
+    (0..data.len())
+        .map(|ordinal| {
+            let fields = fill_fields(
+                config,
+                tree.as_ref().map(|rule| rule.value(ordinal)).as_deref(),
+                ordinal,
+                &[],
+                directive.line,
+            );
+            Record::new(
+                data.ids[ordinal].clone(),
+                data.vectors[ordinal].clone(),
+                fields,
+            )
+            .expect("dataset record")
+        })
+        .collect()
+}
+
 fn build_bulk_records(directive: &Directive, config: &IndexConfig) -> Vec<Record> {
     let has_dataset = directive.arg("dataset").is_some();
     assert!(
@@ -1574,50 +1355,42 @@ fn build_bulk_records(directive: &Directive, config: &IndexConfig) -> Vec<Record
         "bulk-build at line {}: supply either `dataset=` or input lines, not both",
         directive.line
     );
-    let tree = TreeRule::parse(directive, config);
     if let Some(spec) = directive.arg("dataset") {
         let seed = directive.arg_u64("seed", 42);
-        let data = dataset::generate(spec, config.dimension(), seed);
-        (0..data.len())
-            .map(|ordinal| {
-                let fields = fill_fields(
-                    config,
-                    tree.as_ref().map(|rule| rule.value(ordinal)).as_deref(),
-                    ordinal,
-                    &[],
-                    directive.line,
-                );
-                Record::new(
-                    data.ids[ordinal].clone(),
-                    data.vectors[ordinal].clone(),
-                    fields,
-                )
-                .expect("bulk dataset record")
-            })
-            .collect()
+        build_dataset_records(directive, config, spec, seed)
     } else {
+        let tree = TreeRule::parse(directive, config);
         directive
             .input
             .iter()
             .enumerate()
             .map(|(ordinal, line)| {
-                let parsed = parse_record_line(line, directive.line);
-                let fields = fill_fields(
-                    config,
-                    tree.as_ref().map(|rule| rule.value(ordinal)).as_deref(),
-                    ordinal,
-                    &parsed.fields,
-                    directive.line,
-                );
-                let mut record =
-                    Record::new(parsed.id, parsed.vector, fields).expect("bulk record");
-                if let Some(payload) = parsed.payload {
-                    record = record.with_payload(payload).expect("bulk payload");
-                }
-                record
+                build_record_from_line(config, tree.as_ref(), ordinal, line, directive.line)
             })
             .collect()
     }
+}
+
+fn build_record_from_line(
+    config: &IndexConfig,
+    tree: Option<&TreeRule>,
+    ordinal: usize,
+    line: &str,
+    line_num: usize,
+) -> Record {
+    let parsed = parse_record_line(line, line_num);
+    let fields = fill_fields(
+        config,
+        tree.map(|rule| rule.value(ordinal)).as_deref(),
+        ordinal,
+        &parsed.fields,
+        line_num,
+    );
+    let mut record = Record::new(parsed.id, parsed.vector, fields).expect("record");
+    if let Some(payload) = parsed.payload {
+        record = record.with_payload(payload).expect("payload");
+    }
+    record
 }
 
 /// Parsed components of one corpus record line.
@@ -1657,7 +1430,9 @@ fn parse_record_line(line: &str, line_num: usize) -> ParsedRecordLine {
             .strip_prefix('f')
             .and_then(|idx| idx.parse().ok())
             .unwrap_or_else(|| {
-                panic!("line {line_num}: record token must be `fI=value` or `payload=TEXT`, got `{token}`")
+                panic!(
+                    "line {line_num}: record token must be `fI=value` or `payload=TEXT`, got `{token}`"
+                )
             });
         assert!(
             seen_fields.insert(index),
@@ -1682,6 +1457,20 @@ fn parse_vector(raw: &str) -> Arc<[f32]> {
         .split(',')
         .map(|component| component.parse().expect("f32 component"))
         .collect()
+}
+
+fn split_tree_key_parts(raw: &str, expected_len: usize, line: usize) -> Vec<&str> {
+    if expected_len == 1 {
+        vec![raw]
+    } else {
+        let parts: Vec<&str> = raw.split('/').collect();
+        assert_eq!(
+            parts.len(),
+            expected_len,
+            "line {line}: composite `tree=` needs {expected_len} `/`-separated parts, got `{raw}`"
+        );
+        parts
+    }
 }
 
 /// The `tree=` rule: a constant value (or composite `a/b`) or an `A..B` range.
@@ -1743,20 +1532,8 @@ fn fill_fields(
         );
     }
 
-    let tree_parts: Option<Vec<&str>> = tree.map(|raw| {
-        if config.tree_key_fields().len() == 1 {
-            vec![raw]
-        } else {
-            let parts: Vec<&str> = raw.split('/').collect();
-            assert_eq!(
-                parts.len(),
-                config.tree_key_fields().len(),
-                "line {line}: composite `tree=` needs {} `/`-separated parts, got `{raw}`",
-                config.tree_key_fields().len()
-            );
-            parts
-        }
-    });
+    let tree_parts =
+        tree.map(|raw| split_tree_key_parts(raw, config.tree_key_fields().len(), line));
 
     config
         .fields()
@@ -1908,85 +1685,38 @@ fn describe_merge(outcome: &MergeAdvance) -> String {
     }
 }
 
-fn retry_policy() -> RetryPolicy {
-    RetryPolicy::for_fixup(&RuntimeConfig::default())
-}
-
-async fn scan_raw_range(backend: &MemoryBackend, range: KeyRange) -> Vec<Bytes> {
-    let mut txn = backend.begin_read().await.expect("begin read");
-    let mut keys_out = Vec::new();
-    let mut current = range;
-    let limits = ScanLimits {
-        item_limit: 256,
-        byte_limit: 1 << 20,
-    };
-    loop {
-        let page = txn.scan(&current, limits).await.expect("raw scan");
-        for item in page.items() {
-            keys_out.push(item.key().clone());
-        }
-        let Some(next_start) = page.next_start() else {
-            break;
-        };
-        current = KeyRange::new(next_start.to_vec(), current.end().to_vec());
-    }
-    keys_out
-}
-
 async fn maintenance_hint_count(backend: &MemoryBackend, index_id: LogicalIndexId) -> usize {
-    scan_raw_range(backend, keys::maintenance_hint_range(index_id))
+    let manifest = support::read_manifest(backend, index_id).await;
+    let mut txn = support::builders::read_txn(backend, &manifest).await;
+    support::audit::scan_all(&mut txn, &LogicalRange::maintenance_hints(&manifest))
         .await
+        .expect("scan maintenance hints")
         .len()
 }
 
-async fn count_persisted_graphs(
-    backend: &MemoryBackend,
-    index_id: LogicalIndexId,
-    config: &IndexConfig,
-) -> usize {
-    let tree_types: Vec<DataType> = config
-        .tree_key_fields()
-        .iter()
-        .map(|fid| config.fields()[usize::from(fid.0)].data_type())
-        .collect();
-    let mut count = 0;
-    for raw_key in scan_raw_range(backend, keys::index_range(index_id)).await {
-        if let Ok(LogicalKey::GraphDescriptor { .. }) = keys::decode_key(&tree_types, &raw_key) {
-            count += 1;
-        }
-    }
-    count
+async fn count_persisted_graphs(backend: &MemoryBackend, index_id: LogicalIndexId) -> usize {
+    let manifest = support::read_manifest(backend, index_id).await;
+    let mut txn = support::builders::read_txn(backend, &manifest).await;
+    support::audit::scan_all(&mut txn, &LogicalRange::index(&manifest))
+        .await
+        .expect("scan index")
+        .into_iter()
+        .filter(|item| matches!(item.key(), LogicalKey::GraphDescriptor { .. }))
+        .count()
 }
 
 async fn wait_for_settled(index: &Index<MemoryBackend>, backend: &MemoryBackend, expected: u32) {
     let deadline = Instant::now() + Duration::from_secs(30);
-    let mut stable = 0_u32;
     loop {
-        let partitions = support::audit::list_partitions(backend, index.logical_index_id())
-            .await
-            .expect("list partitions");
-        let hints = maintenance_hint_count(backend, index.logical_index_id()).await;
-        let quiet = hints == 0
-            && partitions
-                .iter()
-                .all(|(_, _, header)| header.state() == PartitionState::Ready)
-            && partitions.iter().all(|(_, _, header)| {
-                header.entry_count() <= index.config().max_partition_entries(header.level())
-            })
-            && partitions
-                .iter()
-                .filter(|(_, _, header)| header.level() == 1)
-                .map(|(_, _, header)| header.entry_count())
-                .sum::<u32>()
-                == expected;
-        stable = if quiet { stable + 1 } else { 0 };
-        if stable >= 3 {
-            return;
+        if maintenance_hint_count(backend, index.logical_index_id()).await == 0 {
+            support::audit::settle(index, backend, expected).await;
+            if maintenance_hint_count(backend, index.logical_index_id()).await == 0 {
+                return;
+            }
         }
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for topology and MaintenanceHints to settle (hints={hints}, partitions={})",
-            partitions.len()
+            "timed out waiting for topology and MaintenanceHints to settle"
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }

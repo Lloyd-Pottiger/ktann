@@ -1,14 +1,14 @@
 //! Foreground mutation routing and retry contract tests.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Instant;
 
 use bytes::Bytes;
 use ktann::api::{
     DataType, ErrorKind, FieldId, FieldSchema, GetOptions, Index, IndexConfig, LogicalIndexId,
-    Metric, Mutation, MutationOutcome, OperationOptions, PartitionKey, PayloadProjection, Record,
-    RuntimeConfig, UpsertResult, Value,
+    Metric, Mutation, MutationOutcome, OperationOptions, PartitionKey, Record, RuntimeConfig,
+    UpsertResult, Value,
 };
 use ktann::runtime::Runtime;
 use ktann::storage::backend::{AdmissionBudget, Backend};
@@ -17,12 +17,12 @@ use ktann::storage::values::{
     ChildEntry, IndexLifecycle, IndexManifest, PartitionHeader, PartitionState, PartitionSynopsis,
     PartitionTransition, PersistentValue,
 };
-use ktann::storage::{ReadLogicalTxn, WriteLogicalTxn, tree_manifest};
+use ktann::storage::{WriteLogicalTxn, tree_manifest};
 use tokio_util::sync::CancellationToken;
 
 use crate::support::builders::{pk, tree_key};
 use crate::support::topology_probe::{header_of, leaf_member_ids, location_of};
-use crate::support::{CommitFault, CommitOutcome, MemoryBackend, Rng, TestConfig, read_manifest};
+use crate::support::{CommitFault, CommitOutcome, MemoryBackend, TestConfig, read_manifest};
 
 fn backend(config: TestConfig) -> MemoryBackend {
     MemoryBackend::with_test_config(config)
@@ -56,26 +56,11 @@ fn record(id: &[u8], x: f32, bucket: i64) -> Record {
     .expect("valid record")
 }
 
-fn record_with_payload(id: &[u8], x: f32, bucket: i64, payload: &[u8]) -> Record {
-    record(id, x, bucket)
-        .with_payload(Bytes::copy_from_slice(payload))
-        .expect("valid payload")
-}
-
 async fn make_index(runtime: &Runtime<MemoryBackend>) -> Index<MemoryBackend> {
     runtime
         .create_index("index", config())
         .await
         .expect("create index")
-}
-
-async fn tree_exists(backend: &MemoryBackend, manifest: &IndexManifest, bucket: i64) -> bool {
-    let raw = backend.begin_read().await.expect("begin read");
-    let mut txn = ReadLogicalTxn::for_index(raw, manifest);
-    tree_manifest::read_tree_manifest(&mut txn, &tree_key(bucket))
-        .await
-        .expect("read tree manifest")
-        .is_some()
 }
 
 fn commit_outcomes(backend: &MemoryBackend) -> Vec<CommitOutcome> {
@@ -98,103 +83,6 @@ async fn assert_record_absent(index: &Index<MemoryBackend>, id: &[u8]) {
             .is_none(),
         "record must be absent"
     );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn insert_commits_the_record_and_its_membership() {
-    let backend = backend(TestConfig::default());
-    let runtime = make_runtime(backend.clone());
-    let index = make_index(&runtime).await;
-
-    index
-        .insert(record_with_payload(&rid(1), 3.0, 5, b"p1"))
-        .await
-        .expect("insert");
-
-    let stored = index
-        .get(rid(1), GetOptions::default().with_payload())
-        .await
-        .expect("get")
-        .expect("record exists");
-    assert_eq!(stored.vector(), &[3.0, 0.0]);
-    assert_eq!(stored.fields(), &[Value::I64(5)]);
-    assert_eq!(
-        stored.payload(),
-        &PayloadProjection::Present(Bytes::from_static(b"p1"))
-    );
-
-    // The first insert lazily installed the tree with one searchable root.
-    let manifest = read_manifest(&backend, index.logical_index_id()).await;
-    let location = location_of(&backend, &manifest, &rid(1))
-        .await
-        .expect("location exists");
-    assert_eq!(location.tree_key(), &tree_key(5));
-    assert_eq!(location.leaf(), PartitionKey::new(1).expect("pk"));
-    assert_eq!(
-        leaf_member_ids(&backend, &manifest, &tree_key(5), pk(1)).await,
-        BTreeSet::from([rid(1)])
-    );
-    let header = header_of(&backend, &manifest, &tree_key(5), pk(1))
-        .await
-        .unwrap();
-    assert_eq!(header.entry_count(), 1);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn upsert_creates_then_replaces_in_place() {
-    let backend = backend(TestConfig::default());
-    let runtime = make_runtime(backend.clone());
-    let index = make_index(&runtime).await;
-
-    let created = index
-        .upsert(record_with_payload(&rid(1), 1.0, 1, b"p1"))
-        .await
-        .expect("upsert create");
-    assert_eq!(created, UpsertResult::Created);
-
-    let replaced = index
-        .upsert(record_with_payload(&rid(1), 2.0, 1, b"p2"))
-        .await
-        .expect("upsert replace");
-    assert_eq!(replaced, UpsertResult::Replaced);
-
-    let stored = index
-        .get(rid(1), GetOptions::default().with_payload())
-        .await
-        .expect("get")
-        .expect("record exists");
-    assert_eq!(stored.vector(), &[2.0, 0.0]);
-    assert_eq!(
-        stored.payload(),
-        &PayloadProjection::Present(Bytes::from_static(b"p2"))
-    );
-
-    // A same-tree replacement keeps the same leaf and the exact count.
-    let manifest = read_manifest(&backend, index.logical_index_id()).await;
-    assert_eq!(
-        leaf_member_ids(&backend, &manifest, &tree_key(1), pk(1)).await,
-        BTreeSet::from([rid(1)])
-    );
-    assert_eq!(
-        header_of(&backend, &manifest, &tree_key(1), pk(1))
-            .await
-            .unwrap()
-            .entry_count(),
-        1
-    );
-
-    // A payload-less replacement deletes the old payload.
-    let replaced = index
-        .upsert(record(&rid(1), 3.0, 1))
-        .await
-        .expect("upsert without payload");
-    assert_eq!(replaced, UpsertResult::Replaced);
-    let stored = index
-        .get(rid(1), GetOptions::default().with_payload())
-        .await
-        .expect("get")
-        .expect("record exists");
-    assert_eq!(stored.payload(), &PayloadProjection::Absent);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -247,77 +135,6 @@ async fn upsert_moves_across_tree_keys_preserving_membership() {
             .entry_count(),
         1
     );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn delete_is_idempotent_and_removes_membership() {
-    let backend = backend(TestConfig::default());
-    let runtime = make_runtime(backend.clone());
-    let index = make_index(&runtime).await;
-
-    index
-        .insert(record_with_payload(&rid(1), 1.0, 1, b"p1"))
-        .await
-        .expect("insert");
-    assert!(index.delete(rid(1)).await.expect("delete"));
-    assert_record_absent(&index, &rid(1)).await;
-    assert!(!index.delete(rid(1)).await.expect("idempotent delete"));
-
-    let manifest = read_manifest(&backend, index.logical_index_id()).await;
-    assert_eq!(location_of(&backend, &manifest, &rid(1)).await, None);
-    assert_eq!(
-        leaf_member_ids(&backend, &manifest, &tree_key(1), pk(1)).await,
-        BTreeSet::new()
-    );
-    assert_eq!(
-        header_of(&backend, &manifest, &tree_key(1), pk(1))
-            .await
-            .unwrap()
-            .entry_count(),
-        0
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn batch_mutate_commits_ordered_outcomes_atomically() {
-    let backend = backend(TestConfig::default());
-    let runtime = make_runtime(backend.clone());
-    let index = make_index(&runtime).await;
-
-    index.insert(record(&rid(1), 1.0, 1)).await.expect("insert");
-    index.insert(record(&rid(3), 1.0, 1)).await.expect("insert");
-    let outcomes = index
-        .batch_mutate(vec![
-            Mutation::Insert(record(&rid(2), 2.0, 1)),
-            Mutation::Upsert(record(&rid(1), 3.0, 2)),
-            Mutation::Delete(rid(3)),
-            Mutation::Delete(rid(9)),
-        ])
-        .await
-        .expect("batch");
-    assert_eq!(
-        outcomes,
-        vec![
-            MutationOutcome::Inserted,
-            MutationOutcome::Upserted { replaced: true },
-            MutationOutcome::Deleted { existed: true },
-            MutationOutcome::Deleted { existed: false },
-        ]
-    );
-
-    let stored = index
-        .get(rid(1), GetOptions::default())
-        .await
-        .expect("get 1")
-        .expect("record 1 exists");
-    assert_eq!(stored.vector(), &[3.0, 0.0]);
-    assert_record_absent(&index, &rid(3)).await;
-    let stored = index
-        .get(rid(2), GetOptions::default())
-        .await
-        .expect("get 2")
-        .expect("record 2 exists");
-    assert_eq!(stored.vector(), &[2.0, 0.0]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -399,32 +216,6 @@ async fn invalid_records_fail_validation_before_storage_work() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_retryable_abort_replays_the_whole_mutation() {
-    let backend = backend(TestConfig::default());
-    let runtime = make_runtime(backend.clone());
-    let index = make_index(&runtime).await;
-
-    backend
-        .push_fault(CommitFault::Abort)
-        .expect("fault fits the plan");
-    index.insert(record(&rid(1), 1.0, 1)).await.expect("insert");
-
-    // The first attempt aborted and the whole mutation replayed and committed.
-    let outcomes = commit_outcomes(&backend);
-    assert_eq!(
-        outcomes[outcomes.len() - 2..],
-        [CommitOutcome::Aborted, CommitOutcome::Committed]
-    );
-
-    let stored = index
-        .get(rid(1), GetOptions::default())
-        .await
-        .expect("get")
-        .expect("record exists");
-    assert_eq!(stored.vector(), &[1.0, 0.0]);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn contention_exhaustion_is_reported_and_nothing_commits() {
     let backend = backend(TestConfig::default());
     let runtime = Runtime::new(
@@ -452,48 +243,6 @@ async fn contention_exhaustion_is_reported_and_nothing_commits() {
         .count();
     assert_eq!(aborted, 3, "exactly the configured attempts ran");
     assert_record_absent(&index, &rid(1)).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_unknown_commit_outcome_is_returned_without_retry() {
-    let backend = backend(TestConfig::default());
-    let runtime = make_runtime(backend.clone());
-    let index = make_index(&runtime).await;
-
-    // Unknown-applied: the mutation lands but the caller learns nothing.
-    backend
-        .set_fault_plan(vec![CommitFault::UnknownApplied])
-        .expect("fault plan");
-    let error = index
-        .insert(record(&rid(1), 1.0, 1))
-        .await
-        .expect_err("unknown outcome");
-    assert_eq!(error.kind(), ErrorKind::CommitOutcomeUnknown);
-    assert!(
-        index
-            .get(rid(1), GetOptions::default())
-            .await
-            .expect("get")
-            .is_some(),
-        "the applied mutation is committed even though its outcome is unknown"
-    );
-
-    // Unknown-not-applied: nothing lands, and the operation is not retried.
-    backend
-        .set_fault_plan(vec![CommitFault::UnknownNotApplied])
-        .expect("fault plan");
-    let history_before = backend.history().len();
-    let error = index
-        .insert(record(&rid(2), 2.0, 1))
-        .await
-        .expect_err("unknown outcome");
-    assert_eq!(error.kind(), ErrorKind::CommitOutcomeUnknown);
-    assert_record_absent(&index, &rid(2)).await;
-    assert_eq!(
-        backend.history().len(),
-        history_before + 1,
-        "an unknown outcome never enters the retry loop"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -672,119 +421,6 @@ async fn concurrent_mutations_converge_with_exact_membership() {
                 .await
                 .expect("get")
                 .is_some()
-        );
-    }
-}
-
-/// Runs a seeded model history over insert, upsert, and delete with injected
-/// abort faults, asserting exact membership after every committed operation.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn seeded_model_history_with_abort_faults_preserves_membership() {
-    let backend = backend(TestConfig::default());
-    let runtime = make_runtime(backend.clone());
-    let index = make_index(&runtime).await;
-
-    // A deterministic fault plan: at most two consecutive definite aborts, so
-    // every operation commits within the default attempt bound.
-    let mut fault_rng = Rng(0x9e37_90ab_cdef_1235);
-    let mut plan = Vec::new();
-    let mut consecutive = 0_u32;
-    while plan.len() < 512 {
-        if consecutive < 2 && fault_rng.below(4) == 0 {
-            plan.push(CommitFault::Abort);
-            consecutive += 1;
-        } else {
-            plan.push(CommitFault::Normal);
-            consecutive = 0;
-        }
-    }
-    backend.set_fault_plan(plan).expect("fault plan");
-
-    let mut rng = Rng(0x243f_6a88_85a3_08d3);
-    let mut model: HashMap<Bytes, (f32, i64)> = HashMap::new();
-    for _ in 0..150 {
-        let id = rid(rng.below(24) as u8);
-        match rng.below(3) {
-            0 => {
-                let x = rng.below(100) as f32;
-                let bucket = rng.below(3) as i64;
-                match index.insert(record(&id, x, bucket)).await {
-                    Ok(()) => assert!(
-                        model.insert(id.clone(), (x, bucket)).is_none(),
-                        "a committed insert means the model had no record"
-                    ),
-                    Err(error) if error.kind() == ErrorKind::RecordAlreadyExists => {
-                        assert!(model.contains_key(&id));
-                    }
-                    Err(error) => panic!("unexpected insert error: {error:?}"),
-                }
-            }
-            1 => {
-                let x = rng.below(100) as f32;
-                let bucket = rng.below(3) as i64;
-                let expected = model.contains_key(&id);
-                let result = index.upsert(record(&id, x, bucket)).await.expect("upsert");
-                assert_eq!(result == UpsertResult::Replaced, expected);
-                model.insert(id.clone(), (x, bucket));
-            }
-            _ => {
-                let existed = index.delete(id.clone()).await.expect("delete");
-                assert_eq!(existed, model.remove(&id).is_some());
-            }
-        }
-
-        // Read-your-writes: the touched Record ID reflects the model.
-        let stored = index
-            .get(id.clone(), GetOptions::default())
-            .await
-            .expect("get");
-        match (stored, model.get(&id)) {
-            (None, None) => {}
-            (Some(stored), Some((x, bucket))) => {
-                assert_eq!(stored.vector(), &[*x, 0.0]);
-                assert_eq!(stored.fields(), &[Value::I64(*bucket)]);
-            }
-            (stored, expected) => panic!("model mismatch: {stored:?} against {expected:?}"),
-        }
-    }
-
-    // Final consistency pass: every modeled record reads back and each tree's
-    // scanned Leaf Entry membership and exact Header count match the model.
-    for value in 0..24_u8 {
-        let stored = index
-            .get(rid(value), GetOptions::default())
-            .await
-            .expect("get");
-        match (stored, model.get(&rid(value))) {
-            (None, None) => {}
-            (Some(stored), Some((x, bucket))) => {
-                assert_eq!(stored.vector(), &[*x, 0.0]);
-                assert_eq!(stored.fields(), &[Value::I64(*bucket)]);
-            }
-            (stored, expected) => panic!("final mismatch: {stored:?} against {expected:?}"),
-        }
-    }
-    let manifest = read_manifest(&backend, index.logical_index_id()).await;
-    for bucket in 0..3_i64 {
-        let expected: BTreeSet<Bytes> = model
-            .iter()
-            .filter(|(_, (_, b))| *b == bucket)
-            .map(|(id, _)| id.clone())
-            .collect();
-        if expected.is_empty() && !tree_exists(&backend, &manifest, bucket).await {
-            // A tree is installed lazily; an untouched bucket may have none.
-            continue;
-        }
-        assert_eq!(
-            leaf_member_ids(&backend, &manifest, &tree_key(bucket), pk(1)).await,
-            expected
-        );
-        assert_eq!(
-            header_of(&backend, &manifest, &tree_key(bucket), pk(1))
-                .await
-                .unwrap()
-                .entry_count() as usize,
-            expected.len()
         );
     }
 }

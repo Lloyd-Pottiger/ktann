@@ -235,12 +235,13 @@ filter field, cosine metric, local HNSW enabled):
 - `tests/bulk_build/artifacts.rs`: segmented `InputSnapshot` rollover, restart reopen,
   quota enforcement, frame/segment digest tamper rejection, and format version
   checks.
-- `tests/bulk_build/serving.rs` (`complete`, `filtered`, `graphs`, `load`, `mips`, `routing`):
-  default direct activation, opt-in frozen backend validation (including tamper
-  detection and fail-closed `InvalidArgument` without `expected_kv_lthash`),
-  resident vs. constrained disk layout parity, multi-worker collaborative
-  execution and crashed-worker lease takeover, unknown commits, metadata
-  reclamation, `Index::verify` before/after `cleanup`, cancellation, abort, and
-  cleanup.
+- `tests/bulk_build/` (`parity.rs`, `complete.rs`, `graphs.rs`, `load.rs`,
+  `mips.rs`, `routing.rs`, `routing_verify.rs`): default direct activation,
+  opt-in frozen backend validation (including tamper detection and fail-closed
+  `InvalidArgument` without `expected_kv_lthash`), resident vs. constrained
+  disk layout parity, multi-worker collaborative execution and crashed-worker
+  lease takeover, unknown commits, metadata reclamation, `Index::verify`
+  before/after `cleanup`, graph publication and serving, MIPS geometry,
+  filtered multi-level routing, cancellation, abort, and cleanup.
 - `tests/support/bulk_load_adapter.rs`: shared RocksDB and FoundationDB durable
   reopen, collaborative completion, `Index::verify`, and workspace cleanup.
