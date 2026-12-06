@@ -384,10 +384,11 @@ fn distance_validated(metric: Metric, routing: &[f32], centroid: &[f32]) -> f64 
 /// Fixed eight-chain non-FMA `f32` squared Euclidean distance matching ADR 0031's
 /// exact pairwise reduction order across x86 and ARM ISAs.
 ///
-/// Uses two contiguous `[f32; 4]` accumulators so LLVM emits 4-lane SIMD
-/// without cross-vector transposes. Callers must ensure finite inputs within
-/// overflow/subnormal-safe magnitude bounds or use
-/// [`MetricKernel::routing_distance_validated`]'s `f64` fallback gate.
+/// Uses two contiguous `[f32; 4]` accumulators with the tail isolated into a
+/// cold register-passed helper so LLVM emits a leaf `2 x 4`-lane SIMD loop
+/// with zero stack spills and no scalarization of the upper four lanes. Callers
+/// must ensure finite inputs within overflow/subnormal-safe magnitude bounds or
+/// use [`MetricKernel::routing_distance_validated`]'s `f64` fallback gate.
 #[inline]
 pub(crate) fn distance_f32_8_l2(routing: &[f32], centroid: &[f32]) -> f32 {
     let mut s0 = [0.0_f32; 4];
@@ -397,7 +398,6 @@ pub(crate) fn distance_f32_8_l2(routing: &[f32], centroid: &[f32]) -> f32 {
     let blocks = r_blocks.len().min(c_blocks.len());
     let tail = r_tail.len().min(c_tail.len());
     let (r_blocks, c_blocks) = (&r_blocks[..blocks], &c_blocks[..blocks]);
-    let (r_tail, c_tail) = (&r_tail[..tail], &c_tail[..tail]);
     for (a, b) in r_blocks.iter().zip(c_blocks) {
         for k in 0..4 {
             let d = a[k] - b[k];
@@ -408,26 +408,59 @@ pub(crate) fn distance_f32_8_l2(routing: &[f32], centroid: &[f32]) -> f32 {
             s1[k] += d * d;
         }
     }
-    if tail != 0 {
-        let mut sums = [s0[0], s0[1], s0[2], s0[3], s1[0], s1[1], s1[2], s1[3]];
-        for k in 0..tail {
-            let d = r_tail[k] - c_tail[k];
-            sums[k] += d * d;
-        }
-        reduce_f32_8(
-            [sums[0], sums[1], sums[2], sums[3]],
-            [sums[4], sums[5], sums[6], sums[7]],
-        )
-    } else {
+    if tail == 0 {
         reduce_f32_8(s0, s1)
+    } else {
+        finish_f32_8_l2_tail(
+            s0[0],
+            s0[1],
+            s0[2],
+            s0[3],
+            s1[0],
+            s1[1],
+            s1[2],
+            s1[3],
+            &r_tail[..tail],
+            &c_tail[..tail],
+        )
     }
+}
+
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pass eight scalar accumulators in FP registers so the hot kernel remains a stackless leaf"
+)]
+fn finish_f32_8_l2_tail(
+    a0: f32,
+    a1: f32,
+    a2: f32,
+    a3: f32,
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    b3: f32,
+    r_tail: &[f32],
+    c_tail: &[f32],
+) -> f32 {
+    let mut sums = [a0, a1, a2, a3, b0, b1, b2, b3];
+    for ((dst, &a), &b) in sums.iter_mut().zip(r_tail).zip(c_tail) {
+        let d = a - b;
+        *dst += d * d;
+    }
+    reduce_f32_8(
+        [sums[0], sums[1], sums[2], sums[3]],
+        [sums[4], sums[5], sums[6], sums[7]],
+    )
 }
 
 /// Fixed eight-chain non-FMA `f32` negated dot product matching ADR 0031's
 /// exact pairwise reduction order across x86 and ARM ISAs.
 ///
-/// Uses two contiguous `[f32; 4]` accumulators so LLVM emits 4-lane SIMD
-/// without cross-vector transposes. Callers must ensure finite inputs within
+/// Uses two contiguous `[f32; 4]` accumulators with the tail isolated into a
+/// cold register-passed helper so LLVM emits a leaf `2 x 4`-lane SIMD loop
+/// with zero stack spills. Callers must ensure finite inputs within
 /// overflow/subnormal-safe magnitude bounds or use
 /// [`MetricKernel::routing_distance_validated`]'s `f64` fallback gate.
 #[inline]
@@ -439,7 +472,6 @@ pub(crate) fn distance_f32_8_neg_dot(routing: &[f32], centroid: &[f32]) -> f32 {
     let blocks = r_blocks.len().min(c_blocks.len());
     let tail = r_tail.len().min(c_tail.len());
     let (r_blocks, c_blocks) = (&r_blocks[..blocks], &c_blocks[..blocks]);
-    let (r_tail, c_tail) = (&r_tail[..tail], &c_tail[..tail]);
     for (a, b) in r_blocks.iter().zip(c_blocks) {
         for k in 0..4 {
             s0[k] += a[k] * b[k];
@@ -448,19 +480,50 @@ pub(crate) fn distance_f32_8_neg_dot(routing: &[f32], centroid: &[f32]) -> f32 {
             s1[k] += a[k + 4] * b[k + 4];
         }
     }
-    let dot = if tail != 0 {
-        let mut sums = [s0[0], s0[1], s0[2], s0[3], s1[0], s1[1], s1[2], s1[3]];
-        for k in 0..tail {
-            sums[k] += r_tail[k] * c_tail[k];
-        }
-        reduce_f32_8(
-            [sums[0], sums[1], sums[2], sums[3]],
-            [sums[4], sums[5], sums[6], sums[7]],
-        )
+    if tail == 0 {
+        -reduce_f32_8(s0, s1)
     } else {
-        reduce_f32_8(s0, s1)
-    };
-    -dot
+        finish_f32_8_neg_dot_tail(
+            s0[0],
+            s0[1],
+            s0[2],
+            s0[3],
+            s1[0],
+            s1[1],
+            s1[2],
+            s1[3],
+            &r_tail[..tail],
+            &c_tail[..tail],
+        )
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pass eight scalar accumulators in FP registers so the hot kernel remains a stackless leaf"
+)]
+fn finish_f32_8_neg_dot_tail(
+    a0: f32,
+    a1: f32,
+    a2: f32,
+    a3: f32,
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    b3: f32,
+    r_tail: &[f32],
+    c_tail: &[f32],
+) -> f32 {
+    let mut sums = [a0, a1, a2, a3, b0, b1, b2, b3];
+    for ((dst, &a), &b) in sums.iter_mut().zip(r_tail).zip(c_tail) {
+        *dst += a * b;
+    }
+    -reduce_f32_8(
+        [sums[0], sums[1], sums[2], sums[3]],
+        [sums[4], sums[5], sums[6], sums[7]],
+    )
 }
 
 /// Fixed eight-chain non-FMA `f32` distance kernel matching ADR 0031's exact
