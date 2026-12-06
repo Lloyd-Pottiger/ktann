@@ -771,18 +771,14 @@ fn corrupt() -> Error {
     Error::new(ErrorKind::Corruption)
 }
 
-#[cfg(test)]
-mod size_tests {
-    use super::*;
+const _: () = assert!(size_of::<PersistentValue>() <= 96);
 
-    #[test]
-    fn persistent_value_stays_compact_with_boxed_large_variants() {
-        assert!(
-            size_of::<PersistentValue>() <= 96,
-            "PersistentValue grew to {} bytes",
-            size_of::<PersistentValue>()
-        );
-    }
+#[cfg(test)]
+mod codec_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
 
     #[test]
     fn raw_slice_decoders_accept_borrowed_slices_directly() {

@@ -1260,57 +1260,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scan_packs_page_items_into_one_contiguous_slab() {
+    async fn batch_scan_honors_mid_batch_cancellation() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = OptimisticTransactionDB::open_default(dir.path()).expect("open rocksdb");
-        let namespace = BackendNamespace::new("slab-test").expect("namespace");
-        let backend = RocksDbBackend::new(db, namespace);
-
-        let mut writer = backend.begin_write().await.expect("begin write");
-        for idx in 0_u8..4 {
-            writer
-                .put(
-                    Bytes::from(format!("key-{idx:02}")),
-                    Bytes::from(format!("val-{idx:02}-payload")),
-                )
-                .await
-                .expect("put");
-        }
-        writer.commit().await.expect("commit");
-
-        let mut reader = backend.begin_read().await.expect("begin read");
-        let page = reader
-            .scan(
-                &KeyRange::new(b"key-".to_vec(), b"key.".to_vec()),
-                ScanLimits {
-                    item_limit: 16,
-                    byte_limit: 4096,
-                },
-            )
-            .await
-            .expect("scan");
-        assert!(page.is_terminal());
-        assert_eq!(page.items().len(), 4);
-
-        let mut expected_addr = page.items()[0].key().as_ptr() as usize;
-        for (idx, item) in page.items().iter().enumerate() {
-            assert_eq!(item.key().as_ref(), format!("key-{idx:02}").as_bytes());
-            assert_eq!(
-                item.value().as_ref(),
-                format!("val-{idx:02}-payload").as_bytes()
-            );
-            assert_eq!(item.key().as_ptr() as usize, expected_addr);
-            expected_addr += item.key().len();
-            assert_eq!(item.value().as_ptr() as usize, expected_addr);
-            expected_addr += item.value().len();
-        }
-    }
-
-    #[tokio::test]
-    async fn batch_scan_packs_each_page_into_one_slab_and_honors_cancellation() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let db = OptimisticTransactionDB::open_default(dir.path()).expect("open rocksdb");
-        let namespace = BackendNamespace::new("batch-slab-test").expect("namespace");
+        let namespace = BackendNamespace::new("batch-cancel-test").expect("namespace");
         let backend = RocksDbBackend::new(db, namespace);
 
         let mut writer = backend.begin_write().await.expect("begin write");
@@ -1327,35 +1280,7 @@ mod tests {
         }
         writer.commit().await.expect("commit");
 
-        let mut reader = backend.begin_read().await.expect("begin read");
-        let pages = reader
-            .batch_scan(
-                &[
-                    KeyRange::new(b"b-".to_vec(), b"b.".to_vec()),
-                    KeyRange::new(b"a-".to_vec(), b"a.".to_vec()),
-                ],
-                ScanLimits {
-                    item_limit: 16,
-                    byte_limit: 4096,
-                },
-            )
-            .await
-            .expect("batch scan");
-        assert_eq!(pages.len(), 2);
-        for page in &pages {
-            assert!(page.is_terminal());
-            assert_eq!(page.items().len(), 3);
-            let mut expected_addr = page.items()[0].key().as_ptr() as usize;
-            for item in page.items() {
-                assert_eq!(item.key().as_ptr() as usize, expected_addr);
-                expected_addr += item.key().len();
-                assert_eq!(item.value().as_ptr() as usize, expected_addr);
-                expected_addr += item.value().len();
-            }
-        }
-
-        // Verify internal cancellation hook aborts mid-batch before scanning
-        // subsequent ranges.
+        let reader = backend.begin_read().await.expect("begin read");
         let physical_ranges = vec![
             backend
                 .prefix
@@ -1380,59 +1305,7 @@ mod tests {
         .expect_err("cancelled mid-batch");
         assert_eq!(error.kind(), ErrorKind::Cancelled);
         assert_eq!(checks.load(Ordering::Relaxed), 2);
-    }
-
-    #[tokio::test]
-    async fn batched_multi_get_cf_preserves_order_duplicates_missing_and_snapshot() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mut opts = rocksdb::Options::default();
-        opts.create_if_missing(true);
-        let db: OptimisticTransactionDB =
-            OptimisticTransactionDB::open_cf(&opts, dir.path(), [DEFAULT_COLUMN_FAMILY_NAME])
-                .expect("open rocksdb with default cf");
-        assert!(db.cf_handle(DEFAULT_COLUMN_FAMILY_NAME).is_some());
-        let backend = RocksDbBackend::new(db, BackendNamespace::new("cf-batch").expect("ns"));
-
-        let mut writer = backend.begin_write().await.expect("begin write");
-        writer
-            .put(Bytes::from_static(b"k1"), Bytes::from_static(b"v1"))
-            .await
-            .expect("put k1");
-        writer
-            .put(Bytes::from_static(b"k2"), Bytes::from_static(b"v2"))
-            .await
-            .expect("put k2");
-        writer.commit().await.expect("commit");
-
-        let mut snapshot = backend.begin_read().await.expect("begin read");
-
-        // Commit a concurrent overwrite after opening `snapshot`.
-        let mut concurrent = backend.begin_write().await.expect("begin concurrent");
-        concurrent
-            .put(Bytes::from_static(b"k1"), Bytes::from_static(b"v1-new"))
-            .await
-            .expect("overwrite k1");
-        concurrent.commit().await.expect("commit concurrent");
-
-        let got = snapshot
-            .batch_get(vec![
-                Bytes::from_static(b"k2"),
-                Bytes::from_static(b"missing"),
-                Bytes::from_static(b"k1"),
-                Bytes::from_static(b"k2"),
-            ])
-            .await
-            .expect("batched_multi_get_cf");
-        assert_eq!(
-            got,
-            vec![
-                Some(Bytes::from_static(b"v2")),
-                None,
-                Some(Bytes::from_static(b"v1")),
-                Some(Bytes::from_static(b"v2")),
-            ]
-        );
-        drop(snapshot);
+        drop(reader);
         backend.shutdown().await;
     }
 }

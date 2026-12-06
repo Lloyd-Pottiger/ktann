@@ -1,0 +1,1218 @@
+//! Bounded maintenance scheduling and persistent `MaintenanceHint` contract tests.
+//!
+//! The Runtime's process-local Fixup queue drives split and merge work units
+//! discovered by Foreground Mutations and by bounded scans of the index-scoped
+//! persistent `MaintenanceHint` prefix. Search is strictly read-only and never
+//! offers Fixups or writes storage. These tests prove the contract end to end
+//! on the deterministic backend:
+//!
+//! - mutations drive splits and merges to completion with no manual drive;
+//! - queue, concurrency, and retry bounds never affect persistent correctness,
+//!   including under queue overflow where persisted hints recover dropped work;
+//! - losing the queue (crash/shutdown) leaves searchable durable state and
+//!   reopening an Active index automatically recovers every actionable and
+//!   intermediate state without any search or foreground write;
+//! - an unknown commit outcome retires the worker without corruption, and
+//!   bounded hint-based recovery resumes the state machine idempotently;
+//! - `Index::search` performs zero backend writes and zero Fixup admissions;
+//! - `drop_index` clears all `MaintenanceHint` keys under both capability modes;
+//! - stale hints are deleted cleanly without disturbing healthy or actionable partitions.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use ktann::api::{
+    DataType, FieldId, FieldSchema, Index, IndexConfig, LogicalIndexId, Metric, Mutation,
+    PartitionKey, Record, RuntimeConfig, SearchRequest, Value,
+};
+use ktann::maintenance::graph_topology;
+use ktann::runtime::{GraphMaintenance, RetryPolicy, Runtime};
+use ktann::storage::ReadLogicalTxn;
+use ktann::storage::backend::{Backend, Capabilities, ReadOps, ScanLimits, WriteTxn};
+use ktann::storage::keys::{self, KeyRange, TreeKey};
+use ktann::storage::values::{PartitionState, PersistentValue};
+use tokio_util::sync::CancellationToken;
+
+use crate::support::oracle::{Model, ModelRecord};
+use crate::support::{CommitFault, MemoryBackend, TestConfig, audit};
+
+/// One-dimensional L2 vectors sharded by one i64 Tree Key field, with tiny
+/// partitions so a handful of records exercises splits and merges.
+fn index_config(minimum: u32, maximum: u32) -> IndexConfig {
+    IndexConfig::new(1, Metric::L2)
+        .expect("valid dimension")
+        .with_fields(vec![
+            FieldSchema::new("bucket", DataType::I64).expect("field"),
+        ])
+        .expect("valid fields")
+        .with_tree_key_fields(vec![FieldId(0)])
+        .expect("valid tree key fields")
+        .with_leaf_partition_entries(minimum, maximum)
+        .and_then(|config| config.with_internal_partition_entries(minimum, maximum))
+        .expect("valid partition entries")
+}
+
+/// A Runtime configuration with the maintenance knobs under test.
+fn runtime_config(workers: usize, capacity: usize, fixup_attempts: u32) -> RuntimeConfig {
+    RuntimeConfig::default()
+        .with_maintenance(workers, capacity)
+        .and_then(|config| config.with_attempts(fixup_attempts, 8))
+        .expect("valid runtime config")
+}
+
+fn backend() -> MemoryBackend {
+    MemoryBackend::with_test_config(TestConfig::default())
+}
+
+fn rid(value: u8) -> Bytes {
+    Bytes::copy_from_slice(&[b'r', value])
+}
+
+fn rid_u16(value: u16) -> Bytes {
+    let bytes = value.to_be_bytes();
+    Bytes::copy_from_slice(&[b'r', bytes[0], bytes[1]])
+}
+
+fn record_in_bucket(id: Bytes, x: f32, bucket: i64) -> Record {
+    Record::new(id, Arc::from([x]), vec![Value::I64(bucket)]).expect("valid record")
+}
+
+fn model_record_in_bucket(x: f32, bucket: i64) -> ModelRecord {
+    ModelRecord {
+        vector: Arc::from([x]),
+        fields: vec![Value::I64(bucket)].into_boxed_slice(),
+    }
+}
+
+fn record(id: u8, x: f32) -> Record {
+    record_in_bucket(rid(id), x, 7)
+}
+
+fn model_record(x: f32) -> ModelRecord {
+    model_record_in_bucket(x, 7)
+}
+
+fn tree_key_for(bucket: i64) -> TreeKey {
+    TreeKey::encode(&[DataType::I64], &[Value::I64(bucket)]).expect("canonical tree key")
+}
+
+/// Scans all raw key/value pairs in `range` in bounded pages.
+async fn scan_raw_range(backend: &MemoryBackend, range: KeyRange) -> Vec<(Bytes, Bytes)> {
+    let mut txn = backend.begin_read().await.expect("begin read");
+    let mut items = Vec::new();
+    let mut current = range;
+    let limits = ScanLimits {
+        item_limit: 256,
+        byte_limit: 1 << 20,
+    };
+    loop {
+        let page = txn.scan(&current, limits).await.expect("raw scan");
+        for item in page.items() {
+            items.push((item.key().clone(), item.value().clone()));
+        }
+        let Some(next_start) = page.next_start() else {
+            break;
+        };
+        current = KeyRange::new(next_start.to_vec(), current.end().to_vec());
+    }
+    items
+}
+
+/// Writes one raw key/value pair directly to the backend.
+async fn raw_put(backend: &MemoryBackend, key: Vec<u8>, value: Bytes) {
+    let mut txn = backend.begin_write().await.expect("begin write");
+    txn.put(Bytes::from(key), value).await.expect("raw put");
+    txn.commit().await.expect("commit raw put");
+}
+
+/// Counts persisted `MaintenanceHint` keys for one Logical Index.
+async fn maintenance_hint_count(backend: &MemoryBackend, index_id: LogicalIndexId) -> usize {
+    scan_raw_range(backend, keys::maintenance_hint_range(index_id))
+        .await
+        .len()
+}
+
+/// Polls until every partition is `Ready`, within `[min_entries, max_entries]`
+/// for non-roots (`<= max_entries` for roots), and zero `MaintenanceHint` keys
+/// remain — using read-only inspection with zero searches or foreground writes.
+async fn wait_for_converged_topology(
+    backend: &MemoryBackend,
+    index: &Index<MemoryBackend>,
+    min_entries: u32,
+    max_entries: u32,
+    context: &str,
+) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let partitions = audit::list_partitions(backend, index.logical_index_id())
+            .await
+            .expect("list partitions");
+        let hints = maintenance_hint_count(backend, index.logical_index_id()).await;
+        let ready = partitions.iter().all(|(_, pk, header)| {
+            header.state() == PartitionState::Ready
+                && header.entry_count() <= max_entries
+                && (pk.get() == 1 || header.entry_count() >= min_entries)
+        });
+        if ready && hints == 0 {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{context}: hints={hints} partitions={partitions:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Polls `format!("{runtime:?}")` until it contains `needle`.
+async fn wait_for_runtime_debug(runtime: &Runtime<MemoryBackend>, needle: &str, context: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let rendered = format!("{runtime:?}");
+        if rendered.contains(needle) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{context}: expected {needle:?} in {rendered}"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+/// Finds one Record ID currently stored inside `partition` of `bucket`.
+async fn first_leaf_record_id(
+    backend: &MemoryBackend,
+    index_id: LogicalIndexId,
+    bucket: i64,
+    partition: PartitionKey,
+) -> Bytes {
+    let manifest = crate::support::read_manifest(backend, index_id).await;
+    let raw = backend.begin_read().await.expect("begin read");
+    let mut txn = ReadLogicalTxn::for_index(raw, &manifest);
+    let range =
+        ktann::storage::LogicalRange::leaf_entries(&manifest, &tree_key_for(bucket), partition)
+            .expect("leaf entries range");
+    let items = audit::scan_all(&mut txn, &range)
+        .await
+        .expect("scan leaf entries");
+    match items.first().expect("leaf has at least one entry").value() {
+        PersistentValue::LeafEntry(entry) => entry.record_id().clone(),
+        other => panic!("expected LeafEntry, got {other:?}"),
+    }
+}
+
+/// Inserts one record through the public API and mirrors it into the model.
+async fn insert(index: &Index<MemoryBackend>, model: &mut Model, id: u8, x: f32) {
+    index.insert(record(id, x)).await.expect("insert");
+    model.insert(rid(id), model_record(x));
+}
+
+/// The reachable partitions' states and the total exact leaf entry count.
+async fn topology(
+    backend: &MemoryBackend,
+    index: &Index<MemoryBackend>,
+) -> (Vec<PartitionState>, u32) {
+    let partitions = audit::list_partitions(backend, index.logical_index_id())
+        .await
+        .expect("list partitions");
+    let states = partitions
+        .iter()
+        .map(|(_, _, header)| header.state())
+        .collect();
+    // Only leaf entries count membership; internal entries count children.
+    let entries = partitions
+        .iter()
+        .filter(|(_, _, header)| header.level() == 1)
+        .map(|(_, _, header)| header.entry_count())
+        .sum();
+    (states, entries)
+}
+
+/// Waits for one deterministic backend commit without offering more work.
+async fn wait_for_commit(backend: &MemoryBackend, previous: usize) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while backend.history().len() == previous {
+        assert!(Instant::now() < deadline, "timed out waiting for commit");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Polls until every partition is `Ready` with at most `max_entries` entries,
+/// failing with `context` when one second passes without settling.
+async fn wait_for_ready_partitions(
+    backend: &MemoryBackend,
+    index: &Index<MemoryBackend>,
+    max_entries: u32,
+    context: &str,
+) {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        let partitions = audit::list_partitions(backend, index.logical_index_id())
+            .await
+            .expect("list partitions");
+        if partitions.iter().all(|(_, _, header)| {
+            header.state() == PartitionState::Ready && header.entry_count() <= max_entries
+        }) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{context}: {partitions:?}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Asserts the quiescent end state: every partition Ready, and the full
+/// persistent-state audit passes against the model.
+async fn assert_converged(backend: &MemoryBackend, index: &Index<MemoryBackend>, model: &Model) {
+    let (states, _) = topology(backend, index).await;
+    assert!(
+        states.iter().all(|state| *state == PartitionState::Ready),
+        "all partitions Ready, got {states:?}"
+    );
+    audit::run(backend, index.logical_index_id(), model)
+        .await
+        .expect("audit passes");
+}
+
+/// Asserts every modeled record reads back through the public API.
+async fn assert_records(index: &Index<MemoryBackend>, model: &Model) {
+    for id in model.keys() {
+        let stored = index
+            .get(id.clone(), Default::default())
+            .await
+            .expect("get")
+            .expect("record exists");
+        assert_eq!(stored.id(), id);
+    }
+}
+
+/// Drives demand-driven rediscovery until the topology settles: every search
+/// visits and offers cold partitions, so repeated searches converge the
+/// forest without any manual state-machine drive.
+async fn settle(index: &Index<MemoryBackend>, backend: &MemoryBackend, model: &Model) {
+    audit::settle(index, backend, model.len() as u32).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inserts_drive_splits_to_completion() {
+    let backend = backend();
+    let runtime = Runtime::new(backend.clone(), runtime_config(2, 16, 8)).expect("runtime");
+    let index = runtime
+        .create_index("split", index_config(1, 4))
+        .await
+        .expect("create index");
+    let mut model = Model::new();
+    for id in 0..12_u8 {
+        insert(&index, &mut model, id, f32::from(id)).await;
+    }
+    settle(&index, &backend, &model).await;
+    assert_converged(&backend, &index, &model).await;
+    assert_records(&index, &model).await;
+
+    // A search over the converged index returns the exact nearest neighbor.
+    let outcome = index
+        .search(SearchRequest::new([5.1_f32], 3).expect("request"))
+        .await
+        .expect("search");
+    let first = outcome.hits.first().expect("a hit");
+    assert_eq!(first.id(), &rid(5));
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn split_completion_cascades_overfull_targets_without_rediscovery() {
+    let backend = backend();
+    let runtime = Runtime::new(backend.clone(), runtime_config(1, 16, 32)).expect("runtime");
+    let index = runtime
+        .create_index("split-cascade", index_config(1, 4))
+        .await
+        .expect("create index");
+    let mutations = (0..17_u8)
+        .map(|id| Mutation::Insert(record(id, f32::from(id))))
+        .collect();
+    index.batch_mutate(mutations).await.expect("burst insert");
+
+    wait_for_ready_partitions(
+        &backend,
+        &index,
+        4,
+        "split targets did not cascade without another foreground access",
+    )
+    .await;
+
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn successful_step_exhaustion_yields_without_rediscovery() {
+    let backend = backend();
+    let runtime = Runtime::new(backend.clone(), runtime_config(1, 16, 1)).expect("runtime");
+    let index = runtime
+        .create_index("split-yield", index_config(1, 4))
+        .await
+        .expect("create index");
+    let mutations = (0..8_u8)
+        .map(|id| Mutation::Insert(record(id, f32::from(id))))
+        .collect();
+    index.batch_mutate(mutations).await.expect("burst insert");
+
+    wait_for_ready_partitions(
+        &backend,
+        &index,
+        4,
+        "split did not yield across one-step executions",
+    )
+    .await;
+
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn duplicate_heavy_split_converges_without_immediate_merge() {
+    let backend = backend();
+    let runtime = Runtime::new(backend.clone(), runtime_config(2, 16, 8)).expect("runtime");
+    let index = runtime
+        .create_index("duplicate-heavy", index_config(2, 4))
+        .await
+        .expect("create index");
+    let mut model = Model::new();
+    for (id, x) in [0.0_f32, 0.0, 0.0, 0.0, 100.0].into_iter().enumerate() {
+        insert(
+            &index,
+            &mut model,
+            u8::try_from(id).expect("five fixtures fit in u8"),
+            x,
+        )
+        .await;
+    }
+
+    settle(&index, &backend, &model).await;
+    assert_converged(&backend, &index, &model).await;
+    let partitions = audit::list_partitions(&backend, index.logical_index_id())
+        .await
+        .expect("list partitions");
+    let mut leaf_counts = partitions
+        .iter()
+        .filter(|(_, _, header)| header.level() == 1)
+        .map(|(_, _, header)| header.entry_count())
+        .collect::<Vec<_>>();
+    leaf_counts.sort_unstable();
+    assert_eq!(leaf_counts, [2, 3]);
+    assert_records(&index, &model).await;
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deletes_drive_merges_to_completion() {
+    let backend = backend();
+    let runtime = Runtime::new(backend.clone(), runtime_config(2, 16, 8)).expect("runtime");
+    let index = runtime
+        .create_index("merge", index_config(2, 4))
+        .await
+        .expect("create index");
+    let mut model = Model::new();
+    for id in 0..8_u8 {
+        insert(&index, &mut model, id, f32::from(id)).await;
+    }
+    settle(&index, &backend, &model).await;
+    assert_converged(&backend, &index, &model).await;
+    let partitions_before = audit::list_partitions(&backend, index.logical_index_id())
+        .await
+        .expect("list partitions")
+        .len();
+    assert!(
+        partitions_before > 2,
+        "the inserts forced at least one split"
+    );
+
+    // Delete down to a single record, settling between deletes: at most one
+    // under-minimum leaf begins a merge at a time, so two leaves can never
+    // begin merging into each other and stall with no `Ready` target (merge
+    // convergence is conditional on a legal target by design).
+    for id in 0..7_u8 {
+        assert!(index.delete(rid(id)).await.expect("delete"));
+        model.remove(&rid(id));
+        settle(&index, &backend, &model).await;
+    }
+    assert_converged(&backend, &index, &model).await;
+    assert_records(&index, &model).await;
+    let partitions_after = audit::list_partitions(&backend, index.logical_index_id())
+        .await
+        .expect("list partitions")
+        .len();
+    assert!(
+        partitions_after < partitions_before,
+        "merges shrank the forest: {partitions_before} -> {partitions_after}"
+    );
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queue_loss_leaves_searchable_state_and_reopen_resumes_it() {
+    let backend = backend();
+    let seed_runtime = Runtime::new(backend.clone(), runtime_config(0, 4, 1)).expect("runtime");
+    let seed_index = seed_runtime
+        .create_index("cold", index_config(1, 4))
+        .await
+        .expect("create index");
+    let mut model = Model::new();
+    for id in 0..5_u8 {
+        insert(&seed_index, &mut model, id, f32::from(id)).await;
+    }
+    seed_runtime.shutdown().await.expect("shutdown");
+
+    // An applied unknown begin leaves a durable Splitting source and its
+    // persisted MaintenanceHint after the worker retires, providing a
+    // deterministic queue-loss boundary.
+    let runtime_a = Runtime::new(
+        backend.clone(),
+        runtime_config(1, 4, 1)
+            .with_stalled_timeout(Duration::from_secs(86_400))
+            .and_then(|config| {
+                config.with_retry_backoff(Duration::from_secs(86_400), Duration::from_secs(86_400))
+            })
+            .expect("config"),
+    )
+    .expect("runtime");
+    backend
+        .push_fault(CommitFault::UnknownApplied)
+        .expect("fault");
+    let commits = backend.history().len();
+    let index_a = runtime_a.open_index("cold").await.expect("open index");
+    wait_for_commit(&backend, commits).await;
+    wait_for_runtime_debug(&runtime_a, "retired: 1", "worker retires on unknown commit").await;
+    let (states, _) = topology(&backend, &index_a).await;
+    assert!(states.contains(&PartitionState::Splitting));
+    // The intermediate state stays searchable while the queue is live.
+    assert_records(&index_a, &model).await;
+    // Dropping the Runtime loses the queue; durable state and hints stay intact.
+    runtime_a.shutdown().await.expect("shutdown");
+
+    // A reopened Runtime scans persisted hints automatically on open, observes
+    // a young intermediate state, and defers recovery until the configured
+    // recovery age is reached (without any search or write).
+    let waiting_runtime = Runtime::new(
+        backend.clone(),
+        runtime_config(1, 16, 1)
+            .with_stalled_timeout(Duration::from_secs(86_400))
+            .expect("timeout"),
+    )
+    .expect("runtime");
+    let waiting_index = waiting_runtime.open_index("cold").await.expect("open");
+    let before = topology(&backend, &waiting_index).await;
+    wait_for_runtime_debug(
+        &waiting_runtime,
+        "settled: 1",
+        "startup hint scan finishes its age check",
+    )
+    .await;
+    waiting_runtime.shutdown().await.expect("shutdown");
+    assert_eq!(topology(&backend, &waiting_index).await, before);
+
+    // A reopened Runtime whose minimum age is met recovers and converges the
+    // split automatically on open with zero searches and zero writes.
+    let runtime_b = Runtime::new(
+        backend.clone(),
+        runtime_config(2, 16, 8)
+            .with_stalled_timeout(Duration::from_nanos(1))
+            .expect("timeout"),
+    )
+    .expect("runtime");
+    let index_b = runtime_b.open_index("cold").await.expect("open index");
+    wait_for_converged_topology(
+        &backend,
+        &index_b,
+        1,
+        4,
+        "reopen did not automatically recover Splitting state from persisted hints",
+    )
+    .await;
+    assert_converged(&backend, &index_b, &model).await;
+    assert_records(&index_b, &model).await;
+    runtime_b.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_oversized_ready_offer_is_rediscovered_after_reopen() {
+    let backend = backend();
+
+    // With no workers, every foreground offer is deliberately dropped, while
+    // the committed oversized Ready root and its MaintenanceHint persist.
+    let runtime_a = Runtime::new(backend.clone(), runtime_config(0, 4, 8)).expect("runtime");
+    let index_a = runtime_a
+        .create_index("lost-ready", index_config(1, 4))
+        .await
+        .expect("create index");
+    let mut model = Model::new();
+    for id in 0..5_u8 {
+        insert(&index_a, &mut model, id, f32::from(id)).await;
+    }
+    let (states, entries) = topology(&backend, &index_a).await;
+    assert_eq!(states, [PartitionState::Ready]);
+    assert_eq!(entries, 5);
+    assert_eq!(
+        maintenance_hint_count(&backend, index_a.logical_index_id()).await,
+        1
+    );
+    runtime_a.shutdown().await.expect("shutdown");
+
+    // A new Runtime begins with an empty queue. Opening the index scans
+    // persisted MaintenanceHints and converges the split with zero searches
+    // and zero foreground writes.
+    let runtime_b = Runtime::new(
+        backend.clone(),
+        runtime_config(1, 16, 1)
+            .with_stalled_timeout(Duration::from_secs(86_400))
+            .expect("timeout"),
+    )
+    .expect("runtime");
+    let index_b = runtime_b
+        .open_index("lost-ready")
+        .await
+        .expect("open index");
+    wait_for_converged_topology(
+        &backend,
+        &index_b,
+        1,
+        4,
+        "reopen did not converge oversized Ready root without search or write",
+    )
+    .await;
+    assert_converged(&backend, &index_b, &model).await;
+    assert_records(&index_b, &model).await;
+    runtime_b.shutdown().await.expect("shutdown");
+}
+
+/// Injects an unknown outcome into the first split step and proves the worker
+/// retires without losing searchable state. Both in-process backoff rescanning
+/// and reopen-time hint recovery complete from either the unapplied Ready
+/// state or applied Splitting state without any search or write.
+async fn unknown_outcome_retires_and_rediscovery_resumes(fault: CommitFault, name: &str) {
+    let backend = backend();
+    let seed_runtime = Runtime::new(backend.clone(), runtime_config(0, 4, 1)).expect("runtime");
+    let seed_index = seed_runtime
+        .create_index(name, index_config(1, 4))
+        .await
+        .expect("create index");
+    let mut model = Model::new();
+    for id in 0..5_u8 {
+        insert(&seed_index, &mut model, id, f32::from(id)).await;
+    }
+    seed_runtime.shutdown().await.expect("shutdown");
+
+    let runtime_a = Runtime::new(
+        backend.clone(),
+        runtime_config(1, 4, 1)
+            .with_retry_backoff(Duration::from_secs(86_400), Duration::from_secs(86_400))
+            .expect("backoff"),
+    )
+    .expect("runtime");
+    backend.push_fault(fault).expect("fault");
+    let commits = backend.history().len();
+    let index_a = runtime_a.open_index(name).await.expect("open index");
+    wait_for_commit(&backend, commits).await;
+    wait_for_runtime_debug(&runtime_a, "retired: 1", "worker retires on unknown commit").await;
+
+    let (states, entries) = topology(&backend, &index_a).await;
+    let expected = if fault == CommitFault::UnknownApplied {
+        PartitionState::Splitting
+    } else {
+        PartitionState::Ready
+    };
+    assert!(states.contains(&expected));
+    assert_eq!(entries, 5);
+    assert_records(&index_a, &model).await;
+    runtime_a.shutdown().await.expect("shutdown");
+
+    // Reopening recovers from persisted MaintenanceHints without any search or
+    // write, and completes idempotently from either Ready or Splitting.
+    let runtime_b = Runtime::new(
+        backend.clone(),
+        runtime_config(1, 4, 8)
+            .with_stalled_timeout(Duration::from_nanos(1))
+            .expect("timeout"),
+    )
+    .expect("runtime");
+    let index_b = runtime_b.open_index(name).await.expect("open index");
+    wait_for_converged_topology(
+        &backend,
+        &index_b,
+        1,
+        4,
+        "reopen did not resume after unknown commit outcome",
+    )
+    .await;
+    assert_converged(&backend, &index_b, &model).await;
+    runtime_b.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unknown_outcome_not_applied_retires_and_rediscovery_resumes() {
+    // Nothing is applied, yet the commit outcome is unknown.
+    unknown_outcome_retires_and_rediscovery_resumes(CommitFault::UnknownNotApplied, "fault").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unknown_outcome_applied_is_resumed_idempotently() {
+    // The begin batch applies but reports an unknown outcome; hint recovery
+    // observes the applied state and completes without a blind retry.
+    unknown_outcome_retires_and_rediscovery_resumes(CommitFault::UnknownApplied, "fault2").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unknown_outcome_recovers_in_process_after_backoff() {
+    let backend = backend();
+    let seed_runtime = Runtime::new(backend.clone(), runtime_config(0, 4, 1)).expect("runtime");
+    let seed_index = seed_runtime
+        .create_index("backoff-recover", index_config(1, 4))
+        .await
+        .expect("create index");
+    let mut model = Model::new();
+    for id in 0..5_u8 {
+        insert(&seed_index, &mut model, id, f32::from(id)).await;
+    }
+    seed_runtime.shutdown().await.expect("shutdown");
+
+    let runtime = Runtime::new(
+        backend.clone(),
+        runtime_config(1, 4, 8)
+            .with_stalled_timeout(Duration::from_nanos(1))
+            .and_then(|config| {
+                config.with_retry_backoff(Duration::from_millis(5), Duration::from_millis(20))
+            })
+            .expect("config"),
+    )
+    .expect("runtime");
+    backend
+        .push_fault(CommitFault::UnknownApplied)
+        .expect("fault");
+    let index = runtime
+        .open_index("backoff-recover")
+        .await
+        .expect("open index");
+    wait_for_converged_topology(
+        &backend,
+        &index,
+        1,
+        4,
+        "worker did not recover automatically after bounded backoff",
+    )
+    .await;
+    assert!(format!("{runtime:?}").contains("retired: 1"));
+    assert_converged(&backend, &index, &model).await;
+    assert_records(&index, &model).await;
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saturated_queue_never_loses_correctness() {
+    let backend = backend();
+    // One worker and a single pending-or-running slot: offers saturate, and
+    // persisted MaintenanceHints recover every dropped offer with zero searches.
+    let runtime = Runtime::new(backend.clone(), runtime_config(1, 1, 8)).expect("runtime");
+    let index = runtime
+        .create_index("saturated", index_config(1, 4))
+        .await
+        .expect("create index");
+    let mut model = Model::new();
+    for id in 0..24_u8 {
+        insert(&index, &mut model, id, f32::from(id)).await;
+    }
+    wait_for_converged_topology(
+        &backend,
+        &index,
+        1,
+        4,
+        "saturated queue did not converge from persisted hints",
+    )
+    .await;
+    assert_converged(&backend, &index, &model).await;
+    assert_records(&index, &model).await;
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_with_pending_work_leaves_durable_state() {
+    let backend = backend();
+    let runtime = Runtime::new(backend.clone(), runtime_config(1, 1, 1)).expect("runtime");
+    let index = runtime
+        .create_index("shutdown", index_config(1, 4))
+        .await
+        .expect("create index");
+    let mut model = Model::new();
+    for id in 0..6_u8 {
+        insert(&index, &mut model, id, f32::from(id)).await;
+    }
+    // Shutdown may interrupt the queue at any point; every durable state it
+    // leaves is searchable.
+    runtime.shutdown().await.expect("shutdown");
+    let runtime = Runtime::new(
+        backend.clone(),
+        runtime_config(1, 4, 8)
+            .with_stalled_timeout(Duration::from_nanos(1))
+            .expect("timeout"),
+    )
+    .expect("runtime");
+    let index = runtime.open_index("shutdown").await.expect("open index");
+    assert_records(&index, &model).await;
+    wait_for_converged_topology(
+        &backend,
+        &index,
+        1,
+        4,
+        "reopen after shutdown did not converge automatically",
+    )
+    .await;
+    assert_converged(&backend, &index, &model).await;
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crash_restart_recovers_all_actionable_and_intermediate_states_without_search_or_write() {
+    let backend = backend();
+    let seed_runtime = Runtime::new(backend.clone(), runtime_config(0, 4, 8)).expect("runtime");
+    let seed_index = seed_runtime
+        .create_index("crash-all-states", index_config(2, 4))
+        .await
+        .expect("create index");
+    let index_id = seed_index.logical_index_id();
+    let manifest = crate::support::read_manifest(&backend, index_id).await;
+    let seed_config = runtime_config(0, 4, 8);
+    let retry = RetryPolicy::for_fixup(&seed_config);
+    let graph = GraphMaintenance::new(&seed_config, CancellationToken::new());
+    let mut model = Model::new();
+    let mut next_id = 0_u16;
+
+    // Seed five independent trees with 5 records each (`min=2, max=4`).
+    for bucket in 1..=5_i64 {
+        for offset in 0..5_u16 {
+            let id = rid_u16(next_id);
+            next_id += 1;
+            let x = f32::from(offset) * 10.0;
+            seed_index
+                .insert(record_in_bucket(id.clone(), x, bucket))
+                .await
+                .expect("insert");
+            model.insert(id, model_record_in_bucket(x, bucket));
+        }
+    }
+
+    let root = PartitionKey::new(1).expect("root");
+    // Bucket 1: oversized Ready root (already actionable with persisted hint).
+
+    // Bucket 2: Splitting source.
+    graph_topology::advance(
+        &backend,
+        &manifest,
+        &tree_key_for(2),
+        root,
+        1_000,
+        &retry,
+        &graph,
+    )
+    .await
+    .expect("begin split bucket 2");
+
+    // Bucket 3: DrainingSplit source + two ReceivingSplit targets.
+    graph_topology::advance(
+        &backend,
+        &manifest,
+        &tree_key_for(3),
+        root,
+        1_000,
+        &retry,
+        &graph,
+    )
+    .await
+    .expect("begin split bucket 3");
+    graph_topology::advance(
+        &backend,
+        &manifest,
+        &tree_key_for(3),
+        root,
+        1_001,
+        &retry,
+        &graph,
+    )
+    .await
+    .expect("expose split bucket 3");
+
+    // Buckets 4 & 5: complete split, then delete one record from the 2-entry
+    // leaf to create an undersized Ready non-root leaf (`count=1 < min=2`).
+    let mut underfilled_leaf_5 = None;
+    for bucket in [4_i64, 5_i64] {
+        let tk = tree_key_for(bucket);
+        for step in 0..16_u64 {
+            graph_topology::advance(&backend, &manifest, &tk, root, 1_000 + step, &retry, &graph)
+                .await
+                .expect("complete split");
+            let partitions = audit::list_partitions(&backend, index_id)
+                .await
+                .expect("list partitions");
+            if partitions
+                .iter()
+                .filter(|(tree, _, _)| *tree == tk)
+                .all(|(_, _, header)| header.state() == PartitionState::Ready)
+            {
+                break;
+            }
+        }
+        let partitions = audit::list_partitions(&backend, index_id)
+            .await
+            .expect("list partitions");
+        let (_, leaf_pk, _) = partitions
+            .into_iter()
+            .find(|(tree, pk, header)| {
+                *tree == tk && pk.get() != 1 && header.level() == 1 && header.entry_count() == 2
+            })
+            .expect("2-entry split leaf");
+        let victim = first_leaf_record_id(&backend, index_id, bucket, leaf_pk).await;
+        assert!(seed_index.delete(victim.clone()).await.expect("delete"));
+        model.remove(&victim);
+        if bucket == 5 {
+            underfilled_leaf_5 = Some(leaf_pk);
+        }
+    }
+
+    // Bucket 5: advance the undersized leaf into durable Merging state.
+    graph_topology::advance(
+        &backend,
+        &manifest,
+        &tree_key_for(5),
+        underfilled_leaf_5.expect("bucket 5 leaf"),
+        1_000,
+        &retry,
+        &graph,
+    )
+    .await
+    .expect("begin merge bucket 5");
+
+    // Confirm all expected states exist before dropping the seeding Runtime.
+    let before = audit::list_partitions(&backend, index_id)
+        .await
+        .expect("list partitions");
+    let has_state = |state: PartitionState| before.iter().any(|(_, _, h)| h.state() == state);
+    assert!(has_state(PartitionState::Ready));
+    assert!(has_state(PartitionState::Splitting));
+    assert!(has_state(PartitionState::DrainingSplit));
+    assert!(has_state(PartitionState::ReceivingSplit));
+    assert!(has_state(PartitionState::Merging));
+    assert_eq!(maintenance_hint_count(&backend, index_id).await, 5);
+
+    // Simulate process crash / full Runtime drop (all in-memory state lost).
+    seed_runtime.shutdown().await.expect("shutdown seed");
+
+    // Reopen with a fresh Runtime: ZERO searches and ZERO foreground writes!
+    let recovery_runtime = Runtime::new(
+        backend.clone(),
+        runtime_config(2, 16, 8)
+            .with_stalled_timeout(Duration::from_nanos(1))
+            .expect("timeout"),
+    )
+    .expect("recovery runtime");
+    let recovered = recovery_runtime
+        .open_index("crash-all-states")
+        .await
+        .expect("open index");
+    wait_for_converged_topology(
+        &backend,
+        &recovered,
+        2,
+        4,
+        "fresh Runtime did not recover all 5 actionable/intermediate states without search or write",
+    )
+    .await;
+    assert_converged(&backend, &recovered, &model).await;
+    assert_records(&recovered, &model).await;
+    recovery_runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queue_overflow_recovers_all_trees_from_persisted_hints() {
+    let backend = backend();
+    // Single worker with a 1-slot FixupQueue: a burst across 16 trees must
+    // saturate the queue and drop most foreground offers.
+    let runtime = Runtime::new(backend.clone(), runtime_config(1, 1, 8)).expect("runtime");
+    let index = runtime
+        .create_index("overflow-hints", index_config(1, 4))
+        .await
+        .expect("create index");
+    let mut model = Model::new();
+    let mut mutations = Vec::new();
+    let mut id_counter = 0_u16;
+    for bucket in 0..16_i64 {
+        for offset in 0..5_u16 {
+            let id = rid_u16(id_counter);
+            id_counter += 1;
+            let x = f32::from(offset);
+            mutations.push(Mutation::Insert(record_in_bucket(id.clone(), x, bucket)));
+            model.insert(id, model_record_in_bucket(x, bucket));
+        }
+    }
+    index.batch_mutate(mutations).await.expect("burst insert");
+
+    // Do NOT call search or issue any more writes: the worker must sweep the
+    // persisted MaintenanceHint prefix after saturation and finish every tree.
+    wait_for_converged_topology(
+        &backend,
+        &index,
+        1,
+        4,
+        "queue overflow did not sweep persisted hints to finish all 16 trees",
+    )
+    .await;
+    let rendered = format!("{runtime:?}");
+    assert!(
+        !rendered.contains("saturated: 0,"),
+        "expected FixupQueue saturation during 16-tree burst with capacity=1: {rendered}"
+    );
+    assert_converged(&backend, &index, &model).await;
+    assert_records(&index, &model).await;
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn search_is_strictly_read_only_and_enqueues_no_fixups() {
+    // Part 1: Actionable Ready root with workers = 0 -> search does zero writes.
+    let backend = backend();
+    let seed_runtime = Runtime::new(backend.clone(), runtime_config(0, 4, 1)).expect("runtime");
+    let index = seed_runtime
+        .create_index("readonly-search", index_config(1, 4))
+        .await
+        .expect("create index");
+    let index_id = index.logical_index_id();
+    let mut model = Model::new();
+    for id in 0..5_u8 {
+        insert(&index, &mut model, id, f32::from(id)).await;
+    }
+    assert_eq!(maintenance_hint_count(&backend, index_id).await, 1);
+
+    backend.reset_operation_counts();
+    let history_before = backend.history().len();
+    let outcome = index
+        .search(SearchRequest::new([2.1_f32], 3).expect("request"))
+        .await
+        .expect("search");
+    assert_eq!(outcome.hits.first().expect("hit").id(), &rid(2));
+    let counts = backend.operation_counts();
+    assert_eq!(
+        counts.begin_write, 0,
+        "search opened a write txn: {counts:?}"
+    );
+    assert_eq!(counts.put, 0, "search wrote keys: {counts:?}");
+    assert_eq!(counts.insert, 0, "search inserted keys: {counts:?}");
+    assert_eq!(counts.delete, 0, "search deleted keys: {counts:?}");
+    assert_eq!(counts.batch_mutate, 0, "search batch-mutated: {counts:?}");
+    assert_eq!(counts.clear_range, 0, "search cleared ranges: {counts:?}");
+    assert_eq!(backend.history().len(), history_before);
+
+    // Advance into durable Splitting state while workers = 0, then reopen with
+    // an active worker whose stalled_timeout defers recovery.
+    let manifest = crate::support::read_manifest(&backend, index_id).await;
+    let seed_config = runtime_config(0, 4, 1);
+    let retry = RetryPolicy::for_fixup(&seed_config);
+    let graph = GraphMaintenance::new(&seed_config, CancellationToken::new());
+    graph_topology::advance(
+        &backend,
+        &manifest,
+        &tree_key_for(7),
+        PartitionKey::new(1).expect("root"),
+        1_000,
+        &retry,
+        &graph,
+    )
+    .await
+    .expect("begin split");
+    let (states, _) = topology(&backend, &index).await;
+    assert!(states.contains(&PartitionState::Splitting), "{states:?}");
+    seed_runtime.shutdown().await.expect("shutdown seed");
+
+    // Part 2: Active maintenance worker (workers = 1) + Splitting partition ->
+    // after startup hint scan finishes its age check, repeated searches perform
+    // ZERO writes and enqueue ZERO Fixups.
+    let active_runtime = Runtime::new(
+        backend.clone(),
+        runtime_config(1, 16, 1)
+            .with_stalled_timeout(Duration::from_secs(86_400))
+            .expect("timeout"),
+    )
+    .expect("active runtime");
+    let active_index = active_runtime
+        .open_index("readonly-search")
+        .await
+        .expect("open");
+    wait_for_runtime_debug(
+        &active_runtime,
+        "settled: 1",
+        "startup scan completes initial age check",
+    )
+    .await;
+
+    let debug_before = format!("{active_runtime:?}");
+    assert!(debug_before.contains("enqueued: 1"), "{debug_before}");
+    backend.reset_operation_counts();
+    let history_before = backend.history().len();
+    for query in [0.1_f32, 1.1, 2.1, 3.1, 4.1] {
+        let outcome = active_index
+            .search(SearchRequest::new([query], 2).expect("request"))
+            .await
+            .expect("search");
+        assert!(!outcome.hits.is_empty());
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let counts = backend.operation_counts();
+    assert_eq!(counts.begin_write, 0, "search triggered writes: {counts:?}");
+    assert_eq!(counts.put, 0);
+    assert_eq!(counts.insert, 0);
+    assert_eq!(counts.delete, 0);
+    assert_eq!(counts.batch_mutate, 0);
+    assert_eq!(counts.clear_range, 0);
+    assert_eq!(backend.history().len(), history_before);
+    assert_eq!(
+        format!("{active_runtime:?}"),
+        debug_before,
+        "search must not enqueue Fixups or wake maintenance workers"
+    );
+    active_runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drop_index_clears_all_maintenance_hints() {
+    for transactional_clear_range in [false, true] {
+        let config = TestConfig {
+            capabilities: Capabilities {
+                transactional_clear_range,
+            },
+            ..TestConfig::default()
+        };
+        let backend = MemoryBackend::with_test_config(config);
+        let runtime = Runtime::new(backend.clone(), runtime_config(0, 4, 1)).expect("runtime");
+        let index = runtime
+            .create_index("drop-hints", index_config(1, 4))
+            .await
+            .expect("create index");
+        let index_id = index.logical_index_id();
+        let mut mutations = Vec::new();
+        let mut id_counter = 0_u16;
+        for bucket in 1..=4_i64 {
+            for offset in 0..5_u16 {
+                mutations.push(Mutation::Insert(record_in_bucket(
+                    rid_u16(id_counter),
+                    f32::from(offset),
+                    bucket,
+                )));
+                id_counter += 1;
+            }
+        }
+        index.batch_mutate(mutations).await.expect("insert burst");
+        assert_eq!(
+            maintenance_hint_count(&backend, index_id).await,
+            4,
+            "expected 4 persisted hints before drop (clear_range={transactional_clear_range})"
+        );
+
+        runtime.drop_index("drop-hints").await.expect("drop index");
+        assert!(
+            scan_raw_range(&backend, keys::maintenance_hint_range(index_id))
+                .await
+                .is_empty(),
+            "drop_index left MaintenanceHint keys (clear_range={transactional_clear_range})"
+        );
+        assert!(
+            scan_raw_range(&backend, keys::index_range(index_id))
+                .await
+                .is_empty(),
+            "drop_index left index keys (clear_range={transactional_clear_range})"
+        );
+        runtime.shutdown().await.expect("shutdown");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_maintenance_hints_are_cleaned_without_touching_actionable_state() {
+    let backend = backend();
+    let seed_runtime = Runtime::new(backend.clone(), runtime_config(0, 4, 1)).expect("runtime");
+    let seed_index = seed_runtime
+        .create_index("stale-hints", index_config(1, 4))
+        .await
+        .expect("create index");
+    let index_id = seed_index.logical_index_id();
+    let mut model = Model::new();
+
+    // Bucket 1: healthy non-actionable Ready root (2 entries <= max 4).
+    for id in 0..2_u16 {
+        let key = rid_u16(id);
+        seed_index
+            .insert(record_in_bucket(key.clone(), f32::from(id), 1))
+            .await
+            .expect("insert bucket 1");
+        model.insert(key, model_record_in_bucket(f32::from(id), 1));
+    }
+    // Bucket 2: oversized actionable Ready root (5 entries > max 4).
+    for offset in 0..5_u16 {
+        let key = rid_u16(10 + offset);
+        seed_index
+            .insert(record_in_bucket(key.clone(), f32::from(offset), 2))
+            .await
+            .expect("insert bucket 2");
+        model.insert(key, model_record_in_bucket(f32::from(offset), 2));
+    }
+    assert_eq!(maintenance_hint_count(&backend, index_id).await, 1);
+
+    // Inject two stale empty hints: one for the healthy Ready root in bucket 1,
+    // and one for a non-existent partition in bucket 1.
+    raw_put(
+        &backend,
+        keys::maintenance_hint_key(
+            index_id,
+            &tree_key_for(1),
+            PartitionKey::new(1).expect("pk"),
+        ),
+        Bytes::new(),
+    )
+    .await;
+    raw_put(
+        &backend,
+        keys::maintenance_hint_key(
+            index_id,
+            &tree_key_for(1),
+            PartitionKey::new(999).expect("pk"),
+        ),
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(maintenance_hint_count(&backend, index_id).await, 3);
+    seed_runtime.shutdown().await.expect("shutdown seed");
+
+    // Reopening sweeps all 3 hints: deletes both stale hints and splits bucket 2.
+    let runtime = Runtime::new(backend.clone(), runtime_config(1, 16, 8)).expect("runtime");
+    let index = runtime.open_index("stale-hints").await.expect("open index");
+    wait_for_converged_topology(
+        &backend,
+        &index,
+        1,
+        4,
+        "worker did not clean stale hints and converge actionable bucket",
+    )
+    .await;
+
+    // Bucket 1 remained a single healthy Ready root; bucket 2 split cleanly.
+    let partitions = audit::list_partitions(&backend, index_id)
+        .await
+        .expect("list partitions");
+    let bucket_1: Vec<_> = partitions
+        .iter()
+        .filter(|(tk, _, _)| *tk == tree_key_for(1))
+        .collect();
+    assert_eq!(bucket_1.len(), 1);
+    assert_eq!(bucket_1[0].2.entry_count(), 2);
+    let bucket_2: Vec<_> = partitions
+        .iter()
+        .filter(|(tk, _, _)| *tk == tree_key_for(2))
+        .collect();
+    assert!(bucket_2.len() >= 3, "bucket 2 split: {bucket_2:?}");
+    assert_converged(&backend, &index, &model).await;
+    assert_records(&index, &model).await;
+    runtime.shutdown().await.expect("shutdown");
+}

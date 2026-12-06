@@ -1,4 +1,4 @@
-# Test support
+# Test layout and support
 
 The [validation matrix](../docs/design/runtime-operations.md#8-whole-system-validation)
 defines the guarantees; [AGENTS.md](../AGENTS.md#testing) describes their checks.
@@ -6,13 +6,29 @@ Tests belong at the smallest seam that can observe a failure. Public-operation
 wiring, native backend behavior, and individual fault outcomes remain distinct
 coverage even when their setup looks similar.
 
+## Integration binaries
+
+| Binary | Responsibility |
+| --- | --- |
+| `tests/public_api/` | Public `Runtime` / `Index` contracts: API validation, lifecycle, reads, mutations, retries, search, `verify` |
+| `tests/bulk_build/` | `InputSnapshot` artifacts and sharded Bulk Build serving (`complete`, `filtered`, `graphs`, `load`, `mips`, `routing`) |
+| `tests/runtime_ops/` | Concurrency, demand-driven maintenance scheduling & `MaintenanceHint` recovery |
+| `tests/observability.rs` | Privacy-safe metrics/tracing redaction and metric contracts (isolated process for global recorder) |
+| `tests/whitebox/` | `MemoryBackend`-backed internal contracts: storage operations, manifests, membership, split/merge state machines, graph/split interleaving |
+| `tests/model_history.rs` | Seeded crash/recovery and interleaved mutation/maintenance history replay (pinned by nightly CI) |
+| `tests/adapter_contract.rs` | Shared adapter graph-update contract and real-dataset ground-truth cross-check |
+| `tests/e2e/` | Parallel data-driven corpus (`tests/datadriven/*.kddt`); `KTANN_REWRITE=1 cargo test --test e2e` |
+
+## Shared helpers
+
 | Shared responsibility | Owner |
 | --- | --- |
 | Backend contract cases and byte-redacted comparisons | `support/backend_contract.rs`, used unchanged by every adapter |
 | Typed IDs, Tree Keys, transactions, initial trees | `support/builders.rs` |
 | Committed topology reads, paged membership, maintenance candidate ordering, drained-branch fixtures | `support/topology_probe.rs` |
-| Core unit-test read instrumentation and always-failing transactions | `src/storage/test_support.rs` |
+| Core unit-test RNG, manifest/key builders, read instrumentation, and failing backend | `src/storage/test_support.rs` |
 | Independent numeric reference for core search tests | `src/search/test_support.rs` |
+| Metric counter snapshot helpers for core unit tests | `src/observe.rs` (`test_support`) |
 | Temporary-directory ownership and cleanup | `tempfile::TempDir` |
 
 Corpus loaders and telemetry capture are declared only by their consumers;

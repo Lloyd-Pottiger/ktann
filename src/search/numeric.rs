@@ -945,33 +945,26 @@ mod tests {
         assert_eq!(query_norm, 5.0);
     }
 
-    #[test]
-    fn exact_l2_uses_squared_ranking_and_euclidean_output() {
-        let kernel = MetricKernel::new(3, Metric::L2).unwrap();
-        let exact_query = exact_query(kernel, &[1.0, 2.0, 3.0]);
-        let ranking = exact_query.distance_validated(&[4.0, 6.0, 3.0]).unwrap();
-        assert_eq!(ranking, 25.0);
-        assert_eq!(exact_query.public_distance(ranking), 5.0);
-    }
-
-    #[test]
-    fn exact_inner_product_is_negated() {
-        let kernel = MetricKernel::new(3, Metric::InnerProduct).unwrap();
-        let exact_query = exact_query(kernel, &[1.0, -2.0, 3.0]);
-        let ranking = exact_query.distance_validated(&[4.0, 5.0, -6.0]).unwrap();
-        assert_eq!(ranking, 24.0);
-        assert_eq!(exact_query.public_distance(ranking), 24.0);
-    }
-
-    #[test]
-    fn exact_cosine_recomputes_f64_norms_without_clamping() {
-        let kernel = MetricKernel::new(2, Metric::Cosine).unwrap();
-        let query = exact_query(kernel, &[3.0, 4.0]);
-        let same = query.distance_validated(&[6.0, 8.0]).unwrap();
-        assert_eq!(query.public_distance(same), 0.0);
-
-        let opposite = query.distance_validated(&[-6.0, -8.0]).unwrap();
-        assert_eq!(query.public_distance(opposite), 2.0);
+    fn compensated_routing_distance(metric: Metric, a: &[f32], b: &[f32]) -> (f64, f64) {
+        let mut sum = 0.0_f64;
+        let mut correction = 0.0_f64;
+        let mut magnitude = 0.0_f64;
+        for (&x, &y) in a.iter().zip(b) {
+            let (x, y) = (f64::from(x), f64::from(y));
+            let term = match metric {
+                Metric::L2 => (x - y) * (x - y),
+                Metric::Cosine | Metric::InnerProduct => -(x * y),
+            };
+            let next = sum + term;
+            correction += if sum.abs() >= term.abs() {
+                (sum - next) + term
+            } else {
+                (term - next) + sum
+            };
+            sum = next;
+            magnitude += term.abs();
+        }
+        (sum + correction, magnitude)
     }
 
     #[test]
@@ -988,16 +981,16 @@ mod tests {
 
     #[test]
     fn exact_distances_match_independent_numeric_oracles_and_fused_le_bytes() {
-        let mut state = 0x8f3a_2b19_u32;
+        use crate::storage::test_support::TestRng;
+
+        let mut rng = TestRng::new(0x8f3a_2b19);
         for dimension in (1..=32).chain([128, 768]) {
             let mut query = Vec::with_capacity(dimension);
             let mut record = Vec::with_capacity(dimension);
             let mut record_le = Vec::with_capacity(dimension * 4);
             for _ in 0..dimension {
-                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                query.push((state as i32 % 20_001) as f32 / 100.0);
-                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                let val = (state as i32 % 20_001) as f32 / 100.0;
+                query.push((rng.next_u32() as i32 % 20_001) as f32 / 100.0);
+                let val = (rng.next_u32() as i32 % 20_001) as f32 / 100.0;
                 let canonical = if val == 0.0 { 0.0 } else { val };
                 record.push(canonical);
                 record_le.extend_from_slice(&canonical.to_le_bytes());
@@ -1096,24 +1089,8 @@ mod tests {
                         }
                         // An independent compensated sum checks numerical accuracy;
                         // kernel parity alone would share the same mistakes.
-                        let mut sum = 0.0_f64;
-                        let mut correction = 0.0_f64;
-                        let mut magnitude = 0.0_f64;
-                        for (&a, &b) in vector.iter().zip(&centroid) {
-                            let (a, b) = (f64::from(a), f64::from(b));
-                            let term = match metric {
-                                Metric::L2 => (a - b) * (a - b),
-                                Metric::Cosine | Metric::InnerProduct => -(a * b),
-                            };
-                            let next = sum + term;
-                            correction += if sum.abs() >= term.abs() {
-                                (sum - next) + term
-                            } else {
-                                (term - next) + sum
-                            };
-                            sum = next;
-                            magnitude += term.abs();
-                        }
+                        let (expected, magnitude) =
+                            compensated_routing_distance(metric, vector, &centroid);
                         // Normal-range distances use fixed-order f32 accumulation;
                         // overflow and subnormal-risk results (< 1e-24) fall back
                         // to fixed-order f64.
@@ -1128,10 +1105,9 @@ mod tests {
                         };
                         let tolerance = (dimension + 4) as f64 * epsilon * magnitude;
                         assert!(
-                            (distance - (sum + correction)).abs() <= tolerance,
-                            "routing accuracy metric={metric:?} dimension={dimension} trial={trial} used_f32={used_f32} distance={distance} expected={} diff={} tol={tolerance}",
-                            sum + correction,
-                            (distance - (sum + correction)).abs()
+                            (distance - expected).abs() <= tolerance,
+                            "routing accuracy metric={metric:?} dimension={dimension} trial={trial} used_f32={used_f32} distance={distance} expected={expected} diff={} tol={tolerance}",
+                            (distance - expected).abs()
                         );
                         if used_f32 {
                             assert_eq!(distance.to_bits(), f64::from(approx).to_bits());
@@ -1157,39 +1133,22 @@ mod tests {
     }
 
     #[test]
-    fn routing_distance_uses_squared_l2_ranking() {
-        let kernel = MetricKernel::new(3, Metric::L2).unwrap();
-        let distance = kernel.routing_distance_validated(&[1.0, 2.0, 3.0], &[4.0, 6.0, 3.0]);
-        assert_eq!(distance, 25.0);
-    }
-
-    #[test]
-    fn routing_distance_negates_dot_product_for_inner_product() {
-        let kernel = MetricKernel::new(3, Metric::InnerProduct).unwrap();
-        let distance = kernel.routing_distance_validated(&[1.0, -2.0, 3.0], &[4.0, 5.0, -6.0]);
-        assert_eq!(distance, 24.0);
-        // Clustering/placement separates geometry from query routing: IP uses L2.
-        assert_eq!(kernel.clustering_metric(), Metric::L2);
-        let placement = kernel.placement_distance_validated(&[1.0, -2.0, 3.0], &[4.0, 5.0, -6.0]);
-        assert_eq!(placement, 9.0 + 49.0 + 81.0);
-        assert_eq!(kernel.norm_validated(&[3.0, 4.0, 0.0]), 5.0);
-    }
-
-    #[test]
-    fn cosine_centroid_normalization_is_scale_invariant() {
+    fn cosine_centroid_normalization_and_zero_centroid_routing() {
         let kernel = VectorKernel::new(2, Metric::Cosine, SEED).unwrap();
-        let normalized = kernel.normalize_centroid(&[6.0, 8.0]).unwrap();
-        assert_eq!(&*normalized, &[0.6, 0.8]);
-
-        let opposite = kernel.normalize_centroid(&[-6.0, -8.0]).unwrap();
-        assert_eq!(&*opposite, &[-0.6, -0.8]);
-    }
-
-    #[test]
-    fn cosine_routing_accepts_a_zero_centroid() {
-        let kernel = MetricKernel::new(2, Metric::Cosine).unwrap();
-        let distance = kernel.routing_distance_validated(&[0.6, 0.8], &[0.0, 0.0]);
-        assert_eq!(distance, 0.0);
+        assert_eq!(
+            &*kernel.normalize_centroid(&[6.0, 8.0]).unwrap(),
+            &[0.6, 0.8]
+        );
+        assert_eq!(
+            &*kernel.normalize_centroid(&[-6.0, -8.0]).unwrap(),
+            &[-0.6, -0.8]
+        );
+        assert_eq!(
+            kernel
+                .metric_kernel()
+                .routing_distance_validated(&[0.6, 0.8], &[0.0, 0.0]),
+            0.0
+        );
     }
 
     #[test]
@@ -1271,33 +1230,11 @@ mod tests {
 
     #[test]
     fn f32_eight_chain_helpers_match_adr_0031_reference_and_kernels() {
-        fn reference_f32_8(metric: Metric, a: &[f32], b: &[f32]) -> f32 {
-            let mut sums = [0.0_f32; 8];
-            for (idx, (&x, &y)) in a.iter().zip(b).enumerate() {
-                let lane = idx % 8;
-                match metric {
-                    Metric::L2 => {
-                        let d = x - y;
-                        sums[lane] += d * d;
-                    }
-                    Metric::Cosine | Metric::InnerProduct => {
-                        sums[lane] += x * y;
-                    }
-                }
-            }
-            let total = ((sums[0] + sums[1]) + (sums[2] + sums[3]))
-                + ((sums[4] + sums[5]) + (sums[6] + sums[7]));
-            match metric {
-                Metric::L2 => total,
-                Metric::Cosine | Metric::InnerProduct => -total,
-            }
-        }
+        use crate::search::test_support::reference_f32_8;
+        use crate::storage::test_support::TestRng;
 
-        let mut state = 0x71ab_45cd_u32;
-        let mut next = || {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            ((state >> 8) as i32 % 4001 - 2000) as f32 / 128.0
-        };
+        let mut rng = TestRng::new(0x71ab_45cd);
+        let mut next = || ((rng.next_u32() >> 8) as i32 % 4001 - 2000) as f32 / 128.0;
         for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
             for dim in (0..=16).chain([17, 128, 768]) {
                 let shared: Vec<f32> = (0..dim).map(|_| next()).collect();
@@ -1397,31 +1334,14 @@ mod tests {
                         );
                     }
 
-                    let mut sum = 0.0_f64;
-                    let mut corr = 0.0_f64;
-                    let mut magnitude = 0.0_f64;
-                    for (&x, &y) in a.iter().zip(&b) {
-                        let (x, y) = (f64::from(x), f64::from(y));
-                        let term = match metric {
-                            Metric::L2 => (x - y) * (x - y),
-                            Metric::Cosine | Metric::InnerProduct => -(x * y),
-                        };
-                        let next = sum + term;
-                        corr += if sum.abs() >= term.abs() {
-                            (sum - next) + term
-                        } else {
-                            (term - next) + sum
-                        };
-                        sum = next;
-                        magnitude += term.abs();
-                    }
+                    let (expected, magnitude) = compensated_routing_distance(metric, &a, &b);
                     let eps = if used_f32 {
                         f64::from(f32::EPSILON)
                     } else {
                         f64::EPSILON
                     };
                     let tol = (dim + 4) as f64 * eps * magnitude;
-                    prop_assert!((d_ab - (sum + corr)).abs() <= tol);
+                    prop_assert!((d_ab - expected).abs() <= tol);
                 }
             }
         }

@@ -29,7 +29,7 @@ pub mod topology_probe;
 /// Tests that drive the split/merge state machines one bounded transition at
 /// a time — or assert exact intermediate topology under fixtures — use this
 /// configuration so demand-driven Fixup scheduling cannot race their manual
-/// drives. Scheduling itself is covered by `maintenance_scheduling.rs`.
+/// drives. Scheduling itself is covered by `tests/runtime_ops/maintenance_scheduling.rs`.
 pub fn manual_maintenance_config() -> RuntimeConfig {
     RuntimeConfig::default()
         .with_maintenance(0, 1)

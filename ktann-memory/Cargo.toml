@@ -20,5 +20,9 @@ ktann = { path = ".." }
 ktann = { path = "..", features = ["test-support"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
+[[test]]
+name = "test_controls"
+required-features = ["test-support"]
+
 [lints]
 workspace = true

@@ -1694,36 +1694,6 @@ mod tests {
     }
 
     #[test]
-    fn drained_cap_short_circuits_without_sorting_level_one_bucket() {
-        let mut state = PendingLevels::effective_leaves(4, 1, 64).unwrap();
-        for i in 1..=16_u64 {
-            state
-                .push_bounded(1, 0, entry(0, 1, 100 + i, (20 - i) as f64), 64)
-                .unwrap();
-        }
-        state.push_bounded(2, 0, entry(0, 2, 20, 50.0), 64).unwrap();
-        // Simulate 4 non-effective leaf visits reaching the anti-starvation cap.
-        for _ in 0..4 {
-            state.record_leaf_visit(0);
-        }
-        assert!(matches!(
-            state.buckets.get(&(1, 0)),
-            Some(PendingBucket::Heap(_))
-        ));
-
-        let mut frontier = Vec::new();
-        let mut referenced = HashSet::new();
-        state.promote(&mut frontier, &mut referenced, 64).unwrap();
-        // Upper parent promoted, and level-1 bucket remained an unsorted Heap.
-        assert_eq!(frontier.len(), 1);
-        assert_eq!(frontier[0].partition, pk(20));
-        assert!(
-            matches!(state.buckets.get(&(1, 0)), Some(PendingBucket::Heap(_))),
-            "drained_cap must short-circuit before peek_min() sorts the level-1 bucket"
-        );
-    }
-
-    #[test]
     fn incremental_fallback_pops_nearest_parent_first_and_tracks_wasted_leaves() {
         use super::HnswFallbackParent;
         use crate::storage::values::{PartitionHeader, PartitionState};

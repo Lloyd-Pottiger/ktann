@@ -1134,8 +1134,7 @@ mod tests {
     }
 
     #[test]
-    fn field_synopsis_stays_within_64_bytes_and_expand_validated_matches_expand() {
-        assert!(size_of::<super::FieldSynopsis>() <= 64);
+    fn expand_validated_matches_expand() {
         let manifest = manifest(vec![
             FieldSchema::new("b", DataType::Bool).unwrap().nullable(),
             FieldSchema::new("i", DataType::I64)

@@ -13,9 +13,7 @@ use ktann::storage::values::{PartitionState, PersistentValue};
 #[allow(dead_code)]
 #[path = "audit.rs"]
 mod audit;
-#[allow(dead_code)]
-#[path = "oracle.rs"]
-mod oracle;
+use crate::oracle;
 
 fn record(id: u64, round: u64) -> Record {
     Record::new(

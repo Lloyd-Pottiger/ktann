@@ -3093,44 +3093,6 @@ mod tests {
                 expected_unsat
             );
         }
-
-        // `TruthSet::ALL` is NOT absorbing in `And`/`Or`.
-        let mut syn = PartitionSynopsis::empty(&manifest);
-        syn.expand(&manifest, &[Value::I64(10), Value::Null])
-            .unwrap();
-        for (predicate, expected) in [
-            (
-                Predicate::And(vec![
-                    cmp(2, CompareOp::Eq, Value::I64(7)),
-                    cmp(1, CompareOp::Eq, Value::I64(99)),
-                ]),
-                SynopsisClassification::NoMatch,
-            ),
-            (
-                Predicate::Or(vec![
-                    cmp(2, CompareOp::Eq, Value::I64(7)),
-                    cmp(1, CompareOp::Eq, Value::I64(10)),
-                ]),
-                SynopsisClassification::AllMatch,
-            ),
-        ] {
-            assert_eq!(
-                CompiledFilter::compile(predicate, &manifest)
-                    .unwrap()
-                    .classify(&syn, 1)
-                    .unwrap(),
-                expected
-            );
-        }
-
-        for malformed in [&b"\xff\0\0"[..], b"a\0\0extra"] {
-            assert_eq!(
-                TreeKey::with_decoded_bytes(&types, malformed, |_| Ok(()))
-                    .unwrap_err()
-                    .kind(),
-                ErrorKind::Corruption
-            );
-        }
     }
 
     fn test_schema() -> Vec<FieldSchema> {

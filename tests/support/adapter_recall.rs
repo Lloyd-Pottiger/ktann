@@ -26,6 +26,8 @@ use ktann::api::{
 use ktann::runtime::Runtime;
 use ktann::storage::backend::Backend;
 
+use crate::oracle;
+
 /// The recall floor for the settled tree at the default beam width.
 pub const SETTLED_RECALL_FLOOR: f64 = 0.9;
 
@@ -95,22 +97,17 @@ async fn load<B: Backend>(index: &Index<B>, base: &[Arc<[f32]>]) {
 }
 
 /// Brute-force top-k Record IDs by exact L2 over the base set, ordered by
-/// (distance, Record ID) — the same contract the corpus oracle mirrors.
+/// (distance, Record ID) — sharing [`oracle::exact_distance`].
 fn truth_ids(base: &[Arc<[f32]>], query: &[f32], k: usize, label_le: Option<i64>) -> Vec<Bytes> {
     let mut scored: Vec<(f64, Bytes)> = base
         .iter()
         .enumerate()
         .filter(|(ordinal, _)| label_le.is_none_or(|limit| *ordinal as i64 <= limit))
         .map(|(ordinal, vector)| {
-            let distance = vector
-                .iter()
-                .zip(query.iter())
-                .map(|(a, b)| {
-                    let delta = f64::from(*a) - f64::from(*b);
-                    delta * delta
-                })
-                .sum();
-            (distance, record_id(ordinal))
+            (
+                oracle::exact_distance(Metric::L2, query, vector),
+                record_id(ordinal),
+            )
         })
         .collect();
     scored.sort_by(|a, b| {

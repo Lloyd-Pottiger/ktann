@@ -7,6 +7,9 @@ use std::path::Path;
 mod adapter_recall;
 #[path = "../../tests/support/fixtures.rs"]
 mod fixtures;
+#[path = "../../tests/support/oracle.rs"]
+#[allow(dead_code)]
+mod oracle;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn memory_recall_matches_the_corpus_contract() {

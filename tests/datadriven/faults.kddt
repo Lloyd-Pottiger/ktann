@@ -1,6 +1,7 @@
 # ----------------------------------------------------------------------
 # Commit-fault injection: definite aborts are retried inside the Runtime;
-# unknown outcomes surface and are recovered by read-back (ADR 0012).
+# unknown outcomes surface and are recovered by read-back across single
+# mutations and atomic batch-mutate.
 # ----------------------------------------------------------------------
 new-index dimension=2 metric=L2 fields=bucket:i64 tree-key-fields=0
 ----
@@ -25,11 +26,11 @@ r4: [0,0]
 ----
 r4: ok
 
-validate
+verify
 ----
-ok: records=4 trees=1 partitions=1 max_level=1
+verify: complete=true issues=0 records=4 trees=1 partitions=1 max_level=1
 
-# Unknown outcomes: the model is synchronized by the documented read-back.
+# Unknown outcomes on single insert, upsert, and delete recover via read-back.
 inject-fault kind=unknown-applied
 ----
 ok
@@ -52,6 +53,15 @@ inject-fault kind=unknown-applied
 ----
 ok
 
+upsert tree=1
+r1: [9,9]
+----
+r1: error CommitOutcomeUnknown (recovered: present)
+
+inject-fault kind=unknown-applied
+----
+ok
+
 delete
 r2
 ----
@@ -66,26 +76,55 @@ r3
 ----
 r3: error CommitOutcomeUnknown (recovered: present)
 
-validate
+# Unknown outcomes on atomic batch-mutate: either every item applied or none did.
+inject-fault kind=unknown-applied
 ----
-ok: records=4 trees=1 partitions=1 max_level=1
+ok
 
-# Faults are process-local; the durable outcome survives a restart.
+batch-mutate tree=1
+insert b1: [4,4]
+delete r4
+----
+error: CommitOutcomeUnknown (recovered: b1=present r4=absent)
+
+inject-fault kind=unknown-not-applied
+----
+ok
+
+batch-mutate tree=1
+insert b2: [5,5]
+delete r5
+----
+error: CommitOutcomeUnknown (recovered: b2=absent r5=present)
+
+verify
+----
+verify: complete=true issues=0 records=4 trees=1 partitions=1 max_level=1
+
+# Faults are process-local; durable outcomes survive a restart.
 restart
 ----
 restarted
 
-validate
+verify
 ----
-ok: records=4 trees=1 partitions=1 max_level=1
+verify: complete=true issues=0 records=4 trees=1 partitions=1 max_level=1
 
-get
+batch-get verbose
+r1
 r2
 r3
+r4
 r5
 r6
+b1
+b2
 ----
+r1: vec=[9,9] fields=[1] payload=not-loaded
 r2: absent
-r3: present
-r5: present
+r3: vec=[4,3] fields=[1] payload=not-loaded
+r4: absent
+r5: vec=[2,2] fields=[1] payload=not-loaded
 r6: absent
+b1: vec=[4,4] fields=[1] payload=not-loaded
+b2: absent

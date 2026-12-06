@@ -11,6 +11,8 @@ pub mod backend;
 pub mod graph_transitions;
 #[cfg(not(feature = "test-support"))]
 pub(crate) mod graph_transitions;
+#[cfg(test)]
+mod keys_tests;
 #[path = "storage/keys.rs"]
 mod logical_keys;
 pub(crate) mod maintenance_hints;

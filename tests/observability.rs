@@ -1,44 +1,40 @@
-//! Privacy-safe metrics and tracing audits.
+//! Privacy-safe metrics and tracing audits, plus metric recording contracts.
 //!
-//! These tests drive the public API on the deterministic backend with
-//! canary-shaped sensitive data through success, failure, corruption, retry,
-//! and maintenance paths, then scan the complete captured telemetry: no
-//! metric, trace, or error rendering may contain a raw Index Name, Tree Key,
-//! Record ID, field value, vector, or payload, and every label and trace
-//! field must stay within the documented bounded allowlist (design
-//! `runtime-operations.md` section 5). The remaining assertions prove that
-//! operation, budget, cache, maintenance, commit, and verification outcomes
-//! stay operationally distinguishable.
+//! Drives the public API with canary-shaped sensitive data through success,
+//! failure, corruption, retry, cancellation, batch mutation, maintenance, and
+//! verification paths. Asserts both sides of the observability contract
+//! (`docs/design/runtime-operations.md` section 5):
+//! 1. No metric, trace, or error rendering leaks raw caller data, and every
+//!    label and trace field stays within the bounded allowlist.
+//! 2. The documented `ktann.*` counters, histograms, gauges, spans, and events
+//!    record expected labels and deltas across every operation outcome.
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use bytes::Bytes;
 use ktann::api::{
-    CompareOp, DataType, ErrorKind, FieldId, FieldSchema, Index, IndexConfig, Metric, Mutation,
-    OperationOptions, Predicate, Record, RuntimeConfig, SearchOptions, SearchRequest,
-    SynopsisConfig, Value, VerifyOptions,
+    CompareOp, DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, Metric, Mutation,
+    OperationOptions, Predicate, Record, RoutingMode, RuntimeConfig, SearchOptions, SearchRequest,
+    SynopsisConfig, UpsertResult, Value, VerifyOptions,
 };
 use ktann::runtime::Runtime;
 use ktann::storage::backend::{Backend, WriteTxn};
 use ktann::storage::keys;
 use tokio_util::sync::CancellationToken;
 
-use observe::{audit_lock, capture};
-use support::{CommitFault, MemoryBackend, TestConfig, audit};
-
+#[path = "support/observe.rs"]
+mod observe;
+#[path = "support/mod.rs"]
 #[allow(dead_code)]
 mod support;
 
-#[path = "support/observe.rs"]
-mod observe;
+use observe::{CounterSeries, audit_lock, capture};
+use support::{CommitFault, MemoryBackend, TestConfig, audit};
 
-/// Canary-shaped sensitive values. Every byte pattern a redaction bug could
-/// leak is covered by one of these: Index Names, Tree Keys (the `bucket`
-/// field is the Tree Key), Record IDs, field values, payloads, and a
-/// distinctive vector component. The prefixes match every numbered record,
-/// field value, and payload below.
+/// Canary-shaped sensitive values covering Index Names, Tree Keys (`bucket`),
+/// Record IDs, field values, payloads, and an exact f32 vector component.
 const CANARIES: &[&str] = &[
     INDEX_NAME,
     DIRTY_INDEX_NAME,
@@ -60,11 +56,10 @@ const PAYLOAD_PREFIX: &str = "canary-payload-";
 /// Exactly representable in f32, so a vector leak renders this exact prefix.
 const VECTOR_CANARY: &str = "98304.5";
 
-/// A 2-dimensional L2 index: `bucket` is the Tree Key field, `tag` a nullable
-/// Bloom-synopsized String field, with tiny partitions to force splits.
 fn index_config() -> IndexConfig {
     IndexConfig::new(2, Metric::L2)
         .expect("valid dimension")
+        .without_local_graph()
         .with_fields(vec![
             FieldSchema::new("bucket", DataType::I64).expect("valid field"),
             FieldSchema::new("tag", DataType::String)
@@ -101,6 +96,7 @@ fn record(n: u32, bucket: i64) -> Record {
 fn search_request(k: usize) -> SearchRequest {
     SearchRequest::new([1.0_f32, 0.5], k)
         .expect("valid request")
+        .with_options(SearchOptions::default().with_routing_mode(RoutingMode::Exact))
         .with_predicate(Predicate::Compare {
             field: FieldId(1),
             op: CompareOp::Eq,
@@ -108,45 +104,31 @@ fn search_request(k: usize) -> SearchRequest {
         })
 }
 
-/// Polls until every partition of the index is `Ready`: all offered Fixups
-/// have executed to completion.
-async fn wait_for_maintenance(backend: &MemoryBackend, index: &Index<MemoryBackend>) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let mut ready_rounds = 0_u8;
-    loop {
-        let partitions = audit::list_partitions(backend, index.logical_index_id())
-            .await
-            .expect("list partitions");
-        let ready = partitions.len() > 1
-            && partitions.iter().all(|(_, _, header)| {
-                header.state() == ktann::storage::values::PartitionState::Ready
-            });
-        ready_rounds = if ready {
-            ready_rounds.saturating_add(1)
-        } else {
-            0
-        };
-        if ready_rounds >= 3 {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for maintenance to settle"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+fn has_labels(series_labels: &[(String, String)], labels: &[(&str, &str)]) -> bool {
+    labels.iter().all(|(key, value)| {
+        series_labels
+            .iter()
+            .any(|label| label.0 == *key && label.1 == *value)
+    })
 }
 
-/// Writes garbage bytes at one raw key, bypassing every invariant.
-async fn raw_put(backend: &MemoryBackend, key: Vec<u8>) {
-    let mut txn = backend.begin_write().await.expect("begin write");
-    txn.put(Bytes::from(key), Bytes::from_static(b"garbage"))
-        .await
-        .expect("raw put");
-    txn.commit().await.expect("commit");
+fn counter(snapshot: &[CounterSeries], name: &str, labels: &[(&str, &str)]) -> u64 {
+    snapshot
+        .iter()
+        .filter(|(series, series_labels, _)| series == name && has_labels(series_labels, labels))
+        .map(|(_, _, value)| *value)
+        .sum()
 }
 
-/// Whether one captured metric series exists with exactly these labels.
+fn delta(
+    before: &[CounterSeries],
+    after: &[CounterSeries],
+    name: &str,
+    labels: &[(&str, &str)],
+) -> u64 {
+    counter(after, name, labels) - counter(before, name, labels)
+}
+
 fn has_series(series: &[(String, Vec<(String, String)>)], name: &str, labels: &[(&str, &str)]) {
     let mut expected: Vec<(String, String)> = labels
         .iter()
@@ -161,20 +143,98 @@ fn has_series(series: &[(String, Vec<(String, String)>)], name: &str, labels: &[
     );
 }
 
-/// The full audit battery: success, failure, corruption, retry, cancellation,
-/// batch mutation, verification, and maintenance paths, all under canary data.
+async fn raw_put(backend: &MemoryBackend, key: Vec<u8>) {
+    let mut txn = backend.begin_write().await.expect("begin write");
+    txn.put(Bytes::from(key), Bytes::from_static(b"garbage"))
+        .await
+        .expect("raw put");
+    txn.commit().await.expect("commit");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn redaction_audit_covers_all_paths() {
+async fn foreground_batches_offer_only_coalesced_actionable_partitions() {
+    let _serial = audit_lock().await;
+    let capture = capture();
+
+    let backend = MemoryBackend::with_test_config(TestConfig::default());
+    let config = RuntimeConfig::default()
+        .with_maintenance(1, 16)
+        .expect("valid runtime config");
+    let runtime = Runtime::new(backend, config).expect("runtime");
+    let index = runtime
+        .create_index("actionable-fixups", index_config())
+        .await
+        .expect("create index");
+
+    // 4 entries stay within the leaf max of 4: zero fixup offers.
+    let before_healthy = capture.metric_counters();
+    let healthy = (0..4_u32)
+        .map(|id| Mutation::Insert(record(id, 8)))
+        .collect();
+    index.batch_mutate(healthy).await.expect("healthy batch");
+    let after_healthy = capture.metric_counters();
+    for outcome in ["enqueued", "duplicate", "saturated"] {
+        assert_eq!(
+            delta(
+                &before_healthy,
+                &after_healthy,
+                "ktann.fixup.admission",
+                &[("outcome", outcome)],
+            ),
+            0,
+            "a healthy final Header must not be offered",
+        );
+    }
+
+    // 5 entries cross the leaf max of 4: coalesced to exactly one enqueued offer.
+    let before_actionable = capture.metric_counters();
+    let oversized = (10..15_u32)
+        .map(|id| Mutation::Insert(record(id, 9)))
+        .collect();
+    index
+        .batch_mutate(oversized)
+        .await
+        .expect("oversized batch");
+    let after_actionable = capture.metric_counters();
+    assert_eq!(
+        delta(
+            &before_actionable,
+            &after_actionable,
+            "ktann.fixup.admission",
+            &[("outcome", "enqueued")],
+        ),
+        1,
+        "one committed batch offers one partition once",
+    );
+    for outcome in ["duplicate", "saturated"] {
+        assert_eq!(
+            delta(
+                &before_actionable,
+                &after_actionable,
+                "ktann.fixup.admission",
+                &[("outcome", outcome)],
+            ),
+            0,
+            "batch-local coalescing happens before queue admission",
+        );
+    }
+
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn telemetry_redaction_and_metric_contract_cover_all_paths() {
     let _serialize = audit_lock().await;
     let capture = capture();
     capture.clear();
+    let before_a = capture.metric_counters();
 
-    // Phase A: success paths with live maintenance workers.
+    // Phase A: success paths, budget exhaustion, maintenance settle, and verify.
     let backend = MemoryBackend::with_test_config(TestConfig::default());
     let runtime = Runtime::new(
         backend.clone(),
         RuntimeConfig::default()
-            .with_maintenance(1, 16)
+            .with_maintenance(2, 16)
             .expect("valid runtime config"),
     )
     .expect("runtime");
@@ -187,15 +247,25 @@ async fn redaction_audit_covers_all_paths() {
     for n in 0..3 {
         index.insert(record(n, 7)).await.expect("insert");
     }
-    index.upsert(record(0, 7)).await.expect("upsert");
-    let more = (3..10).map(|n| Mutation::Insert(record(n, 7))).collect();
-    index.batch_mutate(more).await.expect("batch mutate");
-    index
-        .delete(Bytes::from(format!("{RECORD_ID_PREFIX}9")))
-        .await
-        .expect("delete");
+    let replaced = index.upsert(record(0, 7)).await.expect("upsert");
+    assert!(matches!(replaced, UpsertResult::Replaced));
+    let batch_one: Vec<_> = (3..7).map(|n| Mutation::Insert(record(n, 7))).collect();
+    assert_eq!(
+        index.batch_mutate(batch_one).await.expect("batch 1").len(),
+        4
+    );
+    let batch_two: Vec<_> = (7..10).map(|n| Mutation::Insert(record(n, 7))).collect();
+    assert_eq!(
+        index.batch_mutate(batch_two).await.expect("batch 2").len(),
+        3
+    );
+    assert!(
+        index
+            .delete(Bytes::from(format!("{RECORD_ID_PREFIX}9")))
+            .await
+            .expect("delete")
+    );
 
-    // Failure paths: duplicate record and a missing Index Name.
     let duplicate = index.insert(record(1, 7)).await.expect_err("duplicate");
     assert_eq!(duplicate.kind(), ErrorKind::RecordAlreadyExists);
     let missing = runtime
@@ -204,19 +274,22 @@ async fn redaction_audit_covers_all_paths() {
         .expect_err("missing index");
     assert_eq!(missing.kind(), ErrorKind::IndexNotFound);
 
-    // Reads: hits and misses with canary identifiers.
     index
         .get(
             Bytes::from(format!("{RECORD_ID_PREFIX}1")),
             Default::default(),
         )
         .await
-        .expect("get");
-    index
-        .get(Bytes::from("canary-record-id-absent"), Default::default())
-        .await
-        .expect("get miss");
-    index
+        .expect("get")
+        .expect("record exists");
+    assert!(
+        index
+            .get(Bytes::from("canary-record-id-absent"), Default::default())
+            .await
+            .expect("get miss")
+            .is_none()
+    );
+    let batch = index
         .batch_get(
             vec![
                 Bytes::from(format!("{RECORD_ID_PREFIX}2")),
@@ -226,17 +299,13 @@ async fn redaction_audit_covers_all_paths() {
         )
         .await
         .expect("batch get");
+    assert_eq!(batch.len(), 2);
 
-    // One search may rediscover threshold-crossing leaves; let every offered
-    // Fixup finish so partition epochs are stable for the cached search.
-    index.search(search_request(3)).await.expect("search");
-    wait_for_maintenance(&backend, &index).await;
+    // Wait for demand-driven maintenance to split and settle all 9 live records.
+    audit::settle(&index, &backend, 9).await;
 
-    // Searches: a predicate over the canary field exercises Bloom synopsis
-    // pruning; the repeated search over the settled tree exercises cache
-    // hits; the tiny partition budget exhausts that dimension against any
-    // non-empty leaf (a pruned partition is ineligible, so the Leaf Entry
-    // dimension is the deterministic one).
+    // Two filtered searches exercise Bloom pruning + cache miss/hit; the tight
+    // budget search deterministically exhausts `visited_partitions`.
     index
         .search(search_request(3))
         .await
@@ -249,12 +318,13 @@ async fn redaction_audit_covers_all_paths() {
         .expect("valid request")
         .with_options(
             SearchOptions::default()
+                .with_routing_mode(RoutingMode::Exact)
                 .with_visited_partitions(1)
-                .expect("valid override"),
+                .expect("valid budget"),
         );
-    index.search(constrained).await.expect("constrained search");
+    let tight = index.search(constrained).await.expect("constrained search");
+    assert!(tight.exhausted.visited_partitions);
 
-    // Verification: a complete, issue-free report.
     let report = index
         .verify(VerifyOptions::default())
         .await
@@ -263,14 +333,167 @@ async fn redaction_audit_covers_all_paths() {
         report.complete,
         "healthy index verifies complete: {report:?}"
     );
-
     runtime.shutdown().await.expect("shutdown");
 
-    // Phase B: retry, commit-unknown, corruption, and cancellation paths with
-    // maintenance disabled so fault injection is deterministic.
+    // --- Phase A exact counter delta assertions ---
+    let after_a = capture.metric_counters();
+    let bumped = |name: &str, labels: &[(&str, &str)]| delta(&before_a, &after_a, name, labels);
+
+    assert_eq!(
+        bumped(
+            "ktann.operation.total",
+            &[("operation", "create_index"), ("outcome", "ok")]
+        ),
+        1
+    );
+    assert_eq!(
+        bumped(
+            "ktann.operation.total",
+            &[("operation", "open_index"), ("outcome", "ok")]
+        ),
+        1
+    );
+    assert_eq!(
+        bumped(
+            "ktann.operation.total",
+            &[("operation", "open_index"), ("outcome", "index_not_found")]
+        ),
+        1
+    );
+    assert_eq!(
+        bumped(
+            "ktann.operation.total",
+            &[("operation", "insert"), ("outcome", "ok")]
+        ),
+        3
+    );
+    assert_eq!(
+        bumped(
+            "ktann.operation.total",
+            &[
+                ("operation", "insert"),
+                ("outcome", "record_already_exists")
+            ]
+        ),
+        1
+    );
+    assert_eq!(
+        bumped(
+            "ktann.operation.total",
+            &[("operation", "upsert"), ("outcome", "ok")]
+        ),
+        1
+    );
+    assert_eq!(
+        bumped(
+            "ktann.operation.total",
+            &[("operation", "delete"), ("outcome", "ok")]
+        ),
+        1
+    );
+    assert_eq!(
+        bumped(
+            "ktann.operation.total",
+            &[("operation", "batch_mutate"), ("outcome", "ok")]
+        ),
+        2
+    );
+    assert_eq!(
+        bumped(
+            "ktann.operation.total",
+            &[("operation", "get"), ("outcome", "ok")]
+        ),
+        2
+    );
+    assert_eq!(
+        bumped(
+            "ktann.operation.total",
+            &[("operation", "batch_get"), ("outcome", "ok")]
+        ),
+        1
+    );
+    assert_eq!(
+        bumped(
+            "ktann.operation.total",
+            &[("operation", "verify"), ("outcome", "ok")]
+        ),
+        1
+    );
+    assert!(
+        bumped(
+            "ktann.operation.total",
+            &[("operation", "search"), ("outcome", "ok")]
+        ) >= 3
+    );
+    assert_eq!(
+        bumped(
+            "ktann.search.budget.exhausted",
+            &[("dimension", "scanned_tree_keys")]
+        ),
+        0
+    );
+    assert_eq!(
+        bumped(
+            "ktann.search.budget.exhausted",
+            &[("dimension", "visited_partitions")]
+        ),
+        1
+    );
+    assert!(bumped("ktann.fixup.admission", &[("outcome", "enqueued")]) >= 1);
+    assert!(bumped("ktann.fixup.execution", &[("outcome", "settled")]) >= 1);
+    assert!(
+        bumped(
+            "ktann.write.attempts",
+            &[("operation", "batch_mutate"), ("outcome", "committed")]
+        ) >= 2
+    );
+    assert_eq!(
+        bumped(
+            "ktann.write.attempts",
+            &[("operation", "insert"), ("outcome", "failed")]
+        ),
+        1
+    );
+    assert!(
+        bumped(
+            "ktann.write.mutations",
+            &[("operation", "batch_mutate"), ("outcome", "committed")]
+        ) > 0
+    );
+    assert!(
+        bumped(
+            "ktann.write.mutation_bytes",
+            &[("operation", "batch_mutate"), ("outcome", "committed")]
+        ) > 0
+    );
+    for result in ["began", "drained", "completed"] {
+        assert!(
+            bumped(
+                "ktann.fixup.steps",
+                &[("kind", "split"), ("result", result)]
+            ) >= 1,
+            "missing split step {result}"
+        );
+    }
+    assert_eq!(
+        bumped("ktann.verify.reports", &[("outcome", "complete")]),
+        1
+    );
+    let cache_lookups: u64 = ["hit", "miss", "stale_miss"]
+        .iter()
+        .map(|result| {
+            bumped(
+                "ktann.cache.lookup",
+                &[("level", "leaf"), ("result", result)],
+            )
+        })
+        .sum();
+    assert!(cache_lookups >= 1, "searches record cache lookups");
+
+    // Phase B: retry, commit-unknown, corruption, and cancellation paths.
     let backend = MemoryBackend::with_test_config(TestConfig::default());
-    let runtime =
-        Runtime::new(backend.clone(), support::manual_maintenance_config()).expect("runtime");
+    let runtime = Runtime::new(backend.clone(), crate::support::manual_maintenance_config())
+        .expect("runtime");
     let dirty = runtime
         .create_index(DIRTY_INDEX_NAME, index_config())
         .await
@@ -294,7 +517,6 @@ async fn redaction_audit_covers_all_paths() {
         .expect_err("unknown outcome");
     assert_eq!(unknown.kind(), ErrorKind::CommitOutcomeUnknown);
 
-    // A malformed sibling key produces redacted verification issues.
     let mut malformed = keys::manifest_key(dirty.logical_index_id());
     malformed.push(0x00);
     raw_put(&backend, malformed).await;
@@ -304,84 +526,74 @@ async fn redaction_audit_covers_all_paths() {
         .expect("verify");
     assert_eq!(dirty_report.issues.len(), 1);
 
-    // Corrupting the Manifest itself fails foreground operations closed.
-    let manifest_key = keys::manifest_key(dirty.logical_index_id());
-    raw_put(&backend, manifest_key).await;
-    let corruption = dirty
-        .search(search_request(2))
-        .await
-        .expect_err("corrupt search");
-    assert_eq!(corruption.kind(), ErrorKind::Corruption);
-    let corruption = dirty
-        .get(
-            Bytes::from(format!("{RECORD_ID_PREFIX}12")),
-            Default::default(),
-        )
-        .await
-        .expect_err("corrupt get");
-    assert_eq!(corruption.kind(), ErrorKind::Corruption);
-    let corruption = dirty
-        .verify(VerifyOptions::default())
-        .await
-        .expect_err("corrupt verify");
-    assert_eq!(corruption.kind(), ErrorKind::Corruption);
+    raw_put(&backend, keys::manifest_key(dirty.logical_index_id())).await;
+    assert_eq!(
+        dirty
+            .search(search_request(2))
+            .await
+            .expect_err("corrupt search")
+            .kind(),
+        ErrorKind::Corruption
+    );
+    assert_eq!(
+        dirty
+            .get(
+                Bytes::from(format!("{RECORD_ID_PREFIX}12")),
+                Default::default(),
+            )
+            .await
+            .expect_err("corrupt get")
+            .kind(),
+        ErrorKind::Corruption
+    );
+    assert_eq!(
+        dirty
+            .verify(VerifyOptions::default())
+            .await
+            .expect_err("corrupt verify")
+            .kind(),
+        ErrorKind::Corruption
+    );
 
-    // Caller-side cancellation and deadline exercise the aborted-task
-    // observation path.
     let cancellable = runtime
         .create_index(CANCEL_INDEX_NAME, index_config())
         .await
         .expect("create cancellable index");
     let token = CancellationToken::new();
     token.cancel();
-    let cancelled = cancellable
-        .search_with_control(
-            search_request(2),
-            OperationOptions::default().with_cancellation(token),
-        )
-        .await
-        .expect_err("cancelled search");
-    assert_eq!(cancelled.kind(), ErrorKind::Cancelled);
-    let expired = cancellable
-        .search_with_control(
-            search_request(2),
-            OperationOptions::default().with_deadline(Instant::now()),
-        )
-        .await
-        .expect_err("expired search");
-    assert_eq!(expired.kind(), ErrorKind::DeadlineExceeded);
+    assert_eq!(
+        cancellable
+            .search_with_control(
+                search_request(2),
+                OperationOptions::default().with_cancellation(token),
+            )
+            .await
+            .expect_err("cancelled search")
+            .kind(),
+        ErrorKind::Cancelled
+    );
+    assert_eq!(
+        cancellable
+            .search_with_control(
+                search_request(2),
+                OperationOptions::default().with_deadline(Instant::now()),
+            )
+            .await
+            .expect_err("expired search")
+            .kind(),
+        ErrorKind::DeadlineExceeded
+    );
     runtime.shutdown().await.expect("shutdown");
 
-    // The complete capture is free of raw sensitive data.
+    // --- Privacy & allowlist audit across all captured metrics and traces ---
     capture.assert_no_canaries(CANARIES);
     capture.assert_labels_bounded();
     capture.assert_trace_fields_bounded();
 
-    // Operation, budget, cache, maintenance, commit, and verification
-    // outcomes stay operationally distinguishable.
+    // --- Documented histogram, gauge, failure-outcome, and trace presence ---
     let series = capture.metric_labels();
-    for operation in [
-        "create_index",
-        "open_index",
-        "insert",
-        "upsert",
-        "delete",
-        "batch_mutate",
-        "get",
-        "batch_get",
-        "search",
-        "verify",
-    ] {
-        has_series(
-            &series,
-            "ktann.operation.total",
-            &[("operation", operation), ("outcome", "ok")],
-        );
-    }
     for (operation, outcome) in [
-        ("insert", "record_already_exists"),
         ("insert", "commit_outcome_unknown"),
-        ("open_index", "index_not_found"),
         ("search", "corruption"),
         ("get", "corruption"),
         ("verify", "corruption"),
@@ -394,6 +606,11 @@ async fn redaction_audit_covers_all_paths() {
             &[("operation", operation), ("outcome", outcome)],
         );
     }
+    has_series(
+        &series,
+        "ktann.operation.duration",
+        &[("operation", "insert"), ("outcome", "ok")],
+    );
     has_series(
         &series,
         "ktann.operation.duration",
@@ -416,7 +633,7 @@ async fn redaction_audit_covers_all_paths() {
     has_series(
         &series,
         "ktann.write.commit.duration",
-        &[("operation", "insert"), ("outcome", "committed")],
+        &[("operation", "batch_mutate"), ("outcome", "committed")],
     );
     for dimension in [
         "scanned_tree_keys",
@@ -430,11 +647,16 @@ async fn redaction_audit_covers_all_paths() {
         );
     }
     has_series(&series, "ktann.search.leaf_entries", &[]);
-    has_series(
-        &series,
-        "ktann.search.budget.exhausted",
-        &[("dimension", "visited_partitions")],
-    );
+    for stage in ["approximate_selection", "exact_reranking"] {
+        has_series(&series, "ktann.search.stage.duration", &[("stage", stage)]);
+    }
+    for stage in ["routing", "prefetch", "apply"] {
+        has_series(
+            &series,
+            "ktann.mutation.stage.duration",
+            &[("stage", stage)],
+        );
+    }
     has_series(
         &series,
         "ktann.cache.lookup",
@@ -450,16 +672,9 @@ async fn redaction_audit_covers_all_paths() {
         "ktann.cache.install",
         &[("level", "leaf"), ("result", "installed")],
     );
-    has_series(&series, "ktann.fixup.admission", &[("outcome", "enqueued")]);
-    has_series(&series, "ktann.fixup.execution", &[("outcome", "settled")]);
-    has_series(
-        &series,
-        "ktann.fixup.steps",
-        &[("kind", "split"), ("result", "drained")],
-    );
     has_series(&series, "ktann.fixup.drain.entries", &[("kind", "split")]);
     has_series(&series, "ktann.fixup.state_age", &[("kind", "split")]);
-    has_series(&series, "ktann.verify.reports", &[("outcome", "complete")]);
+    assert!(series.iter().any(|(name, _)| name == "ktann.fixup.backlog"));
     has_series(
         &series,
         "ktann.verify.issues",
@@ -467,9 +682,6 @@ async fn redaction_audit_covers_all_paths() {
     );
     has_series(&series, "ktann.bloom.fill_ratio", &[]);
 
-    // Trace capture proves the debug paths ran through the same policy:
-    // operation and fixup spans carry only allowlisted identifiers, and
-    // failure events carry only the stable error kind.
     let spans = capture.spans();
     let events = capture.events();
     assert!(

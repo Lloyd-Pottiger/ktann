@@ -489,12 +489,60 @@ fn numbered_chunks_are_bounded_complete_and_integrity_checked() {
         graph.kernel,
         source(&tree(), rows.len()),
         &encoded.descriptor,
-        chunks,
+        chunks.clone(),
         MEMORY,
         &|| Ok(()),
     )
     .unwrap();
     assert_eq!(records(&restored).descriptor, encoded.descriptor);
+
+    // Streaming ChunkAssembler verified-payload restore matches raw-slice
+    // restore bit-for-bit and fails closed on descriptor checksum mismatch.
+    {
+        use super::super::body::InternalGraphBody;
+        use super::super::persistence::{ChunkAssembler, restore_graph_from_bytes};
+
+        let desc = &encoded.descriptor;
+        let length = usize::try_from(desc.bytes).unwrap();
+        let tree = tree();
+        let src = source(&tree, rows.len());
+        let mut assembler = ChunkAssembler::new(desc, length).unwrap();
+        for (ordinal, chunk) in &chunks {
+            assembler.push(*ordinal, chunk).unwrap();
+        }
+        let verified = assembler.finish().unwrap();
+        let body_arc = std::sync::Arc::new(graph.body.clone());
+        let from_verified = InternalGraphBody::restore_from_bytes(
+            std::sync::Arc::clone(&body_arc),
+            graph.kernel,
+            src,
+            desc.clone(),
+            &verified,
+            &|| Ok(()),
+        )
+        .unwrap();
+        let from_slice = InternalGraphBody::restore_from_bytes(
+            body_arc,
+            graph.kernel,
+            src,
+            desc.clone(),
+            verified.as_bytes(),
+            &|| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            from_verified.graph().encode(&|| Ok(())).unwrap(),
+            from_slice.graph().encode(&|| Ok(())).unwrap()
+        );
+        let mut other_desc = desc.clone();
+        other_desc.checksum[0] ^= 1;
+        assert_eq!(
+            restore_graph_from_bytes(src, rows.len(), &other_desc, &verified, &|| Ok(()))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
+    }
     assert_eq!(
         graph
             .persist(index(), header(rows.len()), 0, &|| Ok(()))
@@ -1152,87 +1200,4 @@ fn cached_zero_delta_epoch_update_reuses_arc_graph_without_rebuilding() {
         updated.records.chunks().collect::<Vec<_>>(),
         built.records.chunks().collect::<Vec<_>>()
     );
-}
-
-#[test]
-fn chunk_assembler_fuses_checksum_and_restores_verified_payload_fail_closed() {
-    use std::sync::Arc;
-
-    use super::super::body::InternalGraphBody;
-    use super::super::persistence::{ChunkAssembler, restore_graph_from_bytes};
-
-    let kernel = VectorKernel::new(4, Metric::L2, [0; 32]).unwrap();
-    let mk = kernel.metric_kernel();
-    let rows = children(fixture(6000, 4, 33));
-    let body = Arc::new(body_from_entries(&kernel, &rows));
-    let tree = tree();
-    let src = source(&tree, rows.len());
-    let built =
-        super::super::persistence::build_records(&body, mk, src, MEMORY, &|| Ok(())).unwrap();
-    let desc = &built.records.descriptor;
-    let length = usize::try_from(desc.bytes).unwrap();
-    let chunks: Vec<_> = built.records.chunks().collect();
-    assert!(chunks.len() > 1);
-
-    let mut assembler = ChunkAssembler::new(desc, length).unwrap();
-    for (ordinal, chunk) in &chunks {
-        assembler.push(*ordinal, chunk).unwrap();
-    }
-    let verified = assembler.finish().unwrap();
-
-    // Fused verified-payload restore matches raw-slice restore bit-for-bit.
-    let from_verified = InternalGraphBody::restore_from_bytes(
-        Arc::clone(&body),
-        mk,
-        src,
-        desc.clone(),
-        &verified,
-        &|| Ok(()),
-    )
-    .unwrap();
-    let from_slice = InternalGraphBody::restore_from_bytes(
-        Arc::clone(&body),
-        mk,
-        src,
-        desc.clone(),
-        verified.as_bytes(),
-        &|| Ok(()),
-    )
-    .unwrap();
-    assert_eq!(
-        from_verified.graph().encode(&|| Ok(())).unwrap(),
-        from_slice.graph().encode(&|| Ok(())).unwrap()
-    );
-
-    // Mismatched descriptor checksum fails closed even with a VerifiedGraphPayload.
-    let mut other_desc = desc.clone();
-    other_desc.checksum[0] ^= 1;
-    assert_eq!(
-        restore_graph_from_bytes(src, rows.len(), &other_desc, &verified, &|| Ok(()))
-            .unwrap_err()
-            .kind(),
-        ErrorKind::Corruption
-    );
-
-    // Streaming ChunkAssembler rejects wrong ordinal, short, missing, extra, and bit-flipped chunks.
-    let assemble = |items: &[(u32, GraphChunk)]| -> Result<()> {
-        let mut a = ChunkAssembler::new(desc, length)?;
-        for (ord, chunk) in items {
-            a.push(*ord, chunk)?;
-        }
-        a.finish().map(|_| ())
-    };
-    let mut wrong_ord = chunks.clone();
-    wrong_ord[0].0 = 1;
-    let mut short = chunks.clone();
-    short[0].1 = GraphChunk::new(short[0].1.bytes().slice(1..)).unwrap();
-    let mut extra = chunks.clone();
-    extra.push((chunks.len() as u32, chunks[0].1.clone()));
-    let mut flipped = chunks.clone();
-    let mut corrupt_bytes = flipped[0].1.bytes().to_vec();
-    corrupt_bytes[0] ^= 1;
-    flipped[0].1 = GraphChunk::new(corrupt_bytes.into()).unwrap();
-    for bad in [wrong_ord, short, chunks[..1].to_vec(), extra, flipped] {
-        assert_eq!(assemble(&bad).unwrap_err().kind(), ErrorKind::Corruption);
-    }
 }

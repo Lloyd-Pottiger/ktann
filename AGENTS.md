@@ -201,9 +201,9 @@ Use these entry points for harness details and commands:
 
 | Concern | Reference |
 | --- | --- |
-| Public API corpus and expectation regeneration | `tests/e2e.rs`, `tests/datadriven/*.kddt`; run `KTANN_REWRITE=1 cargo test --test e2e` only for intended expectation changes and review the diff |
-| Real-dataset provenance and ground truth | `tests/datadriven/data/README.md`, `tests/oracle_groundtruth.rs` |
-| Metric labels/counts and telemetry privacy | `tests/metrics.rs`, `tests/observability.rs` |
+| Public API corpus and expectation regeneration | `tests/e2e/main.rs`, `tests/datadriven/*.kddt`; run `KTANN_REWRITE=1 cargo test --test e2e` only for intended expectation changes and review the diff |
+| Real-dataset provenance and ground truth | `tests/datadriven/data/README.md`, `tests/adapter_contract.rs` |
+| Metric labels/counts and telemetry privacy | `tests/observability.rs` |
 | Seeded crash/recovery replay and expanded profile | `tests/model_history.rs`, `.github/workflows/nightly.yml` |
 | Production-adapter recall parity | `ktann-rocksdb/tests/rocksdb_recall.rs`, `ktann-foundationdb/tests/foundationdb_recall.rs`, shared `tests/support/adapter_recall.rs` |
 | Benchmark profiles, FoundationDB setup, and report comparability | `benchmarks/README.md`, `benchmarks/vdbbench.md`, `benchmarks/routing-experiments.md`; run optimized `full` profiles on an otherwise idle host |

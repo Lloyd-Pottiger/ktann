@@ -1,0 +1,96 @@
+# ----------------------------------------------------------------------
+# Persistent MaintenanceHints and strictly read-only search:
+# foreground mutations on a workers=0 runtime persist MaintenanceHint
+# keys; a separate reader runtime searches with zero backend writes and
+# leaves hints untouched; a maintainer runtime with an empty Fixup queue
+# recovers and settles all pending splits and merges purely from durable
+# hints and cleans them up.
+# ----------------------------------------------------------------------
+new-index dimension=2 metric=L2 fields=bucket:i64 tree-key-fields=0 min-entries=2 max-entries=4 workers=0
+----
+created index "index"
+
+# Inserting 10 records per tree exceeds max-entries=4 and persists one
+# MaintenanceHint per oversized root, without running background workers.
+load dataset=clustered:20:4 tree=1..2 seed=7
+----
+loaded 20 records (dataset=clustered:20:4, seed=7)
+
+verify hints
+----
+verify: complete=true issues=0 records=20 trees=2 partitions=2 max_level=1 hints=2
+
+# Search on a read-only reader runtime performs strictly zero backend writes
+# and does not disturb persisted MaintenanceHints or topology.
+search k=5 vector=[0,0] read-only
+----
+r000004: 0.0698
+r000011: 0.2183
+r000005: 0.2558
+r000006: 0.3767
+r000008: 0.4073
+usage: scanned_tree_keys=2 visited_partitions=2 visited_leaf_entries=20
+read-only: 0 writes
+
+verify hints
+----
+verify: complete=true issues=0 records=20 trees=2 partitions=2 max_level=1 hints=2
+
+# A maintainer runtime with a fresh empty in-memory Fixup queue discovers
+# both trees via persisted MaintenanceHint scans, settles them, and clears
+# every hint.
+settle
+----
+settled: records=20 trees=2 partitions=9 max_level=2 hints=0
+
+verify hints
+----
+verify: complete=true issues=0 records=20 trees=2 partitions=9 max_level=2 hints=0
+
+# Read-only search after settling sees the converged multi-partition trees
+# with zero backend writes.
+search k=5 vector=[0,0] read-only
+----
+r000004: 0.0698
+r000011: 0.2183
+r000005: 0.2558
+r000006: 0.3767
+r000008: 0.4073
+usage: scanned_tree_keys=2 visited_partitions=9 visited_leaf_entries=20
+read-only: 0 writes
+
+# Delete records in tree 1 while workers=0 so under-full leaves persist
+# merge MaintenanceHints; restarting with workers=2 settles merges
+# automatically from those durable hints.
+delete
+r000000
+r000002
+r000004
+r000006
+r000008
+r000010
+r000012
+----
+r000000: true
+r000002: true
+r000004: true
+r000006: true
+r000008: true
+r000010: true
+r000012: true
+
+verify hints
+----
+verify: complete=true issues=0 records=13 trees=2 partitions=9 max_level=2 hints=4
+
+restart workers=2
+----
+restarted
+
+settle
+----
+settled: records=13 trees=2 partitions=6 max_level=2 hints=0
+
+verify hints
+----
+verify: complete=true issues=0 records=13 trees=2 partitions=6 max_level=2 hints=0

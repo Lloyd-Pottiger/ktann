@@ -1,0 +1,117 @@
+# ----------------------------------------------------------------------
+# Partition-Local HNSW graphs: graph-bearing Bulk Build (>= 64 children),
+# automatic and explicit PartitionLocalHnsw routing, ef-search overrides,
+# filtered lazy Exact fallback, post-build online mutations, and fail-closed
+# rejection of graph routing on graphless indexes.
+# ----------------------------------------------------------------------
+# 160 records with leaf-max=2 create >= 64 leaves under one level-2 root,
+# crossing GRAPH_MIN_NODES (64) and persisting a real local HNSW graph.
+bulk-build name=hnsw dimension=4 metric=L2 fields=bucket:i64,tag:string@minmax leaf-min=1 leaf-max=2 internal-min=64 internal-max=128 local-graph=on graph-m=4 graph-ef=32 dataset=clustered:160:8 seed=11
+----
+published index "hnsw" records=160 trees=1 partitions=108 in_memory=true
+
+verify
+----
+verify: complete=true issues=0 records=160 trees=1 partitions=108 max_level=2 graphs=1
+
+# Automatic routing selects PartitionLocalHnsw on a local-graph index.
+search k=5 vector=[0,0,0,0] routing=auto beam-size=8
+----
+r000040: 0.4262
+r000021: 0.4919
+r000003: 0.5180
+r000075: 0.5252
+r000150: 0.5531
+usage: scanned_tree_keys=1 visited_partitions=9 visited_leaf_entries=13
+
+# Explicit HNSW routing with custom ef-search.
+search k=5 vector=[0,0,0,0] routing=hnsw ef-search=32 beam-size=8
+----
+r000040: 0.4262
+r000021: 0.4919
+r000003: 0.5180
+r000075: 0.5252
+r000150: 0.5531
+usage: scanned_tree_keys=1 visited_partitions=9 visited_leaf_entries=13
+
+# Explicit Exact routing on the same graph-bearing index.
+search k=5 vector=[0,0,0,0] routing=exact beam-size=8
+----
+r000040: 0.4262
+r000021: 0.4919
+r000003: 0.5180
+r000075: 0.5252
+r000150: 0.5531
+usage: scanned_tree_keys=1 visited_partitions=9 visited_leaf_entries=13
+
+# Filtered HNSW search exercises EffectiveLeaves with lazy Exact fallback.
+search k=5 vector=[0,0,0,0] routing=hnsw ef-search=8 beam-size=4 where=0:eq:7
+----
+r000007: 2.3233
+usage: scanned_tree_keys=1 visited_partitions=108 visited_leaf_entries=14
+
+# Invalid routing / ef-search combinations fail closed with InvalidArgument.
+search k=5 vector=[0,0,0,0] routing=exact ef-search=16
+----
+error: InvalidArgument
+
+search k=5 vector=[0,0,0,0] routing=hnsw ef-search=0
+----
+error: InvalidArgument
+
+# Online mutations on a graph-bearing index preserve membership and graph invariants.
+insert
+live1: [0,0,0,0] f0=7 f1=live
+----
+live1: ok
+
+upsert
+r000000: [0.1,0.1,0.1,0.1] f0=7 f1=updated
+----
+r000000: replaced
+
+delete
+r000001
+----
+r000001: true
+
+restart
+----
+restarted
+
+search k=3 vector=[0,0,0,0] routing=hnsw ef-search=32 where=0:eq:7
+----
+live1: 0.0000
+r000000: 0.2000
+r000007: 2.3233
+usage: scanned_tree_keys=1 visited_partitions=108 visited_leaf_entries=16
+
+verify
+----
+verify: complete=true issues=0 records=160 trees=1 partitions=108 max_level=2 graphs=1
+
+# --- Graphless index rejects explicit HNSW routing and ef-search ---
+new-index name=graphless dimension=2 metric=L2 local-graph=off
+----
+created index "graphless"
+
+insert
+g1: [1,0]
+g2: [0,1]
+----
+g1: ok
+g2: ok
+
+search k=2 vector=[1,0] routing=hnsw
+----
+error: InvalidArgument
+
+search k=2 vector=[1,0] ef-search=16
+----
+error: InvalidArgument
+
+search k=2 vector=[1,0] routing=auto
+----
+g1: 0.0000
+g2: 1.4142
+usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=2

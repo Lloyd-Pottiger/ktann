@@ -1,0 +1,112 @@
+# ----------------------------------------------------------------------
+# Filtering & Partition Synopses: SQL 3VL (and/or/not/in/isnull/notnull,
+# NOT(UNKNOWN), Unsatisfiable short-circuit), MinMax vs MinMaxBloom vs
+# SynopsisConfig::None pruning, EffectiveLeaves continuation, and budget
+# truncation on a multi-leaf tree.
+# ----------------------------------------------------------------------
+bulk-build dimension=2 metric=L2 fields=tag:string@bloom,score:i64?@minmax,note:string?@none leaf-min=2 leaf-max=4 internal-min=2 internal-max=8
+a1: [0,0] f0=a f1=10 f2=left
+a2: [0,1] f0=z f1=12 f2=left
+a3: [1,0] f0=a f1=null f2=left
+a4: [1,1] f0=z f1=14 f2=left
+b1: [20,20] f0=beta f1=50 f2=mid
+b2: [20,21] f0=beta f1=52 f2=mid
+b3: [21,20] f0=beta f1=null f2=mid
+b4: [21,21] f0=beta f1=54 f2=mid
+c1: [40,40] f0=gamma f1=90 f2=null
+c2: [40,41] f0=gamma f1=92 f2=null
+c3: [41,40] f0=gamma f1=null f2=null
+c4: [41,41] f0=gamma f1=94 f2=right
+----
+published index "index" records=12 trees=1 partitions=4 in_memory=true
+
+verify
+----
+verify: complete=true issues=0 records=12 trees=1 partitions=4 max_level=2
+
+format-tree
+----
+tree 0: root pk=1
+  pk=1 level=2 state=Ready count=3
+    pk=2 level=1 state=Ready count=4
+    pk=3 level=1 state=Ready count=4
+    pk=4 level=1 state=Ready count=4
+
+# Empty IN short-circuits during search planning before reading any tree or partition.
+search k=5 vector=[0,0] where=0:in:
+----
+usage: scanned_tree_keys=0 visited_partitions=0 visited_leaf_entries=0
+
+# Contradictory range on a non-Tree-Key MinMax field is pruned by every leaf
+# synopsis (zero leaf entries scanned).
+search k=5 vector=[0,0] where=and(1:gt:50,1:lt:10)
+----
+usage: scanned_tree_keys=1 visited_partitions=4 visited_leaf_entries=0
+
+# Bloom synopsis pruning: cluster A has tag MinMax ["a", "z"], which spans
+# "m", yet its Bloom summary proves "m" is absent so zero leaves are scanned.
+search k=5 vector=[0,0] where=0:eq:m
+----
+usage: scanned_tree_keys=1 visited_partitions=4 visited_leaf_entries=0
+
+# SynopsisConfig::None cannot prune: searching a missing value on `note`
+# visits every leaf in the tree.
+search k=5 vector=[0,0] where=2:eq:missing
+----
+usage: scanned_tree_keys=1 visited_partitions=4 visited_leaf_entries=12
+
+# MinMax range pruning: score >= 90 prunes clusters A and B and visits only
+# cluster C's leaf.
+search k=5 vector=[0,0] where=1:ge:90
+----
+c1: 56.5685
+c2: 57.2800
+c4: 57.9828
+usage: scanned_tree_keys=1 visited_partitions=4 visited_leaf_entries=4
+
+# SQL 3VL: NOT(score = 10) evaluates to UNKNOWN on NULL rows, so a3/b3/c3
+# must be excluded alongside a1 (score=10).
+search k=20 vector=[0,0] where=not(1:eq:10)
+----
+a2: 1.0000
+a4: 1.4142
+b1: 28.2843
+b2: 29.0000
+b4: 29.6985
+c1: 56.5685
+c2: 57.2800
+c4: 57.9828
+usage: scanned_tree_keys=1 visited_partitions=4 visited_leaf_entries=12
+
+# Compound OR + IS NULL + NOT(IS NULL): selects tag=gamma OR score IS NULL.
+search k=20 vector=[0,0] where=or(0:eq:gamma,1:isnull)
+----
+a3: 1.0000
+b3: 29.0000
+c1: 56.5685
+c2: 57.2800
+c3: 57.2800
+c4: 57.9828
+usage: scanned_tree_keys=1 visited_partitions=4 visited_leaf_entries=12
+
+# Compound IN with pipe separator + NOT NULL.
+search k=20 vector=[0,0] where=and(0:in:a|gamma,1:notnull)
+----
+a1: 0.0000
+c1: 56.5685
+c2: 57.2800
+c4: 57.9828
+usage: scanned_tree_keys=1 visited_partitions=4 visited_leaf_entries=8
+
+# EffectiveLeaves continuation: query near [0,0] with beam-size=1 still
+# expands past cluster A and B to find the sole matching leaf in cluster C.
+search k=5 vector=[0,0] beam-size=1 where=2:eq:right
+----
+c4: 57.9828
+usage: scanned_tree_keys=1 visited_partitions=4 visited_leaf_entries=12
+
+# Visited-partitions truncation stops before reaching cluster C.
+search k=5 vector=[0,0] beam-size=1 visited-partitions=2 where=2:eq:right
+----
+usage: scanned_tree_keys=1 visited_partitions=2 visited_leaf_entries=4
+exhausted: visited_partitions

@@ -1,20 +1,19 @@
 # ----------------------------------------------------------------------
-# Bounded search over a clustered dataset: exact hits, budget accounting,
-# predicate filtering, and truncation reporting. Later sections cover ties
-# and duplicates at the k boundary, empty trees and partitions, and the
-# same scenario under every metric.
+# Bounded search: exact ranking, predicate filtering, visited-partitions
+# truncation, k-boundary tie-breaking across splits, empty trees/leaves,
+# and L2 / Cosine / InnerProduct distance semantics.
 # ----------------------------------------------------------------------
 new-index dimension=8 metric=L2 fields=bucket:i64,score:f64? tree-key-fields=0 min-entries=8 max-entries=32
 ----
 created index "index"
 
-load dataset=clustered:2000:8 tree=1 via=batch seed=7
+load dataset=clustered:2000:8 tree=1 seed=7
 ----
 loaded 2000 records (dataset=clustered:2000:8, seed=7)
 
-validate
+verify
 ----
-ok: records=2000 trees=1 partitions=1 max_level=1
+verify: complete=true issues=0 records=2000 trees=1 partitions=1 max_level=1
 
 # An unfiltered search with sufficient budgets is exact.
 search k=5 vector=[0,0,0,0,0,0,0,0]
@@ -24,7 +23,7 @@ r000504: 1.3691
 r001343: 1.3692
 r001393: 1.3858
 r001522: 1.3923
-usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=2000 exact_rerank_candidates=16
+usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=2000
 
 # The nullable f64 field filters exactly: score <= 10.5 keeps ordinals 0..=9
 # and 3 (NULL) never qualifies under SQL three-valued logic.
@@ -39,7 +38,7 @@ r000004: 3.4862
 r000000: 3.8138
 r000007: 3.8434
 r000001: 3.9469
-usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=2000 exact_rerank_candidates=9
+usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=2000
 
 # SQL UNKNOWN never qualifies; only IS NULL returns the NULL-score rows.
 search k=20 vector=[0,0,0,0,0,0,0,0] where=1:isnull
@@ -64,7 +63,7 @@ r000479: 1.7040
 r000395: 1.7145
 r001340: 1.7207
 r000787: 1.7227
-usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=2000 exact_rerank_candidates=25
+usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=2000
 
 # IN on the Tree Key field plus NOT NULL on the nullable score.
 search k=10 vector=[0,0,0,0,0,0,0,0] where=0:in:1 where=1:notnull
@@ -79,7 +78,7 @@ r000904: 1.4172
 r000356: 1.4176
 r001254: 1.4284
 r001364: 1.4314
-usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=2000 exact_rerank_candidates=16
+usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=2000
 
 # Not-equal excludes exactly the matching score.
 search k=5 vector=[0,0,0,0,0,0,0,0] where=1:ne:5.5 where=1:le:10.5
@@ -89,10 +88,11 @@ r000008: 2.1333
 r000006: 2.7269
 r000002: 3.2921
 r000004: 3.4862
-usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=2000 exact_rerank_candidates=8
+usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=2000
 
 # ----------------------------------------------------------------------
-# A5: an empty tree reports zero hits with budget usage still accounted.
+# Empty tree, k-boundary tie-breaking, visited-partitions truncation, and
+# empty leaves after delete-all.
 # ----------------------------------------------------------------------
 new-index dimension=2 metric=L2 fields=bucket:i64 tree-key-fields=0 min-entries=2 max-entries=4
 ----
@@ -100,13 +100,8 @@ created index "index"
 
 search k=3 vector=[0,0]
 ----
-usage: scanned_tree_keys=0 visited_partitions=0 visited_leaf_entries=0 exact_rerank_candidates=0
+usage: scanned_tree_keys=0 visited_partitions=0 visited_leaf_entries=0
 
-# ----------------------------------------------------------------------
-# A3: ties and duplicates at the k boundary. Duplicate vectors tie on exact
-# distance and resolve by unsigned lexicographic Record ID bytes; the result
-# is truncated to exactly k — there is no MaxExtraResults-style spillover.
-# ----------------------------------------------------------------------
 insert tree=1
 a: [0,0]
 b: [1,0]
@@ -122,20 +117,20 @@ d: ok
 e: ok
 f: ok
 
-# A three-way tie at the boundary: k=2 takes the smallest tied Record ID,
-# k=3 and k=4 walk the tie in Record ID order, never more than k hits.
+# A three-way tie at the boundary resolves by unsigned lexicographic Record ID
+# bytes and never returns more than k hits.
 search k=2 vector=[0,0]
 ----
 a: 0.0000
 b: 1.0000
-usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=6 exact_rerank_candidates=6
+usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=6
 
 search k=3 vector=[0,0]
 ----
 a: 0.0000
 b: 1.0000
 c: 1.0000
-usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=6 exact_rerank_candidates=6
+usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=6
 
 search k=4 vector=[0,0]
 ----
@@ -143,10 +138,9 @@ a: 0.0000
 b: 1.0000
 c: 1.0000
 d: 1.0000
-usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=6 exact_rerank_candidates=6
+usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=6
 
-# The tie order is global: it is identical after the root split scatters
-# the duplicates across two leaves.
+# Tie order is global: identical after a root split scatters the duplicates.
 split tree=1 partition=1
 ----
 pk=1: split into left=2 right=3
@@ -157,14 +151,24 @@ a: 0.0000
 b: 1.0000
 c: 1.0000
 d: 1.0000
-usage: scanned_tree_keys=1 visited_partitions=3 visited_leaf_entries=6 exact_rerank_candidates=6
+usage: scanned_tree_keys=1 visited_partitions=3 visited_leaf_entries=6
 
-validate
+# Visited-partitions budget smaller than the tree truncates cleanly and flags exhaustion.
+search k=4 vector=[0,0] visited-partitions=2
 ----
-ok: records=6 trees=1 partitions=3 max_level=2
+a: 0.0000
+b: 1.0000
+c: 1.0000
+d: 1.0000
+usage: scanned_tree_keys=1 visited_partitions=2 visited_leaf_entries=4
+exhausted: visited_partitions
 
-# A5: deleting everything leaves an empty internal root with empty leaf
-# partitions; search still reports its (zero) budget usage.
+verify
+----
+verify: complete=true issues=0 records=6 trees=1 partitions=3 max_level=2
+
+# Deleting everything leaves an empty internal root with empty leaves; search
+# still accounts visited partitions and returns zero hits.
 delete
 a
 b
@@ -189,18 +193,16 @@ tree 0: root pk=1
 
 search k=3 vector=[0,0]
 ----
-usage: scanned_tree_keys=1 visited_partitions=3 visited_leaf_entries=0 exact_rerank_candidates=0
+usage: scanned_tree_keys=1 visited_partitions=3 visited_leaf_entries=0
 
-validate
+verify
 ----
-ok: records=0 trees=1 partitions=3 max_level=2
+verify: complete=true issues=0 records=0 trees=1 partitions=3 max_level=2
 
 # ----------------------------------------------------------------------
-# A5: the same scenario under Cosine and InnerProduct — one insert set, one
-# split, and identical queries across both metrics, recording each metric's
-# exact distance semantics over the same topology shape. The zero vector has
-# no direction and is rejected under Cosine; InnerProduct accepts it, so the
-# shared set below is non-zero (and still carries a three-way duplicate).
+# Cosine and InnerProduct exact distance semantics over the same topology.
+# Cosine rejects zero vectors with InvalidArgument; InnerProduct ranks by
+# negative dot product.
 # ----------------------------------------------------------------------
 new-index dimension=2 metric=Cosine fields=bucket:i64 tree-key-fields=0 min-entries=2 max-entries=4
 ----
@@ -232,7 +234,7 @@ b: 0.0000
 c: 0.0000
 d: 0.0000
 f: 0.0513
-usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=6 exact_rerank_candidates=6
+usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=6
 
 split tree=1 partition=1
 ----
@@ -244,19 +246,11 @@ b: 0.0000
 c: 0.0000
 d: 0.0000
 f: 0.0513
-usage: scanned_tree_keys=1 visited_partitions=3 visited_leaf_entries=6 exact_rerank_candidates=6
+usage: scanned_tree_keys=1 visited_partitions=3 visited_leaf_entries=6
 
-search k=4 vector=[1,0] where=0:eq:1
+verify
 ----
-b: 0.0000
-c: 0.0000
-d: 0.0000
-f: 0.0513
-usage: scanned_tree_keys=1 visited_partitions=3 visited_leaf_entries=6 exact_rerank_candidates=6
-
-validate
-----
-ok: records=6 trees=1 partitions=3 max_level=2
+verify: complete=true issues=0 records=6 trees=1 partitions=3 max_level=2
 
 new-index dimension=2 metric=InnerProduct fields=bucket:i64 tree-key-fields=0 min-entries=2 max-entries=4
 ----
@@ -283,7 +277,7 @@ f: -3.0000
 e: -2.0000
 a: -1.0000
 b: -1.0000
-usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=6 exact_rerank_candidates=6
+usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=6
 
 split tree=1 partition=1
 ----
@@ -295,16 +289,8 @@ f: -3.0000
 e: -2.0000
 a: -1.0000
 b: -1.0000
-usage: scanned_tree_keys=1 visited_partitions=3 visited_leaf_entries=6 exact_rerank_candidates=6
+usage: scanned_tree_keys=1 visited_partitions=3 visited_leaf_entries=6
 
-search k=4 vector=[1,0] where=0:eq:1
+verify
 ----
-f: -3.0000
-e: -2.0000
-a: -1.0000
-b: -1.0000
-usage: scanned_tree_keys=1 visited_partitions=3 visited_leaf_entries=6 exact_rerank_candidates=6
-
-validate
-----
-ok: records=6 trees=1 partitions=3 max_level=2
+verify: complete=true issues=0 records=6 trees=1 partitions=3 max_level=2
