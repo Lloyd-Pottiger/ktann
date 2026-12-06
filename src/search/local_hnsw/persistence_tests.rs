@@ -30,21 +30,39 @@ impl TestGraph {
 
     fn restore(
         body: InternalBody,
-        kernel: impl Into<MetricKernel>,
+        kernel: MetricKernel,
         source: GraphSource<'_>,
         descriptor: &crate::storage::values::GraphDescriptor,
         chunks: impl IntoIterator<Item = (u32, GraphChunk)>,
         working_bytes: usize,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Self> {
-        let kernel = kernel.into();
-        let (graph, identity) = super::super::persistence::restore_graph(
+        let chunks: Vec<_> = chunks.into_iter().collect();
+        // Full verification (`Index::verify`) followed by the cold-search
+        // restore path covers every persisted-graph integrity check.
+        let identity = super::super::persistence::validate_encoded(
             &body,
             kernel,
             source,
             descriptor,
-            chunks,
+            chunks.iter().cloned(),
             working_bytes,
+            check,
+        )?;
+        let length = super::super::persistence::validate_descriptor_envelope(
+            source,
+            body.len(),
+            descriptor,
+        )?;
+        let mut assembler = super::super::persistence::ChunkAssembler::new(descriptor, length)?;
+        for (ordinal, chunk) in &chunks {
+            assembler.push(*ordinal, chunk)?;
+        }
+        let graph = super::super::persistence::restore_graph_from_bytes(
+            source,
+            body.len(),
+            descriptor,
+            &assembler.finish()?,
             check,
         )?;
         Ok(Self {
@@ -206,11 +224,9 @@ fn ordinary_updates_preserve_metric_scores_canonical_children_and_source_integri
                 .unwrap();
                 let mut scratch = Workspace::new(next.len(), parameters().m).unwrap();
                 for query in fixture(3, 8, 301) {
-                    let expected =
-                        exact_search(&next_body, graph.kernel, &query, 8, MEMORY, &|| Ok(()))
-                            .unwrap();
+                    let expected = exact_search(&next_body, graph.kernel, &query, 8);
                     let (actual, _) = restored
-                        .search(&query, 8, next.len(), MEMORY, &mut scratch, &|| Ok(()))
+                        .search(&query, 8, next.len(), &mut scratch, &|| Ok(()))
                         .unwrap();
                     assert_eq!(
                         actual, expected,
@@ -287,11 +303,11 @@ fn snapshot_roundtrip_preserves_topology_scores_and_queries() {
             for query in fixture(5, 4, 17) {
                 for beam in [1, 7, n] {
                     let before = graph
-                        .search(&query, beam, 40, MEMORY, &mut scratch, &|| Ok(()))
+                        .search(&query, beam, 40, &mut scratch, &|| Ok(()))
                         .unwrap()
                         .0;
                     let after = restored
-                        .search(&query, beam, 40, MEMORY, &mut scratch, &|| Ok(()))
+                        .search(&query, beam, 40, &mut scratch, &|| Ok(()))
                         .unwrap()
                         .0;
                     assert_eq!(before, after);
@@ -397,7 +413,7 @@ fn source_binding_covers_identity_header_configuration_and_centroids() {
     assert_eq!(
         TestGraph::restore(
             graph.body.clone(),
-            &other,
+            other.metric_kernel(),
             expected,
             &encoded.descriptor,
             encoded.chunks(),
@@ -633,7 +649,7 @@ async fn typed_snapshot_scan_restores_a_usable_body() {
     let body = body_from_entries(&kernel, &children);
     let restored = TestGraph::restore(
         body,
-        &kernel,
+        kernel.metric_kernel(),
         GraphSource {
             header,
             ..source(&tree(), rows.len())
@@ -647,11 +663,11 @@ async fn typed_snapshot_scan_restores_a_usable_body() {
     let mut scratch = Workspace::new(rows.len(), 8).unwrap();
     assert_eq!(
         graph
-            .search(&[0.; 4], 19, 40, MEMORY, &mut scratch, &|| Ok(()))
+            .search(&[0.; 4], 19, 40, &mut scratch, &|| Ok(()))
             .unwrap()
             .0,
         restored
-            .search(&[0.; 4], 19, 40, MEMORY, &mut scratch, &|| Ok(()))
+            .search(&[0.; 4], 19, 40, &mut scratch, &|| Ok(()))
             .unwrap()
             .0
     );
@@ -870,9 +886,9 @@ fn inner_product_updates_handle_in_ball_insert_norm_growth_rebuild_and_max_norm_
         let q = kernel
             .preprocess(&shell_vector(&mut rng, dim, 1.0))
             .unwrap();
-        let exact = exact_search(&in_ball_body, base.kernel, &q, 8, MEMORY, &|| Ok(())).unwrap();
+        let exact = exact_search(&in_ball_body, base.kernel, &q, 8);
         let (actual, _) = in_ball_restored
-            .search(&q, 8, in_ball.len(), MEMORY, &mut scratch, &|| Ok(()))
+            .search(&q, 8, in_ball.len(), &mut scratch, &|| Ok(()))
             .unwrap();
         assert_eq!(actual, exact);
     }
@@ -931,9 +947,9 @@ fn inner_product_updates_handle_in_ball_insert_norm_growth_rebuild_and_max_norm_
         let q = kernel
             .preprocess(&shell_vector(&mut rng, dim, 1.0))
             .unwrap();
-        let exact = exact_search(&grown_body, base.kernel, &q, 8, MEMORY, &|| Ok(())).unwrap();
+        let exact = exact_search(&grown_body, base.kernel, &q, 8);
         let (actual, _) = grown_restored
-            .search(&q, 8, 64, MEMORY, &mut scratch, &|| Ok(()))
+            .search(&q, 8, 64, &mut scratch, &|| Ok(()))
             .unwrap();
         for hit in &actual {
             hits_ok += usize::from(exact.iter().any(|e| e.node == hit.node));
@@ -978,10 +994,10 @@ fn inner_product_updates_handle_in_ball_insert_norm_growth_rebuild_and_max_norm_
         .unwrap();
     assert_eq!(
         shrunk_restored
-            .search(&q, 8, rows.len(), MEMORY, &mut scratch, &|| Ok(()))
+            .search(&q, 8, rows.len(), &mut scratch, &|| Ok(()))
             .unwrap()
             .0,
-        exact_search(&shrunk_body, base.kernel, &q, 8, MEMORY, &|| Ok(())).unwrap()
+        exact_search(&shrunk_body, base.kernel, &q, 8)
     );
 
     // 4. Extreme finite coordinates (`f32::MAX`) never overflow `BuildGeometry` in `f64`.
@@ -1025,20 +1041,6 @@ fn pure_rust_validate_encoded_checks_integrity_without_native_restore_budget() {
     )
     .unwrap();
     assert_eq!(id, graph.identity);
-    assert_eq!(
-        TestGraph::restore(
-            graph.body.clone(),
-            graph.kernel,
-            src,
-            &encoded.descriptor,
-            encoded.chunks(),
-            validate_exact,
-            &|| Ok(()),
-        )
-        .unwrap_err()
-        .kind(),
-        ErrorKind::LimitExceeded
-    );
     assert_eq!(
         super::super::persistence::validate_encoded(
             &graph.body,

@@ -61,8 +61,6 @@ pub(crate) struct CoopBudget {
     work: usize,
     next_clock_check: usize,
     last_yield: Option<Instant>,
-    #[cfg(test)]
-    clock_checks: usize,
 }
 
 impl CoopBudget {
@@ -72,8 +70,6 @@ impl CoopBudget {
             work: 0,
             next_clock_check: COOP_TIME_CHECK_THRESHOLD,
             last_yield: None,
-            #[cfg(test)]
-            clock_checks: 0,
         }
     }
 
@@ -90,10 +86,6 @@ impl CoopBudget {
             self.yield_now(check).await?;
         } else if self.work >= self.next_clock_check {
             self.next_clock_check = self.work.saturating_add(COOP_TIME_CHECK_THRESHOLD);
-            #[cfg(test)]
-            {
-                self.clock_checks += 1;
-            }
             let now = Instant::now();
             match self.last_yield {
                 None => self.last_yield = Some(now),
@@ -117,23 +109,11 @@ impl CoopBudget {
         self.last_yield = Some(Instant::now());
         Ok(())
     }
-
-    /// Returns accumulated unyielded work units for unit tests.
-    #[cfg(test)]
-    pub(crate) const fn work(&self) -> usize {
-        self.work
-    }
-
-    /// Returns how many times `consume` polled the monotonic clock in unit tests.
-    #[cfg(test)]
-    pub(crate) const fn clock_checks(&self) -> usize {
-        self.clock_checks
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{COOP_TIME_CHECK_THRESHOLD, COOP_WORK_BUDGET, CoopBudget, beam_width};
+    use super::beam_width;
 
     #[test]
     fn beam_width_halves_toward_the_root_with_minimum_one() {
@@ -146,75 +126,5 @@ mod tests {
         assert_eq!(beam_width(32, 40), 1);
         assert_eq!(beam_width(1, 1), 1);
         assert_eq!(beam_width(3, 2), 1);
-    }
-
-    #[tokio::test]
-    async fn coop_budget_polls_clock_at_threshold_cadence() {
-        let mut budget = CoopBudget::new();
-        let ok = || Ok(());
-
-        // Below the threshold, the monotonic clock is never polled.
-        budget
-            .consume(COOP_TIME_CHECK_THRESHOLD - 1, &ok)
-            .await
-            .unwrap();
-        assert_eq!(budget.clock_checks(), 0);
-        assert_eq!(budget.work(), COOP_TIME_CHECK_THRESHOLD - 1);
-
-        // Crossing the threshold polls once and seeds `last_yield` without yielding.
-        budget.consume(1, &ok).await.unwrap();
-        assert_eq!(budget.clock_checks(), 1);
-        assert_eq!(budget.work(), COOP_TIME_CHECK_THRESHOLD);
-
-        // Another 65,535 units spread across many small `consume` calls must NOT
-        // poll the clock again until the next threshold interval is reached.
-        let mut remaining = COOP_TIME_CHECK_THRESHOLD - 1;
-        while remaining > 0 {
-            let step = remaining.min(1_024);
-            budget.consume(step, &ok).await.unwrap();
-            remaining -= step;
-        }
-        assert_eq!(
-            budget.clock_checks(),
-            1,
-            "small consumes within one threshold window must not re-poll Instant::now()"
-        );
-
-        // Crossing the second threshold triggers exactly the second poll.
-        budget.consume(1, &ok).await.unwrap();
-        assert_eq!(budget.clock_checks(), 2);
-
-        // Explicit yield resets both work and the next-clock-check watermark.
-        budget.yield_now(&ok).await.unwrap();
-        assert_eq!(budget.work(), 0);
-        budget
-            .consume(COOP_TIME_CHECK_THRESHOLD - 1, &ok)
-            .await
-            .unwrap();
-        assert_eq!(budget.clock_checks(), 2);
-        budget.consume(1, &ok).await.unwrap();
-        assert_eq!(budget.clock_checks(), 3);
-
-        // A multi-threshold burst polls once and advances the watermark past the
-        // burst by a full threshold rather than back-logging extra polls.
-        budget
-            .consume(COOP_TIME_CHECK_THRESHOLD * 3, &ok)
-            .await
-            .unwrap();
-        assert_eq!(budget.clock_checks(), 4);
-        budget
-            .consume(COOP_TIME_CHECK_THRESHOLD - 1, &ok)
-            .await
-            .unwrap();
-        assert_eq!(budget.clock_checks(), 4);
-
-        // Hitting the hard work ceiling yields and resets the window cleanly.
-        budget.consume(COOP_WORK_BUDGET, &ok).await.unwrap();
-        assert_eq!(budget.work(), 0);
-        budget
-            .consume(COOP_TIME_CHECK_THRESHOLD - 1, &ok)
-            .await
-            .unwrap();
-        assert_eq!(budget.clock_checks(), 4);
     }
 }

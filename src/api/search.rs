@@ -392,12 +392,10 @@ pub struct SearchHit {
 impl SearchHit {
     /// Creates a hit from a Record ID already validated by persistent decoding
     /// and a finite exact distance.
-    pub(crate) fn from_validated(id: Bytes, distance: f64) -> Result<Self> {
+    pub(crate) fn from_validated(id: Bytes, distance: f64) -> Self {
         debug_assert!(validate_id(&id).is_ok());
-        if !distance.is_finite() {
-            return Err(Error::invalid_argument());
-        }
-        Ok(Self { id, distance })
+        debug_assert!(distance.is_finite());
+        Self { id, distance }
     }
 
     /// Returns the opaque Record ID.
@@ -457,23 +455,4 @@ pub struct SearchOutcome {
     pub usage: SearchBudgetUsage,
     /// Every Search Budget dimension that prevented eligible work.
     pub exhausted: SearchBudgetExhaustion,
-}
-
-#[cfg(test)]
-mod tests {
-    use bytes::Bytes;
-
-    use super::SearchHit;
-    use crate::api::ErrorKind;
-
-    #[test]
-    fn search_hit_rejects_non_finite_distance() {
-        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let err = SearchHit::from_validated(Bytes::from_static(b"id"), bad).unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::InvalidArgument);
-        }
-        let ok = SearchHit::from_validated(Bytes::from_static(b"id"), 1.25).unwrap();
-        assert_eq!(ok.id().as_ref(), b"id");
-        assert_eq!(ok.distance(), 1.25);
-    }
 }

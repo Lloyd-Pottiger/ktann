@@ -835,7 +835,9 @@ mod size_tests {
         assert_eq!(err.kind(), crate::api::ErrorKind::Corruption);
         assert_eq!(centroid_out, [0.25_f32, 0.75_f32]);
 
-        let code = crate::search::rabitq::RaBitQ::quantize(&[1.0_f32, 0.5_f32]).unwrap();
+        let code = crate::search::rabitq::ValidatedRaBitQ::quantize(&[1.0_f32, 0.5_f32])
+            .map(crate::search::rabitq::ValidatedRaBitQ::into_bytes)
+            .unwrap();
         let leaf = LeafEntry::new(
             Bytes::from_static(b"rec-1"),
             [Value::Bool(false), Value::String("leaf".to_owned())],

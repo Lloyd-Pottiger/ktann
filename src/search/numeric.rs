@@ -143,32 +143,6 @@ impl MetricKernel {
             norm,
         }
     }
-
-    /// Validates one caller query and prepares its invariant exact-score data.
-    #[cfg(test)]
-    pub(crate) fn prepare_exact_query<'a>(self, query: &'a [f32]) -> Result<ExactQuery<'a>> {
-        validate_vector(query, self.dimension, VectorSource::Caller)?;
-        let norm = if self.metric == Metric::Cosine {
-            let norm = self.norm_validated(query);
-            if !norm.is_finite() || norm == 0.0 {
-                return Err(vector_error(VectorSource::Caller));
-            }
-            norm
-        } else {
-            0.0
-        };
-        Ok(ExactQuery {
-            components: query,
-            metric: self.metric,
-            norm,
-        })
-    }
-}
-
-impl From<&VectorKernel> for MetricKernel {
-    fn from(kernel: &VectorKernel) -> Self {
-        kernel.metric_kernel()
-    }
 }
 
 /// The vector kernel and seeded rotation schedule for one Logical Index.
@@ -913,6 +887,7 @@ pub(crate) fn compare_finite(left: f64, right: f64) -> Ordering {
 #[cfg(test)]
 mod tests {
     use super::super::rotation::ChaCha8;
+    use super::super::test_support::exact_query;
     use super::*;
 
     const SEED: [u8; 32] = [
@@ -973,7 +948,7 @@ mod tests {
     #[test]
     fn exact_l2_uses_squared_ranking_and_euclidean_output() {
         let kernel = MetricKernel::new(3, Metric::L2).unwrap();
-        let exact_query = kernel.prepare_exact_query(&[1.0, 2.0, 3.0]).unwrap();
+        let exact_query = exact_query(kernel, &[1.0, 2.0, 3.0]);
         let ranking = exact_query.distance_validated(&[4.0, 6.0, 3.0]).unwrap();
         assert_eq!(ranking, 25.0);
         assert_eq!(exact_query.public_distance(ranking), 5.0);
@@ -982,7 +957,7 @@ mod tests {
     #[test]
     fn exact_inner_product_is_negated() {
         let kernel = MetricKernel::new(3, Metric::InnerProduct).unwrap();
-        let exact_query = kernel.prepare_exact_query(&[1.0, -2.0, 3.0]).unwrap();
+        let exact_query = exact_query(kernel, &[1.0, -2.0, 3.0]);
         let ranking = exact_query.distance_validated(&[4.0, 5.0, -6.0]).unwrap();
         assert_eq!(ranking, 24.0);
         assert_eq!(exact_query.public_distance(ranking), 24.0);
@@ -991,7 +966,7 @@ mod tests {
     #[test]
     fn exact_cosine_recomputes_f64_norms_without_clamping() {
         let kernel = MetricKernel::new(2, Metric::Cosine).unwrap();
-        let query = kernel.prepare_exact_query(&[3.0, 4.0]).unwrap();
+        let query = exact_query(kernel, &[3.0, 4.0]);
         let same = query.distance_validated(&[6.0, 8.0]).unwrap();
         assert_eq!(query.public_distance(same), 0.0);
 
@@ -1000,13 +975,9 @@ mod tests {
     }
 
     #[test]
-    fn exact_query_and_record_reject_zero_cosine_norms() {
+    fn exact_query_rejects_zero_cosine_record_norms() {
         let kernel = MetricKernel::new(2, Metric::Cosine).unwrap();
-        assert_kind(
-            kernel.prepare_exact_query(&[0.0, 0.0]),
-            ErrorKind::InvalidArgument,
-        );
-        let query = kernel.prepare_exact_query(&[1.0, 0.0]).unwrap();
+        let query = exact_query(kernel, &[1.0, 0.0]);
         assert_kind(query.distance_validated(&[0.0, 0.0]), ErrorKind::Corruption);
         let zero_le: Vec<u8> = [0.0_f32, 0.0_f32]
             .into_iter()
@@ -1034,7 +1005,7 @@ mod tests {
 
             for metric in [Metric::L2, Metric::InnerProduct, Metric::Cosine] {
                 let kernel = MetricKernel::new(dimension, metric).unwrap();
-                let prepared = kernel.prepare_exact_query(&query).unwrap();
+                let prepared = exact_query(kernel, &query);
                 let ranking = prepared.distance_validated(&record).unwrap();
                 let fused = prepared.distance_le_bytes(&record_le).unwrap();
                 assert_eq!(ranking.to_bits(), fused.to_bits());
@@ -1049,7 +1020,7 @@ mod tests {
                 );
             }
             let cosine = MetricKernel::new(dimension, Metric::Cosine).unwrap();
-            let prepared = cosine.prepare_exact_query(&query).unwrap();
+            let prepared = exact_query(cosine, &query);
             let self_dist = prepared.distance_validated(&query).unwrap();
             assert!(prepared.public_distance(self_dist).abs() <= 4.0 * f64::EPSILON);
         }
@@ -1061,7 +1032,7 @@ mod tests {
             for dim in [1, 7, 8, 9, 17] {
                 let query_vec = vec![1.0_f32; dim];
                 let kernel = MetricKernel::new(dim, metric).unwrap();
-                let query = kernel.prepare_exact_query(&query_vec).unwrap();
+                let query = exact_query(kernel, &query_vec);
                 let valid: Vec<u8> = vec![1.0_f32; dim]
                     .into_iter()
                     .flat_map(f32::to_le_bytes)
@@ -1351,7 +1322,7 @@ mod tests {
 
                 let vk = VectorKernel::new(dim, metric, SEED).unwrap();
                 let mk = MetricKernel::new(dim, metric).unwrap();
-                assert_eq!(MetricKernel::from(&vk), mk);
+                assert_eq!(vk.metric_kernel(), mk);
                 assert_eq!(mk.dimension(), dim);
                 assert_eq!(mk.metric(), metric);
 

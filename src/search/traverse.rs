@@ -24,8 +24,6 @@ use bytes::Bytes;
 
 #[cfg(feature = "benchmark")]
 use crate::api::PartitionKey;
-#[cfg(test)]
-use crate::api::RuntimeConfig;
 use crate::api::{Error, ErrorKind, Result, RoutingMode, SearchBudgets, SearchOptions};
 use crate::runtime::routing_graph::RoutingExecution;
 use crate::storage::backend::ReadOps;
@@ -39,9 +37,9 @@ use crate::storage::{PartitionMetaKey, PartitionMetaKind, ReadLogicalTxn};
 use super::CoopBudget;
 use super::cache::graph::GraphBatch;
 use super::cache::{
-    BODY_PREFETCH_BATCH, BODY_PREFETCH_MAX_BYTES, BodyEntries, BodyRequest, BodyScan, CacheKeyRef,
-    CachedBody, CachedSynopsisInstall, PartitionCache, PartitionKind, estimated_body_bytes,
-    load_bodies_lockstep,
+    BODY_PREFETCH_BATCH, BODY_PREFETCH_MAX_BYTES, BodyEntries, BodyKind, BodyRequest, BodyScan,
+    CacheKeyRef, CachedBody, CachedSynopsisInstall, PartitionCache, PartitionKind,
+    estimated_body_bytes, load_bodies_lockstep,
 };
 #[cfg(test)]
 use super::candidates::LeafCandidate;
@@ -54,109 +52,28 @@ use super::rabitq::RaBitQQuery;
 mod frontier;
 mod partition;
 
-use frontier::{Frontier, FrontierEntry, HnswFallbackParent, VisitBatch};
+use frontier::{BatchKind, Frontier, FrontierEntry, HnswFallbackParent};
 use partition::{PartitionReader, PrefetchedMetadata, PrefetchedSynopsis, PreparedVisit};
-
-/// Default leaf-level base beam for unit tests, matching [`RuntimeConfig`].
-#[cfg(test)]
-pub(crate) const DEFAULT_LEAF_BEAM: u32 = RuntimeConfig::DEFAULT_LEAF_BEAM_SIZE;
 
 /// Bounds metadata prefetch; adapters independently chunk point reads.
 const PARTITION_METADATA_BATCH: usize = 1_024;
 
-/// Residual leaf predicate view passed into traversal without unpacking into
-/// mutually exclusive options or cloning per tree.
-#[derive(Clone, Copy, Default)]
-pub(crate) enum TraversalPredicates<'a> {
-    #[default]
-    None,
-    Shared(&'a CompiledPredicate),
-    PerTree(&'a [Option<CompiledPredicate>]),
-}
-
-impl<'a> TraversalPredicates<'a> {
-    fn has_any(self) -> bool {
-        match self {
-            Self::None => false,
-            Self::Shared(_) => true,
-            Self::PerTree(predicates) => predicates.iter().any(Option::is_some),
-        }
-    }
-
-    fn uses_any_synopsis(self) -> bool {
-        match self {
-            Self::None => false,
-            Self::Shared(predicate) => predicate.uses_synopsis(),
-            Self::PerTree(predicates) => predicates
-                .iter()
-                .flatten()
-                .any(CompiledPredicate::uses_synopsis),
-        }
-    }
-
-    fn for_tree(self, tree: u32) -> Option<&'a CompiledPredicate> {
-        match self {
-            Self::None => None,
-            Self::Shared(predicate) => Some(predicate),
-            Self::PerTree(per_tree) => per_tree
-                .get(tree as usize)
-                .and_then(|predicate| predicate.as_ref()),
-        }
-    }
-}
-
-impl<'a> From<&'a TreePredicates<'_>> for TraversalPredicates<'a> {
-    fn from(predicates: &'a TreePredicates<'_>) -> Self {
-        match predicates {
-            TreePredicates::None => Self::None,
-            TreePredicates::Borrowed(predicate) => Self::Shared(predicate),
-            TreePredicates::Shared(predicate) => Self::Shared(predicate),
-            TreePredicates::PerTree(per_tree) => Self::PerTree(per_tree.as_slice()),
-        }
-    }
-}
-
-impl<'a> From<Option<&'a CompiledPredicate>> for TraversalPredicates<'a> {
-    fn from(predicate: Option<&'a CompiledPredicate>) -> Self {
-        match predicate {
-            Some(predicate) => Self::Shared(predicate),
-            None => Self::None,
-        }
-    }
-}
-
-/// Iterator yielding resolved `(item, body)` pairs in exact wave order after a
-/// lockstep miss scan completes.
-struct LoadedWave<'a, T> {
-    entries: std::vec::Drain<'a, (T, Option<Arc<CachedBody>>)>,
-    loaded: std::vec::IntoIter<Arc<CachedBody>>,
-}
-
-impl<T> Iterator for LoadedWave<'_, T> {
-    type Item = Result<(T, Arc<CachedBody>)>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let (item, hit) = self.entries.next()?;
-        let body = match hit {
-            Some(body) => Ok(body),
-            None => self
-                .loaded
-                .next()
-                .ok_or_else(|| Error::new(ErrorKind::Backend)),
-        };
-        Some(body.map(|body| (item, body)))
-    }
+/// One staged entry inside [`PendingWave`] awaiting body delivery in exact
+/// deterministic order.
+enum WaveItem {
+    Prepared(usize),
+    Fallback(HnswFallbackParent, u32),
 }
 
 /// Accumulated cache hits and batched miss scans awaiting lockstep execution.
-struct PendingWave<T> {
-    entries: Vec<(T, Option<Arc<CachedBody>>)>,
+struct PendingWave {
+    entries: Vec<(WaveItem, Option<Arc<CachedBody>>)>,
     misses: Vec<BodyScan>,
     miss_bytes: usize,
     byte_limit: usize,
 }
 
-impl<T> PendingWave<T> {
+impl PendingWave {
     fn new(byte_limit: usize) -> Self {
         Self {
             entries: Vec::new(),
@@ -166,52 +83,14 @@ impl<T> PendingWave<T> {
         }
     }
 
-    fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    fn push_hit(&mut self, item: T, body: Arc<CachedBody>) {
-        self.entries.push((item, Some(body)));
-    }
-
     fn needs_flush_before(&self, estimated_bytes: usize) -> bool {
         !self.misses.is_empty()
             && (self.misses.len() >= BODY_PREFETCH_BATCH
                 || self.miss_bytes.saturating_add(estimated_bytes) > self.byte_limit)
     }
 
-    fn push_miss(&mut self, item: T, scan: BodyScan, estimated_bytes: usize) {
-        self.misses.push(scan);
-        self.miss_bytes = self.miss_bytes.saturating_add(estimated_bytes);
-        self.entries.push((item, None));
-    }
-
     fn is_full(&self) -> bool {
         self.misses.len() >= BODY_PREFETCH_BATCH || self.miss_bytes >= self.byte_limit
-    }
-
-    async fn load<R: ReadOps>(
-        &mut self,
-        txn: &mut ReadLogicalTxn<'_, R>,
-        context: &VisitContext<'_>,
-    ) -> Result<Option<LoadedWave<'_, T>>> {
-        if self.entries.is_empty() {
-            return Ok(None);
-        }
-        let loaded = load_bodies_lockstep(
-            txn,
-            context.cache,
-            context.manifest,
-            std::mem::take(&mut self.misses),
-            &|| context.execution.checkpoint(),
-        )
-        .await?
-        .into_iter();
-        self.miss_bytes = 0;
-        Ok(Some(LoadedWave {
-            entries: self.entries.drain(..),
-            loaded,
-        }))
     }
 }
 
@@ -276,18 +155,6 @@ impl SubBatchLeafCounts {
 fn flush_synopses(cache: &PartitionCache, pending: &mut Vec<CachedSynopsisInstall>) {
     if !pending.is_empty() {
         cache.install_synopsis_batch(std::mem::take(pending));
-    }
-}
-
-/// Dispatches 0 keys as a no-op, 1 key to `get_raw`, and 2+ keys to `batch_get_raw`.
-async fn fetch_meta_keys<T: ReadOps>(
-    txn: &mut ReadLogicalTxn<'_, T>,
-    keys: &[PartitionMetaKey<'_>],
-) -> Result<Vec<Option<Bytes>>> {
-    match keys {
-        [] => Ok(Vec::new()),
-        [single] => Ok(vec![txn.get_raw(*single).await?]),
-        many => txn.batch_get_raw(many).await,
     }
 }
 
@@ -372,7 +239,7 @@ async fn fetch_metadata_wave<T: ReadOps>(
         }
     }
 
-    let mut raw_values = fetch_meta_keys(txn, &primary_keys).await?.into_iter();
+    let mut raw_values = txn.batch_get_raw(&primary_keys).await?.into_iter();
     for slot in &mut slots {
         if slot.header.is_none() {
             slot.header = Some(
@@ -450,7 +317,7 @@ async fn fetch_metadata_wave<T: ReadOps>(
             .collect();
         for ((slot_idx, kind), raw) in followups
             .into_iter()
-            .zip(fetch_meta_keys(txn, &followup_keys).await?)
+            .zip(txn.batch_get_raw(&followup_keys).await?)
         {
             slots[slot_idx].sidecar = match kind {
                 PartitionMetaKind::DrainHeader => SidecarState::DrainHeader(raw),
@@ -509,7 +376,7 @@ async fn fetch_metadata_wave<T: ReadOps>(
 pub(crate) struct TraversalRequest<'a> {
     routing: &'a [f32],
     trees: &'a [TreeKey],
-    predicates: TraversalPredicates<'a>,
+    predicates: &'a TreePredicates<'a>,
     prefetched_root_header: Option<PartitionHeader>,
     budgets: SearchBudgets,
     rerank_capacity: usize,
@@ -520,12 +387,10 @@ pub(crate) struct TraversalRequest<'a> {
 
 impl<'a> TraversalRequest<'a> {
     /// Sets the positive global exact-rerank candidate pool capacity.
-    pub(crate) fn with_rerank_capacity(mut self, capacity: usize) -> Result<Self> {
-        if capacity == 0 {
-            return Err(Error::invalid_argument());
-        }
+    pub(crate) fn with_rerank_capacity(mut self, capacity: usize) -> Self {
+        debug_assert!(capacity > 0);
         self.rerank_capacity = capacity;
-        Ok(self)
+        self
     }
 
     /// Supplies a snapshot-consistent root Header prefetched during startup
@@ -543,36 +408,35 @@ impl<'a> TraversalRequest<'a> {
 
     /// Sets the positive HNSW exploration width used under
     /// [`RoutingMode::PartitionLocalHnsw`].
-    pub(crate) fn with_ef_search(mut self, ef_search: usize) -> Result<Self> {
-        if ef_search == 0 {
-            return Err(Error::invalid_argument());
-        }
+    pub(crate) fn with_ef_search(mut self, ef_search: usize) -> Self {
+        debug_assert!(ef_search > 0);
         self.ef_search = ef_search;
-        Ok(self)
+        self
     }
 
-    /// Creates one traversal request, rejecting a zero beam.
+    /// Creates one traversal request.
+    ///
+    /// `leaf_beam` comes from validated `SearchOptions` or `RuntimeConfig` and
+    /// is positive.
     pub(crate) fn new(
         routing: &'a [f32],
         trees: &'a [TreeKey],
-        predicates: impl Into<TraversalPredicates<'a>>,
+        predicates: &'a TreePredicates<'a>,
         budgets: SearchBudgets,
         leaf_beam: u32,
-    ) -> Result<Self> {
-        if leaf_beam == 0 {
-            return Err(Error::invalid_argument());
-        }
-        Ok(Self {
+    ) -> Self {
+        debug_assert!(leaf_beam > 0);
+        Self {
             routing,
             trees,
-            predicates: predicates.into(),
+            predicates,
             prefetched_root_header: None,
             budgets,
             rerank_capacity: 64,
             leaf_beam,
             routing_mode: RoutingMode::Exact,
             ef_search: SearchOptions::DEFAULT_EF_SEARCH,
-        })
+        }
     }
 }
 
@@ -638,71 +502,37 @@ impl fmt::Debug for TraversalOutcome {
 
 /// Optional leaf-visit observer stored on [`Traversal`]; zero-sized in default
 /// non-benchmark builds so production traversal compiles zero observer plumbing.
+/// Callers without an observer pass `LeafObserver::default()`.
 #[cfg(feature = "benchmark")]
-type LeafObserver<'a> = Option<&'a mut (dyn FnMut(PartitionKey) + Send)>;
+pub(crate) type LeafObserver<'a> = Option<&'a mut (dyn FnMut(PartitionKey) + Send)>;
 
 #[cfg(not(feature = "benchmark"))]
-type LeafObserver<'a> = std::marker::PhantomData<&'a ()>;
+pub(crate) type LeafObserver<'a> = std::marker::PhantomData<&'a ()>;
 
-/// Traverses every requested tree under one consistent snapshot.
+/// Traverses every requested tree under one consistent snapshot, notifying
+/// `on_leaf` (benchmark builds only) after each admitted Leaf Partition is
+/// scanned.
 pub(crate) async fn traverse<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     cache: &PartitionCache,
-    kernel: impl Into<MetricKernel>,
-    request: TraversalRequest<'_>,
-    execution: &RoutingExecution<'_>,
-    coop: &mut CoopBudget,
-) -> Result<TraversalOutcome> {
-    traverse_inner(
-        txn,
-        cache,
-        kernel,
-        request,
-        execution,
-        coop,
-        Default::default(),
-    )
-    .await
-}
-
-/// Traverses every requested tree under one consistent snapshot, notifying
-/// `on_leaf` after each admitted Leaf Partition is scanned.
-#[cfg(feature = "benchmark")]
-pub(crate) async fn traverse_with_leaf_observer<T: ReadOps>(
-    txn: &mut ReadLogicalTxn<'_, T>,
-    cache: &PartitionCache,
-    kernel: impl Into<MetricKernel>,
-    request: TraversalRequest<'_>,
-    execution: &RoutingExecution<'_>,
-    coop: &mut CoopBudget,
-    on_leaf: &mut (dyn FnMut(PartitionKey) + Send),
-) -> Result<TraversalOutcome> {
-    traverse_inner(txn, cache, kernel, request, execution, coop, Some(on_leaf)).await
-}
-
-async fn traverse_inner<T: ReadOps>(
-    txn: &mut ReadLogicalTxn<'_, T>,
-    cache: &PartitionCache,
-    kernel: impl Into<MetricKernel>,
+    kernel: MetricKernel,
     mut request: TraversalRequest<'_>,
     execution: &RoutingExecution<'_>,
     coop: &mut CoopBudget,
     on_leaf: LeafObserver<'_>,
 ) -> Result<TraversalOutcome> {
-    if let TraversalPredicates::PerTree(per_tree) = request.predicates
-        && per_tree.len() != request.trees.len()
-    {
-        return Err(Error::invalid_argument());
-    }
+    // Tree Key enumeration pushes one per-tree predicate for every accepted tree.
+    debug_assert!(
+        !matches!(request.predicates, TreePredicates::PerTree(per_tree) if per_tree.len() != request.trees.len())
+    );
     let prefetched_root_header = request.prefetched_root_header.take();
-    let kernel = kernel.into();
     debug_assert!(kernel.validate_routing(request.routing).is_ok());
     let manifest = txn.require_manifest()?;
     let query = RaBitQQuery::from_validated(request.routing, manifest.config().metric());
     // Continuation (`EffectiveLeaves`) is strictly orthogonal to `RoutingMode`:
     // unfiltered searches use top-B, filtered searches use `EffectiveLeaves`
     // (with lazy per-parent Exact fallback when routing via HNSW).
-    let enable_continuation = request.predicates.has_any();
+    let enable_continuation = request.predicates.has_leaf_predicate();
     let input_bytes = request.trees.iter().try_fold(
         request
             .routing
@@ -817,6 +647,7 @@ impl Traversal<'_> {
         context: &VisitContext<'_>,
         coop: &mut CoopBudget,
     ) -> Result<()> {
+        let mut entries = Vec::new();
         loop {
             let remaining = self.remaining_partition_budget(context);
             if remaining == 0 {
@@ -826,7 +657,7 @@ impl Traversal<'_> {
                 self.expand_fallback_parents(txn, context, remaining, coop)
                     .await?;
             }
-            let Some(batch) = self.frontier.next_batch(remaining)? else {
+            let Some(kind) = self.frontier.next_batch(remaining, &mut entries)? else {
                 break;
             };
             if self.partitions.visited_partitions() > 0 {
@@ -835,20 +666,11 @@ impl Traversal<'_> {
             } else {
                 context.execution.checkpoint()?;
             }
-            match batch {
-                VisitBatch::Single(entry) if entry.is_root() => {
-                    self.visit_roots(txn, context, &[entry], coop).await?;
-                }
-                VisitBatch::Single(entry) => {
-                    self.visit_beam(txn, context, &[entry], false, coop).await?;
-                }
-                VisitBatch::RootBatch(entries) => {
+            match kind {
+                BatchKind::Roots => {
                     self.visit_roots(txn, context, &entries, coop).await?;
                 }
-                VisitBatch::Prefetch {
-                    entries,
-                    allow_early_stop,
-                } => {
+                BatchKind::Beam { allow_early_stop } => {
                     self.visit_beam(txn, context, &entries, allow_early_stop, coop)
                         .await?;
                 }
@@ -857,32 +679,106 @@ impl Traversal<'_> {
         Ok(())
     }
 
-    /// Flushes a hit-resolved, miss-batched wave of lazy HNSW fallback parents.
-    async fn flush_fallback_wave<T: ReadOps>(
+    async fn visit_wave_item<'a>(
         &mut self,
-        txn: &mut ReadLogicalTxn<'_, T>,
-        context: &VisitContext<'_>,
-        wave: &mut PendingWave<HnswFallbackParent>,
-        remaining: u32,
+        context: &VisitContext<'a>,
+        prepared: &[PreparedVisit<'a>],
+        item: WaveItem,
+        body: &CachedBody,
         coop: &mut CoopBudget,
     ) -> Result<()> {
-        let Some(loaded) = wave.load(txn, context).await? else {
+        match item {
+            WaveItem::Prepared(pos) => self.visit_body(context, &prepared[pos], body, coop).await,
+            WaveItem::Fallback(parent, remaining) => {
+                self.frontier
+                    .visit_internal(
+                        context,
+                        parent.entry.tree,
+                        &parent.header,
+                        body,
+                        remaining,
+                        self.candidates.heap_bytes()?,
+                        &parent.hnsw_emitted,
+                        coop,
+                    )
+                    .await
+            }
+        }
+    }
+
+    /// Loads queued miss scans in lockstep and visits every staged item in exact
+    /// deterministic order.
+    async fn flush_wave<'a, T: ReadOps>(
+        &mut self,
+        txn: &mut ReadLogicalTxn<'_, T>,
+        context: &VisitContext<'a>,
+        prepared: &[PreparedVisit<'a>],
+        wave: &mut PendingWave,
+        coop: &mut CoopBudget,
+    ) -> Result<()> {
+        if wave.entries.is_empty() {
             return Ok(());
-        };
-        for item in loaded {
-            let (parent, body) = item?;
-            self.frontier
-                .visit_internal(
-                    context,
-                    parent.entry.tree,
-                    &parent.header,
-                    &body,
-                    remaining,
-                    self.candidates.heap_bytes()?,
-                    &parent.hnsw_emitted,
-                    coop,
-                )
+        }
+        let mut loaded = load_bodies_lockstep(
+            txn,
+            context.cache,
+            context.manifest,
+            std::mem::take(&mut wave.misses),
+            &|| context.execution.checkpoint(),
+        )
+        .await?
+        .into_iter();
+        wave.miss_bytes = 0;
+        for (item, hit) in wave.entries.drain(..) {
+            let body = match hit {
+                Some(body) => body,
+                None => loaded
+                    .next()
+                    .ok_or_else(|| Error::new(ErrorKind::Backend))?,
+            };
+            self.visit_wave_item(context, prepared, item, &body, coop)
                 .await?;
+        }
+        Ok(())
+    }
+
+    /// Visits a cache hit immediately when no misses are queued, or stages the
+    /// item into `wave` and flushes whenever batch count or byte limits fill.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "wave staging binds txn, context, prepared slice, wave state, item, hit, body request, kind, and coop budget"
+    )]
+    async fn push_wave_item<'a, T: ReadOps>(
+        &mut self,
+        txn: &mut ReadLogicalTxn<'_, T>,
+        context: &VisitContext<'a>,
+        prepared: &[PreparedVisit<'a>],
+        wave: &mut PendingWave,
+        item: WaveItem,
+        hit: Option<Arc<CachedBody>>,
+        request: BodyRequest<'_>,
+        kind: BodyKind,
+        coop: &mut CoopBudget,
+    ) -> Result<()> {
+        if let Some(body) = hit {
+            if wave.entries.is_empty() {
+                self.visit_wave_item(context, prepared, item, &body, coop)
+                    .await?;
+            } else {
+                wave.entries.push((item, Some(body)));
+            }
+            return Ok(());
+        }
+        let scan = BodyScan::new(context.manifest, &request, kind)?;
+        let estimated = estimated_body_bytes(request.header, context.manifest.config().dimension());
+        if wave.needs_flush_before(estimated) {
+            self.flush_wave(txn, context, prepared, wave, coop).await?;
+        }
+        wave.misses.push(scan);
+        wave.miss_bytes = wave.miss_bytes.saturating_add(estimated);
+        wave.entries.push((item, None));
+        if wave.is_full() {
+            self.flush_wave(txn, context, prepared, wave, coop).await?;
         }
         Ok(())
     }
@@ -919,76 +815,37 @@ impl Traversal<'_> {
             })
             .collect();
         let cached = context.cache.lookup_batch(&lookup_keys);
-        let dimension = context.manifest.config().dimension();
         let wave_byte_limit = BODY_PREFETCH_MAX_BYTES.min(context.execution.working_byte_limit());
         let mut wave = PendingWave::new(wave_byte_limit);
 
         for (parent, hit) in parents.into_iter().zip(cached) {
             context.execution.checkpoint()?;
-            if let Some(body) = hit {
-                if wave.is_empty() {
-                    self.frontier
-                        .visit_internal(
-                            context,
-                            parent.entry.tree,
-                            &parent.header,
-                            &body,
-                            remaining,
-                            self.candidates.heap_bytes()?,
-                            &parent.hnsw_emitted,
-                            coop,
-                        )
-                        .await?;
-                } else {
-                    wave.push_hit(parent, body);
-                }
-            } else {
-                let request = BodyRequest {
-                    tree_key: &context.request.trees[parent.entry.tree as usize],
-                    partition: parent.entry.partition,
-                    header: &parent.header,
-                };
-                let scan = BodyScan::new(context.manifest, &request, PartitionKind::Internal)?;
-                let estimated = estimated_body_bytes(&parent.header, dimension);
-                if wave.needs_flush_before(estimated) {
-                    self.flush_fallback_wave(txn, context, &mut wave, remaining, coop)
-                        .await?;
-                }
-                wave.push_miss(parent, scan, estimated);
-                if wave.is_full() {
-                    self.flush_fallback_wave(txn, context, &mut wave, remaining, coop)
-                        .await?;
-                }
-            }
+            let header = parent.header;
+            let request = BodyRequest {
+                tree_key: &context.request.trees[parent.entry.tree as usize],
+                partition: parent.entry.partition,
+                header: &header,
+            };
+            self.push_wave_item(
+                txn,
+                context,
+                &[],
+                &mut wave,
+                WaveItem::Fallback(parent, remaining),
+                hit,
+                request,
+                BodyKind::Internal,
+                coop,
+            )
+            .await?;
         }
-        self.flush_fallback_wave(txn, context, &mut wave, remaining, coop)
-            .await
-    }
-
-    /// Flushes a hit-resolved, miss-batched wave in exact deterministic order.
-    async fn flush_wave<'a, T: ReadOps>(
-        &mut self,
-        txn: &mut ReadLogicalTxn<'_, T>,
-        context: &VisitContext<'a>,
-        prepared: &[PreparedVisit<'a>],
-        wave: &mut PendingWave<usize>,
-        coop: &mut CoopBudget,
-    ) -> Result<()> {
-        let Some(loaded) = wave.load(txn, context).await? else {
-            return Ok(());
-        };
-        for item in loaded {
-            let (pos, body) = item?;
-            self.visit_body(context, &prepared[pos], &body, coop)
-                .await?;
-        }
-        Ok(())
+        self.flush_wave(txn, context, &[], &mut wave, coop).await
     }
 
     /// Executes a batch of metadata-validated visits through batched
     /// `PartitionCache` lookups, coalescing non-graph misses into lockstep
-    /// `batch_scan` waves and multi-parent (`>= 2`) local-graph waves through
-    /// [`GraphBatch`] while preserving exact deterministic frontier order.
+    /// `batch_scan` waves and local-graph waves through [`GraphBatch`] while
+    /// preserving exact deterministic frontier order.
     async fn execute_prepared_wave<'a, T: ReadOps>(
         &mut self,
         txn: &mut ReadLogicalTxn<'_, T>,
@@ -1004,57 +861,25 @@ impl Traversal<'_> {
         let is_graph_routed = |visit: &PreparedVisit<'_>| {
             use_hnsw && requires_persisted_graph(visit.header.level(), visit.header.entry_count())
         };
-        let mut graph_reqs = Vec::new();
-        let mut max_graph_nodes = 0_usize;
-        let mut lookup_keys = Vec::with_capacity(prepared.len());
-        let batch_graphs = use_hnsw && prepared.len() >= 2;
-        for visit in &prepared {
-            let tree_key = &context.request.trees[visit.entry.tree as usize];
-            if is_graph_routed(visit) {
-                if batch_graphs {
-                    max_graph_nodes = max_graph_nodes.max(visit.header.entry_count() as usize);
-                    graph_reqs.push(BodyRequest {
-                        tree_key,
-                        partition: visit.entry.partition,
-                        header: &visit.header,
-                    });
-                }
-            } else {
-                lookup_keys.push((
+        let lookup_keys: Vec<_> = prepared
+            .iter()
+            .filter(|visit| !is_graph_routed(visit))
+            .map(|visit| {
+                (
                     CacheKeyRef::new(
                         index,
-                        tree_key,
+                        &context.request.trees[visit.entry.tree as usize],
                         visit.entry.partition,
                         PartitionKind::from_level(visit.header.level()),
                     ),
                     visit.header.cache_epoch(),
-                ));
-            }
-        }
+                )
+            })
+            .collect();
         let mut cached_hits = context.cache.lookup_batch(&lookup_keys).into_iter();
 
-        let mut graph_batch = if graph_reqs.len() >= 2 {
-            let base_retained =
-                self.frontier
-                    .total_retained_bytes(context, 0, 0, self.candidates.heap_bytes()?)?;
-            let check = || context.execution.checkpoint();
-            Some(
-                GraphBatch::prepare(
-                    txn,
-                    context.cache,
-                    context.manifest,
-                    &graph_reqs,
-                    context.execution.working_byte_limit(),
-                    base_retained,
-                    &check,
-                )
-                .await?,
-            )
-        } else {
-            None
-        };
-
-        let dimension = context.manifest.config().dimension();
+        let mut graph_batch = None;
+        let mut max_graph_nodes = 0_usize;
         let wave_byte_limit = BODY_PREFETCH_MAX_BYTES.min(context.execution.working_byte_limit());
         let mut wave = PendingWave::new(wave_byte_limit);
 
@@ -1062,65 +887,78 @@ impl Traversal<'_> {
             if is_graph_routed(visit) {
                 self.flush_wave(txn, context, &prepared, &mut wave, coop)
                     .await?;
-                let remaining = self.remaining_partition_budget(context);
                 let candidate_bytes = self.candidates.heap_bytes()?;
-                let prefetched = if let Some(batch) = &mut graph_batch {
-                    let max_run = prepared[pos..]
-                        .iter()
-                        .take_while(|v| is_graph_routed(v))
-                        .count();
-                    let mem = self.frontier.graph_batch_memory(
-                        context,
-                        &visit.header,
-                        max_graph_nodes,
-                        remaining,
-                        candidate_bytes,
-                        max_run,
-                    )?;
-                    let check = || context.execution.checkpoint();
-                    Some(batch.next_read(txn, mem, &check).await?)
-                } else {
-                    None
+                let check = || context.execution.checkpoint();
+                let batch = match &mut graph_batch {
+                    Some(batch) => batch,
+                    None => {
+                        let graph_reqs: Vec<_> = prepared[pos..]
+                            .iter()
+                            .filter(|v| is_graph_routed(v))
+                            .map(|v| {
+                                max_graph_nodes =
+                                    max_graph_nodes.max(v.header.entry_count() as usize);
+                                BodyRequest {
+                                    tree_key: &context.request.trees[v.entry.tree as usize],
+                                    partition: v.entry.partition,
+                                    header: &v.header,
+                                }
+                            })
+                            .collect();
+                        let base_retained =
+                            self.frontier
+                                .total_retained_bytes(context, 0, 0, candidate_bytes)?;
+                        graph_batch.insert(
+                            GraphBatch::prepare(
+                                txn,
+                                context.cache,
+                                context.manifest,
+                                &graph_reqs,
+                                context.execution.working_byte_limit(),
+                                base_retained,
+                                &check,
+                            )
+                            .await?,
+                        )
+                    }
                 };
+                let remaining = self.remaining_partition_budget(context);
+                let max_run = prepared[pos..]
+                    .iter()
+                    .take_while(|v| is_graph_routed(v))
+                    .count();
+                let mem = self.frontier.graph_batch_memory(
+                    context,
+                    &visit.header,
+                    max_graph_nodes,
+                    remaining,
+                    candidate_bytes,
+                    max_run,
+                )?;
+                let read = batch.next_read(txn, mem, &check).await?;
                 self.frontier
-                    .visit_graph(
-                        txn,
-                        context,
-                        visit,
-                        prefetched,
-                        remaining,
-                        candidate_bytes,
-                        coop,
-                    )
+                    .visit_graph(context, visit, read, remaining, coop)
                     .await?;
                 continue;
             }
 
-            if let Some(body) = cached_hits.next().flatten() {
-                if wave.is_empty() {
-                    self.visit_body(context, visit, &body, coop).await?;
-                } else {
-                    wave.push_hit(pos, body);
-                }
-            } else {
-                let kind = PartitionKind::from_level(visit.header.level());
-                let request = BodyRequest {
-                    tree_key: &context.request.trees[visit.entry.tree as usize],
-                    partition: visit.entry.partition,
-                    header: &visit.header,
-                };
-                let scan = BodyScan::new(context.manifest, &request, kind)?;
-                let estimated = estimated_body_bytes(&visit.header, dimension);
-                if wave.needs_flush_before(estimated) {
-                    self.flush_wave(txn, context, &prepared, &mut wave, coop)
-                        .await?;
-                }
-                wave.push_miss(pos, scan, estimated);
-                if wave.is_full() {
-                    self.flush_wave(txn, context, &prepared, &mut wave, coop)
-                        .await?;
-                }
-            }
+            let request = BodyRequest {
+                tree_key: &context.request.trees[visit.entry.tree as usize],
+                partition: visit.entry.partition,
+                header: &visit.header,
+            };
+            self.push_wave_item(
+                txn,
+                context,
+                &prepared,
+                &mut wave,
+                WaveItem::Prepared(pos),
+                cached_hits.next().flatten(),
+                request,
+                BodyKind::from_level(visit.header.level()),
+                coop,
+            )
+            .await?;
         }
         self.flush_wave(txn, context, &prepared, &mut wave, coop)
             .await
@@ -1402,24 +1240,6 @@ impl Traversal<'_> {
             partition_budget_exhausted: self.partitions.visited_partitions() == partition_budget
                 && self.frontier.has_pending(),
         }
-    }
-}
-
-#[cfg(test)]
-mod request_tests {
-    use super::{DEFAULT_LEAF_BEAM, SearchBudgets, TraversalRequest};
-
-    #[test]
-    fn request_rejects_zero_beam() {
-        assert_eq!(DEFAULT_LEAF_BEAM, 384);
-        let budgets = SearchBudgets::new(1_024, 8).expect("valid budgets");
-        assert!(TraversalRequest::new(&[0.0, 0.0], &[], None, budgets, 0).is_err());
-        assert!(
-            TraversalRequest::new(&[0.0, 0.0], &[], None, budgets, 1)
-                .expect("valid request")
-                .with_rerank_capacity(0)
-                .is_err()
-        );
     }
 }
 

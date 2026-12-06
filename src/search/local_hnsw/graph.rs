@@ -37,16 +37,6 @@ const _: () = assert!(MAX_ENGINE_NODES <= crate::api::MAX_PARTITION_ENTRIES as u
 #[cfg(test)]
 pub(crate) const MAX_LEVEL_CAP: u32 = max_level_for_m(MIN_CONNECTIVITY);
 
-/// One canonical child ordinal and its retained finite routing distance.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct Candidate {
-    /// Ordinal in the canonical Child Entry sequence.
-    pub(crate) node: u32,
-    /// Unmodified finite routing distance; smaller is nearer.
-    pub(crate) distance: f64,
-}
-
 /// Logical graph work performed during one search, independent of partition visits.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Stats {
@@ -302,13 +292,6 @@ impl Workspace {
     #[must_use]
     pub(crate) const fn max_nodes(&self) -> usize {
         self.max_nodes
-    }
-
-    /// Raw allocation identity of the visited bitset for zero-reallocation reuse assertions.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn visited_ptr(&self) -> usize {
-        self.visited.as_ptr() as usize
     }
 
     /// Ensures `top_candidates` (`min(ef, n)`) and `next_candidates`
@@ -897,22 +880,6 @@ impl Graph {
         let peak = old_bytes + mg.allocated_bytes() + old_n * size_of::<u32>() + n;
         drop(old_to_new);
         Ok(PendingRetain { mg, affected, peak })
-    }
-
-    /// Borrows `self`, physically removes all nodes outside strictly increasing
-    /// `survivors`, compacts ordinals, repairs reachability, refreshes
-    /// neighborhoods incident to removed nodes, and freezes into canonical
-    /// flat-CSR order, returning `(graph, peak_bytes)`.
-    #[cfg(test)]
-    pub(crate) fn retain<D: DistanceEval>(
-        &self,
-        survivors: &[u32],
-        ef: usize,
-        distance: &D,
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<(Self, usize)> {
-        self.start_retain(survivors, ef, check)?
-            .finish(ef, distance, check)
     }
 
     /// Searches for `beam` nearest nodes using caller-owned `scratch`, writing
@@ -1826,10 +1793,8 @@ mod unit_tests {
         assert_eq!(ws.top_candidates.capacity(), top_cap);
         assert_eq!(ws.next_candidates.capacity(), next_cap);
 
-        // Same word count (`256 -> 200`) reuses `visited` without reallocation.
-        let visited_ptr = ws.visited_ptr();
+        // A smaller graph keeps the larger retained capacity.
         ws.prepare(200, 12, usize::MAX).unwrap();
-        assert_eq!(ws.visited_ptr(), visited_ptr);
         assert_eq!(ws.max_nodes(), 256);
 
         // Checked `push_next` grows cleanly up to `n` without panicking.

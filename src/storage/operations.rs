@@ -741,7 +741,13 @@ async fn batch_scan_raw_validated_logical<T: ReadOps>(
     legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
     limits: ScanLimits,
 ) -> Result<Vec<RawScanPage>> {
-    batch_scan_mapped(raw, binding, legs, limits, validate_raw_scan_page).await
+    match legs {
+        [] => Ok(Vec::new()),
+        &[(range, cursor)] => Ok(vec![
+            scan_raw_validated_logical(raw, binding, range, cursor, limits).await?,
+        ]),
+        many => batch_scan_mapped(raw, binding, many, limits, validate_raw_scan_page).await,
+    }
 }
 
 async fn scan_logical<T: ReadOps>(
@@ -911,26 +917,12 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
         Ok(values)
     }
 
-    /// Reads one raw partition-metadata value (`Header`, `Synopsis`, or
-    /// `DrainHeader`) from this transaction's snapshot without allocating
-    /// `LogicalKey` or `PersistentValue` wrappers.
-    pub(crate) async fn get_raw(
-        &mut self,
-        key: keys::PartitionMetaKey<'_>,
-    ) -> Result<Option<Bytes>> {
-        let index = match self.binding.manifest {
-            Some(manifest) => manifest.logical_index_id(),
-            None => return Err(Error::invalid_argument()),
-        };
-        self.binding.validate_tree_key(key.tree_key)?;
-        let encoded = keys::encode_partition_meta_key(index, key);
-        self.raw.get(encoded).await
-    }
-
-    /// Reads raw partition-metadata values in input order from this
-    /// transaction's snapshot, packing all encoded keys into one contiguous
-    /// `BytesMut` slab via `split_to` and returning `Vec<Option<Bytes>>`
-    /// without allocating `LogicalKey` or `PersistentValue` wrappers.
+    /// Reads raw partition-metadata values (`Header`, `Synopsis`, or
+    /// `DrainHeader`) in input order from this transaction's snapshot without
+    /// allocating `LogicalKey` or `PersistentValue` wrappers.
+    ///
+    /// Dispatches 0 keys as a no-op, 1 key to point `get`, and 2+ keys packed
+    /// into one contiguous `BytesMut` slab to `batch_get`.
     pub(crate) async fn batch_get_raw(
         &mut self,
         meta_keys: &[keys::PartitionMetaKey<'_>],
@@ -939,24 +931,31 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
             Some(manifest) => manifest.logical_index_id(),
             None => return Err(Error::invalid_argument()),
         };
-        if meta_keys.is_empty() {
-            return Ok(Vec::new());
+        match meta_keys {
+            [] => Ok(Vec::new()),
+            [single] => {
+                self.binding.validate_tree_key(single.tree_key)?;
+                let encoded = keys::encode_partition_meta_key(index, *single);
+                Ok(vec![self.raw.get(encoded).await?])
+            }
+            many => {
+                let mut tree_keys = TreeKeyValidator::new(&self.binding);
+                let mut slab_bytes = 0_usize;
+                for meta in many {
+                    tree_keys.validate(meta.tree_key)?;
+                    slab_bytes = slab_bytes
+                        .checked_add(keys::partition_metadata_key_len(meta.tree_key))
+                        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+                }
+                let encoded = keys::encode_partition_meta_keys_slab(index, many, slab_bytes)?;
+                let expected_len = encoded.len();
+                let values = self.raw.batch_get(encoded).await?;
+                if values.len() != expected_len {
+                    return Err(Error::new(ErrorKind::Backend));
+                }
+                Ok(values)
+            }
         }
-        let mut tree_keys = TreeKeyValidator::new(&self.binding);
-        let mut slab_bytes = 0_usize;
-        for meta in meta_keys {
-            tree_keys.validate(meta.tree_key)?;
-            slab_bytes = slab_bytes
-                .checked_add(keys::partition_metadata_key_len(meta.tree_key))
-                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-        }
-        let encoded = keys::encode_partition_meta_keys_slab(index, meta_keys, slab_bytes)?;
-        let expected_len = encoded.len();
-        let values = self.raw.batch_get(encoded).await?;
-        if values.len() != expected_len {
-            return Err(Error::new(ErrorKind::Backend));
-        }
-        Ok(values)
     }
 
     /// Reads one Vector Record group from this transaction's snapshot.
@@ -1669,18 +1668,6 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         batch_scan_logical(&mut self.raw, &self.binding, legs, limits).await
     }
 
-    /// Scans one bounded raw page from `range`, enforcing range-bound,
-    /// strict-monotonicity, and advancing-cursor checks without allocating
-    /// `LogicalKey` or `PersistentValue` wrappers.
-    pub(crate) async fn scan_raw_validated(
-        &mut self,
-        range: &LogicalRange,
-        cursor: Option<&LogicalScanCursor>,
-        limits: ScanLimits,
-    ) -> Result<RawScanPage> {
-        scan_raw_validated_logical(&mut self.raw, &self.binding, range, cursor, limits).await
-    }
-
     /// Scans one bounded raw page from each `(range, cursor)` leg in input order,
     /// enforcing range-bound, strict-monotonicity, and advancing-cursor checks
     /// without allocating `LogicalKey` or `PersistentValue` wrappers.
@@ -1922,14 +1909,6 @@ pub(crate) trait LogicalReader {
         limits: ScanLimits,
     ) -> impl Future<Output = Result<Vec<LogicalScanPage>>> + Send;
 
-    /// Scans one bounded raw page without allocating decoded key/value wrappers.
-    fn scan_raw_validated(
-        &mut self,
-        range: &LogicalRange,
-        cursor: Option<&LogicalScanCursor>,
-        limits: ScanLimits,
-    ) -> impl Future<Output = Result<RawScanPage>> + Send;
-
     /// Scans one bounded raw page from each `(range, cursor)` leg in input order
     /// without allocating decoded key/value wrappers.
     fn batch_scan_raw_validated(
@@ -1962,15 +1941,6 @@ impl<T: ReadOps> LogicalReader for ReadLogicalTxn<'_, T> {
         ReadLogicalTxn::batch_scan(self, legs, limits)
     }
 
-    fn scan_raw_validated(
-        &mut self,
-        range: &LogicalRange,
-        cursor: Option<&LogicalScanCursor>,
-        limits: ScanLimits,
-    ) -> impl Future<Output = Result<RawScanPage>> + Send {
-        ReadLogicalTxn::scan_raw_validated(self, range, cursor, limits)
-    }
-
     fn batch_scan_raw_validated(
         &mut self,
         legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
@@ -2001,15 +1971,6 @@ impl<T: WriteTxn> LogicalReader for WriteLogicalTxn<'_, T> {
         limits: ScanLimits,
     ) -> impl Future<Output = Result<Vec<LogicalScanPage>>> + Send {
         WriteLogicalTxn::batch_scan(self, legs, limits)
-    }
-
-    fn scan_raw_validated(
-        &mut self,
-        range: &LogicalRange,
-        cursor: Option<&LogicalScanCursor>,
-        limits: ScanLimits,
-    ) -> impl Future<Output = Result<RawScanPage>> + Send {
-        WriteLogicalTxn::scan_raw_validated(self, range, cursor, limits)
     }
 
     fn batch_scan_raw_validated(

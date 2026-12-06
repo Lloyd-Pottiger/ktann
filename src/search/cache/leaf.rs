@@ -453,11 +453,8 @@ impl LeafBody {
                 .ids
                 .push(&record_id)
                 .expect("test leaf id bytes fit u32");
-            let header = crate::search::rabitq::append_validated_leaf_bytes(
-                &packed,
-                dimension,
-                &mut builder.codes,
-            );
+            let header = crate::search::rabitq::decode_into(&packed, dimension, &mut builder.codes)
+                .expect("test leaf RaBitQ bytes are canonical");
             builder.push_header(header);
             for (col, value) in fields.iter().enumerate() {
                 match value {

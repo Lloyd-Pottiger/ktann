@@ -14,8 +14,6 @@ use bytes::Bytes;
 use crate::api::{Error, ErrorKind, MAX_DIMENSION, Result};
 
 use super::CodeHeader;
-#[cfg(test)]
-use super::RaBitQ;
 
 const HEADER_BYTES: usize = 8;
 const MAX_MAGNITUDE: u8 = 127;
@@ -140,37 +138,6 @@ pub(super) fn validate(encoded: &[u8], dimension: usize) -> Result<CodeHeader> {
     }
 
     Ok(header)
-}
-
-/// Validates and borrows a persistent payload for unit tests.
-#[cfg(test)]
-pub(super) fn decode(encoded: &[u8], dimension: usize) -> Result<RaBitQ<'_>> {
-    let header = validate(encoded, dimension)?;
-    Ok(RaBitQ {
-        header,
-        codes: &encoded[HEADER_BYTES..],
-    })
-}
-
-/// Reads metadata and borrows contiguous code bytes after layout validation.
-#[cfg(test)]
-pub(super) fn from_validated_bytes(encoded: &[u8], dimension: usize) -> RaBitQ<'_> {
-    debug_assert_eq!(encoded.len(), HEADER_BYTES + dimension);
-    RaBitQ {
-        header: CodeHeader {
-            scale: f32::from_bits(read_u32_le(encoded, 0)),
-            code_norm_squared: read_u32_le(encoded, 4),
-        },
-        codes: &encoded[HEADER_BYTES..],
-    }
-}
-
-#[cfg(test)]
-impl RaBitQ<'_> {
-    /// Iterates signed `i8` codes in dimension order.
-    pub(super) fn signed_codes(&self) -> impl ExactSizeIterator<Item = i8> + '_ {
-        self.codes.iter().map(|&byte| byte as i8)
-    }
 }
 
 fn zero_code(encoded_len: usize) -> Result<Bytes> {

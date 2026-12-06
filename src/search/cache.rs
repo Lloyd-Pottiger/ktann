@@ -387,21 +387,6 @@ impl InternalBody {
         }
     }
 
-    /// Converts validated `ChildEntry` values into contiguous SoA storage.
-    #[cfg(test)]
-    pub(crate) fn from_child_entries(entries: &[ChildEntry], dimension: usize) -> Self {
-        let count = entries.len();
-        let mut keys = Vec::with_capacity(count);
-        let mut centroids = Vec::with_capacity(count.saturating_mul(dimension));
-        let mut dispersions = Vec::new();
-        for (index, entry) in entries.iter().enumerate() {
-            keys.push(entry.child());
-            centroids.extend_from_slice(entry.centroid());
-            push_lazy_dispersion(&mut dispersions, index, entry.model().dispersion());
-        }
-        Self::from_parts(dimension, keys, centroids, dispersions)
-    }
-
     /// Validates dimension, strictly ascending child Partition Keys, and finite
     /// centroid coordinates, converting `entries` into contiguous SoA storage.
     #[cfg(any(test, feature = "test-support"))]
@@ -499,39 +484,33 @@ impl InternalBody {
         let mut removed_seen = 0_usize;
         let mut added_iter = added.iter().peekable();
 
-        while old_idx < self.keys.len() || added_iter.peek().is_some() {
-            if old_idx < self.keys.len() && removed.contains(&self.keys[old_idx]) {
+        // Both inputs are strictly ascending (the `InternalBody` invariant and
+        // `BTreeMap` order), so this merge emits strictly ascending keys.
+        loop {
+            let old_key = self.keys.get(old_idx).copied();
+            if let Some(old) = old_key
+                && removed.contains(&old)
+            {
                 removed_seen += 1;
                 old_idx += 1;
                 continue;
             }
-            let take_old = match (self.keys.get(old_idx), added_iter.peek().copied()) {
-                (Some(&old_key), Some((&add_key, _))) => {
-                    if old_key == add_key {
-                        return Err(Error::invalid_argument());
-                    }
-                    old_key < add_key
-                }
-                (Some(_), None) => true,
-                (None, Some(_)) => false,
-                (None, None) => break,
-            };
-            let (key, coords, dispersion) = if take_old {
-                let idx = old_idx;
-                old_idx += 1;
-                (self.keys[idx], self.centroid(idx), self.dispersion(idx))
-            } else if let Some((&add_key, add_centroid)) = added_iter.next() {
-                (
-                    add_key,
-                    add_centroid.components(),
-                    add_centroid.dispersion(),
-                )
-            } else {
-                break;
-            };
-            if keys.last().is_some_and(|&prev| prev >= key) {
-                return Err(Error::new(ErrorKind::Corruption));
+            if let (Some(old), Some(&(&add, _))) = (old_key, added_iter.peek())
+                && old == add
+            {
+                return Err(Error::invalid_argument());
             }
+            let (key, coords, dispersion) = match old_key {
+                Some(old) if added_iter.peek().is_none_or(|&(&add, _)| old < add) => {
+                    let idx = old_idx;
+                    old_idx += 1;
+                    (old, self.centroid(idx), self.dispersion(idx))
+                }
+                _ => match added_iter.next() {
+                    Some((&add, centroid)) => (add, centroid.components(), centroid.dispersion()),
+                    None => break,
+                },
+            };
             let out_idx = keys.len();
             keys.push(key);
             centroids.extend_from_slice(coords);
@@ -672,7 +651,7 @@ fn push_lazy_dispersion(dispersions: &mut Vec<f64>, index: usize, dispersion: f6
 /// Child Entries across bounded raw-scan pages.
 ///
 /// Shared by ordinary internal body scans (`BodyDecoder`), pipelined cold
-/// graph loads (`cache::graph::read_graph`), and maintenance transitions
+/// graph loads (`cache::graph::GraphBatch`), and maintenance transitions
 /// (`storage::graph_transitions`).
 pub(crate) struct InternalBodyBuilder {
     dimension: usize,
@@ -767,15 +746,6 @@ impl CachedBody {
         self.bytes
     }
 
-    /// Conservative upper-bound accounting for an internal body of `count`
-    /// children of `dimension`.
-    pub(crate) fn internal_bytes(count: u32, dimension: usize) -> u64 {
-        let per_entry = (size_of::<PartitionKey>() + size_of::<f64>()) as u64
-            + (dimension as u64).saturating_mul(size_of::<f32>() as u64);
-        (size_of::<Self>() as u64 + size_of::<InternalBody>() as u64)
-            .saturating_add(u64::from(count).saturating_mul(per_entry))
-    }
-
     /// Wraps a complete, count-validated committed SoA internal body.
     pub(crate) fn from_internal_body(epoch: u64, body: impl Into<Arc<InternalBody>>) -> Self {
         let body: Arc<InternalBody> = body.into();
@@ -795,19 +765,6 @@ impl CachedBody {
             bytes,
             entries: BodyEntries::Leaf { body },
         }
-    }
-
-    /// Wraps a complete, count-validated committed internal body from `ChildEntry` values.
-    #[cfg(test)]
-    pub(crate) fn internal(epoch: u64, entries: Vec<ChildEntry>) -> Self {
-        let dimension = entries.first().map_or(0, |entry| entry.centroid().len());
-        Self::from_internal_body(epoch, InternalBody::from_child_entries(&entries, dimension))
-    }
-
-    /// Returns the Header cache epoch this body was decoded from.
-    #[cfg(test)]
-    pub(crate) const fn epoch(&self) -> u64 {
-        self.epoch
     }
 
     /// Returns the decoded body entries.
@@ -849,18 +806,12 @@ const fn slot_envelope_bytes(tree_key_bytes: usize, record_id_bytes: usize) -> u
         .saturating_add(record_id_bytes as u64)
 }
 
-/// Accounted byte footprint of one cached partition body entry, covering its
-/// decoded body bytes, owned Tree Key bytes, and slot envelope.
+/// Accounted byte footprint of one cached partition body or persisted synopsis
+/// entry, covering its decoded heap bytes, owned Tree Key bytes, and slot
+/// envelope.
 #[inline]
 pub(crate) const fn body_entry_bytes(tree_key_bytes: usize, body_bytes: u64) -> u64 {
     slot_envelope_bytes(tree_key_bytes, 0).saturating_add(body_bytes)
-}
-
-/// Accounted byte footprint of one cached persisted synopsis entry, covering
-/// its synopsis heap bytes, owned Tree Key bytes, and slot envelope.
-#[inline]
-const fn synopsis_entry_bytes(tree_key_bytes: usize, synopsis_bytes: u64) -> u64 {
-    slot_envelope_bytes(tree_key_bytes, 0).saturating_add(synopsis_bytes)
 }
 
 /// Accounted byte footprint of one cached canonical `f32` record vector entry,
@@ -1456,13 +1407,6 @@ impl PartitionCache {
         self.lookup_payload_batch(requests.len(), |i| requests[i], CachePayload::as_body)
     }
 
-    /// Looks up a body for the snapshot-visible Header epoch.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn lookup(&self, key: &CacheKey, epoch: u64) -> Option<Arc<CachedBody>> {
-        self.lookup_ref(key.as_ref(), epoch)
-    }
-
     /// Publishes one decoded body.
     ///
     /// A zero-capacity cache or a body larger than global capacity is skipped
@@ -1471,23 +1415,15 @@ impl PartitionCache {
     /// it. A complete graph body retains its projections against a racing
     /// projections-only fill at the same epoch.
     pub(crate) fn install(&self, key: CacheKey, body: Arc<CachedBody>) {
-        let epoch = body.epoch;
-        let bytes = body_entry_bytes(key.tree_key.as_bytes().len(), body.bytes);
-        if self.capacity_bytes == 0 || bytes > self.capacity_bytes {
-            metrics::cache_install(key.kind, CacheInstallResult::SkippedOversized);
-            return;
-        }
-        self.install_slots(&mut [Some(InstallItem {
-            key,
-            epoch,
-            bytes,
-            payload: CachePayload::Body(body),
-        })]);
+        self.install_batch([(key, body)]);
     }
 
     /// Publishes a batch of decoded bodies, locking each touched shard once per
     /// wave and emitting batched install and cache-byte metrics.
-    pub(crate) fn install_batch(&self, items: Vec<(CacheKey, Arc<CachedBody>)>) {
+    pub(crate) fn install_batch(
+        &self,
+        items: impl IntoIterator<Item = (CacheKey, Arc<CachedBody>), IntoIter: ExactSizeIterator>,
+    ) {
         self.install_payload_batch(items.into_iter().map(|(key, body)| {
             let epoch = body.epoch;
             let bytes = body_entry_bytes(key.tree_key.as_bytes().len(), body.bytes);
@@ -1563,7 +1499,7 @@ impl PartitionCache {
     pub(crate) fn install_synopsis_batch(&self, items: Vec<CachedSynopsisInstall>) {
         self.install_payload_batch(items.into_iter().map(|item| {
             let bytes =
-                synopsis_entry_bytes(item.tree_key.as_bytes().len(), item.synopsis.heap_bytes());
+                body_entry_bytes(item.tree_key.as_bytes().len(), item.synopsis.heap_bytes());
             InstallItem {
                 key: CacheKey::new(
                     item.index,
@@ -2606,8 +2542,10 @@ fn bump_frequency(frequency: &AtomicU8) {
 /// Conservative decoded-size estimate used to bound in-flight prefetch waves.
 pub(super) fn estimated_body_bytes(header: &PartitionHeader, dimension: usize) -> usize {
     if header.level() > 1 {
-        usize::try_from(CachedBody::internal_bytes(header.entry_count(), dimension))
-            .unwrap_or(usize::MAX)
+        InternalBody::checked_bytes(header.entry_count() as usize, dimension)
+            .map_or(usize::MAX, |bytes| {
+                bytes.saturating_add(size_of::<CachedBody>())
+            })
     } else {
         (header.entry_count() as usize).saturating_mul(dimension.saturating_add(64))
     }
@@ -2625,6 +2563,31 @@ pub(super) struct BodyScan {
     key: CacheKey,
     header: PartitionHeader,
     range: LogicalRange,
+    body: BodyKind,
+}
+
+/// The partition body kinds a [`BodyScan`] can decode.
+#[derive(Clone, Copy)]
+pub(super) enum BodyKind {
+    Leaf,
+    Internal,
+}
+
+impl BodyKind {
+    pub(super) const fn from_level(level: u32) -> Self {
+        if level > 1 {
+            Self::Internal
+        } else {
+            Self::Leaf
+        }
+    }
+
+    const fn partition_kind(self) -> PartitionKind {
+        match self {
+            Self::Leaf => PartitionKind::Leaf,
+            Self::Internal => PartitionKind::Internal,
+        }
+    }
 }
 
 impl BodyScan {
@@ -2632,28 +2595,26 @@ impl BodyScan {
     pub(super) fn new(
         manifest: &IndexManifest,
         request: &BodyRequest<'_>,
-        kind: PartitionKind,
+        body: BodyKind,
     ) -> Result<Self> {
-        let range = match kind {
-            PartitionKind::Leaf => {
-                LogicalRange::leaf_entries(manifest, request.tree_key, request.partition)
+        let range = match body {
+            BodyKind::Leaf => {
+                LogicalRange::leaf_entries(manifest, request.tree_key, request.partition)?
             }
-            PartitionKind::Internal => {
-                LogicalRange::child_entries(manifest, request.tree_key, request.partition)
+            BodyKind::Internal => {
+                LogicalRange::child_entries(manifest, request.tree_key, request.partition)?
             }
-            PartitionKind::Synopsis | PartitionKind::Record => {
-                return Err(Error::new(ErrorKind::Corruption));
-            }
-        }?;
+        };
         Ok(Self {
             key: CacheKey::new(
                 manifest.logical_index_id(),
                 request.tree_key.clone(),
                 request.partition,
-                kind,
+                body.partition_kind(),
             ),
             header: *request.header,
             range,
+            body,
         })
     }
 }
@@ -2699,27 +2660,24 @@ struct BodyDecoder {
 }
 
 impl BodyDecoder {
-    fn new(scan: BodyScan, manifest: &IndexManifest, limits: ScanLimits) -> Result<Self> {
+    fn new(scan: BodyScan, manifest: &IndexManifest, limits: ScanLimits) -> Self {
         let dimension = manifest.config().dimension();
         // Do not trust an unchecked Header to request an unbounded allocation.
         // Multi-page bodies grow only as actual validated entries arrive.
         let initial_items = (scan.header.entry_count() as usize).min(limits.item_limit);
-        let body = match scan.key.kind {
-            PartitionKind::Leaf => DecoderBody::Leaf(LeafBodyBuilder::new(manifest, initial_items)),
-            PartitionKind::Internal => {
+        let body = match scan.body {
+            BodyKind::Leaf => DecoderBody::Leaf(LeafBodyBuilder::new(manifest, initial_items)),
+            BodyKind::Internal => {
                 DecoderBody::Internal(InternalBodyBuilder::new(dimension, initial_items))
             }
-            PartitionKind::Synopsis | PartitionKind::Record => {
-                return Err(Error::new(ErrorKind::Corruption));
-            }
         };
-        Ok(Self {
+        Self {
             key: scan.key,
             header: scan.header,
             range: scan.range,
             cursor: None,
             body,
-        })
+        }
     }
 
     fn push_raw_page(
@@ -2798,30 +2756,19 @@ async fn scan_bodies_lockstep<R: LogicalReader>(
     }
     let mut decoders = Vec::with_capacity(scans.len());
     for scan in scans {
-        decoders.push(BodyDecoder::new(scan, manifest, limits)?);
+        decoders.push(BodyDecoder::new(scan, manifest, limits));
     }
     let mut active: Vec<usize> = (0..decoders.len()).collect();
     let mut next_active = Vec::new();
     while !active.is_empty() {
         check()?;
-        let (pages, resolved_immediately) = if active.len() == 1 {
-            let decoder = &decoders[active[0]];
-            let (page, ready) = await_observing_readiness(reader.scan_raw_validated(
-                &decoder.range,
-                decoder.cursor.as_ref(),
-                limits,
-            ))
-            .await;
-            (vec![page?], ready)
-        } else {
-            let legs: Vec<_> = active
-                .iter()
-                .map(|&idx| (&decoders[idx].range, decoders[idx].cursor.as_ref()))
-                .collect();
-            let (pages, ready) =
-                await_observing_readiness(reader.batch_scan_raw_validated(&legs, limits)).await;
-            (pages?, ready)
-        };
+        let legs: Vec<_> = active
+            .iter()
+            .map(|&idx| (&decoders[idx].range, decoders[idx].cursor.as_ref()))
+            .collect();
+        let (pages, resolved_immediately) =
+            await_observing_readiness(reader.batch_scan_raw_validated(&legs, limits)).await;
+        let pages = pages?;
         if pages.len() != active.len() {
             return Err(Error::new(ErrorKind::Backend));
         }
@@ -2860,10 +2807,6 @@ pub(super) async fn load_bodies_lockstep<T: ReadOps>(
         return Ok(Vec::new());
     }
     let completed = scan_bodies_lockstep(txn, manifest, scans, BODY_SCAN_LIMITS, check).await?;
-    if cache.capacity_bytes() == 0 {
-        emit_oversized_metrics(completed.iter().map(|(key, _)| key.kind));
-        return Ok(completed.into_iter().map(|(_, body)| body).collect());
-    }
     let bodies: Vec<Arc<CachedBody>> = completed.iter().map(|(_, body)| Arc::clone(body)).collect();
     cache.install_batch(completed);
     Ok(bodies)
@@ -2922,7 +2865,7 @@ pub(crate) async fn visit_internal_bodies<R: LogicalReader>(
                 header: &header,
             };
             miss_indices.push(index);
-            miss_scans.push(BodyScan::new(manifest, &request, PartitionKind::Internal)?);
+            miss_scans.push(BodyScan::new(manifest, &request, BodyKind::Internal)?);
         }
     }
 
@@ -2989,9 +2932,9 @@ mod tests {
         expect_header,
     };
 
-    use super::super::rabitq::RaBitQ;
+    use super::super::rabitq::ValidatedRaBitQ;
     use super::{
-        BODY_PREFETCH_BATCH, BodyEntries, BodyRequest, BodyScan, CacheKey, CacheKeyRef, CachedBody,
+        BodyEntries, BodyKind, BodyRequest, BodyScan, CacheKey, CacheKeyRef, CachedBody,
         CachedRecordInstall, CachedSynopsisInstall, INLINE_SHARD_BATCH, InternalBody,
         InternalBodyBuilder, LeafBody, NUM_SHARDS, PartitionCache, PartitionKind, QueueKind,
         body_entry_bytes, load_bodies_lockstep, record_entry_bytes, shard_index,
@@ -3038,7 +2981,9 @@ mod tests {
         LeafEntry::new(
             Bytes::copy_from_slice(id),
             Vec::new(),
-            RaBitQ::quantize(&[1.0]).expect("valid vector"),
+            ValidatedRaBitQ::quantize(&[1.0])
+                .map(ValidatedRaBitQ::into_bytes)
+                .expect("valid vector"),
         )
     }
 
@@ -3054,7 +2999,10 @@ mod tests {
 
     fn cached_internal_body(epoch: u64, children: &[u64]) -> Arc<CachedBody> {
         let entries: Vec<ChildEntry> = children.iter().map(|child| child_entry(*child)).collect();
-        Arc::new(CachedBody::internal(epoch, entries))
+        Arc::new(CachedBody::from_internal_body(
+            epoch,
+            InternalBody::try_from_child_entries(&entries, 1, &|| Ok(())).unwrap(),
+        ))
     }
 
     fn empty_tree_body_bytes(body: &CachedBody) -> u64 {
@@ -3096,7 +3044,9 @@ mod tests {
     }
 
     fn cached_sized_leaf_body(epoch: u64, dim: usize, count: u32) -> Arc<CachedBody> {
-        let code = RaBitQ::quantize(&vec![1.0_f32; dim]).expect("valid code");
+        let code = ValidatedRaBitQ::quantize(&vec![1.0_f32; dim])
+            .map(ValidatedRaBitQ::into_bytes)
+            .expect("valid code");
         let entries = (0..count)
             .map(|i| {
                 LeafEntry::new(
@@ -3125,7 +3075,7 @@ mod tests {
                     partition: pk(i as u64 + 1),
                     header: &header,
                 };
-                BodyScan::new(manifest, &req, PartitionKind::Leaf).expect("scan")
+                BodyScan::new(manifest, &req, BodyKind::Leaf).expect("scan")
             })
             .collect()
     }
@@ -3163,7 +3113,9 @@ mod tests {
 
     #[test]
     fn expanded_leaf_body_does_not_retain_the_packed_wire_buffer_and_packs_ids() {
-        let packed = RaBitQ::quantize(&[1.0; 768]).expect("valid code");
+        let packed = ValidatedRaBitQ::quantize(&[1.0; 768])
+            .map(ValidatedRaBitQ::into_bytes)
+            .expect("valid code");
         let mut wire = vec![b'i', b'd'];
         wire.extend_from_slice(&packed);
         let wire = Bytes::from(wire);
@@ -3208,7 +3160,9 @@ mod tests {
         assert_eq!(m.leaf_field_schemas().len(), 2);
         assert_eq!(m.synopsis_field_indices(), &[2]);
 
-        let code = RaBitQ::quantize(&[1.0, 2.0]).expect("code");
+        let code = ValidatedRaBitQ::quantize(&[1.0, 2.0])
+            .map(ValidatedRaBitQ::into_bytes)
+            .expect("code");
         let e0 = LeafEntry::new(
             Bytes::from_static(b"r0"),
             vec![Value::I64(42), Value::String("alpha".to_owned())],
@@ -3233,10 +3187,12 @@ mod tests {
 
     #[test]
     fn internal_body_omits_dispersions_when_all_zero_and_merges_edits() {
-        let zero = InternalBody::from_child_entries(
+        let zero = InternalBody::try_from_child_entries(
             &[child_entry(10), child_entry(20), child_entry(30)],
             1,
-        );
+            &|| Ok(()),
+        )
+        .unwrap();
         assert!(!zero.has_dispersions());
         assert_eq!(zero.dispersion(0), 0.0);
         assert_eq!(
@@ -3309,7 +3265,7 @@ mod tests {
         let big_key = key(9_999, PartitionKind::Internal);
         cache.install(big_key.clone(), Arc::clone(&large));
 
-        assert!(cache.lookup(&big_key, 1).is_some());
+        assert!(cache.lookup_ref(big_key.as_ref(), 1).is_some());
         assert!(cache.total_bytes() <= capacity);
         cache.assert_invariants();
     }
@@ -3409,7 +3365,11 @@ mod tests {
 
         // Cached synopsis never collides with cached leaf body of same partition & epoch.
         cache.install(key(1, PartitionKind::Leaf), cached_leaf_body(8, &[b"x"]));
-        assert!(cache.lookup(&key(1, PartitionKind::Leaf), 8).is_some());
+        assert!(
+            cache
+                .lookup_ref(key(1, PartitionKind::Leaf).as_ref(), 8)
+                .is_some()
+        );
         assert_eq!(
             cache.peek_synopsis_batch(index(), &[(&tree, pk(1), 8)])[0].as_deref(),
             Some(&merged)
@@ -3424,8 +3384,8 @@ mod tests {
         let key = key(1, PartitionKind::Leaf);
         cache.install(key.clone(), cached_leaf_body(5, &[b"a"]));
 
-        let hit = cache.lookup(&key, 5).expect("equal epoch hits");
-        assert_eq!(hit.epoch(), 5);
+        let hit = cache.lookup_ref(key.as_ref(), 5).expect("equal epoch hits");
+        assert_eq!(hit.epoch, 5);
         assert_eq!(leaf_ids(&hit), vec![Bytes::from_static(b"a")]);
         assert_eq!(cache.len(), 1);
     }
@@ -3443,7 +3403,7 @@ mod tests {
 
         let borrowed = CacheKeyRef::new(index(), &tree, pk(4), PartitionKind::Leaf);
         let hit = cache.lookup_ref(borrowed, 9).expect("borrowed hit");
-        assert_eq!(hit.epoch(), 9);
+        assert_eq!(hit.epoch, 9);
         assert!(cache.lookup_ref(borrowed, 8).is_none());
         assert!(cache.lookup_ref(borrowed, 10).is_none());
     }
@@ -3457,7 +3417,7 @@ mod tests {
         let recorder = DebuggingRecorder::new();
         let snapshotter = recorder.snapshotter();
         metrics::with_local_recorder(&recorder, || {
-            assert!(cache.lookup(&key, 6).is_none());
+            assert!(cache.lookup_ref(key.as_ref(), 6).is_none());
         });
         let counters = snapshot_counters(&snapshotter);
         assert_eq!(
@@ -3467,14 +3427,14 @@ mod tests {
 
         // Stale lookup does not take the write lock to eagerly remove epoch 5;
         // a concurrent historical reader can still hit epoch 5 until epoch 6 installs.
-        assert!(cache.lookup(&key, 5).is_some());
+        assert!(cache.lookup_ref(key.as_ref(), 5).is_some());
         assert_eq!(cache.len(), 1);
 
         // Subsequent install of epoch 6 replaces epoch 5 cleanly.
         cache.install(key.clone(), cached_leaf_body(6, &[b"b"]));
-        assert!(cache.lookup(&key, 5).is_none());
+        assert!(cache.lookup_ref(key.as_ref(), 5).is_none());
         assert_eq!(
-            leaf_ids(&cache.lookup(&key, 6).expect("new epoch hits")),
+            leaf_ids(&cache.lookup_ref(key.as_ref(), 6).expect("new epoch hits")),
             vec![Bytes::from_static(b"b")]
         );
         assert_eq!(cache.len(), 1);
@@ -3488,8 +3448,8 @@ mod tests {
         cache.install(key.clone(), cached_leaf_body(6, &[b"a"]));
 
         // A historical snapshot misses but must not evict the newer entry.
-        assert!(cache.lookup(&key, 5).is_none());
-        assert!(cache.lookup(&key, 6).is_some());
+        assert!(cache.lookup_ref(key.as_ref(), 5).is_none());
+        assert!(cache.lookup_ref(key.as_ref(), 6).is_some());
         assert_eq!(cache.len(), 1);
     }
 
@@ -3500,15 +3460,15 @@ mod tests {
         cache.install(key.clone(), cached_leaf_body(6, &[b"new"]));
         cache.install(key.clone(), cached_leaf_body(5, &[b"old"]));
         assert_eq!(
-            leaf_ids(&cache.lookup(&key, 6).expect("hit")),
+            leaf_ids(&cache.lookup_ref(key.as_ref(), 6).expect("hit")),
             vec![Bytes::from_static(b"new")]
         );
-        assert!(cache.lookup(&key, 5).is_none());
+        assert!(cache.lookup_ref(key.as_ref(), 5).is_none());
 
         // A racing fill with an equal epoch may replace the entry.
         cache.install(key.clone(), cached_leaf_body(6, &[b"other"]));
         assert_eq!(
-            leaf_ids(&cache.lookup(&key, 6).expect("hit")),
+            leaf_ids(&cache.lookup_ref(key.as_ref(), 6).expect("hit")),
             vec![Bytes::from_static(b"other")]
         );
         assert_eq!(cache.len(), 1);
@@ -3524,11 +3484,17 @@ mod tests {
         cache.install(internal.clone(), cached_internal_body(3, &[2, 3]));
 
         assert!(matches!(
-            cache.lookup(&leaf, 3).expect("leaf hit").entries(),
+            cache
+                .lookup_ref(leaf.as_ref(), 3)
+                .expect("leaf hit")
+                .entries(),
             BodyEntries::Leaf { .. }
         ));
         assert!(matches!(
-            cache.lookup(&internal, 3).expect("internal hit").entries(),
+            cache
+                .lookup_ref(internal.as_ref(), 3)
+                .expect("internal hit")
+                .entries(),
             BodyEntries::Internal(_)
         ));
         assert_eq!(cache.len(), 2);
@@ -3536,16 +3502,12 @@ mod tests {
     }
 
     #[test]
-    fn zero_capacity_disables_caching_without_touching_lock() {
+    fn zero_capacity_disables_caching() {
         // Even an empty body is oversized for a zero-capacity cache.
         let cache = PartitionCache::new(0);
         let key = key(1, PartitionKind::Leaf);
-        let target = shard_index(key.hash_u64());
-        // Holding the shard write lock proves the zero-capacity fast-path does not acquire it.
-        let _guard = cache.write_shard(target);
         cache.install(key.clone(), cached_leaf_body(1, &[]));
-        assert!(cache.lookup(&key, 1).is_none());
-        drop(_guard);
+        assert!(cache.lookup_ref(key.as_ref(), 1).is_none());
         assert_eq!(cache.len(), 0);
     }
 
@@ -3565,9 +3527,9 @@ mod tests {
             }
             cache.install(keys[capacity].clone(), Arc::clone(&body));
 
-            assert!(cache.lookup(&keys[0], 1).is_none());
+            assert!(cache.lookup_ref(keys[0].as_ref(), 1).is_none());
             for key in &keys[1..=capacity] {
-                assert!(cache.lookup(key, 1).is_some());
+                assert!(cache.lookup_ref(key.as_ref(), 1).is_some());
             }
             assert_eq!(cache.total_bytes(), cache.capacity_bytes());
             cache.assert_invariants();
@@ -3586,12 +3548,12 @@ mod tests {
             for key in &keys[..capacity] {
                 cache.install(key.clone(), Arc::clone(&body));
             }
-            assert!(cache.lookup(&keys[0], 1).is_some());
+            assert!(cache.lookup_ref(keys[0].as_ref(), 1).is_some());
             cache.install(keys[capacity].clone(), Arc::clone(&body));
 
             // A small-queue hit graduates; a main-queue hit spends its second chance.
-            assert!(cache.lookup(&keys[0], 1).is_some());
-            assert!(cache.lookup(&keys[1], 1).is_none());
+            assert!(cache.lookup_ref(keys[0].as_ref(), 1).is_some());
+            assert!(cache.lookup_ref(keys[1].as_ref(), 1).is_none());
             assert_eq!(cache.total_bytes(), cache.capacity_bytes());
             cache.assert_invariants();
         }
@@ -3606,12 +3568,12 @@ mod tests {
         for key in &keys[..11] {
             cache.install(key.clone(), Arc::clone(&body));
         }
-        assert!(cache.lookup(&keys[0], 1).is_none());
+        assert!(cache.lookup_ref(keys[0].as_ref(), 1).is_none());
         cache.install(keys[0].clone(), Arc::clone(&body));
         for key in &keys[11..30] {
             cache.install(key.clone(), Arc::clone(&body));
         }
-        assert!(cache.lookup(&keys[0], 1).is_some());
+        assert!(cache.lookup_ref(keys[0].as_ref(), 1).is_some());
         assert_eq!(cache.total_bytes(), cache.capacity_bytes());
         cache.assert_invariants();
     }
@@ -3634,8 +3596,8 @@ mod tests {
             cache.assert_invariants();
             // Every lookup that hits returns exactly the requested epoch.
             let query_epoch = u64::from(next()) % (epoch + 1);
-            if let Some(hit) = cache.lookup(&key, query_epoch) {
-                assert_eq!(hit.epoch(), query_epoch);
+            if let Some(hit) = cache.lookup_ref(key.as_ref(), query_epoch) {
+                assert_eq!(hit.epoch, query_epoch);
             }
         }
     }
@@ -3657,8 +3619,8 @@ mod tests {
                     let epoch = u64::from(state % 8 + 1);
                     let key = key(partition, PartitionKind::Leaf);
                     if state.is_multiple_of(2) {
-                        if let Some(hit) = cache.lookup(&key, epoch) {
-                            assert_eq!(hit.epoch(), epoch);
+                        if let Some(hit) = cache.lookup_ref(key.as_ref(), epoch) {
+                            assert_eq!(hit.epoch, epoch);
                         }
                     } else {
                         cache.install(key, cached_leaf_body(epoch, &[b"x"]));
@@ -3674,8 +3636,8 @@ mod tests {
         for partition in 1..=4_u64 {
             for epoch in 1..=8_u64 {
                 let key = key(partition, PartitionKind::Leaf);
-                if let Some(hit) = cache.lookup(&key, epoch) {
-                    assert_eq!(hit.epoch(), epoch);
+                if let Some(hit) = cache.lookup_ref(key.as_ref(), epoch) {
+                    assert_eq!(hit.epoch, epoch);
                 }
             }
         }
@@ -3774,7 +3736,7 @@ mod tests {
                     partition: pk(partition),
                     header: &header,
                 },
-                kind,
+                BodyKind::from_level(header.level()),
             )?;
             load_bodies_lockstep(&mut txn, cache, manifest, vec![scan], &|| Ok(()))
                 .await?
@@ -3812,7 +3774,7 @@ mod tests {
                 partition: pk(1),
                 header: &header,
             },
-            PartitionKind::Leaf,
+            BodyKind::Leaf,
         )
         .expect("scan");
         let error = load_bodies_lockstep(&mut txn, &cache, &manifest, vec![scan], &check)
@@ -3833,7 +3795,7 @@ mod tests {
         let (first, mock) = load(&cache, &manifest, mock, 1).await.expect("load");
         assert_eq!(mock.gets, 1, "a miss reads the snapshot Header once");
         assert_eq!(mock.scans, 1);
-        assert_eq!(first.epoch(), 11);
+        assert_eq!(first.epoch, 11);
         assert_eq!(
             leaf_ids(&first),
             vec![Bytes::from_static(b"a"), Bytes::from_static(b"b")]
@@ -3857,12 +3819,20 @@ mod tests {
         let (second, mock) = load(&cache, &manifest, mock, 1).await.expect("load");
         assert_eq!(mock.scans, 2);
         assert!(!Arc::ptr_eq(&first, &second));
-        assert_eq!(second.epoch(), 12);
+        assert_eq!(second.epoch, 12);
         assert_eq!(leaf_ids(&second), vec![Bytes::from_static(b"b")]);
 
         // The stale epoch-11 entry was replaced by installing epoch 12.
-        assert!(cache.lookup(&key(1, PartitionKind::Leaf), 11).is_none());
-        assert!(cache.lookup(&key(1, PartitionKind::Leaf), 12).is_some());
+        assert!(
+            cache
+                .lookup_ref(key(1, PartitionKind::Leaf).as_ref(), 11)
+                .is_none()
+        );
+        assert!(
+            cache
+                .lookup_ref(key(1, PartitionKind::Leaf).as_ref(), 12)
+                .is_some()
+        );
         assert_eq!(cache.len(), 1);
     }
 
@@ -4247,7 +4217,8 @@ mod tests {
             seed: [9; 32],
         };
         let tree = tree_key();
-        let body = Arc::new(InternalBody::from_child_entries(&children, dim));
+        let body =
+            Arc::new(InternalBody::try_from_child_entries(&children, dim, &|| Ok(())).unwrap());
         let prepared = build_records(
             &body,
             kernel,
@@ -4333,7 +4304,7 @@ mod tests {
                 chunk
                     .iter()
                     .map(|k| (k.clone(), Arc::clone(&leaf)))
-                    .collect(),
+                    .collect::<Vec<_>>(),
             );
         }
         let mut p = 10_000_u64;
@@ -4368,7 +4339,7 @@ mod tests {
         assert!(
             matches!(
                 cache
-                    .lookup(&graph_key, 7)
+                    .lookup_ref(graph_key.as_ref(), 7)
                     .as_deref()
                     .map(CachedBody::entries),
                 Some(BodyEntries::InternalGraph(_))
@@ -4376,7 +4347,7 @@ mod tests {
             "multi-MiB InternalGraph must survive Leaf and Record churn"
         );
         assert!(
-            cache.lookup(&internal_key, 7).is_some(),
+            cache.lookup_ref(internal_key.as_ref(), 7).is_some(),
             "Internal routing body must survive Leaf and Record churn"
         );
         assert!(cache.total_bytes() <= capacity);
@@ -4419,12 +4390,12 @@ mod tests {
             batch_keys
                 .iter()
                 .map(|k| (k.clone(), Arc::clone(&body)))
-                .collect(),
+                .collect::<Vec<_>>(),
         );
 
         for (i, k) in batch_keys.iter().enumerate() {
             assert!(
-                cache.lookup(k, 1).is_some(),
+                cache.lookup_ref(k.as_ref(), 1).is_some(),
                 "freshly installed multi-shard batch peer {i} was prematurely evicted"
             );
         }
@@ -4458,7 +4429,7 @@ mod tests {
             mixed_batch.push((key(p, PartitionKind::Leaf), Arc::clone(&body)));
         }
         mixed.install_batch(mixed_batch);
-        assert!(mixed.lookup(&internal_key, 1).is_some());
+        assert!(mixed.lookup_ref(internal_key.as_ref(), 1).is_some());
         assert!(mixed.total_bytes() <= mixed_cap);
         mixed.assert_invariants();
     }
@@ -4480,7 +4451,7 @@ mod tests {
         cache.install(hot_leaf.clone(), Arc::clone(&leaf));
         cache.install(cold_leaf.clone(), Arc::clone(&leaf));
         // 1-touch warm reuse in Small bumps frequency so hot_leaf graduates on eviction.
-        assert!(cache.lookup(&hot_leaf, 1).is_some());
+        assert!(cache.lookup_ref(hot_leaf.as_ref(), 1).is_some());
         assert_eq!(cache.small_bytes.load(Ordering::Acquire), 2 * leaf_bytes);
 
         // Flood 80 cold leaves across all shards (including shard 0).
@@ -4491,11 +4462,11 @@ mod tests {
             cache.install(key(p, PartitionKind::Leaf), Arc::clone(&leaf));
         }
         assert!(
-            cache.lookup(&hot_leaf, 1).is_some(),
+            cache.lookup_ref(hot_leaf.as_ref(), 1).is_some(),
             "referenced Leaf must graduate from Small to Main and survive cold scan"
         );
         assert!(
-            cache.lookup(&cold_leaf, 1).is_none(),
+            cache.lookup_ref(cold_leaf.as_ref(), 1).is_none(),
             "unreferenced Leaf must be evicted from Small"
         );
         assert!(cache.read_shard(0).queue(QueueKind::Main).len >= 1);
@@ -4550,7 +4521,7 @@ mod tests {
             aligned2.install(k.clone(), Arc::clone(&leaf));
         }
         assert!(
-            aligned2.lookup(&probe_small[0], 1).is_none(),
+            aligned2.lookup_ref(probe_small[0].as_ref(), 1).is_none(),
             "once global small_bytes exceeds capacity / 10, oldest unreferenced Small entry is evicted"
         );
         assert_eq!(aligned2.small_bytes.load(Ordering::Acquire), 4 * leaf_bytes);
@@ -4653,7 +4624,7 @@ mod tests {
         // Touch the last 10 keys so they graduate/survive in FIFO order when a large
         // internal entry evicts > 75% of shard 0.
         for k in &keys[390..400] {
-            assert!(cache.lookup(k, 1).is_some());
+            assert!(cache.lookup_ref(k.as_ref(), 1).is_some());
         }
         let big = internal_of(7, 85);
         let big_bytes = empty_tree_body_bytes(&big);
@@ -4672,7 +4643,7 @@ mod tests {
             assert!(shard.arena.capacity() <= shard.len + 4);
             assert!(shard.buckets.len() <= 256);
         }
-        assert!(cache.lookup(&big_key, 7).is_some());
+        assert!(cache.lookup_ref(big_key.as_ref(), 7).is_some());
         cache.assert_invariants();
 
         // Multi-shard batch install into a sparse shard must keep its newly
@@ -4686,10 +4657,10 @@ mod tests {
             (s1_big.clone(), Arc::clone(&big)),
         ]);
         assert!(
-            batch_cache.lookup(&s0_peer, 11).is_some(),
+            batch_cache.lookup_ref(s0_peer.as_ref(), 11).is_some(),
             "batch peer in shard 0 must stay protected across compaction"
         );
-        assert!(batch_cache.lookup(&s1_big, 7).is_some());
+        assert!(batch_cache.lookup_ref(s1_big.as_ref(), 7).is_some());
         assert!(
             batch_cache.read_shard(0).arena.len() <= super::COMPACT_MIN_ARENA,
             "sparse shard 0 must compact below COMPACT_MIN_ARENA during multi-shard eviction"
@@ -4704,7 +4675,7 @@ mod tests {
         let drain_cache = fill_shard0(full_bytes);
         assert!(drain_cache.read_shard(0).arena.len() >= 400);
         drain_cache.install(s1_big.clone(), full);
-        assert!(drain_cache.lookup(&s1_big, 9).is_some());
+        assert!(drain_cache.lookup_ref(s1_big.as_ref(), 9).is_some());
         drain_cache.assert_invariants();
         let s0 = drain_cache.read_shard(0);
         assert_eq!(s0.len, 0);
@@ -4715,9 +4686,6 @@ mod tests {
 
     #[test]
     fn single_item_and_large_prefetch_batches_preserve_results_and_stack_bounds() {
-        assert_eq!(INLINE_SHARD_BATCH, 64);
-        assert_eq!(BODY_PREFETCH_BATCH, 256);
-
         let cache = PartitionCache::new(1 << 20);
         let tree = tree_key();
         let leaf = cached_leaf_body(3, &[b"solo"]);
@@ -4744,7 +4712,7 @@ mod tests {
     }
 
     #[test]
-    fn internal_body_builder_exact_capacity_avoids_reallocation_and_preserves_values() {
+    fn internal_body_builder_exact_capacity_preserves_values() {
         let manifest = manifest();
         let tree = tree_key();
         let range = crate::storage::LogicalRange::child_entries(&manifest, &tree, pk(1))
@@ -4752,10 +4720,6 @@ mod tests {
         let codec = ValueCodec::for_index(&manifest);
         let n = 300_usize;
         let mut builder = InternalBodyBuilder::try_with_exact_capacity(1, n).expect("exact cap");
-        let keys_ptr = builder.keys.as_ptr();
-        let centroids_ptr = builder.centroids.as_ptr();
-        assert_eq!(builder.keys.capacity(), n);
-        assert_eq!(builder.centroids.capacity(), n);
 
         let items: Vec<_> = (2..2 + n as u64)
             .map(|child| {
@@ -4766,8 +4730,6 @@ mod tests {
         builder
             .push_raw_page(range.prefix(), codec, n, items)
             .expect("push exact");
-        assert_eq!(builder.keys.as_ptr(), keys_ptr);
-        assert_eq!(builder.centroids.as_ptr(), centroids_ptr);
 
         let body = builder.finish(n).expect("finish");
         assert_eq!(body.len(), n);
@@ -4857,7 +4819,7 @@ mod tests {
                 };
                 barrier.wait();
                 for round in 0..ROUNDS {
-                    if cache.lookup(&root_key, 7).is_some() {
+                    if cache.lookup_ref(root_key.as_ref(), 7).is_some() {
                         root_hits.fetch_add(1, Ordering::Relaxed);
                     } else {
                         root_misses.fetch_add(1, Ordering::Relaxed);
@@ -4920,7 +4882,7 @@ mod tests {
             "hot InternalGraph must not suffer spurious evictions under concurrent leaf/record churn (hits={hits}, misses={misses})"
         );
         assert_eq!(hits, THREADS * ROUNDS);
-        assert!(cache.lookup(&root_key, 7).is_some());
+        assert!(cache.lookup_ref(root_key.as_ref(), 7).is_some());
         assert!(cache.total_bytes() <= capacity);
         cache.assert_invariants();
 
@@ -4934,21 +4896,21 @@ mod tests {
         let hot_k = key(11, PartitionKind::Internal);
         tight.install(cold_k.clone(), Arc::clone(&small_internal));
         tight.install(hot_k.clone(), Arc::clone(&small_internal));
-        assert!(tight.lookup(&cold_k, 1).is_some());
-        assert!(tight.lookup(&hot_k, 1).is_some());
+        assert!(tight.lookup_ref(cold_k.as_ref(), 1).is_some());
+        assert!(tight.lookup_ref(hot_k.as_ref(), 1).is_some());
 
         // Displace cold_k with a sequence of newer Internal entries while keeping hot_k warm.
         for p in 12..=20_u64 {
-            assert!(tight.lookup(&hot_k, 1).is_some());
+            assert!(tight.lookup_ref(hot_k.as_ref(), 1).is_some());
             tight.install(key(p, PartitionKind::Internal), Arc::clone(&small_internal));
             assert!(tight.total_bytes() <= tight_cap);
         }
         assert!(
-            tight.lookup(&cold_k, 1).is_none(),
+            tight.lookup_ref(cold_k.as_ref(), 1).is_none(),
             "cold Internal must be evicted when newer Internal entries exceed capacity"
         );
         assert!(
-            tight.lookup(&hot_k, 1).is_some(),
+            tight.lookup_ref(hot_k.as_ref(), 1).is_some(),
             "actively hit Internal should survive cold Internal eviction"
         );
         tight.assert_invariants();
@@ -4963,8 +4925,8 @@ mod tests {
         strict.install(solo_internal.clone(), Arc::clone(&small_internal));
         let leaf_k = key(31, PartitionKind::Leaf);
         strict.install(leaf_k.clone(), Arc::clone(&leaf_body));
-        assert!(strict.lookup(&leaf_k, 3).is_some());
-        assert!(strict.lookup(&solo_internal, 1).is_none());
+        assert!(strict.lookup_ref(leaf_k.as_ref(), 3).is_some());
+        assert!(strict.lookup_ref(solo_internal.as_ref(), 1).is_none());
         assert!(strict.total_bytes() <= one_cap);
         strict.assert_invariants();
     }

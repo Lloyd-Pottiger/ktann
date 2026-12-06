@@ -91,47 +91,6 @@ impl InternalGraphBody {
         })
     }
 
-    /// Restores and fully verifies persisted topology from `ChildEntry` values
-    /// and chunks in unit tests.
-    #[cfg(test)]
-    pub(crate) fn restore(
-        children: Box<[crate::storage::values::ChildEntry]>,
-        kernel: MetricKernel,
-        source: GraphSource<'_>,
-        descriptor: GraphDescriptor,
-        chunks: Vec<(u32, crate::storage::values::GraphChunk)>,
-        working_bytes: usize,
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<Self> {
-        let body = InternalBody::try_from_child_entries(&children, kernel.dimension(), check)
-            .map_err(|error| {
-                if error.kind() == ErrorKind::InvalidArgument {
-                    corrupt()
-                } else {
-                    error
-                }
-            })?;
-        let (graph, identity) = persistence::restore_graph(
-            &body,
-            kernel,
-            source,
-            &descriptor,
-            chunks,
-            working_bytes,
-            check,
-        )?;
-        let has_dispersion = kernel.metric() == Metric::Cosine && body.has_dispersions();
-        Ok(Self {
-            children: Arc::new(body),
-            kernel,
-            graph: Arc::new(graph),
-            verified_identity: Some(identity),
-            descriptor,
-            level: source.header.level(),
-            has_dispersion,
-        })
-    }
-
     /// Authoritative SoA child projections used by routing and edge validation.
     pub(crate) fn body(&self) -> &InternalBody {
         &self.children
@@ -190,38 +149,15 @@ impl InternalGraphBody {
             .saturating_add(self.graph.resident_bytes())
     }
 
-    /// Exhaustive query scoring when `beam >= children.len()`, skipping workspace
-    /// allocation and writing mapped `(PartitionKey, f64)` results directly into `out`.
-    pub(crate) fn search_exhaustive_into(
-        &self,
-        query: &[f32],
-        beam: usize,
-        ef: usize,
-        out: &mut Vec<(PartitionKey, f64)>,
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<Stats> {
-        if beam == 0 || ef == 0 {
-            return Err(Error::invalid_argument());
-        }
-        super::search_soa_exhaustive_into(
-            &self.children,
-            self.kernel,
-            self.has_dispersion,
-            query,
-            super::SearchMode::Query,
-            out,
-            check,
-        )
-    }
-
-    /// Serving query HNSW search writing mapped `(PartitionKey, f64)` directly
+    /// Serving query HNSW (or exhaustive when `beam >= children.len()`, with
+    /// `scratch: None`) search writing mapped `(PartitionKey, f64)` directly
     /// into `out` without intermediate `Vec<Candidate>` allocations.
     pub(crate) fn search_into(
         &self,
         query: &[f32],
         beam: usize,
         ef: usize,
-        scratch: &mut Workspace,
+        scratch: Option<&mut Workspace>,
         out: &mut Vec<(PartitionKey, f64)>,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Stats> {
@@ -260,7 +196,7 @@ impl InternalGraphBody {
             beam,
             ef,
             super::SearchMode::Write,
-            scratch,
+            Some(scratch),
             out,
             check,
         )

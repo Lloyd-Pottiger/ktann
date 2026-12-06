@@ -47,9 +47,7 @@ use crate::search::numeric::{MetricKernel, VectorKernel};
 use crate::search::plan::{TreeKeyEnumeration, TreeKeyPlan, enumerate_tree_keys, plan_tree_keys};
 use crate::search::predicate::CompiledFilter;
 use crate::search::rerank::exact_rerank_validated;
-#[cfg(feature = "benchmark")]
-use crate::search::traverse::traverse_with_leaf_observer;
-use crate::search::traverse::{TraversalRequest, traverse};
+use crate::search::traverse::{LeafObserver, TraversalRequest, traverse};
 use crate::storage::ReadLogicalTxn;
 use crate::storage::backend::{Backend, ReadOps, ScanLimits};
 use crate::storage::keys::{self, LogicalKey, TreeKey};
@@ -118,7 +116,7 @@ impl PreparedSearch {
         let (vector, k, predicate, options) = request.into_parts();
         let (budgets, routing_mode, ef_search) =
             SearchRequest::validate_shape(vector.len(), options, config, defaults)?;
-        let rerank_capacity = exact_rerank_capacity(k)?;
+        let rerank_capacity = exact_rerank_capacity(k);
         let filter = match predicate {
             Some(predicate) => CompiledFilter::compile(predicate, manifest)?,
             None => CompiledFilter::MatchAll,
@@ -273,40 +271,22 @@ async fn search_attempt<B: Backend>(
         enumeration.predicates(),
         prepared.budgets,
         prepared.leaf_beam,
-    )?
-    .with_rerank_capacity(prepared.rerank_capacity)?
+    )
+    .with_rerank_capacity(prepared.rerank_capacity)
     .with_prefetched_root_header(prefetched_root_header)
     .with_routing_mode(prepared.routing_mode)
-    .with_ef_search(prepared.ef_search)?;
-    let execution = context.search_execution();
+    .with_ef_search(prepared.ef_search);
     #[cfg(feature = "benchmark")]
-    let traversal = match observer.as_deref_mut() {
-        Some(obs) => {
-            let mut on_leaf = |partition| obs.on_leaf(partition);
-            traverse_with_leaf_observer(
-                &mut txn,
-                cache,
-                prepared.kernel,
-                traversal_request,
-                &execution,
-                &mut coop,
-                &mut on_leaf,
-            )
-            .await?
-        }
-        None => {
-            traverse(
-                &mut txn,
-                cache,
-                prepared.kernel,
-                traversal_request,
-                &execution,
-                &mut coop,
-            )
-            .await?
-        }
-    };
+    let mut on_leaf = observer
+        .as_deref_mut()
+        .map(|obs| move |partition| obs.on_leaf(partition));
+    #[cfg(feature = "benchmark")]
+    let leaf_observer: LeafObserver<'_> = on_leaf
+        .as_mut()
+        .map(|on_leaf| on_leaf as &mut (dyn FnMut(PartitionKey) + Send));
     #[cfg(not(feature = "benchmark"))]
+    let leaf_observer = LeafObserver::default();
+    let execution = context.search_execution();
     let traversal = traverse(
         &mut txn,
         cache,
@@ -314,6 +294,7 @@ async fn search_attempt<B: Backend>(
         traversal_request,
         &execution,
         &mut coop,
+        leaf_observer,
     )
     .await?;
     context.checkpoint()?;
@@ -460,14 +441,14 @@ async fn open_coalesced_search<'b, 'm, 'f, B: Backend>(
 mod tests {
     use bytes::Bytes;
 
-    use crate::api::{IndexConfig, LogicalIndexId, Metric, PartitionKey, SearchBudgets};
+    use crate::api::{IndexConfig, LogicalIndexId, Metric, PartitionKey, SearchBudgets, SearchHit};
     use crate::runtime::routing_graph::RoutingExecution;
     use crate::search::CoopBudget;
     use crate::search::cache::PartitionCache;
     use crate::search::numeric::VectorKernel;
-    use crate::search::rabitq::RaBitQ;
+    use crate::search::rabitq::ValidatedRaBitQ;
     use crate::search::rerank::exact_rerank_validated;
-    use crate::search::traverse::{DEFAULT_LEAF_BEAM, TraversalRequest, traverse};
+    use crate::search::traverse::{TraversalRequest, traverse};
     use crate::storage::ReadLogicalTxn;
     use crate::storage::keys::{self, TreeKey};
     use crate::storage::test_support::MockReadTxn;
@@ -475,6 +456,9 @@ mod tests {
         IndexLifecycle, IndexManifest, LeafEntry, PartitionHeader, PartitionState, PersistentValue,
         ValueCodec, VectorRecord,
     };
+
+    /// Leaf beam for traversal fixtures; equals the runtime default.
+    const LEAF_BEAM: u32 = 384;
 
     fn snapshot_items(
         manifest: &IndexManifest,
@@ -502,7 +486,9 @@ mod tests {
         for &(id_bytes, vector) in records {
             let id = Bytes::copy_from_slice(id_bytes);
             let rotated = kernel.preprocess(&vector).expect("preprocess");
-            let code = RaBitQ::quantize(&rotated).expect("rabitq");
+            let code = ValidatedRaBitQ::quantize(&rotated)
+                .map(ValidatedRaBitQ::into_bytes)
+                .expect("rabitq");
             items.push((
                 keys::leaf_entry_key(index, tree_key, root, &id).expect("leaf key"),
                 codec
@@ -535,20 +521,27 @@ mod tests {
         routing: &[f32],
         query_vec: &[f32],
         norm: f64,
-    ) -> crate::search::rerank::ExactRerankOutcome {
-        let execution = RoutingExecution::inline_for_tests(64 << 20);
+    ) -> Vec<SearchHit> {
+        let execution = RoutingExecution::for_tests(64 << 20);
         let mut coop = CoopBudget::new();
         let req = TraversalRequest::new(
             routing,
             trees,
-            None,
+            &crate::search::plan::TreePredicates::None,
             SearchBudgets::default(),
-            DEFAULT_LEAF_BEAM,
+            LEAF_BEAM,
+        );
+        let traversal = traverse(
+            txn,
+            cache,
+            kernel.metric_kernel(),
+            req,
+            &execution,
+            &mut coop,
+            Default::default(),
         )
-        .expect("request");
-        let traversal = traverse(txn, cache, kernel, req, &execution, &mut coop)
-            .await
-            .expect("traverse");
+        .await
+        .expect("traverse");
         let selected = traversal.into_candidates().select().expect("select");
         let exact_query = kernel
             .metric_kernel()
@@ -565,6 +558,7 @@ mod tests {
         )
         .await
         .expect("rerank")
+        .into_hits()
     }
 
     #[tokio::test]
@@ -607,10 +601,10 @@ mod tests {
             norm,
         )
         .await;
-        assert_eq!(outcome_s2_cold.hits()[0].id().as_ref(), b"r1");
-        assert_eq!(outcome_s2_cold.hits()[0].distance(), 4.0);
-        assert_eq!(outcome_s2_cold.hits()[1].id().as_ref(), b"r0");
-        assert_eq!(outcome_s2_cold.hits()[1].distance(), 99.0);
+        assert_eq!(outcome_s2_cold[0].id().as_ref(), b"r1");
+        assert_eq!(outcome_s2_cold[0].distance(), 4.0);
+        assert_eq!(outcome_s2_cold[1].id().as_ref(), b"r0");
+        assert_eq!(outcome_s2_cold[1].distance(), 99.0);
 
         // 2. Historical snapshot S1 (pre-upsert epoch 10) runs against the SAME
         //    warm PartitionCache: misses epoch 11 without downgrading it, reads
@@ -623,10 +617,10 @@ mod tests {
         );
         let outcome_s1 =
             run_on_snapshot(&mut s1, &cache, &trees, &kernel, &routing, &query_vec, norm).await;
-        assert_eq!(outcome_s1.hits()[0].id().as_ref(), b"r0");
-        assert_eq!(outcome_s1.hits()[0].distance(), 0.0);
-        assert_eq!(outcome_s1.hits()[1].id().as_ref(), b"r1");
-        assert_eq!(outcome_s1.hits()[1].distance(), 4.0);
+        assert_eq!(outcome_s1[0].id().as_ref(), b"r0");
+        assert_eq!(outcome_s1[0].distance(), 0.0);
+        assert_eq!(outcome_s1[1].id().as_ref(), b"r1");
+        assert_eq!(outcome_s1[1].distance(), 4.0);
 
         // 3. Another S2 query (epoch 11) against a header-only, scan-failing
         //    snapshot proves BOTH leaf body AND record cache survived S1 intact
@@ -654,9 +648,9 @@ mod tests {
             raw.batch_sizes.is_empty(),
             "S2 record cache must remain warm after S1"
         );
-        assert_eq!(outcome_s2_warm.hits()[0].id().as_ref(), b"r1");
-        assert_eq!(outcome_s2_warm.hits()[0].distance(), 4.0);
-        assert_eq!(outcome_s2_warm.hits()[1].id().as_ref(), b"r0");
-        assert_eq!(outcome_s2_warm.hits()[1].distance(), 99.0);
+        assert_eq!(outcome_s2_warm[0].id().as_ref(), b"r1");
+        assert_eq!(outcome_s2_warm[0].distance(), 4.0);
+        assert_eq!(outcome_s2_warm[1].id().as_ref(), b"r0");
+        assert_eq!(outcome_s2_warm[1].distance(), 99.0);
     }
 }

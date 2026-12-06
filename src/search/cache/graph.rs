@@ -37,13 +37,6 @@ impl QueryWorkspace {
         &self.candidates
     }
 
-    /// Allocation address of `candidates` for zero-reallocation reuse assertions.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn candidates_ptr(&self) -> usize {
-        self.candidates.as_ptr() as usize
-    }
-
     #[inline]
     fn inner_bytes(&self) -> usize {
         self.inner.as_ref().map_or(0, Workspace::allocated_bytes)
@@ -186,11 +179,11 @@ impl RoutingGraph {
             {
                 workspace.inner = None;
             }
-            return graph.search_exhaustive_into(query, beam, ef, &mut workspace.candidates, check);
+            return graph.search_into(query, beam, ef, None, &mut workspace.candidates, check);
         }
         let effective_ef = ef.max(beam).min(n).max(1);
         let (scratch, candidates) = workspace.prepare_hnsw(n, effective_ef, beam, available)?;
-        graph.search_into(query, beam, ef, scratch, candidates, check)
+        graph.search_into(query, beam, ef, Some(scratch), candidates, check)
     }
 
     /// Foreground write routing reusing caller-owned [`QueryWorkspace`].
@@ -360,18 +353,9 @@ async fn scan_graph_states_lockstep<T: LogicalReader, C: Fn() -> Result<()> + ?S
             return Ok(());
         }
         check()?;
-        let (pages, ready) = match legs.as_slice() {
-            &[(range, cursor)] => {
-                let (page, ready) =
-                    await_observing_readiness(txn.scan_raw_validated(range, cursor, limits)).await;
-                (vec![page?], ready)
-            }
-            many => {
-                let (pages, ready) =
-                    await_observing_readiness(txn.batch_scan_raw_validated(many, limits)).await;
-                (pages?, ready)
-            }
-        };
+        let (pages, ready) =
+            await_observing_readiness(txn.batch_scan_raw_validated(&legs, limits)).await;
+        let pages = pages?;
         drop(legs);
         if pages.len() != active.len() {
             return Err(backend());
@@ -447,7 +431,6 @@ async fn scan_cold_specs<T: LogicalReader>(
     manifest: &IndexManifest,
     ctx: GraphContext,
     mut specs: Vec<ColdGraphSpec<'_>>,
-    working_bytes: usize,
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<Vec<(Box<GraphLoad>, usize, usize)>> {
     let mut states = Vec::with_capacity(specs.len());
@@ -497,7 +480,7 @@ async fn scan_cold_specs<T: LogicalReader>(
             body_bytes,
             descriptor: spec.descriptor,
             encoded,
-            working_bytes,
+            working_bytes: 0,
             restore_phase_bytes: spec.restore_phase_bytes,
         });
         out.push((load, spec.cold_restore_bytes, spec.buffered_bytes));
@@ -651,55 +634,6 @@ impl GraphContext {
     }
 }
 
-/// Reads authority and complete input from the caller's existing snapshot.
-///
-/// Per ADR 0019 and ADR 0029, probes `PartitionCache` by `(partition, cache_epoch)`
-/// BEFORE reading `GraphDescriptor` so warm `InternalGraph` hits skip KV reads.
-pub(crate) async fn read_graph<T: LogicalReader>(
-    txn: &mut T,
-    cache: &PartitionCache,
-    manifest: &IndexManifest,
-    request: BodyRequest<'_>,
-    working_bytes: usize,
-    retained_bytes: usize,
-    check: &(dyn Fn() -> Result<()> + Sync),
-) -> Result<GraphRead> {
-    check()?;
-    let ctx = GraphContext::new(manifest)?;
-    let model = ctx.validate_header(*request.header)?;
-    let working_bytes = working_bytes
-        .checked_sub(retained_bytes)
-        .ok_or_else(limit)?;
-    let key_ref = CacheKeyRef::new(
-        ctx.index,
-        request.tree_key,
-        request.partition,
-        PartitionKind::Internal,
-    );
-    let cached_projections = match ctx.classify_cached(
-        cache.lookup_ref(key_ref, request.header.cache_epoch()),
-        &request,
-        model,
-        working_bytes,
-    )? {
-        CachedGraphLookup::Warm(body, _) => {
-            return Ok(GraphRead::Cached(RoutingGraph {
-                body,
-                working_bytes,
-            }));
-        }
-        CachedGraphLookup::Cold(projections) => projections,
-    };
-    check()?;
-    let value = txn.get(ctx.descriptor_key(&request)).await?;
-    let spec = ctx.build_cold_spec(&request, model, cached_projections, value, working_bytes)?;
-    let mut scanned = scan_cold_specs(txn, manifest, ctx, vec![spec], working_bytes, check).await?;
-    scanned
-        .pop()
-        .map(|(load, _, _)| GraphRead::Load(load))
-        .ok_or_else(backend)
-}
-
 /// Working-memory bounds supplied to [`GraphBatch::next_read`] for packing a
 /// consecutive cold run safely without rollback.
 #[derive(Clone, Copy)]
@@ -735,8 +669,8 @@ enum GraphSlot<'a> {
     Cold(ColdGraphSpec<'a>),
 }
 
-/// Bounded multi-parent cold graph loader shared by search traversal and
-/// foreground write routing when a wave visits `>= 2` local-graph parents.
+/// Bounded local-graph loader shared by search traversal and foreground write
+/// routing for single-parent and multi-parent waves.
 pub(crate) struct GraphBatch<'a> {
     manifest: &'a IndexManifest,
     ctx: GraphContext,
@@ -860,9 +794,7 @@ impl<'a> GraphBatch<'a> {
                         };
                         specs.push(spec);
                     }
-                    for item in
-                        scan_cold_specs(txn, self.manifest, self.ctx, specs, 0, check).await?
-                    {
+                    for item in scan_cold_specs(txn, self.manifest, self.ctx, specs, check).await? {
                         self.buffered_bytes = self.buffered_bytes.saturating_add(item.2);
                         self.ready_cold.push_back(item);
                     }

@@ -428,17 +428,6 @@ impl CompiledFilter {
         }
     }
 
-    /// Returns whether any referenced leaf field has a synopsis enabled
-    /// (`MinMax` or `MinMaxBloom`, i.e., not `SynopsisConfig::None`).
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) const fn uses_synopsis(&self) -> bool {
-        match self {
-            Self::Unsatisfiable | Self::MatchAll => false,
-            Self::Expr(predicate) => predicate.uses_synopsis(),
-        }
-    }
-
     /// Extracts the shared pure-leaf predicate when no mixed conjuncts exist,
     /// without cloning any AST nodes.
     pub(crate) fn into_shared_leaf_predicate(self) -> Option<CompiledPredicate> {
@@ -545,8 +534,6 @@ pub(crate) struct CompiledPredicate {
     tree_only: Option<Arc<CompiledExpression>>,
     mixed: Option<Arc<CompiledExpression>>,
     leaf_only: Option<Arc<CompiledExpression>>,
-    #[cfg(test)]
-    field_count: usize,
     leaf_field_count: usize,
     synopsis_field_count: usize,
     uses_synopsis: bool,
@@ -600,8 +587,6 @@ impl CompiledPredicate {
             tree_only,
             mixed,
             leaf_only,
-            #[cfg(test)]
-            field_count: manifest.config().fields().len(),
             leaf_field_count: manifest.leaf_field_schemas().len(),
             synopsis_field_count: manifest.synopsis_field_indices().len(),
             uses_synopsis,
@@ -616,8 +601,6 @@ impl CompiledPredicate {
             tree_only: None,
             mixed: None,
             leaf_only,
-            #[cfg(test)]
-            field_count: self.field_count,
             leaf_field_count: self.leaf_field_count,
             synopsis_field_count: self.synopsis_field_count,
             uses_synopsis,
@@ -684,19 +667,6 @@ impl CompiledPredicate {
             return active;
         };
         leaf.eval_chunk_mask(columns, start, len, active)
-    }
-
-    /// Evaluates whether row `row` of compact columnar non-Tree-Key fields
-    /// satisfies this specialized residual leaf predicate.
-    ///
-    /// SQL `FALSE` and `UNKNOWN` both reject a record. A column count mismatch,
-    /// column type mismatch, or unspecialized Tree Key reference fails closed
-    /// as `Corruption`.
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn matches_leaf_row(&self, columns: &LeafColumns, row: usize) -> Result<bool> {
-        self.validate_leaf_columns(columns)?;
-        Ok(self.eval_chunk_mask(columns, row, 1) != 0)
     }
 
     /// Classifies a leaf using its exact count and decoded conservative synopsis.
@@ -1771,13 +1741,6 @@ enum TruthValue {
     Unknown,
 }
 
-#[cfg(test)]
-impl TruthValue {
-    const fn from_bool(value: bool) -> Self {
-        if value { Self::True } else { Self::False }
-    }
-}
-
 const fn apply_op(ordering: Ordering, op: CompareOp) -> bool {
     match op {
         CompareOp::Eq => matches!(ordering, Ordering::Equal),
@@ -1914,17 +1877,35 @@ mod tests {
                 Self::Expr(predicate) => predicate.matches_leaf_row(columns, row),
             }
         }
+
+        /// Returns whether any referenced leaf field has a synopsis enabled.
+        const fn uses_synopsis(&self) -> bool {
+            match self {
+                Self::Unsatisfiable | Self::MatchAll => false,
+                Self::Expr(predicate) => predicate.uses_synopsis(),
+            }
+        }
+    }
+
+    impl TruthValue {
+        const fn from_bool(value: bool) -> Self {
+            if value { Self::True } else { Self::False }
+        }
     }
 
     impl CompiledPredicate {
+        /// Evaluates one row through the production per-leaf validation and
+        /// chunk-mask path.
+        fn matches_leaf_row(&self, columns: &LeafColumns, row: usize) -> Result<bool> {
+            self.validate_leaf_columns(columns)?;
+            Ok(self.eval_chunk_mask(columns, row, 1) != 0)
+        }
+
         fn matches(&self, fields: &[Value]) -> Result<bool> {
             Ok(self.evaluate_truth(fields)? == TruthValue::True)
         }
 
         fn evaluate_truth(&self, fields: &[Value]) -> Result<TruthValue> {
-            if fields.len() != self.field_count {
-                return Err(corrupt());
-            }
             let mut result = TruthValue::True;
             for expr in self.conjuncts() {
                 match expr.evaluate_values(fields)? {
@@ -2392,7 +2373,7 @@ mod tests {
             &manifest,
         )
         .unwrap();
-        for fields in [vec![], vec![Value::Bool(true)], vec![Value::F64(f64::NAN)]] {
+        for fields in [vec![Value::Bool(true)], vec![Value::F64(f64::NAN)]] {
             assert_eq!(
                 compiled.matches(&fields).unwrap_err().kind(),
                 ErrorKind::Corruption

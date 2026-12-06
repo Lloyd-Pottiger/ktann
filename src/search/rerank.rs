@@ -27,8 +27,6 @@ use crate::storage::values::ValueCodec;
 use super::CoopBudget;
 use super::cache::{CachedRecordInstall, PartitionCache};
 use super::candidates::{LeafCandidate, ReadyLeafRef};
-#[cfg(test)]
-use super::numeric::MetricKernel;
 use super::numeric::{ExactQuery, compare_finite, decode_canonical_le_f32s};
 
 /// Target raw-record payload budget per backend rerank batch (4 MiB).
@@ -63,12 +61,6 @@ pub(crate) struct ExactRerankOutcome {
 }
 
 impl ExactRerankOutcome {
-    /// Returns the hits ordered by exact distance and Record ID bytes.
-    #[cfg(test)]
-    pub(crate) fn hits(&self) -> &[SearchHit] {
-        &self.hits
-    }
-
     /// Consumes the outcome and returns its hits.
     pub(crate) fn into_hits(self) -> Vec<SearchHit> {
         self.hits
@@ -98,6 +90,8 @@ impl ExactRerankOutcome {
 /// fields) are `Corruption`. Candidate selection has already validated that
 /// surviving candidate Record IDs are unique.
 ///
+/// `k` comes from a validated `SearchRequest` and is in `1..=MAX_K`.
+///
 /// Final ordering selects the top `k` by exact ranking value and then unsigned
 /// lexicographic Record ID bytes, sorts those `<= k` winners, and builds Search
 /// Hits carrying the caller-visible exact f64 distance. The result is
@@ -116,10 +110,6 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
     coop: &mut CoopBudget,
     check: &(impl Fn() -> Result<()> + Sync),
 ) -> Result<ExactRerankOutcome> {
-    if k == 0 {
-        return Err(Error::invalid_argument());
-    }
-
     let load_count = candidates.len();
     let mut scored: Vec<(Bytes, f64)> = Vec::with_capacity(load_count);
     if load_count != 0 {
@@ -236,13 +226,10 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
 
     let mut hits = Vec::with_capacity(scored.len());
     for (id, ranking) in scored {
-        // Persistent record decoding validated the Record ID and the kernel
-        // guarantees a finite distance, so construction can only fail on
-        // corrupted persistent state.
-        hits.push(
-            SearchHit::from_validated(id, exact_query.public_distance(ranking))
-                .map_err(|_| Error::new(ErrorKind::Corruption))?,
-        );
+        hits.push(SearchHit::from_validated(
+            id,
+            exact_query.public_distance(ranking),
+        ));
     }
 
     Ok(ExactRerankOutcome {
@@ -310,65 +297,11 @@ async fn fetch_raw_records<'a, T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     ids: impl ExactSizeIterator<Item = &'a Bytes> + Clone,
 ) -> Result<std::vec::IntoIter<Option<Bytes>>> {
-    let expected = ids.len();
-    if expected == 0 {
+    if ids.len() == 0 {
         return Ok(Vec::new().into_iter());
     }
-    let fetched = txn.batch_get_raw_records(ids).await?;
-    if fetched.len() != expected {
-        return Err(Error::new(ErrorKind::Backend));
-    }
-    Ok(fetched.into_iter())
-}
-
-/// Validates `query` and runs exact reranking over `candidates`.
-#[cfg(test)]
-pub(crate) async fn exact_rerank<T: ReadOps>(
-    txn: &mut ReadLogicalTxn<'_, T>,
-    kernel: MetricKernel,
-    query: &[f32],
-    candidates: Vec<LeafCandidate>,
-    k: usize,
-    coop: &mut CoopBudget,
-    check: &(impl Fn() -> Result<()> + Sync),
-) -> Result<ExactRerankOutcome> {
-    let disabled = PartitionCache::new(0);
-    exact_rerank_with_cache(
-        txn,
-        &disabled,
-        &[],
-        kernel,
-        query,
-        candidates,
-        k,
-        coop,
-        check,
-    )
-    .await
-}
-
-/// Validates `query` and runs exact reranking over `candidates` against `cache`.
-#[cfg(test)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "test helper mirrors exact_rerank_validated with cache and trees"
-)]
-pub(crate) async fn exact_rerank_with_cache<T: ReadOps>(
-    txn: &mut ReadLogicalTxn<'_, T>,
-    cache: &PartitionCache,
-    trees: &[TreeKey],
-    kernel: MetricKernel,
-    query: &[f32],
-    candidates: Vec<LeafCandidate>,
-    k: usize,
-    coop: &mut CoopBudget,
-    check: &(impl Fn() -> Result<()> + Sync),
-) -> Result<ExactRerankOutcome> {
-    if k == 0 {
-        return Err(Error::invalid_argument());
-    }
-    let exact_query = kernel.prepare_exact_query(query)?;
-    exact_rerank_validated(txn, cache, trees, exact_query, candidates, k, coop, check).await
+    // `batch_get_raw_records` returns exactly one slot per requested ID.
+    Ok(txn.batch_get_raw_records(ids).await?.into_iter())
 }
 
 #[cfg(test)]
@@ -392,7 +325,8 @@ mod tests {
     use super::super::cache::PartitionCache;
     use super::super::candidates::ReadyLeafRef;
     use super::super::numeric::MetricKernel;
-    use super::{ExactRerankOutcome, LeafCandidate, exact_rerank, exact_rerank_with_cache};
+    use super::super::test_support::exact_query;
+    use super::{ExactRerankOutcome, LeafCandidate, exact_rerank_validated};
 
     const DIMENSION: usize = 3;
     const SEED: [u8; 32] = [7; 32];
@@ -535,9 +469,16 @@ mod tests {
         let kernel =
             MetricKernel::new(DIMENSION, manifest.config().metric()).expect("valid kernel");
         let mut coop = CoopBudget::new();
-        exact_rerank(&mut txn, kernel, &QUERY, candidates, k, &mut coop, &|| {
-            Ok(())
-        })
+        exact_rerank_validated(
+            &mut txn,
+            &PartitionCache::new(0),
+            &[],
+            exact_query(kernel, &QUERY),
+            candidates,
+            k,
+            &mut coop,
+            &|| Ok(()),
+        )
         .await
     }
 
@@ -567,8 +508,8 @@ mod tests {
     }
 
     fn assert_hits(outcome: &ExactRerankOutcome, expected: &[(Bytes, f64)]) {
-        assert_eq!(outcome.hits().len(), expected.len());
-        for (hit, (id, distance)) in outcome.hits().iter().zip(expected) {
+        assert_eq!(outcome.hits.len(), expected.len());
+        for (hit, (id, distance)) in outcome.hits.iter().zip(expected) {
             assert_eq!(hit.id(), id);
             assert_eq!(hit.distance(), *distance);
         }
@@ -628,10 +569,11 @@ mod tests {
         let kernel =
             MetricKernel::new(DIMENSION, manifest.config().metric()).expect("valid kernel");
         let mut coop = CoopBudget::new();
-        let outcome = exact_rerank(
+        let outcome = exact_rerank_validated(
             &mut txn,
-            kernel,
-            &QUERY,
+            &PartitionCache::new(0),
+            &[],
+            exact_query(kernel, &QUERY),
             candidates(&records),
             3,
             &mut coop,
@@ -756,7 +698,7 @@ mod tests {
         let outcome = rerank(&manifest, mock_txn(vec![]), vec![], 1)
             .await
             .expect("rerank succeeds");
-        assert!(outcome.hits().is_empty());
+        assert!(outcome.hits.is_empty());
         assert_eq!(outcome.exact_rerank_candidates(), 0);
     }
 
@@ -814,9 +756,9 @@ mod tests {
                 let outcome = rerank(&manifest, mock_txn(data.clone()), candidates(&records), k)
                     .await
                     .expect("rerank succeeds");
-                let ids: Vec<&[u8]> = outcome.hits().iter().map(|hit| hit.id().as_ref()).collect();
+                let ids: Vec<&[u8]> = outcome.hits.iter().map(|hit| hit.id().as_ref()).collect();
                 assert_eq!(ids, expected_ids);
-                let distances: Vec<f64> = outcome.hits().iter().map(|hit| hit.distance()).collect();
+                let distances: Vec<f64> = outcome.hits.iter().map(|hit| hit.distance()).collect();
                 assert!(distances.windows(2).all(|pair| pair[0] == pair[1]));
                 if let Some(previous) = previous {
                     assert_eq!(distances, previous, "identical inputs rerank identically");
@@ -824,16 +766,6 @@ mod tests {
                 previous = Some(distances);
             }
         }
-    }
-
-    #[tokio::test]
-    async fn rerank_rejects_a_zero_result_limit() {
-        let manifest = manifest(Metric::L2);
-        let outcome = rerank(&manifest, mock_txn(vec![]), vec![], 0).await;
-        assert_eq!(
-            outcome.err().map(|error| error.kind()),
-            Some(ErrorKind::InvalidArgument)
-        );
     }
 
     fn ready_candidates(records: &[TestRecord], partition: u64, epoch: u64) -> Vec<LeafCandidate> {
@@ -867,12 +799,11 @@ mod tests {
 
             // Cold pass loads every candidate from KV and populates the record cache.
             let mut cold_txn = ReadLogicalTxn::for_index(mock_txn(data), &manifest);
-            let cold = exact_rerank_with_cache(
+            let cold = exact_rerank_validated(
                 &mut cold_txn,
                 &cache,
                 &trees,
-                kernel,
-                &QUERY,
+                exact_query(kernel, &QUERY),
                 ready_candidates(&records, 1, 7),
                 5,
                 &mut coop,
@@ -885,12 +816,11 @@ mod tests {
 
             // Warm pass runs against an EMPTY mock KV store: zero KV reads, bit-identical hits.
             let mut warm_txn = ReadLogicalTxn::for_index(mock_txn(vec![]), &manifest);
-            let warm = exact_rerank_with_cache(
+            let warm = exact_rerank_validated(
                 &mut warm_txn,
                 &cache,
                 &trees,
-                kernel,
-                &QUERY,
+                exact_query(kernel, &QUERY),
                 ready_candidates(&records, 1, 7),
                 5,
                 &mut coop,
@@ -906,8 +836,8 @@ mod tests {
                 warm.exact_rerank_candidates(),
                 cold.exact_rerank_candidates()
             );
-            assert_eq!(warm.hits().len(), cold.hits().len());
-            for (w, c) in warm.hits().iter().zip(cold.hits()) {
+            assert_eq!(warm.hits.len(), cold.hits.len());
+            for (w, c) in warm.hits.iter().zip(cold.hits) {
                 assert_eq!(w.id(), c.id());
                 assert_eq!(w.distance().to_bits(), c.distance().to_bits());
             }
@@ -926,12 +856,11 @@ mod tests {
         // Warm only the first 6 records at epoch 10.
         let mut txn1 =
             ReadLogicalTxn::for_index(mock_txn(record_data(&manifest, &records_v1)), &manifest);
-        exact_rerank_with_cache(
+        exact_rerank_validated(
             &mut txn1,
             &cache,
             &trees,
-            kernel,
-            &QUERY,
+            exact_query(kernel, &QUERY),
             ready_candidates(&records_v1[..6], 1, 10),
             4,
             &mut coop,
@@ -944,12 +873,11 @@ mod tests {
         // Reranking all 12 at epoch 10 reads ONLY the 6 uncached misses.
         let mut txn2 =
             ReadLogicalTxn::for_index(mock_txn(record_data(&manifest, &records_v1)), &manifest);
-        let partial = exact_rerank_with_cache(
+        let partial = exact_rerank_validated(
             &mut txn2,
             &cache,
             &trees,
-            kernel,
-            &QUERY,
+            exact_query(kernel, &QUERY),
             ready_candidates(&records_v1, 1, 10),
             4,
             &mut coop,
@@ -968,12 +896,11 @@ mod tests {
         records_v2[0].vector = QUERY;
         let mut txn_v2 =
             ReadLogicalTxn::for_index(mock_txn(record_data(&manifest, &records_v2)), &manifest);
-        let updated = exact_rerank_with_cache(
+        let updated = exact_rerank_validated(
             &mut txn_v2,
             &cache,
             &trees,
-            kernel,
-            &QUERY,
+            exact_query(kernel, &QUERY),
             ready_candidates(&records_v2, 1, 11),
             4,
             &mut coop,
@@ -982,20 +909,19 @@ mod tests {
         .await
         .expect("epoch 11 rerank");
         assert_eq!(txn_v2.into_raw().batch_sizes, vec![12]);
-        assert_eq!(updated.hits()[0].id().as_ref(), b"r00");
-        assert_eq!(updated.hits()[0].distance(), 0.0);
+        assert_eq!(updated.hits[0].id().as_ref(), b"r00");
+        assert_eq!(updated.hits[0].distance(), 0.0);
 
         // Historical snapshot reading epoch 10 misses cache (epoch 11 > 10),
         // returns exact epoch-10 distances, and does NOT downgrade epoch 11.
         records_v1[0].vector = [100.0, 100.0, 100.0];
         let mut txn_old =
             ReadLogicalTxn::for_index(mock_txn(record_data(&manifest, &records_v1)), &manifest);
-        let historical = exact_rerank_with_cache(
+        let historical = exact_rerank_validated(
             &mut txn_old,
             &cache,
             &trees,
-            kernel,
-            &QUERY,
+            exact_query(kernel, &QUERY),
             ready_candidates(&records_v1, 1, 10),
             4,
             &mut coop,
@@ -1011,12 +937,11 @@ mod tests {
 
         // Epoch 11 remains warm in cache (zero KV reads against empty store).
         let mut txn_v2_warm = ReadLogicalTxn::for_index(mock_txn(vec![]), &manifest);
-        let warm_v2 = exact_rerank_with_cache(
+        let warm_v2 = exact_rerank_validated(
             &mut txn_v2_warm,
             &cache,
             &trees,
-            kernel,
-            &QUERY,
+            exact_query(kernel, &QUERY),
             ready_candidates(&records_v2, 1, 11),
             4,
             &mut coop,
@@ -1025,8 +950,8 @@ mod tests {
         .await
         .expect("epoch 11 still warm");
         assert!(txn_v2_warm.into_raw().batch_sizes.is_empty());
-        assert_eq!(warm_v2.hits()[0].id().as_ref(), b"r00");
-        assert_eq!(warm_v2.hits()[0].distance(), 0.0);
+        assert_eq!(warm_v2.hits[0].id().as_ref(), b"r00");
+        assert_eq!(warm_v2.hits[0].distance(), 0.0);
     }
 
     #[tokio::test]
@@ -1042,12 +967,11 @@ mod tests {
         for _ in 0..2 {
             let mut txn =
                 ReadLogicalTxn::for_index(mock_txn(record_data(&manifest, &records)), &manifest);
-            let outcome = exact_rerank_with_cache(
+            let outcome = exact_rerank_validated(
                 &mut txn,
                 &cache,
                 &trees,
-                kernel,
-                &QUERY,
+                exact_query(kernel, &QUERY),
                 candidates(&records),
                 2,
                 &mut coop,
@@ -1070,12 +994,11 @@ mod tests {
         let mut corrupt_data = record_data(&manifest, &records);
         corrupt_data[1].1.push(0xff); // trailing garbage on second record
         let mut bad_txn = ReadLogicalTxn::for_index(mock_txn(corrupt_data), &manifest);
-        let err = exact_rerank_with_cache(
+        let err = exact_rerank_validated(
             &mut bad_txn,
             &cache,
             &trees,
-            kernel,
-            &QUERY,
+            exact_query(kernel, &QUERY),
             ready_candidates(&records, 1, 5),
             2,
             &mut coop,
@@ -1104,12 +1027,11 @@ mod tests {
         for _ in 0..2 {
             let mut txn =
                 ReadLogicalTxn::for_index(mock_txn(record_data(&manifest, &records)), &manifest);
-            exact_rerank_with_cache(
+            exact_rerank_validated(
                 &mut txn,
                 &disabled,
                 &trees,
-                kernel,
-                &QUERY,
+                exact_query(kernel, &QUERY),
                 ready_candidates(&records, 1, 5),
                 2,
                 &mut coop,

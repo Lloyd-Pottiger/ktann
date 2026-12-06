@@ -75,7 +75,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result};
 use crate::runtime::routing_graph::RoutingExecution;
 use crate::search::beam_width;
-use crate::search::cache::graph::{BatchMemory, GraphBatch, QueryWorkspace, read_graph};
+use crate::search::cache::graph::{BatchMemory, GraphBatch, QueryWorkspace};
 use crate::search::cache::{BodyRequest, PartitionCache, visit_internal_bodies};
 use crate::search::numeric::{VectorKernel, compare_finite};
 #[cfg(any(test, feature = "test-support"))]
@@ -724,7 +724,7 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
             if let Some((cache, control)) = graph_route {
                 control.checkpoint()?;
                 // Charge borrowed query vectors and wave bookkeeping in addition
-                // to the one graph body/scratch admitted by read_graph.
+                // to the graph body/scratch admitted by GraphBatch.
                 let limit = || Error::new(ErrorKind::LimitExceeded);
                 let dimension = manifest.config().dimension();
                 let per_query = dimension
@@ -782,48 +782,29 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
                     partition: bodies[index].0,
                     header: &bodies[index].1,
                 };
-                let mut graph_batch = if graph_indices.len() >= 2 {
-                    let requests: Vec<_> = graph_indices.iter().map(|&i| body_req(i)).collect();
-                    Some(
-                        GraphBatch::prepare(
-                            reader,
-                            cache,
-                            manifest,
-                            &requests,
-                            control.working_byte_limit(),
-                            bookkeeping,
-                            &check,
-                        )
-                        .await?,
-                    )
-                } else {
-                    None
-                };
+                let requests: Vec<_> = graph_indices.iter().map(|&i| body_req(i)).collect();
+                let mut graph_batch = GraphBatch::prepare(
+                    reader,
+                    cache,
+                    manifest,
+                    &requests,
+                    control.working_byte_limit(),
+                    bookkeeping,
+                    &check,
+                )
+                .await?;
                 for &index in &graph_indices {
                     let body = bodies[index].0;
                     let members = &body_members[index];
                     let beam = members
                         .first()
                         .map_or(1, |&(member, _)| nearest[member].beam);
-                    let read = if let Some(batch) = &mut graph_batch {
-                        let mem = BatchMemory::fixed(
-                            control.working_byte_limit(),
-                            bookkeeping,
-                            write_workspace.allocated_bytes(),
-                        );
-                        batch.next_read(reader, mem, &check).await?
-                    } else {
-                        read_graph(
-                            reader,
-                            cache,
-                            manifest,
-                            body_req(index),
-                            control.working_byte_limit(),
-                            bookkeeping,
-                            &check,
-                        )
-                        .await?
-                    };
+                    let mem = BatchMemory::fixed(
+                        control.working_byte_limit(),
+                        bookkeeping,
+                        write_workspace.allocated_bytes(),
+                    );
+                    let read = graph_batch.next_read(reader, mem, &check).await?;
                     let mut duplicate_owner = false;
                     let (_graph, returned_workspace) = control
                         .route_write_graph_read(
@@ -1699,7 +1680,10 @@ mod tests {
             .expect("header");
         cache.install(
             CacheKey::new(index, tree.clone(), pk(1), PartitionKind::Internal),
-            Arc::new(CachedBody::internal(5, entries)),
+            Arc::new(CachedBody::from_internal_body(
+                5,
+                InternalBody::try_from_child_entries(&entries, 1, &|| Ok(())).unwrap(),
+            )),
         );
 
         let mut reader = ReadLogicalTxn::for_index(MockReadTxn::new(BTreeMap::new()), &manifest);
@@ -1734,7 +1718,10 @@ mod tests {
         let empty_header = PartitionHeader::new(2, 0, 1, PartitionState::Ready).expect("header");
         cache.install(
             CacheKey::new(index, tree.clone(), pk(99), PartitionKind::Internal),
-            Arc::new(CachedBody::internal(1, Vec::new())),
+            Arc::new(CachedBody::from_internal_body(
+                1,
+                InternalBody::try_from_child_entries(&Vec::new(), 1, &|| Ok(())).unwrap(),
+            )),
         );
         let error = visit_internal_bodies(
             &mut reader,
@@ -1852,7 +1839,7 @@ mod tests {
         }
 
         let cache = PartitionCache::new(64 * 1024 * 1024);
-        let control = RoutingExecution::inline_for_tests(64 * 1024 * 1024);
+        let control = RoutingExecution::for_tests(64 * 1024 * 1024);
 
         // With `write_beam_size = 4`, `beam_width(4, level = 2) == 2`, so both
         // 1024-node HNSW parents are visited in the same wave. Query near 0.0:
