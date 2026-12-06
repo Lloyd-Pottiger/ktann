@@ -975,14 +975,14 @@ async fn deepen_tree(backend: &MemoryBackend, manifest: &IndexManifest, bucket: 
     seed_topology(backend, manifest, entries).await;
 }
 
-/// Widens the seeded three-level tree so each level-two body holds 130 Child
-/// Entries: at dimension 1 the 64-item scan page splits each body into three
+/// Widens the seeded three-level tree so each level-two body holds 520 Child
+/// Entries: at dimension 1 the 256-item scan page splits each body into three
 /// backend pages, so a two-body wave distinguishes batched lockstep rounds
 /// from serialized per-body page reads. Only the leaves the write beam can
 /// select are seeded as write-accepting; the remaining children exist as
 /// edges only.
 async fn widen_tree(backend: &MemoryBackend, manifest: &IndexManifest, bucket: i64) {
-    const BODY_CHILDREN: u64 = 130;
+    const BODY_CHILDREN: u64 = 520;
     let key = tree_key(bucket);
     let index = manifest.logical_index_id();
     let pk = |value: u64| PartitionKey::new(value).expect("valid partition key");
@@ -994,19 +994,19 @@ async fn widen_tree(backend: &MemoryBackend, manifest: &IndexManifest, bucket: i
         edge_entry(index, &key, pk(1), pk(3), 1_000.0),
     ];
     for i in 0..BODY_CHILDREN {
-        entries.push(edge_entry(index, &key, pk(2), pk(100 + i), i as f32));
+        entries.push(edge_entry(index, &key, pk(2), pk(1_000 + i), i as f32));
         entries.push(edge_entry(
             index,
             &key,
             pk(3),
-            pk(300 + i),
+            pk(2_000 + i),
             1_000.0 + i as f32,
         ));
     }
     // The inserted records can only select the nearest leaves at either end;
     // those need the full write-accepting seed.
     for i in 0..=8_u64 {
-        for leaf in [pk(100 + i), pk(300 + i)] {
+        for leaf in [pk(1_000 + i), pk(2_000 + i)] {
             entries.push(header_entry(index, &key, leaf, 1, 0));
             entries.push(state_entry(index, &key, leaf));
             if manifest.has_synopsis() {
@@ -1014,7 +1014,9 @@ async fn widen_tree(backend: &MemoryBackend, manifest: &IndexManifest, bucket: i
             }
         }
     }
-    seed_topology(backend, manifest, entries).await;
+    for chunk in entries.chunks(128) {
+        seed_topology(backend, manifest, chunk.iter().cloned()).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1050,9 +1052,9 @@ async fn batched_inserts_share_routing_and_apply_writes_once() {
 
     let counts = backend.operation_counts();
     // One grouped descent for the whole batch: one combined read for the
-    // Tree Manifest and root authority, one batched authority (Header+State) read for both
-    // leaves, and one standalone Child Entry scan for the single root body,
-    // independent of the batch size.
+    // Tree Manifest and root Header, one batched Header read for both Ready
+    // leaves (skipping State reads under ADR 0019), and one standalone Child
+    // Entry scan for the single root body, independent of the batch size.
     assert_eq!(counts.get, 0, "plain reads: {counts:?}");
     assert_eq!(counts.batch_get, 2, "batched authority reads: {counts:?}");
     assert_eq!(counts.scan, 1, "single-body root scan: {counts:?}");
@@ -1203,7 +1205,7 @@ async fn batched_routing_scans_wide_bodies_in_lockstep() {
 
     let counts = backend.operation_counts();
     // The single-body root wave scans its two-child body in one standalone
-    // scan. Both level-two bodies hold 130 Child Entries — three 64-item pages
+    // scan. Both level-two bodies hold 520 Child Entries — three 256-item pages
     // each — and their wave completes in three batched lockstep rounds (two
     // ranges each) instead of six serialized page reads.
     assert_eq!(counts.scan, 1, "single-body root scan: {counts:?}");
@@ -1399,8 +1401,8 @@ async fn batched_routing_scans_each_split_family_body_once() {
         (1, 6, 2),
         (1 << 20, 1, 2),
         (1 << 20, 6, 2),
-        (0, 6, 130),
-        (1 << 20, 6, 130),
+        (0, 6, 520),
+        (1 << 20, 6, 520),
     ] {
         let backend = backend(TestConfig::default());
         let runtime = Runtime::new(
@@ -1481,8 +1483,8 @@ async fn batched_routing_scans_each_split_family_body_once() {
         // so the topology remains valid even for a wider future beam.
         for offset in 2..body_entries {
             for (parent, child) in [
-                (pk(2), pk(100 + u64::from(offset))),
-                (pk(3), pk(300 + u64::from(offset))),
+                (pk(2), pk(1_000 + u64::from(offset))),
+                (pk(3), pk(2_000 + u64::from(offset))),
             ] {
                 entries.extend([
                     edge_entry(id, &key, parent, child, 1_000.0 + offset as f32),
@@ -1515,7 +1517,7 @@ async fn batched_routing_scans_each_split_family_body_once() {
                 if pass == 1 && capacity > 1 {
                     (0, 0, 0)
                 } else {
-                    let pages = body_entries.div_ceil(64) as usize;
+                    let pages = body_entries.div_ceil(256) as usize;
                     // One standalone scan for the single-body root wave, plus
                     // batched lockstep rounds for the empty target and every
                     // page of both nonempty split-family bodies.

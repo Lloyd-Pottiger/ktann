@@ -61,14 +61,18 @@
 //!   reroute hop adds one bounded same-level candidate enumeration,
 //!   proportional to that level's partition count and paged like the
 //!   incoming-edge rediscovery (ADR 0007).
-//! - **Fail closed.** A missing Header, State, or centroid, a wrong-kind
-//!   value, a level mismatch, a header/state disagreement, an incomplete
-//!   split family, or a malformed centroid is Corruption; malformed caller
-//!   vectors are InvalidArgument.
+//! - **Fail closed.** A missing Header or centroid, a missing or disagreeing
+//!   State on a non-`Ready` partition, a wrong-kind value, a level mismatch, an
+//!   incomplete split family, or a malformed centroid is Corruption; malformed
+//!   caller vectors are InvalidArgument. Under ADR 0019, steady-state `Ready`
+//!   partitions trust their Header without reading `LogicalKey::State`, and
+//!   HNSW-routed internal bodies validate unique parent ownership only for
+//!   selected children; `Ready` Header/State consistency and tree-wide unique
+//!   parent/child ownership are audited offline by `Index::verify`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::api::{Error, ErrorKind, PartitionKey, Result};
+use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result};
 use crate::runtime::routing_graph::RoutingExecution;
 use crate::search::beam_width;
 use crate::search::cache::graph::{BatchMemory, GraphBatch, QueryWorkspace, read_graph};
@@ -82,12 +86,12 @@ use crate::storage::backend::{ScanLimits, WriteTxn};
 use crate::storage::keys::{LogicalKey, MAX_TREE_KEY_BYTES, TreeKey};
 use crate::storage::values::{
     IndexManifest, PartitionCentroid, PartitionHeader, PartitionState, PartitionTransition,
-    PersistentValue, TreeManifest, expect_centroid, expect_header,
+    PersistentValue, TreeManifest, expect_centroid, expect_header, expect_state,
 };
 use crate::storage::{LogicalReader, WriteLogicalTxn, topology, tree_manifest};
 
 /// The number of Child Entry candidates scanned per page during descent.
-const CHILD_SCAN_PAGE: usize = 64;
+const CHILD_SCAN_PAGE: usize = 256;
 
 /// The stable-topology route of one routing vector through one tree.
 ///
@@ -349,7 +353,8 @@ async fn read_tree_manifest_plain<T: WriteTxn>(
 ) -> Result<Option<TreeManifest>> {
     let index = txn.require_manifest()?.logical_index_id();
     // Every tree starts at the same Partition Key. Read the directory and the
-    // first routing hop together; descent reuses the transaction's read cache.
+    // root Header together; descent reuses the transaction's read cache and
+    // skips `LogicalKey::State` while the root is `Ready` (ADR 0019).
     let partition = topology::root_partition();
     let values = txn
         .batch_get(vec![
@@ -358,11 +363,6 @@ async fn read_tree_manifest_plain<T: WriteTxn>(
                 tree_key: tree_key.clone(),
             },
             LogicalKey::Header {
-                index,
-                tree_key: tree_key.clone(),
-                partition,
-            },
-            LogicalKey::State {
                 index,
                 tree_key: tree_key.clone(),
                 partition,
@@ -506,9 +506,12 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
             .collect(),
     )]);
     let mut expected_level: Option<u32> = None;
-    // Track the owner of every child reference observed during the descent.
-    // The same edge may be revisited through a split-family sideways hop, but
-    // a child referenced by two different bodies violates the tree invariant.
+    // Track the owner of every child reference observed during the descent
+    // (all scanned children on exact bodies and HNSW-selected children on
+    // graph-routed bodies; unselected sibling ownership is audited offline by
+    // `Index::verify`, ADR 0019). The same edge may be revisited through a
+    // split-family sideways hop, but a child referenced by two different bodies
+    // violates the tree invariant.
     let mut incoming_owners = HashMap::from([(root, root)]);
     let mut write_workspace = QueryWorkspace::default();
 
@@ -529,12 +532,13 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
         let mut bodies: BTreeMap<PartitionKey, (PartitionHeader, Vec<usize>)> = BTreeMap::new();
         let mut scan_members: Vec<Vec<PendingBeamMember>> = Vec::new();
         // Read the complete current wave before doing any routing work. This
-        // keeps authority reads proportional to tree depth, while the
+        // keeps authority reads proportional to tree depth while skipping
+        // `LogicalKey::State` for `Ready` partitions (ADR 0019), and the
         // transaction-local cache handles a partition revisited by a
         // split-family sideways hop.
         let partitions: Vec<PartitionKey> = wave.keys().copied().collect();
         let mut authorities: HashMap<PartitionKey, (PartitionHeader, PartitionTransition)> =
-            topology::read_authority_batch(
+            read_routing_authority_batch(
                 reader,
                 manifest.logical_index_id(),
                 tree_key,
@@ -551,13 +555,8 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
             let (header, state) = match authorities.remove(&partition) {
                 Some(authority) => authority,
                 None => {
-                    topology::read_authority(
-                        reader,
-                        manifest.logical_index_id(),
-                        tree_key,
-                        partition,
-                    )
-                    .await?
+                    read_routing_authority(reader, manifest.logical_index_id(), tree_key, partition)
+                        .await?
                 }
             };
             match resolve_hop(
@@ -760,8 +759,9 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
                     .checked_sub(bookkeeping)
                     .ok_or_else(limit)?;
 
-                // Read committed pre-mutation inputs only; keep complete-body
-                // ownership checks and normal final validation.
+                // Read committed pre-mutation inputs only; validate ownership
+                // of HNSW-selected children and retain normal final validation
+                // (unselected sibling ownership is audited offline, ADR 0019).
                 let mut exact_idx = Vec::new();
                 let mut exact_body = Vec::new();
                 let mut graph_indices = Vec::new();
@@ -824,7 +824,8 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
                         )
                         .await?
                     };
-                    let (graph, returned_workspace) = control
+                    let mut duplicate_owner = false;
+                    let (_graph, returned_workspace) = control
                         .route_write_graph_read(
                             cache,
                             dimension,
@@ -834,6 +835,12 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
                             beam,
                             std::mem::take(&mut write_workspace),
                             |member, repetitions, child, distance| {
+                                if incoming_owners
+                                    .insert(child, body)
+                                    .is_some_and(|owner| owner != body)
+                                {
+                                    duplicate_owner = true;
+                                }
                                 for _ in 0..repetitions {
                                     nearest[member].consider(distance, child, body);
                                 }
@@ -841,16 +848,8 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
                         )
                         .await?;
                     write_workspace = returned_workspace;
-                    for (child_idx, &child) in graph.children().keys().iter().enumerate() {
-                        if child_idx % 64 == 0 {
-                            control.checkpoint()?;
-                        }
-                        if incoming_owners
-                            .insert(child, body)
-                            .is_some_and(|owner| owner != body)
-                        {
-                            return Err(Error::new(ErrorKind::Corruption));
-                        }
+                    if duplicate_owner {
+                        return Err(Error::new(ErrorKind::Corruption));
                     }
                 }
             }
@@ -866,11 +865,6 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
                     child_scan_limits(manifest.config().dimension())?,
                     &check,
                     &mut |index, child, centroid| {
-                        // Cache hits can score the whole small body without an
-                        // await; retain operation control in the hybrid arm.
-                        if let Some(control) = control {
-                            control.checkpoint()?;
-                        }
                         let index = exact_indices
                             .as_ref()
                             .map_or(index, |indices| indices[index]);
@@ -1101,9 +1095,11 @@ async fn resolve_hop<R: LogicalReader>(
         PartitionTransition::ReceivingSplit { source, .. } => {
             // An internal target is never descended alone: its source still
             // owns the unmigrated children, so the split family is resolved
-            // through the persisted source reference.
+            // through the persisted source reference. A `Ready` source Header
+            // synthesizes `Ready` without reading `State` and fails closed
+            // immediately below.
             let (source_header, source_state) =
-                topology::read_authority(reader, index, tree_key, source).await?;
+                read_routing_authority(reader, index, tree_key, source).await?;
             match source_state {
                 PartitionTransition::Splitting { .. } => {
                     // The source still holds every entry; the target is empty
@@ -1508,4 +1504,399 @@ pub(crate) fn kernel_for(manifest: &IndexManifest) -> Result<VectorKernel> {
         manifest.config().metric(),
         *manifest.rotation_seed(),
     )
+}
+
+/// Decodes one `LogicalKey::State` value and fails closed if missing or
+/// disagreeing with `expected`.
+fn decode_matching_state(
+    value: Option<PersistentValue>,
+    expected: PartitionState,
+) -> Result<PartitionTransition> {
+    let state = expect_state(value)?.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+    if state.state() != expected {
+        return Err(Error::new(ErrorKind::Corruption));
+    }
+    Ok(state)
+}
+
+/// Reads and validates one non-`Ready` partition's `LogicalKey::State`.
+async fn read_matching_state<R: LogicalReader>(
+    reader: &mut R,
+    index: LogicalIndexId,
+    tree_key: &TreeKey,
+    partition: PartitionKey,
+    expected: PartitionState,
+) -> Result<PartitionTransition> {
+    let value = reader
+        .get(LogicalKey::State {
+            index,
+            tree_key: tree_key.clone(),
+            partition,
+        })
+        .await?;
+    decode_matching_state(value, expected)
+}
+
+/// Reads one visited partition's routing authority on demand, skipping
+/// `LogicalKey::State` when the Header reports steady-state `Ready` (ADR 0019).
+///
+/// Any non-`Ready` Header fetches `LogicalKey::State` and validates
+/// `state.state() == header.state()` fail-closed as `Corruption`.
+async fn read_routing_authority<R: LogicalReader>(
+    reader: &mut R,
+    index: LogicalIndexId,
+    tree_key: &TreeKey,
+    partition: PartitionKey,
+) -> Result<(PartitionHeader, PartitionTransition)> {
+    let header = expect_header(
+        reader
+            .get(LogicalKey::Header {
+                index,
+                tree_key: tree_key.clone(),
+                partition,
+            })
+            .await?,
+    )?
+    .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+    if header.state() == PartitionState::Ready {
+        return Ok((
+            header,
+            PartitionTransition::Ready {
+                started_at_unix_millis: 0,
+            },
+        ));
+    }
+    let state = read_matching_state(reader, index, tree_key, partition, header.state()).await?;
+    Ok((header, state))
+}
+
+/// Reads routing authorities for one distinct partition wave, skipping
+/// `LogicalKey::State` for steady-state `Ready` partitions (ADR 0019).
+///
+/// Reads only `LogicalKey::Header` for every partition in the wave first
+/// (`get` for a single partition, `batch_get` for multi-partition waves), then
+/// reads `LogicalKey::State` only for partitions whose Header is non-`Ready`
+/// and validates `state.state() == header.state()` fail-closed as `Corruption`.
+async fn read_routing_authority_batch<R: LogicalReader>(
+    reader: &mut R,
+    index: LogicalIndexId,
+    tree_key: &TreeKey,
+    partitions: &[PartitionKey],
+) -> Result<Vec<(PartitionHeader, PartitionTransition)>> {
+    match partitions {
+        [] => return Ok(Vec::new()),
+        &[partition] => {
+            return Ok(vec![
+                read_routing_authority(reader, index, tree_key, partition).await?,
+            ]);
+        }
+        _ => {}
+    }
+    let header_keys: Vec<LogicalKey> = partitions
+        .iter()
+        .map(|&partition| LogicalKey::Header {
+            index,
+            tree_key: tree_key.clone(),
+            partition,
+        })
+        .collect();
+    let header_values = reader.batch_get(header_keys).await?;
+    if header_values.len() != partitions.len() {
+        return Err(Error::new(ErrorKind::Backend));
+    }
+    let mut authorities = Vec::with_capacity(partitions.len());
+    let mut non_ready = Vec::new();
+    for (slot, (&partition, value)) in partitions.iter().zip(header_values).enumerate() {
+        let header = expect_header(value)?.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+        if header.state() != PartitionState::Ready {
+            non_ready.push((slot, partition, header.state()));
+        }
+        authorities.push((
+            header,
+            PartitionTransition::Ready {
+                started_at_unix_millis: 0,
+            },
+        ));
+    }
+    match non_ready.as_slice() {
+        [] => {}
+        &[(slot, partition, expected_state)] => {
+            authorities[slot].1 =
+                read_matching_state(reader, index, tree_key, partition, expected_state).await?;
+        }
+        _ => {
+            let state_keys: Vec<LogicalKey> = non_ready
+                .iter()
+                .map(|&(_, partition, _)| LogicalKey::State {
+                    index,
+                    tree_key: tree_key.clone(),
+                    partition,
+                })
+                .collect();
+            let state_values = reader.batch_get(state_keys).await?;
+            if state_values.len() != non_ready.len() {
+                return Err(Error::new(ErrorKind::Backend));
+            }
+            for ((slot, _, expected_state), value) in non_ready.into_iter().zip(state_values) {
+                authorities[slot].1 = decode_matching_state(value, expected_state)?;
+            }
+        }
+    }
+    Ok(authorities)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::api::{
+        Error, ErrorKind, IndexConfig, LocalGraphConfig, LogicalIndexId, MAX_DIMENSION, Metric,
+    };
+    use crate::runtime::routing_graph::RoutingExecution;
+    use crate::search::cache::{
+        CacheKey, CachedBody, InternalBody, PartitionCache, PartitionKind, visit_internal_bodies,
+    };
+    use crate::search::local_hnsw::persistence::{GraphSource, build_records};
+    use crate::search::numeric::MetricKernel;
+    use crate::storage::ReadLogicalTxn;
+    use crate::storage::keys::{self, MAX_TREE_KEY_BYTES, TreeKey};
+    use crate::storage::test_support::{MockReadTxn, pk};
+    use crate::storage::values::{
+        ChildEntry, IndexLifecycle, IndexManifest, PartitionHeader, PartitionState,
+        PersistentValue, ValueCodec,
+    };
+
+    use super::{
+        CHILD_SCAN_PAGE, GroupedDescent, WRITE_HNSW_MIN_NODES, child_scan_limits,
+        descend_grouped_with_beam, kernel_for,
+    };
+
+    #[test]
+    fn child_scan_limits_covers_all_supported_dimensions() {
+        for dimension in [1, 128, 768, 1_536, MAX_DIMENSION] {
+            let limits = child_scan_limits(dimension).expect("valid scan limits");
+            assert_eq!(limits.item_limit, CHILD_SCAN_PAGE);
+            assert_eq!(CHILD_SCAN_PAGE, 256);
+            let min_per_item = 28 + MAX_TREE_KEY_BYTES + 32 + 4 * dimension;
+            assert_eq!(limits.byte_limit, min_per_item * CHILD_SCAN_PAGE);
+        }
+    }
+
+    #[tokio::test]
+    async fn visit_internal_bodies_checks_cancellation_on_cached_body_every_64_entries() {
+        let index = LogicalIndexId::new(7).expect("nonzero index");
+        let config = IndexConfig::new(1, Metric::L2).expect("valid config");
+        let manifest =
+            IndexManifest::new(IndexLifecycle::Active, index, config, [7; 32]).expect("manifest");
+        let tree = TreeKey::encode(&[], &[]).expect("empty tree key");
+        let cache = PartitionCache::new(1 << 20);
+        let entries: Vec<ChildEntry> = (0..130_u64)
+            .map(|i| ChildEntry::new(pk(i + 2), vec![i as f32]))
+            .collect();
+        let header = PartitionHeader::new(2, entries.len() as u32, 5, PartitionState::Ready)
+            .expect("header");
+        cache.install(
+            CacheKey::new(index, tree.clone(), pk(1), PartitionKind::Internal),
+            Arc::new(CachedBody::internal(5, entries)),
+        );
+
+        let mut reader = ReadLogicalTxn::for_index(MockReadTxn::new(BTreeMap::new()), &manifest);
+        let limits = child_scan_limits(1).expect("limits");
+        let checks = AtomicUsize::new(0);
+        let mut visited = 0_usize;
+        let error = visit_internal_bodies(
+            &mut reader,
+            &manifest,
+            &tree,
+            &[(pk(1), header)],
+            Some(&cache),
+            limits,
+            &|| {
+                if checks.fetch_add(1, Ordering::Relaxed) >= 1 {
+                    Err(Error::new(ErrorKind::Cancelled))
+                } else {
+                    Ok(())
+                }
+            },
+            &mut |_, _, _| {
+                visited += 1;
+                Ok(())
+            },
+        )
+        .await
+        .expect_err("second checkpoint at entry 64 must cancel cached scan");
+        assert_eq!(error.kind(), ErrorKind::Cancelled);
+        assert_eq!(visited, 64);
+
+        // Even an empty cached body checks cancellation once.
+        let empty_header = PartitionHeader::new(2, 0, 1, PartitionState::Ready).expect("header");
+        cache.install(
+            CacheKey::new(index, tree.clone(), pk(99), PartitionKind::Internal),
+            Arc::new(CachedBody::internal(1, Vec::new())),
+        );
+        let error = visit_internal_bodies(
+            &mut reader,
+            &manifest,
+            &tree,
+            &[(pk(99), empty_header)],
+            Some(&cache),
+            limits,
+            &|| Err(Error::new(ErrorKind::Cancelled)),
+            &mut |_, _, _| Ok(()),
+        )
+        .await
+        .expect_err("empty cached body must still poll check");
+        assert_eq!(error.kind(), ErrorKind::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn hnsw_write_routing_checks_selected_child_ownership_without_scanning_unselected_siblings()
+     {
+        let index = LogicalIndexId::new(7).expect("nonzero index");
+        let n = WRITE_HNSW_MIN_NODES;
+        let config = IndexConfig::new(1, Metric::L2)
+            .expect("config")
+            .with_internal_partition_entries(1, n)
+            .expect("internal entries")
+            .with_local_graph(LocalGraphConfig::new(4, 16, [9; 32]).expect("graph config"));
+        let manifest =
+            IndexManifest::new(IndexLifecycle::Active, index, config, [7; 32]).expect("manifest");
+        let tree = TreeKey::encode(&[], &[]).expect("empty tree key");
+        let codec = ValueCodec::for_index(&manifest);
+        let kernel = kernel_for(&manifest).expect("kernel");
+        let metric_kernel = MetricKernel::new(1, Metric::L2).expect("metric kernel");
+
+        let mut data = BTreeMap::new();
+        let mut put = |key: Vec<u8>, value: PersistentValue| {
+            let encoded = codec.encode(&value).expect("encode");
+            data.insert(key, encoded);
+        };
+
+        // Level-3 root -> two 1024-node level-2 parents pk(2) and pk(3).
+        put(
+            keys::header_key(index, &tree, pk(1)),
+            PersistentValue::PartitionHeader(
+                PartitionHeader::new(3, 2, 1, PartitionState::Ready).expect("root header"),
+            ),
+        );
+        put(
+            keys::child_entry_key(index, &tree, pk(1), pk(2)),
+            PersistentValue::ChildEntry(ChildEntry::new(pk(2), vec![0.0])),
+        );
+        put(
+            keys::child_entry_key(index, &tree, pk(1), pk(3)),
+            PersistentValue::ChildEntry(ChildEntry::new(pk(3), vec![1.0])),
+        );
+
+        // Both level-2 parents own disjoint near leaves plus one shared
+        // duplicate far-away child pk(99_999) at centroid 10_000.0.
+        let shared_child = pk(99_999);
+        let leaf_a = pk(1_000);
+        let leaf_header = PersistentValue::PartitionHeader(
+            PartitionHeader::new(1, 0, 1, PartitionState::Ready).expect("leaf header"),
+        );
+        for (parent, base, near_centroid) in [(pk(2), 1_000_u64, 0.0_f32), (pk(3), 3_000, 10.0)] {
+            let header = PartitionHeader::new(2, n, 1, PartitionState::Ready).expect("header");
+            let mut children = Vec::with_capacity(n as usize);
+            children.push(ChildEntry::new(pk(base), vec![near_centroid]));
+            for offset in 1..u64::from(n - 1) {
+                children.push(ChildEntry::new(
+                    pk(base + offset),
+                    vec![100.0 + offset as f32],
+                ));
+            }
+            children.push(ChildEntry::new(shared_child, vec![10_000.0]));
+
+            let body =
+                InternalBody::try_from_child_entries(&children, 1, &|| Ok(())).expect("body");
+            let records = build_records(
+                &body,
+                metric_kernel,
+                GraphSource {
+                    index,
+                    tree: &tree,
+                    parent,
+                    header,
+                    parameters: manifest.config().local_graph().expect("graph").parameters(),
+                },
+                64 * 1024 * 1024,
+                &|| Ok(()),
+            )
+            .expect("build graph")
+            .records;
+
+            put(
+                keys::header_key(index, &tree, parent),
+                PersistentValue::PartitionHeader(header),
+            );
+            for entry in children {
+                let child = entry.child();
+                put(
+                    keys::child_entry_key(index, &tree, parent, child),
+                    PersistentValue::ChildEntry(entry),
+                );
+                put(keys::header_key(index, &tree, child), leaf_header.clone());
+            }
+            put(
+                keys::graph_descriptor_key(index, &tree, parent),
+                PersistentValue::GraphDescriptor(records.descriptor.clone()),
+            );
+            for (ordinal, chunk) in records.chunks() {
+                put(
+                    keys::graph_chunk_key(index, &tree, parent, ordinal),
+                    PersistentValue::GraphChunk(chunk),
+                );
+            }
+        }
+
+        let cache = PartitionCache::new(64 * 1024 * 1024);
+        let control = RoutingExecution::inline_for_tests(64 * 1024 * 1024);
+
+        // With `write_beam_size = 4`, `beam_width(4, level = 2) == 2`, so both
+        // 1024-node HNSW parents are visited in the same wave. Query near 0.0:
+        // neither HNSW parent selects the far-away duplicate sibling
+        // `shared_child`, so hot write routing succeeds without an O(N)
+        // unselected-sibling scan (ADR 0019).
+        let near_query = kernel.preprocess(&[0.0]).expect("preprocess");
+        let mut reader = ReadLogicalTxn::for_index(MockReadTxn::new(data.clone()), &manifest);
+        let GroupedDescent::Routed(routes) = descend_grouped_with_beam(
+            &mut reader,
+            &manifest,
+            &kernel,
+            &tree,
+            pk(1),
+            &[&near_query],
+            4,
+            Some(&cache),
+            Some(&control),
+        )
+        .await
+        .expect("unselected duplicate sibling is deferred to Index::verify") else {
+            panic!("expected routed result");
+        };
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].leaf(), leaf_a);
+
+        // Query near 10_000.0: both HNSW parents select `shared_child`, and
+        // `incoming_owners` fails closed with Corruption.
+        let far_query = kernel.preprocess(&[10_000.0]).expect("preprocess");
+        let mut reader = ReadLogicalTxn::for_index(MockReadTxn::new(data), &manifest);
+        let error = descend_grouped_with_beam(
+            &mut reader,
+            &manifest,
+            &kernel,
+            &tree,
+            pk(1),
+            &[&far_query],
+            4,
+            Some(&cache),
+            Some(&control),
+        )
+        .await
+        .err()
+        .expect("HNSW-selected duplicate child must fail closed");
+        assert_eq!(error.kind(), ErrorKind::Corruption);
+    }
 }

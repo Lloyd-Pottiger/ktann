@@ -30,9 +30,7 @@ mod discovery;
 mod relocation;
 mod transitions;
 
-pub(crate) use authority::{
-    authority_for_update, read_authority, read_authority_batch, read_authority_pair,
-};
+pub(crate) use authority::{authority_for_update, read_authority_pair};
 pub(crate) use discovery::{IncomingEdgeProof, LevelCandidate, same_level_candidates};
 pub use relocation::{
     LeafDrainEntry, Movement, read_child_drain_candidates, read_leaf_drain_candidates,

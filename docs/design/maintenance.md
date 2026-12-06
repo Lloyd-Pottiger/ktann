@@ -33,8 +33,10 @@ the mutation result or correctness; any dropped offer is recovered from the
 index's persisted `MaintenanceHint` prefix.
 
 Graph-enabled indexes use the [foreground write routing policy](partition-local-hnsw.md#foreground-write-routing).
-Approximate selection preserves exact membership, complete child ownership
-validation, and final mutation fences. Indexes without local graphs route
+Approximate selection preserves exact membership, selected-child ownership
+validation (with tree-wide unique parent/child ownership audited offline by
+`Index::verify` under [ADR 0019](../adr/0019-fail-closed-and-verify-offline.md)),
+and final mutation fences. Indexes without local graphs route
 exactly. Foreground write routing, split training, drain placement, and merge
 target selection all use [`MetricKernel::clustering_metric`](../../src/search/numeric.rs)
 via `placement_distance_validated` (ADR 0031 bit-deterministic fixed
@@ -45,11 +47,15 @@ for `InnerProduct` MIPS queries.
 
 Grouped foreground routing may reuse committed internal bodies from the shared
 Partition Cache ([ADR 0023](../adr/0023-committed-internal-routing-cache.md)).
-It reads Header and State in the current transaction, checks the body epoch, and
-still update-protects the selected leaf and incoming edge. Cache fills happen
+Under [ADR 0019](../adr/0019-fail-closed-and-verify-offline.md), it reads each
+visited partition's Header in the current transaction—reading and cross-checking
+State fail-closed only when the Header is non-`Ready`, while `Index::verify`
+audits `Ready` Header/State consistency offline—checks the body epoch, and still
+update-protects the selected leaf and incoming edge. Cache fills happen
 only in preparation before internal changes are staged; lazy creation writes
 only a leaf root. Aborting the mutation cannot publish uncommitted body data.
-Misses load via unified `scan_bodies_lockstep` (`BODY_PREFETCH_BATCH = 64`,
+Misses load via unified `scan_bodies_lockstep` (`CHILD_SCAN_PAGE = 256` per
+internal descent page; `BODY_PREFETCH_BATCH = 256`,
 `BODY_PREFETCH_MAX_BYTES = 16 MiB`); when the cache is disabled or a body
 exceeds capacity, the same bounded lockstep scan serves it without cache
 installation.

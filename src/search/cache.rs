@@ -2914,7 +2914,7 @@ pub(crate) async fn visit_internal_bodies<R: LogicalReader>(
     let mut miss_scans = Vec::new();
     for (index, (&(partition, header), hit)) in bodies.iter().zip(cached).enumerate() {
         if let Some(body) = hit {
-            visit_cached_internal_body(index, header, &body, visit)?;
+            visit_cached_internal_body(index, header, &body, check, visit)?;
         } else {
             let request = BodyRequest {
                 tree_key,
@@ -2932,7 +2932,7 @@ pub(crate) async fn visit_internal_bodies<R: LogicalReader>(
 
     let completed = scan_bodies_lockstep(reader, manifest, miss_scans, limits, check).await?;
     for (index, (_, body)) in miss_indices.into_iter().zip(&completed) {
-        visit_cached_internal_body(index, bodies[index].1, body, visit)?;
+        visit_cached_internal_body(index, bodies[index].1, body, check, visit)?;
     }
     if let Some(cache) = cache {
         cache.install_batch(completed);
@@ -2940,11 +2940,14 @@ pub(crate) async fn visit_internal_bodies<R: LogicalReader>(
     Ok(())
 }
 
-/// Validates and visits every child entry of an internal `CachedBody`.
+/// Validates and visits every child entry of an internal `CachedBody`,
+/// polling `check` every 64 entries so warm-cache and post-scan loops stay
+/// cooperatively cancellable.
 fn visit_cached_internal_body(
     index: usize,
     header: PartitionHeader,
     body: &CachedBody,
+    check: &(impl Fn() -> Result<()> + Sync),
     visit: &mut impl FnMut(usize, PartitionKey, &[f32]) -> Result<()>,
 ) -> Result<()> {
     let internal = match body.entries() {
@@ -2955,7 +2958,11 @@ fn visit_cached_internal_body(
     if internal.len() != header.entry_count() as usize {
         return Err(Error::new(ErrorKind::Corruption));
     }
+    check()?;
     for (ordinal, &child) in internal.keys().iter().enumerate() {
+        if ordinal > 0 && ordinal % 64 == 0 {
+            check()?;
+        }
         visit(index, child, internal.centroid(ordinal))?;
     }
     Ok(())

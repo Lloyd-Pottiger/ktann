@@ -24,8 +24,9 @@ use ktann::runtime::{RetryPolicy, Runtime};
 use ktann::storage::backend::{Backend, WriteTxn};
 use ktann::storage::keys::{self, LogicalKey, TreeKey};
 use ktann::storage::values::{
-    DrainHeader, IndexIdAllocator, IndexManifest, LeafEntry, OpaquePayload, PartitionHeader,
-    PartitionState, PartitionSynopsis, PersistentValue, RecordLocation, ValueCodec,
+    ChildEntry, DrainHeader, IndexIdAllocator, IndexManifest, LeafEntry, OpaquePayload,
+    PartitionHeader, PartitionState, PartitionSynopsis, PartitionTransition, PersistentValue,
+    RecordLocation, ValueCodec,
 };
 use ktann::storage::{ReadLogicalTxn, WriteLogicalTxn};
 use tokio_util::sync::CancellationToken;
@@ -568,6 +569,190 @@ async fn missing_partition_state_is_reachability() {
         .expect("verify");
     assert_eq!(kinds(&report), vec![VerifyIssueKind::Reachability]);
     assert_eq!(report.issues[0].partition_key, pk(1));
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ready_header_with_draining_state_is_reachability() {
+    let (backend, runtime, index, manifest) = two_record_setup().await;
+    // Steady-state routing skips `LogicalKey::State` reads on `Ready` Headers
+    // under ADR 0019; offline `Index::verify` must still audit the pair and
+    // flag a `Ready` Header paired with a `DrainingSplit` State.
+    typed_put(
+        &backend,
+        &manifest,
+        LogicalKey::State {
+            index: index.logical_index_id(),
+            tree_key: tree_key(1),
+            partition: pk(1),
+        },
+        PersistentValue::PartitionState(PartitionTransition::DrainingSplit {
+            left: pk(2),
+            right: pk(3),
+            started_at_unix_millis: 0,
+        }),
+    )
+    .await;
+    let report = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify");
+    assert!(report.complete);
+    assert!(
+        report.issues.iter().any(
+            |issue| issue.kind == VerifyIssueKind::Reachability && issue.partition_key == pk(1)
+        ),
+        "expected Reachability issue on pk(1), got {:?}",
+        report.issues
+    );
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn duplicate_incoming_child_reference_is_membership() {
+    let (backend, runtime, index) = setup(config_with(1, Some((1, 2)))).await;
+    insert_all(
+        &index,
+        (0..4_u32).map(|id| record(id, id as f32, 1)).collect(),
+    )
+    .await;
+    let manifest = support::read_manifest(&backend, index.logical_index_id()).await;
+    let retry = RetryPolicy::for_fixup(&RuntimeConfig::default());
+    let mut clock = 1_000_u64;
+    for _ in 0..16 {
+        let outcome = split::advance(&backend, &manifest, &tree_key(1), pk(1), clock, &retry)
+            .await
+            .expect("advance root split");
+        clock += 100;
+        if matches!(outcome, Advance::Idle | Advance::Completed { .. }) {
+            break;
+        }
+    }
+
+    // Build a 3-level tree where two level-2 parents both hold a ChildEntry to
+    // the same level-1 leaf (pk(2)), keeping counts exact so only dual parent
+    // ownership fires. Offline `Index::verify` must report Membership for the
+    // doubly owned child (ADR 0019).
+    let id = index.logical_index_id();
+    let tk = tree_key(1);
+    let ready = PersistentValue::PartitionState(PartitionTransition::Ready {
+        started_at_unix_millis: 0,
+    });
+    let hdr = |level, count| {
+        PersistentValue::PartitionHeader(
+            PartitionHeader::new(level, count, 1, PartitionState::Ready).expect("header"),
+        )
+    };
+    let edge =
+        |child, centroid| PersistentValue::ChildEntry(ChildEntry::new(child, vec![centroid]));
+    // Remove root's direct edges to leaves pk(2) and pk(3), then wire:
+    // pk(1) (L3) -> pk(4) (L2, owns pk(2)) and pk(5) (L2, owns pk(2) and pk(3)).
+    raw_delete(&backend, keys::child_entry_key(id, &tk, pk(1), pk(2))).await;
+    raw_delete(&backend, keys::child_entry_key(id, &tk, pk(1), pk(3))).await;
+    for (k, v) in [
+        (
+            LogicalKey::TreeManifest {
+                index: id,
+                tree_key: tk.clone(),
+            },
+            PersistentValue::TreeManifest(ktann::storage::values::TreeManifest::new(pk(5))),
+        ),
+        (
+            LogicalKey::Header {
+                index: id,
+                tree_key: tk.clone(),
+                partition: pk(1),
+            },
+            hdr(3, 2),
+        ),
+        (
+            LogicalKey::Header {
+                index: id,
+                tree_key: tk.clone(),
+                partition: pk(4),
+            },
+            hdr(2, 1),
+        ),
+        (
+            LogicalKey::State {
+                index: id,
+                tree_key: tk.clone(),
+                partition: pk(4),
+            },
+            ready.clone(),
+        ),
+        (
+            LogicalKey::Header {
+                index: id,
+                tree_key: tk.clone(),
+                partition: pk(5),
+            },
+            hdr(2, 2),
+        ),
+        (
+            LogicalKey::State {
+                index: id,
+                tree_key: tk.clone(),
+                partition: pk(5),
+            },
+            ready,
+        ),
+        (
+            LogicalKey::ChildEntry {
+                index: id,
+                tree_key: tk.clone(),
+                partition: pk(1),
+                child: pk(4),
+            },
+            edge(pk(4), 0.0),
+        ),
+        (
+            LogicalKey::ChildEntry {
+                index: id,
+                tree_key: tk.clone(),
+                partition: pk(1),
+                child: pk(5),
+            },
+            edge(pk(5), 10.0),
+        ),
+        (
+            LogicalKey::ChildEntry {
+                index: id,
+                tree_key: tk.clone(),
+                partition: pk(4),
+                child: pk(2),
+            },
+            edge(pk(2), 0.0),
+        ),
+        (
+            LogicalKey::ChildEntry {
+                index: id,
+                tree_key: tk.clone(),
+                partition: pk(5),
+                child: pk(2),
+            },
+            edge(pk(2), 0.0),
+        ),
+        (
+            LogicalKey::ChildEntry {
+                index: id,
+                tree_key: tk.clone(),
+                partition: pk(5),
+                child: pk(3),
+            },
+            edge(pk(3), 10.0),
+        ),
+    ] {
+        typed_put(&backend, &manifest, k, v).await;
+    }
+
+    let report = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify");
+    assert!(report.complete);
+    assert_eq!(kinds(&report), vec![VerifyIssueKind::Membership]);
+    assert_eq!(report.issues[0].partition_key, pk(2));
     runtime.shutdown().await.expect("shutdown");
 }
 

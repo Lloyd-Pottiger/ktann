@@ -1,17 +1,22 @@
 //! Initial tree routing and empty-root growth contract tests.
 
+use std::sync::{Arc, Mutex};
+
 use bytes::Bytes;
-use ktann::api::{ErrorKind, PartitionKey};
+use ktann::api::{DataType, ErrorKind, PartitionKey, Result};
 use ktann::maintenance::routing::{
     Route, route_leaf, route_leaf_for_write, route_leaf_for_write_with_beam,
 };
-use ktann::storage::backend::{Backend, ReadOps, WriteTxn};
-use ktann::storage::keys::{self, LogicalKey, TreeKey};
-use ktann::storage::tree_manifest;
+use ktann::storage::backend::{
+    Backend, CommitStart, InsertOutcome, Mutation as BackendMutation, ReadOps, ReadTxn, ScanLimits,
+    ScanPage, WriteTxn,
+};
+use ktann::storage::keys::{self, KeyRange, LogicalKey, TreeKey};
 use ktann::storage::values::{
     ChildEntry, IndexManifest, PartitionCentroid, PartitionHeader, PartitionState,
     PartitionTransition, PersistentValue, TreeManifest,
 };
+use ktann::storage::{ReadLogicalTxn, WriteLogicalTxn, tree_manifest};
 
 use support::MemoryBackend;
 use support::builders::{create_committed_tree, id, manifest, pk, read_txn, tree_key, write_txn};
@@ -44,9 +49,10 @@ fn state_key_at(tree_key: &TreeKey, partition: PartitionKey) -> LogicalKey {
     }
 }
 
-/// The State value of a stable partition. Every fixture `header` is paired
-/// with one because routing validates both authority values of every visited
-/// partition against each other.
+/// The State value of a stable partition. Fixtures pair every `Ready` header
+/// with a matching State key so topologies remain valid for offline
+/// `Index::verify`, even though steady-state routing skips `State` reads on
+/// `Ready` partitions (ADR 0019).
 fn ready_state() -> PersistentValue {
     PersistentValue::PartitionState(PartitionTransition::Ready {
         started_at_unix_millis: 0,
@@ -920,34 +926,311 @@ async fn a_draining_header_without_matching_state_is_corruption() {
     assert_eq!(error.kind(), ErrorKind::Corruption);
 }
 
+/// A transparent transaction wrapper that records every point/batch key read so
+/// routing tests can prove steady-state `Ready` descents never touch
+/// `LogicalKey::State`.
+struct RecordingTxn<T> {
+    inner: T,
+    read_keys: Arc<Mutex<Vec<Bytes>>>,
+}
+
+impl<T> RecordingTxn<T> {
+    fn new(inner: T) -> (Self, Arc<Mutex<Vec<Bytes>>>) {
+        let read_keys = Arc::new(Mutex::new(Vec::new()));
+        (
+            Self {
+                inner,
+                read_keys: Arc::clone(&read_keys),
+            },
+            read_keys,
+        )
+    }
+}
+
+fn decoded_keys(log: &Arc<Mutex<Vec<Bytes>>>) -> Vec<LogicalKey> {
+    log.lock()
+        .expect("read log lock")
+        .iter()
+        .map(|raw| keys::decode_key(&[DataType::I64], raw).expect("canonical key"))
+        .collect()
+}
+
+impl<T: ReadOps> ReadOps for RecordingTxn<T> {
+    async fn get(&mut self, key: Bytes) -> Result<Option<Bytes>> {
+        self.read_keys
+            .lock()
+            .expect("read log lock")
+            .push(key.clone());
+        self.inner.get(key).await
+    }
+
+    async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
+        self.read_keys
+            .lock()
+            .expect("read log lock")
+            .extend(keys.iter().cloned());
+        self.inner.batch_get(keys).await
+    }
+
+    async fn scan(&mut self, range: &KeyRange, limits: ScanLimits) -> Result<ScanPage> {
+        self.inner.scan(range, limits).await
+    }
+
+    async fn batch_scan(
+        &mut self,
+        ranges: &[KeyRange],
+        limits: ScanLimits,
+    ) -> Result<Vec<ScanPage>> {
+        self.inner.batch_scan(ranges, limits).await
+    }
+}
+
+impl<T: ReadTxn> ReadTxn for RecordingTxn<T> {}
+
+impl<T: WriteTxn> WriteTxn for RecordingTxn<T> {
+    async fn get_for_update(&mut self, key: Bytes) -> Result<Option<Bytes>> {
+        self.read_keys
+            .lock()
+            .expect("read log lock")
+            .push(key.clone());
+        self.inner.get_for_update(key).await
+    }
+
+    async fn batch_get_for_update(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
+        self.read_keys
+            .lock()
+            .expect("read log lock")
+            .extend(keys.iter().cloned());
+        self.inner.batch_get_for_update(keys).await
+    }
+
+    async fn put(&mut self, key: Bytes, value: Bytes) -> Result<()> {
+        self.inner.put(key, value).await
+    }
+
+    async fn insert(&mut self, key: Bytes, value: Bytes) -> Result<InsertOutcome> {
+        self.inner.insert(key, value).await
+    }
+
+    async fn delete(&mut self, key: Bytes) -> Result<()> {
+        self.inner.delete(key).await
+    }
+
+    async fn batch_mutate(&mut self, mutations: Vec<BackendMutation>) -> Result<()> {
+        self.inner.batch_mutate(mutations).await
+    }
+
+    async fn clear_range(&mut self, range: &KeyRange) -> Result<()> {
+        self.inner.clear_range(range).await
+    }
+
+    async fn commit_with(self, start: CommitStart) -> Result<()> {
+        self.inner.commit_with(start).await
+    }
+
+    async fn rollback(self) {
+        self.inner.rollback().await;
+    }
+}
+
 #[tokio::test]
-async fn a_ready_header_with_a_draining_state_is_corruption() {
+async fn steady_state_ready_routing_skips_state_key_reads() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
     let key = tree_key(1);
     create_committed_tree(&backend, &manifest, &key).await;
-
-    // The Header claims Ready but the State value is mid-split: every
-    // descent hop validates the pair against each other, whatever the
-    // Header's discriminator would imply on its own.
     write_topology(
         &backend,
         &manifest,
-        vec![(
-            state_key_at(&key, pk(1)),
-            PersistentValue::PartitionState(PartitionTransition::DrainingSplit {
-                left: pk(2),
-                right: pk(3),
-                started_at_unix_millis: 0,
-            }),
-        )],
+        vec![
+            (header_key_at(&key, pk(1)), header(3, 2)),
+            (header_key_at(&key, pk(2)), header(2, 2)),
+            (header_key_at(&key, pk(3)), header(2, 2)),
+            (header_key_at(&key, pk(4)), header(1, 0)),
+            (header_key_at(&key, pk(5)), header(1, 0)),
+            (header_key_at(&key, pk(6)), header(1, 0)),
+            (header_key_at(&key, pk(7)), header(1, 0)),
+            (state_key_at(&key, pk(2)), ready_state()),
+            (state_key_at(&key, pk(3)), ready_state()),
+            (state_key_at(&key, pk(4)), ready_state()),
+            (state_key_at(&key, pk(5)), ready_state()),
+            (state_key_at(&key, pk(6)), ready_state()),
+            (state_key_at(&key, pk(7)), ready_state()),
+            (edge_key_at(&key, pk(1), pk(2)), edge(pk(2), 0.0)),
+            (edge_key_at(&key, pk(1), pk(3)), edge(pk(3), 10.0)),
+            (edge_key_at(&key, pk(2), pk(4)), edge(pk(4), 0.0)),
+            (edge_key_at(&key, pk(2), pk(5)), edge(pk(5), 4.0)),
+            (edge_key_at(&key, pk(3), pk(6)), edge(pk(6), 8.0)),
+            (edge_key_at(&key, pk(3), pk(7)), edge(pk(7), 12.0)),
+        ],
     )
     .await;
 
-    let error = route_leaf(&mut read_txn(&backend, &manifest).await, &key, &[1.0])
+    // Single-vector read descent through Ready partitions reads zero State keys.
+    let (raw_read, read_log) = RecordingTxn::new(backend.begin_read().await.expect("begin read"));
+    let mut rtxn = ReadLogicalTxn::for_index(raw_read, &manifest);
+    let route = route_leaf(&mut rtxn, &key, &[3.5])
         .await
-        .expect_err("header/state disagreement");
+        .expect("route")
+        .expect("tree exists");
+    assert_eq!(route.leaf(), pk(5));
+    let read_keys = decoded_keys(&read_log);
+    assert!(
+        !read_keys
+            .iter()
+            .any(|k| matches!(k, LogicalKey::State { .. })),
+        "steady-state read routing must not read State keys: {read_keys:?}"
+    );
+    assert!(read_keys.contains(&header_key_at(&key, pk(1))));
+    assert!(read_keys.contains(&header_key_at(&key, pk(2))));
+    assert!(read_keys.contains(&header_key_at(&key, pk(5))));
+
+    // Multi-partition wave write descent (beam = 4) visits both level-2 parents
+    // and all four leaves, plus root prefetch and final write validation, with
+    // zero State key reads.
+    let (raw_write, write_log) =
+        RecordingTxn::new(backend.begin_write().await.expect("begin write"));
+    let mut wtxn = WriteLogicalTxn::for_index(
+        raw_write,
+        &manifest,
+        backend.hard_limits(),
+        backend.admission_budget(),
+    );
+    let route = route_leaf_for_write_with_beam(&mut wtxn, &key, &[3.5], 500, 4)
+        .await
+        .expect("write route");
+    assert_eq!(route.leaf(), pk(5));
+    wtxn.rollback().await;
+    let write_keys = decoded_keys(&write_log);
+    assert!(
+        !write_keys
+            .iter()
+            .any(|k| matches!(k, LogicalKey::State { .. })),
+        "steady-state write routing must not read State keys: {write_keys:?}"
+    );
+    for partition in [pk(1), pk(2), pk(3), pk(4), pk(5), pk(6), pk(7)] {
+        assert!(
+            write_keys.contains(&header_key_at(&key, partition)),
+            "expected Header read for {partition:?} in {write_keys:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn mixed_wave_reads_state_only_for_non_ready_partitions_and_rejects_ready_split_source() {
+    let backend = MemoryBackend::new();
+    let manifest = manifest();
+    let key = tree_key(1);
+    create_committed_tree(&backend, &manifest, &key).await;
+    // Root -> Ready pk(2) and Splitting pk(3) (with matching State).
+    write_topology(
+        &backend,
+        &manifest,
+        vec![
+            (header_key_at(&key, pk(1)), header(2, 2)),
+            (header_key_at(&key, pk(2)), header(1, 0)),
+            (
+                header_key_at(&key, pk(3)),
+                PersistentValue::PartitionHeader(
+                    PartitionHeader::new(1, 0, 0, PartitionState::Splitting).expect("header"),
+                ),
+            ),
+            (state_key_at(&key, pk(2)), ready_state()),
+            (
+                state_key_at(&key, pk(3)),
+                PersistentValue::PartitionState(PartitionTransition::Splitting {
+                    left: pk(4),
+                    right: pk(5),
+                    started_at_unix_millis: 0,
+                }),
+            ),
+            (edge_key_at(&key, pk(1), pk(2)), edge(pk(2), 0.0)),
+            (edge_key_at(&key, pk(1), pk(3)), edge(pk(3), 10.0)),
+        ],
+    )
+    .await;
+
+    let (raw_write, write_log) =
+        RecordingTxn::new(backend.begin_write().await.expect("begin write"));
+    let mut wtxn = WriteLogicalTxn::for_index(
+        raw_write,
+        &manifest,
+        backend.hard_limits(),
+        backend.admission_budget(),
+    );
+    let route = route_leaf_for_write_with_beam(&mut wtxn, &key, &[1.0], 500, 4)
+        .await
+        .expect("mixed wave write route");
+    assert_eq!(route.leaf(), pk(2));
+    wtxn.rollback().await;
+    let keys_read = decoded_keys(&write_log);
+    let state_reads: Vec<PartitionKey> = keys_read
+        .iter()
+        .filter_map(|k| match k {
+            LogicalKey::State { partition, .. } => Some(*partition),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        state_reads,
+        vec![pk(3)],
+        "only the non-Ready partition in the wave should read State"
+    );
+
+    // Corrupting pk(3)'s State to Ready while its Header remains Splitting must
+    // fail closed as Corruption.
+    write_topology(
+        &backend,
+        &manifest,
+        vec![(state_key_at(&key, pk(3)), ready_state())],
+    )
+    .await;
+    let mut wtxn = write_txn(&backend, &manifest).await;
+    let error = route_leaf_for_write_with_beam(&mut wtxn, &key, &[1.0], 500, 4)
+        .await
+        .expect_err("non-Ready Header with disagreeing State must fail closed");
     assert_eq!(error.kind(), ErrorKind::Corruption);
+    wtxn.rollback().await;
+
+    // An internal ReceivingSplit target whose source Header is Ready fails
+    // closed immediately without reading the source's State key.
+    let key2 = tree_key(2);
+    create_committed_tree(&backend, &manifest, &key2).await;
+    write_topology(
+        &backend,
+        &manifest,
+        vec![
+            (header_key_at(&key2, pk(1)), header(3, 1)),
+            (
+                header_key_at(&key2, pk(2)),
+                PersistentValue::PartitionHeader(
+                    PartitionHeader::new(2, 0, 0, PartitionState::ReceivingSplit).expect("header"),
+                ),
+            ),
+            (
+                state_key_at(&key2, pk(2)),
+                PersistentValue::PartitionState(PartitionTransition::ReceivingSplit {
+                    source: pk(3),
+                    started_at_unix_millis: 0,
+                }),
+            ),
+            (header_key_at(&key2, pk(3)), header(2, 0)),
+            (state_key_at(&key2, pk(3)), ready_state()),
+            (edge_key_at(&key2, pk(1), pk(2)), edge(pk(2), 0.0)),
+        ],
+    )
+    .await;
+    let (raw_read, read_log) = RecordingTxn::new(backend.begin_read().await.expect("begin read"));
+    let mut rtxn = ReadLogicalTxn::for_index(raw_read, &manifest);
+    let error = route_leaf(&mut rtxn, &key2, &[0.0])
+        .await
+        .expect_err("ReceivingSplit with Ready source must fail closed");
+    assert_eq!(error.kind(), ErrorKind::Corruption);
+    let keys_read = decoded_keys(&read_log);
+    assert!(
+        !keys_read.contains(&state_key_at(&key2, pk(3))),
+        "Ready source for ReceivingSplit fails closed from Header without reading source State: {keys_read:?}"
+    );
 }
 
 #[tokio::test]
