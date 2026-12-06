@@ -17,6 +17,7 @@ imbl = { version = "7", default-features = false }
 ktann = { path = ".." }
 
 [dev-dependencies]
+ktann = { path = "..", features = ["test-support"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 [lints]
