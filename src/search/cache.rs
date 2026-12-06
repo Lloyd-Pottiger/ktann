@@ -61,8 +61,8 @@ const BODY_SCAN_LIMITS: ScanLimits = ScanLimits {
 /// Number of cache-line-aligned shards partitioning `PartitionCache`.
 const NUM_SHARDS: usize = 16;
 
-/// Stack-allocated link buffer limit for [`ShardGroups`], avoiding heap
-/// allocation for common search/rerank batch waves without inflating stack
+/// Stack-allocated link buffer limit for multi-item shard grouping, avoiding
+/// heap allocation for common search/rerank batch waves without inflating stack
 /// frames when [`BODY_PREFETCH_BATCH`] is larger.
 const INLINE_SHARD_BATCH: usize = 64;
 
@@ -70,7 +70,7 @@ const INLINE_SHARD_BATCH: usize = 64;
 /// inside a shard arena.
 const NONE_IDX: u32 = u32::MAX;
 
-/// Sentinel for an absent item link inside [`ShardGroups`].
+/// Sentinel for an absent item link during multi-item shard grouping.
 const GROUP_NONE: usize = usize::MAX;
 
 /// Minimum arena length before sparse-shard compaction runs (`live * 4 < arena.len()`).
@@ -182,11 +182,7 @@ impl<'a> CacheKeyRef<'a> {
             tree_key: self.tree_key.clone(),
             partition: self.partition,
             kind: self.kind,
-            record_id: if self.record_id.is_empty() {
-                Bytes::new()
-            } else {
-                Bytes::copy_from_slice(self.record_id)
-            },
+            record_id: Bytes::copy_from_slice(self.record_id),
         }
     }
 
@@ -449,16 +445,7 @@ impl InternalBody {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Self> {
         check()?;
-        let centroid_len = count
-            .checked_mul(dimension)
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-        let mut keys = Vec::new();
-        keys.try_reserve_exact(count)
-            .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-        let mut centroids = Vec::new();
-        centroids
-            .try_reserve_exact(centroid_len)
-            .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
+        let (mut keys, mut centroids) = try_alloc_soa_buffers(count, dimension)?;
         let mut dispersions = Vec::new();
         let mut previous: Option<PartitionKey> = None;
         for (index, (child, coords, dispersion)) in entries.enumerate() {
@@ -505,16 +492,7 @@ impl InternalBody {
         let out_len = surviving
             .checked_add(added.len())
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-        let centroid_len = out_len
-            .checked_mul(dim)
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-        let mut keys = Vec::new();
-        keys.try_reserve_exact(out_len)
-            .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-        let mut centroids = Vec::new();
-        centroids
-            .try_reserve_exact(centroid_len)
-            .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
+        let (mut keys, mut centroids) = try_alloc_soa_buffers(out_len, dim)?;
         let mut dispersions = Vec::new();
 
         let mut old_idx = 0_usize;
@@ -538,24 +516,26 @@ impl InternalBody {
                 (None, Some(_)) => false,
                 (None, None) => break,
             };
-            let out_idx = keys.len();
-            if take_old {
-                let key = self.keys[old_idx];
-                if keys.last().is_some_and(|&prev| prev >= key) {
-                    return Err(Error::new(ErrorKind::Corruption));
-                }
-                keys.push(key);
-                centroids.extend_from_slice(self.centroid(old_idx));
-                push_lazy_dispersion(&mut dispersions, out_idx, self.dispersion(old_idx));
+            let (key, coords, dispersion) = if take_old {
+                let idx = old_idx;
                 old_idx += 1;
+                (self.keys[idx], self.centroid(idx), self.dispersion(idx))
             } else if let Some((&add_key, add_centroid)) = added_iter.next() {
-                if keys.last().is_some_and(|&prev| prev >= add_key) {
-                    return Err(Error::new(ErrorKind::Corruption));
-                }
-                keys.push(add_key);
-                centroids.extend_from_slice(add_centroid.components());
-                push_lazy_dispersion(&mut dispersions, out_idx, add_centroid.dispersion());
+                (
+                    add_key,
+                    add_centroid.components(),
+                    add_centroid.dispersion(),
+                )
+            } else {
+                break;
+            };
+            if keys.last().is_some_and(|&prev| prev >= key) {
+                return Err(Error::new(ErrorKind::Corruption));
             }
+            let out_idx = keys.len();
+            keys.push(key);
+            centroids.extend_from_slice(coords);
+            push_lazy_dispersion(&mut dispersions, out_idx, dispersion);
         }
         if removed_seen != removed.len() {
             return Err(Error::new(ErrorKind::Corruption));
@@ -657,6 +637,23 @@ impl InternalBody {
     }
 }
 
+/// Reserves exact uninitialized-length SoA buffers (`keys`, `centroids`) for
+/// `count` children of `dimension`, failing closed with `LimitExceeded` on
+/// overflow or allocation failure.
+fn try_alloc_soa_buffers(count: usize, dimension: usize) -> Result<(Vec<PartitionKey>, Vec<f32>)> {
+    let centroid_len = count
+        .checked_mul(dimension)
+        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+    let mut keys = Vec::new();
+    keys.try_reserve_exact(count)
+        .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
+    let mut centroids = Vec::new();
+    centroids
+        .try_reserve_exact(centroid_len)
+        .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
+    Ok((keys, centroids))
+}
+
 /// Appends one child's dispersion into a lazily allocated `Vec<f64>`.
 ///
 /// Keeps `dispersions` empty (0 heap allocations) until the first non-zero
@@ -698,16 +695,7 @@ impl InternalBodyBuilder {
     /// multi-page cold graph loads avoid centroid reallocations and shrink
     /// copies in [`Self::finish`].
     pub(crate) fn try_with_exact_capacity(dimension: usize, exact_items: usize) -> Result<Self> {
-        let centroid_len = exact_items
-            .checked_mul(dimension)
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-        let mut keys = Vec::new();
-        keys.try_reserve_exact(exact_items)
-            .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-        let mut centroids = Vec::new();
-        centroids
-            .try_reserve_exact(centroid_len)
-            .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
+        let (keys, centroids) = try_alloc_soa_buffers(exact_items, dimension)?;
         Ok(Self {
             dimension,
             keys,
@@ -977,15 +965,13 @@ enum ArenaSlot {
 }
 
 /// One shard's lock-protected entries, intrusive XXH3 bucket table, and O(1)
-/// S3-FIFO queues.
+/// S3-FIFO queues (`Small`, `Main`, and `Internal` indexed by [`QueueKind`]).
 struct CacheShard {
     buckets: Vec<u32>,
     len: usize,
     arena: Vec<ArenaSlot>,
     free_head: u32,
-    small: IntrusiveQueue,
-    main: IntrusiveQueue,
-    internal: IntrusiveQueue,
+    queues: [IntrusiveQueue; 3],
     /// Recent small-queue eviction history as compact 64-bit XXH3 key digests.
     ghost_set: HashSet<u64, BuildHasherDefault<PassThroughHasher>>,
     ghost_order: VecDeque<u64>,
@@ -998,9 +984,7 @@ impl CacheShard {
             len: 0,
             arena: Vec::new(),
             free_head: NONE_IDX,
-            small: IntrusiveQueue::new(),
-            main: IntrusiveQueue::new(),
-            internal: IntrusiveQueue::new(),
+            queues: [IntrusiveQueue::new(); 3],
             ghost_set: HashSet::with_hasher(BuildHasherDefault::default()),
             ghost_order: VecDeque::new(),
         }
@@ -1013,28 +997,19 @@ impl CacheShard {
 struct SlotFlags(u8);
 
 impl SlotFlags {
-    const KIND_MASK: u8 = 0b11;
-    const QUEUE_SHIFT: u8 = 2;
-    const QUEUE_MASK: u8 = 0b11 << Self::QUEUE_SHIFT;
-
     #[inline]
     const fn new(kind: PartitionKind, queue: QueueKind) -> Self {
-        Self((kind as u8) | ((queue as u8) << Self::QUEUE_SHIFT))
+        Self((kind as u8) | ((queue as u8) << 2))
     }
 
     #[inline]
     const fn kind(self) -> PartitionKind {
-        match self.0 & Self::KIND_MASK {
-            0 => PartitionKind::Leaf,
-            1 => PartitionKind::Internal,
-            2 => PartitionKind::Synopsis,
-            _ => PartitionKind::Record,
-        }
+        PartitionKind::ALL[(self.0 & 0b11) as usize]
     }
 
     #[inline]
     const fn queue(self) -> QueueKind {
-        match (self.0 & Self::QUEUE_MASK) >> Self::QUEUE_SHIFT {
+        match self.0 >> 2 {
             0 => QueueKind::Small,
             1 => QueueKind::Main,
             _ => QueueKind::Internal,
@@ -1042,8 +1017,8 @@ impl SlotFlags {
     }
 
     #[inline]
-    const fn with_queue(self, queue: QueueKind) -> Self {
-        Self::new(self.kind(), queue)
+    fn set_queue(&mut self, queue: QueueKind) {
+        self.0 = (self.0 & 0b11) | ((queue as u8) << 2);
     }
 }
 
@@ -1072,32 +1047,15 @@ const _: () = {
 };
 
 impl CacheSlot {
-    /// Compares this slot's compact key against raw key components.
+    /// Compares this slot's compact key against a borrowed lookup key.
     #[inline]
-    fn matches_parts(
-        &self,
-        index: LogicalIndexId,
-        tree_key: &[u8],
-        partition: PartitionKey,
-        kind: PartitionKind,
-        record_id: &[u8],
-    ) -> bool {
+    fn matches_key(&self, key: CacheKeyRef<'_>) -> bool {
         let tree_len = usize::from(self.tree_key_len);
-        self.partition == partition
-            && self.index == index
-            && self.flags.kind() == kind
-            && &self.key_bytes[..tree_len] == tree_key
-            && &self.key_bytes[tree_len..] == record_id
-    }
-
-    #[inline]
-    const fn queue(&self) -> QueueKind {
-        self.flags.queue()
-    }
-
-    #[inline]
-    fn set_queue(&mut self, queue: QueueKind) {
-        self.flags = self.flags.with_queue(queue);
+        self.partition == key.partition
+            && self.index == key.index
+            && self.flags.kind() == key.kind
+            && &self.key_bytes[..tree_len] == key.tree_key.as_bytes()
+            && &self.key_bytes[tree_len..] == key.record_id
     }
 }
 
@@ -1105,19 +1063,12 @@ impl CacheSlot {
 /// allocations when both slices are empty.
 fn pack_key_bytes(tree_key: &[u8], record_id: &[u8]) -> Option<(Box<[u8]>, u16)> {
     let tree_len = u16::try_from(tree_key.len()).ok()?;
-    if tree_key.is_empty() && record_id.is_empty() {
-        return Some((Box::from([]), 0));
-    }
-    if record_id.is_empty() {
-        return Some((Box::from(tree_key), tree_len));
-    }
-    if tree_key.is_empty() {
-        return Some((Box::from(record_id), 0));
-    }
-    let mut packed = Vec::with_capacity(tree_key.len().saturating_add(record_id.len()));
-    packed.extend_from_slice(tree_key);
-    packed.extend_from_slice(record_id);
-    Some((packed.into_boxed_slice(), tree_len))
+    let bytes = match (tree_key, record_id) {
+        ([], []) => Box::default(),
+        (only, []) | ([], only) => Box::from(only),
+        _ => [tree_key, record_id].concat().into_boxed_slice(),
+    };
+    Some((bytes, tree_len))
 }
 
 /// Distinguishes probationary non-internal entries, graduated main entries,
@@ -1131,13 +1082,7 @@ enum QueueKind {
 }
 
 impl QueueKind {
-    #[inline]
-    const fn other_non_internal(self) -> Self {
-        match self {
-            Self::Small => Self::Main,
-            Self::Main | Self::Internal => Self::Small,
-        }
-    }
+    const ALL: [Self; 3] = [Self::Small, Self::Main, Self::Internal];
 }
 
 /// Iterator over `(item_index, precomputed_hash)` entries grouped into one shard.
@@ -1161,50 +1106,64 @@ impl Iterator for ShardGroupIter<'_> {
     }
 }
 
-/// Groups `0..len` by `shard_index(hash)` using one flat link table so each
-/// touched shard is locked at most once per batch. Uses stack storage up to
-/// [`INLINE_SHARD_BATCH`] items to avoid per-wave heap allocations on hot paths.
-struct ShardGroups {
-    heads: [usize; NUM_SHARDS],
-    inline: [(u64, usize); INLINE_SHARD_BATCH],
-    heap: Vec<(u64, usize)>,
+/// Groups `0..len` by `shard_index(hash)` so each touched shard is locked at
+/// most once per batch, bypassing the 1 KiB inline stack link table when
+/// `len <= 1`. Threads `state` through the grouping phase and then the shard
+/// visit phase so callers can share mutable buffers without split borrows.
+fn for_each_shard_group<S>(
+    len: usize,
+    state: &mut S,
+    mut hash_at: impl FnMut(&mut S, usize) -> Option<u64>,
+    mut visit_shard: impl FnMut(&mut S, usize, ShardGroupIter<'_>),
+) {
+    match len {
+        0 => {}
+        1 => {
+            if let Some(hash) = hash_at(state, 0) {
+                let single = [(hash, GROUP_NONE)];
+                visit_shard(
+                    state,
+                    shard_index(hash),
+                    ShardGroupIter {
+                        idx: 0,
+                        links: &single,
+                    },
+                );
+            }
+        }
+        _ => for_each_shard_group_multi(len, state, hash_at, visit_shard),
+    }
 }
 
-impl ShardGroups {
-    fn build(len: usize, mut hash_at: impl FnMut(usize) -> Option<u64>) -> Self {
-        let mut heads = [GROUP_NONE; NUM_SHARDS];
-        let mut inline = [(0_u64, GROUP_NONE); INLINE_SHARD_BATCH];
-        let mut heap = Vec::new();
-        let slice = if len <= INLINE_SHARD_BATCH {
-            &mut inline[..len]
-        } else {
-            heap.resize(len, (0, GROUP_NONE));
-            heap.as_mut_slice()
-        };
-        for (i, slot) in slice.iter_mut().enumerate() {
-            if let Some(hash) = hash_at(i) {
-                let s = shard_index(hash);
-                *slot = (hash, heads[s]);
-                heads[s] = i;
-            }
-        }
-        Self {
-            heads,
-            inline,
-            heap,
+/// Multi-item shard grouping kept out of line so 1-item callers never reserve
+/// or zero the [`INLINE_SHARD_BATCH`] stack buffer.
+#[inline(never)]
+fn for_each_shard_group_multi<S>(
+    len: usize,
+    state: &mut S,
+    mut hash_at: impl FnMut(&mut S, usize) -> Option<u64>,
+    mut visit_shard: impl FnMut(&mut S, usize, ShardGroupIter<'_>),
+) {
+    let mut heads = [GROUP_NONE; NUM_SHARDS];
+    let mut inline = [(0_u64, GROUP_NONE); INLINE_SHARD_BATCH];
+    let mut heap = Vec::new();
+    let slice = if len <= INLINE_SHARD_BATCH {
+        &mut inline[..len]
+    } else {
+        heap.resize(len, (0, GROUP_NONE));
+        heap.as_mut_slice()
+    };
+    for (i, slot) in slice.iter_mut().enumerate() {
+        if let Some(hash) = hash_at(state, i) {
+            let s = shard_index(hash);
+            *slot = (hash, heads[s]);
+            heads[s] = i;
         }
     }
-
-    fn for_each(&self, mut visit_shard: impl FnMut(usize, ShardGroupIter<'_>)) {
-        let links = if self.heap.is_empty() {
-            self.inline.as_slice()
-        } else {
-            self.heap.as_slice()
-        };
-        for (s, &head) in self.heads.iter().enumerate() {
-            if head != GROUP_NONE {
-                visit_shard(s, ShardGroupIter { idx: head, links });
-            }
+    let links: &[(u64, usize)] = slice;
+    for (s, &head) in heads.iter().enumerate() {
+        if head != GROUP_NONE {
+            visit_shard(state, s, ShardGroupIter { idx: head, links });
         }
     }
 }
@@ -1260,134 +1219,91 @@ impl QueueDeltas {
                 .saturating_add(self.removed[2]),
         )
     }
-
-    #[inline]
-    const fn is_non_empty(&self) -> bool {
-        let (added, removed) = self.totals();
-        added > 0 || removed > 0
-    }
-
-    #[inline]
-    const fn net_added(&self) -> u64 {
-        let (added, removed) = self.totals();
-        added.saturating_sub(removed)
-    }
 }
 
-/// Identity of one entry freshly installed during the current batch, matched
-/// across shard lock boundaries and arena compactions in
-/// [`PartitionCache::evict_global_excess`].
-///
-/// Matching `(partition, hash, epoch)` is independent of arena slot indices,
-/// remaining exact across both concurrent slot recycling and sparse-arena
-/// compaction.
+/// Identity of one entry freshly installed during the current install call,
+/// independent of arena slot indices so protection stays exact across both
+/// concurrent slot recycling and sparse-arena compaction.
 #[derive(Clone, Copy)]
 struct ProtectedSlot {
-    partition: Option<PartitionKey>,
+    partition: PartitionKey,
     hash: u64,
     epoch: u64,
 }
 
 impl ProtectedSlot {
-    const NONE: Self = Self {
-        partition: None,
-        hash: 0,
-        epoch: 0,
-    };
-
-    #[inline]
-    const fn new(partition: PartitionKey, hash: u64, epoch: u64) -> Self {
-        Self {
-            partition: Some(partition),
-            hash,
-            epoch,
-        }
-    }
-
-    #[inline]
-    const fn is_present(self) -> bool {
-        self.partition.is_some()
-    }
-
     #[inline]
     fn matches(self, slot: &CacheSlot) -> bool {
-        self.partition == Some(slot.partition) && self.hash == slot.hash && self.epoch == slot.epoch
+        self.partition == slot.partition && self.hash == slot.hash && self.epoch == slot.epoch
     }
 }
 
-/// Tracks freshly installed entries per shard across one
-/// [`PartitionCache::install_slots`] call so neither local eviction nor
-/// cross-shard [`PartitionCache::evict_global_excess`] evicts peers installed
-/// by the same batch while older entries remain elsewhere.
+/// Tracks freshly installed entries across one [`PartitionCache::install_slots`]
+/// call so eviction does not discard peers installed by the same batch while
+/// older entries remain elsewhere.
 ///
-/// Stores each shard's first installed slot inline on the stack (zero heap
-/// allocation when each touched shard receives at most one install) and
-/// appends overflow slots into one shared `Vec` indexed by per-shard ranges.
-struct BatchProtected {
-    first: [ProtectedSlot; NUM_SHARDS],
-    extra_ranges: [(usize, usize); NUM_SHARDS],
-    extra: Vec<ProtectedSlot>,
+/// Single-item installs stay in `Single` with zero heap allocation and no
+/// per-shard range table initialization. Multi-item batches visit each shard
+/// contiguously, recording each shard's installed slots as one slice range.
+enum ProtectedSet {
+    None,
+    Single {
+        shard: usize,
+        slot: ProtectedSlot,
+    },
+    Batch {
+        ranges: [(u32, u32); NUM_SHARDS],
+        slots: Vec<ProtectedSlot>,
+    },
 }
 
-impl BatchProtected {
-    fn new() -> Self {
-        Self {
-            first: [ProtectedSlot::NONE; NUM_SHARDS],
-            extra_ranges: [(0, 0); NUM_SHARDS],
-            extra: Vec::new(),
+impl ProtectedSet {
+    /// Records one freshly installed slot in `shard`. Callers must visit all
+    /// items for a given `shard` contiguously.
+    fn record(&mut self, shard: usize, entry: ProtectedSlot, batch_len: usize) {
+        match self {
+            Self::None => *self = Self::Single { shard, slot: entry },
+            Self::Single {
+                shard: first_shard,
+                slot: first,
+            } => {
+                let mut ranges = [(0_u32, 0_u32); NUM_SHARDS];
+                let mut slots = Vec::with_capacity(batch_len);
+                slots.push(*first);
+                ranges[*first_shard] = (0, 1);
+                slots.push(entry);
+                if *first_shard == shard {
+                    ranges[shard].1 = 2;
+                } else {
+                    ranges[shard] = (1, 2);
+                }
+                *self = Self::Batch { ranges, slots };
+            }
+            Self::Batch { ranges, slots } => {
+                let Ok(idx) = u32::try_from(slots.len()) else {
+                    return;
+                };
+                slots.push(entry);
+                let (start, end) = &mut ranges[shard];
+                if *start == *end {
+                    *start = idx;
+                }
+                *end = idx.saturating_add(1);
+            }
         }
     }
 
-    /// Initializes the overflow slice range for `shard_idx`. Must be called
-    /// once per touched shard before recording installs for that shard.
-    fn begin_shard(&mut self, shard_idx: usize) {
-        let start = self.extra.len();
-        self.extra_ranges[shard_idx] = (start, start);
-    }
-
-    /// Records one freshly installed slot in `shard_idx`.
-    fn record(&mut self, shard_idx: usize, entry: ProtectedSlot) {
-        if !self.first[shard_idx].is_present() {
-            self.first[shard_idx] = entry;
-        } else {
-            self.extra.push(entry);
-            self.extra_ranges[shard_idx].1 = self.extra.len();
-        }
-    }
-
-    /// Returns whether `slot` in `shard_idx` was installed by this batch.
-    #[inline]
-    fn is_protected(&self, shard_idx: usize, slot: &CacheSlot) -> bool {
-        let first = self.first[shard_idx];
-        if !first.is_present() {
-            return false;
-        }
-        if first.matches(slot) {
-            return true;
-        }
-        let (start, end) = self.extra_ranges[shard_idx];
-        self.extra[start..end]
-            .iter()
-            .any(|entry| entry.matches(slot))
-    }
-}
-
-/// Protection filter passed to [`PartitionCache::evict_global_excess`],
-/// avoiding a [`BatchProtected`] stack buffer on single-item installs.
-enum EvictProtection<'a> {
-    Single { shard: usize, slot: ProtectedSlot },
-    Batch(&'a BatchProtected),
-}
-
-impl EvictProtection<'_> {
     #[inline]
     fn is_protected(&self, shard_idx: usize, slot: &CacheSlot) -> bool {
         match self {
-            Self::Single {
-                shard,
-                slot: protected,
-            } => *shard == shard_idx && protected.matches(slot),
-            Self::Batch(batch) => batch.is_protected(shard_idx, slot),
+            Self::None => false,
+            Self::Single { shard, slot: entry } => *shard == shard_idx && entry.matches(slot),
+            Self::Batch { ranges, slots } => {
+                let (start, end) = ranges[shard_idx];
+                slots[start as usize..end as usize]
+                    .iter()
+                    .any(|entry| entry.matches(slot))
+            }
         }
     }
 }
@@ -1408,30 +1324,35 @@ enum EvictTier {
     Internal,
 }
 
-impl EvictTier {
-    #[inline]
-    const fn next(self) -> Option<Self> {
-        match self {
-            Self::PrimaryNonInternal => Some(Self::AnyNonInternal),
-            Self::AnyNonInternal => Some(Self::Internal),
-            Self::Internal => None,
-        }
+/// Applies a net atomic update to `counter` while holding the owning shard's
+/// write lock (guaranteeing `removed <= counter` so subtraction cannot underflow
+/// and same-size replacements perform zero atomic RMWs). Returns `Some(after)`
+/// when `counter` changed, or `None` when `added == removed`.
+#[inline]
+fn apply_atomic_delta(counter: &AtomicU64, added: u64, removed: u64) -> Option<u64> {
+    if added > removed {
+        let delta = added - removed;
+        Some(counter.fetch_add(delta, Ordering::AcqRel) + delta)
+    } else if removed > added {
+        let delta = removed - added;
+        Some(counter.fetch_sub(delta, Ordering::AcqRel) - delta)
+    } else {
+        None
     }
 }
 
-/// Applies a net atomic update to `counter` while holding the owning shard's
-/// write lock (guaranteeing `removed <= counter` so subtraction cannot underflow
-/// and same-size replacements perform zero atomic RMWs).
-#[inline]
-fn apply_atomic_delta(counter: &AtomicU64, added: u64, removed: u64) -> u64 {
-    if added > removed {
-        let delta = added - removed;
-        counter.fetch_add(delta, Ordering::AcqRel) + delta
-    } else if removed > added {
-        let delta = removed - added;
-        counter.fetch_sub(delta, Ordering::AcqRel) - delta
-    } else {
-        counter.load(Ordering::Acquire)
+/// Emits batched `SkippedOversized` install metrics for a disabled-cache batch.
+fn emit_oversized_metrics(kinds: impl IntoIterator<Item = PartitionKind>) {
+    let mut oversized = [0_u64; PartitionKind::ALL.len()];
+    for kind in kinds {
+        oversized[kind.index()] += 1;
+    }
+    for kind in PartitionKind::ALL {
+        metrics::cache_install_batch(
+            kind,
+            CacheInstallResult::SkippedOversized,
+            oversized[kind.index()],
+        );
     }
 }
 
@@ -1484,17 +1405,33 @@ impl PartitionCache {
     /// Applies aggregated shard byte deltas to global atomic counters under the
     /// shard write lock, returning the resulting `total_bytes`.
     #[inline]
-    fn apply_deltas(&self, deltas: QueueDeltas) -> u64 {
+    fn apply_deltas(&self, deltas: QueueDeltas, added_total: u64, removed_total: u64) -> u64 {
         let s = QueueKind::Small as usize;
-        if deltas.added[s] != deltas.removed[s] {
-            apply_atomic_delta(&self.small_bytes, deltas.added[s], deltas.removed[s]);
-        }
+        apply_atomic_delta(&self.small_bytes, deltas.added[s], deltas.removed[s]);
         let i = QueueKind::Internal as usize;
-        if deltas.added[i] != deltas.removed[i] {
-            apply_atomic_delta(&self.internal_bytes, deltas.added[i], deltas.removed[i]);
-        }
-        let (added_total, removed_total) = deltas.totals();
+        apply_atomic_delta(&self.internal_bytes, deltas.added[i], deltas.removed[i]);
         apply_atomic_delta(&self.total_bytes, added_total, removed_total)
+            .unwrap_or_else(|| self.total_bytes.load(Ordering::Acquire))
+    }
+
+    /// Looks up a single typed payload under its shard's read lock and emits
+    /// its `ktann.cache.lookup` metric outside the lock.
+    fn lookup_one<T>(
+        &self,
+        key: CacheKeyRef<'_>,
+        epoch: u64,
+        extract: fn(&CachePayload) -> Option<T>,
+    ) -> Option<T> {
+        if self.capacity_bytes == 0 {
+            metrics::cache_lookup(key.kind, CacheLookupResult::Miss);
+            return None;
+        }
+        let hash = key.hash_u64();
+        let (hit, result) = self
+            .read_shard(shard_index(hash))
+            .lookup_payload(hash, key, epoch, extract);
+        metrics::cache_lookup(key.kind, result);
+        hit
     }
 
     /// Looks up a body using a borrowed key without cloning `TreeKey`.
@@ -1505,16 +1442,7 @@ impl PartitionCache {
     /// means the caller holds a historical snapshot and reports `Miss`.
     #[must_use]
     pub(crate) fn lookup_ref(&self, key: CacheKeyRef<'_>, epoch: u64) -> Option<Arc<CachedBody>> {
-        if self.capacity_bytes == 0 {
-            metrics::cache_lookup(key.kind, CacheLookupResult::Miss);
-            return None;
-        }
-        let hash = key.hash_u64();
-        let shard = self.read_shard(shard_index(hash));
-        let (hit, result) = shard.lookup_payload(hash, key, epoch, CachePayload::as_body);
-        drop(shard);
-        metrics::cache_lookup(key.kind, result);
-        hit
+        self.lookup_one(key, epoch, CachePayload::as_body)
     }
 
     /// Looks up a batch of bodies, locking each touched shard at most once and
@@ -1545,12 +1473,16 @@ impl PartitionCache {
     pub(crate) fn install(&self, key: CacheKey, body: Arc<CachedBody>) {
         let epoch = body.epoch;
         let bytes = body_entry_bytes(key.tree_key.as_bytes().len(), body.bytes);
-        self.install_single(InstallItem {
+        if self.capacity_bytes == 0 || bytes > self.capacity_bytes {
+            metrics::cache_install(key.kind, CacheInstallResult::SkippedOversized);
+            return;
+        }
+        self.install_slots(&mut [Some(InstallItem {
             key,
             epoch,
             bytes,
             payload: CachePayload::Body(body),
-        });
+        })]);
     }
 
     /// Publishes a batch of decoded bodies, locking each touched shard once per
@@ -1588,19 +1520,17 @@ impl PartitionCache {
             let (tree_key, partition) = requests[i];
             CacheKeyRef::new(index, tree_key, partition, PartitionKind::Synopsis)
         };
-        if len == 1 {
-            let key = key_at(0);
-            let hash = key.hash_u64();
-            let shard = self.read_shard(shard_index(hash));
-            out[0] = shard.find_slot(hash, key).is_some();
-            return out;
-        }
-        ShardGroups::build(len, |i| Some(key_at(i).hash_u64())).for_each(|s, group| {
-            let shard = self.read_shard(s);
-            for (idx, hash) in group {
-                out[idx] = shard.find_slot(hash, key_at(idx)).is_some();
-            }
-        });
+        for_each_shard_group(
+            len,
+            &mut (),
+            |_, i| Some(key_at(i).hash_u64()),
+            |_, s, group| {
+                let shard = self.read_shard(s);
+                for (idx, hash) in group {
+                    out[idx] = shard.find_slot(hash, key_at(idx)).is_some();
+                }
+            },
+        );
         out
     }
 
@@ -1704,11 +1634,15 @@ impl PartitionCache {
         req_at: impl Fn(usize) -> (CacheKeyRef<'a>, u64),
         extract: fn(&CachePayload) -> Option<T>,
     ) -> Vec<Option<T>> {
-        if len == 0 {
-            return Vec::new();
+        match len {
+            0 => return Vec::new(),
+            1 => {
+                let (key, epoch) = req_at(0);
+                return vec![self.lookup_one(key, epoch, extract)];
+            }
+            _ => {}
         }
-        let mut out = Vec::with_capacity(len);
-        out.resize_with(len, || None);
+        let mut out: Vec<Option<T>> = std::iter::repeat_with(|| None).take(len).collect();
         if self.capacity_bytes == 0 {
             let mut misses = [0_u64; PartitionKind::ALL.len()];
             for i in 0..len {
@@ -1719,41 +1653,26 @@ impl PartitionCache {
             }
             return out;
         }
-        if len == 1 {
-            let (key, epoch) = req_at(0);
-            let hash = key.hash_u64();
-            let shard = self.read_shard(shard_index(hash));
-            let (value, result) = shard.lookup_payload(hash, key, epoch, extract);
-            drop(shard);
-            metrics::cache_lookup(key.kind, result);
-            out[0] = value;
-            return out;
-        }
 
-        let mut hits = [0_u64; PartitionKind::ALL.len()];
-        let mut stale_misses = [0_u64; PartitionKind::ALL.len()];
-        let mut misses = [0_u64; PartitionKind::ALL.len()];
-
-        ShardGroups::build(len, |i| Some(req_at(i).0.hash_u64())).for_each(|s, group| {
-            let shard = self.read_shard(s);
-            for (idx, hash) in group {
-                let (key, epoch) = req_at(idx);
-                let (value, result) = shard.lookup_payload(hash, key, epoch, extract);
-                out[idx] = value;
-                let k = key.kind.index();
-                match result {
-                    CacheLookupResult::Hit => hits[k] += 1,
-                    CacheLookupResult::StaleMiss => stale_misses[k] += 1,
-                    CacheLookupResult::Miss => misses[k] += 1,
+        let mut counts = [[0_u64; CacheLookupResult::ALL.len()]; PartitionKind::ALL.len()];
+        for_each_shard_group(
+            len,
+            &mut (),
+            |_, i| Some(req_at(i).0.hash_u64()),
+            |_, s, group| {
+                let shard = self.read_shard(s);
+                for (idx, hash) in group {
+                    let (key, epoch) = req_at(idx);
+                    let (value, result) = shard.lookup_payload(hash, key, epoch, extract);
+                    out[idx] = value;
+                    counts[key.kind.index()][result.index()] += 1;
                 }
-            }
-        });
-
+            },
+        );
         for kind in PartitionKind::ALL {
-            let k = kind.index();
-            metrics::cache_lookup_batch(kind, CacheLookupResult::Hit, hits[k]);
-            metrics::cache_lookup_batch(kind, CacheLookupResult::StaleMiss, stale_misses[k]);
-            metrics::cache_lookup_batch(kind, CacheLookupResult::Miss, misses[k]);
+            for &result in CacheLookupResult::ALL {
+                metrics::cache_lookup_batch(kind, result, counts[kind.index()][result.index()]);
+            }
         }
         out
     }
@@ -1761,159 +1680,112 @@ impl PartitionCache {
     /// Shared batched install entrypoint avoiding heap allocation on empty,
     /// single-item, and zero-capacity batches.
     fn install_payload_batch(&self, mut items: impl ExactSizeIterator<Item = InstallItem>) {
-        match items.len() {
-            0 => return,
-            1 => {
-                if let Some(item) = items.next() {
-                    self.install_single(item);
-                }
-                return;
-            }
-            _ => {}
+        if items.len() == 0 {
+            return;
         }
         if self.capacity_bytes == 0 {
-            let mut oversized = [0_u64; PartitionKind::ALL.len()];
-            for item in items {
-                oversized[item.key.kind.index()] += 1;
-            }
-            for kind in PartitionKind::ALL {
-                metrics::cache_install_batch(
-                    kind,
-                    CacheInstallResult::SkippedOversized,
-                    oversized[kind.index()],
-                );
-            }
+            emit_oversized_metrics(items.map(|item| item.key.kind));
+            return;
+        }
+        if items.len() == 1 {
+            self.install_slots(&mut [items.next()]);
             return;
         }
         let mut slots: Vec<_> = items.map(Some).collect();
         self.install_slots(&mut slots);
     }
 
-    /// Fast path for single-item installs, bypassing [`ShardGroups`] stack
-    /// zeroing, the 16-shard scan, and [`BatchProtected`].
-    fn install_single(&self, item: InstallItem) {
-        let kind = item.key.kind;
-        if self.capacity_bytes == 0 || item.bytes > self.capacity_bytes {
-            metrics::cache_install(kind, CacheInstallResult::SkippedOversized);
-            return;
-        }
-        let hash = item.key.hash_u64();
-        let s = shard_index(hash);
-        let small_target_bytes = self.small_target_bytes();
-        let mut evicted = Vec::new();
-        let mut deltas = QueueDeltas::default();
-        let mut shard = self.write_shard(s);
-        let Some(protected) =
-            shard.insert_entry(hash, item, small_target_bytes, &mut deltas, &mut evicted)
-        else {
-            drop(shard);
-            drop(evicted);
-            metrics::cache_install(kind, CacheInstallResult::SkippedStale);
-            return;
-        };
-        let total_after = self.apply_deltas(deltas);
-        let mut total_after = self.evict_local_shard(
-            &mut shard,
-            total_after,
-            deltas.net_added(),
-            &|slot| protected.matches(slot),
-            &mut evicted,
-        );
-        drop(shard);
-        if total_after > self.capacity_bytes {
-            total_after = self.evict_global_excess(
-                Some(s),
-                EvictProtection::Single {
-                    shard: s,
-                    slot: protected,
-                },
-                &mut evicted,
-            );
-        }
-        drop(evicted);
-        metrics::cache_install(kind, CacheInstallResult::Installed);
-        metrics::cache_bytes(total_after);
-    }
-
-    /// Unified shard-batched install core for multi-item installs.
+    /// Unified shard-batched install core for single-item and multi-item
+    /// installs.
     ///
     /// Oversized items (and all items when `capacity_bytes == 0`) are dropped
-    /// before hashing or acquiring any shard lock. Locks each touched shard
-    /// once, runs bounded local eviction protecting newly installed slots,
-    /// resolves any remaining global excess round-robin across shards, and
-    /// drops evicted payloads and emits metrics outside every lock.
+    /// before hashing or acquiring any shard lock. Single-item installs bypass
+    /// multi-item shard grouping and per-shard protection tables via
+    /// [`for_each_shard_group`] and [`ProtectedSet::Single`]. Locks each
+    /// touched shard once, runs bounded local eviction protecting newly
+    /// installed slots, resolves any remaining global excess round-robin across
+    /// shards, and drops evicted payloads and emits metrics outside every lock.
     fn install_slots(&self, slots: &mut [Option<InstallItem>]) {
-        let mut oversized = [0_u64; PartitionKind::ALL.len()];
-        let mut installed = [0_u64; PartitionKind::ALL.len()];
-        let mut skipped_stale = [0_u64; PartitionKind::ALL.len()];
-
-        let small_target_bytes = self.small_target_bytes();
+        let batch_len = slots.len();
+        if batch_len == 0 {
+            return;
+        }
+        let mut counts = [[0_u64; CacheInstallResult::ALL.len()]; PartitionKind::ALL.len()];
         let mut evicted = Vec::new();
-        let mut protected = BatchProtected::new();
+        let mut protected = ProtectedSet::None;
         let mut any_installed = false;
         let mut touched_shards = 0_usize;
         let mut last_shard = 0_usize;
+        let mut total_after = 0_u64;
 
-        let groups = ShardGroups::build(slots.len(), |i| {
-            let item = slots[i].as_ref()?;
-            if item.bytes > self.capacity_bytes {
-                oversized[item.key.kind.index()] += 1;
-                slots[i] = None;
-                return None;
-            }
-            Some(item.key.hash_u64())
-        });
-        groups.for_each(|s, group| {
-            touched_shards += 1;
-            last_shard = s;
-            protected.begin_shard(s);
-            let mut shard = self.write_shard(s);
-            let mut deltas = QueueDeltas::default();
-            for (idx, hash) in group {
-                let Some(item) = slots[idx].take() else {
-                    continue;
-                };
-                let kind_idx = item.key.kind.index();
-                if let Some(entry) =
-                    shard.insert_entry(hash, item, small_target_bytes, &mut deltas, &mut evicted)
-                {
-                    protected.record(s, entry);
-                    installed[kind_idx] += 1;
-                    any_installed = true;
-                } else {
-                    skipped_stale[kind_idx] += 1;
+        for_each_shard_group(
+            batch_len,
+            &mut (slots, &mut counts),
+            |(slots, counts), i| {
+                let item = slots[i].as_ref()?;
+                if item.bytes > self.capacity_bytes {
+                    counts[item.key.kind.index()][CacheInstallResult::SkippedOversized.index()] +=
+                        1;
+                    slots[i] = None;
+                    return None;
                 }
-            }
-            if deltas.is_non_empty() {
-                let total_after = self.apply_deltas(deltas);
-                let _ = self.evict_local_shard(
-                    &mut shard,
-                    total_after,
-                    deltas.net_added(),
-                    &|slot| protected.is_protected(s, slot),
-                    &mut evicted,
-                );
-            }
-        });
+                Some(item.key.hash_u64())
+            },
+            |(slots, counts), s, group| {
+                touched_shards += 1;
+                last_shard = s;
+                let small_target_bytes = self.small_target_bytes();
+                let mut shard = self.write_shard(s);
+                let mut deltas = QueueDeltas::default();
+                for (idx, hash) in group {
+                    let Some(item) = slots[idx].take() else {
+                        continue;
+                    };
+                    let kind_idx = item.key.kind.index();
+                    if let Some(entry) = shard.insert_entry(
+                        hash,
+                        item,
+                        small_target_bytes,
+                        &mut deltas,
+                        &mut evicted,
+                    ) {
+                        protected.record(s, entry, batch_len);
+                        counts[kind_idx][CacheInstallResult::Installed.index()] += 1;
+                        any_installed = true;
+                    } else {
+                        counts[kind_idx][CacheInstallResult::SkippedStale.index()] += 1;
+                    }
+                }
+                let (added, removed) = deltas.totals();
+                if added > 0 || removed > 0 {
+                    total_after = self.apply_deltas(deltas, added, removed);
+                    total_after = self.evict_local_shard(
+                        &mut shard,
+                        total_after,
+                        added.saturating_sub(removed),
+                        &|slot| protected.is_protected(s, slot),
+                        &mut evicted,
+                    );
+                }
+            },
+        );
 
-        let mut total_after = if any_installed {
-            self.total_bytes.load(Ordering::Acquire)
-        } else {
-            0
-        };
-        if any_installed && total_after > self.capacity_bytes {
-            let defer = (touched_shards == 1).then_some(last_shard);
-            total_after =
-                self.evict_global_excess(defer, EvictProtection::Batch(&protected), &mut evicted);
+        if any_installed {
+            if touched_shards > 1 {
+                total_after = self.total_bytes.load(Ordering::Acquire);
+            }
+            if total_after > self.capacity_bytes {
+                let defer = (touched_shards == 1).then_some(last_shard);
+                total_after = self.evict_global_excess(defer, &protected, &mut evicted);
+            }
         }
         // Drop evicted payloads outside every lock.
         drop(evicted);
 
         for kind in PartitionKind::ALL {
-            let k = kind.index();
-            metrics::cache_install_batch(kind, CacheInstallResult::Installed, installed[k]);
-            metrics::cache_install_batch(kind, CacheInstallResult::SkippedOversized, oversized[k]);
-            metrics::cache_install_batch(kind, CacheInstallResult::SkippedStale, skipped_stale[k]);
+            for &result in CacheInstallResult::ALL {
+                metrics::cache_install_batch(kind, result, counts[kind.index()][result.index()]);
+            }
         }
         if any_installed {
             metrics::cache_bytes(total_after);
@@ -1927,14 +1799,10 @@ impl PartitionCache {
     fn apply_evict_step(&self, step: EvictStep, total: &mut u64) -> Option<u64> {
         match step {
             EvictStep::Evicted { bytes, queue } => {
-                match queue {
-                    QueueKind::Small => {
-                        self.small_bytes.fetch_sub(bytes, Ordering::AcqRel);
-                    }
-                    QueueKind::Internal => {
-                        self.internal_bytes.fetch_sub(bytes, Ordering::AcqRel);
-                    }
-                    QueueKind::Main => {}
+                if queue == QueueKind::Small {
+                    self.small_bytes.fetch_sub(bytes, Ordering::AcqRel);
+                } else if queue == QueueKind::Internal {
+                    self.internal_bytes.fetch_sub(bytes, Ordering::AcqRel);
                 }
                 *total = self.total_bytes.fetch_sub(bytes, Ordering::AcqRel) - bytes;
                 Some(bytes)
@@ -1942,14 +1810,12 @@ impl PartitionCache {
             EvictStep::Demoted {
                 graduated_small_bytes,
                 ..
-            } => {
-                if graduated_small_bytes > 0 {
-                    self.small_bytes
-                        .fetch_sub(graduated_small_bytes, Ordering::AcqRel);
-                }
+            } if graduated_small_bytes > 0 => {
+                self.small_bytes
+                    .fetch_sub(graduated_small_bytes, Ordering::AcqRel);
                 None
             }
-            EvictStep::Empty => None,
+            EvictStep::Demoted { .. } | EvictStep::Empty => None,
         }
     }
 
@@ -1969,7 +1835,6 @@ impl PartitionCache {
         evicted: &mut Vec<CachePayload>,
     ) -> u64 {
         let mut freed = 0_u64;
-        let mut evicted_any = false;
         while total > self.capacity_bytes {
             let single_shard = shard.total_bytes() >= total;
             if !single_shard && freed >= net_added {
@@ -1978,9 +1843,9 @@ impl PartitionCache {
             let (prefer_small, global_small, non_internal_main) =
                 self.non_internal_evict_state(total);
             let other_shards_have_primary = if prefer_small {
-                global_small > shard.small.bytes
+                global_small > shard.queue(QueueKind::Small).bytes
             } else {
-                non_internal_main > shard.main.bytes
+                non_internal_main > shard.queue(QueueKind::Main).bytes
             };
             let tier = if other_shards_have_primary {
                 EvictTier::PrimaryNonInternal
@@ -1993,14 +1858,13 @@ impl PartitionCache {
             }
             if let Some(bytes) = self.apply_evict_step(step, &mut total) {
                 freed = freed.saturating_add(bytes);
-                evicted_any = true;
             } else if !single_shard {
                 // When peer shards also hold entries, stop stepping locally to
                 // avoid repeatedly demoting hot entries in one shard.
                 break;
             }
         }
-        if evicted_any {
+        if freed > 0 {
             shard.maybe_compact();
         }
         total
@@ -2016,7 +1880,7 @@ impl PartitionCache {
     fn evict_global_excess(
         &self,
         defer_shard: Option<usize>,
-        protected: EvictProtection<'_>,
+        protected: &ProtectedSet,
         evicted: &mut Vec<CachePayload>,
     ) -> u64 {
         let mut shard_idx = self.evict_cursor.fetch_add(1, Ordering::Relaxed) & (NUM_SHARDS - 1);
@@ -2042,24 +1906,19 @@ impl PartitionCache {
             if total <= self.capacity_bytes {
                 break total;
             }
-            let excess = total - self.capacity_bytes;
-            let target = (excess / (NUM_SHARDS as u64)).max(1);
+            let target = ((total - self.capacity_bytes) / (NUM_SHARDS as u64)).max(1);
             let mut freed = 0_u64;
             let mut demotions = 0_usize;
             let mut progressed = false;
 
             while freed < target && total > self.capacity_bytes {
                 let (prefer_small, _, _) = self.non_internal_evict_state(total);
-                let step = if respect_protected {
-                    shard.evict_step(
-                        prefer_small,
-                        tier,
-                        &|slot| protected.is_protected(current_shard, slot),
-                        evicted,
-                    )
-                } else {
-                    shard.evict_step(prefer_small, tier, &|_| false, evicted)
-                };
+                let step = shard.evict_step(
+                    prefer_small,
+                    tier,
+                    &|slot| respect_protected && protected.is_protected(current_shard, slot),
+                    evicted,
+                );
                 if matches!(step, EvictStep::Empty) {
                     break;
                 }
@@ -2085,13 +1944,14 @@ impl PartitionCache {
             } else {
                 empty_streak += 1;
                 if empty_streak >= NUM_SHARDS {
-                    if let Some(next_tier) = tier.next() {
-                        tier = next_tier;
-                    } else if respect_protected {
-                        respect_protected = false;
-                        tier = EvictTier::PrimaryNonInternal;
-                    } else {
-                        break self.total_bytes.load(Ordering::Acquire);
+                    match tier {
+                        EvictTier::PrimaryNonInternal => tier = EvictTier::AnyNonInternal,
+                        EvictTier::AnyNonInternal => tier = EvictTier::Internal,
+                        EvictTier::Internal if respect_protected => {
+                            respect_protected = false;
+                            tier = EvictTier::PrimaryNonInternal;
+                        }
+                        EvictTier::Internal => break self.total_bytes.load(Ordering::Acquire),
                     }
                     empty_streak = 0;
                 }
@@ -2122,16 +1982,7 @@ impl PartitionCache {
     /// Returns the total number of cached entries across all shards.
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.shards
-            .iter()
-            .map(|shard| {
-                shard
-                    .0
-                    .read()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .len
-            })
-            .sum()
+        (0..NUM_SHARDS).map(|s| self.read_shard(s).len).sum()
     }
 
     /// Returns the globally accounted bytes of all cached entries.
@@ -2147,15 +1998,12 @@ impl PartitionCache {
         let mut sum_bytes = 0_u64;
         let mut sum_small_bytes = 0_u64;
         let mut sum_internal_bytes = 0_u64;
-        for shard in &self.shards {
-            let guard = shard
-                .0
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for s in 0..NUM_SHARDS {
+            let guard = self.write_shard(s);
             guard.assert_invariants();
             sum_bytes += guard.total_bytes();
-            sum_small_bytes += guard.small.bytes;
-            sum_internal_bytes += guard.internal.bytes;
+            sum_small_bytes += guard.queue(QueueKind::Small).bytes;
+            sum_internal_bytes += guard.queue(QueueKind::Internal).bytes;
         }
         assert_eq!(sum_bytes, self.total_bytes.load(Ordering::Acquire));
         assert_eq!(sum_small_bytes, self.small_bytes.load(Ordering::Acquire));
@@ -2170,7 +2018,7 @@ impl PartitionCache {
 impl CacheShard {
     #[inline]
     const fn total_bytes(&self) -> u64 {
-        self.small.bytes + self.main.bytes + self.internal.bytes
+        self.queues[0].bytes + self.queues[1].bytes + self.queues[2].bytes
     }
 
     #[inline]
@@ -2191,46 +2039,17 @@ impl CacheShard {
 
     #[inline]
     const fn queue(&self, kind: QueueKind) -> &IntrusiveQueue {
-        match kind {
-            QueueKind::Small => &self.small,
-            QueueKind::Main => &self.main,
-            QueueKind::Internal => &self.internal,
-        }
+        &self.queues[kind as usize]
     }
 
     #[inline]
     const fn queue_mut(&mut self, kind: QueueKind) -> &mut IntrusiveQueue {
-        match kind {
-            QueueKind::Small => &mut self.small,
-            QueueKind::Main => &mut self.main,
-            QueueKind::Internal => &mut self.internal,
-        }
+        &mut self.queues[kind as usize]
     }
 
     /// Finds the occupied slot matching `(hash, key)` via intrusive chaining.
     #[inline]
     fn find_slot(&self, hash: u64, key: CacheKeyRef<'_>) -> Option<u32> {
-        self.find_slot_parts(
-            hash,
-            key.index,
-            key.tree_key.as_bytes(),
-            key.partition,
-            key.kind,
-            key.record_id,
-        )
-    }
-
-    /// Finds the occupied slot matching `(hash, key parts)` via intrusive chaining.
-    #[inline]
-    fn find_slot_parts(
-        &self,
-        hash: u64,
-        index: LogicalIndexId,
-        tree_key: &[u8],
-        partition: PartitionKey,
-        kind: PartitionKind,
-        record_id: &[u8],
-    ) -> Option<u32> {
         if self.buckets.is_empty() {
             return None;
         }
@@ -2238,8 +2057,7 @@ impl CacheShard {
         let mut idx = self.buckets[(hash as usize) & mask];
         while idx != NONE_IDX {
             let slot = self.slot(idx)?;
-            if slot.hash == hash && slot.matches_parts(index, tree_key, partition, kind, record_id)
-            {
+            if slot.hash == hash && slot.matches_key(key) {
                 return Some(idx);
             }
             idx = slot.bucket_next;
@@ -2339,7 +2157,7 @@ impl CacheShard {
         };
         let old_tail = self.queue_mut(kind).tail;
         if let Some(slot) = self.slot_mut(idx) {
-            slot.set_queue(kind);
+            slot.flags.set_queue(kind);
             slot.prev = old_tail;
             slot.next = NONE_IDX;
         }
@@ -2360,7 +2178,7 @@ impl CacheShard {
     fn unlink(&mut self, idx: u32) -> Option<QueueKind> {
         let (kind, prev, next, bytes) = {
             let slot = self.slot_mut(idx)?;
-            let info = (slot.queue(), slot.prev, slot.next, slot.bytes);
+            let info = (slot.flags.queue(), slot.prev, slot.next, slot.bytes);
             slot.prev = NONE_IDX;
             slot.next = NONE_IDX;
             info
@@ -2436,58 +2254,31 @@ impl CacheShard {
     }
 
     /// Compacts `arena` and `buckets` once more than 75% of a large arena is
-    /// vacant (or an arena over 64 slots drains completely empty), preventing
-    /// unbounded RSS retention after workload spikes.
+    /// vacant (or an arena over 64 slots drains completely empty), rebuilding
+    /// dense FIFO queues without an auxiliary remap table and releasing RSS.
     fn maybe_compact(&mut self) {
         let sparse =
             self.arena.len() > COMPACT_MIN_ARENA && self.len.saturating_mul(4) < self.arena.len();
-        let empty_large = self.len == 0 && self.arena.len() > 64;
-        if !sparse && !empty_large {
-            return;
-        }
-        self.compact();
-    }
-
-    /// Rebuilds `arena` and `buckets` densely by walking `Small`, `Main`, and
-    /// `Internal` in exact FIFO order without an auxiliary index remap table.
-    fn compact(&mut self) {
-        if self.len == 0 {
-            self.arena = Vec::new();
-            self.buckets = Vec::new();
-            self.free_head = NONE_IDX;
-            self.small = IntrusiveQueue::new();
-            self.main = IntrusiveQueue::new();
-            self.internal = IntrusiveQueue::new();
-            self.trim_ghost(true);
+        if !sparse && !(self.len == 0 && self.arena.len() > 64) {
             return;
         }
         let mut old_arena = std::mem::take(&mut self.arena);
-        let mut new_arena = Vec::with_capacity(self.len);
-        let new_buckets = self.len.saturating_mul(2).next_power_of_two().max(16);
-        self.buckets = vec![NONE_IDX; new_buckets];
+        let old_queues = std::mem::replace(&mut self.queues, [IntrusiveQueue::new(); 3]);
         self.free_head = NONE_IDX;
-        let mask = new_buckets - 1;
-
-        let old_small_head = self.small.head;
-        let old_main_head = self.main.head;
-        let old_internal_head = self.internal.head;
-        self.small = IntrusiveQueue::new();
-        self.main = IntrusiveQueue::new();
-        self.internal = IntrusiveQueue::new();
-
-        for (kind, mut cur) in [
-            (QueueKind::Small, old_small_head),
-            (QueueKind::Main, old_main_head),
-            (QueueKind::Internal, old_internal_head),
-        ] {
-            let start = new_arena.len() as u32;
-            let mut count = 0_usize;
-            let mut bytes = 0_u64;
+        if self.len == 0 {
+            self.buckets = Vec::new();
+            self.trim_ghost(true);
+            return;
+        }
+        self.arena = Vec::with_capacity(self.len);
+        self.buckets = vec![NONE_IDX; self.len.saturating_mul(2).next_power_of_two().max(16)];
+        for kind in QueueKind::ALL {
+            let mut cur = old_queues[kind as usize].head;
             while cur != NONE_IDX {
                 let Some(entry) = old_arena.get_mut(cur as usize) else {
                     break;
                 };
-                let ArenaSlot::Occupied(mut slot) = std::mem::replace(
+                let ArenaSlot::Occupied(slot) = std::mem::replace(
                     entry,
                     ArenaSlot::Vacant {
                         next_free: NONE_IDX,
@@ -2495,34 +2286,14 @@ impl CacheShard {
                 ) else {
                     break;
                 };
-                let old_next = slot.next;
-                let new_idx = new_arena.len() as u32;
-                slot.set_queue(kind);
-                slot.prev = if count == 0 { NONE_IDX } else { new_idx - 1 };
-                slot.next = NONE_IDX;
-                if count > 0
-                    && let Some(ArenaSlot::Occupied(prev_slot)) =
-                        new_arena.get_mut((new_idx - 1) as usize)
-                {
-                    prev_slot.next = new_idx;
-                }
-                let bucket = (slot.hash as usize) & mask;
-                slot.bucket_next = self.buckets[bucket];
-                self.buckets[bucket] = new_idx;
-                bytes = bytes.saturating_add(slot.bytes);
-                count += 1;
-                new_arena.push(ArenaSlot::Occupied(slot));
-                cur = old_next;
-            }
-            if count > 0 {
-                let queue = self.queue_mut(kind);
-                queue.head = start;
-                queue.tail = start + (count as u32) - 1;
-                queue.len = count;
-                queue.bytes = bytes;
+                cur = slot.next;
+                let hash = slot.hash;
+                let new_idx = self.arena.len() as u32;
+                self.arena.push(ArenaSlot::Occupied(slot));
+                self.link_bucket(new_idx, hash);
+                self.link_back(kind, new_idx);
             }
         }
-        self.arena = new_arena;
         self.len = self.arena.len();
         self.trim_ghost(true);
     }
@@ -2549,11 +2320,9 @@ impl CacheShard {
             && self.free_head == NONE_IDX
             && self.arena.len() >= NONE_IDX as usize
         {
+            evicted.push(payload);
             return None;
         }
-        let (key_bytes, tree_key_len) =
-            pack_key_bytes(key.tree_key.as_bytes(), key.record_id.as_ref())?;
-
         let mut preserved_freq = 0_u8;
         if let Some(existing_idx) = existing_idx
             && let Some(existing) = self.slot(existing_idx)
@@ -2561,22 +2330,29 @@ impl CacheShard {
             let stale_graph_downgrade = existing.epoch == epoch
                 && matches!(
                     (&existing.payload, &payload),
-                    (
-                        CachePayload::Body(old_body),
-                        CachePayload::Body(new_body),
-                    ) if matches!(&old_body.entries, BodyEntries::InternalGraph(_))
-                        && matches!(&new_body.entries, BodyEntries::Internal(_))
+                    (CachePayload::Body(old), CachePayload::Body(new))
+                        if matches!(old.entries, BodyEntries::InternalGraph(_))
+                            && matches!(new.entries, BodyEntries::Internal(_))
                 );
             if existing.epoch > epoch || stale_graph_downgrade {
+                evicted.push(payload);
                 return None;
             }
             if existing.epoch == epoch {
                 preserved_freq = existing.frequency.load(Ordering::Relaxed);
             }
-            if let Some((_, old_bytes, old_queue, old_payload)) = self.remove_slot(existing_idx) {
-                deltas.record(old_queue, 0, old_bytes);
-                evicted.push(old_payload);
-            }
+        }
+        let Some((key_bytes, tree_key_len)) =
+            pack_key_bytes(key.tree_key.as_bytes(), key.record_id.as_ref())
+        else {
+            evicted.push(payload);
+            return None;
+        };
+        if let Some(existing_idx) = existing_idx
+            && let Some((_, old_bytes, old_queue, old_payload)) = self.remove_slot(existing_idx)
+        {
+            deltas.record(old_queue, 0, old_bytes);
+            evicted.push(old_payload);
         }
 
         self.maybe_grow_buckets();
@@ -2615,7 +2391,11 @@ impl CacheShard {
         self.link_bucket(slot_idx, hash);
         self.link_back(queue, slot_idx);
         deltas.record(queue, bytes, 0);
-        Some(ProtectedSlot::new(partition, hash, epoch))
+        Some(ProtectedSlot {
+            partition,
+            hash,
+            epoch,
+        })
     }
 
     /// Rotates past any protected entries in `kind` and returns the first
@@ -2628,8 +2408,7 @@ impl CacheShard {
         let len = self.queue(kind).len;
         for _ in 0..len {
             let head = self.queue(kind).head;
-            let protected = self.slot(head).is_some_and(is_protected);
-            if !protected {
+            if !self.slot(head).is_some_and(is_protected) {
                 return Some(head);
             }
             self.unlink(head);
@@ -2647,16 +2426,16 @@ impl CacheShard {
         is_protected: &impl Fn(&CacheSlot) -> bool,
         evicted: &mut Vec<CachePayload>,
     ) -> EvictStep {
-        let primary = if prefer_small {
-            QueueKind::Small
+        let (primary, secondary) = if prefer_small {
+            (QueueKind::Small, QueueKind::Main)
         } else {
-            QueueKind::Main
+            (QueueKind::Main, QueueKind::Small)
         };
         let candidate = match tier {
             EvictTier::PrimaryNonInternal => self.pick_unprotected_head(primary, is_protected),
             EvictTier::AnyNonInternal => self
                 .pick_unprotected_head(primary, is_protected)
-                .or_else(|| self.pick_unprotected_head(primary.other_non_internal(), is_protected)),
+                .or_else(|| self.pick_unprotected_head(secondary, is_protected)),
             EvictTier::Internal => self.pick_unprotected_head(QueueKind::Internal, is_protected),
         };
         let Some(idx) = candidate else {
@@ -2665,7 +2444,7 @@ impl CacheShard {
         let Some(slot) = self.slot_mut(idx) else {
             return EvictStep::Empty;
         };
-        let queue = slot.queue();
+        let queue = slot.flags.queue();
         let slot_bytes = slot.bytes;
         let freq = slot.frequency.get_mut();
         if *freq == 0 {
@@ -2694,13 +2473,12 @@ impl CacheShard {
         };
         self.unlink(idx);
         self.link_back(dest, idx);
-        let graduated_small_bytes = if queue == QueueKind::Small {
-            slot_bytes
-        } else {
-            0
-        };
         EvictStep::Demoted {
-            graduated_small_bytes,
+            graduated_small_bytes: if queue == QueueKind::Small {
+                slot_bytes
+            } else {
+                0
+            },
             queue_len,
         }
     }
@@ -2737,11 +2515,8 @@ impl CacheShard {
     #[cfg(test)]
     fn assert_invariants(&self) {
         let mut visited = vec![false; self.arena.len()];
-        for (kind, queue) in [
-            (QueueKind::Small, self.small),
-            (QueueKind::Main, self.main),
-            (QueueKind::Internal, self.internal),
-        ] {
+        for kind in QueueKind::ALL {
+            let queue = self.queues[kind as usize];
             let mut count = 0_usize;
             let mut bytes = 0_u64;
             let mut prev = NONE_IDX;
@@ -2751,7 +2526,7 @@ impl CacheShard {
                 assert!(!visited[cur_usize], "cycle or duplicate link at slot {cur}");
                 visited[cur_usize] = true;
                 let slot = self.slot(cur).expect("queue points to occupied slot");
-                assert_eq!(slot.queue(), kind);
+                assert_eq!(slot.flags.queue(), kind);
                 assert_eq!(
                     slot.flags.kind() == PartitionKind::Internal,
                     kind == QueueKind::Internal
@@ -2759,15 +2534,14 @@ impl CacheShard {
                 assert_eq!(slot.prev, prev);
                 let tree_len = usize::from(slot.tree_key_len);
                 assert_eq!(
-                    self.find_slot_parts(
-                        slot.hash,
+                    slot.hash,
+                    hash_cache_key(
                         slot.index,
                         &slot.key_bytes[..tree_len],
                         slot.partition,
                         slot.flags.kind(),
                         &slot.key_bytes[tree_len..],
-                    ),
-                    Some(cur)
+                    )
                 );
                 bytes += slot.bytes;
                 count += 1;
@@ -2782,7 +2556,7 @@ impl CacheShard {
                 assert_eq!(queue.tail, NONE_IDX);
             }
         }
-        assert_eq!(self.small.len + self.main.len + self.internal.len, self.len);
+        assert_eq!(self.queues.iter().map(|q| q.len).sum::<usize>(), self.len);
 
         // Verify bucket table contains every live slot exactly once.
         let mut bucket_seen = 0_usize;
@@ -3087,22 +2861,8 @@ pub(super) async fn load_bodies_lockstep<T: ReadOps>(
     }
     let completed = scan_bodies_lockstep(txn, manifest, scans, BODY_SCAN_LIMITS, check).await?;
     if cache.capacity_bytes() == 0 {
-        let mut oversized = [0_u64; PartitionKind::ALL.len()];
-        let bodies = completed
-            .into_iter()
-            .map(|(key, body)| {
-                oversized[key.kind.index()] += 1;
-                body
-            })
-            .collect();
-        for kind in PartitionKind::ALL {
-            metrics::cache_install_batch(
-                kind,
-                CacheInstallResult::SkippedOversized,
-                oversized[kind.index()],
-            );
-        }
-        return Ok(bodies);
+        emit_oversized_metrics(completed.iter().map(|(key, _)| key.kind));
+        return Ok(completed.into_iter().map(|(_, body)| body).collect());
     }
     let bodies: Vec<Arc<CachedBody>> = completed.iter().map(|(_, body)| Arc::clone(body)).collect();
     cache.install_batch(completed);
@@ -3171,18 +2931,11 @@ pub(crate) async fn visit_internal_bodies<R: LogicalReader>(
     }
 
     let completed = scan_bodies_lockstep(reader, manifest, miss_scans, limits, check).await?;
-    let mut to_install = Vec::new();
-    for (index, (key, body)) in miss_indices.into_iter().zip(completed) {
-        let (_, header) = bodies[index];
-        visit_cached_internal_body(index, header, &body, visit)?;
-        if cache.is_some() {
-            to_install.push((key, body));
-        }
+    for (index, (_, body)) in miss_indices.into_iter().zip(&completed) {
+        visit_cached_internal_body(index, bodies[index].1, body, visit)?;
     }
-    if let Some(cache) = cache
-        && !to_install.is_empty()
-    {
-        cache.install_batch(to_install);
+    if let Some(cache) = cache {
+        cache.install_batch(completed);
     }
     Ok(())
 }
@@ -3214,7 +2967,7 @@ mod tests {
     use std::sync::Arc;
 
     use bytes::Bytes;
-    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
 
     use crate::api::{
         DataType, Error, ErrorKind, FieldId, FieldSchema, IndexConfig, LogicalIndexId, Metric,
@@ -3233,8 +2986,8 @@ mod tests {
     use super::{
         BODY_PREFETCH_BATCH, BodyEntries, BodyRequest, BodyScan, CacheKey, CacheKeyRef, CachedBody,
         CachedRecordInstall, CachedSynopsisInstall, INLINE_SHARD_BATCH, InternalBody,
-        InternalBodyBuilder, LeafBody, NUM_SHARDS, PartitionCache, PartitionKind, body_entry_bytes,
-        load_bodies_lockstep, record_entry_bytes, shard_index,
+        InternalBodyBuilder, LeafBody, NUM_SHARDS, PartitionCache, PartitionKind, QueueKind,
+        body_entry_bytes, load_bodies_lockstep, record_entry_bytes, shard_index,
     };
 
     fn index() -> LogicalIndexId {
@@ -3310,6 +3063,95 @@ mod tests {
                 panic!("expected a leaf body")
             }
         }
+    }
+
+    fn same_shard_key(target_shard: usize, kind: PartitionKind) -> CacheKey {
+        same_shard_keys(1, target_shard, kind)
+            .pop()
+            .expect("shard key exists")
+    }
+
+    fn record_install(
+        tree: &TreeKey,
+        partition: u64,
+        id: &[u8],
+        epoch: u64,
+        vector: &Arc<[f32]>,
+    ) -> CachedRecordInstall {
+        CachedRecordInstall {
+            index: index(),
+            tree_key: tree.clone(),
+            partition: pk(partition),
+            record_id: Bytes::copy_from_slice(id),
+            epoch,
+            vector: Arc::clone(vector),
+        }
+    }
+
+    fn cached_sized_leaf_body(epoch: u64, dim: usize, count: u32) -> Arc<CachedBody> {
+        let code = RaBitQ::quantize(&vec![1.0_f32; dim]).expect("valid code");
+        let entries = (0..count)
+            .map(|i| {
+                LeafEntry::new(
+                    Bytes::copy_from_slice(&i.to_be_bytes()),
+                    Vec::new(),
+                    code.clone(),
+                )
+            })
+            .collect();
+        Arc::new(CachedBody::from_leaf_body(
+            epoch,
+            LeafBody::from_test_entries(dim, Metric::Cosine, &[], entries),
+        ))
+    }
+
+    fn leaf_scans(manifest: &IndexManifest, counts: &[u32], epoch: u64) -> Vec<BodyScan> {
+        let tree = tree_key();
+        counts
+            .iter()
+            .enumerate()
+            .map(|(i, &count)| {
+                let header =
+                    PartitionHeader::new(1, count, epoch, PartitionState::Ready).expect("header");
+                let req = BodyRequest {
+                    tree_key: &tree,
+                    partition: pk(i as u64 + 1),
+                    header: &header,
+                };
+                BodyScan::new(manifest, &req, PartitionKind::Leaf).expect("scan")
+            })
+            .collect()
+    }
+
+    fn snapshot_counters(snapshotter: &Snapshotter) -> Vec<(metrics_util::CompositeKey, u64)> {
+        snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter_map(|(k, _, _, v)| match v {
+                DebugValue::Counter(count) => Some((k, count)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn counter_sum(
+        counters: &[(metrics_util::CompositeKey, u64)],
+        name: &str,
+        required: &[(&str, &str)],
+    ) -> u64 {
+        counters
+            .iter()
+            .filter(|(k, _)| {
+                k.key().name() == name
+                    && required.iter().all(|&(rk, rv)| {
+                        k.key()
+                            .labels()
+                            .any(|label| label.key() == rk && label.value() == rv)
+                    })
+            })
+            .map(|(_, count)| *count)
+            .sum()
     }
 
     #[test]
@@ -3493,22 +3335,8 @@ mod tests {
         assert_eq!(cache.len(), 2);
         cache.assert_invariants();
 
-        let total_lookups: u64 = snapshotter
-            .snapshot()
-            .into_vec()
-            .into_iter()
-            .filter_map(|(k, _, _, v)| {
-                if k.key().name() == "ktann.cache.lookup" {
-                    let DebugValue::Counter(c) = v else {
-                        return None;
-                    };
-                    Some(c)
-                } else {
-                    None
-                }
-            })
-            .sum();
-        assert_eq!(total_lookups, 4);
+        let counters = snapshot_counters(&snapshotter);
+        assert_eq!(counter_sum(&counters, "ktann.cache.lookup", &[]), 4);
     }
 
     #[test]
@@ -3526,19 +3354,20 @@ mod tests {
             IndexManifest::new(IndexLifecycle::Active, index(), config, [7; 32]).expect("manifest");
         let tree = tree_key();
         let cache = PartitionCache::new(1 << 20);
+        let syn_install = |epoch: u64, synopsis: PartitionSynopsis| CachedSynopsisInstall {
+            index: index(),
+            tree_key: tree.clone(),
+            partition: pk(1),
+            epoch,
+            synopsis: Arc::new(synopsis),
+        };
 
         let mut base = PartitionSynopsis::empty(&m);
         base.expand(&m, &[Value::I64(10)]).expect("expand base");
         let ready = PartitionHeader::new(1, 1, 5, PartitionState::Ready).expect("ready");
 
         // Install Ready synopsis at epoch 5.
-        cache.install_synopsis_batch(vec![CachedSynopsisInstall {
-            index: index(),
-            tree_key: tree.clone(),
-            partition: pk(1),
-            epoch: ready.cache_epoch(),
-            synopsis: Arc::new(base.clone()),
-        }]);
+        cache.install_synopsis_batch(vec![syn_install(ready.cache_epoch(), base.clone())]);
 
         // Hit at epoch 5, miss at historical epoch 4, stale miss at epoch 6.
         let probed = cache.peek_synopsis_batch(
@@ -3563,21 +3392,9 @@ mod tests {
             .expect("expand drain");
         merged.merge(&m, &drain_syn).expect("merge");
 
-        cache.install_synopsis_batch(vec![CachedSynopsisInstall {
-            index: index(),
-            tree_key: tree.clone(),
-            partition: pk(1),
-            epoch: combined.cache_epoch(),
-            synopsis: Arc::new(merged.clone()),
-        }]);
+        cache.install_synopsis_batch(vec![syn_install(combined.cache_epoch(), merged.clone())]);
         // Newer epoch 8 is not downgraded by racing install of epoch 5.
-        cache.install_synopsis_batch(vec![CachedSynopsisInstall {
-            index: index(),
-            tree_key: tree.clone(),
-            partition: pk(1),
-            epoch: ready.cache_epoch(),
-            synopsis: Arc::new(base),
-        }]);
+        cache.install_synopsis_batch(vec![syn_install(ready.cache_epoch(), base)]);
 
         let hit = cache.peek_synopsis_batch(index(), &[(&tree, pk(1), 8)]);
         assert_eq!(hit[0].as_deref(), Some(&merged));
@@ -3635,22 +3452,11 @@ mod tests {
         metrics::with_local_recorder(&recorder, || {
             assert!(cache.lookup(&key, 6).is_none());
         });
-        let stale_misses: u64 = snapshotter
-            .snapshot()
-            .into_vec()
-            .into_iter()
-            .filter_map(|(k, _, _, v)| {
-                let is_stale = k.key().name() == "ktann.cache.lookup"
-                    && k.key()
-                        .labels()
-                        .any(|label| label.key() == "result" && label.value() == "stale_miss");
-                match (is_stale, v) {
-                    (true, DebugValue::Counter(count)) => Some(count),
-                    _ => None,
-                }
-            })
-            .sum();
-        assert_eq!(stale_misses, 1);
+        let counters = snapshot_counters(&snapshotter);
+        assert_eq!(
+            counter_sum(&counters, "ktann.cache.lookup", &[("result", "stale_miss")]),
+            1
+        );
 
         // Stale lookup does not take the write lock to eagerly remove epoch 5;
         // a concurrent historical reader can still hit epoch 5 until epoch 6 installs.
@@ -4092,72 +3898,50 @@ mod tests {
     async fn raw_body_scan_rejects_malformed_keys_and_identity_mismatches() {
         let manifest = manifest();
         let cache = PartitionCache::new(1 << 20);
+        let single_entry_cases = [
+            // Leaf: value's embedded Record ID disagrees with the raw key suffix.
+            (
+                1_u64,
+                1_u32,
+                keys::leaf_entry_key(index(), &tree_key(), pk(1), &Bytes::from_static(b"a"))
+                    .expect("leaf key"),
+                encode(&manifest, &PersistentValue::LeafEntry(leaf_entry(b"b"))),
+            ),
+            // Leaf: empty terminal Record ID (exact prefix key) fails closed.
+            (
+                1,
+                1,
+                keys::leaf_entry_range(index(), &tree_key(), pk(1))
+                    .start()
+                    .to_vec(),
+                leaf_item(&manifest, 1, b"a").1,
+            ),
+            // Internal: child key with trailing byte fails closed.
+            {
+                let (mut k, v) = child_item(&manifest, 2, 3);
+                k.push(0x00);
+                (2, 2, k, v)
+            },
+            // Internal: mismatched embedded child ID fails closed.
+            (
+                2,
+                2,
+                keys::child_entry_key(index(), &tree_key(), pk(2), pk(3)),
+                encode(&manifest, &PersistentValue::ChildEntry(child_entry(4))),
+            ),
+        ];
 
-        // Leaf: value's embedded Record ID disagrees with the raw key suffix.
-        let mut bad_leaf = BTreeMap::new();
-        let (hkey, hval) = header_item(&manifest, 1, 1, 1, 1);
-        bad_leaf.insert(hkey, hval);
-        let k = keys::leaf_entry_key(index(), &tree_key(), pk(1), &Bytes::from_static(b"a"))
-            .expect("leaf key");
-        let v = encode(&manifest, &PersistentValue::LeafEntry(leaf_entry(b"b")));
-        bad_leaf.insert(k, v);
-        assert_eq!(
-            load(&cache, &manifest, mock_txn(bad_leaf), 1)
+        for (partition, level, entry_key, entry_val) in single_entry_cases {
+            let mut data = BTreeMap::new();
+            let (hkey, hval) = header_item(&manifest, partition, level, 1, 1);
+            data.insert(hkey, hval);
+            data.insert(entry_key, entry_val);
+            let err = load(&cache, &manifest, mock_txn(data), partition)
                 .await
                 .err()
-                .expect("mismatched record id")
-                .kind(),
-            ErrorKind::Corruption
-        );
-
-        // Leaf: empty terminal Record ID (exact prefix key) fails closed.
-        let mut empty_id = BTreeMap::new();
-        let (hkey, hval) = header_item(&manifest, 1, 1, 1, 1);
-        empty_id.insert(hkey, hval);
-        let prefix = keys::leaf_entry_range(index(), &tree_key(), pk(1))
-            .start()
-            .to_vec();
-        let (_, v) = leaf_item(&manifest, 1, b"a");
-        empty_id.insert(prefix, v);
-        assert_eq!(
-            load(&cache, &manifest, mock_txn(empty_id), 1)
-                .await
-                .err()
-                .expect("empty terminal id")
-                .kind(),
-            ErrorKind::Corruption
-        );
-
-        // Internal: child key with trailing byte or mismatched embedded child ID fails closed.
-        let mut bad_child_key = BTreeMap::new();
-        let (hkey, hval) = header_item(&manifest, 2, 2, 1, 1);
-        bad_child_key.insert(hkey, hval);
-        let (mut k, v) = child_item(&manifest, 2, 3);
-        k.push(0x00);
-        bad_child_key.insert(k, v);
-        assert_eq!(
-            load(&cache, &manifest, mock_txn(bad_child_key), 2)
-                .await
-                .err()
-                .expect("overlong child key")
-                .kind(),
-            ErrorKind::Corruption
-        );
-
-        let mut bad_child_id = BTreeMap::new();
-        let (hkey, hval) = header_item(&manifest, 2, 2, 1, 1);
-        bad_child_id.insert(hkey, hval);
-        let k = keys::child_entry_key(index(), &tree_key(), pk(2), pk(3));
-        let v = encode(&manifest, &PersistentValue::ChildEntry(child_entry(4)));
-        bad_child_id.insert(k, v);
-        assert_eq!(
-            load(&cache, &manifest, mock_txn(bad_child_id), 2)
-                .await
-                .err()
-                .expect("mismatched child id")
-                .kind(),
-            ErrorKind::Corruption
-        );
+                .expect("malformed entry must fail closed");
+            assert_eq!(err.kind(), ErrorKind::Corruption);
+        }
         assert_eq!(cache.len(), 0);
     }
 
@@ -4266,19 +4050,7 @@ mod tests {
         let (key3, val3) = leaf_item(&manifest, 3, b"solo");
         data.insert(key3, val3);
 
-        let headers = [300, 300, 1].map(|count| {
-            PartitionHeader::new(1, count, 11, PartitionState::Ready).expect("header")
-        });
-        let tree = tree_key();
-        let mut scans = Vec::new();
-        for (i, header) in headers.iter().enumerate() {
-            let req = BodyRequest {
-                tree_key: &tree,
-                partition: pk(i as u64 + 1),
-                header,
-            };
-            scans.push(BodyScan::new(&manifest, &req, PartitionKind::Leaf).expect("scan"));
-        }
+        let scans = leaf_scans(&manifest, &[300, 300, 1], 11);
         let mut txn = ReadLogicalTxn::for_index(mock_txn(data), &manifest);
         let bodies = super::load_bodies_lockstep(&mut txn, &cache, &manifest, scans, &|| Ok(()))
             .await
@@ -4324,19 +4096,7 @@ mod tests {
         let (key2, val2) = leaf_item(&manifest, 2, b"good");
         data.insert(key2, val2);
 
-        let headers = [257, 1].map(|count| {
-            PartitionHeader::new(1, count, 11, PartitionState::Ready).expect("header")
-        });
-        let tree = tree_key();
-        let mut scans = Vec::new();
-        for (i, header) in headers.iter().enumerate() {
-            let req = BodyRequest {
-                tree_key: &tree,
-                partition: pk(i as u64 + 1),
-                header,
-            };
-            scans.push(BodyScan::new(&manifest, &req, PartitionKind::Leaf).expect("scan"));
-        }
+        let scans = leaf_scans(&manifest, &[257, 1], 11);
         let mut txn = ReadLogicalTxn::for_index(mock_txn(data), &manifest);
         let error = super::load_bodies_lockstep(&mut txn, &cache, &manifest, scans, &|| Ok(()))
             .await
@@ -4355,14 +4115,7 @@ mod tests {
 
         // Zero capacity disables record caching completely without storing anything.
         let disabled = PartitionCache::new(0);
-        disabled.install_record_batch(vec![CachedRecordInstall {
-            index: index(),
-            tree_key: tree.clone(),
-            partition: pk(1),
-            record_id: Bytes::from_static(b"r1"),
-            epoch: 5,
-            vector: Arc::clone(&vec_v1),
-        }]);
+        disabled.install_record_batch(vec![record_install(&tree, 1, b"r1", 5, &vec_v1)]);
         assert_eq!(disabled.len(), 0);
         assert_eq!(disabled.total_bytes(), 0);
         assert_eq!(
@@ -4375,44 +4128,20 @@ mod tests {
         let snapshotter = recorder.snapshotter();
         metrics::with_local_recorder(&recorder, || {
             // Cold lookup misses.
-            let initial = cache.lookup_record_batch(index(), &[(&tree, pk(1), b"r1", 5)]);
-            assert!(initial[0].is_none());
+            assert!(cache.lookup_record_batch(index(), &[(&tree, pk(1), b"r1", 5)])[0].is_none());
 
             // Install epoch 5 -> hit on epoch 5.
-            cache.install_record_batch(vec![CachedRecordInstall {
-                index: index(),
-                tree_key: tree.clone(),
-                partition: pk(1),
-                record_id: Bytes::from_static(b"r1"),
-                epoch: 5,
-                vector: Arc::clone(&vec_v1),
-            }]);
+            cache.install_record_batch(vec![record_install(&tree, 1, b"r1", 5, &vec_v1)]);
             let hit = cache.lookup_record_batch(index(), &[(&tree, pk(1), b"r1", 5)]);
             assert_eq!(hit[0].as_deref(), Some(vec_v1.as_ref()));
 
             // Newer epoch 6 observes StaleMiss and replaces epoch 5 on install.
-            let stale = cache.lookup_record_batch(index(), &[(&tree, pk(1), b"r1", 6)]);
-            assert!(stale[0].is_none());
-            cache.install_record_batch(vec![CachedRecordInstall {
-                index: index(),
-                tree_key: tree.clone(),
-                partition: pk(1),
-                record_id: Bytes::from_static(b"r1"),
-                epoch: 6,
-                vector: Arc::clone(&vec_v2),
-            }]);
+            assert!(cache.lookup_record_batch(index(), &[(&tree, pk(1), b"r1", 6)])[0].is_none());
+            cache.install_record_batch(vec![record_install(&tree, 1, b"r1", 6, &vec_v2)]);
 
             // Historical snapshot epoch 5 observes Miss and cannot downgrade epoch 6.
-            let historical = cache.lookup_record_batch(index(), &[(&tree, pk(1), b"r1", 5)]);
-            assert!(historical[0].is_none());
-            cache.install_record_batch(vec![CachedRecordInstall {
-                index: index(),
-                tree_key: tree.clone(),
-                partition: pk(1),
-                record_id: Bytes::from_static(b"r1"),
-                epoch: 5,
-                vector: Arc::clone(&vec_v1),
-            }]);
+            assert!(cache.lookup_record_batch(index(), &[(&tree, pk(1), b"r1", 5)])[0].is_none());
+            cache.install_record_batch(vec![record_install(&tree, 1, b"r1", 5, &vec_v1)]);
             let kept = cache.lookup_record_batch(index(), &[(&tree, pk(1), b"r1", 6)]);
             assert_eq!(kept[0].as_deref(), Some(vec_v2.as_ref()));
         });
@@ -4421,63 +4150,19 @@ mod tests {
         assert_eq!(cache.len(), 1);
         assert_eq!(cache.total_bytes(), entry_bytes);
 
-        let mut counters = BTreeMap::new();
-        for (key, _, _, value) in snapshotter.snapshot().into_vec() {
-            if let DebugValue::Counter(count) = value
-                && matches!(
-                    key.key().name(),
-                    "ktann.cache.lookup" | "ktann.cache.install"
-                )
-            {
-                let mut labels: Vec<(String, String)> = key
-                    .key()
-                    .labels()
-                    .map(|l| (l.key().to_owned(), l.value().to_owned()))
-                    .collect();
-                labels.sort();
-                counters.insert((key.key().name().to_owned(), labels), count);
-            }
-        }
-        let lookup = |result: &str| {
-            counters
-                .get(&(
-                    "ktann.cache.lookup".to_owned(),
-                    vec![
-                        ("level".to_owned(), "record".to_owned()),
-                        ("result".to_owned(), result.to_owned()),
-                    ],
-                ))
-                .copied()
-                .unwrap_or(0)
+        let counters = snapshot_counters(&snapshotter);
+        let count = |name: &str, result: &str| {
+            counter_sum(&counters, name, &[("level", "record"), ("result", result)])
         };
-        let install = |result: &str| {
-            counters
-                .get(&(
-                    "ktann.cache.install".to_owned(),
-                    vec![
-                        ("level".to_owned(), "record".to_owned()),
-                        ("result".to_owned(), result.to_owned()),
-                    ],
-                ))
-                .copied()
-                .unwrap_or(0)
-        };
-        assert_eq!(lookup("hit"), 2);
-        assert_eq!(lookup("stale_miss"), 1);
-        assert_eq!(lookup("miss"), 2);
-        assert_eq!(install("installed"), 2);
-        assert_eq!(install("skipped_stale"), 1);
+        assert_eq!(count("ktann.cache.lookup", "hit"), 2);
+        assert_eq!(count("ktann.cache.lookup", "stale_miss"), 1);
+        assert_eq!(count("ktann.cache.lookup", "miss"), 2);
+        assert_eq!(count("ktann.cache.install", "installed"), 2);
+        assert_eq!(count("ktann.cache.install", "skipped_stale"), 1);
 
         // Shared byte capacity bounds records + leaf bodies combined.
         for i in 0..32_u8 {
-            cache.install_record_batch(vec![CachedRecordInstall {
-                index: index(),
-                tree_key: tree.clone(),
-                partition: pk(1),
-                record_id: Bytes::copy_from_slice(&[b'k', i]),
-                epoch: 6,
-                vector: Arc::clone(&vec_v2),
-            }]);
+            cache.install_record_batch(vec![record_install(&tree, 1, &[b'k', i], 6, &vec_v2)]);
         }
         cache.assert_invariants();
         assert!(cache.total_bytes() <= entry_bytes * 4);
@@ -4502,30 +4187,9 @@ mod tests {
         // Install records with overlapping concatenated bytes `(tree="ab", id="c")` vs `(tree="a", id="bc")`,
         // plus a different partition key.
         cache.install_record_batch(vec![
-            CachedRecordInstall {
-                index: index(),
-                tree_key: tree_a.clone(),
-                partition: pk(1),
-                record_id: Bytes::from_static(b"c"),
-                epoch: 3,
-                vector: Arc::clone(&vec_a),
-            },
-            CachedRecordInstall {
-                index: index(),
-                tree_key: tree_b.clone(),
-                partition: pk(1),
-                record_id: Bytes::from_static(b"bc"),
-                epoch: 3,
-                vector: Arc::clone(&vec_b),
-            },
-            CachedRecordInstall {
-                index: index(),
-                tree_key: tree_a.clone(),
-                partition: pk(2),
-                record_id: Bytes::from_static(b"c"),
-                epoch: 3,
-                vector: Arc::clone(&vec_c),
-            },
+            record_install(&tree_a, 1, b"c", 3, &vec_a),
+            record_install(&tree_b, 1, b"bc", 3, &vec_b),
+            record_install(&tree_a, 2, b"c", 3, &vec_c),
         ]);
 
         let hits = cache.lookup_record_batch(
@@ -4641,25 +4305,18 @@ mod tests {
             0,
             "Internal and InternalGraph must admit directly into the Internal queue"
         );
-        assert_eq!(cache.read_shard(graph_shard).small.len, 0);
-        assert!(cache.read_shard(graph_shard).internal.bytes >= graph_body.bytes);
+        assert_eq!(cache.read_shard(graph_shard).queue(QueueKind::Small).len, 0);
+        assert!(
+            cache
+                .read_shard(graph_shard)
+                .queue(QueueKind::Internal)
+                .bytes
+                >= graph_body.bytes
+        );
 
         // Build one ~132 KiB leaf body and flood > 2x capacity across all shards,
         // including explicit installs targeting `graph_shard`.
-        let leaf_code = RaBitQ::quantize(&[1.0_f32; 1024]).expect("valid code");
-        let leaf_entries: Vec<LeafEntry> = (0_u32..128)
-            .map(|i| {
-                LeafEntry::new(
-                    Bytes::copy_from_slice(&i.to_be_bytes()),
-                    Vec::new(),
-                    leaf_code.clone(),
-                )
-            })
-            .collect();
-        let leaf = Arc::new(CachedBody::from_leaf_body(
-            3,
-            LeafBody::from_test_entries(1024, Metric::Cosine, &[], leaf_entries),
-        ));
+        let leaf = cached_sized_leaf_body(3, 1024, 128);
         assert!(leaf.bytes > 100 * 1024 && leaf.bytes <= capacity / super::SMALL_QUEUE_DIVISOR);
 
         // First wave: install leaves specifically into `graph_shard` + across all shards.
@@ -4688,13 +4345,14 @@ mod tests {
         let record_vec: Arc<[f32]> = Arc::from(vec![0.0_f32; 1024]);
         for wave in 0..64_u32 {
             let batch: Vec<_> = (0..64_u32)
-                .map(|j| CachedRecordInstall {
-                    index: index(),
-                    tree_key: tree.clone(),
-                    partition: pk(u64::from(wave % 16) + 1),
-                    record_id: Bytes::copy_from_slice(&(wave * 64 + j).to_be_bytes()),
-                    epoch: 3,
-                    vector: Arc::clone(&record_vec),
+                .map(|j| {
+                    record_install(
+                        &tree,
+                        u64::from(wave % 16) + 1,
+                        &(wave * 64 + j).to_be_bytes(),
+                        3,
+                        &record_vec,
+                    )
                 })
                 .collect();
             cache.install_record_batch(batch);
@@ -4833,7 +4491,7 @@ mod tests {
             cache.lookup(&cold_leaf, 1).is_none(),
             "unreferenced Leaf must be evicted from Small"
         );
-        assert!(cache.read_shard(0).main.len >= 1);
+        assert!(cache.read_shard(0).queue(QueueKind::Main).len >= 1);
         assert!(cache.total_bytes() <= leaf_cap);
         cache.assert_invariants();
 
@@ -4843,21 +4501,25 @@ mod tests {
         //    At `small_bytes == 4 * B == small_target`, shard 0 must NOT evict its own Small
         //    leaves (even though `4 * B > shard0.total_bytes() / 10`); installing a 5th Small
         //    leaf pushes `small_bytes == 5 * B > small_target` and evicts the oldest Small leaf.
-        let aligned = PartitionCache::new(leaf_cap);
-        let mut main_seeded = 0_usize;
-        let mut part = 1_u64;
-        while main_seeded < 37 {
-            let k = key(part, PartitionKind::Leaf);
-            let s = shard_index(k.hash_u64());
-            part += 1;
-            if s == 0 {
-                continue;
+        let seed_main_37 = || {
+            let cache = PartitionCache::new(leaf_cap);
+            let mut seeded = 0_usize;
+            let mut part = 1_u64;
+            while seeded < 37 {
+                let k = key(part, PartitionKind::Leaf);
+                let s = shard_index(k.hash_u64());
+                part += 1;
+                if s == 0 {
+                    continue;
+                }
+                // Pre-seed ghost entry in shard `s` so the leaf enters Main cleanly at freq=0.
+                cache.write_shard(s).ghost_insert(k.hash_u64());
+                cache.install(k, Arc::clone(&leaf));
+                seeded += 1;
             }
-            // Pre-seed ghost entry in shard `s` so the leaf enters Main cleanly at freq=0.
-            aligned.write_shard(s).ghost_insert(k.hash_u64());
-            aligned.install(k, Arc::clone(&leaf));
-            main_seeded += 1;
-        }
+            cache
+        };
+        let aligned = seed_main_37();
         assert_eq!(aligned.small_bytes.load(Ordering::Acquire), 0);
         assert_eq!(aligned.total_bytes(), 37 * leaf_bytes);
 
@@ -4876,20 +4538,7 @@ mod tests {
         }
         // Install 5th Small leaf on a fresh aligned cache (without bumping freq on probe_small[0])
         // to verify `small_bytes > small_target` switches primary eviction back to Small.
-        let aligned2 = PartitionCache::new(leaf_cap);
-        let mut seeded2 = 0_usize;
-        let mut part2 = 1_u64;
-        while seeded2 < 37 {
-            let k = key(part2, PartitionKind::Leaf);
-            let s = shard_index(k.hash_u64());
-            part2 += 1;
-            if s == 0 {
-                continue;
-            }
-            aligned2.write_shard(s).ghost_insert(k.hash_u64());
-            aligned2.install(k, Arc::clone(&leaf));
-            seeded2 += 1;
-        }
+        let aligned2 = seed_main_37();
         for k in &probe_small[..5] {
             aligned2.install(k.clone(), Arc::clone(&leaf));
         }
@@ -4908,40 +4557,19 @@ mod tests {
         let rec_cap = 40 * rec_bytes;
         let rec_cache = PartitionCache::new(rec_cap);
 
-        // Pick two record IDs hashing to the same shard so Small -> Main promotion is exact.
-        let rec_id = |n: u32| Bytes::copy_from_slice(&n.to_be_bytes());
+        // Pick record IDs hashing to the same shard so Small -> Main promotion is exact.
         let rec_shard = |n: u32| {
             shard_index(CacheKeyRef::record(index(), &tree, pk(1), &n.to_be_bytes()).hash_u64())
         };
         let target_shard = rec_shard(1);
-        let mut same_shard_ids = Vec::new();
-        for n in 1_u32..500 {
-            if rec_shard(n) == target_shard {
-                same_shard_ids.push(n);
-                if same_shard_ids.len() == 10 {
-                    break;
-                }
-            }
-        }
-        let hot_id = same_shard_ids[0];
-        let cold_id = same_shard_ids[1];
+        let same_shard_ids: Vec<u32> = (1_u32..500)
+            .filter(|&n| rec_shard(n) == target_shard)
+            .take(10)
+            .collect();
+        let (hot_id, cold_id) = (same_shard_ids[0], same_shard_ids[1]);
         rec_cache.install_record_batch(vec![
-            CachedRecordInstall {
-                index: index(),
-                tree_key: tree.clone(),
-                partition: pk(1),
-                record_id: rec_id(hot_id),
-                epoch: 5,
-                vector: Arc::clone(&rec_vec),
-            },
-            CachedRecordInstall {
-                index: index(),
-                tree_key: tree.clone(),
-                partition: pk(1),
-                record_id: rec_id(cold_id),
-                epoch: 5,
-                vector: Arc::clone(&rec_vec),
-            },
+            record_install(&tree, 1, &hot_id.to_be_bytes(), 5, &rec_vec),
+            record_install(&tree, 1, &cold_id.to_be_bytes(), 5, &rec_vec),
         ]);
         assert_eq!(rec_cache.small_bytes.load(Ordering::Acquire), 2 * rec_bytes);
         // 1-touch reuse immediately hits and bumps hot_id's frequency for Small -> Main promotion.
@@ -4950,39 +4578,16 @@ mod tests {
         assert_eq!(hot_hit[0].as_deref(), Some(rec_vec.as_ref()));
 
         // Flood cold records into target_shard and across all shards.
-        let mut flood = Vec::new();
-        for &n in &same_shard_ids[2..] {
-            flood.push(CachedRecordInstall {
-                index: index(),
-                tree_key: tree.clone(),
-                partition: pk(1),
-                record_id: rec_id(n),
-                epoch: 5,
-                vector: Arc::clone(&rec_vec),
-            });
-        }
-        for n in 10_000_u32..10_120 {
-            flood.push(CachedRecordInstall {
-                index: index(),
-                tree_key: tree.clone(),
-                partition: pk(1),
-                record_id: rec_id(n),
-                epoch: 5,
-                vector: Arc::clone(&rec_vec),
-            });
-        }
-        for chunk in flood.chunks(16) {
+        let flood_ids: Vec<u32> = same_shard_ids[2..]
+            .iter()
+            .copied()
+            .chain(10_000_u32..10_120)
+            .collect();
+        for chunk in flood_ids.chunks(16) {
             rec_cache.install_record_batch(
                 chunk
                     .iter()
-                    .map(|item| CachedRecordInstall {
-                        index: item.index,
-                        tree_key: item.tree_key.clone(),
-                        partition: item.partition,
-                        record_id: item.record_id.clone(),
-                        epoch: item.epoch,
-                        vector: Arc::clone(&item.vector),
-                    })
+                    .map(|n| record_install(&tree, 1, &n.to_be_bytes(), 5, &rec_vec))
                     .collect(),
             );
         }
@@ -5003,7 +4608,13 @@ mod tests {
             after[1].is_none(),
             "unreferenced one-hit-wonder Record must be evicted from Small"
         );
-        assert!(rec_cache.read_shard(target_shard).main.len >= 1);
+        assert!(
+            rec_cache
+                .read_shard(target_shard)
+                .queue(QueueKind::Main)
+                .len
+                >= 1
+        );
         assert!(rec_cache.total_bytes() <= rec_cap);
         rec_cache.assert_invariants();
     }
@@ -5014,11 +4625,21 @@ mod tests {
         let small_bytes = empty_tree_body_bytes(&small);
         // 400 small entries fill shard 0 past `COMPACT_MIN_ARENA` (256).
         let capacity = 400 * small_bytes;
-        let cache = PartitionCache::new(capacity);
         let keys = same_shard_keys(400, 0, PartitionKind::Leaf);
-        for k in &keys {
-            cache.install(k.clone(), Arc::clone(&small));
-        }
+        let fill_shard0 = |cap: u64| {
+            let cache = PartitionCache::new(cap);
+            for k in &keys {
+                cache.install(k.clone(), Arc::clone(&small));
+            }
+            cache
+        };
+        let per_child = (size_of::<PartitionKey>() + size_of::<f32>()) as u64;
+        let internal_of = |epoch: u64, pct: u64| {
+            let children: Vec<u64> = (1..=(capacity * pct / 100) / per_child).collect();
+            cached_internal_body(epoch, &children)
+        };
+
+        let cache = fill_shard0(capacity);
         assert!(cache.read_shard(0).arena.len() >= 400);
         assert!(cache.read_shard(0).buckets.len() >= 512);
 
@@ -5027,15 +4648,10 @@ mod tests {
         for k in &keys[390..400] {
             assert!(cache.lookup(k, 1).is_some());
         }
-        let per_child = (size_of::<PartitionKey>() + size_of::<f32>()) as u64;
-        let big_count = (capacity * 85 / 100) / per_child;
-        let big_children: Vec<u64> = (1..=big_count).collect();
-        let big = cached_internal_body(7, &big_children);
+        let big = internal_of(7, 85);
         let big_bytes = empty_tree_body_bytes(&big);
         assert!(big_bytes < capacity && big_bytes > capacity * 3 / 4);
-        let big_key = same_shard_keys(1, 0, PartitionKind::Internal)
-            .pop()
-            .expect("shard 0 internal key");
+        let big_key = same_shard_key(0, PartitionKind::Internal);
         cache.install(big_key.clone(), Arc::clone(&big));
 
         {
@@ -5054,16 +4670,9 @@ mod tests {
 
         // Multi-shard batch install into a sparse shard must keep its newly
         // installed peer protected even after compaction moves its slot index.
-        let batch_cache = PartitionCache::new(capacity);
-        for k in &keys {
-            batch_cache.install(k.clone(), Arc::clone(&small));
-        }
-        let s0_peer = same_shard_keys(1, 0, PartitionKind::Internal)
-            .pop()
-            .expect("shard 0 peer");
-        let s1_big = same_shard_keys(1, 1, PartitionKind::Internal)
-            .pop()
-            .expect("shard 1 big");
+        let batch_cache = fill_shard0(capacity);
+        let s0_peer = same_shard_key(0, PartitionKind::Internal);
+        let s1_big = same_shard_key(1, PartitionKind::Internal);
         let peer_body = cached_internal_body(11, &[10, 20]);
         batch_cache.install_batch(vec![
             (s0_peer.clone(), Arc::clone(&peer_body)),
@@ -5082,15 +4691,10 @@ mod tests {
 
         // Evicting shard 0 completely (via a capacity-filling install in shard 1)
         // releases both `arena` and `buckets` down to 0 bytes.
-        let full_count = (capacity * 105 / 100) / per_child;
-        let full_children: Vec<u64> = (1..=full_count).collect();
-        let full = cached_internal_body(9, &full_children);
+        let full = internal_of(9, 105);
         let full_bytes = empty_tree_body_bytes(&full);
         assert!(full_bytes >= capacity);
-        let drain_cache = PartitionCache::new(full_bytes);
-        for k in &keys {
-            drain_cache.install(k.clone(), Arc::clone(&small));
-        }
+        let drain_cache = fill_shard0(full_bytes);
         assert!(drain_cache.read_shard(0).arena.len() >= 400);
         drain_cache.install(s1_big.clone(), full);
         assert!(drain_cache.lookup(&s1_big, 9).is_some());
@@ -5171,40 +4775,24 @@ mod tests {
         let range = crate::storage::LogicalRange::child_entries(&manifest, &tree, pk(1))
             .expect("child range");
         let codec = ValueCodec::for_index(&manifest);
-        let (k2, v2) = child_item(&manifest, 1, 2);
-        let (k3, v3) = child_item(&manifest, 1, 3);
+        let pair = |child: u64| {
+            let (k, v) = child_item(&manifest, 1, child);
+            (Bytes::from(k), Bytes::from(v))
+        };
+        let (e2, e3) = (pair(2), pair(3));
 
         // Duplicate child key fails closed as Corruption.
-        let mut dup = InternalBodyBuilder::new(1, 2);
-        let err = dup
-            .push_raw_page(
-                range.prefix(),
-                codec,
-                2,
-                vec![
-                    (Bytes::from(k2.clone()), Bytes::from(v2.clone())),
-                    (Bytes::from(k2.clone()), Bytes::from(v2.clone())),
-                ],
-            )
+        let err = InternalBodyBuilder::new(1, 2)
+            .push_raw_page(range.prefix(), codec, 2, vec![e2.clone(), e2.clone()])
             .expect_err("duplicate child key must fail closed");
         assert_eq!(err.kind(), ErrorKind::Corruption);
 
         // Descending child key across or within a page fails closed as Corruption.
         let mut desc = InternalBodyBuilder::new(1, 2);
-        desc.push_raw_page(
-            range.prefix(),
-            codec,
-            2,
-            vec![(Bytes::from(k3), Bytes::from(v3))],
-        )
-        .expect("first page");
+        desc.push_raw_page(range.prefix(), codec, 2, vec![e3])
+            .expect("first page");
         let err = desc
-            .push_raw_page(
-                range.prefix(),
-                codec,
-                2,
-                vec![(Bytes::from(k2), Bytes::from(v2))],
-            )
+            .push_raw_page(range.prefix(), codec, 2, vec![e2])
             .expect_err("descending child key must fail closed");
         assert_eq!(err.kind(), ErrorKind::Corruption);
     }
@@ -5230,20 +4818,7 @@ mod tests {
             "root should occupy ~32% of cache capacity"
         );
 
-        let leaf_code = RaBitQ::quantize(&[1.0_f32; 192]).expect("valid code");
-        let leaf_entries: Vec<LeafEntry> = (0_u32..16)
-            .map(|i| {
-                LeafEntry::new(
-                    Bytes::copy_from_slice(&i.to_be_bytes()),
-                    Vec::new(),
-                    leaf_code.clone(),
-                )
-            })
-            .collect();
-        let leaf_body = Arc::new(CachedBody::from_leaf_body(
-            3,
-            LeafBody::from_test_entries(192, Metric::Cosine, &[], leaf_entries),
-        ));
+        let leaf_body = cached_sized_leaf_body(3, 192, 16);
         let record_vec: Arc<[f32]> = Arc::from(vec![0.5_f32; 128]);
 
         let cache = Arc::new(PartitionCache::new(capacity));
@@ -5314,14 +4889,13 @@ mod tests {
                             } else {
                                 10_000_000 + base + j
                             };
-                            CachedRecordInstall {
-                                index: index(),
-                                tree_key: tree.clone(),
-                                partition: pk(u64::from(j % 16) + 10),
-                                record_id: Bytes::copy_from_slice(&id_num.to_be_bytes()),
-                                epoch: 3,
-                                vector: Arc::clone(&record_vec),
-                            }
+                            record_install(
+                                &tree,
+                                u64::from(j % 16) + 10,
+                                &id_num.to_be_bytes(),
+                                3,
+                                &record_vec,
+                            )
                         })
                         .collect();
                     cache.install_record_batch(rec_batch);
