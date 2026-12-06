@@ -1,4 +1,15 @@
 //! Typed logical operations over backend transactions and canonical codecs.
+//!
+//! Only the storage module composes raw `LogicalKey` bytes. Algorithm modules
+//! interact through `ReadLogicalTxn`, `WriteLogicalTxn`, and [`LogicalRange`],
+//! which binds the `LogicalIndexId` and `TreeKeySchema` (or bootstrap scope)
+//! so scans and cursors stay inside authorized index bounds.
+//!
+//! Includes raw slab batch point reads (`batch_get_raw`,
+//! `batch_get_raw_records`), validated multi-range scans
+//! (`batch_scan_raw_validated`), `MutationBuilder` with `affected_bytes`
+//! tracking, and `apply_sorted_blind_puts` for pre-encoded Bulk Build serving
+//! KV batches.
 
 use std::collections::{BTreeMap, HashSet, btree_map::Entry};
 use std::fmt;

@@ -1,3 +1,18 @@
+//! FoundationDB mapping for KTANN's backend-neutral transactional KV seam.
+//!
+//! Each adapter instance isolates one [`BackendNamespace`] under the physical
+//! prefix `00 "ktann" <len: u8> <namespace> <logical-key>`, subtracting the
+//! prefix from FoundationDB's 10,000-byte physical key limit and enforcing
+//! 100,000-byte values plus transactional range clear.
+//!
+//! [`FoundationDbReadTxn`] disables native read-your-writes bookkeeping while
+//! retaining its pinned snapshot, and may coalesce adjacent equal-length
+//! `batch_get` keys (such as `Record` and `Location`) into one bounded range
+//! read. [`FoundationDbWriteTxn`] retains read-your-writes and establishes
+//! conflict ranges via point reads (`get_for_update`), surfacing native error
+//! `1007` (`transaction_too_old`) as `ErrorKind::Backend` and `2101`
+//! (`transaction_too_large`) as `ErrorKind::TransactionTooLarge`.
+
 use std::fmt;
 
 use bytes::{Bytes, BytesMut};

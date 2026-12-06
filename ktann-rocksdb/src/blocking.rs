@@ -1,3 +1,12 @@
+//! Bounded native blocking-permit and reusable `write_actor` pool for RocksDB.
+//!
+//! A shared Tokio semaphore bounds concurrent native work (live write actors
+//! plus in-flight blocking read calls) to `RocksDbConfig::blocking_resource_limit`.
+//! Write transactions hold an owned permit on a lazily spawned worker thread
+//! from admission through native destruction over a capacity-1 command channel,
+//! keeping async `Drop` nonblocking while [`BlockingPool::wait_for_idle`] drains
+//! active blocking reads and detached actors during adapter shutdown.
+
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};

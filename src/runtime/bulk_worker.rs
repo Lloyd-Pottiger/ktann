@@ -1,4 +1,10 @@
 //! Unified sharded Bulk Build worker claims, transaction chunking, and workspace reclamation.
+//!
+//! Coordinates epoch and `BuildState.writer_token` fencing, renewable
+//! `BuildUnit` lease heartbeats (`unit_lease / 3`), fenced multi-lane
+//! pipelined serving KV emission (`apply_sorted_blind_puts`, bounded by
+//! `MAX_WRITER_LANES` and `MAX_TXN_AFFECTED_BYTES`), and exclusive-lock
+//! `BuildWorkspace` cleanup.
 
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;

@@ -15,9 +15,9 @@ and `search` remain crate-private in production builds.
 `Runtime<B>` owns one backend, process-local configuration, admission state,
 caches, and maintenance workers. `Index<B>` is a cheap cloneable handle to one
 Active Logical Index. Static backend polymorphism keeps native transaction
-lifetimes explicit. Index and BulkBuildJob handles retain Runtime ownership,
-including through clones, until the final public handle is dropped. Explicit
-shutdown closes admission for every associated handle.
+lifetimes explicit. `Index` and `BulkBuildJob` handles retain `Runtime`
+ownership, including through clones, until the final public handle is dropped.
+Explicit shutdown closes admission for every associated handle.
 
 `Runtime::new` requires an active Tokio multi-thread runtime, even when
 maintenance workers are disabled; otherwise it returns `InvalidArgument`.
@@ -52,23 +52,22 @@ Create, open, drop, record reads/mutations, and search have companion
 default operation control. `shutdown` has no control variant. For `verify`,
 deadline and cancellation control are part of `VerifyOptions`.
 
-Runtime construction requires an active Tokio multi-thread runtime, validates
-all process configuration, and starts maintenance workers immediately when
-`maintenance_workers > 0`. Successful Runtime shutdown drains
-admitted work, awaits the backend's native-resource shutdown hook, and only then
-releases the backend.
+Runtime construction validates all process configuration and starts maintenance
+workers immediately when `maintenance_workers > 0`. Successful Runtime shutdown
+drains admitted work, awaits the backend's native-resource shutdown hook, and
+only then releases the backend.
 
 Index Names are `1..=255` UTF-8 bytes and are compared by their original bytes;
 they are not normalized. The fixed bound permits create admission to prove
 physical-key limits on all supported backends.
 
 Create is idempotent for the same name and configuration after an unknown commit
-outcome. Open rejects a Building or Dropping index, unsupported format, backend mismatch, or
-configuration mismatch. Drop is idempotent and follows the storage lifecycle.
-Each drop remains bound to the Logical Index ID initially resolved from its
-Index Name, including retries and unknown-commit recovery. If another drop
-removes that identity, this operation succeeds without affecting a same-name
-replacement.
+outcome. Open rejects a Building or Dropping index, unsupported format, backend
+mismatch, or configuration mismatch. Drop is idempotent and follows the storage
+lifecycle. Each drop remains bound to the Logical Index ID initially resolved
+from its Index Name, including retries and unknown-commit recovery. If another
+drop removes that identity, this operation succeeds without affecting a
+same-name replacement.
 
 ## 2. Records and mutations
 
@@ -124,15 +123,16 @@ once. Record Location is never public.
 
 Point reads open one consistent read snapshot and validate the persisted
 Manifest first: an Active Manifest with the handle's exact immutable identity
-proceeds, a Building Manifest returns `IndexBuilding`, a Dropping Manifest returns `IndexDropping`, a missing Manifest
-returns `IndexNotFound`, and any other mismatch is `Corruption`. Each read then
-loads the requested Record Group — the Vector Record and Record Location pair,
-plus the Opaque Payload when requested — from the same snapshot. An absent
-Record ID means neither the Record nor the Location exists; a pair with only
-one side, or a payload without its record, is `Corruption`. Record IDs are
-validated before admission, an empty batch succeeds with an empty result, and
-backend key and batch limits surface `LimitExceeded`. Cancellation and deadline
-apply to the whole read through the shared operation-control contract.
+proceeds, a Building Manifest returns `IndexBuilding`, a Dropping Manifest
+returns `IndexDropping`, a missing Manifest returns `IndexNotFound`, and any
+other mismatch is `Corruption`. Each read then loads the requested Record Group
+— the Vector Record and Record Location pair, plus the Opaque Payload when
+requested — from the same snapshot. An absent Record ID means neither the Record
+nor the Location exists; a pair with only one side, or a payload without its
+record, is `Corruption`. Record IDs are validated before admission, an empty
+batch succeeds with an empty result, and backend key and batch limits surface
+`LimitExceeded`. Cancellation and deadline apply to the whole read through the
+shared operation-control contract.
 
 ## 3. Schema and predicates
 
@@ -170,31 +170,30 @@ pub enum Predicate {
 `new(name, data_type)`, `nullable()`, and `with_synopsis(config)`. Its default is
 non-null `MinMax`. Non-Tree-Key fields configured with `MinMax` or `MinMaxBloom`
 maintain their configured leaf synopsis; `SynopsisConfig::None` opts a field out
-of synopsis persistence and pruning while keeping its value in `LeafEntry` for
-exact evaluation. `IndexConfig::validate` rejects `MinMaxBloom` on Tree Key
-fields, and schemas with zero synopsis-tracked non-Tree-Key fields omit
-persisted leaf synopses (`Synopsis` and `DrainSynopsis`) altogether.
-`IndexConfig` validation and `IndexManifest` construction enforce the same
-64 KiB worst-case encoded `PartitionSynopsis` byte limit. Configuration, option, status, and report structs
-across the public API — including Bulk Build types (`BulkBuildOptions`,
-`BulkWorkerOptions`, `BulkBuildStatus`, `BulkCleanupPage`, `BulkBuildReport`) —
-use private fields, `#[non_exhaustive]`, `Default` where meaningful, validated
-consuming `with_*` builders, and read-only getters. Public configuration types
-do not expose serde.
+of synopsis persistence and pruning while keeping its value for exact evaluation.
+`IndexConfig::validate` rejects `MinMaxBloom` on Tree Key fields, and schemas
+with zero synopsis-tracked non-Tree-Key fields omit persisted leaf synopses
+altogether. `IndexConfig` validation and `IndexManifest` construction enforce the
+same `64 KiB` worst-case encoded `PartitionSynopsis` byte limit.
+
+Configuration, option, status, and report structs across the public API —
+including Bulk Build types (`BulkBuildOptions`, `BulkWorkerOptions`,
+`BulkBuildStatus`, `BulkCleanupPage`, `BulkBuildReport`) — use private fields,
+`#[non_exhaustive]`, `Default` where meaningful, validated consuming `with_*`
+builders, and read-only getters. Public configuration types do not expose serde.
 
 Field names are nonempty, at most 255 UTF-8 bytes, unique by case-sensitive
 bytes, and unnormalized. Strings are at most 1 KiB and compare by raw UTF-8
-bytes. F64 values are finite and canonicalize negative zero to positive zero.
-`Value::Null` is the sole NULL representation.
+bytes. F64 values are finite and canonicalize negative zero to positive zero on
+`Value::f64` construction and predicate compilation. `Value::Null` is the sole
+NULL representation.
 
 Predicate evaluation uses SQL three-valued logic and returns a record only when
 the expression is TRUE. Compare-to-NULL and NULL in `IN` are invalid.
 `And([])` is TRUE; `Or([])` and `In([])` are FALSE. Limits are 1,024 AST nodes,
 depth 64, and 1,024 values per `IN`. `Predicate::validate(&self, fields)`
 validates structure, bounds, field bindings, and non-NULL typed literals by
-shared reference without mutating the predicate (sharing one validation path
-with predicate compilation, where finite `-0.0` literals canonicalize to
-`+0.0`; `Value::f64` canonicalizes on construction).
+shared reference without mutating the predicate.
 
 ## 4. Immutable and runtime configuration
 
@@ -212,70 +211,59 @@ immutable identity comparisons. Limits are:
 | Fields | at most 16 |
 | Bloom-enabled fields | at most 4 |
 | Encoded Tree Key | schema worst case at most 8 KiB |
-| Leaf partition capacity pair | `1 <= min`, `2 * min <= max <= 65,536`; defaults 16/128 |
-| Internal partition capacity pair | `1 <= min <= 128`, `2 * min <= max <= 16,384`; defaults 64/16384 |
+| Leaf partition capacity pair | `1 <= min`, `2 * min <= max <= 65,536`; defaults `16 / 128` |
+| Internal partition capacity pair | `1 <= min <= 128`, `2 * min <= max <= 16,384`; defaults `64 / 16,384` |
 
 Level 1 selects leaf bounds; higher levels select internal bounds, including
 roots. Roots are exempt from minimum occupancy. Maxima are asynchronous split
 thresholds during online mutation and hard occupancy bounds for settled offline
-construction/refinement. Leaves default to 16/128 to bound member scans; internal
-partitions default to 64/16384 to support wide routing nodes. Enabling local
-graphs does not change these capacity pairs.
+construction/refinement. Enabling local graphs does not change these capacity
+pairs.
 
 RaBitQ, online split arity, Lloyd rounds, rotation algorithm, logical codecs, and
-hard safety caps are defined by the Persistent Format.
+hard safety caps are defined by the Persistent Format in [Storage](storage.md).
 
-`IndexConfig::new` enables partition-local graphs with M=16, construction
-effort 200 and seed 7. `with_local_graph(LocalGraphConfig)` overrides those
-parameters; `without_local_graph()` explicitly disables graphs and requires Exact
-query routing. `local_graph()` returns the optional persisted construction parameters. Graph-enabled indexes support writes
-and maintenance after publication. Query routing is selected independently;
-foreground writes use exact scoring below 1024 children and local HNSW at or
-above 1024, selected from each snapshot Header count. Both retain the configured
-write beam and exact membership/fencing guarantees; see
-[foreground routing](maintenance.md#1-foreground-mutation-protocol).
+`IndexConfig::new` enables partition-local graphs with `M = 16`, construction
+effort `200`, and seed `7`. `with_local_graph(LocalGraphConfig)` overrides those
+parameters (`2 <= M <= 16`, `ef_construction >= M`); `without_local_graph()`
+explicitly disables graphs and requires `Exact` query routing. `local_graph()`
+returns the optional persisted construction parameters. See
+[Partition-local HNSW](partition-local-hnsw.md#foreground-write-routing) for
+foreground write routing over graph-enabled indexes.
 
 ### 4.2 Runtime configuration
 
-`RuntimeConfig` owns the foreground operation limit, cache bytes, worker count,
-queue capacity, the `stalled_timeout` recovery age threshold, retry/backoff,
-routing working bytes, default leaf beam size, write beam size, and default
-search budgets. All setters enforce bounds on construction, so every
-`RuntimeConfig` value is valid by construction (with infallible
-`with_default_search_budgets`). Its per-level write beam for inserts and upserts
-defaults to four; each record still commits to exactly one leaf. Adapters own
-backend resources, such as RocksDB blocking concurrency, and transaction
-admission budgets. Search options override process defaults within hard caps;
-changing them cannot alter index correctness.
+`RuntimeConfig` owns process-local foreground admission, cache capacity, worker
+and queue bounds, `stalled_timeout`, retry/backoff, routing working bytes,
+default leaf/write beam sizes, and default search budgets. All setters enforce
+bounds on construction, so every `RuntimeConfig` value is valid by construction
+(with infallible `with_default_search_budgets`).
 
 `RuntimeConfig::default()` stores `partition_cache_bytes` unset (`None`) and
 resolves the physical-memory default lazily on first call to
 `RuntimeConfig::partition_cache_bytes()` (or `Runtime::new`, cached process-wide
-via `OnceLock`), computed from machine total physical memory rather than
-currently available memory so constructing default configs incurs no system
-probe. Each Runtime owns its budget; it is shared by that Runtime's Logical
-Indexes (covering partition bodies, persisted synopses, and `Ready`-leaf
-validated record vectors), not reserved up front or divided across Runtime
-instances. If the system cannot report total memory, the default is zero (cache
-disabled). An explicit `with_partition_cache_bytes` value takes precedence,
-including zero. Applications with container or shared-process limits can supply
-their own byte budget.
+via `OnceLock`), computed as 25% of machine total physical memory so
+constructing default configs incurs no system probe. Each Runtime owns its
+budget and shares it across its Logical Indexes (covering partition bodies,
+persisted synopses, and `Ready`-leaf validated `Arc<[f32]>` vectors); an
+explicit `with_partition_cache_bytes` value takes precedence, including zero
+(cache disabled).
 
 The runtime defaults and caps are:
 
 | Setting | Default | Hard cap / validation |
 | --- | ---: | ---: |
-| Running / waiting foreground operations | 1,024 each | 1..=65,536 each |
-| Maintenance workers | `min(available_parallelism, 8)`, min 1 | zero disables background maintenance |
-| Pending/running fixups | 1,024 | positive, at least worker count |
-| Fixup / foreground attempts | 8 each | at least 1 |
-| Partition cache | Lazy 25% of machine total physical memory, capped at `usize::MAX` | zero disables; must fit `usize` |
-| Routing working bytes | 256 MiB | positive (`>= 1`) |
-| Scanned Tree Keys | 4,096 | 65,536 |
-| Visited partitions | 4,096 (`DEFAULT_VISITED_PARTITIONS`) | 16,384 |
+| Running / waiting foreground operations | `1,024` each | `1..=65,536` each |
+| Maintenance workers | `min(available_parallelism, 8)`, min `1` | `0` disables background maintenance |
+| Pending/running fixups | `1,024` | positive, at least worker count |
+| Fixup / foreground attempts | `8` each | at least `1` |
+| Partition cache | Lazy 25% of machine total physical memory | `0` disables; must fit `usize` |
+| Routing working bytes | `256 MiB` | positive (`>= 1`) |
+| Scanned Tree Keys | `4,096` | `65,536` |
+| Visited partitions | `4,096` (`DEFAULT_VISITED_PARTITIONS`) | `16,384` |
 | Exact rerank pool capacity (engine-sized) | `min(max(16, k + ceil(k / 4)), 65,536)` (`DEFAULT_EXACT_RERANK_FLOOR = 16`) | engine-owned for `k`; observational only |
-| Leaf beam size | 384 | 16,384 |
-| Write beam size | 4 | 16,384 |
+| Leaf beam size | `384` (`DEFAULT_LEAF_BEAM_SIZE`) | `16,384` |
+| Write beam size | `4` | `16,384` |
 
 Retry backoff starts at 1 ms, doubles to 100 ms, and applies full jitter in the
 current interval. Tree Key range planning uses an internal fixed bound of 1,024
@@ -284,96 +272,75 @@ ranges before conservative widening; it is not a public Runtime knob.
 ## 5. Search contract
 
 `SearchRequest` owns its finite query vector as `Vec<f32>`
-(`SearchRequest::new(vector: impl Into<Vec<f32>>, k: usize)`), `k`, an optional
-Predicate, and `SearchOptions`. `k` is `1..=65,536`.
+(`SearchRequest::new(vector: impl Into<Vec<f32>>, k: usize)`), `k` in
+`1..=65,536`, an optional `Predicate`, and `SearchOptions`.
 `SearchRequest::validate(&self, config, defaults)` validates dimension,
 `RoutingMode`/`ef_search` compatibility against `config.local_graph()`, the
 optional `Predicate`, and resolves effective `SearchBudgets` by shared
-reference without mutating the request. `SearchBudgets` and
-`SearchBudgetExhaustion` cover only the two caller-controlled dimensions
-(`scanned_tree_keys` and `visited_partitions`); `exact_rerank_candidates` is
-neither a `SearchBudgets` ceiling nor a `SearchBudgetExhaustion` flag. Instead,
-exact-rerank candidate capacity is strictly engine-sized as
-`min(max(16, k + ceil(k / 4)), 65,536)` (`DEFAULT_EXACT_RERANK_FLOOR = 16`), and
-`SearchBudgetUsage::exact_rerank_candidates` reports actual reranked candidate
-count observationally. `SearchOptions` may override `scanned_tree_keys`,
-`visited_partitions`, `leaf_beam_size`, `routing_mode`, and `ef_search` per
-request; `leaf_beam_size` defaults to `RuntimeConfig::default_leaf_beam_size`
-(384) and is a traversal-quality knob rather than an accounted budget dimension,
-while the visited-partition budget still bounds the work it schedules.
+reference without mutating the request.
+
+`SearchBudgets` and `SearchBudgetExhaustion` cover only the two caller-controlled
+dimensions (`scanned_tree_keys` and `visited_partitions`); exact-rerank
+candidate capacity is engine-owned (`min(max(16, k + ceil(k / 4)), 65,536)`)
+and reported observationally in `SearchBudgetUsage::exact_rerank_candidates`.
+`SearchOptions` may override `scanned_tree_keys`, `visited_partitions`,
+`leaf_beam_size`, `routing_mode`, and `ef_search` per request (`leaf_beam_size`
+controls traversal width while `visited_partitions` still bounds total work).
 
 `RoutingMode` has two unit variants — `Exact` and `PartitionLocalHnsw` — and
-intentionally does not implement `Default`. Instead,
-`SearchOptions::routing_mode` is `Option<RoutingMode>` and defaults to `None`
-(automatic policy): graphless indexes resolve to `RoutingMode::Exact`, and
-graph-enabled indexes resolve to `RoutingMode::PartitionLocalHnsw`.
-`SearchOptions::with_routing_mode` is infallible and overrides this policy with
-an explicit `RoutingMode::Exact` or `RoutingMode::PartitionLocalHnsw`.
-`SearchOptions::with_ef_search` sets an independent optional positive HNSW
-expansion knob (`ef_search: Option<usize>`, defaulting to `64` when routing via
-`PartitionLocalHnsw`). Explicit `RoutingMode::PartitionLocalHnsw` or an explicit
-`ef_search` requires a graph-enabled index, and explicit `RoutingMode::Exact`
-rejects an explicit `ef_search`; invalid selections return `InvalidArgument`
-before foreground admission, including for empty indexes. Leaf-only graph
-indexes accept either mode and perform no graph work. The local graph uses
-`min(n, max(ef_search, B))`, where `n` is the parent size and `B` is the
-next-level beam.
-
-Filtered vs unfiltered traversal policy is strictly orthogonal to `RoutingMode`:
-unfiltered searches (including pure Tree Key filters that specialize to
-`MatchAll`) use level-scaled top-B selection, while searches with a residual
-leaf predicate use `EffectiveLeaves` mode. Under `PartitionLocalHnsw`, filtered
-traversal routes each internal partition via HNSW first and lazily falls back
-per parent to Exact scan only if its HNSW-selected leaves run dry before
-reaching `leaf_beam` effective leaves (or when anti-starvation triggers
-expansion); corrupt persisted graphs always fail closed as `Corruption`. No
-routing mode changes the engine-sized exact-rerank pool.
+does not implement `Default`. `SearchOptions::routing_mode` defaults to `None`
+(automatic policy: `Exact` on graphless indexes, `PartitionLocalHnsw` on
+graph-enabled indexes). `SearchOptions::with_ef_search` sets an optional
+positive HNSW expansion knob (defaulting to `64` when routing via
+`PartitionLocalHnsw`). Explicit `PartitionLocalHnsw` or explicit `ef_search`
+requires a graph-enabled index, and explicit `Exact` rejects an explicit
+`ef_search`; invalid combinations return `InvalidArgument` before foreground
+admission, including on empty indexes. See [Search](search.md#6-search-algorithm)
+for filtered vs unfiltered traversal and local HNSW routing details.
 
 Leaf Entry scans have no separate budget; all entries in an admitted leaf are
-considered. Their usage is reported with a 64-bit counter and no exhaustion flag.
+considered and counted in a 64-bit counter with no exhaustion flag.
 
-`SearchOutcome` contains ordered Search Hits, logical search work
-(`SearchBudgetUsage`: `scanned_tree_keys`, `visited_partitions`,
-`visited_leaf_entries`, and observational `exact_rerank_candidates`), and the
-exhausted caller-budget dimensions (`SearchBudgetExhaustion`:
-`scanned_tree_keys` and `visited_partitions`). `SearchHit` is returned by
-search with read-only `id()` and `distance()` getters (no public constructor),
-containing only Record ID and exact `f64` distance. Payload and stored fields
-are loaded through `get`/`batch_get` rather than search.
+`SearchOutcome` contains ordered `SearchHit`s (`id()` and exact `f64`
+`distance()`, with no public constructor), `SearchBudgetUsage`
+(`scanned_tree_keys`, `visited_partitions`, `visited_leaf_entries`, and
+observational `exact_rerank_candidates`), and `SearchBudgetExhaustion`
+(`scanned_tree_keys` and `visited_partitions`). Payload and stored fields are
+loaded through `get`/`batch_get` rather than search.
 
 Search success means all returned hits are valid and exactly reranked; it does
-not mean the global top-k was explored. There is no general completeness flag,
-quality score, or continuation. Repeating an identical request with larger
-budgets is the supported way to request more work, without a monotonic-result
-guarantee across budgets. With bit-deterministic fixed eight-chain routing and
-exact `f64` reranking kernels, identical snapshot, codec, request, and budgets
-produce deterministic selection.
+not mean the global top-k was explored. There is no completeness flag, quality
+score, or continuation token. Repeating an identical request with larger budgets
+is the supported way to request more work, without a monotonic-result guarantee
+across budgets. Within identical snapshot, codec, request, and budgets, results
+are deterministic.
 
 ## 6. Operation control and errors
 
 `OperationOptions` is a public value containing an optional monotonic
 `std::time::Instant` deadline and optional cloneable `CancellationToken`.
-Cancellation/deadline is checked before
-admission, between bounded work units, and before starting commit. Once commit
-starts it is not cancelled; the real result wins.
+Cancellation/deadline is checked before admission, between bounded work units,
+and before starting commit. Once commit starts it is not cancelled; the real
+result wins.
 
 Errors are non-exhaustive and preserve a diagnostic source. Stable kinds are:
 
-- `InvalidArgument`, `IndexAlreadyExists`, `IndexNotFound`, `IndexBuilding`, `IndexDropping`,
-  `RecordAlreadyExists`, and `UnsupportedFormat`;
+- `InvalidArgument`, `IndexAlreadyExists`, `IndexNotFound`, `IndexBuilding`,
+  `IndexDropping`, `RecordAlreadyExists`, and `UnsupportedFormat`;
 - `BulkBuildBusy` and `BulkBuildSuperseded`;
-- `TransactionTooLarge`, `LimitExceeded`, `ContentionExhausted`, `RetryableAbort`,
-  `CommitOutcomeUnknown`, and `IdExhausted`;
+- `TransactionTooLarge`, `LimitExceeded`, `ContentionExhausted`,
+  `RetryableAbort`, `CommitOutcomeUnknown`, and `IdExhausted`;
 - `DeadlineExceeded`, `Cancelled`, and `RuntimeClosed`;
 - `Unsupported`, `Backend`, `Other`, and `Corruption`.
 
 Malformed input, schema mismatch, and non-finite caller-derived arithmetic are
-InvalidArgument. Adapter-declared transaction admission failure is
-TransactionTooLarge. A full bounded process-local admission queue is
-LimitExceeded. Bounded whole-operation retry exhaustion is ContentionExhausted.
-Invalid persistent encoding or an invariant mismatch is Corruption.
+`InvalidArgument`. Adapter-declared transaction admission failure is
+`TransactionTooLarge`. A full bounded process-local admission queue is
+`LimitExceeded`. Bounded whole-operation retry exhaustion is
+`ContentionExhausted`. Invalid persistent encoding or an invariant mismatch is
+`Corruption`.
 
-Display and Debug redact Index Name, raw Tree Key, Record ID, field values,
+`Display` and `Debug` redact Index Name, raw Tree Key, Record ID, field values,
 vectors, and payload. Cancellation never rewrites a successful commit or a
 commit of unknown outcome.
 
@@ -381,9 +348,9 @@ commit of unknown outcome.
 
 ### 7.1 Online loading
 
-Online loading uses ordinary `Index::batch_mutate` calls with caller-owned bounded
-concurrency and result handling. Repository loaders submit batches sequentially;
-there is no session completion or whole-load atomicity contract.
+Online loading uses ordinary `Index::batch_mutate` calls with caller-owned
+bounded concurrency and result handling. There is no session completion or
+whole-load atomicity contract.
 
 ### 7.2 Bulk Build
 
@@ -452,8 +419,8 @@ rejected by ordinary serving calls with `IndexBuilding`.
   `Loaded { entries }`, `Validating { verified_entries, total_entries }`,
   `Failed { kind }`, `Published`, `Dropping`, and `Aborted`.
 - **`BulkBuildReport`** exposes per-phase durations (`plan`, `ingest`,
-  `construct`, `emit`, `publish`), emitted counts (`records`,
-  `trees`, `partitions`, `entries`), scratch bytes (`scratch_written_bytes`,
+  `construct`, `emit`, `publish`), emitted counts (`records`, `trees`,
+  `partitions`, `entries`), scratch bytes (`scratch_written_bytes`,
   `peak_scratch_bytes`), `in_memory_mode`, and `rotation_seed`.
 - **`BulkCleanupPage`** exposes `reclaimed`, `pending`, and continuation cursor
   `next`.
@@ -472,7 +439,8 @@ is no continuation or repair API.
 ## 8. Contract validation
 
 - Compile tests protect constructors, builder ownership, non-exhaustive enums,
-  Send/Sync requirements, and redacted formatting.
+  `Send`/`Sync` requirements, and redacted formatting.
 - Focused tests cover record/schema/predicate boundaries, batch ordering,
-  cancellation-before-commit, commit-result priority, search metadata, and lifecycle idempotency.
+  cancellation-before-commit, commit-result priority, search metadata, and
+  lifecycle idempotency.
 - Public tests assert behavior, not private cache, task, or codec structure.

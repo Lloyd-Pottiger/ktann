@@ -1,3 +1,5 @@
+//! Process-local configuration and resource limits for [`crate::RocksDbBackend`].
+
 use std::thread;
 
 use ktann::api::{Error, ErrorKind, Result};

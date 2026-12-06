@@ -1,4 +1,9 @@
 //! Cancellation and admission ownership for bounded foreground CPU tasks.
+//!
+//! Heavy CPU and blocking disk tasks offload via [`controlled_compute`],
+//! binding a drop-triggered child `CancellationToken` (`drop_guarded_options`)
+//! and moving the caller's admission token into the blocking closure so runtime
+//! capacity remains accounted until the synchronous task actually exits.
 
 use tokio_util::sync::DropGuard;
 

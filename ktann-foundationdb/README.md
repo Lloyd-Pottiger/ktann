@@ -10,6 +10,38 @@ already-open `foundationdb::Database` to the adapter. Each adapter instance
 adds a physical prefix containing its caller-selected Backend
 Namespace; logical codecs and index algorithms remain in `ktann`.
 
+## Quick start
+
+Add `ktann`, `ktann-foundationdb`, `foundationdb`, `bytes`, and Tokio (with
+`macros` and `rt-multi-thread`) to your application. Boot the FoundationDB
+network once, open a `Database`, wrap it in `FoundationDbBackend`, and call
+`runtime.shutdown().await` before dropping the network guard:
+
+```rust
+use bytes::Bytes;
+use ktann::api::{IndexConfig, Metric, Record, RuntimeConfig, SearchRequest};
+use ktann::runtime::Runtime;
+use ktann_foundationdb::{BackendNamespace, FoundationDbBackend};
+
+# async fn run(database: foundationdb::Database) -> ktann::api::Result<()> {
+let namespace = BackendNamespace::new("example")?;
+let runtime = Runtime::new(
+    FoundationDbBackend::new(database, namespace),
+    RuntimeConfig::default(),
+)?;
+let index = runtime.create_index("vectors", IndexConfig::new(3, Metric::L2)?).await?;
+
+index
+    .insert(Record::new(Bytes::from_static(b"first"), vec![1.0, 0.0, 0.0], vec![])?)
+    .await?;
+let outcome = index.search(SearchRequest::new(vec![1.0, 0.0, 0.0], 1)?).await?;
+assert_eq!(outcome.hits.len(), 1);
+
+runtime.shutdown().await?;
+# Ok(())
+# }
+```
+
 ## Physical key format
 
 Every FoundationDB key has this exact physical prefix before its opaque KTANN

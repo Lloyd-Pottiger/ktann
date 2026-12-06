@@ -24,7 +24,7 @@ class CiChecks(unittest.TestCase):
                 self.assertFalse(scope.documentation_only(path))
 
     def test_known_documentation_skips_rust(self):
-        for path in ["README.md", "docs/design/api.md", "docs/adr/new.md"]:
+        for path in ["README.md", "docs/design/api.md", "docs/adr/new.md", "benchmarks/vdbbench.md"]:
             with self.subTest(path=path):
                 self.assertTrue(scope.documentation_only(path))
 

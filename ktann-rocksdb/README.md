@@ -13,6 +13,39 @@ containing it, to `RocksDbBackend`. Each adapter instance adds a
 RocksDB-specific physical prefix containing its caller-selected Backend
 Namespace; logical codecs and index algorithms remain in `ktann`.
 
+## Quick start
+
+Add `ktann`, `ktann-rocksdb`, `rocksdb`, `bytes`, and Tokio (with `macros` and
+`rt-multi-thread`) to your application. Open a RocksDB `OptimisticTransactionDB`,
+wrap it in `RocksDbBackend`, create a `Runtime`, and call `runtime.shutdown().await`
+before dropping or reopening the database:
+
+```rust
+use std::sync::Arc;
+
+use bytes::Bytes;
+use ktann::api::{IndexConfig, Metric, Record, RuntimeConfig, SearchRequest};
+use ktann::runtime::Runtime;
+use ktann_rocksdb::{BackendNamespace, RocksDbBackend};
+use rocksdb::OptimisticTransactionDB;
+
+# async fn run() -> ktann::api::Result<()> {
+let db = Arc::new(OptimisticTransactionDB::open_default("/tmp/ktann-rocksdb-quickstart").unwrap());
+let namespace = BackendNamespace::new("example")?;
+let runtime = Runtime::new(RocksDbBackend::new(db, namespace), RuntimeConfig::default())?;
+let index = runtime.create_index("vectors", IndexConfig::new(3, Metric::L2)?).await?;
+
+index
+    .insert(Record::new(Bytes::from_static(b"first"), vec![1.0, 0.0, 0.0], vec![])?)
+    .await?;
+let outcome = index.search(SearchRequest::new(vec![1.0, 0.0, 0.0], 1)?).await?;
+assert_eq!(outcome.hits.len(), 1);
+
+runtime.shutdown().await?;
+# Ok(())
+# }
+```
+
 ## Physical key format
 
 Every RocksDB key has this exact physical prefix before its opaque KTANN

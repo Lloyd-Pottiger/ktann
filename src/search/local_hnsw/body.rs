@@ -1,4 +1,9 @@
 //! Complete snapshot-bound internal graph partitions, shared as one cached body.
+//!
+//! [`InternalGraphBody`] pairs shared `Arc<InternalBody>` SoA child projections
+//! with one immutable `Arc<Graph>`, `MetricKernel`, and `GraphDescriptor`,
+//! tracking whether full centroid `identity()` and reachability DFS have been
+//! verified (`verified_identity`) vs deferred on the ADR-0019 cold-search path.
 
 use std::sync::Arc;
 

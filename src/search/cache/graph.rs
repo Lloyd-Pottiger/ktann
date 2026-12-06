@@ -1,4 +1,10 @@
 //! Snapshot-bound internal graph bodies for local HNSW routing and shared SoA projections.
+//!
+//! Coordinates [`PartitionCache`] probes (skipping `GraphDescriptor` KV reads
+//! on matching warm epochs), `Internal -> InternalGraph` upgrades sharing
+//! `Arc<InternalBody>` without cloning centroids, pipelined cold `ChildEntry` +
+//! `GraphChunk` scans, `GraphMemoryModel` working-byte admission, and reusable
+//! query-private [`QueryWorkspace`] scratch.
 
 use std::collections::VecDeque;
 

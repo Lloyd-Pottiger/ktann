@@ -1,4 +1,9 @@
 //! Integer query/code dots for approximate RaBitQ leaf scoring.
+//!
+//! Quantizes rotated queries once per search into signed `i8` components in
+//! `[-127, 127]` (`RaBitQQuery`) and evaluates exact, overflow-free `i32` dots
+//! (`dot_i8_i8` and 4-way `dot_i8_i8_4`) in pure safe Rust over contiguous
+//! stored `i8` codes up to `MAX_DIMENSION = 16,384`.
 
 use std::fmt;
 

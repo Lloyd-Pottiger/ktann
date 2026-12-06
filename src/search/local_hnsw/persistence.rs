@@ -1,4 +1,11 @@
 //! Snapshot-bound graph envelopes; callers supply entries from one snapshot.
+//!
+//! Computes domain-separated XXH3-128 digests (`SOURCE_IDENTITY_SEED`,
+//! `SNAPSHOT_BINDING_SEED`, `PAYLOAD_CHECKSUM_SEED`), builds `GraphDescriptor`
+//! and `GraphChunk` KV records (`<= 100,000` bytes/chunk), and provides
+//! ADR-0019 split restoration: cold search validates envelope, checksum, and
+//! CSR bounds fail-closed, while maintenance and `Index::verify` additionally
+//! audit full centroid identity and layer-0 reachability.
 
 use std::cmp::Ordering;
 use std::sync::Arc;
