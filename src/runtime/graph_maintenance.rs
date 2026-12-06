@@ -64,6 +64,7 @@ impl GraphMaintenance {
     /// Creates one reusable admission owner for explicit maintenance. Automatic
     /// maintenance shares one owner per Runtime. With automatic workers disabled,
     /// explicit calls still have one preparation slot.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn new(config: &RuntimeConfig, cancellation: CancellationToken) -> Self {
         Self::new_with_cache(
             config,
