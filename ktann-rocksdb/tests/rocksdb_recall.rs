@@ -15,6 +15,9 @@ use ktann_rocksdb::{BackendNamespace, RocksDbBackend};
 mod adapter_recall;
 #[path = "../../tests/support/fixtures.rs"]
 mod fixtures;
+#[path = "../../tests/support/oracle.rs"]
+#[allow(dead_code)]
+mod oracle;
 mod support;
 
 use support::open_database;

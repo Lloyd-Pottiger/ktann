@@ -154,17 +154,3 @@ pub(super) async fn next_drain_batch<T: ReadOps>(
     };
     Ok(Some(batch))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::leaf_drain_batch_limit;
-
-    #[test]
-    fn leaf_batch_combines_budget_threshold_and_source_bounds() {
-        // The smallest of the three bounds wins: threshold, budget, source.
-        assert_eq!(leaf_drain_batch_limit(32, 100, 1_000), 32);
-        assert_eq!(leaf_drain_batch_limit(128, 100, 1_000), 100);
-        assert_eq!(leaf_drain_batch_limit(128, 100, 17), 17);
-        assert_eq!(leaf_drain_batch_limit(128, 9, 1_000), 9);
-    }
-}

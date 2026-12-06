@@ -48,3 +48,42 @@
 pub(crate) mod labels;
 pub(crate) mod metrics;
 pub(crate) mod trace;
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use metrics_util::CompositeKey;
+    use metrics_util::debugging::{DebugValue, Snapshotter};
+
+    /// Returns all recorded counter `(key, value)` pairs from `snapshotter`.
+    pub(crate) fn snapshot_counters(snapshotter: &Snapshotter) -> Vec<(CompositeKey, u64)> {
+        snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter_map(|(key, _, _, value)| match value {
+                DebugValue::Counter(count) => Some((key, count)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Sums recorded counter values matching `name` and all `required` labels.
+    pub(crate) fn counter_sum(
+        counters: &[(CompositeKey, u64)],
+        name: &str,
+        required: &[(&str, &str)],
+    ) -> u64 {
+        counters
+            .iter()
+            .filter(|(key, _)| {
+                key.key().name() == name
+                    && required.iter().all(|&(rk, rv)| {
+                        key.key()
+                            .labels()
+                            .any(|label| label.key() == rk && label.value() == rv)
+                    })
+            })
+            .map(|(_, count)| *count)
+            .sum()
+    }
+}

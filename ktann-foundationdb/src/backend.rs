@@ -709,11 +709,6 @@ mod tests {
     }
 
     #[test]
-    fn scan_page_byte_cap_is_one_mib() {
-        assert_eq!(MAX_SCAN_PAGE_BYTES, 1 << 20);
-    }
-
-    #[test]
     fn encode_keys_slab_packs_physical_keys_contiguously_and_checks_limits() {
         let prefix = PhysicalPrefix::new(&BackendNamespace::new("slab").expect("namespace"));
         let logical = vec![

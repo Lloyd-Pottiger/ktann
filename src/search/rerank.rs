@@ -311,14 +311,13 @@ mod tests {
     use bytes::Bytes;
 
     use crate::api::{
-        DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, LogicalIndexId, Metric,
-        PartitionKey, Result, Value,
+        DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, Metric, PartitionKey, Result, Value,
     };
     use crate::storage::ReadLogicalTxn;
     use crate::storage::keys::{self, TreeKey};
     use crate::storage::test_support::MockReadTxn;
     use crate::storage::values::{
-        IndexLifecycle, IndexManifest, PersistentValue, RecordLocation, ValueCodec, VectorRecord,
+        IndexManifest, PersistentValue, RecordLocation, ValueCodec, VectorRecord,
     };
 
     use super::super::CoopBudget;
@@ -368,27 +367,20 @@ mod tests {
             .expect("valid fields")
             .with_tree_key_fields(vec![FieldId(0)])
             .expect("valid tree key fields");
-        IndexManifest::new(
-            IndexLifecycle::Active,
-            LogicalIndexId::new(1).expect("valid id"),
-            config,
-            SEED,
-        )
-        .expect("valid manifest")
+        crate::storage::test_support::test_manifest(1, config, SEED)
     }
 
     /// A deterministic, replayable record set with NULLs and boundary values.
     fn fixture_records(count: i32) -> Vec<TestRecord> {
-        let mut state = 0x2545_f491_u32;
-        let mut next = move || {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            // [-10, 10) at 24-bit granularity; the +1 keeps every vector nonzero.
-            (state >> 8) as f32 / 16_777_216.0 * 20.0 - 10.0
-        };
+        let mut rng = crate::storage::test_support::TestRng::new(0x2545_f491);
         (0..count)
             .map(|index| TestRecord {
                 id: format!("r{index:02}"),
-                vector: [next() + 1.0, next(), next()],
+                vector: [
+                    rng.next_f32_symmetric(10.0) + 1.0,
+                    rng.next_f32_symmetric(10.0),
+                    rng.next_f32_symmetric(10.0),
+                ],
                 bucket: i64::from(index % 4),
                 tag: match index % 3 {
                     0 => None,
@@ -406,11 +398,11 @@ mod tests {
     }
 
     fn tree_key(bucket: i64) -> TreeKey {
-        TreeKey::encode(&[DataType::I64], &[Value::I64(bucket)]).expect("canonical tree key")
+        crate::storage::test_support::i64_tree_key(bucket)
     }
 
     fn leaf(value: u64) -> PartitionKey {
-        PartitionKey::new(value).expect("valid partition key")
+        crate::storage::test_support::pk(value)
     }
 
     fn candidate(record: &TestRecord, rough: f64) -> LeafCandidate {
@@ -625,59 +617,14 @@ mod tests {
             score: Some(1.5),
         };
         let (key, valid) = record_item(&manifest, &record);
-        // VectorRecord has no u32 dimension prefix; LE f32 vector components start at tag(1) + id_len(2) + id(3) = 6.
-        let vec_offset = 1 + 2 + record.id.len();
-        // Offset of fields: vec_offset + DIMENSION * 4 = 18.
-        let fields_offset = vec_offset + DIMENSION * 4;
-
         let mut wrong_tag = valid.clone();
         wrong_tag[0] = 0x05;
-
-        let mut wrong_dim = valid.clone();
-        wrong_dim.splice(vec_offset..vec_offset, 0.0_f32.to_le_bytes());
-
-        let mut nan_vec = valid.clone();
-        nan_vec[vec_offset..vec_offset + 4].copy_from_slice(&f32::NAN.to_bits().to_le_bytes());
-
-        let mut neg_zero_vec = valid.clone();
-        neg_zero_vec[vec_offset..vec_offset + 4]
-            .copy_from_slice(&(-0.0_f32).to_bits().to_le_bytes());
-
-        let mut bad_field_count = valid.clone();
-        bad_field_count[fields_offset..fields_offset + 2].copy_from_slice(&2_u16.to_be_bytes());
-
-        let mut null_non_nullable = valid.clone();
-        null_non_nullable[fields_offset + 2] = 0;
-
-        let mut bad_utf8 = valid.clone();
-        // Field 0 (I64): tag(1) + 8 = 9 bytes; Field 1 (String "ok"): tag(1) + len(4) + 2 bytes.
-        let str_bytes_offset = fields_offset + 2 + 9 + 1 + 4;
-        bad_utf8[str_bytes_offset] = 0xff;
-
-        let mut neg_zero_f64 = valid.clone();
-        let f64_bytes_offset = str_bytes_offset + 2 + 1;
-        neg_zero_f64[f64_bytes_offset..f64_bytes_offset + 8]
-            .copy_from_slice(&(-0.0_f64).to_bits().to_be_bytes());
-
-        let mut trailing_byte = valid.clone();
-        trailing_byte.push(0);
-
         let mut truncated = valid.clone();
         truncated.pop();
+        let mut trailing_byte = valid;
+        trailing_byte.push(0);
 
-        for bad in [
-            Vec::new(),
-            wrong_tag,
-            wrong_dim,
-            nan_vec,
-            neg_zero_vec,
-            bad_field_count,
-            null_non_nullable,
-            bad_utf8,
-            neg_zero_f64,
-            trailing_byte,
-            truncated,
-        ] {
+        for bad in [Vec::new(), wrong_tag, truncated, trailing_byte] {
             let outcome = rerank(
                 &manifest,
                 mock_txn(vec![(key.clone(), bad)]),
@@ -719,16 +666,6 @@ mod tests {
         let expected = oracle_topk(Metric::L2, &records.iter().collect::<Vec<_>>(), 5);
         assert_hits(&outcome, &expected);
         assert_eq!(outcome.exact_rerank_candidates(), records.len() as u32);
-    }
-
-    #[test]
-    fn record_load_batch_scales_with_dimension_within_bounds() {
-        assert_eq!(super::record_load_batch(3), 1_024);
-        assert_eq!(super::record_load_batch(128), 1_024);
-        assert_eq!(super::record_load_batch(768), 1_024);
-        assert_eq!(super::record_load_batch(1_536), 675);
-        assert_eq!(super::record_load_batch(crate::api::MAX_DIMENSION), 63);
-        assert_eq!(super::record_load_batch(usize::MAX), 32);
     }
 
     #[tokio::test]

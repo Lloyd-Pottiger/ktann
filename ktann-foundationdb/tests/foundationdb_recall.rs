@@ -12,6 +12,9 @@ use ktann_foundationdb::{BackendNamespace, FoundationDbBackend};
 mod adapter_recall;
 #[path = "../../tests/support/fixtures.rs"]
 mod fixtures;
+#[path = "../../tests/support/oracle.rs"]
+#[allow(dead_code)]
+mod oracle;
 mod support;
 
 use support::{boot_foundationdb, clear_test_keys};

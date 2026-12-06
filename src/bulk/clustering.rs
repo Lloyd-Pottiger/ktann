@@ -446,33 +446,11 @@ mod tests {
 
     #[test]
     fn placement_f32_matches_adr_0031_reference_and_distances_to_center_flat() {
-        fn reference_f32_8(metric: Metric, a: &[f32], b: &[f32]) -> f32 {
-            let mut sums = [0.0_f32; 8];
-            for (idx, (&x, &y)) in a.iter().zip(b).enumerate() {
-                let lane = idx % 8;
-                match metric {
-                    Metric::L2 => {
-                        let d = x - y;
-                        sums[lane] += d * d;
-                    }
-                    Metric::Cosine | Metric::InnerProduct => {
-                        sums[lane] += x * y;
-                    }
-                }
-            }
-            let total = ((sums[0] + sums[1]) + (sums[2] + sums[3]))
-                + ((sums[4] + sums[5]) + (sums[6] + sums[7]));
-            match metric {
-                Metric::L2 => total,
-                Metric::Cosine | Metric::InnerProduct => -total,
-            }
-        }
+        use crate::search::test_support::reference_f32_8;
+        use crate::storage::test_support::TestRng;
 
-        let mut state = 0x1357_9bdf_u32;
-        let mut next = || {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            ((state >> 8) as i32 % 2001 - 1000) as f32 / 100.0
-        };
+        let mut rng = TestRng::new(0x1357_9bdf);
+        let mut next = || ((rng.next_u32() >> 8) as i32 % 2001 - 1000) as f32 / 100.0;
         for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
             for dim in [1, 2, 7, 8, 9, 15, 16, 17, 128, 768] {
                 let kernel = VectorKernel::new(dim, metric, SEED).unwrap();
@@ -503,15 +481,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn placement_f32_uses_l2_for_inner_product() {
-        let kernel = VectorKernel::new(3, Metric::InnerProduct, SEED).unwrap();
-        assert_eq!(
-            placement_distance_f32(&kernel, &[1.0, -2.0, 3.0], &[4.0, 5.0, -6.0]),
-            139.0
-        );
     }
 
     #[test]

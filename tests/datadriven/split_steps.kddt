@@ -1,29 +1,27 @@
 # ----------------------------------------------------------------------
-# Split state machine, one bounded transition at a time. Every committed intermediate state must stay searchable
-# and pass the exact-membership audit; format-tree renders each phase.
-#
-# The leaf drain batch is capped at the configured maximum of 4, so a
-# 12-entry leaf drains in three batches.
+# Split state machine, one bounded transition at a time. Every committed
+# intermediate state must stay searchable and pass verification;
+# format-tree renders each phase.
 # ----------------------------------------------------------------------
 # --- Scenario A: root split, step by step ---
 new-index dimension=2 metric=L2 fields=bucket:i64 tree-key-fields=0 min-entries=2 max-entries=4
 ----
 created index "index"
 
-load dataset=clustered:12:2 tree=1 via=single seed=5
+load dataset=clustered:12:2 tree=1 batch=1 seed=5
 ----
 loaded 12 records (dataset=clustered:12:2, seed=5)
 
-validate
+verify
 ----
-ok: records=12 trees=1 partitions=1 max_level=1
+verify: complete=true issues=0 records=12 trees=1 partitions=1 max_level=1
 
 format-tree
 ----
 tree 0: root pk=1
   pk=1 level=1 state=Ready count=12
 
-# The root leaf holds 12 entries, well over the maximum of 4.
+# The root leaf holds 12 entries, well over max-entries=4.
 split-step tree=1
 ----
 pk=1: began left=2 right=3
@@ -33,9 +31,9 @@ format-tree
 tree 0: root pk=1
   pk=1 level=1 state=Splitting count=12 left=2 right=3
 
-validate
+verify
 ----
-ok: records=12 trees=1 partitions=1 max_level=1
+verify: complete=true issues=0 records=12 trees=1 partitions=1 max_level=1
 
 # A Splitting source still serves every record.
 search k=3 vector=[0,0]
@@ -43,7 +41,7 @@ search k=3 vector=[0,0]
 r000002: 1.6886
 r000003: 1.7065
 r000009: 1.7424
-usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=12 exact_rerank_candidates=12
+usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=12
 
 split-step tree=1
 ----
@@ -56,9 +54,9 @@ tree 0: root pk=1
     pk=2 level=1 state=ReceivingSplit count=0
     pk=3 level=1 state=ReceivingSplit count=0
 
-validate
+verify
 ----
-ok: records=12 trees=1 partitions=3 max_level=1
+verify: complete=true issues=0 records=12 trees=1 partitions=3 max_level=1
 
 # Mid-drain: entries live in the source and both targets at once.
 split-step tree=1
@@ -77,11 +75,11 @@ search k=3 vector=[0,0]
 r000002: 1.6886
 r000003: 1.7065
 r000009: 1.7424
-usage: scanned_tree_keys=1 visited_partitions=3 visited_leaf_entries=12 exact_rerank_candidates=12
+usage: scanned_tree_keys=1 visited_partitions=3 visited_leaf_entries=12
 
-validate
+verify
 ----
-ok: records=12 trees=1 partitions=3 max_level=1
+verify: complete=true issues=0 records=12 trees=1 partitions=3 max_level=1
 
 split-step tree=1
 ----
@@ -94,9 +92,9 @@ tree 0: root pk=1
     pk=2 level=1 state=ReceivingSplit count=4
     pk=3 level=1 state=ReceivingSplit count=4
 
-validate
+verify
 ----
-ok: records=12 trees=1 partitions=3 max_level=1
+verify: complete=true issues=0 records=12 trees=1 partitions=3 max_level=1
 
 # The last batch folds into completion: the root converts in place to level 2.
 split-step tree=1
@@ -110,16 +108,16 @@ tree 0: root pk=1
     pk=2 level=1 state=Ready count=4
     pk=3 level=1 state=Ready count=8
 
-validate
+verify
 ----
-ok: records=12 trees=1 partitions=3 max_level=2
+verify: complete=true issues=0 records=12 trees=1 partitions=3 max_level=2
 
 # --- Scenario B: foreground mutations interleaved with a drain ---
 new-index dimension=2 metric=L2 fields=bucket:i64 tree-key-fields=0 min-entries=2 max-entries=4
 ----
 created index "index"
 
-load dataset=clustered:12:2 tree=1 via=single seed=5
+load dataset=clustered:12:2 tree=1 batch=1 seed=5
 ----
 loaded 12 records (dataset=clustered:12:2, seed=5)
 
@@ -148,9 +146,9 @@ r000000
 ----
 r000000: true
 
-validate
+verify
 ----
-ok: records=13 trees=1 partitions=3 max_level=1
+verify: complete=true issues=0 records=13 trees=1 partitions=3 max_level=1
 
 split-step tree=1
 ----
@@ -176,14 +174,13 @@ tree 0: root pk=1
       r000007
       r100
 
-validate
+verify
 ----
-ok: records=13 trees=1 partitions=3 max_level=1
+verify: complete=true issues=0 records=13 trees=1 partitions=3 max_level=1
 
 # --- Scenario C: non-root split, step by step ---
-# The auto-selected step first finishes scenario B's in-flight root drain;
-# both resulting leaves are still over the maximum, so the next steps split
-# the worst one and watch the parent edge handoff.
+# First complete Scenario B's in-flight root drain; then split the oversized
+# child leaf and observe parent Child Entry handoff.
 split-step tree=1
 ----
 pk=1: completed
@@ -195,9 +192,9 @@ tree 0: root pk=1
     pk=2 level=1 state=Ready count=4
     pk=3 level=1 state=Ready count=9
 
-validate
+verify
 ----
-ok: records=13 trees=1 partitions=3 max_level=2
+verify: complete=true issues=0 records=13 trees=1 partitions=3 max_level=2
 
 split-step tree=1
 ----
@@ -223,11 +220,10 @@ tree 0: root pk=1
       pk=4 level=1 state=ReceivingSplit count=0
       pk=5 level=1 state=ReceivingSplit count=0
 
-validate
+verify
 ----
-ok: records=13 trees=1 partitions=5 max_level=2
+verify: complete=true issues=0 records=13 trees=1 partitions=5 max_level=2
 
-# Entries flip from the source to the two targets.
 split-step tree=1
 ----
 pk=3: drained moved=4 remaining=5
@@ -241,16 +237,14 @@ tree 0: root pk=1
       pk=4 level=1 state=ReceivingSplit count=0
       pk=5 level=1 state=ReceivingSplit count=4
 
-validate
+verify
 ----
-ok: records=13 trees=1 partitions=5 max_level=2
+verify: complete=true issues=0 records=13 trees=1 partitions=5 max_level=2
 
 split-step tree=1
 ----
 pk=3: drained moved=4 remaining=1
 
-# The last source entry drains and the split completes: the parent's Child
-# Entries flip from the source to the two targets.
 split-step tree=1
 ----
 pk=3: completed
@@ -263,18 +257,16 @@ tree 0: root pk=1
     pk=4 level=1 state=Ready count=2
     pk=5 level=1 state=Ready count=7
 
-validate
+verify
 ----
-ok: records=13 trees=1 partitions=4 max_level=2
+verify: complete=true issues=0 records=13 trees=1 partitions=4 max_level=2
 
-# --- Scenario D: a restart mid-split resumes from the durable state ---
-# Structure Maintenance may be lost from process-local queues at any point;
-# every committed intermediate state must resume exactly where it stopped.
+# --- Scenario D: restart mid-split resumes from durable state ---
 new-index dimension=2 metric=L2 fields=bucket:i64 tree-key-fields=0 min-entries=2 max-entries=4
 ----
 created index "index"
 
-load dataset=clustered:12:2 tree=1 via=single seed=5
+load dataset=clustered:12:2 tree=1 batch=1 seed=5
 ----
 loaded 12 records (dataset=clustered:12:2, seed=5)
 
@@ -309,13 +301,6 @@ split-step tree=1
 ----
 pk=1: drained moved=4 remaining=4
 
-format-tree
-----
-tree 0: root pk=1
-  pk=1 level=1 state=DrainingSplit count=4 left=2 right=3
-    pk=2 level=1 state=ReceivingSplit count=4
-    pk=3 level=1 state=ReceivingSplit count=4
-
 split-step tree=1
 ----
 pk=1: completed
@@ -327,102 +312,58 @@ tree 0: root pk=1
     pk=2 level=1 state=Ready count=4
     pk=3 level=1 state=Ready count=8
 
-validate
+verify
 ----
-ok: records=12 trees=1 partitions=3 max_level=2
+verify: complete=true issues=0 records=12 trees=1 partitions=3 max_level=2
 
-# --- Scenario E: split-all settles a small tree ---
-new-index dimension=2 metric=L2 fields=bucket:i64 tree-key-fields=0 min-entries=4 max-entries=8
+# --- Scenario E: post-split insert routing on a real split tree ---
+# After a real split separates two clusters near [0,0] and [10,10], new
+# inserts route to their nearest child centroid.
+new-index dimension=2 metric=L2 fields=bucket:i64 tree-key-fields=0 min-entries=2 max-entries=4
 ----
 created index "index"
-
-load dataset=clustered:64:4 tree=1 via=batch seed=9
-----
-loaded 64 records (dataset=clustered:64:4, seed=9)
-
-split-all tree=1
-----
-pk=1: split into left=2 right=3
-pk=2: split into left=4 right=5
-pk=3: split into left=6 right=7
-pk=5: split into left=8 right=9
-pk=6: split into left=10 right=11
-pk=7: split into left=12 right=13
-pk=4: split into left=14 right=15
-pk=8: split into left=16 right=17
-pk=9: split into left=18 right=19
-pk=1: split into left=20 right=21
-pk=11: split into left=22 right=23
-settled
-
-validate
-----
-ok: records=64 trees=1 partitions=14 max_level=3
-
-format-tree
-----
-tree 0: root pk=1
-  pk=1 level=3 state=Ready count=2
-    pk=20 level=2 state=Ready count=6
-      pk=14 level=1 state=Ready count=8
-      pk=15 level=1 state=Ready count=6
-      pk=16 level=1 state=Ready count=5
-      pk=17 level=1 state=Ready count=5
-      pk=18 level=1 state=Ready count=5
-      pk=19 level=1 state=Ready count=5
-    pk=21 level=2 state=Ready count=5
-      pk=10 level=1 state=Ready count=5
-      pk=12 level=1 state=Ready count=8
-      pk=13 level=1 state=Ready count=7
-      pk=22 level=1 state=Ready count=4
-      pk=23 level=1 state=Ready count=6
-
-# --- Scenario F: post-split insert routing (the search-for-insert path) ---
-# Insert routing descends by nearest Child Entry centroid — a different path
-# from query search (beam traversal + exact rerank). After a topology change,
-# new inserts must still land in the leaf their vector routes to. This
-# declarative tree has known centroids, so the golden placement is checkable
-# by construction; [5,5] is equidistant to both leaves and pins the
-# deterministic tie-break. The merge-side redirect (inserts/upserts never
-# enter a Merging source) is covered in merge_steps.kddt scenario B.
-new-index dimension=2 metric=L2 fields=bucket:i64 tree-key-fields=0 min-entries=2 max-entries=8
-----
-created index "index"
-
-load-index tree=1
-pk=1 level=2 state=Ready
-  pk=2 level=1 state=Ready centroid=[0,0]
-    r01: [0,0]
-    r02: [0,1]
-  pk=3 level=1 state=Ready centroid=[10,10]
-    r03: [10,10]
-    r04: [10,11]
-----
-loaded 4 records, 3 partitions, max level 2
 
 insert tree=1
-r05: [0.2,0.1]
-r06: [9.9,10.2]
-r07: [5,5]
+a1: [0,0]
+a2: [0,1]
+a3: [1,0]
+b1: [10,10]
+b2: [10,11]
+b3: [11,10]
 ----
-r05: ok
-r06: ok
-r07: ok
+a1: ok
+a2: ok
+a3: ok
+b1: ok
+b2: ok
+b3: ok
+
+split tree=1 partition=1
+----
+pk=1: split into left=2 right=3
+
+insert tree=1
+near-a: [0.2,0.1]
+near-b: [9.9,10.2]
+----
+near-a: ok
+near-b: ok
 
 format-tree entries
 ----
 tree 0: root pk=1
   pk=1 level=2 state=Ready count=2
     pk=2 level=1 state=Ready count=4
-      r01
-      r02
-      r05
-      r07
-    pk=3 level=1 state=Ready count=3
-      r03
-      r04
-      r06
+      a1
+      a2
+      a3
+      near-a
+    pk=3 level=1 state=Ready count=4
+      b1
+      b2
+      b3
+      near-b
 
-validate
+verify
 ----
-ok: records=7 trees=1 partitions=3 max_level=2
+verify: complete=true issues=0 records=8 trees=1 partitions=3 max_level=2

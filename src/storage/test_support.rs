@@ -1,17 +1,21 @@
 //! Test doubles and fixtures shared by core-crate unit tests.
 
 use std::collections::BTreeMap;
+use std::future::ready;
 use std::ops::Bound;
 
 use bytes::Bytes;
 
-use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result};
+use crate::api::{
+    DataType, Error, ErrorKind, IndexConfig, LogicalIndexId, PartitionKey, Result, Value,
+};
 
 use super::backend::{
-    CommitStart, InsertOutcome, Mutation, ReadOps, ReadTxn, ScanLimits, ScanPage, ScanPageBuilder,
-    WriteTxn,
+    AdmissionBudget, Backend, Capabilities, CommitStart, HardLimits, InsertOutcome, Mutation,
+    ReadOps, ReadTxn, ScanLimits, ScanPage, ScanPageBuilder, WriteTxn,
 };
-use super::keys::{self, KeyRange};
+use super::keys::{self, KeyRange, TreeKey};
+use super::values::{IndexLifecycle, IndexManifest};
 
 /// Returns a test Logical Index ID.
 pub(crate) fn id(value: u64) -> LogicalIndexId {
@@ -23,14 +27,50 @@ pub(crate) fn pk(value: u64) -> PartitionKey {
     PartitionKey::new(value).expect("test Partition Key is nonzero")
 }
 
+/// Returns the canonical empty Tree Key for zero-Tree-Key indexes.
+pub(crate) fn empty_tree_key() -> TreeKey {
+    TreeKey::encode(&[], &[]).expect("empty Tree Key is canonical")
+}
+
+/// Returns the canonical single-field `i64` Tree Key.
+pub(crate) fn i64_tree_key(value: i64) -> TreeKey {
+    TreeKey::encode(&[DataType::I64], &[Value::I64(value)]).expect("canonical i64 Tree Key")
+}
+
+/// Builds an Active `IndexManifest` with a deterministic rotation seed.
+pub(crate) fn test_manifest(index_id: u64, config: IndexConfig, seed: [u8; 32]) -> IndexManifest {
+    IndexManifest::new(IndexLifecycle::Active, id(index_id), config, seed).expect("valid manifest")
+}
+
+/// Deterministic PRNG shared by core unit tests.
+pub(crate) struct TestRng(u32);
+
+impl TestRng {
+    /// Creates a generator from an explicit non-zero or arbitrary seed.
+    pub(crate) const fn new(seed: u32) -> Self {
+        Self(seed)
+    }
+
+    /// Advances the 32-bit LCG and returns the next word.
+    pub(crate) fn next_u32(&mut self) -> u32 {
+        self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        self.0
+    }
+
+    /// Returns a deterministic `f32` in `[-limit, limit)`.
+    pub(crate) fn next_f32_symmetric(&mut self, limit: f32) -> f32 {
+        let unit = (self.next_u32() >> 8) as f32 / 16_777_216.0;
+        unit * (2.0 * limit) - limit
+    }
+}
+
 /// A snapshot read mock over committed key-value bytes.
 ///
 /// Point reads count themselves and read the map; batched gets enforce the
 /// configured backend batch ceiling. Scans count themselves and page the map
-/// forward under the backend scan contract:
-/// non-zero limits, one oversized first item carried alone, and a peek-ahead
-/// continuation. The `with_failing_*` builders turn one operation family into
-/// a tripwire for stages that must never use it.
+/// forward under the backend scan contract: non-zero limits, one oversized
+/// first item carried alone, and a peek-ahead continuation. Optional tripwires
+/// and key recorders cover unit tests that assert call shape or snapshot faults.
 pub(crate) struct MockReadTxn {
     pub(crate) data: BTreeMap<Vec<u8>, Vec<u8>>,
     /// The number of point reads performed.
@@ -43,8 +83,17 @@ pub(crate) struct MockReadTxn {
     pub(crate) batch_scan_sizes: Vec<usize>,
     /// The maximum number of keys one batched get accepts.
     pub(crate) max_batch_size: usize,
+    /// Recorded point-read keys when key recording is enabled.
+    pub(crate) get_keys: Vec<Vec<u8>>,
+    /// Recorded batched-get key lists when key recording is enabled.
+    pub(crate) batch_keys: Vec<Vec<Vec<u8>>>,
+    /// Recorded scan start keys when key recording is enabled.
+    pub(crate) scanned_starts: Vec<Vec<u8>>,
+    record_keys: bool,
     scans_fail: bool,
     batch_gets_fail: bool,
+    scan_item_cap: Option<usize>,
+    fail_at_scan: Option<usize>,
 }
 
 impl MockReadTxn {
@@ -57,9 +106,21 @@ impl MockReadTxn {
             scans: 0,
             batch_scan_sizes: Vec::new(),
             max_batch_size: 10_000,
+            get_keys: Vec::new(),
+            batch_keys: Vec::new(),
+            scanned_starts: Vec::new(),
+            record_keys: false,
             scans_fail: false,
             batch_gets_fail: false,
+            scan_item_cap: None,
+            fail_at_scan: None,
         }
+    }
+
+    /// Enables recording of exact keys passed to `get`, `batch_get`, and `scan`.
+    pub(crate) fn with_key_recording(mut self) -> Self {
+        self.record_keys = true;
+        self
     }
 
     /// Fails every scan: the stage under test must only point-read.
@@ -73,16 +134,43 @@ impl MockReadTxn {
         self.batch_gets_fail = true;
         self
     }
+
+    /// Caps each scan page's item limit to force multi-page continuations.
+    pub(crate) fn with_scan_item_cap(mut self, cap: usize) -> Self {
+        self.scan_item_cap = Some(cap);
+        self
+    }
+
+    /// Returns `RetryableAbort` once `self.scans` reaches `at`.
+    pub(crate) fn with_fail_at_scan(mut self, at: Option<usize>) -> Self {
+        self.fail_at_scan = at;
+        self
+    }
+
+    /// Counts recorded scans whose start key equals `prefix`.
+    pub(crate) fn scan_count_with_prefix(&self, prefix: &[u8]) -> usize {
+        self.scanned_starts
+            .iter()
+            .filter(|start| start.as_slice() == prefix)
+            .count()
+    }
 }
 
 impl ReadOps for MockReadTxn {
     async fn get(&mut self, key: Bytes) -> Result<Option<Bytes>> {
         self.gets += 1;
+        if self.record_keys {
+            self.get_keys.push(key.to_vec());
+        }
         Ok(self.data.get(key.as_ref()).cloned().map(Bytes::from))
     }
 
     async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
         self.batch_sizes.push(keys.len());
+        if self.record_keys {
+            self.batch_keys
+                .push(keys.iter().map(|key| key.to_vec()).collect());
+        }
         if self.batch_gets_fail {
             return Err(Error::new(ErrorKind::Backend));
         }
@@ -95,11 +183,20 @@ impl ReadOps for MockReadTxn {
             .collect())
     }
 
-    async fn scan(&mut self, range: &KeyRange, limits: ScanLimits) -> Result<ScanPage> {
+    async fn scan(&mut self, range: &KeyRange, mut limits: ScanLimits) -> Result<ScanPage> {
         if self.scans_fail {
             return Err(Error::new(ErrorKind::Backend));
         }
+        if self.fail_at_scan == Some(self.scans) {
+            return Err(Error::new(ErrorKind::RetryableAbort));
+        }
+        if let Some(cap) = self.scan_item_cap {
+            limits.item_limit = limits.item_limit.min(cap);
+        }
         self.scans += 1;
+        if self.record_keys {
+            self.scanned_starts.push(range.start().to_vec());
+        }
         let mut page = ScanPageBuilder::new(limits)?;
         if range.start() < range.end() {
             for (key, value) in self
@@ -117,15 +214,62 @@ impl ReadOps for MockReadTxn {
     async fn batch_scan(
         &mut self,
         ranges: &[KeyRange],
-        limits: ScanLimits,
+        mut limits: ScanLimits,
     ) -> Result<Vec<ScanPage>> {
         limits.validate()?;
+        if self.fail_at_scan.is_some_and(|at| self.scans >= at) {
+            return Err(Error::new(ErrorKind::RetryableAbort));
+        }
+        if let Some(cap) = self.scan_item_cap {
+            limits.item_limit = limits.item_limit.min(cap);
+        }
         self.batch_scan_sizes.push(ranges.len());
         let mut pages = Vec::with_capacity(ranges.len());
         for range in ranges {
             pages.push(self.scan(range, limits).await?);
         }
         Ok(pages)
+    }
+}
+
+/// A backend whose every transaction operation fails, shared by runtime
+/// admission and worker-hygiene unit tests.
+pub(crate) struct FailingBackend;
+
+impl Backend for FailingBackend {
+    type ReadTxn<'backend> = FailingTxn;
+
+    type WriteTxn<'backend> = FailingTxn;
+
+    fn hard_limits(&self) -> HardLimits {
+        HardLimits {
+            max_key_bytes: usize::MAX,
+            max_value_bytes: usize::MAX,
+        }
+    }
+
+    fn admission_budget(&self) -> AdmissionBudget {
+        AdmissionBudget {
+            max_mutations: usize::MAX,
+            max_mutation_bytes: usize::MAX,
+            mutation_key_overhead_bytes: 0,
+        }
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            transactional_clear_range: false,
+        }
+    }
+
+    async fn shutdown(&self) {}
+
+    fn begin_read(&self) -> impl Future<Output = Result<Self::ReadTxn<'_>>> + Send + '_ {
+        ready(Ok(FailingTxn))
+    }
+
+    fn begin_write(&self) -> impl Future<Output = Result<Self::WriteTxn<'_>>> + Send + '_ {
+        ready(Ok(FailingTxn))
     }
 }
 

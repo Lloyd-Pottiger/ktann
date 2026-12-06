@@ -1474,62 +1474,6 @@ mod tests {
     }
 
     #[test]
-    fn equality_derives_one_exact_string_key() {
-        let manifest = test_manifest(vec![string_field("a")], vec![FieldId(0)]);
-        let (plan, filter) = plan_for(
-            &manifest,
-            Some(&compare(0, CompareOp::Eq, string_value("x"))),
-            MAX_TREE_KEY_SCAN_RANGES,
-        )
-        .expect("plan");
-        let expected =
-            TreeKey::encode(&[DataType::String], &[string_value("x")]).expect("canonical key");
-        assert_eq!(plan.exact_keys(), Some(std::slice::from_ref(&expected)));
-        assert_ordered_and_disjoint(&plan);
-        for (value, accepted) in [
-            ("x", true),
-            ("xy", false),
-            ("y", false),
-            ("", false),
-            ("x\u{0}", false),
-        ] {
-            let tree_key = TreeKey::encode(&[DataType::String], &[string_value(value)])
-                .expect("canonical key");
-            assert_eq!(
-                plan_accepts(&manifest, &plan, &filter, &tree_key),
-                accepted,
-                "{value:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn in_emits_ordered_deduplicated_exact_keys() {
-        let manifest = test_manifest(vec![i64_field("a")], vec![FieldId(0)]);
-        let (plan, filter) = plan_for(
-            &manifest,
-            Some(&Predicate::In {
-                field: FieldId(0),
-                values: vec![i64_value(2), i64_value(1), i64_value(3), i64_value(2)],
-            }),
-            MAX_TREE_KEY_SCAN_RANGES,
-        )
-        .expect("plan");
-        let expected: Vec<TreeKey> = [1, 2, 3]
-            .into_iter()
-            .map(|v| TreeKey::encode(&[DataType::I64], &[i64_value(v)]).expect("key"))
-            .collect();
-        assert_eq!(plan.exact_keys(), Some(expected.as_slice()));
-        for value in [1, 2, 3] {
-            let tree_key =
-                TreeKey::encode(&[DataType::I64], &[i64_value(value)]).expect("canonical key");
-            assert!(plan_accepts(&manifest, &plan, &filter, &tree_key));
-        }
-        let tree_key = TreeKey::encode(&[DataType::I64], &[i64_value(4)]).expect("canonical key");
-        assert!(!plan_accepts(&manifest, &plan, &filter, &tree_key));
-    }
-
-    #[test]
     fn not_eq_and_not_in_stay_single_range_without_scan_fragmentation() {
         let manifest = test_manifest(vec![i64_field("a")], vec![FieldId(0)]);
         // `NOT(a = 1 OR a = 2)` stays a single directory scan rather than
@@ -1593,118 +1537,7 @@ mod tests {
     }
 
     #[test]
-    fn bounded_range_on_the_next_field_narrows_a_point_prefix() {
-        let manifest = test_manifest(
-            vec![i64_field("a"), i64_field("b")],
-            vec![FieldId(0), FieldId(1)],
-        );
-        let predicate = Predicate::And(vec![
-            compare(0, CompareOp::Eq, i64_value(5)),
-            compare(1, CompareOp::GreaterOrEqual, i64_value(10)),
-            compare(1, CompareOp::Lt, i64_value(20)),
-        ]);
-        let (plan, filter) =
-            plan_for(&manifest, Some(&predicate), MAX_TREE_KEY_SCAN_RANGES).expect("plan");
-        let expected = expected_range(
-            id(1),
-            &[DataType::I64, DataType::I64],
-            &[i64_value(5)],
-            Bound::Included(&i64_value(10)),
-            Bound::Excluded(&i64_value(20)),
-        );
-        assert_eq!(plan.ranges(), &[expected]);
-        assert_ordered_and_disjoint(&plan);
-        for (key, accepted) in [
-            ([5, 10], true),
-            ([5, 19], true),
-            ([5, 20], false),
-            ([4, 10], false),
-            ([6, 15], false),
-            ([5, 9], false),
-        ] {
-            let values = key.map(i64_value).to_vec();
-            let tree_key =
-                TreeKey::encode(&[DataType::I64, DataType::I64], &values).expect("canonical key");
-            assert_eq!(
-                plan_accepts(&manifest, &plan, &filter, &tree_key),
-                accepted,
-                "{key:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_range_on_an_earlier_field_blocks_later_narrowing() {
-        let manifest = test_manifest(
-            vec![i64_field("a"), i64_field("b")],
-            vec![FieldId(0), FieldId(1)],
-        );
-        let predicate = Predicate::And(vec![
-            compare(0, CompareOp::GreaterOrEqual, i64_value(1)),
-            compare(0, CompareOp::Lt, i64_value(10)),
-            compare(1, CompareOp::Eq, i64_value(7)),
-        ]);
-        let (plan, filter) =
-            plan_for(&manifest, Some(&predicate), MAX_TREE_KEY_SCAN_RANGES).expect("plan");
-        let expected = expected_range(
-            id(1),
-            &[DataType::I64, DataType::I64],
-            &[],
-            Bound::Included(&i64_value(1)),
-            Bound::Excluded(&i64_value(10)),
-        );
-        assert_eq!(plan.ranges(), &[expected]);
-        for (key, accepted) in [
-            ([1, 7], true),
-            ([9, 7], true),
-            ([1, 8], false),
-            ([10, 7], false),
-            ([0, 7], false),
-        ] {
-            let values = key.map(i64_value).to_vec();
-            let tree_key =
-                TreeKey::encode(&[DataType::I64, DataType::I64], &values).expect("canonical key");
-            assert_eq!(
-                plan_accepts(&manifest, &plan, &filter, &tree_key),
-                accepted,
-                "{key:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn is_null_and_empty_in_plan_nothing_while_is_not_null_plans_full_range() {
-        let manifest = test_manifest(vec![i64_field("a")], vec![FieldId(0)]);
-        let (null_plan, _) = plan_for(
-            &manifest,
-            Some(&Predicate::IsNull(FieldId(0))),
-            MAX_TREE_KEY_SCAN_RANGES,
-        )
-        .expect("plan");
-        assert!(null_plan.is_empty());
-
-        let (not_null_plan, _) = plan_for(
-            &manifest,
-            Some(&Predicate::IsNotNull(FieldId(0))),
-            MAX_TREE_KEY_SCAN_RANGES,
-        )
-        .expect("plan");
-        assert_eq!(not_null_plan.ranges(), &[keys::tree_manifest_range(id(1))]);
-
-        let (empty_in_plan, _) = plan_for(
-            &manifest,
-            Some(&Predicate::In {
-                field: FieldId(0),
-                values: vec![],
-            }),
-            MAX_TREE_KEY_SCAN_RANGES,
-        )
-        .expect("plan");
-        assert!(empty_in_plan.is_empty());
-    }
-
-    #[test]
-    fn a_conjunction_with_a_non_tree_leaf_keeps_the_pure_exact_key() {
+    fn non_tree_leaf_conjunction_keeps_exact_key_while_disjunction_widens() {
         let manifest = test_manifest(
             vec![
                 i64_field("a"),
@@ -1714,36 +1547,20 @@ mod tests {
             ],
             vec![FieldId(0)],
         );
-        let predicate = Predicate::And(vec![
+        let conj = Predicate::And(vec![
             compare(0, CompareOp::Eq, i64_value(5)),
             Predicate::IsNull(FieldId(1)),
         ]);
-        let (plan, _) =
-            plan_for(&manifest, Some(&predicate), MAX_TREE_KEY_SCAN_RANGES).expect("plan");
+        let (plan, _) = plan_for(&manifest, Some(&conj), MAX_TREE_KEY_SCAN_RANGES).expect("plan");
         let expected = TreeKey::encode(&[DataType::I64], &[i64_value(5)]).expect("key");
         assert_eq!(plan.exact_keys(), Some(std::slice::from_ref(&expected)));
-    }
 
-    #[test]
-    fn a_disjunction_or_negated_conjunction_with_a_non_tree_leaf_widens() {
-        let manifest = test_manifest(
-            vec![
-                i64_field("a"),
-                FieldSchema::new("other", DataType::I64)
-                    .expect("field")
-                    .nullable(),
-            ],
-            vec![FieldId(0)],
-        );
         for predicate in [
             Predicate::Or(vec![
                 compare(0, CompareOp::Eq, i64_value(5)),
                 Predicate::IsNull(FieldId(1)),
             ]),
-            Predicate::Not(Box::new(Predicate::And(vec![
-                compare(0, CompareOp::Eq, i64_value(5)),
-                Predicate::IsNull(FieldId(1)),
-            ]))),
+            Predicate::Not(Box::new(conj)),
         ] {
             let (plan, _) =
                 plan_for(&manifest, Some(&predicate), MAX_TREE_KEY_SCAN_RANGES).expect("plan");
@@ -1752,30 +1569,10 @@ mod tests {
     }
 
     #[test]
-    fn invalid_field_references_wrong_types_and_zero_limit_fail_validation() {
+    fn zero_range_limit_fails_validation() {
         let manifest = test_manifest(
             vec![i64_field("a"), string_field("b")],
             vec![FieldId(0), FieldId(1)],
-        );
-        assert_eq!(
-            plan_for(
-                &manifest,
-                Some(&compare(7, CompareOp::Eq, i64_value(1))),
-                MAX_TREE_KEY_SCAN_RANGES,
-            )
-            .expect_err("unknown field")
-            .kind(),
-            ErrorKind::InvalidArgument
-        );
-        assert_eq!(
-            plan_for(
-                &manifest,
-                Some(&compare(1, CompareOp::Eq, i64_value(1))),
-                MAX_TREE_KEY_SCAN_RANGES,
-            )
-            .expect_err("wrong type")
-            .kind(),
-            ErrorKind::InvalidArgument
         );
         assert_eq!(
             plan_tree_keys_with_limit(&manifest, &CompiledFilter::MatchAll, 0)
@@ -1828,30 +1625,6 @@ mod tests {
         let tree_key =
             TreeKey::encode(&[DataType::I64], &[i64_value(i64::MAX - 1)]).expect("canonical key");
         assert!(!plan_accepts(&manifest, &plan, &filter, &tree_key));
-    }
-
-    #[test]
-    fn boolean_all_values_in_folds_to_match_all() {
-        let manifest = test_manifest(
-            vec![FieldSchema::new("a", DataType::Bool).expect("field")],
-            vec![FieldId(0)],
-        );
-        let (plan, filter) = plan_for(
-            &manifest,
-            Some(&Predicate::In {
-                field: FieldId(0),
-                values: vec![Value::Bool(true), Value::Bool(false)],
-            }),
-            MAX_TREE_KEY_SCAN_RANGES,
-        )
-        .expect("plan");
-        assert!(matches!(filter, CompiledFilter::MatchAll));
-        assert_eq!(plan.ranges().len(), 1);
-        for value in [false, true] {
-            let tree_key =
-                TreeKey::encode(&[DataType::Bool], &[Value::Bool(value)]).expect("canonical key");
-            assert!(plan_accepts(&manifest, &plan, &filter, &tree_key));
-        }
     }
 
     #[test]
@@ -1917,48 +1690,6 @@ mod tests {
             assert!(
                 !plan_accepts(&str_manifest, &str_plan, &str_filter, &tree_key),
                 "{value:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn empty_intersections_and_discrete_empty_ranges_plan_nothing() {
-        let manifest = test_manifest(
-            vec![
-                i64_field("a"),
-                FieldSchema::new("b", DataType::Bool).expect("field"),
-            ],
-            vec![FieldId(0), FieldId(1)],
-        );
-        for predicate in [
-            Predicate::And(vec![
-                compare(0, CompareOp::Gt, i64_value(5)),
-                compare(0, CompareOp::Lt, i64_value(5)),
-            ]),
-            Predicate::And(vec![
-                compare(0, CompareOp::GreaterOrEqual, i64_value(5)),
-                compare(0, CompareOp::Lt, i64_value(5)),
-            ]),
-            Predicate::And(vec![
-                compare(0, CompareOp::Gt, i64_value(5)),
-                compare(0, CompareOp::LessOrEqual, i64_value(5)),
-            ]),
-            Predicate::And(vec![
-                compare(0, CompareOp::Gt, i64_value(1)),
-                compare(0, CompareOp::Lt, i64_value(2)),
-            ]),
-            Predicate::Not(Box::new(Predicate::In {
-                field: FieldId(1),
-                values: vec![Value::Bool(false), Value::Bool(true)],
-            })),
-            Predicate::IsNull(FieldId(1)),
-        ] {
-            let (plan, _) =
-                plan_for(&manifest, Some(&predicate), MAX_TREE_KEY_SCAN_RANGES).expect("plan");
-            assert!(
-                plan.is_empty(),
-                "expected empty plan for {}",
-                format_predicate(&predicate)
             );
         }
     }

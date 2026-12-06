@@ -660,11 +660,8 @@ mod tests {
         // Balanced binary training stabilizes within a few rounds in practice;
         // the ten-round cap is the deterministic termination backstop. Sweep
         // pseudo-random sources to guard the bound and the stable output.
-        let mut state = 0x8f3a_2b19_u32;
-        let mut rand = move || {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            ((state >> 8) % 4_001) as f32 / 1_000.0 - 2.0
-        };
+        let mut rng = crate::storage::test_support::TestRng::new(0x8f3a_2b19);
+        let mut rand = move || ((rng.next_u32() >> 8) % 4_001) as f32 / 1_000.0 - 2.0;
         let kernel = kernel(3, Metric::L2);
         for n in 2..64_usize {
             let entries: Vec<(Bytes, Box<[f32]>)> = (0..n)
@@ -856,53 +853,6 @@ mod tests {
                             }
                             outcomes => panic!("protocol mismatch: {outcomes:?}"),
                         }
-                    }
-                }
-            }
-        }
-    }
-
-    /// Release-only local comparison; cloning the common input is charged to
-    /// both paths, and alternating order limits warm-cache/order bias.
-    #[test]
-    #[ignore = "release training benchmark; run on an otherwise idle host"]
-    fn training_release_comparison() {
-        use std::hint::black_box;
-        use std::time::Instant;
-        for dimension in [16, 128, 768] {
-            let kernel = kernel(dimension, Metric::L2);
-            for count in [128, 1024] {
-                let entries: Vec<(Bytes, Box<[f32]>)> = (0_usize..count)
-                    .map(|id| {
-                        (
-                            Bytes::copy_from_slice(&id.to_be_bytes()),
-                            (0..dimension)
-                                .map(|axis| ((id * 17 + axis * 11) % 257) as f32 - 128.0)
-                                .collect::<Vec<_>>()
-                                .into_boxed_slice(),
-                        )
-                    })
-                    .collect();
-                for repeat in 0..6 {
-                    for reference in if repeat % 2 == 0 {
-                        [true, false]
-                    } else {
-                        [false, true]
-                    } {
-                        let started = Instant::now();
-                        for _ in 0..20 {
-                            let input = black_box(entries.clone());
-                            black_box(if reference {
-                                reference_train(&kernel, 1, input)
-                            } else {
-                                train(&kernel, 1, input)
-                            })
-                            .expect("train");
-                        }
-                        println!(
-                            "training dimension={dimension} entries={count} repeat={repeat} reference={reference} seconds={:.6}",
-                            started.elapsed().as_secs_f64()
-                        );
                     }
                 }
             }

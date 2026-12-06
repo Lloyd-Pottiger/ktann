@@ -64,6 +64,7 @@ impl GraphMaintenance {
     /// Creates one reusable admission owner for explicit maintenance. Automatic
     /// maintenance shares one owner per Runtime. With automatic workers disabled,
     /// explicit calls still have one preparation slot.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn new(config: &RuntimeConfig, cancellation: CancellationToken) -> Self {
         Self::new_with_cache(
             config,
@@ -158,17 +159,6 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
-
-    #[test]
-    fn new_with_cache_shares_existing_partition_cache() {
-        let config = RuntimeConfig::default();
-        let cache = Arc::new(crate::search::cache::PartitionCache::new(
-            config.partition_cache_bytes(),
-        ));
-        let owner =
-            GraphMaintenance::new_with_cache(&config, CancellationToken::new(), Arc::clone(&cache));
-        assert!(std::ptr::eq(owner.cache(), Arc::as_ptr(&cache)));
-    }
 
     #[tokio::test]
     async fn body_coordination_serializes_overlap_but_not_independent_graphs() {

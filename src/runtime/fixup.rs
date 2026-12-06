@@ -954,37 +954,28 @@ fn observe_merge_step(step: &Result<merge::Advance>) {
 
 #[cfg(test)]
 mod tests {
-    use std::future::{Future, ready};
     use std::time::Duration;
 
     use super::*;
-    use crate::api::{DataType, IndexConfig, Metric, Result, RuntimeConfig, Value};
+    use crate::api::{IndexConfig, Metric, RuntimeConfig};
     use crate::runtime::Runtime;
-    use crate::storage::backend::{AdmissionBudget, Capabilities, HardLimits};
-    use crate::storage::test_support::FailingTxn;
-    use crate::storage::values::IndexLifecycle;
+    use crate::storage::test_support::{
+        FailingBackend, i64_tree_key as tree_key, pk, test_manifest,
+    };
 
-    fn manifest(id: u64) -> Arc<IndexManifest> {
-        Arc::new(
-            IndexManifest::new(
-                IndexLifecycle::Active,
-                LogicalIndexId::new(id).expect("nonzero"),
-                IndexConfig::new(1, Metric::L2).expect("valid config"),
-                [0_u8; 32],
-            )
-            .expect("valid manifest"),
-        )
-    }
-
-    fn tree_key(bucket: i64) -> TreeKey {
-        TreeKey::encode(&[DataType::I64], &[Value::I64(bucket)]).expect("canonical key")
+    fn manifest(index_id: u64) -> Arc<IndexManifest> {
+        Arc::new(test_manifest(
+            index_id,
+            IndexConfig::new(1, Metric::L2).expect("valid config"),
+            [0_u8; 32],
+        ))
     }
 
     fn key(manifest: &Arc<IndexManifest>, bucket: i64, partition: u64) -> FixupKey {
         FixupKey {
             index: manifest.logical_index_id(),
             tree_key: tree_key(bucket),
-            partition: PartitionKey::new(partition).expect("nonzero"),
+            partition: pk(partition),
         }
     }
 
@@ -1087,47 +1078,6 @@ mod tests {
         queue.finish(&first.key);
         assert!(queue.admitted.is_empty());
         assert_eq!(queue.backlog(), 0);
-    }
-
-    /// A backend whose every operation fails: Fixup executions retire
-    /// immediately, which exercises worker pickup and slot hygiene.
-    struct FailingBackend;
-
-    impl Backend for FailingBackend {
-        type ReadTxn<'backend> = FailingTxn;
-
-        type WriteTxn<'backend> = FailingTxn;
-
-        fn hard_limits(&self) -> HardLimits {
-            HardLimits {
-                max_key_bytes: usize::MAX,
-                max_value_bytes: usize::MAX,
-            }
-        }
-
-        fn admission_budget(&self) -> AdmissionBudget {
-            AdmissionBudget {
-                max_mutations: usize::MAX,
-                max_mutation_bytes: usize::MAX,
-                mutation_key_overhead_bytes: 0,
-            }
-        }
-
-        fn capabilities(&self) -> Capabilities {
-            Capabilities {
-                transactional_clear_range: false,
-            }
-        }
-
-        async fn shutdown(&self) {}
-
-        fn begin_read(&self) -> impl Future<Output = Result<Self::ReadTxn<'_>>> + Send + '_ {
-            ready(Ok(FailingTxn))
-        }
-
-        fn begin_write(&self) -> impl Future<Output = Result<Self::WriteTxn<'_>>> + Send + '_ {
-            ready(Ok(FailingTxn))
-        }
     }
 
     fn failing_runtime(workers: usize, capacity: usize) -> Runtime<FailingBackend> {

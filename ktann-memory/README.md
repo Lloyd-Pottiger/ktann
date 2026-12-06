@@ -109,7 +109,7 @@ compiled out. Cargo features are additive: enable this feature only for tests.
 
 ```sh
 cargo test -p ktann-memory
-cargo test -p ktann --test backend_contract
+cargo test -p ktann-memory --features test-support
 cargo clippy -p ktann-memory --all-targets -- -D warnings
 ```
 

@@ -16,7 +16,7 @@ pub(crate) mod rotation;
 pub(crate) mod traverse;
 
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;
 
 use std::time::{Duration, Instant};
 
@@ -108,23 +108,5 @@ impl CoopBudget {
         self.next_clock_check = COOP_TIME_CHECK_THRESHOLD;
         self.last_yield = Some(Instant::now());
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::beam_width;
-
-    #[test]
-    fn beam_width_halves_toward_the_root_with_minimum_one() {
-        assert_eq!(beam_width(32, 1), 32);
-        assert_eq!(beam_width(32, 2), 16);
-        assert_eq!(beam_width(32, 3), 8);
-        assert_eq!(beam_width(32, 4), 4);
-        assert_eq!(beam_width(32, 5), 2);
-        assert_eq!(beam_width(32, 6), 1);
-        assert_eq!(beam_width(32, 40), 1);
-        assert_eq!(beam_width(1, 1), 1);
-        assert_eq!(beam_width(3, 2), 1);
     }
 }

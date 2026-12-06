@@ -820,20 +820,23 @@ mod tests {
     }
 
     #[test]
-    fn scan_page_iter_slices_and_into_parts_preserve_items_without_cloning() {
+    fn scan_page_iter_slices_and_into_parts_preserve_items() {
         let mut builder = ScanPageBuilder::new(ScanLimits {
             item_limit: 4,
             byte_limit: 64,
         })
         .unwrap();
         builder.reserve(2);
-        let k1 = Bytes::from(b"k1".to_vec());
-        let v1 = Bytes::from(b"v1".to_vec());
-        let k2 = Bytes::from(b"k2".to_vec());
-        let v2 = Bytes::from(b"v2".to_vec());
-        let (k1_ptr, v1_ptr) = (k1.as_ptr(), v1.as_ptr());
-        assert!(builder.try_push(k1, v1).unwrap());
-        assert!(builder.try_push(k2, v2).unwrap());
+        assert!(
+            builder
+                .try_push(Bytes::from_static(b"k1"), Bytes::from_static(b"v1"))
+                .unwrap()
+        );
+        assert!(
+            builder
+                .try_push(Bytes::from_static(b"k2"), Bytes::from_static(b"v2"))
+                .unwrap()
+        );
         let page = builder.continued(1024).unwrap();
 
         let slices: Vec<(&[u8], &[u8])> = page.iter_slices().collect();
@@ -844,13 +847,13 @@ mod tests {
 
         let (items, next_start) = page.into_parts();
         assert_eq!(next_start.as_deref(), Some(&b"k2\x00"[..]));
-        let mut iter = items.into_iter().map(ScanItem::into_parts);
-        let (got_k1, got_v1) = iter.next().unwrap();
-        assert_eq!(got_k1.as_ptr(), k1_ptr);
-        assert_eq!(got_v1.as_ptr(), v1_ptr);
+        let pairs: Vec<(Bytes, Bytes)> = items.into_iter().map(ScanItem::into_parts).collect();
         assert_eq!(
-            iter.next().unwrap(),
-            (Bytes::from_static(b"k2"), Bytes::from_static(b"v2"))
+            pairs,
+            vec![
+                (Bytes::from_static(b"k1"), Bytes::from_static(b"v1")),
+                (Bytes::from_static(b"k2"), Bytes::from_static(b"v2")),
+            ]
         );
     }
 

@@ -266,46 +266,6 @@ impl Fixture {
     }
 }
 
-/// Forces continuations on both families and can expire the snapshot mid-graph.
-struct PagedRead {
-    raw: MockReadTxn,
-    fail_at_scan: Option<usize>,
-}
-
-impl ReadOps for PagedRead {
-    async fn get(&mut self, key: bytes::Bytes) -> Result<Option<bytes::Bytes>> {
-        self.raw.get(key).await
-    }
-
-    async fn batch_get(&mut self, keys: Vec<bytes::Bytes>) -> Result<Vec<Option<bytes::Bytes>>> {
-        self.raw.batch_get(keys).await
-    }
-
-    async fn scan(
-        &mut self,
-        range: &keys::KeyRange,
-        mut limits: ScanLimits,
-    ) -> Result<crate::storage::backend::ScanPage> {
-        if self.fail_at_scan == Some(self.raw.scans) {
-            return Err(Error::new(ErrorKind::RetryableAbort));
-        }
-        limits.item_limit = 1;
-        self.raw.scan(range, limits).await
-    }
-
-    async fn batch_scan(
-        &mut self,
-        ranges: &[keys::KeyRange],
-        mut limits: ScanLimits,
-    ) -> Result<Vec<crate::storage::backend::ScanPage>> {
-        if self.fail_at_scan.is_some_and(|at| self.raw.scans >= at) {
-            return Err(Error::new(ErrorKind::RetryableAbort));
-        }
-        limits.item_limit = 1;
-        self.raw.batch_scan(ranges, limits).await
-    }
-}
-
 #[tokio::test]
 async fn pagination_and_snapshot_expiry_never_publish_partial_graphs() {
     let fixture = Fixture::with_dim_and_size(Metric::L2, 1, 1, 16, 3000, 16);
@@ -322,10 +282,9 @@ async fn pagination_and_snapshot_expiry_never_publish_partial_graphs() {
     assert!(chunk_count > 1, "fixture must span multiple graph chunks");
     for fail_at_scan in [Some(2), None] {
         let cache = PartitionCache::new(W as u64);
-        let raw = PagedRead {
-            raw: MockReadTxn::new(fixture.data.clone()),
-            fail_at_scan,
-        };
+        let raw = MockReadTxn::new(fixture.data.clone())
+            .with_scan_item_cap(1)
+            .with_fail_at_scan(fail_at_scan);
         let mut txn = ReadLogicalTxn::for_index(raw, &fixture.manifest);
         let result = read_graph(
             &mut txn,
@@ -346,7 +305,7 @@ async fn pagination_and_snapshot_expiry_never_publish_partial_graphs() {
             assert_eq!(cache.len(), 0);
         } else {
             let graph = result.unwrap().restore(&cache, &|| Ok(())).unwrap();
-            let raw = txn.into_raw().raw;
+            let raw = txn.into_raw();
             assert!(
                 raw.batch_scan_sizes.contains(&2),
                 "cold graph load must pipeline ChildEntry and GraphChunk ranges via batch_scan"

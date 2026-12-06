@@ -1,10 +1,10 @@
 # Real-dataset fixtures
 
-Checked-in vector fixtures for the data-driven end-to-end corpus
-(`tests/datadriven/realdata.kddt`) and the oracle ground-truth cross-check
-(`tests/oracle_groundtruth.rs`). All files are loaded through
-`tests/support/dataset.rs` (`file:` specs); Record IDs are dataset ordinals
-(`r000000` ..).
+Checked-in vector fixtures for the adapter recall parity suites
+(`tests/support/adapter_recall.rs`), the oracle ground-truth cross-check
+(`tests/adapter_contract.rs`), and the `benchmarks` crate. Files are loaded
+through `tests/support/fixtures.rs` / `tests/support/dataset.rs` (`file:`
+specs); Record IDs are dataset ordinals (`r000000` ..).
 
 | File | Vectors | Dims | Source |
 | ---- | ------- | ---- | ------ |
@@ -29,6 +29,5 @@ Checked-in vector fixtures for the data-driven end-to-end corpus
   `train-images-idx3-ubyte` header to a count of 20 and keeps the first 20
   image payloads.
 
-Fixtures are append-only: corpus expectations depend on their exact bytes, so
-replacing one requires regenerating and reviewing the affected expectations
-(`KTANN_REWRITE=1 cargo test --test e2e`).
+Fixtures are append-only: adapter recall parity, oracle ground-truth checks,
+and benchmark smoke baselines depend on their exact bytes.

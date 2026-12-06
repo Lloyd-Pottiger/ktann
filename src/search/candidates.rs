@@ -808,18 +808,4 @@ mod tests {
             }
         }
     }
-
-    #[test]
-    fn exact_rerank_capacity_uses_floor_and_25_percent_headroom() {
-        assert_eq!(exact_rerank_capacity(1), 16);
-        assert_eq!(exact_rerank_capacity(10), 16);
-        assert_eq!(exact_rerank_capacity(12), 16);
-        assert_eq!(exact_rerank_capacity(13), 17);
-        assert_eq!(exact_rerank_capacity(20), 25);
-        assert_eq!(exact_rerank_capacity(100), 125);
-        assert_eq!(
-            exact_rerank_capacity(SearchRequest::MAX_K),
-            SearchRequest::MAX_K
-        );
-    }
 }

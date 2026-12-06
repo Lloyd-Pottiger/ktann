@@ -1,6 +1,7 @@
 # ----------------------------------------------------------------------
-# Tree Fan-out: records spread over four Tree Keys, enumerated or
-# predicate-selected, with the scanned Tree Key budget accounted.
+# Tree Fan-out: single i64 Tree Keys, scanned-tree-keys truncation,
+# composite multi-type Tree Keys, zero-Tree-Key indexes, and cross-tree
+# isolation.
 # ----------------------------------------------------------------------
 new-index dimension=4 metric=L2 fields=bucket:i64 tree-key-fields=0
 ----
@@ -10,9 +11,9 @@ load dataset=clustered:2000:4 tree=1..4 seed=21
 ----
 loaded 2000 records (dataset=clustered:2000:4, seed=21)
 
-validate
+verify
 ----
-ok: records=2000 trees=4 partitions=4 max_level=1
+verify: complete=true issues=0 records=2000 trees=4 partitions=4 max_level=1
 
 format-tree
 ----
@@ -33,7 +34,7 @@ r001641: 0.9636
 r000662: 1.0141
 r001923: 1.0538
 r000284: 1.0555
-usage: scanned_tree_keys=4 visited_partitions=4 visited_leaf_entries=2000 exact_rerank_candidates=16
+usage: scanned_tree_keys=4 visited_partitions=4 visited_leaf_entries=2000
 
 # A predicate on the Tree Key field selects exactly one tree.
 search k=5 vector=[0,0,0,0] where=0:eq:2
@@ -43,7 +44,7 @@ r000537: 1.0815
 r000149: 1.0835
 r001973: 1.1712
 r000233: 1.1783
-usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=500 exact_rerank_candidates=16
+usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=500
 
 # A scanned Tree Key budget below the fan-out truncates enumeration.
 search k=5 vector=[0,0,0,0] scanned-tree-keys=2
@@ -53,14 +54,87 @@ r000284: 1.0555
 r000537: 1.0815
 r000149: 1.0835
 r000892: 1.1363
-usage: scanned_tree_keys=2 visited_partitions=2 visited_leaf_entries=1000 exact_rerank_candidates=16
+usage: scanned_tree_keys=2 visited_partitions=2 visited_leaf_entries=1000
 exhausted: scanned_tree_keys
+
+# --- Composite multi-type Tree Key: (string, i64) ---
+new-index dimension=2 metric=L2 fields=tenant:string,bucket:i64,score:f64 tree-key-fields=0,1
+----
+created index "index"
+
+insert
+u1: [0,0] f0=us f1=1 f2=1.0
+u2: [1,0] f0=us f1=2 f2=2.0
+e1: [0,1] f0=eu f1=1 f2=3.0
+e2: [2,0] f0=eu f1=2 f2=4.0
+----
+u1: ok
+u2: ok
+e1: ok
+e2: ok
+
+verify
+----
+verify: complete=true issues=0 records=4 trees=4 partitions=4 max_level=1
+
+# Prefix constraint on the first Tree Key field enumerates only matching trees.
+search k=4 vector=[0,0] where=0:eq:us
+----
+u1: 0.0000
+u2: 1.0000
+usage: scanned_tree_keys=2 visited_partitions=2 visited_leaf_entries=2
+
+# Full constraint on both Tree Key fields selects exactly one tree.
+search k=4 vector=[0,0] where=and(0:eq:us,1:eq:2)
+----
+u2: 1.0000
+usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=1
+
+# --- Zero-Tree-Key index (single canonical empty Tree Key) ---
+new-index dimension=2 metric=L2 fields=tag:string min-entries=2 max-entries=4
+----
+created index "index"
+
+insert
+z1: [0,0] f0=a
+z2: [0,1] f0=a
+z3: [1,0] f0=b
+z4: [10,10] f0=b
+z5: [10,11] f0=c
+z6: [11,10] f0=c
+----
+z1: ok
+z2: ok
+z3: ok
+z4: ok
+z5: ok
+z6: ok
+
+split
+----
+pk=1: split into left=2 right=3
+
+format-tree
+----
+tree 0: root pk=1
+  pk=1 level=2 state=Ready count=2
+    pk=2 level=1 state=Ready count=3
+    pk=3 level=1 state=Ready count=3
+
+search k=3 vector=[0,0]
+----
+z1: 0.0000
+z2: 1.0000
+z3: 1.0000
+usage: scanned_tree_keys=1 visited_partitions=3 visited_leaf_entries=6
+
+verify
+----
+verify: complete=true issues=0 records=6 trees=1 partitions=3 max_level=2
 
 # --- Cross-tree isolation ---
 # Churn on trees 2..4 — splits, merges, inserts, upserts, deletes — must
-# leave tree 1 byte-identical, in structure and in content. The two
-# format-tree snapshots and the two filtered searches below are the
-# before/after pair.
+# leave tree 1 byte-identical, in structure and in content.
 new-index dimension=4 metric=L2 fields=bucket:i64 tree-key-fields=0 min-entries=4 max-entries=8
 ----
 created index "index"
@@ -89,17 +163,15 @@ search k=3 vector=[0,0,0,0] where=0:eq:1
 r000028: 1.5494
 r000016: 1.9021
 r000020: 1.9425
-usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=10 exact_rerank_candidates=10
+usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=10
 
-split-all tree=2
+split tree=2
 ----
 pk=1: split into left=2 right=3
-settled
 
-split-all tree=4
+split tree=4
 ----
 pk=1: split into left=2 right=3
-settled
 
 insert tree=3
 x1: [9,9,9,9]
@@ -150,8 +222,8 @@ search k=3 vector=[0,0,0,0] where=0:eq:1
 r000028: 1.5494
 r000016: 1.9021
 r000020: 1.9425
-usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=10 exact_rerank_candidates=10
+usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=10
 
-validate
+verify
 ----
-ok: records=40 trees=4 partitions=8 max_level=2
+verify: complete=true issues=0 records=40 trees=4 partitions=8 max_level=2

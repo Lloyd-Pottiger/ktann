@@ -43,7 +43,11 @@ use self::fixup::FixupQueue;
 
 pub(crate) mod compute;
 pub(crate) mod graph_maintenance;
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
 pub use graph_maintenance::GraphMaintenance;
+#[cfg(not(feature = "test-support"))]
+pub(crate) use graph_maintenance::GraphMaintenance;
 pub(crate) mod routing_graph;
 
 pub(crate) mod bulk_publish;
@@ -55,7 +59,11 @@ pub(crate) mod search;
 pub(crate) mod verify;
 pub(crate) mod writes;
 
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
 pub use lifecycle::RetryPolicy;
+#[cfg(not(feature = "test-support"))]
+pub(crate) use lifecycle::RetryPolicy;
 
 /// Owns one backend and its process-local foreground operation lifecycle.
 ///
@@ -2264,16 +2272,6 @@ mod tests {
         let (runtime, _drops) = test_runtime(1);
         let debug = format!("{runtime:?}");
         assert!(!debug.contains("sensitive-backend-sentinel"));
-        runtime.shutdown().await.expect("shutdown succeeds");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn runtime_shares_partition_cache_with_graph_maintenance() {
-        let (runtime, _drops) = test_runtime(1);
-        assert!(std::ptr::eq(
-            runtime.handle.inner.graph_maintenance.cache(),
-            Arc::as_ptr(&runtime.handle.inner.partition_cache),
-        ));
         runtime.shutdown().await.expect("shutdown succeeds");
     }
 

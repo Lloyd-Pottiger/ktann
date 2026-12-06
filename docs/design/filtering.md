@@ -185,7 +185,7 @@ Search Budget; exact reranking still loads original vectors as defined in
 | Conservative Tree Key ranges and bounded fallback | [`search::plan`](../../src/search/plan.rs) and its planning tests |
 | NULL, `Not`, Bloom saturation, and sound synopsis classification | [`search::predicate` tests](../../src/search/predicate.rs), including `null_truth_sets_and_not_produce_safe_classifications` and `bloom_misses_prune_but_saturation_stays_conservative` |
 | Persisted synopsis representation | [`storage::values::synopsis`](../../src/storage/values/synopsis.rs) and storage codec tests |
-| End-to-end filtering and tree selection | [`search.kddt`](../../tests/datadriven/search.kddt) and [`fanout.kddt`](../../tests/datadriven/fanout.kddt), executed by [`e2e.rs`](../../tests/e2e.rs) |
+| End-to-end filtering and tree selection | [`filtering.kddt`](../../tests/datadriven/filtering.kddt), [`search.kddt`](../../tests/datadriven/search.kddt), and [`fanout.kddt`](../../tests/datadriven/fanout.kddt), executed by [`tests/e2e/main.rs`](../../tests/e2e/main.rs) |
 
 Validation covers empty expressions, NULLs, type boundaries, nested negation,
 range widening, stale summaries, and malformed stored fields. The rationale is

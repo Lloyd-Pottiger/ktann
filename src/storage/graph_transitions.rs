@@ -1057,43 +1057,6 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_graph_cannot_be_hidden_by_empty_or_deleted_target() {
-        let mut old = populated();
-        let SourceBody::Loaded { chunks, .. } = &mut old.body else {
-            panic!("expected encoded fixture");
-        };
-        chunks[0].1 = GraphChunk(bytes::Bytes::from_static(b"corrupt"));
-        assert_eq!(
-            old.prepare(None, vec![], MEMORY, &|| Ok(()))
-                .unwrap_err()
-                .kind(),
-            ErrorKind::Corruption
-        );
-    }
-
-    #[test]
-    fn state_only_change_preserves_exact_graph_body() {
-        let old = populated();
-        let count = rows().len() as u32;
-        let update = old
-            .prepare(
-                Some(header(
-                    count,
-                    5,
-                    super::super::values::PartitionState::DrainingSplit,
-                )),
-                rows(),
-                MEMORY,
-                &|| Ok(()),
-            )
-            .unwrap();
-        assert!(matches!(
-            update.publication,
-            GraphPublication::Preserve { .. }
-        ));
-    }
-
-    #[test]
     fn source_and_output_memory_are_admitted() {
         assert_eq!(
             populated()

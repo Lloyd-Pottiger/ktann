@@ -1,15 +1,16 @@
 # ----------------------------------------------------------------------
-# Basic insert/upsert/delete/get semantics on a tiny two-field index, plus a
-# lifecycle smoke test.
+# CRUD semantics: insert, duplicate rejection, upsert, OpaquePayload
+# projection, atomic batch-mutate (commit and rollback), delete, restart,
+# verify, and drop-index.
 # ----------------------------------------------------------------------
 new-index dimension=2 metric=L2 fields=bucket:i64,note:string?,flag:bool tree-key-fields=0
 ----
 created index "index"
 
 insert tree=1
-r1: [1,2]
+r1: [1,2] payload=hello
 r2: [7,4]
-r3: [4,3]
+r3: [4,3] payload=bye
 ----
 r1: ok
 r2: ok
@@ -21,29 +22,97 @@ r1: [9,9]
 ----
 r1: error RecordAlreadyExists
 
+# Payload projection: default get skips payload; payload flag loads Present/Absent.
+get
+r1
+r2
+r9
+----
+r1: present
+r2: present
+r9: absent
+
+get payload
+r1
+r2
+r9
+----
+r1: present payload=present("hello")
+r2: present payload=absent
+r9: absent
+
+batch-get verbose payload
+r1
+r2
+r9
+----
+r1: vec=[1,2] fields=[1,"s000000",true] payload=present("hello")
+r2: vec=[7,4] fields=[1,"s000001",false] payload=absent
+r9: absent
+
+# Upsert without payload clears an existing payload; upsert with payload sets it.
 upsert tree=1
 r1: [5,6]
-r4: [0,0]
+r4: [0,0] payload=fresh
 ----
 r1: replaced
 r4: created
 
-get
+batch-get payload
 r1
-r9
+r4
 ----
-r1: present
-r9: absent
+r1: present payload=absent
+r4: present payload=present("fresh")
+
+# Atomic batch-mutate: mixed insert, upsert, and delete commit together.
+batch-mutate tree=1
+insert b1: [2,1] payload=batch-one
+upsert r2: [8,5] payload=updated
+delete r3
+delete missing
+----
+b1: inserted
+r2: replaced
+r3: deleted=true
+missing: deleted=false
+
+batch-get payload
+b1
+r2
+r3
+----
+b1: present payload=present("batch-one")
+r2: present payload=present("updated")
+r3: absent
+
+# Atomic batch-mutate failure: a duplicate insert aborts the entire batch,
+# leaving earlier staged items untouched.
+batch-mutate tree=1
+insert b2: [3,3]
+delete b1
+insert r1: [0,1]
+----
+error: RecordAlreadyExists
+
+batch-get
+b1
+b2
+----
+b1: present
+b2: absent
 
 delete
-r3
+b1
+r4
 r9
 ----
-r3: true
+b1: true
+r4: true
 r9: false
 
 # Duplicate-heavy data loaded one record at a time.
-load dataset=dups:24:5 tree=1 via=single
+load dataset=dups:24:5 tree=1 batch=1
 ----
 loaded 24 records (dataset=dups:24:5, seed=42)
 
@@ -63,41 +132,44 @@ r000018: 0.7130
 r000016: 0.7147
 r000012: 0.7149
 r1: 7.8102
-usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=27 exact_rerank_candidates=13
+usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=26
 
-validate
+verify
 ----
-ok: records=27 trees=1 partitions=1 max_level=1
+verify: complete=true issues=0 records=26 trees=1 partitions=1 max_level=1
 
-# --- Lifecycle smoke test: multiple batches, restart, search, drop ---
+# --- Lifecycle: batched load, restart, search, drop, open-after-drop ---
 new-index dimension=8 metric=L2 fields=bucket:i64 tree-key-fields=0
 ----
 created index "index"
 
-load dataset=uniform:16 tree=1 via=batch batch=4 seed=31
+load dataset=uniform:16 tree=1 batch=4 seed=31
 ----
 loaded 16 records (dataset=uniform:16, seed=31)
 
-validate
+verify
 ----
-ok: records=16 trees=1 partitions=1 max_level=1
+verify: complete=true issues=0 records=16 trees=1 partitions=1 max_level=1
 
 restart
 ----
 restarted
 
-# The reopened index is intact and searchable.
-validate
+verify
 ----
-ok: records=16 trees=1 partitions=1 max_level=1
+verify: complete=true issues=0 records=16 trees=1 partitions=1 max_level=1
 
 search k=3 vector=[0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5]
 ----
 r000004: 1.4064
 r000002: 1.6253
 r000003: 1.8376
-usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=16 exact_rerank_candidates=16
+usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=16
 
 drop-index
 ----
 dropped
+
+open-index
+----
+error: IndexNotFound

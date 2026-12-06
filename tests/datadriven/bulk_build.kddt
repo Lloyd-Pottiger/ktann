@@ -1,0 +1,136 @@
+# ----------------------------------------------------------------------
+# Bulk Build lifecycle & serving: hidden Building reservation, abort and
+# name reuse, resident in-memory build with pre-activation validation,
+# disk-spilled build with payloads and post-publication mutations, and
+# Cosine / InnerProduct bulk builds.
+# ----------------------------------------------------------------------
+# --- Hidden Building reservation, open rejection, abort, and name reuse ---
+bulk-build name=staging dimension=2 metric=L2 fields=bucket:i64 tree-key-fields=0 leaf-min=2 leaf-max=4 internal-min=2 internal-max=8 leave-building
+r1: [0,0] f0=1
+r2: [1,0] f0=1
+r3: [10,10] f0=1
+r4: [11,10] f0=1
+----
+reserved index "staging" status=Preparing
+
+# An unpublished Bulk Build is hidden from normal open_index calls.
+open-index name=staging
+----
+error: IndexBuilding
+
+abort-bulk-build
+----
+aborted
+
+open-index name=staging
+----
+error: IndexNotFound
+
+# Reusing the aborted name completes in-memory with pre-activation validation.
+bulk-build name=staging dimension=2 metric=L2 fields=bucket:i64 tree-key-fields=0 leaf-min=2 leaf-max=4 internal-min=2 internal-max=8 validate reuse-runtime
+r1: [0,0] f0=1 payload=p1
+r2: [1,0] f0=1
+r3: [10,10] f0=1 payload=p3
+r4: [11,10] f0=1
+r5: [0,1] f0=2
+r6: [10,11] f0=2
+----
+published index "staging" records=6 trees=2 partitions=2 in_memory=true
+
+open-index name=staging
+----
+opened index "staging"
+
+batch-get payload
+r1
+r2
+r3
+----
+r1: present payload=present("p1")
+r2: present payload=absent
+r3: present payload=present("p3")
+
+verify
+----
+verify: complete=true issues=0 records=6 trees=2 partitions=2 max_level=1
+
+# --- Disk-spilled Bulk Build (memory-constrained workspace) + online churn ---
+bulk-build name=spilled dimension=4 metric=L2 fields=bucket:i64,score:f64? tree-key-fields=0 leaf-min=2 leaf-max=4 internal-min=2 internal-max=8 dataset=clustered:64:4 tree=1..2 seed=13 disk validate
+----
+published index "spilled" records=64 trees=2 partitions=29 in_memory=false
+
+verify
+----
+verify: complete=true issues=0 records=64 trees=2 partitions=29 max_level=3
+
+search k=4 vector=[0,0,0,0] where=0:eq:1
+----
+r000038: 1.8967
+r000062: 1.9476
+r000022: 2.0041
+r000042: 2.0330
+usage: scanned_tree_keys=1 visited_partitions=11 visited_leaf_entries=23
+
+# Online mutations work seamlessly on a Bulk-Built index and survive restart.
+insert tree=1
+online1: [0,0,0,0] f1=99.5 payload=live
+----
+online1: ok
+
+upsert tree=1
+r000000: [5,5,5,5] f1=1.5
+----
+r000000: replaced
+
+delete
+r000002
+----
+r000002: true
+
+restart
+----
+restarted
+
+get verbose payload
+online1
+r000000
+r000002
+----
+online1: vec=[0,0,0,0] fields=[1,99.5] payload=present("live")
+r000000: vec=[5,5,5,5] fields=[1,1.5] payload=absent
+r000002: absent
+
+verify
+----
+verify: complete=true issues=0 records=64 trees=2 partitions=29 max_level=3
+
+# --- Cosine and InnerProduct Bulk Builds ---
+bulk-build name=cos dimension=3 metric=Cosine leaf-min=2 leaf-max=4 internal-min=2 internal-max=8 dataset=uniform:16 seed=21
+----
+published index "cos" records=16 trees=1 partitions=6 in_memory=true
+
+search k=3 vector=[1,0,0]
+----
+r000001: 0.0683
+r000013: 0.1226
+r000007: 0.3391
+usage: scanned_tree_keys=1 visited_partitions=6 visited_leaf_entries=16
+
+verify
+----
+verify: complete=true issues=0 records=16 trees=1 partitions=6 max_level=2
+
+bulk-build name=ip dimension=3 metric=InnerProduct leaf-min=2 leaf-max=4 internal-min=2 internal-max=8 dataset=uniform:16 seed=21
+----
+published index "ip" records=16 trees=1 partitions=7 in_memory=true
+
+search k=3 vector=[1,0,0]
+----
+r000001: -0.7320
+r000013: -0.7104
+r000007: -0.6283
+usage: scanned_tree_keys=1 visited_partitions=7 visited_leaf_entries=16
+
+verify
+----
+verify: complete=true issues=0 records=16 trees=1 partitions=7 max_level=2

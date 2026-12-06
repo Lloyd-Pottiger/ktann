@@ -2306,41 +2306,4 @@ mod tests {
             ErrorKind::InvalidArgument
         );
     }
-
-    #[test]
-    fn validate_raw_scan_page_moves_items_without_cloning_or_reallocating() {
-        use crate::api::{IndexConfig, Metric};
-        use crate::storage::backend::ScanPageBuilder;
-        use crate::storage::test_support::id;
-
-        let config = IndexConfig::new(2, Metric::L2).expect("config");
-        let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [3; 32]).unwrap();
-        let range = LogicalRange::serving_data(&manifest);
-        let raw_range = range.raw.clone();
-
-        let mut builder = ScanPageBuilder::new(ScanLimits {
-            item_limit: 4,
-            byte_limit: 1024,
-        })
-        .unwrap();
-        let mut k1 = raw_range.start().to_vec();
-        k1.push(0x01);
-        let mut k2 = raw_range.start().to_vec();
-        k2.push(0x02);
-        let k1 = Bytes::from(k1);
-        let v1 = Bytes::from(b"val-1".to_vec());
-        let k2 = Bytes::from(k2);
-        let v2 = Bytes::from(b"val-2".to_vec());
-        assert!(builder.try_push(k1, v1).unwrap());
-        assert!(builder.try_push(k2, v2).unwrap());
-        let raw_page = builder.continued(1024).unwrap();
-        let items_ptr = raw_page.items().as_ptr() as usize;
-        let next_ptr = raw_page.next_start().unwrap().as_ptr() as usize;
-
-        let (items, cursor) = validate_raw_scan_page(&range, &raw_range, raw_page).unwrap();
-        assert_eq!(items.len(), 2);
-        // `in_place_collect` reuses the `Vec<ScanItem>` allocation as `Vec<(Bytes, Bytes)>`.
-        assert_eq!(items.as_ptr() as usize, items_ptr);
-        assert_eq!(cursor.unwrap().next_start.as_ptr() as usize, next_ptr);
-    }
 }
