@@ -89,23 +89,41 @@ native owner rather than copying value buffers.
 
 ### 3.3 RocksDB
 
-RocksDB uses `OptimisticTransactionDB`. ReadTxn owns a Snapshot. WriteTxn enables
-a transaction snapshot and binds every read option to it while retaining
-read-your-writes. Point `get_for_update` establishes conflicts; state machines
-never depend on range conflicts. WAL remains enabled and commits use
-`sync=true`. One permit-bounded native thread actor owns each live snapshot or
-write transaction from admission through native cleanup. Its capacity-one
-channel serializes every synchronous call, commit, rollback, and destruction;
-async tasks never run native cleanup or wait synchronously for it. Existing
-transactions reuse their actor rather than reacquiring admission, so saturating
-the configured live-actor limit delays only new transaction creation. Native
-workers are created lazily and reused up to that limit. If worker creation fails,
-opening the transaction returns a Backend error before queuing its actor and
-releases its admission permit; a later open can retry worker creation. Existing
-workers may be occupied by live transactions and cannot guarantee progress for
-another queued actor. A backend shutdown hook waits for detached cleanup before
-Runtime releases the adapter; direct users get the same barrier from consuming
-asynchronous adapter shutdown. RocksDB does not advertise transactional range clear.
+RocksDB uses `OptimisticTransactionDB` with one shared `BlockingPool` bounded
+by `RocksDbConfig::blocking_resource_limit`.
+
+`ReadTxn` directly owns an immutable native `SnapshotWithThreadMode` captured
+by `OptimisticTransactionDB::snapshot()` without pinning a pooled native thread
+across `.await` points. Each short native read (`get`, `batch_get`, `scan`,
+`batch_scan`) acquires a borrowed `ReadPermit` from `BlockingPool::acquire`
+only for the duration of the RocksDB call and executes via
+`tokio::task::block_in_place` on multi-threaded Tokio runtimes (or inline on
+`current_thread` runtimes), releasing the permit on return without spawning a
+worker thread.
+
+`WriteTxn` acquires one owned permit via `BlockingPool::start` and retains it
+from admission through native cleanup on a lazily spawned, reusable pooled
+native worker thread (`write_actor`). The actor creates the
+`OptimisticTransaction` with `set_snapshot(true)`, WAL enabled
+(`disable_wal(false)`), and `sync=true`, binding every read option to the
+transaction snapshot while retaining read-your-writes. Point `get_for_update`
+establishes conflicts; state machines never depend on range conflicts. Its
+capacity-one command channel serializes every synchronous call, commit,
+rollback, and destruction; async tasks never run write-transaction native
+cleanup or wait synchronously for it. Existing write transactions reuse their
+actor rather than reacquiring admission, so saturating the configured blocking
+limit delays only new blocking reads and new write transaction opens. Native
+write workers are created lazily and reused up to that limit; if worker
+creation fails, opening the write transaction returns a Backend error before
+queuing its actor and releases its admission permit so a later open can retry.
+Existing workers may be occupied by live write transactions and cannot
+guarantee progress for another queued actor.
+
+The backend shutdown hook (`BlockingPool::wait_for_idle`) waits for active
+blocking reads and detached write-actor cleanup before Runtime releases the
+adapter; direct users get the same barrier from consuming asynchronous
+`RocksDbBackend::shutdown`. RocksDB does not advertise transactional range
+clear.
 
 ## 4. Persistent identity and lifecycle
 

@@ -3,6 +3,13 @@
 This module owns KTANN's caller-visible Rust contract. Storage representation,
 search internals, and maintenance states are defined by their own modules.
 
+Public crate modules are narrowed to `api`, `bulk`, `runtime`, and `storage`
+(where `storage` publicly exposes only the adapter seam `storage::backend`,
+`storage::TransactionSize`, and `storage::keys::KeyRange`), plus opt-in
+`benchmark` (`feature = "benchmark"`) and hidden `test_support`
+(`feature = "test-support"`). Internal storage codecs/operations, `maintenance`,
+and `search` remain crate-private in production builds.
+
 ## 1. Handles and lifecycle
 
 `Runtime<B>` owns one backend, process-local configuration, admission state,
@@ -46,8 +53,8 @@ default operation control. `shutdown` has no control variant. For `verify`,
 deadline and cancellation control are part of `VerifyOptions`.
 
 Runtime construction requires an active Tokio multi-thread runtime, validates
-all process configuration, and
-immediately starts maintenance workers. Successful Runtime shutdown drains
+all process configuration, and starts maintenance workers immediately when
+`maintenance_workers > 0`. Successful Runtime shutdown drains
 admitted work, awaits the backend's native-resource shutdown hook, and only then
 releases the backend.
 
@@ -183,7 +190,11 @@ bytes. F64 values are finite and canonicalize negative zero to positive zero.
 Predicate evaluation uses SQL three-valued logic and returns a record only when
 the expression is TRUE. Compare-to-NULL and NULL in `IN` are invalid.
 `And([])` is TRUE; `Or([])` and `In([])` are FALSE. Limits are 1,024 AST nodes,
-depth 64, and 1,024 values per `IN`.
+depth 64, and 1,024 values per `IN`. `Predicate::validate(&self, fields)`
+validates structure, bounds, field bindings, and non-NULL typed literals by
+shared reference without mutating the predicate (sharing one validation path
+with predicate compilation, where finite `-0.0` literals canonicalize to
+`+0.0`; `Value::f64` canonicalizes on construction).
 
 ## 4. Immutable and runtime configuration
 
@@ -234,8 +245,8 @@ search budgets. All setters enforce bounds on construction, so every
 `with_default_search_budgets`). Its per-level write beam for inserts and upserts
 defaults to four; each record still commits to exactly one leaf. Adapters own
 backend resources, such as RocksDB blocking concurrency, and transaction
-admission budgets. Search options may only lower or override process defaults
-within hard caps; changing them cannot alter index correctness.
+admission budgets. Search options override process defaults within hard caps;
+changing them cannot alter index correctness.
 
 `RuntimeConfig::default()` stores `partition_cache_bytes` unset (`None`) and
 resolves the physical-memory default lazily on first call to
@@ -259,6 +270,7 @@ The runtime defaults and caps are:
 | Pending/running fixups | 1,024 | positive, at least worker count |
 | Fixup / foreground attempts | 8 each | at least 1 |
 | Partition cache | Lazy 25% of machine total physical memory, capped at `usize::MAX` | zero disables; must fit `usize` |
+| Routing working bytes | 256 MiB | positive (`>= 1`) |
 | Scanned Tree Keys | 4,096 | 65,536 |
 | Visited partitions | 4,096 (`DEFAULT_VISITED_PARTITIONS`) | 16,384 |
 | Exact rerank pool capacity (engine-sized) | `min(max(16, k + ceil(k / 4)), 65,536)` (`DEFAULT_EXACT_RERANK_FLOOR = 16`) | engine-owned for `k`; observational only |
@@ -273,7 +285,11 @@ ranges before conservative widening; it is not a public Runtime knob.
 
 `SearchRequest` owns its finite query vector as `Vec<f32>`
 (`SearchRequest::new(vector: impl Into<Vec<f32>>, k: usize)`), `k`, an optional
-Predicate, and `SearchOptions`. `k` is `1..=65,536`. `SearchBudgets` and
+Predicate, and `SearchOptions`. `k` is `1..=65,536`.
+`SearchRequest::validate(&self, config, defaults)` validates dimension,
+`RoutingMode`/`ef_search` compatibility against `config.local_graph()`, the
+optional `Predicate`, and resolves effective `SearchBudgets` by shared
+reference without mutating the request. `SearchBudgets` and
 `SearchBudgetExhaustion` cover only the two caller-controlled dimensions
 (`scanned_tree_keys` and `visited_partitions`); `exact_rerank_candidates` is
 neither a `SearchBudgets` ceiling nor a `SearchBudgetExhaustion` flag. Instead,
@@ -320,9 +336,10 @@ considered. Their usage is reported with a 64-bit counter and no exhaustion flag
 (`SearchBudgetUsage`: `scanned_tree_keys`, `visited_partitions`,
 `visited_leaf_entries`, and observational `exact_rerank_candidates`), and the
 exhausted caller-budget dimensions (`SearchBudgetExhaustion`:
-`scanned_tree_keys` and `visited_partitions`). A hit contains only Record ID and
-exact `f64` distance. Payload and stored fields are loaded through
-`get`/`batch_get` rather than search.
+`scanned_tree_keys` and `visited_partitions`). `SearchHit` is returned by
+search with read-only `id()` and `distance()` getters (no public constructor),
+containing only Record ID and exact `f64` distance. Payload and stored fields
+are loaded through `get`/`batch_get` rather than search.
 
 Search success means all returned hits are valid and exactly reranked; it does
 not mean the global top-k was explored. There is no general completeness flag,

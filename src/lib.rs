@@ -23,7 +23,7 @@
 //! )?;
 //! record.validate(config.dimension(), config.fields())?;
 //!
-//! let mut search = SearchRequest::new(vec![1.0_f32, 0.0, 0.0], 10)?;
+//! let search = SearchRequest::new(vec![1.0_f32, 0.0, 0.0], 10)?;
 //! search.validate(&config, Default::default())?;
 //! # Ok::<(), ktann::api::Error>(())
 //! ```
@@ -32,7 +32,11 @@ pub mod api;
 #[cfg(feature = "benchmark")]
 pub mod benchmark;
 pub mod bulk;
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
 pub mod maintenance;
+#[cfg(not(feature = "test-support"))]
+pub(crate) mod maintenance;
 mod observe;
 pub mod runtime;
 mod search;

@@ -15,7 +15,7 @@ use xxhash_rust::xxh3::{xxh3_64, xxh3_128_with_seed};
 use crate::api::{DataType, Error, ErrorKind, MAX_RECORD_ID_BYTES, PartitionKey, Result, Value};
 use crate::maintenance::routing::kernel_for;
 use crate::search::numeric::{VectorKernel, compare_finite};
-use crate::search::rabitq::RaBitQ;
+use crate::search::rabitq::ValidatedRaBitQ;
 use crate::storage::backend::HardLimits;
 use crate::storage::keys::{self, LogicalKey, MAX_TREE_KEY_BYTES, TreeKey};
 use crate::storage::values::{
@@ -2082,7 +2082,7 @@ pub(crate) fn encode_leaf_shard(
             if let Some(syn) = synopsis.as_mut() {
                 syn.expand_validated(manifest, &leaf_fields);
             }
-            let rabitq = RaBitQ::quantize_validated(shard.rows.vector(row.vec_slot))?;
+            let rabitq = ValidatedRaBitQ::quantize(shard.rows.vector(row.vec_slot))?;
             let rabitq_len = rabitq.as_bytes().len();
             let kv = encode_kv(
                 codec,

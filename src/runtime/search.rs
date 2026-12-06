@@ -5,8 +5,9 @@
 //! bound, Tree Keys are enumerated under the scanned-key budget, every
 //! eligible tree is traversed under the partition budget with
 //! snapshot-validated cache reads, the global bounded rough-distance heap
-//! retains the top-M candidates, and the survivors' Vector Records are
-//! batch-loaded and exactly reranked — all from the same snapshot.
+//! retains the top-M candidates, and the survivors' vectors are served from
+//! `Ready`-leaf validated cache entries or batch-loaded from `VectorRecord`
+//! keys and exactly reranked — all from the same snapshot.
 //!
 //! Request validation, query preprocessing, predicate NNF compilation, and Tree
 //! Key planning are pure functions of the handle's immutable Manifest and run
@@ -84,7 +85,7 @@ pub(crate) trait SearchObserver: Send {
 /// Construction validates the request against the handle's immutable Manifest
 /// in a single pass, resolves the effective Search Budgets, routing policy, and
 /// beam width, preprocesses the routing vector and Cosine exact-rerank norm
-/// once, compiles the Filter Predicate into NNF without cloning the AST, and
+/// once, validates and compiles the Filter Predicate into NNF in one pass, and
 /// builds the Tree Key plan. Every captured input is immutable, so the
 /// prepared artifacts stay valid for the snapshot that later revalidates the
 /// same Manifest identity.

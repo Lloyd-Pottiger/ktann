@@ -6,7 +6,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use crate::api::{Error, PartitionKey, Result, Value, maximum_typed_value_len};
-use crate::search::rabitq::{RaBitQ, ValidatedRaBitQ};
+use crate::search::rabitq::{self, ValidatedRaBitQ};
 use crate::storage::keys::MAX_RECORD_ID_BYTES;
 
 use super::authority::{PartitionCentroid, decode_partition_centroid, encode_partition_centroid};
@@ -102,6 +102,7 @@ impl LeafRaBitQ {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     fn into_bytes(self) -> Bytes {
         match self {
             Self::Unvalidated(bytes) => bytes,
@@ -176,6 +177,7 @@ impl LeafEntry {
 
     /// Consumes the entry and returns its Record ID, filter projection, and
     /// RaBitQ bytes without copying.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn into_parts(self) -> (Bytes, Box<[Value]>, Bytes) {
         (self.record_id, self.fields, self.rabitq.into_bytes())
@@ -237,7 +239,7 @@ pub(super) fn encode_leaf_entry(
     encode_record_id(encoder, &entry.record_id)?;
     encode_leaf_fields(encoder, manifest.leaf_field_schemas(), &entry.fields)?;
     let dimension = manifest.config().dimension();
-    let expected = RaBitQ::encoded_len(dimension)?;
+    let expected = rabitq::encoded_len(dimension)?;
     let rabitq = match &entry.rabitq {
         LeafRaBitQ::Validated(validated) => {
             if validated.dimension() != dimension {
@@ -246,7 +248,7 @@ pub(super) fn encode_leaf_entry(
             validated.as_bytes()
         }
         LeafRaBitQ::Unvalidated(bytes) => {
-            RaBitQ::validate(bytes, dimension).map_err(|_| Error::invalid_argument())?;
+            rabitq::validate(bytes, dimension).map_err(|_| Error::invalid_argument())?;
             bytes
         }
     };
@@ -264,7 +266,7 @@ pub(super) fn maximum_leaf_entry_encoded_len(manifest: &IndexManifest) -> Result
             size.checked_add(maximum_typed_value_len(field.data_type()))
                 .ok_or_else(Error::invalid_argument)
         })?;
-    let rabitq_bytes = RaBitQ::encoded_len(manifest.config().dimension())?;
+    let rabitq_bytes = rabitq::encoded_len(manifest.config().dimension())?;
 
     // Frame, sized Record ID, non-Tree-Key typed fields (0 bytes when none),
     // and fixed-length RaBitQ.
@@ -282,9 +284,9 @@ pub(super) fn decode_leaf_entry(
     let record_id = decode_record_id(decoder)?;
     let fields = decode_leaf_fields(decoder, manifest.leaf_field_schemas())?;
     let dimension = manifest.config().dimension();
-    let expected = RaBitQ::encoded_len(dimension).map_err(|_| corrupt())?;
+    let expected = rabitq::encoded_len(dimension).map_err(|_| corrupt())?;
     let rabitq = decoder.take_bytes(expected)?;
-    let validated = RaBitQ::validate_bytes(rabitq, dimension)?;
+    let validated = ValidatedRaBitQ::validate_bytes(rabitq, dimension)?;
     Ok(LeafEntry::new_validated(record_id, fields, validated))
 }
 
@@ -312,7 +314,9 @@ mod tests {
         .unwrap();
         let codec = ValueCodec::for_index(&manifest);
         let fields = [Value::I64(42), Value::String("alpha".to_owned())];
-        let rabitq = RaBitQ::quantize(&[1.0, 2.0, 3.0, 4.0]).unwrap();
+        let rabitq = ValidatedRaBitQ::quantize(&[1.0, 2.0, 3.0, 4.0])
+            .unwrap()
+            .into_bytes();
         let encoded_leaf = codec
             .encode(&PersistentValue::LeafEntry(LeafEntry::new(
                 Bytes::from_static(b"rec-1"),
@@ -373,7 +377,7 @@ mod tests {
         )
         .unwrap();
         let codec = ValueCodec::for_index(&manifest);
-        let validated = RaBitQ::quantize_validated(&[1.0, 2.0, 3.0, 4.0]).unwrap();
+        let validated = ValidatedRaBitQ::quantize(&[1.0, 2.0, 3.0, 4.0]).unwrap();
         let raw_entry = LeafEntry::new(
             Bytes::from_static(b"rec-1"),
             Vec::<Value>::new(),
@@ -409,7 +413,7 @@ mod tests {
             raw_bytes
         );
 
-        let wrong_dim = RaBitQ::quantize_validated(&[1.0, 2.0, 3.0]).unwrap();
+        let wrong_dim = ValidatedRaBitQ::quantize(&[1.0, 2.0, 3.0]).unwrap();
         let mismatched =
             LeafEntry::new_validated(Bytes::from_static(b"rec-1"), Vec::<Value>::new(), wrong_dim);
         assert_eq!(

@@ -1,19 +1,23 @@
 # Reuse committed internal bodies during foreground routing
 
-Status: Accepted; amended (2026-12-05) to unify body loading onto
-`scan_bodies_lockstep` and shared `Arc<InternalBody>` projections.
+Status: Accepted; amended (2026-12-05, updated 2026-12-06) to unify body
+loading onto `scan_bodies_lockstep` and shared `Arc<InternalBody>` projections.
 
-## Amendment (2026-12-05)
+## Amendment (2026-12-05; batch cap updated 2026-12-06)
 
-- **Unified `scan_bodies_lockstep`**: the separate streaming-without-caching
-  and body-load paths (`BodyScan::read`, `load_bodies_lockstep`,
-  `visit_internal_bodies`) are replaced by one unified `scan_bodies_lockstep`
-  pipeline (`BODY_PREFETCH_BATCH = 64` misses per wave, soft decoded-byte cap
-  `BODY_PREFETCH_MAX_BYTES = 16 MiB`, `batch_scan_raw_validated` across
-  continuation pages, yielding cooperatively only on synchronous multi-page
-  ready-only scans). When cache retention is disabled or a body exceeds cache
-  capacity, the same bounded lockstep scan decodes and validates the body and
-  serves it without cache installation.
+- **Unified `scan_bodies_lockstep`**: both search traversal
+  (`load_bodies_lockstep`) and foreground write routing
+  (`visit_internal_bodies`) execute cache misses through one unified
+  `scan_bodies_lockstep` pipeline, replacing the earlier separate
+  streaming-without-caching path (`BodyScan::read`). Waves batch up to
+  `BODY_PREFETCH_BATCH = 256` misses per lockstep round under a soft
+  decoded-byte cap `BODY_PREFETCH_MAX_BYTES = 16 MiB`, using
+  `batch_scan_raw_validated` across continuation pages and yielding
+  cooperatively only on synchronous multi-page ready-only scans. When cache
+  retention is disabled or a body exceeds cache capacity, the same bounded
+  lockstep scan decodes and validates the body and serves it without cache
+  installation (superseding the earlier cache-capacity wave-buffer and
+  plain-streaming wording below).
 - **Shared `Arc<InternalBody>`**: loaded internal projections are wrapped in
   `Arc<InternalBody>` and shared across `Internal -> InternalGraph` cache
   upgrades and maintenance transition sources without deep-cloning centroids.

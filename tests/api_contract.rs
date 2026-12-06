@@ -8,8 +8,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 use ktann::api::{
     CompareOp, DataType, Error, ErrorKind, FieldId, FieldSchema, IndexConfig, IndexName, Metric,
-    Mutation, PayloadProjection, Predicate, Record, RuntimeConfig, SearchBudgets, SearchHit,
-    SearchOptions, SearchRequest, SynopsisConfig, Value, VerifyOptions, validate_mutations,
+    Mutation, PayloadProjection, Predicate, Record, RuntimeConfig, SearchBudgets, SearchOptions,
+    SearchRequest, SynopsisConfig, Value, VerifyOptions, validate_mutations,
 };
 
 fn assert_invalid<T>(result: ktann::api::Result<T>) {
@@ -170,7 +170,7 @@ fn empty_in_validates_field_references() -> ktann::api::Result<()> {
             field: FieldId(u16::try_from(schema.len()).unwrap()),
             values: vec![],
         };
-        for mut predicate in [
+        for predicate in [
             invalid.clone(),
             Predicate::And(vec![invalid.clone()]),
             Predicate::Or(vec![invalid.clone()]),
@@ -194,56 +194,56 @@ fn predicates_enforce_shape_and_types() -> ktann::api::Result<()> {
         FieldSchema::new("score", DataType::F64)?,
         FieldSchema::new("name", DataType::String)?,
     ];
-    let mut compare_null = Predicate::Compare {
+    let compare_null = Predicate::Compare {
         field: FieldId(0),
         op: CompareOp::Eq,
         value: Value::Null,
     };
     assert_invalid(compare_null.validate(&fields));
 
-    let mut wrong_type = Predicate::In {
+    let wrong_type = Predicate::In {
         field: FieldId(0),
         values: vec![Value::I64(1)],
     };
     assert_invalid(wrong_type.validate(&fields));
 
-    let mut null_in_list = Predicate::In {
+    let null_in_list = Predicate::In {
         field: FieldId(0),
         values: vec![Value::Bool(true), Value::Null],
     };
     assert_invalid(null_in_list.validate(&fields));
 
-    let mut unknown_field = Predicate::IsNull(FieldId(3));
+    let unknown_field = Predicate::IsNull(FieldId(3));
     assert_invalid(unknown_field.validate(&fields));
 
-    let mut non_finite = Predicate::Compare {
+    let non_finite = Predicate::Compare {
         field: FieldId(1),
         op: CompareOp::Eq,
         value: Value::F64(f64::INFINITY),
     };
     assert_invalid(non_finite.validate(&fields));
 
-    let mut oversized_string = Predicate::Compare {
+    let oversized_string = Predicate::Compare {
         field: FieldId(2),
         op: CompareOp::Eq,
         value: Value::String("x".repeat(1_025)),
     };
     assert_invalid(oversized_string.validate(&fields));
 
-    let mut maximum_in = Predicate::In {
+    let maximum_in = Predicate::In {
         field: FieldId(0),
         values: vec![Value::Bool(false); 1_024],
     };
     maximum_in.validate(&fields)?;
-    let mut oversized_in = Predicate::In {
+    let oversized_in = Predicate::In {
         field: FieldId(0),
         values: vec![Value::Bool(false); 1_025],
     };
     assert_invalid(oversized_in.validate(&fields));
 
-    let mut maximum_nodes = Predicate::And(vec![Predicate::IsNull(FieldId(0)); 1_023]);
+    let maximum_nodes = Predicate::And(vec![Predicate::IsNull(FieldId(0)); 1_023]);
     maximum_nodes.validate(&fields)?;
-    let mut oversized_nodes = Predicate::And(vec![Predicate::IsNull(FieldId(0)); 1_024]);
+    let oversized_nodes = Predicate::And(vec![Predicate::IsNull(FieldId(0)); 1_024]);
     assert_invalid(oversized_nodes.validate(&fields));
 
     let mut maximum_depth = Predicate::And(vec![]);
@@ -257,18 +257,14 @@ fn predicates_enforce_shape_and_types() -> ktann::api::Result<()> {
     }
     assert_invalid(too_deep.validate(&fields));
 
-    let mut negative_zero = Predicate::Compare {
+    let negative_zero = Predicate::Compare {
         field: FieldId(1),
         op: CompareOp::Eq,
         value: Value::F64(-0.0),
     };
     negative_zero.validate(&fields)?;
-    let Predicate::Compare {
-        value: Value::F64(canonical_zero),
-        ..
-    } = negative_zero
-    else {
-        panic!("comparison shape changed during validation");
+    let Value::F64(canonical_zero) = Value::f64(-0.0)? else {
+        panic!("Value::f64 returns F64");
     };
     assert_eq!(canonical_zero.to_bits(), 0.0_f64.to_bits());
     Ok(())
@@ -312,10 +308,10 @@ fn search_rejects_invalid_k_dimension_and_budgets() -> ktann::api::Result<()> {
     assert_eq!(SearchBudgets::default().visited_partitions(), 4_096);
     assert_invalid(SearchBudgets::new(0, 64));
     assert_invalid(SearchBudgets::new(512, 0));
-    let mut request = SearchRequest::new([1.0_f32, 2.0], 10)?;
+    let request = SearchRequest::new([1.0_f32, 2.0], 10)?;
     assert_eq!(request.validate(&config, custom_budgets)?, custom_budgets);
     for k in [1, 10, 51, 52, 100, 101, 65_536] {
-        let mut request = SearchRequest::new([1.0_f32, 2.0], k)?;
+        let request = SearchRequest::new([1.0_f32, 2.0], k)?;
         assert_eq!(
             request.validate(&config, SearchBudgets::default())?,
             SearchBudgets::default()
@@ -324,18 +320,18 @@ fn search_rejects_invalid_k_dimension_and_budgets() -> ktann::api::Result<()> {
 
     // Graphless indexes accept default (auto) routing and reject explicit HNSW
     // or explicit ef_search. Explicit Exact also rejects ef_search.
-    let mut default_on_graphless = SearchRequest::new([1.0_f32, 2.0], 4)?;
+    let default_on_graphless = SearchRequest::new([1.0_f32, 2.0], 4)?;
     default_on_graphless.validate(&graphless, SearchBudgets::default())?;
-    let mut hnsw_on_graphless = SearchRequest::new([1.0_f32, 2.0], 4)?.with_options(
+    let hnsw_on_graphless = SearchRequest::new([1.0_f32, 2.0], 4)?.with_options(
         SearchOptions::default()
             .with_routing_mode(ktann::api::RoutingMode::PartitionLocalHnsw)
             .with_ef_search(32)?,
     );
     assert_invalid(hnsw_on_graphless.validate(&graphless, SearchBudgets::default()));
-    let mut ef_on_graphless = SearchRequest::new([1.0_f32, 2.0], 4)?
+    let ef_on_graphless = SearchRequest::new([1.0_f32, 2.0], 4)?
         .with_options(SearchOptions::default().with_ef_search(32)?);
     assert_invalid(ef_on_graphless.validate(&graphless, SearchBudgets::default()));
-    let mut exact_with_ef = SearchRequest::new([1.0_f32, 2.0], 4)?.with_options(
+    let exact_with_ef = SearchRequest::new([1.0_f32, 2.0], 4)?.with_options(
         SearchOptions::default()
             .with_routing_mode(ktann::api::RoutingMode::Exact)
             .with_ef_search(32)?,
@@ -346,9 +342,8 @@ fn search_rejects_invalid_k_dimension_and_budgets() -> ktann::api::Result<()> {
         custom_budgets
     );
 
-    let mut wrong_dimension = SearchRequest::new([1.0_f32], 1)?;
+    let wrong_dimension = SearchRequest::new([1.0_f32], 1)?;
     assert_invalid(wrong_dimension.validate(&config, SearchBudgets::default()));
-    assert_invalid(SearchHit::new(Bytes::from_static(b"id"), f64::NAN));
     Ok(())
 }
 

@@ -189,10 +189,6 @@ impl Value {
             _ => Err(Error::invalid_argument()),
         }
     }
-
-    const fn is_null(&self) -> bool {
-        matches!(self, Self::Null)
-    }
 }
 
 /// Orders canonical, non-NULL values from the same scalar domain.
@@ -334,56 +330,7 @@ impl Predicate {
     pub(crate) const MAX_IN_VALUES: usize = MAX_IN_VALUES;
 
     /// Validates structure, field references, and typed values against a schema.
-    pub fn validate(&mut self, fields: &[FieldSchema]) -> Result<()> {
-        let mut nodes = 0_usize;
-        self.validate_at(fields, 1, &mut nodes)
+    pub fn validate(&self, fields: &[FieldSchema]) -> Result<()> {
+        crate::search::predicate::validate_predicate(self, fields)
     }
-
-    /// Validates one predicate subtree against the schema while enforcing depth and total-node limits.
-    fn validate_at(
-        &mut self,
-        fields: &[FieldSchema],
-        depth: usize,
-        nodes: &mut usize,
-    ) -> Result<()> {
-        *nodes = nodes.checked_add(1).ok_or_else(Error::invalid_argument)?;
-        if depth > MAX_PREDICATE_DEPTH || *nodes > MAX_PREDICATE_NODES {
-            return Err(Error::invalid_argument());
-        }
-        match self {
-            Self::And(children) | Self::Or(children) => {
-                for child in children {
-                    child.validate_at(fields, depth + 1, nodes)?;
-                }
-                Ok(())
-            }
-            Self::Not(child) => child.validate_at(fields, depth + 1, nodes),
-            Self::Compare { field, value, .. } => {
-                if value.is_null() {
-                    return Err(Error::invalid_argument());
-                }
-                value.validate_for(field_schema(*field, fields)?.data_type, false)
-            }
-            Self::In { field, values } => {
-                // Bind the field even when there are no literals to validate.
-                let schema = field_schema(*field, fields)?;
-                if values.len() > MAX_IN_VALUES || values.iter().any(Value::is_null) {
-                    return Err(Error::invalid_argument());
-                }
-                for value in values {
-                    value.validate_for(schema.data_type, false)?;
-                }
-                Ok(())
-            }
-            Self::IsNull(field) | Self::IsNotNull(field) => {
-                field_schema(*field, fields).map(|_| ())
-            }
-        }
-    }
-}
-
-fn field_schema(field: FieldId, fields: &[FieldSchema]) -> Result<&FieldSchema> {
-    fields
-        .get(usize::from(field.0))
-        .ok_or_else(Error::invalid_argument)
 }

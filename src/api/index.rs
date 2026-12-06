@@ -202,14 +202,17 @@ impl<B: Backend> Index<B> {
     /// Runs one bounded approximate search over one consistent snapshot.
     ///
     /// The request is validated against this index's immutable configuration
-    /// before admission: the vector dimension must match, the Filter Predicate
-    /// must be schema-correct, and the effective Search Budgets resolve from
-    /// the Runtime defaults and the request overrides within hard caps. Search
-    /// derives the exact-rerank candidate pool capacity from `k`
-    /// (`min(max(16, k + ceil(k / 4)), 65_536)`). Manifest validation, Tree Key
-    /// enumeration, traversal, filtering, Vector Record loading, and exact
-    /// reranking then read from one consistent backend snapshot, and partition
-    /// bodies are served by the Runtime's snapshot-validated Partition Cache.
+    /// before admission: the vector dimension must match, `RoutingMode` and
+    /// `ef_search` must be compatible with whether local graphs are enabled,
+    /// the Filter Predicate must be schema-correct, and the effective Search
+    /// Budgets resolve from the Runtime defaults and the request overrides
+    /// within hard caps. Search derives the exact-rerank candidate pool
+    /// capacity from `k` (`min(max(16, k + ceil(k / 4)), 65_536)`). Manifest
+    /// validation, Tree Key enumeration, traversal, filtering, Vector Record
+    /// loading, and exact reranking then read from one consistent backend
+    /// snapshot, while partition bodies, persisted synopses, and `Ready`-leaf
+    /// validated record vectors are served by the Runtime's snapshot-validated
+    /// Partition Cache.
     ///
     /// The outcome reports ordered exact-distance hits, actual budget usage,
     /// and every budget dimension that prevented eligible work. Success may return fewer than `k` hits and
@@ -280,9 +283,9 @@ impl<B: Backend> Index<B> {
     /// consistent backend snapshot: canonical encodings, tree reachability
     /// and unique incoming references, exact Header counts and legal State
     /// references, Record–Location–Leaf membership, Leaf Entry projection
-    /// agreement, conservative Synopses, and allocator high-water marks. It
-    /// never mutates or repairs persistent data, and there is no
-    /// continuation, spill, sampling, or repair mode.
+    /// agreement, conservative Synopses, partition-local graphs, and allocator
+    /// high-water marks. It never mutates or repairs persistent data, and
+    /// there is no continuation, spill, sampling, or repair mode.
     ///
     /// [`VerifyOptions`] bounds the reported issues, the visited logical
     /// objects, and the resident memory independently, and carries the

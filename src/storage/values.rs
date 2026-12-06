@@ -104,8 +104,10 @@ mod unit;
 mod wire;
 pub use graph::{
     GRAPH_CHUNK_BYTES, GRAPH_MIN_NODES, GraphChunk, GraphDescriptor, MAX_GRAPH_NODES,
-    MAX_GRAPH_VALUE_BYTES, graph_encoded_bound, requires_persisted_graph,
+    requires_persisted_graph,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use graph::{MAX_GRAPH_VALUE_BYTES, graph_encoded_bound};
 mod workspace;
 
 #[doc(inline)]
@@ -116,7 +118,9 @@ pub use authority::{
 pub(crate) use build::MAX_SPLIT_KEYS;
 #[doc(inline)]
 pub use build::{BuildDescriptor, BuildPhase, BuildState};
-pub(crate) use data::{TypedScalarRef, canonical_f64};
+pub(crate) use data::TypedScalarRef;
+#[cfg(test)]
+pub(crate) use data::canonical_f64;
 #[doc(inline)]
 pub use entry::{ChildEntry, LeafEntry};
 #[doc(inline)]
@@ -669,8 +673,7 @@ impl<'a> ValueCodec<'a> {
             }
         }
         let dimension = manifest.config().dimension();
-        let expected_len =
-            crate::search::rabitq::RaBitQ::encoded_len(dimension).map_err(|_| corrupt())?;
+        let expected_len = crate::search::rabitq::encoded_len(dimension).map_err(|_| corrupt())?;
         if decoder.position().checked_add(expected_len) != Some(bytes.len()) {
             return Err(corrupt());
         }

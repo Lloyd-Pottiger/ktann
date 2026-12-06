@@ -170,12 +170,12 @@ fn finite_subnormal_and_maximum_components_remain_encodable() {
         assert!(rough.is_finite());
     }
 
-    assert_eq!(RaBitQ::encoded_len(1).expect("valid dimension"), 9);
+    assert_eq!(super::encoded_len(1).expect("valid dimension"), 9);
     assert_eq!(
-        RaBitQ::encoded_len(MAX_DIMENSION).expect("maximum dimension"),
+        super::encoded_len(MAX_DIMENSION).expect("maximum dimension"),
         16_392
     );
-    assert_kind(RaBitQ::encoded_len(0), ErrorKind::InvalidArgument);
+    assert_kind(super::encoded_len(0), ErrorKind::InvalidArgument);
 }
 
 #[test]
@@ -448,7 +448,7 @@ proptest! {
 
 /// Exercises the same trusted constructor used after a validated body load.
 fn assert_validated_parity(encoded: &[u8], components: &[f32]) {
-    RaBitQ::validate(encoded, components.len()).expect("fixture is canonical");
+    super::validate(encoded, components.len()).expect("fixture is canonical");
     let code = RaBitQ::from_validated_leaf_bytes(encoded, components.len());
     let mut expanded_codes = Vec::with_capacity(components.len());
     let header = super::decode_into(encoded, components.len(), &mut expanded_codes)

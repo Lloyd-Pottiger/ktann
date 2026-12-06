@@ -4,7 +4,9 @@ use std::fmt;
 
 use bytes::Bytes;
 
-use super::{Error, IndexConfig, Predicate, Result, validate_id};
+#[cfg(debug_assertions)]
+use super::validate_id;
+use super::{Error, IndexConfig, Predicate, Result};
 
 pub(crate) const MAX_K: usize = 65_536;
 const MAX_SCANNED_TREE_KEYS: u32 = 65_536;
@@ -301,7 +303,8 @@ impl SearchRequest {
         self
     }
 
-    /// Sets request Search Budgets, beam width, and internal routing.
+    /// Sets request Search Budgets, beam width, internal routing mode, and HNSW
+    /// exploration width.
     #[must_use]
     pub const fn with_options(mut self, options: SearchOptions) -> Self {
         self.options = options;
@@ -309,15 +312,12 @@ impl SearchRequest {
     }
 
     /// Validates dimension, routing compatibility, Filter Predicate, and
-    /// effective Search Budgets against `config` and `defaults`.
-    pub fn validate(
-        &mut self,
-        config: &IndexConfig,
-        defaults: SearchBudgets,
-    ) -> Result<SearchBudgets> {
+    /// effective Search Budgets against `config` and `defaults` without
+    /// mutating this request.
+    pub fn validate(&self, config: &IndexConfig, defaults: SearchBudgets) -> Result<SearchBudgets> {
         let (budgets, _, _) =
             Self::validate_shape(self.vector.len(), self.options, config, defaults)?;
-        if let Some(predicate) = &mut self.predicate {
+        if let Some(predicate) = &self.predicate {
             predicate.validate(config.fields())?;
         }
         Ok(budgets)
@@ -341,7 +341,7 @@ impl SearchRequest {
     }
 
     /// Consumes this request into its raw owned fields so search preparation
-    /// validates and compiles the predicate in one pass without cloning.
+    /// validates request shape and compiles the predicate in one pass.
     pub(crate) fn into_parts(self) -> (Vec<f32>, usize, Option<Predicate>, SearchOptions) {
         (self.vector, self.k, self.predicate, self.options)
     }
@@ -364,7 +364,7 @@ impl SearchRequest {
         self.predicate.as_ref()
     }
 
-    /// Returns the Search Budget overrides.
+    /// Returns the per-request search option overrides.
     #[must_use]
     pub const fn options(&self) -> SearchOptions {
         self.options
@@ -392,15 +392,6 @@ pub struct SearchHit {
 }
 
 impl SearchHit {
-    /// Creates a hit from a valid Record ID and finite exact distance.
-    pub fn new(id: Bytes, distance: f64) -> Result<Self> {
-        validate_id(&id)?;
-        if !distance.is_finite() {
-            return Err(Error::invalid_argument());
-        }
-        Ok(Self { id, distance })
-    }
-
     /// Creates a hit from a Record ID already validated by persistent decoding
     /// and a finite exact distance.
     pub(crate) fn from_validated(id: Bytes, distance: f64) -> Result<Self> {
@@ -468,4 +459,23 @@ pub struct SearchOutcome {
     pub usage: SearchBudgetUsage,
     /// Every Search Budget dimension that prevented eligible work.
     pub exhausted: SearchBudgetExhaustion,
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+
+    use super::SearchHit;
+    use crate::api::ErrorKind;
+
+    #[test]
+    fn search_hit_rejects_non_finite_distance() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let err = SearchHit::from_validated(Bytes::from_static(b"id"), bad).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidArgument);
+        }
+        let ok = SearchHit::from_validated(Bytes::from_static(b"id"), 1.25).unwrap();
+        assert_eq!(ok.id().as_ref(), b"id");
+        assert_eq!(ok.distance(), 1.25);
+    }
 }

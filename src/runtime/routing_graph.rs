@@ -1,5 +1,5 @@
-//! Foreground-owned graph loading and flat-CSR HNSW query execution shared by
-//! search traversal and foreground write routing.
+//! Foreground-owned inline/offloaded graph restoration and flat-CSR HNSW query
+//! execution shared by search traversal and foreground write routing.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -204,8 +204,9 @@ impl RoutingExecution<'_> {
     }
 
     /// Executes search routing over one already-prefetched [`GraphRead`]
-    /// (from [`read_graph`] or a multi-parent [`GraphBatch`]), returning the
-    /// reused [`QueryWorkspace`] populated with mapped candidates.
+    /// (from [`crate::search::cache::graph::read_graph`] or a multi-parent
+    /// [`crate::search::cache::graph::GraphBatch`]), returning the reused
+    /// [`QueryWorkspace`] populated with mapped candidates.
     pub(crate) async fn route_search_graph_read(
         &self,
         cache: &PartitionCache,
@@ -251,9 +252,10 @@ impl RoutingExecution<'_> {
     }
 
     /// Executes foreground write routing over one already-prefetched
-    /// [`GraphRead`] (from [`read_graph`] or a multi-parent [`GraphBatch`]),
-    /// reusing `workspace` (HNSW scratch and candidate buffer) across every
-    /// member and parent.
+    /// [`GraphRead`] (from [`crate::search::cache::graph::read_graph`] or a
+    /// multi-parent [`crate::search::cache::graph::GraphBatch`]), reusing
+    /// `workspace` (HNSW scratch and candidate buffer) across every member and
+    /// parent.
     #[expect(
         clippy::too_many_arguments,
         reason = "batched write routing binds cache, dimension, prefetched read, query slices, member specs, beam, workspace, and hit callback"

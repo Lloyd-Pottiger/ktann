@@ -13,7 +13,9 @@ use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, MAX_DIMENSION, Result};
 
-use super::{CodeHeader, RaBitQ};
+use super::CodeHeader;
+#[cfg(test)]
+use super::RaBitQ;
 
 const HEADER_BYTES: usize = 8;
 const MAX_MAGNITUDE: u8 = 127;
@@ -83,7 +85,7 @@ pub(super) fn quantize(vector: &[f32]) -> Result<Bytes> {
 /// Validates a persistent contiguous `i8` RaBitQ payload and appends its
 /// signed `i8` codes directly into `codes_out`.
 ///
-/// Validation completes via [`decode`] before `codes_out` is extended, so a
+/// Validation completes via [`validate`] before `codes_out` is extended, so a
 /// corrupt payload leaves `codes_out` untouched without zero-filling or
 /// rollback truncation.
 pub(super) fn decode_into(
@@ -91,52 +93,67 @@ pub(super) fn decode_into(
     dimension: usize,
     codes_out: &mut Vec<i8>,
 ) -> Result<CodeHeader> {
-    let decoded = decode(encoded, dimension)?;
+    let header = validate(encoded, dimension)?;
+    let codes = &encoded[HEADER_BYTES..];
     codes_out
-        .try_reserve(decoded.codes.len())
+        .try_reserve(codes.len())
         .map_err(|error| Error::with_source(ErrorKind::LimitExceeded, error))?;
-    codes_out.extend(decoded.codes.iter().map(|&byte| byte as i8));
-    Ok(decoded.header)
+    codes_out.extend(codes.iter().map(|&byte| byte as i8));
+    Ok(header)
 }
 
 /// Validates the complete contiguous `i8` RaBitQ encoding using flat
-/// SIMD-friendly scans before exposing the decoded header and borrowed codes.
-pub(super) fn decode(encoded: &[u8], dimension: usize) -> Result<RaBitQ<'_>> {
+/// SIMD-friendly scans and returns its decoded [`CodeHeader`].
+pub(super) fn validate(encoded: &[u8], dimension: usize) -> Result<CodeHeader> {
     let expected_len = encoded_len(dimension).map_err(|_| corrupt())?;
     if encoded.len() != expected_len {
         return Err(corrupt());
     }
 
-    let code = from_validated_bytes(encoded, dimension);
-    if !canonical_nonnegative(code.header.scale) {
+    let header = CodeHeader {
+        scale: f32::from_bits(read_u32_le(encoded, 0)),
+        code_norm_squared: read_u32_le(encoded, 4),
+    };
+    if !canonical_nonnegative(header.scale) {
         return Err(corrupt());
     }
-    if code.header.code_norm_squared == 0 && code.header.scale.to_bits() != 0 {
+    if header.code_norm_squared == 0 && header.scale.to_bits() != 0 {
         return Err(corrupt());
     }
 
+    let codes = &encoded[HEADER_BYTES..];
     // Reject -128 (0x80) via flat `memchr`-lowered scan, then verify the exact
     // squared norm with a flat signed `i32` sum (auto-vectorizes to NEON `sdot.4s`
     // and avoids outer-loop vectorization into strided scalar gathers).
-    if code.codes.contains(&FORBIDDEN_CODE_BYTE) {
+    if codes.contains(&FORBIDDEN_CODE_BYTE) {
         return Err(corrupt());
     }
-    let actual_norm: i32 = code
-        .codes
+    let actual_norm: i32 = codes
         .iter()
         .map(|&byte| {
             let signed = i32::from(byte as i8);
             signed * signed
         })
         .sum();
-    if actual_norm as u32 != code.header.code_norm_squared {
+    if actual_norm as u32 != header.code_norm_squared {
         return Err(corrupt());
     }
 
-    Ok(code)
+    Ok(header)
+}
+
+/// Validates and borrows a persistent payload for unit tests.
+#[cfg(test)]
+pub(super) fn decode(encoded: &[u8], dimension: usize) -> Result<RaBitQ<'_>> {
+    let header = validate(encoded, dimension)?;
+    Ok(RaBitQ {
+        header,
+        codes: &encoded[HEADER_BYTES..],
+    })
 }
 
 /// Reads metadata and borrows contiguous code bytes after layout validation.
+#[cfg(test)]
 pub(super) fn from_validated_bytes(encoded: &[u8], dimension: usize) -> RaBitQ<'_> {
     debug_assert_eq!(encoded.len(), HEADER_BYTES + dimension);
     RaBitQ {
@@ -148,9 +165,9 @@ pub(super) fn from_validated_bytes(encoded: &[u8], dimension: usize) -> RaBitQ<'
     }
 }
 
+#[cfg(test)]
 impl RaBitQ<'_> {
     /// Iterates signed `i8` codes in dimension order.
-    #[cfg(test)]
     pub(super) fn signed_codes(&self) -> impl ExactSizeIterator<Item = i8> + '_ {
         self.codes.iter().map(|&byte| byte as i8)
     }

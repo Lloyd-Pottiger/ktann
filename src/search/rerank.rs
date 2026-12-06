@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
-use crate::api::{Error, ErrorKind, Result, SearchHit};
+use crate::api::{Error, ErrorKind, LogicalIndexId, Result, SearchHit};
 use crate::storage::ReadLogicalTxn;
 use crate::storage::backend::ReadOps;
 use crate::storage::keys::TreeKey;
@@ -26,7 +26,7 @@ use crate::storage::values::ValueCodec;
 
 use super::CoopBudget;
 use super::cache::{CachedRecordInstall, PartitionCache};
-use super::candidates::LeafCandidate;
+use super::candidates::{LeafCandidate, ReadyLeafRef};
 #[cfg(test)]
 use super::numeric::MetricKernel;
 use super::numeric::{ExactQuery, compare_finite, decode_canonical_le_f32s};
@@ -131,6 +131,7 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
         let record_work = 64 + dimension.saturating_mul(2);
         let cache_enabled = cache.capacity_bytes() > 0;
         let mut ready_slots = Vec::new();
+        let mut cached = Vec::new();
         let mut miss_indices = Vec::new();
         for (batch_index, batch) in candidates.chunks_mut(batch_size).enumerate() {
             check()?;
@@ -138,39 +139,10 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
                 coop.yield_now(check).await?;
             }
 
-            let mut cached: Vec<Option<Arc<[f32]>>> = Vec::new();
             if cache_enabled {
-                ready_slots.clear();
-                let mut lookup_reqs = Vec::new();
-                for (slot, candidate) in batch.iter().enumerate() {
-                    if let Some(ready) = candidate.ready_leaf()
-                        && let Some(tree_key) = trees.get(ready.tree as usize)
-                    {
-                        if lookup_reqs.is_empty() {
-                            lookup_reqs.reserve_exact(batch.len() - slot);
-                        }
-                        ready_slots.push(slot);
-                        lookup_reqs.push((
-                            tree_key,
-                            ready.partition,
-                            candidate.record_id().as_ref(),
-                            ready.epoch,
-                        ));
-                    }
-                }
-                if !lookup_reqs.is_empty() {
-                    let hits = cache.lookup_record_batch(index, &lookup_reqs);
-                    drop(lookup_reqs);
-                    cached = if ready_slots.len() == batch.len() {
-                        hits
-                    } else {
-                        let mut slots = vec![None; batch.len()];
-                        for (&slot, hit) in ready_slots.iter().zip(hits) {
-                            slots[slot] = hit;
-                        }
-                        slots
-                    };
-                }
+                probe_batch_cache(cache, index, trees, batch, &mut ready_slots, &mut cached);
+            } else {
+                cached.clear();
             }
 
             let mut raw_misses = if cached.is_empty() {
@@ -208,11 +180,7 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
                     // `cached` is non-empty iff caching is enabled and at least
                     // one candidate in this batch carries valid `Ready` provenance.
                     let ready_to_cache = if !cached.is_empty() {
-                        candidate.ready_leaf().and_then(|ready| {
-                            trees
-                                .get(ready.tree as usize)
-                                .map(|tree_key| (tree_key, ready))
-                        })
+                        ready_provenance(candidate, trees)
                     } else {
                         None
                     };
@@ -282,6 +250,60 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
         exact_rerank_candidates: u32::try_from(load_count)
             .map_err(|_| Error::new(ErrorKind::LimitExceeded))?,
     })
+}
+
+/// Resolves a candidate's `Ready`-leaf provenance against `trees`.
+fn ready_provenance<'a>(
+    candidate: &LeafCandidate,
+    trees: &'a [TreeKey],
+) -> Option<(&'a TreeKey, ReadyLeafRef)> {
+    let ready = candidate.ready_leaf()?;
+    let tree_key = trees.get(ready.tree as usize)?;
+    Some((tree_key, ready))
+}
+
+/// Batch-probes `cache` for all candidates in `batch` carrying valid `Ready`
+/// provenance, reusing `ready_slots` and `cached` across chunks.
+///
+/// Leaves `cached` empty when no candidate in `batch` has valid `Ready`
+/// provenance, and aligned 1:1 with `batch` otherwise.
+fn probe_batch_cache(
+    cache: &PartitionCache,
+    index: LogicalIndexId,
+    trees: &[TreeKey],
+    batch: &[LeafCandidate],
+    ready_slots: &mut Vec<usize>,
+    cached: &mut Vec<Option<Arc<[f32]>>>,
+) {
+    ready_slots.clear();
+    cached.clear();
+    let mut lookup_reqs = Vec::new();
+    for (slot, candidate) in batch.iter().enumerate() {
+        if let Some((tree_key, ready)) = ready_provenance(candidate, trees) {
+            if lookup_reqs.is_empty() {
+                lookup_reqs.reserve_exact(batch.len() - slot);
+            }
+            ready_slots.push(slot);
+            lookup_reqs.push((
+                tree_key,
+                ready.partition,
+                candidate.record_id().as_ref(),
+                ready.epoch,
+            ));
+        }
+    }
+    if lookup_reqs.is_empty() {
+        return;
+    }
+    let hits = cache.lookup_record_batch(index, &lookup_reqs);
+    if ready_slots.len() == batch.len() {
+        *cached = hits;
+    } else {
+        cached.resize(batch.len(), None);
+        for (&slot, hit) in ready_slots.iter().zip(hits) {
+            cached[slot] = hit;
+        }
+    }
 }
 
 async fn fetch_raw_records<'a, T: ReadOps>(

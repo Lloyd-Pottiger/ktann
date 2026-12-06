@@ -26,9 +26,11 @@ use crate::api::{
 };
 use crate::search::cache::{LeafColumn, LeafColumns};
 use crate::storage::keys::TreeKey;
+#[cfg(test)]
+use crate::storage::values::canonical_f64;
 use crate::storage::values::{
     BloomParameters, FieldExtrema, FieldSynopsis, IndexManifest, PartitionSynopsis, TypedScalarRef,
-    append_bloom_probes, canonical_f64,
+    append_bloom_probes,
 };
 
 /// One precomputed Bloom probe coordinate `(byte_idx, bit_mask)`.
@@ -73,17 +75,13 @@ pub(crate) enum TypedLiteral {
 }
 
 impl TypedLiteral {
-    /// Validates and converts an untrusted caller `Value` against a non-NULL
-    /// field `data_type`, canonicalizing `-0.0` to `+0.0`.
-    fn from_caller(value: Value, data_type: DataType) -> Result<Self> {
-        match (data_type, value) {
-            (DataType::Bool, Value::Bool(v)) => Ok(Self::Bool(v)),
-            (DataType::I64, Value::I64(v)) => Ok(Self::I64(v)),
-            (DataType::F64, Value::F64(v)) if v.is_finite() => Ok(Self::F64(canonical_f64(v))),
-            (DataType::String, Value::String(v)) if v.len() <= MAX_STRING_BYTES => {
-                Ok(Self::String(Arc::from(v)))
-            }
-            _ => Err(Error::invalid_argument()),
+    /// Materializes an owned canonical literal from a validated [`TypedScalarRef`].
+    fn from_scalar(scalar: TypedScalarRef<'_>) -> Self {
+        match scalar {
+            TypedScalarRef::Bool(v) => Self::Bool(v),
+            TypedScalarRef::I64(v) => Self::I64(v),
+            TypedScalarRef::F64(v) => Self::F64(v),
+            TypedScalarRef::Str(v) => Self::String(Arc::from(v)),
         }
     }
 
@@ -373,18 +371,36 @@ impl fmt::Debug for CompiledFilter {
     }
 }
 
+/// Validates structure, bounds, field bindings, `IN`-list size, and non-NULL
+/// typed literals for `predicate` against `fields` without mutating or
+/// allocating AST nodes.
+///
+/// Shares the exact same traversal and validation rules as
+/// [`CompiledFilter::compile`].
+pub(crate) fn validate_predicate(predicate: &Predicate, fields: &[FieldSchema]) -> Result<()> {
+    let mut nodes = 0_usize;
+    let _ = visit_predicate(predicate, false, 1, &mut nodes, fields, None)?;
+    Ok(())
+}
+
 impl CompiledFilter {
     /// Validates, NNF-normalizes, constant-folds, splits top-level `And`
     /// conjuncts, and precomputes Bloom probes in a single pass against `manifest`.
     pub(crate) fn compile(predicate: Predicate, manifest: &IndexManifest) -> Result<Self> {
-        let ctx = CompileCtx {
-            fields: manifest.config().fields(),
+        let meta = CompileMeta {
             bloom_params: manifest.bloom_parameters(),
             synopsis_ordinals: manifest.synopsis_ordinals(),
             leaf_ordinals: manifest.leaf_field_ordinals(),
         };
         let mut nodes = 0_usize;
-        match compile_nnf(predicate, false, 1, &mut nodes, &ctx)? {
+        match visit_predicate(
+            &predicate,
+            false,
+            1,
+            &mut nodes,
+            manifest.config().fields(),
+            Some(&meta),
+        )? {
             NnfNode::Const(false) => Ok(Self::Unsatisfiable),
             NnfNode::Const(true) => Ok(Self::MatchAll),
             NnfNode::Expr(expression) => Ok(Self::Expr(CompiledPredicate::from_expression(
@@ -802,14 +818,13 @@ enum NnfNode {
     Expr(CompiledExpression),
 }
 
-struct CompileCtx<'a> {
-    fields: &'a [FieldSchema],
+struct CompileMeta<'a> {
     bloom_params: &'a [Option<BloomParameters>],
     synopsis_ordinals: [Option<NonZeroU8>; MAX_FIELDS],
     leaf_ordinals: [Option<NonZeroU8>; MAX_FIELDS],
 }
 
-impl<'a> CompileCtx<'a> {
+impl CompileMeta<'_> {
     fn synopsis_slot(&self, field: usize, nullable: bool) -> SynopsisSlot {
         match self.synopsis_ordinals.get(field).copied().flatten() {
             Some(ordinal) => SynopsisSlot::Slot(ordinal.get() - 1),
@@ -822,39 +837,45 @@ impl<'a> CompileCtx<'a> {
     }
 }
 
-fn check_limits(depth: usize, nodes: &mut usize) -> Result<()> {
+/// Validates a public [`Predicate`] against `fields`, and when `meta` is
+/// `Some`, lowers it into constant-folded SQL-3VL NNF in the same pass.
+///
+/// Keeping validation and compilation on this single traversal ensures
+/// [`Predicate::validate`] and [`CompiledFilter::compile`] enforce identical
+/// node-count, depth, field-binding, `IN`-list, and scalar-value rules.
+fn visit_predicate(
+    predicate: &Predicate,
+    negated: bool,
+    depth: usize,
+    nodes: &mut usize,
+    fields: &[FieldSchema],
+    meta: Option<&CompileMeta<'_>>,
+) -> Result<NnfNode> {
     *nodes = nodes.checked_add(1).ok_or_else(Error::invalid_argument)?;
     if depth > Predicate::MAX_DEPTH || *nodes > Predicate::MAX_NODES {
         return Err(Error::invalid_argument());
     }
-    Ok(())
-}
-
-/// Validates and compiles a public [`Predicate`] into constant-folded SQL-3VL
-/// NNF in a single traversal.
-fn compile_nnf(
-    predicate: Predicate,
-    negated: bool,
-    depth: usize,
-    nodes: &mut usize,
-    ctx: &CompileCtx<'_>,
-) -> Result<NnfNode> {
-    check_limits(depth, nodes)?;
     match predicate {
-        Predicate::Not(child) => compile_nnf(*child, !negated, depth + 1, nodes, ctx),
+        Predicate::Not(child) => visit_predicate(child, !negated, depth + 1, nodes, fields, meta),
         Predicate::And(children) => {
-            compile_junction(children, !negated, negated, depth + 1, nodes, ctx)
+            visit_junction(children, !negated, negated, depth + 1, nodes, fields, meta)
         }
         Predicate::Or(children) => {
-            compile_junction(children, negated, negated, depth + 1, nodes, ctx)
+            visit_junction(children, negated, negated, depth + 1, nodes, fields, meta)
         }
-        Predicate::IsNull(field) => compile_null_check(usize::from(field.0), !negated, ctx),
-        Predicate::IsNotNull(field) => compile_null_check(usize::from(field.0), negated, ctx),
+        Predicate::IsNull(field) => visit_null_check(usize::from(field.0), !negated, fields, meta),
+        Predicate::IsNotNull(field) => {
+            visit_null_check(usize::from(field.0), negated, fields, meta)
+        }
         Predicate::Compare { field, op, value } => {
             let idx = usize::from(field.0);
-            let schema = ctx.fields.get(idx).ok_or_else(Error::invalid_argument)?;
-            let literal = TypedLiteral::from_caller(value, schema.data_type())?;
-            let op = if negated { invert_op(op) } else { op };
+            let schema = fields.get(idx).ok_or_else(Error::invalid_argument)?;
+            let scalar = TypedScalarRef::from_value(schema.data_type(), value)?;
+            let Some(meta) = meta else {
+                return Ok(NnfNode::Const(true));
+            };
+            let literal = TypedLiteral::from_scalar(scalar);
+            let op = if negated { invert_op(*op) } else { *op };
             if !schema.is_nullable()
                 && let Some(constant) = fold_non_null_compare(op, &literal)
             {
@@ -862,16 +883,16 @@ fn compile_nnf(
             }
             Ok(NnfNode::Expr(compile_compare_node(
                 idx,
-                ctx.leaf_col(idx),
-                ctx.synopsis_slot(idx, schema.is_nullable()),
+                meta.leaf_col(idx),
+                meta.synopsis_slot(idx, schema.is_nullable()),
                 op,
                 literal,
-                ctx.bloom_params[idx],
+                meta.bloom_params[idx],
             )))
         }
         Predicate::In { field, values } => {
             let idx = usize::from(field.0);
-            let schema = ctx.fields.get(idx).ok_or_else(Error::invalid_argument)?;
+            let schema = fields.get(idx).ok_or_else(Error::invalid_argument)?;
             if values.len() > Predicate::MAX_IN_VALUES {
                 return Err(Error::invalid_argument());
             }
@@ -879,7 +900,13 @@ fn compile_nnf(
                 // SQL: `x IN ()` is FALSE even when `x` is NULL, so `NOT(x IN ())` is TRUE.
                 return Ok(NnfNode::Const(negated));
             }
-            compile_in(idx, schema, values, negated, ctx)
+            let Some(meta) = meta else {
+                for value in values {
+                    let _ = TypedScalarRef::from_value(schema.data_type(), value)?;
+                }
+                return Ok(NnfNode::Const(true));
+            };
+            compile_in(idx, schema, values, negated, meta)
         }
     }
 }
@@ -908,21 +935,21 @@ fn compile_compare_node(
 fn compile_in(
     idx: usize,
     schema: &FieldSchema,
-    values: Vec<Value>,
+    values: &[Value],
     negated: bool,
-    ctx: &CompileCtx<'_>,
+    meta: &CompileMeta<'_>,
 ) -> Result<NnfNode> {
-    let leaf_col = ctx.leaf_col(idx);
-    let slot = ctx.synopsis_slot(idx, schema.is_nullable());
-    let bloom_params = ctx.bloom_params[idx];
+    let leaf_col = meta.leaf_col(idx);
+    let slot = meta.synopsis_slot(idx, schema.is_nullable());
+    let bloom_params = meta.bloom_params[idx];
 
     let single_or_set: Result<(Option<TypedLiteral>, Option<TypedSet>)> = match schema.data_type() {
         DataType::Bool => {
             let (mut has_false, mut has_true) = (false, false);
             for value in values {
-                match value {
-                    Value::Bool(false) => has_false = true,
-                    Value::Bool(true) => has_true = true,
+                match TypedScalarRef::from_value(DataType::Bool, value)? {
+                    TypedScalarRef::Bool(false) => has_false = true,
+                    TypedScalarRef::Bool(true) => has_true = true,
                     _ => return Err(Error::invalid_argument()),
                 }
             }
@@ -938,8 +965,8 @@ fn compile_in(
         DataType::I64 => {
             let sorted = collect_sorted_unique(
                 values,
-                |v| match v {
-                    Value::I64(x) => Ok(x),
+                |v| match TypedScalarRef::from_value(DataType::I64, v)? {
+                    TypedScalarRef::I64(x) => Ok(x),
                     _ => Err(Error::invalid_argument()),
                 },
                 Ord::cmp,
@@ -952,8 +979,8 @@ fn compile_in(
         DataType::F64 => {
             let sorted = collect_sorted_unique(
                 values,
-                |v| match v {
-                    Value::F64(x) if x.is_finite() => Ok(canonical_f64(x)),
+                |v| match TypedScalarRef::from_value(DataType::F64, v)? {
+                    TypedScalarRef::F64(x) => Ok(x),
                     _ => Err(Error::invalid_argument()),
                 },
                 f64::total_cmp,
@@ -964,20 +991,20 @@ fn compile_in(
             })
         }
         DataType::String => {
-            let mut sorted = collect_sorted_unique(
+            let sorted = collect_sorted_unique(
                 values,
-                |v| match v {
-                    Value::String(s) if s.len() <= MAX_STRING_BYTES => Ok(s),
+                |v| match TypedScalarRef::from_value(DataType::String, v)? {
+                    TypedScalarRef::Str(s) => Ok(s),
                     _ => Err(Error::invalid_argument()),
                 },
                 |l, r| l.as_bytes().cmp(r.as_bytes()),
             )?;
-            Ok(if sorted.len() == 1 {
-                let single = sorted.pop().ok_or_else(Error::invalid_argument)?;
-                (Some(TypedLiteral::String(Arc::from(single))), None)
-            } else {
-                let boxed: Box<[Arc<str>]> = sorted.into_iter().map(Arc::<str>::from).collect();
-                (None, Some(TypedSet::String(boxed)))
+            Ok(match sorted.as_slice() {
+                [only] => (Some(TypedLiteral::String(Arc::from(*only))), None),
+                _ => {
+                    let boxed: Box<[Arc<str>]> = sorted.into_iter().map(Arc::<str>::from).collect();
+                    (None, Some(TypedSet::String(boxed)))
+                }
             })
         }
     };
@@ -1009,9 +1036,9 @@ fn compile_in(
     }
 }
 
-fn collect_sorted_unique<T>(
-    values: Vec<Value>,
-    mut extract: impl FnMut(Value) -> Result<T>,
+fn collect_sorted_unique<'a, T>(
+    values: &'a [Value],
+    mut extract: impl FnMut(&'a Value) -> Result<T>,
     mut cmp: impl FnMut(&T, &T) -> Ordering,
 ) -> Result<Vec<T>> {
     let mut sorted = Vec::with_capacity(values.len());
@@ -1023,20 +1050,27 @@ fn collect_sorted_unique<T>(
     Ok(sorted)
 }
 
-fn compile_junction(
-    children: Vec<Predicate>,
+fn visit_junction(
+    children: &[Predicate],
     is_and: bool,
     negated: bool,
     depth: usize,
     nodes: &mut usize,
-    ctx: &CompileCtx<'_>,
+    fields: &[FieldSchema],
+    meta: Option<&CompileMeta<'_>>,
 ) -> Result<NnfNode> {
+    if meta.is_none() {
+        for child in children {
+            let _ = visit_predicate(child, negated, depth, nodes, fields, None)?;
+        }
+        return Ok(NnfNode::Const(true));
+    }
     let absorbing = !is_and;
     let mut flattened = Vec::with_capacity(children.len());
     let mut absorbed = false;
     for child in children {
         // Always compile every sibling so invalid dead branches still fail closed.
-        match compile_nnf(child, negated, depth, nodes, ctx)? {
+        match visit_predicate(child, negated, depth, nodes, fields, meta)? {
             NnfNode::Const(c) if c == absorbing => {
                 absorbed = true;
                 flattened.clear();
@@ -1082,15 +1116,23 @@ fn wrap_conjuncts(mut items: Vec<CompiledExpression>) -> Option<Arc<CompiledExpr
     }
 }
 
-fn compile_null_check(field: usize, is_null: bool, ctx: &CompileCtx<'_>) -> Result<NnfNode> {
-    let schema = ctx.fields.get(field).ok_or_else(Error::invalid_argument)?;
+fn visit_null_check(
+    field: usize,
+    is_null: bool,
+    fields: &[FieldSchema],
+    meta: Option<&CompileMeta<'_>>,
+) -> Result<NnfNode> {
+    let schema = fields.get(field).ok_or_else(Error::invalid_argument)?;
+    let Some(meta) = meta else {
+        return Ok(NnfNode::Const(true));
+    };
     if !schema.is_nullable() {
         return Ok(NnfNode::Const(!is_null));
     }
     Ok(NnfNode::Expr(CompiledExpression::NullCheck {
         field,
-        leaf_col: ctx.leaf_col(field),
-        slot: ctx.synopsis_slot(field, true),
+        leaf_col: meta.leaf_col(field),
+        slot: meta.synopsis_slot(field, true),
         is_null,
     }))
 }

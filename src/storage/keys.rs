@@ -66,8 +66,11 @@ use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::api::{DataType, Error, ErrorKind, IndexName, LogicalIndexId, PartitionKey, Result};
 
+#[cfg(any(test, feature = "test-support"))]
 #[doc(inline)]
-pub use super::tree_key::{MAX_STRING_BYTES, MAX_TREE_KEY_BYTES, TreeKey};
+pub use super::tree_key::MAX_STRING_BYTES;
+#[doc(inline)]
+pub use super::tree_key::{MAX_TREE_KEY_BYTES, TreeKey};
 
 use super::tree_key::take_array;
 pub(crate) use super::tree_key::tree_key_hash;
@@ -522,7 +525,7 @@ impl fmt::Debug for KeyRange {
 ///
 /// Returns an empty slice only when `prefix` is all `0xFF`; no logical key
 /// prefix is, because every key begins with a `0x00` or `0x01` scope tag.
-pub(super) fn successor(prefix: &[u8]) -> Vec<u8> {
+pub(crate) fn successor(prefix: &[u8]) -> Vec<u8> {
     successor_in_place(prefix.to_vec())
 }
 
