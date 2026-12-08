@@ -1,4 +1,4 @@
-//! Snapshot metadata validation, partition visit accounting, and synopsis pruning.
+//! Snapshot metadata validation, root transitions, and synopsis pruning.
 //!
 //! Root transitions are applied before empty-body or Synopsis pruning so every
 //! committed topology remains searchable, even when the source body is skipped.
@@ -44,185 +44,169 @@ pub(super) struct PreparedVisit<'a> {
     pub(super) predicate: Option<&'a CompiledPredicate>,
 }
 
-/// Owns the effects of admitted metadata reads, including visits pruned without a body.
-#[derive(Default)]
-pub(super) struct PartitionReader {
-    visited_partitions: u32,
-}
+/// Validates one charged visit's metadata, applies root transitions, folds
+/// `DrainHeader` on level-1 `ReceivingSplit` leaves, and evaluates
+/// conservative `PartitionSynopsis` pruning before any body load.
+pub(super) async fn prepare<'a, T: ReadOps>(
+    txn: &mut ReadLogicalTxn<'_, T>,
+    context: &VisitContext<'a>,
+    frontier: &mut Frontier,
+    entry: FrontierEntry,
+    prefetched: PrefetchedMetadata,
+    synopses_to_install: &mut Vec<CachedSynopsisInstall>,
+) -> Result<Option<PreparedVisit<'a>>> {
+    let index = context.manifest.logical_index_id();
+    let tree_key = &context.request.trees[entry.tree as usize];
+    let predicate = context.predicate_for_tree(entry.tree);
+    let PrefetchedMetadata {
+        header,
+        synopsis,
+        drain_header,
+    } = prefetched;
 
-impl PartitionReader {
-    pub(super) fn visited_partitions(&self) -> u32 {
-        self.visited_partitions
+    // Every Child Entry descends exactly one level, so a referenced
+    // partition's Header must agree with the level its edge established;
+    // the same check rejects cycles before they can repeat a partition.
+    if let Some(expected) = entry.expected_level
+        && header.level() != expected.get()
+    {
+        return Err(Error::new(ErrorKind::Corruption));
+    }
+    let level = header.level();
+
+    if entry.is_root() {
+        apply_root_state(txn, frontier, index, tree_key, entry, &header).await?;
     }
 
-    /// Charges a visit, validates metadata, applies root transitions, folds
-    /// `DrainHeader` on level-1 `ReceivingSplit` leaves, and evaluates
-    /// conservative `PartitionSynopsis` pruning before any body load.
-    pub(super) async fn prepare<'a, T: ReadOps>(
-        &mut self,
-        txn: &mut ReadLogicalTxn<'_, T>,
-        context: &VisitContext<'a>,
-        frontier: &mut Frontier,
-        entry: FrontierEntry,
-        prefetched: PrefetchedMetadata,
-        synopses_to_install: &mut Vec<CachedSynopsisInstall>,
-    ) -> Result<Option<PreparedVisit<'a>>> {
-        self.visited_partitions = self
-            .visited_partitions
-            .checked_add(1)
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-        let index = context.manifest.logical_index_id();
-        let tree_key = &context.request.trees[entry.tree as usize];
-        let predicate = context.predicate_for_tree(entry.tree);
-        let PrefetchedMetadata {
-            header,
-            synopsis,
-            drain_header,
-        } = prefetched;
+    // Root split targets have already been injected above. The exact count
+    // authoritatively proves an empty internal body has no Child Entries.
+    if level > 1 && header.entry_count() == 0 {
+        return Ok(None);
+    }
 
-        // Every Child Entry descends exactly one level, so a referenced
-        // partition's Header must agree with the level its edge established;
-        // the same check rejects cycles before they can repeat a partition.
-        if let Some(expected) = entry.expected_level
-            && header.level() != expected.get()
-        {
-            return Err(Error::new(ErrorKind::Corruption));
-        }
-        let level = header.level();
-
-        if entry.is_root() {
-            Self::apply_root_state(txn, frontier, index, tree_key, entry, &header).await?;
-        }
-
-        // Root split targets have already been injected above. The exact count
-        // authoritatively proves an empty internal body has no Child Entries.
-        if level > 1 && header.entry_count() == 0 {
-            return Ok(None);
-        }
-
-        if level > 1 {
-            return Ok(Some(PreparedVisit {
-                entry,
-                header,
-                predicate: None,
-            }));
-        }
-
-        frontier.record_leaf_visit(entry.tree);
-        let (header, predicate) = if header.has_drain_sidecar() {
-            // Level-1 ReceivingSplit leaves are treated as conservative
-            // MayMatch on search (skipping DrainSynopsis reads and merged
-            // synopsis caching) while DrainHeader still supplies exact
-            // emptiness and a strictly monotonic body cache epoch.
-            let drain = drain_header.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-            (header.with_drain(drain)?, predicate)
-        } else {
-            let predicate = match predicate {
-                Some(predicate) if predicate.uses_synopsis() => {
-                    let resolved = synopsis.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-                    match Self::classify_and_cache_synopsis(
-                        context,
-                        tree_key,
-                        entry.partition,
-                        header,
-                        predicate,
-                        resolved,
-                        synopses_to_install,
-                    )? {
-                        // The synopsis proves no entry can satisfy the
-                        // predicate: prune the leaf without charging entries.
-                        SynopsisClassification::NoMatch => return Ok(None),
-                        // Every entry provably matches: skip per-entry
-                        // evaluation but still charge every entry read.
-                        SynopsisClassification::AllMatch => None,
-                        SynopsisClassification::MayMatch => Some(predicate),
-                    }
-                }
-                // Predicates referencing only `SynopsisConfig::None` fields
-                // skip synopsis reads and evaluate directly as `MayMatch`.
-                other => other,
-            };
-            (header, predicate)
-        };
-        // The exact Header count (plus DrainHeader on ReceivingSplit)
-        // authoritatively proves emptiness.
-        if header.entry_count() == 0 {
-            return Ok(None);
-        }
-        Ok(Some(PreparedVisit {
+    if level > 1 {
+        return Ok(Some(PreparedVisit {
             entry,
             header,
-            predicate,
-        }))
+            predicate: None,
+        }));
     }
 
-    /// Classifies `resolved` against `predicate`, decoding raw bytes once and
-    /// queueing a validated cache install whenever `PartitionCache` is enabled.
-    fn classify_and_cache_synopsis(
-        context: &VisitContext<'_>,
-        tree_key: &TreeKey,
-        partition: PartitionKey,
-        header: PartitionHeader,
-        predicate: &CompiledPredicate,
-        resolved: PrefetchedSynopsis,
-        synopses_to_install: &mut Vec<CachedSynopsisInstall>,
-    ) -> Result<SynopsisClassification> {
-        let entry_count = header.entry_count();
-        let synopsis = match resolved {
-            PrefetchedSynopsis::Cached(arc) => return predicate.classify(&arc, entry_count),
-            PrefetchedSynopsis::Raw(raw) => PartitionSynopsis::decode_raw(raw, context.manifest)?,
+    frontier.record_leaf_visit(entry.tree);
+    let (header, predicate) = if header.has_drain_sidecar() {
+        // Level-1 ReceivingSplit leaves are treated as conservative
+        // MayMatch on search (skipping DrainSynopsis reads and merged
+        // synopsis caching) while DrainHeader still supplies exact
+        // emptiness and a strictly monotonic body cache epoch.
+        let drain = drain_header.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+        (header.with_drain(drain)?, predicate)
+    } else {
+        let predicate = match predicate {
+            Some(predicate) if predicate.uses_synopsis() => {
+                let resolved = synopsis.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+                match classify_and_cache_synopsis(
+                    context,
+                    tree_key,
+                    entry.partition,
+                    header,
+                    predicate,
+                    resolved,
+                    synopses_to_install,
+                )? {
+                    // The synopsis proves no entry can satisfy the
+                    // predicate: prune the leaf without charging entries.
+                    SynopsisClassification::NoMatch => return Ok(None),
+                    // Every entry provably matches: skip per-entry
+                    // evaluation but still charge every entry read.
+                    SynopsisClassification::AllMatch => None,
+                    SynopsisClassification::MayMatch => Some(predicate),
+                }
+            }
+            // Predicates referencing only `SynopsisConfig::None` fields
+            // skip synopsis reads and evaluate directly as `MayMatch`.
+            other => other,
         };
-        let classification = predicate.classify(&synopsis, entry_count)?;
-        if context.cache.capacity_bytes() > 0 {
-            synopses_to_install.push(CachedSynopsisInstall {
-                index: context.manifest.logical_index_id(),
-                tree_key: tree_key.clone(),
-                partition,
-                epoch: header.cache_epoch(),
-                synopsis: Arc::new(synopsis),
-            });
-        }
-        Ok(classification)
+        (header, predicate)
+    };
+    // The exact Header count (plus DrainHeader on ReceivingSplit)
+    // authoritatively proves emptiness.
+    if header.entry_count() == 0 {
+        return Ok(None);
     }
+    Ok(Some(PreparedVisit {
+        entry,
+        header,
+        predicate,
+    }))
+}
 
-    /// Applies the root-only intermediate topology rules.
-    ///
-    /// A Splitting root's targets are unexposed, so only the root body is
-    /// searched. A DrainingSplit root's targets have no incoming Child Entry
-    /// yet, so both persisted targets join the root's own level's frontier
-    /// explicitly. A root can never be a split target or merge source.
-    async fn apply_root_state<T: ReadOps>(
-        txn: &mut ReadLogicalTxn<'_, T>,
-        frontier: &mut Frontier,
-        index: LogicalIndexId,
-        tree_key: &TreeKey,
-        entry: FrontierEntry,
-        header: &PartitionHeader,
-    ) -> Result<()> {
-        match header.state() {
-            PartitionState::Ready | PartitionState::Splitting => Ok(()),
-            PartitionState::DrainingSplit => {
-                let transition = txn
-                    .get(LogicalKey::State {
-                        index,
-                        tree_key: tree_key.clone(),
-                        partition: entry.partition,
-                    })
-                    .await?;
-                let (left, right) =
-                    match transition {
-                        Some(PersistentValue::PartitionState(
-                            PartitionTransition::DrainingSplit { left, right, .. },
-                        )) => (left, right),
-                        _ => return Err(Error::new(ErrorKind::Corruption)),
-                    };
-                frontier.inject(entry.tree, left, header.level())?;
-                frontier.inject(entry.tree, right, header.level())?;
-                Ok(())
-            }
-            PartitionState::ReceivingSplit | PartitionState::Merging => {
-                Err(Error::new(ErrorKind::Corruption))
-            }
+/// Classifies `resolved` against `predicate`, decoding raw bytes once and
+/// queueing a validated cache install whenever `PartitionCache` is enabled.
+fn classify_and_cache_synopsis(
+    context: &VisitContext<'_>,
+    tree_key: &TreeKey,
+    partition: PartitionKey,
+    header: PartitionHeader,
+    predicate: &CompiledPredicate,
+    resolved: PrefetchedSynopsis,
+    synopses_to_install: &mut Vec<CachedSynopsisInstall>,
+) -> Result<SynopsisClassification> {
+    let entry_count = header.entry_count();
+    let synopsis = match resolved {
+        PrefetchedSynopsis::Cached(arc) => return predicate.classify(&arc, entry_count),
+        PrefetchedSynopsis::Raw(raw) => PartitionSynopsis::decode_raw(raw, context.manifest)?,
+    };
+    let classification = predicate.classify(&synopsis, entry_count)?;
+    if context.cache.capacity_bytes() > 0 {
+        synopses_to_install.push(CachedSynopsisInstall {
+            index: context.manifest.logical_index_id(),
+            tree_key: tree_key.clone(),
+            partition,
+            epoch: header.cache_epoch(),
+            synopsis: Arc::new(synopsis),
+        });
+    }
+    Ok(classification)
+}
+
+/// Applies the root-only intermediate topology rules.
+///
+/// A Splitting root's targets are unexposed, so only the root body is
+/// searched. A DrainingSplit root's targets have no incoming Child Entry
+/// yet, so both persisted targets join the root's own level's frontier
+/// explicitly. A root can never be a split target or merge source.
+async fn apply_root_state<T: ReadOps>(
+    txn: &mut ReadLogicalTxn<'_, T>,
+    frontier: &mut Frontier,
+    index: LogicalIndexId,
+    tree_key: &TreeKey,
+    entry: FrontierEntry,
+    header: &PartitionHeader,
+) -> Result<()> {
+    match header.state() {
+        PartitionState::Ready | PartitionState::Splitting => Ok(()),
+        PartitionState::DrainingSplit => {
+            let transition = txn
+                .get(LogicalKey::State {
+                    index,
+                    tree_key: tree_key.clone(),
+                    partition: entry.partition,
+                })
+                .await?;
+            let (left, right) = match transition {
+                Some(PersistentValue::PartitionState(PartitionTransition::DrainingSplit {
+                    left,
+                    right,
+                    ..
+                })) => (left, right),
+                _ => return Err(Error::new(ErrorKind::Corruption)),
+            };
+            frontier.inject(entry.tree, left, header.level())?;
+            frontier.inject(entry.tree, right, header.level())?;
+            Ok(())
+        }
+        PartitionState::ReceivingSplit | PartitionState::Merging => {
+            Err(Error::new(ErrorKind::Corruption))
         }
     }
 }

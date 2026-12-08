@@ -53,7 +53,7 @@ mod frontier;
 mod partition;
 
 use frontier::{BatchKind, Frontier, FrontierEntry, HnswFallbackParent};
-use partition::{PartitionReader, PrefetchedMetadata, PrefetchedSynopsis, PreparedVisit};
+use partition::{PrefetchedMetadata, PrefetchedSynopsis, PreparedVisit};
 
 /// Bounds metadata prefetch; adapters independently chunk point reads.
 const PARTITION_METADATA_BATCH: usize = 1_024;
@@ -537,7 +537,8 @@ impl<'a> VisitContext<'a> {
 /// Coordinates snapshot reads, internal routing, and complete leaf scans.
 struct Traversal<'obs> {
     frontier: Frontier,
-    partitions: PartitionReader,
+    /// Charged partition visits, including visits pruned without a body.
+    visited_partitions: u32,
     candidates: GlobalCandidatePool,
     visited_leaf_entries: u64,
     prefetched_root_header: Option<PartitionHeader>,
@@ -556,7 +557,7 @@ impl Traversal<'_> {
     ) -> Result<Self> {
         Ok(Self {
             frontier: Frontier::seed(trees)?,
-            partitions: PartitionReader::default(),
+            visited_partitions: 0,
             candidates: GlobalCandidatePool::new(capacity)?,
             visited_leaf_entries: 0,
             prefetched_root_header,
@@ -572,7 +573,32 @@ impl Traversal<'_> {
             .request
             .budgets
             .visited_partitions()
-            .saturating_sub(self.partitions.visited_partitions())
+            .saturating_sub(self.visited_partitions)
+    }
+
+    /// Charges one funded visit, then validates and prunes it via
+    /// [`partition::prepare`].
+    async fn prepare_visit<'a, T: ReadOps>(
+        &mut self,
+        txn: &mut ReadLogicalTxn<'_, T>,
+        context: &VisitContext<'a>,
+        entry: FrontierEntry,
+        prefetched: PrefetchedMetadata,
+        synopses_to_install: &mut Vec<CachedSynopsisInstall>,
+    ) -> Result<Option<PreparedVisit<'a>>> {
+        self.visited_partitions = self
+            .visited_partitions
+            .checked_add(1)
+            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+        partition::prepare(
+            txn,
+            context,
+            &mut self.frontier,
+            entry,
+            prefetched,
+            synopses_to_install,
+        )
+        .await
     }
 
     /// Advances funded work until the forest drains or the partition budget stops it.
@@ -595,7 +621,7 @@ impl Traversal<'_> {
             let Some(kind) = self.frontier.next_batch(remaining, &mut entries)? else {
                 break;
             };
-            if self.partitions.visited_partitions() > 0 {
+            if self.visited_partitions > 0 {
                 coop.consume(256, &|| context.execution.checkpoint())
                     .await?;
             } else {
@@ -940,15 +966,7 @@ impl Traversal<'_> {
                 }
                 let prefetched = meta?;
                 if let Some(visit) = self
-                    .partitions
-                    .prepare(
-                        txn,
-                        context,
-                        &mut self.frontier,
-                        entry,
-                        prefetched,
-                        &mut synopses_to_install,
-                    )
+                    .prepare_visit(txn, context, entry, prefetched, &mut synopses_to_install)
                     .await?
                 {
                     if allow_early_stop && entry.is_leaf() {
@@ -1025,15 +1043,7 @@ impl Traversal<'_> {
                 }
             }
             if let Some(visit) = self
-                .partitions
-                .prepare(
-                    txn,
-                    context,
-                    &mut self.frontier,
-                    entry,
-                    prefetched,
-                    &mut synopses_to_install,
-                )
+                .prepare_visit(txn, context, entry, prefetched, &mut synopses_to_install)
                 .await?
             {
                 prepared.push(visit);
@@ -1152,10 +1162,10 @@ impl Traversal<'_> {
     fn finish(self, partition_budget: u32) -> TraversalOutcome {
         TraversalOutcome {
             candidates: self.candidates,
-            visited_partitions: self.partitions.visited_partitions(),
+            visited_partitions: self.visited_partitions,
             visited_leaf_entries: self.visited_leaf_entries,
             // A depleted budget is exhaustion only when eligible work remains.
-            partition_budget_exhausted: self.partitions.visited_partitions() == partition_budget
+            partition_budget_exhausted: self.visited_partitions == partition_budget
                 && self.frontier.has_pending(),
         }
     }
