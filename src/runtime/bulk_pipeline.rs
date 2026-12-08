@@ -24,15 +24,15 @@ use crate::api::{
 use crate::bulk::files::io_error;
 use crate::bulk::graphs::GraphMemoryBudget;
 use crate::bulk::sharded::{
-    EncodedUpperTree, INDEX_ENTRY_BYTES, IdFrameEntry, LeafPlan, ScratchQuota, SegmentIngest,
-    ShardLocation, ShardRows, ShardState, assign_leaf_partition_keys,
+    EncodedUpperTree, INDEX_ENTRY_BYTES, IdFrameEntry, IndexedFiles, LeafPlan, ScratchQuota,
+    SegmentIngest, ShardLocation, ShardRows, ShardState, assign_leaf_partition_keys,
     build_shard_leaves_with_parallelism, compute_shard_remap, decode_id_entries,
     decode_shard_centers, decode_shard_locations, decode_shard_slice, decode_shard_state,
     encode_id_buckets, encode_id_entries, encode_leaf_shard, encode_record_group_bucket,
     encode_shard_locations, encode_shard_slices, encode_shard_state, encode_upper_tree_nodes,
     ingest_segment_range, plan_upper_tree_with_parallelism, read_checksummed_bytes,
-    read_indexed_counts, read_indexed_slice, resolve_shard_locations, shard_locations_by_bucket,
-    verify_id_bucket, write_checksummed_bytes, write_indexed_slices,
+    read_indexed_counts, resolve_shard_locations, shard_locations_by_bucket, verify_id_bucket,
+    write_checksummed_bytes, write_indexed_slices,
 };
 use crate::bulk::{InputSnapshot, LtHash, ShardPlan, lock_mutex};
 use crate::observe::labels::Operation;
@@ -57,6 +57,8 @@ const STAGE_LEAVES: u8 = 3;
 const STAGE_EMIT_RECORDS: u8 = 30;
 const STAGE_EMIT_TREES: u8 = 31;
 const STAGE_EMIT_LEAVES: u8 = 32;
+/// Open indexed scratch files kept per [`DiskStore`], bounding descriptors held by one attempt.
+const INDEXED_FILES_CAPACITY: usize = 64;
 
 type UpperTreeBucket = (TreeKey, u64, Vec<(PartitionKey, PartitionCentroid)>);
 type RecordLocationEntry = (Bytes, TreeKey, PartitionKey);
@@ -446,6 +448,9 @@ struct DiskStore {
     epoch: u64,
     dir: PathBuf,
     quota: Arc<ScratchQuota>,
+    /// Open indexed `ids`/`vec`/`loc` files shared by all-to-all slice readers; reclaimed
+    /// paths are forgotten so unlinked scratch releases its disk space.
+    indexed: IndexedFiles,
 }
 
 impl DiskStore {
@@ -499,6 +504,7 @@ impl DiskStore {
             }
         }
         for p in &paths {
+            self.indexed.forget(p);
             if owns_reclaim {
                 remove_file_if_exists(p)?;
             }
@@ -565,7 +571,7 @@ impl StageStore {
                 Ok(())
             }
             Self::Disk(d) => {
-                if let Some(raw) = read_indexed_slice(&d.key_path("ids", run), bucket)? {
+                if let Some(raw) = d.indexed.read_slice(&d.key_path("ids", run), bucket)? {
                     decode_id_entries(&raw, out)?;
                 }
                 Ok(())
@@ -643,7 +649,7 @@ impl StageStore {
                 Ok(())
             }
             Self::Disk(d) => {
-                if let Some(raw) = read_indexed_slice(&d.key_path("vec", run), src_shard)? {
+                if let Some(raw) = d.indexed.read_slice(&d.key_path("vec", run), src_shard)? {
                     decode_shard_slice(&raw, manifest, dst)?;
                 }
                 Ok(())
@@ -751,7 +757,10 @@ impl StageStore {
                         .ok_or_else(corrupt)?,
                 ),
                 Self::Disk(d) => {
-                    match read_indexed_slice(&d.key_path("loc", s as u32), bucket as usize)? {
+                    match d
+                        .indexed
+                        .read_slice(&d.key_path("loc", s as u32), bucket as usize)?
+                    {
                         Some(raw) => decode_shard_locations(&raw)?,
                         None => Vec::new(),
                     }
@@ -905,6 +914,7 @@ impl<B: Backend> PipelineContext<B> {
                 epoch: env.fence.epoch(),
                 dir: work_dir.ok_or_else(corrupt)?,
                 quota: Arc::clone(&quota),
+                indexed: IndexedFiles::new(INDEXED_FILES_CAPACITY),
             })
         };
         let hard_limits = env.backend.hard_limits();
@@ -2804,6 +2814,7 @@ mod tests {
             epoch: 1,
             dir: dir.path().to_path_buf(),
             quota: Arc::clone(&quota),
+            indexed: IndexedFiles::new(INDEXED_FILES_CAPACITY),
         };
         let ids0 = dstore.key_path("ids", 0);
         write_indexed_slices(&ids0, &[b"p".to_vec()], None, &quota, &|| Ok(())).unwrap();
@@ -2816,6 +2827,11 @@ mod tests {
             )
             .unwrap();
         assert!(ids0.exists());
+        // Cache an open handle; the owning reclaim below must drop it with the file.
+        assert_eq!(
+            dstore.indexed.read_slice(&ids0, 0).unwrap(),
+            Some(b"p".to_vec())
+        );
         dstore
             .reclaim(
                 &ReclaimStage::ScatterIds(2),
@@ -2826,7 +2842,7 @@ mod tests {
             .unwrap();
         assert!(!ids0.exists());
         assert_eq!(
-            read_indexed_slice(&ids0, 0).unwrap_err().kind(),
+            dstore.indexed.read_slice(&ids0, 0).unwrap_err().kind(),
             ErrorKind::Backend
         );
         fs::create_dir(&ids0).unwrap();

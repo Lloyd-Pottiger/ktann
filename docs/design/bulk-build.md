@@ -59,9 +59,10 @@ pipeline operating in two storage modes:
   `workspace` and a namespace `BuildWorkspace` ledger. Single-worker disk spills
   skip per-file scratch `fsync` (prior epoch scratch is wiped on restart), while
   collaborative workspaces retain durable `fsync`. Indexed scratch reads fetch
-  only the requested slice's index entry and `xxh3_64`-verified body;
-  reclamation is single-owner and barrier-gated so genuine corruption or I/O
-  errors fail closed.
+  only the requested slice's index entry and `xxh3_64`-verified body through a
+  bounded LRU of open file handles (no cached index tables) that drops
+  reclaimed paths; reclamation is single-owner and barrier-gated so genuine
+  corruption or I/O errors fail closed.
 
 ## 3. Sharded pipeline
 

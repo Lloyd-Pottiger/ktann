@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use xxhash_rust::xxh3::{xxh3_64, xxh3_128_with_seed};
@@ -2921,23 +2921,88 @@ impl IndexedFile {
     }
 }
 
-/// Reads and checksum-verifies slice `slice_idx` of an indexed scratch file written by
-/// [`write_indexed_slices`], reading only that slice's index entry and body.
-pub(crate) fn read_indexed_slice(path: &Path, slice_idx: usize) -> Result<Option<Vec<u8>>> {
-    let file = IndexedFile::open(path)?;
-    if slice_idx >= file.count {
-        return Err(corrupt());
+/// Bounded LRU of open indexed scratch files written by [`write_indexed_slices`].
+///
+/// All-to-all stages read one slice from each of many files per unit, so reopening a file
+/// (`open`, `fstat`, count read) on every slice read dominates small-slice reads. The cache
+/// keeps only the open `File` with its validated length and slice count: every read still
+/// preads and validates its own 32-byte index entry and `xxh3_64`-verified body, so no
+/// index table is held or reread. Scratch writers publish by rename, so a cached handle
+/// always refers to one complete file version. Holders must [`forget`](Self::forget) a
+/// path when reclaiming it so an unlinked file stops pinning disk space. At most
+/// `capacity` files stay open; the least recently used is closed first.
+pub(crate) struct IndexedFiles {
+    capacity: usize,
+    /// Open files with their last-use tick, plus the monotonic use counter.
+    state: Mutex<(OpenIndexedFiles, u64)>,
+}
+
+/// Open indexed files keyed by path, each with its last-use tick.
+type OpenIndexedFiles = HashMap<PathBuf, (Arc<IndexedFile>, u64)>;
+
+impl IndexedFiles {
+    pub(crate) fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        Self {
+            capacity,
+            state: Mutex::new((HashMap::with_capacity(capacity), 0)),
+        }
     }
-    let entry = file.entries(slice_idx, 1)?.pop().ok_or_else(corrupt)?;
-    if entry.len == 0 {
-        return Ok(None);
+
+    /// Reads and checksum-verifies slice `slice_idx` of `path`, reading only that slice's
+    /// index entry and body.
+    pub(crate) fn read_slice(&self, path: &Path, slice_idx: usize) -> Result<Option<Vec<u8>>> {
+        let file = self.get_or_open(path)?;
+        if slice_idx >= file.count {
+            return Err(corrupt());
+        }
+        let entry = file.entries(slice_idx, 1)?.pop().ok_or_else(corrupt)?;
+        if entry.len == 0 {
+            return Ok(None);
+        }
+        let mut buf = vec![0_u8; usize::try_from(entry.len).map_err(|_| corrupt())?];
+        read_at_exact(&file.file, &mut buf, entry.offset)?;
+        if xxh3_64(&buf) != entry.checksum {
+            return Err(corrupt());
+        }
+        Ok(Some(buf))
     }
-    let mut buf = vec![0_u8; usize::try_from(entry.len).map_err(|_| corrupt())?];
-    read_at_exact(&file.file, &mut buf, entry.offset)?;
-    if xxh3_64(&buf) != entry.checksum {
-        return Err(corrupt());
+
+    /// Closes the cached handle of `path`, if any.
+    pub(crate) fn forget(&self, path: &Path) {
+        lock_mutex(&self.state).0.remove(path);
     }
-    Ok(Some(buf))
+
+    fn get_or_open(&self, path: &Path) -> Result<Arc<IndexedFile>> {
+        {
+            let mut st = lock_mutex(&self.state);
+            st.1 += 1;
+            let tick = st.1;
+            if let Some((file, last_use)) = st.0.get_mut(path) {
+                *last_use = tick;
+                return Ok(Arc::clone(file));
+            }
+        }
+        // Open outside the lock so misses do not serialize readers on file-system I/O.
+        let file = Arc::new(IndexedFile::open(path)?);
+        let mut st = lock_mutex(&self.state);
+        st.1 += 1;
+        let tick = st.1;
+        if let Some((existing, last_use)) = st.0.get_mut(path) {
+            *last_use = tick;
+            return Ok(Arc::clone(existing));
+        }
+        if st.0.len() >= self.capacity
+            && let Some(lru) =
+                st.0.iter()
+                    .min_by_key(|(_, (_, last_use))| *last_use)
+                    .map(|(p, _)| p.clone())
+        {
+            st.0.remove(&lru);
+        }
+        st.0.insert(path.to_path_buf(), (Arc::clone(&file), tick));
+        Ok(file)
+    }
 }
 
 /// Returns the per-slice item counts of an indexed scratch file with exactly
@@ -3626,7 +3691,7 @@ mod tests {
     }
 
     #[test]
-    fn indexed_slices_read_single_entries_and_validate_checksums() {
+    fn indexed_files_read_single_entries_evict_lru_and_validate_checksums() {
         let dir = tempfile::tempdir().unwrap();
         let quota = ScratchQuota::new(1024 * 1024).with_fsync(false);
         let ok = || Ok(());
@@ -3646,26 +3711,33 @@ mod tests {
             read_indexed_counts(&p0, 2).unwrap_err().kind(),
             ErrorKind::Corruption
         );
-        assert_eq!(read_indexed_slice(&p0, 0).unwrap(), Some(b"alpha".to_vec()));
-        assert_eq!(read_indexed_slice(&p0, 1).unwrap(), None);
-        assert_eq!(read_indexed_slice(&p0, 2).unwrap(), Some(b"gamma".to_vec()));
+        // Capacity 1: opening `p1` closes `p0`, which reopens transparently on its next read.
+        let files = IndexedFiles::new(1);
+        assert_eq!(files.read_slice(&p0, 0).unwrap(), Some(b"alpha".to_vec()));
+        assert_eq!(files.read_slice(&p0, 1).unwrap(), None);
         assert_eq!(
-            read_indexed_slice(&p0, 3).unwrap_err().kind(),
+            files.read_slice(&p0, 3).unwrap_err().kind(),
             ErrorKind::Corruption
         );
+        assert_eq!(files.read_slice(&p1, 0).unwrap(), Some(b"three".to_vec()));
+        assert!(!lock_mutex(&files.state).0.contains_key(&p0));
+        assert_eq!(files.read_slice(&p0, 2).unwrap(), Some(b"gamma".to_vec()));
+        assert_eq!(lock_mutex(&files.state).0.len(), 1);
 
+        // A tampered body fails its checksum.
         let mut raw = fs::read(&p1).unwrap();
         *raw.last_mut().unwrap() ^= 0xff;
         fs::write(&p1, &raw).unwrap();
         assert_eq!(
-            read_indexed_slice(&p1, 0).unwrap_err().kind(),
+            files.read_slice(&p1, 0).unwrap_err().kind(),
             ErrorKind::Corruption
         );
-        // An index entry pointing past the end of the file fails closed.
+        // An index entry pointing past the end of the reopened file fails closed.
         raw.truncate(raw.len() - 1);
         fs::write(&p1, &raw).unwrap();
+        files.forget(&p1);
         assert_eq!(
-            read_indexed_slice(&p1, 0).unwrap_err().kind(),
+            files.read_slice(&p1, 0).unwrap_err().kind(),
             ErrorKind::Corruption
         );
     }
