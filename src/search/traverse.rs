@@ -864,18 +864,14 @@ impl Traversal<'_> {
                             })
                             .collect();
                         let base_retained = self.frontier.total_retained_bytes(context, 0, 0)?;
-                        graph_batch.insert(
-                            GraphBatch::prepare(
-                                txn,
-                                context.cache,
-                                context.manifest,
-                                &graph_reqs,
-                                context.execution.working_byte_limit(),
-                                base_retained,
-                                &check,
-                            )
-                            .await?,
-                        )
+                        graph_batch.insert(GraphBatch::prepare(
+                            context.cache,
+                            context.manifest,
+                            &graph_reqs,
+                            context.execution.working_byte_limit(),
+                            base_retained,
+                            &check,
+                        )?)
                     }
                 };
                 let remaining = self.remaining_partition_budget(context);

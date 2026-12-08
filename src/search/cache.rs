@@ -698,19 +698,29 @@ impl InternalBodyBuilder {
         items: Vec<(Bytes, Bytes)>,
     ) -> Result<()> {
         for (raw_key, raw_value) in items {
-            if self.keys.len() >= expected_count {
-                return Err(Error::new(ErrorKind::Corruption));
-            }
             let child = parse_raw_child_key(prefix, &raw_key)?;
-            if self.keys.last().is_some_and(|&prev| prev >= child) {
-                return Err(Error::new(ErrorKind::Corruption));
-            }
-            let dispersion =
-                codec.decode_child_entry_into(child, raw_value, &mut self.centroids)?;
-            let index = self.keys.len();
-            self.keys.push(child);
-            push_lazy_dispersion(&mut self.dispersions, index, dispersion);
+            self.push_raw(child, raw_value, codec, expected_count)?;
         }
+        Ok(())
+    }
+
+    /// Appends one already key-validated Child Entry, enforcing strictly
+    /// ascending children and at most `expected_count` entries.
+    pub(crate) fn push_raw(
+        &mut self,
+        child: PartitionKey,
+        raw_value: Bytes,
+        codec: ValueCodec<'_>,
+        expected_count: usize,
+    ) -> Result<()> {
+        if self.keys.len() >= expected_count || self.keys.last().is_some_and(|&prev| prev >= child)
+        {
+            return Err(Error::new(ErrorKind::Corruption));
+        }
+        let dispersion = codec.decode_child_entry_into(child, raw_value, &mut self.centroids)?;
+        let index = self.keys.len();
+        self.keys.push(child);
+        push_lazy_dispersion(&mut self.dispersions, index, dispersion);
         Ok(())
     }
 
@@ -2674,6 +2684,7 @@ struct BodyDecoder {
     header: PartitionHeader,
     range: LogicalRange,
     cursor: Option<LogicalScanCursor>,
+    done: bool,
     body: DecoderBody,
 }
 
@@ -2694,35 +2705,9 @@ impl BodyDecoder {
             header: scan.header,
             range: scan.range,
             cursor: None,
+            done: false,
             body,
         }
-    }
-
-    fn push_raw_page(
-        &mut self,
-        items: Vec<(Bytes, Bytes)>,
-        next_cursor: Option<LogicalScanCursor>,
-        manifest: &IndexManifest,
-    ) -> Result<()> {
-        self.cursor = next_cursor;
-        let codec = ValueCodec::for_index(manifest);
-        let prefix = self.range.prefix();
-        let expected_count = self.header.entry_count() as usize;
-        match &mut self.body {
-            DecoderBody::Leaf(builder) => {
-                for (raw_key, raw_value) in items {
-                    if builder.len() >= expected_count {
-                        return Err(Error::new(ErrorKind::Corruption));
-                    }
-                    let id = parse_raw_leaf_key(prefix, &raw_key)?;
-                    builder.push_raw(id, raw_value, codec)?;
-                }
-            }
-            DecoderBody::Internal(builder) => {
-                builder.push_raw_page(prefix, codec, expected_count, items)?;
-            }
-        }
-        Ok(())
     }
 
     fn finish(self) -> Result<(CacheKey, Arc<CachedBody>)> {
@@ -2743,6 +2728,40 @@ impl BodyDecoder {
     }
 }
 
+impl LockstepDecoder for BodyDecoder {
+    fn next_leg(&self) -> Option<(&LogicalRange, Option<&LogicalScanCursor>)> {
+        (!self.done).then(|| (&self.range, self.cursor.as_ref()))
+    }
+
+    fn push_page(
+        &mut self,
+        items: Vec<(Bytes, Bytes)>,
+        next_cursor: Option<LogicalScanCursor>,
+        manifest: &IndexManifest,
+    ) -> Result<()> {
+        self.done = next_cursor.is_none();
+        self.cursor = next_cursor;
+        let codec = ValueCodec::for_index(manifest);
+        let prefix = self.range.prefix();
+        let expected_count = self.header.entry_count() as usize;
+        match &mut self.body {
+            DecoderBody::Leaf(builder) => {
+                for (raw_key, raw_value) in items {
+                    if builder.len() >= expected_count {
+                        return Err(Error::new(ErrorKind::Corruption));
+                    }
+                    let id = parse_raw_leaf_key(prefix, &raw_key)?;
+                    builder.push_raw(id, raw_value, codec)?;
+                }
+            }
+            DecoderBody::Internal(builder) => {
+                builder.push_raw_page(prefix, codec, expected_count, items)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Awaits `future` and reports whether it resolved synchronously on its first
 /// poll (ready-only storage) without ever yielding to the async executor.
 async fn await_observing_readiness<F: std::future::Future>(future: F) -> (F::Output, bool) {
@@ -2755,13 +2774,75 @@ async fn await_observing_readiness<F: std::future::Future>(future: F) -> (F::Out
     .await
 }
 
-/// Unified lockstep raw-scan loader used by `load_bodies_lockstep` and
-/// `visit_internal_bodies`.
+/// One raw range leg decoded incrementally by [`scan_lockstep`].
+pub(super) trait LockstepDecoder {
+    /// The range and resume cursor of the next page; `None` once complete.
+    fn next_leg(&self) -> Option<(&LogicalRange, Option<&LogicalScanCursor>)>;
+
+    /// Decodes one page of the current leg and records its continuation.
+    fn push_page(
+        &mut self,
+        items: Vec<(Bytes, Bytes)>,
+        next_cursor: Option<LogicalScanCursor>,
+        manifest: &IndexManifest,
+    ) -> Result<()>;
+}
+
+/// Shared lockstep raw-scan loop for every body kind: each round issues one
+/// `batch_scan_raw_validated` over the next page of every unfinished decoder.
 ///
-/// Validates every body's exact entry count against its snapshot Header before
-/// returning any completed `Arc<CachedBody>`. Real async I/O yields naturally
-/// on `Poll::Pending`, so cooperative yields are inserted only when a
-/// multi-page scan resolves synchronously on ready-only storage.
+/// Real async I/O yields naturally on `Poll::Pending`, so cooperative yields
+/// are inserted only when a multi-page scan resolves synchronously on
+/// ready-only storage.
+pub(super) async fn scan_lockstep<R, D, C>(
+    reader: &mut R,
+    manifest: &IndexManifest,
+    decoders: &mut [D],
+    limits: ScanLimits,
+    check: &C,
+) -> Result<()>
+where
+    R: LogicalReader,
+    D: LockstepDecoder,
+    C: Fn() -> Result<()> + ?Sized,
+{
+    let mut active = Vec::with_capacity(decoders.len());
+    loop {
+        active.clear();
+        let legs: Vec<_> = decoders
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, decoder)| {
+                let leg = decoder.next_leg()?;
+                active.push(idx);
+                Some(leg)
+            })
+            .collect();
+        if legs.is_empty() {
+            return Ok(());
+        }
+        check()?;
+        let (pages, resolved_immediately) =
+            await_observing_readiness(reader.batch_scan_raw_validated(&legs, limits)).await;
+        let pages = pages?;
+        drop(legs);
+        if pages.len() != active.len() {
+            return Err(Error::new(ErrorKind::Backend));
+        }
+        let mut any_remaining = false;
+        for (&idx, (items, next_cursor)) in active.iter().zip(pages) {
+            any_remaining |= next_cursor.is_some();
+            decoders[idx].push_page(items, next_cursor, manifest)?;
+        }
+        if resolved_immediately && any_remaining {
+            tokio::task::yield_now().await;
+            check()?;
+        }
+    }
+}
+
+/// Scans `scans` in lockstep, validating every body's exact entry count
+/// against its snapshot Header before returning any completed body.
 async fn scan_bodies_lockstep<R: LogicalReader>(
     reader: &mut R,
     manifest: &IndexManifest,
@@ -2769,46 +2850,12 @@ async fn scan_bodies_lockstep<R: LogicalReader>(
     limits: ScanLimits,
     check: &(impl Fn() -> Result<()> + Sync),
 ) -> Result<Vec<(CacheKey, Arc<CachedBody>)>> {
-    if scans.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut decoders = Vec::with_capacity(scans.len());
-    for scan in scans {
-        decoders.push(BodyDecoder::new(scan, manifest, limits));
-    }
-    let mut active: Vec<usize> = (0..decoders.len()).collect();
-    let mut next_active = Vec::new();
-    while !active.is_empty() {
-        check()?;
-        let legs: Vec<_> = active
-            .iter()
-            .map(|&idx| (&decoders[idx].range, decoders[idx].cursor.as_ref()))
-            .collect();
-        let (pages, resolved_immediately) =
-            await_observing_readiness(reader.batch_scan_raw_validated(&legs, limits)).await;
-        let pages = pages?;
-        if pages.len() != active.len() {
-            return Err(Error::new(ErrorKind::Backend));
-        }
-        next_active.clear();
-        for (&idx, (items, next_cursor)) in active.iter().zip(pages) {
-            let has_more = next_cursor.is_some();
-            decoders[idx].push_raw_page(items, next_cursor, manifest)?;
-            if has_more {
-                next_active.push(idx);
-            }
-        }
-        std::mem::swap(&mut active, &mut next_active);
-        if resolved_immediately && !active.is_empty() {
-            super::cooperate(check).await?;
-        }
-    }
-
-    let mut completed = Vec::with_capacity(decoders.len());
-    for decoder in decoders {
-        completed.push(decoder.finish()?);
-    }
-    Ok(completed)
+    let mut decoders: Vec<BodyDecoder> = scans
+        .into_iter()
+        .map(|scan| BodyDecoder::new(scan, manifest, limits))
+        .collect();
+    scan_lockstep(reader, manifest, &mut decoders, limits, check).await?;
+    decoders.into_iter().map(BodyDecoder::finish).collect()
 }
 
 /// Loads up to [`BODY_PREFETCH_BATCH`] cache misses in lockstep `batch_scan`

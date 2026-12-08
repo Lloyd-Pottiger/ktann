@@ -243,6 +243,27 @@ impl LogicalRange {
         )
     }
 
+    /// Selects one internal partition's complete local graph body span:
+    /// Child Entries (when `include_children`), `GraphDescriptor`, and every
+    /// `GraphChunk`, in key order.
+    pub(crate) fn graph_body(
+        manifest: &IndexManifest,
+        tree_key: &TreeKey,
+        partition: crate::api::PartitionKey,
+        include_children: bool,
+    ) -> Result<Self> {
+        Self::bind_partition(
+            manifest,
+            tree_key,
+            keys::graph_body_range(
+                manifest.logical_index_id(),
+                tree_key,
+                partition,
+                include_children,
+            ),
+        )
+    }
+
     /// Scans the complete numbered chunk range of one partition-local graph.
     pub fn graph_chunks(
         manifest: &IndexManifest,

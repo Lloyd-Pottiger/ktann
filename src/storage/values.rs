@@ -102,12 +102,13 @@ pub(crate) mod source;
 mod synopsis;
 mod unit;
 mod wire;
+#[cfg(any(test, feature = "test-support"))]
+pub use graph::MAX_GRAPH_VALUE_BYTES;
+pub use graph::graph_encoded_bound;
 pub use graph::{
     GRAPH_CHUNK_BYTES, GRAPH_MIN_NODES, GraphChunk, GraphDescriptor, MAX_GRAPH_NODES,
     requires_persisted_graph,
 };
-#[cfg(any(test, feature = "test-support"))]
-pub use graph::{MAX_GRAPH_VALUE_BYTES, graph_encoded_bound};
 mod workspace;
 
 #[doc(inline)]
@@ -782,6 +783,17 @@ impl<'a> ValueCodec<'a> {
 
     fn require_manifest(self) -> Result<&'a IndexManifest> {
         self.manifest.ok_or_else(Error::invalid_argument)
+    }
+}
+
+impl GraphDescriptor {
+    /// Decodes one raw persisted `GraphDescriptor` value fail-closed without
+    /// allocating a `LogicalKey` or `PersistentValue` wrapper.
+    pub(crate) fn decode_raw(bytes: Bytes) -> Result<Self> {
+        let mut decoder = Decoder::framed(ValueKind::GraphDescriptor, bytes)?;
+        let value = graph::decode_descriptor(&mut decoder)?;
+        decoder.finish()?;
+        Ok(value)
     }
 }
 

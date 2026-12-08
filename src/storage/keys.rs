@@ -916,12 +916,38 @@ pub(crate) fn encode_partition_meta_keys_slab(
     Ok(encoded)
 }
 
-/// Validates one raw `GraphChunk` key against its range prefix and returns the
-/// big-endian `u32` chunk ordinal without allocating a [`LogicalKey`].
-pub(crate) fn parse_raw_graph_chunk_key(prefix: &[u8], raw_key: &[u8]) -> Result<u32> {
-    let suffix = raw_key.strip_prefix(prefix).ok_or_else(corrupt)?;
-    let bytes: [u8; 4] = suffix.try_into().map_err(|_| corrupt())?;
-    Ok(u32::from_be_bytes(bytes))
+/// One raw key inside [`graph_body_range`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum GraphBodyKey {
+    /// A Child Entry and its child Partition Key.
+    Child(PartitionKey),
+    /// The partition's `GraphDescriptor`.
+    Descriptor,
+    /// A `GraphChunk` and its big-endian `u32` ordinal.
+    Chunk(u32),
+}
+
+/// Validates one raw key of a [`graph_body_range`] scan against the owning
+/// partition's key prefix without allocating a [`LogicalKey`].
+pub(crate) fn parse_raw_graph_body_key(
+    partition_prefix: &[u8],
+    raw_key: &[u8],
+) -> Result<GraphBodyKey> {
+    let suffix = raw_key.strip_prefix(partition_prefix).ok_or_else(corrupt)?;
+    match suffix.split_first() {
+        Some((&SUB_CHILD_ENTRY, rest)) => {
+            let bytes: [u8; 8] = rest.try_into().map_err(|_| corrupt())?;
+            PartitionKey::new(u64::from_be_bytes(bytes))
+                .map(GraphBodyKey::Child)
+                .map_err(|_| corrupt())
+        }
+        Some((&SUB_GRAPH_DESCRIPTOR, [])) => Ok(GraphBodyKey::Descriptor),
+        Some((&SUB_GRAPH_CHUNK, rest)) => {
+            let bytes: [u8; 4] = rest.try_into().map_err(|_| corrupt())?;
+            Ok(GraphBodyKey::Chunk(u32::from_be_bytes(bytes)))
+        }
+        _ => Err(corrupt()),
+    }
 }
 
 /// The partition State key.
@@ -1356,6 +1382,27 @@ pub(crate) fn leaf_entry_range(
     partition: PartitionKey,
 ) -> KeyRange {
     partition_subkind_range(index, tree_key, partition, SUB_LEAF_ENTRY)
+}
+
+/// The contiguous `[ChildEntry.., GraphDescriptor, GraphChunk..]` span of one
+/// internal partition, starting at the `GraphDescriptor` when
+/// `include_children` is false. Adjacent subkinds let one range leg read a
+/// complete local graph body.
+pub(crate) fn graph_body_range(
+    index: LogicalIndexId,
+    tree_key: &TreeKey,
+    partition: PartitionKey,
+    include_children: bool,
+) -> KeyRange {
+    let first = if include_children {
+        SUB_CHILD_ENTRY
+    } else {
+        SUB_GRAPH_DESCRIPTOR
+    };
+    KeyRange::new(
+        partition_subkind_key(index, tree_key, partition, first),
+        partition_subkind_key(index, tree_key, partition, SUB_GRAPH_CHUNK + 1),
+    )
 }
 
 /// The contiguous range of every Child Entry in one partition.

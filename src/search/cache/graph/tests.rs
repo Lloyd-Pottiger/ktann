@@ -5,9 +5,12 @@ use crate::api::{IndexConfig, LocalGraphConfig, LogicalIndexId, Metric};
 use crate::search::local_hnsw::persistence::build_records;
 use crate::search::local_hnsw::tests::{TestGraph, exact_search};
 use crate::storage::keys;
+use crate::storage::keys::LogicalKey;
 use crate::storage::test_support::{MockReadTxn, pk};
 use crate::storage::values::expect_header;
-use crate::storage::values::{GraphChunk, IndexLifecycle, PartitionState, ValueCodec};
+use crate::storage::values::{
+    GraphChunk, IndexLifecycle, PartitionState, PersistentValue, ValueCodec,
+};
 
 const W: usize = 16 * 1024 * 1024;
 
@@ -21,15 +24,13 @@ async fn read_graph<T: LogicalReader>(
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<GraphRead> {
     let mut batch = GraphBatch::prepare(
-        txn,
         cache,
         manifest,
         &[request],
         working_bytes,
         retained_bytes,
         check,
-    )
-    .await?;
+    )?;
     batch
         .next_read(
             txn,
@@ -307,8 +308,8 @@ async fn pagination_and_snapshot_expiry_never_publish_partial_graphs() {
             let graph = result.unwrap().restore(&cache, &|| Ok(())).unwrap();
             let raw = txn.into_raw();
             assert!(
-                raw.batch_scan_sizes.contains(&2),
-                "cold graph load must pipeline ChildEntry and GraphChunk ranges via batch_scan"
+                raw.batch_scan_sizes.is_empty() && raw.batch_sizes.is_empty(),
+                "cold graph load must read its whole body span as one range leg"
             );
             assert!(raw.scans > 3001, "multiple graph pages were read");
             assert_eq!(
@@ -1136,19 +1137,10 @@ async fn graph_batch_coalesces_cold_runs_and_falls_back_on_tight_headroom() {
         .collect();
     let cold_cache = PartitionCache::new(0);
 
-    // 1. Ample headroom: 1 batch_get(3) + 1 coalesced 6-leg batch_scan(6).
+    // 1. Ample headroom: one coalesced 3-leg graph-body batch_scan, no point reads.
     let mut txn = fixture.txn();
-    let mut batch = GraphBatch::prepare(
-        &mut txn,
-        &cold_cache,
-        &fixture.manifest,
-        &requests,
-        W,
-        0,
-        &|| Ok(()),
-    )
-    .await
-    .unwrap();
+    let mut batch =
+        GraphBatch::prepare(&cold_cache, &fixture.manifest, &requests, W, 0, &|| Ok(())).unwrap();
     let max_cold = batch
         .slots
         .iter()
@@ -1169,14 +1161,13 @@ async fn graph_batch_coalesces_cold_runs_and_falls_back_on_tight_headroom() {
     let raw = txn.into_raw();
     assert_eq!(
         (raw.gets, raw.batch_sizes, raw.batch_scan_sizes),
-        (0, vec![3], vec![6])
+        (0, vec![], vec![3])
     );
 
-    // 2. Tight headroom (`working_limit == max_cold`): single batch_get(3) still
-    //    coalesces descriptors while scans fall back cleanly to 1-at-a-time.
+    // 2. Tight headroom (`working_limit == max_cold`): scans fall back cleanly
+    //    to 1-at-a-time.
     let mut tight_txn = fixture.txn();
     let mut tight = GraphBatch::prepare(
-        &mut tight_txn,
         &cold_cache,
         &fixture.manifest,
         &requests,
@@ -1184,7 +1175,6 @@ async fn graph_batch_coalesces_cold_runs_and_falls_back_on_tight_headroom() {
         0,
         &|| Ok(()),
     )
-    .await
     .unwrap();
     for _ in 0..3 {
         tight
@@ -1197,10 +1187,10 @@ async fn graph_batch_coalesces_cold_runs_and_falls_back_on_tight_headroom() {
             .unwrap();
     }
     let tight_raw = tight_txn.into_raw();
-    assert_eq!(tight_raw.batch_sizes, vec![3]);
-    assert_eq!(tight_raw.batch_scan_sizes, vec![2, 2, 2]);
+    assert!(tight_raw.batch_sizes.is_empty() && tight_raw.batch_scan_sizes.is_empty());
+    assert_eq!(tight_raw.scans, 3);
 
-    // 3. Mixed warm/cold: warm pk(2) skips GraphDescriptor and breaks the run.
+    // 3. Mixed warm/cold: warm pk(2) reads nothing and breaks the cold run.
     let warm_cache = PartitionCache::new(W as u64);
     let warm_read = read_graph(
         &mut fixture.txn(),
@@ -1219,17 +1209,8 @@ async fn graph_batch_coalesces_cold_runs_and_falls_back_on_tight_headroom() {
     .unwrap();
     warm_read.restore(&warm_cache, &|| Ok(())).unwrap();
     let mut mixed_txn = fixture.txn();
-    let mut mixed = GraphBatch::prepare(
-        &mut mixed_txn,
-        &warm_cache,
-        &fixture.manifest,
-        &requests,
-        W,
-        0,
-        &|| Ok(()),
-    )
-    .await
-    .unwrap();
+    let mut mixed =
+        GraphBatch::prepare(&warm_cache, &fixture.manifest, &requests, W, 0, &|| Ok(())).unwrap();
     let r0 = mixed
         .next_read(&mut mixed_txn, BatchMemory::fixed(W, 0, 0), &|| Ok(()))
         .await
@@ -1248,14 +1229,17 @@ async fn graph_batch_coalesces_cold_runs_and_falls_back_on_tight_headroom() {
     ));
     let mixed_raw = mixed_txn.into_raw();
     assert_eq!(
-        (mixed_raw.batch_sizes, mixed_raw.batch_scan_sizes),
-        (vec![2], vec![2, 2])
+        (
+            mixed_raw.batch_sizes,
+            mixed_raw.batch_scan_sizes,
+            mixed_raw.scans
+        ),
+        (vec![], vec![], 2)
     );
 
     // 4. Genuine LimitExceeded (`retained_now + cold > working_limit`) fails closed.
     let mut fail_txn = fixture.txn();
     let mut fail = GraphBatch::prepare(
-        &mut fail_txn,
         &cold_cache,
         &fixture.manifest,
         &requests,
@@ -1263,7 +1247,6 @@ async fn graph_batch_coalesces_cold_runs_and_falls_back_on_tight_headroom() {
         0,
         &|| Ok(()),
     )
-    .await
     .unwrap();
     let err = fail
         .next_read(

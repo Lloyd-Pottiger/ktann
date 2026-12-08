@@ -259,32 +259,18 @@ impl GraphTransitionSource {
                 }
             }
         }
-        let chunk_count = descriptor.as_ref().map_or(0, GraphDescriptor::chunks);
-        let mut chunks = Vec::new();
-        chunks
-            .try_reserve_exact(chunk_count as usize)
-            .map_err(|_| limit())?;
-        let body = scan_internal_and_graph_chunks(
+        let (body, chunks) = scan_internal_and_graph_chunks(
             txn,
             &manifest,
             tree,
             partition,
             count as usize,
+            descriptor.as_ref(),
             cached_projections,
             PAGE,
             check,
-            |ordinal, chunk| {
-                if ordinal as usize != chunks.len() || ordinal >= chunk_count {
-                    return Err(corrupt());
-                }
-                chunks.push((ordinal, chunk));
-                Ok(())
-            },
         )
         .await?;
-        if chunks.len() != chunk_count as usize {
-            return Err(corrupt());
-        }
         Ok(Self {
             manifest,
             tree: tree.clone(),
