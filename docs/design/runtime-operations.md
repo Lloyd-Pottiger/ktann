@@ -6,12 +6,15 @@ whole-system validation matrix.
 
 ## 1. Runtime ownership
 
-`RuntimeInner` owns backend access, configuration, `PartitionCache`, bounded
-`FixupQueue`, maintenance workers, `RetryPolicy`, shutdown state, and foreground
-in-flight tracking. `Runtime`, `Index`, and `BulkBuildJob` handles share an
-`Arc<RuntimeHandle>` retaining `RuntimeInner`; internal workers hold only `Weak`
-references so they cannot keep resources alive after the final public handle
-drops. Explicit `shutdown` closes admission across all handles.
+`RuntimeInner` owns backend access, configuration, `PartitionCache`, optional
+bounded `FixupQueue` and `GraphMaintenance` (omitted when
+`maintenance_workers == 0`, including `RuntimeConfig::read_only()`), the
+bounded ADR 0013 process-local `PartitionKeyPool`, maintenance workers,
+`RetryPolicy`, shutdown state, and foreground in-flight tracking. `Runtime`,
+`Index`, and `BulkBuildJob` handles share an `Arc<RuntimeHandle>` retaining
+`RuntimeInner`; internal workers hold only `Weak` references so they cannot
+keep resources alive after the final public handle drops. Explicit `shutdown`
+closes admission across all handles.
 
 Foreground admission and CPU/IO scheduling follow one bounded pipeline:
 
@@ -19,8 +22,14 @@ Foreground admission and CPU/IO scheduling follow one bounded pipeline:
   lifecycle phase and active-operation count into one `AtomicUsize` (avoiding a
   global lifecycle mutex), permitting up to the configured running limit and
   equal waiter limit before rejecting excess callers with `LimitExceeded`.
-- **In-flight commit guards**: Non-blocking reads borrow `InlineAdmission`;
-  mutations and offloaded blocking operations hold `Arc<OwnedAdmission>`, which
+- **In-flight commit guards & zero-clone inline reads**: Non-blocking reads
+  borrow `InlineAdmission` and `IndexManifest` directly on the caller's task
+  (`get`, `batch_get`, `open_index`, `open_bulk_build`, and
+  `BulkBuildJob::status` borrow `&B` via lock-free-path `try_read()` without
+  cloning `Arc<B>` or `Arc<RuntimeInner>`; `search` and `verify` borrow
+  `&OperationContext<B>` and promote `InlineAdmission` lazily through a
+  stack-resident `OnceLock` only when blocking offload actually occurs).
+  Mutations and offloaded blocking operations hold `Arc<OwnedAdmission>`, which
   registers before commit starts and stays alive through backend commit
   completion even if the caller drops its future.
 - **Cooperative executor yielding (`CoopBudget`)**: Ordinary searches poll
@@ -70,21 +79,38 @@ without affecting correctness.
 
 Every actionable partition carries an advisory zero-value `MaintenanceHint` key
 (`0x07`) maintained atomically with Header/State transitions. When
-`maintenance_workers > 0`, opening, creating, or publishing an `Active` index
+`maintenance_workers > 0`, opening or idempotently reopening an `Active` index
 triggers a bounded, cursor-resuming scan of its hint prefix to seed pending
-work without search or write traffic. Queue saturation sets a per-index rescan
-flag so idle workers sweep missed hints once capacity frees up, then sleep with
-zero polling. Workers delete stale hints only after update-protecting partition
-authority keys and confirming absence or non-actionability, retaining hints for
-deferred or stalled intermediate states.
+work without search or write traffic; freshly created empty indexes and freshly
+published Bulk Build indexes register with `scan_now = false` to skip the
+guaranteed-empty startup scan. Tracked indexes scan round-robin, scanned hint
+pages shuffle before admission to spread multi-writer load, and at most one
+idle worker owns the wakeup timer at a time (eliminating W-worker thundering
+herds). Queue saturation touches or re-inserts the index for immediate rescan
+once capacity frees up. Per-`TreeKey` blocked-partition tracking re-offers
+waiting partitions directly on same-tree topology completion (falling back to
+index-wide rescan only on bounded overflow) so completions in healthy trees do
+not trigger hint scans. Transient recovery errors advance full-jittered backoff
+once per failure wave up to a separate `30 s` cap, emitting a structured
+warning and `ktann.fixup.recovery.saturated` metric on saturation while
+continuing low-frequency capped retries as long as hints persist. An optional
+shared low-frequency jittered background hint sweep
+(`RuntimeConfig::with_background_hint_sweep`, default `Some(30 s)` with
+`[interval / 2, interval]` jitter; `None` disables periodic sweeps so settled
+workers sleep indefinitely) recovers orphaned hints left by crashed peer
+writers without reopening indexes. Workers delete stale hints with one
+cancellation-aware, update-protected write attempt (dropping on conflict) after
+confirming absence or non-actionability, retaining hints for deferred or
+stalled intermediate states.
 
 A fixup reads one Header/State pair, dispatches to the split or merge driver,
 and runs a bounded number of steps with jittered backoff, returning unfinished
 progress to the queue tail. Completing a split or merge replaces the source's
 queue slot with best-effort offers for actionable newly `Ready` targets and the
-updated parent in one transition before publishing `FixupBacklog`. Zero
-`maintenance_workers` disables scheduling and hint scanning; topology still
-remains searchable.
+updated parent in one transition before publishing `FixupBacklog` via lock-free
+gauge deltas. Zero `maintenance_workers` (including `RuntimeConfig::read_only()`
+and `with_maintenance(0, 0)`) disables scheduling, hint scanning, and
+maintenance-state allocation; topology still remains searchable.
 
 ### 3.2 Recovery age and timestamps
 
@@ -97,9 +123,10 @@ seconds when both timestamps are nonzero and `now >= started`.
 may assist it (`max(1 ms, 1 s * level_maximum / 128)` by default, selecting leaf
 or internal maximum by level). Progressing workers continue without delay,
 unavailable timestamps permit recovery, and known future/young timestamps defer
-recovery by scheduling one delayed hint-recovery wake (`retry_at`) for the
-remaining deferral interval (never periodic polling; once settled, workers sleep
-indefinitely).
+recovery by scheduling one delayed hint-recovery wake (`retry_at`) owned by a
+single idle worker for the remaining deferral interval (with
+`with_background_hint_sweep(None)`, settled workers sleep indefinitely with
+zero polling).
 
 ## 4. Online loading and Bulk Build
 
@@ -130,7 +157,7 @@ Prebuilt `ktann.*` metric families cover:
 - **Search & routing**: `ktann.search.{leaf_entries, budget.usage, budget.exhausted, stage.duration}`,
   `ktann.routing.{graph_loads, restore_seconds}`;
 - **Cache, maintenance, Bloom & verify**: `ktann.cache.{lookup, install, bytes}`,
-  `ktann.fixup.{admission, backlog, execution, steps, drain.entries, state_age}`,
+  `ktann.fixup.{admission, backlog, execution, steps, drain.entries, state_age, recovery.saturated}`,
   `ktann.bloom.fill_ratio`, `ktann.verify.{reports, issues}`;
 - **Adapters**: `ktann.backend.commit` and RocksDB `ktann.backend.blocking.{wait, held}`.
 

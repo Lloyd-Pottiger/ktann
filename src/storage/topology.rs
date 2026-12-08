@@ -31,22 +31,21 @@ mod relocation;
 mod transitions;
 
 pub(crate) use authority::{authority_for_update, read_authority_pair};
-pub(crate) use discovery::{IncomingEdgeProof, LevelCandidate, same_level_candidates};
+pub(crate) use discovery::{IncomingEdgeProof, find_first_ready_peer};
 pub use relocation::{
-    LeafDrainEntry, Movement, read_child_drain_candidates, read_leaf_drain_candidates,
-    relocate_child_entries, relocate_leaf_entries,
+    Movement, RawLeafDrainEntry, read_child_drain_candidates, read_raw_leaf_drain_candidates,
+    relocate_child_entries, relocate_raw_leaf_entries_with_followups,
+    relocate_split_raw_leaf_entries,
 };
-pub(crate) use relocation::{
-    leaf_relocation_batch_limit, relocate_child_entries_with_followups,
-    relocate_leaf_entries_with_followups,
-};
+pub(crate) use relocation::{leaf_relocation_batch_limit, relocate_child_entries_with_followups};
 pub(crate) use transitions::{
     FinalizeMergeOutcome, FinalizeOutcome, expose_split_targets_with_parent,
-    finalize_merge_with_parent, finalize_split_with_parent,
+    finalize_merge_with_parent, finalize_split_with_parent, parent_accepts_split_exposure,
 };
 pub use transitions::{
     MergeCompletion, MergeStart, SourceRemoval, SplitCompletion, SplitExposure, SplitStart,
-    begin_merge, begin_split, expose_split_targets, finalize_merge, finalize_split,
+    begin_merge, begin_split, begin_split_with_reserved_keys, expose_split_targets, finalize_merge,
+    finalize_split,
 };
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result};

@@ -61,6 +61,11 @@ impl GraphMaintenance {
         &self.cache
     }
 
+    /// Returns the maintenance cancellation token bound to this executor.
+    pub(crate) const fn cancellation(&self) -> &CancellationToken {
+        &self.cancellation
+    }
+
     /// Creates one reusable admission owner for explicit maintenance. Automatic
     /// maintenance shares one owner per Runtime. With automatic workers disabled,
     /// explicit calls still have one preparation slot.

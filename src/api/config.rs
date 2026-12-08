@@ -30,6 +30,7 @@ const MAX_FOREGROUND_OPERATION_LIMIT: usize = 65_536;
 const DEFAULT_ATTEMPTS: u32 = 8;
 const DEFAULT_WRITE_BEAM_SIZE: u32 = 4;
 const MAX_WRITE_BEAM_SIZE: u32 = 16_384;
+const DEFAULT_BACKGROUND_HINT_SWEEP: Duration = Duration::from_secs(30);
 
 /// Immutable construction parameters for partition-local HNSW graphs.
 /// Defaults are M=16, ef_construction=200, and little-endian seed 7.
@@ -191,6 +192,14 @@ impl IndexConfig {
         self.min_internal_partition_entries = minimum;
         self.max_internal_partition_entries = maximum;
         Ok(self)
+    }
+
+    /// Hard transient child-count ceiling for graph-enabled internal partitions
+    /// (`max_internal_partition_entries + 2`), leaving headroom for one atomic
+    /// two-target child split exposure before the parent splits.
+    #[must_use]
+    pub(crate) const fn graph_internal_ceiling(&self) -> u32 {
+        self.max_internal_partition_entries.saturating_add(2)
     }
 
     /// Validates every immutable and cross-field invariant.
@@ -438,6 +447,7 @@ pub struct RuntimeConfig {
     stalled_timeout: Option<Duration>,
     retry_initial_backoff: Duration,
     retry_max_backoff: Duration,
+    background_hint_sweep: Option<Duration>,
 }
 
 impl PartialEq for RuntimeConfig {
@@ -462,6 +472,7 @@ impl PartialEq for RuntimeConfig {
             && self.stalled_timeout == other.stalled_timeout
             && self.retry_initial_backoff == other.retry_initial_backoff
             && self.retry_max_backoff == other.retry_max_backoff
+            && self.background_hint_sweep == other.background_hint_sweep
     }
 }
 
@@ -483,11 +494,29 @@ impl Default for RuntimeConfig {
             stalled_timeout: None,
             retry_initial_backoff: Duration::from_millis(1),
             retry_max_backoff: Duration::from_millis(100),
+            background_hint_sweep: Some(DEFAULT_BACKGROUND_HINT_SWEEP),
         }
     }
 }
 
 impl RuntimeConfig {
+    /// Returns a configuration for read-only / multi-reader processes with
+    /// background Structure Maintenance disabled (`0` workers, `0` queue
+    /// capacity, no periodic hint sweep).
+    ///
+    /// A Runtime constructed with `read_only()` skips allocating the process-local
+    /// Fixup queue, maintenance workers, and graph-maintenance coordinator while
+    /// keeping the full read/search/verify API available.
+    #[must_use]
+    pub fn read_only() -> Self {
+        Self {
+            maintenance_workers: 0,
+            fixup_queue_capacity: 0,
+            background_hint_sweep: None,
+            ..Self::default()
+        }
+    }
+
     /// Sets the per-query retained traversal and graph working-byte ceiling (default 256 MiB).
     /// Filtered searches also charge pending branches and candidate/identity
     /// state before growth; exceeding the ceiling returns `LimitExceeded`.
@@ -526,17 +555,35 @@ impl RuntimeConfig {
 
     /// Sets maintenance worker and pending/running Fixup capacity.
     ///
-    /// Zero workers disables background Structure Maintenance: this Runtime's
-    /// Fixup offers are dropped, and topology changes advance only through
-    /// drives outside this Runtime. This stays correct — every committed
-    /// intermediate state remains searchable — and exists for callers and
-    /// tests that drive the state machines deterministically.
+    /// Zero workers disables background Structure Maintenance (and permits a
+    /// zero queue capacity): this Runtime's Fixup offers are dropped, and
+    /// topology changes advance only through drives outside this Runtime. This
+    /// stays correct — every committed intermediate state remains searchable —
+    /// and exists for read-only processes and tests that drive the state
+    /// machines deterministically.
     pub fn with_maintenance(mut self, workers: usize, queue_capacity: usize) -> Result<Self> {
-        if queue_capacity == 0 || queue_capacity < workers {
+        if queue_capacity < workers {
             return Err(Error::invalid_argument());
         }
         self.maintenance_workers = workers;
         self.fixup_queue_capacity = queue_capacity;
+        Ok(self)
+    }
+
+    /// Configures the optional low-frequency jittered background hint sweep
+    /// interval across open tracked indexes (default `Some(30 s)`).
+    ///
+    /// When `Some(interval)` is configured and `maintenance_workers > 0`, one
+    /// shared runtime timer periodically sweeps idle tracked indexes'
+    /// `MaintenanceHint` prefixes with jitter in `[interval / 2, interval]` so
+    /// multi-writer deployments recover orphaned hints left by crashed peers
+    /// without reopening indexes. `None` disables periodic sweeps so settled
+    /// workers sleep indefinitely with zero polling.
+    pub fn with_background_hint_sweep(mut self, interval: Option<Duration>) -> Result<Self> {
+        if interval.is_some_and(|d| d.is_zero()) {
+            return Err(Error::invalid_argument());
+        }
+        self.background_hint_sweep = interval;
         Ok(self)
     }
 
@@ -678,6 +725,12 @@ impl RuntimeConfig {
     #[must_use]
     pub const fn retry_max_backoff(&self) -> Duration {
         self.retry_max_backoff
+    }
+
+    /// Returns the optional periodic background hint sweep interval.
+    #[must_use]
+    pub const fn background_hint_sweep(&self) -> Option<Duration> {
+        self.background_hint_sweep
     }
 }
 

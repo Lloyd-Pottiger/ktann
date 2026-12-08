@@ -773,6 +773,7 @@ async fn scan_logical<T: ReadOps>(
     decode_scan_page(binding, range, &raw_range, raw_page)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 async fn batch_scan_logical<T: ReadOps>(
     raw: &mut T,
     binding: &LogicalBinding<'_>,
@@ -983,9 +984,7 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
         let mut groups = self
             .read_record_groups(std::slice::from_ref(&id), include_payload)
             .await?;
-        Ok(groups
-            .pop()
-            .expect("one input Record ID yields exactly one group read"))
+        groups.pop().ok_or_else(|| Error::new(ErrorKind::Backend))
     }
 
     /// Reads Vector Record groups in input order while preserving duplicates.
@@ -1043,15 +1042,10 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
         let mut iter = values.into_iter();
         let mut groups = Vec::with_capacity(ids.len());
         for _ in ids {
-            let record = iter
-                .next()
-                .expect("the decoded batch has one entry per input key");
-            let location = iter
-                .next()
-                .expect("the decoded batch has one entry per input key");
+            let record = iter.next().ok_or_else(|| Error::new(ErrorKind::Backend))?;
+            let location = iter.next().ok_or_else(|| Error::new(ErrorKind::Backend))?;
             let payload = if include_payload {
-                iter.next()
-                    .expect("the decoded batch has one entry per input key")
+                iter.next().ok_or_else(|| Error::new(ErrorKind::Backend))?
             } else {
                 None
             };
@@ -1095,6 +1089,7 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
     /// cursor must be bound to its range, and each page is validated and
     /// decoded fail-closed. The result has one page per leg; an empty input
     /// succeeds with an empty result.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn batch_scan(
         &mut self,
         legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
@@ -1134,6 +1129,7 @@ pub struct MutationBuilder<'manifest> {
     budget: AdmissionBudget,
     entries: BTreeMap<Bytes, Option<Bytes>>,
     size: TransactionSize,
+    last_validated_tree_key: Option<TreeKey>,
 }
 
 impl MutationBuilder<'static> {
@@ -1167,6 +1163,7 @@ impl<'manifest> MutationBuilder<'manifest> {
             budget,
             entries: BTreeMap::new(),
             size: TransactionSize::default(),
+            last_validated_tree_key: None,
         }
     }
 
@@ -1194,16 +1191,56 @@ impl<'manifest> MutationBuilder<'manifest> {
             })
     }
 
+    /// Validates key scope and caches the most recently validated `TreeKey`
+    /// so single-tree mutation and drain batches avoid re-validating the same
+    /// `TreeKey` bytes on every queued write.
+    fn encode_key(&mut self, key: &LogicalKey) -> Result<Bytes> {
+        self.binding.validate_input_key_scope(key)?;
+        if let Some(tree_key) = key.tree_key() {
+            let already_validated = self
+                .last_validated_tree_key
+                .as_ref()
+                .is_some_and(|cached| cached.as_bytes() == tree_key.as_bytes());
+            if !already_validated {
+                self.binding.validate_tree_key(tree_key)?;
+                self.last_validated_tree_key = Some(tree_key.clone());
+            }
+        }
+        keys::encode_key(key).map(Bytes::from)
+    }
+
     /// Queues a typed put, superseding an earlier mutation to the same key.
     pub fn put(&mut self, key: LogicalKey, value: PersistentValue) -> Result<()> {
-        let encoded_key = encode_input_key(&self.binding, &key)?;
+        let encoded_key = self.encode_key(&key)?;
         let encoded_value = Bytes::from(self.binding.codec().encode_for_key(&key, &value)?);
+        self.queue(encoded_key, Some(encoded_value))
+    }
+
+    /// Queues pre-validated canonical value bytes verbatim for `key`,
+    /// superseding an earlier mutation to the same key without re-encoding.
+    ///
+    /// Callers must pass only canonical bytes already produced or validated by
+    /// [`ValueCodec`] for `key`'s value family and embedded identity under this
+    /// builder's bound [`IndexManifest`].
+    pub(crate) fn put_raw_validated(
+        &mut self,
+        key: LogicalKey,
+        encoded_value: Bytes,
+    ) -> Result<()> {
+        let encoded_key = self.encode_key(&key)?;
+        debug_assert!(
+            self.binding
+                .codec()
+                .decode(&key, encoded_value.clone())
+                .is_ok(),
+            "put_raw_validated requires canonical encoded value matching key and bound manifest"
+        );
         self.queue(encoded_key, Some(encoded_value))
     }
 
     /// Queues a typed delete, superseding an earlier mutation to the same key.
     pub fn delete(&mut self, key: LogicalKey) -> Result<()> {
-        let encoded_key = encode_input_key(&self.binding, &key)?;
+        let encoded_key = self.encode_key(&key)?;
         self.queue(encoded_key, None)
     }
 
@@ -1302,9 +1339,9 @@ fn check_hard_limits(limits: HardLimits, key: &Bytes, value: Option<&Bytes>) -> 
 /// otherwise the read goes to the backend so the conflict is established.
 /// Every mutation of a key refreshes its cache entry with the written value,
 /// so reads after a write observe this transaction's own write without
-/// another backend call; a range clear drops the whole cache. The cache is
-/// bounded by the transaction's own read and write volume and is dropped when
-/// the transaction is.
+/// another backend call; a range clear invalidates only cached entries inside
+/// the cleared range. The cache is bounded by the transaction's own read and
+/// write volume and is dropped when the transaction is.
 pub struct WriteLogicalTxn<'manifest, T> {
     raw: T,
     binding: LogicalBinding<'manifest>,
@@ -1378,32 +1415,6 @@ impl<'manifest, T> WriteLogicalTxn<'manifest, T> {
             affected_bytes: 0,
             read_cache: BTreeMap::new(),
         }
-    }
-
-    /// Binds a write transaction to one Dropping Manifest transition.
-    ///
-    /// Drop completion must atomically remove the Index Name mapping and the
-    /// index-owned range. This binding accepts the exact bound index keyspace
-    /// plus the Index Name directory key, while rejecting the allocator and
-    /// every other namespace key.
-    pub fn for_drop(
-        raw: T,
-        manifest: &'manifest IndexManifest,
-        hard_limits: HardLimits,
-        budget: AdmissionBudget,
-    ) -> Result<Self> {
-        if manifest.lifecycle() != IndexLifecycle::Dropping {
-            return Err(Error::invalid_argument());
-        }
-        Ok(Self {
-            raw,
-            binding: LogicalBinding::for_drop(manifest),
-            hard_limits,
-            budget,
-            size: TransactionSize::default(),
-            affected_bytes: 0,
-            read_cache: BTreeMap::new(),
-        })
     }
 
     /// Returns the exact mutation work already applied to this transaction.
@@ -1530,10 +1541,33 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         decode_batch(&self.binding, &keys, values)
     }
 
-    /// Warms the read cache for `keys` with batched plain snapshot reads,
-    /// caching the raw bytes without decoding them or establishing conflicts.
-    pub(crate) async fn warm(&mut self, keys: Vec<LogicalKey>) -> Result<()> {
-        self.warm_raw(keys, false).await
+    /// Reads raw value bytes and establishes point conflicts in input order,
+    /// populating `read_cache` without decoding `PersistentValue` wrappers.
+    pub(crate) async fn batch_get_raw_for_update(
+        &mut self,
+        keys: Vec<LogicalKey>,
+    ) -> Result<Vec<Option<Bytes>>> {
+        let encoded = encode_input_keys(&self.binding, &keys)?;
+        self.batch_get_raw(encoded, true).await
+    }
+
+    /// Checks whether `key` exists with update protection and validates its
+    /// raw persistent bytes fail-closed without materializing owned
+    /// `VectorRecord` or `LeafEntry` allocations.
+    pub(crate) async fn exists_validated_for_update(&mut self, key: LogicalKey) -> Result<bool> {
+        let encoded = encode_input_key(&self.binding, &key)?;
+        let Some(raw) = self.get_raw(encoded, true).await? else {
+            return Ok(false);
+        };
+        let codec = self.binding.codec();
+        match &key {
+            LogicalKey::Record { id, .. } => codec.validate_vector_record(id, &raw)?,
+            LogicalKey::LeafEntry { id, .. } => codec.validate_leaf_entry(id, &raw)?,
+            _ => {
+                let _ = codec.decode(&key, raw)?;
+            }
+        }
+        Ok(true)
     }
 
     /// Warms the read cache for `keys` with batched update-protected reads,
@@ -1549,12 +1583,8 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
     ///
     /// Returns the backend's error; keys read before the failure stay cached.
     pub(crate) async fn warm_for_update(&mut self, keys: Vec<LogicalKey>) -> Result<()> {
-        self.warm_raw(keys, true).await
-    }
-
-    async fn warm_raw(&mut self, keys: Vec<LogicalKey>, for_update: bool) -> Result<()> {
         let encoded = encode_input_keys(&self.binding, &keys)?;
-        self.batch_get_raw(encoded, for_update).await?;
+        self.batch_get_raw(encoded, true).await?;
         Ok(())
     }
 
@@ -1665,20 +1695,6 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         scan_logical(&mut self.raw, &self.binding, range, cursor, limits).await
     }
 
-    /// Scans one bounded typed page from each leg, preserving input order.
-    ///
-    /// Every `(range, cursor)` leg is read exactly like [`Self::scan`]: the
-    /// cursor must be bound to its range, and each page is validated and
-    /// decoded fail-closed. The result has one page per leg; an empty input
-    /// succeeds with an empty result.
-    pub async fn batch_scan(
-        &mut self,
-        legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
-        limits: ScanLimits,
-    ) -> Result<Vec<LogicalScanPage>> {
-        batch_scan_logical(&mut self.raw, &self.binding, legs, limits).await
-    }
-
     /// Scans one bounded raw page from each `(range, cursor)` leg in input order,
     /// enforcing range-bound, strict-monotonicity, and advancing-cursor checks
     /// without allocating `LogicalKey` or `PersistentValue` wrappers.
@@ -1743,22 +1759,42 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         Ok(outcome)
     }
 
-    /// Applies a validated builder in canonical encoded-key order.
-    pub async fn apply(&mut self, builder: MutationBuilder<'_>) -> Result<()> {
+    /// Validates `builder` against this transaction's binding, hard limits,
+    /// and remaining admission budget, returning the updated accounting when
+    /// `builder` is non-empty.
+    fn prepare_apply(
+        &self,
+        builder: &MutationBuilder<'_>,
+    ) -> Result<Option<(TransactionSize, usize)>> {
         if !self.binding.compatible_with(&builder.binding) {
             return Err(Error::invalid_argument());
         }
         // An empty builder carries no writes; skip the native call.
         if builder.entries.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
-        for (key, value) in &builder.entries {
-            check_hard_limits(self.hard_limits, key, value.as_ref())?;
+        // Every entry was already checked against `builder.hard_limits` inside
+        // `MutationBuilder::queue`; re-check only when a standalone builder
+        // used looser limits than this transaction.
+        if builder.hard_limits.max_key_bytes > self.hard_limits.max_key_bytes
+            || builder.hard_limits.max_value_bytes > self.hard_limits.max_value_bytes
+        {
+            for (key, value) in &builder.entries {
+                check_hard_limits(self.hard_limits, key, value.as_ref())?;
+            }
         }
         let next =
             self.size
                 .with_charge(builder.size.mutations, builder.size.bytes, self.budget)?;
         let next_affected = self.add_affected(builder.affected_bytes()?)?;
+        Ok(Some((next, next_affected)))
+    }
+
+    /// Applies a validated builder in canonical encoded-key order.
+    pub async fn apply(&mut self, builder: MutationBuilder<'_>) -> Result<()> {
+        let Some((next, next_affected)) = self.prepare_apply(&builder)? else {
+            return Ok(());
+        };
         let written: Vec<(Bytes, Option<Bytes>)> = builder
             .entries
             .iter()
@@ -1770,6 +1806,25 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         for (key, value) in written {
             self.cache_write(key, value);
         }
+        self.size = next;
+        self.affected_bytes = next_affected;
+        Ok(())
+    }
+
+    /// Applies a terminal validated builder in canonical encoded-key order
+    /// right before commit, skipping cloning written payloads into `read_cache`.
+    ///
+    /// Clears `read_cache` after the backend write succeeds so any unexpected
+    /// subsequent read falls through to the backend's native read-your-writes
+    /// view rather than observing stale cached bytes.
+    pub(crate) async fn apply_final(&mut self, builder: MutationBuilder<'_>) -> Result<()> {
+        let Some((next, next_affected)) = self.prepare_apply(&builder)? else {
+            return Ok(());
+        };
+        self.raw
+            .batch_mutate(builder.into_backend_mutations())
+            .await?;
+        self.read_cache.clear();
         self.size = next;
         self.affected_bytes = next_affected;
         Ok(())
@@ -1864,9 +1919,12 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         let next_affected = self.add_affected(range_affected)?;
         self.raw.clear_range(&range.raw).await?;
         self.affected_bytes = next_affected;
-        // A range clear invalidates every cached value in the range; the
-        // cache is small and drops are rare, so the whole cache is dropped.
-        self.read_cache.clear();
+        // Invalidate only cached entries inside `[start, end)` so
+        // conflict-established reads outside the cleared range remain cached.
+        let start = range.raw.start();
+        let end = range.raw.end();
+        self.read_cache
+            .retain(|k, _| k.as_ref() < start || k.as_ref() >= end);
         self.size = next;
         Ok(())
     }
@@ -1912,14 +1970,6 @@ pub(crate) trait LogicalReader {
         keys: Vec<LogicalKey>,
     ) -> impl Future<Output = Result<Vec<Option<PersistentValue>>>> + Send;
 
-    /// Scans one bounded typed page from each `(range, cursor)` leg,
-    /// preserving input order.
-    fn batch_scan(
-        &mut self,
-        legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
-        limits: ScanLimits,
-    ) -> impl Future<Output = Result<Vec<LogicalScanPage>>> + Send;
-
     /// Scans one bounded raw page from each `(range, cursor)` leg in input order
     /// without allocating decoded key/value wrappers.
     fn batch_scan_raw_validated(
@@ -1944,14 +1994,6 @@ impl<T: ReadOps> LogicalReader for ReadLogicalTxn<'_, T> {
         ReadLogicalTxn::batch_get(self, keys)
     }
 
-    fn batch_scan(
-        &mut self,
-        legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
-        limits: ScanLimits,
-    ) -> impl Future<Output = Result<Vec<LogicalScanPage>>> + Send {
-        ReadLogicalTxn::batch_scan(self, legs, limits)
-    }
-
     fn batch_scan_raw_validated(
         &mut self,
         legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
@@ -1974,14 +2016,6 @@ impl<T: WriteTxn> LogicalReader for WriteLogicalTxn<'_, T> {
         keys: Vec<LogicalKey>,
     ) -> impl Future<Output = Result<Vec<Option<PersistentValue>>>> + Send {
         WriteLogicalTxn::batch_get(self, keys)
-    }
-
-    fn batch_scan(
-        &mut self,
-        legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
-        limits: ScanLimits,
-    ) -> impl Future<Output = Result<Vec<LogicalScanPage>>> + Send {
-        WriteLogicalTxn::batch_scan(self, legs, limits)
     }
 
     fn batch_scan_raw_validated(
@@ -2043,78 +2077,85 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn apply_sorted_blind_puts_validates_order_limits_and_skips_read_cache() {
-        use crate::storage::backend::{InsertOutcome, Mutation, ReadOps, ScanLimits, ScanPage};
-        use std::collections::BTreeMap;
+    #[derive(Default)]
+    struct StubTxn {
+        data: BTreeMap<Bytes, Bytes>,
+        get_for_update_calls: usize,
+        batch_get_for_update_calls: usize,
+    }
 
-        #[derive(Default)]
-        struct StubTxn(BTreeMap<Bytes, Bytes>);
-
-        impl ReadOps for StubTxn {
-            async fn get(&mut self, k: Bytes) -> Result<Option<Bytes>> {
-                Ok(self.0.get(&k).cloned())
-            }
-
-            async fn batch_get(&mut self, _: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
-                unreachable!()
-            }
-
-            async fn scan(&mut self, _: &KeyRange, _: ScanLimits) -> Result<ScanPage> {
-                unreachable!()
-            }
-
-            async fn batch_scan(&mut self, _: &[KeyRange], _: ScanLimits) -> Result<Vec<ScanPage>> {
-                unreachable!()
-            }
+    impl ReadOps for StubTxn {
+        async fn get(&mut self, k: Bytes) -> Result<Option<Bytes>> {
+            Ok(self.data.get(&k).cloned())
         }
 
-        impl WriteTxn for StubTxn {
-            async fn get_for_update(&mut self, _: Bytes) -> Result<Option<Bytes>> {
-                unreachable!()
-            }
+        async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
+            Ok(keys.iter().map(|k| self.data.get(k).cloned()).collect())
+        }
 
-            async fn batch_get_for_update(&mut self, _: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
-                unreachable!()
-            }
+        async fn scan(&mut self, _: &KeyRange, _: ScanLimits) -> Result<ScanPage> {
+            unreachable!()
+        }
 
-            async fn put(&mut self, _: Bytes, _: Bytes) -> Result<()> {
-                unreachable!()
-            }
+        async fn batch_scan(&mut self, _: &[KeyRange], _: ScanLimits) -> Result<Vec<ScanPage>> {
+            unreachable!()
+        }
+    }
 
-            async fn insert(&mut self, _: Bytes, _: Bytes) -> Result<InsertOutcome> {
-                unreachable!()
-            }
+    impl WriteTxn for StubTxn {
+        async fn get_for_update(&mut self, k: Bytes) -> Result<Option<Bytes>> {
+            self.get_for_update_calls += 1;
+            Ok(self.data.get(&k).cloned())
+        }
 
-            async fn delete(&mut self, _: Bytes) -> Result<()> {
-                unreachable!()
-            }
+        async fn batch_get_for_update(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
+            self.batch_get_for_update_calls += 1;
+            Ok(keys.iter().map(|k| self.data.get(k).cloned()).collect())
+        }
 
-            async fn batch_mutate(&mut self, muts: Vec<Mutation>) -> Result<()> {
-                for m in muts {
-                    match m {
-                        Mutation::Put { key, value } => {
-                            self.0.insert(key, value);
-                        }
-                        Mutation::Delete { key } => {
-                            self.0.remove(&key);
-                        }
+        async fn put(&mut self, k: Bytes, v: Bytes) -> Result<()> {
+            self.data.insert(k, v);
+            Ok(())
+        }
+
+        async fn insert(&mut self, _: Bytes, _: Bytes) -> Result<InsertOutcome> {
+            unreachable!()
+        }
+
+        async fn delete(&mut self, k: Bytes) -> Result<()> {
+            self.data.remove(&k);
+            Ok(())
+        }
+
+        async fn batch_mutate(&mut self, muts: Vec<Mutation>) -> Result<()> {
+            for m in muts {
+                match m {
+                    Mutation::Put { key, value } => {
+                        self.data.insert(key, value);
+                    }
+                    Mutation::Delete { key } => {
+                        self.data.remove(&key);
                     }
                 }
-                Ok(())
             }
-
-            async fn clear_range(&mut self, _: &KeyRange) -> Result<()> {
-                unreachable!()
-            }
-
-            async fn commit_with(self, start: crate::storage::backend::CommitStart) -> Result<()> {
-                start.begin()
-            }
-
-            async fn rollback(self) {}
+            Ok(())
         }
 
+        async fn clear_range(&mut self, range: &KeyRange) -> Result<()> {
+            self.data
+                .retain(|k, _| k.as_ref() < range.start() || k.as_ref() >= range.end());
+            Ok(())
+        }
+
+        async fn commit_with(self, start: crate::storage::backend::CommitStart) -> Result<()> {
+            start.begin()
+        }
+
+        async fn rollback(self) {}
+    }
+
+    #[tokio::test]
+    async fn apply_sorted_blind_puts_validates_order_limits_and_skips_read_cache() {
         let limits = HardLimits {
             max_key_bytes: 16,
             max_value_bytes: 16,
@@ -2173,6 +2214,320 @@ mod tests {
         assert!(!txn.read_cache.contains_key(&b(b"b")));
         assert_eq!(txn.raw.get(b(b"b")).await.unwrap(), Some(b(b"v2")));
         txn.commit().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn clear_range_invalidates_only_cached_keys_inside_cleared_range() {
+        use crate::api::{IndexConfig, Metric};
+        use crate::storage::test_support::{empty_tree_key, id, pk};
+
+        let config = IndexConfig::new(2, Metric::L2).expect("config");
+        let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [1; 32]).unwrap();
+        let tree_key = empty_tree_key();
+        let limits = HardLimits {
+            max_key_bytes: 1_024,
+            max_value_bytes: 1_024,
+        };
+        let budget = AdmissionBudget {
+            max_mutations: 16,
+            max_mutation_bytes: 4_096,
+            mutation_key_overhead_bytes: 0,
+        };
+        let mut txn = WriteLogicalTxn::for_index(StubTxn::default(), &manifest, limits, budget);
+
+        let before = Bytes::from(keys::header_key(id(1), &tree_key, pk(1)));
+        let inside_a = Bytes::from(keys::header_key(id(1), &tree_key, pk(2)));
+        let inside_b = Bytes::from(keys::state_key(id(1), &tree_key, pk(2)));
+        let after = Bytes::from(keys::header_key(id(1), &tree_key, pk(3)));
+        for key in [&before, &inside_a, &inside_b, &after] {
+            txn.read_cache.insert(
+                key.clone(),
+                ReadCacheEntry {
+                    value: Some(Bytes::from_static(b"cached")),
+                    update_protected: true,
+                },
+            );
+        }
+
+        let range = LogicalRange::partition(&manifest, &tree_key, pk(2)).expect("partition range");
+        txn.clear_range(&range).await.expect("clear range");
+
+        assert!(txn.read_cache.contains_key(&before));
+        assert!(!txn.read_cache.contains_key(&inside_a));
+        assert!(!txn.read_cache.contains_key(&inside_b));
+        assert!(txn.read_cache.contains_key(&after));
+    }
+
+    #[tokio::test]
+    async fn apply_final_applies_mutations_without_populating_read_cache() {
+        use crate::api::{IndexConfig, Metric};
+        use crate::storage::test_support::{empty_tree_key, id, pk};
+        use crate::storage::values::{PartitionHeader, PartitionState};
+
+        let config = IndexConfig::new(2, Metric::L2).expect("config");
+        let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [3; 32]).unwrap();
+        let tree_key = empty_tree_key();
+        let limits = HardLimits {
+            max_key_bytes: 1_024,
+            max_value_bytes: 4_096,
+        };
+        let budget = AdmissionBudget {
+            max_mutations: 8,
+            max_mutation_bytes: 4_096,
+            mutation_key_overhead_bytes: 4,
+        };
+        let mut txn = WriteLogicalTxn::for_index(StubTxn::default(), &manifest, limits, budget);
+
+        // Empty builder is a no-op and preserves existing read cache.
+        let cached_key = Bytes::from(keys::header_key(id(1), &tree_key, pk(1)));
+        txn.read_cache.insert(
+            cached_key.clone(),
+            ReadCacheEntry {
+                value: Some(Bytes::from_static(b"old")),
+                update_protected: true,
+            },
+        );
+        let empty_builder = txn.mutations();
+        txn.apply_final(empty_builder).await.expect("empty final");
+        assert_eq!(txn.size().mutations, 0);
+        assert!(txn.read_cache.contains_key(&cached_key));
+
+        // Incompatible binding fails closed without clearing cache or writing.
+        let wrong_builder = MutationBuilder::bootstrap(limits, budget);
+        assert_eq!(
+            txn.apply_final(wrong_builder).await.unwrap_err().kind(),
+            ErrorKind::InvalidArgument
+        );
+
+        let header = PartitionHeader::new(1, 3, 2, PartitionState::Ready).unwrap();
+        let key = LogicalKey::Header {
+            index: id(1),
+            tree_key: tree_key.clone(),
+            partition: pk(1),
+        };
+        let mut builder = txn.mutations();
+        builder
+            .put(key.clone(), PersistentValue::PartitionHeader(header))
+            .expect("stage header");
+        let expected_size = builder.size();
+        let expected_affected = builder.affected_bytes().unwrap();
+
+        txn.apply_final(builder).await.expect("apply_final");
+        assert_eq!(txn.size(), expected_size);
+        assert_eq!(txn.affected_bytes(), expected_affected);
+        assert!(txn.read_cache.is_empty());
+        // Native read-your-writes still observes the written value on fallback.
+        assert_eq!(
+            txn.get(key).await.expect("read back"),
+            Some(PersistentValue::PartitionHeader(header))
+        );
+        txn.commit().await.expect("commit");
+    }
+
+    #[tokio::test]
+    async fn mutation_builder_caches_tree_key_and_stages_raw_validated_values() {
+        use crate::api::{FieldId, FieldSchema, IndexConfig, Metric, Value};
+        use crate::storage::test_support::{id, pk};
+        use crate::storage::values::LeafEntry;
+
+        let config = IndexConfig::new(2, Metric::L2)
+            .expect("config")
+            .with_fields(vec![
+                FieldSchema::new("tenant", DataType::I64).expect("field"),
+            ])
+            .expect("fields")
+            .with_tree_key_fields(vec![FieldId(0)])
+            .expect("tree key");
+        let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [4; 32]).unwrap();
+        let tk1 = TreeKey::encode(&[DataType::I64], &[Value::I64(1)]).unwrap();
+        let tk2 = TreeKey::encode(&[DataType::I64], &[Value::I64(2)]).unwrap();
+        let bad_tk = TreeKey::encode(&[], &[]).unwrap();
+        let limits = HardLimits {
+            max_key_bytes: 1_024,
+            max_value_bytes: 4_096,
+        };
+        let budget = AdmissionBudget {
+            max_mutations: 8,
+            max_mutation_bytes: 4_096,
+            mutation_key_overhead_bytes: 0,
+        };
+
+        let code = crate::search::rabitq::ValidatedRaBitQ::quantize(&[1.0_f32, 0.5_f32])
+            .unwrap()
+            .into_bytes();
+        let entry = LeafEntry::new(Bytes::from_static(b"rec-1"), Vec::<Value>::new(), code);
+        let raw_entry = Bytes::from(
+            ValueCodec::for_index(&manifest)
+                .encode(&PersistentValue::LeafEntry(entry.clone()))
+                .unwrap(),
+        );
+
+        let key1 = LogicalKey::LeafEntry {
+            index: id(1),
+            tree_key: tk1.clone(),
+            partition: pk(2),
+            id: Bytes::from_static(b"rec-1"),
+        };
+        let key2 = LogicalKey::LeafEntry {
+            index: id(1),
+            tree_key: tk1.clone(),
+            partition: pk(3),
+            id: Bytes::from_static(b"rec-1"),
+        };
+        let key3 = LogicalKey::LeafEntry {
+            index: id(1),
+            tree_key: tk2.clone(),
+            partition: pk(2),
+            id: Bytes::from_static(b"rec-1"),
+        };
+        let bad_key = LogicalKey::LeafEntry {
+            index: id(1),
+            tree_key: bad_tk,
+            partition: pk(2),
+            id: Bytes::from_static(b"rec-1"),
+        };
+
+        let mut raw_builder = MutationBuilder::for_index(&manifest, limits, budget);
+        raw_builder
+            .put_raw_validated(key1.clone(), raw_entry.clone())
+            .expect("first raw put");
+        assert_eq!(
+            raw_builder
+                .last_validated_tree_key
+                .as_ref()
+                .map(TreeKey::as_bytes),
+            Some(tk1.as_bytes())
+        );
+        // Repeat same tree key hits cache; invalid tree key is still rejected.
+        raw_builder
+            .put_raw_validated(key2.clone(), raw_entry.clone())
+            .expect("second raw put same tree key");
+        assert_eq!(
+            raw_builder
+                .put_raw_validated(bad_key, raw_entry.clone())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidArgument
+        );
+        assert_eq!(
+            raw_builder
+                .last_validated_tree_key
+                .as_ref()
+                .map(TreeKey::as_bytes),
+            Some(tk1.as_bytes())
+        );
+        raw_builder
+            .put_raw_validated(key3.clone(), raw_entry)
+            .expect("switch to second valid tree key");
+        assert_eq!(
+            raw_builder
+                .last_validated_tree_key
+                .as_ref()
+                .map(TreeKey::as_bytes),
+            Some(tk2.as_bytes())
+        );
+
+        let mut typed_builder = MutationBuilder::for_index(&manifest, limits, budget);
+        for key in [key1, key2, key3] {
+            typed_builder
+                .put(key, PersistentValue::LeafEntry(entry.clone()))
+                .expect("typed put");
+        }
+        assert_eq!(raw_builder.size(), typed_builder.size());
+        assert_eq!(
+            raw_builder.into_backend_mutations(),
+            typed_builder.into_backend_mutations()
+        );
+    }
+
+    #[tokio::test]
+    async fn exists_validated_for_update_validates_raw_records_and_leaf_entries_zero_alloc() {
+        use crate::api::{IndexConfig, Metric, Value};
+        use crate::storage::test_support::{empty_tree_key, id, pk};
+        use crate::storage::values::LeafEntry;
+
+        let config = IndexConfig::new(2, Metric::L2).expect("config");
+        let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [5; 32]).unwrap();
+        let codec = ValueCodec::for_index(&manifest);
+        let tree_key = empty_tree_key();
+        let rec_id = Bytes::from_static(b"rec-1");
+        let rec = VectorRecord::new(rec_id.clone(), [1.0_f32, -2.0_f32], Vec::<Value>::new());
+        let code = crate::search::rabitq::ValidatedRaBitQ::quantize(&[1.0_f32, -2.0_f32])
+            .unwrap()
+            .into_bytes();
+        let leaf = LeafEntry::new(rec_id.clone(), Vec::<Value>::new(), code);
+
+        let rec_key = LogicalKey::Record {
+            index: id(1),
+            id: rec_id.clone(),
+        };
+        let leaf_key = LogicalKey::LeafEntry {
+            index: id(1),
+            tree_key: tree_key.clone(),
+            partition: pk(1),
+            id: rec_id.clone(),
+        };
+        let bad_rec_key = LogicalKey::Record {
+            index: id(1),
+            id: Bytes::from_static(b"bad"),
+        };
+
+        let mut stub = StubTxn::default();
+        stub.data.insert(
+            Bytes::from(keys::encode_key(&rec_key).unwrap()),
+            Bytes::from(codec.encode(&PersistentValue::VectorRecord(rec)).unwrap()),
+        );
+        stub.data.insert(
+            Bytes::from(keys::encode_key(&leaf_key).unwrap()),
+            Bytes::from(codec.encode(&PersistentValue::LeafEntry(leaf)).unwrap()),
+        );
+        stub.data.insert(
+            Bytes::from(keys::encode_key(&bad_rec_key).unwrap()),
+            Bytes::from_static(b"malformed"),
+        );
+
+        let limits = HardLimits {
+            max_key_bytes: 1_024,
+            max_value_bytes: 4_096,
+        };
+        let budget = AdmissionBudget {
+            max_mutations: 8,
+            max_mutation_bytes: 4_096,
+            mutation_key_overhead_bytes: 0,
+        };
+        let mut txn = WriteLogicalTxn::for_index(stub, &manifest, limits, budget);
+
+        assert!(
+            txn.exists_validated_for_update(rec_key.clone())
+                .await
+                .unwrap()
+        );
+        assert!(
+            txn.exists_validated_for_update(leaf_key.clone())
+                .await
+                .unwrap()
+        );
+        assert_eq!(txn.raw.get_for_update_calls, 2);
+        // Repeat calls hit the update-protected read cache with no extra backend call.
+        assert!(txn.exists_validated_for_update(rec_key).await.unwrap());
+        assert!(txn.exists_validated_for_update(leaf_key).await.unwrap());
+        assert_eq!(txn.raw.get_for_update_calls, 2);
+
+        assert!(
+            !txn.exists_validated_for_update(LogicalKey::Record {
+                index: id(1),
+                id: Bytes::from_static(b"missing"),
+            })
+            .await
+            .unwrap()
+        );
+        assert_eq!(
+            txn.exists_validated_for_update(bad_rec_key)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
     }
 
     #[test]

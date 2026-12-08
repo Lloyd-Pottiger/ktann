@@ -403,15 +403,41 @@ fn runtime_and_verify_limits_fail_closed() {
         7
     );
     assert_invalid(RuntimeConfig::default().with_maintenance(2, 1));
-    assert_invalid(RuntimeConfig::default().with_maintenance(0, 0));
-    // Zero workers disables background maintenance scheduling; the queue
-    // capacity bound still applies.
+    assert_invalid(RuntimeConfig::default().with_maintenance(1, 0));
+    // Zero workers disables background maintenance scheduling and permits a
+    // zero queue capacity.
+    let disabled = RuntimeConfig::default()
+        .with_maintenance(0, 0)
+        .expect("zero workers allows zero queue capacity");
+    assert_eq!(disabled.maintenance_workers(), 0);
+    assert_eq!(disabled.fixup_queue_capacity(), 0);
     assert_eq!(
         RuntimeConfig::default()
             .with_maintenance(0, 1_024)
             .expect("zero workers disables background maintenance")
             .maintenance_workers(),
         0
+    );
+    let read_only = RuntimeConfig::read_only();
+    assert_eq!(read_only.maintenance_workers(), 0);
+    assert_eq!(read_only.fixup_queue_capacity(), 0);
+    assert_eq!(read_only.background_hint_sweep(), None);
+    assert_invalid(
+        RuntimeConfig::default().with_background_hint_sweep(Some(std::time::Duration::ZERO)),
+    );
+    assert_eq!(
+        RuntimeConfig::default()
+            .with_background_hint_sweep(None)
+            .expect("none disables periodic sweep")
+            .background_hint_sweep(),
+        None
+    );
+    assert_eq!(
+        RuntimeConfig::default()
+            .with_background_hint_sweep(Some(std::time::Duration::from_secs(5)))
+            .expect("positive sweep interval")
+            .background_hint_sweep(),
+        Some(std::time::Duration::from_secs(5))
     );
     assert_invalid(VerifyOptions::default().with_issue_limit(10_001));
     assert_invalid(VerifyOptions::default().with_memory_limit_bytes(1_073_741_825));

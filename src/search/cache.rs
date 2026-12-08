@@ -545,6 +545,13 @@ impl InternalBody {
         &self.keys
     }
 
+    /// Returns the flat row-major centroids (`len() * dimension()` floats) in
+    /// canonical ascending child Partition Key order.
+    #[must_use]
+    pub(crate) fn centroids(&self) -> &[f32] {
+        &self.centroids
+    }
+
     /// Returns the contiguous centroid slice for child ordinal `index`.
     #[inline]
     #[must_use]
@@ -771,6 +778,17 @@ impl CachedBody {
     #[must_use]
     pub(crate) const fn entries(&self) -> &BodyEntries {
         &self.entries
+    }
+
+    /// Returns the shared internal SoA body when this entry holds an internal
+    /// partition (either plain `Internal` or `InternalGraph`).
+    #[must_use]
+    pub(crate) fn internal_body(&self) -> Option<&InternalBody> {
+        match &self.entries {
+            BodyEntries::Internal(body) => Some(body),
+            BodyEntries::InternalGraph(graph) => Some(graph.body()),
+            BodyEntries::Leaf { .. } => None,
+        }
     }
 }
 

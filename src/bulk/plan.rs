@@ -15,7 +15,6 @@ use bytes::Bytes;
 use xxhash_rust::xxh3::{xxh3_64, xxh3_128_with_seed};
 
 use crate::api::{Error, ErrorKind, MAX_RECORD_ID_BYTES, Result};
-use crate::maintenance::routing::kernel_for;
 use crate::search::numeric::{VectorKernel, add_to_centroid_sum, compare_finite};
 use crate::storage::keys::TreeKey;
 use crate::storage::values::{IndexManifest, source};
@@ -132,7 +131,7 @@ impl ShardPlan {
             });
         }
 
-        let kernel = kernel_for(manifest)?;
+        let kernel = manifest.vector_kernel()?;
 
         let min_shard_rows = (config.max_leaf_partition_entries() as usize)
             .saturating_mul(4)
@@ -287,7 +286,7 @@ impl ShardPlan {
                 flat_train.extend_from_slice(&vec);
             }
             let centers = train_centers_hierarchical_flat(
-                &kernel,
+                kernel,
                 &flat_train,
                 k,
                 8,
@@ -295,7 +294,7 @@ impl ShardPlan {
                 check,
             )?;
             let (super_centers, super_children) =
-                build_super_index(&kernel, &centers, plan_parallelism, check)?;
+                build_super_index(kernel, &centers, plan_parallelism, check)?;
             let centers_max_abs = max_abs_finite(&centers);
             let super_centers_max_abs = max_abs_finite(&super_centers);
             let shard_count = u32::try_from(centers.len() / dim)
@@ -1353,10 +1352,8 @@ fn split_donor_centroid(
     }
 
     if kernel.is_cosine() {
-        let norm_donor = kernel.normalize_centroid(donor_buf)?;
-        let norm_dead = kernel.normalize_centroid(dead_buf)?;
-        donor_buf.copy_from_slice(&norm_donor);
-        dead_buf.copy_from_slice(&norm_dead);
+        kernel.normalize_centroid_in_place(donor_buf)?;
+        kernel.normalize_centroid_in_place(dead_buf)?;
     }
 
     if donor_buf != dead_buf {
@@ -1852,20 +1849,20 @@ mod tests {
         }
 
         let manifest4 = test_manifest(4, Metric::L2, 5);
-        let kernel = kernel_for(&manifest4).unwrap();
+        let kernel = manifest4.vector_kernel().unwrap();
         let below_count = SUPER_INDEX_MIN_CENTERS - 1;
         let below_centers: Vec<f32> = (0..below_count)
             .flat_map(|i| [i as f32, (i * 3 % 11) as f32, (i % 5) as f32, 1.0])
             .collect();
         let (below_sc, below_ch) =
-            build_super_index(&kernel, &below_centers, 2, &|| Ok(())).unwrap();
+            build_super_index(kernel, &below_centers, 2, &|| Ok(())).unwrap();
         assert!(below_sc.is_empty() && below_ch.is_empty());
 
         let n_super_centers = SUPER_INDEX_MIN_CENTERS + 8;
         let centers: Vec<f32> = (0..n_super_centers)
             .flat_map(|i| [i as f32, (i * 3 % 11) as f32, (i % 5) as f32, 1.0])
             .collect();
-        let (sc, children) = build_super_index(&kernel, &centers, 2, &|| Ok(())).unwrap();
+        let (sc, children) = build_super_index(kernel, &centers, 2, &|| Ok(())).unwrap();
         assert!(!sc.is_empty() && sc.len() / 4 == children.len());
         let super_plan = heavy_plan(4, centers.clone(), sc.clone(), children.clone());
         let super_path = dir.path().join("plan-super.bin");
@@ -1890,11 +1887,11 @@ mod tests {
             .collect();
         for p in [heavy_plan(4, below_centers, Vec::new(), Vec::new()), loaded] {
             let mut batch_out = vec![0_u32; 70];
-            p.route_heavy_batch(&kernel, 0, &queries, &mut batch_out);
+            p.route_heavy_batch(kernel, 0, &queries, &mut batch_out);
             for i in 0..70 {
                 assert_eq!(
                     batch_out[i],
-                    p.route_shard(&kernel, &tk, &queries[i * 4..(i + 1) * 4])
+                    p.route_shard(kernel, &tk, &queries[i * 4..(i + 1) * 4])
                 );
             }
         }
@@ -1956,7 +1953,8 @@ mod tests {
         let (dim, n, k) = (64_usize, 512_usize, 8_usize);
         assert!(n * k * dim >= PARALLEL_ASSIGN_MIN_OPS);
         for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
-            let kernel = kernel_for(&test_manifest(dim, metric, 11)).unwrap();
+            let manifest = test_manifest(dim, metric, 11);
+            let kernel = manifest.vector_kernel().unwrap();
             let mut flat_vecs = Vec::with_capacity(n * dim);
             for i in 0..n {
                 let raw: Vec<f32> = (0..dim)
@@ -1964,10 +1962,10 @@ mod tests {
                     .collect();
                 flat_vecs.extend_from_slice(&kernel.preprocess(&raw).unwrap());
             }
-            let seq = train_centers_flat(&kernel, &flat_vecs, k, 8, 1, &|| Ok(())).unwrap();
+            let seq = train_centers_flat(kernel, &flat_vecs, k, 8, 1, &|| Ok(())).unwrap();
             assert_eq!(seq.len(), k * dim);
             for p in [2, 4, 8] {
-                let par = train_centers_flat(&kernel, &flat_vecs, k, 8, p, &|| Ok(())).unwrap();
+                let par = train_centers_flat(kernel, &flat_vecs, k, 8, p, &|| Ok(())).unwrap();
                 assert_eq!(seq.len(), par.len());
                 assert!(
                     seq.iter()
@@ -1979,7 +1977,8 @@ mod tests {
 
         // Exercise hierarchical K-means + 2 global Lloyd passes (`k > 64`).
         let (hdim, hn, hk) = (16_usize, 640_usize, 72_usize);
-        let kernel = kernel_for(&test_manifest(hdim, Metric::Cosine, 19)).unwrap();
+        let hmanifest = test_manifest(hdim, Metric::Cosine, 19);
+        let kernel = hmanifest.vector_kernel().unwrap();
         let mut flat = Vec::with_capacity(hn * hdim);
         for i in 0..hn {
             let raw: Vec<f32> = (0..hdim)
@@ -1987,8 +1986,8 @@ mod tests {
                 .collect();
             flat.extend_from_slice(&kernel.preprocess(&raw).unwrap());
         }
-        let seq_h = train_centers_hierarchical_flat(&kernel, &flat, hk, 6, 1, &|| Ok(())).unwrap();
-        let par_h = train_centers_hierarchical_flat(&kernel, &flat, hk, 6, 4, &|| Ok(())).unwrap();
+        let seq_h = train_centers_hierarchical_flat(kernel, &flat, hk, 6, 1, &|| Ok(())).unwrap();
+        let par_h = train_centers_hierarchical_flat(kernel, &flat, hk, 6, 4, &|| Ok(())).unwrap();
         assert_eq!(seq_h.len(), hk * hdim);
         assert!(
             seq_h
@@ -2002,7 +2001,8 @@ mod tests {
     fn lloyd_revives_dead_clusters_across_metrics_and_stays_bit_deterministic() {
         let (dim, n, k) = (16_usize, 128_usize, 8_usize);
         for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
-            let kernel = kernel_for(&test_manifest(dim, metric, 23)).unwrap();
+            let manifest = test_manifest(dim, metric, 23);
+            let kernel = manifest.vector_kernel().unwrap();
             let mut flat_vecs = Vec::with_capacity(n * dim);
             for i in 0..n {
                 let cluster = i % 4;
@@ -2029,7 +2029,7 @@ mod tests {
             let mut seq = init_centers.clone();
             let mut par = init_centers;
             run_lloyd_passes_flat(
-                &kernel,
+                kernel,
                 &flat_vecs,
                 vecs_max_abs,
                 &mut seq,
@@ -2042,7 +2042,7 @@ mod tests {
             )
             .unwrap();
             run_lloyd_passes_flat(
-                &kernel,
+                kernel,
                 &flat_vecs,
                 vecs_max_abs,
                 &mut par,
@@ -2061,10 +2061,9 @@ mod tests {
                 "revival must remain bit-identical across thread counts for {metric:?}"
             );
 
-            let use_f32 =
-                clustering::safe_for_f32_pair(&kernel, vecs_max_abs, max_abs_finite(&seq));
+            let use_f32 = clustering::safe_for_f32_pair(kernel, vecs_max_abs, max_abs_finite(&seq));
             let mut labels = vec![0_usize; n];
-            clustering::nearest_centers_flat(&kernel, &flat_vecs, &seq, use_f32, &mut labels);
+            clustering::nearest_centers_flat(kernel, &flat_vecs, &seq, use_f32, &mut labels);
             let mut counts = vec![0_usize; k];
             for &l in &labels {
                 counts[l] += 1;
@@ -2106,11 +2105,12 @@ mod tests {
     fn lloyd_revival_handles_zero_axis_aligned_duplicates_extremes_and_bucket_scopes() {
         // 1. Symmetric L2 pairs around the origin: donor mean is exact zero vector,
         //    exercising the farthest-distinct-member fallback when multiplicative split collapses.
-        let kernel_l2 = kernel_for(&test_manifest(2, Metric::L2, 31)).unwrap();
+        let manifest_l2 = test_manifest(2, Metric::L2, 31);
+        let kernel_l2 = manifest_l2.vector_kernel().unwrap();
         let sym_vecs = vec![-2.0_f32, 0.0, 2.0, 0.0, 0.0, -3.0, 0.0, 3.0];
         let mut sym_centers = vec![0.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0];
         run_lloyd_passes_flat(
-            &kernel_l2,
+            kernel_l2,
             &sym_vecs,
             max_abs_finite(&sym_vecs),
             &mut sym_centers,
@@ -2123,13 +2123,7 @@ mod tests {
         )
         .unwrap();
         let mut sym_labels = vec![0_usize; 4];
-        clustering::nearest_centers_flat(
-            &kernel_l2,
-            &sym_vecs,
-            &sym_centers,
-            true,
-            &mut sym_labels,
-        );
+        clustering::nearest_centers_flat(kernel_l2, &sym_vecs, &sym_centers, true, &mut sym_labels);
         let mut sym_counts = [0_usize; 3];
         for &l in &sym_labels {
             sym_counts[l] += 1;
@@ -2138,13 +2132,14 @@ mod tests {
 
         // 2. Axis-aligned Cosine donor (`mean = [1, 0]`): normalized multiplicative split
         //    collapses back to `[1, 0]`, so fallback seeds from a distinct donor member.
-        let kernel_cos = kernel_for(&test_manifest(2, Metric::Cosine, 37)).unwrap();
+        let manifest_cos = test_manifest(2, Metric::Cosine, 37);
+        let kernel_cos = manifest_cos.vector_kernel().unwrap();
         let cos_a = (0.2_f32).cos();
         let sin_a = (0.2_f32).sin();
         let cos_vecs = vec![cos_a, sin_a, cos_a, -sin_a, cos_a, sin_a, cos_a, -sin_a];
         let mut cos_centers = vec![1.0_f32, 0.0, 1.0, 0.0];
         run_lloyd_passes_flat(
-            &kernel_cos,
+            kernel_cos,
             &cos_vecs,
             max_abs_finite(&cos_vecs),
             &mut cos_centers,
@@ -2158,7 +2153,7 @@ mod tests {
         .unwrap();
         let mut cos_labels = vec![0_usize; 4];
         clustering::nearest_centers_flat(
-            &kernel_cos,
+            kernel_cos,
             &cos_vecs,
             &cos_centers,
             true,
@@ -2187,7 +2182,7 @@ mod tests {
             -f32::MAX / 1.001,
         ];
         run_lloyd_passes_flat(
-            &kernel_l2,
+            kernel_l2,
             &dup_vecs,
             max_abs_finite(&dup_vecs),
             &mut dup_centers,
@@ -2215,7 +2210,7 @@ mod tests {
         // Center 1 is dead (duplicate of center 0) inside bucket 0; bucket 1 has two live centers.
         let mut b_centers = vec![-100.0_f32, 0.0, -100.0, 0.0, 101.0, 0.0, 106.0, 2.0];
         run_super_lloyd_passes_flat(
-            &kernel_l2,
+            kernel_l2,
             &b_vecs,
             max_abs_finite(&b_vecs),
             &super_centers,
@@ -2248,7 +2243,8 @@ mod tests {
         let (dim, n_dense, n_outliers, k) = (16_usize, 156_usize, 4_usize, 8_usize);
         let n = n_dense + n_outliers;
         for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
-            let kernel = kernel_for(&test_manifest(dim, metric, 41)).unwrap();
+            let manifest = test_manifest(dim, metric, 41);
+            let kernel = manifest.vector_kernel().unwrap();
             let mut flat_vecs = Vec::with_capacity(n * dim);
             // 2 dense clusters (78 points each) on positive coordinates.
             for i in 0..n_dense {
@@ -2283,15 +2279,9 @@ mod tests {
 
             let count_assignments = |centers: &[f32]| -> (Vec<usize>, Vec<usize>) {
                 let use_f32 =
-                    clustering::safe_for_f32_pair(&kernel, vecs_max_abs, max_abs_finite(centers));
+                    clustering::safe_for_f32_pair(kernel, vecs_max_abs, max_abs_finite(centers));
                 let mut labels = vec![0_usize; n];
-                clustering::nearest_centers_flat(
-                    &kernel,
-                    &flat_vecs,
-                    centers,
-                    use_f32,
-                    &mut labels,
-                );
+                clustering::nearest_centers_flat(kernel, &flat_vecs, centers, use_f32, &mut labels);
                 let mut counts = vec![0_usize; k];
                 for &l in &labels {
                     counts[l] += 1;
@@ -2301,7 +2291,7 @@ mod tests {
 
             let mut empty_only = init_centers.clone();
             run_lloyd_passes_flat(
-                &kernel,
+                kernel,
                 &flat_vecs,
                 vecs_max_abs,
                 &mut empty_only,
@@ -2323,7 +2313,7 @@ mod tests {
             let mut starved_seq = init_centers.clone();
             let mut starved_par = init_centers;
             run_lloyd_passes_flat(
-                &kernel,
+                kernel,
                 &flat_vecs,
                 vecs_max_abs,
                 &mut starved_seq,
@@ -2336,7 +2326,7 @@ mod tests {
             )
             .unwrap();
             run_lloyd_passes_flat(
-                &kernel,
+                kernel,
                 &flat_vecs,
                 vecs_max_abs,
                 &mut starved_par,
@@ -2390,8 +2380,8 @@ mod tests {
 
             // Full `train_centers_flat` (`ClusteringProfile::Coarse`) stays bit-deterministic
             // and free of outlier singletons on the same skewed input.
-            let trained_seq = train_centers_flat(&kernel, &flat_vecs, k, 8, 1, &|| Ok(())).unwrap();
-            let trained_par = train_centers_flat(&kernel, &flat_vecs, k, 8, 4, &|| Ok(())).unwrap();
+            let trained_seq = train_centers_flat(kernel, &flat_vecs, k, 8, 1, &|| Ok(())).unwrap();
+            let trained_par = train_centers_flat(kernel, &flat_vecs, k, 8, 4, &|| Ok(())).unwrap();
             assert!(
                 trained_seq
                     .iter()

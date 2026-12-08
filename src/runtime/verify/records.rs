@@ -17,6 +17,8 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result, VerifyIssueKind};
@@ -52,23 +54,19 @@ impl RecordFacts {
 
 /// The bounded Record–Location–Leaf join state of one audit.
 pub(super) struct RecordLedger {
-    kernel: VectorKernel,
+    kernel: Arc<VectorKernel>,
     facts: BTreeMap<Bytes, RecordFacts>,
     /// Whether the record-group key range has been finalized already.
     groups_finalized: bool,
 }
 
 impl RecordLedger {
-    /// Creates the ledger, deriving the index's quantization kernel. A
+    /// Creates the ledger, reusing the Manifest's cached quantization kernel. A
     /// Manifest whose config cannot build its kernel is `Corruption`.
     pub(super) fn new(manifest: &IndexManifest) -> Result<Self> {
-        let config = manifest.config();
-        let kernel = VectorKernel::new(
-            config.dimension(),
-            config.metric(),
-            *manifest.rotation_seed(),
-        )
-        .map_err(|_| Error::new(ErrorKind::Corruption))?;
+        let kernel = manifest
+            .vector_kernel_arc()
+            .map_err(|_| Error::new(ErrorKind::Corruption))?;
         Ok(Self {
             kernel,
             facts: BTreeMap::new(),

@@ -5,13 +5,17 @@
 //! high-water mark; allocated Partition Keys are never shared or reused.
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
-use crate::storage::backend::{InsertOutcome, ReadOps, WriteTxn};
+#[cfg(any(test, feature = "test-support"))]
+use crate::storage::ReadLogicalTxn;
+use crate::storage::WriteLogicalTxn;
+#[cfg(any(test, feature = "test-support"))]
+use crate::storage::backend::ReadOps;
+use crate::storage::backend::WriteTxn;
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
     IndexManifest, PartitionHeader, PartitionState, PartitionSynopsis, PartitionTransition,
     PersistentValue, TreeManifest, expect_tree_manifest,
 };
-use crate::storage::{ReadLogicalTxn, WriteLogicalTxn};
 
 /// The outcome of lazily creating one Tree Key's tree.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -55,6 +59,7 @@ impl PartitionKeyReservation {
 }
 
 /// Reads one Tree Manifest from the transaction snapshot.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn read_tree_manifest<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     tree_key: &TreeKey,
@@ -79,39 +84,38 @@ pub async fn create_tree<T: WriteTxn>(
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
     let root = partition_key(1)?;
-    let outcome = txn
-        .insert(
-            LogicalKey::TreeManifest {
-                index,
-                tree_key: tree_key.clone(),
-            },
-            PersistentValue::TreeManifest(TreeManifest::new(root)),
-        )
-        .await?;
-    if outcome != InsertOutcome::Inserted {
+    let manifest_key = LogicalKey::TreeManifest {
+        index,
+        tree_key: tree_key.clone(),
+    };
+    if expect_tree_manifest(txn.get_for_update(manifest_key.clone()).await?)?.is_some() {
         return Ok(TreeCreation::AlreadyExists);
     }
-    txn.put(
+
+    let mut mutations = txn.mutations();
+    mutations.put(
+        manifest_key,
+        PersistentValue::TreeManifest(TreeManifest::new(root)),
+    )?;
+    mutations.put(
         LogicalKey::Header {
             index,
             tree_key: tree_key.clone(),
             partition: root,
         },
         PersistentValue::PartitionHeader(PartitionHeader::new(1, 0, 0, PartitionState::Ready)?),
-    )
-    .await?;
+    )?;
     if manifest.has_synopsis() {
-        txn.put(
+        mutations.put(
             LogicalKey::Synopsis {
                 index,
                 tree_key: tree_key.clone(),
                 partition: root,
             },
             PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(manifest)),
-        )
-        .await?;
+        )?;
     }
-    txn.put(
+    mutations.put(
         LogicalKey::State {
             index,
             tree_key: tree_key.clone(),
@@ -120,8 +124,8 @@ pub async fn create_tree<T: WriteTxn>(
         PersistentValue::PartitionState(PartitionTransition::Ready {
             started_at_unix_millis,
         }),
-    )
-    .await?;
+    )?;
+    txn.apply(mutations).await?;
     Ok(TreeCreation::Created)
 }
 

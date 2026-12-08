@@ -36,6 +36,7 @@
 //! | `ktann.fixup.steps` | counter | kind, result |
 //! | `ktann.fixup.drain.entries` | histogram | kind |
 //! | `ktann.fixup.state_age` | histogram | kind |
+//! | `ktann.fixup.recovery.saturated` | counter | outcome |
 //! | `ktann.bloom.fill_ratio` | histogram | — |
 //! | `ktann.verify.reports` | counter | outcome |
 //! | `ktann.verify.issues` | counter | kind |

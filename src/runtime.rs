@@ -17,15 +17,17 @@
 //! admission, drains admitted operations and detached completions, stops
 //! maintenance workers, and awaits the backend's native shutdown hook.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::future::{Future, pending};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use tokio::runtime::{Handle, RuntimeFlavor};
-use tokio::sync::{Notify, Semaphore, SemaphorePermit, TryAcquireError};
+use tokio::sync::{
+    Notify, RwLock as AsyncRwLock, RwLockReadGuard as AsyncRwLockReadGuard, Semaphore,
+    SemaphorePermit, TryAcquireError,
+};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
@@ -53,6 +55,7 @@ pub(crate) mod routing_graph;
 pub(crate) mod bulk_publish;
 pub(crate) mod bulk_worker;
 pub(crate) mod fixup;
+pub(crate) mod key_pool;
 pub(crate) mod lifecycle;
 pub(crate) mod reads;
 pub(crate) mod search;
@@ -112,7 +115,7 @@ impl<B: Backend> Runtime<B> {
         let request = descriptor.clone();
         let request_name = name.clone();
         let retry = lifecycle::RetryPolicy::from_config(self.config());
-        let manifest = self
+        let created = self
             .run_foreground(
                 Operation::StartBulkBuild,
                 None,
@@ -132,7 +135,7 @@ impl<B: Backend> Runtime<B> {
         Ok(crate::api::BulkBuildJob::new(
             Arc::clone(&self.handle),
             name,
-            manifest,
+            created.manifest,
             descriptor,
         ))
     }
@@ -150,16 +153,15 @@ impl<B: Backend> Runtime<B> {
         options: OperationOptions,
     ) -> Result<crate::api::BulkBuildJob<B>> {
         let name = IndexName::new(name)?;
-        let request_name = name.clone();
         let retry = lifecycle::RetryPolicy::from_config(self.config());
         let (manifest, descriptor) = self
-            .run_foreground(
+            .handle
+            .inner
+            .run_borrowed_read_inline(
                 Operation::OpenBulkBuild,
                 None,
                 options,
-                move |mut context| async move {
-                    lifecycle::open_build(&mut context, request_name, retry).await
-                },
+                async |backend, opts| lifecycle::open_build(backend, opts, &name, retry).await,
             )
             .await?;
         Ok(crate::api::BulkBuildJob::new(
@@ -190,11 +192,20 @@ impl<B: Backend> Runtime<B> {
         let foreground_limit = config.foreground_operation_limit();
         let partition_cache = Arc::new(PartitionCache::new(config.partition_cache_bytes()));
         let maintenance_cancel = CancellationToken::new();
-        let graph_maintenance = graph_maintenance::GraphMaintenance::new_with_cache(
-            &config,
-            maintenance_cancel.clone(),
-            Arc::clone(&partition_cache),
-        );
+        let maintenance_enabled = config.maintenance_workers() > 0;
+        let fixups = maintenance_enabled.then(|| {
+            Mutex::new(FixupQueue::new(
+                config.fixup_queue_capacity(),
+                config.background_hint_sweep(),
+            ))
+        });
+        let graph_maintenance = maintenance_enabled.then(|| {
+            graph_maintenance::GraphMaintenance::new_with_cache(
+                &config,
+                maintenance_cancel.clone(),
+                Arc::clone(&partition_cache),
+            )
+        });
         let runtime = Self {
             handle: Arc::new(RuntimeHandle {
                 inner: Arc::new(RuntimeInner {
@@ -202,16 +213,13 @@ impl<B: Backend> Runtime<B> {
                     partition_cache,
                     foreground: Semaphore::new(foreground_limit),
                     foreground_waiting: Semaphore::new(foreground_limit),
-                    fixups: Mutex::new(FixupQueue::new(config.fixup_queue_capacity())),
-                    fixup_reporting: Mutex::new(()),
+                    fixups,
                     fixup_available: Notify::new(),
                     maintenance_cancel,
                     graph_maintenance,
+                    key_pool: key_pool::PartitionKeyPool::new(),
                     activity: AtomicUsize::new(0),
-                    next_inline_id: AtomicU64::new(1),
-                    promoted_inline_count: AtomicUsize::new(0),
-                    promoted_inline_ids: Mutex::new(HashMap::new()),
-                    backend: RwLock::new(Some(Arc::new(backend))),
+                    backend: AsyncRwLock::new(Some(Arc::new(backend))),
                     terminal: Notify::new(),
                     config,
                 }),
@@ -271,7 +279,7 @@ impl<B: Backend> Runtime<B> {
         config.validate()?;
         let retry = lifecycle::RetryPolicy::from_config(self.config());
         let handle_name = name.clone();
-        let manifest = self
+        let created = self
             .run_foreground(
                 Operation::CreateIndex,
                 None,
@@ -281,7 +289,12 @@ impl<B: Backend> Runtime<B> {
                 },
             )
             .await?;
-        Index::new(Arc::clone(&self.handle), handle_name, manifest)
+        Index::new_with_maintenance_scan(
+            Arc::clone(&self.handle),
+            handle_name,
+            created.manifest,
+            !created.freshly_created,
+        )
     }
 
     /// Opens the current Active Logical Index for one Index Name.
@@ -302,19 +315,18 @@ impl<B: Backend> Runtime<B> {
         options: OperationOptions,
     ) -> Result<Index<B>> {
         let name = IndexName::new(name)?;
-        let handle_name = name.clone();
         let retry = lifecycle::RetryPolicy::from_config(self.config());
         let manifest = self
-            .run_foreground(
+            .handle
+            .inner
+            .run_borrowed_read_inline(
                 Operation::OpenIndex,
                 None,
                 options,
-                move |mut context| async move {
-                    lifecycle::open_index(&mut context, name, retry).await
-                },
+                async |backend, opts| lifecycle::open_index(backend, opts, &name, retry).await,
             )
             .await?;
-        Index::new(Arc::clone(&self.handle), handle_name, manifest)
+        Index::new_with_maintenance_scan(Arc::clone(&self.handle), name, manifest, true)
     }
 
     /// Drops one Logical Index idempotently.
@@ -452,12 +464,11 @@ impl<B: Backend> Clone for CpuAdmission<B> {
 
 /// Foreground admission ownership carried inside [`OperationContext`].
 enum ContextAdmission {
-    /// Non-offloading operations (`Get`, `BatchGet`, `OpenIndex`, etc.).
-    None,
-    /// Inline read-only operation (`Search`, `Verify`) whose stack-resident
-    /// [`InlineAdmission`] promotes lazily to `Arc<OwnedAdmission<B>>` only
-    /// when blocking offload actually occurs.
-    LazyInline(u64),
+    /// Inline read-only operation (`Search`, `Verify`) owned by
+    /// [`ReadContextGuard`]: allocates an `OwnedAdmission` inside `OnceLock`
+    /// only if blocking offload actually occurs, avoiding shared atomics on
+    /// warm inline paths.
+    LazySlot(OnceLock<AdmissionToken>),
     /// Eagerly shared admission held by a spawned mutating operation.
     Shared(AdmissionToken),
 }
@@ -525,11 +536,20 @@ impl<B: Backend> OperationContext<B> {
     /// stack-resident [`InlineAdmission`] on first blocking offload.
     pub(crate) fn admission_token(&self) -> Option<AdmissionToken> {
         match &self.admission {
-            ContextAdmission::None => None,
-            ContextAdmission::LazyInline(inline_id) => {
-                Some(self.runtime.promote_inline_admission(*inline_id))
+            ContextAdmission::LazySlot(slot) => {
+                let token = slot.get_or_init(|| self.runtime.promote_slot_admission());
+                Some(Arc::clone(token))
             }
             ContextAdmission::Shared(token) => Some(Arc::clone(token)),
+        }
+    }
+
+    /// Takes any promoted admission token recorded in a `LazySlot`, returning
+    /// `None` on warm inline operations that never offloaded.
+    fn take_promoted_slot(&mut self) -> Option<AdmissionToken> {
+        match &mut self.admission {
+            ContextAdmission::LazySlot(slot) => slot.take(),
+            _ => None,
         }
     }
 
@@ -581,70 +601,85 @@ impl<B: Backend> LazyAdmission for OperationContext<B> {
     }
 }
 
-/// Returns whether a foreground operation never starts an irreversible commit.
-///
-/// Kept exhaustive so any new [`Operation`] variant must declare whether it
-/// executes inline or requires the spawned commit-boundary runner.
-const fn is_read_only(operation: Operation) -> bool {
-    match operation {
-        Operation::OpenIndex
-        | Operation::OpenBulkBuild
-        | Operation::BulkBuildStatus
-        | Operation::Get
-        | Operation::BatchGet
-        | Operation::Search
-        | Operation::Verify => true,
-        Operation::CreateIndex
-        | Operation::DropIndex
-        | Operation::Insert
-        | Operation::Upsert
-        | Operation::Delete
-        | Operation::BatchMutate
-        | Operation::StartBulkBuild
-        | Operation::RunBulkBuild
-        | Operation::PublishBulkBuild
-        | Operation::CleanupBulkBuild
-        | Operation::AbortBulkBuild
-        | Operation::SplitFixup
-        | Operation::MergeFixup => false,
-    }
-}
-
-/// Returns whether a foreground operation may offload blocking CPU work and
-/// therefore needs lazy admission handoff support.
-const fn may_spawn_blocking(operation: Operation) -> bool {
-    match operation {
-        Operation::OpenIndex
-        | Operation::CreateIndex
-        | Operation::DropIndex
-        | Operation::OpenBulkBuild
-        | Operation::BulkBuildStatus
-        | Operation::StartBulkBuild
-        | Operation::AbortBulkBuild
-        | Operation::Get
-        | Operation::BatchGet => false,
-        Operation::Search
-        | Operation::Verify
-        | Operation::Insert
-        | Operation::Upsert
-        | Operation::Delete
-        | Operation::BatchMutate
-        | Operation::RunBulkBuild
-        | Operation::PublishBulkBuild
-        | Operation::CleanupBulkBuild
-        | Operation::SplitFixup
-        | Operation::MergeFixup => true,
-    }
-}
-
-/// Admitted operation metadata shared across the inline read-only and spawned
-/// mutating runners.
-struct Admitted<B: Backend> {
+/// Releases a `LazySlot` operation's [`InlineAdmission`] strictly after
+/// [`OperationContext`] drops (enforced by field order in [`ReadContextGuard`]).
+struct LazyAdmissionGuard<'a, B: Backend> {
     operation: Operation,
-    index: Option<LogicalIndexId>,
-    options: OperationOptions,
     started: Instant,
-    backend: Arc<B>,
+    admission: Option<InlineAdmission<'a, B>>,
+    promoted: Option<AdmissionToken>,
+    finished: bool,
+}
+
+impl<B: Backend> Drop for LazyAdmissionGuard<'_, B> {
+    fn drop(&mut self) {
+        let Some(admission) = self.admission.take() else {
+            return;
+        };
+        admission.finish_with_promoted(self.promoted.take());
+        if !self.finished {
+            let kind = if std::thread::panicking() {
+                ErrorKind::Other
+            } else {
+                ErrorKind::Cancelled
+            };
+            observe_operation(
+                self.operation,
+                OperationOutcome::Error(kind),
+                Some(&Error::new(kind)),
+                self.started,
+            );
+        }
+    }
+}
+
+/// Observes one inline read-only operation (`Search`, `Verify`) that owns its
+/// [`OperationContext`] directly on the stack, releasing or transferring
+/// admission via `OnceLock` with zero shared atomics on warm inline paths.
+struct ReadContextGuard<'a, B: Backend> {
+    /// Declared first so `OperationContext` (including `Arc<B>`) always drops
+    /// strictly before `LazyAdmissionGuard` releases `activity`.
+    context: OperationContext<B>,
+    admission: LazyAdmissionGuard<'a, B>,
+}
+
+impl<'a, B: Backend> ReadContextGuard<'a, B> {
+    fn new(
+        operation: Operation,
+        started: Instant,
+        context: OperationContext<B>,
+        admission: InlineAdmission<'a, B>,
+    ) -> Self {
+        Self {
+            context,
+            admission: LazyAdmissionGuard {
+                operation,
+                started,
+                admission: Some(admission),
+                promoted: None,
+                finished: false,
+            },
+        }
+    }
+
+    fn finish<T>(mut self, result: &Result<T>) {
+        self.admission.promoted = self.context.take_promoted_slot();
+        self.admission.finished = true;
+        let operation = self.admission.operation;
+        let started = self.admission.started;
+        // Drops `self.context` (releasing `Arc<B>`) first, then `self.admission`
+        // (releasing `InlineAdmission` and `activity`), before observing.
+        drop(self);
+        observe_result(operation, result, started);
+    }
+}
+
+impl<B: Backend> Drop for ReadContextGuard<'_, B> {
+    fn drop(&mut self) {
+        if !self.admission.finished {
+            self.admission.promoted = self.context.take_promoted_slot();
+        }
+    }
 }
 
 /// Observes one inline read-only operation on both normal completion and
@@ -775,43 +810,150 @@ pub(crate) struct RuntimeInner<B: Backend> {
     partition_cache: Arc<PartitionCache>,
     foreground: Semaphore,
     foreground_waiting: Semaphore,
-    fixups: Mutex<FixupQueue>,
-    /// Serializes backlog metric callbacks without holding the Fixup queue lock.
-    fixup_reporting: Mutex<()>,
+    /// Present only when `maintenance_workers > 0`; `None` on read-only runtimes.
+    fixups: Option<Mutex<FixupQueue>>,
     fixup_available: Notify,
     maintenance_cancel: CancellationToken,
-    graph_maintenance: graph_maintenance::GraphMaintenance,
+    /// Present only when `maintenance_workers > 0`; `None` on read-only runtimes.
+    graph_maintenance: Option<graph_maintenance::GraphMaintenance>,
+    /// ADR 0013 process-local bounded Partition Key reservation pool.
+    key_pool: key_pool::PartitionKeyPool,
     /// Lock-free active operation/worker count packed with monotonic lifecycle
     /// phase bits (`PHASE_CLOSING`, `PHASE_RELEASING`, `PHASE_CLOSED`).
     activity: AtomicUsize,
-    /// Monotonic non-zero IDs for inline read-only operations that may lazily
-    /// promote admission on blocking offload.
-    next_inline_id: AtomicU64,
-    /// Count of currently promoted inline read-only operations (`0` on the
-    /// inline hot path so `InlineAdmission::drop` skips the mutex with one
-    /// `Acquire` load).
-    promoted_inline_count: AtomicUsize,
-    /// Runner-side `Arc<OwnedAdmission<B>>` handles for promoted inline reads,
-    /// retained until the corresponding [`InlineAdmission`] drops.
-    promoted_inline_ids: Mutex<HashMap<u64, AdmissionToken>>,
-    /// Shared backend handle read concurrently by admitted operations and taken
-    /// once after shutdown drains `activity` to zero.
-    backend: RwLock<Option<Arc<B>>>,
+    /// Shared backend handle borrowed via lock-free-path `try_read()` while
+    /// `activity > 0` and taken once after shutdown drains `activity` to zero.
+    backend: AsyncRwLock<Option<Arc<B>>>,
     terminal: Notify,
 }
 
 impl<B: Backend> RuntimeInner<B> {
-    /// Admits one foreground operation and runs it under operation control.
+    /// Reserves one `(left, right)` Partition Key pair for a split from this
+    /// Runtime's bounded ADR 0013 process-local reservation pool.
     ///
-    /// The Runtime handle and every [`Index`] handle share this path: it
-    /// enforces the foreground admission semaphores and cancellation/deadline
-    /// controls before the operation's closure starts. Read-only operations
-    /// never commit and execute inline on the caller's task under an RAII
-    /// guard that releases admission and observes outcomes even on drop;
-    /// mutating operations spawn onto `self.executor` behind a
-    /// [`CommitCancellation`] boundary so an already-started irreversible
-    /// commit runs to completion. Every outcome is observed under the bounded
-    /// operation label, and the closure runs inside the operation span.
+    /// Callers must hold an active Runtime activity slot (such as a maintenance
+    /// worker's `WorkerGuard` or an admitted foreground operation) so shutdown
+    /// cannot release the backend while a refill transaction is in flight.
+    pub(crate) async fn reserve_split_keys(
+        &self,
+        manifest: &crate::storage::values::IndexManifest,
+        tree_key: &crate::storage::keys::TreeKey,
+    ) -> Result<(crate::api::PartitionKey, crate::api::PartitionKey)> {
+        let Some(backend) = self.accepting_backend() else {
+            return Err(Error::new(ErrorKind::RuntimeClosed));
+        };
+        let retry = lifecycle::RetryPolicy::for_fixup(&self.config);
+        self.key_pool
+            .reserve_pair(
+                backend.as_ref(),
+                manifest,
+                tree_key,
+                &retry,
+                Some(&self.maintenance_cancel),
+            )
+            .await
+    }
+
+    /// Returns the Runtime's shared snapshot-validated [`PartitionCache`].
+    pub(crate) fn partition_cache_ref(&self) -> &PartitionCache {
+        &self.partition_cache
+    }
+
+    /// Returns the Runtime's shutdown cancellation token for maintenance work.
+    pub(crate) const fn maintenance_cancel(&self) -> &CancellationToken {
+        &self.maintenance_cancel
+    }
+
+    /// Executes a read-only foreground operation (`Search`, `Verify`) inline on
+    /// the caller's task with a stack-owned [`OperationContext`] whose
+    /// `LazySlot` promotes blocking-CPU admission only if offload occurs.
+    pub(crate) async fn run_context_read_inline<T>(
+        self: &Arc<Self>,
+        operation: Operation,
+        index: Option<LogicalIndexId>,
+        options: OperationOptions,
+        work: impl AsyncFnOnce(&OperationContext<B>) -> Result<T>,
+    ) -> Result<T> {
+        let started = Instant::now();
+        let (admission, backend) = match self.admit(operation, &options).await {
+            Ok(admitted) => admitted,
+            Err(error) => {
+                observe_operation(
+                    operation,
+                    OperationOutcome::Error(error.kind()),
+                    Some(&error),
+                    started,
+                );
+                return Err(error);
+            }
+        };
+        let span = trace::operation_span(operation, index);
+        async move {
+            let context = self.build_context(
+                backend,
+                options,
+                CommitBoundary::ReadOnly,
+                ContextAdmission::LazySlot(OnceLock::new()),
+            );
+            let guard = ReadContextGuard::new(operation, started, context, admission);
+            let result = run_with_control(&guard.context.options, work(&guard.context)).await;
+            guard.finish(&result);
+            result
+        }
+        .instrument(span)
+        .await
+    }
+
+    /// Executes a non-offloading read-only foreground operation (`Get`,
+    /// `BatchGet`, `OpenIndex`, `OpenBulkBuild`, `BulkBuildStatus`) inline on
+    /// the caller's task, borrowing `&B` without cloning `Arc<RuntimeInner>`,
+    /// `Arc<B>`, or `Arc<IndexManifest>`.
+    pub(crate) async fn run_borrowed_read_inline<T>(
+        self: &Arc<Self>,
+        operation: Operation,
+        index: Option<LogicalIndexId>,
+        options: OperationOptions,
+        work: impl AsyncFnOnce(&B, &OperationOptions) -> Result<T>,
+    ) -> Result<T> {
+        let started = Instant::now();
+        let (admission, backend) = match self.admit_borrowed(operation, &options).await {
+            Ok(admitted) => admitted,
+            Err(error) => {
+                observe_operation(
+                    operation,
+                    OperationOutcome::Error(error.kind()),
+                    Some(&error),
+                    started,
+                );
+                return Err(error);
+            }
+        };
+        let span = trace::operation_span(operation, index);
+        async move {
+            // Declared before `backend` so LIFO drop always releases the
+            // backend read guard before `InlineAdmission::drop` decrements `activity`.
+            let guard = ReadOperationGuard {
+                operation,
+                started,
+                admission: Some(admission),
+            };
+            let backend = backend;
+            let result = run_with_control(&options, work(&*backend, &options)).await;
+            drop(backend);
+            guard.finish(&result);
+            result
+        }
+        .instrument(span)
+        .await
+    }
+
+    /// Admits one mutating foreground operation and runs it on a spawned task
+    /// behind a [`CommitCancellation`] boundary so an already-started
+    /// irreversible commit finishes cleanly even if the caller drops or cancels
+    /// its future.
+    ///
+    /// Read-only operations execute inline via [`Self::run_borrowed_read_inline`]
+    /// or [`Self::run_context_read_inline`] instead of spawning a task.
     pub(crate) async fn run_foreground<T, F, Fut>(
         self: &Arc<Self>,
         operation: Operation,
@@ -837,171 +979,22 @@ impl<B: Backend> RuntimeInner<B> {
                 return Err(error);
             }
         };
-        let admitted = Admitted {
-            operation,
-            index,
-            options,
-            started,
-            backend,
-        };
-        if is_read_only(operation) {
-            self.run_read_only(admitted, admission, work).await
-        } else {
-            self.run_mutating(admitted, admission.into_owned(), work)
-                .await
-        }
-    }
-
-    /// Lazily promotes an inline read-only operation's stack-resident
-    /// [`InlineAdmission`] into a shared `Arc<OwnedAdmission<B>>` on first
-    /// blocking offload, reusing the same token across multiple offloads within
-    /// one operation.
-    fn promote_inline_admission(self: &Arc<Self>, inline_id: u64) -> AdmissionToken {
-        let mut promoted = self
-            .promoted_inline_ids
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        Arc::clone(promoted.entry(inline_id).or_insert_with(|| {
-            self.promoted_inline_count.fetch_add(1, Ordering::Release);
-            Arc::new(OwnedAdmission {
-                inner: Arc::clone(self),
-            })
-        }))
-    }
-
-    /// Removes and returns the runner-side promoted token for `inline_id` when
-    /// an inline read-only operation previously promoted admission; skips the
-    /// mutex completely via a single `Acquire` load on the inline hot path.
-    fn take_promoted_inline(&self, inline_id: u64) -> Option<AdmissionToken> {
-        if inline_id == 0 || self.promoted_inline_count.load(Ordering::Acquire) == 0 {
-            return None;
-        }
-        let mut promoted = self
-            .promoted_inline_ids
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let token = promoted.remove(&inline_id);
-        if token.is_some() {
-            self.promoted_inline_count.fetch_sub(1, Ordering::Release);
-        }
-        token
-    }
-
-    fn build_context(
-        self: &Arc<Self>,
-        backend: Arc<B>,
-        options: OperationOptions,
-        commit_boundary: CommitBoundary,
-        admission: ContextAdmission,
-    ) -> OperationContext<B> {
-        OperationContext {
-            runtime: Arc::clone(self),
-            backend,
-            options,
-            commit_boundary,
-            admission,
-        }
-    }
-
-    /// Executes one admitted read-only foreground operation inline on the
-    /// caller's task without outer task spawning or commit-boundary state.
-    async fn run_read_only<T, F, Fut>(
-        self: &Arc<Self>,
-        admitted: Admitted<B>,
-        mut admission: InlineAdmission<'_, B>,
-        work: F,
-    ) -> Result<T>
-    where
-        F: FnOnce(OperationContext<B>) -> Fut,
-        Fut: Future<Output = Result<T>>,
-    {
-        let context_admission = if may_spawn_blocking(admitted.operation) {
-            let inline_id = loop {
-                let id = self.next_inline_id.fetch_add(1, Ordering::Relaxed);
-                if id != 0 {
-                    break id;
-                }
-            };
-            admission.inline_id = inline_id;
-            ContextAdmission::LazyInline(inline_id)
-        } else {
-            ContextAdmission::None
-        };
-        let span = trace::operation_span(admitted.operation, admitted.index);
-        async move {
-            // Declare the observer guard before `context` and `work` so LIFO
-            // drop order always drops the read future before releasing
-            // foreground admission and observing the outcome.
-            let guard = ReadOperationGuard {
-                operation: admitted.operation,
-                started: admitted.started,
-                admission: Some(admission),
-            };
-            let cancellation = admitted.options.cancellation().cloned();
-            let deadline = admitted.options.deadline();
-            let context = self.build_context(
-                admitted.backend,
-                admitted.options,
-                CommitBoundary::ReadOnly,
-                context_admission,
-            );
-            let result = if let Err(error) = context.checkpoint() {
-                drop(context);
-                Err(error)
-            } else if cancellation.is_none() && deadline.is_none() {
-                work(context).await
-            } else {
-                tokio::select! {
-                    biased;
-                    () = wait_for_cancellation(cancellation.as_ref()) => Err(Error::new(ErrorKind::Cancelled)),
-                    () = wait_for_deadline(deadline) => Err(Error::new(ErrorKind::DeadlineExceeded)),
-                    result = work(context) => result,
-                }
-            };
-            guard.finish(&result);
-            result
-        }
-        .instrument(span)
-        .await
-    }
-
-    /// Executes one admitted mutating foreground operation on a spawned task
-    /// guarded by [`CommitCancellation`] so started commits finish cleanly even
-    /// if the caller drops or cancels its future.
-    async fn run_mutating<T, F, Fut>(
-        self: &Arc<Self>,
-        admitted: Admitted<B>,
-        admission: OwnedAdmission<B>,
-        work: F,
-    ) -> Result<T>
-    where
-        T: Send + 'static,
-        F: FnOnce(OperationContext<B>) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<T>> + Send + 'static,
-    {
-        let operation = admitted.operation;
-        let started = admitted.started;
-        let shared: AdmissionToken = Arc::new(admission);
-        let context_admission = if may_spawn_blocking(operation) {
-            ContextAdmission::Shared(Arc::clone(&shared))
-        } else {
-            ContextAdmission::None
-        };
-        let cancellation = admitted.options.cancellation().cloned();
-        let deadline = admitted.options.deadline();
+        let shared: AdmissionToken = Arc::new(admission.into_owned());
+        let cancellation = options.cancellation().cloned();
+        let deadline = options.deadline();
         let (commit_cancellation, commit_start) = CommitCancellation::pair();
         let context = self.build_context(
-            admitted.backend,
-            admitted.options,
+            backend,
+            options,
             CommitBoundary::Armed(commit_start),
-            context_admission,
+            ContextAdmission::Shared(Arc::clone(&shared)),
         );
         // `observed` tracks whether the spawned task reported the operation's
         // true outcome; the caller side reports only when it won the
         // cancellation race and the aborted task never reported.
         let observed = Arc::new(AtomicBool::new(false));
         let task_observed = Arc::clone(&observed);
-        let span = trace::operation_span(operation, admitted.index);
+        let span = trace::operation_span(operation, index);
         let mut task = self.executor.spawn(
             async move {
                 let mut guard_admission = Some(shared);
@@ -1053,11 +1046,35 @@ impl<B: Backend> RuntimeInner<B> {
         result
     }
 
-    async fn admit<'a>(
+    /// Lazily allocates one shared `Arc<OwnedAdmission<B>>` for a stack-owned
+    /// `LazySlot` read-only operation when it first offloads blocking CPU work.
+    fn promote_slot_admission(self: &Arc<Self>) -> AdmissionToken {
+        Arc::new(OwnedAdmission {
+            inner: Arc::clone(self),
+        })
+    }
+
+    fn build_context(
+        self: &Arc<Self>,
+        backend: Arc<B>,
+        options: OperationOptions,
+        commit_boundary: CommitBoundary,
+        admission: ContextAdmission,
+    ) -> OperationContext<B> {
+        OperationContext {
+            runtime: Arc::clone(self),
+            backend,
+            options,
+            commit_boundary,
+            admission,
+        }
+    }
+
+    async fn admit_inline<'a>(
         self: &'a Arc<Self>,
         operation: Operation,
         options: &OperationOptions,
-    ) -> Result<(InlineAdmission<'a, B>, Arc<B>)> {
+    ) -> Result<InlineAdmission<'a, B>> {
         check_control(options)?;
         let permit = match self.foreground.try_acquire() {
             Ok(permit) => permit,
@@ -1126,15 +1143,39 @@ impl<B: Backend> RuntimeInner<B> {
         let admission = InlineAdmission {
             inner: self,
             permit: Some(permit),
-            inline_id: 0,
         };
         check_control(options)?;
+        Ok(admission)
+    }
+
+    async fn admit_borrowed<'a>(
+        self: &'a Arc<Self>,
+        operation: Operation,
+        options: &OperationOptions,
+    ) -> Result<(InlineAdmission<'a, B>, AsyncRwLockReadGuard<'a, B>)> {
+        let admission = self.admit_inline(operation, options).await?;
+        // `start_release` only acquires the write lock after `PHASE_CLOSING`
+        // and `activity == 0`, so `try_read` never contends with a writer here.
+        let guard = self
+            .backend
+            .try_read()
+            .map_err(|_| Error::new(ErrorKind::RuntimeClosed))?;
+        let backend = AsyncRwLockReadGuard::try_map(guard, |opt| opt.as_deref())
+            .map_err(|_| Error::new(ErrorKind::RuntimeClosed))?;
+        Ok((admission, backend))
+    }
+
+    async fn admit<'a>(
+        self: &'a Arc<Self>,
+        operation: Operation,
+        options: &OperationOptions,
+    ) -> Result<(InlineAdmission<'a, B>, Arc<B>)> {
+        let admission = self.admit_inline(operation, options).await?;
         let backend = self
             .backend
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .map(Arc::clone)
+            .try_read()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(Arc::clone))
             .ok_or_else(|| Error::new(ErrorKind::RuntimeClosed))?;
         Ok((admission, backend))
     }
@@ -1170,10 +1211,9 @@ impl<B: Backend> RuntimeInner<B> {
             return None;
         }
         self.backend
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .map(Arc::clone)
+            .try_read()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(Arc::clone))
     }
 
     /// Accounts one finished activity — a foreground operation or a stopping
@@ -1191,20 +1231,23 @@ impl<B: Backend> RuntimeInner<B> {
         debug_assert_eq!(prev, PHASE_CLOSING);
         let backend = self
             .backend
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        debug_assert!(backend.is_some());
-        if let Some(backend) = backend {
-            let inner = Arc::clone(self);
-            let executor = self.executor.clone();
-            drop(self.executor.spawn(async move {
+            .try_write()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        let inner = Arc::clone(self);
+        let executor = self.executor.clone();
+        drop(self.executor.spawn(async move {
+            let backend = match backend {
+                Some(backend) => Some(backend),
+                None => inner.backend.write().await.take(),
+            };
+            if let Some(backend) = backend {
                 backend.shutdown().await;
                 let _ = executor.spawn_blocking(move || drop(backend)).await;
-                inner.activity.fetch_or(PHASE_CLOSED, Ordering::Release);
-                inner.terminal.notify_waiters();
-            }));
-        }
+            }
+            inner.activity.fetch_or(PHASE_CLOSED, Ordering::Release);
+            inner.terminal.notify_waiters();
+        }));
     }
 
     fn phase(&self) -> Phase {
@@ -1240,17 +1283,15 @@ enum Phase {
 ///
 /// Releases its borrowed semaphore permit before decrementing `activity`. Can
 /// transfer both permit and activity ownership to [`OwnedAdmission`] eagerly
-/// for spawned mutating operations (`into_owned`) or lazily on first blocking
-/// offload via `inline_id` (`RuntimeInner::promote_inline_admission`).
+/// for spawned mutating operations (`into_owned`) or lazily via a stack-owned
+/// `OnceLock` slot (`finish_with_promoted`) when blocking offload occurs.
 struct InlineAdmission<'a, B: Backend> {
     inner: &'a Arc<RuntimeInner<B>>,
     permit: Option<SemaphorePermit<'a>>,
-    inline_id: u64,
 }
 
 impl<B: Backend> InlineAdmission<'_, B> {
     fn into_owned(mut self) -> OwnedAdmission<B> {
-        debug_assert_eq!(self.inline_id, 0);
         if let Some(permit) = self.permit.take() {
             permit.forget();
         }
@@ -1258,22 +1299,48 @@ impl<B: Backend> InlineAdmission<'_, B> {
             inner: Arc::clone(self.inner),
         }
     }
-}
 
-impl<B: Backend> Drop for InlineAdmission<'_, B> {
-    fn drop(&mut self) {
+    /// Completes a stack-owned `LazySlot` admission: forgets the permit if a
+    /// blocking offload promoted it (transferring release to `OwnedAdmission`),
+    /// or releases permit and activity directly on the warm inline path.
+    fn finish_with_promoted(mut self, promoted: Option<AdmissionToken>) {
         let Some(permit) = self.permit.take() else {
             return;
         };
-        if let Some(token) = self.inner.take_promoted_inline(self.inline_id) {
+        if let Some(token) = promoted {
             permit.forget();
-            // Drop outside `promoted_inline_ids` so `OwnedAdmission::drop` never
-            // triggers shutdown release while holding that mutex.
             drop(token);
         } else {
             drop(permit);
             self.inner.finish_activity();
         }
+    }
+}
+
+impl<B: Backend> Drop for InlineAdmission<'_, B> {
+    fn drop(&mut self) {
+        if let Some(permit) = self.permit.take() {
+            drop(permit);
+            self.inner.finish_activity();
+        }
+    }
+}
+
+async fn run_with_control<T>(
+    options: &OperationOptions,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    check_control(options)?;
+    let cancellation = options.cancellation();
+    let deadline = options.deadline();
+    if cancellation.is_none() && deadline.is_none() {
+        return work.await;
+    }
+    tokio::select! {
+        biased;
+        () = wait_for_cancellation(cancellation) => Err(Error::new(ErrorKind::Cancelled)),
+        () = wait_for_deadline(deadline) => Err(Error::new(ErrorKind::DeadlineExceeded)),
+        result = work => result,
     }
 }
 
@@ -1521,13 +1588,13 @@ mod tests {
     async fn graph_reads_and_queries_run_under_search_admission() {
         let (runtime, _drops) = test_runtime(2);
         runtime
-            .run_foreground(
+            .handle
+            .inner
+            .run_context_read_inline(
                 Operation::Search,
                 None,
                 OperationOptions::default(),
-                |context| async move {
-                    crate::search::cache::graph::tests::exercise_runtime(&context).await
-                },
+                async |context| crate::search::cache::graph::tests::exercise_runtime(context).await,
             )
             .await
             .unwrap();
@@ -1547,15 +1614,16 @@ mod tests {
             let release_first = Arc::clone(&release_first);
             async move {
                 runtime
-                    .run_foreground(
+                    .handle
+                    .inner
+                    .run_borrowed_read_inline(
                         Operation::Get,
                         None,
                         OperationOptions::default(),
-                        move |context| async move {
-                            let _backend = context.backend();
+                        async |_backend, options| {
                             first_started.notify_one();
                             release_first.notified().await;
-                            context.checkpoint()?;
+                            check_control(options)?;
                             Ok(1_u8)
                         },
                     )
@@ -1569,11 +1637,13 @@ mod tests {
             let second_started = Arc::clone(&second_started);
             async move {
                 runtime
-                    .run_foreground(
+                    .handle
+                    .inner
+                    .run_borrowed_read_inline(
                         Operation::Get,
                         None,
                         OperationOptions::default(),
-                        move |_context| async move {
+                        async |_backend, _options| {
                             second_started.store(true, Ordering::SeqCst);
                             Ok(2_u8)
                         },
@@ -1587,11 +1657,13 @@ mod tests {
         assert!(!second_started.load(Ordering::SeqCst));
 
         let saturation_error = runtime
-            .run_foreground(
+            .handle
+            .inner
+            .run_borrowed_read_inline(
                 Operation::Get,
                 None,
                 OperationOptions::default(),
-                |_context| async { Ok(()) },
+                async |_backend, _options| Ok(()),
             )
             .await
             .unwrap_err();
@@ -1628,11 +1700,13 @@ mod tests {
             let release_first = Arc::clone(&release_first);
             async move {
                 runtime
-                    .run_foreground(
+                    .handle
+                    .inner
+                    .run_borrowed_read_inline(
                         Operation::Get,
                         None,
                         OperationOptions::default(),
-                        move |_context| async move {
+                        async |_backend, _options| {
                             first_started.notify_one();
                             release_first.notified().await;
                             Ok(())
@@ -1650,10 +1724,17 @@ mod tests {
             let options = OperationOptions::default().with_cancellation(cancellation.clone());
             async move {
                 runtime
-                    .run_foreground(Operation::Get, None, options, move |_context| async move {
-                        second_started.store(true, Ordering::SeqCst);
-                        Ok(())
-                    })
+                    .handle
+                    .inner
+                    .run_borrowed_read_inline(
+                        Operation::Get,
+                        None,
+                        options,
+                        async |_backend, _options| {
+                            second_started.store(true, Ordering::SeqCst);
+                            Ok(())
+                        },
+                    )
                     .await
             }
         });
@@ -1684,11 +1765,13 @@ mod tests {
     async fn expired_deadline_and_cancelled_token_have_stable_priority() {
         let (runtime, _drops) = test_runtime(1);
         let deadline_error = runtime
-            .run_foreground(
+            .handle
+            .inner
+            .run_borrowed_read_inline(
                 Operation::Get,
                 None,
                 OperationOptions::default().with_deadline(Instant::now()),
-                |_context| async { Ok(()) },
+                async |_backend, _options| Ok(()),
             )
             .await
             .unwrap_err();
@@ -1701,7 +1784,11 @@ mod tests {
             .with_cancellation(cancellation);
 
         let error = runtime
-            .run_foreground(Operation::Get, None, options, |_context| async { Ok(()) })
+            .handle
+            .inner
+            .run_borrowed_read_inline(Operation::Get, None, options, async |_backend, _options| {
+                Ok(())
+            })
             .await
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Cancelled);
@@ -2105,11 +2192,13 @@ mod tests {
             let finish_operation = Arc::clone(&finish_operation);
             async move {
                 runtime
-                    .run_foreground(
+                    .handle
+                    .inner
+                    .run_borrowed_read_inline(
                         Operation::Get,
                         None,
                         OperationOptions::default(),
-                        move |_context| async move {
+                        async |_backend, _options| {
                             operation_started.notify_one();
                             finish_operation.notified().await;
                             Ok(7_u8)
@@ -2125,11 +2214,13 @@ mod tests {
             let queued_started = Arc::clone(&queued_started);
             async move {
                 runtime
-                    .run_foreground(
+                    .handle
+                    .inner
+                    .run_borrowed_read_inline(
                         Operation::Get,
                         None,
                         OperationOptions::default(),
-                        move |_context| async move {
+                        async |_backend, _options| {
                             queued_started.store(true, Ordering::SeqCst);
                             Ok(())
                         },
@@ -2157,11 +2248,13 @@ mod tests {
         assert!(!queued_started.load(Ordering::SeqCst));
 
         let error = runtime
-            .run_foreground(
+            .handle
+            .inner
+            .run_borrowed_read_inline(
                 Operation::Get,
                 None,
                 OperationOptions::default(),
-                |_context| async { Ok(()) },
+                async |_backend, _options| Ok(()),
             )
             .await
             .unwrap_err();
@@ -2213,11 +2306,13 @@ mod tests {
             let finish_operation = Arc::clone(&finish_operation);
             async move {
                 runtime
-                    .run_foreground(
+                    .handle
+                    .inner
+                    .run_borrowed_read_inline(
                         Operation::Get,
                         None,
                         OperationOptions::default(),
-                        move |_context| async move {
+                        async |_backend, _options| {
                             operation_started.notify_one();
                             finish_operation.notified().await;
                             Ok(())
@@ -2288,22 +2383,40 @@ mod tests {
                     Operation::BulkBuildStatus,
                     Operation::Get,
                     Operation::BatchGet,
-                    Operation::Search,
-                    Operation::Verify,
                 ] {
                     let observed = runtime
-                        .run_foreground(
+                        .handle
+                        .inner
+                        .run_borrowed_read_inline(
                             operation,
                             None,
                             OperationOptions::default(),
-                            |_context| async move { Ok(tokio::task::try_id()) },
+                            async |_backend, _options| Ok(tokio::task::try_id()),
                         )
                         .await
-                        .expect("read-only operation succeeds");
+                        .expect("borrowed read-only operation succeeds");
                     assert_eq!(
                         observed,
                         Some(caller),
-                        "read-only operation {operation:?} must run inline on the caller task"
+                        "borrowed read-only operation {operation:?} must run inline on the caller task"
+                    );
+                }
+                for operation in [Operation::Search, Operation::Verify] {
+                    let observed = runtime
+                        .handle
+                        .inner
+                        .run_context_read_inline(
+                            operation,
+                            None,
+                            OperationOptions::default(),
+                            async |_context| Ok(tokio::task::try_id()),
+                        )
+                        .await
+                        .expect("context read-only operation succeeds");
+                    assert_eq!(
+                        observed,
+                        Some(caller),
+                        "context read-only operation {operation:?} must run inline on the caller task"
                     );
                 }
 
@@ -2330,27 +2443,31 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn read_only_context_rejects_commit() {
         let (runtime, _drops) = test_runtime(1);
+        let inner = Arc::clone(&runtime.handle.inner);
+        let (admission, backend) = inner
+            .admit(Operation::Search, &OperationOptions::default())
+            .await
+            .expect("admit");
+        let mut context = inner.build_context(
+            backend,
+            OperationOptions::default(),
+            CommitBoundary::ReadOnly,
+            ContextAdmission::LazySlot(OnceLock::new()),
+        );
         let called = Arc::new(AtomicBool::new(false));
         let called_inner = Arc::clone(&called);
-        let error = runtime
-            .run_foreground(
-                Operation::Get,
-                None,
-                OperationOptions::default(),
-                move |mut context| async move {
-                    context
-                        .commit(move |commit_start| async move {
-                            called_inner.store(true, Ordering::SeqCst);
-                            commit_start.begin()?;
-                            Ok(())
-                        })
-                        .await
-                },
-            )
+        let error = context
+            .commit(move |commit_start| async move {
+                called_inner.store(true, Ordering::SeqCst);
+                commit_start.begin()?;
+                Ok(())
+            })
             .await
             .expect_err("read-only context rejects commit");
         assert_eq!(error.kind(), ErrorKind::Other);
         assert!(!called.load(Ordering::SeqCst));
+        drop(context);
+        drop(admission);
         runtime.shutdown().await.expect("shutdown succeeds");
     }
 
@@ -2370,7 +2487,7 @@ mod tests {
             rt.block_on(async {
                 let (runtime, drops) = test_runtime(1);
 
-                // 1. Mid-flight cancellation interrupts an inline read and observes `cancelled`.
+                // 1. Mid-flight cancellation interrupts an inline borrowed read and observes `cancelled`.
                 let cancellation = CancellationToken::new();
                 let started = Arc::new(Notify::new());
                 let never = Arc::new(Notify::new());
@@ -2383,11 +2500,13 @@ mod tests {
                     }
                 });
                 let error = runtime
-                    .run_foreground(
+                    .handle
+                    .inner
+                    .run_borrowed_read_inline(
                         Operation::Get,
                         None,
                         OperationOptions::default().with_cancellation(cancellation),
-                        move |_context| async move {
+                        async |_backend, _options| {
                             started.notify_one();
                             never.notified().await;
                             Ok(())
@@ -2399,15 +2518,17 @@ mod tests {
                 cancel_trigger.await.expect("trigger task finished");
                 assert_eq!(runtime.handle.inner.foreground.available_permits(), 1);
 
-                // 2. Mid-flight deadline interrupts an inline read and observes `deadline_exceeded`.
+                // 2. Mid-flight deadline interrupts an inline borrowed read and observes `deadline_exceeded`.
                 let never = Arc::new(Notify::new());
                 let error = runtime
-                    .run_foreground(
+                    .handle
+                    .inner
+                    .run_borrowed_read_inline(
                         Operation::BatchGet,
                         None,
                         OperationOptions::default()
                             .with_deadline(Instant::now() + Duration::from_millis(30)),
-                        move |_context| async move {
+                        async |_backend, _options| {
                             never.notified().await;
                             Ok(())
                         },
@@ -2417,18 +2538,18 @@ mod tests {
                 assert_eq!(error.kind(), ErrorKind::DeadlineExceeded);
                 assert_eq!(runtime.handle.inner.foreground.available_permits(), 1);
 
-                // 3. Dropping an in-flight inline read future releases admission
-                //    synchronously and records `cancelled` through ReadOperationGuard.
+                // 3. Dropping an in-flight inline context read future releases admission
+                //    synchronously and records `cancelled` through ReadContextGuard.
                 let started = Arc::new(Notify::new());
                 let never = Arc::new(Notify::new());
-                let mut read = Box::pin(runtime.run_foreground(
+                let mut read = Box::pin(runtime.handle.inner.run_context_read_inline(
                     Operation::Search,
                     None,
                     OperationOptions::default(),
                     {
                         let started = Arc::clone(&started);
                         let never = Arc::clone(&never);
-                        move |_context| async move {
+                        async move |_context| {
                             started.notify_one();
                             never.notified().await;
                             Ok(())
@@ -2506,11 +2627,13 @@ mod tests {
             let runtime = runtime.clone();
             async move {
                 runtime
-                    .run_foreground(
+                    .handle
+                    .inner
+                    .run_context_read_inline(
                         Operation::Search,
                         None,
                         OperationOptions::default(),
-                        move |context| async move {
+                        async |context| {
                             context
                                 .compute(move |options| {
                                     entered_tx.send(()).expect("test waiting for compute entry");
@@ -2560,34 +2683,34 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn lazy_inline_search_admission_avoids_promotion_when_inline_and_isolates_concurrent_offload()
+    async fn lazy_slot_search_admission_avoids_promotion_when_inline_and_isolates_concurrent_offload()
      {
         let (runtime, _drops) = test_runtime(2);
         let inner = &runtime.handle.inner;
         let opts = OperationOptions::default;
 
-        // 1. Pure inline Search never promotes InlineAdmission.
-        runtime
-            .run_foreground(Operation::Search, None, opts(), |ctx| async move {
+        // 1. Pure inline Search never promotes LazySlot.
+        inner
+            .run_context_read_inline(Operation::Search, None, opts(), async |ctx| {
                 let _exec = ctx.search_execution();
                 Ok(())
             })
             .await
             .expect("inline search succeeds");
-        assert_eq!(inner.promoted_inline_count.load(Ordering::Acquire), 0);
-        assert!(inner.promoted_inline_ids.lock().unwrap().is_empty());
         assert_eq!(inner.foreground.available_permits(), 2);
 
         // 2. Concurrent offloaded Search #1 + inline Search #2 under limit=2:
         //    Search #2 returns its permit immediately without disturbing Search #1,
-        //    and a second offload in Search #1 reuses the same promoted entry.
+        //    and a second offload in Search #1 reuses the same promoted token.
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let search1 = tokio::spawn({
             let runtime = runtime.clone();
             async move {
                 runtime
-                    .run_foreground(Operation::Search, None, opts(), move |ctx| async move {
+                    .handle
+                    .inner
+                    .run_context_read_inline(Operation::Search, None, opts(), async |ctx| {
                         ctx.compute(move |_| {
                             entered_tx.send(()).expect("entered");
                             release_rx
@@ -2602,21 +2725,121 @@ mod tests {
             }
         });
         entered_rx.await.expect("search1 entered compute");
-        assert_eq!(inner.promoted_inline_count.load(Ordering::Acquire), 1);
         assert_eq!(inner.foreground.available_permits(), 1);
 
-        runtime
-            .run_foreground(Operation::Search, None, opts(), |_| async { Ok(()) })
+        inner
+            .run_context_read_inline(Operation::Search, None, opts(), async |_| Ok(()))
             .await
             .expect("inline search2 succeeds");
         assert_eq!(inner.foreground.available_permits(), 1);
-        assert_eq!(inner.promoted_inline_count.load(Ordering::Acquire), 1);
 
         release_tx.send(()).expect("release search1");
         assert_eq!(search1.await.expect("join").expect("search1"), 42);
-        assert_eq!(inner.promoted_inline_count.load(Ordering::Acquire), 0);
-        assert!(inner.promoted_inline_ids.lock().unwrap().is_empty());
         assert_eq!(inner.foreground.available_permits(), 2);
         runtime.shutdown().await.expect("shutdown succeeds");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn read_only_runtime_skips_maintenance_allocations_and_serves_inline_reads() {
+        let backend = super::writes::test_backend::MiniBackend::new();
+        let writer = Runtime::new(backend.clone(), RuntimeConfig::default()).expect("writer");
+        let index = writer
+            .create_index(
+                "ro-test",
+                IndexConfig::new(2, crate::api::Metric::L2).unwrap(),
+            )
+            .await
+            .expect("create");
+        index
+            .insert(
+                crate::api::Record::new(
+                    bytes::Bytes::from_static(b"k1"),
+                    vec![1.0_f32, 0.0],
+                    vec![],
+                )
+                .unwrap(),
+            )
+            .await
+            .expect("insert");
+        writer.shutdown().await.expect("writer shutdown");
+
+        let reader =
+            Runtime::new(backend.clone(), RuntimeConfig::read_only()).expect("read-only runtime");
+        assert!(reader.handle.inner.fixups.is_none());
+        assert!(reader.handle.inner.graph_maintenance.is_none());
+
+        let ro_index = reader.open_index("ro-test").await.expect("open");
+        let got = ro_index
+            .get(
+                bytes::Bytes::from_static(b"k1"),
+                crate::api::GetOptions::default(),
+            )
+            .await
+            .expect("get")
+            .expect("present");
+        assert_eq!(got.id(), &bytes::Bytes::from_static(b"k1"));
+
+        let batch = ro_index
+            .batch_get(
+                vec![bytes::Bytes::from_static(b"k1")],
+                crate::api::GetOptions::default(),
+            )
+            .await
+            .expect("batch_get");
+        assert_eq!(batch.len(), 1);
+        assert!(batch[0].is_some());
+
+        let hits = ro_index
+            .search(crate::api::SearchRequest::new([1.0_f32, 0.0], 1).unwrap())
+            .await
+            .expect("search");
+        assert_eq!(hits.hits.len(), 1);
+        assert_eq!(
+            reader.handle.inner.foreground.available_permits(),
+            reader.config().foreground_operation_limit()
+        );
+        reader.shutdown().await.expect("reader shutdown");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lazy_slot_retains_admission_across_drop_until_offload_exits() {
+        let backend = writes::test_backend::MiniBackend::new();
+        let runtime = Runtime::new(
+            backend,
+            RuntimeConfig::read_only()
+                .with_foreground_operation_limit(1)
+                .expect("limit"),
+        )
+        .expect("runtime");
+        let inner = Arc::clone(&runtime.handle.inner);
+        let (admission, backend_arc) = inner
+            .admit(Operation::Search, &OperationOptions::default())
+            .await
+            .expect("admit");
+        assert_eq!(inner.foreground.available_permits(), 0);
+        assert_eq!(inner.activity.load(Ordering::Acquire), 1);
+
+        let context = inner.build_context(
+            backend_arc,
+            OperationOptions::default(),
+            CommitBoundary::ReadOnly,
+            ContextAdmission::LazySlot(OnceLock::new()),
+        );
+        let guard = ReadContextGuard::new(Operation::Search, Instant::now(), context, admission);
+        // Simulate an offloaded blocking task promoting admission via `LazySlot`.
+        let held_by_offload = guard.context.admission_token().expect("promoted");
+
+        // Dropping the caller's ReadContextGuard must NOT release the permit or
+        // activity while the offloaded task still holds its token clone.
+        drop(guard);
+        assert_eq!(inner.foreground.available_permits(), 0);
+        assert_eq!(inner.activity.load(Ordering::Acquire), 1);
+
+        // Once the offloaded task finishes and drops its token, both release.
+        drop(held_by_offload);
+        assert_eq!(inner.foreground.available_permits(), 1);
+        assert_eq!(inner.activity.load(Ordering::Acquire), 0);
+
+        runtime.shutdown().await.expect("shutdown");
     }
 }

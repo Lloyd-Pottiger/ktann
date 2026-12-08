@@ -36,7 +36,10 @@ pub(super) fn decode_vector_into(
     decoder.canonical_f32s_into(dst)
 }
 
-pub(super) fn validate_vector(decoder: &mut Decoder, dimension: usize) -> Result<()> {
+pub(super) fn validate_vector<B: AsRef<[u8]>>(
+    decoder: &mut Decoder<B>,
+    dimension: usize,
+) -> Result<()> {
     decoder.validate_canonical_f32s(dimension)
 }
 
@@ -248,8 +251,33 @@ pub(super) fn validate_fields<B: AsRef<[u8]>>(
     if usize::from(decoder.u16()?) != schema.len() {
         return Err(corrupt());
     }
-    for field in schema {
+    validate_leaf_fields(decoder, schema)
+}
+
+/// Validates uncounted non-Tree-Key leaf fields in place without allocating.
+pub(super) fn validate_leaf_fields<B: AsRef<[u8]>>(
+    decoder: &mut Decoder<B>,
+    leaf_schema: &[FieldSchema],
+) -> Result<()> {
+    for field in leaf_schema {
         let _ = decode_field_scalar(decoder, field.data_type(), field.is_nullable())?;
+    }
+    Ok(())
+}
+
+/// Decodes non-Tree-Key leaf fields into `out`, reusing its allocation and
+/// sharing the single canonical [`decode_field_scalar`] wire decoder.
+pub(super) fn decode_leaf_fields_into<B: AsRef<[u8]>>(
+    decoder: &mut Decoder<B>,
+    leaf_schema: &[FieldSchema],
+    out: &mut Vec<Value>,
+) -> Result<()> {
+    out.clear();
+    for field in leaf_schema {
+        out.push(
+            decode_field_scalar(decoder, field.data_type(), field.is_nullable())?
+                .map_or(Value::Null, TypedScalarRef::to_value),
+        );
     }
     Ok(())
 }

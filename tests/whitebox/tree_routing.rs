@@ -393,10 +393,11 @@ async fn write_beam_is_global_across_parents_at_each_level() {
     beam.rollback().await;
 }
 
-/// Reusing a split-family distance must not turn the beam's existing
-/// candidate multiset into a set and thereby admit an additional branch.
+/// Overlapping split-family hops deduplicate members per body so the write
+/// beam explores distinct child branches rather than repeating one split
+/// family's children inside the beam.
 #[tokio::test]
-async fn split_family_distance_reuse_preserves_beam_multiplicity() {
+async fn split_family_distance_reuse_explores_distinct_beam_candidates() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
     let key = tree_key(1);
@@ -467,15 +468,15 @@ async fn split_family_distance_reuse_preserves_beam_multiplicity() {
     }
     write_topology(&backend, &manifest, values).await;
 
-    // The root beam retains source 2 and target 3. Both resolve the same
-    // family, so level two retains [4, 4, 5, 5]. Removing multiplicity would
-    // admit child 6 and incorrectly change this route to its nearer leaf 12.
+    // The root beam retains source 2 and target 3. Both resolve the same split
+    // family, and deduplicating members per body admits distinct children
+    // [4, 5, 6] into the beam, finding the nearer leaf 12 under parent 6.
     let mut txn = write_txn(&backend, &manifest).await;
     let route = route_leaf_for_write_with_beam(&mut txn, &key, &[0.0], 200, 8)
         .await
         .expect("route through overlapping split family");
-    assert_eq!(route.leaf(), pk(10));
-    assert_eq!(route.parent(), Some(pk(4)));
+    assert_eq!(route.leaf(), pk(12));
+    assert_eq!(route.parent(), Some(pk(6)));
     txn.rollback().await;
 }
 

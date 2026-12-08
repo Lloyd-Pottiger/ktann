@@ -13,6 +13,8 @@
 use std::time::Duration;
 
 use crate::api::{IndexConfig, PartitionKey, Result, RuntimeConfig};
+use crate::observe::labels::FixupKind;
+use crate::observe::metrics;
 use crate::runtime::RetryPolicy;
 use crate::runtime::reads;
 use crate::storage::backend::Backend;
@@ -103,32 +105,121 @@ pub(super) fn split_followups(
         return [Some(left), Some(right), None];
     };
     [
-        is_actionable(config, left, left_header).then_some(left),
-        is_actionable(config, right, right_header).then_some(right),
-        is_actionable(config, parent, parent_header).then_some(parent),
+        maintenance_hints::is_actionable(config, left, left_header).then_some(left),
+        maintenance_hints::is_actionable(config, right, right_header).then_some(right),
+        maintenance_hints::is_actionable(config, parent, parent_header).then_some(parent),
     ]
 }
 
-/// Returns whether one committed Header identifies actionable maintenance.
+/// Records persisted intermediate-state age once for a non-`Ready` maintenance
+/// step.
+pub(super) fn observe_state_age(state: PartitionTransition, now_unix_millis: u64) {
+    let kind = match state {
+        PartitionTransition::Splitting { .. } | PartitionTransition::DrainingSplit { .. } => {
+            FixupKind::Split
+        }
+        PartitionTransition::Merging { .. } => FixupKind::Merge,
+        PartitionTransition::Ready { .. } | PartitionTransition::ReceivingSplit { .. } => return,
+    };
+    metrics::fixup_state_age(kind, now_unix_millis, state.started_at_unix_millis());
+}
+
+/// Shared runtime resources threaded into maintenance state-machine steps.
 ///
-/// The stable root never merges. Intermediate source states remain eligible
-/// regardless of their current count so queue loss or worker retirement can
-/// be recovered by a later hint scan or access.
-pub(crate) fn is_actionable(
-    config: &IndexConfig,
-    partition: PartitionKey,
-    header: PartitionHeader,
-) -> bool {
-    maintenance_hints::is_actionable(config, partition, header)
+/// Standalone whitebox drivers supply [`StepContext::standalone`] with no
+/// runtime key pool, cache, or shutdown cancellation; the Runtime Fixup worker
+/// populates all fields from [`crate::runtime::RuntimeInner`].
+pub(crate) struct StepContext<'a, B: Backend> {
+    pub(crate) retry: &'a RetryPolicy,
+    pub(crate) runtime: Option<&'a crate::runtime::RuntimeInner<B>>,
+    pub(crate) cache: Option<&'a crate::search::cache::PartitionCache>,
+    pub(crate) cancel: Option<&'a tokio_util::sync::CancellationToken>,
+    pub(crate) working_bytes: usize,
+}
+
+impl<B: Backend> Clone for StepContext<'_, B> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<B: Backend> Copy for StepContext<'_, B> {}
+
+impl<'a, B: Backend> StepContext<'a, B> {
+    /// Builds a context for standalone callers without a Runtime.
+    pub(crate) fn standalone(retry: &'a RetryPolicy) -> Self {
+        Self {
+            retry,
+            runtime: None,
+            cache: None,
+            cancel: None,
+            working_bytes: RuntimeConfig::default().routing_working_bytes(),
+        }
+    }
+
+    /// Builds a bounded maintenance [`RoutingExecution`] when a cache is
+    /// available, using the configured working-memory ceiling.
+    pub(crate) fn routing_execution(
+        &self,
+    ) -> Option<crate::runtime::routing_graph::RoutingExecution<'static>> {
+        self.cache?;
+        Some(
+            crate::runtime::routing_graph::RoutingExecution::for_maintenance(
+                self.working_bytes,
+                self.cancel,
+            ),
+        )
+    }
 }
 
 /// Timing and retry policy for one maintenance step.
-pub(crate) struct StepPolicy<'a> {
+pub(crate) struct StepPolicy<'a, B: Backend> {
     pub(crate) now_unix_millis: u64,
     /// Applies to rediscovery; an already progressing worker has no age gate.
     pub(crate) recovery: Option<&'a RuntimeConfig>,
+    pub(crate) runtime: Option<&'a crate::runtime::RuntimeInner<B>>,
     pub(crate) graph: Option<&'a crate::runtime::graph_maintenance::GraphMaintenance>,
     pub(crate) retry: &'a RetryPolicy,
+}
+
+impl<'a, B: Backend> StepPolicy<'a, B> {
+    pub(crate) fn partition_cache(&self) -> Option<&'a crate::search::cache::PartitionCache> {
+        self.runtime
+            .map(crate::runtime::RuntimeInner::partition_cache_ref)
+            .or_else(|| {
+                self.graph
+                    .map(crate::runtime::graph_maintenance::GraphMaintenance::cache)
+            })
+    }
+
+    pub(crate) fn cancellation(&self) -> Option<&'a tokio_util::sync::CancellationToken> {
+        self.runtime
+            .map(crate::runtime::RuntimeInner::maintenance_cancel)
+            .or_else(|| {
+                self.graph
+                    .map(crate::runtime::graph_maintenance::GraphMaintenance::cancellation)
+            })
+    }
+
+    pub(crate) fn working_bytes(&self) -> usize {
+        self.graph
+            .map(crate::runtime::graph_maintenance::GraphMaintenance::working_bytes)
+            .or_else(|| {
+                self.runtime
+                    .map(|runtime| runtime.config().routing_working_bytes())
+            })
+            .unwrap_or_else(|| RuntimeConfig::default().routing_working_bytes())
+    }
+
+    pub(crate) fn context(&self) -> StepContext<'a, B> {
+        StepContext {
+            retry: self.retry,
+            runtime: self.runtime,
+            cache: self.partition_cache(),
+            cancel: self.cancellation(),
+            working_bytes: self.working_bytes(),
+        }
+    }
 }
 
 /// Returns `None` when recovery is due now, or `Some(wait)` when a persisted
@@ -163,7 +254,7 @@ pub(crate) async fn advance<B: Backend>(
     manifest: &IndexManifest,
     tree_key: &TreeKey,
     partition: PartitionKey,
-    policy: StepPolicy<'_>,
+    policy: StepPolicy<'_, B>,
 ) -> Result<Advance> {
     let index = manifest.logical_index_id();
     let mut txn = reads::open_validated_read(backend, manifest).await?;
@@ -187,14 +278,73 @@ pub(crate) async fn advance<B: Backend>(
         return Ok(Advance::Deferred { wait });
     }
     let authority = reads::PartitionRead { txn, header, state };
-    if manifest.config().local_graph().is_some() {
-        return super::graph_topology::advance_observed(
-            backend, manifest, tree_key, partition, policy, authority,
-        )
-        .await;
-    }
     let started_at_unix_millis = policy.now_unix_millis;
-    let retry = policy.retry;
+    let ctx = policy.context();
+    observe_state_age(state, started_at_unix_millis);
+
+    if manifest.config().local_graph().is_some() {
+        // Beginning maintenance is state-only (never modifies internal graphs),
+        // and level-1 leaf drains move only leaf entries; only the four
+        // body-modifying transitions (`Splitting`, internal drains, and
+        // zero-count completions) require `graph_topology`.
+        match state {
+            PartitionTransition::Ready { .. } => {}
+            PartitionTransition::DrainingSplit { .. }
+                if header.level() == 1 && header.entry_count() > 0 =>
+            {
+                return Ok(Advance::split(
+                    split::drain_observed(backend, manifest, tree_key, partition, ctx, authority)
+                        .await
+                        .map(|step| match step {
+                            split::DrainStep::Drained { moved, remaining } => {
+                                split::Advance::Drained { moved, remaining }
+                            }
+                            _ => split::Advance::Idle,
+                        }),
+                ));
+            }
+            PartitionTransition::Merging { .. }
+                if header.level() == 1 && header.entry_count() > 0 =>
+            {
+                return Ok(
+                    match merge::drain_observed(
+                        backend, manifest, tree_key, partition, ctx, authority,
+                    )
+                    .await
+                    {
+                        Ok((merge::DrainStep::Drained { moved, remaining }, followups)) => {
+                            Advance::Merge {
+                                step: Ok(merge::Advance::Drained { moved, remaining }),
+                                followups,
+                                no_ready_target: false,
+                            }
+                        }
+                        Ok((merge::DrainStep::NoReadyTarget, _)) => Advance::Merge {
+                            step: Ok(merge::Advance::Stalled),
+                            followups: Vec::new(),
+                            no_ready_target: true,
+                        },
+                        Ok((_, followups)) => Advance::Merge {
+                            step: Ok(merge::Advance::Idle),
+                            followups,
+                            no_ready_target: false,
+                        },
+                        Err(err) => Advance::Merge {
+                            step: Err(err),
+                            followups: Vec::new(),
+                            no_ready_target: false,
+                        },
+                    },
+                );
+            }
+            _ => {
+                return super::graph_topology::advance_graph_step(
+                    backend, manifest, tree_key, partition, policy, authority,
+                )
+                .await;
+            }
+        }
+    }
 
     match selected {
         Action::Split => Ok(Advance::from_split(
@@ -204,7 +354,7 @@ pub(crate) async fn advance<B: Backend>(
                 tree_key,
                 partition,
                 started_at_unix_millis,
-                retry,
+                ctx,
                 authority,
             )
             .await,
@@ -216,7 +366,7 @@ pub(crate) async fn advance<B: Backend>(
                 tree_key,
                 partition,
                 started_at_unix_millis,
-                retry,
+                ctx,
                 authority,
             )
             .await,
@@ -336,17 +486,17 @@ mod tests {
         let root = topology::root_partition();
         let child = PartitionKey::new(2).expect("child");
 
-        assert!(!is_actionable(
+        assert!(!maintenance_hints::is_actionable(
             &config,
             root,
             header(0, PartitionState::Ready)
         ));
-        assert!(!is_actionable(
+        assert!(!maintenance_hints::is_actionable(
             &config,
             root,
             header(8, PartitionState::Ready)
         ));
-        assert!(!is_actionable(
+        assert!(!maintenance_hints::is_actionable(
             &config,
             child,
             header(9, PartitionState::ReceivingSplit),
@@ -393,7 +543,11 @@ mod tests {
             PartitionState::DrainingSplit,
             PartitionState::Merging,
         ] {
-            assert!(is_actionable(&config, child, header(4, state)));
+            assert!(maintenance_hints::is_actionable(
+                &config,
+                child,
+                header(4, state)
+            ));
         }
     }
 }

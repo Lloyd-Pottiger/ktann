@@ -546,19 +546,19 @@ impl<B: Backend> BulkBuildJob<B> {
 
     /// Reads status with explicit cancellation and deadline control.
     pub async fn status_with_control(&self, options: OperationOptions) -> Result<BulkBuildStatus> {
-        let (manifest, descriptor, retry) = (
-            self.manifest.clone(),
-            self.descriptor.clone(),
-            self.retry_policy(),
-        );
-        self.run_op(
-            Operation::BulkBuildStatus,
-            options,
-            move |mut ctx| async move {
-                lifecycle::build_status(&mut ctx, manifest, descriptor, retry).await
-            },
-        )
-        .await
+        let retry = self.retry_policy();
+        self.runtime
+            .inner
+            .run_borrowed_read_inline(
+                Operation::BulkBuildStatus,
+                Some(self.logical_index_id()),
+                options,
+                async |backend, opts| {
+                    lifecycle::build_status(backend, opts, &self.manifest, &self.descriptor, retry)
+                        .await
+                },
+            )
+            .await
     }
 
     /// Completes sharded construction, loading, validation, and atomic publication.

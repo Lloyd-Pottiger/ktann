@@ -8,12 +8,17 @@
 //! transactional range clear when the backend advertises it, or with bounded
 //! point-delete pages otherwise, and removes the Index Name mapping last.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use tokio_util::sync::CancellationToken;
 use xxhash_rust::xxh3::{xxh3_64, xxh3_128_with_seed};
 
-use crate::api::{Error, ErrorKind, IndexConfig, IndexName, LogicalIndexId, Result, RuntimeConfig};
+use crate::api::{
+    Error, ErrorKind, IndexConfig, IndexName, LogicalIndexId, OperationOptions, Result,
+    RuntimeConfig,
+};
 use crate::observe::labels::Operation;
 use crate::observe::{metrics, trace};
 use crate::storage::backend::{Backend, Capabilities, ScanLimits, WriteTxn};
@@ -31,6 +36,64 @@ const ROTATION_SEED_SECOND_DOMAIN: u64 = 0x4b54_414e_4e01_b102;
 
 /// Process-local retry-jitter sequence; timing is not persistent protocol.
 static RETRY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// Returns one process-local pseudorandom jitter word seeded with per-process
+/// wall-clock, PID, and address entropy so concurrent processes pick disjoint
+/// backoff delays and hint shuffles.
+pub(crate) fn next_jitter_word() -> u64 {
+    static PROCESS_SEED: OnceLock<u64> = OnceLock::new();
+    let seed = *PROCESS_SEED.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0_u128, |elapsed| elapsed.as_nanos());
+        let pid = u64::from(std::process::id());
+        let addr = (&RETRY_SEQUENCE as *const AtomicU64 as usize) as u64;
+        let mut buf = [0_u8; 32];
+        buf[..16].copy_from_slice(&nanos.to_le_bytes());
+        buf[16..24].copy_from_slice(&pid.to_le_bytes());
+        buf[24..32].copy_from_slice(&addr.to_le_bytes());
+        xxh3_64(&buf)
+    });
+    let sequence = RETRY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    xxh3_64(&(sequence ^ seed).to_le_bytes())
+}
+
+/// Returns the capped pre-jitter exponential backoff interval for `attempt`.
+pub(crate) fn backoff_interval(initial: Duration, max: Duration, attempt: u32) -> Duration {
+    let shift = attempt.min(31);
+    initial
+        .checked_mul(1_u32.checked_shl(shift).unwrap_or(u32::MAX))
+        .map_or(max, |backoff| backoff.min(max))
+}
+
+/// Applies full jitter within `[0, interval]` for one sample word.
+///
+/// The scaled product never exceeds `interval`; saturating conversion keeps
+/// even `u64::MAX`-scale intervals inside a `Duration`.
+pub(crate) fn full_jitter(interval: Duration, sample: u64) -> Duration {
+    let jittered_nanos = u128::from(sample)
+        .checked_mul(interval.as_nanos())
+        .map_or(u128::MAX, |product| product / u128::from(u64::MAX));
+    Duration::from_nanos(u64::try_from(jittered_nanos).unwrap_or(u64::MAX))
+}
+
+/// Computes one full-jittered exponential backoff delay in
+/// `[0, min(initial * 2^attempt, max)]`.
+pub(crate) fn backoff_delay(initial: Duration, max: Duration, attempt: u32) -> Duration {
+    let interval = backoff_interval(initial, max, attempt);
+    if interval.is_zero() {
+        return Duration::ZERO;
+    }
+    full_jitter(interval, next_jitter_word())
+}
+
+/// Applies equal jitter within `[interval / 2, interval]` for low-frequency
+/// periodic timers so sweeps spread across processes without firing near zero.
+pub(crate) fn half_jitter(interval: Duration) -> Duration {
+    let half = interval / 2;
+    let remainder = interval.saturating_sub(half);
+    half.saturating_add(full_jitter(remainder, next_jitter_word()))
+}
 
 /// Whole-operation retry policy copied from one validated RuntimeConfig.
 #[derive(Clone, Copy, Debug)]
@@ -65,36 +128,42 @@ impl RetryPolicy {
     }
 
     /// Returns the capped pre-jitter backoff interval for one failed attempt.
+    #[cfg(test)]
     fn interval(self, failed_attempts: u32) -> Duration {
-        let shift = failed_attempts.min(31);
-        self.initial_backoff
-            .checked_mul(1_u32.checked_shl(shift).unwrap_or(u32::MAX))
-            .map_or(self.max_backoff, |backoff| backoff.min(self.max_backoff))
-    }
-
-    /// Applies full jitter within `interval` for one sample word.
-    ///
-    /// The scaled product never exceeds the interval; saturating conversion
-    /// keeps even `u64::MAX`-scale intervals inside a `Duration`.
-    fn jittered(interval: Duration, sample: u64) -> Duration {
-        let jittered_nanos = u128::from(sample)
-            .checked_mul(interval.as_nanos())
-            .map_or(u128::MAX, |product| product / u128::from(u64::MAX));
-        Duration::from_nanos(u64::try_from(jittered_nanos).unwrap_or(u64::MAX))
+        backoff_interval(self.initial_backoff, self.max_backoff, failed_attempts)
     }
 
     /// Waits the jittered backoff interval for one failed attempt.
     pub(crate) async fn wait(self, failed_attempts: u32) {
-        let interval = self.interval(failed_attempts);
-        if !interval.is_zero() {
-            // Full jitter in the current interval. The process-local sequence is
-            // mixed through the deterministic XXH3 word stream; no persistent
-            // algorithm depends on the chosen value.
-            let sequence = RETRY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-            let sample = xxh3_64(&sequence.to_le_bytes());
-            let jittered = Self::jittered(interval, sample);
-            if !jittered.is_zero() {
+        let jittered = backoff_delay(self.initial_backoff, self.max_backoff, failed_attempts);
+        if !jittered.is_zero() {
+            tokio::time::sleep(jittered).await;
+        }
+    }
+
+    /// Waits the jittered backoff interval for one failed attempt, aborting
+    /// immediately with `ErrorKind::Cancelled` if `cancel` triggers.
+    pub(crate) async fn wait_cancellable(
+        self,
+        failed_attempts: u32,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<()> {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(Error::new(ErrorKind::Cancelled));
+        }
+        let jittered = backoff_delay(self.initial_backoff, self.max_backoff, failed_attempts);
+        if jittered.is_zero() {
+            return Ok(());
+        }
+        match cancel {
+            Some(token) => tokio::select! {
+                biased;
+                () = token.cancelled() => Err(Error::new(ErrorKind::Cancelled)),
+                () = tokio::time::sleep(jittered) => Ok(()),
+            },
+            None => {
                 tokio::time::sleep(jittered).await;
+                Ok(())
             }
         }
     }
@@ -133,12 +202,27 @@ impl RetryPolicy {
         operation: Operation,
         failed_attempts: &mut u32,
     ) -> Result<()> {
+        self.wait_or_exhaust_cancellable(operation, failed_attempts, None)
+            .await
+    }
+
+    /// Cancellation-aware variant of [`Self::wait_or_exhaust`] for maintenance
+    /// loops that must exit promptly on Runtime shutdown.
+    pub(crate) async fn wait_or_exhaust_cancellable(
+        self,
+        operation: Operation,
+        failed_attempts: &mut u32,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<()> {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(Error::new(ErrorKind::Cancelled));
+        }
         if self.would_exhaust(*failed_attempts) {
             return Err(Error::new(ErrorKind::ContentionExhausted));
         }
         metrics::write_retried(operation);
         trace::write_retrying(operation, failed_attempts.saturating_add(1));
-        self.wait(*failed_attempts).await;
+        self.wait_cancellable(*failed_attempts, cancel).await?;
         *failed_attempts += 1;
         Ok(())
     }
@@ -155,6 +239,13 @@ pub(crate) fn now_unix_millis() -> u64 {
         .unwrap_or(0)
 }
 
+/// Result of [`create_index`] / [`reserve_index`], distinguishing a brand-new
+/// empty index committed by this call from an idempotent reopen or recovery.
+pub(crate) struct CreateOutcome {
+    pub(crate) manifest: IndexManifest,
+    pub(crate) freshly_created: bool,
+}
+
 /// Creates one Active Logical Index idempotently for `name`.
 ///
 /// A definite transaction abort restarts the complete create attempt from a
@@ -168,7 +259,7 @@ pub(crate) async fn create_index<B: Backend>(
     name: IndexName,
     config: IndexConfig,
     retry: RetryPolicy,
-) -> Result<IndexManifest> {
+) -> Result<CreateOutcome> {
     reserve_index(context, name, config, None, retry).await
 }
 
@@ -180,7 +271,7 @@ pub(crate) async fn reserve_index<B: Backend>(
     config: IndexConfig,
     descriptor: Option<crate::storage::values::BuildDescriptor>,
     retry: RetryPolicy,
-) -> Result<IndexManifest> {
+) -> Result<CreateOutcome> {
     let mut failed_attempts = 0_u32;
     loop {
         context.checkpoint()?;
@@ -208,11 +299,20 @@ pub(crate) async fn reserve_index<B: Backend>(
                         .get_for_update(LogicalKey::BuildState(entry.logical_index_id()))
                         .await?;
                     txn.rollback().await;
-                    return classify_build(manifest, &config, expected, stored)
-                        .map(ReservationAttempt::Complete);
+                    return classify_build(manifest, &config, expected, stored).map(|manifest| {
+                        ReservationAttempt::Complete(CreateOutcome {
+                            manifest,
+                            freshly_created: false,
+                        })
+                    });
                 }
                 txn.rollback().await;
-                return classify_existing(manifest, &config).map(ReservationAttempt::Complete);
+                return classify_existing(manifest, &config).map(|manifest| {
+                    ReservationAttempt::Complete(CreateOutcome {
+                        manifest,
+                        freshly_created: false,
+                    })
+                });
             }
 
             let next_high_water = allocator
@@ -263,7 +363,10 @@ pub(crate) async fn reserve_index<B: Backend>(
             }
 
             match context.commit(move |start| txn.commit_with(start)).await {
-                Ok(()) => Ok(ReservationAttempt::Complete(manifest)),
+                Ok(()) => Ok(ReservationAttempt::Complete(CreateOutcome {
+                    manifest,
+                    freshly_created: true,
+                })),
                 Err(error) if error.kind() == ErrorKind::CommitOutcomeUnknown => {
                     Ok(ReservationAttempt::Recover(logical_index_id))
                 }
@@ -274,15 +377,19 @@ pub(crate) async fn reserve_index<B: Backend>(
         // Keep recovery outside the retryable attempt: an error while resolving
         // an uncertain commit must never allocate a new identity.
         match attempted {
-            Ok(ReservationAttempt::Complete(manifest)) => return Ok(manifest),
+            Ok(ReservationAttempt::Complete(outcome)) => return Ok(outcome),
             Ok(ReservationAttempt::Recover(id)) => {
-                return recover_create(
+                let manifest = recover_create(
                     backend.as_ref(),
                     &name,
                     &config,
                     descriptor.as_ref().map(|d| (id, d)),
                 )
-                .await;
+                .await?;
+                return Ok(CreateOutcome {
+                    manifest,
+                    freshly_created: false,
+                });
             }
             Err(error) if error.kind() == ErrorKind::RetryableAbort => {}
             Err(error) => return Err(error),
@@ -302,7 +409,7 @@ pub(crate) async fn reserve_index<B: Backend>(
 
 /// A reservation is complete, or its uncertain commit needs identity-bound recovery.
 enum ReservationAttempt {
-    Complete(IndexManifest),
+    Complete(CreateOutcome),
     Recover(LogicalIndexId),
 }
 
@@ -366,15 +473,15 @@ fn classify_existing(manifest: IndexManifest, config: &IndexConfig) -> Result<In
     }
 }
 
-/// Opens the current Active Manifest for one Index Name.
+/// Opens the current Active Manifest for one Index Name using a borrowed
+/// backend and operation control.
 pub(crate) async fn open_index<B: Backend>(
-    context: &mut OperationContext<B>,
-    name: IndexName,
+    backend: &B,
+    options: &OperationOptions,
+    name: &IndexName,
     retry: RetryPolicy,
 ) -> Result<IndexManifest> {
-    let backend = context.backend_ref();
-    let name = &name;
-    retry_read(&context.options, retry, || async move {
+    retry_read(options, retry, || async move {
         let raw = backend.begin_read().await?;
         let mut txn = ReadLogicalTxn::bootstrap(raw);
         let name_key = LogicalKey::IndexNameDirectory(name.clone());
@@ -726,13 +833,12 @@ fn id_exhausted() -> Error {
 
 /// Reopens durable request metadata; no source file IO runs on the executor.
 pub(crate) async fn open_build<B: Backend>(
-    context: &mut OperationContext<B>,
-    name: IndexName,
+    backend: &B,
+    options: &OperationOptions,
+    name: &IndexName,
     retry: RetryPolicy,
 ) -> Result<(IndexManifest, crate::storage::values::BuildDescriptor)> {
-    let backend = context.backend_ref();
-    let name = &name;
-    retry_read(&context.options, retry, || async move {
+    retry_read(options, retry, || async move {
         let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
         let entry = match txn
             .get(LogicalKey::IndexNameDirectory(name.clone()))
@@ -762,17 +868,15 @@ pub(crate) async fn open_build<B: Backend>(
 
 /// Reads only the original identity; a reused name cannot retarget a job.
 pub(crate) async fn build_status<B: Backend>(
-    context: &mut OperationContext<B>,
-    expected: IndexManifest,
-    descriptor: crate::storage::values::BuildDescriptor,
+    backend: &B,
+    options: &OperationOptions,
+    expected: &IndexManifest,
+    descriptor: &crate::storage::values::BuildDescriptor,
     retry: RetryPolicy,
 ) -> Result<crate::api::BulkBuildStatus> {
     use crate::api::BulkBuildStatus;
     use crate::storage::values::{BuildPhase, BuildUnit};
-    let backend = context.backend_ref();
-    let expected = &expected;
-    let descriptor = &descriptor;
-    retry_read(&context.options, retry, || async move {
+    retry_read(options, retry, || async move {
         let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
         let id = expected.logical_index_id();
         let manifest = match txn.get(LogicalKey::Manifest(id)).await? {
@@ -897,20 +1001,47 @@ mod tests {
             0x0123_4567_89AB_CDEF,
         ];
         for sample in samples {
-            let jittered = RetryPolicy::jittered(interval, sample);
+            let jittered = full_jitter(interval, sample);
             assert!(jittered <= interval, "sample {sample}: {jittered:?}");
         }
-        assert_eq!(RetryPolicy::jittered(interval, 0), Duration::ZERO);
+        assert_eq!(full_jitter(interval, 0), Duration::ZERO);
         // A full-range sample scales to exactly the interval.
-        assert_eq!(RetryPolicy::jittered(interval, u64::MAX), interval);
+        assert_eq!(full_jitter(interval, u64::MAX), interval);
         // A zero interval never sleeps.
-        assert_eq!(
-            RetryPolicy::jittered(Duration::ZERO, u64::MAX),
-            Duration::ZERO
-        );
+        assert_eq!(full_jitter(Duration::ZERO, u64::MAX), Duration::ZERO);
         // Huge intervals saturate conversion instead of panicking.
         let huge = Duration::from_secs(u64::MAX);
-        assert!(RetryPolicy::jittered(huge, u64::MAX) <= huge);
+        assert!(full_jitter(huge, u64::MAX) <= huge);
+
+        // Equal jitter stays within [interval / 2, interval].
+        for _ in 0..32 {
+            let d = half_jitter(interval);
+            assert!(d >= interval / 2 && d <= interval, "half_jitter={d:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wait_cancellable_aborts_long_backoff_promptly() {
+        let retry = policy(4, Duration::from_secs(60), Duration::from_secs(60));
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            trigger.cancel();
+        });
+        let mut failed_attempts = 0_u32;
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            retry.wait_or_exhaust_cancellable(
+                Operation::SplitFixup,
+                &mut failed_attempts,
+                Some(&cancel),
+            ),
+        )
+        .await
+        .expect("cancelled wait exits promptly");
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::Cancelled);
+        assert_eq!(failed_attempts, 0);
     }
 
     #[test]

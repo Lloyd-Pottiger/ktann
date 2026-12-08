@@ -10,6 +10,8 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use tokio_util::sync::CancellationToken;
+
 use super::{
     AdmissionToken, LazyAdmission, OperationContext, check_control, compute::controlled_compute,
 };
@@ -73,6 +75,24 @@ pub(crate) struct RoutingExecution<'a> {
 }
 
 impl RoutingExecution<'static> {
+    /// Builds a maintenance execution context with optional shutdown
+    /// cancellation, bounded working-memory budget, and no foreground
+    /// admission.
+    pub(crate) fn for_maintenance(
+        working_bytes: usize,
+        cancel: Option<&CancellationToken>,
+    ) -> Self {
+        let mut options = OperationOptions::default();
+        if let Some(token) = cancel {
+            options = options.with_cancellation(token.clone());
+        }
+        Self {
+            options: Cow::Owned(options),
+            admission: ExecutionAdmission::None,
+            working_bytes,
+        }
+    }
+
     /// Constructs a test execution context with default operation options and
     /// no foreground admission, running the production inline/offload policy.
     #[cfg(test)]
@@ -228,11 +248,11 @@ impl RoutingExecution<'_> {
 
     /// Executes foreground write routing over one already-prefetched
     /// [`GraphRead`] (from [`crate::search::cache::graph::GraphBatch`]), reusing
-    /// `workspace` (HNSW scratch and candidate buffer) across every member and
-    /// parent.
+    /// `workspace` (HNSW scratch and candidate buffer) across every distinct
+    /// member and parent.
     #[expect(
         clippy::too_many_arguments,
-        reason = "batched write routing binds cache, dimension, prefetched read, query slices, member specs, beam, workspace, and hit callback"
+        reason = "batched write routing binds cache, dimension, prefetched read, query slices, member indices, beam, workspace, and hit callback"
     )]
     pub(crate) async fn route_write_graph_read(
         &self,
@@ -240,12 +260,12 @@ impl RoutingExecution<'_> {
         dimension: usize,
         read: GraphRead,
         routings: &[&[f32]],
-        members: &[(usize, usize)],
+        members: &[usize],
         beam: usize,
         workspace: QueryWorkspace,
-        mut on_hit: impl FnMut(usize, usize, PartitionKey, f64),
-    ) -> Result<(RoutingGraph, QueryWorkspace)> {
-        let (graph, workspace, offloaded_hits) = self
+        mut on_hit: impl FnMut(usize, PartitionKey, f64),
+    ) -> Result<QueryWorkspace> {
+        let (_graph, workspace, offloaded_hits) = self
             .execute_prefetched_graph(
                 cache,
                 read,
@@ -262,7 +282,7 @@ impl RoutingExecution<'_> {
                     )
                 },
                 |(), graph, mut workspace, check| {
-                    for &(member, repetitions) in members {
+                    for &member in members {
                         graph.write_search_with_workspace(
                             routings[member],
                             beam,
@@ -271,7 +291,7 @@ impl RoutingExecution<'_> {
                             check,
                         )?;
                         for &(child, distance) in workspace.candidates() {
-                            on_hit(member, repetitions, child, distance);
+                            on_hit(member, child, distance);
                         }
                     }
                     Ok((graph, workspace, None))
@@ -282,14 +302,14 @@ impl RoutingExecution<'_> {
                     packed_queries
                         .try_reserve_exact(members.len().checked_mul(dimension).ok_or_else(limit)?)
                         .map_err(|_| limit())?;
-                    for &(member, _) in members {
+                    for &member in members {
                         packed_queries.extend_from_slice(routings[member]);
                     }
-                    let mut member_specs = Vec::new();
-                    member_specs
+                    let mut member_ids = Vec::new();
+                    member_ids
                         .try_reserve_exact(members.len())
                         .map_err(|_| limit())?;
-                    member_specs.extend_from_slice(members);
+                    member_ids.extend_from_slice(members);
                     Ok(
                         move |graph: RoutingGraph,
                               mut scratch: QueryWorkspace,
@@ -297,9 +317,9 @@ impl RoutingExecution<'_> {
                             let mut flat_hits = Vec::new();
                             let mut hit_counts = Vec::new();
                             hit_counts
-                                .try_reserve_exact(member_specs.len())
+                                .try_reserve_exact(member_ids.len())
                                 .map_err(|_| limit())?;
-                            for (&(member, repetitions), query) in member_specs
+                            for (&member, query) in member_ids
                                 .iter()
                                 .zip(packed_queries.chunks_exact(dimension))
                             {
@@ -311,7 +331,7 @@ impl RoutingExecution<'_> {
                                     check,
                                 )?;
                                 let hits = scratch.candidates();
-                                hit_counts.push((member, repetitions, hits.len()));
+                                hit_counts.push((member, hits.len()));
                                 flat_hits.extend_from_slice(hits);
                             }
                             Ok((graph, scratch, Some((hit_counts, flat_hits))))
@@ -322,14 +342,14 @@ impl RoutingExecution<'_> {
             .await?;
         if let Some((hit_counts, flat_hits)) = offloaded_hits {
             let mut cursor = 0_usize;
-            for (member, repetitions, count) in hit_counts {
+            for (member, count) in hit_counts {
                 for &(child, distance) in &flat_hits[cursor..cursor + count] {
-                    on_hit(member, repetitions, child, distance);
+                    on_hit(member, child, distance);
                 }
                 cursor += count;
             }
         }
-        Ok((graph, workspace))
+        Ok(workspace)
     }
 }
 

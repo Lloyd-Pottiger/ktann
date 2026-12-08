@@ -57,13 +57,23 @@ impl ChildEntry {
         self.model.components()
     }
 
-    /// Returns the unframed `PartitionCentroid` payload slice inside a `ValueCodec`-encoded `ChildEntry`.
-    pub(crate) fn encoded_centroid_slice(encoded: &[u8]) -> Result<&[u8]> {
-        // Layout: `[tag: 1B][child: u64][centroid payload...]`.
-        encoded
+    /// Returns the unframed `PartitionCentroid` payload slice inside a
+    /// `ValueCodec`-encoded `ChildEntry`, checking tag and exact payload byte
+    /// length (`1 + 8 + dimension * 4 + 8`) fail-closed as `Corruption`.
+    pub(crate) fn encoded_centroid_slice(encoded: &[u8], dimension: usize) -> Result<&[u8]> {
+        // Layout: `[tag: 1B][child: u64][centroid f32s: dimension * 4][dispersion: u64]`.
+        let expected_centroid_len = dimension
+            .checked_mul(4)
+            .and_then(|n| n.checked_add(8))
+            .ok_or_else(corrupt)?;
+        let rest = encoded
             .strip_prefix(&[super::TAG_CHILD_ENTRY])
-            .and_then(|rest| rest.get(8..))
-            .ok_or_else(corrupt)
+            .ok_or_else(corrupt)?;
+        let centroid = rest.get(8..).ok_or_else(corrupt)?;
+        if centroid.len() != expected_centroid_len {
+            return Err(corrupt());
+        }
+        Ok(centroid)
     }
 }
 
@@ -236,10 +246,7 @@ pub(super) fn encode_leaf_entry(
     manifest: &IndexManifest,
     entry: &LeafEntry,
 ) -> Result<()> {
-    encode_record_id(encoder, &entry.record_id)?;
-    encode_leaf_fields(encoder, manifest.leaf_field_schemas(), &entry.fields)?;
     let dimension = manifest.config().dimension();
-    let expected = rabitq::encoded_len(dimension)?;
     let rabitq = match &entry.rabitq {
         LeafRaBitQ::Validated(validated) => {
             if validated.dimension() != dimension {
@@ -252,8 +259,36 @@ pub(super) fn encode_leaf_entry(
             bytes
         }
     };
-    debug_assert_eq!(rabitq.len(), expected);
-    encoder.bytes(rabitq);
+    encode_leaf_entry_raw(encoder, manifest, &entry.record_id, &entry.fields, rabitq)
+}
+
+pub(super) fn encode_leaf_entry_parts(
+    encoder: &mut Encoder,
+    manifest: &IndexManifest,
+    record_id: &[u8],
+    fields: &[Value],
+    rabitq: &ValidatedRaBitQ,
+) -> Result<()> {
+    if rabitq.dimension() != manifest.config().dimension() {
+        return Err(Error::invalid_argument());
+    }
+    encode_leaf_entry_raw(encoder, manifest, record_id, fields, rabitq.as_bytes())
+}
+
+fn encode_leaf_entry_raw(
+    encoder: &mut Encoder,
+    manifest: &IndexManifest,
+    record_id: &[u8],
+    fields: &[Value],
+    rabitq_bytes: &[u8],
+) -> Result<()> {
+    encode_record_id(encoder, record_id)?;
+    encode_leaf_fields(encoder, manifest.leaf_field_schemas(), fields)?;
+    debug_assert_eq!(
+        rabitq_bytes.len(),
+        rabitq::encoded_len(manifest.config().dimension())?
+    );
+    encoder.bytes(rabitq_bytes);
     Ok(())
 }
 
@@ -351,7 +386,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             PartitionCentroid::encoded_payload_slice(&enc_c).unwrap(),
-            ChildEntry::encoded_centroid_slice(&enc_child).unwrap()
+            ChildEntry::encoded_centroid_slice(&enc_child, 4).unwrap()
         );
         assert_eq!(
             PartitionCentroid::encoded_payload_slice(&enc_child)
@@ -360,7 +395,22 @@ mod tests {
             ErrorKind::Corruption
         );
         assert_eq!(
-            ChildEntry::encoded_centroid_slice(&enc_c)
+            ChildEntry::encoded_centroid_slice(&enc_c, 4)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
+        // Truncated or trailing-byte ChildEntry payloads must fail closed.
+        assert_eq!(
+            ChildEntry::encoded_centroid_slice(&enc_child[..enc_child.len() - 1], 4)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
+        let mut with_trailing = enc_child.clone();
+        with_trailing.push(0);
+        assert_eq!(
+            ChildEntry::encoded_centroid_slice(&with_trailing, 4)
                 .unwrap_err()
                 .kind(),
             ErrorKind::Corruption

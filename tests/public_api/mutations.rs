@@ -170,6 +170,65 @@ async fn batch_mutate_is_all_or_nothing_on_item_failure() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mixed_batch_reports_earliest_item_error_in_input_order() {
+    let backend = backend(TestConfig::default());
+    let runtime = Runtime::new(backend.clone(), crate::support::manual_maintenance_config())
+        .expect("runtime is valid");
+    let index = make_index(&runtime).await;
+    let manifest = read_manifest(&backend, index.logical_index_id()).await;
+
+    index
+        .insert(record(&rid(1), 1.0, 1))
+        .await
+        .expect("insert 1");
+    index
+        .insert(record(&rid(2), 2.0, 1))
+        .await
+        .expect("insert 2");
+
+    // Remove rid(2)'s RecordLocation to create an orphan VectorRecord so an
+    // Upsert on rid(2) fails closed with Corruption during location decoding.
+    let raw = backend.begin_write().await.expect("begin write");
+    let mut txn = WriteLogicalTxn::for_index(
+        raw,
+        &manifest,
+        backend.hard_limits(),
+        backend.admission_budget(),
+    );
+    txn.delete(LogicalKey::Location {
+        index: manifest.logical_index_id(),
+        id: rid(2),
+    })
+    .await
+    .expect("delete location");
+    txn.commit().await.expect("commit orphan");
+
+    // Position 0 (duplicate Insert) must report before position 1 (corrupt Upsert).
+    let insert_first = index
+        .batch_mutate(vec![
+            Mutation::Insert(record(&rid(1), 3.0, 1)),
+            Mutation::Upsert(record(&rid(2), 4.0, 1)),
+        ])
+        .await
+        .expect_err("duplicate insert at position 0");
+    assert_eq!(insert_first.kind(), ErrorKind::RecordAlreadyExists);
+    assert_eq!(insert_first.position(), Some(0));
+
+    // Reversing the order must report Corruption at position 0 before position 1.
+    let upsert_first = index
+        .batch_mutate(vec![
+            Mutation::Upsert(record(&rid(2), 4.0, 1)),
+            Mutation::Insert(record(&rid(1), 3.0, 1)),
+        ])
+        .await
+        .expect_err("corrupt upsert at position 0");
+    assert_eq!(upsert_first.kind(), ErrorKind::Corruption);
+    assert_eq!(upsert_first.position(), Some(0));
+
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn empty_batch_succeeds_without_storage_work() {
     let backend = backend(TestConfig::default());
     let runtime = make_runtime(backend.clone());
@@ -684,12 +743,13 @@ async fn batched_inserts_share_routing_and_apply_writes_once() {
     assert_eq!(outcomes.len(), N);
 
     let counts = backend.operation_counts();
-    // One grouped descent for the whole batch: one combined read for the
-    // Tree Manifest and root Header, one batched Header read for both Ready
-    // leaves (skipping State reads under ADR 0019), and one standalone Child
-    // Entry scan for the single root body, independent of the batch size.
-    assert_eq!(counts.get, 0, "plain reads: {counts:?}");
-    assert_eq!(counts.batch_get, 2, "batched authority reads: {counts:?}");
+    // One grouped descent for the whole batch: one point read for the steady-state
+    // root Header (skipping Tree Manifest), one plain batched Header read for both
+    // Ready leaves (skipping State reads under ADR 0019 and keeping all descent
+    // authority reads unlocked), and one standalone Child Entry scan for the
+    // single root body, independent of the batch size.
+    assert_eq!(counts.get, 1, "steady-state root Header read: {counts:?}");
+    assert_eq!(counts.batch_get, 1, "batched leaf Header read: {counts:?}");
     assert_eq!(counts.scan, 1, "single-body root scan: {counts:?}");
     assert_eq!(counts.batch_scan, 0, "batched scan rounds: {counts:?}");
     // The whole attempt lands in one backend write call: every record-group
@@ -698,20 +758,16 @@ async fn batched_inserts_share_routing_and_apply_writes_once() {
     assert_eq!(counts.insert, 0, "unique inserts: {counts:?}");
     assert_eq!(counts.batch_mutate, 1, "one write call: {counts:?}");
     // The Manifest validation is the only update-protected point read: every
-    // membership read rides a batch — the leaf Headers and incoming edges
-    // through the route validation, the record-group checks and leaf
-    // Synopses through the prefetch — and is re-read from the
-    // transaction-local cache.
+    // membership read rides one coalesced batch — routed leaf Headers, incoming
+    // edges, record-group checks, Leaf Entries, and leaf Synopses — and is
+    // re-read from the transaction-local cache.
     assert_eq!(
         counts.get_for_update, 1,
         "point reads independent of N: {counts:?}"
     );
-    // One batched update-protected read validates the routed leaves' Headers
-    // and incoming edges, and one prefetches every record's Record, Location,
-    // Leaf Entry, and target Synopsis keys.
     assert_eq!(
-        counts.batch_get_for_update, 2,
-        "batched update reads: {counts:?}"
+        counts.batch_get_for_update, 1,
+        "single coalesced validation + membership prefetch batch: {counts:?}"
     );
 
     // All records, including a partial routing group, land in the correct leaf.
@@ -783,9 +839,15 @@ async fn batched_routing_reads_authority_once_per_tree_level() {
         .expect("batch insert");
 
     let counts = backend.operation_counts();
-    // The route reads the root, both level-two candidates, and all level-one
-    // candidates as three authority waves.
-    assert_eq!(counts.batch_get, 3, "authority waves: {counts:?}");
+    // The route reads the root Header in one point read (skipping steady-state
+    // Tree Manifest) and both level-two and level-one candidates as two batched
+    // authority waves, followed by one coalesced validation + membership batch.
+    assert_eq!(counts.get, 1, "root Header read: {counts:?}");
+    assert_eq!(counts.batch_get, 2, "authority waves: {counts:?}");
+    assert_eq!(
+        counts.batch_get_for_update, 1,
+        "coalesced validation + membership batch: {counts:?}"
+    );
     // The single-body root wave uses one standalone scan, and the two-body
     // level-two wave scans both bodies in one batched lockstep round instead
     // of one serialized scan per body.
@@ -891,12 +953,12 @@ async fn batched_upserts_read_locations_in_one_call() {
         vec![MutationOutcome::Upserted { replaced: true }; N]
     );
 
-    // One batched update-protected read decides insert versus replace for the
-    // whole batch, a second warms every item's membership read set, and a
-    // third validates every distinct routed leaf; the membership operations
-    // re-read from the transaction-local cache.
+    // One hoisted batched update-protected read loads every item's Record and
+    // Location pair to decide insert versus replace, and a second coalesced
+    // batch warms routed leaf validation and every remaining membership key;
+    // the membership operations re-read from the transaction-local cache.
     let counts = backend.operation_counts();
-    assert_eq!(counts.batch_get_for_update, 3, "batched reads: {counts:?}");
+    assert_eq!(counts.batch_get_for_update, 2, "batched reads: {counts:?}");
 
     for i in 0..N as u8 {
         let stored = index

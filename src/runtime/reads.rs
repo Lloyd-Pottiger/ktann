@@ -24,15 +24,14 @@ use bytes::Bytes;
 use crate::api::{
     Error, ErrorKind, OperationOptions, PartitionKey, PayloadProjection, Result, StoredRecord,
 };
-use crate::storage::backend::{Backend, ReadOps, WriteTxn};
+use crate::storage::backend::{Backend, ReadOps};
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
     IndexLifecycle, IndexManifest, PartitionHeader, PartitionTransition, PersistentValue,
     ValueCodec,
 };
-use crate::storage::{ReadLogicalTxn, RecordGroupRead, WriteLogicalTxn, topology};
+use crate::storage::{ReadLogicalTxn, RecordGroupRead, topology};
 
-use super::OperationContext;
 use super::lifecycle::RetryPolicy;
 
 /// Runs one read-only operation as bounded whole-snapshot attempts.
@@ -73,18 +72,18 @@ where
 
 /// Reads one Vector Record as a public projection.
 pub(crate) async fn get_record<B: Backend>(
-    context: &OperationContext<B>,
+    backend: &B,
+    options: &OperationOptions,
     handle_manifest: &IndexManifest,
     id: Bytes,
     include_payload: bool,
     retry: RetryPolicy,
 ) -> Result<Option<StoredRecord>> {
-    let backend = context.backend_ref();
     let id = &id;
-    retry_read(&context.options, retry, || async move {
+    retry_read(options, retry, || async move {
         let mut txn = open_validated_read(backend, handle_manifest).await?;
         let group = txn.read_record_group(id.clone(), include_payload).await?;
-        context.checkpoint()?;
+        super::check_control(options)?;
         Ok(group.map(|group| stored_record(include_payload, group)))
     })
     .await
@@ -92,18 +91,18 @@ pub(crate) async fn get_record<B: Backend>(
 
 /// Reads Vector Records in input order while preserving duplicates and gaps.
 pub(crate) async fn batch_get_records<B: Backend>(
-    context: &OperationContext<B>,
+    backend: &B,
+    options: &OperationOptions,
     handle_manifest: &IndexManifest,
     ids: Vec<Bytes>,
     include_payload: bool,
     retry: RetryPolicy,
 ) -> Result<Vec<Option<StoredRecord>>> {
-    let backend = context.backend_ref();
     let ids = &ids;
-    retry_read(&context.options, retry, || async move {
+    retry_read(options, retry, || async move {
         let mut txn = open_validated_read(backend, handle_manifest).await?;
         let groups = txn.read_record_groups(ids, include_payload).await?;
-        context.checkpoint()?;
+        super::check_control(options)?;
         Ok(groups
             .into_iter()
             .map(|group| group.map(|group| stored_record(include_payload, group)))
@@ -183,23 +182,6 @@ pub(crate) async fn open_authority_read<'b, 'm, B: Backend>(
     )
     .await?;
     Ok(pair.map(|(header, state)| PartitionRead { txn, header, state }))
-}
-
-/// Validates the persisted Manifest of the opened handle, with update
-/// protection on the Manifest key.
-///
-/// The conflict aborts the transaction if a concurrent drop transition
-/// commits, so neither a Foreground Mutation nor a Structure Maintenance step
-/// commits into a Logical Index whose deletion has begun.
-pub(crate) async fn validated_active_manifest<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    handle: &IndexManifest,
-) -> Result<IndexManifest> {
-    opened_manifest(
-        txn.get_for_update(LogicalKey::Manifest(handle.logical_index_id()))
-            .await?,
-        handle,
-    )
 }
 
 /// Classifies the persisted Manifest of the opened handle in one snapshot.

@@ -96,3 +96,18 @@ pub(crate) fn write_retrying(operation: Operation, attempt: u32) {
 pub(crate) fn fixup_kind(span: &Span, kind: FixupKind) {
     span.record("kind", kind.as_str());
 }
+
+/// Emits a structured warning when persistent-hint recovery backoff saturates
+/// for an index while continuing capped low-frequency retries.
+pub(crate) fn fixup_recovery_backoff_saturated(
+    index: LogicalIndexId,
+    kind: ErrorKind,
+    attempt: u32,
+) {
+    tracing::warn!(
+        logical_index_id = index.get(),
+        error_kind = error_kind(kind),
+        attempt,
+        "ktann.fixup recovery backoff saturated; continuing capped retries"
+    );
+}

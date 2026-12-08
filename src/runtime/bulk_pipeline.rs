@@ -35,7 +35,6 @@ use crate::bulk::sharded::{
     write_checksummed_bytes, write_indexed_slices,
 };
 use crate::bulk::{InputSnapshot, LtHash, ShardPlan};
-use crate::maintenance::routing::kernel_for;
 use crate::observe::labels::Operation;
 use crate::storage::backend::{AdmissionBudget, Backend, HardLimits, ScanLimits};
 use crate::storage::keys::{LogicalKey, TreeKey};
@@ -2040,9 +2039,9 @@ fn compute_non_empty_runs_by_shard(
             }
         }
     }
-    let kernel = kernel_for(manifest)?;
+    let kernel = manifest.vector_kernel()?;
     let remap = compute_shard_remap(
-        &kernel,
+        kernel,
         plan,
         &totals,
         u64::from(manifest.config().min_leaf_partition_entries()),
