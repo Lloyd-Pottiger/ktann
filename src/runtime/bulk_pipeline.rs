@@ -6,7 +6,7 @@
 //! process memory (`0 B` scratch disk I/O, zero codec round-trips, zero whole-shard
 //! cloning), while [`DiskStore`] persists checksummed files under `ScratchQuota`
 //! and coordinates collaborative `BuildUnit` leases with deterministic single-owner
-//! post-barrier reclamation when `distributed_workers > 1`.
+//! post-barrier reclamation in [`BuildMode::Collaborative`].
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
@@ -45,8 +45,8 @@ use crate::storage::values::{
 use crate::storage::{LogicalRange, WriteLogicalTxn};
 
 use super::{
-    BulkContext, CpuAdmission, MAX_WRITER_LANES, RetryPolicy, SealedSummary, StageFence, UnitLease,
-    WriteFence, check_txn_fence, clear_stale_serving_data, commit_raw_prepared, corrupt,
+    BuildMode, BulkContext, CpuAdmission, MAX_WRITER_LANES, RetryPolicy, SealedSummary, StageFence,
+    UnitLease, WriteFence, check_txn_fence, clear_stale_serving_data, commit_raw_prepared, corrupt,
     effective_budget, expiry, finalize_and_seal_loaded, mark_loading_phase, non_zero_token, now_ms,
     open_fenced_read, retry_raw_write, retry_read, seal_loaded,
 };
@@ -524,11 +524,13 @@ impl DiskStore {
         decode_shard_state(&centers_raw, shard_raw.as_deref(), manifest)
     }
 
+    /// Releases `stage`'s scratch quota and, when `owns_reclaim`, deletes its files.
+    /// Collaborative peers keep `centers-*` because they load it on demand until publication.
     fn reclaim(
         &self,
         stage: &ReclaimStage,
         plan: &ShardPlan,
-        collaborative: bool,
+        mode: BuildMode,
         owns_reclaim: bool,
     ) -> Result<()> {
         let mut paths = Vec::new();
@@ -550,7 +552,7 @@ impl DiskStore {
             ReclaimStage::FinalShards => {
                 for s in 0..plan.total_shards {
                     paths.push(self.key_path("shard", s));
-                    if !collaborative {
+                    if !mode.is_collaborative() {
                         paths.push(self.key_path("centers", s));
                     }
                 }
@@ -577,10 +579,6 @@ enum StageStore {
 }
 
 impl StageStore {
-    const fn is_memory(&self) -> bool {
-        matches!(self, Self::Memory(_))
-    }
-
     fn put_scatter_run(
         &self,
         run: u32,
@@ -845,6 +843,7 @@ impl StageStore {
 /// method over [`StageStore`].
 struct PipelineContext<B: Backend> {
     env: StageEnv<B>,
+    mode: BuildMode,
     /// `env.manifest`'s cached vector kernel, shared by every CPU stage.
     kernel: Arc<VectorKernel>,
     snapshot: InputSnapshot,
@@ -873,7 +872,7 @@ struct PipelineContext<B: Backend> {
 /// `segs_per_run` to `1` and explode the number of `ids-*`/`vec-*` run files opened in
 /// `STAGE_DEDUP` and `STAGE_LEAVES`.
 ///
-/// In collaborative mode (`collaborative == true`), `(segs_per_run, scatter_units)` is
+/// In collaborative mode, `(segs_per_run, scatter_units)` is
 /// derived strictly from shared build parameters (`seg_count`, `target_shard_rows`) so
 /// heterogeneous peers with different local `(memory_bytes, parallelism)` agree identically
 /// on every `STAGE_SCATTER` unit's segment range while adapting only local `scatter_conc`.
@@ -883,15 +882,14 @@ fn plan_scatter_layout(
     target_shard_rows: usize,
     effective_mem: usize,
     parallelism: usize,
-    in_memory: bool,
-    collaborative: bool,
+    mode: BuildMode,
 ) -> Result<(usize, usize, u32)> {
     if seg_count == 0 {
         return Ok((1, 1, 0));
     }
-    let max_conc = parallelism.clamp(1, if in_memory { 16 } else { 8 });
+    let max_conc = parallelism.clamp(1, if mode.is_resident() { 16 } else { 8 });
     let desired_segs = seg_count.div_ceil(2_048).clamp(1, 32);
-    let (scatter_conc, segs_per_run) = if in_memory {
+    let (scatter_conc, segs_per_run) = if mode.is_resident() {
         (
             max_conc.min(seg_count.div_ceil(desired_segs)).max(1),
             desired_segs,
@@ -901,7 +899,7 @@ fn plan_scatter_layout(
             .saturating_mul(dim.saturating_mul(4).saturating_add(256))
             .max(1);
         let slots = (effective_mem / seg_mem).max(1);
-        if collaborative {
+        if mode.is_collaborative() {
             // Derive `segs_per_run` strictly from shared plan parameters so heterogeneous peers agree.
             let spr = if desired_segs == 1 {
                 1
@@ -932,7 +930,7 @@ fn plan_scatter_layout(
 impl<B: Backend> PipelineContext<B> {
     #[expect(
         clippy::too_many_arguments,
-        reason = "binds validated environment, snapshot, plan, optional work dir, lock, quota, descriptor, options, and storage mode"
+        reason = "binds validated environment, snapshot, plan, optional work dir, lock, quota, descriptor, options, and build mode"
     )]
     fn new(
         env: StageEnv<B>,
@@ -944,7 +942,7 @@ impl<B: Backend> PipelineContext<B> {
         descriptor: &BuildDescriptor,
         options: &BulkWorkerOptions,
         compute_kv_lthash: bool,
-        in_memory: bool,
+        mode: BuildMode,
     ) -> Result<Arc<Self>> {
         let parallelism = options.parallelism.max(1);
         let effective_mem = options.memory_bytes;
@@ -956,18 +954,17 @@ impl<B: Backend> PipelineContext<B> {
             plan.target_shard_rows,
             effective_mem,
             parallelism,
-            in_memory,
-            options.distributed_workers > 1,
+            mode,
         )?;
         let leaf_conc = (effective_mem / (96 * 1024 * 1024))
             .clamp(1, parallelism.min(8))
             .min(plan.total_shards.max(1) as usize);
-        let emit_conc = if in_memory || options.distributed_workers > 1 {
-            parallelism.min(8)
-        } else {
+        let emit_conc = if mode == BuildMode::Spill {
             (effective_mem / (64 * 1024 * 1024)).clamp(1, parallelism.min(8))
+        } else {
+            parallelism.min(8)
         };
-        let store = if in_memory {
+        let store = if mode.is_resident() {
             StageStore::Memory(MemoryStore::new(
                 scatter_units,
                 plan.id_bucket_count(),
@@ -986,6 +983,7 @@ impl<B: Backend> PipelineContext<B> {
 
         Ok(Arc::new(Self {
             env,
+            mode,
             kernel,
             snapshot,
             plan,
@@ -1021,19 +1019,17 @@ impl<B: Backend> PipelineContext<B> {
     }
 
     async fn reclaim(self: &Arc<Self>, stage: ReclaimStage, owns_reclaim: bool) -> Result<()> {
-        let collaborative = self.env.distributed_workers > 1;
+        let mode = self.mode;
         match &self.store {
             StageStore::Memory(m) => {
                 m.reclaim(&stage);
                 Ok(())
             }
-            StageStore::Disk(d) if !owns_reclaim => {
-                d.reclaim(&stage, &self.plan, collaborative, false)
-            }
+            StageStore::Disk(d) if !owns_reclaim => d.reclaim(&stage, &self.plan, mode, false),
             StageStore::Disk(_) => {
                 let ctx = Arc::clone(self);
                 self.spawn_cpu(move |_| match &ctx.store {
-                    StageStore::Disk(d) => d.reclaim(&stage, &ctx.plan, collaborative, true),
+                    StageStore::Disk(d) => d.reclaim(&stage, &ctx.plan, mode, true),
                     StageStore::Memory(_) => Ok(()),
                 })
                 .await
@@ -1057,7 +1053,7 @@ impl<B: Backend> PipelineContext<B> {
         if unit_count == 0 {
             return Ok(StageOutcome {
                 outputs: Vec::new(),
-                owns_reclaim: self.env.distributed_workers == 1,
+                owns_reclaim: !self.mode.is_collaborative(),
             });
         }
         if !self.env.persists_units() {
@@ -1357,7 +1353,7 @@ impl<B: Backend> PipelineContext<B> {
         let per_emit_worker_mem = self.effective_mem / self.emit_conc.max(1);
         let max_records_per_subbatch = (per_emit_worker_mem / 2 / avg_rec_bytes).clamp(
             16,
-            if self.store.is_memory() {
+            if self.mode.is_resident() {
                 16_384
             } else {
                 4_096
@@ -1800,12 +1796,11 @@ async fn load_or_build_plan<B: Backend>(
     quota: &Arc<ScratchQuota>,
     lock: &Arc<Option<File>>,
     ep: u64,
-    in_memory: bool,
+    mode: BuildMode,
 ) -> Result<(InputSnapshot, ShardPlan)> {
     let desc = descriptor.clone();
     let manifest = index.clone();
     let dir = work_dir.map(Path::to_path_buf);
-    let single_worker = options.distributed_workers == 1;
     let effective_mem = options.memory_bytes;
     let plan_parallelism = options.parallelism.max(1);
     let guard = Arc::clone(lock);
@@ -1813,8 +1808,9 @@ async fn load_or_build_plan<B: Backend>(
     bulk.compute(move |control| {
         let _lock = guard;
         let check = || crate::runtime::check_control(control);
-        if single_worker && let Some(dir) = dir.as_deref() {
-            prune_stale_epoch_files(dir, ep)?;
+        // A spilling single worker owns its workspace, so earlier-epoch scratch is garbage.
+        if mode == BuildMode::Spill {
+            prune_stale_epoch_files(dir.as_deref().ok_or_else(corrupt)?, ep)?;
         }
         let snap = InputSnapshot::open(
             desc.source(),
@@ -1831,7 +1827,7 @@ async fn load_or_build_plan<B: Backend>(
                 &check,
             )
         };
-        let plan = if in_memory || single_worker {
+        let plan = if !mode.is_collaborative() {
             build_plan()?
         } else {
             let row_bytes = manifest
@@ -1865,7 +1861,7 @@ async fn load_or_build_plan<B: Backend>(
 /// Executes the sharded Bulk Build pipeline over [`MemoryStore`] or [`DiskStore`].
 #[expect(
     clippy::too_many_arguments,
-    reason = "pipeline entry binds bulk context, manifest, descriptor, options, optional workspace dir, writer fence, storage mode, and root lock"
+    reason = "pipeline entry binds bulk context, manifest, descriptor, options, optional workspace dir, writer fence, build mode, and root lock"
 )]
 pub(crate) async fn run_pipeline<B: Backend>(
     bulk: &mut BulkContext<'_, B>,
@@ -1875,11 +1871,11 @@ pub(crate) async fn run_pipeline<B: Backend>(
     work_dir: Option<PathBuf>,
     fence: WriteFence,
     compute_kv_lthash: bool,
-    in_memory: bool,
+    mode: BuildMode,
     lock: Arc<Option<File>>,
 ) -> Result<BulkBuildReport> {
     let mut report = BulkBuildReport {
-        in_memory_mode: in_memory,
+        in_memory_mode: mode.is_resident(),
         rotation_seed: *index.rotation_seed(),
         ..BulkBuildReport::default()
     };
@@ -1888,11 +1884,12 @@ pub(crate) async fn run_pipeline<B: Backend>(
         options.max_txn_mutations,
         options.max_txn_bytes,
     )?;
-    let collaborative = options.distributed_workers > 1;
-    let quota = Arc::new(ScratchQuota::new(options.scratch_bytes).with_fsync(collaborative));
+    let quota =
+        Arc::new(ScratchQuota::new(options.scratch_bytes).with_fsync(mode.is_collaborative()));
     let ep = fence.epoch;
 
-    if ep > 1 && options.distributed_workers == 1 {
+    // Only a single worker starts a fresh epoch over earlier writes; collaborative peers join one.
+    if ep > 1 && !mode.is_collaborative() {
         clear_stale_serving_data(bulk, index, fence, budget).await?;
     }
 
@@ -1907,7 +1904,7 @@ pub(crate) async fn run_pipeline<B: Backend>(
         &quota,
         &lock,
         ep,
-        in_memory,
+        mode,
     )
     .await?;
     report.plan = plan_start.elapsed();
@@ -1948,7 +1945,7 @@ pub(crate) async fn run_pipeline<B: Backend>(
         descriptor,
         options,
         compute_kv_lthash,
-        in_memory,
+        mode,
     )?;
 
     // 2. Stage 1: Scatter input segments into Coarse Shards and Record-ID buckets.
@@ -1968,7 +1965,8 @@ pub(crate) async fn run_pipeline<B: Backend>(
     // 5. Emit serving KVs in ascending keyspace order:
     //    `STAGE_EMIT_RECORDS ([0x01])` -> `STAGE_EMIT_TREES ([0x03/0x04])` -> `STAGE_EMIT_LEAVES ([0x04])`.
     let emit_start = Instant::now();
-    if !ctx.store.is_memory() {
+    // Resident claims start directly in `Loading`; workspace builds transition here.
+    if !mode.is_resident() {
         mark_loading_phase(
             ctx.env.backend.as_ref(),
             &ctx.env.control,
@@ -2887,11 +2885,21 @@ mod tests {
         let ids0 = dstore.key_path("ids", 0);
         write_indexed_slices(&ids0, &[b"p".to_vec()], None, &quota, &|| Ok(())).unwrap();
         dstore
-            .reclaim(&ReclaimStage::ScatterIds(1), &plan, true, false)
+            .reclaim(
+                &ReclaimStage::ScatterIds(1),
+                &plan,
+                BuildMode::Collaborative,
+                false,
+            )
             .unwrap();
         assert!(ids0.exists());
         dstore
-            .reclaim(&ReclaimStage::ScatterIds(2), &plan, true, true)
+            .reclaim(
+                &ReclaimStage::ScatterIds(2),
+                &plan,
+                BuildMode::Collaborative,
+                true,
+            )
             .unwrap();
         assert!(!ids0.exists());
         assert_eq!(
@@ -2905,7 +2913,12 @@ mod tests {
         fs::create_dir(&ids0).unwrap();
         assert_eq!(
             dstore
-                .reclaim(&ReclaimStage::ScatterIds(1), &plan, true, true)
+                .reclaim(
+                    &ReclaimStage::ScatterIds(1),
+                    &plan,
+                    BuildMode::Collaborative,
+                    true
+                )
                 .unwrap_err()
                 .kind(),
             ErrorKind::Backend
@@ -2922,13 +2935,14 @@ mod tests {
             (5_000, 512 * mib, 8),
             (0, 512 * mib, 8),
         ] {
-            let got = plan_scatter_layout(segs, 768, 41_943, mem, par, false, false).unwrap();
+            let got = plan_scatter_layout(segs, 768, 41_943, mem, par, BuildMode::Spill).unwrap();
             assert!(got.0 >= 1 && got.1 >= 1);
             assert!(got.0 * got.1 * (16_384 * (768 * 4 + 256)) <= mem || got.2 == 0);
         }
         // Collaborative scatter unit count and segments-per-unit stay independent of worker parallelism.
-        let a = plan_scatter_layout(100_000, 768, 41_943, 512 * mib, 2, false, true).unwrap();
-        let b = plan_scatter_layout(100_000, 768, 41_943, 2048 * mib, 8, false, true).unwrap();
+        let collab = BuildMode::Collaborative;
+        let a = plan_scatter_layout(100_000, 768, 41_943, 512 * mib, 2, collab).unwrap();
+        let b = plan_scatter_layout(100_000, 768, 41_943, 2048 * mib, 8, collab).unwrap();
         assert!(a.1 > 1 && a.1 == b.1 && a.2 == b.2 && b.0 > a.0);
 
         let mut st = StageWorkState::new(3, vec![(2, UnitOutput::with_records(2))], vec![1]);

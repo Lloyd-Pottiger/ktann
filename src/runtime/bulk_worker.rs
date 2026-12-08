@@ -598,7 +598,8 @@ async fn run_normalized<B: Backend>(
     options: BulkWorkerOptions,
 ) -> Result<BulkBuildReport> {
     options.validate()?;
-    let collab = options.distributed_workers > 1;
+    let mode = BuildMode::select(&index, &descriptor, &options);
+    let collab = mode.is_collaborative();
     if collab
         && super::bulk_publish::already_active_retry(bulk, &index)
             .await?
@@ -607,9 +608,7 @@ async fn run_normalized<B: Backend>(
         return Ok(report_from_loaded(&index, None));
     }
 
-    let in_memory =
-        options.distributed_workers == 1 && fits_in_memory(&index, &descriptor, &options);
-    let (options, lock) = if in_memory {
+    let (options, lock) = if mode.is_resident() {
         (options, Arc::new(None))
     } else {
         let Some(raw_root) = options.workspace.clone() else {
@@ -622,7 +621,7 @@ async fn run_normalized<B: Backend>(
     };
 
     let (workspace, fence, compute_kv_lthash) =
-        match claim(bulk, &index, &descriptor, &options, in_memory).await {
+        match claim(bulk, &index, &descriptor, &options, mode).await {
             Ok(ClaimOutcome::AlreadyLoaded(s)) => {
                 return Ok(report_from_loaded(&index, s));
             }
@@ -663,7 +662,7 @@ async fn run_normalized<B: Backend>(
         work_dir,
         fence,
         compute_kv_lthash,
-        in_memory,
+        mode,
         lock,
     )
     .await;
@@ -677,6 +676,44 @@ async fn run_normalized<B: Backend>(
         record_failure(bulk, &index, fence.epoch, Some(fence), error.kind()).await?;
     }
     result
+}
+
+/// Execution mode of one Bulk Build attempt, selected once from `BulkWorkerOptions`.
+///
+/// Decides where intermediate shard state lives and whether stages coordinate through
+/// `BuildUnit` leases; a resident collaborative build is unrepresentable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BuildMode {
+    /// Single worker keeping all intermediate state in process memory without a workspace.
+    Resident,
+    /// Single worker spilling checksummed scratch into a private `BuildWorkspace`.
+    Spill,
+    /// `distributed_workers > 1` peers sharing a durable `BuildWorkspace` and `BuildUnit` leases.
+    Collaborative,
+}
+
+impl BuildMode {
+    fn select(
+        index: &IndexManifest,
+        descriptor: &BuildDescriptor,
+        options: &BulkWorkerOptions,
+    ) -> Self {
+        if options.distributed_workers > 1 {
+            Self::Collaborative
+        } else if fits_in_memory(index, descriptor, options) {
+            Self::Resident
+        } else {
+            Self::Spill
+        }
+    }
+
+    pub(crate) const fn is_resident(self) -> bool {
+        matches!(self, Self::Resident)
+    }
+
+    pub(crate) const fn is_collaborative(self) -> bool {
+        matches!(self, Self::Collaborative)
+    }
 }
 
 fn fits_in_memory(
@@ -742,13 +779,13 @@ enum ClaimOutcome {
 }
 
 /// Claims or joins the build epoch and installs `BuildState.writer_token`.
-/// Persists `BuildWorkspace` only when `!in_memory`.
+/// Persists `BuildWorkspace` unless `mode` is resident.
 async fn claim<B: Backend>(
     bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
     descriptor: &BuildDescriptor,
     options: &BulkWorkerOptions,
-    in_memory: bool,
+    mode: BuildMode,
 ) -> Result<ClaimOutcome> {
     let ws_token = non_zero_token()?;
     let writer_token = non_zero_token()?;
@@ -768,7 +805,7 @@ async fn claim<B: Backend>(
             match current_manifest.lifecycle() {
                 IndexLifecycle::Building => {}
                 IndexLifecycle::Dropping => return Err(Error::new(ErrorKind::IndexDropping)),
-                IndexLifecycle::Active if options.distributed_workers > 1 => {
+                IndexLifecycle::Active if mode.is_collaborative() => {
                     txn.rollback().await;
                     return Ok((None, ClaimOutcome::AlreadyLoaded(None)));
                 }
@@ -794,14 +831,14 @@ async fn claim<B: Backend>(
             }
 
             let mut mutated = false;
-            let workspace = if in_memory {
+            let workspace = if mode.is_resident() {
                 None
             } else {
                 let root = options
                     .workspace
                     .as_ref()
                     .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-                let collaborative = options.distributed_workers > 1;
+                let collaborative = mode.is_collaborative();
                 match expect_workspace(txn.get_for_update(LogicalKey::BuildWorkspace(id)).await?)? {
                     None => {
                         let ws = BuildWorkspace {
@@ -822,48 +859,48 @@ async fn claim<B: Backend>(
                 }
             };
 
-            let (fence, compute_kv_lthash) =
-                if options.distributed_workers > 1 && existing_state.epoch > 0 {
-                    let epoch_computes_kv_lthash = existing_state.expected_kv_lthash.is_some();
-                    if options.validate_before_activate && !epoch_computes_kv_lthash {
-                        return Err(Error::invalid_argument());
-                    }
-                    (
-                        WriteFence {
-                            epoch: existing_state.epoch,
-                            owner: existing_state.writer_token,
-                        },
-                        epoch_computes_kv_lthash,
-                    )
-                } else {
-                    let next_epoch = existing_state
-                        .epoch
-                        .checked_add(1)
-                        .ok_or_else(|| Error::new(ErrorKind::IdExhausted))?;
-                    let fence = WriteFence {
-                        epoch: next_epoch,
-                        owner: writer_token,
-                    };
-                    let compute_kv_lthash = options.validate_before_activate;
-                    let state = BuildState {
-                        phase: if in_memory {
-                            BuildPhase::Loading
-                        } else {
-                            BuildPhase::Preparing
-                        },
-                        epoch: fence.epoch,
-                        writer_token: fence.owner,
-                        expected_kv_lthash: compute_kv_lthash.then_some(LtHash::ZERO),
-                        ..BuildState::reserved(existing_state.descriptor)
-                    };
-                    txn.put(
-                        LogicalKey::BuildState(id),
-                        PersistentValue::BuildState(Box::new(state)),
-                    )
-                    .await?;
-                    mutated = true;
-                    (fence, compute_kv_lthash)
+            let (fence, compute_kv_lthash) = if mode.is_collaborative() && existing_state.epoch > 0
+            {
+                let epoch_computes_kv_lthash = existing_state.expected_kv_lthash.is_some();
+                if options.validate_before_activate && !epoch_computes_kv_lthash {
+                    return Err(Error::invalid_argument());
+                }
+                (
+                    WriteFence {
+                        epoch: existing_state.epoch,
+                        owner: existing_state.writer_token,
+                    },
+                    epoch_computes_kv_lthash,
+                )
+            } else {
+                let next_epoch = existing_state
+                    .epoch
+                    .checked_add(1)
+                    .ok_or_else(|| Error::new(ErrorKind::IdExhausted))?;
+                let fence = WriteFence {
+                    epoch: next_epoch,
+                    owner: writer_token,
                 };
+                let compute_kv_lthash = options.validate_before_activate;
+                let state = BuildState {
+                    phase: if mode.is_resident() {
+                        BuildPhase::Loading
+                    } else {
+                        BuildPhase::Preparing
+                    },
+                    epoch: fence.epoch,
+                    writer_token: fence.owner,
+                    expected_kv_lthash: compute_kv_lthash.then_some(LtHash::ZERO),
+                    ..BuildState::reserved(existing_state.descriptor)
+                };
+                txn.put(
+                    LogicalKey::BuildState(id),
+                    PersistentValue::BuildState(Box::new(state)),
+                )
+                .await?;
+                mutated = true;
+                (fence, compute_kv_lthash)
+            };
 
             let outcome = ClaimOutcome::Claimed {
                 workspace,
