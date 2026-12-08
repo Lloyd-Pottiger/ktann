@@ -2,10 +2,11 @@
 //!
 //! Samples segments deterministically (`MAX_PLAN_SAMPLES = 131_072`, bounded by
 //! `memory_bytes / 2`) to build up to `4,096` quantile Record-ID buckets and
-//! up to `65,536` Coarse Shards (`HeavyTreePlan` via K-means++ + fixed-order
-//! eight-chain `f32` Lloyd with optional two-level `super_index` when
-//! `k >= 256`, plus hashed light Tree Keys). Serializes collaborative plans
-//! with magic `KTANNPL4`.
+//! up to `65,536` Coarse Shards (`HeavyTreePlan` via deterministic uniform
+//! seeding + fixed-order eight-chain `f32` Lloyd with donor-split revival of
+//! empty/starved clusters and optional two-level `super_index` when `k >= 256`,
+//! plus hashed light Tree Keys). Serializes collaborative plans with magic
+//! `KTANNPL4`.
 
 use std::collections::{BTreeMap, BinaryHeap};
 use std::path::Path;
@@ -13,7 +14,7 @@ use std::path::Path;
 use bytes::Bytes;
 use xxhash_rust::xxh3::{xxh3_64, xxh3_128_with_seed};
 
-use crate::api::{Error, ErrorKind, MAX_RECORD_ID_BYTES, Metric, Result};
+use crate::api::{Error, ErrorKind, MAX_RECORD_ID_BYTES, Result};
 use crate::maintenance::routing::kernel_for;
 use crate::search::numeric::{VectorKernel, add_to_centroid_sum, compare_finite};
 use crate::storage::keys::TreeKey;
@@ -30,6 +31,8 @@ use super::sharded::{
 pub(super) const SAMPLE_SEED: u64 = 0x6b74_616e_6e62_756c;
 const PLAN_MAGIC: &[u8; 8] = b"KTANNPL4";
 const MAX_PLAN_SAMPLES: usize = 131_072;
+const SHARD_PLAN_SAMPLES_PER_SHARD: usize = 128;
+const SUPER_SAMPLES_PER_CENTER: usize = 64;
 const MAX_ID_BUCKETS: usize = 4_096;
 const TARGET_ID_BUCKET_ROWS: u64 = 16_384;
 const DEFAULT_SHARD_TARGET_ROWS: u64 = 16_384;
@@ -38,6 +41,15 @@ const SUPER_INDEX_MIN_CENTERS: usize = 256;
 const PARALLEL_ASSIGN_MIN_OPS: usize = 131_072;
 const GLOBAL_LLOYD_ITERS: usize = 2;
 const EXACT_GLOBAL_LLOYD_MAX_K: usize = 512;
+/// Exact binary power-of-two perturbation (`2^-7`, matching BF16 epsilon / Faiss
+/// donor splitting) applied with alternating signs to bisect a donor centroid.
+const REVIVE_PERTURB_DELTA: f64 = 1.0 / 128.0;
+/// Domain-separated hash seed for deterministic dead/starved-cluster donor selection.
+const REVIVE_SEED: u64 = 0x7265_7669_7665_6b74;
+/// Domain-separated hash seed for deterministic uniform without-replacement center seeding.
+const UNIFORM_SEED_DOMAIN: u64 = 0x756e_6966_6f72_6d73;
+/// Divisor defining the `floor(0.2 * n / k) == n / (5 * k)` starved-cluster revival threshold.
+const STARVED_CLUSTER_DIVISOR: usize = 5;
 
 type TreeSampleMap = BTreeMap<Bytes, (TreeKey, Vec<(Bytes, Box<[f32]>)>)>;
 type SuperIndex = (Vec<f32>, Vec<Vec<u32>>);
@@ -139,7 +151,7 @@ impl ShardPlan {
             .div_ceil(target_shard_rows as u64)
             .clamp(1, MAX_TOTAL_SHARDS as u64) as usize;
         let sample_cap = sample_items
-            .max(desired_shards.saturating_mul(32))
+            .max(desired_shards.saturating_mul(SHARD_PLAN_SAMPLES_PER_SHARD))
             .min(MAX_PLAN_SAMPLES)
             .min(mem_sample_cap);
 
@@ -267,7 +279,7 @@ impl ShardPlan {
             check()?;
             let k = cand.shards;
             let train_cap = sample_items
-                .max(k.saturating_mul(32))
+                .max(k.saturating_mul(SHARD_PLAN_SAMPLES_PER_SHARD))
                 .min(cand.samples.len());
             let stride = (cand.samples.len() / train_cap.max(1)).max(1);
             let mut flat_train = Vec::with_capacity(train_cap.saturating_mul(dim));
@@ -676,7 +688,7 @@ fn train_centers_hierarchical_flat(
     }
 
     let super_k = (k as f64).sqrt().ceil().clamp(2.0, 256.0) as usize;
-    let stride = (n / (super_k * 32).max(1)).max(1);
+    let stride = (n / (super_k * SUPER_SAMPLES_PER_CENTER).max(1)).max(1);
     let super_sample_len = n.div_ceil(stride);
     let mut super_sample = Vec::with_capacity(super_sample_len.saturating_mul(dim));
     for i in (0..n).step_by(stride) {
@@ -789,8 +801,11 @@ fn train_centers_hierarchical_flat(
             flat_vecs,
             vecs_max_abs,
             &mut flat_centers,
-            GLOBAL_LLOYD_ITERS,
-            parallelism,
+            LloydParams {
+                max_iters: GLOBAL_LLOYD_ITERS,
+                parallelism,
+                revival: RevivalPolicy::Starved,
+            },
             check,
         )?;
     } else {
@@ -809,17 +824,21 @@ fn train_centers_hierarchical_flat(
     Ok(flat_centers)
 }
 
-/// Seeding strategy for flat K-means training.
+/// Flat K-means training profile: each variant fixes both the seeding strategy and the
+/// Lloyd revival policy, because the two are tuned together for their clustering role.
 #[derive(Clone, Copy)]
-pub(crate) enum CenterSeeding {
-    /// Deterministic K-means++ (medoid closest to global mean, then `xxh3_64` D^2-weighted draws).
-    KMeansPlusPlus,
-    /// Deterministic farthest-first seeding (preserves balanced fill in recursive leaf splits).
-    FarthestFirst,
+pub(crate) enum ClusteringProfile {
+    /// Coarse clustering (`ShardPlan`, super-centers, leaf-neighbor buckets): deterministic
+    /// uniform without-replacement `xxh3_64` seeding (density-proportional, avoids
+    /// outlier-heavy seeds) with [`RevivalPolicy::Starved`] revival.
+    Coarse,
+    /// Recursive leaf splits: deterministic farthest-first seeding (balanced fill) with
+    /// [`RevivalPolicy::EmptyOnly`] revival so genuine small leaf clusters remain intact.
+    LeafSplit,
 }
 
-/// Deterministic K-means++ seeding plus flat `f32` Lloyd training
-/// with exact `f64` centroid means (bit-identical across thread counts and ISAs).
+/// Deterministic uniform seeding plus flat `f32` Lloyd training with exact `f64`
+/// centroid means and starved-cluster revival (bit-identical across thread counts and ISAs).
 pub(crate) fn train_centers_flat(
     kernel: &VectorKernel,
     flat_vecs: &[f32],
@@ -828,26 +847,26 @@ pub(crate) fn train_centers_flat(
     parallelism: usize,
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<Vec<f32>> {
-    train_centers_flat_with_seeding(
+    train_centers_flat_with_profile(
         kernel,
         flat_vecs,
         k,
         max_iters,
         parallelism,
-        CenterSeeding::KMeansPlusPlus,
+        ClusteringProfile::Coarse,
         check,
     )
 }
 
-/// Trains `k` flat centroids using the chosen deterministic seeding strategy
-/// followed by flat `f32` Lloyd passes with exact `f64` centroid updates.
-pub(crate) fn train_centers_flat_with_seeding(
+/// Trains `k` flat centroids with the profile's deterministic seeding followed by
+/// flat `f32` Lloyd passes with exact `f64` centroid updates and the profile's revival policy.
+pub(crate) fn train_centers_flat_with_profile(
     kernel: &VectorKernel,
     flat_vecs: &[f32],
     k: usize,
     max_iters: usize,
     parallelism: usize,
-    seeding: CenterSeeding,
+    profile: ClusteringProfile,
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<Vec<f32>> {
     let dim = kernel.dimension();
@@ -857,16 +876,44 @@ pub(crate) fn train_centers_flat_with_seeding(
         return Ok(Vec::new());
     }
 
-    let center = kernel.centroid_mean(flat_vecs.chunks_exact(dim), 2)?;
     let vecs_max_abs = max_abs_finite(flat_vecs);
-    let center_use_f32 =
-        clustering::safe_for_f32_pair(kernel, vecs_max_abs, max_abs_finite(center.components()));
-    let seed_use_f32 = clustering::safe_for_f32_pair(kernel, vecs_max_abs, vecs_max_abs);
-    let mut dists = vec![0.0_f64; n];
     let mut flat_seeds = Vec::with_capacity(k.saturating_mul(dim));
-
-    match seeding {
-        CenterSeeding::FarthestFirst => {
+    let revival_policy = match profile {
+        ClusteringProfile::Coarse => {
+            let mut keyed: Vec<(u64, usize)> = (0..n)
+                .map(|i| {
+                    let mut key = [0_u8; 32];
+                    key[..8].copy_from_slice(&UNIFORM_SEED_DOMAIN.to_le_bytes());
+                    key[8..16].copy_from_slice(&(i as u64).to_le_bytes());
+                    key[16..24].copy_from_slice(&(n as u64).to_le_bytes());
+                    key[24..32].copy_from_slice(&(k as u64).to_le_bytes());
+                    (xxh3_64(&key), i)
+                })
+                .collect();
+            let draw = k.min(n);
+            if draw < n {
+                keyed.select_nth_unstable(draw);
+                keyed.truncate(draw);
+            }
+            keyed.sort_unstable();
+            for &(_, idx) in &keyed {
+                flat_seeds.extend_from_slice(&flat_vecs[idx * dim..(idx + 1) * dim]);
+            }
+            for extra in draw..k {
+                let idx = keyed[extra % draw].1;
+                flat_seeds.extend_from_slice(&flat_vecs[idx * dim..(idx + 1) * dim]);
+            }
+            RevivalPolicy::Starved
+        }
+        ClusteringProfile::LeafSplit => {
+            let center = kernel.centroid_mean(flat_vecs.chunks_exact(dim), 2)?;
+            let center_use_f32 = clustering::safe_for_f32_pair(
+                kernel,
+                vecs_max_abs,
+                max_abs_finite(center.components()),
+            );
+            let seed_use_f32 = clustering::safe_for_f32_pair(kernel, vecs_max_abs, vecs_max_abs);
+            let mut dists = vec![0.0_f64; n];
             let mut min_dists = vec![f64::INFINITY; n];
             for seed_idx in 0..k {
                 if seed_idx.is_multiple_of(16) {
@@ -901,108 +948,20 @@ pub(crate) fn train_centers_flat_with_seeding(
                 }
                 flat_seeds.extend_from_slice(&flat_vecs[farthest * dim..(farthest + 1) * dim]);
             }
+            RevivalPolicy::EmptyOnly
         }
-        CenterSeeding::KMeansPlusPlus => {
-            // Seed 0: deterministic medoid closest to the global mean.
-            clustering::distances_to_center_flat(
-                kernel,
-                flat_vecs,
-                center.components(),
-                center_use_f32,
-                &mut dists,
-            );
-            let mut first = 0_usize;
-            let mut best_d = f64::INFINITY;
-            for (i, &d) in dists.iter().enumerate() {
-                if compare_finite(d, best_d).is_lt() {
-                    best_d = d;
-                    first = i;
-                }
-            }
-
-            flat_seeds.extend_from_slice(&flat_vecs[first * dim..(first + 1) * dim]);
-            let mut chosen = vec![false; n];
-            chosen[first] = true;
-
-            // Seeds 1..k: deterministic D^2-weighted K-means++ sampling via `xxh3_64`.
-            let mut min_dists = vec![f64::INFINITY; n];
-            let metric = kernel.clustering_metric();
-            for seed_idx in 1..k {
-                if seed_idx.is_multiple_of(16) {
-                    check()?;
-                }
-                let prev = &flat_seeds[(seed_idx - 1) * dim..seed_idx * dim];
-                clustering::distances_to_center_flat(
-                    kernel,
-                    flat_vecs,
-                    prev,
-                    seed_use_f32,
-                    &mut dists,
-                );
-                for (min_d, &d) in min_dists.iter_mut().zip(&dists) {
-                    if seed_idx == 1 || compare_finite(d, *min_d).is_lt() {
-                        *min_d = d;
-                    }
-                }
-
-                let weight_of = |i: usize| -> f64 {
-                    if chosen[i] {
-                        return 0.0;
-                    }
-                    match metric {
-                        Metric::Cosine => (1.0 + min_dists[i]).max(0.0),
-                        Metric::L2 | Metric::InnerProduct => min_dists[i].max(0.0),
-                    }
-                };
-
-                let mut total_weight = 0.0_f64;
-                for i in 0..n {
-                    total_weight += weight_of(i);
-                }
-
-                let selected = if total_weight > 0.0 && total_weight.is_finite() {
-                    let mut key = [0_u8; 24];
-                    key[..8].copy_from_slice(&(seed_idx as u64).to_le_bytes());
-                    key[8..16].copy_from_slice(&(n as u64).to_le_bytes());
-                    key[16..24].copy_from_slice(&(k as u64).to_le_bytes());
-                    let hash = xxh3_64(&key);
-                    let u = ((hash >> 11) as f64) * (1.0 / ((1_u64 << 53) as f64));
-                    let target = u * total_weight;
-                    let mut acc = 0.0_f64;
-                    let mut pick = None;
-                    let mut last_pos = None;
-                    for i in 0..n {
-                        let w = weight_of(i);
-                        if w > 0.0 {
-                            last_pos = Some(i);
-                            acc += w;
-                            if acc >= target {
-                                pick = Some(i);
-                                break;
-                            }
-                        }
-                    }
-                    pick.or(last_pos).unwrap_or(seed_idx % n)
-                } else {
-                    chosen
-                        .iter()
-                        .position(|&is_chosen| !is_chosen)
-                        .unwrap_or(seed_idx % n)
-                };
-
-                chosen[selected] = true;
-                flat_seeds.extend_from_slice(&flat_vecs[selected * dim..(selected + 1) * dim]);
-            }
-        }
-    }
+    };
 
     run_lloyd_passes_flat(
         kernel,
         flat_vecs,
         vecs_max_abs,
         &mut flat_seeds,
-        max_iters,
-        parallelism,
+        LloydParams {
+            max_iters,
+            parallelism,
+            revival: revival_policy,
+        },
         check,
     )?;
     Ok(flat_seeds)
@@ -1063,6 +1022,51 @@ fn assign_nearest_parallel(
     }
 }
 
+/// Underpopulated-cluster revival policy during Lloyd centroid updates.
+#[derive(Clone, Copy)]
+enum RevivalPolicy {
+    /// Revive only strictly empty clusters (`count == 0`).
+    /// Used by recursive leaf splits ([`ClusteringProfile::LeafSplit`]) so genuine small leaf clusters remain intact.
+    EmptyOnly,
+    /// Revive empty clusters (`count == 0`) and outlier-starved clusters
+    /// (`count < max(2, floor(0.2 * n / k))` when `n >= 2 * k`) by splitting dense donors.
+    Starved,
+}
+
+/// Execution parameters for a bounded Lloyd refinement pass.
+#[derive(Clone, Copy)]
+struct LloydParams {
+    max_iters: usize,
+    parallelism: usize,
+    revival: RevivalPolicy,
+}
+
+fn starved_threshold(n: usize, k: usize, policy: RevivalPolicy) -> usize {
+    match policy {
+        RevivalPolicy::EmptyOnly => 1,
+        RevivalPolicy::Starved => {
+            if k == 0 || n < k.saturating_mul(2) {
+                1
+            } else {
+                (n / k.saturating_mul(STARVED_CLUSTER_DIVISOR)).max(2)
+            }
+        }
+    }
+}
+
+/// Deterministic donor-split revival request for one non-final Lloyd round.
+///
+/// Callers pass `None` on the final round so every non-empty returned centroid stays an
+/// exact `f64` mean.
+struct Revival<'a> {
+    /// Lloyd round index, mixed into the donor-selection hash.
+    iter: usize,
+    policy: RevivalPolicy,
+    /// Disjoint center ranges; each underpopulated cluster draws its donor from its own
+    /// range (`[0..k]` for global revival, super-bucket ranges in the hierarchical pass).
+    scopes: &'a [std::ops::Range<usize>],
+}
+
 /// Reusable `O(dim)` CSR centroid recomputation workspace for Lloyd iterations.
 struct LloydCsrWorkspace {
     counts: Vec<usize>,
@@ -1070,6 +1074,7 @@ struct LloydCsrWorkspace {
     write_pos: Vec<usize>,
     order: Vec<usize>,
     sum: Vec<f64>,
+    revived_prev: bool,
 }
 
 impl LloydCsrWorkspace {
@@ -1080,10 +1085,15 @@ impl LloydCsrWorkspace {
             write_pos: vec![0_usize; k],
             order: vec![0_usize; n],
             sum: vec![0.0_f64; dim],
+            revived_prev: false,
         }
     }
 
-    /// Recomputes non-empty cluster centroids in exact `f64` ascending-sample order.
+    /// Recomputes non-empty cluster centroids in exact `f64` ascending-sample order
+    /// and optionally revives empty/starved clusters via deterministic donor-split perturbation.
+    ///
+    /// Returns `Ok(false)` once assignments stabilize (first restoring exact `f64`
+    /// means if the prior round perturbed any donor whose points did not separate).
     fn update_centroids(
         &mut self,
         kernel: &VectorKernel,
@@ -1091,6 +1101,7 @@ impl LloydCsrWorkspace {
         labels: &[usize],
         previous: &mut [usize],
         flat_centers: &mut [f32],
+        revival: Option<Revival<'_>>,
     ) -> Result<bool> {
         let dim = kernel.dimension();
         let k = self.counts.len();
@@ -1101,9 +1112,10 @@ impl LloydCsrWorkspace {
             previous[i] = label;
             self.counts[label] += 1;
         }
-        if !changed {
+        if !changed && !self.revived_prev {
             return Ok(false);
         }
+
         let mut offset = 0_usize;
         for label in 0..k {
             self.offsets[label] = offset;
@@ -1129,8 +1141,250 @@ impl LloydCsrWorkspace {
             let centroid = kernel.finish_centroid_mean(&self.sum, end - start, 2)?;
             flat_centers[label * dim..(label + 1) * dim].copy_from_slice(centroid.components());
         }
+
+        if !changed {
+            self.revived_prev = false;
+            return Ok(false);
+        }
+
+        self.revived_prev = match revival {
+            None => false,
+            Some(revival) => self.revive_underpopulated_in_scopes(
+                kernel,
+                flat_vecs,
+                flat_centers,
+                revival.scopes,
+                revival.iter,
+                revival.policy,
+            )?,
+        };
         Ok(true)
     }
+
+    /// Revives empty and (under [`RevivalPolicy::Starved`]) outlier-starved clusters
+    /// in each donor scope by deterministically splitting dense donors without replacement.
+    fn revive_underpopulated_in_scopes(
+        &self,
+        kernel: &VectorKernel,
+        flat_vecs: &[f32],
+        flat_centers: &mut [f32],
+        scopes: &[std::ops::Range<usize>],
+        iter: usize,
+        policy: RevivalPolicy,
+    ) -> Result<bool> {
+        let needs_revival = scopes.iter().any(|scope| {
+            let scope_n: usize = scope.clone().map(|c| self.counts[c]).sum();
+            let thresh = starved_threshold(scope_n, scope.len(), policy);
+            scope.clone().any(|c| self.counts[c] < thresh)
+        });
+        if !needs_revival {
+            return Ok(false);
+        }
+
+        let dim = kernel.dimension();
+        let k = self.counts.len();
+        let mut donor_used = vec![false; k];
+        let mut donor_buf = vec![0.0_f32; dim];
+        let mut dead_buf = vec![0.0_f32; dim];
+        let mut revived_any = false;
+
+        for scope in scopes {
+            let scope_n: usize = scope.clone().map(|c| self.counts[c]).sum();
+            let thresh = starved_threshold(scope_n, scope.len(), policy);
+            let donor_floor = thresh.saturating_mul(2).max(2);
+
+            let mut revive_one = |target: usize, min_donor_count: usize| -> Result<bool> {
+                let mut attempt = 0_usize;
+                loop {
+                    let Some(donor) = self.pick_revival_donor(
+                        &donor_used,
+                        scope.clone(),
+                        iter,
+                        target,
+                        attempt,
+                        min_donor_count,
+                    ) else {
+                        return Ok(false);
+                    };
+                    donor_used[donor] = true;
+                    attempt += 1;
+
+                    let members = &self.order[self.offsets[donor]..self.offsets[donor + 1]];
+                    let donor_center = &flat_centers[donor * dim..(donor + 1) * dim];
+                    if split_donor_centroid(
+                        kernel,
+                        donor_center,
+                        flat_vecs,
+                        members,
+                        &mut donor_buf,
+                        &mut dead_buf,
+                    )? {
+                        flat_centers[donor * dim..(donor + 1) * dim].copy_from_slice(&donor_buf);
+                        flat_centers[target * dim..(target + 1) * dim].copy_from_slice(&dead_buf);
+                        return Ok(true);
+                    }
+                }
+            };
+
+            // Pass 1: revive strictly empty clusters (`count == 0`), preferring dense
+            // donors (`>= donor_floor`) and falling back to any splittable donor (`>= 2`).
+            let mut empty_exhausted = false;
+            for dead in scope.clone() {
+                if self.counts[dead] != 0 || empty_exhausted {
+                    continue;
+                }
+                let mut revived = revive_one(dead, donor_floor)?;
+                if !revived && donor_floor > 2 {
+                    revived = revive_one(dead, 2)?;
+                }
+                if revived {
+                    revived_any = true;
+                } else {
+                    empty_exhausted = true;
+                }
+            }
+
+            // Pass 2: revive starved outlier clusters (`0 < count < thresh`), strictly
+            // requiring dense donors (`>= 2 * thresh`) so splitting never cannibalizes
+            // barely-live clusters.
+            if thresh <= 1 {
+                continue;
+            }
+            let mut starved_exhausted = false;
+            for starved in scope.clone() {
+                let count = self.counts[starved];
+                if count == 0 || count >= thresh || starved_exhausted {
+                    continue;
+                }
+                if revive_one(starved, donor_floor)? {
+                    revived_any = true;
+                } else {
+                    starved_exhausted = true;
+                }
+            }
+        }
+        Ok(revived_any)
+    }
+
+    fn pick_revival_donor(
+        &self,
+        donor_used: &[bool],
+        scope: std::ops::Range<usize>,
+        iter: usize,
+        target: usize,
+        attempt: usize,
+        min_donor_count: usize,
+    ) -> Option<usize> {
+        let mut total_weight = 0_u64;
+        for d in scope.clone() {
+            if !donor_used[d] && self.counts[d] >= min_donor_count {
+                total_weight += (self.counts[d] - 1) as u64;
+            }
+        }
+        if total_weight == 0 {
+            return None;
+        }
+        let mut key = [0_u8; 48];
+        key[..8].copy_from_slice(&REVIVE_SEED.to_le_bytes());
+        key[8..16].copy_from_slice(&(iter as u64).to_le_bytes());
+        key[16..24].copy_from_slice(&(target as u64).to_le_bytes());
+        key[24..32].copy_from_slice(&(attempt as u64).to_le_bytes());
+        key[32..40].copy_from_slice(&(self.order.len() as u64).to_le_bytes());
+        key[40..48].copy_from_slice(&(self.counts.len() as u64).to_le_bytes());
+        let target_weight = xxh3_64(&key) % total_weight;
+        let mut acc = 0_u64;
+        for d in scope {
+            if !donor_used[d] && self.counts[d] >= min_donor_count {
+                acc += (self.counts[d] - 1) as u64;
+                if acc > target_weight {
+                    return Some(d);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Splits one non-degenerate donor centroid into two distinct child centroids
+/// `(donor_buf, dead_buf)` via alternating-sign multiplicative perturbation
+/// (`c * (1 +/- 2^-7)`), normalizing both children for Cosine and falling back
+/// to the farthest distinct donor member when perturbation collapses (for example,
+/// on zero centroids or axis-aligned Cosine vectors).
+///
+/// Returns `Ok(false)` when every member of the donor cluster is identical and
+/// the cluster cannot be meaningfully split.
+fn split_donor_centroid(
+    kernel: &VectorKernel,
+    donor_center: &[f32],
+    flat_vecs: &[f32],
+    members: &[usize],
+    donor_buf: &mut [f32],
+    dead_buf: &mut [f32],
+) -> Result<bool> {
+    let dim = kernel.dimension();
+    debug_assert!(members.len() >= 2);
+    let first = &flat_vecs[members[0] * dim..(members[0] + 1) * dim];
+    if members[1..]
+        .iter()
+        .all(|&m| &flat_vecs[m * dim..(m + 1) * dim] == first)
+    {
+        return Ok(false);
+    }
+
+    for (i, &c) in donor_center.iter().enumerate() {
+        let x = f64::from(c);
+        let sign = if i & 1 == 0 { 1.0 } else { -1.0 };
+        let hi = (x * (1.0 + sign * REVIVE_PERTURB_DELTA)) as f32;
+        let lo = (x * (1.0 - sign * REVIVE_PERTURB_DELTA)) as f32;
+        if hi.is_finite() && lo.is_finite() {
+            dead_buf[i] = hi;
+            donor_buf[i] = lo;
+        } else {
+            // Extreme magnitudes near `f32::MAX`: shrink slightly toward zero so
+            // both children remain finite while preserving alternating polarity.
+            let (s_dead, s_donor) = if sign > 0.0 {
+                (1.0 - REVIVE_PERTURB_DELTA, 1.0 - 2.0 * REVIVE_PERTURB_DELTA)
+            } else {
+                (1.0 - 2.0 * REVIVE_PERTURB_DELTA, 1.0 - REVIVE_PERTURB_DELTA)
+            };
+            dead_buf[i] = (x * s_dead) as f32;
+            donor_buf[i] = (x * s_donor) as f32;
+        }
+    }
+
+    if kernel.is_cosine() {
+        let norm_donor = kernel.normalize_centroid(donor_buf)?;
+        let norm_dead = kernel.normalize_centroid(dead_buf)?;
+        donor_buf.copy_from_slice(&norm_donor);
+        dead_buf.copy_from_slice(&norm_dead);
+    }
+
+    if donor_buf != dead_buf {
+        return Ok(true);
+    }
+
+    // Perturbation collapsed (for example zero centroid or axis-aligned Cosine):
+    // keep `donor_center` intact and seed the dead cluster with the farthest
+    // distinct member in deterministic ascending-sample order.
+    let mut best_member: Option<usize> = None;
+    let mut best_dist = f64::NEG_INFINITY;
+    for &m in members {
+        let row = &flat_vecs[m * dim..(m + 1) * dim];
+        if row == donor_center {
+            continue;
+        }
+        let d = kernel.placement_distance_f64(row, donor_center);
+        if best_member.is_none() || compare_finite(d, best_dist).is_gt() {
+            best_dist = d;
+            best_member = Some(m);
+        }
+    }
+    let Some(chosen) = best_member else {
+        return Ok(false);
+    };
+    donor_buf.copy_from_slice(donor_center);
+    dead_buf.copy_from_slice(&flat_vecs[chosen * dim..(chosen + 1) * dim]);
+    Ok(true)
 }
 
 fn run_lloyd_passes_flat(
@@ -1138,20 +1392,20 @@ fn run_lloyd_passes_flat(
     flat_vecs: &[f32],
     vecs_max_abs: f32,
     flat_centers: &mut [f32],
-    max_iters: usize,
-    parallelism: usize,
+    params: LloydParams,
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<()> {
     let dim = kernel.dimension();
     let n = flat_vecs.len() / dim;
     let k = flat_centers.len() / dim;
-    if n == 0 || k == 0 || max_iters == 0 {
+    if n == 0 || k == 0 || params.max_iters == 0 {
         return Ok(());
     }
     let mut labels = vec![0_usize; n];
     let mut previous = vec![usize::MAX; n];
     let mut csr = LloydCsrWorkspace::new(n, k, dim);
-    for _ in 0..max_iters {
+    let global_scope = 0..k;
+    for iter in 0..params.max_iters {
         check()?;
         let use_f32 =
             clustering::safe_for_f32_pair(kernel, vecs_max_abs, max_abs_finite(flat_centers));
@@ -1160,11 +1414,23 @@ fn run_lloyd_passes_flat(
             flat_vecs,
             flat_centers,
             use_f32,
-            parallelism,
+            params.parallelism,
             &mut labels,
             check,
         )?;
-        if !csr.update_centroids(kernel, flat_vecs, &labels, &mut previous, flat_centers)? {
+        let revival = (iter + 1 < params.max_iters).then_some(Revival {
+            iter,
+            policy: params.revival,
+            scopes: std::slice::from_ref(&global_scope),
+        });
+        if !csr.update_centroids(
+            kernel,
+            flat_vecs,
+            &labels,
+            &mut previous,
+            flat_centers,
+            revival,
+        )? {
             break;
         }
     }
@@ -1206,7 +1472,7 @@ fn run_super_lloyd_passes_flat(
         1
     };
 
-    for _ in 0..max_iters {
+    for iter in 0..max_iters {
         check()?;
         let use_f32_centers =
             clustering::safe_for_f32_pair(kernel, vecs_max_abs, max_abs_finite(flat_centers));
@@ -1292,7 +1558,19 @@ fn run_super_lloyd_passes_flat(
                 first_err.map_or(Ok(()), Err)
             })?;
         }
-        if !csr.update_centroids(kernel, flat_vecs, &labels, &mut previous, flat_centers)? {
+        let revival = (iter + 1 < max_iters).then_some(Revival {
+            iter,
+            policy: RevivalPolicy::Starved,
+            scopes: bucket_center_ranges,
+        });
+        if !csr.update_centroids(
+            kernel,
+            flat_vecs,
+            &labels,
+            &mut previous,
+            flat_centers,
+            revival,
+        )? {
             break;
         }
     }
@@ -1440,7 +1718,7 @@ fn allocate_shard_budgets<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::{DataType, Value};
+    use crate::api::{DataType, Metric, Value};
 
     fn test_manifest(dim: usize, metric: Metric, seed: u8) -> IndexManifest {
         IndexManifest::new(
@@ -1718,5 +1996,413 @@ mod tests {
                 .zip(&par_h)
                 .all(|(x, y)| x.to_bits() == y.to_bits())
         );
+    }
+
+    #[test]
+    fn lloyd_revives_dead_clusters_across_metrics_and_stays_bit_deterministic() {
+        let (dim, n, k) = (16_usize, 128_usize, 8_usize);
+        for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
+            let kernel = kernel_for(&test_manifest(dim, metric, 23)).unwrap();
+            let mut flat_vecs = Vec::with_capacity(n * dim);
+            for i in 0..n {
+                let cluster = i % 4;
+                let raw: Vec<f32> = (0..dim)
+                    .map(|d| {
+                        let base = if d % 4 == cluster { 10.0 } else { 0.25 };
+                        base + (((i * 17 + d * 13) % 31) as f32) * 0.05
+                    })
+                    .collect();
+                flat_vecs.extend_from_slice(&kernel.preprocess(&raw).unwrap());
+            }
+            let vecs_max_abs = max_abs_finite(&flat_vecs);
+
+            // Duplicate center 0 across slots 5..8 so 3 clusters start dead (`count == 0`).
+            let mut init_centers = Vec::with_capacity(k * dim);
+            for c in 0..5 {
+                let row = (c * 7) % n;
+                init_centers.extend_from_slice(&flat_vecs[row * dim..(row + 1) * dim]);
+            }
+            for _ in 5..k {
+                init_centers.extend_from_slice(&flat_vecs[..dim]);
+            }
+
+            let mut seq = init_centers.clone();
+            let mut par = init_centers;
+            run_lloyd_passes_flat(
+                &kernel,
+                &flat_vecs,
+                vecs_max_abs,
+                &mut seq,
+                LloydParams {
+                    max_iters: 6,
+                    parallelism: 1,
+                    revival: RevivalPolicy::EmptyOnly,
+                },
+                &|| Ok(()),
+            )
+            .unwrap();
+            run_lloyd_passes_flat(
+                &kernel,
+                &flat_vecs,
+                vecs_max_abs,
+                &mut par,
+                LloydParams {
+                    max_iters: 6,
+                    parallelism: 4,
+                    revival: RevivalPolicy::EmptyOnly,
+                },
+                &|| Ok(()),
+            )
+            .unwrap();
+            assert!(
+                seq.iter()
+                    .zip(&par)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "revival must remain bit-identical across thread counts for {metric:?}"
+            );
+
+            let use_f32 =
+                clustering::safe_for_f32_pair(&kernel, vecs_max_abs, max_abs_finite(&seq));
+            let mut labels = vec![0_usize; n];
+            clustering::nearest_centers_flat(&kernel, &flat_vecs, &seq, use_f32, &mut labels);
+            let mut counts = vec![0_usize; k];
+            for &l in &labels {
+                counts[l] += 1;
+            }
+            assert!(
+                counts.iter().all(|&c| c > 0),
+                "expected all {k} clusters non-empty after revival for {metric:?}, got {counts:?}"
+            );
+            for c in 0..k {
+                let center = &seq[c * dim..(c + 1) * dim];
+                assert!(center.iter().all(|x| x.is_finite()));
+                if metric == Metric::Cosine {
+                    let norm = kernel.metric_kernel().norm_validated(center);
+                    assert!(
+                        (norm - 1.0).abs() < 1e-5,
+                        "revived Cosine center must remain unit-normalized, got norm={norm}"
+                    );
+                }
+                let expected = kernel
+                    .centroid_mean(
+                        labels.iter().enumerate().filter_map(|(i, &l)| {
+                            (l == c).then_some(&flat_vecs[i * dim..(i + 1) * dim])
+                        }),
+                        2,
+                    )
+                    .unwrap();
+                assert!(
+                    center
+                        .iter()
+                        .zip(expected.components())
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "final non-empty centroid must equal exact f64 cluster mean"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lloyd_revival_handles_zero_axis_aligned_duplicates_extremes_and_bucket_scopes() {
+        // 1. Symmetric L2 pairs around the origin: donor mean is exact zero vector,
+        //    exercising the farthest-distinct-member fallback when multiplicative split collapses.
+        let kernel_l2 = kernel_for(&test_manifest(2, Metric::L2, 31)).unwrap();
+        let sym_vecs = vec![-2.0_f32, 0.0, 2.0, 0.0, 0.0, -3.0, 0.0, 3.0];
+        let mut sym_centers = vec![0.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0];
+        run_lloyd_passes_flat(
+            &kernel_l2,
+            &sym_vecs,
+            max_abs_finite(&sym_vecs),
+            &mut sym_centers,
+            LloydParams {
+                max_iters: 4,
+                parallelism: 1,
+                revival: RevivalPolicy::EmptyOnly,
+            },
+            &|| Ok(()),
+        )
+        .unwrap();
+        let mut sym_labels = vec![0_usize; 4];
+        clustering::nearest_centers_flat(
+            &kernel_l2,
+            &sym_vecs,
+            &sym_centers,
+            true,
+            &mut sym_labels,
+        );
+        let mut sym_counts = [0_usize; 3];
+        for &l in &sym_labels {
+            sym_counts[l] += 1;
+        }
+        assert!(sym_counts.iter().all(|&c| c > 0), "got {sym_counts:?}");
+
+        // 2. Axis-aligned Cosine donor (`mean = [1, 0]`): normalized multiplicative split
+        //    collapses back to `[1, 0]`, so fallback seeds from a distinct donor member.
+        let kernel_cos = kernel_for(&test_manifest(2, Metric::Cosine, 37)).unwrap();
+        let cos_a = (0.2_f32).cos();
+        let sin_a = (0.2_f32).sin();
+        let cos_vecs = vec![cos_a, sin_a, cos_a, -sin_a, cos_a, sin_a, cos_a, -sin_a];
+        let mut cos_centers = vec![1.0_f32, 0.0, 1.0, 0.0];
+        run_lloyd_passes_flat(
+            &kernel_cos,
+            &cos_vecs,
+            max_abs_finite(&cos_vecs),
+            &mut cos_centers,
+            LloydParams {
+                max_iters: 4,
+                parallelism: 1,
+                revival: RevivalPolicy::EmptyOnly,
+            },
+            &|| Ok(()),
+        )
+        .unwrap();
+        let mut cos_labels = vec![0_usize; 4];
+        clustering::nearest_centers_flat(
+            &kernel_cos,
+            &cos_vecs,
+            &cos_centers,
+            true,
+            &mut cos_labels,
+        );
+        assert!(cos_labels.contains(&0) && cos_labels.contains(&1));
+
+        // 3. All-duplicate cluster + extreme `f32::MAX` magnitudes stay finite and terminate cleanly.
+        let dup_vecs: Vec<f32> = std::iter::repeat_n([f32::MAX / 1.001, -f32::MAX / 1.001], 6)
+            .flatten()
+            .chain([
+                f32::MAX / 2.0,
+                -f32::MAX / 2.0,
+                f32::MAX / 3.0,
+                -f32::MAX / 3.0,
+            ])
+            .collect();
+        let mut dup_centers = vec![
+            f32::MAX / 1.001,
+            -f32::MAX / 1.001,
+            f32::MAX / 2.0,
+            -f32::MAX / 2.0,
+            f32::MAX / 1.001,
+            -f32::MAX / 1.001,
+            f32::MAX / 1.001,
+            -f32::MAX / 1.001,
+        ];
+        run_lloyd_passes_flat(
+            &kernel_l2,
+            &dup_vecs,
+            max_abs_finite(&dup_vecs),
+            &mut dup_centers,
+            LloydParams {
+                max_iters: 5,
+                parallelism: 1,
+                revival: RevivalPolicy::EmptyOnly,
+            },
+            &|| Ok(()),
+        )
+        .unwrap();
+        assert!(dup_centers.iter().all(|x| x.is_finite()));
+
+        // 4. `run_super_lloyd_passes_flat` revives dead clusters strictly within their owning
+        //    super-bucket so centers never jump into another bucket's coordinates.
+        let super_centers = vec![-100.0_f32, 0.0, 100.0, 0.0];
+        let bucket_ranges = [0..2_usize, 2..4_usize];
+        let mut b_vecs = Vec::new();
+        for i in 0..8 {
+            b_vecs.extend_from_slice(&[-100.0 + i as f32, (i % 3) as f32]);
+        }
+        for i in 0..8 {
+            b_vecs.extend_from_slice(&[100.0 + i as f32, (i % 3) as f32]);
+        }
+        // Center 1 is dead (duplicate of center 0) inside bucket 0; bucket 1 has two live centers.
+        let mut b_centers = vec![-100.0_f32, 0.0, -100.0, 0.0, 101.0, 0.0, 106.0, 2.0];
+        run_super_lloyd_passes_flat(
+            &kernel_l2,
+            &b_vecs,
+            max_abs_finite(&b_vecs),
+            &super_centers,
+            &bucket_ranges,
+            &mut b_centers,
+            3,
+            2,
+            &|| Ok(()),
+        )
+        .unwrap();
+        assert!(
+            b_centers[0] < -50.0 && b_centers[2] < -50.0,
+            "bucket 0 centers must remain in bucket 0, got {:?}",
+            &b_centers[..4]
+        );
+        assert!(
+            b_centers[4] > 50.0 && b_centers[6] > 50.0,
+            "bucket 1 centers must remain in bucket 1, got {:?}",
+            &b_centers[4..]
+        );
+        assert_ne!(
+            &b_centers[0..2],
+            &b_centers[2..4],
+            "dead center 1 in bucket 0 must be revived by splitting bucket 0's donor"
+        );
+    }
+
+    #[test]
+    fn starved_revival_breaks_outlier_skew_and_stays_bit_deterministic() {
+        let (dim, n_dense, n_outliers, k) = (16_usize, 156_usize, 4_usize, 8_usize);
+        let n = n_dense + n_outliers;
+        for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
+            let kernel = kernel_for(&test_manifest(dim, metric, 41)).unwrap();
+            let mut flat_vecs = Vec::with_capacity(n * dim);
+            // 2 dense clusters (78 points each) on positive coordinates.
+            for i in 0..n_dense {
+                let cluster = i % 2;
+                let raw: Vec<f32> = (0..dim)
+                    .map(|d| {
+                        let base = if d % 2 == cluster { 4.0 } else { 0.5 };
+                        base + (((i * 23 + d * 11) % 29) as f32) * 0.12
+                    })
+                    .collect();
+                flat_vecs.extend_from_slice(&kernel.preprocess(&raw).unwrap());
+            }
+            // 4 distant single-point outliers in orthogonal negative directions.
+            for out_idx in 0..n_outliers {
+                let mut raw = vec![0.05_f32; dim];
+                raw[out_idx * 4] = -8.0;
+                raw[out_idx * 4 + 1] = -6.0;
+                flat_vecs.extend_from_slice(&kernel.preprocess(&raw).unwrap());
+            }
+            let vecs_max_abs = max_abs_finite(&flat_vecs);
+
+            // Worst-case outlier-captured initialization: 4 outliers + 4 dense points.
+            let mut init_centers = Vec::with_capacity(k * dim);
+            for out_idx in 0..n_outliers {
+                let row = n_dense + out_idx;
+                init_centers.extend_from_slice(&flat_vecs[row * dim..(row + 1) * dim]);
+            }
+            for dense_idx in 0..(k - n_outliers) {
+                let row = dense_idx * 17;
+                init_centers.extend_from_slice(&flat_vecs[row * dim..(row + 1) * dim]);
+            }
+
+            let count_assignments = |centers: &[f32]| -> (Vec<usize>, Vec<usize>) {
+                let use_f32 =
+                    clustering::safe_for_f32_pair(&kernel, vecs_max_abs, max_abs_finite(centers));
+                let mut labels = vec![0_usize; n];
+                clustering::nearest_centers_flat(
+                    &kernel,
+                    &flat_vecs,
+                    centers,
+                    use_f32,
+                    &mut labels,
+                );
+                let mut counts = vec![0_usize; k];
+                for &l in &labels {
+                    counts[l] += 1;
+                }
+                (labels, counts)
+            };
+
+            let mut empty_only = init_centers.clone();
+            run_lloyd_passes_flat(
+                &kernel,
+                &flat_vecs,
+                vecs_max_abs,
+                &mut empty_only,
+                LloydParams {
+                    max_iters: 8,
+                    parallelism: 1,
+                    revival: RevivalPolicy::EmptyOnly,
+                },
+                &|| Ok(()),
+            )
+            .unwrap();
+            let (_, empty_only_counts) = count_assignments(&empty_only);
+            let empty_only_singletons = empty_only_counts.iter().filter(|&&c| c == 1).count();
+            assert_eq!(
+                empty_only_singletons, n_outliers,
+                "EmptyOnly must leave genuine small/outlier singletons intact for {metric:?}, got {empty_only_counts:?}"
+            );
+
+            let mut starved_seq = init_centers.clone();
+            let mut starved_par = init_centers;
+            run_lloyd_passes_flat(
+                &kernel,
+                &flat_vecs,
+                vecs_max_abs,
+                &mut starved_seq,
+                LloydParams {
+                    max_iters: 8,
+                    parallelism: 1,
+                    revival: RevivalPolicy::Starved,
+                },
+                &|| Ok(()),
+            )
+            .unwrap();
+            run_lloyd_passes_flat(
+                &kernel,
+                &flat_vecs,
+                vecs_max_abs,
+                &mut starved_par,
+                LloydParams {
+                    max_iters: 8,
+                    parallelism: 4,
+                    revival: RevivalPolicy::Starved,
+                },
+                &|| Ok(()),
+            )
+            .unwrap();
+            assert!(
+                starved_seq
+                    .iter()
+                    .zip(&starved_par)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "Starved revival must be bit-identical across thread counts for {metric:?}"
+            );
+
+            let (labels, starved_counts) = count_assignments(&starved_seq);
+            let starved_min = starved_counts.iter().copied().min().unwrap();
+            let starved_max = starved_counts.iter().copied().max().unwrap();
+            let empty_only_max = empty_only_counts.iter().copied().max().unwrap();
+            assert!(
+                starved_min >= 2,
+                "Starved revival must eliminate outlier singletons for {metric:?}, got {starved_counts:?}"
+            );
+            assert!(
+                starved_max < empty_only_max,
+                "Starved revival must reduce peak cluster size for {metric:?}: starved={starved_counts:?} vs empty_only={empty_only_counts:?}"
+            );
+            for c in 0..k {
+                let center = &starved_seq[c * dim..(c + 1) * dim];
+                assert!(center.iter().all(|x| x.is_finite()));
+                let expected = kernel
+                    .centroid_mean(
+                        labels.iter().enumerate().filter_map(|(i, &l)| {
+                            (l == c).then_some(&flat_vecs[i * dim..(i + 1) * dim])
+                        }),
+                        2,
+                    )
+                    .unwrap();
+                assert!(
+                    center
+                        .iter()
+                        .zip(expected.components())
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "final centroid must equal exact f64 cluster mean for {metric:?}"
+                );
+            }
+
+            // Full `train_centers_flat` (`ClusteringProfile::Coarse`) stays bit-deterministic
+            // and free of outlier singletons on the same skewed input.
+            let trained_seq = train_centers_flat(&kernel, &flat_vecs, k, 8, 1, &|| Ok(())).unwrap();
+            let trained_par = train_centers_flat(&kernel, &flat_vecs, k, 8, 4, &|| Ok(())).unwrap();
+            assert!(
+                trained_seq
+                    .iter()
+                    .zip(&trained_par)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+            let (_, trained_counts) = count_assignments(&trained_seq);
+            assert!(
+                trained_counts.iter().all(|&c| c >= 2),
+                "Coarse profile must avoid singletons for {metric:?}, got {trained_counts:?}"
+            );
+        }
     }
 }
