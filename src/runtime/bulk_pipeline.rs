@@ -31,7 +31,7 @@ use crate::bulk::sharded::{
     decode_locations_slice, decode_shard_centers, decode_shard_slice, decode_shard_state,
     encode_id_buckets, encode_id_entries, encode_leaf_shard, encode_record_group_bucket,
     encode_shard_slices, encode_shard_state, encode_upper_tree_nodes, ingest_segment_range,
-    parallel_chunks, plan_upper_tree_with_parallelism, read_checksummed_bytes, verify_id_bucket,
+    plan_upper_tree_with_parallelism, read_checksummed_bytes, verify_id_bucket,
     write_checksummed_bytes, write_indexed_slices,
 };
 use crate::bulk::{InputSnapshot, LtHash, ShardPlan, lock_mutex};
@@ -219,10 +219,6 @@ impl<B: Backend> Clone for StageEnv<B> {
 impl<B: Backend> StageEnv<B> {
     const fn persists_single_worker(&self) -> bool {
         matches!(self.fence, StageFence::Validate { .. })
-    }
-
-    const fn persists_units(&self) -> bool {
-        self.distributed_workers > 1 || self.persists_single_worker()
     }
 
     pub(crate) async fn spawn_cpu<T: Send + 'static>(
@@ -1037,6 +1033,8 @@ impl<B: Backend> PipelineContext<B> {
         }
     }
 
+    /// Runs a CPU stage on the blocking pool, one unit per `spawn_cpu`, through the local
+    /// executor for single workers or the leased executor for collaborative builds.
     async fn drive_cpu_stage<F>(
         self: &Arc<Self>,
         stage: u8,
@@ -1050,52 +1048,29 @@ impl<B: Backend> PipelineContext<B> {
             + Sync
             + 'static,
     {
-        if unit_count == 0 {
-            return Ok(StageOutcome {
-                outputs: Vec::new(),
-                owns_reclaim: !self.mode.is_collaborative(),
-            });
-        }
-        if !self.env.persists_units() {
-            let manifest = self.env.manifest.clone();
-            let workers = concurrency.max(1).min(unit_count as usize);
-            let outputs = self
-                .spawn_cpu(move |ctrl| {
-                    let check = || crate::runtime::check_control(ctrl);
-                    let units: Vec<u32> = (0..unit_count).collect();
-                    let batches = parallel_chunks(&units, workers, |_, chunk| {
-                        chunk
-                            .iter()
-                            .map(|&u| {
-                                check()?;
-                                work(u, &manifest, &check)
-                            })
-                            .collect::<Result<Vec<_>>>()
-                    })?;
-                    Ok(batches.into_iter().flatten().collect())
-                })
-                .await?;
-            return Ok(StageOutcome {
-                outputs,
-                owns_reclaim: true,
-            });
-        }
-
         let work = Arc::new(work);
-        let ctx_outer = Arc::clone(self);
-        drive_stage_owned(&self.env, stage, unit_count, concurrency, move |unit, _| {
-            let (ctx_c, work_c) = (Arc::clone(&ctx_outer), Arc::clone(&work));
+        let ctx = Arc::clone(self);
+        let run_unit = move |unit| {
+            let (ctx, work) = (Arc::clone(&ctx), Arc::clone(&work));
             async move {
-                let manifest = ctx_c.env.manifest.clone();
-                ctx_c
-                    .spawn_cpu(move |ctrl| {
-                        let check = || crate::runtime::check_control(ctrl);
-                        work_c(unit, &manifest, &check)
-                    })
-                    .await
+                let manifest = ctx.env.manifest.clone();
+                ctx.spawn_cpu(move |ctrl| {
+                    work(unit, &manifest, &|| crate::runtime::check_control(ctrl))
+                })
+                .await
             }
+        };
+        if self.mode.is_collaborative() {
+            return drive_leased_stage(&self.env, stage, unit_count, concurrency, move |u, _| {
+                run_unit(u)
+            })
+            .await;
+        }
+        Ok(StageOutcome {
+            outputs: drive_local_stage(&self.env.control, unit_count, concurrency, run_unit)
+                .await?,
+            owns_reclaim: true,
         })
-        .await
     }
 
     /// Stage 1: Scatters input segments into Coarse Shards and Record-ID buckets.
@@ -1294,8 +1269,8 @@ impl<B: Backend> PipelineContext<B> {
         Ok(Arc::new(leaf_plan))
     }
 
-    /// Runs an emit stage with a stage-wide `ChunkCommitPipeline` in single-worker mode or
-    /// per-unit leased `ChunkCommitPipeline`s in collaborative mode.
+    /// Runs an emit stage with one stage-wide `ChunkCommitPipeline` for single workers or
+    /// one per-unit leased `ChunkCommitPipeline` per claimed unit for collaborative builds.
     async fn drive_emit_stage<F, Fut>(
         &self,
         stage: u8,
@@ -1307,37 +1282,37 @@ impl<B: Backend> PipelineContext<B> {
         F: Fn(u32, ChunkCommitSender) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = Result<UnitOutput>> + Send + 'static,
     {
-        let stage_pipeline =
-            (!self.env.persists_units()).then(|| ChunkCommitPipeline::new(&self.env, None));
-        let stage_sender = stage_pipeline.as_ref().map(ChunkCommitPipeline::sender);
-        let env = self.env.clone();
-        let work = Arc::new(work);
-        let done = drive_stage_owned(
-            &self.env,
-            stage,
-            unit_count,
-            concurrency,
-            move |u, lease| {
-                let env_u = env.clone();
-                let work_u = Arc::clone(&work);
-                let sender_u = stage_sender.clone();
-                async move {
-                    if let Some(sender) = sender_u {
-                        work_u(u, sender).await
-                    } else {
-                        let unit_pipeline = ChunkCommitPipeline::new(&env_u, lease);
-                        let out = work_u(u, unit_pipeline.sender()).await?;
-                        unit_pipeline.finish().await?;
+        if self.mode.is_collaborative() {
+            let (env, work) = (self.env.clone(), Arc::new(work));
+            return drive_leased_stage(
+                &self.env,
+                stage,
+                unit_count,
+                concurrency,
+                move |u, lease| {
+                    let (env, work) = (env.clone(), Arc::clone(&work));
+                    async move {
+                        let pipeline = ChunkCommitPipeline::new(&env, Some(lease));
+                        let out = work(u, pipeline.sender()).await?;
+                        pipeline.finish().await?;
                         Ok(out)
                     }
-                }
-            },
-        )
-        .await?;
-        if let Some(pipeline) = stage_pipeline {
-            pipeline.finish().await?;
+                },
+            )
+            .await;
         }
-        Ok(done)
+        let pipeline = ChunkCommitPipeline::new(&self.env, None);
+        let sender = pipeline.sender();
+        // The executor drops `work` (and its `sender` clone) before `finish` drains the lanes.
+        let outputs = drive_local_stage(&self.env.control, unit_count, concurrency, move |u| {
+            work(u, sender.clone())
+        })
+        .await?;
+        pipeline.finish().await?;
+        Ok(StageOutcome {
+            outputs,
+            owns_reclaim: true,
+        })
     }
 
     /// Stage 30: Emits `[0x01 Record + Payload + RecordLocation]` groups in sorted keyspace order.
@@ -2071,8 +2046,46 @@ fn compute_non_empty_runs_by_shard(
 }
 
 // ============================================================================
-// Collaborative `BuildUnit` Leasing & Progress Coordination
+// Stage Executors: Local Tasks & Collaborative `BuildUnit` Leasing
 // ============================================================================
+
+/// Runs units `0..unit_count` across `concurrency` local tasks without touching `BuildUnit`
+/// keys, returning outputs in unit order. Used by single-worker build stages, whose progress
+/// is not resumable at unit granularity (a restart begins a fresh epoch).
+async fn drive_local_stage<F, Fut>(
+    control: &OperationOptions,
+    unit_count: u32,
+    concurrency: usize,
+    work: F,
+) -> Result<Vec<UnitOutput>>
+where
+    F: Fn(u32) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<UnitOutput>> + Send + 'static,
+{
+    let work = Arc::new(work);
+    let next_unit = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let mut tasks = tokio::task::JoinSet::<Result<Vec<(u32, UnitOutput)>>>::new();
+    for _ in 0..concurrency.max(1).min(unit_count as usize) {
+        let (counter, control, work) = (Arc::clone(&next_unit), control.clone(), Arc::clone(&work));
+        tasks.spawn(async move {
+            let mut local_done = Vec::new();
+            loop {
+                crate::runtime::check_control(&control)?;
+                let u = counter.fetch_add(1, Ordering::Relaxed);
+                if u >= unit_count {
+                    return Ok(local_done);
+                }
+                local_done.push((u, work(u).await?));
+            }
+        });
+    }
+    let mut results = Vec::with_capacity(unit_count as usize);
+    while let Some(res) = tasks.join_next().await {
+        results.extend(res.map_err(|e| Error::with_source(ErrorKind::Other, e))??);
+    }
+    results.sort_unstable_by_key(|(u, _)| *u);
+    Ok(results.into_iter().map(|(_, out)| out).collect())
+}
 
 pub(crate) async fn drive_stage<B, F, Fut>(
     env: &StageEnv<B>,
@@ -2151,14 +2164,17 @@ where
         });
     }
 
-    drive_collaborative_stage(env, stage, unit_count, worker_conc, work).await
+    drive_leased_stage(env, stage, unit_count, worker_conc, move |u, lease| {
+        work(u, Some(lease))
+    })
+    .await
 }
 
 const INITIAL_STRAGGLER_BACKOFF_MS: u64 = 25;
 const MAX_STRAGGLER_BACKOFF_MS: u64 = 250;
 const REFRESH_BATCH_SIZE: usize = 256;
 
-/// Shared local progress state for continuous collaborative `drive_stage_owned` workers.
+/// Shared local progress state for continuous `drive_leased_stage` workers.
 struct StageWorkState {
     completed: Vec<Option<UnitOutput>>,
     remaining: BTreeSet<u32>,
@@ -2317,19 +2333,31 @@ async fn wait_for_stage_signal(
     }
 }
 
-async fn drive_collaborative_stage<B, F, Fut>(
+/// Runs units `0..unit_count` by claiming renewable `BuildUnit` leases, reusing units any
+/// worker already completed in this epoch, and polling peer-held units until every unit is
+/// `Complete`. Returns outputs in unit order; `owns_reclaim` is set only on the worker whose
+/// task atomically completed unit `0`.
+async fn drive_leased_stage<B, F, Fut>(
     env: &StageEnv<B>,
     stage: u8,
     unit_count: u32,
-    worker_conc: usize,
-    work: Arc<F>,
+    concurrency: usize,
+    work: F,
 ) -> Result<StageOutcome>
 where
     B: Backend,
-    F: Fn(u32, Option<UnitLease>) -> Fut + Send + Sync + 'static,
+    F: Fn(u32, UnitLease) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = Result<UnitOutput>> + Send + 'static,
 {
+    if unit_count == 0 {
+        return Ok(StageOutcome {
+            outputs: Vec::new(),
+            owns_reclaim: false,
+        });
+    }
     crate::runtime::check_control(&env.control)?;
+    let work = Arc::new(work);
+    let worker_conc = concurrency.max(1).min(unit_count as usize);
     let (initial_done, initial_claimable) = scan_stage_initial(env, stage, unit_count).await?;
     let initial_state = StageWorkState::new(unit_count, initial_done, initial_claimable);
     if initial_state.is_done() {
@@ -2377,7 +2405,7 @@ where
                                     &env_c,
                                     &lease,
                                     initial_exp,
-                                    work_c(unit, Some(lease.clone())),
+                                    work_c(unit, lease.clone()),
                                 )
                                 .await?;
                                 complete_unit(&env_c, &lease, out, true).await
