@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use xxhash_rust::xxh3::{xxh3_64, xxh3_128_with_seed};
@@ -2857,7 +2857,7 @@ pub(crate) fn write_indexed_slices(
     })
 }
 
-#[derive(Clone, Copy)]
+/// One parsed `(offset, len, xxh3_64, item_count)` index entry of an indexed scratch file.
 struct IndexedSliceEntry {
     offset: u64,
     len: u64,
@@ -2865,149 +2865,98 @@ struct IndexedSliceEntry {
     items: u64,
 }
 
-type CachedIndexedFile = (File, Vec<IndexedSliceEntry>);
-type IndexedCacheMap = HashMap<PathBuf, (Arc<CachedIndexedFile>, u64)>;
-
-/// Bounded thread-safe LRU cache of open indexed-slice scratch files and parsed header tables.
-pub(crate) struct IndexedFileCache {
-    capacity: usize,
-    state: Mutex<(IndexedCacheMap, u64)>,
+/// An open indexed scratch file whose slice count and index table fit inside the file.
+struct IndexedFile {
+    file: File,
+    len: u64,
+    count: usize,
 }
 
-impl IndexedFileCache {
-    #[must_use]
-    pub(crate) fn new(capacity: usize) -> Self {
-        let capacity = capacity.max(1);
-        Self {
-            capacity,
-            state: Mutex::new((HashMap::with_capacity(capacity), 0)),
-        }
-    }
-
-    /// Reads and checksum-verifies `slice_idx` from `path`, caching the open `File` and header table.
-    pub(crate) fn read_slice(
-        &self,
-        path: &Path,
-        slice_idx: usize,
-        max_slices: usize,
-    ) -> Result<Option<Vec<u8>>> {
-        let cached = self.get_or_open(path, max_slices)?;
-        if cached.1.len() > max_slices || slice_idx >= cached.1.len() {
+impl IndexedFile {
+    fn open(path: &Path) -> Result<Self> {
+        let file = File::open(path).map_err(io_error)?;
+        let len = file.metadata().map_err(io_error)?.len();
+        if len < 4 {
             return Err(corrupt());
         }
-        let entry = cached.1[slice_idx];
-        if entry.len == 0 {
-            return Ok(None);
-        }
-        let mut buf = vec![0_u8; usize::try_from(entry.len).map_err(|_| corrupt())?];
-        read_at_exact(&cached.0, &mut buf, entry.offset)?;
-        if xxh3_64(&buf) != entry.checksum {
+        let mut count_b = [0_u8; 4];
+        read_at_exact(&file, &mut count_b, 0)?;
+        let count = u32::from_be_bytes(count_b) as usize;
+        if count > MAX_TOTAL_SHARDS || Self::body_offset(count) > len {
             return Err(corrupt());
         }
-        Ok(Some(buf))
+        Ok(Self { file, len, count })
     }
 
-    /// Returns per-slice item counts from the cached header table of `path`.
-    pub(crate) fn read_counts(&self, path: &Path, expected_slices: usize) -> Result<Vec<u64>> {
-        if expected_slices > MAX_TOTAL_SHARDS {
-            return Err(corrupt());
-        }
-        let cached = self.get_or_open(path, expected_slices)?;
-        if cached.1.len() != expected_slices {
-            return Err(corrupt());
-        }
-        cached
-            .1
-            .iter()
-            .map(|e| {
-                if (e.len == 0) != (e.items == 0) {
-                    Err(corrupt())
-                } else {
-                    Ok(e.items)
-                }
-            })
-            .collect()
+    /// First byte after the index table; `count <= MAX_TOTAL_SHARDS` keeps this in range.
+    fn body_offset(count: usize) -> u64 {
+        4 + count as u64 * INDEX_ENTRY_BYTES
     }
 
-    pub(crate) fn invalidate(&self, path: &Path) {
-        lock_mutex(&self.state).0.remove(path);
-    }
-
-    pub(crate) fn clear(&self) {
-        lock_mutex(&self.state).0.clear();
-    }
-
-    fn get_or_open(&self, path: &Path, max_slices: usize) -> Result<Arc<CachedIndexedFile>> {
-        {
-            let mut st = lock_mutex(&self.state);
-            if st.0.contains_key(path) {
-                st.1 = st.1.wrapping_add(1);
-                let tick = st.1;
-                let entry = st.0.get_mut(path).expect("checked entry");
-                entry.1 = tick;
-                return Ok(Arc::clone(&entry.0));
+    /// Parses index entries `first..first + n`, rejecting bodies outside the file.
+    fn entries(&self, first: usize, n: usize) -> Result<Vec<IndexedSliceEntry>> {
+        let mut table = vec![0_u8; n * INDEX_ENTRY_BYTES as usize];
+        read_at_exact(&self.file, &mut table, Self::body_offset(first))?;
+        let body_min_offset = Self::body_offset(self.count);
+        let mut r = ScratchCursor::new(&table);
+        let mut entries = Vec::with_capacity(n);
+        for _ in 0..n {
+            let (offset, len, checksum, items) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?);
+            if (len == 0 && checksum != 0)
+                || (len > 0
+                    && (offset < body_min_offset
+                        || offset.checked_add(len).is_none_or(|end| end > self.len)))
+            {
+                return Err(corrupt());
             }
+            entries.push(IndexedSliceEntry {
+                offset,
+                len,
+                checksum,
+                items,
+            });
         }
-        // Open and validate the header table outside the lock so misses do not serialize on I/O.
-        let opened = Arc::new(open_and_parse_indexed_file(path, max_slices)?);
-        let mut st = lock_mutex(&self.state);
-        st.1 = st.1.wrapping_add(1);
-        let tick = st.1;
-        if let Some(existing) = st.0.get_mut(path) {
-            existing.1 = tick;
-            return Ok(Arc::clone(&existing.0));
-        }
-        if st.0.len() >= self.capacity
-            && let Some(lru) =
-                st.0.iter()
-                    .min_by_key(|(_, (_, t))| *t)
-                    .map(|(k, _)| k.clone())
-        {
-            st.0.remove(&lru);
-        }
-        st.0.insert(path.to_path_buf(), (Arc::clone(&opened), tick));
-        Ok(opened)
+        r.finish()?;
+        Ok(entries)
     }
 }
 
-fn open_and_parse_indexed_file(path: &Path, max_slices: usize) -> Result<CachedIndexedFile> {
-    let file = File::open(path).map_err(io_error)?;
-    let file_len = file.metadata().map_err(io_error)?.len();
-    if file_len < 4 {
+/// Reads and checksum-verifies slice `slice_idx` of an indexed scratch file written by
+/// [`write_indexed_slices`], reading only that slice's index entry and body.
+pub(crate) fn read_indexed_slice(path: &Path, slice_idx: usize) -> Result<Option<Vec<u8>>> {
+    let file = IndexedFile::open(path)?;
+    if slice_idx >= file.count {
         return Err(corrupt());
     }
-    let mut count_b = [0_u8; 4];
-    read_at_exact(&file, &mut count_b, 0)?;
-    let count = u32::from_be_bytes(count_b) as usize;
-    let table_bytes = (count as u64)
-        .checked_mul(INDEX_ENTRY_BYTES)
-        .ok_or_else(corrupt)?;
-    let body_min_offset = 4_u64.checked_add(table_bytes).ok_or_else(corrupt)?;
-    if count > max_slices.max(MAX_TOTAL_SHARDS) || body_min_offset > file_len {
+    let entry = file.entries(slice_idx, 1)?.pop().ok_or_else(corrupt)?;
+    if entry.len == 0 {
+        return Ok(None);
+    }
+    let mut buf = vec![0_u8; usize::try_from(entry.len).map_err(|_| corrupt())?];
+    read_at_exact(&file.file, &mut buf, entry.offset)?;
+    if xxh3_64(&buf) != entry.checksum {
         return Err(corrupt());
     }
-    let mut table = vec![0_u8; table_bytes as usize];
-    read_at_exact(&file, &mut table, 4)?;
-    let mut r = ScratchCursor::new(&table);
-    let mut entries = Vec::with_capacity(count);
-    for _ in 0..count {
-        let (offset, len, checksum, items) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?);
-        if (len == 0 && checksum != 0)
-            || (len > 0
-                && (offset < body_min_offset
-                    || offset.checked_add(len).is_none_or(|end| end > file_len)))
-        {
-            return Err(corrupt());
-        }
-        entries.push(IndexedSliceEntry {
-            offset,
-            len,
-            checksum,
-            items,
-        });
+    Ok(Some(buf))
+}
+
+/// Returns the per-slice item counts of an indexed scratch file with exactly
+/// `expected_slices` slices, reading its whole index table once.
+pub(crate) fn read_indexed_counts(path: &Path, expected_slices: usize) -> Result<Vec<u64>> {
+    let file = IndexedFile::open(path)?;
+    if file.count != expected_slices {
+        return Err(corrupt());
     }
-    r.finish()?;
-    Ok((file, entries))
+    file.entries(0, file.count)?
+        .into_iter()
+        .map(|e| {
+            if (e.len == 0) != (e.items == 0) {
+                Err(corrupt())
+            } else {
+                Ok(e.items)
+            }
+        })
+        .collect()
 }
 
 pub(crate) fn encode_id_entries(items: &[IdFrameEntry]) -> Result<Vec<u8>> {
@@ -3654,15 +3603,11 @@ mod tests {
     }
 
     #[test]
-    fn indexed_file_cache_evicts_lru_and_validates_checksums() {
+    fn indexed_slices_read_single_entries_and_validate_checksums() {
         let dir = tempfile::tempdir().unwrap();
         let quota = ScratchQuota::new(1024 * 1024).with_fsync(false);
         let ok = || Ok(());
-        let (p0, p1, p2) = (
-            dir.path().join("i0"),
-            dir.path().join("i1"),
-            dir.path().join("i2"),
-        );
+        let (p0, p1) = (dir.path().join("i0"), dir.path().join("i1"));
         write_indexed_slices(
             &p0,
             &[b"alpha".to_vec(), Vec::new(), b"gamma".to_vec()],
@@ -3671,46 +3616,33 @@ mod tests {
             &ok,
         )
         .unwrap();
-        write_indexed_slices(&p1, &[b"one".to_vec(), b"two".to_vec()], None, &quota, &ok).unwrap();
-        write_indexed_slices(&p2, &[b"three".to_vec()], Some(&[7]), &quota, &ok).unwrap();
+        write_indexed_slices(&p1, &[b"three".to_vec()], Some(&[7]), &quota, &ok).unwrap();
 
-        let cache = IndexedFileCache::new(2);
-        assert_eq!(cache.read_counts(&p0, 3).unwrap(), vec![1, 0, 3]);
+        assert_eq!(read_indexed_counts(&p0, 3).unwrap(), vec![1, 0, 3]);
         assert_eq!(
-            cache.read_slice(&p0, 0, MAX_TOTAL_SHARDS).unwrap(),
-            Some(b"alpha".to_vec())
+            read_indexed_counts(&p0, 2).unwrap_err().kind(),
+            ErrorKind::Corruption
         );
-        assert_eq!(cache.read_slice(&p0, 1, MAX_TOTAL_SHARDS).unwrap(), None);
+        assert_eq!(read_indexed_slice(&p0, 0).unwrap(), Some(b"alpha".to_vec()));
+        assert_eq!(read_indexed_slice(&p0, 1).unwrap(), None);
+        assert_eq!(read_indexed_slice(&p0, 2).unwrap(), Some(b"gamma".to_vec()));
         assert_eq!(
-            cache.read_slice(&p1, 1, MAX_TOTAL_SHARDS).unwrap(),
-            Some(b"two".to_vec())
+            read_indexed_slice(&p0, 3).unwrap_err().kind(),
+            ErrorKind::Corruption
         );
-        // Touch p0 so p1 becomes LRU victim when opening p2.
-        assert_eq!(
-            cache.read_slice(&p0, 2, MAX_TOTAL_SHARDS).unwrap(),
-            Some(b"gamma".to_vec())
-        );
-        assert_eq!(
-            cache.read_slice(&p2, 0, MAX_TOTAL_SHARDS).unwrap(),
-            Some(b"three".to_vec())
-        );
-        let st = cache.state.lock().unwrap();
-        assert!(
-            st.0.len() == 2
-                && st.0.contains_key(&p0)
-                && !st.0.contains_key(&p1)
-                && st.0.contains_key(&p2)
-        );
-        drop(st);
-        let mut raw = fs::read(&p2).unwrap();
+
+        let mut raw = fs::read(&p1).unwrap();
         *raw.last_mut().unwrap() ^= 0xff;
-        fs::write(&p2, &raw).unwrap();
-        cache.invalidate(&p2);
+        fs::write(&p1, &raw).unwrap();
         assert_eq!(
-            cache
-                .read_slice(&p2, 0, MAX_TOTAL_SHARDS)
-                .unwrap_err()
-                .kind(),
+            read_indexed_slice(&p1, 0).unwrap_err().kind(),
+            ErrorKind::Corruption
+        );
+        // An index entry pointing past the end of the file fails closed.
+        raw.truncate(raw.len() - 1);
+        fs::write(&p1, &raw).unwrap();
+        assert_eq!(
+            read_indexed_slice(&p1, 0).unwrap_err().kind(),
             ErrorKind::Corruption
         );
     }

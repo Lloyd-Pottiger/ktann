@@ -23,15 +23,14 @@ use crate::api::{
 };
 use crate::bulk::files::io_error;
 use crate::bulk::graphs::GraphMemoryBudget;
-use crate::bulk::plan::MAX_TOTAL_SHARDS;
 use crate::bulk::sharded::{
-    EncodedUpperTree, INDEX_ENTRY_BYTES, IdFrameEntry, IndexedFileCache, LeafPlan, ScratchQuota,
-    SegmentIngest, ShardRows, ShardState, assign_leaf_partition_keys,
-    build_shard_leaves_with_parallelism, compute_shard_remap, decode_id_entries,
-    decode_locations_slice, decode_shard_centers, decode_shard_slice, decode_shard_state,
-    encode_id_buckets, encode_id_entries, encode_leaf_shard, encode_record_group_bucket,
-    encode_shard_slices, encode_shard_state, encode_upper_tree_nodes, ingest_segment_range,
-    plan_upper_tree_with_parallelism, read_checksummed_bytes, verify_id_bucket,
+    EncodedUpperTree, INDEX_ENTRY_BYTES, IdFrameEntry, LeafPlan, ScratchQuota, SegmentIngest,
+    ShardRows, ShardState, assign_leaf_partition_keys, build_shard_leaves_with_parallelism,
+    compute_shard_remap, decode_id_entries, decode_locations_slice, decode_shard_centers,
+    decode_shard_slice, decode_shard_state, encode_id_buckets, encode_id_entries,
+    encode_leaf_shard, encode_record_group_bucket, encode_shard_slices, encode_shard_state,
+    encode_upper_tree_nodes, ingest_segment_range, plan_upper_tree_with_parallelism,
+    read_checksummed_bytes, read_indexed_counts, read_indexed_slice, verify_id_bucket,
     write_checksummed_bytes, write_indexed_slices,
 };
 use crate::bulk::{InputSnapshot, LtHash, ShardPlan, lock_mutex};
@@ -57,7 +56,6 @@ const STAGE_LEAVES: u8 = 3;
 const STAGE_EMIT_RECORDS: u8 = 30;
 const STAGE_EMIT_TREES: u8 = 31;
 const STAGE_EMIT_LEAVES: u8 = 32;
-const INDEXED_FILE_CACHE_CAPACITY: usize = 64;
 
 type UpperTreeBucket = (TreeKey, u64, Vec<(PartitionKey, PartitionCentroid)>);
 type RecordLocationEntry = (Bytes, TreeKey, PartitionKey);
@@ -495,7 +493,6 @@ struct DiskStore {
     epoch: u64,
     dir: PathBuf,
     quota: Arc<ScratchQuota>,
-    indexed_cache: IndexedFileCache,
 }
 
 impl DiskStore {
@@ -549,14 +546,10 @@ impl DiskStore {
             }
         }
         for p in &paths {
-            self.indexed_cache.invalidate(p);
             if owns_reclaim {
                 remove_file_if_exists(p)?;
             }
             self.quota.release_path(p);
-        }
-        if matches!(stage, ReclaimStage::FinalShards) {
-            self.indexed_cache.clear();
         }
         Ok(())
     }
@@ -583,19 +576,21 @@ impl StageStore {
                 Ok(())
             }
             Self::Disk(d) => {
-                let ids_path = d.key_path("ids", run);
                 write_indexed_slices(
-                    &ids_path,
+                    &d.key_path("ids", run),
                     &encode_id_buckets(&seg.ids_by_bucket)?,
                     None,
                     &d.quota,
                     check,
                 )?;
-                d.indexed_cache.invalidate(&ids_path);
-                let vec_path = d.key_path("vec", run);
                 let (vec_slices, row_counts) = encode_shard_slices(manifest, &seg.rows_by_shard)?;
-                write_indexed_slices(&vec_path, &vec_slices, Some(&row_counts), &d.quota, check)?;
-                d.indexed_cache.invalidate(&vec_path);
+                write_indexed_slices(
+                    &d.key_path("vec", run),
+                    &vec_slices,
+                    Some(&row_counts),
+                    &d.quota,
+                    check,
+                )?;
                 Ok(())
             }
         }
@@ -617,10 +612,7 @@ impl StageStore {
                 Ok(())
             }
             Self::Disk(d) => {
-                if let Some(raw) =
-                    d.indexed_cache
-                        .read_slice(&d.key_path("ids", run), bucket, MAX_TOTAL_SHARDS)?
-                {
+                if let Some(raw) = read_indexed_slice(&d.key_path("ids", run), bucket)? {
                     decode_id_entries(&raw, out)?;
                 }
                 Ok(())
@@ -675,9 +667,7 @@ impl StageStore {
                 }
                 Ok(shards.iter().map(|s| s.rows.len() as u64).collect())
             }
-            Self::Disk(d) => d
-                .indexed_cache
-                .read_counts(&d.key_path("vec", run), coarse_shards),
+            Self::Disk(d) => read_indexed_counts(&d.key_path("vec", run), coarse_shards),
         }
     }
 
@@ -700,11 +690,7 @@ impl StageStore {
                 Ok(())
             }
             Self::Disk(d) => {
-                if let Some(raw) = d.indexed_cache.read_slice(
-                    &d.key_path("vec", run),
-                    src_shard,
-                    MAX_TOTAL_SHARDS,
-                )? {
+                if let Some(raw) = read_indexed_slice(&d.key_path("vec", run), src_shard)? {
                     decode_shard_slice(&raw, manifest, dst)?;
                 }
                 Ok(())
@@ -747,7 +733,6 @@ impl StageStore {
                 write_checksummed_bytes(&s_path, &shard_buf, false, &d.quota, check)?;
                 write_checksummed_bytes(&c_path, &centers_buf, false, &d.quota, check)?;
                 write_indexed_slices(&loc_path, &locs, None, &d.quota, check)?;
-                d.indexed_cache.invalidate(&loc_path);
                 Ok(())
             }
         }
@@ -809,11 +794,9 @@ impl StageStore {
                     if s.is_multiple_of(64) {
                         check()?;
                     }
-                    if let Some(raw) = d.indexed_cache.read_slice(
-                        &d.key_path("loc", s as u32),
-                        bucket as usize,
-                        MAX_TOTAL_SHARDS,
-                    )? {
+                    if let Some(raw) =
+                        read_indexed_slice(&d.key_path("loc", s as u32), bucket as usize)?
+                    {
                         decode_locations_slice(&raw, shard_assigned, &leaf_plan.trees, &mut locs)?;
                     }
                 }
@@ -965,7 +948,6 @@ impl<B: Backend> PipelineContext<B> {
                 epoch: env.fence.epoch(),
                 dir: work_dir.ok_or_else(corrupt)?,
                 quota: Arc::clone(&quota),
-                indexed_cache: IndexedFileCache::new(INDEXED_FILE_CACHE_CAPACITY),
             })
         };
         let hard_limits = env.backend.hard_limits();
@@ -2867,7 +2849,6 @@ mod tests {
             epoch: 1,
             dir: dir.path().to_path_buf(),
             quota: Arc::clone(&quota),
-            indexed_cache: IndexedFileCache::new(INDEXED_FILE_CACHE_CAPACITY),
         };
         let ids0 = dstore.key_path("ids", 0);
         write_indexed_slices(&ids0, &[b"p".to_vec()], None, &quota, &|| Ok(())).unwrap();
@@ -2890,11 +2871,7 @@ mod tests {
             .unwrap();
         assert!(!ids0.exists());
         assert_eq!(
-            dstore
-                .indexed_cache
-                .read_slice(&ids0, 0, MAX_TOTAL_SHARDS)
-                .unwrap_err()
-                .kind(),
+            read_indexed_slice(&ids0, 0).unwrap_err().kind(),
             ErrorKind::Backend
         );
         fs::create_dir(&ids0).unwrap();
