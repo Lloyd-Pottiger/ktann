@@ -68,7 +68,7 @@ pipeline operating in two storage modes:
 ### 3.1 Deterministic `ShardPlan`
 
 From a uniform strided full-segment sample across all segments (at least
-`max(sample_items, desired_shards * 32)`, capped at `131,072` rows and
+`max(sample_items, desired_shards * 128)`, capped at `131,072` rows and
 `memory_bytes / 2`, selected deterministically by hashed ID order), `ShardPlan`
 computes:
 
@@ -78,11 +78,14 @@ computes:
   tight `memory_bytes`):
   - *Heavy Tree Keys* split across `k >= 2` coarse centers in serving routing
     space under [`VectorKernel::clustering_metric`](../../src/search/numeric.rs)
-    using deterministic K-means++ seeding (`xxh3_64` $D^2$-weighted draws from
-    the medoid closest to the global `f64` mean) and fixed-order eight-chain
-    non-FMA `f32` Lloyd passes with exact `f64` centroid updates (plus two
-    global passes when `k > 64`, failing closed to `f64` if magnitudes exceed
-    safe `f32` bounds). Scatter scores `k < 256` directly in 64-row batches;
+    using deterministic uniform without-replacement seeding (`xxh3_64` hash
+    selection over the sample, avoiding outlier-heavy $D^2$ seeds) and
+    fixed-order eight-chain non-FMA `f32` Lloyd passes with exact `f64`
+    centroid updates and deterministic donor-split revival of empty and starved
+    clusters (`count < max(2, floor(0.2 * n / k))` when `n >= 2 * k`, splitting
+    dense donors with `count >= 2 * threshold`, plus two global passes when
+    `k > 64`, failing closed to `f64` if magnitudes exceed safe `f32` bounds).
+    Scatter scores `k < 256` directly in 64-row batches;
     for `k >= 256`, a two-level `super_index` (`ceil(sqrt(k))` super-centers
     with 3-nearest candidate lists, probing top 2) keeps routing at
     $O(\sqrt{k} \cdot D)$.
