@@ -18,7 +18,7 @@ use crate::api::{Error, ErrorKind, Metric, PartitionKey, Result};
 use crate::search::cache::InternalBody;
 use crate::storage::keys::TreeKey;
 
-use super::numeric::{MetricKernel, distance_f32_8_l2, distance_f32_8_neg_dot};
+use super::numeric::{MetricKernel, distance_validated};
 
 /// Domain seed for deterministic per-partition HNSW level-sampler derivation.
 const PARTITION_SEED_DOMAIN: u64 = 0x4b54_414e_4e01_6700;
@@ -327,11 +327,6 @@ impl graph::DistanceEval for MappedBuildDistance<'_> {
     }
 }
 
-/// Minimum absolute `f32` distance magnitude accepted without falling back to
-/// exact `f64` accumulation (matching `search::numeric`).
-const F32_MIN_SAFE_RESULT_BITS: u32 = 1.0e-24_f32.to_bits();
-const F32_INFINITY_BITS: u32 = f32::INFINITY.to_bits();
-
 /// Returns whether `(kernel, mode)` evaluates squared Euclidean (`L2`) distance
 /// rather than negated dot product.
 #[inline]
@@ -348,7 +343,6 @@ const fn uses_l2_kernel(kernel: MetricKernel, mode: SearchMode) -> bool {
 struct SoaDistance<'a, const IS_L2: bool, const HAS_DISPERSION: bool> {
     body: &'a InternalBody,
     query: &'a [f32],
-    fallback_kernel: MetricKernel,
 }
 
 impl<const IS_L2: bool, const HAS_DISPERSION: bool> graph::DistanceEval
@@ -358,17 +352,14 @@ impl<const IS_L2: bool, const HAS_DISPERSION: bool> graph::DistanceEval
     fn distance(&self, _a: u32, node: u32) -> f64 {
         let idx = node as usize;
         let centroid = self.body.centroid(idx);
-        let approx = if IS_L2 {
-            distance_f32_8_l2(self.query, centroid)
+        // A constant metric lets the shared kernel fold its dispatch away;
+        // `InnerProduct` is the negated dot product used by Cosine routing.
+        let metric = if IS_L2 {
+            Metric::L2
         } else {
-            distance_f32_8_neg_dot(self.query, centroid)
+            Metric::InnerProduct
         };
-        let mag_bits = approx.to_bits() & 0x7fff_ffff;
-        let raw = if (F32_MIN_SAFE_RESULT_BITS..F32_INFINITY_BITS).contains(&mag_bits) {
-            f64::from(approx)
-        } else {
-            soa_f64_fallback(self.fallback_kernel, self.query, centroid)
-        };
+        let raw = distance_validated(metric, self.query, centroid);
         if HAS_DISPERSION {
             let dispersion = self.body.dispersion(idx);
             if dispersion > 0.0 {
@@ -380,12 +371,6 @@ impl<const IS_L2: bool, const HAS_DISPERSION: bool> graph::DistanceEval
             raw
         }
     }
-}
-
-#[cold]
-#[inline(never)]
-fn soa_f64_fallback(kernel: MetricKernel, query: &[f32], centroid: &[f32]) -> f64 {
-    kernel.placement_distance_f64(query, centroid)
 }
 
 /// Immutable construction quality and graph identity parameters.
@@ -539,33 +524,17 @@ fn run_soa_search<T>(
     let is_l2 = uses_l2_kernel(kernel, mode);
     let use_dispersion = mode == SearchMode::Query && has_dispersion;
     debug_assert!(!use_dispersion || !is_l2);
-    let fallback_kernel = MetricKernel::new(
-        kernel.dimension(),
-        if is_l2 { Metric::L2 } else { Metric::Cosine },
-    )?;
     match (is_l2, use_dispersion) {
         (true, _) => {
-            let distance = SoaDistance::<true, false> {
-                body,
-                query,
-                fallback_kernel,
-            };
+            let distance = SoaDistance::<true, false> { body, query };
             execute(n, &distance, graph_args, out, check, map)
         }
         (false, false) => {
-            let distance = SoaDistance::<false, false> {
-                body,
-                query,
-                fallback_kernel,
-            };
+            let distance = SoaDistance::<false, false> { body, query };
             execute(n, &distance, graph_args, out, check, map)
         }
         (false, true) => {
-            let distance = SoaDistance::<false, true> {
-                body,
-                query,
-                fallback_kernel,
-            };
+            let distance = SoaDistance::<false, true> { body, query };
             execute(n, &distance, graph_args, out, check, map)
         }
     }

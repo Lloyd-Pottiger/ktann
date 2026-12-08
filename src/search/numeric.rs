@@ -342,7 +342,7 @@ fn reduce_f64_8(s0: [f64; 4], s1: [f64; 4]) -> f64 {
 /// to [`distance_validated_f64`] on non-finite overflow or subnormal-risk
 /// magnitudes (`|result| < 1e-24`).
 #[inline]
-fn distance_validated(metric: Metric, routing: &[f32], centroid: &[f32]) -> f64 {
+pub(crate) fn distance_validated(metric: Metric, routing: &[f32], centroid: &[f32]) -> f64 {
     let approx = distance_f32_8(metric, routing, centroid);
     let mag_bits = approx.to_bits() & 0x7fff_ffff;
     if (F32_MIN_SAFE_RESULT_BITS..F32_INFINITY_BITS).contains(&mag_bits) {
