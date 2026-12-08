@@ -16,7 +16,7 @@ blocking multi-worker collaboration on large (`10M–10B`) builds.
 2. **Partition work with a deterministic `ShardPlan` and run one unified
    resident-or-workspace pipeline.** A strided full-segment sample defines
    quantile Record-ID buckets for global deduplication and Coarse Shards (shared
-   via `plan.bin` in collaborative builds). Single-worker builds fitting in
+   via `plan-e{epoch}.bin` in collaborative builds). Single-worker builds fitting in
    `memory_bytes` stay resident with zero workspace disk I/O; constrained or
    multi-worker builds spill checksummed shard files into a `BuildWorkspace`.
 3. **Coordinate multi-worker builds through `open_bulk_build` + `complete` and

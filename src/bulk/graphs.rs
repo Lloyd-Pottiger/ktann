@@ -24,6 +24,7 @@ use crate::storage::values::{
     IndexManifest, PartitionHeader, PersistentValue, ValueCodec, requires_persisted_graph,
 };
 
+use super::lock_mutex;
 use super::sharded::encode_kv;
 
 /// Worker-wide dynamic memory budget governing concurrent local HNSW builds.
@@ -69,7 +70,7 @@ impl GraphMemoryBudget {
         if bytes > self.capacity {
             return Err(Error::new(ErrorKind::LimitExceeded));
         }
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = lock_mutex(&self.state);
         let ticket = guard.next_ticket;
         guard.next_ticket = guard.next_ticket.wrapping_add(1);
         guard.waiters.push_back(ticket);
@@ -103,11 +104,7 @@ impl GraphMemoryBudget {
 
 impl Drop for GraphMemoryPermit<'_> {
     fn drop(&mut self) {
-        let mut guard = self
-            .budget
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut guard = lock_mutex(&self.budget.state);
         guard.in_use = guard.in_use.saturating_sub(self.bytes);
         self.budget.changed.notify_all();
     }

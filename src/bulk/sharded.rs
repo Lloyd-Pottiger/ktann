@@ -28,10 +28,7 @@ use crate::storage::values::{
     TreeManifest, ValueCodec, source,
 };
 
-#[cfg(test)]
-use super::clustering::compare_finite_f32;
 use super::clustering::{self, DistScalar, dispatch_clustering_metric, max_abs_finite};
-
 use super::digest::LtHash;
 use super::files::{
     SegmentFileReader, corrupt, io_error, make_temp_path, read_at_exact, sync_parent_dir,
@@ -39,6 +36,7 @@ use super::files::{
 };
 use super::graphs::{GraphMemoryBudget, build_internal_graph};
 use super::input::InputSnapshot;
+use super::lock_mutex;
 use super::plan::{
     ClusteringProfile, MAX_TOTAL_SHARDS, SAMPLE_SEED, ShardPlan, train_centers_flat,
     train_centers_flat_with_profile,
@@ -171,7 +169,7 @@ impl ScratchQuota {
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, QuotaState> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        lock_mutex(&self.state)
     }
 
     pub(crate) fn ensure_headroom(
@@ -310,10 +308,12 @@ pub(crate) struct CompactMeta {
     pub tree_key: TreeKey,
     pub id: Bytes,
     pub fields: Bytes,
-    pub vec_slot: usize,
 }
 
 /// Contiguous column-style storage for one Coarse Shard's routing rows.
+///
+/// Invariant: `vectors` holds exactly `rows.len() * dim` components and row `i`'s vector is
+/// `vectors[i * dim..(i + 1) * dim]`; rows are only appended, never reordered or removed.
 #[derive(Clone)]
 pub(crate) struct ShardRows {
     pub dim: usize,
@@ -337,41 +337,28 @@ impl ShardRows {
         fields: Bytes,
         rot_vec: &[f32],
     ) {
-        let vec_slot = self.vectors.len() / self.dim;
         self.vectors.extend_from_slice(rot_vec);
         self.rows.push(CompactMeta {
             tree_key,
             id,
             fields,
-            vec_slot,
         });
     }
 
+    /// Returns the rotated vector of row `row_idx`.
     #[must_use]
-    pub(crate) fn vector(&self, vec_slot: usize) -> &[f32] {
-        let start = vec_slot * self.dim;
+    pub(crate) fn vector(&self, row_idx: usize) -> &[f32] {
+        let start = row_idx * self.dim;
         &self.vectors[start..start + self.dim]
     }
 
-    pub(crate) fn append(&mut self, mut other: Self) {
-        if other.rows.is_empty() {
-            return;
-        }
+    pub(crate) fn append(&mut self, other: Self) {
         if self.rows.is_empty() {
             *self = other;
             return;
         }
-        let slot_offset = self.vectors.len() / self.dim;
         self.vectors.extend_from_slice(&other.vectors);
-        self.rows.reserve(other.rows.len());
-        for row in other.rows.drain(..) {
-            self.rows.push(CompactMeta {
-                tree_key: row.tree_key,
-                id: row.id,
-                fields: row.fields,
-                vec_slot: row.vec_slot + slot_offset,
-            });
-        }
+        self.rows.extend(other.rows);
     }
 }
 
@@ -399,6 +386,7 @@ pub(crate) fn ingest_segment_range(
     snapshot: &InputSnapshot,
     seg_range: std::ops::Range<usize>,
     manifest: &IndexManifest,
+    kernel: &VectorKernel,
     plan: &ShardPlan,
     hard_limits: HardLimits,
     check: &(dyn Fn() -> Result<()> + Sync),
@@ -406,7 +394,6 @@ pub(crate) fn ingest_segment_range(
     let config = manifest.config();
     let dim = config.dimension();
     let index_id = manifest.logical_index_id();
-    let kernel = manifest.vector_kernel()?;
     let num_shards = plan.total_shards as usize;
     let num_buckets = plan.id_bucket_count() as usize;
     let empty_tree_key = if config.tree_key_fields().is_empty() {
@@ -440,21 +427,6 @@ pub(crate) fn ingest_segment_range(
                        rows_by_shard: &mut [ShardRows]| {
         let n = batch_meta.len();
         if n == 0 {
-            return;
-        }
-        if n == 1 {
-            let (tree_key, id, packed_fields, heavy_idx) =
-                batch_meta.pop().expect("single buffered row");
-            let shard = match heavy_idx {
-                Some(h_idx) => {
-                    let mut out = [0_u32; 1];
-                    plan.route_heavy_batch(kernel, h_idx, &batch_vecs[..dim], &mut out);
-                    out[0]
-                }
-                None => plan.route_light_shard(&tree_key),
-            } as usize;
-            rows_by_shard[shard].push_packed(tree_key, id, packed_fields, &batch_vecs[..dim]);
-            batch_vecs.clear();
             return;
         }
         let first_heavy = batch_meta[0].3;
@@ -658,7 +630,6 @@ pub(crate) fn compute_shard_remap(
 }
 
 /// One constructed Leaf Partition inside a Coarse Shard.
-#[derive(Clone)]
 pub(crate) struct ShardLeaf {
     pub tree_key: TreeKey,
     pub centroid: PartitionCentroid,
@@ -667,7 +638,6 @@ pub(crate) struct ShardLeaf {
 }
 
 /// Complete leaf state of one Coarse Shard.
-#[derive(Clone)]
 pub(crate) struct ShardState {
     pub rows: ShardRows,
     pub leaves: Vec<ShardLeaf>,
@@ -693,7 +663,7 @@ impl PartitionItem for LeafMember<'_> {
     }
 
     fn vec(&self) -> &[f32] {
-        self.rows.vector(self.rows.rows[self.row_idx].vec_slot)
+        self.rows.vector(self.row_idx)
     }
 
     fn cmp_tie(&self, other: &Self) -> Ordering {
@@ -871,9 +841,7 @@ where
         run_scoped_workers(parallelism.min(num_children), num_children, || {
             let mut local = Vec::new();
             while !failed.load(AtomicOrdering::Relaxed) {
-                let Some((idx, child, budget)) =
-                    queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
-                else {
+                let Some((idx, child, budget)) = lock_mutex(&queue).pop_front() else {
                     break;
                 };
                 let res = partition_recursively(
@@ -906,6 +874,7 @@ where
 /// each Tree Key's leaves inside this shard (covering both heavy and light shards).
 pub(crate) fn build_shard_leaves_with_parallelism(
     manifest: &IndexManifest,
+    kernel: &VectorKernel,
     sample_items: usize,
     rows: ShardRows,
     refinement_rounds: u8,
@@ -914,7 +883,6 @@ pub(crate) fn build_shard_leaves_with_parallelism(
 ) -> Result<ShardState> {
     check()?;
     let config = manifest.config();
-    let kernel = manifest.vector_kernel()?;
 
     let mut by_tree: BTreeMap<&[u8], (&TreeKey, Vec<usize>)> = BTreeMap::new();
     for (idx, meta) in rows.rows.iter().enumerate() {
@@ -1007,12 +975,7 @@ pub(crate) fn compute_leaf_centroid(
     rows: &ShardRows,
     members: &[usize],
 ) -> Result<PartitionCentroid> {
-    kernel.centroid_mean(
-        members
-            .iter()
-            .map(|&idx| rows.vector(rows.rows[idx].vec_slot)),
-        1,
-    )
+    kernel.centroid_mean(members.iter().map(|&idx| rows.vector(idx)), 1)
 }
 
 fn migrate_boundary_points<T: PartitionItem>(
@@ -1205,10 +1168,10 @@ fn retain_top_k<S: DistScalar>(
     list[pos] = (d, target);
 }
 
-/// Discovers intra-shard neighbor leaves without native HNSW:
+/// Discovers intra-shard neighbor leaves:
 /// - `L_s <= 64`: score all other leaves directly.
 /// - `64 < L_s <= 4,096`: exact cache-blocked eight-chain `f32` pairwise top-48 (`f64` fallback if out of range).
-/// - `L_s > 4,096`: pure-Rust 2-level coarse bucketing + eight-chain `f32` scoring.
+/// - `L_s > 4,096`: two-level coarse bucketing + eight-chain `f32` scoring.
 fn compute_intra_shard_neighbors(
     kernel: &VectorKernel,
     flat_centers: &[f32],
@@ -1248,7 +1211,7 @@ fn exact_top_k_neighbors(
     // Parallel row-chunked asymmetric pass (bit-identical to symmetric upper-triangle because
     // both `f32` and `f64` kernels are bitwise symmetric in their two operands).
     let leaf_ids: Vec<u32> = (0..n as u32).collect();
-    let chunks = parallel_chunks(&leaf_ids, parallelism, |base, chunk| {
+    let flat = parallel_chunks(&leaf_ids, parallelism, |base, chunk| {
         let mut out = vec![u32::MAX; chunk.len() * k_nbr];
         score_rows_against_candidates(
             kernel,
@@ -1262,11 +1225,8 @@ fn exact_top_k_neighbors(
             check,
         )?;
         Ok(out)
-    })?;
-    let mut flat = Vec::with_capacity(n * k_nbr);
-    for chunk in chunks {
-        flat.extend_from_slice(&chunk);
-    }
+    })?
+    .concat();
     Ok(IntraShardNeighbors::Lists { k_nbr, flat })
 }
 
@@ -1379,7 +1339,7 @@ fn score_rows_against_candidates_with<S: DistScalar>(
     Ok(())
 }
 
-/// Pure-Rust 2-level coarse bucketing for shards with `L_s > 4,096` leaves (zero HNSW).
+/// Two-level coarse bucketing for shards with `L_s > 4,096` leaves.
 fn bucketed_top_k_neighbors(
     kernel: &VectorKernel,
     flat_centers: &[f32],
@@ -1434,7 +1394,6 @@ fn bucketed_top_k_neighbors(
         let mut ranked_buckets: Vec<(f64, usize)> = Vec::with_capacity(b_count);
         let mut cand_ids: Vec<u32> = Vec::with_capacity(target_cands + 256);
         let mut cand_mat: Vec<f32> = Vec::new();
-        let mut src_mat: Vec<f32> = Vec::new();
         let mut out_buf: Vec<u32> = Vec::new();
 
         for &g in chunk {
@@ -1472,18 +1431,13 @@ fn bucketed_top_k_neighbors(
                     .extend_from_slice(&flat_centers[cid as usize * dim..(cid as usize + 1) * dim]);
             }
 
+            // `cand_ids` starts with this bucket's own leaves, so the source matrix is the
+            // matching prefix of `cand_mat`.
             let src_ids = &buckets[g];
-            src_mat.clear();
-            src_mat.reserve(src_ids.len().saturating_mul(dim));
-            for &sid in src_ids {
-                src_mat
-                    .extend_from_slice(&flat_centers[sid as usize * dim..(sid as usize + 1) * dim]);
-            }
-
             out_buf.resize(src_ids.len() * k_nbr, u32::MAX);
             score_rows_against_candidates(
                 kernel,
-                &src_mat,
+                &cand_mat[..src_ids.len() * dim],
                 src_ids,
                 &cand_mat,
                 &cand_ids,
@@ -1639,7 +1593,7 @@ fn score_leaf_members(
 
     dispatch_clustering_metric!(kernel, use_f32, |dist| {
         for &row_idx in members {
-            let vec = rows.vector(rows.rows[row_idx].vec_slot);
+            let vec = rows.vector(row_idx);
             let (d_src, b1_d, b1_l, b2_d, b2_l) =
                 find_top2_improving(dim, vec, packed_centers, nbr_buf, dist);
             if b1_l == u32::MAX {
@@ -1771,14 +1725,7 @@ fn refine_tree_leaves_flat(
             Ok(local_moves)
         };
         let mut moves: Vec<LocalMove> = if parallelism > 1 && active_leaves.len() >= 4 {
-            let batches =
-                parallel_chunks(&active_leaves, parallelism, |_, chunk| score_chunk(chunk))?;
-            let total_cap: usize = batches.iter().map(Vec::len).sum();
-            let mut merged = Vec::with_capacity(total_cap);
-            for batch in batches {
-                merged.extend_from_slice(&batch);
-            }
-            merged
+            parallel_chunks(&active_leaves, parallelism, |_, chunk| score_chunk(chunk))?.concat()
         } else {
             score_chunk(&active_leaves)?
         };
@@ -2086,7 +2033,7 @@ pub(crate) fn encode_leaf_shard(
             if let Some(syn) = synopsis.as_mut() {
                 syn.expand_validated(manifest, &leaf_fields);
             }
-            let rabitq = ValidatedRaBitQ::quantize(shard.rows.vector(row.vec_slot))?;
+            let rabitq = ValidatedRaBitQ::quantize(shard.rows.vector(row_idx))?;
             let rabitq_len = rabitq.as_bytes().len();
             let kv = encode_kv(
                 codec,
@@ -2192,32 +2139,26 @@ pub(crate) fn encode_leaf_shard(
 
 /// Encodes all `Record`, `Payload`, and `RecordLocation` entries in one disjoint Record-ID
 /// bucket in strict ascending `[index, 0x01, escaped_id, subkind]` key order.
+///
+/// `id_refs` (from `STAGE_DEDUP`) and `locations` must both be sorted by Record ID and pair
+/// up one-to-one; any mismatch or non-ascending ID is `Corruption`.
 pub(crate) fn encode_record_group_bucket(
     manifest: &IndexManifest,
     seg_reader: &mut SegmentFileReader,
-    mut id_refs: Vec<IdFrameEntry>,
-    mut locations: Vec<(Bytes, TreeKey, PartitionKey)>,
+    id_refs: Vec<IdFrameEntry>,
+    locations: Vec<(Bytes, TreeKey, PartitionKey)>,
     hard_limits: HardLimits,
     compute_kv_lthash: bool,
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<EncodedLocationBatch> {
-    if id_refs.len() != locations.len() {
+    if id_refs.len() != locations.len()
+        || id_refs.windows(2).any(|w| w[0].0 >= w[1].0)
+        || id_refs
+            .iter()
+            .zip(&locations)
+            .any(|((id_a, _), (id_b, _, _))| id_a != id_b)
+    {
         return Err(corrupt());
-    }
-    if !id_refs.windows(2).all(|w| w[0].0 < w[1].0) {
-        id_refs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        if id_refs.windows(2).any(|w| w[0].0 == w[1].0) {
-            return Err(Error::new(ErrorKind::RecordAlreadyExists));
-        }
-    }
-    locations.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    if locations.windows(2).any(|w| w[0].0 == w[1].0) {
-        return Err(corrupt());
-    }
-    for ((id_a, _), (id_b, _, _)) in id_refs.iter().zip(locations.iter()) {
-        if id_a != id_b {
-            return Err(corrupt());
-        }
     }
 
     let n = locations.len();
@@ -2304,10 +2245,11 @@ pub(crate) struct UpperTreePlan {
 /// explicit partitioning parallelism.
 #[expect(
     clippy::too_many_arguments,
-    reason = "upper-tree planner binds manifest, tree key, leaf count, children, sampling, limits, parallelism, and cancellation"
+    reason = "upper-tree planner binds manifest, kernel, tree key, leaf count, children, sampling, limits, parallelism, and cancellation"
 )]
 pub(crate) fn plan_upper_tree_with_parallelism(
     manifest: &IndexManifest,
+    kernel: &VectorKernel,
     tree_key: &TreeKey,
     total_leaves: u64,
     mut children: Vec<(PartitionKey, PartitionCentroid)>,
@@ -2317,27 +2259,26 @@ pub(crate) fn plan_upper_tree_with_parallelism(
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<UpperTreePlan> {
     check()?;
-    let index_id = manifest.logical_index_id();
-    let codec = ValueCodec::for_index(manifest);
-
-    if total_leaves == 1 {
-        let tree_manifest_kv = encode_kv(
-            codec,
+    // `high_water` is the largest Partition Key allocated in this Tree Key.
+    let encode_tree_manifest = |high_water: u64| {
+        encode_kv(
+            ValueCodec::for_index(manifest),
             hard_limits,
             LogicalKey::TreeManifest {
-                index: index_id,
+                index: manifest.logical_index_id(),
                 tree_key: tree_key.clone(),
             },
-            PersistentValue::TreeManifest(TreeManifest::new(PartitionKey::new(1)?)),
-        )?;
+            PersistentValue::TreeManifest(TreeManifest::new(PartitionKey::new(high_water)?)),
+        )
+    };
+    if total_leaves == 1 {
         return Ok(UpperTreePlan {
-            tree_manifest_kv,
+            tree_manifest_kv: encode_tree_manifest(1)?,
             internal_nodes: Vec::new(),
         });
     }
 
     let config = manifest.config();
-    let kernel = manifest.vector_kernel()?;
     let max_internal = config.max_internal_partition_entries() as usize;
     let min_internal = u64::from(config.min_internal_partition_entries());
 
@@ -2386,17 +2327,8 @@ pub(crate) fn plan_upper_tree_with_parallelism(
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
     }
     internal_nodes.sort_unstable_by_key(|(pk, ..)| *pk);
-    let tree_manifest_kv = encode_kv(
-        codec,
-        hard_limits,
-        LogicalKey::TreeManifest {
-            index: index_id,
-            tree_key: tree_key.clone(),
-        },
-        PersistentValue::TreeManifest(TreeManifest::new(PartitionKey::new(high_water)?)),
-    )?;
     Ok(UpperTreePlan {
-        tree_manifest_kv,
+        tree_manifest_kv: encode_tree_manifest(high_water)?,
         internal_nodes,
     })
 }
@@ -2404,10 +2336,11 @@ pub(crate) fn plan_upper_tree_with_parallelism(
 /// Encodes a slice of planned internal partitions and builds their partition-local HNSW graphs.
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal node encoder binds manifest, tree key, planned nodes, graph budget, limits, parallelism, KV digest mode, and cancellation"
+    reason = "internal node encoder binds manifest, kernel, tree key, planned nodes, graph budget, limits, parallelism, KV digest mode, and cancellation"
 )]
 pub(crate) fn encode_upper_tree_nodes(
     manifest: &IndexManifest,
+    kernel: &VectorKernel,
     tree_key: &TreeKey,
     internal_nodes: &[InternalNodePlan],
     graph_budget: &GraphMemoryBudget,
@@ -2428,7 +2361,6 @@ pub(crate) fn encode_upper_tree_nodes(
     }
     let index_id = manifest.logical_index_id();
     let codec = ValueCodec::for_index(manifest);
-    let kernel = manifest.vector_kernel()?;
     let workers = parallelism.max(1).min(internal_nodes.len());
 
     let node_results: Vec<EncodedNodeBatch> =
@@ -2925,7 +2857,7 @@ pub(crate) fn write_indexed_slices(
     })
 }
 
-#[derive(Clone, Copy)]
+/// One parsed `(offset, len, xxh3_64, item_count)` index entry of an indexed scratch file.
 struct IndexedSliceEntry {
     offset: u64,
     len: u64,
@@ -2933,17 +2865,82 @@ struct IndexedSliceEntry {
     items: u64,
 }
 
-type CachedIndexedFile = (File, Vec<IndexedSliceEntry>);
-type IndexedCacheMap = HashMap<PathBuf, (Arc<CachedIndexedFile>, u64)>;
-
-/// Bounded thread-safe LRU cache of open indexed-slice scratch files and parsed header tables.
-pub(crate) struct IndexedFileCache {
-    capacity: usize,
-    state: Mutex<(IndexedCacheMap, u64)>,
+/// An open indexed scratch file whose slice count and index table fit inside the file.
+struct IndexedFile {
+    file: File,
+    len: u64,
+    count: usize,
 }
 
-impl IndexedFileCache {
-    #[must_use]
+impl IndexedFile {
+    fn open(path: &Path) -> Result<Self> {
+        let file = File::open(path).map_err(io_error)?;
+        let len = file.metadata().map_err(io_error)?.len();
+        if len < 4 {
+            return Err(corrupt());
+        }
+        let mut count_b = [0_u8; 4];
+        read_at_exact(&file, &mut count_b, 0)?;
+        let count = u32::from_be_bytes(count_b) as usize;
+        if count > MAX_TOTAL_SHARDS || Self::body_offset(count) > len {
+            return Err(corrupt());
+        }
+        Ok(Self { file, len, count })
+    }
+
+    /// First byte after the index table; `count <= MAX_TOTAL_SHARDS` keeps this in range.
+    fn body_offset(count: usize) -> u64 {
+        4 + count as u64 * INDEX_ENTRY_BYTES
+    }
+
+    /// Parses index entries `first..first + n`, rejecting bodies outside the file.
+    fn entries(&self, first: usize, n: usize) -> Result<Vec<IndexedSliceEntry>> {
+        let mut table = vec![0_u8; n * INDEX_ENTRY_BYTES as usize];
+        read_at_exact(&self.file, &mut table, Self::body_offset(first))?;
+        let body_min_offset = Self::body_offset(self.count);
+        let mut r = ScratchCursor::new(&table);
+        let mut entries = Vec::with_capacity(n);
+        for _ in 0..n {
+            let (offset, len, checksum, items) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?);
+            if (len == 0 && checksum != 0)
+                || (len > 0
+                    && (offset < body_min_offset
+                        || offset.checked_add(len).is_none_or(|end| end > self.len)))
+            {
+                return Err(corrupt());
+            }
+            entries.push(IndexedSliceEntry {
+                offset,
+                len,
+                checksum,
+                items,
+            });
+        }
+        r.finish()?;
+        Ok(entries)
+    }
+}
+
+/// Bounded LRU of open indexed scratch files written by [`write_indexed_slices`].
+///
+/// All-to-all stages read one slice from each of many files per unit, so reopening a file
+/// (`open`, `fstat`, count read) on every slice read dominates small-slice reads. The cache
+/// keeps only the open `File` with its validated length and slice count: every read still
+/// preads and validates its own 32-byte index entry and `xxh3_64`-verified body, so no
+/// index table is held or reread. Scratch writers publish by rename, so a cached handle
+/// always refers to one complete file version. Holders must [`forget`](Self::forget) a
+/// path when reclaiming it so an unlinked file stops pinning disk space. At most
+/// `capacity` files stay open; the least recently used is closed first.
+pub(crate) struct IndexedFiles {
+    capacity: usize,
+    /// Open files with their last-use tick, plus the monotonic use counter.
+    state: Mutex<(OpenIndexedFiles, u64)>,
+}
+
+/// Open indexed files keyed by path, each with its last-use tick.
+type OpenIndexedFiles = HashMap<PathBuf, (Arc<IndexedFile>, u64)>;
+
+impl IndexedFiles {
     pub(crate) fn new(capacity: usize) -> Self {
         let capacity = capacity.max(1);
         Self {
@@ -2952,138 +2949,79 @@ impl IndexedFileCache {
         }
     }
 
-    /// Reads and checksum-verifies `slice_idx` from `path`, caching the open `File` and header table.
-    pub(crate) fn read_slice(
-        &self,
-        path: &Path,
-        slice_idx: usize,
-        max_slices: usize,
-    ) -> Result<Option<Vec<u8>>> {
-        let cached = self.get_or_open(path, max_slices)?;
-        if cached.1.len() > max_slices || slice_idx >= cached.1.len() {
+    /// Reads and checksum-verifies slice `slice_idx` of `path`, reading only that slice's
+    /// index entry and body.
+    pub(crate) fn read_slice(&self, path: &Path, slice_idx: usize) -> Result<Option<Vec<u8>>> {
+        let file = self.get_or_open(path)?;
+        if slice_idx >= file.count {
             return Err(corrupt());
         }
-        let entry = cached.1[slice_idx];
+        let entry = file.entries(slice_idx, 1)?.pop().ok_or_else(corrupt)?;
         if entry.len == 0 {
             return Ok(None);
         }
         let mut buf = vec![0_u8; usize::try_from(entry.len).map_err(|_| corrupt())?];
-        read_at_exact(&cached.0, &mut buf, entry.offset)?;
+        read_at_exact(&file.file, &mut buf, entry.offset)?;
         if xxh3_64(&buf) != entry.checksum {
             return Err(corrupt());
         }
         Ok(Some(buf))
     }
 
-    /// Returns per-slice item counts from the cached header table of `path`.
-    pub(crate) fn read_counts(&self, path: &Path, expected_slices: usize) -> Result<Vec<u64>> {
-        if expected_slices > MAX_TOTAL_SHARDS {
-            return Err(corrupt());
-        }
-        let cached = self.get_or_open(path, expected_slices)?;
-        if cached.1.len() != expected_slices {
-            return Err(corrupt());
-        }
-        cached
-            .1
-            .iter()
-            .map(|e| {
-                if (e.len == 0) != (e.items == 0) {
-                    Err(corrupt())
-                } else {
-                    Ok(e.items)
-                }
-            })
-            .collect()
+    /// Closes the cached handle of `path`, if any.
+    pub(crate) fn forget(&self, path: &Path) {
+        lock_mutex(&self.state).0.remove(path);
     }
 
-    pub(crate) fn invalidate(&self, path: &Path) {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .0
-            .remove(path);
-    }
-
-    pub(crate) fn clear(&self) {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .0
-            .clear();
-    }
-
-    fn get_or_open(&self, path: &Path, max_slices: usize) -> Result<Arc<CachedIndexedFile>> {
+    fn get_or_open(&self, path: &Path) -> Result<Arc<IndexedFile>> {
         {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.0.contains_key(path) {
-                st.1 = st.1.wrapping_add(1);
-                let tick = st.1;
-                let entry = st.0.get_mut(path).expect("checked entry");
-                entry.1 = tick;
-                return Ok(Arc::clone(&entry.0));
+            let mut st = lock_mutex(&self.state);
+            st.1 += 1;
+            let tick = st.1;
+            if let Some((file, last_use)) = st.0.get_mut(path) {
+                *last_use = tick;
+                return Ok(Arc::clone(file));
             }
         }
-        // Open and validate the header table outside the lock so misses do not serialize on I/O.
-        let opened = Arc::new(open_and_parse_indexed_file(path, max_slices)?);
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.1 = st.1.wrapping_add(1);
+        // Open outside the lock so misses do not serialize readers on file-system I/O.
+        let file = Arc::new(IndexedFile::open(path)?);
+        let mut st = lock_mutex(&self.state);
+        st.1 += 1;
         let tick = st.1;
-        if let Some(existing) = st.0.get_mut(path) {
-            existing.1 = tick;
-            return Ok(Arc::clone(&existing.0));
+        if let Some((existing, last_use)) = st.0.get_mut(path) {
+            *last_use = tick;
+            return Ok(Arc::clone(existing));
         }
         if st.0.len() >= self.capacity
             && let Some(lru) =
                 st.0.iter()
-                    .min_by_key(|(_, (_, t))| *t)
-                    .map(|(k, _)| k.clone())
+                    .min_by_key(|(_, (_, last_use))| *last_use)
+                    .map(|(p, _)| p.clone())
         {
             st.0.remove(&lru);
         }
-        st.0.insert(path.to_path_buf(), (Arc::clone(&opened), tick));
-        Ok(opened)
+        st.0.insert(path.to_path_buf(), (Arc::clone(&file), tick));
+        Ok(file)
     }
 }
 
-fn open_and_parse_indexed_file(path: &Path, max_slices: usize) -> Result<CachedIndexedFile> {
-    let file = File::open(path).map_err(io_error)?;
-    let file_len = file.metadata().map_err(io_error)?.len();
-    if file_len < 4 {
+/// Returns the per-slice item counts of an indexed scratch file with exactly
+/// `expected_slices` slices, reading its whole index table once.
+pub(crate) fn read_indexed_counts(path: &Path, expected_slices: usize) -> Result<Vec<u64>> {
+    let file = IndexedFile::open(path)?;
+    if file.count != expected_slices {
         return Err(corrupt());
     }
-    let mut count_b = [0_u8; 4];
-    read_at_exact(&file, &mut count_b, 0)?;
-    let count = u32::from_be_bytes(count_b) as usize;
-    let table_bytes = (count as u64)
-        .checked_mul(INDEX_ENTRY_BYTES)
-        .ok_or_else(corrupt)?;
-    let body_min_offset = 4_u64.checked_add(table_bytes).ok_or_else(corrupt)?;
-    if count > max_slices.max(MAX_TOTAL_SHARDS) || body_min_offset > file_len {
-        return Err(corrupt());
-    }
-    let mut table = vec![0_u8; table_bytes as usize];
-    read_at_exact(&file, &mut table, 4)?;
-    let mut r = ScratchCursor::new(&table);
-    let mut entries = Vec::with_capacity(count);
-    for _ in 0..count {
-        let (offset, len, checksum, items) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?);
-        if (len == 0 && checksum != 0)
-            || (len > 0
-                && (offset < body_min_offset
-                    || offset.checked_add(len).is_none_or(|end| end > file_len)))
-        {
-            return Err(corrupt());
-        }
-        entries.push(IndexedSliceEntry {
-            offset,
-            len,
-            checksum,
-            items,
-        });
-    }
-    r.finish()?;
-    Ok((file, entries))
+    file.entries(0, file.count)?
+        .into_iter()
+        .map(|e| {
+            if (e.len == 0) != (e.items == 0) {
+                Err(corrupt())
+            } else {
+                Ok(e.items)
+            }
+        })
+        .collect()
 }
 
 pub(crate) fn encode_id_entries(items: &[IdFrameEntry]) -> Result<Vec<u8>> {
@@ -3149,8 +3087,8 @@ pub(crate) fn encode_shard_slices(
         shards,
         |s| s.rows.len(),
         |shard, w| {
-            for row in &shard.rows {
-                w.compact_row(has_fields, row, shard.vector(row.vec_slot))?;
+            for (row_idx, row) in shard.rows.iter().enumerate() {
+                w.compact_row(has_fields, row, shard.vector(row_idx))?;
             }
             Ok(())
         },
@@ -3190,13 +3128,11 @@ pub(crate) fn decode_shard_slice(
     r.finish()
 }
 
-pub(crate) type EncodedShardState = (Vec<u8>, Option<(Vec<u8>, Vec<Vec<u8>>)>);
-
+/// Encodes a built shard as its `centers-*` body plus, when it has leaves, its `shard-*` body.
 pub(crate) fn encode_shard_state(
     manifest: &IndexManifest,
-    plan: &ShardPlan,
     state: &ShardState,
-) -> Result<EncodedShardState> {
+) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
     let config = manifest.config();
     let has_fields = !config.fields().is_empty();
     let dim = config.dimension();
@@ -3214,28 +3150,60 @@ pub(crate) fn encode_shard_state(
 
     let mut shard_w = ScratchWriter::new();
     shard_w.len_u32(state.rows.rows.len())?;
-    for row in &state.rows.rows {
-        shard_w.compact_row(has_fields, row, state.rows.vector(row.vec_slot))?;
+    for (row_idx, row) in state.rows.rows.iter().enumerate() {
+        shard_w.compact_row(has_fields, row, state.rows.vector(row_idx))?;
     }
     shard_w.len_u32(state.leaves.len())?;
-    let mut loc_writers: Vec<ScratchWriter> = (0..plan.id_bucket_count() as usize)
-        .map(|_| ScratchWriter::new())
-        .collect();
-    for (local_l, leaf) in state.leaves.iter().enumerate() {
+    for leaf in &state.leaves {
         shard_w.len_u32(leaf.members.len())?;
         for &row_idx in &leaf.members {
             shard_w.len_u32(row_idx)?;
-            let id = &state.rows.rows[row_idx].id;
-            let dst = &mut loc_writers[plan.id_bucket(id) as usize];
-            dst.sized(id)?;
-            dst.u32(local_l as u32);
         }
     }
-    let loc_slices = loc_writers
-        .into_iter()
-        .map(ScratchWriter::into_bytes)
-        .collect();
-    Ok((centers_buf, Some((shard_w.into_bytes(), loc_slices))))
+    Ok((centers_buf, Some(shard_w.into_bytes())))
+}
+
+/// One Record ID's place in a built shard: `(record_id, shard-local leaf index)`.
+pub(crate) type ShardLocation = (Bytes, u32);
+
+/// Transposes a built shard's leaf membership into per-Record-ID-bucket location lists,
+/// the shared source of `STAGE_EMIT_RECORDS` locations in both resident and workspace stores.
+pub(crate) fn shard_locations_by_bucket(
+    plan: &ShardPlan,
+    state: &ShardState,
+) -> Result<Vec<Vec<ShardLocation>>> {
+    let mut by_bucket = vec![Vec::new(); plan.id_bucket_count() as usize];
+    for (local_l, leaf) in state.leaves.iter().enumerate() {
+        let local_l = u32::try_from(local_l).map_err(|_| corrupt())?;
+        for &row_idx in &leaf.members {
+            let id = &state.rows.rows.get(row_idx).ok_or_else(corrupt)?.id;
+            by_bucket
+                .get_mut(plan.id_bucket(id) as usize)
+                .ok_or_else(corrupt)?
+                .push((id.clone(), local_l));
+        }
+    }
+    Ok(by_bucket)
+}
+
+/// Encodes one bucket's shard locations as a `loc-*` slice body.
+pub(crate) fn encode_shard_locations(locs: &[ShardLocation]) -> Result<Vec<u8>> {
+    let mut w = ScratchWriter::new();
+    for (id, local_l) in locs {
+        w.sized(id)?;
+        w.u32(*local_l);
+    }
+    Ok(w.into_bytes())
+}
+
+pub(crate) fn decode_shard_locations(raw: &[u8]) -> Result<Vec<ShardLocation>> {
+    let mut r = ScratchCursor::new(raw);
+    let mut out = Vec::new();
+    while !r.is_empty() {
+        out.push((r.bytes(1, MAX_RECORD_ID_BYTES)?, r.u32()?));
+    }
+    r.finish()?;
+    Ok(out)
 }
 
 pub(crate) fn decode_shard_centers(
@@ -3303,20 +3271,21 @@ pub(crate) fn decode_shard_state(
     Ok(ShardState { rows, leaves })
 }
 
-pub(crate) fn decode_locations_slice(
-    raw: &[u8],
+/// Resolves shard-local locations to `(record_id, tree_key, partition_key)` through the
+/// shard's assigned leaf keys, failing closed on out-of-range leaf or tree indices.
+pub(crate) fn resolve_shard_locations(
+    locs: Vec<ShardLocation>,
     shard_assigned: &[AssignedLeafKey],
     trees: &[TreePlanEntry],
     out: &mut Vec<(Bytes, TreeKey, PartitionKey)>,
 ) -> Result<()> {
-    let mut r = ScratchCursor::new(raw);
-    while !r.is_empty() {
-        let id = r.bytes(1, MAX_RECORD_ID_BYTES)?;
-        let ak = shard_assigned.get(r.u32()? as usize).ok_or_else(corrupt)?;
+    out.reserve(locs.len());
+    for (id, local_l) in locs {
+        let ak = shard_assigned.get(local_l as usize).ok_or_else(corrupt)?;
         let tk = &trees.get(ak.tree_id as usize).ok_or_else(corrupt)?.tree_key;
         out.push((id, tk.clone(), ak.partition_key));
     }
-    r.finish()
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3439,6 +3408,7 @@ mod tests {
         for rounds in [0_u8, 2] {
             let seq = build_shard_leaves_with_parallelism(
                 &manifest,
+                kernel,
                 256,
                 rows.clone(),
                 rounds,
@@ -3456,6 +3426,7 @@ mod tests {
             for p in [2, 4] {
                 let par = build_shard_leaves_with_parallelism(
                     &manifest,
+                    kernel,
                     256,
                     rows.clone(),
                     rounds,
@@ -3535,15 +3506,7 @@ mod tests {
                 members: vec![0],
             }],
         };
-        let plan = ShardPlan {
-            id_bounds: Vec::new(),
-            heavy_trees: Vec::new(),
-            light_shard_start: 0,
-            light_shard_count: 1,
-            total_shards: 1,
-            target_shard_rows: 16,
-        };
-        let (centers_raw, _) = encode_shard_state(&m2, &plan, &st).unwrap();
+        let (centers_raw, _) = encode_shard_state(&m2, &st).unwrap();
         for (offset, patch) in [
             (
                 centers_raw.len() - 12,
@@ -3707,7 +3670,7 @@ mod tests {
                     )
                 })
                 .collect();
-            expected.sort_by(|a, b| compare_finite_f32(a.0, b.0).then_with(|| a.1.cmp(&b.1)));
+            expected.sort_by(|a, b| compare_finite(a.0, b.0).then_with(|| a.1.cmp(&b.1)));
             expected.truncate(FLAT_LLOYD_K_NBR);
             let exp_ids: Vec<u32> = expected.into_iter().map(|(_, j)| j).collect();
             assert_eq!(&fs[src * ks..(src + 1) * ks], exp_ids.as_slice());
@@ -3728,15 +3691,11 @@ mod tests {
     }
 
     #[test]
-    fn indexed_file_cache_evicts_lru_and_validates_checksums() {
+    fn indexed_files_read_single_entries_evict_lru_and_validate_checksums() {
         let dir = tempfile::tempdir().unwrap();
         let quota = ScratchQuota::new(1024 * 1024).with_fsync(false);
         let ok = || Ok(());
-        let (p0, p1, p2) = (
-            dir.path().join("i0"),
-            dir.path().join("i1"),
-            dir.path().join("i2"),
-        );
+        let (p0, p1) = (dir.path().join("i0"), dir.path().join("i1"));
         write_indexed_slices(
             &p0,
             &[b"alpha".to_vec(), Vec::new(), b"gamma".to_vec()],
@@ -3745,46 +3704,40 @@ mod tests {
             &ok,
         )
         .unwrap();
-        write_indexed_slices(&p1, &[b"one".to_vec(), b"two".to_vec()], None, &quota, &ok).unwrap();
-        write_indexed_slices(&p2, &[b"three".to_vec()], Some(&[7]), &quota, &ok).unwrap();
+        write_indexed_slices(&p1, &[b"three".to_vec()], Some(&[7]), &quota, &ok).unwrap();
 
-        let cache = IndexedFileCache::new(2);
-        assert_eq!(cache.read_counts(&p0, 3).unwrap(), vec![1, 0, 3]);
+        assert_eq!(read_indexed_counts(&p0, 3).unwrap(), vec![1, 0, 3]);
         assert_eq!(
-            cache.read_slice(&p0, 0, MAX_TOTAL_SHARDS).unwrap(),
-            Some(b"alpha".to_vec())
+            read_indexed_counts(&p0, 2).unwrap_err().kind(),
+            ErrorKind::Corruption
         );
-        assert_eq!(cache.read_slice(&p0, 1, MAX_TOTAL_SHARDS).unwrap(), None);
+        // Capacity 1: opening `p1` closes `p0`, which reopens transparently on its next read.
+        let files = IndexedFiles::new(1);
+        assert_eq!(files.read_slice(&p0, 0).unwrap(), Some(b"alpha".to_vec()));
+        assert_eq!(files.read_slice(&p0, 1).unwrap(), None);
         assert_eq!(
-            cache.read_slice(&p1, 1, MAX_TOTAL_SHARDS).unwrap(),
-            Some(b"two".to_vec())
+            files.read_slice(&p0, 3).unwrap_err().kind(),
+            ErrorKind::Corruption
         );
-        // Touch p0 so p1 becomes LRU victim when opening p2.
-        assert_eq!(
-            cache.read_slice(&p0, 2, MAX_TOTAL_SHARDS).unwrap(),
-            Some(b"gamma".to_vec())
-        );
-        assert_eq!(
-            cache.read_slice(&p2, 0, MAX_TOTAL_SHARDS).unwrap(),
-            Some(b"three".to_vec())
-        );
-        let st = cache.state.lock().unwrap();
-        assert!(
-            st.0.len() == 2
-                && st.0.contains_key(&p0)
-                && !st.0.contains_key(&p1)
-                && st.0.contains_key(&p2)
-        );
-        drop(st);
-        let mut raw = fs::read(&p2).unwrap();
+        assert_eq!(files.read_slice(&p1, 0).unwrap(), Some(b"three".to_vec()));
+        assert!(!lock_mutex(&files.state).0.contains_key(&p0));
+        assert_eq!(files.read_slice(&p0, 2).unwrap(), Some(b"gamma".to_vec()));
+        assert_eq!(lock_mutex(&files.state).0.len(), 1);
+
+        // A tampered body fails its checksum.
+        let mut raw = fs::read(&p1).unwrap();
         *raw.last_mut().unwrap() ^= 0xff;
-        fs::write(&p2, &raw).unwrap();
-        cache.invalidate(&p2);
+        fs::write(&p1, &raw).unwrap();
         assert_eq!(
-            cache
-                .read_slice(&p2, 0, MAX_TOTAL_SHARDS)
-                .unwrap_err()
-                .kind(),
+            files.read_slice(&p1, 0).unwrap_err().kind(),
+            ErrorKind::Corruption
+        );
+        // An index entry pointing past the end of the reopened file fails closed.
+        raw.truncate(raw.len() - 1);
+        fs::write(&p1, &raw).unwrap();
+        files.forget(&p1);
+        assert_eq!(
+            files.read_slice(&p1, 0).unwrap_err().kind(),
             ErrorKind::Corruption
         );
     }

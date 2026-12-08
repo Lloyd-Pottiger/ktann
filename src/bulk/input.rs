@@ -7,7 +7,7 @@
 //! caller.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
@@ -29,7 +29,6 @@ pub struct InputSnapshot {
     config: IndexConfig,
     manifest: InputManifest,
     segments: Arc<[SegmentMeta]>,
-    verified_segments: Arc<[Mutex<bool>]>,
 }
 
 impl InputSnapshot {
@@ -39,16 +38,11 @@ impl InputSnapshot {
         manifest: InputManifest,
         segments: Vec<SegmentMeta>,
     ) -> Self {
-        let verified_segments = (0..segments.len())
-            .map(|_| Mutex::new(false))
-            .collect::<Vec<_>>()
-            .into();
         Self {
             directory,
             config,
             manifest,
             segments: Arc::from(segments),
-            verified_segments,
         }
     }
 
@@ -118,7 +112,6 @@ impl InputSnapshot {
             self.directory.clone(),
             schema_binding(&self.config),
             Arc::clone(&self.segments),
-            Arc::clone(&self.verified_segments),
         )
     }
 
@@ -134,7 +127,6 @@ impl InputSnapshot {
             schema_binding(&self.config),
             meta,
             MAX_VALUE_BYTES,
-            Some((Arc::clone(&self.verified_segments), index)),
         )
     }
 

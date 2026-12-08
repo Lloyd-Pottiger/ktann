@@ -867,8 +867,8 @@ pub(crate) fn finish_centroid_mean_raw(sum: &[f64], count: usize) -> Result<Box<
 }
 
 /// Orders two finite ranking values so `-0.0` and `0.0` tie and fall through
-/// to the deterministic Record ID tie-breaker.
-pub(crate) fn compare_finite(left: f64, right: f64) -> Ordering {
+/// to the caller's deterministic tie-breaker.
+pub(crate) fn compare_finite<T: PartialOrd>(left: T, right: T) -> Ordering {
     if left < right {
         Ordering::Less
     } else if left > right {

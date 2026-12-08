@@ -58,10 +58,11 @@ pipeline operating in two storage modes:
   (`distributed_workers > 1`), backed by a token-owned directory under
   `workspace` and a namespace `BuildWorkspace` ledger. Single-worker disk spills
   skip per-file scratch `fsync` (prior epoch scratch is wiped on restart), while
-  collaborative workspaces retain durable `fsync`. Indexed scratch reads share a
-  bounded LRU file cache invalidated on scratch reclamation; reclamation is
-  single-owner and barrier-gated so genuine corruption or I/O errors fail
-  closed.
+  collaborative workspaces retain durable `fsync`. Indexed scratch reads fetch
+  only the requested slice's index entry and `xxh3_64`-verified body through a
+  bounded LRU of open file handles (no cached index tables) that drops
+  reclaimed paths; reclamation is single-owner and barrier-gated so genuine
+  corruption or I/O errors fail closed.
 
 ## 3. Sharded pipeline
 
@@ -206,7 +207,7 @@ Multiple processes collaborate without a built-in scheduler daemon:
 2. Up to `distributed_workers` processes sharing the Backend Namespace and
    shared storage mounts for `InputSnapshot` and `workspace` call
    `Runtime::open_bulk_build` and `BulkBuildJob::complete` with matching
-   `workspace` root (`plan.bin` fixes shard layout independently of local
+   `workspace` root (`plan-e{epoch}.bin` fixes shard layout independently of local
    `memory_bytes`).
 3. Absent `BuildUnit` keys are unclaimed. Workers claim units with renewable
    `unit_lease` ownership (`unit_lease / 3` heartbeats), commit `Complete`
@@ -235,7 +236,7 @@ filter field, cosine metric, local HNSW enabled):
 | Dimension | Bound / Formula | `10B` (`768D`) Value |
 | --- | --- | --- |
 | **Input Snapshot** | `610,352` segments (`16,384` rows, `~49 MiB` each); `segments.bin` = `29.3 MiB` | `~30.1 TiB` immutable segments; `O(1)`-FD reads |
-| **`ShardPlan`** | Uniform strided sample up to `131,072` rows; `65,536` Coarse Shards (`~152,588` rows/shard) with `256` super-centers (`3` candidate lists) + `4,096` ID buckets | `~410 MiB` max sample RAM; `plan.bin` = `201 MiB` |
+| **`ShardPlan`** | Uniform strided sample up to `131,072` rows; `65,536` Coarse Shards (`~152,588` rows/shard) with `256` super-centers (`3` candidate lists) + `4,096` ID buckets | `~410 MiB` max sample RAM; collaborative `plan-e{epoch}.bin` = `201 MiB` |
 | **Per-worker RAM** | Scatter/Leaves/Emit hold at most `P` shards (`~488 MiB`/shard); sparse run maps fall back to `O(shards)` scanning if `> memory_bytes / 4`; Stage 3 intra-shard flat balanced Lloyd operates strictly within each active shard (`~12 MiB`/shard scratch for `~152k` rows) | `2–4 GiB` RAM/worker (`O(1)` in $N$) across all stages including default `refinement_rounds = 4` |
 | **Workspace scratch** | Scatter (`~31.4 TiB`) consolidated into `65,536` shard/center/location files with immediate post-stage reclamation | `~32–33 TiB` peak shared scratch (`~1.05x–1.10x` raw vectors) |
 | **Coordination KV** | Zero inter-worker RPCs; lazily created `BuildUnit` claims across Scatter, Dedup, Leaves, and Emit (`~750k` units total, `< 220 MiB` transient metadata) | `< 250` claim/lease txns/sec across `64` workers (`30 s` lease) |

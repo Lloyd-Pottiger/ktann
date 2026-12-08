@@ -18,14 +18,14 @@ use crate::observe::labels::Operation;
 use crate::storage::backend::{Backend, ReadTxn, ScanLimits, WriteTxn};
 use crate::storage::keys::{self, LogicalKey};
 use crate::storage::values::{
-    BuildDescriptor, BuildPhase, BuildState, BuildUnit, BuildWorkspace, IndexLifecycle,
-    IndexManifest, PersistentValue,
+    BuildDescriptor, BuildPhase, BuildState, BuildUnit, IndexLifecycle, IndexManifest,
+    PersistentValue,
 };
 use crate::storage::{LogicalRange, LogicalScanCursor, ReadLogicalTxn, WriteLogicalTxn};
 
 use super::bulk_worker::{
     self, BulkContext, StageFence, UnknownCommit,
-    bulk_pipeline::{StageEnv, UnitOutput, drive_stage},
+    bulk_pipeline::{StageEnv, UnitOutput, drive_leased_stage, drive_recorded_local_stage},
     corrupt, effective_budget, open_fenced_read, retry_ctx_write, retry_read,
     validate_split_keys_in_index,
 };
@@ -41,33 +41,21 @@ pub(crate) async fn publish<B: Backend>(
     context: &mut OperationContext<B>,
     index: IndexManifest,
     descriptor: BuildDescriptor,
-    options: Option<&BulkWorkerOptions>,
+    options: &BulkWorkerOptions,
     retry: RetryPolicy,
 ) -> Result<IndexManifest> {
     let mut bulk = BulkContext::new(context, retry);
     publish_with_bulk(&mut bulk, index, descriptor, options).await
 }
 
+/// Publishes a `Loaded` or `Validating` build, validating first when `options` or the
+/// persisted phase asks for it. Whether validation and activation treat the build as
+/// collaborative follows the persisted `BuildWorkspace`, not the caller's options.
 pub(crate) async fn publish_with_bulk<B: Backend>(
     bulk: &mut BulkContext<'_, B>,
     index: IndexManifest,
     descriptor: BuildDescriptor,
-    options: Option<&BulkWorkerOptions>,
-) -> Result<IndexManifest> {
-    let result = publish_inner(bulk, index.clone(), descriptor, options).await;
-    if result.is_err()
-        && let Ok(Some(active)) = already_active_retry(bulk, &index).await
-    {
-        return Ok(active);
-    }
-    result
-}
-
-async fn publish_inner<B: Backend>(
-    bulk: &mut BulkContext<'_, B>,
-    index: IndexManifest,
-    descriptor: BuildDescriptor,
-    options: Option<&BulkWorkerOptions>,
+    options: &BulkWorkerOptions,
 ) -> Result<IndexManifest> {
     bulk.checkpoint()?;
     let id = index.logical_index_id();
@@ -94,17 +82,17 @@ async fn publish_inner<B: Backend>(
     })
     .await?;
 
-    let (initial_state, ws_opt) = match initial {
+    let (initial_state, collaborative) = match initial {
         (Some(active), _, _) => return Ok(active),
-        (None, Some(state), ws) => (state, ws),
+        (None, Some(state), ws) => (state, ws.is_some_and(|w| w.collaborative)),
         (None, None, _) => return Err(corrupt()),
     };
     if let Some(kind) = initial_state.failure {
         return Err(Error::new(kind));
     }
     let initial_epoch = initial_state.epoch;
-    let wants_validation = options.is_some_and(|o| o.validate_before_activate)
-        || initial_state.phase == BuildPhase::Validating;
+    let wants_validation =
+        options.validate_before_activate || initial_state.phase == BuildPhase::Validating;
 
     let result = async {
         let state = if !wants_validation {
@@ -112,8 +100,7 @@ async fn publish_inner<B: Backend>(
                 bulk,
                 &index,
                 &descriptor,
-                options,
-                ws_opt.as_ref(),
+                collaborative,
                 initial_epoch,
                 None,
             )
@@ -125,13 +112,12 @@ async fn publish_inner<B: Backend>(
         } else {
             begin_validation(bulk, &index, &descriptor, initial_epoch).await?
         };
-        validate_all_slices(bulk, &index, options, ws_opt.as_ref(), &state).await?;
+        validate_all_slices(bulk, &index, options, collaborative, &state).await?;
         match activate_index(
             bulk,
             &index,
             &descriptor,
-            options,
-            ws_opt.as_ref(),
+            collaborative,
             state.epoch,
             Some(state.validation_slices()),
         )
@@ -189,18 +175,13 @@ async fn activate_index<B: Backend>(
     bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
     descriptor: &BuildDescriptor,
-    options: Option<&BulkWorkerOptions>,
-    ws_opt: Option<&BuildWorkspace>,
+    collaborative: bool,
     expected_epoch: u64,
     validated_slices: Option<u32>,
 ) -> Result<ActivateOutcome> {
     let active = index.clone().with_lifecycle(IndexLifecycle::Active);
     let active_ref = &active;
     let id = index.logical_index_id();
-    let single_worker = options.map_or_else(
-        || !ws_opt.is_some_and(|w| w.collaborative),
-        |o| o.distributed_workers == 1,
-    );
     let unit_range = LogicalRange::build_units(id, STAGE_VALIDATE);
     let unit_range_ref = &unit_range;
     let backend = bulk.backend();
@@ -261,8 +242,11 @@ async fn activate_index<B: Backend>(
             if capabilities.transactional_clear_range {
                 ignore_limit(txn.clear_range(&LogicalRange::build_units_all(id)).await)?;
             } else if let Some(slices) = validated_slices
-                && single_worker
+                && !collaborative
             {
+                // Single-worker builds hold only validation units, so delete them inline when
+                // they fit; published indexes without a `BuildWorkspace` are never revisited
+                // by namespace cleanup.
                 let mut unit_deletes = txn.mutations();
                 let mut fits = true;
                 for unit in 0..slices {
@@ -441,14 +425,14 @@ async fn begin_validation<B: Backend>(
     .await
 }
 
+/// Returns validation slice `slice` bounded by `split_keys`, which `read_publishable_state`
+/// has already checked to be strictly ascending inside the serving data range.
 fn slice_logical_range(
     manifest: &IndexManifest,
     split_keys: &[Bytes],
     slice: u32,
 ) -> Result<LogicalRange> {
-    let id = manifest.logical_index_id();
-    validate_split_keys_in_index(id, split_keys)?;
-    let full = keys::serving_data_range(id);
+    let full = keys::serving_data_range(manifest.logical_index_id());
     let idx = slice as usize;
     if idx > split_keys.len() {
         return Err(corrupt());
@@ -469,21 +453,11 @@ fn slice_logical_range(
 async fn validate_all_slices<B: Backend>(
     bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
-    options: Option<&BulkWorkerOptions>,
-    ws_opt: Option<&BuildWorkspace>,
+    opts: &BulkWorkerOptions,
+    collaborative: bool,
     state: &BuildState,
 ) -> Result<()> {
     let slices = state.validation_slices();
-    let defaults = BulkWorkerOptions::new();
-    let opts = options.unwrap_or(&defaults);
-    let distributed_workers = options.map_or(
-        if ws_opt.is_some_and(|w| w.collaborative) {
-            2
-        } else {
-            1
-        },
-        |o| o.distributed_workers,
-    );
     let budget = effective_budget(
         bulk.backend().admission_budget(),
         opts.max_txn_mutations,
@@ -495,7 +469,6 @@ async fn validate_all_slices<B: Backend>(
     let env = StageEnv {
         backend: bulk.backend(),
         control: bulk.options().clone(),
-        distributed_workers,
         writer_lanes: 1,
         commit_sem: Arc::new(tokio::sync::Semaphore::new(1)),
         admission: bulk.cpu_admission(),
@@ -506,15 +479,23 @@ async fn validate_all_slices<B: Backend>(
         retry: bulk.retry(),
     };
 
-    drive_stage(&env, STAGE_VALIDATE, slices, concurrency, {
-        let env = env.clone();
-        move |slice, _lease| {
-            let env_c = env.clone();
-            let splits = Arc::clone(&split_keys);
-            async move { scan_validation_slice(&env_c, &splits, slice).await }
-        }
-    })
-    .await?;
+    let scan_env = env.clone();
+    let scan = move |slice| {
+        let (env, splits) = (scan_env.clone(), Arc::clone(&split_keys));
+        async move { scan_validation_slice(&env, &splits, slice).await }
+    };
+    if collaborative {
+        drive_leased_stage(
+            &env,
+            STAGE_VALIDATE,
+            slices,
+            concurrency,
+            move |slice, _| scan(slice),
+        )
+        .await?;
+    } else {
+        drive_recorded_local_stage(&env, STAGE_VALIDATE, slices, concurrency, scan).await?;
+    }
     Ok(())
 }
 

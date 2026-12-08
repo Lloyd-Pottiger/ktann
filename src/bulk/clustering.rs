@@ -24,12 +24,15 @@ const F32_KERNEL_MAX_SUM_BOUND: f64 = 1.0e37;
 
 /// Scalar distance type (`f32` fast path or exact `f64` fallback) shared by
 /// monomorphized bulk clustering and intra-shard Lloyd refinement loops.
-pub(super) trait DistScalar: Copy {
+pub(super) trait DistScalar: Copy + PartialOrd {
     /// Positive infinity sentinel for initial best-distance slots.
     const INFINITY: Self;
 
     /// Orders two finite distances so `-0.0` and `+0.0` compare equal.
-    fn cmp_finite(self, other: Self) -> Ordering;
+    #[inline(always)]
+    fn cmp_finite(self, other: Self) -> Ordering {
+        compare_finite(self, other)
+    }
 
     /// Widens the scalar distance to `f64` for caller-facing output buffers.
     fn to_f64(self) -> f64;
@@ -39,11 +42,6 @@ impl DistScalar for f32 {
     const INFINITY: Self = Self::INFINITY;
 
     #[inline(always)]
-    fn cmp_finite(self, other: Self) -> Ordering {
-        compare_finite_f32(self, other)
-    }
-
-    #[inline(always)]
     fn to_f64(self) -> f64 {
         f64::from(self)
     }
@@ -51,11 +49,6 @@ impl DistScalar for f32 {
 
 impl DistScalar for f64 {
     const INFINITY: Self = Self::INFINITY;
-
-    #[inline(always)]
-    fn cmp_finite(self, other: Self) -> Ordering {
-        compare_finite(self, other)
-    }
 
     #[inline(always)]
     fn to_f64(self) -> f64 {
@@ -88,18 +81,6 @@ macro_rules! dispatch_clustering_metric {
 }
 
 pub(super) use dispatch_clustering_metric;
-
-/// Orders two finite `f32` distances so `-0.0` and `+0.0` tie cleanly.
-#[inline]
-pub(super) fn compare_finite_f32(left: f32, right: f32) -> Ordering {
-    if left < right {
-        Ordering::Less
-    } else if left > right {
-        Ordering::Greater
-    } else {
-        Ordering::Equal
-    }
-}
 
 /// Returns the maximum absolute finite component in `slice`, or `f32::INFINITY`
 /// if any component is non-finite.

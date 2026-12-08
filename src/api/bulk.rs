@@ -641,20 +641,15 @@ impl<B: Backend> BulkBuildJob<B> {
             },
         )
         .await
-        .map(|_| ())
     }
 
-    /// Requires completed loading, runs parallel slice validation, and atomically publishes.
+    /// Requires completed loading and atomically publishes with default worker options,
+    /// finishing frozen validation if a peer already started it.
     /// Unknown publication is resolved by the original Logical Index identity.
     #[cfg(any(test, feature = "test-support"))]
     pub async fn publish(&self) -> Result<super::Index<B>> {
-        self.publish_with_control(OperationOptions::default()).await
-    }
-
-    /// Publishes with cancellation and deadline control.
-    #[cfg(any(test, feature = "test-support"))]
-    pub async fn publish_with_control(&self, control: OperationOptions) -> Result<super::Index<B>> {
-        let (control, _drop_guard) = crate::runtime::compute::drop_guarded_options(&control);
+        let (control, _drop_guard) =
+            crate::runtime::compute::drop_guarded_options(&OperationOptions::default());
         let (manifest, descriptor, retry) = (
             self.manifest.clone(),
             self.descriptor.clone(),
@@ -667,7 +662,11 @@ impl<B: Backend> BulkBuildJob<B> {
                 control,
                 move |mut ctx| async move {
                     crate::runtime::bulk_publish::publish(
-                        &mut ctx, manifest, descriptor, None, retry,
+                        &mut ctx,
+                        manifest,
+                        descriptor,
+                        &BulkWorkerOptions::new(),
+                        retry,
                     )
                     .await
                 },
