@@ -305,7 +305,7 @@ pub async fn read_raw_leaf_drain_candidates<T: WriteTxn>(
 /// target-entry absence checks.
 ///
 /// Copies each `raw_leaf_entry` verbatim via `put_raw_validated` and decodes
-/// non-Tree-Key fields via [`ValueCodec::decode_leaf_fields_into`] only when
+/// non-Tree-Key fields via `ValueCodec::decode_leaf_fields_into` only when
 /// `manifest.has_synopsis()`. Returns `(moved, followups)` where `followups`
 /// names any `Ready` merge target whose post-move Header is actionable.
 pub async fn relocate_raw_leaf_entries_with_followups<T: WriteTxn>(
