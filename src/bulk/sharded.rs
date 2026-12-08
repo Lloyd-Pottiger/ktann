@@ -1,10 +1,11 @@
 //! Sharded segment ingestion, leaf construction, intra-shard flat balanced Lloyd,
 //! direct serving KV encoding, and checksummed scratch codecs.
 //!
-//! Executes Scatter, Dedup, Leaves (including underfull shard remapping,
-//! recursive balanced leaf building, and Stage 3 intra-shard flat balanced
-//! Lloyd refinement), and direct sorted serving KV emission (`Records`, `Trees`,
-//! `Leaves`) across either resident memory or bounded disk-scratch streams.
+//! Executes Scatter, Leaves (including underfull shard remapping, recursive
+//! balanced leaf building, and Stage 3 intra-shard flat balanced Lloyd
+//! refinement), and direct sorted serving KV emission (`Records` with global
+//! Record-ID verification, `Trees`, `Leaves`) across either resident memory or
+//! bounded disk-scratch streams.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
@@ -910,16 +911,10 @@ pub(crate) fn build_shard_leaves_with_parallelism(
         };
         for (_, (tree_key, indices)) in by_tree {
             check()?;
-            // Global `STAGE_DEDUP` already guarantees unique Record IDs across all segments and
-            // Tree Keys before `STAGE_LEAVES`, and `partition_recursively` breaks every partition
-            // tie and orders every emitted leaf canonically by Record ID.
-            debug_assert!(
-                {
-                    let mut seen = std::collections::HashSet::with_capacity(indices.len());
-                    indices.iter().all(|&i| seen.insert(&rows_ref.rows[i].id))
-                },
-                "STAGE_DEDUP must guarantee unique Record IDs before STAGE_LEAVES"
-            );
+            // `partition_recursively` breaks every partition tie and orders every emitted leaf
+            // canonically by Record ID. Record IDs are verified globally unique only later, in
+            // `STAGE_EMIT_RECORDS`; duplicates here merely compare equal (no panic, no unbounded
+            // work) and the build then fails with `RecordAlreadyExists` before `Loaded`.
             let mut tagged: Vec<(usize, LeafMember<'_>)> = indices
                 .into_iter()
                 .map(|row_idx| {
@@ -2140,8 +2135,8 @@ pub(crate) fn encode_leaf_shard(
 /// Encodes all `Record`, `Payload`, and `RecordLocation` entries in one disjoint Record-ID
 /// bucket in strict ascending `[index, 0x01, escaped_id, subkind]` key order.
 ///
-/// `id_refs` (from `STAGE_DEDUP`) and `locations` must both be sorted by Record ID and pair
-/// up one-to-one; any mismatch or non-ascending ID is `Corruption`.
+/// `id_refs` (already checked by [`verify_id_bucket`]) and `locations` must both be sorted by
+/// Record ID and pair up one-to-one; any mismatch or non-ascending ID is `Corruption`.
 pub(crate) fn encode_record_group_bucket(
     manifest: &IndexManifest,
     seg_reader: &mut SegmentFileReader,
@@ -3024,7 +3019,7 @@ pub(crate) fn read_indexed_counts(path: &Path, expected_slices: usize) -> Result
         .collect()
 }
 
-pub(crate) fn encode_id_entries(items: &[IdFrameEntry]) -> Result<Vec<u8>> {
+fn encode_id_entries(items: &[IdFrameEntry]) -> Result<Vec<u8>> {
     let mut w = ScratchWriter::with_capacity(items.len() * 28);
     for &(ref id, fref) in items {
         w.id_frame_ref(id, fref)?;

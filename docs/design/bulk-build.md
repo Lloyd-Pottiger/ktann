@@ -74,7 +74,7 @@ From a uniform strided full-segment sample across all segments (at least
 computes:
 
 - **Quantile Record-ID buckets** (`<= 4,096`, targeting `~16,384` rows/bucket)
-  for global duplicate detection and key-sorted record emission.
+  for global duplicate detection fused into key-sorted record emission.
 - **Coarse Shards** (`<= 65,536`, targeting `16,384` rows/shard or fewer under
   tight `memory_bytes`):
   - *Heavy Tree Keys* split across `k >= 2` coarse centers in serving routing
@@ -110,11 +110,8 @@ shard boundaries regardless of local `memory_bytes`.
    SHA-256 and per-frame checksums), validates adapter key/value limits,
    projects Tree Keys, batches rotated vectors (64 rows/batch) through
    `ShardPlan` into Coarse Shards, and partitions `(id, frame_ref)` offsets
-   into Record-ID buckets.
-2. **Dedup (`stage = 2`)**: sorts each Record-ID bucket by canonical escaped ID,
-   rejects any duplicate across segments or Tree Keys with
-   `RecordAlreadyExists`, and reclaims scatter ID runs at the stage barrier.
-3. **Leaves (`stage = 3`)**: deterministically remaps underfull heavy-tree
+   into Record-ID buckets. These ID runs stay in place until Records emission.
+2. **Leaves (`stage = 3`)**: deterministically remaps underfull heavy-tree
    shards (`0 < rows < min_leaf`) into their nearest sibling center (in `f64`
    under `clustering_metric`), builds recursive multi-center leaves in parallel
    (farthest-first seeding with fixed-order eight-chain `f32` Lloyd, revival
@@ -133,12 +130,31 @@ shard boundaries regardless of local `memory_bytes`.
      Pass 2 capacity-neutral 2-way mutual swaps (`g_a + g_b > 0`), updates
      ownership and dirty `f64` centroids in place, skips clean leaves after
      round `0`, and stops early below `0.1%` moved rows.
-4. **Serving KV Emission (`stages 30 -> 31 -> 32`)**: derives deterministic
+
+   Leaves runs before Record IDs are known to be unique. Duplicate IDs only
+   compare equal in its ID tie-breaks, so they cannot panic or unbound its
+   work; Records emission then rejects them.
+3. **Serving KV Emission (`stages 30 -> 31 -> 32`)**: derives deterministic
    `PartitionKey`s from leaf center summaries, transitions `BuildState` to
    `Loading`, and streams strictly key-sorted serving KV batches:
-   - *Records (`30`)*: emits `VectorRecord`, `RecordLocation`, and
-     `OpaquePayload` in ascending ID-bucket and Record-ID order from segment
-     frame offsets, reclaiming ID/location scratch at the barrier.
+   - *Records (`30`)*: per Record-ID bucket, gathers the bucket's
+     `(id, frame_ref)` entries from every scatter ID run, sorts them by
+     canonical escaped ID, and rejects any duplicate across segments or Tree
+     Keys with `RecordAlreadyExists` before sending any of the bucket's KVs. It
+     then emits `VectorRecord`, `RecordLocation`, and `OpaquePayload` in
+     ascending ID-bucket and Record-ID order from segment frame offsets,
+     reclaiming scatter ID runs and location scratch at the barrier.
+
+     A duplicate is a terminal failure: it is recorded in `BuildState`, fences
+     every later write, and blocks `Loaded` and publication. Records already
+     committed for other buckets stay hidden in the `Building` index until
+     `abort` removes the index prefix; a single worker that restarts before
+     the failure is recorded clears stale serving data in its new epoch and
+     detects the same duplicate deterministically, and collaborative peers
+     never complete the failing unit. Checking at emission rather than in a
+     separate stage wastes Scatter and Leaves work only on invalid input, while
+     every valid build saves one stage barrier and a full scratch write and
+     read of all ID/frame references.
    - *Trees (`31`)*: partitions multi-leaf trees across up to `64` buckets,
      groups upper internal levels bottom-up in parallel, builds partition-local
      HNSW graphs under `graph_memory_bytes` from in-memory child slices, and
@@ -164,9 +180,9 @@ cooperative cancellation and retains runtime admission until exit.
 Before sealing `Loaded`, Bulk Build verifies exact record inventory and two
 512-bit homomorphic multiset equations (`LtHash` over `(Z / 2^64 Z)^8`):
 
-1. **Global Record Inventory**: sorted Dedup rejects duplicate Record IDs
-   globally, and exact counts match
-   $\text{count}_{\text{scatter}} = \text{count}_{\text{dedup}} = \text{count}_{\text{location}} = \text{descriptor.items}$.
+1. **Global Record Inventory**: sorted Records emission rejects duplicate
+   Record IDs globally, and exact counts match
+   $\text{count}_{\text{scatter}} = \text{count}_{\text{records}} = \text{count}_{\text{location}} = \text{descriptor.items}$.
 2. **Exact Leaf Membership (`RecordLocation == LeafEntry`)**:
    $\sum_{\text{leaves}} \text{LtHash}_{\text{fast}}(tk, pk, id, \text{fields}) = \sum_{\text{locations}} \text{LtHash}_{\text{fast}}(tk, pk, id, \text{fields})$.
 3. **Exact Tree Closure (`Centroid == ChildEntry`)**:
@@ -239,7 +255,7 @@ filter field, cosine metric, local HNSW enabled):
 | **`ShardPlan`** | Uniform strided sample up to `131,072` rows; `65,536` Coarse Shards (`~152,588` rows/shard) with `256` super-centers (`3` candidate lists) + `4,096` ID buckets | `~410 MiB` max sample RAM; collaborative `plan-e{epoch}.bin` = `201 MiB` |
 | **Per-worker RAM** | Scatter/Leaves/Emit hold at most `P` shards (`~488 MiB`/shard); sparse run maps fall back to `O(shards)` scanning if `> memory_bytes / 4`; Stage 3 intra-shard flat balanced Lloyd operates strictly within each active shard (`~12 MiB`/shard scratch for `~152k` rows) | `2–4 GiB` RAM/worker (`O(1)` in $N$) across all stages including default `refinement_rounds = 4` |
 | **Workspace scratch** | Scatter (`~31.4 TiB`) consolidated into `65,536` shard/center/location files with immediate post-stage reclamation | `~32–33 TiB` peak shared scratch (`~1.05x–1.10x` raw vectors) |
-| **Coordination KV** | Zero inter-worker RPCs; lazily created `BuildUnit` claims across Scatter, Dedup, Leaves, and Emit (`~750k` units total, `< 220 MiB` transient metadata) | `< 250` claim/lease txns/sec across `64` workers (`30 s` lease) |
+| **Coordination KV** | Zero inter-worker RPCs; lazily created `BuildUnit` claims across Scatter, Leaves, and Emit (`~750k` units total, `< 220 MiB` transient metadata) | `< 250` claim/lease txns/sec across `64` workers (`30 s` lease) |
 | **Serving writes** | `~2.08 x 10^10` KVs (`~64 TiB`) batched at `4 MiB` / `5,000` mutations across up to `8` commit lanes/worker | `~1.6 x 10^7` write txns (`~250k`/worker across `64` workers) |
 | **Upper trees & HNSW** | `~1.0 x 10^8` leaf centroids across `64` tree buckets; each internal node (`~6.4k–15.6k` children) builds HNSW in `< 64 MiB` | Parallelized across buckets without global graph residency |
 
