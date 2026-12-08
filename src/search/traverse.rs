@@ -74,12 +74,13 @@ struct PendingWave {
 }
 
 impl PendingWave {
-    fn new(byte_limit: usize) -> Self {
+    /// Bounds queued miss bytes by the prefetch cap and routing working memory.
+    fn new(working_byte_limit: usize) -> Self {
         Self {
             entries: Vec::new(),
             misses: Vec::new(),
             miss_bytes: 0,
-            byte_limit,
+            byte_limit: BODY_PREFETCH_MAX_BYTES.min(working_byte_limit),
         }
     }
 
@@ -775,8 +776,7 @@ impl Traversal<'_> {
             })
             .collect();
         let cached = context.cache.lookup_batch(&lookup_keys);
-        let wave_byte_limit = BODY_PREFETCH_MAX_BYTES.min(context.execution.working_byte_limit());
-        let mut wave = PendingWave::new(wave_byte_limit);
+        let mut wave = PendingWave::new(context.execution.working_byte_limit());
 
         for (parent, hit) in parents.into_iter().zip(cached) {
             context.execution.checkpoint()?;
@@ -840,8 +840,7 @@ impl Traversal<'_> {
 
         let mut graph_batch = None;
         let mut max_graph_nodes = 0_usize;
-        let wave_byte_limit = BODY_PREFETCH_MAX_BYTES.min(context.execution.working_byte_limit());
-        let mut wave = PendingWave::new(wave_byte_limit);
+        let mut wave = PendingWave::new(context.execution.working_byte_limit());
 
         for (pos, visit) in prepared.iter().enumerate() {
             if is_graph_routed(visit) {

@@ -2667,8 +2667,8 @@ enum DecoderBody {
     Internal(InternalBodyBuilder),
 }
 
-/// Incremental raw-scan decoder shared by single-body scans, search miss
-/// batches, and maintenance internal-body scans.
+/// Incremental raw-scan decoder shared by search miss batches and maintenance
+/// internal-body scans.
 struct BodyDecoder {
     key: CacheKey,
     header: PartitionHeader,
