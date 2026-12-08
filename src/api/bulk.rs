@@ -175,13 +175,14 @@ impl BulkBuildReport {
         self.ingest
     }
 
-    /// Shard deduplication, leaf construction, and intra-shard flat balanced Lloyd refinement duration.
+    /// Leaf construction and intra-shard flat balanced Lloyd refinement duration.
     #[must_use]
     pub const fn construct(&self) -> Duration {
         self.construct
     }
 
-    /// RaBitQ quantization and serving Record, Location, Tree Manifest, and Partition emission duration.
+    /// Global Record-ID verification, RaBitQ quantization, and serving Record, Location,
+    /// Tree Manifest, and Partition emission duration.
     #[must_use]
     pub const fn emit(&self) -> Duration {
         self.emit

@@ -319,7 +319,8 @@ async fn cross_segment_duplicate_ids_fail_with_record_already_exists() {
         .and_then(|c| c.with_internal_partition_entries(2, 4))
         .unwrap();
     // 17,000 items span two segments (`seg-00000000.bin` and `seg-00000001.bin`);
-    // duplicate ID `42` in segment 1 must be caught by bucketed global ID verification.
+    // duplicate ID `42` in segment 1 shares its Tree Key, so Leaves sees both copies before
+    // Records emission rejects them.
     let input = InputSnapshot::create(
         &dir.path().join("source"),
         cfg,
@@ -334,17 +335,40 @@ async fn cross_segment_duplicate_ids_fail_with_record_already_exists() {
         }),
     )
     .unwrap();
-    let job = rt
-        .start_bulk_build("dup", &input, construction_options())
-        .await
+    let work = dir.path().join("work");
+    fs::create_dir(&work).unwrap();
+    let spill = BulkWorkerOptions::new()
+        .with_workspace(work.clone())
+        .unwrap()
+        .with_memory_bytes(1 << 20)
         .unwrap();
-    assert_eq!(
-        job.complete(BulkWorkerOptions::new())
+    for (name, opts) in [("dup", BulkWorkerOptions::new()), ("dup-spill", spill)] {
+        let job = rt
+            .start_bulk_build(name, &input, construction_options())
             .await
-            .unwrap_err()
-            .kind(),
-        ErrorKind::RecordAlreadyExists
-    );
+            .unwrap();
+        assert_eq!(
+            job.complete(opts.clone()).await.unwrap_err().kind(),
+            ErrorKind::RecordAlreadyExists
+        );
+        // The terminal failure fences restarts: nothing resurrects or publishes.
+        assert_eq!(
+            job.status().await.unwrap(),
+            BulkBuildStatus::Failed {
+                kind: ErrorKind::RecordAlreadyExists
+            }
+        );
+        assert_eq!(
+            job.complete(opts).await.unwrap_err().kind(),
+            ErrorKind::RecordAlreadyExists
+        );
+        assert_eq!(
+            rt.open_index(name).await.unwrap_err().kind(),
+            ErrorKind::IndexBuilding
+        );
+        job.abort().await.unwrap();
+    }
+    assert_eq!(fs::read_dir(&work).unwrap().count(), 1); // only `.ktann-build-lock`
     rt.shutdown().await.unwrap();
 }
 

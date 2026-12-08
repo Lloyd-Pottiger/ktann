@@ -1,7 +1,7 @@
 //! Sharded Bulk Build pipeline across resident memory, bounded disk spill,
 //! and multi-worker collaborative `BuildUnit` execution.
 //!
-//! One stage graph (`Plan -> Scatter -> Dedup -> Leaves -> Emit`)
+//! One stage graph (`Plan -> Scatter -> Leaves -> Emit`)
 //! executes via [`PipelineContext`] over a split [`StageStore`]: [`MemoryStore`] keeps
 //! resident per-slot structures and built `ShardState`s in process memory (`0 B` scratch disk
 //! I/O, zero codec round-trips, zero whole-shard cloning), while [`DiskStore`] persists
@@ -28,11 +28,11 @@ use crate::bulk::sharded::{
     SegmentIngest, ShardLocation, ShardRows, ShardState, assign_leaf_partition_keys,
     build_shard_leaves_with_parallelism, compute_shard_remap, decode_id_entries,
     decode_shard_centers, decode_shard_locations, decode_shard_slice, decode_shard_state,
-    encode_id_buckets, encode_id_entries, encode_leaf_shard, encode_record_group_bucket,
-    encode_shard_locations, encode_shard_slices, encode_shard_state, encode_upper_tree_nodes,
-    ingest_segment_range, plan_upper_tree_with_parallelism, read_checksummed_bytes,
-    read_indexed_counts, resolve_shard_locations, shard_locations_by_bucket, verify_id_bucket,
-    write_checksummed_bytes, write_indexed_slices,
+    encode_id_buckets, encode_leaf_shard, encode_record_group_bucket, encode_shard_locations,
+    encode_shard_slices, encode_shard_state, encode_upper_tree_nodes, ingest_segment_range,
+    plan_upper_tree_with_parallelism, read_checksummed_bytes, read_indexed_counts,
+    resolve_shard_locations, shard_locations_by_bucket, verify_id_bucket, write_checksummed_bytes,
+    write_indexed_slices,
 };
 use crate::bulk::{InputSnapshot, LtHash, ShardPlan, lock_mutex};
 use crate::observe::labels::Operation;
@@ -52,7 +52,6 @@ use super::{
 };
 
 const STAGE_SCATTER: u8 = 1;
-const STAGE_DEDUP: u8 = 2;
 const STAGE_LEAVES: u8 = 3;
 const STAGE_EMIT_RECORDS: u8 = 30;
 const STAGE_EMIT_TREES: u8 = 31;
@@ -403,7 +402,6 @@ impl ChunkCommitPipeline {
 // ============================================================================
 
 enum ReclaimStage {
-    ScatterIds(u32),
     ScatterVecs(u32),
     EmitRecords(u32, Arc<LeafPlan>),
     FinalShards,
@@ -413,18 +411,16 @@ enum ReclaimStage {
 struct MemoryStore {
     scatter_ids: Vec<Mutex<Vec<Vec<IdFrameEntry>>>>,
     scatter_shards: Vec<Mutex<Vec<ShardRows>>>,
-    id_refs: Vec<Mutex<Option<Vec<IdFrameEntry>>>>,
     shards: Vec<Mutex<Option<ShardState>>>,
     /// Per Coarse Shard, its [`shard_locations_by_bucket`] lists (empty for leafless shards).
     shard_locations: Vec<Mutex<Vec<Vec<ShardLocation>>>>,
 }
 
 impl MemoryStore {
-    fn new(scatter_units: u32, id_buckets: u32, coarse_shards: u32) -> Self {
+    fn new(scatter_units: u32, coarse_shards: u32) -> Self {
         Self {
             scatter_ids: slots(scatter_units as usize),
             scatter_shards: slots(scatter_units as usize),
-            id_refs: slots(id_buckets as usize),
             shards: slots(coarse_shards as usize),
             shard_locations: slots(coarse_shards as usize),
         }
@@ -432,10 +428,9 @@ impl MemoryStore {
 
     fn reclaim(&self, stage: &ReclaimStage) {
         match stage {
-            ReclaimStage::ScatterIds(_) => clear_slots(&self.scatter_ids),
             ReclaimStage::ScatterVecs(_) => clear_slots(&self.scatter_shards),
             ReclaimStage::EmitRecords(_, _) => {
-                clear_slots(&self.id_refs);
+                clear_slots(&self.scatter_ids);
                 clear_slots(&self.shard_locations);
             }
             ReclaimStage::FinalShards => clear_slots(&self.shards),
@@ -480,14 +475,11 @@ impl DiskStore {
     ) -> Result<()> {
         let mut paths = Vec::new();
         match stage {
-            ReclaimStage::ScatterIds(n) => {
-                paths.extend((0..*n).map(|run| self.key_path("ids", run)));
-            }
             ReclaimStage::ScatterVecs(n) => {
                 paths.extend((0..*n).map(|run| self.key_path("vec", run)));
             }
-            ReclaimStage::EmitRecords(id_buckets, leaf_plan) => {
-                paths.extend((0..*id_buckets).map(|b| self.key_path("idref", b)));
+            ReclaimStage::EmitRecords(scatter_units, leaf_plan) => {
+                paths.extend((0..*scatter_units).map(|run| self.key_path("ids", run)));
                 for (s, assigned) in leaf_plan.assigned.iter().enumerate() {
                     if !assigned.is_empty() {
                         paths.push(self.key_path("loc", s as u32));
@@ -575,44 +567,6 @@ impl StageStore {
                     decode_id_entries(&raw, out)?;
                 }
                 Ok(())
-            }
-        }
-    }
-
-    fn put_id_refs(
-        &self,
-        bucket: u32,
-        items: Vec<IdFrameEntry>,
-        check: &(dyn Fn() -> Result<()> + Sync),
-    ) -> Result<()> {
-        match self {
-            Self::Memory(m) => {
-                *slot_guard(&m.id_refs, bucket)? = Some(items);
-                Ok(())
-            }
-            Self::Disk(d) => {
-                write_checksummed_bytes(
-                    &d.key_path("idref", bucket),
-                    &encode_id_entries(&items)?,
-                    false,
-                    &d.quota,
-                    check,
-                )?;
-                Ok(())
-            }
-        }
-    }
-
-    fn take_id_refs(&self, bucket: u32) -> Result<Vec<IdFrameEntry>> {
-        match self {
-            Self::Memory(m) => slot_guard(&m.id_refs, bucket)?.take().ok_or_else(corrupt),
-            Self::Disk(d) => {
-                let mut out = Vec::new();
-                decode_id_entries(
-                    &read_checksummed_bytes(&d.key_path("idref", bucket))?,
-                    &mut out,
-                )?;
-                Ok(out)
             }
         }
     }
@@ -904,11 +858,7 @@ impl<B: Backend> PipelineContext<B> {
             parallelism.min(8)
         };
         let store = if mode.is_resident() {
-            StageStore::Memory(MemoryStore::new(
-                scatter_units,
-                plan.id_bucket_count(),
-                plan.total_shards,
-            ))
+            StageStore::Memory(MemoryStore::new(scatter_units, plan.total_shards))
         } else {
             StageStore::Disk(DiskStore {
                 epoch: env.fence.epoch(),
@@ -1044,42 +994,6 @@ impl<B: Backend> PipelineContext<B> {
             )
             .await?;
         Ok(done.outputs.iter().map(|u| u.records).sum())
-    }
-
-    /// Stage 2: Verifies global Record-ID uniqueness per ID bucket and reclaims scatter IDs.
-    async fn run_dedup_stage(self: &Arc<Self>, scatter_records: u64) -> Result<()> {
-        let id_buckets = self.plan.id_bucket_count();
-        let ctx = Arc::clone(self);
-        let done = self
-            .drive_cpu_stage(
-                STAGE_DEDUP,
-                id_buckets,
-                self.parallelism,
-                move |b, _manifest, check| {
-                    let mut ids = Vec::new();
-                    for run in 0..ctx.scatter_units {
-                        if run.is_multiple_of(32) {
-                            check()?;
-                        }
-                        ctx.store.take_id_bucket(run, b as usize, &mut ids)?;
-                    }
-                    let sorted = verify_id_bucket(ids)?;
-                    let count = sorted.len() as u64;
-                    ctx.store.put_id_refs(b, sorted, check)?;
-                    Ok(UnitOutput::with_records(count))
-                },
-            )
-            .await?;
-
-        let dedup_records: u64 = done.outputs.iter().map(|u| u.records).sum();
-        if scatter_records != dedup_records {
-            return Err(corrupt());
-        }
-        self.reclaim(
-            ReclaimStage::ScatterIds(self.scatter_units),
-            done.owns_reclaim,
-        )
-        .await
     }
 
     /// Stage 3: Builds and optionally refines leaves per Coarse Shard and reclaims `vec-*`.
@@ -1258,7 +1172,9 @@ impl<B: Backend> PipelineContext<B> {
         })
     }
 
-    /// Stage 30: Emits `[0x01 Record + Payload + RecordLocation]` groups in sorted keyspace order.
+    /// Stage 30: Verifies global Record-ID uniqueness per Record-ID bucket, then emits
+    /// `[0x01 Record + Payload + RecordLocation]` groups in sorted keyspace order and reclaims
+    /// scatter ID runs and shard locations at the barrier.
     async fn run_emit_records(
         self: &Arc<Self>,
         leaf_plan: &Arc<LeafPlan>,
@@ -1318,7 +1234,7 @@ impl<B: Backend> PipelineContext<B> {
             .await?;
 
         self.reclaim(
-            ReclaimStage::EmitRecords(id_buckets, Arc::clone(leaf_plan)),
+            ReclaimStage::EmitRecords(self.scatter_units, Arc::clone(leaf_plan)),
             done.owns_reclaim,
         )
         .await?;
@@ -1334,7 +1250,16 @@ impl<B: Backend> PipelineContext<B> {
         sender: &ChunkCommitSender,
         check: &(dyn Fn() -> Result<()> + Sync),
     ) -> Result<UnitOutput> {
-        let id_refs = self.store.take_id_refs(bucket)?;
+        // Global Record-ID uniqueness is verified here, per bucket, before any of the bucket's
+        // serving KVs are sent; a duplicate fails the whole build before `Loaded`.
+        let mut ids = Vec::new();
+        for run in 0..self.scatter_units {
+            if run.is_multiple_of(32) {
+                check()?;
+            }
+            self.store.take_id_bucket(run, bucket as usize, &mut ids)?;
+        }
+        let id_refs = verify_id_bucket(ids)?;
         let mut locs = self.store.load_bucket_locations(bucket, leaf_plan, check)?;
         if id_refs.len() != locs.len() {
             return Err(corrupt());
@@ -1868,9 +1793,8 @@ pub(crate) async fn run_pipeline<B: Backend>(
     let scatter_records = ctx.run_scatter_stage().await?;
     report.ingest = ingest_start.elapsed();
 
-    // 3. Stage 2 (Global ID Dedup) & Stage 3 (Sharded Leaf Construction + Intra-Shard Flat Lloyd).
+    // 3. Stage 3: Sharded Leaf Construction + Intra-Shard Flat Lloyd.
     let construct_start = Instant::now();
-    ctx.run_dedup_stage(scatter_records).await?;
     ctx.run_leaves_stage().await?;
     report.construct = construct_start.elapsed();
 
@@ -2766,7 +2690,7 @@ mod tests {
             [9; 32],
         )
         .unwrap();
-        let store = StageStore::Memory(MemoryStore::new(1, 2, 1));
+        let store = StageStore::Memory(MemoryStore::new(1, 1));
         let tk = TreeKey::encode(&[], &[]).unwrap();
         let mut rows = ShardRows::new(2);
         rows.push_packed(
@@ -2816,40 +2740,40 @@ mod tests {
             quota: Arc::clone(&quota),
             indexed: IndexedFiles::new(INDEXED_FILES_CAPACITY),
         };
-        let ids0 = dstore.key_path("ids", 0);
-        write_indexed_slices(&ids0, &[b"p".to_vec()], None, &quota, &|| Ok(())).unwrap();
+        let vec0 = dstore.key_path("vec", 0);
+        write_indexed_slices(&vec0, &[b"p".to_vec()], None, &quota, &|| Ok(())).unwrap();
         dstore
             .reclaim(
-                &ReclaimStage::ScatterIds(1),
+                &ReclaimStage::ScatterVecs(1),
                 &plan,
                 BuildMode::Collaborative,
                 false,
             )
             .unwrap();
-        assert!(ids0.exists());
+        assert!(vec0.exists());
         // Cache an open handle; the owning reclaim below must drop it with the file.
         assert_eq!(
-            dstore.indexed.read_slice(&ids0, 0).unwrap(),
+            dstore.indexed.read_slice(&vec0, 0).unwrap(),
             Some(b"p".to_vec())
         );
         dstore
             .reclaim(
-                &ReclaimStage::ScatterIds(2),
+                &ReclaimStage::ScatterVecs(2),
                 &plan,
                 BuildMode::Collaborative,
                 true,
             )
             .unwrap();
-        assert!(!ids0.exists());
+        assert!(!vec0.exists());
         assert_eq!(
-            dstore.indexed.read_slice(&ids0, 0).unwrap_err().kind(),
+            dstore.indexed.read_slice(&vec0, 0).unwrap_err().kind(),
             ErrorKind::Backend
         );
-        fs::create_dir(&ids0).unwrap();
+        fs::create_dir(&vec0).unwrap();
         assert_eq!(
             dstore
                 .reclaim(
-                    &ReclaimStage::ScatterIds(1),
+                    &ReclaimStage::ScatterVecs(1),
                     &plan,
                     BuildMode::Collaborative,
                     true

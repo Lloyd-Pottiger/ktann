@@ -1830,13 +1830,16 @@ mod tests {
         // Wait until the aborted operation has fully released its foreground
         // admission before opening its gate: an aborted task can still be
         // queued for finalization, and only a returned permit proves the
-        // inner task was dropped and can never poll past the gate.
-        let mut spins = 0_u32;
-        while runtime.handle.inner.foreground.available_permits() != 1 {
-            spins += 1;
-            assert!(spins < 10_000, "aborted operation was not finalized");
-            tokio::task::yield_now().await;
-        }
+        // inner task was dropped and can never poll past the gate. Bound the
+        // wait by wall-clock time, not a poll count, so a loaded CI host that
+        // delays finalization cannot fail the test spuriously.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while runtime.handle.inner.foreground.available_permits() != 1 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("aborted operation was not finalized");
         check_control.notify_one();
 
         runtime
