@@ -40,7 +40,7 @@ pub use relocation::{
 pub(crate) use relocation::{leaf_relocation_batch_limit, relocate_child_entries_with_followups};
 pub(crate) use transitions::{
     FinalizeMergeOutcome, FinalizeOutcome, expose_split_targets_with_parent,
-    finalize_merge_with_parent, finalize_split_with_parent,
+    finalize_merge_with_parent, finalize_split_with_parent, parent_accepts_split_exposure,
 };
 pub use transitions::{
     MergeCompletion, MergeStart, SourceRemoval, SplitCompletion, SplitExposure, SplitStart,

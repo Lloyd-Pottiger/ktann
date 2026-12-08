@@ -176,7 +176,7 @@ impl GraphTransitionSource {
             .map_or(0, |h| h.entry_count());
         let expect_graph =
             header.is_some_and(|h| requires_persisted_graph(h.level(), h.entry_count()));
-        if count > manifest.config().max_internal_partition_entries() + 2
+        if count > manifest.config().graph_internal_ceiling()
             || expect_graph != descriptor.is_some()
         {
             return Err(corrupt());
@@ -436,7 +436,7 @@ impl GraphTransitionSource {
             None => None,
         };
         let config = manifest.config();
-        let capacity = config.max_internal_partition_entries() as usize + 2;
+        let capacity = config.graph_internal_ceiling() as usize;
         let kernel = MetricKernel::new(config.dimension(), config.metric())?;
         let chunk_vec_bytes = chunk_count
             .checked_mul(std::mem::size_of::<(u32, GraphChunk)>())
@@ -649,14 +649,74 @@ pub struct PreparedGraphTransition {
     publication: GraphPublication,
 }
 
-/// Protects every prepared source before the topology owner edits its bodies.
+/// Appends all update-protected fence keys (`Manifest`, `Header`,
+/// `GraphDescriptor`) for `graphs` into `out` so callers can combine source
+/// protection with additional transaction fences in a single `warm_for_update`.
+pub(crate) fn collect_source_keys(graphs: &[PreparedGraphTransition], out: &mut Vec<LogicalKey>) {
+    let Some(first) = graphs.first() else {
+        return;
+    };
+    let index = first.manifest.logical_index_id();
+    out.push(LogicalKey::Manifest(index));
+    for graph in graphs {
+        out.push(LogicalKey::Header {
+            index,
+            tree_key: graph.tree.clone(),
+            partition: graph.partition,
+        });
+        out.push(LogicalKey::GraphDescriptor {
+            index,
+            tree_key: graph.tree.clone(),
+            partition: graph.partition,
+        });
+    }
+}
+
+/// Protects every prepared source before the topology owner edits its bodies,
+/// batching `Manifest` once alongside all `(Header, GraphDescriptor)` pairs in
+/// a single update-protected read round trip.
+///
 /// A changed source requires rediscovery instead of publishing the stale batch.
 pub async fn protect_sources<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     graphs: &[PreparedGraphTransition],
 ) -> Result<bool> {
+    let Some(first) = graphs.first() else {
+        return Ok(true);
+    };
+    let expected_manifest = &first.manifest;
+    for graph in &graphs[1..] {
+        if &graph.manifest != expected_manifest {
+            return Err(stale());
+        }
+    }
+    let mut keys = Vec::with_capacity(1 + graphs.len() * 2);
+    collect_source_keys(graphs, &mut keys);
+    let mut values = txn.batch_get_for_update(keys).await?.into_iter();
+    if !matches!(
+        values.next().flatten(),
+        Some(PersistentValue::IndexManifest(current)) if current.as_ref() == expected_manifest
+    ) {
+        return Err(stale());
+    }
     for graph in graphs {
-        if !graph.protect(txn).await? {
+        let header = match values
+            .next()
+            .ok_or_else(|| Error::new(ErrorKind::Backend))?
+        {
+            Some(PersistentValue::PartitionHeader(h)) => Some(h),
+            None => None,
+            _ => return Err(corrupt()),
+        };
+        let descriptor = match values
+            .next()
+            .ok_or_else(|| Error::new(ErrorKind::Backend))?
+        {
+            Some(PersistentValue::GraphDescriptor(d)) => Some(d),
+            None => None,
+            _ => return Err(corrupt()),
+        };
+        if header != graph.source_header || descriptor != graph.source_descriptor {
             return Ok(false);
         }
     }
@@ -719,44 +779,6 @@ impl PreparedGraphTransition {
             .checked_add(self.tree.as_bytes().len())
             .and_then(|n| n.checked_add(METADATA_BYTES))
             .ok_or_else(limit)
-    }
-
-    /// Establishes conflicts on the exact old body before topology edits.
-    async fn protect<T: WriteTxn>(&self, txn: &mut WriteLogicalTxn<'_, T>) -> Result<bool> {
-        let index = self.manifest.logical_index_id();
-        let values = txn
-            .batch_get_for_update(vec![
-                LogicalKey::Manifest(index),
-                LogicalKey::Header {
-                    index,
-                    tree_key: self.tree.clone(),
-                    partition: self.partition,
-                },
-                LogicalKey::GraphDescriptor {
-                    index,
-                    tree_key: self.tree.clone(),
-                    partition: self.partition,
-                },
-            ])
-            .await?;
-        let mut values = values.into_iter();
-        if !matches!(
-            values.next().flatten(),
-            Some(PersistentValue::IndexManifest(current)) if current.as_ref() == &self.manifest
-        ) {
-            return Err(stale());
-        }
-        let header = match values.next().flatten() {
-            Some(PersistentValue::PartitionHeader(h)) => Some(h),
-            None => None,
-            _ => return Err(corrupt()),
-        };
-        let descriptor = match values.next().flatten() {
-            Some(PersistentValue::GraphDescriptor(d)) => Some(d),
-            None => None,
-            _ => return Err(corrupt()),
-        };
-        Ok(header == self.source_header && descriptor == self.source_descriptor)
     }
 
     /// Verifies the topology owner's final header before shared graph writes.

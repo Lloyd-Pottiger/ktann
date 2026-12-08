@@ -24,13 +24,14 @@ Foreground admission and CPU/IO scheduling follow one bounded pipeline:
   equal waiter limit before rejecting excess callers with `LimitExceeded`.
 - **In-flight commit guards & zero-clone inline reads**: Non-blocking reads
   borrow `InlineAdmission` and `IndexManifest` directly on the caller's task
-  (`get`, `batch_get`, and `open_index` borrow `&B` via lock-free-path
-  `try_read()` without cloning `Arc<B>` or `Arc<RuntimeInner>`; `search` and
-  `verify` promote `InlineAdmission` lazily through a stack-resident `OnceLock`
-  only when blocking offload actually occurs). Mutations and offloaded blocking
-  operations hold `Arc<OwnedAdmission>`, which registers before commit starts
-  and stays alive through backend commit completion even if the caller drops its
-  future.
+  (`get`, `batch_get`, `open_index`, `open_bulk_build`, and
+  `BulkBuildJob::status` borrow `&B` via lock-free-path `try_read()` without
+  cloning `Arc<B>` or `Arc<RuntimeInner>`; `search` and `verify` borrow
+  `&OperationContext<B>` and promote `InlineAdmission` lazily through a
+  stack-resident `OnceLock` only when blocking offload actually occurs).
+  Mutations and offloaded blocking operations hold `Arc<OwnedAdmission>`, which
+  registers before commit starts and stays alive through backend commit
+  completion even if the caller drops its future.
 - **Cooperative executor yielding (`CoopBudget`)**: Ordinary searches poll
   `Instant::now()` every `65,536` work units and yield at `350 µs` or
   `1,000,000` work units (plus explicit yields across synchronous multi-page

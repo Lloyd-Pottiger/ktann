@@ -83,101 +83,181 @@ fn observe_commit(operation: Operation, committed: &Result<()>, started: Instant
     );
 }
 
-/// Runs one bounded write operation as a single-loop sequence of whole
-/// attempts with explicit [`StepControl`] outcomes and optional cancellation.
+/// Cancellation and commit-boundary control for [`run_write_attempt`] and
+/// [`run_write_step`].
 ///
-/// Each attempt checks foreground control and `cancel`, opens a fresh
-/// manifest-validated write transaction, runs `step`, and either commits
-/// non-empty mutations, rolls back on zero-mutation `Commit`/`Noop`, or rolls
-/// back and retries on `StepControl::Retry` or `ErrorKind::RetryableAbort`
-/// under one shared [`RetryPolicy`] budget. A commit of unknown outcome is
-/// returned immediately without retry (ADR 0012).
-pub(crate) async fn run_write_step<'b, 'm, B: Backend, O>(
+/// Foreground operations cross the Runtime's [`OperationContext`] commit
+/// boundary; background maintenance commits directly under an optional
+/// shutdown [`CancellationToken`]. Making the two modes an enum prevents
+/// passing both simultaneously.
+pub(crate) enum WriteControl<'a, B: Backend> {
+    Foreground(&'a mut OperationContext<B>),
+    Background(Option<&'a CancellationToken>),
+}
+
+impl<B: Backend> WriteControl<'_, B> {
+    fn checkpoint(&self) -> Result<()> {
+        match self {
+            Self::Foreground(context) => context.checkpoint(),
+            Self::Background(cancel) => {
+                if cancel.is_some_and(CancellationToken::is_cancelled) {
+                    Err(Error::new(ErrorKind::Cancelled))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    fn cancel_token(&self) -> Option<&CancellationToken> {
+        match self {
+            Self::Foreground(context) => context.options.cancellation(),
+            Self::Background(cancel) => *cancel,
+        }
+    }
+}
+
+/// Result of one single manifest-validated write attempt executed by
+/// [`run_write_attempt`].
+pub(crate) enum AttemptOutcome<O> {
+    /// Committed (or rolled back cleanly on zero-mutation `Commit`/`Noop`).
+    Done(O),
+    /// Rolled back due to `StepControl::Retry` or `ErrorKind::RetryableAbort`.
+    Retry,
+}
+
+/// Executes one manifest-validated write attempt with full metrics observation.
+///
+/// Commits non-empty mutations, rolls back cleanly on zero-mutation
+/// `Commit`/`Noop`, and returns `Ok(AttemptOutcome::Retry)` on
+/// `StepControl::Retry` or `ErrorKind::RetryableAbort`. Non-retryable errors —
+/// including `ErrorKind::CommitOutcomeUnknown` (ADR 0012) — propagate
+/// immediately without retry.
+pub(crate) async fn run_write_attempt<'b, 'm, B: Backend, O>(
     backend: &'b B,
-    mut context: Option<&mut OperationContext<B>>,
-    cancel: Option<&CancellationToken>,
+    control: &mut WriteControl<'_, B>,
+    handle_manifest: &'m IndexManifest,
+    operation: Operation,
+    step: impl for<'a> FnOnce(
+        &'a mut WriteLogicalTxn<'m, B::WriteTxn<'b>>,
+    ) -> StepFuture<'a, StepControl<O>>,
+) -> Result<AttemptOutcome<O>> {
+    control.checkpoint()?;
+    let mut size = TransactionSize::default();
+    let attempted = async {
+        let mut txn = open_validated_write(backend, handle_manifest).await?;
+        let stepped = step(&mut txn).await;
+        size = txn.size();
+        match stepped {
+            Ok(StepControl::Commit(outcome)) => {
+                if size.mutations() == 0 {
+                    txn.rollback().await;
+                    return Ok(outcome);
+                }
+                let committed = match control {
+                    WriteControl::Foreground(context) => {
+                        context
+                            .commit(move |start| async move {
+                                let commit_started = Instant::now();
+                                let committed = txn.commit_with(start).await;
+                                observe_commit(operation, &committed, commit_started);
+                                committed
+                            })
+                            .await
+                    }
+                    WriteControl::Background(cancel) => {
+                        if cancel.is_some_and(CancellationToken::is_cancelled) {
+                            txn.rollback().await;
+                            return Err(Error::new(ErrorKind::Cancelled));
+                        }
+                        let commit_started = Instant::now();
+                        let committed = txn.commit().await;
+                        observe_commit(operation, &committed, commit_started);
+                        committed
+                    }
+                };
+                committed.map(|()| outcome)
+            }
+            Ok(StepControl::Noop(outcome)) => {
+                txn.rollback().await;
+                Ok(outcome)
+            }
+            Ok(StepControl::Retry) => {
+                txn.rollback().await;
+                Err(Error::new(ErrorKind::RetryableAbort))
+            }
+            Err(error) => {
+                txn.rollback().await;
+                Err(error)
+            }
+        }
+    }
+    .await;
+    metrics::write_attempt_finished(
+        operation,
+        WriteAttemptOutcome::from_result(&attempted),
+        size.mutations(),
+        size.bytes(),
+    );
+    match attempted {
+        Ok(outcome) => Ok(AttemptOutcome::Done(outcome)),
+        // The commit boundary is included in the whole-attempt retry;
+        // an unknown outcome is returned, never retried.
+        Err(error) if error.kind() == ErrorKind::RetryableAbort => Ok(AttemptOutcome::Retry),
+        Err(error) => Err(error),
+    }
+}
+
+/// Runs one bounded write operation sharing a caller-owned `failed_attempts`
+/// counter across inner commit retries and any enclosing rediscovery loop.
+pub(crate) async fn run_write_step_budgeted<'b, 'm, B: Backend, O>(
+    backend: &'b B,
+    mut control: WriteControl<'_, B>,
     handle_manifest: &'m IndexManifest,
     retry: &RetryPolicy,
+    failed_attempts: &mut u32,
     operation: Operation,
     mut step: impl for<'a> FnMut(
         &'a mut WriteLogicalTxn<'m, B::WriteTxn<'b>>,
     ) -> StepFuture<'a, StepControl<O>>,
 ) -> Result<O> {
-    let mut failed_attempts = 0_u32;
     loop {
-        if let Some(context) = context.as_deref_mut() {
-            context.checkpoint()?;
-        }
-        if cancel.is_some_and(CancellationToken::is_cancelled) {
-            return Err(Error::new(ErrorKind::Cancelled));
-        }
-        let mut size = TransactionSize::default();
-        let attempted = async {
-            let mut txn = open_validated_write(backend, handle_manifest).await?;
-            let stepped = step(&mut txn).await;
-            size = txn.size();
-            match stepped {
-                Ok(StepControl::Commit(outcome)) => {
-                    if size.mutations() == 0 {
-                        txn.rollback().await;
-                        return Ok(outcome);
-                    }
-                    let committed = match context.as_deref_mut() {
-                        Some(context) => {
-                            context
-                                .commit(move |start| async move {
-                                    let commit_started = Instant::now();
-                                    let committed = txn.commit_with(start).await;
-                                    observe_commit(operation, &committed, commit_started);
-                                    committed
-                                })
-                                .await
-                        }
-                        None => {
-                            if cancel.is_some_and(CancellationToken::is_cancelled) {
-                                txn.rollback().await;
-                                return Err(Error::new(ErrorKind::Cancelled));
-                            }
-                            let commit_started = Instant::now();
-                            let committed = txn.commit().await;
-                            observe_commit(operation, &committed, commit_started);
-                            committed
-                        }
-                    };
-                    committed.map(|()| outcome)
-                }
-                Ok(StepControl::Noop(outcome)) => {
-                    txn.rollback().await;
-                    Ok(outcome)
-                }
-                Ok(StepControl::Retry) => {
-                    txn.rollback().await;
-                    Err(Error::new(ErrorKind::RetryableAbort))
-                }
-                Err(error) => {
-                    txn.rollback().await;
-                    Err(error)
-                }
+        match run_write_attempt(backend, &mut control, handle_manifest, operation, &mut step)
+            .await?
+        {
+            AttemptOutcome::Done(outcome) => return Ok(outcome),
+            AttemptOutcome::Retry => {
+                retry
+                    .wait_or_exhaust_cancellable(operation, failed_attempts, control.cancel_token())
+                    .await?;
             }
         }
-        .await;
-        metrics::write_attempt_finished(
-            operation,
-            WriteAttemptOutcome::from_result(&attempted),
-            size.mutations(),
-            size.bytes(),
-        );
-        match attempted {
-            Ok(outcome) => return Ok(outcome),
-            // The commit boundary is included in the whole-attempt retry;
-            // an unknown outcome is returned, never retried.
-            Err(error) if error.kind() == ErrorKind::RetryableAbort => {}
-            Err(error) => return Err(error),
-        }
-        retry
-            .wait_or_exhaust_cancellable(operation, &mut failed_attempts, cancel)
-            .await?;
     }
+}
+
+/// Runs one bounded write operation as a single-loop sequence of whole
+/// attempts with explicit [`StepControl`] outcomes and [`WriteControl`].
+pub(crate) async fn run_write_step<'b, 'm, B: Backend, O>(
+    backend: &'b B,
+    control: WriteControl<'_, B>,
+    handle_manifest: &'m IndexManifest,
+    retry: &RetryPolicy,
+    operation: Operation,
+    step: impl for<'a> FnMut(
+        &'a mut WriteLogicalTxn<'m, B::WriteTxn<'b>>,
+    ) -> StepFuture<'a, StepControl<O>>,
+) -> Result<O> {
+    let mut failed_attempts = 0_u32;
+    run_write_step_budgeted(
+        backend,
+        control,
+        handle_manifest,
+        retry,
+        &mut failed_attempts,
+        operation,
+        step,
+    )
+    .await
 }
 
 /// Boxes one attempt step future with the `Send` bound
@@ -643,8 +723,7 @@ mod tests {
         // StepControl::Commit with zero staged mutations rolls back instead of committing.
         let value = run_write_step(
             &backend,
-            None,
-            None,
+            WriteControl::Background(None),
             &manifest,
             &retry,
             Operation::Delete,
@@ -659,8 +738,7 @@ mod tests {
         // StepControl::Noop rolls back without committing.
         let noop = run_write_step(
             &backend,
-            None,
-            None,
+            WriteControl::Background(None),
             &manifest,
             &retry,
             Operation::SplitFixup,
@@ -687,8 +765,7 @@ mod tests {
                     // First call stages 0 mutations (simulating NoReadyMergeTarget) -> must NOT consume Armed boundary.
                     let skipped = run_write_step(
                         backend.as_ref(),
-                        Some(&mut ctx),
-                        None,
+                        WriteControl::Foreground(&mut ctx),
                         &manifest_for_fg,
                         &retry,
                         Operation::Insert,
@@ -706,8 +783,7 @@ mod tests {
                     // Second call mutates and commits cleanly through the still-Armed boundary.
                     let committed = run_write_step(
                         backend.as_ref(),
-                        Some(&mut ctx),
-                        None,
+                        WriteControl::Foreground(&mut ctx),
                         &manifest_for_fg,
                         &retry,
                         Operation::Insert,
@@ -746,8 +822,7 @@ mod tests {
         // Exhausting StepControl::Retry returns ContentionExhausted after exactly `attempts` tries.
         let err = run_write_step(
             &backend,
-            None,
-            None,
+            WriteControl::Background(None),
             &manifest,
             &retry,
             Operation::MergeFixup,
@@ -781,8 +856,7 @@ mod tests {
             Duration::from_secs(2),
             run_write_step(
                 &backend,
-                None,
-                Some(&cancel),
+                WriteControl::Background(Some(&cancel)),
                 &manifest,
                 &slow_retry,
                 Operation::SplitFixup,
@@ -802,8 +876,7 @@ mod tests {
         let tree_key = TreeKey::encode(&[], &[]).expect("empty tree key");
         run_write_step(
             &backend,
-            None,
-            None,
+            WriteControl::Background(None),
             &manifest,
             &retry,
             Operation::SplitFixup,
@@ -825,8 +898,7 @@ mod tests {
         backend.push_commit_fault(Fault::UnknownApplied);
         let err = run_write_step(
             &backend,
-            None,
-            None,
+            WriteControl::Background(None),
             &manifest,
             &retry,
             Operation::SplitFixup,

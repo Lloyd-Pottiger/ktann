@@ -273,33 +273,29 @@ impl IndexManifest {
         &self.rotation_seed
     }
 
-    /// Returns the lazily initialized, shared [`VectorKernel`] for this
-    /// Logical Index, avoiding repeated ChaCha8 and FWHT schedule setup across
-    /// foreground mutations, searches, and maintenance steps.
-    pub(crate) fn vector_kernel(&self) -> Result<&VectorKernel> {
+    fn vector_kernel_slot(&self) -> Result<&Arc<VectorKernel>> {
         if let Some(kernel) = self.derived.kernel.0.get() {
-            return Ok(kernel.as_ref());
+            return Ok(kernel);
         }
         let built = Arc::new(VectorKernel::new(
             self.config.dimension(),
             self.config.metric(),
             self.rotation_seed,
         )?);
-        Ok(self.derived.kernel.0.get_or_init(|| built).as_ref())
+        Ok(self.derived.kernel.0.get_or_init(|| built))
+    }
+
+    /// Returns the lazily initialized, shared [`VectorKernel`] for this
+    /// Logical Index, avoiding repeated ChaCha8 and FWHT schedule setup across
+    /// foreground mutations, searches, and maintenance steps.
+    pub(crate) fn vector_kernel(&self) -> Result<&VectorKernel> {
+        Ok(self.vector_kernel_slot()?.as_ref())
     }
 
     /// Returns a cheap [`Arc`] clone of this index's cached [`VectorKernel`]
     /// for offloaded blocking tasks (`spawn_blocking`).
     pub(crate) fn vector_kernel_arc(&self) -> Result<Arc<VectorKernel>> {
-        if let Some(kernel) = self.derived.kernel.0.get() {
-            return Ok(Arc::clone(kernel));
-        }
-        let built = Arc::new(VectorKernel::new(
-            self.config.dimension(),
-            self.config.metric(),
-            self.rotation_seed,
-        )?);
-        Ok(Arc::clone(self.derived.kernel.0.get_or_init(|| built)))
+        Ok(Arc::clone(self.vector_kernel_slot()?))
     }
 
     /// Returns exact Bloom parameters aligned with the full field schema
@@ -319,10 +315,7 @@ impl IndexManifest {
     /// Returns the ascending schema positions of all non-Tree-Key fields stored
     /// in persisted `LeafEntry` rows and cached `LeafBody` columns (including
     /// fields configured with `SynopsisConfig::None`).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by leaf projection verification and tests")
-    )]
+    #[cfg(test)]
     pub(crate) fn leaf_field_indices(&self) -> &[usize] {
         &self.derived.leaf_fields
     }

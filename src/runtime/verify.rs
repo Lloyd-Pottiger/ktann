@@ -54,10 +54,10 @@ use crate::api::{
     DataType, LogicalIndexId, PartitionKey, Result, VerifyIssue, VerifyIssueKind,
     VerifyObjectCounts, VerifyOptions, VerifyReport, VerifyTopology,
 };
-use crate::maintenance::fixup;
 use crate::observe::metrics;
 use crate::storage::backend::{Backend, ReadOps, ScanItem, ScanLimits};
 use crate::storage::keys::{self, KeyRange, LogicalKey, TreeKey, tree_key_hash};
+use crate::storage::maintenance_hints;
 use crate::storage::topology::root_partition;
 use crate::storage::values::{IndexManifest, PartitionState, PersistentValue, ValueCodec};
 
@@ -85,13 +85,12 @@ const VERIFY_SCAN: ScanLimits = ScanLimits {
 
 /// Runs the bounded read-only audit of one Logical Index in one snapshot.
 pub(crate) async fn verify<B: Backend>(
-    context: &mut OperationContext<B>,
+    context: &OperationContext<B>,
     manifest: &IndexManifest,
     options: VerifyOptions,
 ) -> Result<VerifyReport> {
     context.checkpoint()?;
-    let backend = context.backend();
-    let txn = open_validated_read(backend.as_ref(), manifest).await?;
+    let txn = open_validated_read(context.backend_ref(), manifest).await?;
     let mut raw = txn.into_raw();
 
     let mut cx = Context::new(manifest, &options);
@@ -277,7 +276,7 @@ impl<'m> Context<'m> {
         partition: PartitionKey,
         header: crate::storage::values::PartitionHeader,
     ) {
-        if fixup::is_actionable(self.manifest.config(), partition, header) {
+        if maintenance_hints::is_actionable(self.manifest.config(), partition, header) {
             self.topology.actionable_partitions =
                 self.topology.actionable_partitions.saturating_add(1);
         }

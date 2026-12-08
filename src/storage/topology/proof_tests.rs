@@ -608,3 +608,169 @@ async fn find_first_ready_peer_short_circuits_filters_ceiling_and_reports_none()
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn discovery_fails_closed_on_invalid_root_state_and_malformed_child_entry_bytes() {
+    let (manifest, tree, base_rows) = fixture();
+    let index = manifest.logical_index_id();
+    let codec = ValueCodec::for_index(&manifest);
+    let root_header_key = LogicalKey::Header {
+        index,
+        tree_key: tree.clone(),
+        partition: pk(1),
+    };
+    let root_state_key = LogicalKey::State {
+        index,
+        tree_key: tree.clone(),
+        partition: pk(1),
+    };
+
+    // Helper: set root Header state and optional root State transition, then
+    // assert `find_incoming_edge` fails closed with `Corruption`.
+    let assert_root_corrupt =
+        |header_state: PartitionState,
+         state_val: Option<PartitionTransition>,
+         extra_headers: Vec<(PartitionKey, PartitionHeader)>| {
+            let mut rows = base_rows.clone();
+            rows.retain(|(k, _)| *k != root_header_key && *k != root_state_key);
+            rows.push((
+                root_header_key.clone(),
+                PersistentValue::PartitionHeader(
+                    PartitionHeader::new(3, 2, 7, header_state).unwrap(),
+                ),
+            ));
+            if let Some(transition) = state_val {
+                rows.push((
+                    root_state_key.clone(),
+                    PersistentValue::PartitionState(transition),
+                ));
+            }
+            for (part, hdr) in extra_headers {
+                rows.push((
+                    LogicalKey::Header {
+                        index,
+                        tree_key: tree.clone(),
+                        partition: part,
+                    },
+                    PersistentValue::PartitionHeader(hdr),
+                ));
+            }
+            let manifest = manifest.clone();
+            let tree = tree.clone();
+            async move {
+                let mut read = ReadLogicalTxn::for_index(raw(&manifest, &rows), &manifest);
+                assert_eq!(
+                    find_incoming_edge(&mut read, &manifest, &tree, pk(4), 1)
+                        .await
+                        .unwrap_err()
+                        .kind(),
+                    crate::api::ErrorKind::Corruption,
+                );
+            }
+        };
+
+    // 1. Non-Ready root Header missing its State record -> Corruption.
+    assert_root_corrupt(PartitionState::DrainingSplit, None, vec![]).await;
+
+    // 2. Non-Ready root Header whose State disagrees -> Corruption.
+    assert_root_corrupt(
+        PartitionState::DrainingSplit,
+        Some(PartitionTransition::Splitting {
+            left: pk(10),
+            right: pk(11),
+            started_at_unix_millis: 1,
+        }),
+        vec![],
+    )
+    .await;
+
+    // 3. Illegal root state (`ReceivingSplit` or `Merging`) -> Corruption.
+    assert_root_corrupt(
+        PartitionState::Merging,
+        Some(PartitionTransition::Merging {
+            started_at_unix_millis: 1,
+        }),
+        vec![],
+    )
+    .await;
+
+    // 4. DrainingSplit root with missing target Header -> Corruption.
+    assert_root_corrupt(
+        PartitionState::DrainingSplit,
+        Some(PartitionTransition::DrainingSplit {
+            left: pk(10),
+            right: pk(11),
+            started_at_unix_millis: 1,
+        }),
+        vec![(
+            pk(10),
+            PartitionHeader::new(3, 0, 1, PartitionState::ReceivingSplit).unwrap(),
+        )],
+    )
+    .await;
+
+    // 5. DrainingSplit root with wrong-level target Header -> Corruption.
+    assert_root_corrupt(
+        PartitionState::DrainingSplit,
+        Some(PartitionTransition::DrainingSplit {
+            left: pk(10),
+            right: pk(11),
+            started_at_unix_millis: 1,
+        }),
+        vec![
+            (
+                pk(10),
+                PartitionHeader::new(3, 0, 1, PartitionState::ReceivingSplit).unwrap(),
+            ),
+            (
+                pk(11),
+                PartitionHeader::new(2, 0, 1, PartitionState::ReceivingSplit).unwrap(),
+            ),
+        ],
+    )
+    .await;
+
+    // 6. Truncated or trailing-byte ChildEntry bytes during raw scan -> Corruption.
+    let child_key = LogicalKey::ChildEntry {
+        index,
+        tree_key: tree.clone(),
+        partition: pk(1),
+        child: pk(2),
+    };
+    let encoded_child_key = keys::encode_key(&child_key).unwrap();
+    let valid_child_val = codec
+        .encode_for_key(
+            &child_key,
+            &PersistentValue::ChildEntry(ChildEntry::new(pk(2), vec![1.0, 0.0])),
+        )
+        .unwrap();
+    let mut truncated = valid_child_val.clone();
+    truncated.pop();
+    let mut trailing = valid_child_val.clone();
+    trailing.push(0);
+
+    for bad_value in [truncated, trailing] {
+        let mut raw_rows: Vec<(Vec<u8>, Vec<u8>)> = base_rows
+            .iter()
+            .map(|(k, v)| {
+                (
+                    keys::encode_key(k).unwrap(),
+                    codec.encode_for_key(k, v).unwrap(),
+                )
+            })
+            .collect();
+        for (k, v) in &mut raw_rows {
+            if *k == encoded_child_key {
+                *v = bad_value.clone();
+            }
+        }
+        let mut read = ReadLogicalTxn::for_index(MockReadTxn::new(raw_rows), &manifest);
+        assert_eq!(
+            find_incoming_edge(&mut read, &manifest, &tree, pk(4), 1)
+                .await
+                .unwrap_err()
+                .kind(),
+            crate::api::ErrorKind::Corruption,
+        );
+    }
+}

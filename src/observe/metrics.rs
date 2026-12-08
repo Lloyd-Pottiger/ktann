@@ -509,6 +509,51 @@ impl Drop for MutationStageTimer {
     }
 }
 
+/// Accumulates non-contiguous spans of one mutation stage (such as early and
+/// post-routing prefetch RTTs) into one histogram sample on drop, emitting
+/// nothing if the stage never started.
+pub(crate) struct MutationStageAccumulator {
+    stage: MutationStage,
+    accumulated: Duration,
+    active: Option<Instant>,
+    started_any: bool,
+}
+
+impl MutationStageAccumulator {
+    pub(crate) const fn new(stage: MutationStage) -> Self {
+        Self {
+            stage,
+            accumulated: Duration::ZERO,
+            active: None,
+            started_any: false,
+        }
+    }
+
+    pub(crate) fn start(&mut self) {
+        debug_assert!(self.active.is_none());
+        self.started_any = true;
+        self.active = Some(Instant::now());
+    }
+
+    pub(crate) fn pause(&mut self) {
+        if let Some(started) = self.active.take() {
+            self.accumulated += started.elapsed();
+        }
+    }
+}
+
+impl Drop for MutationStageAccumulator {
+    fn drop(&mut self) {
+        self.pause();
+        if self.started_any {
+            record_histogram(
+                &keys::MUTATION_STAGE_DURATION[self.stage.index()],
+                self.accumulated.as_secs_f64(),
+            );
+        }
+    }
+}
+
 /// Records logical search work and exhaustion of the remaining budgets.
 pub(crate) fn search_budget(usage: &SearchBudgetUsage, exhausted: &SearchBudgetExhaustion) {
     record_histogram(

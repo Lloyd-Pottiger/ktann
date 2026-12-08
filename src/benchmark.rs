@@ -81,20 +81,20 @@ pub async fn search_diagnostics<B: Backend>(
         return Err(Error::invalid_argument());
     }
     let prepared = index.prepare_search(request)?;
-    let manifest = index.manifest_arc();
+    let manifest = index.manifest();
     let (outcome, diagnostics) = index
-        .run_foreground(
+        .run_context_read_inline(
             Operation::Search,
             OperationOptions::default(),
-            move |context| async move {
+            async |context| {
                 let mut observer = DiagnosticObserver::new(truth);
                 let outcome =
-                    search_with_observer(&context, &manifest, prepared, &mut observer).await?;
+                    search_with_observer(context, manifest, prepared, &mut observer).await?;
                 let scanned_leaves: HashSet<PartitionKey> =
                     observer.leaves.iter().copied().collect();
                 let neighbors_in_leaves = count_truth_in_leaves(
                     context.backend_ref(),
-                    &manifest,
+                    manifest,
                     &observer.truth,
                     &scanned_leaves,
                 )
@@ -119,12 +119,10 @@ pub async fn truth_leaves<B: Backend>(
 ) -> Result<Vec<(PartitionKey, u64)>> {
     let id = index.logical_index_id();
     index
-        .run_foreground(
+        .run_borrowed_read_inline(
             Operation::Search,
             OperationOptions::default(),
-            move |context| async move {
-                truth_leaves_from_backend(context.backend().as_ref(), id, &ids).await
-            },
+            async |backend, _opts| truth_leaves_from_backend(backend, id, &ids).await,
         )
         .await
 }
@@ -150,14 +148,12 @@ impl PartitionSettlement {
 /// Audits reachable partition readiness across an index's trees for benchmark
 /// settlement polling.
 pub async fn partition_settlement<B: Backend>(index: &Index<B>) -> Result<PartitionSettlement> {
-    let manifest = index.manifest_arc();
+    let manifest = index.manifest();
     index
-        .run_foreground(
+        .run_borrowed_read_inline(
             Operation::Search,
             OperationOptions::default(),
-            move |context| async move {
-                partition_settlement_from_backend(context.backend().as_ref(), &manifest).await
-            },
+            async |backend, _opts| partition_settlement_from_backend(backend, manifest).await,
         )
         .await
 }
@@ -170,12 +166,10 @@ pub async fn partition_settlement<B: Backend>(index: &Index<B>) -> Result<Partit
 pub async fn leaf_layout_fingerprint<B: Backend>(index: &Index<B>) -> Result<[u8; 32]> {
     let id = index.logical_index_id();
     index
-        .run_foreground(
+        .run_borrowed_read_inline(
             Operation::Search,
             OperationOptions::default(),
-            move |context| async move {
-                leaf_layout_fingerprint_from_backend(context.backend().as_ref(), id).await
-            },
+            async |backend, _opts| leaf_layout_fingerprint_from_backend(backend, id).await,
         )
         .await
 }

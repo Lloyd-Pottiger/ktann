@@ -39,6 +39,11 @@ pub(crate) const RESERVATION_CHUNK: u32 = 1_024;
 /// Maximum distinct `(LogicalIndexId, TreeKey)` cursors retained in memory.
 const MAX_POOLED_TREES: usize = 4_096;
 
+const _: () = assert!(
+    RESERVATION_CHUNK.is_multiple_of(2),
+    "PartitionKeyPool chunk size must be even so splits never strand 1-key remainders"
+);
+
 /// Pool lookup key; `Debug` remains redacted through [`TreeKey`].
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct PoolKey {
@@ -64,22 +69,12 @@ impl KeyRange {
         Self { next, last }
     }
 
-    /// Pops one key without overflowing at `u64::MAX`.
-    fn take_one(self) -> Result<(PartitionKey, Option<Self>)> {
-        let key = partition_key(self.next)?;
-        let remainder = if self.next < self.last {
-            Some(Self {
-                next: self.next + 1,
-                last: self.last,
-            })
-        } else {
-            None
-        };
-        Ok((key, remainder))
-    }
-
     /// Pops two consecutive keys when at least two remain, returning the
-    /// remaining suffix (if any).
+    /// remaining suffix only when at least two keys remain for another pair.
+    ///
+    /// Because `RESERVATION_CHUNK` is even and every allocation takes a pair,
+    /// a 1-key suffix can only occur at `u64::MAX` exhaustion where storage
+    /// cannot supply another key anyway.
     fn take_pair(self) -> Result<Option<TakenPair>> {
         let Some(right) = self.next.checked_add(1) else {
             return Ok(None);
@@ -89,14 +84,13 @@ impl KeyRange {
         }
         let left_pk = partition_key(self.next)?;
         let right_pk = partition_key(right)?;
-        let remainder = if right < self.last {
-            Some(Self {
+        let remainder = right
+            .checked_add(2)
+            .filter(|&next_pair_right| next_pair_right <= self.last)
+            .map(|_| Self {
                 next: right + 1,
                 last: self.last,
-            })
-        } else {
-            None
-        };
+            });
         Ok(Some(TakenPair {
             pair: (left_pk, right_pk),
             remainder,
@@ -157,20 +151,6 @@ impl PoolState {
             }
         }
         Ok(Some(pair))
-    }
-
-    /// Pops a single leftover key (when an entry holds only 1 key) and removes
-    /// the exhausted entry before refilling.
-    fn take_leftover_one(&mut self, key: &PoolKey) -> Result<Option<PartitionKey>> {
-        let Some(entry) = self.entries.remove(key) else {
-            return Ok(None);
-        };
-        let (first, remainder) = entry.range.take_one()?;
-        debug_assert!(
-            remainder.is_none(),
-            "caller only takes leftover single key after try_pop_pair returned None"
-        );
-        Ok(Some(first))
     }
 
     fn refill_lock(&mut self, key: &PoolKey) -> Arc<AsyncMutex<()>> {
@@ -272,20 +252,18 @@ impl PartitionKeyPool {
 
         // Re-check after acquiring the per-tree refill lock: an earlier holder
         // may have just populated 1,024 keys.
-        let left_saved = {
+        {
             let mut state = self.lock_state();
             if let Some(pair) = state.try_pop_pair(&key)? {
                 return Ok(pair);
             }
-            state.take_leftover_one(&key)?
-        };
+        }
 
         // Refill from storage in a short, manifest-validated write transaction.
         // Unknown commit outcomes propagate directly without populating the pool.
         let reservation = writes::run_write_step(
             backend,
-            None,
-            cancel,
+            writes::WriteControl::Background(cancel),
             manifest,
             retry,
             Operation::SplitFixup,
@@ -301,16 +279,9 @@ impl PartitionKeyPool {
         .await?;
 
         let range = KeyRange::from_reservation(reservation);
-        let (pair, remainder) = match left_saved {
-            Some(left) => {
-                let (right, remainder) = range.take_one()?;
-                ((left, right), remainder)
-            }
-            None => match range.take_pair()? {
-                Some(TakenPair { pair, remainder }) => (pair, remainder),
-                // Fewer than two Partition Keys remain before `u64::MAX`.
-                None => return Err(Error::new(ErrorKind::IdExhausted)),
-            },
+        let Some(TakenPair { pair, remainder }) = range.take_pair()? else {
+            // Fewer than two Partition Keys remain before `u64::MAX`.
+            return Err(Error::new(ErrorKind::IdExhausted));
         };
 
         if let Some(remaining) = remainder
@@ -571,27 +542,6 @@ mod tests {
             ErrorKind::IdExhausted
         );
 
-        // Synthetic 1-key local leftover combines cleanly with 1-key storage suffix.
-        set_high_water(&backend, &manifest, 2, u64::MAX - 1).await;
-        pool.lock_state().store_remainder(
-            PoolKey {
-                index: manifest.logical_index_id(),
-                tree_key: tree_key(2),
-            },
-            KeyRange {
-                next: u64::MAX - 1,
-                last: u64::MAX - 1,
-            },
-        );
-        let combined = pool
-            .reserve_pair(&backend, &manifest, &tree_key(2), &retry, None)
-            .await
-            .expect("leftover + final storage key");
-        assert_eq!(
-            (combined.0.get(), combined.1.get()),
-            (u64::MAX - 1, u64::MAX)
-        );
-
         runtime.shutdown().await.expect("shutdown");
     }
 
@@ -711,24 +661,36 @@ mod tests {
     }
 
     #[test]
-    fn key_range_rejects_zero_and_handles_u64_max_edges() {
-        let mut max_only = KeyRange {
+    fn key_range_handles_u64_max_edges_without_storing_single_key_remainders() {
+        let max_only = KeyRange {
             next: u64::MAX,
             last: u64::MAX,
         };
         assert!(max_only.take_pair().expect("checked").is_none());
-        let (one, rem) = max_only.take_one().expect("one");
-        assert_eq!(one.get(), u64::MAX);
-        assert!(rem.is_none());
-        max_only = KeyRange {
+
+        let exact_pair = KeyRange {
             next: u64::MAX - 1,
             last: u64::MAX,
         };
         let TakenPair {
             pair: (l, r),
             remainder: rem,
-        } = max_only.take_pair().expect("pair").expect("some");
+        } = exact_pair.take_pair().expect("pair").expect("some");
         assert_eq!((l.get(), r.get()), (u64::MAX - 1, u64::MAX));
         assert!(rem.is_none());
+
+        let three_keys = KeyRange {
+            next: u64::MAX - 2,
+            last: u64::MAX,
+        };
+        let TakenPair {
+            pair: (l, r),
+            remainder: rem,
+        } = three_keys.take_pair().expect("pair").expect("some");
+        assert_eq!((l.get(), r.get()), (u64::MAX - 2, u64::MAX - 1));
+        assert!(
+            rem.is_none(),
+            "single trailing key at u64::MAX is not stored"
+        );
     }
 }

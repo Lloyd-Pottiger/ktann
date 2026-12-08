@@ -773,6 +773,7 @@ async fn scan_logical<T: ReadOps>(
     decode_scan_page(binding, range, &raw_range, raw_page)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 async fn batch_scan_logical<T: ReadOps>(
     raw: &mut T,
     binding: &LogicalBinding<'_>,
@@ -983,9 +984,7 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
         let mut groups = self
             .read_record_groups(std::slice::from_ref(&id), include_payload)
             .await?;
-        Ok(groups
-            .pop()
-            .expect("one input Record ID yields exactly one group read"))
+        groups.pop().ok_or_else(|| Error::new(ErrorKind::Backend))
     }
 
     /// Reads Vector Record groups in input order while preserving duplicates.
@@ -1043,15 +1042,10 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
         let mut iter = values.into_iter();
         let mut groups = Vec::with_capacity(ids.len());
         for _ in ids {
-            let record = iter
-                .next()
-                .expect("the decoded batch has one entry per input key");
-            let location = iter
-                .next()
-                .expect("the decoded batch has one entry per input key");
+            let record = iter.next().ok_or_else(|| Error::new(ErrorKind::Backend))?;
+            let location = iter.next().ok_or_else(|| Error::new(ErrorKind::Backend))?;
             let payload = if include_payload {
-                iter.next()
-                    .expect("the decoded batch has one entry per input key")
+                iter.next().ok_or_else(|| Error::new(ErrorKind::Backend))?
             } else {
                 None
             };
@@ -1095,6 +1089,7 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
     /// cursor must be bound to its range, and each page is validated and
     /// decoded fail-closed. The result has one page per leg; an empty input
     /// succeeds with an empty result.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn batch_scan(
         &mut self,
         legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
@@ -1422,32 +1417,6 @@ impl<'manifest, T> WriteLogicalTxn<'manifest, T> {
         }
     }
 
-    /// Binds a write transaction to one Dropping Manifest transition.
-    ///
-    /// Drop completion must atomically remove the Index Name mapping and the
-    /// index-owned range. This binding accepts the exact bound index keyspace
-    /// plus the Index Name directory key, while rejecting the allocator and
-    /// every other namespace key.
-    pub fn for_drop(
-        raw: T,
-        manifest: &'manifest IndexManifest,
-        hard_limits: HardLimits,
-        budget: AdmissionBudget,
-    ) -> Result<Self> {
-        if manifest.lifecycle() != IndexLifecycle::Dropping {
-            return Err(Error::invalid_argument());
-        }
-        Ok(Self {
-            raw,
-            binding: LogicalBinding::for_drop(manifest),
-            hard_limits,
-            budget,
-            size: TransactionSize::default(),
-            affected_bytes: 0,
-            read_cache: BTreeMap::new(),
-        })
-    }
-
     /// Returns the exact mutation work already applied to this transaction.
     #[must_use]
     pub const fn size(&self) -> TransactionSize {
@@ -1614,12 +1583,8 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
     ///
     /// Returns the backend's error; keys read before the failure stay cached.
     pub(crate) async fn warm_for_update(&mut self, keys: Vec<LogicalKey>) -> Result<()> {
-        self.warm_raw(keys, true).await
-    }
-
-    async fn warm_raw(&mut self, keys: Vec<LogicalKey>, for_update: bool) -> Result<()> {
         let encoded = encode_input_keys(&self.binding, &keys)?;
-        self.batch_get_raw(encoded, for_update).await?;
+        self.batch_get_raw(encoded, true).await?;
         Ok(())
     }
 
@@ -1728,20 +1693,6 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         limits: ScanLimits,
     ) -> Result<LogicalScanPage> {
         scan_logical(&mut self.raw, &self.binding, range, cursor, limits).await
-    }
-
-    /// Scans one bounded typed page from each leg, preserving input order.
-    ///
-    /// Every `(range, cursor)` leg is read exactly like [`Self::scan`]: the
-    /// cursor must be bound to its range, and each page is validated and
-    /// decoded fail-closed. The result has one page per leg; an empty input
-    /// succeeds with an empty result.
-    pub async fn batch_scan(
-        &mut self,
-        legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
-        limits: ScanLimits,
-    ) -> Result<Vec<LogicalScanPage>> {
-        batch_scan_logical(&mut self.raw, &self.binding, legs, limits).await
     }
 
     /// Scans one bounded raw page from each `(range, cursor)` leg in input order,

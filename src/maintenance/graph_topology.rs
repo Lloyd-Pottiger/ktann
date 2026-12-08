@@ -12,13 +12,15 @@ use crate::runtime::{GraphMaintenance, reads, writes};
 use crate::search::cache::InternalBody;
 use crate::storage::backend::{Backend, ReadOps, ScanLimits, WriteTxn};
 use crate::storage::graph_transitions::{
-    GraphTransitionSource, PreparedGraphTransition, protect_sources, publish_batch,
+    GraphTransitionSource, PreparedGraphTransition, collect_source_keys, protect_sources,
+    publish_batch,
 };
 use crate::storage::keys::{LogicalKey, TreeKey};
+use crate::storage::maintenance_hints;
 use crate::storage::membership::{added_entry, removed_entry};
 use crate::storage::values::{
     ChildEntry, IndexManifest, PartitionCentroid, PartitionHeader, PartitionState,
-    PartitionTransition, PersistentValue, expect_centroid,
+    PartitionTransition, PersistentValue, expect_centroid, expect_header,
 };
 use crate::storage::{LogicalRange, ReadLogicalTxn, WriteLogicalTxn, topology};
 
@@ -247,7 +249,7 @@ async fn body_participants<T: ReadOps>(
                 Some(PersistentValue::ChildEntry(entry)) => entry,
                 _ => return Err(corrupt()),
             };
-            let ceiling = manifest.config().max_internal_partition_entries() + 2;
+            let ceiling = manifest.config().graph_internal_ceiling();
             let kernel = manifest.vector_kernel()?;
             if let Some(targets) = routing::select_merge_targets(
                 read,
@@ -295,11 +297,7 @@ pub async fn advance<B: Backend>(
     if manifest.config().local_graph().is_none() {
         return Err(Error::invalid_argument());
     }
-    let Some(authority) = reads::open_authority_read(backend, manifest, tree, partition).await?
-    else {
-        return Ok(());
-    };
-    let outcome = advance_observed(
+    let outcome = fixup::advance(
         backend,
         manifest,
         tree,
@@ -311,7 +309,6 @@ pub async fn advance<B: Backend>(
             retry,
             graph: Some(executor),
         },
-        authority,
     )
     .await?;
     match outcome {
@@ -323,8 +320,13 @@ pub async fn advance<B: Backend>(
     }
 }
 
-/// Executes a graph-aware maintenance step using the worker's bounded executor.
-pub(crate) async fn advance_observed<'b, B: Backend>(
+/// Executes one of the four graph-mutating maintenance transitions
+/// (`Splitting` exposure, internal split/merge drains, and zero-count
+/// completions) using the worker's bounded native executor.
+///
+/// [`fixup::advance`] handles state-only `Ready` transitions, level-1 leaf
+/// drains, and persisted state-age observation before dispatching here.
+pub(crate) async fn advance_graph_step<'b, B: Backend>(
     backend: &'b B,
     manifest: &IndexManifest,
     tree: &TreeKey,
@@ -336,84 +338,7 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
     let now = policy.now_unix_millis;
     let retry = policy.retry;
     let ctx = policy.context();
-    let header = authority.header;
     let initial_state = authority.state;
-    // Beginning maintenance changes State alone and retains the same body epoch.
-    if matches!(initial_state, PartitionTransition::Ready { .. }) {
-        return match fixup::action(manifest.config(), partition, header) {
-            Some(fixup::Action::Split) => Ok(fixup::Advance::from_split(
-                split::advance_observed(backend, manifest, tree, partition, now, ctx, authority)
-                    .await,
-            )),
-            Some(fixup::Action::Merge) => Ok(fixup::Advance::from_merge(
-                merge::advance_observed(backend, manifest, tree, partition, now, ctx, authority)
-                    .await,
-            )),
-            None => Ok(fixup::Advance::Stale {
-                hint_present: false,
-            }),
-        };
-    }
-    // Graph publication owns in-flight steps that bypass the ordinary drivers.
-    // Preserve their state-age observation before graph planning or leaf drains.
-    let kind = match initial_state {
-        PartitionTransition::Splitting { .. } | PartitionTransition::DrainingSplit { .. } => {
-            Some(crate::observe::labels::FixupKind::Split)
-        }
-        PartitionTransition::Merging { .. } => Some(crate::observe::labels::FixupKind::Merge),
-        _ => None,
-    };
-    if let Some(kind) = kind {
-        crate::observe::metrics::fixup_state_age(kind, now, initial_state.started_at_unix_millis());
-    }
-    // Leaf movement changes exact membership, not an internal routing graph.
-    if header.level() == 1 && header.entry_count() > 0 {
-        match initial_state {
-            PartitionTransition::DrainingSplit { .. } => {
-                return Ok(fixup::Advance::split(
-                    split::drain_observed(backend, manifest, tree, partition, ctx, authority)
-                        .await
-                        .map(|step| match step {
-                            split::DrainStep::Drained { moved, remaining } => {
-                                split::Advance::Drained { moved, remaining }
-                            }
-                            _ => split::Advance::Idle,
-                        }),
-                ));
-            }
-            PartitionTransition::Merging { .. } => {
-                return Ok(
-                    match merge::drain_observed(backend, manifest, tree, partition, ctx, authority)
-                        .await
-                    {
-                        Ok((merge::DrainStep::Drained { moved, remaining }, followups)) => {
-                            fixup::Advance::Merge {
-                                step: Ok(merge::Advance::Drained { moved, remaining }),
-                                followups,
-                                no_ready_target: false,
-                            }
-                        }
-                        Ok((merge::DrainStep::NoReadyTarget, _)) => fixup::Advance::Merge {
-                            step: Ok(merge::Advance::Stalled),
-                            followups: Vec::new(),
-                            no_ready_target: true,
-                        },
-                        Ok((_, followups)) => fixup::Advance::Merge {
-                            step: Ok(merge::Advance::Idle),
-                            followups,
-                            no_ready_target: false,
-                        },
-                        Err(err) => fixup::Advance::Merge {
-                            step: Err(err),
-                            followups: Vec::new(),
-                            no_ready_target: false,
-                        },
-                    },
-                );
-            }
-            _ => {}
-        }
-    }
     // Split training needs only the source snapshot. Bind its routing model to
     // the allocated targets before taking guards; non-Splitting steps reuse
     // `authority` for their initial participant discovery pass.
@@ -508,15 +433,13 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
                     let mut body =
                         BodyPlan::read(&mut read, cache, tree, parent, &mut read_bytes).await?;
                     let parent_header = body.header.ok_or_else(corrupt)?;
-                    if !matches!(
-                        parent_header.state(),
-                        PartitionState::Ready | PartitionState::Splitting
-                    ) || parent_header.entry_count()
-                        > manifest.config().max_internal_partition_entries()
-                    {
-                        let followup =
-                            fixup::is_actionable(manifest.config(), parent, parent_header)
-                                .then_some(parent);
+                    if !topology::parent_accepts_split_exposure(manifest.config(), parent_header) {
+                        let followup = maintenance_hints::is_actionable(
+                            manifest.config(),
+                            parent,
+                            parent_header,
+                        )
+                        .then_some(parent);
                         return Ok(fixup::Advance::WaitingOnTopology { followup });
                     }
                     body.add(left, centroids.left(), &mut read_bytes)?;
@@ -533,8 +456,23 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
                 let mut source_body =
                     BodyPlan::read(&mut read, cache, tree, partition, &mut read_bytes).await?;
                 if partition == topology::root_partition() {
-                    for target in [left, right] {
-                        let centroid = centroid(&mut read, manifest, tree, target).await?;
+                    let index = manifest.logical_index_id();
+                    let values = read
+                        .batch_get(
+                            [left, right]
+                                .map(|target| LogicalKey::Centroid {
+                                    index,
+                                    tree_key: tree.clone(),
+                                    partition: target,
+                                })
+                                .into(),
+                        )
+                        .await?;
+                    if values.len() != 2 {
+                        return Err(Error::new(ErrorKind::Backend));
+                    }
+                    for (target, value) in [left, right].into_iter().zip(values) {
+                        let centroid = expect_centroid(value)?.ok_or_else(corrupt)?;
                         source_body.add(target, &centroid, &mut read_bytes)?;
                     }
                     let promoted = source_body.header.ok_or_else(corrupt)?;
@@ -573,26 +511,40 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
             PartitionTransition::DrainingSplit { left, right, .. } => {
                 let mut source_body =
                     BodyPlan::read(&mut read, cache, tree, partition, &mut read_bytes).await?;
-                let mut headers = read
-                    .batch_get(
-                        [left, right]
-                            .map(|partition| LogicalKey::Header {
-                                index: manifest.logical_index_id(),
-                                tree_key: tree.clone(),
-                                partition,
-                            })
-                            .into(),
-                    )
+                let index = manifest.logical_index_id();
+                let mut meta = read
+                    .batch_get(vec![
+                        LogicalKey::Header {
+                            index,
+                            tree_key: tree.clone(),
+                            partition: left,
+                        },
+                        LogicalKey::Header {
+                            index,
+                            tree_key: tree.clone(),
+                            partition: right,
+                        },
+                        LogicalKey::Centroid {
+                            index,
+                            tree_key: tree.clone(),
+                            partition: left,
+                        },
+                        LogicalKey::Centroid {
+                            index,
+                            tree_key: tree.clone(),
+                            partition: right,
+                        },
+                    ])
                     .await?
                     .into_iter();
                 let left_header =
-                    crate::storage::values::expect_header(headers.next().ok_or_else(corrupt)?)?
-                        .ok_or_else(corrupt)?;
+                    expect_header(meta.next().ok_or_else(corrupt)?)?.ok_or_else(corrupt)?;
                 let right_header =
-                    crate::storage::values::expect_header(headers.next().ok_or_else(corrupt)?)?
-                        .ok_or_else(corrupt)?;
-                let left_centroid = centroid(&mut read, manifest, tree, left).await?;
-                let right_centroid = centroid(&mut read, manifest, tree, right).await?;
+                    expect_header(meta.next().ok_or_else(corrupt)?)?.ok_or_else(corrupt)?;
+                let left_centroid =
+                    expect_centroid(meta.next().ok_or_else(corrupt)?)?.ok_or_else(corrupt)?;
+                let right_centroid =
+                    expect_centroid(meta.next().ok_or_else(corrupt)?)?.ok_or_else(corrupt)?;
                 let kernel = manifest.vector_kernel()?;
                 let balance = split::SplitBalance::new(
                     header.entry_count(),
@@ -634,7 +586,7 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
             PartitionTransition::Merging { .. } => {
                 let mut source_body =
                     BodyPlan::read(&mut read, cache, tree, partition, &mut read_bytes).await?;
-                let ceiling = manifest.config().max_internal_partition_entries() + 2;
+                let ceiling = manifest.config().graph_internal_ceiling();
                 let kernel = manifest.vector_kernel()?;
                 let source_internal = source_body.source.internal_body();
                 let limit = source_internal
@@ -760,12 +712,12 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
             Operation::SplitFixup
         };
         let removal = topology::SourceRemoval::for_capabilities(backend.capabilities());
-        let outcome = writes::run_write_step(
+        let outcome = writes::run_write_step_budgeted(
             backend,
-            None,
-            ctx.cancel,
+            writes::WriteControl::Background(ctx.cancel),
             manifest,
             retry,
+            &mut failures,
             operation,
             |txn| {
                 writes::boxed_step(async {
@@ -852,23 +804,6 @@ fn split_drain_moves(
     Ok(moves)
 }
 
-async fn centroid<T: ReadOps>(
-    read: &mut ReadLogicalTxn<'_, T>,
-    manifest: &IndexManifest,
-    tree: &TreeKey,
-    partition: PartitionKey,
-) -> Result<crate::storage::values::PartitionCentroid> {
-    expect_centroid(
-        read.get(LogicalKey::Centroid {
-            index: manifest.logical_index_id(),
-            tree_key: tree.clone(),
-            partition,
-        })
-        .await?,
-    )?
-    .ok_or_else(corrupt)
-}
-
 /// Protects all sources before the first topology edit and publishes in the same commit.
 #[expect(
     clippy::too_many_arguments,
@@ -884,6 +819,32 @@ async fn apply<T: WriteTxn>(
     graphs: &[PreparedGraphTransition],
     parent_proof: Option<topology::IncomingEdgeProof>,
 ) -> Result<Option<fixup::Advance>> {
+    // Coalesce update-protected fence reads across parent proof, prepared
+    // graph sources, and split balance sibling into one backend round trip
+    // whenever more than one fence group is active.
+    let other_target = match edit {
+        Edit::Drain { other_target, .. } => *other_target,
+        _ => None,
+    };
+    let fence_groups = usize::from(parent_proof.is_some())
+        + usize::from(!graphs.is_empty())
+        + usize::from(other_target.is_some());
+    if fence_groups > 1 {
+        let index = txn.require_manifest()?.logical_index_id();
+        let mut warm_keys = Vec::with_capacity(4 + graphs.len() * 2);
+        if let Some(proof) = parent_proof {
+            proof.push_validation_keys(index, tree, &mut warm_keys);
+        }
+        collect_source_keys(graphs, &mut warm_keys);
+        if let Some((partition, _)) = other_target {
+            warm_keys.push(LogicalKey::Header {
+                index,
+                tree_key: tree.clone(),
+                partition,
+            });
+        }
+        txn.warm_for_update(warm_keys).await?;
+    }
     let parent = if let Some(proof) = parent_proof {
         if !proof.validate(txn, tree).await? {
             return Ok(None);
@@ -895,21 +856,17 @@ async fn apply<T: WriteTxn>(
     if !protect_sources(txn, graphs).await? {
         return Ok(None);
     }
-    if let Edit::Drain {
-        other_target: Some((partition, expected)),
-        ..
-    } = edit
-    {
+    if let Some((partition, expected)) = other_target {
         let index = txn.require_manifest()?.logical_index_id();
-        let actual = crate::storage::values::expect_header(
+        let actual = expect_header(
             txn.get_for_update(LogicalKey::Header {
                 index,
                 tree_key: tree.clone(),
-                partition: *partition,
+                partition,
             })
             .await?,
         )?;
-        if actual != Some(*expected) {
+        if actual != Some(expected) {
             return Ok(None);
         }
     }
@@ -995,7 +952,7 @@ async fn apply<T: WriteTxn>(
                 topology::FinalizeMergeOutcome::Finalized {
                     updated_parent: (parent, parent_header),
                 } => {
-                    let followups = if fixup::is_actionable(
+                    let followups = if maintenance_hints::is_actionable(
                         txn.require_manifest()?.config(),
                         parent,
                         parent_header,

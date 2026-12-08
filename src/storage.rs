@@ -20,10 +20,6 @@ pub(crate) mod maintenance_hints;
 #[doc(hidden)]
 pub mod membership;
 #[cfg(not(feature = "test-support"))]
-#[expect(
-    dead_code,
-    reason = "single-record membership helpers are exposed for integration tests under feature = \"test-support\""
-)]
 pub(crate) mod membership;
 #[cfg_attr(
     not(feature = "test-support"),
@@ -57,10 +53,6 @@ mod tree_key;
 #[doc(hidden)]
 pub mod tree_manifest;
 #[cfg(not(feature = "test-support"))]
-#[expect(
-    dead_code,
-    reason = "read_tree_manifest is exposed for integration tests under feature = \"test-support\""
-)]
 pub(crate) mod tree_manifest;
 #[cfg(feature = "test-support")]
 #[doc(hidden)]

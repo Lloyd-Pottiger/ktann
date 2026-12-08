@@ -141,11 +141,18 @@ async fn read_raw_drain_candidate<T: WriteTxn>(
     id: Bytes,
     target: PartitionKey,
 ) -> topology::RawLeafDrainEntry {
-    topology::read_raw_leaf_drain_candidates(txn, key, leaf, &[(id, target)])
-        .await
-        .expect("read raw candidate")
-        .pop()
-        .expect("candidate exists")
+    let raw_leaf_entry =
+        topology::read_raw_leaf_drain_candidates(txn, key, leaf, std::slice::from_ref(&id))
+            .await
+            .expect("read raw candidate")
+            .pop()
+            .flatten()
+            .expect("candidate exists");
+    topology::RawLeafDrainEntry {
+        record_id: id,
+        raw_leaf_entry,
+        target,
+    }
 }
 
 /// Deletes every id through the public API, keeping the model in step.
@@ -1086,15 +1093,9 @@ async fn a_concurrent_delete_conflicts_with_a_drain_batch_and_the_retry_skips_it
         read_raw_drain_candidate(&mut attempt, &key, source, victim.clone(), target).await;
     assert!(index.delete(victim.clone()).await.expect("delete"));
     records.retain(|(id, _)| id != &victim);
-    topology::relocate_raw_leaf_entries_with_followups(
-        &mut attempt,
-        &key,
-        source,
-        vec![candidate],
-        topology::Movement::Merge,
-    )
-    .await
-    .expect("relocate op");
+    topology::relocate_raw_leaf_entries_with_followups(&mut attempt, &key, source, vec![candidate])
+        .await
+        .expect("relocate op");
     let error = attempt.commit().await.expect_err("delete conflicts");
     assert_eq!(error.kind(), ErrorKind::RetryableAbort);
 
@@ -1159,15 +1160,9 @@ async fn a_concurrent_target_transition_aborts_the_relocate_and_the_next_batch_r
     let mut attempt = write_txn(&backend, &manifest).await;
     let candidate =
         read_raw_drain_candidate(&mut attempt, &key, pk(3), kept[0].0.clone(), split_target).await;
-    topology::relocate_raw_leaf_entries_with_followups(
-        &mut attempt,
-        &key,
-        pk(3),
-        vec![candidate],
-        topology::Movement::Merge,
-    )
-    .await
-    .expect("relocate op");
+    topology::relocate_raw_leaf_entries_with_followups(&mut attempt, &key, pk(3), vec![candidate])
+        .await
+        .expect("relocate op");
     let split_start = split::begin_split(&backend, &manifest, &key, split_target, 2_000, &retry())
         .await
         .expect("concurrent begin split");

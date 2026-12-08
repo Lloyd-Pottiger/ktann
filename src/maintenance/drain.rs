@@ -60,8 +60,78 @@ pub(super) enum DrainBatch {
     },
 }
 
-/// Loads raw `VectorRecord`s for `ids` in one read snapshot, decoding only the
-/// vector slices into a single reusable scratch buffer and writing
+/// Validates and extracts one leaf Record ID from a raw scanned `LeafEntry`
+/// key/value pair under `prefix` without decoding or allocating the entry.
+pub(super) fn parse_raw_leaf_id(
+    prefix: &[u8],
+    raw_key: Bytes,
+    raw_value: &[u8],
+    codec: ValueCodec<'_>,
+) -> Result<Bytes> {
+    if !raw_key.starts_with(prefix) {
+        return Err(Error::new(ErrorKind::Corruption));
+    }
+    let id = raw_key.slice(prefix.len()..);
+    if id.is_empty() || id.len() > keys::MAX_RECORD_ID_BYTES {
+        return Err(Error::new(ErrorKind::Corruption));
+    }
+    codec.validate_leaf_entry(&id, raw_value)?;
+    Ok(id)
+}
+
+/// Validates and extracts one child Partition Key and appends its centroid
+/// components into `flat_centroids` from a raw scanned `ChildEntry` pair.
+pub(super) fn parse_raw_child_entry(
+    prefix: &[u8],
+    raw_key: &[u8],
+    raw_value: &[u8],
+    codec: ValueCodec<'_>,
+    flat_centroids: &mut Vec<f32>,
+) -> Result<PartitionKey> {
+    let suffix = raw_key
+        .strip_prefix(prefix)
+        .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+    let bytes: [u8; 8] = suffix
+        .try_into()
+        .map_err(|_| Error::new(ErrorKind::Corruption))?;
+    let child = PartitionKey::new(u64::from_be_bytes(bytes))
+        .map_err(|_| Error::new(ErrorKind::Corruption))?;
+    let _ = codec.decode_child_entry_into(child, raw_value, flat_centroids)?;
+    Ok(child)
+}
+
+/// Loads raw `VectorRecord`s for `ids` in one read snapshot, decoding and
+/// FWHT-preprocessing each vector through reusable scratch buffers and
+/// invoking `on_vector(slot, routing_slice)` in input order.
+pub(super) async fn for_each_leaf_routing_vector<T: ReadOps>(
+    txn: &mut ReadLogicalTxn<'_, T>,
+    manifest: &IndexManifest,
+    ids: &[Bytes],
+    mut on_vector: impl FnMut(usize, &[f32]) -> Result<()>,
+) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let dim = manifest.config().dimension();
+    let mut raw_scratch = vec![0.0_f32; dim];
+    let mut routing_scratch = vec![0.0_f32; dim];
+    let codec = ValueCodec::for_index(manifest);
+    let kernel = manifest.vector_kernel()?;
+    let raw_records = txn.batch_get_raw_records(ids.iter()).await?;
+    for (slot, (id, maybe_raw)) in ids.iter().zip(raw_records).enumerate() {
+        let raw = maybe_raw.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+        codec.decode_vector_record_with(id, &raw, |raw_vec| {
+            decode_canonical_le_f32s_into(raw_vec, &mut raw_scratch)?;
+            kernel
+                .preprocess_into(&raw_scratch, &mut routing_scratch)
+                .map_err(|_| Error::new(ErrorKind::Corruption))
+        })?;
+        on_vector(slot, &routing_scratch)?;
+    }
+    Ok(())
+}
+
+/// Loads raw `VectorRecord`s for `ids` in one read snapshot and writes
 /// FWHT-preprocessed routing vectors into one contiguous `Vec<f32>`
 /// (`ids.len() * dim`, row-major).
 pub(super) async fn load_leaf_routing_vectors<T: ReadOps>(
@@ -75,23 +145,11 @@ pub(super) async fn load_leaf_routing_vectors<T: ReadOps>(
         .checked_mul(dim)
         .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
     let mut flat = vec![0.0_f32; total];
-    if ids.is_empty() {
-        return Ok(flat);
-    }
-    let mut raw_scratch = vec![0.0_f32; dim];
-    let codec = ValueCodec::for_index(manifest);
-    let kernel = manifest.vector_kernel()?;
-    let raw_records = txn.batch_get_raw_records(ids.iter()).await?;
-    for (slot, (id, maybe_raw)) in ids.iter().zip(raw_records).enumerate() {
-        let raw = maybe_raw.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-        let dst = &mut flat[slot * dim..(slot + 1) * dim];
-        codec.decode_vector_record_with(id, &raw, |raw_vec| {
-            decode_canonical_le_f32s_into(raw_vec, &mut raw_scratch)?;
-            kernel
-                .preprocess_into(&raw_scratch, dst)
-                .map_err(|_| Error::new(ErrorKind::Corruption))
-        })?;
-    }
+    for_each_leaf_routing_vector(txn, manifest, ids, |slot, routing| {
+        flat[slot * dim..(slot + 1) * dim].copy_from_slice(routing);
+        Ok(())
+    })
+    .await?;
     Ok(flat)
 }
 
@@ -147,15 +205,7 @@ pub(super) async fn next_drain_batch<T: ReadOps>(
         let codec = ValueCodec::for_index(manifest);
         let mut ids = Vec::with_capacity(items.len());
         for (raw_key, raw_value) in items {
-            if !raw_key.starts_with(prefix) {
-                return Err(Error::new(ErrorKind::Corruption));
-            }
-            let id = raw_key.slice(prefix.len()..);
-            if id.is_empty() || id.len() > keys::MAX_RECORD_ID_BYTES {
-                return Err(Error::new(ErrorKind::Corruption));
-            }
-            codec.validate_leaf_entry(&id, &raw_value)?;
-            ids.push(id);
+            ids.push(parse_raw_leaf_id(prefix, raw_key, &raw_value, codec)?);
         }
         DrainBatch::Leaf(ids)
     } else {
@@ -169,16 +219,13 @@ pub(super) async fn next_drain_batch<T: ReadOps>(
                 .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?,
         );
         for (raw_key, raw_value) in items {
-            let suffix = raw_key
-                .strip_prefix(prefix)
-                .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-            let bytes: [u8; 8] = suffix
-                .try_into()
-                .map_err(|_| Error::new(ErrorKind::Corruption))?;
-            let child = PartitionKey::new(u64::from_be_bytes(bytes))
-                .map_err(|_| Error::new(ErrorKind::Corruption))?;
-            let _ = codec.decode_child_entry_into(child, &raw_value, &mut flat_centroids)?;
-            children.push(child);
+            children.push(parse_raw_child_entry(
+                prefix,
+                &raw_key,
+                &raw_value,
+                codec,
+                &mut flat_centroids,
+            )?);
         }
         DrainBatch::Child {
             children,

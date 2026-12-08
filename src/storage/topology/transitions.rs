@@ -137,6 +137,43 @@ pub async fn begin_split<T: WriteTxn>(
     source: PartitionKey,
     started_at_unix_millis: u64,
 ) -> Result<SplitStart> {
+    begin_split_inner(txn, tree_key, source, None, started_at_unix_millis).await
+}
+
+/// Starts the split of one `Ready` partition above the split threshold using
+/// two caller-reserved never-reused target Partition Keys (ADR 0013).
+///
+/// Unlike [`begin_split`], this skips locking and updating the tree's
+/// `TreeManifest` high-water mark inside the split-start transaction so
+/// concurrent splits in the same tree do not serialize on `TreeManifest`.
+/// Callers must draw `(left, right)` from a monotonically reserved pool and
+/// never reuse rejected or abandoned keys.
+pub async fn begin_split_with_reserved_keys<T: WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    tree_key: &TreeKey,
+    source: PartitionKey,
+    targets: (PartitionKey, PartitionKey),
+    started_at_unix_millis: u64,
+) -> Result<SplitStart> {
+    begin_split_inner(txn, tree_key, source, Some(targets), started_at_unix_millis).await
+}
+
+async fn begin_split_inner<T: WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    tree_key: &TreeKey,
+    source: PartitionKey,
+    reserved: Option<(PartitionKey, PartitionKey)>,
+    started_at_unix_millis: u64,
+) -> Result<SplitStart> {
+    if let Some((left, right)) = reserved
+        && (left == right
+            || left == root_partition()
+            || right == root_partition()
+            || left == source
+            || right == source)
+    {
+        return Err(Error::invalid_argument());
+    }
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
     let (header_key, state_key) = authority_keys(index, tree_key, source);
@@ -160,14 +197,18 @@ pub async fn begin_split<T: WriteTxn>(
         return Ok(SplitStart::NotEligible);
     }
 
-    let reservation = reserve_partition_keys(txn, tree_key, SPLIT_TARGETS).await?;
-    if reservation.count() != u64::from(SPLIT_TARGETS) {
-        // A short final suffix cannot host both targets; the rolled-back
-        // reservation leaves the high-water mark untouched.
-        return Err(Error::new(ErrorKind::IdExhausted));
-    }
-    let left = reservation.next();
-    let right = reservation.last();
+    let targets = match reserved {
+        Some(targets) => targets,
+        None => {
+            let reservation = reserve_partition_keys(txn, tree_key, SPLIT_TARGETS).await?;
+            if reservation.count() != u64::from(SPLIT_TARGETS) {
+                // A short final suffix cannot host both targets; the rolled-back
+                // reservation leaves the high-water mark untouched.
+                return Err(Error::new(ErrorKind::IdExhausted));
+            }
+            (reservation.next(), reservation.last())
+        }
+    };
     stage_begin_split(
         txn,
         manifest,
@@ -176,67 +217,33 @@ pub async fn begin_split<T: WriteTxn>(
         header_key,
         state_key,
         header,
-        (left, right),
+        targets,
         started_at_unix_millis,
     )
     .await
 }
 
-/// Starts the split of one `Ready` partition above the split threshold using
-/// two caller-reserved never-reused target Partition Keys (ADR 0013).
-///
-/// Unlike [`begin_split`], this skips locking and updating the tree's
-/// `TreeManifest` high-water mark inside the split-start transaction so
-/// concurrent splits in the same tree do not serialize on `TreeManifest`.
-/// Callers must draw `(left, right)` from a monotonically reserved pool and
-/// never reuse rejected or abandoned keys.
-pub async fn begin_split_with_reserved_keys<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    tree_key: &TreeKey,
-    source: PartitionKey,
-    targets: (PartitionKey, PartitionKey),
-    started_at_unix_millis: u64,
-) -> Result<SplitStart> {
-    let (left, right) = targets;
-    if left == right
-        || left == root_partition()
-        || right == root_partition()
-        || left == source
-        || right == source
-    {
-        return Err(Error::invalid_argument());
+/// Returns whether a non-root parent partition's committed Header permits
+/// installing two new child split targets without violating graph capacity
+/// invariants.
+pub(crate) fn parent_accepts_split_exposure(
+    config: &crate::api::IndexConfig,
+    parent_header: PartitionHeader,
+) -> bool {
+    if config.local_graph().is_some() {
+        // A receiving parent must finish draining its source before adding new
+        // edges; other parents reserve two slots for exposure and must split
+        // before consuming further headroom.
+        matches!(
+            parent_header.state(),
+            PartitionState::Ready | PartitionState::Splitting
+        ) && parent_header.entry_count() <= config.max_internal_partition_entries()
+    } else {
+        matches!(
+            parent_header.state(),
+            PartitionState::Ready | PartitionState::Splitting | PartitionState::ReceivingSplit
+        )
     }
-    let manifest = txn.require_manifest()?;
-    let index = manifest.logical_index_id();
-    let (header_key, state_key) = authority_keys(index, tree_key, source);
-    let Some((header, state)) = authority_pair(txn, header_key.clone(), state_key.clone()).await?
-    else {
-        return Ok(SplitStart::NotEligible);
-    };
-
-    match state {
-        PartitionTransition::Splitting { left, right, .. } => {
-            return Ok(SplitStart::AlreadySplitting { left, right });
-        }
-        PartitionTransition::Ready { .. } => {}
-        _ => return Ok(SplitStart::NotEligible),
-    }
-    if header.entry_count() <= manifest.config().max_partition_entries(header.level()) {
-        return Ok(SplitStart::NotEligible);
-    }
-
-    stage_begin_split(
-        txn,
-        manifest,
-        tree_key,
-        source,
-        header_key,
-        state_key,
-        header,
-        (left, right),
-        started_at_unix_millis,
-    )
-    .await
 }
 
 #[expect(
@@ -381,20 +388,10 @@ pub(crate) async fn expose_split_targets_with_parent<T: WriteTxn>(
     } else {
         let (parent, parent_header) =
             lock_incoming_edge_and_parent_header(txn, tree_key, source, level, parent).await?;
-        match parent_header.state() {
-            PartitionState::Ready | PartitionState::Splitting | PartitionState::ReceivingSplit => {}
-            // A draining or merging parent is completing its own maintenance;
-            // abandoning lets a later attempt rediscover the moved edge.
-            _ => return Ok(SplitExposure::ParentNotAccepting),
-        }
-        if manifest.config().local_graph().is_some()
-            && (parent_header.state() == PartitionState::ReceivingSplit
-                || parent_header.entry_count() > manifest.config().max_internal_partition_entries())
-        {
-            // A receiving parent must finish draining its source before adding
-            // new edges: spare receiver capacity does not imply spare capacity
-            // in their combined graph rewrite. Other parents reserve two slots
-            // for exposure and must split before consuming further headroom.
+        if !parent_accepts_split_exposure(manifest.config(), parent_header) {
+            // A draining, merging, or graph-headroom-blocked parent is
+            // completing its own maintenance; abandoning lets a later attempt
+            // rediscover the moved edge or retry after headroom frees up.
             return Ok(SplitExposure::ParentNotAccepting);
         }
         Some((parent, parent_header))

@@ -21,13 +21,16 @@ use crate::storage::backend::WriteTxn;
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::maintenance_hints;
 use crate::storage::values::{
-    DrainHeader, IndexManifest, LeafEntry, OpaquePayload, PartitionHeader, PartitionState,
-    PartitionSynopsis, PersistentValue, RecordLocation, ValueCodec, VectorRecord,
-    expect_drain_header, expect_header, expect_location, expect_synopsis,
+    DrainHeader, IndexManifest, PartitionHeader, PartitionState, PartitionSynopsis,
+    PersistentValue, RecordLocation, ValueCodec, expect_drain_header, expect_header,
+    expect_location, expect_synopsis,
 };
+#[cfg(any(test, feature = "test-support"))]
+use crate::storage::values::{LeafEntry, OpaquePayload, VectorRecord};
 use crate::storage::{MutationBuilder, WriteLogicalTxn};
 
 /// The outcome of an idempotent delete.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum DeleteOutcome {
@@ -313,6 +316,7 @@ pub(crate) struct WriteSinks<'a, 'manifest> {
 ///
 /// `record` and `entry` must carry the same Record ID. On any error the
 /// caller must not commit the transaction.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn insert_record<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     deferred: &mut MutationBuilder<'_>,
@@ -322,14 +326,7 @@ pub async fn insert_record<T: WriteTxn>(
     entry: &LeafEntry,
 ) -> Result<()> {
     let manifest = validated_input(txn, record, entry)?;
-    let index = manifest.logical_index_id();
     let id = record.record_id();
-    if txn
-        .exists_validated_for_update(record_key(index, id))
-        .await?
-    {
-        return Err(Error::new(ErrorKind::RecordAlreadyExists));
-    }
     let codec = ValueCodec::for_index(manifest);
     let encoded_record = Bytes::from(codec.encode(&PersistentValue::VectorRecord(record.clone()))?);
     let encoded_payload = payload
@@ -432,6 +429,7 @@ pub(crate) async fn insert_prepared_record<T: WriteTxn>(
 /// queued into `deferred`; Header and Synopsis adjustments accumulate and join
 /// the queued writes. On any error the caller must not commit the
 /// transaction.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn replace_record<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     deferred: &mut MutationBuilder<'_>,
@@ -576,6 +574,7 @@ pub(crate) async fn replace_prepared_record<T: WriteTxn>(
 /// decrements (and must be positive) with its cache epoch bumped, and the
 /// Synopsis stays untouched because synopses never shrink. On any error the
 /// caller must not commit the transaction.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn delete_record<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     deferred: &mut MutationBuilder<'_>,
@@ -593,22 +592,27 @@ pub async fn delete_record<T: WriteTxn>(
     )
     .await?;
     leaves.flush_actionable(txn, deferred)?;
-    Ok(outcome)
+    Ok(match outcome {
+        Some(location) => DeleteOutcome::Deleted { location },
+        None => DeleteOutcome::NotFound,
+    })
 }
 
 /// Deletes one record inside a foreground mutation batch, returning whether
-/// the record existed. A prefetched Location must come from an
-/// update-protected read in this transaction.
+/// the record existed.
+///
+/// When `prefetched_location` is `Some(location)`, the caller must have
+/// already update-protected and validated both `Record(id)` and `Location(id)`
+/// in this transaction so the full `VectorRecord` payload is not decoded twice.
 pub(crate) async fn delete_record_in_batch<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     writes: &mut WriteSinks<'_, '_>,
     id: &Bytes,
     prefetched_location: Option<RecordLocation>,
 ) -> Result<bool> {
-    Ok(matches!(
-        delete_record_inner(txn, writes, id, prefetched_location).await?,
-        DeleteOutcome::Deleted { .. }
-    ))
+    Ok(delete_record_inner(txn, writes, id, prefetched_location)
+        .await?
+        .is_some())
 }
 
 async fn delete_record_inner<T: WriteTxn>(
@@ -616,18 +620,20 @@ async fn delete_record_inner<T: WriteTxn>(
     writes: &mut WriteSinks<'_, '_>,
     id: &Bytes,
     prefetched_location: Option<RecordLocation>,
-) -> Result<DeleteOutcome> {
+) -> Result<Option<RecordLocation>> {
     let index = txn.require_manifest()?.logical_index_id();
 
     let record_key = record_key(index, id);
-    if !txn.exists_validated_for_update(record_key.clone()).await? {
-        return Ok(DeleteOutcome::NotFound);
-    }
     let location_key = location_key(index, id);
     let location = match prefetched_location {
         Some(location) => location,
-        None => expect_location(txn.get_for_update(location_key.clone()).await?)?
-            .ok_or_else(|| Error::new(ErrorKind::Corruption))?,
+        None => {
+            if !txn.exists_validated_for_update(record_key.clone()).await? {
+                return Ok(None);
+            }
+            expect_location(txn.get_for_update(location_key.clone()).await?)?
+                .ok_or_else(|| Error::new(ErrorKind::Corruption))?
+        }
     };
     let entry_key = entry_key(index, &location, id);
     if !txn.exists_validated_for_update(entry_key.clone()).await? {
@@ -639,45 +645,7 @@ async fn delete_record_inner<T: WriteTxn>(
     writes.deferred.delete(entry_key)?;
     writes.deferred.delete(payload_key(index, id))?;
     let _ = writes.leaves.remove_entry(txn, index, &location).await?;
-    Ok(DeleteOutcome::Deleted { location })
-}
-
-/// Reads the authoritative Record Locations of one batch of Record IDs with
-/// update protection, in input order.
-///
-/// One batched backend read establishes every conflict the upsert routing
-/// decision and the replacement's exact expected location depend on. A fully
-/// absent Record ID returns `None` at its position; a half-present
-/// Record/Location pair is [`ErrorKind::Corruption`] at that position.
-pub async fn read_locations_for_update<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    ids: &[Bytes],
-) -> Result<Vec<Option<RecordLocation>>> {
-    let manifest = txn.require_manifest()?;
-    let index = manifest.logical_index_id();
-    let codec = ValueCodec::for_index(manifest);
-    let mut keys = Vec::with_capacity(ids.len().saturating_mul(2));
-    for id in ids {
-        keys.push(record_key(index, id));
-        keys.push(location_key(index, id));
-    }
-    // Fetch and conflict-protect all `2N` raw values in one pass without
-    // double-encoding keys, then validate each `VectorRecord` zero-alloc and
-    // decode its `RecordLocation` with input-position attribution.
-    let mut raw_values = txn.batch_get_raw_for_update(keys).await?.into_iter();
-    let mut locations = Vec::with_capacity(ids.len());
-    for (position, id) in ids.iter().enumerate() {
-        let Some(raw_record) = raw_values.next() else {
-            return Err(Error::new(ErrorKind::Backend));
-        };
-        let Some(raw_location) = raw_values.next() else {
-            return Err(Error::new(ErrorKind::Backend));
-        };
-        let location = classify_raw_location_pair(codec, id, raw_record, raw_location)
-            .map_err(|error| error.at_position(position))?;
-        locations.push(location);
-    }
-    Ok(locations)
+    Ok(Some(location))
 }
 
 /// Validates one raw Record/Location pair without allocating `VectorRecord`,
@@ -720,6 +688,7 @@ pub(crate) async fn warm_keys_for_update<T: WriteTxn>(
 }
 
 /// Validates caller identity agreement and returns the bound Manifest.
+#[cfg(any(test, feature = "test-support"))]
 fn validated_input<'manifest, T>(
     txn: &WriteLogicalTxn<'manifest, T>,
     record: &VectorRecord,

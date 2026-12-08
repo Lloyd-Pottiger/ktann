@@ -5,13 +5,17 @@
 //! high-water mark; allocated Partition Keys are never shared or reused.
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
-use crate::storage::backend::{ReadOps, WriteTxn};
+#[cfg(any(test, feature = "test-support"))]
+use crate::storage::ReadLogicalTxn;
+use crate::storage::WriteLogicalTxn;
+#[cfg(any(test, feature = "test-support"))]
+use crate::storage::backend::ReadOps;
+use crate::storage::backend::WriteTxn;
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
     IndexManifest, PartitionHeader, PartitionState, PartitionSynopsis, PartitionTransition,
     PersistentValue, TreeManifest, expect_tree_manifest,
 };
-use crate::storage::{ReadLogicalTxn, WriteLogicalTxn};
 
 /// The outcome of lazily creating one Tree Key's tree.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -55,6 +59,7 @@ impl PartitionKeyReservation {
 }
 
 /// Reads one Tree Manifest from the transaction snapshot.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn read_tree_manifest<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     tree_key: &TreeKey,

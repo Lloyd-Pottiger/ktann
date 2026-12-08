@@ -42,19 +42,21 @@
 //!   contract, not training's.
 
 use std::fmt;
+use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
-use crate::search::cache::{CacheKeyRef, PartitionCache, PartitionKind};
+use crate::search::cache::{CacheKeyRef, CachedBody, PartitionCache, PartitionKind};
 use crate::search::numeric::{
-    VectorKernel, add_to_centroid_sum, compare_finite, decode_canonical_le_f32s_into,
-    finish_centroid_mean_raw,
+    VectorKernel, add_to_centroid_sum, compare_finite, finish_centroid_mean_raw,
 };
 use crate::storage::backend::{ReadOps, ScanLimits};
-use crate::storage::keys::{self, TreeKey};
+use crate::storage::keys::TreeKey;
 use crate::storage::values::{IndexManifest, PartitionCentroid, PartitionHeader, ValueCodec};
 use crate::storage::{LogicalRange, ReadLogicalTxn};
+
+use super::drain;
 
 /// The maximum number of Lloyd rounds; a fixed persistent format protocol choice
 /// (ADR 0015).
@@ -155,6 +157,48 @@ pub async fn train_split_centroids<T: ReadOps>(
 /// Trains the two split target centroids for `source` reusing the already
 /// validated source `header` from the caller's read snapshot, optional
 /// epoch-validated [`PartitionCache`], and optional maintenance cancellation.
+/// Row-major training vector matrix (`n * dim`), borrowing warm cached
+/// internal bodies directly into `spawn_blocking` so large internal splits
+/// never copy tens of megabytes on the Tokio async executor thread.
+enum TrainingVectors {
+    Owned(Vec<f32>),
+    Cached(Arc<CachedBody>),
+}
+
+impl TrainingVectors {
+    fn len(&self) -> Result<usize> {
+        match self {
+            Self::Owned(flat) => Ok(flat.len()),
+            Self::Cached(cached) => Ok(cached
+                .internal_body()
+                .ok_or_else(|| Error::new(ErrorKind::Corruption))?
+                .centroids()
+                .len()),
+        }
+    }
+
+    fn as_slice(&self) -> Result<&[f32]> {
+        match self {
+            Self::Owned(flat) => Ok(flat.as_slice()),
+            Self::Cached(cached) => Ok(cached
+                .internal_body()
+                .ok_or_else(|| Error::new(ErrorKind::Corruption))?
+                .centroids()),
+        }
+    }
+
+    fn into_owned_vec(self) -> Result<Vec<f32>> {
+        match self {
+            Self::Owned(flat) => Ok(flat),
+            Self::Cached(cached) => Ok(cached
+                .internal_body()
+                .ok_or_else(|| Error::new(ErrorKind::Corruption))?
+                .centroids()
+                .to_vec()),
+        }
+    }
+}
+
 pub(crate) async fn train_split_centroids_observed<T: ReadOps>(
     mut txn: ReadLogicalTxn<'_, T>,
     tree_key: &TreeKey,
@@ -165,26 +209,28 @@ pub(crate) async fn train_split_centroids_observed<T: ReadOps>(
 ) -> Result<SplitCentroids> {
     check_cancel(cancel)?;
     let manifest = txn.require_manifest()?;
-    let kernel = manifest.vector_kernel()?;
-    let flat_vectors = if header.level() == 1 {
-        load_leaf_source(&mut txn, manifest, tree_key, source, kernel, cancel).await?
+    let kernel_arc = manifest.vector_kernel_arc()?;
+    let vectors = if header.level() == 1 {
+        TrainingVectors::Owned(
+            load_leaf_source(&mut txn, manifest, tree_key, source, cancel).await?,
+        )
     } else {
         load_internal_source(&mut txn, manifest, tree_key, source, header, cache, cancel).await?
     };
-    let kernel_arc = manifest.vector_kernel_arc()?;
     let level = header.level();
+    let float_count = vectors.len()?;
     drop(txn);
 
     check_cancel(cancel)?;
-    let trained = if flat_vectors.len() >= OFFLOAD_TRAINING_FLOATS {
+    let trained = if float_count >= OFFLOAD_TRAINING_FLOATS {
         let cancel_token = cancel.cloned();
         tokio::task::spawn_blocking(move || {
-            train_flat_sorted(&kernel_arc, level, flat_vectors, cancel_token.as_ref())
+            train_flat_sorted(&kernel_arc, level, vectors, cancel_token.as_ref())
         })
         .await
         .map_err(|source| Error::with_source(ErrorKind::Backend, source))??
     } else {
-        train_flat_sorted(&kernel_arc, level, flat_vectors, cancel)?
+        train_flat_sorted(&kernel_arc, level, vectors, cancel)?
     };
     Ok(SplitCentroids {
         left: trained.left,
@@ -215,7 +261,6 @@ async fn load_leaf_source<T: ReadOps>(
     manifest: &IndexManifest,
     tree_key: &TreeKey,
     source: PartitionKey,
-    kernel: &VectorKernel,
     cancel: Option<&CancellationToken>,
 ) -> Result<Vec<f32>> {
     let range = LogicalRange::leaf_entries(manifest, tree_key, source)?;
@@ -229,15 +274,9 @@ async fn load_leaf_source<T: ReadOps>(
             .scan_raw_validated(&range, cursor.as_ref(), ENTRY_SCAN_LIMITS)
             .await?;
         for (raw_key, raw_value) in items {
-            if !raw_key.starts_with(prefix) {
-                return Err(Error::new(ErrorKind::Corruption));
-            }
-            let id = raw_key.slice(prefix.len()..);
-            if id.is_empty() || id.len() > keys::MAX_RECORD_ID_BYTES {
-                return Err(Error::new(ErrorKind::Corruption));
-            }
-            codec.validate_leaf_entry(&id, &raw_value)?;
-            record_ids.push(id);
+            record_ids.push(drain::parse_raw_leaf_id(
+                prefix, raw_key, &raw_value, codec,
+            )?);
         }
         cursor = next_cursor;
         if cursor.is_none() {
@@ -259,31 +298,24 @@ async fn load_leaf_source<T: ReadOps>(
         return Ok(flat);
     }
 
-    let mut raw_scratch = vec![0.0_f32; dim];
     for (batch_idx, batch) in record_ids.chunks(RECORD_LOAD_BATCH).enumerate() {
         check_cancel(cancel)?;
-        let raw_records = txn.batch_get_raw_records(batch.iter()).await?;
         let base = batch_idx * RECORD_LOAD_BATCH;
-        for (offset, (id, maybe_raw)) in batch.iter().zip(raw_records).enumerate() {
-            let raw = maybe_raw.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-            let dst = &mut flat[(base + offset) * dim..(base + offset + 1) * dim];
-            codec.decode_vector_record_with(id, &raw, |raw_vec| {
-                decode_canonical_le_f32s_into(raw_vec, &mut raw_scratch)?;
-                kernel
-                    .preprocess_into(&raw_scratch, dst)
-                    .map_err(|_| Error::new(ErrorKind::Corruption))
-            })?;
-        }
+        drain::for_each_leaf_routing_vector(txn, manifest, batch, |offset, routing| {
+            flat[(base + offset) * dim..(base + offset + 1) * dim].copy_from_slice(routing);
+            Ok(())
+        })
+        .await?;
     }
     Ok(flat)
 }
 
 /// Loads one internal source's training centroids in canonical ascending child
-/// `PartitionKey` order into one contiguous row-major `Vec<f32>` (`n * dim`).
+/// `PartitionKey` order.
 ///
 /// Reuses an epoch-validated `PartitionCache` [`InternalBody`] (including
-/// `InternalGraphBody`) when warm — zero KV scans on warm internal splits —
-/// and falls back to raw `ChildEntry` scans decoding directly into the flat
+/// `InternalGraphBody`) when warm — zero KV scans and zero async-thread copies
+/// — and falls back to raw `ChildEntry` scans decoding directly into a flat
 /// buffer on cache misses.
 async fn load_internal_source<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
@@ -293,7 +325,7 @@ async fn load_internal_source<T: ReadOps>(
     header: PartitionHeader,
     cache: Option<&PartitionCache>,
     cancel: Option<&CancellationToken>,
-) -> Result<Vec<f32>> {
+) -> Result<TrainingVectors> {
     let dim = manifest.config().dimension();
     if let Some(cache) = cache.filter(|cache| cache.capacity_bytes() > 0) {
         let key = CacheKeyRef::new(
@@ -309,7 +341,7 @@ async fn load_internal_source<T: ReadOps>(
             if body.len() != header.entry_count() as usize || body.dimension() != dim {
                 return Err(Error::new(ErrorKind::Corruption));
             }
-            return Ok(body.centroids().to_vec());
+            return Ok(TrainingVectors::Cached(cached));
         }
     }
 
@@ -329,26 +361,19 @@ async fn load_internal_source<T: ReadOps>(
             .scan_raw_validated(&range, cursor.as_ref(), ENTRY_SCAN_LIMITS)
             .await?;
         for (raw_key, raw_value) in items {
-            let suffix = raw_key
-                .strip_prefix(prefix)
-                .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-            let bytes: [u8; 8] = suffix
-                .try_into()
-                .map_err(|_| Error::new(ErrorKind::Corruption))?;
-            let child = PartitionKey::new(u64::from_be_bytes(bytes))
-                .map_err(|_| Error::new(ErrorKind::Corruption))?;
+            let child =
+                drain::parse_raw_child_entry(prefix, &raw_key, &raw_value, codec, &mut flat)?;
             if prev_child.is_some_and(|prev| prev >= child) {
                 return Err(Error::new(ErrorKind::Corruption));
             }
             prev_child = Some(child);
-            let _ = codec.decode_child_entry_into(child, &raw_value, &mut flat)?;
         }
         cursor = next_cursor;
         if cursor.is_none() {
             break;
         }
     }
-    Ok(flat)
+    Ok(TrainingVectors::Owned(flat))
 }
 
 /// The in-memory outcome of [`train_flat_sorted`]: the two target centroids
@@ -373,26 +398,44 @@ struct TrainedSplit {
 fn train_flat_sorted(
     kernel: &VectorKernel,
     level: u32,
-    mut flat: Vec<f32>,
+    vectors: TrainingVectors,
     cancel: Option<&CancellationToken>,
 ) -> Result<TrainedSplit> {
     check_cancel(cancel)?;
     let dim = kernel.dimension();
-    if !flat.len().is_multiple_of(dim) {
-        return Err(Error::new(ErrorKind::Corruption));
-    }
-    let count = flat.len() / dim;
-    for (idx, vector) in flat.chunks_exact_mut(dim).enumerate() {
-        if idx & 255 == 0 {
-            check_cancel(cancel)?;
-        }
-        if vector.iter().any(|c| !c.is_finite()) {
+    let owned_normalized;
+    let flat: &[f32] = if kernel.is_cosine() {
+        let mut owned = vectors.into_owned_vec()?;
+        if !owned.len().is_multiple_of(dim) {
             return Err(Error::new(ErrorKind::Corruption));
         }
-        if kernel.is_cosine() {
+        for (idx, vector) in owned.chunks_exact_mut(dim).enumerate() {
+            if idx & 255 == 0 {
+                check_cancel(cancel)?;
+            }
+            if vector.iter().any(|c| !c.is_finite()) {
+                return Err(Error::new(ErrorKind::Corruption));
+            }
             kernel.normalize_centroid_in_place(vector)?;
         }
-    }
+        owned_normalized = owned;
+        &owned_normalized
+    } else {
+        let borrowed = vectors.as_slice()?;
+        if !borrowed.len().is_multiple_of(dim) {
+            return Err(Error::new(ErrorKind::Corruption));
+        }
+        for (idx, vector) in borrowed.chunks_exact(dim).enumerate() {
+            if idx & 255 == 0 {
+                check_cancel(cancel)?;
+            }
+            if vector.iter().any(|c| !c.is_finite()) {
+                return Err(Error::new(ErrorKind::Corruption));
+            }
+        }
+        borrowed
+    };
+    let count = flat.len() / dim;
     match count {
         0 => {
             let zero: Box<[f32]> = vec![0.0; dim].into();
@@ -404,7 +447,7 @@ fn train_flat_sorted(
             });
         }
         1 => {
-            let vector: Box<[f32]> = flat.into_boxed_slice();
+            let vector: Box<[f32]> = Box::from(flat);
             return Ok(TrainedSplit {
                 left: PartitionCentroid::new(vector.clone()),
                 right: PartitionCentroid::new(vector),
@@ -426,9 +469,9 @@ fn train_flat_sorted(
     let distance = |vector: &[f32], centroid: &[f32]| -> f64 {
         kernel.placement_distance_validated(vector, centroid)
     };
-    let left_seed = farthest_flat(&flat, dim, &source, &distance);
+    let left_seed = farthest_flat(flat, dim, &source, &distance);
     let left_seed_slice = &flat[left_seed * dim..(left_seed + 1) * dim];
-    let right_seed = farthest_flat(&flat, dim, left_seed_slice, &distance);
+    let right_seed = farthest_flat(flat, dim, left_seed_slice, &distance);
 
     let mut left = PartitionCentroid::new(Box::<[f32]>::from(left_seed_slice));
     let mut right = PartitionCentroid::new(Box::<[f32]>::from(
@@ -445,7 +488,7 @@ fn train_flat_sorted(
         check_cancel(cancel)?;
         assign_into_flat(
             kernel,
-            &flat,
+            flat,
             dim,
             left.components(),
             right.components(),
@@ -559,7 +602,7 @@ mod tests {
     use super::*;
     use crate::api::{IndexConfig, Metric};
     use crate::search::cache::{CacheKey, CachedBody, InternalBody};
-    use crate::search::numeric::centroid_mean_raw;
+    use crate::storage::keys;
     use crate::storage::test_support::{MockReadTxn, empty_tree_key, id, pk};
     use crate::storage::values::{ChildEntry, IndexLifecycle, PartitionState, PersistentValue};
 
@@ -587,7 +630,7 @@ mod tests {
         for (_, vector) in entries {
             flat.extend_from_slice(&vector);
         }
-        train_flat_sorted(kernel, level, flat, None)
+        train_flat_sorted(kernel, level, TrainingVectors::Owned(flat), None)
     }
 
     fn cluster_mean<I>(
@@ -877,7 +920,7 @@ mod tests {
         }
         if kernel.is_cosine() {
             for (_, vector) in &mut entries {
-                *vector = kernel.normalize_centroid(vector)?;
+                kernel.normalize_centroid_in_place(vector)?;
             }
         }
         match entries.len() {
@@ -908,7 +951,11 @@ mod tests {
             kernel.placement_distance_validated(vector, centroid)
         };
 
-        let source = centroid_mean_raw(kernel.dimension(), entries.iter().map(|entry| &*entry.1))?;
+        let mut source_sum = vec![0.0_f64; kernel.dimension()];
+        for (_, vector) in &entries {
+            add_to_centroid_sum(&mut source_sum, vector);
+        }
+        let source = finish_centroid_mean_raw(&source_sum, entries.len())?;
         let left_seed = farthest(&entries, &source, &distance);
         let right_seed = farthest(&entries, &entries[left_seed].1, &distance);
 

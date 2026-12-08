@@ -118,11 +118,18 @@ async fn read_raw_drain_candidate<T: WriteTxn>(
     id: Bytes,
     target: PartitionKey,
 ) -> topology::RawLeafDrainEntry {
-    topology::read_raw_leaf_drain_candidates(txn, key, leaf, &[(id, target)])
-        .await
-        .expect("read raw candidate")
-        .pop()
-        .expect("candidate exists")
+    let raw_leaf_entry =
+        topology::read_raw_leaf_drain_candidates(txn, key, leaf, std::slice::from_ref(&id))
+            .await
+            .expect("read raw candidate")
+            .pop()
+            .flatten()
+            .expect("candidate exists");
+    topology::RawLeafDrainEntry {
+        record_id: id,
+        raw_leaf_entry,
+        target,
+    }
 }
 
 /// Asserts full offline verification completes with zero issues.
@@ -1633,10 +1640,19 @@ async fn leaf_relocation_rejects_duplicate_batch_entries() {
     begin_and_expose(&backend, &manifest, &key, pk(1)).await;
 
     let mut txn = write_txn(&backend, &manifest).await;
-    let planned = vec![(rid(3), pk(3)), (rid(3), pk(3))];
-    let moves = topology::read_raw_leaf_drain_candidates(&mut txn, &key, pk(1), &planned)
+    let ids = [rid(3), rid(3)];
+    let slots = topology::read_raw_leaf_drain_candidates(&mut txn, &key, pk(1), &ids)
         .await
         .expect("read raw candidates");
+    let moves: Vec<_> = ids
+        .into_iter()
+        .zip(slots)
+        .map(|(record_id, raw)| topology::RawLeafDrainEntry {
+            record_id,
+            raw_leaf_entry: raw.expect("entry exists"),
+            target: pk(3),
+        })
+        .collect();
     let error = topology::relocate_split_raw_leaf_entries(&mut txn, &key, pk(1), moves)
         .await
         .expect_err("duplicate batch record");
@@ -1958,12 +1974,20 @@ async fn batched_exposure_and_leaf_relocation_bound_backend_calls() {
     backend.reset_operation_counts();
     {
         let mut txn = write_txn(&backend, &manifest).await;
-        let planned: Vec<_> = (0..8_u8)
-            .map(|n| (rid(n), if n % 2 == 0 { pk(2) } else { pk(3) }))
-            .collect();
-        let moves = topology::read_raw_leaf_drain_candidates(&mut txn, &key, pk(1), &planned)
+        let ids: Vec<_> = (0..8_u8).map(rid).collect();
+        let slots = topology::read_raw_leaf_drain_candidates(&mut txn, &key, pk(1), &ids)
             .await
             .expect("read raw candidates");
+        let moves: Vec<_> = ids
+            .into_iter()
+            .enumerate()
+            .zip(slots)
+            .map(|((n, record_id), raw)| topology::RawLeafDrainEntry {
+                record_id,
+                raw_leaf_entry: raw.expect("entry exists"),
+                target: if n % 2 == 0 { pk(2) } else { pk(3) },
+            })
+            .collect();
         let moved = topology::relocate_split_raw_leaf_entries(&mut txn, &key, pk(1), moves)
             .await
             .expect("relocate");

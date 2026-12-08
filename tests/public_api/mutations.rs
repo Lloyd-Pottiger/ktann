@@ -170,6 +170,65 @@ async fn batch_mutate_is_all_or_nothing_on_item_failure() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mixed_batch_reports_earliest_item_error_in_input_order() {
+    let backend = backend(TestConfig::default());
+    let runtime = Runtime::new(backend.clone(), crate::support::manual_maintenance_config())
+        .expect("runtime is valid");
+    let index = make_index(&runtime).await;
+    let manifest = read_manifest(&backend, index.logical_index_id()).await;
+
+    index
+        .insert(record(&rid(1), 1.0, 1))
+        .await
+        .expect("insert 1");
+    index
+        .insert(record(&rid(2), 2.0, 1))
+        .await
+        .expect("insert 2");
+
+    // Remove rid(2)'s RecordLocation to create an orphan VectorRecord so an
+    // Upsert on rid(2) fails closed with Corruption during location decoding.
+    let raw = backend.begin_write().await.expect("begin write");
+    let mut txn = WriteLogicalTxn::for_index(
+        raw,
+        &manifest,
+        backend.hard_limits(),
+        backend.admission_budget(),
+    );
+    txn.delete(LogicalKey::Location {
+        index: manifest.logical_index_id(),
+        id: rid(2),
+    })
+    .await
+    .expect("delete location");
+    txn.commit().await.expect("commit orphan");
+
+    // Position 0 (duplicate Insert) must report before position 1 (corrupt Upsert).
+    let insert_first = index
+        .batch_mutate(vec![
+            Mutation::Insert(record(&rid(1), 3.0, 1)),
+            Mutation::Upsert(record(&rid(2), 4.0, 1)),
+        ])
+        .await
+        .expect_err("duplicate insert at position 0");
+    assert_eq!(insert_first.kind(), ErrorKind::RecordAlreadyExists);
+    assert_eq!(insert_first.position(), Some(0));
+
+    // Reversing the order must report Corruption at position 0 before position 1.
+    let upsert_first = index
+        .batch_mutate(vec![
+            Mutation::Upsert(record(&rid(2), 4.0, 1)),
+            Mutation::Insert(record(&rid(1), 3.0, 1)),
+        ])
+        .await
+        .expect_err("corrupt upsert at position 0");
+    assert_eq!(upsert_first.kind(), ErrorKind::Corruption);
+    assert_eq!(upsert_first.position(), Some(0));
+
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn empty_batch_succeeds_without_storage_work() {
     let backend = backend(TestConfig::default());
     let runtime = make_runtime(backend.clone());

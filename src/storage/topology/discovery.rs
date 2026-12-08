@@ -3,7 +3,7 @@
 
 use bytes::Bytes;
 
-use crate::api::{Error, ErrorKind, PartitionKey, Result};
+use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result};
 use crate::storage::backend::{ScanLimits, WriteTxn};
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
@@ -12,7 +12,7 @@ use crate::storage::values::{
 };
 use crate::storage::{LogicalRange, LogicalReader, WriteLogicalTxn};
 
-use super::authority::{read_header, read_header_opt, read_state};
+use super::authority::{read_header, read_state};
 use super::{corrupt, root_partition};
 
 /// Maximum concurrent discovery pages, independent of the tree's fanout.
@@ -38,17 +38,43 @@ const MERGE_PEER_SCAN_LIMITS: ScanLimits = ScanLimits {
 };
 
 /// Parses a child Partition Key from one raw `ChildEntry` key/value pair under
-/// `prefix` without decoding or allocating centroid floats.
-fn parse_raw_child_key(prefix: &[u8], raw_key: &[u8], raw_value: &[u8]) -> Result<PartitionKey> {
+/// `prefix` without decoding or allocating centroid floats, enforcing exact
+/// `ChildEntry` payload byte length and embedded child-ID agreement fail-closed.
+fn parse_raw_child_key(
+    prefix: &[u8],
+    dimension: usize,
+    raw_key: &[u8],
+    raw_value: &[u8],
+) -> Result<PartitionKey> {
     let suffix = raw_key.strip_prefix(prefix).ok_or_else(corrupt)?;
     let bytes: [u8; 8] = suffix.try_into().map_err(|_| corrupt())?;
     let child = PartitionKey::new(u64::from_be_bytes(bytes)).map_err(|_| corrupt())?;
-    // O(1) framing and embedded child-ID check without decoding centroids.
-    let _ = ChildEntry::encoded_centroid_slice(raw_value)?;
+    // O(1) framing, exact payload byte length, and embedded child-ID check.
+    let _ = ChildEntry::encoded_centroid_slice(raw_value, dimension)?;
     if raw_value[1..9] != bytes {
         return Err(corrupt());
     }
     Ok(child)
+}
+
+/// Resolves `child`'s unique parent inside already-discovered `parent_bodies`,
+/// skipping the point-read probe when only one parent exists at that level.
+async fn resolve_parent_in_bodies<R: LogicalReader>(
+    reader: &mut R,
+    manifest: &IndexManifest,
+    tree_key: &TreeKey,
+    child: PartitionKey,
+    parent_bodies: &[PartitionKey],
+) -> Result<PartitionKey> {
+    match parent_bodies {
+        &[only_parent] => Ok(only_parent),
+        _ => Ok(
+            find_incoming_edge_in(reader, manifest, tree_key, child, parent_bodies)
+                .await?
+                .ok_or_else(corrupt)?
+                .0,
+        ),
+    }
 }
 
 /// Rediscovers one partition's unique incoming Child Entry by walking from the
@@ -144,6 +170,27 @@ impl IncomingEdgeProof {
         self.parent
     }
 
+    /// Appends this proof's update-protected validation keys into `out` so a
+    /// caller can warm them alongside other transaction fences in one batch.
+    pub(crate) fn push_validation_keys(
+        self,
+        index: LogicalIndexId,
+        tree: &TreeKey,
+        out: &mut Vec<LogicalKey>,
+    ) {
+        out.push(LogicalKey::Header {
+            index,
+            tree_key: tree.clone(),
+            partition: self.parent,
+        });
+        out.push(LogicalKey::ChildEntry {
+            index,
+            tree_key: tree.clone(),
+            partition: self.parent,
+            child: self.child,
+        });
+    }
+
     /// Validates that `self.parent` still owns `self.child`'s incoming edge at
     /// `self.level` in `txn`. False means the edge moved or the parent level
     /// changed so the caller must discard its private plan and rediscover;
@@ -214,15 +261,7 @@ pub(super) async fn lock_incoming_edge_and_parent_header<T: WriteTxn>(
         parent
     } else {
         let bodies = level_bodies(txn, manifest, tree_key, parent_level).await?;
-        match bodies.as_slice() {
-            &[only_parent] => only_parent,
-            _ => {
-                find_incoming_edge_in(txn, manifest, tree_key, partition, &bodies)
-                    .await?
-                    .ok_or_else(corrupt)?
-                    .0
-            }
-        }
+        resolve_parent_in_bodies(txn, manifest, tree_key, partition, &bodies).await?
     };
     let mut protected = txn
         .batch_get_for_update(vec![
@@ -278,15 +317,7 @@ pub(super) async fn lock_incoming_edge_and_has_ready_peer<T: WriteTxn>(
     let index = manifest.logical_index_id();
     let parent_level = level.checked_add(1).ok_or_else(corrupt)?;
     let parent_bodies = level_bodies(txn, manifest, tree_key, parent_level).await?;
-    let parent = match parent_bodies.as_slice() {
-        &[only_parent] => only_parent,
-        _ => {
-            find_incoming_edge_in(txn, manifest, tree_key, source, &parent_bodies)
-                .await?
-                .ok_or_else(corrupt)?
-                .0
-        }
-    };
+    let parent = resolve_parent_in_bodies(txn, manifest, tree_key, source, &parent_bodies).await?;
     let edge = expect_child_entry(
         txn.get_for_update(LogicalKey::ChildEntry {
             index,
@@ -336,6 +367,7 @@ async fn find_first_ready_peer_in_body<R: LogicalReader>(
     level: u32,
     max_entries_exclusive: Option<u32>,
 ) -> Result<Option<(PartitionKey, Bytes, PartitionHeader)>> {
+    let dimension = manifest.config().dimension();
     let index = manifest.logical_index_id();
     let range = LogicalRange::child_entries(manifest, tree_key, parent)?;
     let prefix = range.prefix();
@@ -350,7 +382,7 @@ async fn find_first_ready_peer_in_body<R: LogicalReader>(
         };
         siblings.clear();
         for (raw_key, raw_value) in items {
-            let child = parse_raw_child_key(prefix, &raw_key, &raw_value)?;
+            let child = parse_raw_child_key(prefix, dimension, &raw_key, &raw_value)?;
             if child != source {
                 siblings.push((child, raw_value));
             }
@@ -392,6 +424,7 @@ async fn scan_child_keys_raw<R: LogicalReader>(
     bodies: &[PartitionKey],
     out: &mut Vec<PartitionKey>,
 ) -> Result<()> {
+    let dimension = manifest.config().dimension();
     for chunk in bodies.chunks(DISCOVERY_BODY_BATCH) {
         let mut pending = chunk
             .iter()
@@ -408,7 +441,9 @@ async fn scan_child_keys_raw<R: LogicalReader>(
             for ((range, cursor), (items, next_cursor)) in pending.iter_mut().zip(pages) {
                 let prefix = range.prefix();
                 for (raw_key, raw_value) in items {
-                    out.push(parse_raw_child_key(prefix, &raw_key, &raw_value)?);
+                    out.push(parse_raw_child_key(
+                        prefix, dimension, &raw_key, &raw_value,
+                    )?);
                 }
                 *cursor = next_cursor;
             }
@@ -445,30 +480,49 @@ async fn level_bodies<R: LogicalReader>(
     let mut current_level = root_header.level();
     let mut bodies = vec![root];
     // Steady-state Ready roots have no exclusive split targets (ADR 0019), so
-    // skip reading root State when `root_header.state() == Ready`. While the
-    // root is `Splitting` or `DrainingSplit`, its targets sit at the root's
-    // level without an incoming edge: a `Splitting` target does not exist yet
-    // and is skipped, while a `DrainingSplit` target exists by construction.
-    if root_header.state() != PartitionState::Ready
-        && let Some(root_state) = read_state(reader, index, tree_key, root).await?
-    {
-        let draining = matches!(root_state, PartitionTransition::DrainingSplit { .. });
-        let targets = match root_state {
-            PartitionTransition::Splitting { left, right, .. }
-            | PartitionTransition::DrainingSplit { left, right, .. } => [left, right],
-            _ => [root, root],
+    // skip reading root State when `root_header.state() == Ready`. Any
+    // non-`Ready` root must have a matching `Splitting` or `DrainingSplit`
+    // State; a `DrainingSplit` root's targets must exist at `root_header.level()`.
+    if root_header.state() != PartitionState::Ready {
+        let root_state = read_state(reader, index, tree_key, root)
+            .await?
+            .ok_or_else(corrupt)?;
+        if root_state.state() != root_header.state() {
+            return Err(corrupt());
+        }
+        let (draining, [left, right]) = match root_state {
+            PartitionTransition::Splitting { left, right, .. } => (false, [left, right]),
+            PartitionTransition::DrainingSplit { left, right, .. } => (true, [left, right]),
+            _ => return Err(corrupt()),
         };
-        for target in targets {
-            if target == root || bodies.contains(&target) {
-                continue;
+        if left == right || left == root || right == root {
+            return Err(corrupt());
+        }
+        if draining {
+            let values = reader
+                .batch_get(vec![
+                    LogicalKey::Header {
+                        index,
+                        tree_key: tree_key.clone(),
+                        partition: left,
+                    },
+                    LogicalKey::Header {
+                        index,
+                        tree_key: tree_key.clone(),
+                        partition: right,
+                    },
+                ])
+                .await?;
+            if values.len() != 2 {
+                return Err(Error::new(ErrorKind::Backend));
             }
-            let exists = read_header_opt(reader, index, tree_key, target)
-                .await?
-                .is_some();
-            if !exists && !draining {
-                continue;
+            for (target, value) in [left, right].into_iter().zip(values) {
+                let header = expect_header(value)?.ok_or_else(corrupt)?;
+                if header.level() != root_header.level() {
+                    return Err(corrupt());
+                }
+                bodies.push(target);
             }
-            bodies.push(target);
         }
     }
 
@@ -479,20 +533,19 @@ async fn level_bodies<R: LogicalReader>(
 
         // Descend: intermediate levels contribute only child Partition Keys,
         // parsed directly from raw ChildEntry keys without decoding centroids.
-        // Skip re-reading `root_header` on iteration 0 since it was just read.
+        // Every body at `root_header.level()` was already verified above.
         let mut next = Vec::new();
         for chunk in bodies.chunks(DISCOVERY_BODY_BATCH) {
-            let header_keys: Vec<LogicalKey> = chunk
-                .iter()
-                .copied()
-                .filter(|&partition| !(current_level == root_header.level() && partition == root))
-                .map(|partition| LogicalKey::Header {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition,
-                })
-                .collect();
-            if !header_keys.is_empty() {
+            if current_level != root_header.level() {
+                let header_keys: Vec<LogicalKey> = chunk
+                    .iter()
+                    .copied()
+                    .map(|partition| LogicalKey::Header {
+                        index,
+                        tree_key: tree_key.clone(),
+                        partition,
+                    })
+                    .collect();
                 for value in reader.batch_get(header_keys).await? {
                     let header = expect_header(value)?.ok_or_else(corrupt)?;
                     if header.level() != current_level {

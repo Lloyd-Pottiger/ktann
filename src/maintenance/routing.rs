@@ -7,10 +7,11 @@
 //! entry set, each `ReceivingSplit` target participates through its own
 //! incoming reference, and a `DrainingSplit` source is covered by the exact
 //! union of its body and its two persisted targets. The write path routes a
-//! whole batch at once: one grouped descent per Tree Key shares the Tree
-//! Manifest read and every visited internal partition's reads across all of
-//! the batch's records, and one level's Child Entry bodies are scanned in
-//! batched lockstep rounds rather than one serialized page stream per body.
+//! whole batch at once: one grouped descent per Tree Key shares the root Header
+//! read (skipping `TreeManifest` on steady-state trees) and every visited
+//! internal partition's reads across all of the batch's records, and one level's
+//! Child Entry bodies are scanned in batched lockstep rounds rather than one
+//! serialized page stream per body.
 //!
 //! # Contract
 //!
@@ -42,25 +43,25 @@
 //!   so routing resolves the split family through the target's persisted
 //!   source reference.
 //! - **Merge state.** A `Merging` partition never accepts a write descent:
-//!   the route reselects the nearest `Ready` same-level candidate with the
-//!   Partition Key tie-break — the merge drain's own target rule (ADR 0008) —
-//!   and redirects a leaf descent or re-descends an internal hop there, so no
-//!   insert enters the source and an upsert whose Record Location names the
-//!   source relocates atomically. The reselected partition's own incoming
-//!   edge at its observed parent is the validated reference. When no `Ready`
-//!   candidate exists the grouped write descent reports it, and the
-//!   operation retries under its bounded policy before surfacing
-//!   `ContentionExhausted`. Search traversal instead visits the `Merging`
-//!   source as an ordinary body (ADR 0006).
+//!   the route reselects a current same-level `Ready` target via bounded
+//!   `O(log N)` cached/HNSW top-`K` descent with a stop-on-first-`Ready` peer
+//!   fallback — the merge drain's own target rule (ADR 0008) — and redirects a
+//!   leaf descent or re-descends an internal hop there, so no insert enters the
+//!   source and an upsert whose Record Location names the source relocates
+//!   atomically. The reselected partition's own incoming edge at its observed
+//!   parent is the validated reference. When no `Ready` candidate exists the
+//!   grouped write descent reports it, and the operation retries under its
+//!   bounded policy before surfacing `ContentionExhausted`. Search traversal
+//!   instead visits the `Merging` source as an ordinary body (ADR 0006).
 //! - **Bounded depth and work.** The root Header's level bounds the descent:
 //!   every hop must descend exactly one level and a leaf is exactly level 1
 //!   (ADR 0006), so hop count is bounded by the persisted root level and a
 //!   level that fails to decrement — including any cycle — is Corruption.
 //!   Each internal body scanned contributes its exact Header count of Child
 //!   Entries in bounded pages; a count mismatch is Corruption. A merge
-//!   reroute hop adds one bounded same-level candidate enumeration,
-//!   proportional to that level's partition count and paged like the
-//!   incoming-edge rediscovery (ADR 0007).
+//!   reroute hop runs bounded `O(log N)` top-`K` descent reading `Header`s only
+//!   for the top-`K` peers, falling back to a bounded stop-on-first-`Ready`
+//!   peer scan only when every top-`K` candidate is non-`Ready` (ADR 0008).
 //! - **Fail closed.** A missing Header or centroid, a missing or disagreeing
 //!   State on a non-`Ready` partition, a wrong-kind value, a level mismatch, an
 //!   incomplete split family, or a malformed centroid is Corruption; malformed
@@ -497,8 +498,7 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
         // hops can overlap: each body retains all requesting hop slots but
         // is scanned only once. Members stay grouped by hop without copying
         // their vectors or changing the candidates contributed by each path.
-        let mut bodies: BTreeMap<PartitionKey, (PartitionHeader, Vec<usize>)> = BTreeMap::new();
-        let mut scan_members: Vec<Vec<PendingBeamMember>> = Vec::new();
+        let mut bodies = WaveBodies::default();
         // Read the complete current wave plain (`Snapshot`) before doing any
         // routing work. Keeping all descent authority reads unlocked avoids
         // locking unchosen beam siblings as well as `DrainingSplit` / `Merging`
@@ -595,15 +595,10 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
                     // Scanning is deferred until the wave is fully resolved;
                     // the nearest candidates are then accumulated across every
                     // collected body of the level in batched lockstep rounds.
-                    let slot = scan_members.len();
-                    scan_members.push(members);
-                    for (partition, header) in hop_bodies {
-                        bodies
-                            .entry(partition)
-                            .or_insert_with(|| (header, Vec::new()))
-                            .1
-                            .push(slot);
-                    }
+                    bodies.push(
+                        members.into_iter().map(|member| member.member).collect(),
+                        hop_bodies,
+                    );
                     debug_assert!(
                         expected_level.is_none_or(|level| level > next_level),
                         "child level must descend"
@@ -668,26 +663,7 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
         // is scanned in batched lockstep rounds, feeding the shared per-vector
         // beams and the dual-ownership check.
         if !bodies.is_empty() {
-            let (bodies, body_slots): (Vec<_>, Vec<_>) = bodies
-                .into_iter()
-                .map(|(partition, (header, slots))| ((partition, header), slots))
-                .unzip();
-            // Overlapping split-family hops can request the same body for one
-            // record more than once. Deduplicate members so each record scores
-            // each body once and explores distinct beam candidates.
-            let body_members: Vec<Vec<usize>> = body_slots
-                .into_iter()
-                .map(|slots| {
-                    let mut members: Vec<usize> = slots
-                        .into_iter()
-                        .flat_map(|slot| scan_members[slot].iter().map(|member| member.member))
-                        .collect();
-                    members.sort_unstable();
-                    members.dedup();
-                    members
-                })
-                .collect();
-            drop(scan_members);
+            let (bodies, body_members) = bodies.finish();
             let nearest = nearest
                 .as_mut()
                 .ok_or_else(|| Error::new(ErrorKind::Backend))?;
@@ -883,7 +859,6 @@ async fn resolve_hop<R: LogicalReader>(
     authority: (PartitionHeader, PartitionTransition),
 ) -> Result<Hop> {
     let (header, state) = authority;
-    let index = manifest.logical_index_id();
     check_level(&header, expected_level)?;
     check_root_state(root, partition, state)?;
     // A write-accepting leaf — Ready, Splitting, or ReceivingSplit — is the
@@ -900,31 +875,17 @@ async fn resolve_hop<R: LogicalReader>(
                 next_level: header.level() - 1,
             })
         }
-        PartitionTransition::ReceivingSplit { source, .. } => {
-            // An internal target is never descended alone: its source still
-            // owns the unmigrated children, so the split family is resolved
-            // through the persisted source reference. Targets exist only after
-            // atomic exposure moves the source to `DrainingSplit` (ADR 0014),
-            // so any other source state fails closed as `Corruption`.
-            let (source_header, source_state) =
-                read_routing_authority(reader, index, tree_key, source).await?;
-            match source_state {
-                PartitionTransition::DrainingSplit { left, right, .. } => Ok(Hop::Children {
-                    bodies: split_family_bodies(
-                        reader,
-                        manifest,
-                        tree_key,
-                        source,
-                        source_header,
-                        [left, right],
-                        header.level(),
-                    )
-                    .await?,
-                    next_level: header.level() - 1,
-                }),
-                _ => Err(Error::new(ErrorKind::Corruption)),
-            }
-        }
+        PartitionTransition::ReceivingSplit { source, .. } => Ok(Hop::Children {
+            bodies: resolve_receiving_split_family(
+                reader,
+                manifest,
+                tree_key,
+                source,
+                header.level(),
+            )
+            .await?,
+            next_level: header.level() - 1,
+        }),
         PartitionTransition::DrainingSplit { left, right, .. } => {
             if header.level() == 1 {
                 return drain_redirect(reader, manifest, tree_key, partition, left, right).await;
@@ -1242,7 +1203,7 @@ async fn score_wave_bodies<R: LogicalReader>(
             );
             let read = graph_batch.next_read(reader, mem, &check).await?;
             let mut duplicate_owner = false;
-            let (_graph, returned_workspace) = control
+            let returned_workspace = control
                 .route_write_graph_read(
                     cache,
                     dimension,
@@ -1375,8 +1336,7 @@ pub(crate) async fn select_merge_targets<R: LogicalReader>(
                     .collect()
             };
 
-        let mut bodies: BTreeMap<PartitionKey, (PartitionHeader, Vec<usize>)> = BTreeMap::new();
-        let mut scan_members: Vec<Vec<usize>> = Vec::new();
+        let mut bodies = WaveBodies::default();
         for (partition, members) in wave {
             let (header, state) = match authorities.remove(&partition) {
                 Some(authority) => authority,
@@ -1403,53 +1363,20 @@ pub(crate) async fn select_merge_targets<R: LogicalReader>(
                     .await?
                 }
                 PartitionTransition::ReceivingSplit { source, .. } => {
-                    let (source_header, source_state) =
-                        read_routing_authority(reader, index, tree_key, source).await?;
-                    match source_state {
-                        PartitionTransition::DrainingSplit { left, right, .. } => {
-                            split_family_bodies(
-                                reader,
-                                manifest,
-                                tree_key,
-                                source,
-                                source_header,
-                                [left, right],
-                                current_level,
-                            )
-                            .await?
-                        }
-                        _ => return Err(Error::new(ErrorKind::Corruption)),
-                    }
+                    resolve_receiving_split_family(
+                        reader,
+                        manifest,
+                        tree_key,
+                        source,
+                        current_level,
+                    )
+                    .await?
                 }
             };
-            let slot = scan_members.len();
-            scan_members.push(members);
-            for (body_key, body_header) in hop_bodies {
-                bodies
-                    .entry(body_key)
-                    .or_insert_with(|| (body_header, Vec::new()))
-                    .1
-                    .push(slot);
-            }
+            bodies.push(members, hop_bodies);
         }
 
-        let (bodies_vec, body_slots): (Vec<_>, Vec<_>) = bodies
-            .into_iter()
-            .map(|(partition, (header, slots))| ((partition, header), slots))
-            .unzip();
-        let body_members: Vec<Vec<usize>> = body_slots
-            .into_iter()
-            .map(|slots| {
-                let mut members: Vec<usize> = slots
-                    .into_iter()
-                    .flat_map(|slot| scan_members[slot].iter().copied())
-                    .collect();
-                members.sort_unstable();
-                members.dedup();
-                members
-            })
-            .collect();
-        drop(scan_members);
+        let (bodies_vec, body_members) = bodies.finish();
 
         let is_target_level = next_level == target_level;
         let beam = if is_target_level {
@@ -1659,6 +1586,116 @@ fn child_scan_limits(dimension: usize) -> Result<ScanLimits> {
     })
 }
 
+/// Collects distinct internal bodies across a wave's hops and builds sorted,
+/// deduplicated member lists per body before batch scoring.
+#[derive(Default)]
+struct WaveBodies {
+    bodies: BTreeMap<PartitionKey, (PartitionHeader, Vec<usize>)>,
+    member_slots: Vec<Vec<usize>>,
+}
+
+impl WaveBodies {
+    fn push(&mut self, members: Vec<usize>, hop_bodies: Vec<(PartitionKey, PartitionHeader)>) {
+        let slot = self.member_slots.len();
+        self.member_slots.push(members);
+        for (partition, header) in hop_bodies {
+            self.bodies
+                .entry(partition)
+                .or_insert_with(|| (header, Vec::new()))
+                .1
+                .push(slot);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.bodies.is_empty()
+    }
+
+    fn finish(self) -> (Vec<(PartitionKey, PartitionHeader)>, Vec<Vec<usize>>) {
+        let member_slots = self.member_slots;
+        let (bodies, body_slots): (Vec<_>, Vec<_>) = self
+            .bodies
+            .into_iter()
+            .map(|(partition, (header, slots))| ((partition, header), slots))
+            .unzip();
+        // Overlapping split-family hops can request the same body for one
+        // record more than once. Deduplicate members so each record scores
+        // each body once and explores distinct beam candidates.
+        let body_members = body_slots
+            .into_iter()
+            .map(|slots| {
+                let mut members: Vec<usize> = slots
+                    .into_iter()
+                    .flat_map(|slot| member_slots[slot].iter().copied())
+                    .collect();
+                members.sort_unstable();
+                members.dedup();
+                members
+            })
+            .collect();
+        (bodies, body_members)
+    }
+}
+
+/// Resolves an internal `ReceivingSplit` target's split family through its
+/// persisted `DrainingSplit` source (ADR 0014), failing closed on any other
+/// source state.
+async fn resolve_receiving_split_family<R: LogicalReader>(
+    reader: &mut R,
+    manifest: &IndexManifest,
+    tree_key: &TreeKey,
+    source: PartitionKey,
+    level: u32,
+) -> Result<Vec<(PartitionKey, PartitionHeader)>> {
+    let (source_header, source_state) =
+        read_routing_authority(reader, manifest.logical_index_id(), tree_key, source).await?;
+    match source_state {
+        PartitionTransition::DrainingSplit { left, right, .. } => {
+            split_family_bodies(
+                reader,
+                manifest,
+                tree_key,
+                source,
+                source_header,
+                [left, right],
+                level,
+            )
+            .await
+        }
+        _ => Err(Error::new(ErrorKind::Corruption)),
+    }
+}
+
+fn push_route_validation_keys(
+    index: LogicalIndexId,
+    tree_key: &TreeKey,
+    route: &Route,
+    out: &mut Vec<LogicalKey>,
+) {
+    out.push(LogicalKey::Header {
+        index,
+        tree_key: tree_key.clone(),
+        partition: route.leaf(),
+    });
+    match route.incoming {
+        Incoming::ParentEdge => {
+            if let Some(parent) = route.parent {
+                out.push(LogicalKey::ChildEntry {
+                    index,
+                    tree_key: tree_key.clone(),
+                    partition: parent,
+                    child: route.leaf(),
+                });
+            }
+        }
+        Incoming::SourceSlot(source) => out.push(LogicalKey::State {
+            index,
+            tree_key: tree_key.clone(),
+            partition: source,
+        }),
+    }
+}
+
 /// Appends every distinct route's update-protected validation keys (`Header`
 /// plus incoming `ChildEntry` or `DrainingSplit` `State`) into `out` so the
 /// caller can combine route validation and membership prefetch into one
@@ -1672,30 +1709,8 @@ pub(crate) fn collect_write_validation_keys(
     let index = manifest.logical_index_id();
     let mut validated = BTreeSet::new();
     for route in routes {
-        if !validated.insert((route.leaf(), route.incoming)) {
-            continue;
-        }
-        out.push(LogicalKey::Header {
-            index,
-            tree_key: tree_key.clone(),
-            partition: route.leaf(),
-        });
-        match route.incoming {
-            Incoming::ParentEdge => {
-                if let Some(parent) = route.parent {
-                    out.push(LogicalKey::ChildEntry {
-                        index,
-                        tree_key: tree_key.clone(),
-                        partition: parent,
-                        child: route.leaf(),
-                    });
-                }
-            }
-            Incoming::SourceSlot(source) => out.push(LogicalKey::State {
-                index,
-                tree_key: tree_key.clone(),
-                partition: source,
-            }),
+        if validated.insert((route.leaf(), route.incoming)) {
+            push_route_validation_keys(index, tree_key, route, out);
         }
     }
 }
@@ -1722,15 +1737,16 @@ pub(crate) async fn validate_routes_for_write<T: WriteTxn>(
     tree_key: &TreeKey,
     routes: &[Route],
 ) -> Result<()> {
+    let index = manifest.logical_index_id();
     let mut validated = BTreeSet::new();
     let mut distinct = Vec::new();
+    let mut keys = Vec::with_capacity(routes.len().saturating_mul(2));
     for route in routes {
         if validated.insert((route.leaf(), route.incoming)) {
             distinct.push(route);
+            push_route_validation_keys(index, tree_key, route, &mut keys);
         }
     }
-    let mut keys = Vec::with_capacity(2 * distinct.len());
-    collect_write_validation_keys(manifest, tree_key, routes, &mut keys);
     let mut values = txn.batch_get_for_update(keys).await?.into_iter();
     for route in distinct {
         let Some(header_value) = values.next() else {

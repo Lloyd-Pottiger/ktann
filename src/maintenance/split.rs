@@ -49,12 +49,11 @@ use crate::observe::labels::{FixupKind, Operation};
 use crate::observe::metrics;
 use crate::runtime::RetryPolicy;
 use crate::runtime::{reads, writes};
-use crate::search::numeric::decode_canonical_le_f32s_into;
 use crate::storage::backend::{Backend, WriteTxn};
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
-    IndexManifest, PartitionCentroid, PartitionTransition, PersistentValue, ValueCodec,
-    expect_centroid, expect_drain_header, expect_header,
+    IndexManifest, PartitionCentroid, PartitionTransition, PersistentValue, expect_centroid,
+    expect_drain_header, expect_header,
 };
 use crate::storage::{WriteLogicalTxn, topology};
 
@@ -171,42 +170,33 @@ async fn begin_split_with_context<B: Backend>(
     started_at_unix_millis: u64,
     ctx: super::fixup::StepContext<'_, B>,
 ) -> Result<topology::SplitStart> {
-    if let Some(runtime) = ctx.runtime {
-        let reserved = runtime.reserve_split_keys(manifest, tree_key).await?;
-        return writes::run_write_step(
-            backend,
-            None,
-            ctx.cancel,
-            manifest,
-            ctx.retry,
-            Operation::SplitFixup,
-            |txn| {
-                writes::boxed_step(async move {
-                    let outcome = topology::begin_split_with_reserved_keys(
-                        txn,
-                        tree_key,
-                        source,
-                        reserved,
-                        started_at_unix_millis,
-                    )
-                    .await?;
-                    Ok(writes::StepControl::Commit(outcome))
-                })
-            },
-        )
-        .await;
-    }
+    let reserved = match ctx.runtime {
+        Some(runtime) => Some(runtime.reserve_split_keys(manifest, tree_key).await?),
+        None => None,
+    };
     writes::run_write_step(
         backend,
-        None,
-        ctx.cancel,
+        writes::WriteControl::Background(ctx.cancel),
         manifest,
         ctx.retry,
         Operation::SplitFixup,
         |txn| {
             writes::boxed_step(async move {
-                let outcome =
-                    topology::begin_split(txn, tree_key, source, started_at_unix_millis).await?;
+                let outcome = match reserved {
+                    Some(keys) => {
+                        topology::begin_split_with_reserved_keys(
+                            txn,
+                            tree_key,
+                            source,
+                            keys,
+                            started_at_unix_millis,
+                        )
+                        .await?
+                    }
+                    None => {
+                        topology::begin_split(txn, tree_key, source, started_at_unix_millis).await?
+                    }
+                };
                 Ok(writes::StepControl::Commit(outcome))
             })
         },
@@ -293,8 +283,7 @@ async fn expose_observed<B: Backend>(
 
     writes::run_write_step(
         backend,
-        None,
-        ctx.cancel,
+        writes::WriteControl::Background(ctx.cancel),
         manifest,
         ctx.retry,
         Operation::SplitFixup,
@@ -407,23 +396,31 @@ pub(super) async fn drain_observed<B: Backend>(
         });
     };
     // Target centroids are immutable once exposed (ADR 0014): read them once
-    // from this snapshot and precompute exact left/right routing distances so
-    // the write transaction reads zero `VectorRecord`s and runs zero FWHT.
+    // from this snapshot (plus target foreground Headers for leaf balance
+    // hints, saving a write-txn RTT) and precompute exact left/right routing
+    // distances so the write transaction reads zero `VectorRecord`s and runs
+    // zero FWHT.
     let index = manifest.logical_index_id();
-    let mut centroid_values = read
-        .batch_get(
-            [left, right]
-                .map(|partition| LogicalKey::Centroid {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition,
-                })
-                .into(),
-        )
-        .await?
-        .into_iter();
-    let (left_centroid, right_centroid) =
-        take_required_pair(&mut centroid_values, expect_centroid)?;
+    let is_leaf = matches!(batch, DrainBatch::Leaf(_));
+    let mut meta_keys = Vec::with_capacity(if is_leaf { 4 } else { 2 });
+    for partition in [left, right] {
+        meta_keys.push(LogicalKey::Centroid {
+            index,
+            tree_key: tree_key.clone(),
+            partition,
+        });
+    }
+    if is_leaf {
+        for partition in [left, right] {
+            meta_keys.push(LogicalKey::Header {
+                index,
+                tree_key: tree_key.clone(),
+                partition,
+            });
+        }
+    }
+    let mut meta_values = read.batch_get(meta_keys).await?.into_iter();
+    let (left_centroid, right_centroid) = take_required_pair(&mut meta_values, expect_centroid)?;
     let kernel = manifest.vector_kernel()?;
     let dim = manifest.config().dimension();
     if left_centroid.components().len() != dim || right_centroid.components().len() != dim {
@@ -432,30 +429,22 @@ pub(super) async fn drain_observed<B: Backend>(
 
     let scored_batch = match batch {
         DrainBatch::Leaf(ids) => {
-            let codec = ValueCodec::for_index(manifest);
-            let mut raw_scratch = vec![0.0_f32; dim];
-            let mut routing_scratch = vec![0.0_f32; dim];
-            let raw_records = read.batch_get_raw_records(ids.iter()).await?;
-            let mut candidates = Vec::with_capacity(ids.len());
-            for (id, maybe_raw) in ids.into_iter().zip(raw_records) {
-                let raw = maybe_raw.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-                codec.decode_vector_record_with(&id, &raw, |raw_vec| {
-                    decode_canonical_le_f32s_into(raw_vec, &mut raw_scratch)?;
-                    kernel
-                        .preprocess_into(&raw_scratch, &mut routing_scratch)
-                        .map_err(|_| Error::new(ErrorKind::Corruption))
-                })?;
-                let left_distance = kernel
-                    .placement_distance_validated(left_centroid.components(), &routing_scratch);
-                let right_distance = kernel
-                    .placement_distance_validated(right_centroid.components(), &routing_scratch);
-                candidates.push(SplitLeafCandidate {
-                    id,
-                    left_distance,
-                    right_distance,
-                });
+            let (left_header, right_header) = take_required_pair(&mut meta_values, expect_header)?;
+            let mut distances = Vec::with_capacity(ids.len());
+            drain::for_each_leaf_routing_vector(&mut read, manifest, &ids, |_, routing| {
+                let left_distance =
+                    kernel.placement_distance_validated(left_centroid.components(), routing);
+                let right_distance =
+                    kernel.placement_distance_validated(right_centroid.components(), routing);
+                distances.push((left_distance, right_distance));
+                Ok(())
+            })
+            .await?;
+            SplitDrainBatch::Leaf {
+                ids,
+                distances,
+                fg_counts: [left_header.entry_count(), right_header.entry_count()],
             }
-            SplitDrainBatch::Leaf(candidates)
         }
         DrainBatch::Child {
             children,
@@ -485,8 +474,7 @@ pub(super) async fn drain_observed<B: Backend>(
     };
     let step = writes::run_write_step(
         backend,
-        None,
-        ctx.cancel,
+        writes::WriteControl::Background(ctx.cancel),
         manifest,
         ctx.retry,
         Operation::SplitFixup,
@@ -505,13 +493,6 @@ pub(super) async fn drain_observed<B: Backend>(
     Ok(step)
 }
 
-/// One pre-scored leaf candidate ready for zero-record write-txn relocation.
-struct SplitLeafCandidate {
-    id: Bytes,
-    left_distance: f64,
-    right_distance: f64,
-}
-
 /// One pre-scored internal child candidate.
 struct SplitChildCandidate {
     child: PartitionKey,
@@ -520,7 +501,13 @@ struct SplitChildCandidate {
 }
 
 enum SplitDrainBatch {
-    Leaf(Vec<SplitLeafCandidate>),
+    Leaf {
+        ids: Vec<Bytes>,
+        distances: Vec<(f64, f64)>,
+        /// Snapshot foreground `Header` counts for `SplitBalance` hints
+        /// (avoiding an extra plain `Header` RTT inside the write txn).
+        fg_counts: [u32; 2],
+    },
     Child(Vec<SplitChildCandidate>),
 }
 
@@ -547,7 +534,7 @@ async fn drain_attempt<T: WriteTxn>(
     // `DrainSynopsis` without locking target `Header` or `Synopsis`, avoiding
     // conflicts with concurrent foreground writes.
     let mut warm_keys = Vec::with_capacity(match &plan.batch {
-        SplitDrainBatch::Leaf(candidates) => 8 + candidates.len() * 2,
+        SplitDrainBatch::Leaf { ids, .. } => 8 + ids.len() * 2,
         SplitDrainBatch::Child(children) => 4 + children.len(),
     });
     warm_keys.push(LogicalKey::Header {
@@ -562,7 +549,7 @@ async fn drain_attempt<T: WriteTxn>(
     });
     let has_synopsis = manifest.has_synopsis();
     match &plan.batch {
-        SplitDrainBatch::Leaf(candidates) => {
+        SplitDrainBatch::Leaf { ids, .. } => {
             for target in [plan.left, plan.right] {
                 warm_keys.push(LogicalKey::State {
                     index,
@@ -582,16 +569,16 @@ async fn drain_attempt<T: WriteTxn>(
                     });
                 }
             }
-            for candidate in candidates {
+            for id in ids {
                 warm_keys.push(LogicalKey::LeafEntry {
                     index,
                     tree_key: tree_key.clone(),
                     partition: source,
-                    id: candidate.id.clone(),
+                    id: id.clone(),
                 });
                 warm_keys.push(LogicalKey::Location {
                     index,
-                    id: candidate.id.clone(),
+                    id: id.clone(),
                 });
             }
         }
@@ -635,7 +622,7 @@ async fn drain_attempt<T: WriteTxn>(
     }
 
     let (left_count, right_count) = match &plan.batch {
-        SplitDrainBatch::Leaf(_) => {
+        SplitDrainBatch::Leaf { fg_counts, .. } => {
             let mut drain_values = txn
                 .batch_get_for_update(
                     [plan.left, plan.right]
@@ -650,23 +637,9 @@ async fn drain_attempt<T: WriteTxn>(
                 .into_iter();
             let (left_drain, right_drain) =
                 take_required_pair(&mut drain_values, expect_drain_header)?;
-            // Read only the two primary target Headers plain (no foreground
-            // conflict, zero VectorRecord reads) for SplitBalance hints.
-            let target_header_keys = [plan.left, plan.right].map(|partition| LogicalKey::Header {
-                index,
-                tree_key: tree_key.clone(),
-                partition,
-            });
-            let mut header_values = txn.batch_get(target_header_keys.into()).await?.into_iter();
-            let (left_header, right_header) =
-                take_required_pair(&mut header_values, expect_header)?;
             (
-                left_header
-                    .entry_count()
-                    .saturating_add(left_drain.entry_count()),
-                right_header
-                    .entry_count()
-                    .saturating_add(right_drain.entry_count()),
+                fg_counts[0].saturating_add(left_drain.entry_count()),
+                fg_counts[1].saturating_add(right_drain.entry_count()),
             )
         }
         SplitDrainBatch::Child(_) => {
@@ -697,28 +670,22 @@ async fn drain_attempt<T: WriteTxn>(
             .min_partition_entries(source_header.level()),
     );
     let moved = match &plan.batch {
-        SplitDrainBatch::Leaf(candidates) => {
-            let planned: Vec<(Bytes, PartitionKey)> = candidates
-                .iter()
-                .map(|c| (c.id.clone(), plan.left))
-                .collect();
-            let mut entries =
-                topology::read_raw_leaf_drain_candidates(txn, tree_key, source, &planned).await?;
-            let mut cursor = 0_usize;
-            for entry in &mut entries {
-                while cursor < candidates.len() && candidates[cursor].id != entry.record_id {
-                    cursor += 1;
+        SplitDrainBatch::Leaf { ids, distances, .. } => {
+            let raw_entries =
+                topology::read_raw_leaf_drain_candidates(txn, tree_key, source, ids).await?;
+            let mut entries = Vec::with_capacity(ids.len());
+            for ((id, &(left_distance, right_distance)), maybe_raw) in
+                ids.iter().zip(distances).zip(raw_entries)
+            {
+                if let Some(raw_leaf_entry) = maybe_raw {
+                    let target =
+                        balance.choose(plan.left, left_distance, plan.right, right_distance)?;
+                    entries.push(topology::RawLeafDrainEntry {
+                        record_id: id.clone(),
+                        raw_leaf_entry,
+                        target,
+                    });
                 }
-                let candidate = candidates
-                    .get(cursor)
-                    .ok_or_else(|| Error::new(ErrorKind::Backend))?;
-                entry.target = balance.choose(
-                    plan.left,
-                    candidate.left_distance,
-                    plan.right,
-                    candidate.right_distance,
-                )?;
-                cursor += 1;
             }
             topology::relocate_split_raw_leaf_entries(txn, tree_key, source, entries).await?
         }
@@ -806,8 +773,7 @@ async fn complete_split_outcome<B: Backend>(
     let removal = topology::SourceRemoval::for_capabilities(backend.capabilities());
     writes::run_write_step(
         backend,
-        None,
-        ctx.cancel,
+        writes::WriteControl::Background(ctx.cancel),
         manifest,
         ctx.retry,
         Operation::SplitFixup,
@@ -856,6 +822,7 @@ pub async fn advance<B: Backend>(
     let Some(authority) = observed else {
         return Ok(Advance::Idle);
     };
+    super::fixup::observe_state_age(authority.state, started_at_unix_millis);
     advance_observed(
         backend,
         manifest,
@@ -886,16 +853,6 @@ pub(crate) async fn advance_observed<B: Backend>(
 ) -> Result<(Advance, [Option<PartitionKey>; 3])> {
     let header = authority.header;
     let state = authority.state;
-    if matches!(
-        state,
-        PartitionTransition::Splitting { .. } | PartitionTransition::DrainingSplit { .. }
-    ) {
-        metrics::fixup_state_age(
-            FixupKind::Split,
-            started_at_unix_millis,
-            state.started_at_unix_millis(),
-        );
-    }
 
     match state {
         PartitionTransition::Ready { .. } => {

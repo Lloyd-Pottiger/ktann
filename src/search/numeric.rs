@@ -244,19 +244,6 @@ impl VectorKernel {
         Ok(())
     }
 
-    /// Normalizes a finite routing-space centroid for cosine routing.
-    ///
-    /// Leaf records are normalized by [`Self::preprocess`], but a split
-    /// centroid is their arithmetic mean and therefore needs this second
-    /// normalization step. Zero centroids remain zero so degenerate internal
-    /// partitions retain a deterministic neutral route.
-    #[cfg(test)]
-    pub(crate) fn normalize_centroid(&self, centroid: &[f32]) -> Result<Box<[f32]>> {
-        let mut normalized = centroid.to_vec().into_boxed_slice();
-        self.normalize_centroid_in_place(&mut normalized)?;
-        Ok(normalized)
-    }
-
     /// Validates, metric-preprocesses, and rotates a caller vector into caller-reused `out`.
     ///
     /// Cosine is normalized using the deterministic eight-chain `f64` norm
@@ -879,22 +866,6 @@ pub(crate) fn finish_centroid_mean_raw(sum: &[f64], count: usize) -> Result<Box<
     Ok(centroid.into_boxed_slice())
 }
 
-/// Computes the unnormalized component-wise arithmetic mean of `members` with
-/// canonical `f64` accumulation, returning `Corruption` on empty or non-finite output.
-#[cfg(test)]
-pub(crate) fn centroid_mean_raw<'a>(
-    dimension: usize,
-    members: impl Iterator<Item = &'a [f32]>,
-) -> Result<Box<[f32]>> {
-    let mut sum = vec![0.0_f64; dimension];
-    let mut count = 0_usize;
-    for vector in members {
-        add_to_centroid_sum(&mut sum, vector);
-        count += 1;
-    }
-    finish_centroid_mean_raw(&sum, count)
-}
-
 /// Orders two finite ranking values so `-0.0` and `0.0` tie and fall through
 /// to the deterministic Record ID tie-breaker.
 pub(crate) fn compare_finite(left: f64, right: f64) -> Ordering {
@@ -1158,14 +1129,12 @@ mod tests {
     #[test]
     fn cosine_centroid_normalization_and_zero_centroid_routing() {
         let kernel = VectorKernel::new(2, Metric::Cosine, SEED).unwrap();
-        assert_eq!(
-            &*kernel.normalize_centroid(&[6.0, 8.0]).unwrap(),
-            &[0.6, 0.8]
-        );
-        assert_eq!(
-            &*kernel.normalize_centroid(&[-6.0, -8.0]).unwrap(),
-            &[-0.6, -0.8]
-        );
+        let mut pos = [6.0_f32, 8.0];
+        kernel.normalize_centroid_in_place(&mut pos).unwrap();
+        assert_eq!(pos, [0.6, 0.8]);
+        let mut neg = [-6.0_f32, -8.0];
+        kernel.normalize_centroid_in_place(&mut neg).unwrap();
+        assert_eq!(neg, [-0.6, -0.8]);
         assert_eq!(
             kernel
                 .metric_kernel()

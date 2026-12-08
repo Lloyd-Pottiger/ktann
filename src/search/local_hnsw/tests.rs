@@ -590,8 +590,9 @@ fn independent_queries_have_good_coverage_for_all_metrics_and_seeds() {
             fixture(512, 12, 413)
                 .into_iter()
                 .map(|row| {
-                    let routing = kernel.preprocess(&row).unwrap();
-                    kernel.normalize_centroid(&routing).unwrap().into_vec()
+                    let mut routing = kernel.preprocess(&row).unwrap().into_vec();
+                    kernel.normalize_centroid_in_place(&mut routing).unwrap();
+                    routing
                 })
                 .collect(),
         );

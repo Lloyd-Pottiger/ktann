@@ -96,8 +96,7 @@ pub(crate) async fn mutate<B: Backend>(
     let backend = context.backend();
     writes::run_write_step(
         backend.as_ref(),
-        Some(&mut *context),
-        None,
+        writes::WriteControl::Foreground(&mut *context),
         handle_manifest,
         &retry,
         operation,
@@ -119,11 +118,14 @@ pub(crate) async fn mutate<B: Backend>(
 /// Pre-routed Record/Location lookup state hoisted into the earliest RTT for
 /// batches containing `Upsert` or `Delete` items.
 struct HoistedLocations {
-    expected: Vec<Option<RecordLocation>>,
-    /// First corrupt half-present/malformed Upsert pair, deferred until after
-    /// route validation so error precedence and `NoReadyMergeTarget` retry
-    /// match the routing-first contract.
-    deferred_upsert_error: Option<(usize, Error)>,
+    /// Per-position hoisted location result:
+    /// - `Insert`: `Ok(None)`
+    /// - `Upsert`: `Ok(None | Some(loc))`, or `Err(Corruption)` deferred to
+    ///   exact input position in `apply_one` so earlier errors take precedence
+    /// - `Delete`: `Ok(Some(loc))` when both `Record(id)` and `Location(id)`
+    ///   validated cleanly; otherwise `Ok(None)` so `delete_record_in_batch`
+    ///   enforces `NotFound` vs `Corruption` semantics at exact position.
+    expected: Vec<Result<Option<RecordLocation>>>,
     /// Whether `Insert` items had their `Record(id)` lock piggybacked into the
     /// hoisted RTT.
     piggybacked_inserts: bool,
@@ -147,9 +149,8 @@ async fn apply_all<T: WriteTxn>(
     // `for_update` into the earliest round trip (and piggyback Insert
     // `Record(id)` for free). Insert-only batches skip this RTT and fold
     // `Record(id)` into the combined validation + prefetch RTT after descent.
-    let prefetch_early_timer = metrics::mutation_stage_started(MutationStage::Prefetch);
-    let mut hoisted = hoist_record_locations(txn, manifest, mutations).await?;
-    drop(prefetch_early_timer);
+    let mut prefetch_timer = metrics::MutationStageAccumulator::new(MutationStage::Prefetch);
+    let hoisted = hoist_record_locations(txn, manifest, mutations, &mut prefetch_timer).await?;
 
     // Grouped tree descent per distinct Tree Key (without issuing a separate
     // per-tree validation RTT yet).
@@ -179,7 +180,6 @@ async fn apply_all<T: WriteTxn>(
     // `Header`). Keys already locked earlier (e.g. hoisted `Record(id)` /
     // `Location(id)`) are filtered out by `WriteLogicalTxn::read_cache` with
     // zero duplicate backend fetches.
-    let prefetch_timer = metrics::mutation_stage_started(MutationStage::Prefetch);
     warm_combined_for_update(
         txn,
         manifest,
@@ -188,6 +188,7 @@ async fn apply_all<T: WriteTxn>(
         &targets,
         &hoisted.expected,
         hoisted.piggybacked_inserts,
+        &mut prefetch_timer,
     )
     .await;
     drop(prefetch_timer);
@@ -198,9 +199,6 @@ async fn apply_all<T: WriteTxn>(
             .await
             .map_err(|error| error.at_position(*first_position))?;
     }
-    if let Some((position, error)) = hoisted.deferred_upsert_error {
-        return Err(error.at_position(position));
-    }
 
     let _apply_timer = metrics::mutation_stage_started(MutationStage::Apply);
     let mut deferred = txn.mutations();
@@ -210,17 +208,12 @@ async fn apply_all<T: WriteTxn>(
         leaves: &mut leaves,
     };
     let mut outcomes = Vec::with_capacity(mutations.len());
-    for (position, mutation) in mutations.iter().enumerate() {
+    for (position, (mutation, expected)) in mutations.iter().zip(hoisted.expected).enumerate() {
+        let expected = expected.map_err(|error| error.at_position(position))?;
         let routed = prepared[position].as_ref().zip(targets[position].as_ref());
-        let outcome = apply_one(
-            txn,
-            mutation,
-            routed,
-            hoisted.expected[position].take(),
-            &mut writes,
-        )
-        .await
-        .map_err(|error| error.at_position(position))?;
+        let outcome = apply_one(txn, mutation, routed, expected, &mut writes)
+            .await
+            .map_err(|error| error.at_position(position))?;
         outcomes.push(outcome);
     }
     let maintenance = leaves.flush_actionable(txn, &mut deferred)?;
@@ -239,19 +232,21 @@ async fn hoist_record_locations<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     manifest: &IndexManifest,
     mutations: &[Mutation],
+    prefetch_timer: &mut metrics::MutationStageAccumulator,
 ) -> Result<HoistedLocations> {
-    let mut expected = vec![None; mutations.len()];
+    let mut expected: Vec<Result<Option<RecordLocation>>> =
+        (0..mutations.len()).map(|_| Ok(None)).collect();
     let has_lookup = mutations
         .iter()
         .any(|mutation| matches!(mutation, Mutation::Upsert(_) | Mutation::Delete(_)));
     if !has_lookup {
         return Ok(HoistedLocations {
             expected,
-            deferred_upsert_error: None,
             piggybacked_inserts: false,
         });
     }
 
+    prefetch_timer.start();
     let index = manifest.logical_index_id();
     let codec = ValueCodec::for_index(manifest);
     let mut keys = Vec::with_capacity(mutations.len().saturating_mul(2));
@@ -288,8 +283,8 @@ async fn hoist_record_locations<T: WriteTxn>(
     for chunk in keys.chunks(membership::MEMBERSHIP_READ_CHUNK) {
         raw_values.extend(txn.batch_get_raw_for_update(chunk.to_vec()).await?);
     }
+    prefetch_timer.pause();
     let mut raw_iter = raw_values.into_iter();
-    let mut deferred_upsert_error = None;
     for (position, mutation) in mutations.iter().enumerate() {
         match mutation {
             Mutation::Insert(_) => {
@@ -304,17 +299,12 @@ async fn hoist_record_locations<T: WriteTxn>(
                 let raw_location = raw_iter
                     .next()
                     .ok_or_else(|| Error::new(ErrorKind::Backend))?;
-                match membership::classify_raw_location_pair(
+                expected[position] = membership::classify_raw_location_pair(
                     codec,
                     record.id(),
                     raw_record,
                     raw_location,
-                ) {
-                    Ok(location) => expected[position] = location,
-                    Err(error) => {
-                        deferred_upsert_error.get_or_insert((position, error));
-                    }
-                }
+                );
             }
             Mutation::Delete(id) => {
                 let raw_record = raw_iter
@@ -325,11 +315,11 @@ async fn hoist_record_locations<T: WriteTxn>(
                     .ok_or_else(|| Error::new(ErrorKind::Backend))?;
                 // Only cache cleanly decoded delete locations; half-present or
                 // corrupt pairs defer to `delete_record_in_batch` so the
-                // checked delete path reports the exact position error.
+                // checked delete path preserves `NotFound` vs `Corruption`.
                 if let Ok(Some(location)) =
                     membership::classify_raw_location_pair(codec, id, raw_record, raw_location)
                 {
-                    expected[position] = Some(location);
+                    expected[position] = Ok(Some(location));
                 }
             }
         }
@@ -337,7 +327,6 @@ async fn hoist_record_locations<T: WriteTxn>(
 
     Ok(HoistedLocations {
         expected,
-        deferred_upsert_error,
         piggybacked_inserts: true,
     })
 }
@@ -430,14 +419,19 @@ async fn route_all<'a, T: WriteTxn>(
 /// Merges all route validation keys and all remaining membership read keys
 /// across every Tree Key and mutation item into one combined `warm_for_update`
 /// round trip.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "coalesces route validation and remaining membership keys into one update-protected batch"
+)]
 async fn warm_combined_for_update<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     manifest: &IndexManifest,
     mutations: &[Mutation],
     routed_groups: &[(&TreeKey, usize, Vec<routing::Route>)],
     targets: &[Option<RecordLocation>],
-    expected: &[Option<RecordLocation>],
+    expected: &[Result<Option<RecordLocation>>],
     piggybacked_inserts: bool,
+    prefetch_timer: &mut metrics::MutationStageAccumulator,
 ) {
     let index = manifest.logical_index_id();
     let has_synopsis = manifest.has_synopsis();
@@ -480,7 +474,7 @@ async fn warm_combined_for_update<T: WriteTxn>(
                         partition: target.leaf(),
                     });
                 }
-                if let Some(exp) = expected[position].as_ref() {
+                if let Ok(Some(exp)) = expected[position].as_ref() {
                     keys.push(LogicalKey::LeafEntry {
                         index,
                         tree_key: exp.tree_key().clone(),
@@ -497,7 +491,7 @@ async fn warm_combined_for_update<T: WriteTxn>(
                 }
             }
             Mutation::Delete(id) => {
-                if let Some(loc) = expected[position].as_ref() {
+                if let Ok(Some(loc)) = expected[position].as_ref() {
                     keys.push(LogicalKey::LeafEntry {
                         index,
                         tree_key: loc.tree_key().clone(),
@@ -517,7 +511,9 @@ async fn warm_combined_for_update<T: WriteTxn>(
     }
 
     if !keys.is_empty() {
+        prefetch_timer.start();
         membership::warm_keys_for_update(txn, &keys).await;
+        prefetch_timer.pause();
     }
 }
 

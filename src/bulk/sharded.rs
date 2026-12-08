@@ -2499,7 +2499,10 @@ pub(crate) fn encode_upper_tree_nodes(
                     ref_lt.add_assign(LtHash::from_edge(
                         tree_key.as_bytes(),
                         *child_pk,
-                        ChildEntry::encoded_centroid_slice(&ce_kv.1)?,
+                        ChildEntry::encoded_centroid_slice(
+                            &ce_kv.1,
+                            manifest.config().dimension(),
+                        )?,
                     ));
                     acc.push(ce_kv);
                 }

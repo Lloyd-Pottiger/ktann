@@ -93,12 +93,20 @@ struct TrackedIndex {
     blocked_partitions: HashMap<TreeKey, Vec<PartitionKey>>,
     blocked_count: usize,
     blocked_overflow: bool,
+    /// Monotonic counter bumped on every `TopologyCompleted` for this index so
+    /// a racing `WaitForCompletion` never parks behind a completion it missed.
+    topology_epoch: u64,
     consecutive_error_rescans: u32,
     last_touched: u64,
 }
 
 impl TrackedIndex {
-    fn new(manifest: Arc<IndexManifest>, scan_now: bool, last_touched: u64) -> Self {
+    fn new(
+        manifest: Arc<IndexManifest>,
+        scan_now: bool,
+        last_touched: u64,
+        topology_epoch: u64,
+    ) -> Self {
         Self {
             manifest,
             cursor: None,
@@ -112,6 +120,7 @@ impl TrackedIndex {
             blocked_partitions: HashMap::new(),
             blocked_count: 0,
             blocked_overflow: false,
+            topology_epoch,
             consecutive_error_rescans: 0,
             last_touched,
         }
@@ -187,18 +196,11 @@ impl TrackedIndex {
         if self.blocked_overflow {
             return;
         }
-        if let Some(partitions) = self.blocked_partitions.get_mut(tree_key) {
-            if partitions.contains(&partition) {
-                return;
-            }
-            if self.blocked_count >= MAX_BLOCKED_PARTITIONS_PER_INDEX {
-                self.blocked_partitions.clear();
-                self.blocked_count = 0;
-                self.blocked_overflow = true;
-                return;
-            }
-            partitions.push(partition);
-            self.blocked_count += 1;
+        if self
+            .blocked_partitions
+            .get(tree_key)
+            .is_some_and(|partitions| partitions.contains(&partition))
+        {
             return;
         }
         if self.blocked_count >= MAX_BLOCKED_PARTITIONS_PER_INDEX {
@@ -208,7 +210,9 @@ impl TrackedIndex {
             return;
         }
         self.blocked_partitions
-            .insert(tree_key.clone(), vec![partition]);
+            .entry(tree_key.clone())
+            .or_default()
+            .push(partition);
         self.blocked_count += 1;
     }
 
@@ -406,6 +410,9 @@ pub(crate) struct FixupQueue {
     /// shutdown drains the queue.
     closed: bool,
     touch_seq: u64,
+    /// Global monotonic counter backing per-index `topology_epoch` (including
+    /// untracked indexes so racing completions never strand `WaitForCompletion`).
+    topology_epoch: u64,
 }
 
 impl FixupQueue {
@@ -424,7 +431,14 @@ impl FixupQueue {
             next_sweep_at: None,
             closed: false,
             touch_seq: 0,
+            topology_epoch: 0,
         }
+    }
+
+    fn topology_epoch_for(&self, index: LogicalIndexId) -> u64 {
+        self.tracked_indexes
+            .get(&index)
+            .map_or(self.topology_epoch, |entry| entry.topology_epoch)
     }
 
     /// Registers or touches an Active index for persistent hint recovery.
@@ -475,8 +489,10 @@ impl FixupQueue {
                 self.tracked_indexes.remove(&id);
             }
         }
-        self.tracked_indexes
-            .insert(index, TrackedIndex::new(manifest, scan_now, seq));
+        self.tracked_indexes.insert(
+            index,
+            TrackedIndex::new(manifest, scan_now, seq, self.topology_epoch),
+        );
     }
 
     fn ensure_sweep_scheduled(&mut self, now: Instant) -> bool {
@@ -498,29 +514,48 @@ impl FixupQueue {
     }
 
     /// Returns the number of tracked indexes that currently have a due scan
-    /// (`cursor`, `ScanNeed::Now`, or `ScanNeed::At(t <= now)`). Future timers
-    /// (`ScanNeed::At(t > now)`) are deliberately excluded.
+    /// (`cursor`, `ScanNeed::Now`, `ScanNeed::At(t <= now)`, or idle when a
+    /// periodic background sweep is due). Future timers (`t > now`) are excluded.
     fn due_scan_count(&self, now: Instant) -> u64 {
-        let mut count = self
-            .tracked_indexes
+        let sweep_due =
+            !self.tracked_indexes.is_empty() && self.next_sweep_at.is_some_and(|at| at <= now);
+        self.tracked_indexes
             .values()
-            .filter(|entry| entry.is_due(now))
-            .count() as u64;
-        if count == 0
-            && !self.tracked_indexes.is_empty()
-            && self.next_sweep_at.is_some_and(|at| at <= now)
-        {
-            count = self
-                .tracked_indexes
-                .values()
-                .filter(|entry| {
-                    !entry.scanning
+            .filter(|entry| {
+                entry.is_due(now)
+                    || (sweep_due
+                        && !entry.scanning
+                        && entry.cursor.is_none()
+                        && matches!(entry.scan_need, ScanNeed::None))
+            })
+            .count() as u64
+    }
+
+    /// Promotes idle tracked indexes to `ScanNeed::Now` when the shared
+    /// periodic sweep deadline has elapsed, and reschedules `next_sweep_at`.
+    fn promote_due_sweep(&mut self, now: Instant) {
+        let Some(interval) = self.background_hint_sweep else {
+            return;
+        };
+        if self.tracked_indexes.is_empty() {
+            self.next_sweep_at = None;
+            return;
+        }
+        match self.next_sweep_at {
+            None => self.next_sweep_at = Some(now + half_jitter(interval)),
+            Some(at) if at <= now => {
+                self.next_sweep_at = Some(now + half_jitter(interval));
+                for entry in self.tracked_indexes.values_mut() {
+                    if !entry.scanning
                         && entry.cursor.is_none()
                         && matches!(entry.scan_need, ScanNeed::None)
-                })
-                .count() as u64;
+                    {
+                        entry.scan_need = ScanNeed::Now;
+                    }
+                }
+            }
+            Some(_) => {}
         }
-        count
     }
 
     /// Returns the earliest future wakeup deadline across tracked indexes and
@@ -564,34 +599,13 @@ impl FixupQueue {
         if self.closed {
             return ScanSchedule::Wait(None);
         }
-        if let Some(interval) = self.background_hint_sweep {
-            if self.tracked_indexes.is_empty() {
-                self.next_sweep_at = None;
-            } else {
-                match self.next_sweep_at {
-                    None => self.next_sweep_at = Some(now + half_jitter(interval)),
-                    Some(at) if at <= now => {
-                        self.next_sweep_at = Some(now + half_jitter(interval));
-                        for entry in self.tracked_indexes.values_mut() {
-                            if !entry.scanning
-                                && entry.cursor.is_none()
-                                && matches!(entry.scan_need, ScanNeed::None)
-                            {
-                                entry.scan_need = ScanNeed::Now;
-                            }
-                        }
-                    }
-                    Some(_) => {}
-                }
-            }
-        }
+        self.promote_due_sweep(now);
 
         let free_slots = self.capacity.saturating_sub(self.backlog());
         if free_slots == 0 {
             return ScanSchedule::Wait(None);
         }
         let item_limit = free_slots.min(HINT_SCAN_PAGE_ITEMS);
-        let mut earliest_retry: Option<Instant> = None;
 
         // Round-robin: visit `(scan_after, ..)` first, then wrap `(..=scan_after)`.
         let selected = if let Some(after) = self.scan_after {
@@ -600,7 +614,6 @@ impl FixupQueue {
                     .range_mut((Bound::Excluded(after), Bound::Unbounded)),
                 now,
                 item_limit,
-                &mut earliest_retry,
             )
             .or_else(|| {
                 Self::pick_from_range(
@@ -608,16 +621,10 @@ impl FixupQueue {
                         .range_mut((Bound::Unbounded, Bound::Included(after))),
                     now,
                     item_limit,
-                    &mut earliest_retry,
                 )
             })
         } else {
-            Self::pick_from_range(
-                self.tracked_indexes.iter_mut(),
-                now,
-                item_limit,
-                &mut earliest_retry,
-            )
+            Self::pick_from_range(self.tracked_indexes.iter_mut(), now, item_limit)
         };
 
         if let Some(job) = selected {
@@ -625,15 +632,7 @@ impl FixupQueue {
             return ScanSchedule::Run(job);
         }
 
-        if !self.tracked_indexes.is_empty()
-            && let Some(sweep_at) = self.next_sweep_at
-            && sweep_at > now
-        {
-            earliest_retry =
-                Some(earliest_retry.map_or(sweep_at, |existing| existing.min(sweep_at)));
-        }
-
-        match earliest_retry {
+        match self.earliest_future_deadline(now) {
             None => ScanSchedule::Wait(None),
             Some(deadline) => {
                 let should_own = match self.active_timer {
@@ -659,7 +658,6 @@ impl FixupQueue {
         iter: impl Iterator<Item = (&'a LogicalIndexId, &'a mut TrackedIndex)>,
         now: Instant,
         item_limit: usize,
-        earliest_retry: &mut Option<Instant>,
     ) -> Option<ScanJob> {
         for (&index, entry) in iter {
             if entry.scanning {
@@ -676,9 +674,7 @@ impl FixupQueue {
             }
             match entry.scan_need {
                 ScanNeed::None => {}
-                ScanNeed::At(at) if at > now => {
-                    *earliest_retry = Some(earliest_retry.map_or(at, |existing| existing.min(at)));
-                }
+                ScanNeed::At(at) if at > now => {}
                 ScanNeed::Now | ScanNeed::At(_) => {
                     entry.scan_need = ScanNeed::None;
                     entry.error_rescan_pending = false;
@@ -704,6 +700,7 @@ impl FixupQueue {
         manifest: &Arc<IndexManifest>,
         tree_key: &TreeKey,
         partition: PartitionKey,
+        started_topology_epoch: u64,
         action: RecoveryAction,
         made_progress: bool,
         config: &RuntimeConfig,
@@ -723,6 +720,10 @@ impl FixupQueue {
         }
 
         let mut effect = OutcomeEffect::default();
+        if matches!(action, RecoveryAction::TopologyCompleted) {
+            self.topology_epoch = self.topology_epoch.wrapping_add(1);
+        }
+        let next_epoch = self.topology_epoch;
         let needs_tracking = matches!(
             action,
             RecoveryAction::Defer(_) | RecoveryAction::WaitForCompletion
@@ -744,10 +745,20 @@ impl FixupQueue {
                     Unblocked::None
                 }
                 RecoveryAction::WaitForCompletion => {
-                    entry.record_blocked(tree_key, partition);
-                    Unblocked::None
+                    if entry.topology_epoch != started_topology_epoch {
+                        // A concurrent topology completion raced with this
+                        // worker's read snapshot; re-offer immediately rather
+                        // than parking behind an already-delivered wakeup.
+                        Unblocked::Partitions(vec![partition])
+                    } else {
+                        entry.record_blocked(tree_key, partition);
+                        Unblocked::None
+                    }
                 }
-                RecoveryAction::TopologyCompleted => entry.take_unblocked(tree_key),
+                RecoveryAction::TopologyCompleted => {
+                    entry.topology_epoch = next_epoch;
+                    entry.take_unblocked(tree_key)
+                }
                 RecoveryAction::Error(kind) if is_transient_fixup_error(kind) => {
                     effect.saturated = entry.schedule_transient_error(index, kind, config, now);
                     Unblocked::None
@@ -987,7 +998,7 @@ impl<B: Backend> RuntimeInner<B> {
 
     /// Waits for the next Fixup, running bounded persistent-hint recovery scans
     /// when the in-memory queue is empty, or returns `None` once stopped.
-    async fn next_fixup(&self) -> Option<FixupOffer> {
+    async fn next_fixup(&self) -> Option<(FixupOffer, u64)> {
         let fixups = self.fixups.as_ref()?;
         loop {
             let notified = self.fixup_available.notified();
@@ -997,25 +1008,30 @@ impl<B: Backend> RuntimeInner<B> {
                 return None;
             }
             let now = Instant::now();
-            let (popped, handoff_timer, schedule) = {
+            let (popped, handoff, schedule) = {
                 let mut queue = lock_queue(fixups);
                 if queue.closed {
                     return None;
                 }
+                let more_work = |q: &FixupQueue| {
+                    self.config().maintenance_workers() > 1
+                        && (q.needs_timer_owner(now)
+                            || (q.backlog() < q.capacity && q.due_scan_count(now) > 0))
+                };
                 if let Some(offer) = queue.pop() {
-                    let handoff = self.config().maintenance_workers() > 1
-                        && (queue.needs_timer_owner(now)
-                            || (queue.backlog() < queue.capacity && queue.due_scan_count(now) > 0));
-                    (Some(offer), handoff, None)
+                    let epoch = queue.topology_epoch_for(offer.key.index);
+                    (Some((offer, epoch)), more_work(&queue), None)
                 } else {
-                    (None, false, Some(queue.next_scan_job(now)))
+                    let schedule = queue.next_scan_job(now);
+                    let handoff = matches!(schedule, ScanSchedule::Run(_)) && more_work(&queue);
+                    (None, handoff, Some(schedule))
                 }
             };
-            if let Some(offer) = popped {
-                if handoff_timer {
-                    self.fixup_available.notify_one();
-                }
-                return Some(offer);
+            if handoff {
+                self.fixup_available.notify_one();
+            }
+            if let Some(popped) = popped {
+                return Some(popped);
             }
             match schedule? {
                 ScanSchedule::Run(job) => {
@@ -1197,11 +1213,12 @@ impl<B: Backend> Drop for ScanningGuard<'_, B> {
 /// Runs one maintenance worker until maintenance stops.
 async fn run_worker<B: Backend>(guard: WorkerGuard<B>) {
     let inner = &guard.inner;
-    while let Some(offer) = inner.next_fixup().await {
+    while let Some((offer, started_topology_epoch)) = inner.next_fixup().await {
         let execution = {
             let mut running = RunningFixup {
                 inner,
                 offer: &offer,
+                started_topology_epoch,
                 outcome: None,
             };
             let span = trace::fixup_span(offer.key.index, offer.key.partition, &offer.key.tree_key);
@@ -1218,6 +1235,7 @@ async fn run_worker<B: Backend>(guard: WorkerGuard<B>) {
 struct RunningFixup<'a, B: Backend> {
     inner: &'a RuntimeInner<B>,
     offer: &'a FixupOffer,
+    started_topology_epoch: u64,
     outcome: Option<FixupOutcome>,
 }
 
@@ -1260,6 +1278,7 @@ impl<B: Backend> Drop for RunningFixup<'_, B> {
                     &self.offer.manifest,
                     &self.offer.key.tree_key,
                     self.offer.key.partition,
+                    self.started_topology_epoch,
                     out.action,
                     out.made_progress,
                     self.inner.config(),
@@ -1280,22 +1299,20 @@ impl<B: Backend> Drop for RunningFixup<'_, B> {
                 0
             } else {
                 let added = u64::from(can_yield) + batch.enqueued;
-                let has_capacity = queue.backlog() < queue.capacity;
-                let due_scans = if has_capacity {
+                let due_scans = if queue.backlog() < queue.capacity {
                     queue.due_scan_count(now)
                 } else {
                     0
                 };
-                let raw = if added > 0 {
-                    let extra_items = added.saturating_sub(1);
-                    let extra_timer = u64::from(due_scans == 0 && queue.needs_timer_owner(now));
-                    extra_items + due_scans + extra_timer
-                } else if queue.pending.is_empty() {
-                    due_scans.saturating_sub(1)
-                } else if due_scans > 0 {
+                let bg_work = if due_scans > 0 {
                     due_scans
                 } else {
                     u64::from(queue.needs_timer_owner(now))
+                };
+                let raw = if queue.pending.is_empty() {
+                    bg_work.saturating_sub(1)
+                } else {
+                    added.saturating_sub(1) + bg_work
                 };
                 raw.min(max_other_workers)
             };
@@ -1648,6 +1665,7 @@ mod tests {
                 &m,
                 &tree_key(1),
                 pk(worker + 1),
+                0,
                 RecoveryAction::Error(ErrorKind::Backend),
                 false,
                 &config,
@@ -1677,6 +1695,7 @@ mod tests {
                 &m,
                 &tree_key(1),
                 pk(1),
+                0,
                 RecoveryAction::Error(ErrorKind::Backend),
                 false,
                 &config,
@@ -1709,6 +1728,7 @@ mod tests {
             &m,
             &tree_key(1),
             pk(1),
+            0,
             RecoveryAction::None,
             true,
             &config,
@@ -1794,11 +1814,13 @@ mod tests {
         queue.register_index(Arc::clone(&m), false, now);
 
         let mut batch = AdmissionBatch::default();
+        let initial_epoch = queue.topology_epoch_for(m.logical_index_id());
         // Partition 5 in tree 1 is waiting on topology.
         queue.apply_outcome(
             &m,
             &tree_key(1),
             pk(5),
+            initial_epoch,
             RecoveryAction::WaitForCompletion,
             false,
             &config,
@@ -1813,6 +1835,7 @@ mod tests {
             &m,
             &tree_key(2),
             pk(9),
+            initial_epoch,
             RecoveryAction::TopologyCompleted,
             true,
             &config,
@@ -1827,6 +1850,7 @@ mod tests {
             &m,
             &tree_key(1),
             pk(2),
+            initial_epoch,
             RecoveryAction::TopologyCompleted,
             true,
             &config,
@@ -1838,6 +1862,39 @@ mod tests {
         let offer = queue.pop().expect("unblocked partition re-offered");
         assert_eq!(offer.key.tree_key, tree_key(1));
         assert_eq!(offer.key.partition, pk(5));
+        assert!(queue.finish(&offer.key));
+
+        // Lost-wakeup race regression: Worker B snapshots `stale_epoch` before
+        // Worker A commits `TopologyCompleted`, then Worker B returns
+        // `WaitForCompletion` and must re-offer instead of parking forever.
+        let stale_epoch = queue.topology_epoch_for(m.logical_index_id());
+        let mut race_batch = AdmissionBatch::default();
+        queue.apply_outcome(
+            &m,
+            &tree_key(1),
+            pk(2),
+            stale_epoch,
+            RecoveryAction::TopologyCompleted,
+            true,
+            &config,
+            now,
+            &mut race_batch,
+        );
+        assert_eq!(race_batch.enqueued, 0);
+        queue.apply_outcome(
+            &m,
+            &tree_key(1),
+            pk(7),
+            stale_epoch,
+            RecoveryAction::WaitForCompletion,
+            false,
+            &config,
+            now,
+            &mut race_batch,
+        );
+        assert_eq!(race_batch.enqueued, 1);
+        let reoffered = queue.pop().expect("racing WaitForCompletion re-offered");
+        assert_eq!(reoffered.key.partition, pk(7));
     }
 
     #[test]
@@ -1888,8 +1945,15 @@ mod tests {
             .unwrap()
             .schedule_at(far_defer);
 
-        // Once the sweep deadline elapses, idle index 1 becomes due while deferred index 2 keeps its timer.
+        // Once the sweep deadline elapses, both immediate-due and idle sweepable
+        // indexes are counted in `due_scan_count`, and idle index 1 becomes due
+        // while deferred index 2 keeps its far timer.
         let after_sweep = claim.deadline;
+        assert_eq!(queue.due_scan_count(after_sweep), 1);
+        let m3 = manifest(3);
+        queue.register_index(Arc::clone(&m3), true, now);
+        assert_eq!(queue.due_scan_count(after_sweep), 2);
+        queue.unregister_index(m3.logical_index_id());
         let ScanSchedule::Run(job) = queue.next_scan_job(after_sweep) else {
             panic!("idle index 1 must be swept");
         };

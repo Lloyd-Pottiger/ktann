@@ -690,6 +690,9 @@ async fn unknown_outcome_recovers_in_process_after_backoff() {
             .expect("config"),
     )
     .expect("runtime");
+    // Let the cold Runtime's first PartitionKeyPool refill commit succeed
+    // normally so the injected fault lands on the begin_split commit.
+    backend.push_fault(CommitFault::Normal).expect("refill");
     backend
         .push_fault(CommitFault::UnknownApplied)
         .expect("fault");

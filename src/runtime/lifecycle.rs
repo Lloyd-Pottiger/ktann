@@ -833,13 +833,12 @@ fn id_exhausted() -> Error {
 
 /// Reopens durable request metadata; no source file IO runs on the executor.
 pub(crate) async fn open_build<B: Backend>(
-    context: &mut OperationContext<B>,
-    name: IndexName,
+    backend: &B,
+    options: &OperationOptions,
+    name: &IndexName,
     retry: RetryPolicy,
 ) -> Result<(IndexManifest, crate::storage::values::BuildDescriptor)> {
-    let backend = context.backend_ref();
-    let name = &name;
-    retry_read(&context.options, retry, || async move {
+    retry_read(options, retry, || async move {
         let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
         let entry = match txn
             .get(LogicalKey::IndexNameDirectory(name.clone()))
@@ -869,17 +868,15 @@ pub(crate) async fn open_build<B: Backend>(
 
 /// Reads only the original identity; a reused name cannot retarget a job.
 pub(crate) async fn build_status<B: Backend>(
-    context: &mut OperationContext<B>,
-    expected: IndexManifest,
-    descriptor: crate::storage::values::BuildDescriptor,
+    backend: &B,
+    options: &OperationOptions,
+    expected: &IndexManifest,
+    descriptor: &crate::storage::values::BuildDescriptor,
     retry: RetryPolicy,
 ) -> Result<crate::api::BulkBuildStatus> {
     use crate::api::BulkBuildStatus;
     use crate::storage::values::{BuildPhase, BuildUnit};
-    let backend = context.backend_ref();
-    let expected = &expected;
-    let descriptor = &descriptor;
-    retry_read(&context.options, retry, || async move {
+    retry_read(options, retry, || async move {
         let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
         let id = expected.logical_index_id();
         let manifest = match txn.get(LogicalKey::Manifest(id)).await? {

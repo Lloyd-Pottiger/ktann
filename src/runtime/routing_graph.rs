@@ -264,8 +264,8 @@ impl RoutingExecution<'_> {
         beam: usize,
         workspace: QueryWorkspace,
         mut on_hit: impl FnMut(usize, PartitionKey, f64),
-    ) -> Result<(RoutingGraph, QueryWorkspace)> {
-        let (graph, workspace, offloaded_hits) = self
+    ) -> Result<QueryWorkspace> {
+        let (_graph, workspace, offloaded_hits) = self
             .execute_prefetched_graph(
                 cache,
                 read,
@@ -349,7 +349,7 @@ impl RoutingExecution<'_> {
                 cursor += count;
             }
         }
-        Ok((graph, workspace))
+        Ok(workspace)
     }
 }
 
