@@ -475,9 +475,9 @@ async fn complete_attempt<B: Backend>(
     if let Some(kind) = state.failure {
         return Err(Error::new(kind));
     }
-    let ready_to_publish =
-        state.epoch > 0 && matches!(state.phase, BuildPhase::Loaded | BuildPhase::Validating);
-    if !ready_to_publish {
+    if is_loaded(&state) {
+        record_loaded_counts(report, &state);
+    } else {
         let pub_elapsed = report.publish;
         *report = run_normalized(bulk, index.clone(), descriptor.clone(), options.clone()).await?;
         report.publish = pub_elapsed;
@@ -491,6 +491,12 @@ async fn complete_attempt<B: Backend>(
 }
 
 /// Resumes the durable phase and atomically publishes the original identity.
+///
+/// This loop is the single owner of "a peer already finished": a worker superseded by a
+/// peer that sealed `Loaded`, entered `Validating`, or published returns
+/// `BulkBuildSuperseded`, and the next attempt re-reads `(IndexManifest, BuildState)` to join
+/// publication or return the `Active` index. Any other error is checked once against a
+/// concurrent publication before surfacing.
 pub(crate) async fn complete<B: Backend>(
     context: &mut OperationContext<B>,
     index: IndexManifest,
@@ -540,6 +546,10 @@ pub(crate) async fn complete<B: Backend>(
 }
 
 /// Runs sharded construction and backend emission, leaving the index in `Loaded`.
+///
+/// A collaborative worker also succeeds when a peer already sealed `Loaded`, entered
+/// `Validating`, or published, mirroring how [`complete`] resolves `BulkBuildSuperseded`;
+/// a superseded single worker reports the takeover.
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) async fn run<B: Backend>(
     context: &mut OperationContext<B>,
@@ -547,44 +557,37 @@ pub(crate) async fn run<B: Backend>(
     descriptor: BuildDescriptor,
     options: BulkWorkerOptions,
     retry: RetryPolicy,
-) -> Result<BulkBuildReport> {
+) -> Result<()> {
     let mut bulk = BulkContext::new(context, retry);
-    run_normalized(&mut bulk, index, descriptor, options).await
-}
-
-async fn peer_completed_loading<B: Backend>(
-    bulk: &BulkContext<'_, B>,
-    expected: &IndexManifest,
-) -> Result<Option<Option<BuildState>>> {
-    let Some((m, state_val)) = read_build_snapshot(bulk, expected).await? else {
-        return Ok(None);
+    let collaborative = options.distributed_workers > 1;
+    let error = match run_normalized(&mut bulk, index.clone(), descriptor, options).await {
+        Ok(_) => return Ok(()),
+        Err(e) if collaborative && e.kind() == ErrorKind::BulkBuildSuperseded => e,
+        Err(e) => return Err(e),
     };
-    match m.lifecycle() {
-        IndexLifecycle::Active => Ok(Some(None)),
-        IndexLifecycle::Dropping => Err(Error::new(ErrorKind::IndexDropping)),
-        IndexLifecycle::Building => match state_val {
-            Some(PersistentValue::BuildState(s))
-                if matches!(s.phase, BuildPhase::Loaded | BuildPhase::Validating) =>
-            {
-                Ok(Some(Some(*s)))
+    let peer_finished = read_build_snapshot(&bulk, &index)
+        .await?
+        .is_some_and(|(m, state)| match m.lifecycle() {
+            IndexLifecycle::Active => true,
+            IndexLifecycle::Building => {
+                matches!(state, Some(PersistentValue::BuildState(s)) if is_loaded(&s))
             }
-            _ => Ok(None),
-        },
-    }
+            IndexLifecycle::Dropping => false,
+        });
+    if peer_finished { Ok(()) } else { Err(error) }
 }
 
-fn report_from_loaded(index: &IndexManifest, state: Option<BuildState>) -> BulkBuildReport {
-    let mut report = BulkBuildReport {
-        rotation_seed: *index.rotation_seed(),
-        ..BulkBuildReport::default()
-    };
-    if let Some(s) = state {
-        report.records = s.total_records;
-        report.trees = s.trees;
-        report.partitions = s.partitions;
-        report.entries = s.total_entries;
-    }
-    report
+/// Whether construction has sealed `Loaded` (or already moved on to `Validating`).
+fn is_loaded(state: &BuildState) -> bool {
+    state.epoch > 0 && matches!(state.phase, BuildPhase::Loaded | BuildPhase::Validating)
+}
+
+/// Fills the inventory counts sealed into a `Loaded` (or `Validating`) `BuildState`.
+fn record_loaded_counts(report: &mut BulkBuildReport, state: &BuildState) {
+    report.records = state.total_records;
+    report.trees = state.trees;
+    report.partitions = state.partitions;
+    report.entries = state.total_entries;
 }
 
 async fn run_normalized<B: Backend>(
@@ -595,15 +598,6 @@ async fn run_normalized<B: Backend>(
 ) -> Result<BulkBuildReport> {
     options.validate()?;
     let mode = BuildMode::select(&index, &descriptor, &options);
-    let collab = mode.is_collaborative();
-    if collab
-        && super::bulk_publish::already_active_retry(bulk, &index)
-            .await?
-            .is_some()
-    {
-        return Ok(report_from_loaded(&index, None));
-    }
-
     let (options, lock) = if mode.is_resident() {
         (options, Arc::new(None))
     } else {
@@ -617,22 +611,17 @@ async fn run_normalized<B: Backend>(
     };
 
     let (workspace, fence, compute_kv_lthash) =
-        match claim(bulk, &index, &descriptor, &options, mode).await {
-            Ok(ClaimOutcome::AlreadyLoaded(s)) => {
-                return Ok(report_from_loaded(&index, s));
+        match claim(bulk, &index, &descriptor, &options, mode).await? {
+            ClaimOutcome::AlreadyLoaded(state) => {
+                let mut report = BulkBuildReport::default();
+                record_loaded_counts(&mut report, &state);
+                return Ok(report);
             }
-            Ok(ClaimOutcome::Claimed {
+            ClaimOutcome::Claimed {
                 workspace,
                 fence,
                 compute_kv_lthash,
-            }) => (workspace, fence, compute_kv_lthash),
-            Err(e) if collab && e.kind() == ErrorKind::BulkBuildSuperseded => {
-                if let Some(s) = peer_completed_loading(bulk, &index).await? {
-                    return Ok(report_from_loaded(&index, s));
-                }
-                return Err(e);
-            }
-            Err(e) => return Err(e),
+            } => (workspace, fence, compute_kv_lthash),
         };
 
     let work_dir = if let Some(ws) = &workspace {
@@ -663,12 +652,6 @@ async fn run_normalized<B: Backend>(
     )
     .await;
     if let Err(error) = &result {
-        if collab
-            && error.kind() == ErrorKind::BulkBuildSuperseded
-            && let Some(s) = peer_completed_loading(bulk, &index).await?
-        {
-            return Ok(report_from_loaded(&index, s));
-        }
         record_failure(bulk, &index, fence.epoch, Some(fence), error.kind()).await?;
     }
     result
@@ -766,7 +749,8 @@ fn fits_in_memory(
 }
 
 enum ClaimOutcome {
-    AlreadyLoaded(Option<BuildState>),
+    /// The current epoch already sealed `Loaded`; carries that `BuildState`.
+    AlreadyLoaded(Box<BuildState>),
     Claimed {
         workspace: Option<BuildWorkspace>,
         fence: WriteFence,
@@ -775,7 +759,8 @@ enum ClaimOutcome {
 }
 
 /// Claims or joins the build epoch and installs `BuildState.writer_token`.
-/// Persists `BuildWorkspace` unless `mode` is resident.
+/// Persists `BuildWorkspace` unless `mode` is resident. Returns `BulkBuildSuperseded` once a
+/// peer has published or entered `Validating`.
 async fn claim<B: Backend>(
     bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
@@ -797,16 +782,7 @@ async fn claim<B: Backend>(
         Operation::RunBulkBuild,
         UnknownCommit::Propagate,
         |mut txn| async move {
-            let current_manifest = manifest(&mut txn, index).await?;
-            match current_manifest.lifecycle() {
-                IndexLifecycle::Building => {}
-                IndexLifecycle::Dropping => return Err(Error::new(ErrorKind::IndexDropping)),
-                IndexLifecycle::Active if mode.is_collaborative() => {
-                    txn.rollback().await;
-                    return Ok((None, ClaimOutcome::AlreadyLoaded(None)));
-                }
-                IndexLifecycle::Active => return Err(Error::invalid_argument()),
-            }
+            building_in_flight(&mut txn, index).await?;
             let existing_state = match txn.get_for_update(LogicalKey::BuildState(id)).await? {
                 Some(PersistentValue::BuildState(s)) if s.descriptor == *descriptor => *s,
                 _ => return Err(corrupt()),
@@ -822,7 +798,7 @@ async fn claim<B: Backend>(
                 }
                 if existing_state.phase == BuildPhase::Loaded {
                     txn.rollback().await;
-                    return Ok((None, ClaimOutcome::AlreadyLoaded(Some(existing_state))));
+                    return Ok((None, ClaimOutcome::AlreadyLoaded(Box::new(existing_state))));
                 }
             }
 

@@ -57,21 +57,6 @@ pub(crate) async fn publish_with_bulk<B: Backend>(
     descriptor: BuildDescriptor,
     options: &BulkWorkerOptions,
 ) -> Result<IndexManifest> {
-    let result = publish_inner(bulk, index.clone(), descriptor, options).await;
-    if result.is_err()
-        && let Ok(Some(active)) = already_active_retry(bulk, &index).await
-    {
-        return Ok(active);
-    }
-    result
-}
-
-async fn publish_inner<B: Backend>(
-    bulk: &mut BulkContext<'_, B>,
-    index: IndexManifest,
-    descriptor: BuildDescriptor,
-    options: &BulkWorkerOptions,
-) -> Result<IndexManifest> {
     bulk.checkpoint()?;
     let id = index.logical_index_id();
     let backend = bulk.backend();

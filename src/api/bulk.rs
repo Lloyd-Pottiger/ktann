@@ -641,7 +641,6 @@ impl<B: Backend> BulkBuildJob<B> {
             },
         )
         .await
-        .map(|_| ())
     }
 
     /// Requires completed loading and atomically publishes with default worker options,
