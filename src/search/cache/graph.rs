@@ -281,7 +281,8 @@ enum ChunkSink<'a> {
     /// snapshot Header and stream chunks into a checksum-fused assembler.
     Assemble {
         source: GraphSource<'a>,
-        assembler: Option<(GraphDescriptor, ChunkAssembler)>,
+        // Boxed: the XXH3 streaming state dwarfs the `Collect` variant.
+        assembler: Option<Box<(GraphDescriptor, ChunkAssembler)>>,
     },
     /// Maintenance transitions: require the descriptor read with the Header
     /// and retain the zero-copy chunks in ordinal order.
@@ -348,7 +349,7 @@ impl ChunkSink<'_> {
                 }
                 let length = validate_descriptor_envelope(*source, nodes, &descriptor)?;
                 let chunks = ChunkAssembler::new(&descriptor, length)?;
-                *assembler = Some((descriptor, chunks));
+                *assembler = Some(Box::new((descriptor, chunks)));
             }
             ChunkSink::Collect {
                 expected,
@@ -388,7 +389,7 @@ impl ChunkSink<'_> {
 
 impl super::LockstepDecoder for GraphScanState<'_> {
     fn next_leg(&self) -> Option<(&LogicalRange, Option<&LogicalScanCursor>)> {
-        (!self.done).then(|| (&self.range, self.cursor.as_ref()))
+        (!self.done).then_some((&self.range, self.cursor.as_ref()))
     }
 
     fn push_page(
@@ -518,13 +519,14 @@ async fn scan_cold_specs<T: LogicalReader>(
     let mut out = Vec::with_capacity(specs.len());
     for (spec, state) in specs.into_iter().zip(states) {
         let ChunkSink::Assemble {
-            assembler: Some((descriptor, assembler)),
+            assembler: Some(assembled),
             ..
         } = state.sink
         else {
             // A persisted graph is required for this Header shape.
             return Err(corrupt());
         };
+        let (descriptor, assembler) = *assembled;
         let children = GraphScanState::finish_children(state.children, state.expected_children)?;
         let encoded = assembler.finish()?;
         check()?;

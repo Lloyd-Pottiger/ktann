@@ -2730,7 +2730,7 @@ impl BodyDecoder {
 
 impl LockstepDecoder for BodyDecoder {
     fn next_leg(&self) -> Option<(&LogicalRange, Option<&LogicalScanCursor>)> {
-        (!self.done).then(|| (&self.range, self.cursor.as_ref()))
+        (!self.done).then_some((&self.range, self.cursor.as_ref()))
     }
 
     fn push_page(
