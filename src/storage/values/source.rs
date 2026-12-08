@@ -6,8 +6,8 @@ use crate::api::{Error, IndexConfig, MAX_PAYLOAD_BYTES, Record, Result, Value, v
 use crate::storage::keys::TreeKey;
 
 use super::data::{
-    decode_fields, decode_vector, decode_vector_into, encode_fields, encode_leaf_fields,
-    encode_vector, validate_fields, validate_vector,
+    decode_fields, decode_leaf_fields, decode_vector, decode_vector_into, encode_fields,
+    encode_leaf_fields, encode_typed_value, encode_vector, validate_fields, validate_vector,
 };
 use super::record::{OpaquePayload, decode_record_id, encode_opaque_payload, encode_record_id};
 use super::wire::{Decoder, Encoder};
@@ -145,25 +145,39 @@ pub(crate) fn split_serving_bytes(
     Ok((id, tree_key, fields_bytes, record_bytes, payload_bytes))
 }
 
-/// Encodes `(Record ID, typed fields)` for temporary coarse-shard spill files.
-pub(crate) fn encode_row_meta(
-    config: &IndexConfig,
-    id: &Bytes,
+/// Encodes a record's non-Tree-Key fields for Bulk Build scratch rows.
+///
+/// Scratch rows already carry the Record ID and Tree Key, so only the leaf projection that
+/// `LeafEntry` and `PartitionSynopsis` emission consume is stored: the `LeafEntry`-tagged
+/// canonical [`encode_leaf_fields`] body. Callers skip this on schemas without non-Tree-Key
+/// fields.
+pub(crate) fn encode_leaf_row_fields(
+    manifest: &IndexManifest,
     fields: &[Value],
 ) -> Result<Vec<u8>> {
-    let mut encoder = Encoder::new(ValueKind::VectorRecord);
-    encode_record_id(&mut encoder, id)?;
-    encode_fields(&mut encoder, config.fields(), fields)?;
+    let schemas = manifest.leaf_field_schemas();
+    if fields.len() != manifest.config().fields().len() {
+        return Err(Error::invalid_argument());
+    }
+    let mut encoder = Encoder::new(ValueKind::LeafEntry);
+    for (&field_idx, schema) in manifest.leaf_field_indices().iter().zip(schemas) {
+        encode_typed_value(
+            &mut encoder,
+            schema.data_type(),
+            schema.is_nullable(),
+            &fields[field_idx],
+        )?;
+    }
     encoder.finish()
 }
 
-/// Decodes `(Record ID, typed fields)` written by [`encode_row_meta`].
-pub(crate) fn decode_row_meta(config: &IndexConfig, bytes: Bytes) -> Result<(Bytes, Box<[Value]>)> {
-    let mut decoder = Decoder::framed(ValueKind::VectorRecord, bytes)?;
-    let id_view = decode_record_id(&mut decoder)?;
-    validate_id(&id_view).map_err(|_| corrupt())?;
-    let id = Bytes::copy_from_slice(&id_view);
-    let fields = decode_fields(&mut decoder, config.fields())?;
+/// Decodes the typed leaf fields written by [`encode_leaf_row_fields`].
+pub(crate) fn decode_leaf_row_fields(
+    manifest: &IndexManifest,
+    bytes: Bytes,
+) -> Result<Box<[Value]>> {
+    let mut decoder = Decoder::framed(ValueKind::LeafEntry, bytes)?;
+    let fields = decode_leaf_fields(&mut decoder, manifest.leaf_field_schemas())?;
     decoder.finish()?;
-    Ok((id, fields))
+    Ok(fields)
 }

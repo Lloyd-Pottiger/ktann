@@ -301,9 +301,10 @@ impl ScratchQuota {
 
 /// Metadata for one compact routing row; its vector components live in `ShardRows::vectors`.
 ///
-/// Filter fields are stored as packed canonical `source::encode_row_meta` bytes when the schema
-/// declares fields (and empty `Bytes` when `config.fields().is_empty()`), deferring typed
-/// `Value` decoding until leaf emission.
+/// `fields` holds only the row's non-Tree-Key fields as canonical
+/// [`source::encode_leaf_row_fields`] bytes (empty iff the schema has no non-Tree-Key fields),
+/// deferring typed `Value` decoding until leaf emission; the Record ID and Tree Key are never
+/// repeated inside it.
 #[derive(Clone)]
 pub(crate) struct CompactMeta {
     pub tree_key: TreeKey,
@@ -405,6 +406,7 @@ pub(crate) fn ingest_segment_range(
     let empty_heavy_idx = empty_tree_key
         .as_ref()
         .and_then(|tk| plan.heavy_tree_index(tk));
+    let has_leaf_fields = !manifest.leaf_field_schemas().is_empty();
 
     let mut rows_by_shard: Vec<ShardRows> = (0..num_shards).map(|_| ShardRows::new(dim)).collect();
     let mut ids_by_bucket = vec![Vec::new(); num_buckets];
@@ -528,10 +530,10 @@ pub(crate) fn ingest_segment_range(
                 },
             ));
 
-            let packed_fields = if config.fields().is_empty() {
-                Bytes::new()
+            let packed_fields = if has_leaf_fields {
+                Bytes::from(source::encode_leaf_row_fields(manifest, &fields)?)
             } else {
-                Bytes::from(source::encode_row_meta(config, &id, &fields)?)
+                Bytes::new()
             };
 
             let vec_start = batch_vecs.len();
@@ -1987,8 +1989,7 @@ pub(crate) fn encode_leaf_shard(
     if shard.leaves.len() != assigned.len() {
         return Err(corrupt());
     }
-    let config = manifest.config();
-    let has_fields = !config.fields().is_empty();
+    let has_leaf_fields = !manifest.leaf_field_schemas().is_empty();
     let has_synopsis = manifest.has_synopsis();
     let index_id = manifest.logical_index_id();
     let codec = ValueCodec::for_index(manifest);
@@ -2008,18 +2009,8 @@ pub(crate) fn encode_leaf_shard(
         let mut leaf_entry_kvs = Vec::with_capacity(leaf.members.len());
         for &row_idx in &leaf.members {
             let row = &shard.rows.rows[row_idx];
-            let leaf_fields = if has_fields {
-                if row.fields.is_empty() {
-                    return Err(corrupt());
-                }
-                let (decoded_id, decoded_fields) =
-                    source::decode_row_meta(config, row.fields.clone())?;
-                if decoded_id != row.id {
-                    return Err(corrupt());
-                }
-                manifest
-                    .project_leaf_fields(&decoded_fields)
-                    .map_err(|_| corrupt())?
+            let leaf_fields = if has_leaf_fields {
+                source::decode_leaf_row_fields(manifest, row.fields.clone())?
             } else if row.fields.is_empty() {
                 Box::<[Value]>::default()
             } else {
@@ -2611,8 +2602,8 @@ impl ScratchWriter {
         Ok(())
     }
 
-    fn compact_row(&mut self, has_fields: bool, row: &CompactMeta, vec: &[f32]) -> Result<()> {
-        if has_fields == row.fields.is_empty() {
+    fn compact_row(&mut self, has_leaf_fields: bool, row: &CompactMeta, vec: &[f32]) -> Result<()> {
+        if has_leaf_fields == row.fields.is_empty() {
             return Err(corrupt());
         }
         self.sized(row.tree_key.as_bytes())?;
@@ -2735,14 +2726,14 @@ impl<'a> ScratchCursor<'a> {
 
     fn compact_row(
         &mut self,
-        has_fields: bool,
+        has_leaf_fields: bool,
         tree_types: &[DataType],
         vec_buf: &mut [f32],
     ) -> Result<(TreeKey, Bytes, Bytes)> {
         let tree_key = self.tree_key(tree_types)?;
         let id = self.bytes(1, MAX_RECORD_ID_BYTES)?;
         let fields = self.bytes(0, MAX_VALUE_BYTES)?;
-        if has_fields == fields.is_empty() {
+        if has_leaf_fields == fields.is_empty() {
             return Err(corrupt());
         }
         self.f32s_into(vec_buf)?;
@@ -3046,7 +3037,7 @@ fn row_codec_params(manifest: &IndexManifest, extra_bytes: usize) -> Result<(boo
         .checked_mul(4)
         .and_then(|b| b.checked_add(extra_bytes))
         .ok_or_else(corrupt)?;
-    Ok((!config.fields().is_empty(), dim, min_bytes))
+    Ok((!manifest.leaf_field_schemas().is_empty(), dim, min_bytes))
 }
 
 fn encode_counted_slices<T>(
@@ -3077,13 +3068,13 @@ pub(crate) fn encode_shard_slices(
     manifest: &IndexManifest,
     shards: &[ShardRows],
 ) -> Result<(Vec<Vec<u8>>, Vec<u64>)> {
-    let has_fields = !manifest.config().fields().is_empty();
+    let has_leaf_fields = !manifest.leaf_field_schemas().is_empty();
     encode_counted_slices(
         shards,
         |s| s.rows.len(),
         |shard, w| {
             for (row_idx, row) in shard.rows.iter().enumerate() {
-                w.compact_row(has_fields, row, shard.vector(row_idx))?;
+                w.compact_row(has_leaf_fields, row, shard.vector(row_idx))?;
             }
             Ok(())
         },
@@ -3099,7 +3090,7 @@ fn decode_rows_from_cursor(
     if rows == 0 {
         return Ok(());
     }
-    let (has_fields, dim, min_row_bytes) = row_codec_params(manifest, 12)?;
+    let (has_leaf_fields, dim, min_row_bytes) = row_codec_params(manifest, 12)?;
     let (types, type_count) = manifest.tree_key_types();
     r.check_min_items(rows, min_row_bytes)?;
     dst.rows.reserve(rows.min(65_536));
@@ -3107,7 +3098,7 @@ fn decode_rows_from_cursor(
     let mut vec_f32 = vec![0.0_f32; dim];
     for _ in 0..rows {
         let (tree_key, id, fields) =
-            r.compact_row(has_fields, &types[..type_count], &mut vec_f32)?;
+            r.compact_row(has_leaf_fields, &types[..type_count], &mut vec_f32)?;
         dst.push_packed(tree_key, id, fields, &vec_f32);
     }
     Ok(())
@@ -3128,9 +3119,8 @@ pub(crate) fn encode_shard_state(
     manifest: &IndexManifest,
     state: &ShardState,
 ) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
-    let config = manifest.config();
-    let has_fields = !config.fields().is_empty();
-    let dim = config.dimension();
+    let has_leaf_fields = !manifest.leaf_field_schemas().is_empty();
+    let dim = manifest.config().dimension();
     let mut centers_w = ScratchWriter::new();
     centers_w.len_u32(state.leaves.len())?;
     for leaf in &state.leaves {
@@ -3146,7 +3136,7 @@ pub(crate) fn encode_shard_state(
     let mut shard_w = ScratchWriter::new();
     shard_w.len_u32(state.rows.rows.len())?;
     for (row_idx, row) in state.rows.rows.iter().enumerate() {
-        shard_w.compact_row(has_fields, row, state.rows.vector(row_idx))?;
+        shard_w.compact_row(has_leaf_fields, row, state.rows.vector(row_idx))?;
     }
     shard_w.len_u32(state.leaves.len())?;
     for leaf in &state.leaves {
@@ -3393,7 +3383,7 @@ mod tests {
         for i in 0..n {
             let id = Bytes::copy_from_slice(&(i as u32).to_be_bytes());
             let fields = [Value::string(format!("t{}", i % 7)).unwrap()];
-            let packed = Bytes::from(source::encode_row_meta(&config, &id, &fields).unwrap());
+            let packed = Bytes::from(source::encode_leaf_row_fields(&manifest, &fields).unwrap());
             let raw: Vec<f32> = (0..8)
                 .map(|d| ((i * 17 + d * 31) % 97) as f32 / 10.0)
                 .collect();

@@ -315,7 +315,6 @@ impl IndexManifest {
     /// Returns the ascending schema positions of all non-Tree-Key fields stored
     /// in persisted `LeafEntry` rows and cached `LeafBody` columns (including
     /// fields configured with `SynopsisConfig::None`).
-    #[cfg(test)]
     pub(crate) fn leaf_field_indices(&self) -> &[usize] {
         &self.derived.leaf_fields
     }
