@@ -724,20 +724,11 @@ impl<'a> GraphBatch<'a> {
             }
             probed.push(lookup);
         }
-        let mut raw_descs = match cold_keys.len() {
-            0 => Vec::new(),
-            1 => {
-                check()?;
-                vec![txn.get(cold_keys.pop().ok_or_else(backend)?).await?]
-            }
-            n => {
-                check()?;
-                let values = txn.batch_get(cold_keys).await?;
-                if values.len() != n {
-                    return Err(backend());
-                }
-                values
-            }
+        let mut raw_descs = if cold_keys.is_empty() {
+            Vec::new()
+        } else {
+            check()?;
+            txn.batch_get(cold_keys).await?
         }
         .into_iter();
         let mut slots = VecDeque::with_capacity(requests.len());

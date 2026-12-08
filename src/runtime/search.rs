@@ -398,7 +398,11 @@ async fn open_coalesced_search<'b, 'm, 'f, B: Backend>(
                 return Ok((txn, TreeKeyEnumeration::empty(), None));
             };
             (
-                TreeKeyEnumeration::from_single_tree(TreeKey::encode(&[], &[])?, filter),
+                TreeKeyEnumeration::from_present_tree(
+                    handle_manifest,
+                    &TreeKey::encode(&[], &[])?,
+                    filter,
+                )?,
                 Some(header_bytes),
             )
         }
@@ -417,11 +421,8 @@ async fn open_coalesced_search<'b, 'm, 'f, B: Backend>(
             else {
                 return Err(Error::new(ErrorKind::Corruption));
             };
-            let enumeration = TreeKeyEnumeration::from_single_exact_tree(
-                handle_manifest,
-                tree_key.clone(),
-                filter,
-            )?;
+            let enumeration =
+                TreeKeyEnumeration::from_present_tree(handle_manifest, tree_key, filter)?;
             if enumeration.trees().is_empty() {
                 return Ok((txn, enumeration, None));
             }

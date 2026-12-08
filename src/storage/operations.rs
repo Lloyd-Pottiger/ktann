@@ -601,26 +601,6 @@ fn decode_batch(
         .collect()
 }
 
-async fn get_logical<T: ReadOps>(
-    raw: &mut T,
-    binding: &LogicalBinding<'_>,
-    key: LogicalKey,
-) -> Result<Option<PersistentValue>> {
-    let encoded = encode_input_key(binding, &key)?;
-    let value = raw.get(encoded).await?;
-    decode_value(binding, &key, value)
-}
-
-async fn batch_get_logical<T: ReadOps>(
-    raw: &mut T,
-    binding: &LogicalBinding<'_>,
-    keys: Vec<LogicalKey>,
-) -> Result<Vec<Option<PersistentValue>>> {
-    let encoded = encode_input_keys(binding, &keys)?;
-    let values = raw.batch_get(encoded).await?;
-    decode_batch(binding, &keys, values)
-}
-
 /// Builds the effective raw range for one typed scan leg: the range is
 /// validated against the binding and the cursor must be bound to this exact
 /// range, resuming at its `next_start`.
@@ -893,15 +873,28 @@ impl<'manifest, T> ReadLogicalTxn<'manifest, T> {
 impl<T: ReadOps> ReadLogicalTxn<'_, T> {
     /// Reads one typed value, returning `None` when the key is absent.
     pub async fn get(&mut self, key: LogicalKey) -> Result<Option<PersistentValue>> {
-        get_logical(&mut self.raw, &self.binding, key).await
+        let encoded = encode_input_key(&self.binding, &key)?;
+        let value = self.raw.get(encoded).await?;
+        decode_value(&self.binding, &key, value)
     }
 
     /// Reads typed values in input order while preserving duplicates and gaps.
+    ///
+    /// Dispatches 0 keys as a no-op and 1 key to point `get`, so callers need
+    /// no single-key special case.
     pub async fn batch_get(
         &mut self,
-        keys: Vec<LogicalKey>,
+        mut keys: Vec<LogicalKey>,
     ) -> Result<Vec<Option<PersistentValue>>> {
-        batch_get_logical(&mut self.raw, &self.binding, keys).await
+        match keys.len() {
+            0 => Ok(Vec::new()),
+            1 => Ok(vec![self.get(keys.swap_remove(0)).await?]),
+            _ => {
+                let encoded = encode_input_keys(&self.binding, &keys)?;
+                let values = self.raw.batch_get(encoded).await?;
+                decode_batch(&self.binding, &keys, values)
+            }
+        }
     }
 
     /// Reads raw `VectorRecord` value bytes for `ids` in input order from this
