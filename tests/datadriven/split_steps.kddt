@@ -61,29 +61,7 @@ verify: complete=true issues=0 records=12 trees=1 partitions=3 max_level=1
 # Mid-drain: entries live in the source and both targets at once.
 split-step tree=1
 ----
-pk=1: drained moved=4 remaining=8
-
-format-tree
-----
-tree 0: root pk=1
-  pk=1 level=1 state=DrainingSplit count=8 left=2 right=3
-    pk=2 level=1 state=ReceivingSplit count=2
-    pk=3 level=1 state=ReceivingSplit count=2
-
-search k=3 vector=[0,0]
-----
-r000002: 1.6886
-r000003: 1.7065
-r000009: 1.7424
-usage: scanned_tree_keys=1 visited_partitions=3 visited_leaf_entries=12
-
-verify
-----
-verify: complete=true issues=0 records=12 trees=1 partitions=3 max_level=1
-
-split-step tree=1
-----
-pk=1: drained moved=4 remaining=4
+pk=1: drained moved=8 remaining=4
 
 format-tree
 ----
@@ -91,6 +69,13 @@ tree 0: root pk=1
   pk=1 level=1 state=DrainingSplit count=4 left=2 right=3
     pk=2 level=1 state=ReceivingSplit count=4
     pk=3 level=1 state=ReceivingSplit count=4
+
+search k=3 vector=[0,0]
+----
+r000002: 1.6886
+r000003: 1.7065
+r000009: 1.7424
+usage: scanned_tree_keys=1 visited_partitions=3 visited_leaf_entries=12
 
 verify
 ----
@@ -139,7 +124,7 @@ r101: ok
 
 split-step tree=1
 ----
-pk=1: drained moved=4 remaining=8
+pk=1: drained moved=8 remaining=4
 
 delete
 r000000
@@ -149,10 +134,6 @@ r000000: true
 verify
 ----
 verify: complete=true issues=0 records=13 trees=1 partitions=3 max_level=1
-
-split-step tree=1
-----
-pk=1: drained moved=4 remaining=4
 
 format-tree entries
 ----
@@ -226,24 +207,20 @@ verify: complete=true issues=0 records=13 trees=1 partitions=5 max_level=2
 
 split-step tree=1
 ----
-pk=3: drained moved=4 remaining=5
+pk=3: drained moved=8 remaining=1
 
 format-tree
 ----
 tree 0: root pk=1
   pk=1 level=2 state=Ready count=4
     pk=2 level=1 state=Ready count=4
-    pk=3 level=1 state=DrainingSplit count=5 left=4 right=5
-      pk=4 level=1 state=ReceivingSplit count=0
-      pk=5 level=1 state=ReceivingSplit count=4
+    pk=3 level=1 state=DrainingSplit count=1 left=4 right=5
+      pk=4 level=1 state=ReceivingSplit count=1
+      pk=5 level=1 state=ReceivingSplit count=7
 
 verify
 ----
 verify: complete=true issues=0 records=13 trees=1 partitions=5 max_level=2
-
-split-step tree=1
-----
-pk=3: drained moved=4 remaining=1
 
 split-step tree=1
 ----
@@ -288,18 +265,14 @@ restarted
 
 split-step tree=1
 ----
-pk=1: drained moved=4 remaining=8
+pk=1: drained moved=8 remaining=4
 
 format-tree
 ----
 tree 0: root pk=1
-  pk=1 level=1 state=DrainingSplit count=8 left=2 right=3
-    pk=2 level=1 state=ReceivingSplit count=2
-    pk=3 level=1 state=ReceivingSplit count=2
-
-split-step tree=1
-----
-pk=1: drained moved=4 remaining=4
+  pk=1 level=1 state=DrainingSplit count=4 left=2 right=3
+    pk=2 level=1 state=ReceivingSplit count=4
+    pk=3 level=1 state=ReceivingSplit count=4
 
 split-step tree=1
 ----

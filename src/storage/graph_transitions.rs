@@ -686,7 +686,7 @@ pub async fn publish_batch<T: WriteTxn>(
     for graph in graphs {
         graph.append_payload(&mut builder)?;
     }
-    txn.apply(builder).await
+    txn.apply_final(builder).await
 }
 
 impl PreparedGraphTransition {

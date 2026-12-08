@@ -4,16 +4,21 @@
 //! admission slot across pending and running work. Capacity, worker count,
 //! retry backoff, and steps per execution are bounded. Active indexes register
 //! for bounded, cursor-resuming scans of their persistent `MaintenanceHint`
-//! prefix (`0x07`) on open, queue saturation, deferred recovery-age expiry,
-//! topology-blocked completion, and bounded transient-error backoff, sleeping
-//! with zero polling when idle. The split and merge state machines live in
-//! [`crate::maintenance`].
+//! prefix (`0x07`) on open, idempotent reopen, queue saturation, deferred
+//! recovery-age expiry, per-tree topology-blocked completion, capped
+//! transient-error backoff, and optional low-frequency jittered background
+//! sweeps. Only one idle worker owns the wakeup timer at a time (eliminating
+//! W-worker thundering herds), tracked indexes scan round-robin, and scanned
+//! hint pages shuffle before admission to prevent multi-writer stampedes. The
+//! split and merge state machines live in [`crate::maintenance`].
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::sync::{Arc, MutexGuard};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ops::Bound;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use tracing::{Instrument as _, Span};
+use xxhash_rust::xxh3::xxh3_64;
 
 use crate::api::{ErrorKind, LogicalIndexId, PartitionKey, Result, RuntimeConfig};
 use crate::maintenance::{fixup as maintenance_fixup, merge, split};
@@ -25,7 +30,9 @@ use crate::storage::values::IndexManifest;
 use crate::storage::{LogicalScanCursor, maintenance_hints};
 
 use super::RuntimeInner;
-use super::lifecycle::{RetryPolicy, now_unix_millis};
+use super::lifecycle::{
+    RetryPolicy, backoff_interval, full_jitter, half_jitter, next_jitter_word, now_unix_millis,
+};
 use super::{reads, writes};
 
 /// Maximum active Logical Indexes tracked for persistent hint recovery.
@@ -37,8 +44,14 @@ const HINT_SCAN_PAGE_ITEMS: usize = 64;
 /// Maximum encoded bytes read per bounded recovery scan page.
 const HINT_SCAN_PAGE_BYTES: usize = 64 * 1024;
 
-/// Maximum consecutive transient-error rescans per index without progress.
-const MAX_TRANSIENT_ERROR_RESCANS: u32 = 8;
+/// Upper backoff cap for persistent-hint recovery rescans, kept separate from
+/// the short foreground retry cap (`100 ms`) so sustained outages settle into
+/// low-frequency jittered retries without abandoning hints.
+const RESCAN_MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+/// Maximum topology-blocked partitions tracked per index before falling back
+/// to index-wide completion rescans.
+const MAX_BLOCKED_PARTITIONS_PER_INDEX: usize = 256;
 
 /// Pending fresh-scan trigger for one tracked index.
 #[derive(Clone, Copy)]
@@ -46,6 +59,21 @@ enum ScanNeed {
     None,
     Now,
     At(Instant),
+}
+
+/// One armed single-worker wakeup timer owned by an idle maintenance worker.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct TimerClaim {
+    id: u64,
+    deadline: Instant,
+}
+
+/// Transient-error backoff saturation signal emitted outside the queue lock.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SaturatedRecovery {
+    index: LogicalIndexId,
+    error_kind: ErrorKind,
+    attempt: u32,
 }
 
 /// Per-index persistent `MaintenanceHint` recovery scan state.
@@ -56,21 +84,57 @@ struct TrackedIndex {
     scan_need: ScanNeed,
     /// True while one worker is scanning a page for this index.
     scanning: bool,
-    /// True if a merge or graph exposure is waiting on another partition's
-    /// topology transition; triggers an immediate rescan once any split or
-    /// merge completes.
-    rescan_on_completion: bool,
+    /// True while `scan_need` already holds an active transient-error wave
+    /// backoff so concurrent worker failures in the same wave do not increment
+    /// `consecutive_error_rescans` multiple times.
+    error_rescan_pending: bool,
+    /// Per-tree partitions waiting on another partition's topology transition
+    /// in the same tree so completions in healthy trees never trigger rescans.
+    blocked_partitions: HashMap<TreeKey, Vec<PartitionKey>>,
+    blocked_count: usize,
+    blocked_overflow: bool,
     consecutive_error_rescans: u32,
     last_touched: u64,
 }
 
 impl TrackedIndex {
-    const fn is_idle(&self) -> bool {
-        !self.scanning && self.cursor.is_none() && matches!(self.scan_need, ScanNeed::None)
+    fn new(manifest: Arc<IndexManifest>, scan_now: bool, last_touched: u64) -> Self {
+        Self {
+            manifest,
+            cursor: None,
+            scan_need: if scan_now {
+                ScanNeed::Now
+            } else {
+                ScanNeed::None
+            },
+            scanning: false,
+            error_rescan_pending: false,
+            blocked_partitions: HashMap::new(),
+            blocked_count: 0,
+            blocked_overflow: false,
+            consecutive_error_rescans: 0,
+            last_touched,
+        }
+    }
+
+    fn is_idle(&self) -> bool {
+        !self.scanning
+            && self.cursor.is_none()
+            && matches!(self.scan_need, ScanNeed::None)
+            && self.blocked_count == 0
+            && !self.blocked_overflow
+    }
+
+    fn is_due(&self, now: Instant) -> bool {
+        !self.scanning
+            && (self.cursor.is_some()
+                || matches!(self.scan_need, ScanNeed::Now)
+                || matches!(self.scan_need, ScanNeed::At(at) if at <= now))
     }
 
     fn request_immediate(&mut self) {
         self.scan_need = ScanNeed::Now;
+        self.error_rescan_pending = false;
         self.consecutive_error_rescans = 0;
     }
 
@@ -83,20 +147,106 @@ impl TrackedIndex {
         };
     }
 
-    fn schedule_transient_error(&mut self, config: &RuntimeConfig, now: Instant) {
-        if self.consecutive_error_rescans >= MAX_TRANSIENT_ERROR_RESCANS {
+    /// Schedules one full-jittered backoff rescan wave for a transient error.
+    ///
+    /// Increments `consecutive_error_rescans` only on the wave transition
+    /// (`!error_rescan_pending` and not already `ScanNeed::Now`) so `W`
+    /// concurrent worker failures count as a single wave. Never silently
+    /// abandons retries: emits a [`SaturatedRecovery`] signal only once the
+    /// pre-jitter backoff interval reaches the rescan cap (or shift saturates)
+    /// while continuing capped retries.
+    fn schedule_transient_error(
+        &mut self,
+        index: LogicalIndexId,
+        error_kind: ErrorKind,
+        config: &RuntimeConfig,
+        now: Instant,
+    ) -> Option<SaturatedRecovery> {
+        if self.error_rescan_pending || matches!(self.scan_need, ScanNeed::Now) {
+            return None;
+        }
+        let wave = self.consecutive_error_rescans;
+        let max_backoff = config.retry_max_backoff().max(RESCAN_MAX_BACKOFF);
+        let interval = backoff_interval(config.retry_initial_backoff(), max_backoff, wave);
+        let delay = if interval.is_zero() {
+            Duration::ZERO
+        } else {
+            full_jitter(interval, next_jitter_word())
+        };
+        self.consecutive_error_rescans = self.consecutive_error_rescans.saturating_add(1);
+        self.error_rescan_pending = true;
+        self.schedule_at(now + delay);
+        (interval >= max_backoff || wave >= 31).then_some(SaturatedRecovery {
+            index,
+            error_kind,
+            attempt: self.consecutive_error_rescans,
+        })
+    }
+
+    fn record_blocked(&mut self, tree_key: &TreeKey, partition: PartitionKey) {
+        if self.blocked_overflow {
             return;
         }
-        let shift = self.consecutive_error_rescans.min(31);
-        let delay = config
-            .retry_initial_backoff()
-            .checked_mul(1_u32.checked_shl(shift).unwrap_or(u32::MAX))
-            .map_or(config.retry_max_backoff(), |backoff| {
-                backoff.min(config.retry_max_backoff())
-            });
-        self.consecutive_error_rescans = self.consecutive_error_rescans.saturating_add(1);
-        self.schedule_at(now + delay);
+        if let Some(partitions) = self.blocked_partitions.get_mut(tree_key) {
+            if partitions.contains(&partition) {
+                return;
+            }
+            if self.blocked_count >= MAX_BLOCKED_PARTITIONS_PER_INDEX {
+                self.blocked_partitions.clear();
+                self.blocked_count = 0;
+                self.blocked_overflow = true;
+                return;
+            }
+            partitions.push(partition);
+            self.blocked_count += 1;
+            return;
+        }
+        if self.blocked_count >= MAX_BLOCKED_PARTITIONS_PER_INDEX {
+            self.blocked_partitions.clear();
+            self.blocked_count = 0;
+            self.blocked_overflow = true;
+            return;
+        }
+        self.blocked_partitions
+            .insert(tree_key.clone(), vec![partition]);
+        self.blocked_count += 1;
     }
+
+    fn take_unblocked(&mut self, tree_key: &TreeKey) -> Unblocked {
+        if let Some(partitions) = self.blocked_partitions.remove(tree_key) {
+            self.blocked_count = self.blocked_count.saturating_sub(partitions.len());
+            return Unblocked::Partitions(partitions);
+        }
+        if self.blocked_overflow {
+            self.blocked_overflow = false;
+            self.scan_need = ScanNeed::Now;
+            self.error_rescan_pending = false;
+            return Unblocked::RescanAll;
+        }
+        Unblocked::None
+    }
+}
+
+enum Unblocked {
+    None,
+    Partitions(Vec<PartitionKey>),
+    RescanAll,
+}
+
+/// Classifies whether a fixup or hint-scan error is transient and warrants
+/// bounded backoff recovery rather than failing closed or unregistering.
+const fn is_transient_fixup_error(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::ContentionExhausted
+            | ErrorKind::CommitOutcomeUnknown
+            | ErrorKind::RetryableAbort
+            | ErrorKind::Backend
+            | ErrorKind::DeadlineExceeded
+            | ErrorKind::LimitExceeded
+            | ErrorKind::TransactionTooLarge
+            | ErrorKind::Other
+    )
 }
 
 /// One bounded persistent-hint scan page selected for a worker.
@@ -110,7 +260,7 @@ struct ScanJob {
 /// Next worker action when the in-memory Fixup queue is empty.
 enum ScanSchedule {
     Run(ScanJob),
-    Wait(Option<Instant>),
+    Wait(Option<TimerClaim>),
 }
 
 /// One unit of demand-driven Structure Maintenance: one partition of one tree
@@ -171,6 +321,12 @@ impl AdmissionBatch {
         }
     }
 
+    fn merge(&mut self, other: Self) {
+        self.enqueued += other.enqueued;
+        self.duplicate += other.duplicate;
+        self.saturated += other.saturated;
+    }
+
     fn report(&self) {
         for (admission, count) in [
             (FixupAdmission::Enqueued, self.enqueued),
@@ -218,6 +374,14 @@ impl FixupOutcome {
     }
 }
 
+/// Side effects collected under the queue lock in [`FixupQueue::apply_outcome`]
+/// and executed outside the lock.
+#[derive(Default)]
+struct OutcomeEffect {
+    saturated: Option<SaturatedRecovery>,
+    unregistered: Option<LogicalIndexId>,
+}
+
 /// The bounded, deduplicating process-local Fixup queue.
 ///
 /// `admitted` holds every key with a slot, pending or running, so offers during
@@ -228,11 +392,24 @@ pub(crate) struct FixupQueue {
     capacity: usize,
     stats: FixupStats,
     tracked_indexes: BTreeMap<LogicalIndexId, TrackedIndex>,
+    /// Round-robin cursor so one busy index cannot starve later tracked indexes.
+    scan_after: Option<LogicalIndexId>,
+    /// Currently armed single-worker wakeup timer, if any.
+    active_timer: Option<TimerClaim>,
+    next_timer_id: u64,
+    /// Optional low-frequency jittered periodic sweep interval across idle
+    /// tracked indexes.
+    background_hint_sweep: Option<Duration>,
+    next_sweep_at: Option<Instant>,
+    /// Set once by [`RuntimeInner::stop_maintenance`] under the queue lock so
+    /// racing `offer_fixups` or `register_index` calls cannot repopulate after
+    /// shutdown drains the queue.
+    closed: bool,
     touch_seq: u64,
 }
 
 impl FixupQueue {
-    pub(crate) fn new(capacity: usize) -> Self {
+    pub(crate) fn new(capacity: usize, background_hint_sweep: Option<Duration>) -> Self {
         debug_assert!(capacity > 0, "the Runtime configuration validates it");
         Self {
             pending: VecDeque::new(),
@@ -240,18 +417,44 @@ impl FixupQueue {
             capacity,
             stats: FixupStats::default(),
             tracked_indexes: BTreeMap::new(),
+            scan_after: None,
+            active_timer: None,
+            next_timer_id: 0,
+            background_hint_sweep,
+            next_sweep_at: None,
+            closed: false,
             touch_seq: 0,
         }
     }
 
-    /// Registers an Active index for startup and overflow hint recovery.
-    fn register_index(&mut self, manifest: Arc<IndexManifest>) {
+    /// Registers or touches an Active index for persistent hint recovery.
+    ///
+    /// Returns whether a sleeping worker should be nudged (either because an
+    /// immediate scan was requested or because a new periodic sweep timer needs
+    /// a timer owner).
+    fn register_index(
+        &mut self,
+        manifest: Arc<IndexManifest>,
+        scan_now: bool,
+        now: Instant,
+    ) -> bool {
+        if self.closed {
+            return false;
+        }
+        self.ensure_tracked(manifest, scan_now);
+        let armed_sweep = self.ensure_sweep_scheduled(now);
+        scan_now || (armed_sweep && self.needs_timer_owner(now))
+    }
+
+    fn ensure_tracked(&mut self, manifest: Arc<IndexManifest>, scan_now: bool) {
         let index = manifest.logical_index_id();
         self.touch_seq = self.touch_seq.saturating_add(1);
         let seq = self.touch_seq;
         if let Some(entry) = self.tracked_indexes.get_mut(&index) {
             entry.manifest = manifest;
-            entry.request_immediate();
+            if scan_now {
+                entry.request_immediate();
+            }
             entry.last_touched = seq;
             return;
         }
@@ -272,46 +475,199 @@ impl FixupQueue {
                 self.tracked_indexes.remove(&id);
             }
         }
-        self.tracked_indexes.insert(
-            index,
-            TrackedIndex {
-                manifest,
-                cursor: None,
-                scan_need: ScanNeed::Now,
-                scanning: false,
-                rescan_on_completion: false,
-                consecutive_error_rescans: 0,
-                last_touched: seq,
-            },
-        );
+        self.tracked_indexes
+            .insert(index, TrackedIndex::new(manifest, scan_now, seq));
+    }
+
+    fn ensure_sweep_scheduled(&mut self, now: Instant) -> bool {
+        if let Some(interval) = self.background_hint_sweep
+            && !self.tracked_indexes.is_empty()
+            && self.next_sweep_at.is_none()
+        {
+            self.next_sweep_at = Some(now + half_jitter(interval));
+            return true;
+        }
+        false
     }
 
     fn unregister_index(&mut self, index: LogicalIndexId) {
         self.tracked_indexes.remove(&index);
+        if self.tracked_indexes.is_empty() {
+            self.next_sweep_at = None;
+        }
     }
 
-    fn has_pending_scan_or_timer(&self) -> bool {
-        self.tracked_indexes.values().any(|entry| {
-            !entry.scanning
-                && (entry.cursor.is_some() || !matches!(entry.scan_need, ScanNeed::None))
-        })
+    /// Returns the number of tracked indexes that currently have a due scan
+    /// (`cursor`, `ScanNeed::Now`, or `ScanNeed::At(t <= now)`). Future timers
+    /// (`ScanNeed::At(t > now)`) are deliberately excluded.
+    fn due_scan_count(&self, now: Instant) -> u64 {
+        let mut count = self
+            .tracked_indexes
+            .values()
+            .filter(|entry| entry.is_due(now))
+            .count() as u64;
+        if count == 0
+            && !self.tracked_indexes.is_empty()
+            && self.next_sweep_at.is_some_and(|at| at <= now)
+        {
+            count = self
+                .tracked_indexes
+                .values()
+                .filter(|entry| {
+                    !entry.scanning
+                        && entry.cursor.is_none()
+                        && matches!(entry.scan_need, ScanNeed::None)
+                })
+                .count() as u64;
+        }
+        count
     }
 
-    /// Picks the next bounded hint-recovery scan page when the queue is empty.
+    /// Returns the earliest future wakeup deadline across tracked indexes and
+    /// the optional periodic background hint sweep.
+    fn earliest_future_deadline(&self, now: Instant) -> Option<Instant> {
+        let mut earliest: Option<Instant> = None;
+        for entry in self.tracked_indexes.values() {
+            if !entry.scanning
+                && entry.cursor.is_none()
+                && let ScanNeed::At(at) = entry.scan_need
+                && at > now
+            {
+                earliest = Some(earliest.map_or(at, |existing| existing.min(at)));
+            }
+        }
+        if !self.tracked_indexes.is_empty()
+            && let Some(sweep_at) = self.next_sweep_at
+            && sweep_at > now
+        {
+            earliest = Some(earliest.map_or(sweep_at, |existing| existing.min(sweep_at)));
+        }
+        earliest
+    }
+
+    /// Returns whether a future timer exists that is unarmed or strictly
+    /// earlier than the currently armed single-worker timer.
+    fn needs_timer_owner(&self, now: Instant) -> bool {
+        let Some(deadline) = self.earliest_future_deadline(now) else {
+            return false;
+        };
+        match self.active_timer {
+            None => true,
+            Some(armed) => deadline < armed.deadline,
+        }
+    }
+
+    /// Picks the next bounded hint-recovery scan page when the queue is empty,
+    /// advancing round-robin across `tracked_indexes` and assigning at most one
+    /// idle worker to own any future timer.
     fn next_scan_job(&mut self, now: Instant) -> ScanSchedule {
+        if self.closed {
+            return ScanSchedule::Wait(None);
+        }
+        if let Some(interval) = self.background_hint_sweep {
+            if self.tracked_indexes.is_empty() {
+                self.next_sweep_at = None;
+            } else {
+                match self.next_sweep_at {
+                    None => self.next_sweep_at = Some(now + half_jitter(interval)),
+                    Some(at) if at <= now => {
+                        self.next_sweep_at = Some(now + half_jitter(interval));
+                        for entry in self.tracked_indexes.values_mut() {
+                            if !entry.scanning
+                                && entry.cursor.is_none()
+                                && matches!(entry.scan_need, ScanNeed::None)
+                            {
+                                entry.scan_need = ScanNeed::Now;
+                            }
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+
         let free_slots = self.capacity.saturating_sub(self.backlog());
         if free_slots == 0 {
             return ScanSchedule::Wait(None);
         }
         let item_limit = free_slots.min(HINT_SCAN_PAGE_ITEMS);
         let mut earliest_retry: Option<Instant> = None;
-        for (&index, entry) in &mut self.tracked_indexes {
+
+        // Round-robin: visit `(scan_after, ..)` first, then wrap `(..=scan_after)`.
+        let selected = if let Some(after) = self.scan_after {
+            Self::pick_from_range(
+                self.tracked_indexes
+                    .range_mut((Bound::Excluded(after), Bound::Unbounded)),
+                now,
+                item_limit,
+                &mut earliest_retry,
+            )
+            .or_else(|| {
+                Self::pick_from_range(
+                    self.tracked_indexes
+                        .range_mut((Bound::Unbounded, Bound::Included(after))),
+                    now,
+                    item_limit,
+                    &mut earliest_retry,
+                )
+            })
+        } else {
+            Self::pick_from_range(
+                self.tracked_indexes.iter_mut(),
+                now,
+                item_limit,
+                &mut earliest_retry,
+            )
+        };
+
+        if let Some(job) = selected {
+            self.scan_after = Some(job.index);
+            return ScanSchedule::Run(job);
+        }
+
+        if !self.tracked_indexes.is_empty()
+            && let Some(sweep_at) = self.next_sweep_at
+            && sweep_at > now
+        {
+            earliest_retry =
+                Some(earliest_retry.map_or(sweep_at, |existing| existing.min(sweep_at)));
+        }
+
+        match earliest_retry {
+            None => ScanSchedule::Wait(None),
+            Some(deadline) => {
+                let should_own = match self.active_timer {
+                    None => true,
+                    Some(armed) => deadline < armed.deadline,
+                };
+                if should_own {
+                    self.next_timer_id = self.next_timer_id.wrapping_add(1);
+                    let claim = TimerClaim {
+                        id: self.next_timer_id,
+                        deadline,
+                    };
+                    self.active_timer = Some(claim);
+                    ScanSchedule::Wait(Some(claim))
+                } else {
+                    ScanSchedule::Wait(None)
+                }
+            }
+        }
+    }
+
+    fn pick_from_range<'a>(
+        iter: impl Iterator<Item = (&'a LogicalIndexId, &'a mut TrackedIndex)>,
+        now: Instant,
+        item_limit: usize,
+        earliest_retry: &mut Option<Instant>,
+    ) -> Option<ScanJob> {
+        for (&index, entry) in iter {
             if entry.scanning {
                 continue;
             }
             if let Some(cursor) = entry.cursor.take() {
                 entry.scanning = true;
-                return ScanSchedule::Run(ScanJob {
+                return Some(ScanJob {
                     index,
                     manifest: Arc::clone(&entry.manifest),
                     cursor: Some(cursor),
@@ -321,12 +677,13 @@ impl FixupQueue {
             match entry.scan_need {
                 ScanNeed::None => {}
                 ScanNeed::At(at) if at > now => {
-                    earliest_retry = Some(earliest_retry.map_or(at, |existing| existing.min(at)));
+                    *earliest_retry = Some(earliest_retry.map_or(at, |existing| existing.min(at)));
                 }
                 ScanNeed::Now | ScanNeed::At(_) => {
                     entry.scan_need = ScanNeed::None;
+                    entry.error_rescan_pending = false;
                     entry.scanning = true;
-                    return ScanSchedule::Run(ScanJob {
+                    return Some(ScanJob {
                         index,
                         manifest: Arc::clone(&entry.manifest),
                         cursor: None,
@@ -335,46 +692,80 @@ impl FixupQueue {
                 }
             }
         }
-        ScanSchedule::Wait(earliest_retry)
+        None
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "applies fixup execution outcome to per-index and per-tree tracking in one queue-lock pass"
+    )]
     fn apply_outcome(
         &mut self,
-        index: LogicalIndexId,
+        manifest: &Arc<IndexManifest>,
+        tree_key: &TreeKey,
+        partition: PartitionKey,
         action: RecoveryAction,
         made_progress: bool,
         config: &RuntimeConfig,
-    ) {
+        now: Instant,
+        batch: &mut AdmissionBatch,
+    ) -> OutcomeEffect {
+        let index = manifest.logical_index_id();
         if matches!(
             action,
             RecoveryAction::Error(ErrorKind::IndexNotFound | ErrorKind::IndexDropping)
         ) {
             self.unregister_index(index);
-            return;
+            return OutcomeEffect {
+                saturated: None,
+                unregistered: Some(index),
+            };
         }
-        let Some(entry) = self.tracked_indexes.get_mut(&index) else {
-            return;
-        };
-        if made_progress {
-            entry.consecutive_error_rescans = 0;
+
+        let mut effect = OutcomeEffect::default();
+        let needs_tracking = matches!(
+            action,
+            RecoveryAction::Defer(_) | RecoveryAction::WaitForCompletion
+        ) || matches!(action, RecoveryAction::Error(kind) if is_transient_fixup_error(kind));
+        if needs_tracking && !self.closed && !self.tracked_indexes.contains_key(&index) {
+            self.ensure_tracked(Arc::clone(manifest), false);
         }
-        match action {
-            RecoveryAction::None => {}
-            RecoveryAction::Defer(wait) => entry.schedule_at(Instant::now() + wait),
-            RecoveryAction::WaitForCompletion => entry.rescan_on_completion = true,
-            RecoveryAction::TopologyCompleted => {
-                if entry.rescan_on_completion {
-                    entry.rescan_on_completion = false;
-                    entry.scan_need = ScanNeed::Now;
-                }
+        let unblocked = {
+            let Some(entry) = self.tracked_indexes.get_mut(&index) else {
+                return effect;
+            };
+            if made_progress {
+                entry.consecutive_error_rescans = 0;
             }
-            RecoveryAction::Error(
-                ErrorKind::ContentionExhausted
-                | ErrorKind::CommitOutcomeUnknown
-                | ErrorKind::RetryableAbort,
-            ) => entry.schedule_transient_error(config, Instant::now()),
-            RecoveryAction::Error(_) => {}
+            match action {
+                RecoveryAction::None => Unblocked::None,
+                RecoveryAction::Defer(wait) => {
+                    entry.schedule_at(now + wait);
+                    Unblocked::None
+                }
+                RecoveryAction::WaitForCompletion => {
+                    entry.record_blocked(tree_key, partition);
+                    Unblocked::None
+                }
+                RecoveryAction::TopologyCompleted => entry.take_unblocked(tree_key),
+                RecoveryAction::Error(kind) if is_transient_fixup_error(kind) => {
+                    effect.saturated = entry.schedule_transient_error(index, kind, config, now);
+                    Unblocked::None
+                }
+                RecoveryAction::Error(_) => Unblocked::None,
+            }
+        };
+
+        if let Unblocked::Partitions(partitions) = unblocked {
+            let reoffered = self.offer_batch(
+                manifest,
+                partitions
+                    .into_iter()
+                    .map(|blocked| (tree_key.clone(), blocked)),
+            );
+            batch.merge(reoffered);
         }
+        effect
     }
 
     fn backlog(&self) -> usize {
@@ -383,15 +774,16 @@ impl FixupQueue {
 
     /// Admits one offered Fixup under the deduplication and capacity policy.
     fn offer(&mut self, key: FixupKey, manifest: &Arc<IndexManifest>) -> FixupAdmission {
+        debug_assert!(!self.closed);
         if self.admitted.contains(&key) {
             self.stats.duplicate = self.stats.duplicate.saturating_add(1);
             return FixupAdmission::Duplicate;
         }
         if self.backlog() >= self.capacity {
             self.stats.saturated = self.stats.saturated.saturating_add(1);
-            if let Some(entry) = self.tracked_indexes.get_mut(&key.index) {
-                entry.request_immediate();
-            }
+            // Touch or re-insert even if LRU-evicted so persistent hints still
+            // recover dropped offers once queue capacity frees up.
+            self.ensure_tracked(Arc::clone(manifest), true);
             return FixupAdmission::Saturated;
         }
         self.admitted.insert(key.clone());
@@ -408,6 +800,9 @@ impl FixupQueue {
     where
         I: IntoIterator<Item = (TreeKey, PartitionKey)>,
     {
+        if self.closed {
+            return AdmissionBatch::default();
+        }
         let index = manifest.logical_index_id();
         let mut batch = AdmissionBatch::default();
         for (tree_key, partition) in partitions {
@@ -427,8 +822,8 @@ impl FixupQueue {
         self.pending.pop_front()
     }
 
-    fn finish(&mut self, key: &FixupKey) {
-        self.admitted.remove(key);
+    fn finish(&mut self, key: &FixupKey) -> bool {
+        self.admitted.remove(key)
     }
 
     fn yield_back(&mut self, offer: &FixupOffer) {
@@ -440,28 +835,87 @@ impl FixupQueue {
         });
     }
 
-    /// Drops every pending Fixup, keeping only running admissions.
+    /// Drops every pending Fixup, keeping only running admissions, and returns
+    /// how many pending slots were removed.
     fn drain_pending(&mut self) -> usize {
+        let mut removed = 0_usize;
         while let Some(offer) = self.pending.pop_front() {
-            self.admitted.remove(&offer.key);
+            if self.admitted.remove(&offer.key) {
+                removed += 1;
+            }
         }
-        self.backlog()
+        removed
     }
+
+    /// Closes queue admission once on shutdown and returns how many pending
+    /// slots were drained.
+    fn close_for_shutdown(&mut self) -> usize {
+        self.closed = true;
+        let drained = self.drain_pending();
+        self.tracked_indexes.clear();
+        self.next_sweep_at = None;
+        self.active_timer = None;
+        drained
+    }
+}
+
+/// Shuffles scanned hints in-place using per-process entropy so concurrent
+/// writer processes do not stampede on the lexicographically first partition.
+fn shuffle_hints(hints: &mut [(TreeKey, PartitionKey)]) {
+    if hints.len() <= 1 {
+        return;
+    }
+    let mut state = next_jitter_word();
+    for i in (1..hints.len()).rev() {
+        state = xxh3_64(&state.to_le_bytes());
+        let j = (state as usize) % (i + 1);
+        hints.swap(i, j);
+    }
+}
+
+fn lock_queue(fixups: &Mutex<FixupQueue>) -> MutexGuard<'_, FixupQueue> {
+    fixups
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn backlog_delta(before: usize, after: usize) -> isize {
+    isize::try_from(after)
+        .unwrap_or(isize::MAX)
+        .saturating_sub(isize::try_from(before).unwrap_or(isize::MAX))
 }
 
 impl<B: Backend> RuntimeInner<B> {
     /// Registers an Active Logical Index for bounded persistent-hint recovery.
-    pub(crate) fn register_index_for_maintenance(&self, manifest: &Arc<IndexManifest>) {
-        if self.config().maintenance_workers() == 0 || !self.is_accepting() {
+    ///
+    /// Pass `scan_now = false` for freshly created empty indexes and freshly
+    /// published Bulk Build indexes (which are guaranteed to hold zero hints),
+    /// and `scan_now = true` for `open_index` and idempotent create reopens.
+    pub(crate) fn register_index_for_maintenance(
+        &self,
+        manifest: &Arc<IndexManifest>,
+        scan_now: bool,
+    ) {
+        let Some(fixups) = &self.fixups else {
+            return;
+        };
+        if !self.is_accepting() {
             return;
         }
-        self.lock_fixups().register_index(Arc::clone(manifest));
-        self.fixup_available.notify_one();
+        let should_wake =
+            lock_queue(fixups).register_index(Arc::clone(manifest), scan_now, Instant::now());
+        if should_wake {
+            self.fixup_available.notify_one();
+        }
     }
 
-    /// Unregisters a dropped Logical Index from persistent hint recovery.
+    /// Unregisters a dropped Logical Index from persistent hint recovery and
+    /// evicts its pooled Partition Key cursors.
     pub(crate) fn unregister_index_for_maintenance(&self, index: LogicalIndexId) {
-        self.lock_fixups().unregister_index(index);
+        if let Some(fixups) = &self.fixups {
+            lock_queue(fixups).unregister_index(index);
+        }
+        self.key_pool.evict_index(index);
     }
 
     /// Offers one batch of discovered partitions to the bounded Fixup queue.
@@ -469,24 +923,40 @@ impl<B: Backend> RuntimeInner<B> {
     where
         I: IntoIterator<Item = (TreeKey, PartitionKey)>,
     {
-        if self.config().maintenance_workers() == 0 || !self.is_accepting() {
+        let Some(fixups) = &self.fixups else {
+            return;
+        };
+        if !self.is_accepting() {
             return;
         }
-        let batch = self.lock_fixups().offer_batch(manifest, partitions);
+        let (batch, delta) = {
+            let mut queue = lock_queue(fixups);
+            let before = queue.backlog();
+            let batch = queue.offer_batch(manifest, partitions);
+            let after = queue.backlog();
+            (batch, backlog_delta(before, after))
+        };
         // Facade calls and wakeups stay outside the queue lock.
         batch.report();
-        self.report_fixup_backlog(metrics::fixup_backlog);
-        self.wake_workers(batch.enqueued);
+        if batch.enqueued > 0 {
+            metrics::fixup_backlog_delta(delta);
+            self.wake_workers(batch.enqueued);
+        }
     }
 
     /// Returns the cumulative Fixup queue statistics.
     pub(crate) fn fixup_stats(&self) -> FixupStats {
-        self.lock_fixups().stats
+        self.fixups
+            .as_ref()
+            .map_or_else(FixupStats::default, |fixups| lock_queue(fixups).stats)
     }
 
     /// Starts the configured maintenance workers, counted in Runtime activity
     /// until they exit so the backend stays alive across every bounded step.
     pub(crate) fn start_maintenance(self: &Arc<Self>) {
+        if self.fixups.is_none() {
+            return;
+        }
         for _ in 0..self.config().maintenance_workers() {
             self.begin_worker_activity();
             let guard = WorkerGuard {
@@ -499,20 +969,18 @@ impl<B: Backend> RuntimeInner<B> {
     /// Stops Fixup admission and cancels queued work that has not begun.
     pub(crate) fn stop_maintenance(&self) {
         self.maintenance_cancel.cancel();
-        self.clear_queue_for_shutdown();
-    }
-
-    fn clear_queue_for_shutdown(&self) {
-        {
-            let mut queue = self.lock_fixups();
-            queue.drain_pending();
-            queue.tracked_indexes.clear();
+        if let Some(fixups) = &self.fixups {
+            let drained = lock_queue(fixups).close_for_shutdown();
+            if drained > 0 {
+                metrics::fixup_backlog_delta(backlog_delta(drained, 0));
+            }
         }
-        self.report_fixup_backlog(metrics::fixup_backlog);
+        self.key_pool.clear();
     }
 
     fn wake_workers(&self, count: u64) {
-        for _ in 0..count {
+        let max_wakes = u64::try_from(self.config().maintenance_workers()).unwrap_or(u64::MAX);
+        for _ in 0..count.min(max_wakes) {
             self.fixup_available.notify_one();
         }
     }
@@ -520,40 +988,58 @@ impl<B: Backend> RuntimeInner<B> {
     /// Waits for the next Fixup, running bounded persistent-hint recovery scans
     /// when the in-memory queue is empty, or returns `None` once stopped.
     async fn next_fixup(&self) -> Option<FixupOffer> {
+        let fixups = self.fixups.as_ref()?;
         loop {
             let notified = self.fixup_available.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             if self.maintenance_cancel.is_cancelled() {
-                self.clear_queue_for_shutdown();
                 return None;
             }
-            let schedule = {
-                let mut queue = self.lock_fixups();
-                if let Some(offer) = queue.pop() {
-                    return Some(offer);
+            let now = Instant::now();
+            let (popped, handoff_timer, schedule) = {
+                let mut queue = lock_queue(fixups);
+                if queue.closed {
+                    return None;
                 }
-                queue.next_scan_job(Instant::now())
+                if let Some(offer) = queue.pop() {
+                    let handoff = self.config().maintenance_workers() > 1
+                        && (queue.needs_timer_owner(now)
+                            || (queue.backlog() < queue.capacity && queue.due_scan_count(now) > 0));
+                    (Some(offer), handoff, None)
+                } else {
+                    (None, false, Some(queue.next_scan_job(now)))
+                }
             };
-            match schedule {
+            if let Some(offer) = popped {
+                if handoff_timer {
+                    self.fixup_available.notify_one();
+                }
+                return Some(offer);
+            }
+            match schedule? {
                 ScanSchedule::Run(job) => {
                     self.run_hint_scan_page(job).await;
                 }
-                ScanSchedule::Wait(deadline) => {
+                ScanSchedule::Wait(claim) => {
+                    let _timer_guard = claim.map(|claim| TimerGuard {
+                        inner: self,
+                        timer_id: claim.id,
+                    });
                     let sleep = async {
-                        match deadline {
-                            Some(at) => {
-                                tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await
+                        match claim {
+                            Some(claim) => {
+                                tokio::time::sleep_until(tokio::time::Instant::from_std(
+                                    claim.deadline,
+                                ))
+                                .await
                             }
                             None => std::future::pending().await,
                         }
                     };
                     tokio::select! {
                         biased;
-                        () = self.maintenance_cancel.cancelled() => {
-                            self.clear_queue_for_shutdown();
-                            return None;
-                        }
+                        () = self.maintenance_cancel.cancelled() => return None,
                         () = notified => {}
                         () = sleep => {}
                     }
@@ -562,8 +1048,12 @@ impl<B: Backend> RuntimeInner<B> {
         }
     }
 
-    /// Scans one bounded page of persisted `MaintenanceHint`s and enqueues them.
+    /// Scans one bounded page of persisted `MaintenanceHint`s, shuffles it to
+    /// spread multi-writer load, and enqueues it.
     async fn run_hint_scan_page(&self, job: ScanJob) {
+        let Some(fixups) = &self.fixups else {
+            return;
+        };
         let mut scan_guard = ScanningGuard {
             inner: self,
             index: job.index,
@@ -585,12 +1075,25 @@ impl<B: Backend> RuntimeInner<B> {
         }
         .await;
 
-        let batch = {
-            let mut queue = self.lock_fixups();
+        let scanned = scanned.map(|(mut hints, next_cursor)| {
+            shuffle_hints(&mut hints);
+            (hints, next_cursor)
+        });
+
+        let (batch, delta, saturated, unregistered) = {
+            let mut queue = lock_queue(fixups);
             scan_guard.active = false;
-            match scanned {
+            let before = queue.backlog();
+            let mut saturated = None;
+            let mut unregistered = None;
+            let batch = match scanned {
                 Ok((hints, next_cursor)) => {
-                    let batch = if !self.maintenance_cancel.is_cancelled() && self.is_accepting() {
+                    let empty_full_scan =
+                        job.cursor.is_none() && next_cursor.is_none() && hints.is_empty();
+                    let batch = if !queue.closed
+                        && !self.maintenance_cancel.is_cancelled()
+                        && self.is_accepting()
+                    {
                         queue.offer_batch(&job.manifest, hints)
                     } else {
                         AdmissionBatch::default()
@@ -598,6 +1101,9 @@ impl<B: Backend> RuntimeInner<B> {
                     if let Some(entry) = queue.tracked_indexes.get_mut(&job.index) {
                         entry.scanning = false;
                         entry.cursor = next_cursor;
+                        if empty_full_scan {
+                            entry.consecutive_error_rescans = 0;
+                        }
                     }
                     batch
                 }
@@ -608,54 +1114,65 @@ impl<B: Backend> RuntimeInner<B> {
                     ) =>
                 {
                     queue.unregister_index(job.index);
+                    unregistered = Some(job.index);
                     AdmissionBatch::default()
                 }
                 Err(error) => {
+                    let closed = queue.closed;
                     if let Some(entry) = queue.tracked_indexes.get_mut(&job.index) {
                         entry.scanning = false;
                         entry.cursor = None;
-                        if error.kind() != ErrorKind::Corruption
+                        if is_transient_fixup_error(error.kind())
+                            && !closed
                             && !self.maintenance_cancel.is_cancelled()
                         {
-                            entry.schedule_transient_error(self.config(), Instant::now());
+                            saturated = entry.schedule_transient_error(
+                                job.index,
+                                error.kind(),
+                                self.config(),
+                                Instant::now(),
+                            );
                         }
                     }
                     AdmissionBatch::default()
                 }
-            }
+            };
+            let after = queue.backlog();
+            (batch, backlog_delta(before, after), saturated, unregistered)
         };
+        if let Some(index) = unregistered {
+            self.key_pool.evict_index(index);
+        }
+        if let Some(sat) = saturated {
+            metrics::fixup_recovery_saturated(sat.error_kind);
+            trace::fixup_recovery_backoff_saturated(sat.index, sat.error_kind, sat.attempt);
+        }
         // Facade calls and wakeups stay outside the queue lock.
         batch.report();
         if batch.enqueued > 0 {
-            self.report_fixup_backlog(metrics::fixup_backlog);
+            metrics::fixup_backlog_delta(delta);
             self.wake_workers(batch.enqueued.saturating_sub(1));
         }
     }
+}
 
-    /// Publishes the latest backlog without racing an older gauge update.
-    ///
-    /// Recorder callbacks never hold the queue lock.
-    fn report_fixup_backlog(&self, mut publish: impl FnMut(usize)) {
-        loop {
-            let reporting = match self.fixup_reporting.try_lock() {
-                Ok(guard) => guard,
-                Err(std::sync::TryLockError::WouldBlock) => return,
-                // A recorder panic cannot damage the queue or this unit guard.
-                Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
-            };
-            let backlog = self.lock_fixups().backlog();
-            publish(backlog);
-            drop(reporting);
-            if self.lock_fixups().backlog() == backlog {
-                return;
+/// Releases single-worker timer ownership when an idle worker wakes or drops.
+struct TimerGuard<'a, B: Backend> {
+    inner: &'a RuntimeInner<B>,
+    timer_id: u64,
+}
+
+impl<B: Backend> Drop for TimerGuard<'_, B> {
+    fn drop(&mut self) {
+        if let Some(fixups) = &self.inner.fixups {
+            let mut queue = lock_queue(fixups);
+            if queue
+                .active_timer
+                .is_some_and(|armed| armed.id == self.timer_id)
+            {
+                queue.active_timer = None;
             }
         }
-    }
-
-    fn lock_fixups(&self) -> MutexGuard<'_, FixupQueue> {
-        self.fixups
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
@@ -669,11 +1186,8 @@ struct ScanningGuard<'a, B: Backend> {
 impl<B: Backend> Drop for ScanningGuard<'_, B> {
     fn drop(&mut self) {
         if self.active
-            && let Some(entry) = self
-                .inner
-                .lock_fixups()
-                .tracked_indexes
-                .get_mut(&self.index)
+            && let Some(fixups) = &self.inner.fixups
+            && let Some(entry) = lock_queue(fixups).tracked_indexes.get_mut(&self.index)
         {
             entry.scanning = false;
         }
@@ -697,11 +1211,10 @@ async fn run_worker<B: Backend>(guard: WorkerGuard<B>) {
             execution
         };
         metrics::fixup_execution(execution);
-        inner.lock_fixups().stats.record(execution);
     }
 }
 
-/// Releases a running Fixup's queue slot even when the worker is aborted.
+/// Releases a running Fixup's queue slot and records stats even on task abort.
 struct RunningFixup<'a, B: Backend> {
     inner: &'a RuntimeInner<B>,
     offer: &'a FixupOffer,
@@ -710,10 +1223,22 @@ struct RunningFixup<'a, B: Backend> {
 
 impl<B: Backend> Drop for RunningFixup<'_, B> {
     fn drop(&mut self) {
-        let accepting = self.inner.is_accepting() && !self.inner.maintenance_cancel.is_cancelled();
+        let Some(fixups) = &self.inner.fixups else {
+            return;
+        };
         let outcome = self.outcome.take();
-        let (can_yield, batch, wake_for_scan) = {
-            let mut queue = self.inner.lock_fixups();
+        let now = Instant::now();
+        let max_other_workers =
+            u64::try_from(self.inner.config().maintenance_workers().saturating_sub(1)).unwrap_or(0);
+        let (batch, delta, wakes, effect) = {
+            let mut queue = lock_queue(fixups);
+            let before = queue.backlog();
+            if let Some(out) = &outcome {
+                queue.stats.record(out.execution);
+            }
+            let accepting = !queue.closed
+                && self.inner.is_accepting()
+                && !self.inner.maintenance_cancel.is_cancelled();
             let can_yield = accepting
                 && outcome
                     .as_ref()
@@ -723,36 +1248,72 @@ impl<B: Backend> Drop for RunningFixup<'_, B> {
             } else {
                 queue.finish(&self.offer.key);
             }
-            let batch = if accepting && let Some(out) = outcome {
-                let batch = queue.offer_batch(
+            let mut batch = AdmissionBatch::default();
+            let effect = if accepting && let Some(out) = outcome {
+                batch = queue.offer_batch(
                     &self.offer.manifest,
                     out.followups
                         .into_iter()
                         .map(|partition| (self.offer.key.tree_key.clone(), partition)),
                 );
                 queue.apply_outcome(
-                    self.offer.key.index,
+                    &self.offer.manifest,
+                    &self.offer.key.tree_key,
+                    self.offer.key.partition,
                     out.action,
                     out.made_progress,
                     self.inner.config(),
-                );
-                batch
+                    now,
+                    &mut batch,
+                )
             } else {
-                AdmissionBatch::default()
+                OutcomeEffect::default()
             };
-            let wake_for_scan = accepting && !can_yield && queue.has_pending_scan_or_timer();
-            (can_yield, batch, wake_for_scan)
+            let after = queue.backlog();
+            let delta = backlog_delta(before, after);
+
+            // This worker is immediately looping back to `next_fixup()`, so it
+            // handles 1 added item, 1 due scan, or timer ownership itself. Only
+            // wake other idle workers for surplus work beyond what this worker
+            // will immediately consume.
+            let wakes = if !accepting || max_other_workers == 0 {
+                0
+            } else {
+                let added = u64::from(can_yield) + batch.enqueued;
+                let has_capacity = queue.backlog() < queue.capacity;
+                let due_scans = if has_capacity {
+                    queue.due_scan_count(now)
+                } else {
+                    0
+                };
+                let raw = if added > 0 {
+                    let extra_items = added.saturating_sub(1);
+                    let extra_timer = u64::from(due_scans == 0 && queue.needs_timer_owner(now));
+                    extra_items + due_scans + extra_timer
+                } else if queue.pending.is_empty() {
+                    due_scans.saturating_sub(1)
+                } else if due_scans > 0 {
+                    due_scans
+                } else {
+                    u64::from(queue.needs_timer_owner(now))
+                };
+                raw.min(max_other_workers)
+            };
+            (batch, delta, wakes, effect)
         };
+
+        if let Some(index) = effect.unregistered {
+            self.inner.key_pool.evict_index(index);
+        }
+        if let Some(sat) = effect.saturated {
+            metrics::fixup_recovery_saturated(sat.error_kind);
+            trace::fixup_recovery_backoff_saturated(sat.index, sat.error_kind, sat.attempt);
+        }
         batch.report();
-        self.inner.report_fixup_backlog(metrics::fixup_backlog);
-        let wakes = if can_yield {
-            1
-        } else if batch.enqueued > 0 {
-            batch.enqueued
-        } else {
-            u64::from(wake_for_scan)
-        };
-        self.inner.wake_workers(wakes);
+        metrics::fixup_backlog_delta(delta);
+        if wakes > 0 {
+            self.inner.wake_workers(wakes);
+        }
     }
 }
 
@@ -789,8 +1350,9 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
             maintenance_fixup::StepPolicy {
                 now_unix_millis: now_unix_millis(),
                 recovery: recovery.take(),
+                runtime: Some(inner.as_ref()),
                 retry: &retry,
-                graph: Some(&inner.graph_maintenance),
+                graph: inner.graph_maintenance.as_ref(),
             },
         )
         .await;
@@ -802,7 +1364,6 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
                         &offer.manifest,
                         &key.tree_key,
                         key.partition,
-                        &retry,
                         &inner.maintenance_cancel,
                     )
                     .await;
@@ -884,44 +1445,32 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
 }
 
 /// Best-effort, update-protected deletion of a stale `MaintenanceHint`.
+///
+/// Advisory cleanup runs a single cancellation-aware write attempt and drops on
+/// conflict or error; any remaining hint is harmlessly re-checked later.
 async fn clear_stale_hint<B: Backend>(
     backend: &B,
     manifest: &IndexManifest,
     tree_key: &TreeKey,
     partition: PartitionKey,
-    retry: &RetryPolicy,
     cancel: &tokio_util::sync::CancellationToken,
 ) {
-    let mut failed_attempts = 0_u32;
-    loop {
-        if cancel.is_cancelled() {
-            return;
+    if cancel.is_cancelled() {
+        return;
+    }
+    let Ok(mut txn) = writes::open_validated_write(backend, manifest).await else {
+        return;
+    };
+    if cancel.is_cancelled() {
+        txn.rollback().await;
+        return;
+    }
+    match maintenance_hints::delete_if_stale(&mut txn, tree_key, partition).await {
+        Ok(true) if !cancel.is_cancelled() => {
+            let _ = txn.commit().await;
         }
-        let attempted = async {
-            let mut txn = writes::open_validated_write(backend, manifest).await?;
-            match maintenance_hints::delete_if_stale(&mut txn, tree_key, partition).await {
-                Ok(true) => txn.commit().await,
-                Ok(false) => {
-                    txn.rollback().await;
-                    Ok(())
-                }
-                Err(error) => {
-                    txn.rollback().await;
-                    Err(error)
-                }
-            }
-        }
-        .await;
-        match attempted {
-            Ok(()) => return,
-            Err(error) if error.kind() == ErrorKind::RetryableAbort => {
-                if retry.would_exhaust(failed_attempts) {
-                    return;
-                }
-                retry.wait(failed_attempts).await;
-                failed_attempts += 1;
-            }
-            Err(_) => return,
+        Ok(_) | Err(_) => {
+            txn.rollback().await;
         }
     }
 }
@@ -982,7 +1531,7 @@ mod tests {
     #[test]
     fn duplicate_offers_coalesce_while_pending() {
         let manifest = manifest(1);
-        let mut queue = FixupQueue::new(4);
+        let mut queue = FixupQueue::new(4, None);
         assert_eq!(
             queue.offer(key(&manifest, 1, 1), &manifest),
             FixupAdmission::Enqueued
@@ -1010,7 +1559,7 @@ mod tests {
     #[test]
     fn saturation_drops_offers_and_running_slots_count() {
         let manifest = manifest(1);
-        let mut queue = FixupQueue::new(2);
+        let mut queue = FixupQueue::new(2, None);
         assert_eq!(
             queue.offer(key(&manifest, 1, 1), &manifest),
             FixupAdmission::Enqueued
@@ -1025,6 +1574,8 @@ mod tests {
             FixupAdmission::Saturated
         );
         assert_eq!(queue.stats.saturated, 1);
+        // Saturation re-inserts / marks the index for immediate hint recovery.
+        assert!(queue.due_scan_count(Instant::now()) == 1);
 
         // A running Fixup keeps its slot against new offers.
         let first = queue.pop().expect("one pending offer");
@@ -1039,7 +1590,7 @@ mod tests {
             FixupAdmission::Duplicate
         );
 
-        queue.finish(&first.key);
+        assert!(queue.finish(&first.key));
         assert_eq!(queue.backlog(), 1);
         // The still-pending second offer keeps its slot; the freed slot
         // admits again.
@@ -1052,15 +1603,15 @@ mod tests {
         assert_eq!(second.key.partition.get(), 2);
         let third = queue.pop().expect("pending offer");
         assert_eq!(third.key.partition.get(), 3);
-        queue.finish(&second.key);
-        queue.finish(&third.key);
+        assert!(queue.finish(&second.key));
+        assert!(queue.finish(&third.key));
         assert!(queue.admitted.is_empty());
     }
 
     #[test]
     fn pop_is_fifo_and_drain_keeps_running() {
         let manifest = manifest(1);
-        let mut queue = FixupQueue::new(4);
+        let mut queue = FixupQueue::new(4, None);
         for partition in 1..=3_u64 {
             assert_eq!(
                 queue.offer(key(&manifest, 1, partition), &manifest),
@@ -1069,99 +1620,326 @@ mod tests {
         }
         let first = queue.pop().expect("first pending");
         assert_eq!(first.key.partition.get(), 1);
-        queue.drain_pending();
+        assert_eq!(queue.drain_pending(), 2);
         // Pending work is cancelled; the running admission survives.
         assert!(queue.pending.is_empty());
         assert_eq!(queue.backlog(), 1);
         assert_eq!(queue.admitted.len(), 1);
         assert!(queue.pop().is_none());
-        queue.finish(&first.key);
+        assert!(queue.finish(&first.key));
         assert!(queue.admitted.is_empty());
         assert_eq!(queue.backlog(), 0);
+    }
+
+    #[test]
+    fn transient_error_wave_increments_once_handles_backend_and_never_abandons() {
+        let config = RuntimeConfig::default()
+            .with_retry_backoff(Duration::from_millis(10), Duration::from_millis(100))
+            .expect("config");
+        let m = manifest(1);
+        let mut queue = FixupQueue::new(16, None);
+        let now = Instant::now();
+        queue.register_index(Arc::clone(&m), false, now);
+
+        // 8 concurrent worker failures (including ErrorKind::Backend) count as 1 wave.
+        let mut batch = AdmissionBatch::default();
+        for worker in 0..8_u64 {
+            let eff = queue.apply_outcome(
+                &m,
+                &tree_key(1),
+                pk(worker + 1),
+                RecoveryAction::Error(ErrorKind::Backend),
+                false,
+                &config,
+                now,
+                &mut batch,
+            );
+            assert!(eff.saturated.is_none());
+        }
+        let entry = queue.tracked_indexes.get(&m.logical_index_id()).unwrap();
+        assert_eq!(entry.consecutive_error_rescans, 1);
+        assert!(matches!(entry.scan_need, ScanNeed::At(_)));
+
+        // With initial=10ms and max=30s, waves 1..=11 have pre-jitter intervals
+        // 20ms..=20.48s (< 30s) and must not emit premature saturation signals;
+        // wave 12 (40.96s -> capped at 30s) and beyond emit once per wave while
+        // keeping ScanNeed::At scheduled (never abandoned).
+        let mut t = now;
+        let mut saw_saturated = 0_u32;
+        for wave in 1..=15_u32 {
+            t += Duration::from_secs(60);
+            let ScanSchedule::Run(job) = queue.next_scan_job(t) else {
+                panic!("expected rescan wave to remain scheduled forever");
+            };
+            assert_eq!(job.index, m.logical_index_id());
+            queue.tracked_indexes.get_mut(&job.index).unwrap().scanning = false;
+            let eff = queue.apply_outcome(
+                &m,
+                &tree_key(1),
+                pk(1),
+                RecoveryAction::Error(ErrorKind::Backend),
+                false,
+                &config,
+                t,
+                &mut batch,
+            );
+            if wave < 12 {
+                assert!(
+                    eff.saturated.is_none(),
+                    "wave {wave} must not saturate before reaching 30s cap"
+                );
+            } else {
+                let sat = eff
+                    .saturated
+                    .expect("saturated wave must emit recovery signal");
+                assert_eq!(sat.error_kind, ErrorKind::Backend);
+                assert_eq!(sat.attempt, wave + 1);
+                saw_saturated += 1;
+            }
+            let entry = queue.tracked_indexes.get(&m.logical_index_id()).unwrap();
+            assert!(
+                matches!(entry.scan_need, ScanNeed::At(_)),
+                "transient error recovery must never silently abandon"
+            );
+        }
+        assert_eq!(saw_saturated, 4);
+
+        // Progress resets consecutive_error_rescans back to zero.
+        queue.apply_outcome(
+            &m,
+            &tree_key(1),
+            pk(1),
+            RecoveryAction::None,
+            true,
+            &config,
+            t,
+            &mut batch,
+        );
+        assert_eq!(
+            queue
+                .tracked_indexes
+                .get(&m.logical_index_id())
+                .unwrap()
+                .consecutive_error_rescans,
+            0
+        );
+    }
+
+    #[test]
+    fn single_timer_owner_round_robin_and_due_scan_filtering() {
+        let mut queue = FixupQueue::new(16, None);
+        let now = Instant::now();
+        let m1 = manifest(1);
+        let m2 = manifest(2);
+        let m3 = manifest(3);
+        queue.register_index(Arc::clone(&m1), true, now);
+        queue.register_index(Arc::clone(&m2), true, now);
+        queue.register_index(Arc::clone(&m3), true, now);
+
+        // Round-robin cycles 1 -> 2 -> 3 -> 1 instead of starving later indexes.
+        let mut picked = Vec::new();
+        for _ in 0..4 {
+            let ScanSchedule::Run(job) = queue.next_scan_job(now) else {
+                panic!("expected due scan");
+            };
+            picked.push(job.index.get());
+            let entry = queue.tracked_indexes.get_mut(&job.index).unwrap();
+            entry.scanning = false;
+            entry.request_immediate();
+        }
+        assert_eq!(picked, vec![1, 2, 3, 1]);
+
+        // Clear immediate flags and install a future timer on index 1.
+        for entry in queue.tracked_indexes.values_mut() {
+            entry.scan_need = ScanNeed::None;
+        }
+        let later = now + Duration::from_secs(10);
+        queue
+            .tracked_indexes
+            .get_mut(&m1.logical_index_id())
+            .unwrap()
+            .schedule_at(later);
+        // Future timer is NOT a due scan.
+        assert_eq!(queue.due_scan_count(now), 0);
+        assert_eq!(queue.due_scan_count(later), 1);
+
+        // Only the first idle worker claims the timer; subsequent idle workers get Wait(None).
+        let ScanSchedule::Wait(Some(claim1)) = queue.next_scan_job(now) else {
+            panic!("first worker must own timer");
+        };
+        assert_eq!(claim1.deadline, later);
+        assert!(matches!(queue.next_scan_job(now), ScanSchedule::Wait(None)));
+        assert!(matches!(queue.next_scan_job(now), ScanSchedule::Wait(None)));
+
+        // An earlier deadline preempts timer ownership cleanly.
+        let sooner = now + Duration::from_secs(2);
+        queue
+            .tracked_indexes
+            .get_mut(&m2.logical_index_id())
+            .unwrap()
+            .schedule_at(sooner);
+        let ScanSchedule::Wait(Some(claim2)) = queue.next_scan_job(now) else {
+            panic!("earlier deadline must preempt armed timer");
+        };
+        assert_eq!(claim2.deadline, sooner);
+        assert_ne!(claim1.id, claim2.id);
+    }
+
+    #[test]
+    fn per_tree_blocked_tracking_isolates_healthy_trees() {
+        let config = RuntimeConfig::default();
+        let m = manifest(1);
+        let mut queue = FixupQueue::new(16, None);
+        let now = Instant::now();
+        queue.register_index(Arc::clone(&m), false, now);
+
+        let mut batch = AdmissionBatch::default();
+        // Partition 5 in tree 1 is waiting on topology.
+        queue.apply_outcome(
+            &m,
+            &tree_key(1),
+            pk(5),
+            RecoveryAction::WaitForCompletion,
+            false,
+            &config,
+            now,
+            &mut batch,
+        );
+        assert_eq!(batch.enqueued, 0);
+        assert_eq!(queue.due_scan_count(now), 0);
+
+        // Completion in healthy tree 2 triggers neither a full-index scan nor re-offers.
+        queue.apply_outcome(
+            &m,
+            &tree_key(2),
+            pk(9),
+            RecoveryAction::TopologyCompleted,
+            true,
+            &config,
+            now,
+            &mut batch,
+        );
+        assert_eq!(batch.enqueued, 0);
+        assert_eq!(queue.due_scan_count(now), 0);
+
+        // Completion in tree 1 directly re-offers blocked partition 5 without full-index scan.
+        queue.apply_outcome(
+            &m,
+            &tree_key(1),
+            pk(2),
+            RecoveryAction::TopologyCompleted,
+            true,
+            &config,
+            now,
+            &mut batch,
+        );
+        assert_eq!(batch.enqueued, 1);
+        assert_eq!(queue.due_scan_count(now), 0);
+        let offer = queue.pop().expect("unblocked partition re-offered");
+        assert_eq!(offer.key.tree_key, tree_key(1));
+        assert_eq!(offer.key.partition, pk(5));
+    }
+
+    #[test]
+    fn close_for_shutdown_blocks_subsequent_offers_and_registrations() {
+        let m = manifest(1);
+        let mut queue = FixupQueue::new(4, Some(Duration::from_secs(10)));
+        let now = Instant::now();
+        assert!(queue.register_index(Arc::clone(&m), true, now));
+        assert_eq!(queue.offer_batch(&m, [(tree_key(1), pk(1))]).enqueued, 1);
+        assert_eq!(queue.close_for_shutdown(), 1);
+        assert!(queue.pending.is_empty());
+        assert!(queue.admitted.is_empty());
+        assert!(queue.tracked_indexes.is_empty());
+
+        // Post-shutdown offers and registrations are strict no-ops.
+        assert!(!queue.register_index(Arc::clone(&m), true, now));
+        let batch = queue.offer_batch(&m, [(tree_key(1), pk(2))]);
+        assert_eq!(
+            (batch.enqueued, batch.duplicate, batch.saturated),
+            (0, 0, 0)
+        );
+        assert!(queue.pending.is_empty());
+        assert!(queue.admitted.is_empty());
+    }
+
+    #[test]
+    fn periodic_background_sweep_wakes_only_idle_indexes() {
+        let m1 = manifest(1);
+        let m2 = manifest(2);
+        let mut queue = FixupQueue::new(16, Some(Duration::from_secs(10)));
+        let now = Instant::now();
+        // Fresh index skips immediate scan, but schedules the periodic sweep timer.
+        assert!(queue.register_index(Arc::clone(&m1), false, now));
+        assert_eq!(queue.due_scan_count(now), 0);
+        let ScanSchedule::Wait(Some(claim)) = queue.next_scan_job(now) else {
+            panic!("sweep timer must be armed");
+        };
+        assert!(claim.deadline >= now + Duration::from_secs(5));
+        assert!(claim.deadline <= now + Duration::from_secs(10));
+        queue.active_timer = None;
+
+        // Index 2 has an active long deferral; the sweep must not disturb it.
+        queue.register_index(Arc::clone(&m2), false, now);
+        let far_defer = now + Duration::from_secs(3_600);
+        queue
+            .tracked_indexes
+            .get_mut(&m2.logical_index_id())
+            .unwrap()
+            .schedule_at(far_defer);
+
+        // Once the sweep deadline elapses, idle index 1 becomes due while deferred index 2 keeps its timer.
+        let after_sweep = claim.deadline;
+        let ScanSchedule::Run(job) = queue.next_scan_job(after_sweep) else {
+            panic!("idle index 1 must be swept");
+        };
+        assert_eq!(job.index, m1.logical_index_id());
+        let entry2 = queue.tracked_indexes.get(&m2.logical_index_id()).unwrap();
+        assert!(matches!(entry2.scan_need, ScanNeed::At(at) if at == far_defer));
+    }
+
+    #[test]
+    fn shuffle_hints_preserves_multiset() {
+        let original: Vec<(TreeKey, PartitionKey)> =
+            (1..=32_u64).map(|i| (tree_key(i as i64), pk(i))).collect();
+        let mut shuffled = original.clone();
+        shuffle_hints(&mut shuffled);
+        assert_eq!(shuffled.len(), original.len());
+        let orig_set: HashSet<_> = original.into_iter().collect();
+        let shuf_set: HashSet<_> = shuffled.into_iter().collect();
+        assert_eq!(orig_set, shuf_set);
+    }
+
+    #[test]
+    fn backlog_delta_converges_regardless_of_publish_order() {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        ::metrics::with_local_recorder(&recorder, || {
+            // Even if a drain publishes `-1` before an enqueue publishes `+1`,
+            // additive gauge deltas converge to exact 0 at quiescence.
+            metrics::fixup_backlog_delta(-1);
+            metrics::fixup_backlog_delta(2);
+            metrics::fixup_backlog_delta(-1);
+        });
+        let backlog =
+            snapshotter
+                .snapshot()
+                .into_vec()
+                .into_iter()
+                .find_map(|(key, _, _, value)| {
+                    (key.key().name() == metrics::names::FIXUP_BACKLOG).then_some(value)
+                });
+        assert_eq!(backlog, Some(DebugValue::Gauge(0.0.into())));
     }
 
     fn failing_runtime(workers: usize, capacity: usize) -> Runtime<FailingBackend> {
         let config = RuntimeConfig::default()
             .with_maintenance(workers, capacity)
+            .and_then(|c| c.with_background_hint_sweep(None))
             .expect("valid maintenance config");
         Runtime::new(FailingBackend, config).expect("multi-thread runtime")
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn backlog_publication_catches_a_concurrent_drain() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::mpsc;
-
-        let runtime = failing_runtime(0, 4);
-        let inner = Arc::clone(&runtime.handle.inner);
-        let manifest = manifest(1);
-        assert_eq!(
-            inner.lock_fixups().offer(key(&manifest, 0, 1), &manifest),
-            FixupAdmission::Enqueued
-        );
-        let observed = Arc::new(AtomicUsize::new(0));
-        let (entered_tx, entered_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let reporting_inner = Arc::clone(&inner);
-        let reporting_observed = Arc::clone(&observed);
-        let reporter = std::thread::spawn(move || {
-            let mut paused = false;
-            reporting_inner.report_fixup_backlog(|backlog| {
-                if !paused {
-                    paused = true;
-                    entered_tx.send(()).expect("test is waiting");
-                    release_rx
-                        .recv_timeout(Duration::from_secs(5))
-                        .expect("release reporter");
-                }
-                reporting_observed.store(backlog, Ordering::SeqCst);
-            });
-        });
-        entered_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("publisher started");
-        assert_eq!(inner.lock_fixups().drain_pending(), 0);
-        inner.report_fixup_backlog(|backlog| observed.store(backlog, Ordering::SeqCst));
-        release_tx.send(()).expect("reporter is waiting");
-        reporter.join().expect("reporter finished");
-        assert_eq!(
-            observed.load(Ordering::SeqCst),
-            0,
-            "quiescent queue must not retain an older nonzero gauge"
-        );
-        runtime.shutdown().await.expect("shutdown");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn backlog_publication_allows_reentrant_queue_changes() {
-        let runtime = failing_runtime(0, 4);
-        let inner = &runtime.handle.inner;
-        let manifest = manifest(1);
-        inner.lock_fixups().offer(key(&manifest, 0, 1), &manifest);
-        let observed = std::cell::Cell::new(usize::MAX);
-        inner.report_fixup_backlog(|backlog| {
-            if backlog != 0 {
-                inner.lock_fixups().drain_pending();
-                inner.report_fixup_backlog(|current| observed.set(current));
-            }
-            observed.set(backlog);
-        });
-        assert_eq!(observed.get(), 0);
-        runtime.shutdown().await.expect("shutdown");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn backlog_publication_recovers_after_recorder_panic() {
-        let runtime = failing_runtime(0, 4);
-        let inner = &runtime.handle.inner;
-        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            inner.report_fixup_backlog(|_| panic!("recorder failed"));
-        }));
-        assert!(failed.is_err());
-        let mut observed = None;
-        inner.report_fixup_backlog(|backlog| observed = Some(backlog));
-        assert_eq!(observed, Some(0));
-        runtime.shutdown().await.expect("shutdown");
     }
 
     /// Polls `condition` with a generous real-time bound.
@@ -1184,13 +1962,19 @@ mod tests {
             &manifest,
             [(tree_key(1), PartitionKey::new(1).expect("nonzero"))],
         );
-        eventually(|| runtime.handle.inner.lock_fixups().admitted.is_empty()).await;
+        let fixups = runtime
+            .handle
+            .inner
+            .fixups
+            .as_ref()
+            .expect("fixups enabled");
+        eventually(|| lock_queue(fixups).admitted.is_empty()).await;
         let stats = runtime.handle.inner.fixup_stats();
         assert_eq!(stats.enqueued, 1);
         assert_eq!(stats.retired, 1);
         assert_eq!(stats.settled, 0);
         let (pending, backlog) = {
-            let queue = runtime.handle.inner.lock_fixups();
+            let queue = lock_queue(fixups);
             (queue.pending.len(), queue.backlog())
         };
         assert_eq!((pending, backlog), (0, 0));
@@ -1203,13 +1987,19 @@ mod tests {
         let manifest = manifest(1);
         let first = (tree_key(1), PartitionKey::new(1).expect("nonzero"));
         let second = (tree_key(1), PartitionKey::new(2).expect("nonzero"));
+        let fixups = runtime
+            .handle
+            .inner
+            .fixups
+            .as_ref()
+            .expect("fixups enabled");
         // One batch holds the queue lock across both admissions, so a worker
         // cannot retire the first offer before the second encounters capacity.
         runtime
             .handle
             .inner
             .offer_fixups(&manifest, [first, second.clone()]);
-        eventually(|| runtime.handle.inner.lock_fixups().admitted.is_empty()).await;
+        eventually(|| lock_queue(fixups).admitted.is_empty()).await;
         let stats = runtime.handle.inner.fixup_stats();
         assert_eq!(stats.enqueued, 1);
         assert_eq!(stats.saturated, 1);
@@ -1217,7 +2007,7 @@ mod tests {
         // After the first retired, the second key admits and retires too.
         runtime.handle.inner.offer_fixups(&manifest, [second]);
         eventually(|| {
-            let queue = runtime.handle.inner.lock_fixups();
+            let queue = lock_queue(fixups);
             queue.admitted.is_empty() && queue.stats.retired == 2
         })
         .await;
@@ -1235,11 +2025,18 @@ mod tests {
             );
         }
         runtime.shutdown().await.expect("shutdown succeeds");
+        let fixups = runtime
+            .handle
+            .inner
+            .fixups
+            .as_ref()
+            .expect("fixups enabled");
         {
-            let queue = runtime.handle.inner.lock_fixups();
+            let queue = lock_queue(fixups);
             assert!(queue.pending.is_empty());
             assert!(queue.admitted.is_empty());
             assert_eq!(queue.backlog(), 0);
+            assert!(queue.closed);
         }
         // Offers after shutdown are dropped without being counted or run.
         let retired = runtime.handle.inner.fixup_stats().retired;
@@ -1250,6 +2047,6 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         let stats = runtime.handle.inner.fixup_stats();
         assert_eq!(stats.retired, retired);
-        assert!(runtime.handle.inner.lock_fixups().pending.is_empty());
+        assert!(lock_queue(fixups).pending.is_empty());
     }
 }

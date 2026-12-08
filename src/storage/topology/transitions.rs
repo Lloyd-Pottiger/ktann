@@ -9,13 +9,15 @@ use crate::storage::membership::{added_entry, removed_entry};
 use crate::storage::tree_manifest::reserve_partition_keys;
 use crate::storage::values::{
     ChildEntry, DrainHeader, IndexManifest, PartitionCentroid, PartitionHeader, PartitionState,
-    PartitionSynopsis, PartitionTransition, PersistentValue, expect_centroid, expect_child_entry,
-    expect_drain_header, expect_header, expect_state, expect_synopsis,
+    PartitionSynopsis, PartitionTransition, PersistentValue, expect_centroid, expect_drain_header,
+    expect_header, expect_state, expect_synopsis,
 };
 use crate::storage::{LogicalRange, MutationBuilder, WriteLogicalTxn};
 
 use super::authority::{authority_keys, authority_pair, expect_agreement};
-use super::discovery::{lock_incoming_edge, same_level_candidates};
+use super::discovery::{
+    lock_incoming_edge_and_has_ready_peer, lock_incoming_edge_and_parent_header,
+};
 use super::{corrupt, expect_all_absent, root_partition};
 
 /// The number of split targets one split reserves and exposes; binary fanout
@@ -166,7 +168,95 @@ pub async fn begin_split<T: WriteTxn>(
     }
     let left = reservation.next();
     let right = reservation.last();
+    stage_begin_split(
+        txn,
+        manifest,
+        tree_key,
+        source,
+        header_key,
+        state_key,
+        header,
+        (left, right),
+        started_at_unix_millis,
+    )
+    .await
+}
 
+/// Starts the split of one `Ready` partition above the split threshold using
+/// two caller-reserved never-reused target Partition Keys (ADR 0013).
+///
+/// Unlike [`begin_split`], this skips locking and updating the tree's
+/// `TreeManifest` high-water mark inside the split-start transaction so
+/// concurrent splits in the same tree do not serialize on `TreeManifest`.
+/// Callers must draw `(left, right)` from a monotonically reserved pool and
+/// never reuse rejected or abandoned keys.
+pub async fn begin_split_with_reserved_keys<T: WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    tree_key: &TreeKey,
+    source: PartitionKey,
+    targets: (PartitionKey, PartitionKey),
+    started_at_unix_millis: u64,
+) -> Result<SplitStart> {
+    let (left, right) = targets;
+    if left == right
+        || left == root_partition()
+        || right == root_partition()
+        || left == source
+        || right == source
+    {
+        return Err(Error::invalid_argument());
+    }
+    let manifest = txn.require_manifest()?;
+    let index = manifest.logical_index_id();
+    let (header_key, state_key) = authority_keys(index, tree_key, source);
+    let Some((header, state)) = authority_pair(txn, header_key.clone(), state_key.clone()).await?
+    else {
+        return Ok(SplitStart::NotEligible);
+    };
+
+    match state {
+        PartitionTransition::Splitting { left, right, .. } => {
+            return Ok(SplitStart::AlreadySplitting { left, right });
+        }
+        PartitionTransition::Ready { .. } => {}
+        _ => return Ok(SplitStart::NotEligible),
+    }
+    if header.entry_count() <= manifest.config().max_partition_entries(header.level()) {
+        return Ok(SplitStart::NotEligible);
+    }
+
+    stage_begin_split(
+        txn,
+        manifest,
+        tree_key,
+        source,
+        header_key,
+        state_key,
+        header,
+        (left, right),
+        started_at_unix_millis,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared split-start write helper for reserved and inline key allocation"
+)]
+async fn stage_begin_split<T: WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    manifest: &IndexManifest,
+    tree_key: &TreeKey,
+    source: PartitionKey,
+    header_key: LogicalKey,
+    state_key: LogicalKey,
+    header: PartitionHeader,
+    targets: (PartitionKey, PartitionKey),
+    started_at_unix_millis: u64,
+) -> Result<SplitStart> {
+    let (left, right) = targets;
+    let index = manifest.logical_index_id();
+    let updated_header = with_state(header, PartitionState::Splitting)?;
     let mut mutations = txn.mutations();
     mutations.put(
         state_key,
@@ -176,12 +266,17 @@ pub async fn begin_split<T: WriteTxn>(
             started_at_unix_millis,
         }),
     )?;
-    mutations.put(
-        header_key,
-        PersistentValue::PartitionHeader(with_state(header, PartitionState::Splitting)?),
+    mutations.put(header_key, PersistentValue::PartitionHeader(updated_header))?;
+    maintenance_hints::stage_transition(
+        &mut mutations,
+        manifest.config(),
+        index,
+        tree_key,
+        source,
+        header,
+        updated_header,
     )?;
-    maintenance_hints::stage_put(&mut mutations, index, tree_key, source)?;
-    txn.apply(mutations).await?;
+    txn.apply_final(mutations).await?;
     Ok(SplitStart::Started { left, right })
 }
 
@@ -284,19 +379,8 @@ pub(crate) async fn expose_split_targets_with_parent<T: WriteTxn>(
     let parent = if source == root_partition() {
         None
     } else {
-        let parent = lock_incoming_edge(txn, tree_key, source, level, parent).await?;
-        let parent_header = expect_header(
-            txn.get_for_update(LogicalKey::Header {
-                index,
-                tree_key: tree_key.clone(),
-                partition: parent,
-            })
-            .await?,
-        )?
-        .ok_or_else(corrupt)?;
-        if parent_header.level() != level.checked_add(1).ok_or_else(corrupt)? {
-            return Err(corrupt());
-        }
+        let (parent, parent_header) =
+            lock_incoming_edge_and_parent_header(txn, tree_key, source, level, parent).await?;
         match parent_header.state() {
             PartitionState::Ready | PartitionState::Splitting | PartitionState::ReceivingSplit => {}
             // A draining or merging parent is completing its own maintenance;
@@ -447,6 +531,7 @@ pub(crate) async fn expose_split_targets_with_parent<T: WriteTxn>(
         )?;
     }
 
+    let updated_source_header = with_state(source_header, PartitionState::DrainingSplit)?;
     mutations.put(
         source_state_key,
         PersistentValue::PartitionState(PartitionTransition::DrainingSplit {
@@ -457,9 +542,17 @@ pub(crate) async fn expose_split_targets_with_parent<T: WriteTxn>(
     )?;
     mutations.put(
         source_header_key,
-        PersistentValue::PartitionHeader(with_state(source_header, PartitionState::DrainingSplit)?),
+        PersistentValue::PartitionHeader(updated_source_header),
     )?;
-    maintenance_hints::stage_put(&mut mutations, index, tree_key, source)?;
+    maintenance_hints::stage_transition(
+        &mut mutations,
+        manifest.config(),
+        index,
+        tree_key,
+        source,
+        source_header,
+        updated_source_header,
+    )?;
     txn.apply(mutations).await?;
     Ok(SplitExposure::Exposed)
 }
@@ -656,12 +749,13 @@ pub(crate) async fn finalize_split_with_parent<T: WriteTxn>(
             target_header_key,
             PersistentValue::PartitionHeader(promoted_target_header),
         )?;
-        maintenance_hints::stage_set_or_clear(
+        maintenance_hints::stage_transition(
             &mut mutations,
             manifest.config(),
             index,
             tree_key,
             target,
+            target_header,
             promoted_target_header,
         )?;
         promoted_targets[slot] = promoted_target_header;
@@ -727,12 +821,13 @@ pub(crate) async fn finalize_split_with_parent<T: WriteTxn>(
                 started_at_unix_millis,
             }),
         )?;
-        maintenance_hints::stage_set_or_clear(
+        maintenance_hints::stage_transition(
             &mut mutations,
             manifest.config(),
             index,
             tree_key,
             root_partition(),
+            header,
             promoted,
         )?;
         txn.apply(mutations).await?;
@@ -753,6 +848,7 @@ pub(crate) async fn finalize_split_with_parent<T: WriteTxn>(
         manifest,
         tree_key,
         source,
+        level,
         header_key,
         state_key,
         source_removal,
@@ -831,42 +927,15 @@ pub async fn begin_merge<T: WriteTxn>(
         return Ok(MergeStart::NotEligible);
     }
 
-    // One same-level enumeration answers both begin questions: the source's
-    // own incoming edge (its candidate occurrence) and whether a legal
-    // target exists.
-    let candidates = same_level_candidates(txn, manifest, tree_key, header.level()).await?;
-
-    // Lock the source's unique incoming reference before the transition: a
-    // concurrent edge move aborts the commit, so the merge never starts
-    // against a stale parent observation. Zero or duplicate occurrences of
-    // the source contradict the one-incoming-edge invariant (ADR 0007).
-    let mut occurrences = candidates
-        .iter()
-        .filter(|candidate| candidate.partition() == source);
-    let Some(own) = occurrences.next() else {
-        return Err(corrupt());
-    };
-    if occurrences.next().is_some() {
-        return Err(corrupt());
-    }
-    expect_child_entry(
-        txn.get_for_update(LogicalKey::ChildEntry {
-            index,
-            tree_key: tree_key.clone(),
-            partition: own.parent(),
-            child: source,
-        })
-        .await?,
-    )?
-    .ok_or_else(corrupt)?;
-
-    if !candidates
-        .iter()
-        .any(|candidate| candidate.is_legal_merge_target(source))
-    {
+    // Lock the source's unique incoming reference and verify at least one
+    // legal same-level `Ready` target exists (ADR 0007, ADR 0008), scanning
+    // only the owning parent's raw Child Entry keys first and short-circuiting
+    // on the first `Ready` sibling.
+    if !lock_incoming_edge_and_has_ready_peer(txn, tree_key, source, header.level()).await? {
         return Ok(MergeStart::NoReadyTarget);
     }
 
+    let updated_header = with_state(header, PartitionState::Merging)?;
     let mut mutations = txn.mutations();
     mutations.put(
         state_key,
@@ -874,12 +943,17 @@ pub async fn begin_merge<T: WriteTxn>(
             started_at_unix_millis,
         }),
     )?;
-    mutations.put(
-        header_key,
-        PersistentValue::PartitionHeader(with_state(header, PartitionState::Merging)?),
+    mutations.put(header_key, PersistentValue::PartitionHeader(updated_header))?;
+    maintenance_hints::stage_transition(
+        &mut mutations,
+        manifest.config(),
+        index,
+        tree_key,
+        source,
+        header,
+        updated_header,
     )?;
-    maintenance_hints::stage_put(&mut mutations, index, tree_key, source)?;
-    txn.apply(mutations).await?;
+    txn.apply_final(mutations).await?;
     Ok(MergeStart::Started)
 }
 
@@ -983,6 +1057,7 @@ pub(crate) async fn finalize_merge_with_parent<T: WriteTxn>(
         manifest,
         tree_key,
         source,
+        level,
         header_key,
         state_key,
         source_removal,
@@ -995,10 +1070,11 @@ pub(crate) async fn finalize_merge_with_parent<T: WriteTxn>(
 /// and decrements the parent's exact count into `mutations`.
 ///
 /// The edge is rediscovered on this transaction's snapshot by the exact
-/// bounded root-down scan and update-protected (ADR 0007): a concurrent edge
-/// move aborts the commit with a retryable conflict, and a missing or
-/// duplicated edge fails closed. A parent whose own maintenance moved the
-/// edge is rediscovered afresh on the next attempt.
+/// bounded root-down scan and update-protected together with the parent Header
+/// in one batched read (ADR 0007): a concurrent edge move aborts the commit
+/// with a retryable conflict, and a missing or duplicated edge fails closed. A
+/// parent whose own maintenance moved the edge is rediscovered afresh on the
+/// next attempt.
 async fn stage_remove_incoming_edge<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     mutations: &mut MutationBuilder<'_>,
@@ -1009,17 +1085,13 @@ async fn stage_remove_incoming_edge<T: WriteTxn>(
 ) -> Result<(PartitionKey, PartitionHeader)> {
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
-    let parent = lock_incoming_edge(txn, tree_key, source, level, parent).await?;
+    let (parent, parent_header) =
+        lock_incoming_edge_and_parent_header(txn, tree_key, source, level, parent).await?;
     let parent_header_key = LogicalKey::Header {
         index,
         tree_key: tree_key.clone(),
         partition: parent,
     };
-    let parent_header =
-        expect_header(txn.get_for_update(parent_header_key.clone()).await?)?.ok_or_else(corrupt)?;
-    if parent_header.level() != level.checked_add(1).ok_or_else(corrupt)? {
-        return Err(corrupt());
-    }
     let updated_parent_header = removed_entry(parent_header)?;
     mutations.delete(LogicalKey::ChildEntry {
         index,
@@ -1046,10 +1118,11 @@ async fn stage_remove_incoming_edge<T: WriteTxn>(
 /// Applies `mutations` together with removal of one fully drained source's
 /// partition prefix per the backend's capability branch.
 ///
-/// After exact count zero the prefix holds only the four fixed metadata keys,
-/// so both forms are bounded; only the exact-count-zero invariant makes the
-/// point form complete without a rescan. A leaf-only Synopsis key is simply
-/// absent for an internal source, so its point delete is a no-op.
+/// After exact count zero the prefix holds only the fixed metadata keys, so
+/// both forms are bounded; only the exact-count-zero invariant makes the point
+/// form complete without a rescan. Internal partitions (`level > 1`) carry no
+/// `Synopsis` key, so `PointDeletes` emits its delete only for `level == 1`
+/// leaves when the index tracks synopses.
 #[expect(
     clippy::too_many_arguments,
     reason = "shared prefix-cleanup arguments plus the batched transition mutations"
@@ -1060,6 +1133,7 @@ async fn apply_remove_source_prefix<T: WriteTxn>(
     manifest: &IndexManifest,
     tree_key: &TreeKey,
     source: PartitionKey,
+    level: u32,
     header_key: LogicalKey,
     state_key: LogicalKey,
     source_removal: SourceRemoval,
@@ -1076,7 +1150,7 @@ async fn apply_remove_source_prefix<T: WriteTxn>(
                 .await?;
         }
         SourceRemoval::PointDeletes => {
-            if manifest.has_synopsis() {
+            if level == 1 && manifest.has_synopsis() {
                 mutations.delete(LogicalKey::Synopsis {
                     index,
                     tree_key: tree_key.clone(),
@@ -1109,4 +1183,222 @@ fn with_state(header: PartitionHeader, state: PartitionState) -> Result<Partitio
         state,
     )
     .map_err(|_| corrupt())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use bytes::Bytes;
+
+    use crate::api::{ErrorKind, IndexConfig, Metric};
+    use crate::storage::WriteLogicalTxn;
+    use crate::storage::backend::{
+        AdmissionBudget, CommitStart, HardLimits, InsertOutcome, Mutation, ReadOps, ScanLimits,
+        ScanPage, WriteTxn,
+    };
+    use crate::storage::keys::{self, KeyRange, LogicalKey};
+    use crate::storage::test_support::{empty_tree_key, id, pk};
+    use crate::storage::values::{
+        IndexLifecycle, IndexManifest, PartitionHeader, PartitionState, PartitionTransition,
+        PersistentValue, ValueCodec,
+    };
+
+    use super::{SplitStart, begin_split_with_reserved_keys};
+
+    #[derive(Default)]
+    struct MapWriteTxn {
+        data: BTreeMap<Bytes, Bytes>,
+        protected_keys: Vec<Bytes>,
+        written_keys: Vec<Bytes>,
+    }
+
+    impl ReadOps for MapWriteTxn {
+        async fn get(&mut self, key: Bytes) -> crate::api::Result<Option<Bytes>> {
+            Ok(self.data.get(&key).cloned())
+        }
+
+        async fn batch_get(&mut self, keys: Vec<Bytes>) -> crate::api::Result<Vec<Option<Bytes>>> {
+            Ok(keys.iter().map(|k| self.data.get(k).cloned()).collect())
+        }
+
+        async fn scan(&mut self, _: &KeyRange, _: ScanLimits) -> crate::api::Result<ScanPage> {
+            unreachable!()
+        }
+
+        async fn batch_scan(
+            &mut self,
+            _: &[KeyRange],
+            _: ScanLimits,
+        ) -> crate::api::Result<Vec<ScanPage>> {
+            unreachable!()
+        }
+    }
+
+    impl WriteTxn for MapWriteTxn {
+        async fn get_for_update(&mut self, key: Bytes) -> crate::api::Result<Option<Bytes>> {
+            self.protected_keys.push(key.clone());
+            Ok(self.data.get(&key).cloned())
+        }
+
+        async fn batch_get_for_update(
+            &mut self,
+            keys: Vec<Bytes>,
+        ) -> crate::api::Result<Vec<Option<Bytes>>> {
+            self.protected_keys.extend(keys.iter().cloned());
+            Ok(keys.iter().map(|k| self.data.get(k).cloned()).collect())
+        }
+
+        async fn put(&mut self, key: Bytes, value: Bytes) -> crate::api::Result<()> {
+            self.written_keys.push(key.clone());
+            self.data.insert(key, value);
+            Ok(())
+        }
+
+        async fn insert(&mut self, _: Bytes, _: Bytes) -> crate::api::Result<InsertOutcome> {
+            unreachable!()
+        }
+
+        async fn delete(&mut self, key: Bytes) -> crate::api::Result<()> {
+            self.written_keys.push(key.clone());
+            self.data.remove(&key);
+            Ok(())
+        }
+
+        async fn batch_mutate(&mut self, mutations: Vec<Mutation>) -> crate::api::Result<()> {
+            for m in mutations {
+                match m {
+                    Mutation::Put { key, value } => {
+                        self.written_keys.push(key.clone());
+                        self.data.insert(key, value);
+                    }
+                    Mutation::Delete { key } => {
+                        self.written_keys.push(key.clone());
+                        self.data.remove(&key);
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        async fn clear_range(&mut self, _: &KeyRange) -> crate::api::Result<()> {
+            unreachable!()
+        }
+
+        async fn commit_with(self, start: CommitStart) -> crate::api::Result<()> {
+            start.begin()
+        }
+
+        async fn rollback(self) {}
+    }
+
+    #[tokio::test]
+    async fn begin_split_with_reserved_keys_skips_tree_manifest_and_is_idempotent() {
+        let config = IndexConfig::new(2, Metric::L2)
+            .unwrap()
+            .with_leaf_partition_entries(1, 4)
+            .unwrap();
+        let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [9; 32]).unwrap();
+        let codec = ValueCodec::for_index(&manifest);
+        let tree_key = empty_tree_key();
+        let limits = HardLimits {
+            max_key_bytes: 1_024,
+            max_value_bytes: 4_096,
+        };
+        let budget = AdmissionBudget {
+            max_mutations: 32,
+            max_mutation_bytes: 16_384,
+            mutation_key_overhead_bytes: 0,
+        };
+
+        // Seed only root Header (count 5 > max 4) and State — deliberately omit
+        // `TreeManifest` to prove `begin_split_with_reserved_keys` never reads
+        // or writes it.
+        let mut raw = MapWriteTxn::default();
+        let header_key = LogicalKey::Header {
+            index: id(1),
+            tree_key: tree_key.clone(),
+            partition: pk(1),
+        };
+        let state_key = LogicalKey::State {
+            index: id(1),
+            tree_key: tree_key.clone(),
+            partition: pk(1),
+        };
+        raw.data.insert(
+            Bytes::from(keys::encode_key(&header_key).unwrap()),
+            Bytes::from(
+                codec
+                    .encode(&PersistentValue::PartitionHeader(
+                        PartitionHeader::new(1, 5, 1, PartitionState::Ready).unwrap(),
+                    ))
+                    .unwrap(),
+            ),
+        );
+        raw.data.insert(
+            Bytes::from(keys::encode_key(&state_key).unwrap()),
+            Bytes::from(
+                codec
+                    .encode(&PersistentValue::PartitionState(
+                        PartitionTransition::Ready {
+                            started_at_unix_millis: 10,
+                        },
+                    ))
+                    .unwrap(),
+            ),
+        );
+
+        let mut txn = WriteLogicalTxn::for_index(raw, &manifest, limits, budget);
+
+        // Invalid reserved target pairs fail closed with InvalidArgument.
+        for bad_targets in [(pk(2), pk(2)), (pk(1), pk(2)), (pk(2), pk(1))] {
+            assert_eq!(
+                begin_split_with_reserved_keys(&mut txn, &tree_key, pk(1), bad_targets, 100)
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::InvalidArgument
+            );
+        }
+
+        // First call transitions Ready -> Splitting without touching TreeManifest
+        // and without staging a redundant MaintenanceHint put.
+        assert_eq!(
+            begin_split_with_reserved_keys(&mut txn, &tree_key, pk(1), (pk(10), pk(11)), 100)
+                .await
+                .unwrap(),
+            SplitStart::Started {
+                left: pk(10),
+                right: pk(11),
+            }
+        );
+        let tree_manifest_raw = Bytes::from(keys::tree_manifest_key(id(1), &tree_key));
+        let hint_raw = Bytes::from(keys::maintenance_hint_key(id(1), &tree_key, pk(1)));
+        let raw_after = txn.into_raw();
+        assert!(!raw_after.protected_keys.contains(&tree_manifest_raw));
+        assert!(!raw_after.written_keys.contains(&tree_manifest_raw));
+        assert!(!raw_after.written_keys.contains(&hint_raw));
+        assert_eq!(raw_after.written_keys.len(), 2);
+
+        // Re-driving with different reserved keys observes AlreadySplitting
+        // with the originally persisted targets.
+        let mut redrive = WriteLogicalTxn::for_index(raw_after, &manifest, limits, budget);
+        assert_eq!(
+            begin_split_with_reserved_keys(&mut redrive, &tree_key, pk(1), (pk(20), pk(21)), 200)
+                .await
+                .unwrap(),
+            SplitStart::AlreadySplitting {
+                left: pk(10),
+                right: pk(11),
+            }
+        );
+        assert_eq!(redrive.size().mutations(), 0);
+        // Absent source reports NotEligible.
+        assert_eq!(
+            begin_split_with_reserved_keys(&mut redrive, &tree_key, pk(99), (pk(20), pk(21)), 200)
+                .await
+                .unwrap(),
+            SplitStart::NotEligible
+        );
+    }
 }

@@ -18,7 +18,6 @@ use bytes::Bytes;
 use xxhash_rust::xxh3::{xxh3_64, xxh3_128_with_seed};
 
 use crate::api::{DataType, Error, ErrorKind, MAX_RECORD_ID_BYTES, PartitionKey, Result, Value};
-use crate::maintenance::routing::kernel_for;
 use crate::search::numeric::{VectorKernel, compare_finite};
 use crate::search::rabitq::ValidatedRaBitQ;
 use crate::storage::backend::HardLimits;
@@ -407,7 +406,7 @@ pub(crate) fn ingest_segment_range(
     let config = manifest.config();
     let dim = config.dimension();
     let index_id = manifest.logical_index_id();
-    let kernel = kernel_for(manifest)?;
+    let kernel = manifest.vector_kernel()?;
     let num_shards = plan.total_shards as usize;
     let num_buckets = plan.id_bucket_count() as usize;
     let empty_tree_key = if config.tree_key_fields().is_empty() {
@@ -449,7 +448,7 @@ pub(crate) fn ingest_segment_range(
             let shard = match heavy_idx {
                 Some(h_idx) => {
                     let mut out = [0_u32; 1];
-                    plan.route_heavy_batch(&kernel, h_idx, &batch_vecs[..dim], &mut out);
+                    plan.route_heavy_batch(kernel, h_idx, &batch_vecs[..dim], &mut out);
                     out[0]
                 }
                 None => plan.route_light_shard(&tree_key),
@@ -461,7 +460,7 @@ pub(crate) fn ingest_segment_range(
         let first_heavy = batch_meta[0].3;
         if batch_meta.iter().all(|m| m.3 == first_heavy) {
             if let Some(h_idx) = first_heavy {
-                plan.route_heavy_batch(&kernel, h_idx, batch_vecs, &mut batch_shards[..n]);
+                plan.route_heavy_batch(kernel, h_idx, batch_vecs, &mut batch_shards[..n]);
             } else {
                 for (i, (tk, _, _, _)) in batch_meta.iter().enumerate() {
                     batch_shards[i] = plan.route_light_shard(tk);
@@ -492,7 +491,7 @@ pub(crate) fn ingest_segment_range(
                     }
                 }
                 sub_shards.resize(sub_pos.len(), 0);
-                plan.route_heavy_batch(&kernel, h_idx, sub_vecs, sub_shards);
+                plan.route_heavy_batch(kernel, h_idx, sub_vecs, sub_shards);
                 for (&pos, &s) in sub_pos.iter().zip(sub_shards.iter()) {
                     batch_shards[pos] = s;
                 }
@@ -915,7 +914,7 @@ pub(crate) fn build_shard_leaves_with_parallelism(
 ) -> Result<ShardState> {
     check()?;
     let config = manifest.config();
-    let kernel = kernel_for(manifest)?;
+    let kernel = manifest.vector_kernel()?;
 
     let mut by_tree: BTreeMap<&[u8], (&TreeKey, Vec<usize>)> = BTreeMap::new();
     for (idx, meta) in rows.rows.iter().enumerate() {
@@ -966,7 +965,7 @@ pub(crate) fn build_shard_leaves_with_parallelism(
                 })
                 .collect();
             let mut tree_leaves = partition_recursively(
-                &kernel,
+                kernel,
                 sample_items,
                 min_leaf,
                 max_leaf,
@@ -974,7 +973,7 @@ pub(crate) fn build_shard_leaves_with_parallelism(
                 &mut tagged,
                 &|group| {
                     let members: Vec<usize> = group.iter().map(|&(_, m)| m.row_idx).collect();
-                    let centroid = compute_leaf_centroid(&kernel, rows_ref, &members)?;
+                    let centroid = compute_leaf_centroid(kernel, rows_ref, &members)?;
                     Ok(ShardLeaf {
                         tree_key: tree_key.clone(),
                         centroid,
@@ -985,7 +984,7 @@ pub(crate) fn build_shard_leaves_with_parallelism(
             )?;
             if refinement_rounds > 0 && tree_leaves.len() >= 2 {
                 refine_tree_leaves_flat(
-                    &kernel,
+                    kernel,
                     rows_ref,
                     rows_max_abs,
                     &mut tree_leaves,
@@ -2338,7 +2337,7 @@ pub(crate) fn plan_upper_tree_with_parallelism(
     }
 
     let config = manifest.config();
-    let kernel = kernel_for(manifest)?;
+    let kernel = manifest.vector_kernel()?;
     let max_internal = config.max_internal_partition_entries() as usize;
     let min_internal = u64::from(config.min_internal_partition_entries());
 
@@ -2357,7 +2356,7 @@ pub(crate) fn plan_upper_tree_with_parallelism(
         let mut tagged: Vec<(usize, (PartitionKey, PartitionCentroid))> =
             children.into_iter().map(|item| (0, item)).collect();
         let groups = partition_recursively(
-            &kernel,
+            kernel,
             sample_items,
             min_internal,
             max_internal,
@@ -2429,7 +2428,7 @@ pub(crate) fn encode_upper_tree_nodes(
     }
     let index_id = manifest.logical_index_id();
     let codec = ValueCodec::for_index(manifest);
-    let kernel = kernel_for(manifest)?;
+    let kernel = manifest.vector_kernel()?;
     let workers = parallelism.max(1).min(internal_nodes.len());
 
     let node_results: Vec<EncodedNodeBatch> =
@@ -2518,7 +2517,7 @@ pub(crate) fn encode_upper_tree_nodes(
                     )?;
                     build_internal_graph(
                         manifest,
-                        &kernel,
+                        kernel,
                         tree_key,
                         *pk,
                         header,
@@ -3419,7 +3418,7 @@ mod tests {
             .with_leaf_partition_entries(8, 24)
             .unwrap();
         let manifest = test_manifest(config.clone(), 13, 1);
-        let kernel = kernel_for(&manifest).unwrap();
+        let kernel = manifest.vector_kernel().unwrap();
         let tk = TreeKey::encode(&[], &[]).unwrap();
         let n = 1_400_usize;
         assert!(n >= PARALLEL_PARTITION_MIN_ITEMS);

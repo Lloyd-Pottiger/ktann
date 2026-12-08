@@ -4,21 +4,23 @@
 //! Draining stores no durable cursor: a short read snapshot fixes the
 //! source's current smallest entries — as many Leaf Entries as the current
 //! schema, Backend budget, and configured split threshold safely admit, or at
-//! most [`DRAIN_BATCH_INTERNAL`] Child Entries by source level — and a
-//! following write transaction revalidates and moves exactly those
-//! candidates. Successful movement deletes that prefix, so every batch starts
-//! at the current smallest entry, and entries a competing worker already
-//! moved are simply absent from the next snapshot.
+//! most [`DRAIN_BATCH_INTERNAL`] Child Entries by source level — and loads
+//! routing vectors in that read snapshot so the following write transaction
+//! revalidates and copies raw `LeafEntry` bytes verbatim without reading
+//! `VectorRecord`s or running FWHT inside the write transaction. Successful
+//! movement deletes that prefix, so every batch starts at the current smallest
+//! entry, and entries a competing worker already moved are simply absent from
+//! the next snapshot.
 
 use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
-use crate::search::numeric::VectorKernel;
-use crate::storage::backend::{AdmissionBudget, ReadOps, ScanLimits, WriteTxn};
-use crate::storage::keys::TreeKey;
-use crate::storage::topology::{self, LeafDrainEntry, Movement};
-use crate::storage::values::{ChildEntry, IndexManifest, PartitionHeader, PersistentValue};
-use crate::storage::{LogicalRange, ReadLogicalTxn, WriteLogicalTxn};
+use crate::search::numeric::decode_canonical_le_f32s_into;
+use crate::storage::backend::{AdmissionBudget, ReadOps, ScanLimits};
+use crate::storage::keys::{self, TreeKey};
+use crate::storage::topology::{self, Movement};
+use crate::storage::values::{IndexManifest, PartitionHeader, ValueCodec};
+use crate::storage::{LogicalRange, ReadLogicalTxn};
 
 /// The number of Child Entries one drain batch moves.
 ///
@@ -31,68 +33,75 @@ const DRAIN_SCAN_BYTES: usize = 1_048_576;
 
 /// Applies the threshold and source-size bounds to a budget-safe leaf batch.
 ///
-/// The configured split threshold caps the batch at one ordinary partition's
-/// worth of entries, limiting conflict rollback and failure blast radius
-/// relative to the index's ordinary partition size; the Backend budget remains
-/// the hard upper bound.
+/// Capping at `2 * max_leaf_partition_entries` allows an ordinary newly-split
+/// leaf (e.g. `max + 1` = 129 entries, or one that absorbed extra writes while
+/// `Splitting`) to drain in a single transaction instead of stranding a 1-entry
+/// tail batch, while keeping conflict blast radius bounded and respecting the
+/// Backend admission budget as the hard upper bound.
 fn leaf_drain_batch_limit(
     max_leaf_partition_entries: u32,
     source_entries: u32,
     budget_limit: usize,
 ) -> usize {
     (max_leaf_partition_entries as usize)
+        .saturating_mul(2)
         .min(budget_limit)
         .min(source_entries as usize)
 }
 
-/// One drain batch fixed by the read snapshot: leaf Record IDs or internal
-/// child Partition Keys.
+/// One drain batch fixed by the read snapshot: leaf Record IDs (extracted from
+/// raw keys without decoding `LeafEntry` payloads) or internal child Partition
+/// Keys with tightly packed row-major centroids (`children.len() * dim`).
 pub(super) enum DrainBatch {
-    Leaf(Vec<(PartitionKey, Bytes)>),
-    Child(Vec<PartitionKey>),
+    Leaf(Vec<Bytes>),
+    Child {
+        children: Vec<PartitionKey>,
+        flat_centroids: Vec<f32>,
+    },
 }
 
-/// Routes the Leaf Entries still present in the write attempt, in snapshot order.
-pub(super) async fn route_leaves<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    tree_key: &TreeKey,
-    candidates: &[(PartitionKey, Bytes)],
-    kernel: &VectorKernel,
-    mut target: impl FnMut(&[f32]) -> Result<PartitionKey>,
-) -> Result<Vec<(LeafDrainEntry, PartitionKey)>> {
-    let entries = topology::read_leaf_drain_candidates(txn, tree_key, candidates).await?;
-    let mut moves = Vec::new();
-    for entry in entries.into_iter().flatten() {
-        let vector = kernel
-            .preprocess(entry.record().vector())
-            .map_err(|_| Error::new(ErrorKind::Corruption))?;
-        moves.push((entry, target(&vector)?));
+/// Loads raw `VectorRecord`s for `ids` in one read snapshot, decoding only the
+/// vector slices into a single reusable scratch buffer and writing
+/// FWHT-preprocessed routing vectors into one contiguous `Vec<f32>`
+/// (`ids.len() * dim`, row-major).
+pub(super) async fn load_leaf_routing_vectors<T: ReadOps>(
+    txn: &mut ReadLogicalTxn<'_, T>,
+    manifest: &IndexManifest,
+    ids: &[Bytes],
+) -> Result<Vec<f32>> {
+    let dim = manifest.config().dimension();
+    let total = ids
+        .len()
+        .checked_mul(dim)
+        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+    let mut flat = vec![0.0_f32; total];
+    if ids.is_empty() {
+        return Ok(flat);
     }
-    Ok(moves)
-}
-
-/// Routes the Child Entries still present using their persisted centroids.
-pub(super) async fn route_children<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    tree_key: &TreeKey,
-    source: PartitionKey,
-    children: &[PartitionKey],
-    mut target: impl FnMut(&[f32]) -> Result<PartitionKey>,
-) -> Result<Vec<(ChildEntry, PartitionKey)>> {
-    let entries = topology::read_child_drain_candidates(txn, tree_key, source, children).await?;
-    let mut moves = Vec::new();
-    for entry in entries.into_iter().flatten() {
-        let target = target(entry.centroid())?;
-        moves.push((entry, target));
+    let mut raw_scratch = vec![0.0_f32; dim];
+    let codec = ValueCodec::for_index(manifest);
+    let kernel = manifest.vector_kernel()?;
+    let raw_records = txn.batch_get_raw_records(ids.iter()).await?;
+    for (slot, (id, maybe_raw)) in ids.iter().zip(raw_records).enumerate() {
+        let raw = maybe_raw.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+        let dst = &mut flat[slot * dim..(slot + 1) * dim];
+        codec.decode_vector_record_with(id, &raw, |raw_vec| {
+            decode_canonical_le_f32s_into(raw_vec, &mut raw_scratch)?;
+            kernel
+                .preprocess_into(&raw_scratch, dst)
+                .map_err(|_| Error::new(ErrorKind::Corruption))
+        })?;
     }
-    Ok(moves)
+    Ok(flat)
 }
 
 /// Fixes one drain batch from the read snapshot: the source's current
 /// smallest entries, or `None` when the exact count is already zero.
 ///
 /// The caller supplies the Header from a validated authority pair. An exact
-/// count that disagrees with the scanned entry set is Corruption.
+/// count that disagrees with the scanned entry set is Corruption. Leaf batches
+/// extract Record IDs directly from raw scanned keys without decoding
+/// `LeafEntry` payloads.
 pub(super) async fn next_drain_batch<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     manifest: &IndexManifest,
@@ -128,29 +137,68 @@ pub(super) async fn next_drain_batch<T: ReadOps>(
         item_limit,
         byte_limit: DRAIN_SCAN_BYTES,
     };
-    let page = txn.scan(&range, None, limits).await?;
-    if page.items().is_empty() {
+    let prefix = range.prefix();
+    let (items, _) = txn.scan_raw_validated(&range, None, limits).await?;
+    if items.is_empty() {
         // The exact count and the entry set disagree within one snapshot.
         return Err(Error::new(ErrorKind::Corruption));
     }
     let batch = if leaf {
-        let mut entries = Vec::with_capacity(page.items().len());
-        for item in page.items() {
-            let PersistentValue::LeafEntry(entry) = item.value() else {
+        let codec = ValueCodec::for_index(manifest);
+        let mut ids = Vec::with_capacity(items.len());
+        for (raw_key, raw_value) in items {
+            if !raw_key.starts_with(prefix) {
                 return Err(Error::new(ErrorKind::Corruption));
-            };
-            entries.push((source, entry.record_id().clone()));
+            }
+            let id = raw_key.slice(prefix.len()..);
+            if id.is_empty() || id.len() > keys::MAX_RECORD_ID_BYTES {
+                return Err(Error::new(ErrorKind::Corruption));
+            }
+            codec.validate_leaf_entry(&id, &raw_value)?;
+            ids.push(id);
         }
-        DrainBatch::Leaf(entries)
+        DrainBatch::Leaf(ids)
     } else {
-        let mut children = Vec::with_capacity(page.items().len());
-        for item in page.items() {
-            let PersistentValue::ChildEntry(entry) = item.value() else {
-                return Err(Error::new(ErrorKind::Corruption));
-            };
-            children.push(entry.child());
+        let dim = manifest.config().dimension();
+        let codec = ValueCodec::for_index(manifest);
+        let mut children = Vec::with_capacity(items.len());
+        let mut flat_centroids = Vec::with_capacity(
+            items
+                .len()
+                .checked_mul(dim)
+                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?,
+        );
+        for (raw_key, raw_value) in items {
+            let suffix = raw_key
+                .strip_prefix(prefix)
+                .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+            let bytes: [u8; 8] = suffix
+                .try_into()
+                .map_err(|_| Error::new(ErrorKind::Corruption))?;
+            let child = PartitionKey::new(u64::from_be_bytes(bytes))
+                .map_err(|_| Error::new(ErrorKind::Corruption))?;
+            let _ = codec.decode_child_entry_into(child, &raw_value, &mut flat_centroids)?;
+            children.push(child);
         }
-        DrainBatch::Child(children)
+        DrainBatch::Child {
+            children,
+            flat_centroids,
+        }
     };
     Ok(Some(batch))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::leaf_drain_batch_limit;
+
+    #[test]
+    fn leaf_drain_batch_limit_drains_newly_split_leaf_in_one_batch() {
+        // A 129-entry leaf (max 128 + 1) drains in one batch instead of 128 + 1.
+        assert_eq!(leaf_drain_batch_limit(128, 129, 400), 129);
+        assert_eq!(leaf_drain_batch_limit(128, 256, 400), 256);
+        assert_eq!(leaf_drain_batch_limit(128, 300, 400), 256);
+        // Backend budget remains the hard upper bound.
+        assert_eq!(leaf_drain_batch_limit(128, 200, 100), 100);
+    }
 }

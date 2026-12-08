@@ -1,12 +1,14 @@
 //! Exact incoming-edge and same-level discovery without reverse parent pointers.
 //! Snapshot proofs retain the parent-level authority needed for write validation.
 
+use bytes::Bytes;
+
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
 use crate::storage::backend::{ScanLimits, WriteTxn};
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
-    ChildEntry, IndexManifest, PartitionHeader, PartitionState, PartitionTransition,
-    expect_child_entry, expect_child_entry_ref, expect_header,
+    ChildEntry, IndexManifest, PartitionHeader, PartitionState, PartitionTransition, ValueCodec,
+    expect_child_entry, expect_header,
 };
 use crate::storage::{LogicalRange, LogicalReader, WriteLogicalTxn};
 
@@ -25,6 +27,29 @@ const DISCOVERY_SCAN_LIMITS: ScanLimits = ScanLimits {
     item_limit: 128,
     byte_limit: 1_048_576,
 };
+
+/// Chunk size for `begin_merge` sibling-Header checks and raw Child Entry
+/// scans so merge start short-circuits on the first `Ready` peer in O(1).
+const MERGE_PEER_HEADER_CHUNK: usize = 32;
+
+const MERGE_PEER_SCAN_LIMITS: ScanLimits = ScanLimits {
+    item_limit: MERGE_PEER_HEADER_CHUNK,
+    byte_limit: 1_048_576,
+};
+
+/// Parses a child Partition Key from one raw `ChildEntry` key/value pair under
+/// `prefix` without decoding or allocating centroid floats.
+fn parse_raw_child_key(prefix: &[u8], raw_key: &[u8], raw_value: &[u8]) -> Result<PartitionKey> {
+    let suffix = raw_key.strip_prefix(prefix).ok_or_else(corrupt)?;
+    let bytes: [u8; 8] = suffix.try_into().map_err(|_| corrupt())?;
+    let child = PartitionKey::new(u64::from_be_bytes(bytes)).map_err(|_| corrupt())?;
+    // O(1) framing and embedded child-ID check without decoding centroids.
+    let _ = ChildEntry::encoded_centroid_slice(raw_value)?;
+    if raw_value[1..9] != bytes {
+        return Err(corrupt());
+    }
+    Ok(child)
+}
 
 /// Rediscovers one partition's unique incoming Child Entry by walking from the
 /// root down to the required parent level and point-reading `(parent, child)`
@@ -81,10 +106,9 @@ async fn find_incoming_edge_in<T: LogicalReader>(
 ///
 /// Publication update-protects only the owning `parent` Header and `(parent,
 /// child)` Child Entry so transitions under distinct parents neither serialize
-/// on process-local body locks nor conflict on sibling parent Headers. When the
-/// parent level can contain other bodies, plain snapshot reads verify that
-/// `parent` remains reachable from the root and no sibling body carries a
-/// duplicate edge.
+/// on process-local body locks nor conflict on sibling parent Headers.
+/// Tree-wide unique parent ownership and reachability are verified offline by
+/// `Index::verify` (ADR 0019).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct IncomingEdgeProof {
     child: PartitionKey,
@@ -120,17 +144,16 @@ impl IncomingEdgeProof {
         self.parent
     }
 
-    /// Validates that `self.parent` still owns `self.child`'s unique incoming
-    /// edge in `txn`. False means the edge moved or the parent level changed so
-    /// the caller must discard its private plan and rediscover; structural
-    /// contradictions fail closed with Corruption.
+    /// Validates that `self.parent` still owns `self.child`'s incoming edge at
+    /// `self.level` in `txn`. False means the edge moved or the parent level
+    /// changed so the caller must discard its private plan and rediscover;
+    /// structural contradictions fail closed with Corruption.
     pub(crate) async fn validate<T: WriteTxn>(
         self,
         txn: &mut WriteLogicalTxn<'_, T>,
         tree: &TreeKey,
     ) -> Result<bool> {
-        let manifest = txn.require_manifest()?.clone();
-        let index = manifest.logical_index_id();
+        let index = txn.require_manifest()?.logical_index_id();
         let mut protected = txn
             .batch_get_for_update(vec![
                 LogicalKey::Header {
@@ -166,93 +189,230 @@ impl IncomingEdgeProof {
         if parent_header.level() != self.level {
             return Ok(false);
         }
-        if self.parent == root_partition() && parent_header.state() == PartitionState::Ready {
-            return Ok(true);
-        }
-        let mut bodies = level_bodies(txn, &manifest, tree, self.level).await?;
-        if !bodies.contains(&self.parent) {
-            return Err(corrupt());
-        }
-        bodies.retain(|&body| body != self.parent);
-        if find_incoming_edge_in(txn, &manifest, tree, self.child, &bodies)
-            .await?
-            .is_some()
-        {
-            return Err(corrupt());
-        }
         Ok(true)
     }
 }
 
-/// Rediscovers one non-root partition's unique incoming Child Entry by the
-/// exact root-down scan and update-protects it, returning the parent's
-/// Partition Key.
+/// Rediscovers one non-root partition's unique incoming Child Entry (unless
+/// already resolved by a validated proof) and update-protects both
+/// `ChildEntry(parent, partition)` and `Header(parent)` in one batched read.
 ///
-/// A missing or duplicate edge is Corruption; a concurrent edge move aborts
-/// the commit through the update-protected read (ADR 0007).
-pub(super) async fn lock_incoming_edge<T: WriteTxn>(
+/// A missing or duplicate edge or level mismatch is Corruption; a concurrent
+/// edge move or parent Header edit aborts the commit through the protected
+/// reads (ADR 0007).
+pub(super) async fn lock_incoming_edge_and_parent_header<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_key: &TreeKey,
     partition: PartitionKey,
     level: u32,
     parent: Option<PartitionKey>,
-) -> Result<PartitionKey> {
-    let index = txn.require_manifest()?.logical_index_id();
+) -> Result<(PartitionKey, PartitionHeader)> {
+    let manifest = txn.require_manifest()?;
+    let index = manifest.logical_index_id();
+    let parent_level = level.checked_add(1).ok_or_else(corrupt)?;
     let parent = if let Some(parent) = parent {
         parent
     } else {
-        find_incoming_edge(txn, txn.require_manifest()?, tree_key, partition, level)
-            .await?
-            .ok_or_else(corrupt)?
-            .0
+        let bodies = level_bodies(txn, manifest, tree_key, parent_level).await?;
+        match bodies.as_slice() {
+            &[only_parent] => only_parent,
+            _ => {
+                find_incoming_edge_in(txn, manifest, tree_key, partition, &bodies)
+                    .await?
+                    .ok_or_else(corrupt)?
+                    .0
+            }
+        }
     };
-    expect_child_entry(
+    let mut protected = txn
+        .batch_get_for_update(vec![
+            LogicalKey::ChildEntry {
+                index,
+                tree_key: tree_key.clone(),
+                partition: parent,
+                child: partition,
+            },
+            LogicalKey::Header {
+                index,
+                tree_key: tree_key.clone(),
+                partition: parent,
+            },
+        ])
+        .await?
+        .into_iter();
+    let edge = expect_child_entry(
+        protected
+            .next()
+            .ok_or_else(|| Error::new(ErrorKind::Backend))?,
+    )?
+    .ok_or_else(corrupt)?;
+    if edge.child() != partition {
+        return Err(corrupt());
+    }
+    let parent_header = expect_header(
+        protected
+            .next()
+            .ok_or_else(|| Error::new(ErrorKind::Backend))?,
+    )?
+    .ok_or_else(corrupt)?;
+    if parent_header.level() != parent_level {
+        return Err(corrupt());
+    }
+    Ok((parent, parent_header))
+}
+
+/// Locks `source`'s unique incoming Child Entry and returns whether at least
+/// one legal same-level `Ready` merge target exists without decoding centroids.
+///
+/// Fast-paths by scanning only `source`'s own parent's `ChildEntry` keys raw
+/// and batch-reading sibling `Header`s in small chunks, short-circuiting on
+/// the first `Ready` sibling. Falls back to other parents at `level + 1` only
+/// when `source`'s own parent holds zero `Ready` siblings.
+pub(super) async fn lock_incoming_edge_and_has_ready_peer<T: WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    tree_key: &TreeKey,
+    source: PartitionKey,
+    level: u32,
+) -> Result<bool> {
+    let manifest = txn.require_manifest()?;
+    let index = manifest.logical_index_id();
+    let parent_level = level.checked_add(1).ok_or_else(corrupt)?;
+    let parent_bodies = level_bodies(txn, manifest, tree_key, parent_level).await?;
+    let parent = match parent_bodies.as_slice() {
+        &[only_parent] => only_parent,
+        _ => {
+            find_incoming_edge_in(txn, manifest, tree_key, source, &parent_bodies)
+                .await?
+                .ok_or_else(corrupt)?
+                .0
+        }
+    };
+    let edge = expect_child_entry(
         txn.get_for_update(LogicalKey::ChildEntry {
             index,
             tree_key: tree_key.clone(),
             partition: parent,
-            child: partition,
+            child: source,
         })
         .await?,
     )?
     .ok_or_else(corrupt)?;
-    Ok(parent)
+    if edge.child() != source {
+        return Err(corrupt());
+    }
+
+    if find_first_ready_peer_in_body(txn, manifest, tree_key, parent, source, level, None)
+        .await?
+        .is_some()
+    {
+        return Ok(true);
+    }
+    for &other_parent in &parent_bodies {
+        if other_parent == parent {
+            continue;
+        }
+        if find_first_ready_peer_in_body(txn, manifest, tree_key, other_parent, source, level, None)
+            .await?
+            .is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
-/// Scans complete Child Entry sets in bounded waves, with an independent
-/// continuation for each body. Finished legs leave the next round immediately.
-async fn scan_child_edges<R: LogicalReader>(
+/// Scans one parent body's `ChildEntry` keys raw-only in small pages and
+/// batch-reads sibling `Header`s in chunks, short-circuiting on the first
+/// `Ready` peer (`!= source`) at `level` satisfying `max_entries_exclusive`.
+///
+/// Returns `(child_key, raw_child_entry_bytes, header)` without decoding any
+/// unselected `ChildEntry` centroid.
+async fn find_first_ready_peer_in_body<R: LogicalReader>(
+    reader: &mut R,
+    manifest: &IndexManifest,
+    tree_key: &TreeKey,
+    parent: PartitionKey,
+    source: PartitionKey,
+    level: u32,
+    max_entries_exclusive: Option<u32>,
+) -> Result<Option<(PartitionKey, Bytes, PartitionHeader)>> {
+    let index = manifest.logical_index_id();
+    let range = LogicalRange::child_entries(manifest, tree_key, parent)?;
+    let prefix = range.prefix();
+    let mut cursor = None;
+    let mut siblings = Vec::with_capacity(MERGE_PEER_HEADER_CHUNK);
+    loop {
+        let mut pages = reader
+            .batch_scan_raw_validated(&[(&range, cursor.as_ref())], MERGE_PEER_SCAN_LIMITS)
+            .await?;
+        let Some((items, next_cursor)) = pages.pop() else {
+            return Err(Error::new(ErrorKind::Backend));
+        };
+        siblings.clear();
+        for (raw_key, raw_value) in items {
+            let child = parse_raw_child_key(prefix, &raw_key, &raw_value)?;
+            if child != source {
+                siblings.push((child, raw_value));
+            }
+        }
+        for chunk in siblings.chunks(MERGE_PEER_HEADER_CHUNK) {
+            let keys = chunk
+                .iter()
+                .map(|(partition, _)| LogicalKey::Header {
+                    index,
+                    tree_key: tree_key.clone(),
+                    partition: *partition,
+                })
+                .collect();
+            for ((child, raw_value), value) in chunk.iter().zip(reader.batch_get(keys).await?) {
+                let header = expect_header(value)?.ok_or_else(corrupt)?;
+                if header.level() != level {
+                    return Err(corrupt());
+                }
+                if header.state() == PartitionState::Ready
+                    && max_entries_exclusive.is_none_or(|ceiling| header.entry_count() < ceiling)
+                {
+                    return Ok(Some((*child, raw_value.clone(), header)));
+                }
+            }
+        }
+        if next_cursor.is_none() {
+            return Ok(None);
+        }
+        cursor = next_cursor;
+    }
+}
+
+/// Scans child Partition Keys across `bodies` in bounded raw waves without
+/// decoding `ChildEntry` centroid vectors.
+async fn scan_child_keys_raw<R: LogicalReader>(
     reader: &mut R,
     manifest: &IndexManifest,
     tree_key: &TreeKey,
     bodies: &[PartitionKey],
-    visit: &mut impl FnMut(PartitionKey, &ChildEntry) -> Result<()>,
+    out: &mut Vec<PartitionKey>,
 ) -> Result<()> {
     for chunk in bodies.chunks(DISCOVERY_BODY_BATCH) {
         let mut pending = chunk
             .iter()
-            .map(|&body| {
-                Ok((
-                    body,
-                    LogicalRange::child_entries(manifest, tree_key, body)?,
-                    None,
-                ))
-            })
+            .map(|&body| Ok((LogicalRange::child_entries(manifest, tree_key, body)?, None)))
             .collect::<Result<Vec<_>>>()?;
         while !pending.is_empty() {
             let legs = pending
                 .iter()
-                .map(|(_, range, cursor)| (range, cursor.as_ref()))
+                .map(|(range, cursor)| (range, cursor.as_ref()))
                 .collect::<Vec<_>>();
-            let pages = reader.batch_scan(&legs, DISCOVERY_SCAN_LIMITS).await?;
-            // Typed batch scans return exactly one page per leg in input order.
-            for ((body, _, cursor), page) in pending.iter_mut().zip(pages) {
-                for item in page.items() {
-                    visit(*body, expect_child_entry_ref(item.value())?)?;
+            let pages = reader
+                .batch_scan_raw_validated(&legs, DISCOVERY_SCAN_LIMITS)
+                .await?;
+            for ((range, cursor), (items, next_cursor)) in pending.iter_mut().zip(pages) {
+                let prefix = range.prefix();
+                for (raw_key, raw_value) in items {
+                    out.push(parse_raw_child_key(prefix, &raw_key, &raw_value)?);
                 }
-                *cursor = page.into_next_cursor();
+                *cursor = next_cursor;
             }
-            pending.retain(|(_, _, cursor)| cursor.is_some());
+            pending.retain(|(_, cursor)| cursor.is_some());
         }
     }
     Ok(())
@@ -284,62 +444,63 @@ async fn level_bodies<R: LogicalReader>(
 
     let mut current_level = root_header.level();
     let mut bodies = vec![root];
-    loop {
-        // While the root exposes its split targets only through its own
-        // State, those targets sit at the root's level without an incoming
-        // edge; add them exactly once. Exposure and the DrainingSplit
-        // transition commit atomically (ADR 0014): a Splitting root's targets
-        // cannot exist yet, so an absent target is skipped, while a
-        // DrainingSplit root's targets exist by construction.
-        if current_level == root_header.level()
-            && let Some(root_state) = read_state(reader, index, tree_key, root).await?
-        {
-            let draining = matches!(root_state, PartitionTransition::DrainingSplit { .. });
-            let targets = match root_state {
-                PartitionTransition::Splitting { left, right, .. }
-                | PartitionTransition::DrainingSplit { left, right, .. } => [left, right],
-                _ => [root, root],
-            };
-            for target in targets {
-                if target == root || bodies.contains(&target) {
-                    continue;
-                }
-                let exists = read_header_opt(reader, index, tree_key, target)
-                    .await?
-                    .is_some();
-                if !exists && !draining {
-                    continue;
-                }
-                bodies.push(target);
+    // Steady-state Ready roots have no exclusive split targets (ADR 0019), so
+    // skip reading root State when `root_header.state() == Ready`. While the
+    // root is `Splitting` or `DrainingSplit`, its targets sit at the root's
+    // level without an incoming edge: a `Splitting` target does not exist yet
+    // and is skipped, while a `DrainingSplit` target exists by construction.
+    if root_header.state() != PartitionState::Ready
+        && let Some(root_state) = read_state(reader, index, tree_key, root).await?
+    {
+        let draining = matches!(root_state, PartitionTransition::DrainingSplit { .. });
+        let targets = match root_state {
+            PartitionTransition::Splitting { left, right, .. }
+            | PartitionTransition::DrainingSplit { left, right, .. } => [left, right],
+            _ => [root, root],
+        };
+        for target in targets {
+            if target == root || bodies.contains(&target) {
+                continue;
             }
+            let exists = read_header_opt(reader, index, tree_key, target)
+                .await?
+                .is_some();
+            if !exists && !draining {
+                continue;
+            }
+            bodies.push(target);
         }
+    }
 
+    loop {
         if current_level == level {
             return Ok(bodies);
         }
 
-        // Descend: intermediate levels contribute only child Partition Keys.
+        // Descend: intermediate levels contribute only child Partition Keys,
+        // parsed directly from raw ChildEntry keys without decoding centroids.
+        // Skip re-reading `root_header` on iteration 0 since it was just read.
         let mut next = Vec::new();
         for chunk in bodies.chunks(DISCOVERY_BODY_BATCH) {
-            let keys = chunk
+            let header_keys: Vec<LogicalKey> = chunk
                 .iter()
-                .map(|&partition| LogicalKey::Header {
+                .copied()
+                .filter(|&partition| !(current_level == root_header.level() && partition == root))
+                .map(|partition| LogicalKey::Header {
                     index,
                     tree_key: tree_key.clone(),
                     partition,
                 })
                 .collect();
-            for value in reader.batch_get(keys).await? {
-                let header = expect_header(value)?.ok_or_else(corrupt)?;
-                if header.level() != current_level {
-                    return Err(corrupt());
+            if !header_keys.is_empty() {
+                for value in reader.batch_get(header_keys).await? {
+                    let header = expect_header(value)?.ok_or_else(corrupt)?;
+                    if header.level() != current_level {
+                        return Err(corrupt());
+                    }
                 }
             }
-            scan_child_edges(reader, manifest, tree_key, chunk, &mut |_, entry| {
-                next.push(entry.child());
-                Ok(())
-            })
-            .await?;
+            scan_child_keys_raw(reader, manifest, tree_key, chunk, &mut next).await?;
         }
         if next.is_empty() {
             // A level above one that cannot be reached contradicts the
@@ -351,9 +512,9 @@ async fn level_bodies<R: LogicalReader>(
     }
 }
 
-/// One partition at a merge source's level, reached by its unique incoming
-/// Child Entry during the exact root-down level walk: one candidate that
-/// merge target reselection orders by routing distance (ADR 0008).
+/// One legal same-level `Ready` merge peer discovered by the bounded
+/// fallback scan when all top-`K` descent candidates are non-`Ready` or above
+/// an optional entry-count ceiling (ADR 0008).
 pub(crate) struct LevelCandidate {
     parent: PartitionKey,
     entry: ChildEntry,
@@ -380,68 +541,61 @@ impl LevelCandidate {
     pub(crate) const fn header(&self) -> &PartitionHeader {
         &self.header
     }
-
-    /// Whether the candidate is a legal merge target for `source`: another
-    /// partition currently `Ready` (ADR 0008).
-    pub(crate) fn is_legal_merge_target(&self, source: PartitionKey) -> bool {
-        self.partition() != source && self.header.state() == PartitionState::Ready
-    }
 }
 
-/// Enumerates every partition at `level` with its incoming Child Entry and
-/// decoded Header, in deterministic walk order.
+/// Finds the first legal same-level `Ready` merge peer (`!= exclude_source`,
+/// optionally with `entry_count < max_entries_exclusive`), scanning raw
+/// `ChildEntry` keys in small chunks and decoding only the winning `ChildEntry`
+/// centroid.
 ///
-/// This is the candidate set ADR 0008's same-level merge routing orders:
-/// every non-root partition owns exactly one incoming Child Entry in one
-/// level-`level + 1` body in every committed state, so the exact root-down
-/// walk plus one bounded Child Entry scan per body is complete. Each
-/// candidate's Header is batch-read in bounded chunks; a missing Header or a
-/// level disagreement is Corruption. The caller filters states — the merge
-/// protocol selects among `Ready` candidates only.
-pub(crate) async fn same_level_candidates<R: LogicalReader>(
+/// Used strictly as the fallback path when bounded top-`K` merge target
+/// descent finds zero legal `Ready` targets among its top-`K` candidates.
+/// Short-circuits immediately on the first matching peer; returns `None` only
+/// when zero legal `Ready` peers exist anywhere at `level` (preserving exact
+/// `NoReadyTarget` semantics, ADR 0008).
+pub(crate) async fn find_first_ready_peer<R: LogicalReader>(
     reader: &mut R,
     manifest: &IndexManifest,
     tree_key: &TreeKey,
     level: u32,
-) -> Result<Vec<LevelCandidate>> {
+    exclude_source: PartitionKey,
+    max_entries_exclusive: Option<u32>,
+) -> Result<Option<LevelCandidate>> {
     let index = manifest.logical_index_id();
     let parent_level = level.checked_add(1).ok_or_else(corrupt)?;
     let bodies = level_bodies(reader, manifest, tree_key, parent_level).await?;
-
-    let mut edges: Vec<(PartitionKey, ChildEntry)> = Vec::new();
-    scan_child_edges(reader, manifest, tree_key, &bodies, &mut |body, entry| {
-        edges.push((body, entry.clone()));
-        Ok(())
-    })
-    .await?;
-
-    // Candidate Headers are batch-read in bounded chunks.
-    let mut headers = Vec::with_capacity(edges.len());
-    for chunk in edges.chunks(DISCOVERY_SCAN_LIMITS.item_limit) {
-        let keys: Vec<LogicalKey> = chunk
-            .iter()
-            .map(|(_, entry)| LogicalKey::Header {
+    let codec = ValueCodec::for_index(manifest);
+    for &parent in &bodies {
+        if let Some((child, raw_value, header)) = find_first_ready_peer_in_body(
+            reader,
+            manifest,
+            tree_key,
+            parent,
+            exclude_source,
+            level,
+            max_entries_exclusive,
+        )
+        .await?
+        {
+            let key = LogicalKey::ChildEntry {
                 index,
                 tree_key: tree_key.clone(),
-                partition: entry.child(),
-            })
-            .collect();
-        headers.extend(reader.batch_get(keys).await?);
-    }
-
-    let mut candidates = Vec::with_capacity(edges.len());
-    for ((parent, entry), value) in edges.into_iter().zip(headers) {
-        let header = expect_header(value)?.ok_or_else(corrupt)?;
-        if header.level() != level {
-            return Err(corrupt());
+                partition: parent,
+                child,
+            };
+            let entry =
+                expect_child_entry(Some(codec.decode(&key, raw_value)?))?.ok_or_else(corrupt)?;
+            if entry.child() != child {
+                return Err(corrupt());
+            }
+            return Ok(Some(LevelCandidate {
+                parent,
+                entry,
+                header,
+            }));
         }
-        candidates.push(LevelCandidate {
-            parent,
-            entry,
-            header,
-        });
     }
-    Ok(candidates)
+    Ok(None)
 }
 
 #[cfg(test)]

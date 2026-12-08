@@ -9,7 +9,6 @@ use crate::maintenance::mutation;
 use crate::observe::labels::Operation;
 use crate::runtime::{OperationContext, RuntimeHandle};
 use crate::runtime::{lifecycle, reads, search, verify};
-use crate::search::numeric::VectorKernel;
 use crate::storage::backend::Backend;
 use crate::storage::values::{IndexLifecycle, IndexManifest};
 
@@ -29,7 +28,6 @@ pub struct Index<B: Backend> {
     runtime: Arc<RuntimeHandle<B>>,
     name: IndexName,
     manifest: Arc<IndexManifest>,
-    kernel: Arc<VectorKernel>,
 }
 
 impl<B: Backend> Index<B> {
@@ -38,24 +36,28 @@ impl<B: Backend> Index<B> {
         name: IndexName,
         manifest: IndexManifest,
     ) -> Result<Self> {
+        Self::new_with_maintenance_scan(runtime, name, manifest, false)
+    }
+
+    pub(crate) fn new_with_maintenance_scan(
+        runtime: Arc<RuntimeHandle<B>>,
+        name: IndexName,
+        manifest: IndexManifest,
+        scan_now: bool,
+    ) -> Result<Self> {
         match manifest.lifecycle() {
             IndexLifecycle::Active => {}
             IndexLifecycle::Building => return Err(Error::new(ErrorKind::IndexBuilding)),
             IndexLifecycle::Dropping => return Err(Error::new(ErrorKind::IndexDropping)),
         }
-        let config = manifest.config();
-        let kernel = Arc::new(VectorKernel::new(
-            config.dimension(),
-            config.metric(),
-            *manifest.rotation_seed(),
-        )?);
         let manifest = Arc::new(manifest);
-        runtime.inner.register_index_for_maintenance(&manifest);
+        runtime
+            .inner
+            .register_index_for_maintenance(&manifest, scan_now);
         Ok(Self {
             runtime,
             name,
             manifest,
-            kernel,
         })
     }
 
@@ -246,9 +248,10 @@ impl<B: Backend> Index<B> {
     /// search entry points.
     pub(crate) fn prepare_search(&self, request: SearchRequest) -> Result<search::PreparedSearch> {
         let config = self.runtime.inner.config();
+        let kernel = self.manifest.vector_kernel()?;
         search::PreparedSearch::new(
             &self.manifest,
-            &self.kernel,
+            kernel,
             config.default_search_budgets(),
             config.default_leaf_beam_size(),
             request,
@@ -256,6 +259,7 @@ impl<B: Backend> Index<B> {
     }
 
     /// Returns a cloned handle to this index's immutable opened Manifest.
+    #[cfg(any(test, feature = "benchmark"))]
     pub(crate) fn manifest_arc(&self) -> Arc<IndexManifest> {
         Arc::clone(&self.manifest)
     }
@@ -265,16 +269,18 @@ impl<B: Backend> Index<B> {
         prepared: search::PreparedSearch,
         operation_options: OperationOptions,
     ) -> Result<SearchOutcome> {
-        let manifest = self.manifest_arc();
         let retry = lifecycle::RetryPolicy::from_config(self.runtime.inner.config());
         // Search is strictly read-only: pending Structure Maintenance is
         // tracked by persisted `MaintenanceHint` keys and Foreground Mutations.
-        self.run_foreground(
-            Operation::Search,
-            operation_options,
-            move |context| async move { search::search(&context, &manifest, prepared, retry).await },
-        )
-        .await
+        self.runtime
+            .inner
+            .run_context_read_inline(
+                Operation::Search,
+                Some(self.manifest.logical_index_id()),
+                operation_options,
+                async |context| search::search(context, &self.manifest, prepared, retry).await,
+            )
+            .await
     }
 
     /// Runs one bounded, read-only verification of this index.
@@ -304,14 +310,16 @@ impl<B: Backend> Index<B> {
     /// or filter values.
     pub async fn verify(&self, options: VerifyOptions) -> Result<VerifyReport> {
         options.validate()?;
-        let manifest = Arc::clone(&self.manifest);
         let operation_options = options.operation_options().clone();
-        self.run_foreground(
-            Operation::Verify,
-            operation_options,
-            move |mut context| async move { verify::verify(&mut context, &manifest, options).await },
-        )
-        .await
+        self.runtime
+            .inner
+            .run_context_read_inline(
+                Operation::Verify,
+                Some(self.manifest.logical_index_id()),
+                operation_options,
+                async |context| verify::verify(context, &self.manifest, options).await,
+            )
+            .await
     }
 
     /// Validates one mutation batch against this index's immutable
@@ -414,16 +422,20 @@ impl<B: Backend> Index<B> {
         operation_options: OperationOptions,
     ) -> Result<Option<StoredRecord>> {
         validate_id(&id)?;
-        let manifest = Arc::clone(&self.manifest);
         let retry = lifecycle::RetryPolicy::from_config(self.runtime.inner.config());
-        self.run_foreground(
-            Operation::Get,
-            operation_options,
-            move |context| async move {
-                reads::get_record(&context, &manifest, id, options.includes_payload(), retry).await
-            },
-        )
-        .await
+        let include_payload = options.includes_payload();
+        self.runtime
+            .inner
+            .run_borrowed_read_inline(
+                Operation::Get,
+                Some(self.manifest.logical_index_id()),
+                operation_options,
+                async |backend, opts| {
+                    reads::get_record(backend, opts, &self.manifest, id, include_payload, retry)
+                        .await
+                },
+            )
+            .await
     }
 
     /// Reads Vector Records by Record ID in one bounded batch.
@@ -456,23 +468,27 @@ impl<B: Backend> Index<B> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let manifest = Arc::clone(&self.manifest);
         let retry = lifecycle::RetryPolicy::from_config(self.runtime.inner.config());
-        self.run_foreground(
-            Operation::BatchGet,
-            operation_options,
-            move |context| async move {
-                reads::batch_get_records(
-                    &context,
-                    &manifest,
-                    ids,
-                    options.includes_payload(),
-                    retry,
-                )
-                .await
-            },
-        )
-        .await
+        let include_payload = options.includes_payload();
+        self.runtime
+            .inner
+            .run_borrowed_read_inline(
+                Operation::BatchGet,
+                Some(self.manifest.logical_index_id()),
+                operation_options,
+                async |backend, opts| {
+                    reads::batch_get_records(
+                        backend,
+                        opts,
+                        &self.manifest,
+                        ids,
+                        include_payload,
+                        retry,
+                    )
+                    .await
+                },
+            )
+            .await
     }
 }
 
@@ -482,7 +498,6 @@ impl<B: Backend> Clone for Index<B> {
             runtime: Arc::clone(&self.runtime),
             name: self.name.clone(),
             manifest: Arc::clone(&self.manifest),
-            kernel: Arc::clone(&self.kernel),
         }
     }
 }

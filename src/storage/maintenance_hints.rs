@@ -61,7 +61,7 @@ pub(crate) fn hint_key(
 }
 
 /// Stages an idempotent persistent hint put into `mutations`.
-pub(crate) fn stage_put(
+fn stage_put(
     mutations: &mut MutationBuilder<'_>,
     index: LogicalIndexId,
     tree_key: &TreeKey,
@@ -108,29 +108,6 @@ pub(crate) fn stage_transition(
         stage_delete(mutations, index, tree_key, partition)?;
     }
     Ok(false)
-}
-
-/// Unconditionally aligns a partition's hint with `header`: puts when
-/// actionable and deletes otherwise.
-///
-/// Returns `true` when `header` is actionable. Used on split completion when a
-/// partition leaves an intermediate state and its final hint state must be
-/// exact regardless of prior history.
-pub(crate) fn stage_set_or_clear(
-    mutations: &mut MutationBuilder<'_>,
-    config: &IndexConfig,
-    index: LogicalIndexId,
-    tree_key: &TreeKey,
-    partition: PartitionKey,
-    header: PartitionHeader,
-) -> Result<bool> {
-    if is_actionable(config, partition, header) {
-        stage_put(mutations, index, tree_key, partition)?;
-        Ok(true)
-    } else {
-        stage_delete(mutations, index, tree_key, partition)?;
-        Ok(false)
-    }
 }
 
 /// Returns whether a persistent hint currently exists for `partition` in `txn`'s snapshot.

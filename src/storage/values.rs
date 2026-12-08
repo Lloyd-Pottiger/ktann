@@ -87,7 +87,7 @@
 
 use bytes::Bytes;
 
-use crate::api::{Error, ErrorKind, MAX_ENCODED_SYNOPSIS_BYTES, Result};
+use crate::api::{Error, ErrorKind, MAX_ENCODED_SYNOPSIS_BYTES, Result, Value};
 
 use super::keys::{LogicalKey, TreeKey};
 
@@ -356,23 +356,13 @@ macro_rules! expect_variant {
 }
 
 expect_variant!(expect_tree_manifest, TreeManifest, TreeManifest);
-expect_variant!(expect_record, VectorRecord, VectorRecord);
 expect_variant!(expect_location, RecordLocation, RecordLocation);
 expect_variant!(expect_header, PartitionHeader, PartitionHeader);
 expect_variant!(expect_drain_header, DrainHeader, DrainHeader);
 expect_variant!(expect_centroid, PartitionCentroid, PartitionCentroid);
-expect_variant!(expect_leaf_entry, LeafEntry, LeafEntry);
 expect_variant!(expect_child_entry, ChildEntry, ChildEntry);
 expect_variant!(expect_synopsis, PartitionSynopsis, PartitionSynopsis);
 expect_variant!(expect_state, PartitionState, PartitionTransition);
-
-/// Extracts a borrowed Child Entry from a scanned typed value.
-pub(crate) fn expect_child_entry_ref(value: &PersistentValue) -> Result<&ChildEntry> {
-    match value {
-        PersistentValue::ChildEntry(entry) => Ok(entry),
-        _ => Err(corrupt()),
-    }
-}
 
 /// A canonical value codec, optionally bound to one supported Index Manifest.
 #[derive(Clone, Copy, Debug)]
@@ -488,6 +478,44 @@ impl<'a> ValueCodec<'a> {
         self.encode(value)
     }
 
+    /// Encodes a canonical `VectorRecord` directly from borrowed slices without
+    /// allocating an intermediate owned [`VectorRecord`].
+    pub(crate) fn encode_vector_record_parts(
+        self,
+        record_id: &[u8],
+        vector: &[f32],
+        fields: &[Value],
+    ) -> Result<Bytes> {
+        let manifest = self.require_manifest()?;
+        let mut encoder = Encoder::new(ValueKind::VectorRecord);
+        record::encode_vector_record_parts(&mut encoder, manifest, record_id, vector, fields)?;
+        Ok(Bytes::from(encoder.finish()?))
+    }
+
+    /// Encodes a canonical `OpaquePayload` directly from a borrowed byte slice
+    /// without wrapping an intermediate [`OpaquePayload`].
+    pub(crate) fn encode_opaque_payload_bytes(self, payload: &[u8]) -> Result<Bytes> {
+        self.require_manifest()?;
+        let mut encoder = Encoder::new(ValueKind::OpaquePayload);
+        record::encode_opaque_payload_bytes(&mut encoder, payload)?;
+        Ok(Bytes::from(encoder.finish()?))
+    }
+
+    /// Encodes a canonical `LeafEntry` directly from borrowed slices and
+    /// already-validated RaBitQ bytes without allocating an intermediate
+    /// [`LeafEntry`].
+    pub(crate) fn encode_leaf_entry_parts(
+        self,
+        record_id: &[u8],
+        leaf_fields: &[Value],
+        rabitq: &crate::search::rabitq::ValidatedRaBitQ,
+    ) -> Result<Bytes> {
+        let manifest = self.require_manifest()?;
+        let mut encoder = Encoder::new(ValueKind::LeafEntry);
+        entry::encode_leaf_entry_parts(&mut encoder, manifest, record_id, leaf_fields, rabitq)?;
+        Ok(Bytes::from(encoder.finish()?))
+    }
+
     /// Decodes owned backend bytes and rejects every noncanonical byte.
     ///
     /// Index-owned values other than the Index Manifest require a codec made
@@ -581,6 +609,75 @@ impl<'a> ValueCodec<'a> {
         decoder.finish()?;
         validate_key_identity(key, &value, self.manifest)?;
         Ok(value)
+    }
+
+    /// Validates a canonical `VectorRecord` value frame, embedded Record ID
+    /// against `expected_id`, canonical little-endian `f32` vector components,
+    /// schema-directed filter fields, and exact byte exhaustion without
+    /// allocating `Box<[f32]>`, `Box<[Value]>`, or `String` buffers.
+    pub(crate) fn validate_vector_record(
+        self,
+        expected_id: &[u8],
+        bytes: impl AsRef<[u8]>,
+    ) -> Result<()> {
+        let manifest = self.require_manifest()?;
+        let mut decoder = Decoder::framed(ValueKind::VectorRecord, bytes.as_ref())?;
+        expect_record_id(&mut decoder, expected_id)?;
+        data::validate_vector(&mut decoder, manifest.config().dimension())?;
+        data::validate_fields(&mut decoder, manifest.config().fields())?;
+        decoder.finish()
+    }
+
+    /// Validates a canonical `LeafEntry` value frame, embedded Record ID against
+    /// `expected_id`, non-Tree-Key typed fields, canonical contiguous `i8`
+    /// RaBitQ payload, and exact byte exhaustion without allocating
+    /// `Box<[Value]>`, `String`, or `ValidatedRaBitQ` buffers.
+    pub(crate) fn validate_leaf_entry(
+        self,
+        expected_id: &[u8],
+        bytes: impl AsRef<[u8]>,
+    ) -> Result<()> {
+        let manifest = self.require_manifest()?;
+        let mut decoder = Decoder::framed(ValueKind::LeafEntry, bytes.as_ref())?;
+        expect_record_id(&mut decoder, expected_id)?;
+        data::validate_leaf_fields(&mut decoder, manifest.leaf_field_schemas())?;
+        let dimension = manifest.config().dimension();
+        let expected_len = crate::search::rabitq::encoded_len(dimension).map_err(|_| corrupt())?;
+        let rabitq = decoder.take(expected_len)?;
+        crate::search::rabitq::validate(rabitq, dimension)?;
+        decoder.finish()
+    }
+
+    /// Decodes a canonical `RecordLocation` directly from raw value bytes
+    /// without constructing [`LogicalKey`] or [`PersistentValue`] wrappers.
+    pub(crate) fn decode_record_location(self, bytes: Bytes) -> Result<RecordLocation> {
+        let manifest = self.require_manifest()?;
+        let mut decoder = Decoder::framed(ValueKind::RecordLocation, bytes)?;
+        let location = record::decode_record_location(&mut decoder, manifest)?;
+        decoder.finish()?;
+        Ok(location)
+    }
+
+    /// Decodes the non-Tree-Key typed fields of a canonical `LeafEntry` frame
+    /// into `out`, reusing its allocation while checking exact framing and
+    /// trailing RaBitQ byte length without decoding RaBitQ codes.
+    pub(crate) fn decode_leaf_fields_into(
+        self,
+        raw_leaf_entry: &[u8],
+        out: &mut Vec<crate::api::Value>,
+    ) -> Result<()> {
+        let manifest = self.require_manifest()?;
+        let mut decoder = Decoder::framed(ValueKind::LeafEntry, raw_leaf_entry)?;
+        let id_len = usize::from(decoder.u16()?);
+        if id_len == 0 || id_len > super::keys::MAX_RECORD_ID_BYTES {
+            return Err(corrupt());
+        }
+        let _ = decoder.take(id_len)?;
+        data::decode_leaf_fields_into(&mut decoder, manifest.leaf_field_schemas(), out)?;
+        let rabitq_len = crate::search::rabitq::encoded_len(manifest.config().dimension())
+            .map_err(|_| corrupt())?;
+        let _ = decoder.take(rabitq_len)?;
+        decoder.finish()
     }
 
     /// Validates a canonical `VectorRecord` frame, embedded Record ID against
@@ -854,5 +951,75 @@ mod tests {
             .unwrap();
         assert_eq!(codes.len(), 2);
         assert!(header.scale > 0.0);
+
+        // Zero-alloc validators match full decode and fail closed on corruption.
+        codec
+            .validate_vector_record(b"rec-1", encoded_rec.as_slice())
+            .unwrap();
+        assert_eq!(
+            codec
+                .validate_vector_record(b"rec-2", encoded_rec.as_slice())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
+        let mut bad_rec = encoded_rec.clone();
+        bad_rec.push(0);
+        assert_eq!(
+            codec
+                .validate_vector_record(b"rec-1", bad_rec.as_slice())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
+        // Noncanonical `-0.0` vector component fails closed.
+        let mut neg_zero_rec = encoded_rec.clone();
+        let vec_offset = 1 + 2 + b"rec-1".len();
+        neg_zero_rec[vec_offset..vec_offset + 4].copy_from_slice(&(-0.0_f32).to_le_bytes());
+        assert_eq!(
+            codec
+                .validate_vector_record(b"rec-1", neg_zero_rec.as_slice())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
+
+        codec
+            .validate_leaf_entry(b"rec-1", encoded_leaf.as_slice())
+            .unwrap();
+        assert_eq!(
+            codec
+                .validate_leaf_entry(b"rec-2", encoded_leaf.as_slice())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
+        let mut bad_leaf = encoded_leaf.clone();
+        *bad_leaf.last_mut().unwrap() = (-128_i8) as u8;
+        assert_eq!(
+            codec
+                .validate_leaf_entry(b"rec-1", bad_leaf.as_slice())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
+
+        let mut decoded_fields = Vec::new();
+        codec
+            .decode_leaf_fields_into(&encoded_leaf, &mut decoded_fields)
+            .unwrap();
+        assert_eq!(
+            decoded_fields,
+            vec![Value::Bool(false), Value::String("leaf".to_owned())]
+        );
+        let mut trailing_leaf = encoded_leaf.clone();
+        trailing_leaf.push(0);
+        assert_eq!(
+            codec
+                .decode_leaf_fields_into(&trailing_leaf, &mut decoded_fields)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
     }
 }

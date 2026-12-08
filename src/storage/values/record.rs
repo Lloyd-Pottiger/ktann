@@ -162,9 +162,25 @@ pub(super) fn encode_vector_record(
     manifest: &IndexManifest,
     record: &VectorRecord,
 ) -> Result<()> {
-    encode_record_id(encoder, &record.record_id)?;
-    encode_vector(encoder, manifest.config().dimension(), record.vector())?;
-    encode_fields(encoder, manifest.config().fields(), record.fields())
+    encode_vector_record_parts(
+        encoder,
+        manifest,
+        &record.record_id,
+        record.vector(),
+        record.fields(),
+    )
+}
+
+pub(super) fn encode_vector_record_parts(
+    encoder: &mut Encoder,
+    manifest: &IndexManifest,
+    record_id: &[u8],
+    vector: &[f32],
+    fields: &[Value],
+) -> Result<()> {
+    encode_record_id(encoder, record_id)?;
+    encode_vector(encoder, manifest.config().dimension(), vector)?;
+    encode_fields(encoder, manifest.config().fields(), fields)
 }
 
 pub(super) fn decode_vector_record(
@@ -178,7 +194,11 @@ pub(super) fn decode_vector_record(
 }
 
 pub(super) fn encode_opaque_payload(encoder: &mut Encoder, payload: &OpaquePayload) -> Result<()> {
-    encoder.sized_bytes(payload.as_bytes(), MAX_PAYLOAD_BYTES)
+    encode_opaque_payload_bytes(encoder, payload.as_bytes())
+}
+
+pub(super) fn encode_opaque_payload_bytes(encoder: &mut Encoder, payload: &[u8]) -> Result<()> {
+    encoder.sized_bytes(payload, MAX_PAYLOAD_BYTES)
 }
 
 pub(super) fn decode_opaque_payload(decoder: &mut Decoder) -> Result<OpaquePayload> {

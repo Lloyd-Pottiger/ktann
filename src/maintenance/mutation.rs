@@ -1,57 +1,52 @@
 //! Foreground mutation routing and whole-operation retry orchestration.
 //!
 //! One mutation operation — a single insert, upsert, or delete, or one atomic
-//! batch — is validated in the API layer, then runs here as a sequence of
-//! whole attempts (ADR 0012). Each attempt opens a fresh write transaction,
-//! update-protects and validates the Active Index Manifest, routes every
-//! record through the current searchable topology, and applies the typed
-//! atomic membership operations in input order. One commit either installs
-//! every mutation or none; there is no record revision, no partial outcome,
-//! and no repair branch.
+//! batch — is validated in the API layer, pre-encoded once into immutable
+//! canonical wire bytes, then runs here as a single-loop sequence of whole
+//! attempts (ADR 0012). Each attempt opens a fresh write transaction,
+//! update-protects and validates the Active Index Manifest, hoists any
+//! upsert/delete Record/Location reads into the earliest round trip, routes
+//! every insert/upsert through the current searchable topology, merges route
+//! validation and membership prefetch into one combined `warm_for_update` round
+//! trip, and applies the typed atomic membership operations in input order. One
+//! commit either installs every mutation or none; there is no record revision,
+//! no partial outcome, and no repair branch.
 //!
 //! - **Routing.** Insert and upsert targets come from one grouped descent per
 //!   distinct Tree Key
-//!   ([`routing::route_leaves_for_write_preprocessed`]): the Tree Manifest and
-//!   every visited internal partition are read once per attempt, not once per
-//!   record. Upsert reads every stored Record Location with one batched
-//!   update-protected read to choose between insert and replacement; a
-//!   replacement across Tree Keys or leaves is one atomic move. Delete never
-//!   routes and follows the exact stored location. A descent that meets a
-//!   `Merging` partition reselects the nearest `Ready` same-level candidate,
-//!   so no insert enters a merge source and an upsert whose Record Location
-//!   still names the source relocates atomically; when no `Ready` target
-//!   exists the whole operation retries under the bounded policy and surfaces
-//!   `ContentionExhausted` on exhaustion (ADR 0008).
-//! - **Writes.** Every item queues its record-group writes into one shared
-//!   builder, and exact Header counts and Synopsis expansions accumulate per
-//!   leaf and join the same builder when it is flushed, so the whole attempt
-//!   lands in canonical key order with one backend write call while later
-//!   items still observe earlier items' adjustments. One bounded
-//!   update-protected prefetch warms every item's membership read set before
-//!   the loop, so the per-item checked re-reads are served by the
-//!   transaction-local cache instead of one backend round trip per record.
-//! - **Retry.** A definite backend abort anywhere in an attempt discards
-//!   every route and replays the complete operation from a fresh snapshot
-//!   under the bounded contention policy; exhaustion returns
-//!   `ContentionExhausted`. A commit of unknown outcome is never retried and
-//!   returns `CommitOutcomeUnknown`, so an older request can never overwrite
-//!   a later successful write.
+//!   ([`routing::descend_leaves_for_write_preprocessed`]): steady-state trees
+//!   read only `Header(ROOT)` (never `TreeManifest`), every visited internal
+//!   partition is read once per attempt, and all descent authority reads stay
+//!   plain (`Snapshot`) regardless of `write_beam_size` so unchosen siblings
+//!   and `DrainingSplit` / `Merging` sources are never locked before redirect
+//!   (preserving ADR 0014 `DrainHeader` conflict isolation); only the final
+//!   chosen target `Header`s are locked in the combined `warm_for_update`
+//!   batch. A descent that meets a `Merging` partition reselects a current
+//!   same-level `Ready` target via bounded O(log N) descent (ADR 0008); when
+//!   no `Ready` target exists the attempt rolls back and retries under the
+//!   shared [`RetryPolicy`], surfacing `ContentionExhausted` on exhaustion.
+//! - **Writes.** Immutable `VectorRecord`, `OpaquePayload`, and `LeafEntry`
+//!   bytes are pre-encoded once per operation in `PreparedRecord` and queued
+//!   via `put_raw_validated` without cloning or re-encoding across retries.
+//!   Exact Header counts, `MaintenanceHint` transitions, and Synopsis
+//!   expansions accumulate per leaf in `LeafAccumulator::flush_actionable` and
+//!   commit via `apply_final` in canonical key order.
+//! - **Retry.** A definite backend abort or `NoReadyMergeTarget` discards every
+//!   route and replays the complete operation from a fresh snapshot under one
+//!   bounded contention policy (`writes::run_write_step`). A commit of unknown
+//!   outcome is never retried and returns `CommitOutcomeUnknown`.
 //! - **Errors.** Any item failure fails the whole operation with the input
 //!   position attached and no partial outcomes. Cancellation and deadline are
 //!   checked before every attempt and before commit; once commit starts, the
 //!   real result wins.
-//!
-//! Offering maintenance after a committed mutation is demand-driven and
-//! best-effort: the committed attempt's routed targets, replacement and delete
-//! sources, and any draining split sources rerouted around during descent are
-//! returned for the Runtime's Fixup queue. Losing them never affects
-//! correctness because every committed topology state remains searchable.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
 
-use crate::api::{Error, ErrorKind, Mutation, MutationOutcome, PartitionKey, Record, Result};
+use crate::api::{
+    Error, ErrorKind, Mutation, MutationOutcome, PartitionKey, Record, Result, Value,
+};
 use crate::observe::labels::{MutationStage, Operation};
 use crate::observe::metrics;
 use crate::runtime::lifecycle::{RetryPolicy, now_unix_millis};
@@ -59,30 +54,24 @@ use crate::runtime::{OperationContext, writes};
 use crate::search::numeric::VectorKernel;
 use crate::search::rabitq::ValidatedRaBitQ;
 use crate::storage::backend::{Backend, WriteTxn};
-use crate::storage::keys::TreeKey;
-use crate::storage::values::{
-    IndexManifest, LeafEntry, OpaquePayload, PartitionHeader, RecordLocation, VectorRecord, source,
-};
+use crate::storage::keys::{LogicalKey, TreeKey};
+use crate::storage::values::{IndexManifest, RecordLocation, ValueCodec, source};
 use crate::storage::{WriteLogicalTxn, membership};
 
-use super::{fixup, routing};
+use super::routing;
 
 /// The result of one committed mutation batch: per-item outcomes and the
-/// partitions worth offering to demand-driven maintenance.
-///
-/// The maintenance list holds only partitions whose final committed Header is
-/// actionable, plus draining split sources the descent rerouted around. It is
-/// coalesced per partition and remains best-effort discovery, not correctness
-/// state.
+/// newly actionable partitions to offer to demand-driven maintenance.
 pub(crate) struct MutationReport {
     /// Per-item outcomes aligned to the validated input batch.
     pub(crate) outcomes: Vec<MutationOutcome>,
-    /// Discovered `(Tree Key, Partition Key)` maintenance candidates.
+    /// Actionable `(Tree Key, Partition Key)` maintenance candidates emitted by
+    /// `LeafAccumulator::flush_actionable`.
     pub(crate) maintenance: Vec<(TreeKey, PartitionKey)>,
 }
 
-/// Runs one validated, non-empty mutation batch as a bounded sequence of
-/// whole attempts.
+/// Runs one validated, non-empty mutation batch as a single-loop bounded
+/// sequence of whole attempts.
 ///
 /// `mutations` must already be validated against the handle's immutable
 /// configuration; the public operations reject or short-circuit empty batches
@@ -96,8 +85,8 @@ pub(crate) async fn mutate<B: Backend>(
     retry: RetryPolicy,
     operation: Operation,
 ) -> Result<MutationReport> {
-    let kernel = routing::kernel_for(handle_manifest)?;
-    let prepared = prepare_all(handle_manifest, &kernel, mutations)?;
+    let kernel = handle_manifest.vector_kernel()?;
+    let prepared = prepare_all(handle_manifest, kernel, mutations)?;
     let write_beam_size = context.write_beam_size();
     let routing_control = handle_manifest
         .config()
@@ -105,62 +94,42 @@ pub(crate) async fn mutate<B: Backend>(
         .map(|_| context.write_routing_control());
     let cache = context.partition_cache();
     let backend = context.backend();
-    let mut failed_attempts = 0_u32;
-    loop {
-        let outcome = writes::run_write_attempts(
-            backend.as_ref(),
-            Some(&mut *context),
-            handle_manifest,
-            &retry,
-            operation,
-            |txn| {
-                writes::boxed_step(apply_all(
-                    txn,
-                    &kernel,
-                    mutations,
-                    &prepared,
-                    write_beam_size,
-                    &cache,
-                    routing_control.as_ref(),
-                ))
-            },
-        )
-        .await?;
-        match outcome {
-            ApplyOutcome::Applied(report) => return Ok(report),
-            // A Merging leaf blocked routing and no Ready same-level target
-            // exists: the attempt staged no writes, so the whole operation
-            // retries from a fresh snapshot under the bounded policy, and
-            // exhaustion returns ContentionExhausted (ADR 0008).
-            ApplyOutcome::NoReadyMergeTarget => {
-                retry
-                    .wait_or_exhaust(operation, &mut failed_attempts)
-                    .await?;
-            }
-        }
-    }
+    writes::run_write_step(
+        backend.as_ref(),
+        Some(&mut *context),
+        None,
+        handle_manifest,
+        &retry,
+        operation,
+        |txn| {
+            writes::boxed_step(apply_all(
+                txn,
+                kernel,
+                mutations,
+                &prepared,
+                write_beam_size,
+                &cache,
+                routing_control.as_ref(),
+            ))
+        },
+    )
+    .await
 }
 
-/// The outcome of one whole mutation attempt.
-enum ApplyOutcome {
-    /// Every mutation applied; the attempt commits.
-    Applied(MutationReport),
-    /// Routing found no `Ready` same-level merge target; the attempt staged
-    /// no writes and the operation retries.
-    NoReadyMergeTarget,
+/// Pre-routed Record/Location lookup state hoisted into the earliest RTT for
+/// batches containing `Upsert` or `Delete` items.
+struct HoistedLocations {
+    expected: Vec<Option<RecordLocation>>,
+    /// First corrupt half-present/malformed Upsert pair, deferred until after
+    /// route validation so error precedence and `NoReadyMergeTarget` retry
+    /// match the routing-first contract.
+    deferred_upsert_error: Option<(usize, Error)>,
+    /// Whether `Insert` items had their `Record(id)` lock piggybacked into the
+    /// hoisted RTT.
+    piggybacked_inserts: bool,
 }
 
 /// Applies every mutation in input order inside the attempt transaction.
-///
-/// Routing and the membership reads are batched across the whole operation
-/// first — one grouped descent per distinct Tree Key, one batched
-/// update-protected read of every upsert's authoritative Record Location, and
-/// one bounded prefetch of every item's remaining membership read set. The
-/// membership operations then apply in input order, re-reading the warmed
-/// keys from the transaction-local cache and accumulating per-leaf Header and
-/// Synopsis writes, and queue their record-group writes into one builder; the
-/// accumulated leaf writes flush into the same builder, which is applied once
-/// in canonical key order at the end.
 async fn apply_all<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     kernel: &VectorKernel,
@@ -169,11 +138,23 @@ async fn apply_all<T: WriteTxn>(
     write_beam_size: u32,
     cache: &crate::search::cache::PartitionCache,
     control: Option<&crate::runtime::routing_graph::RoutingExecution<'_>>,
-) -> Result<ApplyOutcome> {
+) -> Result<writes::StepControl<MutationReport>> {
     debug_assert_eq!(mutations.len(), prepared.len());
+    let manifest = txn.require_manifest()?;
     let started_at = now_unix_millis();
+
+    // RTT 1 (Upsert/Delete/mixed batches): hoist `[Record(id), Location(id)]`
+    // `for_update` into the earliest round trip (and piggyback Insert
+    // `Record(id)` for free). Insert-only batches skip this RTT and fold
+    // `Record(id)` into the combined validation + prefetch RTT after descent.
+    let prefetch_early_timer = metrics::mutation_stage_started(MutationStage::Prefetch);
+    let mut hoisted = hoist_record_locations(txn, manifest, mutations).await?;
+    drop(prefetch_early_timer);
+
+    // Grouped tree descent per distinct Tree Key (without issuing a separate
+    // per-tree validation RTT yet).
     let routing_timer = metrics::mutation_stage_started(MutationStage::Routing);
-    let (targets, draining_sources) = match route_all(
+    let (routed_groups, targets) = match route_all(
         txn,
         kernel,
         prepared,
@@ -184,19 +165,43 @@ async fn apply_all<T: WriteTxn>(
     )
     .await?
     {
-        RouteAll::Routed {
-            targets,
-            draining_sources,
-        } => (targets, draining_sources),
-        // Routing queues no writes, so an attempt abandoned here commits
-        // nothing and retries whole.
-        RouteAll::NoReadyMergeTarget => return Ok(ApplyOutcome::NoReadyMergeTarget),
+        RouteAll::Routed { groups, targets } => (groups, targets),
+        // Routing queued no writes (except possibly lazy tree creation which
+        // rolls back with the attempt); retry under the shared bounded policy.
+        RouteAll::NoReadyMergeTarget => return Ok(writes::StepControl::Retry),
     };
     drop(routing_timer);
+
+    // Combined single `warm_for_update` RTT merging ALL route validation keys
+    // (`Header(target)`, `ChildEntry(parent, target)` / `State(source)`) and
+    // ALL remaining membership read keys (`Record(id)` on Insert-only batches,
+    // target `Synopsis`, source `LeafEntry`, cross-leaf / delete source
+    // `Header`). Keys already locked earlier (e.g. hoisted `Record(id)` /
+    // `Location(id)`) are filtered out by `WriteLogicalTxn::read_cache` with
+    // zero duplicate backend fetches.
     let prefetch_timer = metrics::mutation_stage_started(MutationStage::Prefetch);
-    let mut expected = read_locations(txn, mutations).await?;
-    prefetch_membership(txn, mutations, prepared, &targets, &mut expected).await;
+    warm_combined_for_update(
+        txn,
+        manifest,
+        mutations,
+        &routed_groups,
+        &targets,
+        &hoisted.expected,
+        hoisted.piggybacked_inserts,
+    )
+    .await;
     drop(prefetch_timer);
+
+    // Validate all routed leaves from `txn.read_cache` (0 backend RTTs).
+    for (tree_key, first_position, routes) in &routed_groups {
+        routing::validate_routes_for_write(txn, manifest, tree_key, routes)
+            .await
+            .map_err(|error| error.at_position(*first_position))?;
+    }
+    if let Some((position, error)) = hoisted.deferred_upsert_error {
+        return Err(error.at_position(position));
+    }
+
     let _apply_timer = metrics::mutation_stage_started(MutationStage::Apply);
     let mut deferred = txn.mutations();
     let mut leaves = membership::LeafAccumulator::new();
@@ -205,38 +210,136 @@ async fn apply_all<T: WriteTxn>(
         leaves: &mut leaves,
     };
     let mut outcomes = Vec::with_capacity(mutations.len());
-    let mut changed_headers = BTreeMap::new();
     for (position, mutation) in mutations.iter().enumerate() {
         let routed = prepared[position].as_ref().zip(targets[position].as_ref());
-        // Only a committed attempt's discoveries reach the caller, so
-        // collecting them inside the item application is safe even though
-        // aborted attempts repeat it.
         let outcome = apply_one(
             txn,
             mutation,
             routed,
-            expected[position].take(),
+            hoisted.expected[position].take(),
             &mut writes,
-            &mut changed_headers,
         )
         .await
         .map_err(|error| error.at_position(position))?;
         outcomes.push(outcome);
     }
-    let manifest = txn.require_manifest()?;
-    leaves.flush(txn, &mut deferred)?;
-    txn.apply(deferred).await?;
-    let mut maintenance: BTreeSet<(TreeKey, PartitionKey)> = draining_sources.into_iter().collect();
-    let config = manifest.config();
-    for ((tree_key, partition), header) in changed_headers {
-        if fixup::is_actionable(config, partition, header) {
-            maintenance.insert((tree_key, partition));
+    let maintenance = leaves.flush_actionable(txn, &mut deferred)?;
+    txn.apply_final(deferred).await?;
+    Ok(writes::StepControl::Commit(MutationReport {
+        outcomes,
+        maintenance,
+    }))
+}
+
+/// Hoists `[Record(id), Location(id)]` `for_update` into the earliest RTT for
+/// any batch containing `Upsert` or `Delete` mutations (piggybacking `Insert`
+/// `Record(id)` locks into the same batch). Pure `Insert` batches perform zero
+/// reads here and fold `Record(id)` into the combined post-descent RTT.
+async fn hoist_record_locations<T: WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    manifest: &IndexManifest,
+    mutations: &[Mutation],
+) -> Result<HoistedLocations> {
+    let mut expected = vec![None; mutations.len()];
+    let has_lookup = mutations
+        .iter()
+        .any(|mutation| matches!(mutation, Mutation::Upsert(_) | Mutation::Delete(_)));
+    if !has_lookup {
+        return Ok(HoistedLocations {
+            expected,
+            deferred_upsert_error: None,
+            piggybacked_inserts: false,
+        });
+    }
+
+    let index = manifest.logical_index_id();
+    let codec = ValueCodec::for_index(manifest);
+    let mut keys = Vec::with_capacity(mutations.len().saturating_mul(2));
+    for mutation in mutations {
+        match mutation {
+            Mutation::Insert(record) => keys.push(LogicalKey::Record {
+                index,
+                id: record.id().clone(),
+            }),
+            Mutation::Upsert(record) => {
+                keys.push(LogicalKey::Record {
+                    index,
+                    id: record.id().clone(),
+                });
+                keys.push(LogicalKey::Location {
+                    index,
+                    id: record.id().clone(),
+                });
+            }
+            Mutation::Delete(id) => {
+                keys.push(LogicalKey::Record {
+                    index,
+                    id: id.clone(),
+                });
+                keys.push(LogicalKey::Location {
+                    index,
+                    id: id.clone(),
+                });
+            }
         }
     }
-    Ok(ApplyOutcome::Applied(MutationReport {
-        outcomes,
-        maintenance: maintenance.into_iter().collect(),
-    }))
+
+    let mut raw_values = Vec::with_capacity(keys.len());
+    for chunk in keys.chunks(membership::MEMBERSHIP_READ_CHUNK) {
+        raw_values.extend(txn.batch_get_raw_for_update(chunk.to_vec()).await?);
+    }
+    let mut raw_iter = raw_values.into_iter();
+    let mut deferred_upsert_error = None;
+    for (position, mutation) in mutations.iter().enumerate() {
+        match mutation {
+            Mutation::Insert(_) => {
+                let _ = raw_iter
+                    .next()
+                    .ok_or_else(|| Error::new(ErrorKind::Backend))?;
+            }
+            Mutation::Upsert(record) => {
+                let raw_record = raw_iter
+                    .next()
+                    .ok_or_else(|| Error::new(ErrorKind::Backend))?;
+                let raw_location = raw_iter
+                    .next()
+                    .ok_or_else(|| Error::new(ErrorKind::Backend))?;
+                match membership::classify_raw_location_pair(
+                    codec,
+                    record.id(),
+                    raw_record,
+                    raw_location,
+                ) {
+                    Ok(location) => expected[position] = location,
+                    Err(error) => {
+                        deferred_upsert_error.get_or_insert((position, error));
+                    }
+                }
+            }
+            Mutation::Delete(id) => {
+                let raw_record = raw_iter
+                    .next()
+                    .ok_or_else(|| Error::new(ErrorKind::Backend))?;
+                let raw_location = raw_iter
+                    .next()
+                    .ok_or_else(|| Error::new(ErrorKind::Backend))?;
+                // Only cache cleanly decoded delete locations; half-present or
+                // corrupt pairs defer to `delete_record_in_batch` so the
+                // checked delete path reports the exact position error.
+                if let Ok(Some(location)) =
+                    membership::classify_raw_location_pair(codec, id, raw_record, raw_location)
+                {
+                    expected[position] = Some(location);
+                }
+            }
+        }
+    }
+
+    Ok(HoistedLocations {
+        expected,
+        deferred_upsert_error,
+        piggybacked_inserts: true,
+    })
 }
 
 /// One Tree Key's routing group: the items routed together in one descent.
@@ -247,40 +350,33 @@ struct RouteGroup<'a> {
     members: Vec<(usize, &'a PreparedRecord)>,
 }
 
-/// The outcome of routing every Insert/Upsert item to its target leaf.
-enum RouteAll {
-    /// Every item routed, aligned to the input positions, with the draining
-    /// split sources the descents rerouted around.
+/// The outcome of descending every Insert/Upsert item to its target leaf.
+enum RouteAll<'a> {
+    /// Every item descended, retaining per-Tree-Key routes for combined
+    /// validation and target locations aligned to the input positions.
     Routed {
-        /// The routed target locations, aligned to the input positions.
+        groups: Vec<(&'a TreeKey, usize, Vec<routing::Route>)>,
         targets: Vec<Option<RecordLocation>>,
-        /// The `DrainingSplit` sources discovered during the descents.
-        draining_sources: Vec<(TreeKey, PartitionKey)>,
     },
     /// A `Merging` leaf blocked routing and no `Ready` same-level target
     /// exists.
     NoReadyMergeTarget,
 }
 
-/// Routes every Insert/Upsert item to its target leaf with one batched
+/// Descends every Insert/Upsert item to its target leaf with one grouped
 /// descent per distinct Tree Key, aligned to the input positions.
-///
-/// Groups are processed in first-appearance order. A group-level routing
-/// failure is a property of the tree's topology rather than of one record, so
-/// it is reported at the group's first input position.
-async fn route_all<T: WriteTxn>(
+async fn route_all<'a, T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     kernel: &VectorKernel,
-    prepared: &[Option<PreparedRecord>],
+    prepared: &'a [Option<PreparedRecord>],
     started_at: u64,
     write_beam_size: u32,
     cache: &crate::search::cache::PartitionCache,
     control: Option<&crate::runtime::routing_graph::RoutingExecution<'_>>,
-) -> Result<RouteAll> {
+) -> Result<RouteAll<'a>> {
     let mut targets: Vec<Option<RecordLocation>> = vec![None; prepared.len()];
-    let mut draining_sources = Vec::new();
     let mut group_index: BTreeMap<&[u8], usize> = BTreeMap::new();
-    let mut groups: Vec<RouteGroup<'_>> = Vec::new();
+    let mut groups: Vec<RouteGroup<'a>> = Vec::new();
     for (position, prepared) in prepared.iter().enumerate() {
         let Some(prepared) = prepared else { continue };
         match group_index.get(prepared.tree_key.as_bytes()) {
@@ -295,13 +391,14 @@ async fn route_all<T: WriteTxn>(
             }
         }
     }
+    let mut routed_groups = Vec::with_capacity(groups.len());
     for group in groups {
         let routings: Vec<&[f32]> = group
             .members
             .iter()
             .map(|(_, prepared)| &*prepared.routing)
             .collect();
-        let routes = match routing::route_leaves_for_write_preprocessed(
+        let routes = match routing::descend_leaves_for_write_preprocessed(
             txn,
             group.tree_key,
             kernel,
@@ -319,225 +416,157 @@ async fn route_all<T: WriteTxn>(
                 return Ok(RouteAll::NoReadyMergeTarget);
             }
         };
-        // A descent rerouted by a draining split source is the relevant
-        // access that resumes its drain; group members often share one
-        // source, so offer each distinct source once per group.
-        let sources: BTreeSet<PartitionKey> = routes
-            .iter()
-            .filter_map(|route| route.draining_source())
-            .collect();
-        draining_sources.extend(
-            sources
-                .into_iter()
-                .map(|source| (group.tree_key.clone(), source)),
-        );
-        for ((position, prepared), route) in group.members.into_iter().zip(routes) {
+        for ((position, prepared), route) in group.members.into_iter().zip(&routes) {
             targets[position] = Some(RecordLocation::new(prepared.tree_key.clone(), route.leaf()));
         }
+        routed_groups.push((group.tree_key, group.first_position, routes));
     }
     Ok(RouteAll::Routed {
+        groups: routed_groups,
         targets,
-        draining_sources,
     })
 }
 
-/// Reads the stored Record Locations of every upsert item with one batched
-/// update-protected read, aligned to the input positions.
-async fn read_locations<T: WriteTxn>(
+/// Merges all route validation keys and all remaining membership read keys
+/// across every Tree Key and mutation item into one combined `warm_for_update`
+/// round trip.
+async fn warm_combined_for_update<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
+    manifest: &IndexManifest,
     mutations: &[Mutation],
-) -> Result<Vec<Option<RecordLocation>>> {
-    let mut upsert_positions = Vec::new();
-    let mut ids = Vec::new();
-    for (position, mutation) in mutations.iter().enumerate() {
-        if let Mutation::Upsert(record) = mutation {
-            upsert_positions.push(position);
-            ids.push(record.id().clone());
-        }
-    }
-    let mut expected = vec![None; mutations.len()];
-    if ids.is_empty() {
-        return Ok(expected);
-    }
-    let locations = membership::read_locations_for_update(txn, &ids)
-        .await
-        .map_err(|error| match error.position() {
-            Some(subset) => error.at_position(upsert_positions[subset]),
-            None => error,
-        })?;
-    for (position, location) in upsert_positions.into_iter().zip(locations) {
-        expected[position] = location;
-    }
-    Ok(expected)
-}
-
-/// Warms the transaction-local read cache with every item's membership read
-/// set, so the per-item membership operations re-read from the cache instead
-/// of issuing one backend round trip per record.
-///
-/// The read sets derive from the routed targets and the upsert location
-/// reads, so the prefetch runs between them and the apply loop. Warming is
-/// advisory and validates nothing: a key left unwarmed is re-read by the
-/// item's own checked path, which reports any failure with the item's input
-/// position.
-async fn prefetch_membership<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    mutations: &[Mutation],
-    prepared: &[Option<PreparedRecord>],
+    routed_groups: &[(&TreeKey, usize, Vec<routing::Route>)],
     targets: &[Option<RecordLocation>],
-    expected: &mut [Option<RecordLocation>],
+    expected: &[Option<RecordLocation>],
+    piggybacked_inserts: bool,
 ) {
-    let mut items = Vec::with_capacity(mutations.len());
+    let index = manifest.logical_index_id();
+    let has_synopsis = manifest.has_synopsis();
+    let mut keys = Vec::with_capacity(mutations.len().saturating_mul(3));
+
+    for (tree_key, _, routes) in routed_groups {
+        routing::collect_write_validation_keys(manifest, tree_key, routes, &mut keys);
+    }
+
+    let mut warmed_synopses: BTreeSet<(&TreeKey, PartitionKey)> = BTreeSet::new();
+    let mut warmed_headers: BTreeSet<(&TreeKey, PartitionKey)> = BTreeSet::new();
     for (position, mutation) in mutations.iter().enumerate() {
-        let item = match mutation {
+        match mutation {
             Mutation::Insert(record) => {
                 let Some(target) = targets[position].as_ref() else {
                     continue;
                 };
-                insert_prefetch(prepared[position].as_ref(), record.id(), target)
+                if !piggybacked_inserts {
+                    keys.push(LogicalKey::Record {
+                        index,
+                        id: record.id().clone(),
+                    });
+                }
+                if has_synopsis && warmed_synopses.insert((target.tree_key(), target.leaf())) {
+                    keys.push(LogicalKey::Synopsis {
+                        index,
+                        tree_key: target.tree_key().clone(),
+                        partition: target.leaf(),
+                    });
+                }
             }
             Mutation::Upsert(record) => {
                 let Some(target) = targets[position].as_ref() else {
                     continue;
                 };
-                match expected[position].as_ref() {
-                    Some(expected) => membership::MembershipPrefetch::Replace {
-                        id: record.id(),
-                        expected,
-                        target,
-                    },
-                    None => insert_prefetch(prepared[position].as_ref(), record.id(), target),
+                if has_synopsis && warmed_synopses.insert((target.tree_key(), target.leaf())) {
+                    keys.push(LogicalKey::Synopsis {
+                        index,
+                        tree_key: target.tree_key().clone(),
+                        partition: target.leaf(),
+                    });
+                }
+                if let Some(exp) = expected[position].as_ref() {
+                    keys.push(LogicalKey::LeafEntry {
+                        index,
+                        tree_key: exp.tree_key().clone(),
+                        partition: exp.leaf(),
+                        id: record.id().clone(),
+                    });
+                    if exp != target && warmed_headers.insert((exp.tree_key(), exp.leaf())) {
+                        keys.push(LogicalKey::Header {
+                            index,
+                            tree_key: exp.tree_key().clone(),
+                            partition: exp.leaf(),
+                        });
+                    }
                 }
             }
-            Mutation::Delete(id) => membership::MembershipPrefetch::Delete { id },
-        };
-        items.push(item);
+            Mutation::Delete(id) => {
+                if let Some(loc) = expected[position].as_ref() {
+                    keys.push(LogicalKey::LeafEntry {
+                        index,
+                        tree_key: loc.tree_key().clone(),
+                        partition: loc.leaf(),
+                        id: id.clone(),
+                    });
+                    if warmed_headers.insert((loc.tree_key(), loc.leaf())) {
+                        keys.push(LogicalKey::Header {
+                            index,
+                            tree_key: loc.tree_key().clone(),
+                            partition: loc.leaf(),
+                        });
+                    }
+                }
+            }
+        }
     }
-    let locations = membership::prefetch_membership_for_update(txn, &items).await;
-    for (expected, location) in mutations
-        .iter()
-        .zip(expected)
-        .filter_map(|(mutation, expected)| {
-            matches!(mutation, Mutation::Delete(_)).then_some(expected)
-        })
-        .zip(locations)
-    {
-        *expected = location;
-    }
-}
 
-/// One insert-shaped prefetch item: the Record and Location existence checks,
-/// the Opaque Payload when the record carries one, and the target Leaf Entry.
-fn insert_prefetch<'a>(
-    prepared: Option<&PreparedRecord>,
-    id: &'a Bytes,
-    target: &'a RecordLocation,
-) -> membership::MembershipPrefetch<'a> {
-    membership::MembershipPrefetch::Insert {
-        id,
-        payload: prepared.is_some_and(|prepared| prepared.payload.is_some()),
-        target,
+    if !keys.is_empty() {
+        membership::warm_keys_for_update(txn, &keys).await;
     }
 }
 
 /// Applies one mutation item inside the attempt transaction, queueing every
 /// write into the shared `writes` sinks.
-///
-/// `routed` carries the prepared record and its target location; exactly the
-/// insert/upsert items are prepared and routed by `apply_all`, so a missing
-/// pair for those items is an internal contract violation, not caller input.
-/// Successful items retain each changed partition's final Header in
-/// `changed_headers`; the batch filters and coalesces those observations only
-/// after every item has applied.
 async fn apply_one<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     mutation: &Mutation,
     routed: Option<(&PreparedRecord, &RecordLocation)>,
     expected: Option<RecordLocation>,
     writes: &mut membership::WriteSinks<'_, '_>,
-    changed_headers: &mut BTreeMap<(TreeKey, PartitionKey), PartitionHeader>,
 ) -> Result<MutationOutcome> {
     match mutation {
         Mutation::Insert(_) => {
             let (prepared, target) = routed.ok_or_else(|| Error::new(ErrorKind::Backend))?;
-            let header = membership::insert_record_with_header(
-                txn,
-                writes,
-                &prepared.record,
-                prepared.payload.as_ref(),
-                target,
-                &prepared.entry,
-            )
-            .await?;
-            record_header(changed_headers, target, header);
+            membership::insert_prepared_record(txn, writes, prepared.as_write(), target).await?;
             Ok(MutationOutcome::Inserted)
         }
         Mutation::Upsert(_) => {
             let (prepared, target) = routed.ok_or_else(|| Error::new(ErrorKind::Backend))?;
-            let (outcome, target_header) = match expected.as_ref() {
+            match expected.as_ref() {
                 None => {
-                    let header = membership::insert_record_with_header(
-                        txn,
-                        writes,
-                        &prepared.record,
-                        prepared.payload.as_ref(),
-                        target,
-                        &prepared.entry,
-                    )
-                    .await?;
-                    (MutationOutcome::Upserted { replaced: false }, header)
+                    membership::insert_prepared_record(txn, writes, prepared.as_write(), target)
+                        .await?;
+                    Ok(MutationOutcome::Upserted { replaced: false })
                 }
                 Some(expected) => {
-                    let headers = membership::replace_record_with_headers(
+                    membership::replace_prepared_record(
                         txn,
                         writes,
-                        &prepared.record,
-                        prepared.payload.as_ref(),
+                        prepared.as_write(),
                         expected,
                         target,
-                        &prepared.entry,
                     )
                     .await?;
-                    if let Some(source) = headers.source() {
-                        record_header(changed_headers, expected, source);
-                    }
-                    (
-                        MutationOutcome::Upserted { replaced: true },
-                        headers.target(),
-                    )
+                    Ok(MutationOutcome::Upserted { replaced: true })
                 }
-            };
-            record_header(changed_headers, target, target_header);
-            Ok(outcome)
+            }
         }
         Mutation::Delete(id) => {
-            let report = membership::delete_record_with_header(txn, writes, id, expected).await?;
-            let existed = match report {
-                membership::DeleteReport::Deleted { location, header } => {
-                    record_header(changed_headers, &location, header);
-                    true
-                }
-                membership::DeleteReport::NotFound => false,
-            };
+            let existed = membership::delete_record_in_batch(txn, writes, id, expected).await?;
             Ok(MutationOutcome::Deleted { existed })
         }
     }
 }
 
-/// Retains the final Header observed for one changed partition in this batch.
-fn record_header(
-    changed_headers: &mut BTreeMap<(TreeKey, PartitionKey), PartitionHeader>,
-    location: &RecordLocation,
-    header: PartitionHeader,
-) {
-    changed_headers.insert((location.tree_key().clone(), location.leaf()), header);
-}
-
-/// Derives every routed item's persistent projection once per operation.
-///
-/// Preparation is a pure function of the validated Records and the immutable
-/// Manifest, so one derivation serves every retried attempt. An item failure
-/// is reported with its input position before any storage work begins.
+/// Derives and pre-encodes every routed item's persistent projection once per
+/// operation so retries perform zero cloning or re-encoding of vectors,
+/// payloads, or leaf entries.
 fn prepare_all(
     manifest: &IndexManifest,
     kernel: &VectorKernel,
@@ -557,36 +586,57 @@ fn prepare_all(
         .collect()
 }
 
-/// The snapshot-independent projection of one caller Record: its Tree Key,
-/// routing vector, persistent values, and Leaf Entry.
+/// The snapshot-independent pre-encoded projection of one caller Record: its
+/// Tree Key, preprocessed routing vector, canonical wire bytes for immutable
+/// persistent values, and optional synopsis-tracked leaf fields.
 struct PreparedRecord {
+    id: Bytes,
     tree_key: TreeKey,
     routing: Box<[f32]>,
-    record: VectorRecord,
-    payload: Option<OpaquePayload>,
-    entry: LeafEntry,
+    encoded_record: Bytes,
+    encoded_payload: Option<Bytes>,
+    encoded_entry: Bytes,
+    synopsis_fields: Box<[Value]>,
 }
 
 impl PreparedRecord {
-    /// Derives one validated caller Record's persistent projection.
+    /// Derives and pre-encodes one validated caller Record's persistent bytes.
     fn new(manifest: &IndexManifest, kernel: &VectorKernel, record: &Record) -> Result<Self> {
         let tree_key = source::project_tree_key(manifest, record.fields())?;
         let leaf_fields = manifest.project_leaf_fields(record.fields())?;
         let routing = kernel.preprocess(record.vector())?;
         let rabitq = ValidatedRaBitQ::quantize(&routing)?;
+        let codec = ValueCodec::for_index(manifest);
+        let encoded_record =
+            codec.encode_vector_record_parts(record.id(), record.vector(), record.fields())?;
+        let encoded_payload = record
+            .payload()
+            .map(|payload| codec.encode_opaque_payload_bytes(payload))
+            .transpose()?;
+        let encoded_entry = codec.encode_leaf_entry_parts(record.id(), &leaf_fields, &rabitq)?;
+        let synopsis_fields = if manifest.has_synopsis() {
+            leaf_fields
+        } else {
+            Box::default()
+        };
         Ok(Self {
+            id: record.id().clone(),
             tree_key,
             routing,
-            record: VectorRecord::new(
-                record.id().clone(),
-                Box::from(record.vector()),
-                Box::from(record.fields()),
-            ),
-            payload: record
-                .payload()
-                .map(|payload| OpaquePayload::new(payload.clone()))
-                .transpose()?,
-            entry: LeafEntry::new_validated(record.id().clone(), leaf_fields, rabitq),
+            encoded_record,
+            encoded_payload,
+            encoded_entry,
+            synopsis_fields,
         })
+    }
+
+    fn as_write(&self) -> membership::PreparedWrite<'_> {
+        membership::PreparedWrite {
+            id: &self.id,
+            encoded_record: &self.encoded_record,
+            encoded_payload: self.encoded_payload.as_ref(),
+            encoded_entry: &self.encoded_entry,
+            synopsis_fields: &self.synopsis_fields,
+        }
     }
 }

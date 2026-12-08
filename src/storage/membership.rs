@@ -12,7 +12,7 @@
 //! Authoritative reads are update-protected. Invariant mismatches fail with
 //! [`ErrorKind::Corruption`]; callers must roll back on any error.
 
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::collections::{BTreeMap, btree_map::Entry};
 
 use bytes::Bytes;
 
@@ -21,9 +21,9 @@ use crate::storage::backend::WriteTxn;
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::maintenance_hints;
 use crate::storage::values::{
-    DrainHeader, IndexManifest, LeafEntry, OpaquePayload, PartitionHeader, PartitionSynopsis,
-    PersistentValue, RecordLocation, VectorRecord, expect_drain_header, expect_header,
-    expect_leaf_entry, expect_location, expect_record, expect_synopsis,
+    DrainHeader, IndexManifest, LeafEntry, OpaquePayload, PartitionHeader, PartitionState,
+    PartitionSynopsis, PersistentValue, RecordLocation, ValueCodec, VectorRecord,
+    expect_drain_header, expect_header, expect_location, expect_synopsis,
 };
 use crate::storage::{MutationBuilder, WriteLogicalTxn};
 
@@ -42,36 +42,15 @@ pub enum DeleteOutcome {
     NotFound,
 }
 
-/// Internal delete result carrying the changed Header for scheduling.
-pub(crate) enum DeleteReport {
-    /// The record existed and its leaf Header changed.
-    Deleted {
-        location: RecordLocation,
-        header: PartitionHeader,
-    },
-    /// No record existed and no Header changed.
-    NotFound,
-}
-
-/// Partition Headers produced by one replacement upsert.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct ReplacementHeaders {
-    source: Option<PartitionHeader>,
-    target: PartitionHeader,
-}
-
-impl ReplacementHeaders {
-    /// Returns the shrunken source Header for a cross-leaf replacement.
-    #[must_use]
-    pub(crate) const fn source(self) -> Option<PartitionHeader> {
-        self.source
-    }
-
-    /// Returns the target Header after the replacement.
-    #[must_use]
-    pub(crate) const fn target(self) -> PartitionHeader {
-        self.target
-    }
+/// Pre-encoded canonical bytes for one validated foreground record write,
+/// reusable across retry attempts without cloning vectors, payloads, or leaf
+/// entries or re-encoding them.
+pub(crate) struct PreparedWrite<'a> {
+    pub(crate) id: &'a Bytes,
+    pub(crate) encoded_record: &'a Bytes,
+    pub(crate) encoded_payload: Option<&'a Bytes>,
+    pub(crate) encoded_entry: &'a Bytes,
+    pub(crate) synopsis_fields: &'a [Value],
 }
 
 /// Per-leaf Header and Synopsis write state for one mutation batch.
@@ -80,8 +59,9 @@ impl ReplacementHeaders {
 /// against this accumulator instead of writing each adjustment straight to
 /// the transaction: a leaf touched by N items is read once, adjusted once per
 /// item in input order with the same checked arithmetic, and written back
-/// once at [`flush`](Self::flush), so a batch's Header and Synopsis writes
-/// collapse from two puts per item to one per touched leaf. The first access
+/// once at [`flush_actionable`](Self::flush_actionable), so a batch's Header
+/// and Synopsis writes collapse from two puts per item to one per touched
+/// leaf. The first access
 /// to one leaf reads its Header or Synopsis update-protected through the
 /// transaction, establishing the same commit-time conflict the unbatched
 /// sequence establishes; later items observe their batch-mates' adjustments
@@ -234,15 +214,22 @@ impl LeafAccumulator {
     }
 
     /// Queues every accumulated Header and each changed Synopsis into the
-    /// caller's builder, so a whole batch lands in one backend write call.
-    pub(crate) fn flush<T>(
+    /// caller's builder and returns the `(TreeKey, PartitionKey)` pairs that
+    /// should be offered to demand-driven maintenance.
+    ///
+    /// A touched leaf is returned when it crossed the actionable boundary
+    /// (`false -> true`) or when an already-oversized `Ready` leaf grows
+    /// across a multiple of its configured split threshold
+    /// (`entry_count > max && entry_count / max > initial.entry_count / max`).
+    pub(crate) fn flush_actionable<T>(
         self,
         txn: &WriteLogicalTxn<'_, T>,
         deferred: &mut MutationBuilder<'_>,
-    ) -> Result<()> {
+    ) -> Result<Vec<(TreeKey, PartitionKey)>> {
         let manifest = txn.require_manifest()?;
         let index = manifest.logical_index_id();
         let config = manifest.config();
+        let mut actionable = Vec::new();
         for ((tree_key, partition), update) in self.headers {
             if update.dirty {
                 deferred.put(
@@ -253,7 +240,7 @@ impl LeafAccumulator {
                     },
                     PersistentValue::PartitionHeader(update.header),
                 )?;
-                maintenance_hints::stage_transition(
+                let crossed = maintenance_hints::stage_transition(
                     deferred,
                     config,
                     index,
@@ -262,6 +249,14 @@ impl LeafAccumulator {
                     update.initial,
                     update.header,
                 )?;
+                let max = config.max_partition_entries(update.header.level());
+                let periodic_nudge = update.header.state() == PartitionState::Ready
+                    && update.header.entry_count() > max
+                    && max > 0
+                    && update.header.entry_count() / max > update.initial.entry_count() / max;
+                if crossed || periodic_nudge {
+                    actionable.push((tree_key, partition));
+                }
             }
         }
         for ((tree_key, partition), drain_header) in self.drain_headers {
@@ -286,7 +281,7 @@ impl LeafAccumulator {
                 )?;
             }
         }
-        Ok(())
+        Ok(actionable)
     }
 }
 
@@ -304,17 +299,17 @@ pub(crate) struct WriteSinks<'a, 'manifest> {
 
 /// Inserts one new Vector Record's complete membership at `target`.
 ///
-/// The Record existence check runs first, so an existing Record ID fails with
-/// [`ErrorKind::RecordAlreadyExists`] before any other write. The Record
-/// Location, the optional Opaque Payload, and the Leaf Entry must not exist;
-/// any of them already existing is [`ErrorKind::Corruption`]. All four checks
-/// are update-protected and the writes are queued into `deferred`. The target
-/// leaf Header must exist at level 1 in a write-accepting state (`Ready`,
-/// `Splitting`, or `ReceivingSplit`) and the target Synopsis must exist; a
-/// missing or non-write-accepting Header and a missing Synopsis are
-/// [`ErrorKind::Corruption`]. The Header's exact count and cache epoch
-/// increase by one, and the Synopsis expands with the entry's exact
-/// projection.
+/// The update-protected Record existence check runs first, so an existing
+/// Record ID fails with [`ErrorKind::RecordAlreadyExists`] before any other
+/// write and corrupt existing bytes fail closed with [`ErrorKind::Corruption`].
+/// Orphan Location, Payload, or Leaf Entry keys are audited offline by
+/// `Index::verify` rather than read on hot inserts (ADR 0019). The target leaf
+/// Header must exist at level 1 in a write-accepting state (`Ready`,
+/// `Splitting`, or `ReceivingSplit`) and the target Synopsis must exist when
+/// synopsis-tracked fields are declared; a missing or non-write-accepting
+/// Header and a missing Synopsis are [`ErrorKind::Corruption`]. The Header's
+/// exact count and cache epoch increase by one, and the Synopsis expands with
+/// the entry's exact projection.
 ///
 /// `record` and `entry` must carry the same Record ID. On any error the
 /// caller must not commit the transaction.
@@ -326,72 +321,89 @@ pub async fn insert_record<T: WriteTxn>(
     target: &RecordLocation,
     entry: &LeafEntry,
 ) -> Result<()> {
+    let manifest = validated_input(txn, record, entry)?;
+    let index = manifest.logical_index_id();
+    let id = record.record_id();
+    if txn
+        .exists_validated_for_update(record_key(index, id))
+        .await?
+    {
+        return Err(Error::new(ErrorKind::RecordAlreadyExists));
+    }
+    let codec = ValueCodec::for_index(manifest);
+    let encoded_record = Bytes::from(codec.encode(&PersistentValue::VectorRecord(record.clone()))?);
+    let encoded_payload = payload
+        .map(|p| {
+            codec
+                .encode(&PersistentValue::OpaquePayload(p.clone()))
+                .map(Bytes::from)
+        })
+        .transpose()?;
+    let encoded_entry = Bytes::from(codec.encode(&PersistentValue::LeafEntry(entry.clone()))?);
     let mut leaves = LeafAccumulator::new();
-    insert_record_with_header(
+    insert_prepared_record(
         txn,
         &mut WriteSinks {
             deferred: &mut *deferred,
             leaves: &mut leaves,
         },
-        record,
-        payload,
+        PreparedWrite {
+            id,
+            encoded_record: &encoded_record,
+            encoded_payload: encoded_payload.as_ref(),
+            encoded_entry: &encoded_entry,
+            synopsis_fields: entry.fields(),
+        },
         target,
-        entry,
     )
     .await?;
-    leaves.flush(txn, deferred)
+    leaves.flush_actionable(txn, deferred).map(|_| ())
 }
 
-/// Inserts one record and returns the target's final Header for scheduling.
-///
-/// Follows [`insert_record`], with every write queued into the shared
-/// `writes`: Header and Synopsis adjustments accumulate until its flush.
-pub(crate) async fn insert_record_with_header<T: WriteTxn>(
+/// Inserts one pre-encoded record into `target`, queueing raw validated wire
+/// bytes without cloning or re-encoding vectors, payloads, or leaf entries.
+pub(crate) async fn insert_prepared_record<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     writes: &mut WriteSinks<'_, '_>,
-    record: &VectorRecord,
-    payload: Option<&OpaquePayload>,
+    prepared: PreparedWrite<'_>,
     target: &RecordLocation,
-    entry: &LeafEntry,
-) -> Result<PartitionHeader> {
-    let manifest = validated_input(txn, record, entry)?;
+) -> Result<()> {
+    let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
-    let id = record.record_id();
+    let id = prepared.id;
 
     // The update-protected existence check aborts the commit when a concurrent
-    // transaction creates the same Record ID, keeping insert-if-absent exact.
-    if txn.get_for_update(record_key(index, id)).await?.is_some() {
+    // transaction creates the same Record ID, keeping insert-if-absent exact
+    // while validating any existing bytes fail-closed without allocating.
+    if txn
+        .exists_validated_for_update(record_key(index, id))
+        .await?
+    {
         return Err(Error::new(ErrorKind::RecordAlreadyExists));
     }
-    writes.deferred.put(
-        record_key(index, id),
-        PersistentValue::VectorRecord(record.clone()),
-    )?;
-    expect_absent(txn, location_key(index, id)).await?;
+    writes
+        .deferred
+        .put_raw_validated(record_key(index, id), prepared.encoded_record.clone())?;
     writes.deferred.put(
         location_key(index, id),
         PersistentValue::RecordLocation(target.clone()),
     )?;
-    if let Some(payload) = payload {
-        let key = payload_key(index, id);
-        expect_absent(txn, key.clone()).await?;
+    if let Some(encoded_payload) = prepared.encoded_payload {
         writes
             .deferred
-            .put(key, PersistentValue::OpaquePayload(payload.clone()))?;
+            .put_raw_validated(payload_key(index, id), encoded_payload.clone())?;
     }
     let header = writes.leaves.header(txn, index, target).await?;
     let adjusted = added_entry(expect_write_target(header)?)?;
     writes.leaves.adjust_header(target, adjusted);
     writes
         .leaves
-        .expand_synopsis(txn, manifest, target, entry.fields())
+        .expand_synopsis(txn, manifest, target, prepared.synopsis_fields)
         .await?;
-    let entry_key = entry_key(index, target, id);
-    expect_absent(txn, entry_key.clone()).await?;
     writes
         .deferred
-        .put(entry_key, PersistentValue::LeafEntry(entry.clone()))?;
-    Ok(adjusted)
+        .put_raw_validated(entry_key(index, target, id), prepared.encoded_entry.clone())?;
+    Ok(())
 }
 
 /// Replaces one existing Vector Record's complete membership, last-write-wins.
@@ -429,100 +441,115 @@ pub async fn replace_record<T: WriteTxn>(
     target: &RecordLocation,
     entry: &LeafEntry,
 ) -> Result<()> {
-    let index = validated_input(txn, record, entry)?.logical_index_id();
+    let manifest = validated_input(txn, record, entry)?;
+    let index = manifest.logical_index_id();
     let id = record.record_id();
-    expect_record(txn.get_for_update(record_key(index, id)).await?)?
-        .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+    if !txn
+        .exists_validated_for_update(record_key(index, id))
+        .await?
+    {
+        return Err(Error::new(ErrorKind::Corruption));
+    }
     let location = expect_location(txn.get_for_update(location_key(index, id)).await?)?
         .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
     if &location != expected {
         return Err(Error::new(ErrorKind::Corruption));
     }
+    let codec = ValueCodec::for_index(manifest);
+    let encoded_record = Bytes::from(codec.encode(&PersistentValue::VectorRecord(record.clone()))?);
+    let encoded_payload = payload
+        .map(|p| {
+            codec
+                .encode(&PersistentValue::OpaquePayload(p.clone()))
+                .map(Bytes::from)
+        })
+        .transpose()?;
+    let encoded_entry = Bytes::from(codec.encode(&PersistentValue::LeafEntry(entry.clone()))?);
 
     let mut leaves = LeafAccumulator::new();
-    replace_record_with_headers(
+    replace_prepared_record(
         txn,
         &mut WriteSinks {
             deferred: &mut *deferred,
             leaves: &mut leaves,
         },
-        record,
-        payload,
+        PreparedWrite {
+            id,
+            encoded_record: &encoded_record,
+            encoded_payload: encoded_payload.as_ref(),
+            encoded_entry: &encoded_entry,
+            synopsis_fields: entry.fields(),
+        },
         expected,
         target,
-        entry,
     )
     .await?;
-    leaves.flush(txn, deferred)
+    leaves.flush_actionable(txn, deferred).map(|_| ())
 }
 
-/// Replaces one record and returns final changed Headers for scheduling.
-///
-/// Follows [`replace_record`], with every write queued into the shared
-/// `writes`: Header and Synopsis adjustments accumulate until its flush.
+/// Replaces one existing pre-encoded record inside a foreground batch.
 ///
 /// The caller must have update-protected and validated this Record/Location
 /// pair in the same transaction, with its location equal to `expected`. No
-/// intervening write may change that pair. Foreground batches use distinct
-/// Record IDs and obtain these locations through [`read_locations_for_update`].
-pub(crate) async fn replace_record_with_headers<T: WriteTxn>(
+/// intervening write may change that pair.
+pub(crate) async fn replace_prepared_record<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     writes: &mut WriteSinks<'_, '_>,
-    record: &VectorRecord,
-    payload: Option<&OpaquePayload>,
+    prepared: PreparedWrite<'_>,
     expected: &RecordLocation,
     target: &RecordLocation,
-    entry: &LeafEntry,
-) -> Result<ReplacementHeaders> {
-    let manifest = validated_input(txn, record, entry)?;
+) -> Result<()> {
+    let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
-    let id = record.record_id();
-
-    let record_key = record_key(index, id);
-    let location_key = location_key(index, id);
+    let id = prepared.id;
 
     writes
         .deferred
-        .put(record_key, PersistentValue::VectorRecord(record.clone()))?;
+        .put_raw_validated(record_key(index, id), prepared.encoded_record.clone())?;
     if target != expected {
         writes.deferred.put(
-            location_key,
+            location_key(index, id),
             PersistentValue::RecordLocation(target.clone()),
         )?;
     }
     let payload_key = payload_key(index, id);
-    match payload {
-        Some(payload) => writes
+    match prepared.encoded_payload {
+        Some(encoded_payload) => writes
             .deferred
-            .put(payload_key, PersistentValue::OpaquePayload(payload.clone()))?,
+            .put_raw_validated(payload_key, encoded_payload.clone())?,
         None => writes.deferred.delete(payload_key)?,
     }
 
     let target_entry_key = entry_key(index, target, id);
-    let source = if expected == target {
-        // The replaced entry must exist; the update-protected read also
-        // establishes the conflict on it.
-        expect_leaf_entry(txn.get_for_update(target_entry_key.clone()).await?)?
-            .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+    if expected == target {
+        // The replaced entry must exist; the update-protected zero-alloc check
+        // also establishes the conflict on it.
+        if !txn
+            .exists_validated_for_update(target_entry_key.clone())
+            .await?
+        {
+            return Err(Error::new(ErrorKind::Corruption));
+        }
         writes
             .deferred
-            .put(target_entry_key, PersistentValue::LeafEntry(entry.clone()))?;
-        None
+            .put_raw_validated(target_entry_key, prepared.encoded_entry.clone())?;
     } else {
         let source_entry_key = entry_key(index, expected, id);
-        expect_leaf_entry(txn.get_for_update(source_entry_key.clone()).await?)?
-            .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+        if !txn
+            .exists_validated_for_update(source_entry_key.clone())
+            .await?
+        {
+            return Err(Error::new(ErrorKind::Corruption));
+        }
         writes.deferred.delete(source_entry_key)?;
-        expect_absent(txn, target_entry_key.clone()).await?;
         writes
             .deferred
-            .put(target_entry_key, PersistentValue::LeafEntry(entry.clone()))?;
+            .put_raw_validated(target_entry_key, prepared.encoded_entry.clone())?;
 
         // The source follows the exact stored location, so any state is legal
         // for it; only the target must be a write-accepting leaf.
-        let adjusted = writes.leaves.remove_entry(txn, index, expected).await?;
-        Some(adjusted)
-    };
+        let _ = writes.leaves.remove_entry(txn, index, expected).await?;
+    }
 
     let target_header = expect_write_target(writes.leaves.header(txn, index, target).await?)?;
     let adjusted = if expected == target {
@@ -533,12 +560,9 @@ pub(crate) async fn replace_record_with_headers<T: WriteTxn>(
     writes.leaves.adjust_header(target, adjusted);
     writes
         .leaves
-        .expand_synopsis(txn, manifest, target, entry.fields())
+        .expand_synopsis(txn, manifest, target, prepared.synopsis_fields)
         .await?;
-    Ok(ReplacementHeaders {
-        source,
-        target: adjusted,
-    })
+    Ok(())
 }
 
 /// Deletes one Vector Record's complete membership, idempotently.
@@ -558,7 +582,7 @@ pub async fn delete_record<T: WriteTxn>(
     id: &Bytes,
 ) -> Result<DeleteOutcome> {
     let mut leaves = LeafAccumulator::new();
-    let report = delete_record_with_header(
+    let outcome = delete_record_inner(
         txn,
         &mut WriteSinks {
             deferred: &mut *deferred,
@@ -568,29 +592,36 @@ pub async fn delete_record<T: WriteTxn>(
         None,
     )
     .await?;
-    leaves.flush(txn, deferred)?;
-    Ok(match report {
-        DeleteReport::Deleted { location, .. } => DeleteOutcome::Deleted { location },
-        DeleteReport::NotFound => DeleteOutcome::NotFound,
-    })
+    leaves.flush_actionable(txn, deferred)?;
+    Ok(outcome)
 }
 
-/// Deletes one record and returns the changed Header for maintenance discovery.
-///
-/// Follows [`delete_record`], with every write queued into the shared
-/// `writes`: the Header adjustment accumulates until its flush. A prefetched
-/// Location must come from an update-protected read in this transaction.
-pub(crate) async fn delete_record_with_header<T: WriteTxn>(
+/// Deletes one record inside a foreground mutation batch, returning whether
+/// the record existed. A prefetched Location must come from an
+/// update-protected read in this transaction.
+pub(crate) async fn delete_record_in_batch<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     writes: &mut WriteSinks<'_, '_>,
     id: &Bytes,
     prefetched_location: Option<RecordLocation>,
-) -> Result<DeleteReport> {
+) -> Result<bool> {
+    Ok(matches!(
+        delete_record_inner(txn, writes, id, prefetched_location).await?,
+        DeleteOutcome::Deleted { .. }
+    ))
+}
+
+async fn delete_record_inner<T: WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    writes: &mut WriteSinks<'_, '_>,
+    id: &Bytes,
+    prefetched_location: Option<RecordLocation>,
+) -> Result<DeleteOutcome> {
     let index = txn.require_manifest()?.logical_index_id();
 
     let record_key = record_key(index, id);
-    if expect_record(txn.get_for_update(record_key.clone()).await?)?.is_none() {
-        return Ok(DeleteReport::NotFound);
+    if !txn.exists_validated_for_update(record_key.clone()).await? {
+        return Ok(DeleteOutcome::NotFound);
     }
     let location_key = location_key(index, id);
     let location = match prefetched_location {
@@ -599,15 +630,16 @@ pub(crate) async fn delete_record_with_header<T: WriteTxn>(
             .ok_or_else(|| Error::new(ErrorKind::Corruption))?,
     };
     let entry_key = entry_key(index, &location, id);
-    expect_leaf_entry(txn.get_for_update(entry_key.clone()).await?)?
-        .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+    if !txn.exists_validated_for_update(entry_key.clone()).await? {
+        return Err(Error::new(ErrorKind::Corruption));
+    }
 
     writes.deferred.delete(record_key)?;
     writes.deferred.delete(location_key)?;
     writes.deferred.delete(entry_key)?;
     writes.deferred.delete(payload_key(index, id))?;
-    let header = writes.leaves.remove_entry(txn, index, &location).await?;
-    Ok(DeleteReport::Deleted { location, header })
+    let _ = writes.leaves.remove_entry(txn, index, &location).await?;
+    Ok(DeleteOutcome::Deleted { location })
 }
 
 /// Reads the authoritative Record Locations of one batch of Record IDs with
@@ -621,201 +653,70 @@ pub async fn read_locations_for_update<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     ids: &[Bytes],
 ) -> Result<Vec<Option<RecordLocation>>> {
-    let index = txn.require_manifest()?.logical_index_id();
+    let manifest = txn.require_manifest()?;
+    let index = manifest.logical_index_id();
+    let codec = ValueCodec::for_index(manifest);
     let mut keys = Vec::with_capacity(ids.len().saturating_mul(2));
     for id in ids {
         keys.push(record_key(index, id));
         keys.push(location_key(index, id));
     }
-    // Warm raw bytes together, then decode one pair at a time so even codec
-    // failures carry the Record ID's input position and old vectors are dropped
-    // immediately. The apply path consumes the validated location directly.
-    txn.warm_for_update(keys).await?;
+    // Fetch and conflict-protect all `2N` raw values in one pass without
+    // double-encoding keys, then validate each `VectorRecord` zero-alloc and
+    // decode its `RecordLocation` with input-position attribution.
+    let mut raw_values = txn.batch_get_raw_for_update(keys).await?.into_iter();
     let mut locations = Vec::with_capacity(ids.len());
     for (position, id) in ids.iter().enumerate() {
-        let location = async {
-            let record = txn.get_for_update(record_key(index, id)).await?;
-            let location = txn.get_for_update(location_key(index, id)).await?;
-            classify_location_pair(record, location)
-        }
-        .await
-        .map_err(|error| error.at_position(position))?;
+        let Some(raw_record) = raw_values.next() else {
+            return Err(Error::new(ErrorKind::Backend));
+        };
+        let Some(raw_location) = raw_values.next() else {
+            return Err(Error::new(ErrorKind::Backend));
+        };
+        let location = classify_raw_location_pair(codec, id, raw_record, raw_location)
+            .map_err(|error| error.at_position(position))?;
         locations.push(location);
     }
     Ok(locations)
 }
 
-/// Validates one Record/Location pair, failing closed on a wrong value family
-/// or a half-present pair.
-fn classify_location_pair(
-    record: Option<PersistentValue>,
-    location: Option<PersistentValue>,
+/// Validates one raw Record/Location pair without allocating `VectorRecord`,
+/// failing closed on malformed bytes or a half-present pair.
+pub(crate) fn classify_raw_location_pair(
+    codec: ValueCodec<'_>,
+    id: &Bytes,
+    raw_record: Option<Bytes>,
+    raw_location: Option<Bytes>,
 ) -> Result<Option<RecordLocation>> {
-    match (expect_record(record)?, expect_location(location)?) {
+    match (raw_record, raw_location) {
         (None, None) => Ok(None),
-        (Some(_), Some(location)) => Ok(Some(location)),
+        (Some(record_bytes), Some(location_bytes)) => {
+            codec.validate_vector_record(id, &record_bytes)?;
+            let location = codec.decode_record_location(location_bytes)?;
+            Ok(Some(location))
+        }
         _ => Err(Error::new(ErrorKind::Corruption)),
     }
-}
-
-/// One batch item's membership read set to warm before the apply loop.
-///
-/// Each set covers what the corresponding membership operation —
-/// [`insert_record_with_header`], [`replace_record_with_headers`], or
-/// [`delete_record_with_header`] — reads with update protection, except the
-/// routed target Header, which arrives warm from the route validation.
-pub(crate) enum MembershipPrefetch<'a> {
-    /// An insert's reads: the Record, the Location, the Opaque Payload when
-    /// the record carries one, the target Leaf Entry, and the target leaf
-    /// Synopsis.
-    Insert {
-        id: &'a Bytes,
-        payload: bool,
-        target: &'a RecordLocation,
-    },
-    /// A replacement's reads: the target Leaf Entry and leaf Synopsis, and
-    /// the source Leaf Entry and leaf Header when the move crosses leaves.
-    /// Its Record/Location pair is already validated and update-protected.
-    Replace {
-        id: &'a Bytes,
-        expected: &'a RecordLocation,
-        target: &'a RecordLocation,
-    },
-    /// A delete's Record and Location. Its leaf Header and Leaf Entry keys
-    /// follow from the stored Location, so they warm in a second wave.
-    Delete { id: &'a Bytes },
 }
 
 /// The chunk bound for batched membership warming reads. One chunk matches
 /// the production adapters' internal point-read batch, so a logical batch
 /// never re-chunks below the adapter, and stays well under every backend's
 /// batch limit regardless of the caller's batch size.
-const MEMBERSHIP_READ_CHUNK: usize = 1_024;
+pub(crate) const MEMBERSHIP_READ_CHUNK: usize = 1_024;
 
-/// Warms the transaction-local read cache with every item's membership read
-/// set in bounded update-protected batches.
-///
-/// The per-item membership operations re-read exactly these keys through the
-/// checked typed path when they apply; served from the warmed cache, they
-/// cost no backend round trip per record. Successfully decoded delete
-/// Locations are returned in delete-item order for the apply path to consume;
-/// an empty result leaves all Locations to that path's checked reads.
-/// The batched reads establish the
-/// per-key conflicts the per-item reads rely on; a delete of an absent record
-/// additionally protects its (necessarily absent) Location, which exact
-/// membership only ever writes together with the already-protected Record.
-///
-/// This is an optimization only: it validates nothing and never fails. A key
-/// left unwarmed by a failed batch — raw values fetched before the failure
-/// stay cached — is re-read by the item's own checked path, which reproduces
-/// the error with the item's input position attached.
-pub(crate) async fn prefetch_membership_for_update<T: WriteTxn>(
+/// Warms `keys` in bounded update-protected batches. Advisory only: any error
+/// leaves remaining keys unwarmed so the caller's checked validation and apply
+/// path reproduces the error with exact input-position attribution.
+pub(crate) async fn warm_keys_for_update<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
-    items: &[MembershipPrefetch<'_>],
-) -> Vec<Option<RecordLocation>> {
-    let Some(manifest) = txn.bound_manifest() else {
-        return Vec::new();
-    };
-    let index = manifest.logical_index_id();
-    let has_synopsis = manifest.has_synopsis();
-    let mut keys = Vec::new();
-    // Leaf-level keys repeat per item routed to the same leaf; warm each
-    // distinct leaf's Synopsis or source Header once.
-    let mut warmed_synopses = BTreeSet::new();
-    let mut warmed_headers: BTreeSet<(TreeKey, PartitionKey)> = BTreeSet::new();
-    for item in items {
-        match *item {
-            MembershipPrefetch::Insert {
-                id,
-                payload,
-                target,
-            } => {
-                keys.push(record_key(index, id));
-                keys.push(location_key(index, id));
-                if payload {
-                    keys.push(payload_key(index, id));
-                }
-                keys.push(entry_key(index, target, id));
-                if has_synopsis && warmed_synopses.insert((target.tree_key(), target.leaf())) {
-                    keys.push(synopsis_key(index, target));
-                }
-            }
-            MembershipPrefetch::Replace {
-                id,
-                expected,
-                target,
-            } => {
-                keys.push(entry_key(index, target, id));
-                if has_synopsis && warmed_synopses.insert((target.tree_key(), target.leaf())) {
-                    keys.push(synopsis_key(index, target));
-                }
-                if expected != target {
-                    keys.push(entry_key(index, expected, id));
-                    if warmed_headers.insert((expected.tree_key().clone(), expected.leaf())) {
-                        keys.push(header_key(index, expected));
-                    }
-                }
-            }
-            MembershipPrefetch::Delete { id } => {
-                keys.push(record_key(index, id));
-                keys.push(location_key(index, id));
-            }
-        }
-    }
-    if !warm_chunks_for_update(txn, keys).await {
-        return Vec::new();
-    }
-    // A delete's leaf Header and Leaf Entry keys follow from its stored
-    // Location, so they warm in a second wave served from the first wave's
-    // cache. An absent Location warms nothing; a corrupt pair defers to the
-    // checked delete path, which reports it with the item's position.
-    let mut location_keys = Vec::new();
-    for item in items {
-        let &MembershipPrefetch::Delete { id } = item else {
-            continue;
-        };
-        location_keys.push(location_key(index, id));
-    }
-    let Ok(locations) = txn.batch_get_for_update(location_keys).await else {
-        return Vec::new();
-    };
-    let mut locations = locations.into_iter();
-    let mut leaf_keys = Vec::new();
-    let mut prefetched = Vec::new();
-    for item in items {
-        let &MembershipPrefetch::Delete { id } = item else {
-            continue;
-        };
-        match locations.next() {
-            Some(Some(PersistentValue::RecordLocation(location))) => {
-                leaf_keys.push(entry_key(index, &location, id));
-                if warmed_headers.insert((location.tree_key().clone(), location.leaf())) {
-                    leaf_keys.push(header_key(index, &location));
-                }
-                prefetched.push(Some(location));
-            }
-            // A fully absent Record ID warms nothing.
-            Some(None) => prefetched.push(None),
-            // A short batch defers every remaining key to the checked path.
-            _ => return Vec::new(),
-        }
-    }
-    let _ = warm_chunks_for_update(txn, leaf_keys).await;
-    prefetched
-}
-
-/// Warms `keys` in bounded update-protected batches, returning false when a
-/// batch fails and the remaining keys are left unwarmed.
-async fn warm_chunks_for_update<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    keys: Vec<LogicalKey>,
-) -> bool {
+    keys: &[LogicalKey],
+) {
     for chunk in keys.chunks(MEMBERSHIP_READ_CHUNK) {
         if txn.warm_for_update(chunk.to_vec()).await.is_err() {
-            return false;
+            return;
         }
     }
-    true
 }
 
 /// Validates caller identity agreement and returns the bound Manifest.
@@ -881,20 +782,6 @@ fn adjust_header(header: PartitionHeader, entry_count: u32) -> Result<PartitionH
         .map_err(|_| Error::new(ErrorKind::Corruption))
 }
 
-/// Asserts a record-group key is absent, failing closed on corruption.
-///
-/// The update-protected read establishes the conflict that keeps the queued
-/// write exact: a concurrent commit creating the key aborts this transaction.
-async fn expect_absent<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    key: LogicalKey,
-) -> Result<()> {
-    if txn.get_for_update(key).await?.is_some() {
-        return Err(Error::new(ErrorKind::Corruption));
-    }
-    Ok(())
-}
-
 fn record_key(index: LogicalIndexId, id: &Bytes) -> LogicalKey {
     LogicalKey::Record {
         index,
@@ -946,5 +833,83 @@ fn entry_key(index: LogicalIndexId, location: &RecordLocation, id: &Bytes) -> Lo
         tree_key: location.tree_key().clone(),
         partition: location.leaf(),
         id: id.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::api::{IndexConfig, Metric};
+    use crate::storage::backend::{AdmissionBudget, HardLimits};
+    use crate::storage::test_support::{FailingTxn, empty_tree_key, id, pk};
+    use crate::storage::values::{IndexLifecycle, IndexManifest, PartitionHeader, PartitionState};
+
+    use super::{HeaderUpdate, LeafAccumulator, WriteLogicalTxn};
+
+    #[test]
+    fn flush_actionable_returns_boundary_crossings_and_periodic_oversize_nudges() {
+        let config = IndexConfig::new(2, Metric::L2)
+            .unwrap()
+            .with_leaf_partition_entries(2, 4)
+            .unwrap();
+        let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [1; 32]).unwrap();
+        let txn = WriteLogicalTxn::for_index(
+            FailingTxn,
+            &manifest,
+            HardLimits {
+                max_key_bytes: 1_024,
+                max_value_bytes: 4_096,
+            },
+            AdmissionBudget {
+                max_mutations: 64,
+                max_mutation_bytes: 16_384,
+                mutation_key_overhead_bytes: 0,
+            },
+        );
+        let tk = empty_tree_key();
+        let mut leaves = LeafAccumulator::new();
+        let cases = [
+            // Root staying healthy (3 -> 4): not actionable.
+            (pk(1), PartitionState::Ready, 3, 4),
+            // Leaf crossing max (4 -> 5): crossed false -> true => actionable.
+            (pk(2), PartitionState::Ready, 4, 5),
+            // Already-oversized leaf (5 -> 6, 6 % 4 != 0): not re-offered.
+            (pk(3), PartitionState::Ready, 5, 6),
+            // Already-oversized leaf hitting 2 * max (7 -> 8): periodic nudge.
+            (pk(4), PartitionState::Ready, 7, 8),
+            // Non-root leaf crossing below min (2 -> 1): crossed false -> true => actionable.
+            (pk(5), PartitionState::Ready, 2, 1),
+            // Already-Splitting leaf growing to 2 * max (7 -> 8): not Ready => not re-offered.
+            (pk(6), PartitionState::Splitting, 7, 8),
+            // ReceivingSplit target (4 -> 8): not Ready => not actionable.
+            (pk(7), PartitionState::ReceivingSplit, 4, 8),
+            // Multi-item batch jumping across 2 * max (6 -> 9): periodic nudge.
+            (pk(8), PartitionState::Ready, 6, 9),
+            // Delete batch shrinking an oversized leaf onto 2 * max (9 -> 8): not nudged.
+            (pk(9), PartitionState::Ready, 9, 8),
+            // Same-leaf upsert at 2 * max (8 -> 8): not nudged.
+            (pk(10), PartitionState::Ready, 8, 8),
+        ];
+        for (partition, state, before, after) in cases {
+            leaves.headers.insert(
+                (tk.clone(), partition),
+                HeaderUpdate {
+                    initial: PartitionHeader::new(1, before, 1, state).unwrap(),
+                    header: PartitionHeader::new(1, after, 2, state).unwrap(),
+                    dirty: true,
+                },
+            );
+        }
+
+        let mut deferred = txn.mutations();
+        let actionable = leaves.flush_actionable(&txn, &mut deferred).unwrap();
+        assert_eq!(
+            actionable,
+            vec![
+                (tk.clone(), pk(2)),
+                (tk.clone(), pk(4)),
+                (tk.clone(), pk(5)),
+                (tk, pk(8)),
+            ]
+        );
     }
 }

@@ -183,11 +183,14 @@ enum Edit<'a> {
 struct BodyParticipants {
     keys: Vec<PartitionKey>,
     proof: Option<topology::IncomingEdgeProof>,
-    merge_candidates: Vec<topology::LevelCandidate>,
 }
 
 /// Discovers ownership from topology metadata before loading graph payloads.
 /// Split drains also own the other sibling, whose header guides balancing.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "participant discovery binds snapshot reader, manifest, tree, partition authority, cache, and routing control"
+)]
 async fn body_participants<T: ReadOps>(
     read: &mut ReadLogicalTxn<'_, T>,
     manifest: &IndexManifest,
@@ -195,10 +198,11 @@ async fn body_participants<T: ReadOps>(
     partition: PartitionKey,
     header: PartitionHeader,
     state: &PartitionTransition,
+    cache: &crate::search::cache::PartitionCache,
+    control: &crate::runtime::routing_graph::RoutingExecution<'_>,
 ) -> Result<BodyParticipants> {
     let mut participants = vec![partition];
     let mut proof = None;
-    let mut merge_candidates = Vec::new();
     match state {
         PartitionTransition::Splitting { .. }
         | PartitionTransition::DrainingSplit { .. }
@@ -244,19 +248,24 @@ async fn body_participants<T: ReadOps>(
                 _ => return Err(corrupt()),
             };
             let ceiling = manifest.config().max_internal_partition_entries() + 2;
-            let candidates: Vec<_> =
-                topology::same_level_candidates(read, manifest, tree, header.level())
-                    .await?
-                    .into_iter()
-                    .filter(|candidate| candidate.header().entry_count() < ceiling)
-                    .collect();
-            let kernel = routing::kernel_for(manifest)?;
-            if let Some((_, target)) =
-                routing::nearest_ready_candidate(&kernel, entry.centroid(), partition, &candidates)?
+            let kernel = manifest.vector_kernel()?;
+            if let Some(targets) = routing::select_merge_targets(
+                read,
+                manifest,
+                kernel,
+                tree,
+                header.level(),
+                partition,
+                &[entry.centroid()],
+                Some(ceiling),
+                Some(cache),
+                Some(control),
+            )
+            .await?
+                && let Some(target) = targets.first()
             {
-                participants.push(target.partition());
+                participants.push(target.partition);
             }
-            merge_candidates = candidates;
         }
         _ => {}
     }
@@ -265,7 +274,6 @@ async fn body_participants<T: ReadOps>(
     Ok(BodyParticipants {
         keys: participants,
         proof,
-        merge_candidates,
     })
 }
 
@@ -299,6 +307,7 @@ pub async fn advance<B: Backend>(
         fixup::StepPolicy {
             now_unix_millis,
             recovery: None,
+            runtime: None,
             retry,
             graph: Some(executor),
         },
@@ -320,23 +329,24 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
     manifest: &IndexManifest,
     tree: &TreeKey,
     partition: PartitionKey,
-    policy: fixup::StepPolicy<'_>,
+    policy: fixup::StepPolicy<'_, B>,
     authority: reads::PartitionRead<'_, B::ReadTxn<'b>>,
 ) -> Result<fixup::Advance> {
     let executor = policy.graph.ok_or_else(Error::invalid_argument)?;
     let now = policy.now_unix_millis;
     let retry = policy.retry;
+    let ctx = policy.context();
     let header = authority.header;
     let initial_state = authority.state;
     // Beginning maintenance changes State alone and retains the same body epoch.
     if matches!(initial_state, PartitionTransition::Ready { .. }) {
         return match fixup::action(manifest.config(), partition, header) {
             Some(fixup::Action::Split) => Ok(fixup::Advance::from_split(
-                split::advance_observed(backend, manifest, tree, partition, now, retry, authority)
+                split::advance_observed(backend, manifest, tree, partition, now, ctx, authority)
                     .await,
             )),
             Some(fixup::Action::Merge) => Ok(fixup::Advance::from_merge(
-                merge::advance_observed(backend, manifest, tree, partition, now, retry, authority)
+                merge::advance_observed(backend, manifest, tree, partition, now, ctx, authority)
                     .await,
             )),
             None => Ok(fixup::Advance::Stale {
@@ -361,7 +371,7 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
         match initial_state {
             PartitionTransition::DrainingSplit { .. } => {
                 return Ok(fixup::Advance::split(
-                    split::drain_observed(backend, manifest, tree, partition, retry, authority)
+                    split::drain_observed(backend, manifest, tree, partition, ctx, authority)
                         .await
                         .map(|step| match step {
                             split::DrainStep::Drained { moved, remaining } => {
@@ -373,10 +383,8 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
             }
             PartitionTransition::Merging { .. } => {
                 return Ok(
-                    match merge::drain_observed(
-                        backend, manifest, tree, partition, retry, authority,
-                    )
-                    .await
+                    match merge::drain_observed(backend, manifest, tree, partition, ctx, authority)
+                        .await
                     {
                         Ok((merge::DrainStep::Drained { moved, remaining }, followups)) => {
                             fixup::Advance::Merge {
@@ -413,12 +421,27 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
         if matches!(initial_state, PartitionTransition::Splitting { .. }) {
             executor.check_cancelled()?;
             (
-                Some(training::train_split_centroids(authority.txn, tree, partition).await?),
+                Some(
+                    training::train_split_centroids_observed(
+                        authority.txn,
+                        tree,
+                        partition,
+                        authority.header,
+                        Some(executor.cache()),
+                        ctx.cancel,
+                    )
+                    .await?,
+                ),
                 None,
             )
         } else {
             (None, Some(authority))
         };
+    let cache = executor.cache();
+    let routing_control = crate::runtime::routing_graph::RoutingExecution::for_maintenance(
+        executor.working_bytes(),
+        ctx.cancel,
+    );
     let mut failures = 0;
     // Keep body ownership while refreshing a stale plan, so another local
     // publisher cannot invalidate the replacement snapshot during that read.
@@ -448,8 +471,17 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
                 hint_present: false,
             });
         }
-        let participants =
-            body_participants(&mut read, manifest, tree, partition, header, &state).await?;
+        let participants = body_participants(
+            &mut read,
+            manifest,
+            tree,
+            partition,
+            header,
+            &state,
+            cache,
+            &routing_control,
+        )
+        .await?;
         if locked_bodies
             .as_ref()
             .is_none_or(|(held, _)| *held != participants.keys)
@@ -466,7 +498,6 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
             continue;
         }
         let parent = participants.proof.map(topology::IncomingEdgeProof::parent);
-        let cache = executor.cache();
         let mut bodies = Vec::new();
         let mut read_bytes = executor.working_bytes();
         let edit = match state {
@@ -562,7 +593,7 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
                         .ok_or_else(corrupt)?;
                 let left_centroid = centroid(&mut read, manifest, tree, left).await?;
                 let right_centroid = centroid(&mut read, manifest, tree, right).await?;
-                let kernel = routing::kernel_for(manifest)?;
+                let kernel = manifest.vector_kernel()?;
                 let balance = split::SplitBalance::new(
                     header.entry_count(),
                     left_header.entry_count(),
@@ -571,7 +602,7 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
                 );
                 let moves = split_drain_moves(
                     source_body.source.internal_body(),
-                    &kernel,
+                    kernel,
                     [(left, &left_centroid), (right, &right_centroid)],
                     balance,
                     &mut read_bytes,
@@ -604,26 +635,38 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
                 let mut source_body =
                     BodyPlan::read(&mut read, cache, tree, partition, &mut read_bytes).await?;
                 let ceiling = manifest.config().max_internal_partition_entries() + 2;
-                let candidates = participants.merge_candidates;
-                let kernel = routing::kernel_for(manifest)?;
-                let mut moves = Vec::new();
-                let mut receiver = None;
+                let kernel = manifest.vector_kernel()?;
                 let source_internal = source_body.source.internal_body();
                 let limit = source_internal
                     .len()
                     .min(super::drain::DRAIN_BATCH_INTERNAL);
-                for ordinal in 0..limit {
-                    let centroid_slice = source_internal.centroid(ordinal);
-                    let Some((_, target)) = routing::nearest_ready_candidate(
-                        &kernel,
-                        centroid_slice,
-                        partition,
-                        &candidates,
-                    )?
-                    else {
-                        break;
-                    };
-                    let target = target.partition();
+                let centroids: Vec<&[f32]> = (0..limit)
+                    .map(|ordinal| source_internal.centroid(ordinal))
+                    .collect();
+                let Some(targets) = routing::select_merge_targets(
+                    &mut read,
+                    manifest,
+                    kernel,
+                    tree,
+                    header.level(),
+                    partition,
+                    &centroids,
+                    Some(ceiling),
+                    Some(cache),
+                    Some(&routing_control),
+                )
+                .await?
+                else {
+                    return Ok(fixup::Advance::Merge {
+                        step: Ok(merge::Advance::Stalled),
+                        followups: Vec::new(),
+                        no_ready_target: true,
+                    });
+                };
+                let mut moves = Vec::new();
+                let mut receiver = None;
+                for (ordinal, selected) in (0..limit).zip(targets) {
+                    let target = selected.partition;
                     if moves.first().is_some_and(|(_, first)| *first != target) {
                         continue;
                     }
@@ -638,7 +681,7 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
                     }
                     let entry = source_internal.child_entry(ordinal);
                     body.add(entry.child(), entry.model(), &mut read_bytes)?;
-                    admit_plan_entry(&mut moves, centroid_slice.len(), &mut read_bytes)?;
+                    admit_plan_entry(&mut moves, entry.centroid().len(), &mut read_bytes)?;
                     moves.push((entry, target));
                 }
                 if moves.is_empty() {
@@ -717,20 +760,31 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
             Operation::SplitFixup
         };
         let removal = topology::SourceRemoval::for_capabilities(backend.capabilities());
-        let outcome =
-            writes::run_write_attempts(backend, None, manifest, retry, operation, |txn| {
-                writes::boxed_step(apply(
-                    txn,
-                    tree,
-                    partition,
-                    now,
-                    removal,
-                    &edit,
-                    &prepared,
-                    participants.proof,
-                ))
-            })
-            .await?;
+        let outcome = writes::run_write_step(
+            backend,
+            None,
+            ctx.cancel,
+            manifest,
+            retry,
+            operation,
+            |txn| {
+                writes::boxed_step(async {
+                    apply(
+                        txn,
+                        tree,
+                        partition,
+                        now,
+                        removal,
+                        &edit,
+                        &prepared,
+                        participants.proof,
+                    )
+                    .await
+                    .map(writes::StepControl::Commit)
+                })
+            },
+        )
+        .await?;
         if let Some(outcome) = outcome {
             for transition in prepared {
                 transition.cache_committed(cache);
@@ -755,7 +809,9 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
             return Ok(outcome);
         }
         locked_bodies = Some((partitions, body_guards));
-        retry.wait_or_exhaust(operation, &mut failures).await?;
+        retry
+            .wait_or_exhaust_cancellable(operation, &mut failures, ctx.cancel)
+            .await?;
     }
 }
 

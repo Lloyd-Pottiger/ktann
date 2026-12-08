@@ -233,7 +233,7 @@ async fn topology(
 /// Waits for one deterministic backend commit without offering more work.
 async fn wait_for_commit(backend: &MemoryBackend, previous: usize) {
     let deadline = Instant::now() + Duration::from_secs(30);
-    while backend.history().len() == previous {
+    while backend.history().len() <= previous {
         assert!(Instant::now() < deadline, "timed out waiting for commit");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
@@ -475,12 +475,15 @@ async fn queue_loss_leaves_searchable_state_and_reopen_resumes_it() {
             .expect("config"),
     )
     .expect("runtime");
+    // Let the cold Runtime's first PartitionKeyPool refill commit succeed
+    // normally so the injected UnknownApplied lands on the begin_split commit.
+    backend.push_fault(CommitFault::Normal).expect("refill");
     backend
         .push_fault(CommitFault::UnknownApplied)
         .expect("fault");
     let commits = backend.history().len();
     let index_a = runtime_a.open_index("cold").await.expect("open index");
-    wait_for_commit(&backend, commits).await;
+    wait_for_commit(&backend, commits + 1).await;
     wait_for_runtime_debug(&runtime_a, "retired: 1", "worker retires on unknown commit").await;
     let (states, _) = topology(&backend, &index_a).await;
     assert!(states.contains(&PartitionState::Splitting));
@@ -608,10 +611,13 @@ async fn unknown_outcome_retires_and_rediscovery_resumes(fault: CommitFault, nam
             .expect("backoff"),
     )
     .expect("runtime");
+    // Let the cold Runtime's first PartitionKeyPool refill commit succeed
+    // normally so the injected fault lands on the begin_split commit.
+    backend.push_fault(CommitFault::Normal).expect("refill");
     backend.push_fault(fault).expect("fault");
     let commits = backend.history().len();
     let index_a = runtime_a.open_index(name).await.expect("open index");
-    wait_for_commit(&backend, commits).await;
+    wait_for_commit(&backend, commits + 1).await;
     wait_for_runtime_debug(&runtime_a, "retired: 1", "worker retires on unknown commit").await;
 
     let (states, entries) = topology(&backend, &index_a).await;
@@ -1215,4 +1221,115 @@ async fn stale_maintenance_hints_are_cleaned_without_touching_actionable_state()
     assert_converged(&backend, &index, &model).await;
     assert_records(&index, &model).await;
     runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_hint_sweep_recovers_orphaned_peer_hints_without_reopen() {
+    let backend = backend();
+
+    // Writer A creates the index and stays open and idle with a fast periodic
+    // background hint sweep enabled.
+    let runtime_a = Runtime::new(
+        backend.clone(),
+        runtime_config(1, 16, 8)
+            .with_background_hint_sweep(Some(Duration::from_millis(20)))
+            .expect("sweep config"),
+    )
+    .expect("runtime a");
+    let index_a = runtime_a
+        .create_index("peer-crash-sweep", index_config(1, 4))
+        .await
+        .expect("create index");
+
+    // Writer B (with 0 maintenance workers, simulating a writer that crashes
+    // immediately after committing oversized writes) inserts 5 records and
+    // shuts down without notifying Runtime A.
+    let runtime_b = Runtime::new(backend.clone(), RuntimeConfig::read_only()).expect("runtime b");
+    let index_b = runtime_b
+        .open_index("peer-crash-sweep")
+        .await
+        .expect("open index b");
+    let mut model = Model::new();
+    for id in 0..5_u8 {
+        insert(&index_b, &mut model, id, f32::from(id)).await;
+    }
+    assert_eq!(
+        maintenance_hint_count(&backend, index_a.logical_index_id()).await,
+        1
+    );
+    runtime_b.shutdown().await.expect("shutdown b");
+
+    // Without Runtime A ever reopening, searching, or writing, its periodic
+    // background hint sweep discovers and converges the orphaned hint.
+    wait_for_converged_topology(
+        &backend,
+        &index_a,
+        1,
+        4,
+        "background hint sweep did not recover orphaned peer hint",
+    )
+    .await;
+    assert_converged(&backend, &index_a, &model).await;
+    assert_records(&index_a, &model).await;
+    runtime_a.shutdown().await.expect("shutdown a");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fresh_create_skips_empty_hint_scan_while_idempotent_reopen_scans() {
+    let backend = backend();
+
+    // Fresh create with periodic sweep disabled performs zero hint scans.
+    let runtime_fresh = Runtime::new(
+        backend.clone(),
+        runtime_config(1, 16, 8)
+            .with_background_hint_sweep(None)
+            .expect("no sweep"),
+    )
+    .expect("runtime fresh");
+    backend.reset_operation_counts();
+    let _created = runtime_fresh
+        .create_index("fresh-no-scan", index_config(1, 4))
+        .await
+        .expect("fresh create");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        backend.operation_counts().scan,
+        0,
+        "fresh empty create must skip guaranteed-empty startup hint scan"
+    );
+    runtime_fresh.shutdown().await.expect("shutdown fresh");
+
+    // Seed an oversized partition while workers = 0 so a hint persists.
+    let seed = Runtime::new(backend.clone(), RuntimeConfig::read_only()).expect("seed");
+    let seed_idx = seed.open_index("fresh-no-scan").await.expect("open seed");
+    let mut model = Model::new();
+    for id in 0..5_u8 {
+        insert(&seed_idx, &mut model, id, f32::from(id)).await;
+    }
+    seed.shutdown().await.expect("shutdown seed");
+
+    // Idempotent `create_index` reopen (same name + config) MUST pass
+    // `scan_now = true` and converge the persisted hint even with periodic
+    // sweep disabled.
+    let runtime_reopen = Runtime::new(
+        backend.clone(),
+        runtime_config(1, 16, 8)
+            .with_background_hint_sweep(None)
+            .expect("no sweep"),
+    )
+    .expect("runtime reopen");
+    let reopened = runtime_reopen
+        .create_index("fresh-no-scan", index_config(1, 4))
+        .await
+        .expect("idempotent create reopen");
+    wait_for_converged_topology(
+        &backend,
+        &reopened,
+        1,
+        4,
+        "idempotent create_index reopen did not scan and converge persisted hints",
+    )
+    .await;
+    assert_converged(&backend, &reopened, &model).await;
+    runtime_reopen.shutdown().await.expect("shutdown reopen");
 }

@@ -110,18 +110,18 @@ async fn drain_to_zero(
     }
 }
 
-/// Reads one update-protected leaf drain candidate inside the caller's transaction.
-async fn read_drain_candidate<T: WriteTxn>(
+/// Reads one update-protected raw leaf drain candidate inside the caller's transaction.
+async fn read_raw_drain_candidate<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     key: &TreeKey,
     leaf: PartitionKey,
     id: Bytes,
-) -> topology::LeafDrainEntry {
-    topology::read_leaf_drain_candidates(txn, key, &[(leaf, id)])
+    target: PartitionKey,
+) -> topology::RawLeafDrainEntry {
+    topology::read_raw_leaf_drain_candidates(txn, key, leaf, &[(id, target)])
         .await
-        .expect("read candidate")
+        .expect("read raw candidate")
         .pop()
-        .expect("one slot")
         .expect("candidate exists")
 }
 
@@ -321,20 +321,9 @@ async fn root_internal_split_moves_child_entries_and_rises_one_level() {
         state => panic!("expected draining split, got {state:?}"),
     };
     let child = scan_child_entries(&backend, &manifest, &key, pk(1)).await[0].clone();
-    for existing in [false, true] {
+    {
         let mut attempt = write_txn(&backend, &manifest).await;
-        let moves = if existing {
-            attempt
-                .put(
-                    TreeKeys::new(&manifest, &key).edge_key(target, child.child()),
-                    PersistentValue::ChildEntry(child.clone()),
-                )
-                .await
-                .expect("stage existing child");
-            vec![(child.clone(), target)]
-        } else {
-            vec![(child.clone(), target), (child.clone(), target)]
-        };
+        let moves = vec![(child.clone(), target), (child.clone(), target)];
         assert_eq!(
             topology::relocate_child_entries(
                 &mut attempt,
@@ -344,7 +333,7 @@ async fn root_internal_split_moves_child_entries_and_rises_one_level() {
                 topology::Movement::Split
             )
             .await
-            .expect_err("duplicate child destination")
+            .expect_err("duplicate child in batch")
             .kind(),
             ErrorKind::Corruption
         );
@@ -1094,17 +1083,12 @@ async fn a_concurrent_drain_move_conflicts_with_a_foreground_delete() {
     // The drain's update-protected entry read conflicts with a concurrent
     // delete of the same record; the batch retries and skips the moved entry.
     let mut attempt = write_txn(&backend, &manifest).await;
-    let candidate = read_drain_candidate(&mut attempt, &key, pk(1), rid(3)).await;
+    let candidate = read_raw_drain_candidate(&mut attempt, &key, pk(1), rid(3), pk(3)).await;
     assert!(index.delete(rid(3)).await.expect("delete"));
     records.retain(|(id, _)| *id != rid(3));
-    topology::relocate_leaf_entries(
-        &mut attempt,
-        &key,
-        vec![(candidate, pk(3))],
-        topology::Movement::Split,
-    )
-    .await
-    .expect("relocate op");
+    topology::relocate_split_raw_leaf_entries(&mut attempt, &key, pk(1), vec![candidate])
+        .await
+        .expect("relocate op");
     let error = attempt.commit().await.expect_err("delete conflicts");
     assert_eq!(error.kind(), ErrorKind::RetryableAbort);
 
@@ -1316,9 +1300,9 @@ async fn drain_moves_bounded_batches_and_refreshes_target_authority() {
         .map(|entry| (entry.record_id().clone(), entry))
         .collect();
 
-    // The configured threshold caps the batch at one partition's worth of
-    // entries, so the exact count drives three bounded batches.
-    for (expected_moved, expected_remaining) in [(4, 6), (4, 2), (2, 0)] {
+    // The leaf drain batch limit is `2 * max_leaf_partition_entries` (8),
+    // so 10 entries drain across two bounded batches.
+    for (expected_moved, expected_remaining) in [(8, 2), (2, 0)] {
         assert_eq!(
             split::drain_batch(&backend, &manifest, &key, pk(1), &retry())
                 .await
@@ -1638,92 +1622,60 @@ async fn exposure_fails_closed_on_a_torn_target_without_committing() {
     runtime.shutdown().await.expect("shutdown");
 }
 
-/// Relocation rejects repeated destinations and observes uncommitted entries.
+/// Relocation rejects duplicate records within the same drain batch.
+/// (Orphan pre-existing target entries are audited offline by `Index::verify`
+/// per ADR 0019 rather than read on hot drain paths.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn leaf_relocation_rejects_duplicate_and_existing_destinations() {
-    for existing in [false, true] {
-        let backend = backend();
-        let (runtime, index, manifest, key) = open_index(&backend, config(1, 4)).await;
-        let records = seed_records(&index, 1, 6).await;
-        begin_and_expose(&backend, &manifest, &key, pk(1)).await;
+async fn leaf_relocation_rejects_duplicate_batch_entries() {
+    let backend = backend();
+    let (runtime, index, manifest, key) = open_index(&backend, config(1, 4)).await;
+    let records = seed_records(&index, 1, 6).await;
+    begin_and_expose(&backend, &manifest, &key, pk(1)).await;
 
-        let mut txn = write_txn(&backend, &manifest).await;
-        let ids = if existing {
-            vec![(pk(1), rid(3))]
-        } else {
-            vec![(pk(1), rid(3)), (pk(1), rid(3))]
-        };
-        let candidates = topology::read_leaf_drain_candidates(&mut txn, &key, &ids)
-            .await
-            .expect("read candidates");
-        if existing {
-            // Uncommitted writes must be visible to the uniqueness check.
-            txn.put(
-                LogicalKey::LeafEntry {
-                    index: manifest.logical_index_id(),
-                    tree_key: key.clone(),
-                    partition: pk(3),
-                    id: rid(3),
-                },
-                PersistentValue::LeafEntry(
-                    candidates[0].as_ref().expect("candidate").entry().clone(),
-                ),
-            )
-            .await
-            .expect("stage duplicate destination");
-        }
-        let moves = candidates
-            .into_iter()
-            .map(|entry| (entry.expect("candidate"), pk(3)))
-            .collect();
-        let error =
-            topology::relocate_leaf_entries(&mut txn, &key, moves, topology::Movement::Split)
-                .await
-                .expect_err("duplicate destination");
-        assert_eq!(error.kind(), ErrorKind::Corruption);
-        drop(txn);
-        assert_searchable(&backend, &manifest, &key, &records).await;
-        runtime.shutdown().await.expect("shutdown");
-    }
+    let mut txn = write_txn(&backend, &manifest).await;
+    let planned = vec![(rid(3), pk(3)), (rid(3), pk(3))];
+    let moves = topology::read_raw_leaf_drain_candidates(&mut txn, &key, pk(1), &planned)
+        .await
+        .expect("read raw candidates");
+    let error = topology::relocate_split_raw_leaf_entries(&mut txn, &key, pk(1), moves)
+        .await
+        .expect_err("duplicate batch record");
+    assert_eq!(error.kind(), ErrorKind::Corruption);
+    drop(txn);
+    assert_searchable(&backend, &manifest, &key, &records).await;
+    runtime.shutdown().await.expect("shutdown");
 }
 
-/// Destination absence remains protected until the drain transaction commits.
+/// Source entry and Record Location remain protected until the drain commits,
+/// conflicting with any concurrent mutation relocating the same record.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn leaf_relocation_conflicts_with_a_concurrent_destination_insert() {
+async fn leaf_relocation_conflicts_with_a_concurrent_location_update() {
     let backend = backend();
     let (manifest, key) = seed_over_max_root(&backend).await;
     begin_and_expose(&backend, &manifest, &key, pk(1)).await;
 
     let mut attempt = write_txn(&backend, &manifest).await;
-    let candidate = read_drain_candidate(&mut attempt, &key, pk(1), rid(3)).await;
-    let entry = candidate.entry().clone();
-    topology::relocate_leaf_entries(
-        &mut attempt,
-        &key,
-        vec![(candidate, pk(3))],
-        topology::Movement::Split,
-    )
-    .await
-    .expect("relocate");
+    let candidate = read_raw_drain_candidate(&mut attempt, &key, pk(1), rid(3), pk(3)).await;
+    topology::relocate_split_raw_leaf_entries(&mut attempt, &key, pk(1), vec![candidate])
+        .await
+        .expect("relocate");
     let mut concurrent = write_txn(&backend, &manifest).await;
     concurrent
         .put(
-            LogicalKey::LeafEntry {
+            LogicalKey::Location {
                 index: manifest.logical_index_id(),
-                tree_key: key,
-                partition: pk(3),
                 id: rid(3),
             },
-            PersistentValue::LeafEntry(entry),
+            PersistentValue::RecordLocation(RecordLocation::new(key, pk(3))),
         )
         .await
-        .expect("insert destination");
-    concurrent.commit().await.expect("commit concurrent insert");
+        .expect("update location");
+    concurrent.commit().await.expect("commit concurrent move");
     assert_eq!(
         attempt
             .commit()
             .await
-            .expect_err("destination conflict")
+            .expect_err("location conflict")
             .kind(),
         ErrorKind::RetryableAbort
     );
@@ -1792,19 +1744,43 @@ async fn concurrent_foreground_insert_and_split_drain_commit_without_conflict() 
     let mut records = seed_records(&index, 1, 6).await;
     begin_and_expose(&backend, &manifest, &key, pk(1)).await;
 
+    // Read sample vector and RaBitQ bytes before opening the drain transaction.
+    let (sample_entry, sample_vec) = {
+        let mut read = read_txn(&backend, &manifest).await;
+        let index_id = manifest.logical_index_id();
+        let entry = match read
+            .get(LogicalKey::LeafEntry {
+                index: index_id,
+                tree_key: key.clone(),
+                partition: pk(1),
+                id: rid(0),
+            })
+            .await
+            .expect("get leaf entry")
+        {
+            Some(PersistentValue::LeafEntry(entry)) => entry,
+            other => panic!("expected leaf entry, got {other:?}"),
+        };
+        let record = match read
+            .get(LogicalKey::Record {
+                index: index_id,
+                id: rid(0),
+            })
+            .await
+            .expect("get record")
+        {
+            Some(PersistentValue::VectorRecord(record)) => record,
+            other => panic!("expected vector record, got {other:?}"),
+        };
+        (entry, record.vector().to_vec())
+    };
+
     // Open a drain transaction moving record 0 from pk(1) to pk(2).
     let mut drain_txn = write_txn(&backend, &manifest).await;
-    let candidate = read_drain_candidate(&mut drain_txn, &key, pk(1), rid(0)).await;
-    let sample_entry = candidate.entry().clone();
-    let sample_vec = candidate.record().vector().to_vec();
-    topology::relocate_leaf_entries(
-        &mut drain_txn,
-        &key,
-        vec![(candidate, pk(2))],
-        topology::Movement::Split,
-    )
-    .await
-    .expect("relocate");
+    let candidate = read_raw_drain_candidate(&mut drain_txn, &key, pk(1), rid(0), pk(2)).await;
+    topology::relocate_split_raw_leaf_entries(&mut drain_txn, &key, pk(1), vec![candidate])
+        .await
+        .expect("relocate");
 
     // While drain_txn is still open, execute and commit a foreground insert
     // directly into the same ReceivingSplit target pk(2).
@@ -1982,24 +1958,15 @@ async fn batched_exposure_and_leaf_relocation_bound_backend_calls() {
     backend.reset_operation_counts();
     {
         let mut txn = write_txn(&backend, &manifest).await;
-        let ids: Vec<_> = (0..8_u8).map(|n| (pk(1), rid(n))).collect();
-        let candidates = topology::read_leaf_drain_candidates(&mut txn, &key, &ids)
-            .await
-            .expect("read candidates");
-        let moves = candidates
-            .into_iter()
-            .enumerate()
-            .map(|(i, entry)| {
-                (
-                    entry.expect("candidate"),
-                    if i % 2 == 0 { pk(2) } else { pk(3) },
-                )
-            })
+        let planned: Vec<_> = (0..8_u8)
+            .map(|n| (rid(n), if n % 2 == 0 { pk(2) } else { pk(3) }))
             .collect();
-        let moved =
-            topology::relocate_leaf_entries(&mut txn, &key, moves, topology::Movement::Split)
-                .await
-                .expect("relocate");
+        let moves = topology::read_raw_leaf_drain_candidates(&mut txn, &key, pk(1), &planned)
+            .await
+            .expect("read raw candidates");
+        let moved = topology::relocate_split_raw_leaf_entries(&mut txn, &key, pk(1), moves)
+            .await
+            .expect("relocate");
         assert_eq!(moved, 8);
         txn.commit().await.expect("commit relocate");
     }

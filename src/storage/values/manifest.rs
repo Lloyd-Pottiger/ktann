@@ -1,7 +1,8 @@
 //! Persistent namespace and Index Manifest values.
 
+use std::fmt;
 use std::num::NonZeroU8;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 
@@ -9,6 +10,7 @@ use crate::api::{
     DataType, Error, ErrorKind, FieldId, FieldSchema, IndexConfig, LogicalIndexId, MAX_FIELDS,
     Metric, PartitionKey, Result, SynopsisConfig,
 };
+use crate::search::numeric::VectorKernel;
 
 use crate::storage::FORMAT_VERSION;
 use crate::storage::keys::{self, TreeKey};
@@ -75,6 +77,29 @@ impl BloomParameters {
     }
 }
 
+/// Lazy cached [`VectorKernel`] shared across clones of one [`IndexManifest`].
+///
+/// Equality ignores initialization state because the kernel is a pure
+/// deterministic function of `(dimension, metric, rotation_seed)`.
+#[derive(Default)]
+struct CachedKernel(OnceLock<Arc<VectorKernel>>);
+
+impl PartialEq for CachedKernel {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl fmt::Debug for CachedKernel {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(if self.0.get().is_some() {
+            "CachedKernel(initialized)"
+        } else {
+            "CachedKernel(uninitialized)"
+        })
+    }
+}
+
 /// Deterministically derived per-index metadata shared behind an [`Arc`] so
 /// cloning an [`IndexManifest`] (for example across lifecycle transitions) is
 /// O(1) and keeps the manifest struct compact.
@@ -91,6 +116,7 @@ struct DerivedManifest {
     expected_active_manifest_bytes: Bytes,
     manifest_key: Bytes,
     zero_tree_root_header_key: Option<Bytes>,
+    kernel: CachedKernel,
 }
 
 /// The authoritative persistent metadata for one Logical Index.
@@ -195,6 +221,7 @@ impl IndexManifest {
             expected_active_manifest_bytes,
             manifest_key,
             zero_tree_root_header_key,
+            kernel: CachedKernel::default(),
         });
         Ok(Self {
             lifecycle,
@@ -244,6 +271,35 @@ impl IndexManifest {
     #[must_use]
     pub const fn rotation_seed(&self) -> &[u8; ROTATION_SEED_BYTES] {
         &self.rotation_seed
+    }
+
+    /// Returns the lazily initialized, shared [`VectorKernel`] for this
+    /// Logical Index, avoiding repeated ChaCha8 and FWHT schedule setup across
+    /// foreground mutations, searches, and maintenance steps.
+    pub(crate) fn vector_kernel(&self) -> Result<&VectorKernel> {
+        if let Some(kernel) = self.derived.kernel.0.get() {
+            return Ok(kernel.as_ref());
+        }
+        let built = Arc::new(VectorKernel::new(
+            self.config.dimension(),
+            self.config.metric(),
+            self.rotation_seed,
+        )?);
+        Ok(self.derived.kernel.0.get_or_init(|| built).as_ref())
+    }
+
+    /// Returns a cheap [`Arc`] clone of this index's cached [`VectorKernel`]
+    /// for offloaded blocking tasks (`spawn_blocking`).
+    pub(crate) fn vector_kernel_arc(&self) -> Result<Arc<VectorKernel>> {
+        if let Some(kernel) = self.derived.kernel.0.get() {
+            return Ok(Arc::clone(kernel));
+        }
+        let built = Arc::new(VectorKernel::new(
+            self.config.dimension(),
+            self.config.metric(),
+            self.rotation_seed,
+        )?);
+        Ok(Arc::clone(self.derived.kernel.0.get_or_init(|| built)))
     }
 
     /// Returns exact Bloom parameters aligned with the full field schema
@@ -743,5 +799,33 @@ mod tests {
             .decode(&LogicalKey::Manifest(id), Bytes::from(bytes))
             .expect("decode");
         assert_eq!(decoded, PersistentValue::IndexManifest(Box::new(manifest)));
+    }
+
+    #[test]
+    fn vector_kernel_is_lazily_cached_shared_across_clones_and_invisible_to_eq() {
+        let config = IndexConfig::new(8, Metric::Cosine).expect("config");
+        let id = LogicalIndexId::new(11).expect("id");
+        let seed = [0x5A_u8; ROTATION_SEED_BYTES];
+        let fresh =
+            IndexManifest::new(IndexLifecycle::Active, id, config.clone(), seed).expect("manifest");
+        let uninitialized =
+            IndexManifest::new(IndexLifecycle::Active, id, config, seed).expect("manifest");
+        let cloned = fresh.clone();
+
+        let first_ptr = std::ptr::from_ref(fresh.vector_kernel().expect("kernel"));
+        let second_ptr = std::ptr::from_ref(fresh.vector_kernel().expect("cached kernel"));
+        let clone_ptr = std::ptr::from_ref(cloned.vector_kernel().expect("cloned kernel"));
+        let arc_ptr = Arc::as_ptr(&fresh.vector_kernel_arc().expect("arc kernel"));
+        assert_eq!(first_ptr, second_ptr);
+        assert_eq!(first_ptr, clone_ptr);
+        assert_eq!(first_ptr, arc_ptr);
+        assert_eq!(fresh, uninitialized);
+        assert_eq!(
+            fresh
+                .with_lifecycle(IndexLifecycle::Dropping)
+                .vector_kernel()
+                .expect("lifecycle clone") as *const _,
+            first_ptr
+        );
     }
 }

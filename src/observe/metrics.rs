@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use metrics::{Key, Level, Metadata};
 
-use crate::api::{SearchBudgetExhaustion, SearchBudgetUsage, VerifyReport};
+use crate::api::{ErrorKind, SearchBudgetExhaustion, SearchBudgetUsage, VerifyReport};
 use crate::search::cache::PartitionKind;
 
 use super::labels::{
@@ -47,6 +47,7 @@ pub(crate) mod names {
     pub(crate) const FIXUP_STEPS: &str = "ktann.fixup.steps";
     pub(crate) const FIXUP_DRAIN_ENTRIES: &str = "ktann.fixup.drain.entries";
     pub(crate) const FIXUP_STATE_AGE: &str = "ktann.fixup.state_age";
+    pub(crate) const FIXUP_RECOVERY_SATURATED: &str = "ktann.fixup.recovery.saturated";
     pub(crate) const BLOOM_FILL_RATIO: &str = "ktann.bloom.fill_ratio";
     pub(crate) const VERIFY_REPORTS: &str = "ktann.verify.reports";
     pub(crate) const VERIFY_ISSUES: &str = "ktann.verify.issues";
@@ -68,6 +69,21 @@ fn record_histogram(key: &Key, value: f64) {
 #[inline]
 fn set_gauge(key: &Key, value: f64) {
     metrics::with_recorder(|recorder| recorder.register_gauge(key, &METADATA)).set(value);
+}
+
+#[inline]
+fn adjust_gauge(key: &Key, delta: isize) {
+    match delta.cmp(&0) {
+        std::cmp::Ordering::Greater => {
+            metrics::with_recorder(|recorder| recorder.register_gauge(key, &METADATA))
+                .increment(delta as f64);
+        }
+        std::cmp::Ordering::Less => {
+            metrics::with_recorder(|recorder| recorder.register_gauge(key, &METADATA))
+                .decrement(delta.unsigned_abs() as f64);
+        }
+        std::cmp::Ordering::Equal => {}
+    }
 }
 
 /// Prebuilt [`Key`] tables for every bounded `ktann.*` series.
@@ -366,6 +382,15 @@ mod keys {
         )
     });
 
+    pub(super) static FIXUP_RECOVERY_SATURATED: LazyLock<Box<[Key]>> = LazyLock::new(|| {
+        keys_1d(
+            names::FIXUP_RECOVERY_SATURATED,
+            &OperationOutcome::ALL,
+            key::OUTCOME,
+            OperationOutcome::as_str,
+        )
+    });
+
     pub(super) static VERIFY_REPORTS: LazyLock<Box<[Key]>> = LazyLock::new(|| {
         keys_1d(
             names::VERIFY_REPORTS,
@@ -550,9 +575,20 @@ pub(crate) fn fixup_admission(result: FixupAdmission, count: u64) {
     increment_counter(&keys::FIXUP_ADMISSION[result.index()], count);
 }
 
-/// Publishes the current Fixup backlog: pending plus running.
-pub(crate) fn fixup_backlog(backlog: usize) {
-    set_gauge(&keys::FIXUP_BACKLOG, backlog as f64);
+/// Adjusts the current Fixup backlog gauge (pending plus running) by `delta`.
+///
+/// Using additive gauge deltas avoids serializing metric publication behind a
+/// lock while guaranteeing quiescent convergence across concurrent updates.
+pub(crate) fn fixup_backlog_delta(delta: isize) {
+    adjust_gauge(&keys::FIXUP_BACKLOG, delta);
+}
+
+/// Counts one saturated transient-error hint-recovery wave per error category.
+pub(crate) fn fixup_recovery_saturated(kind: ErrorKind) {
+    increment_counter(
+        &keys::FIXUP_RECOVERY_SATURATED[OperationOutcome::Error(kind).index()],
+        1,
+    );
 }
 
 /// Counts one finished Fixup execution's outcome.
@@ -809,6 +845,14 @@ mod tests {
             }
         }
 
+        for outcome in OperationOutcome::ALL {
+            assert_key_matches(
+                &keys::FIXUP_RECOVERY_SATURATED[outcome.index()],
+                names::FIXUP_RECOVERY_SATURATED,
+                &[(key::OUTCOME, outcome.as_str())],
+            );
+        }
+
         for &completion in VerifyCompletion::ALL {
             assert_key_matches(
                 &keys::VERIFY_REPORTS[completion.index()],
@@ -922,7 +966,9 @@ mod tests {
             cache_install_batch(PartitionKind::Internal, CacheInstallResult::SkippedStale, 1);
             cache_bytes(512);
             fixup_admission(FixupAdmission::Duplicate, 2);
-            fixup_backlog(3);
+            fixup_backlog_delta(3);
+            fixup_backlog_delta(-1);
+            fixup_recovery_saturated(ErrorKind::Backend);
             fixup_execution(FixupExecution::Settled);
             fixup_state_age(FixupKind::Split, 7_000, 1_000);
             bloom_fill_ratio(0.25);
@@ -977,6 +1023,7 @@ mod tests {
             names::FIXUP_BACKLOG,
             names::FIXUP_EXECUTION,
             names::FIXUP_STATE_AGE,
+            names::FIXUP_RECOVERY_SATURATED,
             names::BLOOM_FILL_RATIO,
             names::VERIFY_REPORTS,
             names::VERIFY_ISSUES,

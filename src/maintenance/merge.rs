@@ -46,6 +46,10 @@
 //! steps. These direct drivers reject such operations because graph preparation
 //! requires the caller's bounded native executor.
 
+use std::sync::{Mutex, PoisonError};
+
+use bytes::Bytes;
+
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
 use crate::observe::labels::{FixupKind, Operation};
 use crate::observe::metrics;
@@ -132,19 +136,38 @@ pub async fn begin_merge<B: Backend>(
     started_at_unix_millis: u64,
     retry: &RetryPolicy,
 ) -> Result<topology::MergeStart> {
-    writes::run_write_attempts(
+    begin_merge_with_context(
+        backend,
+        manifest,
+        tree_key,
+        source,
+        started_at_unix_millis,
+        super::fixup::StepContext::standalone(retry),
+    )
+    .await
+}
+
+async fn begin_merge_with_context<B: Backend>(
+    backend: &B,
+    manifest: &IndexManifest,
+    tree_key: &TreeKey,
+    source: PartitionKey,
+    started_at_unix_millis: u64,
+    ctx: super::fixup::StepContext<'_, B>,
+) -> Result<topology::MergeStart> {
+    writes::run_write_step(
         backend,
         None,
+        ctx.cancel,
         manifest,
-        retry,
+        ctx.retry,
         Operation::MergeFixup,
         |txn| {
-            writes::boxed_step(topology::begin_merge(
-                txn,
-                tree_key,
-                source,
-                started_at_unix_millis,
-            ))
+            writes::boxed_step(async move {
+                let outcome =
+                    topology::begin_merge(txn, tree_key, source, started_at_unix_millis).await?;
+                Ok(writes::StepControl::Commit(outcome))
+            })
         },
     )
     .await
@@ -179,98 +202,180 @@ pub async fn drain_batch<B: Backend>(
     if manifest.config().local_graph().is_some() && observed.header.level() > 1 {
         return Err(Error::invalid_argument());
     }
-    drain_observed(backend, manifest, tree_key, source, retry, observed)
-        .await
-        .map(|(step, _)| step)
+    drain_observed(
+        backend,
+        manifest,
+        tree_key,
+        source,
+        super::fixup::StepContext::standalone(retry),
+        observed,
+    )
+    .await
+    .map(|(step, _)| step)
 }
 
-/// Discovers the first batch in the dispatch snapshot and refreshes it only
-/// when target revalidation requires a new route.
+/// Fixes the drain batch and initial targets in the dispatch snapshot,
+/// reselecting targets inside the single [`writes::run_write_step`] retry loop
+/// (reusing already-preprocessed routing vectors, reading zero `VectorRecord`s
+/// inside write transactions) if a chosen target leaves `Ready`.
 pub(super) async fn drain_observed<'b, B: Backend>(
     backend: &'b B,
     manifest: &IndexManifest,
     tree_key: &TreeKey,
     source: PartitionKey,
-    retry: &RetryPolicy,
-    mut observed: reads::PartitionRead<'_, B::ReadTxn<'b>>,
+    ctx: super::fixup::StepContext<'_, B>,
+    observed: reads::PartitionRead<'_, B::ReadTxn<'b>>,
 ) -> Result<(DrainStep, Vec<PartitionKey>)> {
-    let mut failed_attempts = 0_u32;
-    loop {
-        let reads::PartitionRead {
-            txn: mut read,
-            header: source_header,
-            state,
-        } = observed;
-        if !matches!(state, PartitionTransition::Merging { .. }) {
-            return Ok((DrainStep::NotMerging, Vec::new()));
+    let reads::PartitionRead {
+        txn: mut read,
+        header: source_header,
+        state,
+    } = observed;
+    if !matches!(state, PartitionTransition::Merging { .. }) {
+        return Ok((DrainStep::NotMerging, Vec::new()));
+    }
+    let level = source_header.level();
+    let Some(batch) = drain::next_drain_batch(
+        &mut read,
+        manifest,
+        tree_key,
+        source,
+        source_header,
+        topology::Movement::Merge,
+        backend.admission_budget(),
+    )
+    .await?
+    else {
+        return Ok((
+            DrainStep::Drained {
+                moved: 0,
+                remaining: 0,
+            },
+            Vec::new(),
+        ));
+    };
+
+    let dim = manifest.config().dimension();
+    let kernel = manifest.vector_kernel()?;
+    let routing_control = ctx.routing_execution();
+    let (plan_kind, flat_routings) = match batch {
+        DrainBatch::Leaf(ids) => {
+            let flat = drain::load_leaf_routing_vectors(&mut read, manifest, &ids).await?;
+            (MergeBatchKind::Leaf(ids), flat)
         }
-        let level = source_header.level();
-        let Some(batch) = drain::next_drain_batch(
+        DrainBatch::Child {
+            children,
+            flat_centroids,
+        } => (MergeBatchKind::Child(children), flat_centroids),
+    };
+    let initial_targets = {
+        let slices: Vec<&[f32]> = flat_routings.chunks_exact(dim).collect();
+        let Some(selected) = routing::select_merge_targets(
             &mut read,
             manifest,
+            kernel,
             tree_key,
+            level,
             source,
-            source_header,
-            topology::Movement::Merge,
-            backend.admission_budget(),
+            &slices,
+            None,
+            ctx.cache,
+            routing_control.as_ref(),
         )
         .await?
         else {
-            return Ok((
-                DrainStep::Drained {
-                    moved: 0,
-                    remaining: 0,
-                },
-                Vec::new(),
-            ));
-        };
-        let candidates =
-            topology::same_level_candidates(&mut read, manifest, tree_key, level).await?;
-        if !candidates
-            .iter()
-            .any(|candidate| candidate.is_legal_merge_target(source))
-        {
             return Ok((DrainStep::NoReadyTarget, Vec::new()));
-        }
-        drop(read);
-
-        let plan = DrainPlan {
-            batch,
-            kernel: routing::kernel_for(manifest)?,
-            candidates,
         };
-        match writes::run_write_attempts(
-            backend,
-            None,
-            manifest,
-            retry,
-            Operation::MergeFixup,
-            |txn| writes::boxed_step(drain_attempt(txn, manifest, tree_key, source, &plan)),
-        )
-        .await?
-        {
-            Attempt::Step(step, followups) => {
-                if let DrainStep::Drained { moved, .. } = step {
-                    metrics::fixup_drain_step(FixupKind::Merge, moved);
-                }
-                return Ok((step, followups));
-            }
-            // A chosen target left `Ready` between the read snapshot and the
-            // attempt: discard the route and start target selection again,
-            // bounded by the same policy as the whole-step runner.
-            Attempt::Reselect => {
-                retry
-                    .wait_or_exhaust(Operation::MergeFixup, &mut failed_attempts)
-                    .await?;
-                let Some(next) =
-                    reads::open_authority_read(backend, manifest, tree_key, source).await?
-                else {
-                    return Ok((DrainStep::SourceAdvanced, Vec::new()));
+        selected
+            .into_iter()
+            .map(|target| target.partition)
+            .collect::<Vec<_>>()
+    };
+    drop(read);
+
+    let plan = MergeDrainPlan {
+        kind: plan_kind,
+        level,
+        flat_routings,
+    };
+    let target_state = Mutex::new(MergeTargetState {
+        targets: initial_targets,
+        needs_reselect: false,
+    });
+    let (step, followups) = writes::run_write_step(
+        backend,
+        None,
+        ctx.cancel,
+        manifest,
+        ctx.retry,
+        Operation::MergeFixup,
+        |txn| {
+            let plan = &plan;
+            let target_state = &target_state;
+            let routing_control = routing_control.as_ref();
+            writes::boxed_step(async move {
+                let (mut targets, needs_reselect) = {
+                    let state = target_state.lock().unwrap_or_else(PoisonError::into_inner);
+                    (state.targets.clone(), state.needs_reselect)
                 };
-                observed = next;
-            }
-        }
+                if needs_reselect {
+                    let index = manifest.logical_index_id();
+                    let Some((_, state)) =
+                        topology::authority_for_update(txn, index, tree_key, source).await?
+                    else {
+                        return Ok(writes::StepControl::Noop((
+                            DrainStep::SourceAdvanced,
+                            Vec::new(),
+                        )));
+                    };
+                    if !matches!(state, PartitionTransition::Merging { .. }) {
+                        return Err(Error::new(ErrorKind::Corruption));
+                    }
+                    let slices: Vec<&[f32]> = plan.flat_routings.chunks_exact(dim).collect();
+                    let Some(selected) = routing::select_merge_targets(
+                        txn,
+                        manifest,
+                        kernel,
+                        tree_key,
+                        plan.level,
+                        source,
+                        &slices,
+                        None,
+                        ctx.cache,
+                        routing_control,
+                    )
+                    .await?
+                    else {
+                        return Ok(writes::StepControl::Noop((
+                            DrainStep::NoReadyTarget,
+                            Vec::new(),
+                        )));
+                    };
+                    targets = selected.into_iter().map(|t| t.partition).collect();
+                    let mut state = target_state.lock().unwrap_or_else(PoisonError::into_inner);
+                    state.targets = targets.clone();
+                    state.needs_reselect = false;
+                }
+                match drain_attempt(txn, manifest, tree_key, source, plan, &targets).await? {
+                    Attempt::Step(step, followups) => {
+                        Ok(writes::StepControl::Commit((step, followups)))
+                    }
+                    Attempt::Reselect => {
+                        target_state
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .needs_reselect = true;
+                        Ok(writes::StepControl::Retry)
+                    }
+                }
+            })
+        },
+    )
+    .await?;
+    if let DrainStep::Drained { moved, .. } = step {
+        metrics::fixup_drain_step(FixupKind::Merge, moved);
     }
+    Ok((step, followups))
 }
 
 /// Runs [`topology::finalize_merge`] as one bounded whole-retrying step,
@@ -286,9 +391,15 @@ pub async fn complete_merge<B: Backend>(
     if manifest.config().local_graph().is_some() {
         return Err(Error::invalid_argument());
     }
-    complete_merge_outcome(backend, manifest, tree_key, source, retry)
-        .await
-        .map(topology::FinalizeMergeOutcome::into_public)
+    complete_merge_outcome(
+        backend,
+        manifest,
+        tree_key,
+        source,
+        super::fixup::StepContext::standalone(retry),
+    )
+    .await
+    .map(topology::FinalizeMergeOutcome::into_public)
 }
 
 async fn complete_merge_outcome<B: Backend>(
@@ -296,19 +407,23 @@ async fn complete_merge_outcome<B: Backend>(
     manifest: &IndexManifest,
     tree_key: &TreeKey,
     source: PartitionKey,
-    retry: &RetryPolicy,
+    ctx: super::fixup::StepContext<'_, B>,
 ) -> Result<topology::FinalizeMergeOutcome> {
     let removal = topology::SourceRemoval::for_capabilities(backend.capabilities());
-    writes::run_write_attempts(
+    writes::run_write_step(
         backend,
         None,
+        ctx.cancel,
         manifest,
-        retry,
+        ctx.retry,
         Operation::MergeFixup,
         |txn| {
-            writes::boxed_step(topology::finalize_merge_with_parent(
-                txn, tree_key, source, removal, None,
-            ))
+            writes::boxed_step(async move {
+                let outcome =
+                    topology::finalize_merge_with_parent(txn, tree_key, source, removal, None)
+                        .await?;
+                Ok(writes::StepControl::Commit(outcome))
+            })
         },
     )
     .await
@@ -348,7 +463,7 @@ pub async fn advance<B: Backend>(
         tree_key,
         partition,
         started_at_unix_millis,
-        retry,
+        super::fixup::StepContext::standalone(retry),
         authority,
     )
     .await
@@ -358,15 +473,15 @@ pub async fn advance<B: Backend>(
 /// Runs one merge step from a validated authority snapshot.
 ///
 /// The shared Fixup dispatcher uses this entry point after its single
-/// preflight read, reusing its snapshot for drain discovery. Direct drivers retain [`advance`] as the complete
-/// read-and-dispatch operation.
+/// preflight read, reusing its snapshot for drain discovery. Direct drivers
+/// retain [`advance`] as the complete read-and-dispatch operation.
 pub(crate) async fn advance_observed<'b, B: Backend>(
     backend: &'b B,
     manifest: &IndexManifest,
     tree_key: &TreeKey,
     partition: PartitionKey,
     started_at_unix_millis: u64,
-    retry: &RetryPolicy,
+    ctx: super::fixup::StepContext<'_, B>,
     authority: reads::PartitionRead<'_, B::ReadTxn<'b>>,
 ) -> Result<MergeObserved> {
     let header = authority.header;
@@ -390,13 +505,13 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
             {
                 return Ok(MergeObserved::simple(Advance::Idle));
             }
-            match begin_merge(
+            match begin_merge_with_context(
                 backend,
                 manifest,
                 tree_key,
                 partition,
                 started_at_unix_millis,
-                retry,
+                ctx,
             )
             .await?
             {
@@ -412,10 +527,10 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
             }
         }
         PartitionTransition::Merging { .. } => {
-            match drain_observed(backend, manifest, tree_key, partition, retry, authority).await? {
+            match drain_observed(backend, manifest, tree_key, partition, ctx, authority).await? {
                 (DrainStep::Drained { moved, remaining }, mut followups) => {
                     if remaining == 0 {
-                        match complete_merge_outcome(backend, manifest, tree_key, partition, retry)
+                        match complete_merge_outcome(backend, manifest, tree_key, partition, ctx)
                             .await?
                         {
                             topology::FinalizeMergeOutcome::Finalized {
@@ -471,13 +586,24 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
     }
 }
 
-/// One fixed drain plan: the entry batch fixed by the read snapshot and the
-/// same-level target candidate set the write phase revalidates and moves
-/// against.
-struct DrainPlan {
-    batch: DrainBatch,
-    kernel: crate::search::numeric::VectorKernel,
-    candidates: Vec<topology::LevelCandidate>,
+/// Immutable candidate batch fixed by the read snapshot together with
+/// preprocessed routing vectors so target reselection on retry never re-reads
+/// `VectorRecord`s or re-runs FWHT.
+enum MergeBatchKind {
+    Leaf(Vec<Bytes>),
+    Child(Vec<PartitionKey>),
+}
+
+struct MergeDrainPlan {
+    kind: MergeBatchKind,
+    level: u32,
+    flat_routings: Vec<f32>,
+}
+
+/// Mutable planned target vector shared across `run_write_step` retry attempts.
+struct MergeTargetState {
+    targets: Vec<PartitionKey>,
+    needs_reselect: bool,
 }
 
 /// The outcome of one drain attempt inside the attempt transaction.
@@ -490,16 +616,88 @@ enum Attempt {
 }
 
 /// Runs one drain attempt inside the attempt transaction.
+///
+/// Warms source authority, distinct planned target metadata, and all candidate
+/// entries/locations in one coalesced `warm_for_update` RTT so revalidation,
+/// raw candidate checks, and relocation execute from `txn.read_cache` with
+/// zero `VectorRecord` reads and zero FWHT.
 async fn drain_attempt<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     manifest: &IndexManifest,
     tree_key: &TreeKey,
     source: PartitionKey,
-    plan: &DrainPlan,
+    plan: &MergeDrainPlan,
+    planned_targets: &[PartitionKey],
 ) -> Result<Attempt> {
-    // Revalidate the durable state before moving anything; one batched
-    // update-protected read covers both source authority values.
     let index = manifest.logical_index_id();
+    let has_synopsis = manifest.has_synopsis();
+
+    let mut distinct_targets = planned_targets.to_vec();
+    distinct_targets.sort_unstable();
+    distinct_targets.dedup();
+
+    let target_keys = match &plan.kind {
+        MergeBatchKind::Leaf(_) if has_synopsis => distinct_targets.len() * 2,
+        _ => distinct_targets.len(),
+    };
+    let candidate_keys = match &plan.kind {
+        MergeBatchKind::Leaf(ids) => ids.len() * 2,
+        MergeBatchKind::Child(children) => children.len(),
+    };
+    let mut warm_keys = Vec::with_capacity(2 + target_keys + candidate_keys);
+    warm_keys.push(LogicalKey::Header {
+        index,
+        tree_key: tree_key.clone(),
+        partition: source,
+    });
+    warm_keys.push(LogicalKey::State {
+        index,
+        tree_key: tree_key.clone(),
+        partition: source,
+    });
+    for &target in &distinct_targets {
+        warm_keys.push(LogicalKey::Header {
+            index,
+            tree_key: tree_key.clone(),
+            partition: target,
+        });
+        if matches!(plan.kind, MergeBatchKind::Leaf(_)) && has_synopsis {
+            warm_keys.push(LogicalKey::Synopsis {
+                index,
+                tree_key: tree_key.clone(),
+                partition: target,
+            });
+        }
+    }
+    match &plan.kind {
+        MergeBatchKind::Leaf(ids) => {
+            for id in ids {
+                warm_keys.push(LogicalKey::LeafEntry {
+                    index,
+                    tree_key: tree_key.clone(),
+                    partition: source,
+                    id: id.clone(),
+                });
+                warm_keys.push(LogicalKey::Location {
+                    index,
+                    id: id.clone(),
+                });
+            }
+        }
+        MergeBatchKind::Child(children) => {
+            for &child in children {
+                warm_keys.push(LogicalKey::ChildEntry {
+                    index,
+                    tree_key: tree_key.clone(),
+                    partition: source,
+                    child,
+                });
+            }
+        }
+    }
+    txn.warm_for_update(warm_keys).await?;
+
+    // Revalidate the durable state before moving anything (served from cache).
     let Some((source_header, state)) =
         topology::authority_for_update(txn, index, tree_key, source).await?
     else {
@@ -513,30 +711,40 @@ async fn drain_attempt<T: WriteTxn>(
     }
 
     let level = source_header.level();
-
-    let target = |vector: &[f32]| {
-        routing::nearest_ready_candidate(&plan.kernel, vector, source, &plan.candidates)?
-            .map(|(_, target)| target.partition())
-            .ok_or_else(|| Error::new(ErrorKind::Backend))
-    };
-    let (moved, followups) = match &plan.batch {
-        DrainBatch::Leaf(candidates) => {
+    let (moved, followups) = match &plan.kind {
+        MergeBatchKind::Leaf(ids) => {
+            let planned: Vec<(Bytes, PartitionKey)> = ids
+                .iter()
+                .cloned()
+                .zip(planned_targets.iter().copied())
+                .collect();
             let moves =
-                drain::route_leaves(txn, tree_key, candidates, &plan.kernel, target).await?;
-            if !revalidate_targets(txn, tree_key, level, &moves).await? {
+                topology::read_raw_leaf_drain_candidates(txn, tree_key, source, &planned).await?;
+            let used_targets: Vec<PartitionKey> = moves.iter().map(|entry| entry.target).collect();
+            if !revalidate_targets(txn, tree_key, level, &used_targets).await? {
                 return Ok(Attempt::Reselect);
             }
-            topology::relocate_leaf_entries_with_followups(
+            topology::relocate_raw_leaf_entries_with_followups(
                 txn,
                 tree_key,
+                source,
                 moves,
                 topology::Movement::Merge,
             )
             .await?
         }
-        DrainBatch::Child(children) => {
-            let moves = drain::route_children(txn, tree_key, source, children, target).await?;
-            if !revalidate_targets(txn, tree_key, level, &moves).await? {
+        MergeBatchKind::Child(children) => {
+            let entries =
+                topology::read_child_drain_candidates(txn, tree_key, source, children).await?;
+            let mut moves = Vec::with_capacity(entries.len());
+            let mut used_targets = Vec::with_capacity(entries.len());
+            for (maybe_entry, &target) in entries.into_iter().zip(planned_targets) {
+                if let Some(entry) = maybe_entry {
+                    used_targets.push(target);
+                    moves.push((entry, target));
+                }
+            }
+            if !revalidate_targets(txn, tree_key, level, &used_targets).await? {
                 return Ok(Attempt::Reselect);
             }
             topology::relocate_child_entries_with_followups(
@@ -560,23 +768,26 @@ async fn drain_attempt<T: WriteTxn>(
 }
 
 /// Update-protects and revalidates every distinct chosen target inside the
-/// attempt transaction.
+/// attempt transaction (served from the warmed transaction-local cache).
 ///
 /// A target must still be a `Ready` partition at the source's level: a target
 /// that left `Ready` — or vanished through its own completed merge — between
 /// the read snapshot and this attempt discards the route (`false`), and
-/// target selection starts again from a fresh snapshot (ADR 0008). The
+/// target selection starts again inside the retry loop (ADR 0008). The
 /// update-protected reads establish the commit-time conflict with any
 /// concurrent target transition, so a target that changes only afterwards
 /// aborts the commit and the whole step retries.
-async fn revalidate_targets<T: WriteTxn, E>(
+async fn revalidate_targets<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_key: &TreeKey,
     level: u32,
-    moves: &[(E, PartitionKey)],
+    used_targets: &[PartitionKey],
 ) -> Result<bool> {
+    if used_targets.is_empty() {
+        return Ok(true);
+    }
     let index = txn.require_manifest()?.logical_index_id();
-    let mut targets: Vec<PartitionKey> = moves.iter().map(|(_, target)| *target).collect();
+    let mut targets = used_targets.to_vec();
     targets.sort_unstable();
     targets.dedup();
     let keys: Vec<LogicalKey> = targets

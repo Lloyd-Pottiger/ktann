@@ -86,12 +86,32 @@ use crate::storage::backend::{ScanLimits, WriteTxn};
 use crate::storage::keys::{LogicalKey, MAX_TREE_KEY_BYTES, TreeKey};
 use crate::storage::values::{
     IndexManifest, PartitionCentroid, PartitionHeader, PartitionState, PartitionTransition,
-    PersistentValue, TreeManifest, expect_centroid, expect_header, expect_state,
+    PersistentValue, expect_centroid, expect_header, expect_state,
 };
 use crate::storage::{LogicalReader, WriteLogicalTxn, topology, tree_manifest};
 
 /// The number of Child Entry candidates scanned per page during descent.
 const CHILD_SCAN_PAGE: usize = 256;
+
+/// Bounded per-vector top-`K` candidate width for O(log N) merge target
+/// selection (ADR 0008).
+pub(crate) const MERGE_TARGET_TOP_K: usize = 16;
+
+/// Intermediate-level beam width used by O(log N) merge target descent before
+/// reaching `target_level + 1`.
+const MERGE_INTERMEDIATE_BEAM: usize = 4;
+
+/// Maximum `Header` keys requested per batch during merge target selection.
+const MERGE_HEADER_BATCH_LIMIT: usize = 128;
+
+/// One selected same-level `Ready` merge target (ADR 0008).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MergeTarget {
+    pub(crate) partition: PartitionKey,
+    pub(crate) parent: PartitionKey,
+    pub(crate) header: PartitionHeader,
+    pub(crate) distance: f64,
+}
 
 /// The stable-topology route of one routing vector through one tree.
 ///
@@ -144,20 +164,6 @@ impl Route {
     pub const fn parent(self) -> Option<PartitionKey> {
         self.parent
     }
-
-    /// Returns the draining split source whose state slot is this route's
-    /// incoming reference, when the descent redirected around one.
-    ///
-    /// The mutation path offers the source to demand-driven maintenance: a
-    /// write stream rerouted around a `DrainingSplit` leaf is exactly the
-    /// relevant access that resumes its drain.
-    #[must_use]
-    pub(crate) const fn draining_source(self) -> Option<PartitionKey> {
-        match self.incoming {
-            Incoming::SourceSlot(source) => Some(source),
-            Incoming::ParentEdge => None,
-        }
-    }
 }
 
 /// Routes one caller vector through one tree on a read snapshot.
@@ -177,13 +183,13 @@ pub async fn route_leaf<T: ReadOps>(
     vector: &[f32],
 ) -> Result<Option<Route>> {
     let manifest = txn.require_manifest()?;
-    let kernel = kernel_for(manifest)?;
+    let kernel = manifest.vector_kernel()?;
     let routing = kernel.preprocess(vector)?;
     let Some(tree) = tree_manifest::read_tree_manifest(txn, tree_key).await? else {
         return Ok(None);
     };
     Ok(Some(
-        descend_one(txn, manifest, &kernel, tree_key, tree.root(), &routing, 1).await?,
+        descend_one(txn, manifest, kernel, tree_key, tree.root(), &routing, 1).await?,
     ))
 }
 
@@ -228,20 +234,20 @@ pub async fn route_leaf_for_write_with_beam<T: WriteTxn>(
         return Err(Error::invalid_argument());
     }
     let manifest = txn.require_manifest()?;
-    let kernel = kernel_for(manifest)?;
+    let kernel = manifest.vector_kernel()?;
     let routing = kernel.preprocess(vector)?;
     let root = ensure_tree(txn, tree_key, started_at_unix_millis).await?;
     let route = descend_one(
         txn,
         manifest,
-        &kernel,
+        kernel,
         tree_key,
         root,
         &routing,
         write_beam_size,
     )
     .await?;
-    validate_for_write(txn, manifest, tree_key, std::slice::from_ref(&route)).await?;
+    validate_routes_for_write(txn, manifest, tree_key, std::slice::from_ref(&route)).await?;
     Ok(route)
 }
 
@@ -255,17 +261,13 @@ pub(crate) enum GroupedDescent {
     NoReadyMergeTarget,
 }
 
-/// Routes one batch of preprocessed routing vectors through one tree for a
-/// foreground write.
+/// Descends one batch of preprocessed routing vectors through one tree for a
+/// foreground write without issuing the post-descent validation round trip yet.
 ///
-/// The batch shares one Tree Manifest read and one authority batch per visited
-/// tree level instead of re-descending per record. On [`GroupedDescent::Routed`]
-/// the returned Routes correspond to the input vectors by index, and every
-/// *distinct* routed leaf is validated once in one batched update-protected
-/// read: its Header and incoming reference are update-protected, so a
-/// concurrent topology change aborts the commit and the whole attempt
-/// reroutes from a fresh snapshot. [`GroupedDescent::NoReadyMergeTarget`]
-/// carries no routes and validates nothing.
+/// The caller collects validation keys via [`collect_write_validation_keys`]
+/// alongside membership prefetch keys into one combined `warm_for_update` RTT,
+/// then validates every group via [`validate_routes_for_write`] from
+/// `txn.read_cache` with zero additional backend round trips.
 ///
 /// Every routing vector must be the exact output of
 /// [`VectorKernel::preprocess`] under `kernel` for the bound Logical Index.
@@ -276,7 +278,7 @@ pub(crate) enum GroupedDescent {
     clippy::too_many_arguments,
     reason = "snapshot routing inputs and operation control"
 )]
-pub(crate) async fn route_leaves_for_write_preprocessed<T: WriteTxn>(
+pub(crate) async fn descend_leaves_for_write_preprocessed<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_key: &TreeKey,
     kernel: &VectorKernel,
@@ -300,7 +302,7 @@ pub(crate) async fn route_leaves_for_write_preprocessed<T: WriteTxn>(
         return Ok(GroupedDescent::Routed(Vec::new()));
     }
     let root = ensure_tree(txn, tree_key, started_at_unix_millis).await?;
-    let descent = descend_grouped_with_beam(
+    descend_grouped_with_beam(
         txn,
         manifest,
         kernel,
@@ -311,74 +313,40 @@ pub(crate) async fn route_leaves_for_write_preprocessed<T: WriteTxn>(
         Some(cache),
         control,
     )
-    .await?;
-    if let GroupedDescent::Routed(routes) = &descent {
-        validate_for_write(txn, manifest, tree_key, routes).await?;
-    }
-    Ok(descent)
+    .await
 }
 
 /// Returns the root of `tree_key`'s tree, lazily installing the tree when the
 /// first foreground write discovers its absence.
+///
+/// Steady-state trees read only `Header(PartitionKey::ROOT)` (skipping
+/// `TreeManifest` completely so steady-state writes never touch the directory
+/// key); absent trees install the tree via [`tree_manifest::create_tree`] and
+/// fail closed as `Corruption` if a `TreeManifest` already existed without a
+/// root Header.
 async fn ensure_tree<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_key: &TreeKey,
     started_at_unix_millis: u64,
 ) -> Result<PartitionKey> {
-    if let Some(tree) = read_tree_manifest_plain(txn, tree_key).await? {
-        return Ok(tree.root());
-    }
-    tree_manifest::create_tree(txn, tree_key, started_at_unix_millis).await?;
-    // Read-your-writes makes the just-installed directory entry visible. Its
-    // absence would mean the transaction snapshot contradicts the unique
-    // insertion this transaction just performed, which is a backend-contract
-    // violation rather than a routing outcome.
-    read_tree_manifest_plain(txn, tree_key)
-        .await?
-        .map(|tree| tree.root())
-        .ok_or_else(|| Error::new(ErrorKind::Corruption))
-}
-
-/// Reads one Tree Manifest from a write transaction without establishing a
-/// conflict on the directory key.
-///
-/// Foreground routes must not update-protect the allocator key: reserving
-/// Partition Keys for a split update-protects the same key, and locking it on
-/// every mutation would serialize unrelated foreground writes against
-/// maintenance. Tree identity is instead protected by the leaf Header and
-/// incoming-edge conflicts established during validation.
-async fn read_tree_manifest_plain<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    tree_key: &TreeKey,
-) -> Result<Option<TreeManifest>> {
     let index = txn.require_manifest()?.logical_index_id();
-    // Every tree starts at the same Partition Key. Read the directory and the
-    // root Header together; descent reuses the transaction's read cache and
-    // skips `LogicalKey::State` while the root is `Ready` (ADR 0019).
-    let partition = topology::root_partition();
-    let values = txn
-        .batch_get(vec![
-            LogicalKey::TreeManifest {
-                index,
-                tree_key: tree_key.clone(),
-            },
-            LogicalKey::Header {
-                index,
-                tree_key: tree_key.clone(),
-                partition,
-            },
-        ])
-        .await?;
-    match values
-        .into_iter()
-        .next()
-        .ok_or_else(|| Error::new(ErrorKind::Backend))?
-    {
-        Some(PersistentValue::TreeManifest(tree)) => Ok(Some(tree)),
-        // The codec decodes a directory key only as a Tree Manifest, so a
-        // different value kind is unreachable but must stay fail-closed.
-        Some(_) => Err(Error::new(ErrorKind::Corruption)),
-        None => Ok(None),
+    let root = topology::root_partition();
+    let root_header = expect_header(
+        txn.get(LogicalKey::Header {
+            index,
+            tree_key: tree_key.clone(),
+            partition: root,
+        })
+        .await?,
+    )?;
+    if root_header.is_some() {
+        return Ok(root);
+    }
+    match tree_manifest::create_tree(txn, tree_key, started_at_unix_millis).await? {
+        tree_manifest::TreeCreation::Created => Ok(root),
+        // `Header(ROOT)` was absent in the same snapshot, so a pre-existing
+        // `TreeManifest` contradicts the atomic tree-creation invariant.
+        tree_manifest::TreeCreation::AlreadyExists => Err(Error::new(ErrorKind::Corruption)),
     }
 }
 
@@ -531,11 +499,12 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
         // their vectors or changing the candidates contributed by each path.
         let mut bodies: BTreeMap<PartitionKey, (PartitionHeader, Vec<usize>)> = BTreeMap::new();
         let mut scan_members: Vec<Vec<PendingBeamMember>> = Vec::new();
-        // Read the complete current wave before doing any routing work. This
-        // keeps authority reads proportional to tree depth while skipping
-        // `LogicalKey::State` for `Ready` partitions (ADR 0019), and the
-        // transaction-local cache handles a partition revisited by a
-        // split-family sideways hop.
+        // Read the complete current wave plain (`Snapshot`) before doing any
+        // routing work. Keeping all descent authority reads unlocked avoids
+        // locking unchosen beam siblings as well as `DrainingSplit` / `Merging`
+        // sources before redirect (preserving ADR 0014 `DrainHeader` conflict
+        // isolation); only the final chosen target `Header`s are locked later
+        // in the caller's combined `warm_for_update` batch.
         let partitions: Vec<PartitionKey> = wave.keys().copied().collect();
         let mut authorities: HashMap<PartitionKey, (PartitionHeader, PartitionTransition)> =
             read_routing_authority_batch(
@@ -640,41 +609,55 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
                         "child level must descend"
                     );
                 }
-                Hop::Sideways(source) => {
-                    wave.entry(source).or_default().extend(members);
-                }
-                Hop::MergeReroute { level, candidates } => {
-                    for member in members {
-                        let Some((distance, candidate)) = nearest_ready_candidate(
-                            kernel,
-                            routings[member.member],
-                            partition,
-                            &candidates,
-                        )?
-                        else {
-                            return Ok(GroupedDescent::NoReadyMergeTarget);
-                        };
+                Hop::MergeReroute { level } => {
+                    let member_routings: Vec<&[f32]> = members
+                        .iter()
+                        .map(|member| routings[member.member])
+                        .collect();
+                    let Some(targets) = select_merge_targets(
+                        reader,
+                        manifest,
+                        kernel,
+                        tree_key,
+                        level,
+                        partition,
+                        &member_routings,
+                        None,
+                        cache,
+                        control,
+                    )
+                    .await?
+                    else {
+                        return Ok(GroupedDescent::NoReadyMergeTarget);
+                    };
+                    for (member, target) in members.into_iter().zip(targets) {
                         if level == 1 {
                             consider_write_route(
                                 &mut routes,
                                 member.member,
-                                distance,
+                                target.distance,
                                 Route {
-                                    leaf: candidate.partition(),
-                                    leaf_header: *candidate.header(),
-                                    parent: Some(candidate.parent()),
+                                    leaf: target.partition,
+                                    leaf_header: target.header,
+                                    parent: Some(target.parent),
                                     incoming: Incoming::ParentEdge,
                                 },
                             );
                         } else {
                             debug_assert_eq!(expected_level, Some(level));
-                            wave.entry(candidate.partition()).or_default().push(
-                                PendingBeamMember {
-                                    member: member.member,
-                                    parent: Some(candidate.parent()),
-                                    distance,
+                            authorities.entry(target.partition).or_insert((
+                                target.header,
+                                PartitionTransition::Ready {
+                                    started_at_unix_millis: 0,
                                 },
-                            );
+                            ));
+                            wave.entry(target.partition)
+                                .or_default()
+                                .push(PendingBeamMember {
+                                    member: member.member,
+                                    parent: Some(target.parent),
+                                    distance: target.distance,
+                                });
                         }
                     }
                 }
@@ -683,16 +666,16 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
 
         // The wave's hops are resolved; now every collected Child Entry body
         // is scanned in batched lockstep rounds, feeding the shared per-vector
-        // beams and the dual-ownership check exactly as a sequential scan did.
+        // beams and the dual-ownership check.
         if !bodies.is_empty() {
             let (bodies, body_slots): (Vec<_>, Vec<_>) = bodies
                 .into_iter()
                 .map(|(partition, (header, slots))| ((partition, header), slots))
                 .unzip();
-            // Overlapping split-family hops can request the same body for
-            // one record more than once. Score each record once per entry,
-            // retaining its multiplicity in the beam's candidate multiset.
-            let body_members: Vec<Vec<(usize, usize)>> = body_slots
+            // Overlapping split-family hops can request the same body for one
+            // record more than once. Deduplicate members so each record scores
+            // each body once and explores distinct beam candidates.
+            let body_members: Vec<Vec<usize>> = body_slots
                 .into_iter()
                 .map(|slots| {
                     let mut members: Vec<usize> = slots
@@ -700,178 +683,30 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
                         .flat_map(|slot| scan_members[slot].iter().map(|member| member.member))
                         .collect();
                     members.sort_unstable();
+                    members.dedup();
                     members
-                        .chunk_by(|a, b| a == b)
-                        .map(|group| (group[0], group.len()))
-                        .collect()
                 })
                 .collect();
             drop(scan_members);
             let nearest = nearest
                 .as_mut()
                 .ok_or_else(|| Error::new(ErrorKind::Backend))?;
-            let graph_route = cache.zip(control).filter(|_| {
-                manifest.config().local_graph().is_some()
-                    && bodies
-                        .iter()
-                        .any(|(_, header)| header.entry_count() >= WRITE_HNSW_MIN_NODES)
-            });
-            // Keep the ordinary exact arm allocation-free beyond its existing
-            // wave state. Mixed waves batch all exact-scored bodies (including
-            // empty split-family bodies) together in one lockstep scan.
-            let mut exact_indices = None;
-            let mut exact_bodies = None;
-            if let Some((cache, control)) = graph_route {
-                control.checkpoint()?;
-                // Charge borrowed query vectors and wave bookkeeping in addition
-                // to the graph body/scratch admitted by GraphBatch.
-                let limit = || Error::new(ErrorKind::LimitExceeded);
-                let dimension = manifest.config().dimension();
-                let per_query = dimension
-                    .checked_mul(size_of::<f32>())
-                    .and_then(|bytes| {
-                        (write_beam_size as usize)
-                            .checked_mul(128)
-                            .and_then(|beam| bytes.checked_add(beam))
-                    })
-                    .and_then(|bytes| bytes.checked_add(256))
-                    .ok_or_else(limit)?;
-                let query_bytes = routings
-                    .len()
-                    .checked_mul(per_query)
-                    .and_then(|bytes| {
-                        let per_body = std::mem::size_of::<usize>()
-                            + std::mem::size_of::<(PartitionKey, PartitionHeader)>();
-                        bodies
-                            .len()
-                            .checked_mul(per_body)
-                            .and_then(|body_bytes| bytes.checked_add(body_bytes))
-                    })
-                    .ok_or_else(limit)?;
-                let bookkeeping = bodies.iter().try_fold(query_bytes, |bytes, (_, header)| {
-                    (header.entry_count() as usize)
-                        .checked_mul(128)
-                        .and_then(|entry_bytes| bytes.checked_add(entry_bytes))
-                        .ok_or_else(limit)
-                })?;
-                control
-                    .working_byte_limit()
-                    .checked_sub(bookkeeping)
-                    .ok_or_else(limit)?;
-
-                // Read committed pre-mutation inputs only; validate ownership
-                // of HNSW-selected children and retain normal final validation
-                // (unselected sibling ownership is audited offline, ADR 0019).
-                let mut exact_idx = Vec::new();
-                let mut exact_body = Vec::new();
-                let mut graph_indices = Vec::new();
-                for (index, &(partition, header)) in bodies.iter().enumerate() {
-                    if header.entry_count() >= WRITE_HNSW_MIN_NODES {
-                        graph_indices.push(index);
-                    } else {
-                        exact_idx.push(index);
-                        exact_body.push((partition, header));
-                    }
-                }
-                exact_indices = Some(exact_idx);
-                exact_bodies = Some(exact_body);
-
-                let check = || control.checkpoint();
-                let body_req = |index: usize| BodyRequest {
-                    tree_key,
-                    partition: bodies[index].0,
-                    header: &bodies[index].1,
-                };
-                let requests: Vec<_> = graph_indices.iter().map(|&i| body_req(i)).collect();
-                let mut graph_batch = GraphBatch::prepare(
-                    reader,
-                    cache,
-                    manifest,
-                    &requests,
-                    control.working_byte_limit(),
-                    bookkeeping,
-                    &check,
-                )
-                .await?;
-                for &index in &graph_indices {
-                    let body = bodies[index].0;
-                    let members = &body_members[index];
-                    let beam = members
-                        .first()
-                        .map_or(1, |&(member, _)| nearest[member].beam);
-                    let mem = BatchMemory::fixed(
-                        control.working_byte_limit(),
-                        bookkeeping,
-                        write_workspace.allocated_bytes(),
-                    );
-                    let read = graph_batch.next_read(reader, mem, &check).await?;
-                    let mut duplicate_owner = false;
-                    let (_graph, returned_workspace) = control
-                        .route_write_graph_read(
-                            cache,
-                            dimension,
-                            read,
-                            routings,
-                            members,
-                            beam,
-                            std::mem::take(&mut write_workspace),
-                            |member, repetitions, child, distance| {
-                                if incoming_owners
-                                    .insert(child, body)
-                                    .is_some_and(|owner| owner != body)
-                                {
-                                    duplicate_owner = true;
-                                }
-                                for _ in 0..repetitions {
-                                    nearest[member].consider(distance, child, body);
-                                }
-                            },
-                        )
-                        .await?;
-                    write_workspace = returned_workspace;
-                    if duplicate_owner {
-                        return Err(Error::new(ErrorKind::Corruption));
-                    }
-                }
-            }
-            let scan = exact_bodies.as_deref().unwrap_or(&bodies);
-            if !scan.is_empty() {
-                let check = || control.map_or(Ok(()), RoutingExecution::checkpoint);
-                visit_internal_bodies(
-                    reader,
-                    manifest,
-                    tree_key,
-                    scan,
-                    cache,
-                    child_scan_limits(manifest.config().dimension())?,
-                    &check,
-                    &mut |index, child, centroid| {
-                        let index = exact_indices
-                            .as_ref()
-                            .map_or(index, |indices| indices[index]);
-                        let (body, _) = bodies[index];
-                        if incoming_owners
-                            .insert(child, body)
-                            .is_some_and(|owner| owner != body)
-                        {
-                            return Err(Error::new(ErrorKind::Corruption));
-                        }
-                        // Queries came from preprocess; Child Entry decoding checked
-                        // centroid dimensions and finite components before either
-                        // streaming them or filling the epoch-validated body cache.
-                        // Reuse those invariants across all distances in this body.
-                        for &(member, repetitions) in &body_members[index] {
-                            let distance =
-                                kernel.placement_distance_validated(routings[member], centroid);
-                            for _ in 0..repetitions {
-                                nearest[member].consider(distance, child, body);
-                            }
-                        }
-                        Ok(())
-                    },
-                )
-                .await?;
-            }
+            score_wave_bodies(
+                reader,
+                manifest,
+                kernel,
+                tree_key,
+                &bodies,
+                &body_members,
+                routings,
+                None,
+                cache,
+                control,
+                &mut write_workspace,
+                &mut incoming_owners,
+                nearest,
+            )
+            .await?;
         }
 
         // Child candidates from this wave become the next wave only after the
@@ -1015,20 +850,12 @@ enum Hop {
         /// The level every child of this hop must sit at.
         next_level: u32,
     },
-    /// An internal `ReceivingSplit` target is never descended alone while its
-    /// source still holds every entry: re-descend from the source at the same
-    /// level.
-    Sideways(PartitionKey),
     /// A `Merging` partition is never descended into for writes: each vector
-    /// reselects the nearest `Ready` same-level candidate — the merge drain's
-    /// own target rule (ADR 0008) — and redirects (leaf) or re-descends
-    /// (internal) there. Carries every same-level candidate, including the
-    /// source itself and non-Ready partitions, both excluded at selection.
+    /// reselects a current same-level `Ready` target via bounded O(log N)
+    /// descent (ADR 0008) and redirects (leaf) or re-descends (internal) there.
     MergeReroute {
-        /// The level the merging partition and its candidates sit at.
+        /// The level the merging partition and its peers sit at.
         level: u32,
-        /// Every same-level candidate under the descent's snapshot.
-        candidates: Vec<topology::LevelCandidate>,
     },
 }
 
@@ -1076,17 +903,12 @@ async fn resolve_hop<R: LogicalReader>(
         PartitionTransition::ReceivingSplit { source, .. } => {
             // An internal target is never descended alone: its source still
             // owns the unmigrated children, so the split family is resolved
-            // through the persisted source reference. A `Ready` source Header
-            // synthesizes `Ready` without reading `State` and fails closed
-            // immediately below.
+            // through the persisted source reference. Targets exist only after
+            // atomic exposure moves the source to `DrainingSplit` (ADR 0014),
+            // so any other source state fails closed as `Corruption`.
             let (source_header, source_state) =
                 read_routing_authority(reader, index, tree_key, source).await?;
             match source_state {
-                PartitionTransition::Splitting { .. } => {
-                    // The source still holds every entry; the target is empty
-                    // and contributes nothing.
-                    Ok(Hop::Sideways(source))
-                }
                 PartitionTransition::DrainingSplit { left, right, .. } => Ok(Hop::Children {
                     bodies: split_family_bodies(
                         reader,
@@ -1125,13 +947,10 @@ async fn resolve_hop<R: LogicalReader>(
         }
         PartitionTransition::Merging { .. } => {
             // A Merging partition accepts no write descent: its entries are
-            // leaving for reselected Ready targets, so the route reselects
-            // under current topology — the merge drain's own rule (ADR 0008).
-            let candidates =
-                topology::same_level_candidates(reader, manifest, tree_key, header.level()).await?;
+            // leaving for reselected Ready targets via bounded O(log N)
+            // top-K descent (ADR 0008).
             Ok(Hop::MergeReroute {
                 level: header.level(),
-                candidates,
             })
         }
     }
@@ -1304,48 +1123,516 @@ pub(crate) fn nearer_of_two(
     }
 }
 
-/// Selects the nearest legal merge target for one routing-space vector: a
-/// `Ready` candidate other than the source, nearer routing distance first
-/// with the Partition Key tie-break — ADR 0008's canonical reselection rule,
-/// shared by the merge drain and the write descent's merge redirect.
-/// Returns the selected routing distance with the candidate.
+/// Scores one wave of internal bodies across all requesting members using
+/// adaptive local HNSW (for graph-enabled bodies at or above
+/// `WRITE_HNSW_MIN_NODES`) and cached/exact lockstep scans for the rest.
 ///
-/// Persisted candidate centroids are routing models, so kernel errors here
-/// are fail-closed Corruption rather than caller error.
-pub(crate) fn nearest_ready_candidate<'c>(
+/// Optionally skips `exclude_child` during candidate selection (requesting one
+/// extra HNSW neighbor so the excluded partition cannot displace a legal peer)
+/// while still validating unique parent ownership for every observed child.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared wave scoring binds reader, manifest, kernel, tree, wave bodies/members, optional exclusion, cache/control, and accumulators"
+)]
+async fn score_wave_bodies<R: LogicalReader>(
+    reader: &mut R,
+    manifest: &IndexManifest,
     kernel: &VectorKernel,
-    routing: &[f32],
-    source: PartitionKey,
-    candidates: &'c [topology::LevelCandidate],
-) -> Result<Option<(f64, &'c topology::LevelCandidate)>> {
-    let dim = kernel.dimension();
-    if routing.len() != dim {
+    tree_key: &TreeKey,
+    bodies: &[(PartitionKey, PartitionHeader)],
+    body_members: &[Vec<usize>],
+    routings: &[&[f32]],
+    exclude_child: Option<PartitionKey>,
+    cache: Option<&PartitionCache>,
+    control: Option<&RoutingExecution<'_>>,
+    write_workspace: &mut QueryWorkspace,
+    incoming_owners: &mut HashMap<PartitionKey, PartitionKey>,
+    nearest: &mut [NearestChildren],
+) -> Result<()> {
+    let graph_route = cache.zip(control).filter(|_| {
+        manifest.config().local_graph().is_some()
+            && bodies
+                .iter()
+                .any(|(_, header)| header.entry_count() >= WRITE_HNSW_MIN_NODES)
+    });
+    // Keep the ordinary exact arm allocation-free beyond its existing wave
+    // state. Mixed waves batch all exact-scored bodies (including empty
+    // split-family bodies) together in one lockstep scan.
+    let mut exact_indices = None;
+    let mut exact_bodies = None;
+    if let Some((cache, control)) = graph_route {
+        control.checkpoint()?;
+        let limit = || Error::new(ErrorKind::LimitExceeded);
+        let dimension = manifest.config().dimension();
+        let beam_cap = nearest.first().map_or(1, |slot| slot.beam);
+        let per_query = dimension
+            .checked_mul(size_of::<f32>())
+            .and_then(|bytes| {
+                beam_cap
+                    .checked_mul(128)
+                    .and_then(|beam| bytes.checked_add(beam))
+            })
+            .and_then(|bytes| bytes.checked_add(256))
+            .ok_or_else(limit)?;
+        let query_bytes = routings
+            .len()
+            .checked_mul(per_query)
+            .and_then(|bytes| {
+                let per_body = std::mem::size_of::<usize>()
+                    + std::mem::size_of::<(PartitionKey, PartitionHeader)>();
+                bodies
+                    .len()
+                    .checked_mul(per_body)
+                    .and_then(|body_bytes| bytes.checked_add(body_bytes))
+            })
+            .ok_or_else(limit)?;
+        let bookkeeping = bodies.iter().try_fold(query_bytes, |bytes, (_, header)| {
+            (header.entry_count() as usize)
+                .checked_mul(128)
+                .and_then(|entry_bytes| bytes.checked_add(entry_bytes))
+                .ok_or_else(limit)
+        })?;
+        control
+            .working_byte_limit()
+            .checked_sub(bookkeeping)
+            .ok_or_else(limit)?;
+
+        let mut exact_idx = Vec::new();
+        let mut exact_body = Vec::new();
+        let mut graph_indices = Vec::new();
+        for (index, &(partition, header)) in bodies.iter().enumerate() {
+            if header.entry_count() >= WRITE_HNSW_MIN_NODES {
+                graph_indices.push(index);
+            } else {
+                exact_idx.push(index);
+                exact_body.push((partition, header));
+            }
+        }
+        exact_indices = Some(exact_idx);
+        exact_bodies = Some(exact_body);
+
+        let check = || control.checkpoint();
+        let body_req = |index: usize| BodyRequest {
+            tree_key,
+            partition: bodies[index].0,
+            header: &bodies[index].1,
+        };
+        let requests: Vec<_> = graph_indices.iter().map(|&i| body_req(i)).collect();
+        let mut graph_batch = GraphBatch::prepare(
+            reader,
+            cache,
+            manifest,
+            &requests,
+            control.working_byte_limit(),
+            bookkeeping,
+            &check,
+        )
+        .await?;
+        for &index in &graph_indices {
+            let body = bodies[index].0;
+            let members = &body_members[index];
+            let beam = members
+                .first()
+                .map_or(1, |&member| nearest[member].beam)
+                .saturating_add(usize::from(exclude_child.is_some()));
+            let mem = BatchMemory::fixed(
+                control.working_byte_limit(),
+                bookkeeping,
+                write_workspace.allocated_bytes(),
+            );
+            let read = graph_batch.next_read(reader, mem, &check).await?;
+            let mut duplicate_owner = false;
+            let (_graph, returned_workspace) = control
+                .route_write_graph_read(
+                    cache,
+                    dimension,
+                    read,
+                    routings,
+                    members,
+                    beam,
+                    std::mem::take(write_workspace),
+                    |member, child, distance| {
+                        if incoming_owners
+                            .insert(child, body)
+                            .is_some_and(|owner| owner != body)
+                        {
+                            duplicate_owner = true;
+                        }
+                        if exclude_child != Some(child) {
+                            nearest[member].consider(distance, child, body);
+                        }
+                    },
+                )
+                .await?;
+            *write_workspace = returned_workspace;
+            if duplicate_owner {
+                return Err(Error::new(ErrorKind::Corruption));
+            }
+        }
+    }
+    let scan = exact_bodies.as_deref().unwrap_or(bodies);
+    if !scan.is_empty() {
+        let check = || control.map_or(Ok(()), RoutingExecution::checkpoint);
+        visit_internal_bodies(
+            reader,
+            manifest,
+            tree_key,
+            scan,
+            cache,
+            child_scan_limits(manifest.config().dimension())?,
+            &check,
+            &mut |index, child, centroid| {
+                let index = exact_indices
+                    .as_ref()
+                    .map_or(index, |indices| indices[index]);
+                let (body, _) = bodies[index];
+                if incoming_owners
+                    .insert(child, body)
+                    .is_some_and(|owner| owner != body)
+                {
+                    return Err(Error::new(ErrorKind::Corruption));
+                }
+                if exclude_child == Some(child) {
+                    return Ok(());
+                }
+                for &member in &body_members[index] {
+                    let distance = kernel.placement_distance_validated(routings[member], centroid);
+                    nearest[member].consider(distance, child, body);
+                }
+                Ok(())
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Selects one legal same-level `Ready` merge target (`!= exclude_source`,
+/// optionally with `entry_count < max_entries_exclusive`) per vector in
+/// `routings` via bounded O(log N) cached/HNSW top-`K` (`K = 16`) descent
+/// (ADR 0008).
+///
+/// Descends from the tree root to `target_level` using cached/HNSW internal
+/// bodies (descending directly through intermediate `Merging` parents without
+/// recursing), excludes `exclude_source` at `target_level`, and reads `Header`s
+/// only for the top-`K` candidate peers. Falls back to
+/// [`topology::find_first_ready_peer`] only when every top-`K` candidate for at
+/// least one vector is non-`Ready` (or at/above `max_entries_exclusive`),
+/// returning `Ok(None)` if and only if zero legal `Ready` peers exist anywhere
+/// at `target_level`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "O(log N) merge target selection binds reader, manifest, kernel, tree, target level, exclusion, vectors, capacity ceiling, and cache/control"
+)]
+pub(crate) async fn select_merge_targets<R: LogicalReader>(
+    reader: &mut R,
+    manifest: &IndexManifest,
+    kernel: &VectorKernel,
+    tree_key: &TreeKey,
+    target_level: u32,
+    exclude_source: PartitionKey,
+    routings: &[&[f32]],
+    max_entries_exclusive: Option<u32>,
+    cache: Option<&PartitionCache>,
+    control: Option<&RoutingExecution<'_>>,
+) -> Result<Option<Vec<MergeTarget>>> {
+    if routings.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let dim = manifest.config().dimension();
+    if routings.iter().any(|routing| routing.len() != dim) {
         return Err(Error::new(ErrorKind::Corruption));
     }
-    let mut best: Option<(f64, PartitionKey, &topology::LevelCandidate)> = None;
-    for candidate in candidates {
-        if !candidate.is_legal_merge_target(source) {
-            continue;
+    let index = manifest.logical_index_id();
+    let root = topology::root_partition();
+    let (root_header, root_state) = read_routing_authority(reader, index, tree_key, root).await?;
+    check_root_state(root, root, root_state)?;
+    if root_header.level() <= target_level {
+        return Err(Error::new(ErrorKind::Corruption));
+    }
+
+    let mut current_level = root_header.level();
+    let mut wave: BTreeMap<PartitionKey, Vec<usize>> =
+        BTreeMap::from([(root, (0..routings.len()).collect())]);
+    let mut incoming_owners = HashMap::from([(root, root)]);
+    let mut write_workspace = QueryWorkspace::default();
+    let mut root_authority = Some((root_header, root_state));
+
+    while current_level > target_level {
+        let next_level = current_level - 1;
+        let partitions: Vec<PartitionKey> = wave.keys().copied().collect();
+        let mut authorities: HashMap<PartitionKey, (PartitionHeader, PartitionTransition)> =
+            if let Some(auth) = root_authority.take()
+                && partitions.as_slice() == [root]
+            {
+                HashMap::from([(root, auth)])
+            } else {
+                read_routing_authority_batch(reader, index, tree_key, &partitions)
+                    .await?
+                    .into_iter()
+                    .zip(&partitions)
+                    .map(|(authority, &partition)| (partition, authority))
+                    .collect()
+            };
+
+        let mut bodies: BTreeMap<PartitionKey, (PartitionHeader, Vec<usize>)> = BTreeMap::new();
+        let mut scan_members: Vec<Vec<usize>> = Vec::new();
+        for (partition, members) in wave {
+            let (header, state) = match authorities.remove(&partition) {
+                Some(authority) => authority,
+                None => read_routing_authority(reader, index, tree_key, partition).await?,
+            };
+            check_level(&header, Some(current_level))?;
+            check_root_state(root, partition, state)?;
+            let hop_bodies = match state {
+                // Intermediate `Merging` parents still hold valid remaining
+                // children; descend normally without recursing.
+                PartitionTransition::Ready { .. }
+                | PartitionTransition::Splitting { .. }
+                | PartitionTransition::Merging { .. } => vec![(partition, header)],
+                PartitionTransition::DrainingSplit { left, right, .. } => {
+                    split_family_bodies(
+                        reader,
+                        manifest,
+                        tree_key,
+                        partition,
+                        header,
+                        [left, right],
+                        current_level,
+                    )
+                    .await?
+                }
+                PartitionTransition::ReceivingSplit { source, .. } => {
+                    let (source_header, source_state) =
+                        read_routing_authority(reader, index, tree_key, source).await?;
+                    match source_state {
+                        PartitionTransition::DrainingSplit { left, right, .. } => {
+                            split_family_bodies(
+                                reader,
+                                manifest,
+                                tree_key,
+                                source,
+                                source_header,
+                                [left, right],
+                                current_level,
+                            )
+                            .await?
+                        }
+                        _ => return Err(Error::new(ErrorKind::Corruption)),
+                    }
+                }
+            };
+            let slot = scan_members.len();
+            scan_members.push(members);
+            for (body_key, body_header) in hop_bodies {
+                bodies
+                    .entry(body_key)
+                    .or_insert_with(|| (body_header, Vec::new()))
+                    .1
+                    .push(slot);
+            }
         }
-        let centroid = candidate.centroid();
-        if centroid.len() != dim {
-            return Err(Error::new(ErrorKind::Corruption));
-        }
-        let distance = kernel.placement_distance_validated(routing, centroid);
-        if best
-            .as_ref()
-            .is_none_or(|&(best_distance, best_partition, _)| {
-                beats(
-                    distance,
-                    candidate.partition(),
-                    (best_distance, best_partition),
-                )
+
+        let (bodies_vec, body_slots): (Vec<_>, Vec<_>) = bodies
+            .into_iter()
+            .map(|(partition, (header, slots))| ((partition, header), slots))
+            .unzip();
+        let body_members: Vec<Vec<usize>> = body_slots
+            .into_iter()
+            .map(|slots| {
+                let mut members: Vec<usize> = slots
+                    .into_iter()
+                    .flat_map(|slot| scan_members[slot].iter().copied())
+                    .collect();
+                members.sort_unstable();
+                members.dedup();
+                members
             })
-        {
-            best = Some((distance, candidate.partition(), candidate));
+            .collect();
+        drop(scan_members);
+
+        let is_target_level = next_level == target_level;
+        let beam = if is_target_level {
+            MERGE_TARGET_TOP_K
+        } else {
+            MERGE_INTERMEDIATE_BEAM
+        };
+        let exclude_child = is_target_level.then_some(exclude_source);
+        let mut nearest = vec![NearestChildren::new(beam); routings.len()];
+
+        score_wave_bodies(
+            reader,
+            manifest,
+            kernel,
+            tree_key,
+            &bodies_vec,
+            &body_members,
+            routings,
+            exclude_child,
+            cache,
+            control,
+            &mut write_workspace,
+            &mut incoming_owners,
+            &mut nearest,
+        )
+        .await?;
+
+        if is_target_level {
+            let per_member: Vec<Vec<(f64, PartitionKey, PartitionKey)>> = nearest
+                .into_iter()
+                .map(|slot| slot.into_best().collect())
+                .collect();
+            let mut distinct_candidates = BTreeSet::new();
+            for candidates in &per_member {
+                for &(_, child, _) in candidates {
+                    distinct_candidates.insert(child);
+                }
+            }
+            let distinct: Vec<PartitionKey> = distinct_candidates.into_iter().collect();
+            let mut headers = HashMap::with_capacity(distinct.len());
+            for chunk in distinct.chunks(MERGE_HEADER_BATCH_LIMIT) {
+                let keys: Vec<LogicalKey> = chunk
+                    .iter()
+                    .map(|&partition| LogicalKey::Header {
+                        index,
+                        tree_key: tree_key.clone(),
+                        partition,
+                    })
+                    .collect();
+                let values = reader.batch_get(keys).await?;
+                if values.len() != chunk.len() {
+                    return Err(Error::new(ErrorKind::Backend));
+                }
+                for (&partition, value) in chunk.iter().zip(values) {
+                    let header =
+                        expect_header(value)?.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+                    if header.level() != target_level {
+                        return Err(Error::new(ErrorKind::Corruption));
+                    }
+                    headers.insert(partition, header);
+                }
+            }
+
+            let mut selected: Vec<Option<MergeTarget>> = vec![None; routings.len()];
+            let mut any_missing = false;
+            for (member, candidates) in per_member.into_iter().enumerate() {
+                for (distance, child, parent) in candidates {
+                    let Some(&header) = headers.get(&child) else {
+                        return Err(Error::new(ErrorKind::Backend));
+                    };
+                    if header.state() == PartitionState::Ready
+                        && max_entries_exclusive.is_none_or(|cap| header.entry_count() < cap)
+                    {
+                        selected[member] = Some(MergeTarget {
+                            partition: child,
+                            parent,
+                            header,
+                            distance,
+                        });
+                        break;
+                    }
+                }
+                if selected[member].is_none() {
+                    any_missing = true;
+                }
+            }
+            if !any_missing {
+                let resolved = selected
+                    .into_iter()
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| Error::new(ErrorKind::Backend))?;
+                return Ok(Some(resolved));
+            }
+            return resolve_merge_fallback(
+                reader,
+                manifest,
+                kernel,
+                tree_key,
+                target_level,
+                exclude_source,
+                routings,
+                max_entries_exclusive,
+                selected,
+            )
+            .await;
+        }
+
+        let mut next_wave: BTreeMap<PartitionKey, Vec<usize>> = BTreeMap::new();
+        for (member, slot) in nearest.into_iter().enumerate() {
+            for (_, child, _) in slot.into_best() {
+                next_wave.entry(child).or_default().push(member);
+            }
+        }
+        if next_wave.is_empty() {
+            return resolve_merge_fallback(
+                reader,
+                manifest,
+                kernel,
+                tree_key,
+                target_level,
+                exclude_source,
+                routings,
+                max_entries_exclusive,
+                vec![None; routings.len()],
+            )
+            .await;
+        }
+        wave = next_wave;
+        current_level = next_level;
+    }
+
+    Err(Error::new(ErrorKind::Corruption))
+}
+
+/// Fills unresolved merge target slots using [`topology::find_first_ready_peer`],
+/// returning `Ok(None)` when zero legal `Ready` peers exist at `target_level`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fallback resolution binds reader, manifest, kernel, tree, level, exclusion, vectors, ceiling, and partial selections"
+)]
+async fn resolve_merge_fallback<R: LogicalReader>(
+    reader: &mut R,
+    manifest: &IndexManifest,
+    kernel: &VectorKernel,
+    tree_key: &TreeKey,
+    target_level: u32,
+    exclude_source: PartitionKey,
+    routings: &[&[f32]],
+    max_entries_exclusive: Option<u32>,
+    mut selected: Vec<Option<MergeTarget>>,
+) -> Result<Option<Vec<MergeTarget>>> {
+    let Some(fallback) = topology::find_first_ready_peer(
+        reader,
+        manifest,
+        tree_key,
+        target_level,
+        exclude_source,
+        max_entries_exclusive,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    if fallback.centroid().len() != kernel.dimension() {
+        return Err(Error::new(ErrorKind::Corruption));
+    }
+    for (member, slot) in selected.iter_mut().enumerate() {
+        if slot.is_none() {
+            let distance =
+                kernel.placement_distance_validated(routings[member], fallback.centroid());
+            *slot = Some(MergeTarget {
+                partition: fallback.partition(),
+                parent: fallback.parent(),
+                header: *fallback.header(),
+                distance,
+            });
         }
     }
-    Ok(best.map(|(distance, _, candidate)| (distance, candidate)))
+    let resolved = selected
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| Error::new(ErrorKind::Backend))?;
+    Ok(Some(resolved))
 }
 
 /// Builds the page bounds for a Child Entry scan during descent.
@@ -1372,8 +1659,51 @@ fn child_scan_limits(dimension: usize) -> Result<ScanLimits> {
     })
 }
 
+/// Appends every distinct route's update-protected validation keys (`Header`
+/// plus incoming `ChildEntry` or `DrainingSplit` `State`) into `out` so the
+/// caller can combine route validation and membership prefetch into one
+/// `warm_for_update` round trip.
+pub(crate) fn collect_write_validation_keys(
+    manifest: &IndexManifest,
+    tree_key: &TreeKey,
+    routes: &[Route],
+    out: &mut Vec<LogicalKey>,
+) {
+    let index = manifest.logical_index_id();
+    let mut validated = BTreeSet::new();
+    for route in routes {
+        if !validated.insert((route.leaf(), route.incoming)) {
+            continue;
+        }
+        out.push(LogicalKey::Header {
+            index,
+            tree_key: tree_key.clone(),
+            partition: route.leaf(),
+        });
+        match route.incoming {
+            Incoming::ParentEdge => {
+                if let Some(parent) = route.parent {
+                    out.push(LogicalKey::ChildEntry {
+                        index,
+                        tree_key: tree_key.clone(),
+                        partition: parent,
+                        child: route.leaf(),
+                    });
+                }
+            }
+            Incoming::SourceSlot(source) => out.push(LogicalKey::State {
+                index,
+                tree_key: tree_key.clone(),
+                partition: source,
+            }),
+        }
+    }
+}
+
 /// Validates every distinct carried route observation for the mutation that
-/// applies next, in one batched update-protected read.
+/// applies next, in one batched update-protected read (served from
+/// `txn.read_cache` with zero backend round trips when already warmed via
+/// [`collect_write_validation_keys`]).
 ///
 /// The update-protected reads establish exactly the conflicts that keep the
 /// observed membership legal: each leaf Header, whose count and epoch the
@@ -1385,21 +1715,13 @@ fn child_scan_limits(dimension: usize) -> Result<ScanLimits> {
 /// moved the source edge and the target edge to different parents, so no
 /// single parent edge is authoritative for the redirect (ADR 0014). Either
 /// way, a concurrent topology change aborts the commit and the retried
-/// attempt reroutes from a fresh snapshot. The values still match the carried
-/// observations because both were read from this transaction's snapshot; the
-/// fail-closed checks guard that contract.
-///
-/// One snapshot gives each leaf exactly one incoming reference, but a split
-/// target is reachable both through its own parent edge and through a
-/// draining source's redirect; each distinct reference is validated once, in
-/// first-appearance route order.
-async fn validate_for_write<T: WriteTxn>(
+/// attempt reroutes from a fresh snapshot.
+pub(crate) async fn validate_routes_for_write<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     manifest: &IndexManifest,
     tree_key: &TreeKey,
     routes: &[Route],
 ) -> Result<()> {
-    let index = manifest.logical_index_id();
     let mut validated = BTreeSet::new();
     let mut distinct = Vec::new();
     for route in routes {
@@ -1408,31 +1730,7 @@ async fn validate_for_write<T: WriteTxn>(
         }
     }
     let mut keys = Vec::with_capacity(2 * distinct.len());
-    for route in &distinct {
-        keys.push(LogicalKey::Header {
-            index,
-            tree_key: tree_key.clone(),
-            partition: route.leaf(),
-        });
-        match route.incoming {
-            Incoming::ParentEdge => {
-                // The tree root has no incoming edge.
-                if let Some(parent) = route.parent {
-                    keys.push(LogicalKey::ChildEntry {
-                        index,
-                        tree_key: tree_key.clone(),
-                        partition: parent,
-                        child: route.leaf(),
-                    });
-                }
-            }
-            Incoming::SourceSlot(source) => keys.push(LogicalKey::State {
-                index,
-                tree_key: tree_key.clone(),
-                partition: source,
-            }),
-        }
-    }
+    collect_write_validation_keys(manifest, tree_key, routes, &mut keys);
     let mut values = txn.batch_get_for_update(keys).await?.into_iter();
     for route in distinct {
         let Some(header_value) = values.next() else {
@@ -1476,15 +1774,6 @@ async fn validate_for_write<T: WriteTxn>(
         }
     }
     Ok(())
-}
-
-/// Builds the vector kernel for the bound Logical Index.
-pub(crate) fn kernel_for(manifest: &IndexManifest) -> Result<VectorKernel> {
-    VectorKernel::new(
-        manifest.config().dimension(),
-        manifest.config().metric(),
-        *manifest.rotation_seed(),
-    )
 }
 
 /// Decodes one `LogicalKey::State` value and fails closed if missing or
@@ -1555,9 +1844,10 @@ async fn read_routing_authority<R: LogicalReader>(
 /// `LogicalKey::State` for steady-state `Ready` partitions (ADR 0019).
 ///
 /// Reads only `LogicalKey::Header` for every partition in the wave first
-/// (`get` for a single partition, `batch_get` for multi-partition waves), then
-/// reads `LogicalKey::State` only for partitions whose Header is non-`Ready`
-/// and validates `state.state() == header.state()` fail-closed as `Corruption`.
+/// (`get` for a single partition, `batch_get` for multi-partition waves),
+/// then reads `LogicalKey::State` only for partitions whose Header is
+/// non-`Ready` and validates `state.state() == header.state()` fail-closed
+/// as `Corruption`.
 async fn read_routing_authority_batch<R: LogicalReader>(
     reader: &mut R,
     index: LogicalIndexId,
@@ -1634,6 +1924,7 @@ mod tests {
 
     use crate::api::{
         Error, ErrorKind, IndexConfig, LocalGraphConfig, LogicalIndexId, MAX_DIMENSION, Metric,
+        Result,
     };
     use crate::runtime::routing_graph::RoutingExecution;
     use crate::search::cache::{
@@ -1651,7 +1942,7 @@ mod tests {
 
     use super::{
         CHILD_SCAN_PAGE, GroupedDescent, WRITE_HNSW_MIN_NODES, child_scan_limits,
-        descend_grouped_with_beam, kernel_for,
+        descend_grouped_with_beam,
     };
 
     #[test]
@@ -1752,7 +2043,7 @@ mod tests {
             IndexManifest::new(IndexLifecycle::Active, index, config, [7; 32]).expect("manifest");
         let tree = TreeKey::encode(&[], &[]).expect("empty tree key");
         let codec = ValueCodec::for_index(&manifest);
-        let kernel = kernel_for(&manifest).expect("kernel");
+        let kernel = manifest.vector_kernel().expect("kernel");
         let metric_kernel = MetricKernel::new(1, Metric::L2).expect("metric kernel");
 
         let mut data = BTreeMap::new();
@@ -1851,7 +2142,7 @@ mod tests {
         let GroupedDescent::Routed(routes) = descend_grouped_with_beam(
             &mut reader,
             &manifest,
-            &kernel,
+            kernel,
             &tree,
             pk(1),
             &[&near_query],
@@ -1873,7 +2164,7 @@ mod tests {
         let error = descend_grouped_with_beam(
             &mut reader,
             &manifest,
-            &kernel,
+            kernel,
             &tree,
             pk(1),
             &[&far_query],
@@ -1885,5 +2176,377 @@ mod tests {
         .err()
         .expect("HNSW-selected duplicate child must fail closed");
         assert_eq!(error.kind(), ErrorKind::Corruption);
+    }
+
+    #[tokio::test]
+    async fn select_merge_targets_bounds_header_reads_to_top_k_and_falls_back_cleanly() {
+        use std::sync::Mutex;
+
+        use bytes::Bytes;
+
+        use crate::storage::backend::{ReadOps, ReadTxn, ScanLimits, ScanPage};
+        use crate::storage::keys::KeyRange;
+
+        struct CountingReadTxn {
+            inner: MockReadTxn,
+            read_keys: Arc<Mutex<Vec<Bytes>>>,
+        }
+
+        impl ReadOps for CountingReadTxn {
+            async fn get(&mut self, key: Bytes) -> Result<Option<Bytes>> {
+                self.read_keys.lock().unwrap().push(key.clone());
+                self.inner.get(key).await
+            }
+
+            async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
+                self.read_keys.lock().unwrap().extend(keys.iter().cloned());
+                self.inner.batch_get(keys).await
+            }
+
+            async fn scan(&mut self, range: &KeyRange, limits: ScanLimits) -> Result<ScanPage> {
+                self.inner.scan(range, limits).await
+            }
+
+            async fn batch_scan(
+                &mut self,
+                ranges: &[KeyRange],
+                limits: ScanLimits,
+            ) -> Result<Vec<ScanPage>> {
+                self.inner.batch_scan(ranges, limits).await
+            }
+        }
+
+        impl ReadTxn for CountingReadTxn {}
+
+        let index = LogicalIndexId::new(12).unwrap();
+        let config = IndexConfig::new(1, Metric::L2).unwrap();
+        let manifest = IndexManifest::new(IndexLifecycle::Active, index, config, [5; 32]).unwrap();
+        let kernel = manifest.vector_kernel().unwrap();
+        let tree = TreeKey::encode(&[], &[]).unwrap();
+        let codec = ValueCodec::for_index(&manifest);
+
+        // 1 internal root with 64 leaves at centroids 0.0..63.0; pk(10) is Merging source.
+        let mut data = BTreeMap::new();
+        let mut children = Vec::new();
+        let source = pk(10);
+        let root_header = PartitionHeader::new(2, 64, 4, PartitionState::Ready).unwrap();
+        data.insert(
+            keys::header_key(index, &tree, pk(1)),
+            codec
+                .encode(&PersistentValue::PartitionHeader(root_header))
+                .unwrap(),
+        );
+        for i in 0..64_u64 {
+            let leaf = pk(10 + i);
+            let entry = ChildEntry::new(leaf, vec![i as f32]);
+            children.push(entry.clone());
+            data.insert(
+                keys::child_entry_key(index, &tree, pk(1), leaf),
+                codec.encode(&PersistentValue::ChildEntry(entry)).unwrap(),
+            );
+            let state = if leaf == source {
+                PartitionState::Merging
+            } else {
+                PartitionState::Ready
+            };
+            data.insert(
+                keys::header_key(index, &tree, leaf),
+                codec
+                    .encode(&PersistentValue::PartitionHeader(
+                        PartitionHeader::new(1, 2, 1, state).unwrap(),
+                    ))
+                    .unwrap(),
+            );
+        }
+
+        let cache = PartitionCache::new(1 << 20);
+        cache.install(
+            CacheKey::new(index, tree.clone(), pk(1), PartitionKind::Internal),
+            Arc::new(CachedBody::from_internal_body(
+                4,
+                InternalBody::try_from_child_entries(&children, 1, &|| Ok(())).unwrap(),
+            )),
+        );
+
+        // Case 1: Normal top-K selection reads only root Header + <= 16 leaf Headers (not 64!).
+        let read_keys = Arc::new(Mutex::new(Vec::new()));
+        let mut reader = ReadLogicalTxn::for_index(
+            CountingReadTxn {
+                inner: MockReadTxn::new(data.clone()),
+                read_keys: Arc::clone(&read_keys),
+            },
+            &manifest,
+        );
+        let query = vec![0.2_f32];
+        let targets = super::select_merge_targets(
+            &mut reader,
+            &manifest,
+            kernel,
+            &tree,
+            1,
+            source,
+            &[&query],
+            None,
+            Some(&cache),
+            None,
+        )
+        .await
+        .unwrap()
+        .expect("ready target found");
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].partition, pk(11));
+        // Root header (1) + top-K (16) leaf headers = 17 total point reads.
+        assert_eq!(
+            read_keys.lock().unwrap().len(),
+            1 + super::MERGE_TARGET_TOP_K
+        );
+
+        // Case 2: All top-16 nearest peers (pk(11)..=pk(26)) are non-Ready;
+        // falls back to `find_first_ready_peer` and finds pk(27).
+        let mut fallback_data = data.clone();
+        for i in 1..=super::MERGE_TARGET_TOP_K as u64 {
+            let leaf = pk(10 + i);
+            fallback_data.insert(
+                keys::header_key(index, &tree, leaf),
+                codec
+                    .encode(&PersistentValue::PartitionHeader(
+                        PartitionHeader::new(1, 2, 1, PartitionState::Merging).unwrap(),
+                    ))
+                    .unwrap(),
+            );
+        }
+        let mut reader = ReadLogicalTxn::for_index(MockReadTxn::new(fallback_data), &manifest);
+        let targets = super::select_merge_targets(
+            &mut reader,
+            &manifest,
+            kernel,
+            &tree,
+            1,
+            source,
+            &[&query],
+            None,
+            Some(&cache),
+            None,
+        )
+        .await
+        .unwrap()
+        .expect("fallback finds Ready peer outside top-K");
+        assert_eq!(
+            targets[0].partition,
+            pk(10 + super::MERGE_TARGET_TOP_K as u64 + 1)
+        );
+
+        // Case 3: Zero Ready peers exist -> returns Ok(None) (exact NoReadyTarget).
+        let mut none_data = data;
+        for i in 1..64_u64 {
+            let leaf = pk(10 + i);
+            none_data.insert(
+                keys::header_key(index, &tree, leaf),
+                codec
+                    .encode(&PersistentValue::PartitionHeader(
+                        PartitionHeader::new(1, 2, 1, PartitionState::Merging).unwrap(),
+                    ))
+                    .unwrap(),
+            );
+        }
+        let mut reader = ReadLogicalTxn::for_index(MockReadTxn::new(none_data), &manifest);
+        assert!(
+            super::select_merge_targets(
+                &mut reader,
+                &manifest,
+                kernel,
+                &tree,
+                1,
+                source,
+                &[&query],
+                None,
+                Some(&cache),
+                None,
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn steady_state_ensure_tree_skips_tree_manifest_and_descent_keeps_headers_unlocked() {
+        use std::sync::Mutex;
+
+        use bytes::Bytes;
+
+        use crate::storage::WriteLogicalTxn;
+        use crate::storage::backend::{
+            AdmissionBudget, CommitStart, HardLimits, InsertOutcome, Mutation, ReadOps, ScanLimits,
+            ScanPage, WriteTxn,
+        };
+        use crate::storage::keys::KeyRange;
+
+        struct TrackingWriteTxn {
+            inner: MockReadTxn,
+            plain_reads: Arc<Mutex<Vec<Bytes>>>,
+            locked_reads: Arc<Mutex<Vec<Bytes>>>,
+        }
+
+        impl ReadOps for TrackingWriteTxn {
+            async fn get(&mut self, key: Bytes) -> Result<Option<Bytes>> {
+                self.plain_reads.lock().unwrap().push(key.clone());
+                self.inner.get(key).await
+            }
+
+            async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
+                self.plain_reads
+                    .lock()
+                    .unwrap()
+                    .extend(keys.iter().cloned());
+                self.inner.batch_get(keys).await
+            }
+
+            async fn scan(&mut self, range: &KeyRange, limits: ScanLimits) -> Result<ScanPage> {
+                self.inner.scan(range, limits).await
+            }
+
+            async fn batch_scan(
+                &mut self,
+                ranges: &[KeyRange],
+                limits: ScanLimits,
+            ) -> Result<Vec<ScanPage>> {
+                self.inner.batch_scan(ranges, limits).await
+            }
+        }
+
+        impl WriteTxn for TrackingWriteTxn {
+            async fn get_for_update(&mut self, key: Bytes) -> Result<Option<Bytes>> {
+                self.locked_reads.lock().unwrap().push(key.clone());
+                self.inner.get(key).await
+            }
+
+            async fn batch_get_for_update(
+                &mut self,
+                keys: Vec<Bytes>,
+            ) -> Result<Vec<Option<Bytes>>> {
+                self.locked_reads
+                    .lock()
+                    .unwrap()
+                    .extend(keys.iter().cloned());
+                self.inner.batch_get(keys).await
+            }
+
+            async fn put(&mut self, _k: Bytes, _v: Bytes) -> Result<()> {
+                Ok(())
+            }
+
+            async fn insert(&mut self, _k: Bytes, _v: Bytes) -> Result<InsertOutcome> {
+                Ok(InsertOutcome::Inserted)
+            }
+
+            async fn delete(&mut self, _k: Bytes) -> Result<()> {
+                Ok(())
+            }
+
+            async fn batch_mutate(&mut self, _m: Vec<Mutation>) -> Result<()> {
+                Ok(())
+            }
+
+            async fn clear_range(&mut self, _r: &KeyRange) -> Result<()> {
+                Ok(())
+            }
+
+            async fn commit_with(self, _start: CommitStart) -> Result<()> {
+                Ok(())
+            }
+
+            async fn rollback(self) {}
+        }
+
+        let index = LogicalIndexId::new(13).unwrap();
+        let config = IndexConfig::new(1, Metric::L2).unwrap();
+        let manifest = IndexManifest::new(IndexLifecycle::Active, index, config, [9; 32]).unwrap();
+        let kernel = manifest.vector_kernel().unwrap();
+        let tree = TreeKey::encode(&[], &[]).unwrap();
+        let codec = ValueCodec::for_index(&manifest);
+        let mut data = BTreeMap::new();
+        data.insert(
+            keys::header_key(index, &tree, pk(1)),
+            codec
+                .encode(&PersistentValue::PartitionHeader(
+                    PartitionHeader::new(2, 2, 1, PartitionState::Ready).unwrap(),
+                ))
+                .unwrap(),
+        );
+        for (leaf, centroid) in [(pk(2), 0.0_f32), (pk(3), 10.0_f32)] {
+            data.insert(
+                keys::child_entry_key(index, &tree, pk(1), leaf),
+                codec
+                    .encode(&PersistentValue::ChildEntry(ChildEntry::new(
+                        leaf,
+                        vec![centroid],
+                    )))
+                    .unwrap(),
+            );
+            data.insert(
+                keys::header_key(index, &tree, leaf),
+                codec
+                    .encode(&PersistentValue::PartitionHeader(
+                        PartitionHeader::new(1, 1, 1, PartitionState::Ready).unwrap(),
+                    ))
+                    .unwrap(),
+            );
+        }
+        let cache = PartitionCache::new(0);
+        let query = kernel.preprocess(&[0.1]).unwrap();
+        let tree_manifest_key = Bytes::from(keys::tree_manifest_key(index, &tree));
+        let limits = HardLimits {
+            max_key_bytes: 4096,
+            max_value_bytes: 4096,
+        };
+        let budget = AdmissionBudget {
+            max_mutations: 64,
+            max_mutation_bytes: 65536,
+            mutation_key_overhead_bytes: 0,
+        };
+
+        // Both beam = 2 and beam = 1 keep ALL descent authority reads plain
+        // (`Snapshot`) and never read TreeManifest in steady state, preserving
+        // ADR 0014 `DrainingSplit` conflict isolation until the chosen target
+        // is locked in `warm_combined_for_update`.
+        for beam in [2_u32, 1_u32] {
+            let plain = Arc::new(Mutex::new(Vec::new()));
+            let locked = Arc::new(Mutex::new(Vec::new()));
+            let mut txn = WriteLogicalTxn::for_index(
+                TrackingWriteTxn {
+                    inner: MockReadTxn::new(data.clone()),
+                    plain_reads: Arc::clone(&plain),
+                    locked_reads: Arc::clone(&locked),
+                },
+                &manifest,
+                limits,
+                budget,
+            );
+            let GroupedDescent::Routed(routes) = super::descend_leaves_for_write_preprocessed(
+                &mut txn,
+                &tree,
+                kernel,
+                &[&query],
+                100,
+                beam,
+                &cache,
+                None,
+            )
+            .await
+            .unwrap() else {
+                panic!("routed");
+            };
+            assert_eq!(routes[0].leaf(), pk(2));
+            assert!(
+                !plain.lock().unwrap().contains(&tree_manifest_key),
+                "steady-state ensure_tree must not read TreeManifest (beam={beam})"
+            );
+            assert!(
+                locked.lock().unwrap().is_empty(),
+                "descent must keep all authority reads plain (beam={beam})"
+            );
+            txn.rollback().await;
+        }
     }
 }

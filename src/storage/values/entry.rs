@@ -257,6 +257,24 @@ pub(super) fn encode_leaf_entry(
     Ok(())
 }
 
+pub(super) fn encode_leaf_entry_parts(
+    encoder: &mut Encoder,
+    manifest: &IndexManifest,
+    record_id: &[u8],
+    fields: &[Value],
+    rabitq: &ValidatedRaBitQ,
+) -> Result<()> {
+    encode_record_id(encoder, record_id)?;
+    encode_leaf_fields(encoder, manifest.leaf_field_schemas(), fields)?;
+    let dimension = manifest.config().dimension();
+    if rabitq.dimension() != dimension {
+        return Err(Error::invalid_argument());
+    }
+    debug_assert_eq!(rabitq.as_bytes().len(), rabitq::encoded_len(dimension)?);
+    encoder.bytes(rabitq.as_bytes());
+    Ok(())
+}
+
 /// Returns the exact maximum encoded Leaf Entry length for one Manifest.
 pub(super) fn maximum_leaf_entry_encoded_len(manifest: &IndexManifest) -> Result<usize> {
     let field_bytes = manifest

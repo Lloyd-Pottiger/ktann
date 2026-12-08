@@ -231,19 +231,29 @@ impl VectorKernel {
         self.finish_centroid_mean(&sum, count, level)
     }
 
+    /// Normalizes a finite routing-space centroid for cosine routing in place.
+    ///
+    /// Zero centroids remain zero so degenerate internal partitions retain a
+    /// deterministic neutral route.
+    pub(crate) fn normalize_centroid_in_place(&self, centroid: &mut [f32]) -> Result<()> {
+        validate_vector(centroid, self.dimension(), VectorSource::Persistent)?;
+        if self.is_cosine() {
+            let norm = self.metric.norm_validated(centroid);
+            normalize_in_place(centroid, norm, VectorSource::Persistent)?;
+        }
+        Ok(())
+    }
+
     /// Normalizes a finite routing-space centroid for cosine routing.
     ///
     /// Leaf records are normalized by [`Self::preprocess`], but a split
     /// centroid is their arithmetic mean and therefore needs this second
     /// normalization step. Zero centroids remain zero so degenerate internal
     /// partitions retain a deterministic neutral route.
+    #[cfg(test)]
     pub(crate) fn normalize_centroid(&self, centroid: &[f32]) -> Result<Box<[f32]>> {
-        validate_vector(centroid, self.dimension(), VectorSource::Persistent)?;
         let mut normalized = centroid.to_vec().into_boxed_slice();
-        if self.is_cosine() {
-            let norm = self.metric.norm_validated(&normalized);
-            normalize_in_place(&mut normalized, norm, VectorSource::Persistent)?;
-        }
+        self.normalize_centroid_in_place(&mut normalized)?;
         Ok(normalized)
     }
 
@@ -737,6 +747,18 @@ fn validate_canonical_le_f32s(raw_vector: &[u8], dim: usize) -> Result<()> {
     Ok(())
 }
 
+/// Validates that `raw_vector` holds `dst.len()` canonical little-endian `f32`
+/// values (rejecting `NaN`, `±Inf`, and `-0.0` fail-closed as `Corruption`)
+/// and decodes them directly into `dst` without allocating.
+pub(crate) fn decode_canonical_le_f32s_into(raw_vector: &[u8], dst: &mut [f32]) -> Result<()> {
+    validate_canonical_le_f32s(raw_vector, dst.len())?;
+    let (chunks, _) = raw_vector.as_chunks::<4>();
+    for (out, &bytes) in dst.iter_mut().zip(chunks) {
+        *out = f32::from_le_bytes(bytes);
+    }
+    Ok(())
+}
+
 /// Validates that `raw_vector` holds `dim` canonical little-endian `f32`
 /// values (rejecting `NaN`, `±Inf`, and `-0.0` fail-closed as `Corruption`)
 /// and decodes them into an exact-sized `Arc<[f32]>` in one allocation.
@@ -841,7 +863,7 @@ pub(crate) fn add_to_centroid_sum(sum: &mut [f64], vector: &[f32]) {
 
 /// Converts an `f64` component sum over `count` members into a finite `f32`
 /// arithmetic mean, failing closed with `Corruption` on empty or non-finite output.
-fn finish_centroid_mean_raw(sum: &[f64], count: usize) -> Result<Box<[f32]>> {
+pub(crate) fn finish_centroid_mean_raw(sum: &[f64], count: usize) -> Result<Box<[f32]>> {
     if count == 0 {
         return Err(Error::new(ErrorKind::Corruption));
     }
@@ -859,6 +881,7 @@ fn finish_centroid_mean_raw(sum: &[f64], count: usize) -> Result<Box<[f32]>> {
 
 /// Computes the unnormalized component-wise arithmetic mean of `members` with
 /// canonical `f64` accumulation, returning `Corruption` on empty or non-finite output.
+#[cfg(test)]
 pub(crate) fn centroid_mean_raw<'a>(
     dimension: usize,
     members: impl Iterator<Item = &'a [f32]>,

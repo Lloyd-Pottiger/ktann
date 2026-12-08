@@ -133,18 +133,18 @@ async fn finish_merge(
     );
 }
 
-/// Reads one update-protected leaf drain candidate inside the caller's transaction.
-async fn read_drain_candidate<T: WriteTxn>(
+/// Reads one update-protected raw leaf drain candidate inside the caller's transaction.
+async fn read_raw_drain_candidate<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     key: &TreeKey,
     leaf: PartitionKey,
     id: Bytes,
-) -> topology::LeafDrainEntry {
-    topology::read_leaf_drain_candidates(txn, key, &[(leaf, id)])
+    target: PartitionKey,
+) -> topology::RawLeafDrainEntry {
+    topology::read_raw_leaf_drain_candidates(txn, key, leaf, &[(id, target)])
         .await
-        .expect("read candidate")
+        .expect("read raw candidate")
         .pop()
-        .expect("one slot")
         .expect("candidate exists")
 }
 
@@ -1082,13 +1082,15 @@ async fn a_concurrent_delete_conflicts_with_a_drain_batch_and_the_retry_skips_it
         .pop_first()
         .expect("a first entry");
     let mut attempt = write_txn(&backend, &manifest).await;
-    let candidate = read_drain_candidate(&mut attempt, &key, source, victim.clone()).await;
+    let candidate =
+        read_raw_drain_candidate(&mut attempt, &key, source, victim.clone(), target).await;
     assert!(index.delete(victim.clone()).await.expect("delete"));
     records.retain(|(id, _)| id != &victim);
-    topology::relocate_leaf_entries(
+    topology::relocate_raw_leaf_entries_with_followups(
         &mut attempt,
         &key,
-        vec![(candidate, target)],
+        source,
+        vec![candidate],
         topology::Movement::Merge,
     )
     .await
@@ -1155,11 +1157,13 @@ async fn a_concurrent_target_transition_aborts_the_relocate_and_the_next_batch_r
     // A drain attempt relocating to the chosen target conflicts with the
     // target's concurrent transition out of Ready.
     let mut attempt = write_txn(&backend, &manifest).await;
-    let candidate = read_drain_candidate(&mut attempt, &key, pk(3), kept[0].0.clone()).await;
-    topology::relocate_leaf_entries(
+    let candidate =
+        read_raw_drain_candidate(&mut attempt, &key, pk(3), kept[0].0.clone(), split_target).await;
+    topology::relocate_raw_leaf_entries_with_followups(
         &mut attempt,
         &key,
-        vec![(candidate, split_target)],
+        pk(3),
+        vec![candidate],
         topology::Movement::Merge,
     )
     .await
