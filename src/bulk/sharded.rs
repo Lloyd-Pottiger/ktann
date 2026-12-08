@@ -41,8 +41,8 @@ use super::files::{
 use super::graphs::{GraphMemoryBudget, build_internal_graph};
 use super::input::InputSnapshot;
 use super::plan::{
-    CenterSeeding, MAX_TOTAL_SHARDS, SAMPLE_SEED, ShardPlan, train_centers_flat,
-    train_centers_flat_with_seeding,
+    ClusteringProfile, MAX_TOTAL_SHARDS, SAMPLE_SEED, ShardPlan, train_centers_flat,
+    train_centers_flat_with_profile,
 };
 
 pub(crate) const INDEX_ENTRY_BYTES: u64 = 32; // `(offset: u64, len: u64, xxh3_64: u64, count: u64)`
@@ -787,13 +787,13 @@ where
     let desired = (items.len() as u64).div_ceil(max_cap as u64).min(8) as usize;
     let max_feasible_k = (items.len() / (min_cap.max(1) as usize)).max(2);
     let k = sample_len.min(desired).min(max_feasible_k).max(2);
-    let centers = train_centers_flat_with_seeding(
+    let centers = train_centers_flat_with_profile(
         kernel,
         &sample_flat,
         k,
         10,
         parallelism,
-        CenterSeeding::FarthestFirst,
+        ClusteringProfile::LeafSplit,
         check,
     )?;
     let centers_count = centers.len() / dim;

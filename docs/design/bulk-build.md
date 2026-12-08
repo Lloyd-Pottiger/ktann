@@ -81,14 +81,21 @@ computes:
     using deterministic uniform without-replacement seeding (`xxh3_64` hash
     selection over the sample, avoiding outlier-heavy $D^2$ seeds) and
     fixed-order eight-chain non-FMA `f32` Lloyd passes with exact `f64`
-    centroid updates and deterministic donor-split revival of empty and starved
-    clusters (`count < max(2, floor(0.2 * n / k))` when `n >= 2 * k`, splitting
-    dense donors with `count >= 2 * threshold`, plus two global passes when
-    `k > 64`, failing closed to `f64` if magnitudes exceed safe `f32` bounds).
-    Scatter scores `k < 256` directly in 64-row batches;
-    for `k >= 256`, a two-level `super_index` (`ceil(sqrt(k))` super-centers
-    with 3-nearest candidate lists, probing top 2) keeps routing at
-    $O(\sqrt{k} \cdot D)$.
+    centroid updates, failing closed to `f64` if magnitudes exceed safe `f32`
+    bounds. When `k > 64`, two additional global Lloyd passes refine the
+    hierarchical centers across super-buckets (super-centers sample 64 rows
+    per center).
+  - Non-final Lloyd rounds apply deterministic donor-split revival to empty
+    and starved clusters (`count < max(2, floor(0.2 * n / k))` when
+    `n >= 2 * k`, otherwise only empty clusters), splitting dense donors
+    (`count >= 2 * threshold`) by an exact `1 ± 2^-7` perturbation. In the
+    hierarchical global passes, donors come only from the target's own
+    super-bucket so revived centers stay reachable by bucket-probing
+    assignment. The final Lloyd round never revives, so every non-empty
+    returned centroid is an exact `f64` mean.
+  - Scatter scores `k < 256` directly in 64-row batches; for `k >= 256`, a
+    two-level `super_index` (`ceil(sqrt(k))` super-centers with 3-nearest
+    candidate lists, probing top 2) keeps routing at $O(\sqrt{k} \cdot D)$.
   - *Light Tree Keys* hash into shared light Coarse Shards so each light tree
     resides in one shard without creating one file per tenant.
 
@@ -109,14 +116,16 @@ shard boundaries regardless of local `memory_bytes`.
 3. **Leaves (`stage = 3`)**: deterministically remaps underfull heavy-tree
    shards (`0 < rows < min_leaf`) into their nearest sibling center (in `f64`
    under `clustering_metric`), builds recursive multi-center leaves in parallel
-   (farthest-first seeding with fixed-order eight-chain `f32` Lloyd and
-   deterministic margin-based rebalancing), runs `refinement_rounds` (`0..=5`,
+   (farthest-first seeding with fixed-order eight-chain `f32` Lloyd, revival
+   of strictly empty clusters only so genuine small leaf clusters survive,
+   and deterministic margin-based rebalancing), runs `refinement_rounds` (`0..=5`,
    default `4`) of **intra-shard flat balanced Lloyd** for every shard under
    `clustering_metric` (keeping unnormalized arithmetic mean centroids for
    `InnerProduct`), and reclaims scatter vector runs at the stage barrier:
    - Intra-shard neighbor discovery runs in pure safe Rust: exhaustive for
      `L_s <= 64`, exact fixed-order `f32` top-48 for `64 < L_s <= 4,096`, and
-     2-level coarse bucketing for `L_s > 4,096`.
+     2-level coarse bucketing for `L_s > 4,096` (buckets trained with the
+     same uniform seeding and starved revival as `ShardPlan`).
    - Each round scores active leaves against packed `[src, neighbors...]`
      centers, verifies positive exact `f64` gain on candidate movers, applies
      Pass 1 capacity-safe greedy moves (best `d1`, fallback `d2`) followed by

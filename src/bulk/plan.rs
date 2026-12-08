@@ -824,15 +824,17 @@ fn train_centers_hierarchical_flat(
     Ok(flat_centers)
 }
 
-/// Seeding strategy for flat K-means training.
+/// Flat K-means training profile: each variant fixes both the seeding strategy and the
+/// Lloyd revival policy, because the two are tuned together for their clustering role.
 #[derive(Clone, Copy)]
-pub(crate) enum CenterSeeding {
-    /// Deterministic uniform without-replacement draw via `xxh3_64` (density-proportional,
-    /// avoids outlier-heavy seeding in `ShardPlan` coarse clustering, paired with starved revival).
-    UniformRandom,
-    /// Deterministic farthest-first seeding (preserves balanced fill in recursive leaf splits,
-    /// paired with empty-only revival so genuine small leaf clusters remain intact).
-    FarthestFirst,
+pub(crate) enum ClusteringProfile {
+    /// Coarse clustering (`ShardPlan`, super-centers, leaf-neighbor buckets): deterministic
+    /// uniform without-replacement `xxh3_64` seeding (density-proportional, avoids
+    /// outlier-heavy seeds) with [`RevivalPolicy::Starved`] revival.
+    Coarse,
+    /// Recursive leaf splits: deterministic farthest-first seeding (balanced fill) with
+    /// [`RevivalPolicy::EmptyOnly`] revival so genuine small leaf clusters remain intact.
+    LeafSplit,
 }
 
 /// Deterministic uniform seeding plus flat `f32` Lloyd training with exact `f64`
@@ -845,26 +847,26 @@ pub(crate) fn train_centers_flat(
     parallelism: usize,
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<Vec<f32>> {
-    train_centers_flat_with_seeding(
+    train_centers_flat_with_profile(
         kernel,
         flat_vecs,
         k,
         max_iters,
         parallelism,
-        CenterSeeding::UniformRandom,
+        ClusteringProfile::Coarse,
         check,
     )
 }
 
-/// Trains `k` flat centroids using the chosen deterministic seeding strategy
-/// followed by flat `f32` Lloyd passes with exact `f64` centroid updates.
-pub(crate) fn train_centers_flat_with_seeding(
+/// Trains `k` flat centroids with the profile's deterministic seeding followed by
+/// flat `f32` Lloyd passes with exact `f64` centroid updates and the profile's revival policy.
+pub(crate) fn train_centers_flat_with_profile(
     kernel: &VectorKernel,
     flat_vecs: &[f32],
     k: usize,
     max_iters: usize,
     parallelism: usize,
-    seeding: CenterSeeding,
+    profile: ClusteringProfile,
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<Vec<f32>> {
     let dim = kernel.dimension();
@@ -876,8 +878,8 @@ pub(crate) fn train_centers_flat_with_seeding(
 
     let vecs_max_abs = max_abs_finite(flat_vecs);
     let mut flat_seeds = Vec::with_capacity(k.saturating_mul(dim));
-    let revival_policy = match seeding {
-        CenterSeeding::UniformRandom => {
+    let revival_policy = match profile {
+        ClusteringProfile::Coarse => {
             let mut keyed: Vec<(u64, usize)> = (0..n)
                 .map(|i| {
                     let mut key = [0_u8; 32];
@@ -903,7 +905,7 @@ pub(crate) fn train_centers_flat_with_seeding(
             }
             RevivalPolicy::Starved
         }
-        CenterSeeding::FarthestFirst => {
+        ClusteringProfile::LeafSplit => {
             let center = kernel.centroid_mean(flat_vecs.chunks_exact(dim), 2)?;
             let center_use_f32 = clustering::safe_for_f32_pair(
                 kernel,
@@ -1024,7 +1026,7 @@ fn assign_nearest_parallel(
 #[derive(Clone, Copy)]
 enum RevivalPolicy {
     /// Revive only strictly empty clusters (`count == 0`).
-    /// Used by recursive leaf splits (`FarthestFirst`) so genuine small leaf clusters remain intact.
+    /// Used by recursive leaf splits ([`ClusteringProfile::LeafSplit`]) so genuine small leaf clusters remain intact.
     EmptyOnly,
     /// Revive empty clusters (`count == 0`) and outlier-starved clusters
     /// (`count < max(2, floor(0.2 * n / k))` when `n >= 2 * k`) by splitting dense donors.
@@ -1052,18 +1054,17 @@ fn starved_threshold(n: usize, k: usize, policy: RevivalPolicy) -> usize {
     }
 }
 
-/// Scope for deterministic donor-split revival of underpopulated clusters during Lloyd updates.
-enum RevivalScope<'a> {
-    /// Skip revival (used on the final iteration so non-empty centroids stay exact means).
-    Disabled,
-    /// Select donors globally across all clusters `0..k` for Lloyd round `iter`.
-    Global { iter: usize, policy: RevivalPolicy },
-    /// Restrict each underpopulated cluster's donor to its owning super-bucket center range.
-    WithinBuckets {
-        iter: usize,
-        policy: RevivalPolicy,
-        ranges: &'a [std::ops::Range<usize>],
-    },
+/// Deterministic donor-split revival request for one non-final Lloyd round.
+///
+/// Callers pass `None` on the final round so every non-empty returned centroid stays an
+/// exact `f64` mean.
+struct Revival<'a> {
+    /// Lloyd round index, mixed into the donor-selection hash.
+    iter: usize,
+    policy: RevivalPolicy,
+    /// Disjoint center ranges; each underpopulated cluster draws its donor from its own
+    /// range (`[0..k]` for global revival, super-bucket ranges in the hierarchical pass).
+    scopes: &'a [std::ops::Range<usize>],
 }
 
 /// Reusable `O(dim)` CSR centroid recomputation workspace for Lloyd iterations.
@@ -1100,7 +1101,7 @@ impl LloydCsrWorkspace {
         labels: &[usize],
         previous: &mut [usize],
         flat_centers: &mut [f32],
-        revival: RevivalScope<'_>,
+        revival: Option<Revival<'_>>,
     ) -> Result<bool> {
         let dim = kernel.dimension();
         let k = self.counts.len();
@@ -1147,26 +1148,14 @@ impl LloydCsrWorkspace {
         }
 
         self.revived_prev = match revival {
-            RevivalScope::Disabled => false,
-            RevivalScope::Global { iter, policy } => self.revive_underpopulated_in_scopes(
+            None => false,
+            Some(revival) => self.revive_underpopulated_in_scopes(
                 kernel,
                 flat_vecs,
                 flat_centers,
-                std::slice::from_ref(&(0..k)),
-                iter,
-                policy,
-            )?,
-            RevivalScope::WithinBuckets {
-                iter,
-                policy,
-                ranges,
-            } => self.revive_underpopulated_in_scopes(
-                kernel,
-                flat_vecs,
-                flat_centers,
-                ranges,
-                iter,
-                policy,
+                revival.scopes,
+                revival.iter,
+                revival.policy,
             )?,
         };
         Ok(true)
@@ -1415,6 +1404,7 @@ fn run_lloyd_passes_flat(
     let mut labels = vec![0_usize; n];
     let mut previous = vec![usize::MAX; n];
     let mut csr = LloydCsrWorkspace::new(n, k, dim);
+    let global_scope = 0..k;
     for iter in 0..params.max_iters {
         check()?;
         let use_f32 =
@@ -1428,14 +1418,11 @@ fn run_lloyd_passes_flat(
             &mut labels,
             check,
         )?;
-        let revival = if iter + 1 < params.max_iters {
-            RevivalScope::Global {
-                iter,
-                policy: params.revival,
-            }
-        } else {
-            RevivalScope::Disabled
-        };
+        let revival = (iter + 1 < params.max_iters).then_some(Revival {
+            iter,
+            policy: params.revival,
+            scopes: std::slice::from_ref(&global_scope),
+        });
         if !csr.update_centroids(
             kernel,
             flat_vecs,
@@ -1571,15 +1558,11 @@ fn run_super_lloyd_passes_flat(
                 first_err.map_or(Ok(()), Err)
             })?;
         }
-        let revival = if iter + 1 < max_iters {
-            RevivalScope::WithinBuckets {
-                iter,
-                policy: RevivalPolicy::Starved,
-                ranges: bucket_center_ranges,
-            }
-        } else {
-            RevivalScope::Disabled
-        };
+        let revival = (iter + 1 < max_iters).then_some(Revival {
+            iter,
+            policy: RevivalPolicy::Starved,
+            scopes: bucket_center_ranges,
+        });
         if !csr.update_centroids(
             kernel,
             flat_vecs,
@@ -2405,7 +2388,7 @@ mod tests {
                 );
             }
 
-            // Full `train_centers_flat` (`UniformRandom` + `Starved`) stays bit-deterministic
+            // Full `train_centers_flat` (`ClusteringProfile::Coarse`) stays bit-deterministic
             // and free of outlier singletons on the same skewed input.
             let trained_seq = train_centers_flat(&kernel, &flat_vecs, k, 8, 1, &|| Ok(())).unwrap();
             let trained_par = train_centers_flat(&kernel, &flat_vecs, k, 8, 4, &|| Ok(())).unwrap();
@@ -2418,7 +2401,7 @@ mod tests {
             let (_, trained_counts) = count_assignments(&trained_seq);
             assert!(
                 trained_counts.iter().all(|&c| c >= 2),
-                "UniformRandom + Starved must avoid singletons for {metric:?}, got {trained_counts:?}"
+                "Coarse profile must avoid singletons for {metric:?}, got {trained_counts:?}"
             );
         }
     }
