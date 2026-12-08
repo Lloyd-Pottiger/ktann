@@ -91,9 +91,6 @@ pub struct SearchOptions {
 }
 
 impl SearchOptions {
-    /// Default HNSW exploration width when [`Self::ef_search`] is unset.
-    pub(crate) const DEFAULT_EF_SEARCH: usize = DEFAULT_EF_SEARCH;
-
     /// Explicitly selects internal routing. `PartitionLocalHnsw` is valid only
     /// on a local-graph index.
     ///
@@ -277,9 +274,6 @@ pub struct SearchRequest {
 }
 
 impl SearchRequest {
-    /// Maximum caller-requested result count `k`.
-    pub(crate) const MAX_K: usize = MAX_K;
-
     /// Creates a request with no Filter Predicate and Runtime Search Budgets.
     pub fn new(vector: impl Into<Vec<f32>>, k: usize) -> Result<Self> {
         let vector = vector.into();

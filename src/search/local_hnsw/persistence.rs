@@ -802,35 +802,6 @@ impl ChunkAssembler {
     }
 }
 
-/// Encoded graph topology input accepted by [`restore_graph_from_bytes`].
-///
-/// Raw slices compute XXH3-128 before decoding; [`VerifiedGraphPayload`] reuses
-/// the checksum already fused during [`ChunkAssembler::push`] after verifying
-/// descriptor agreement fail-closed.
-pub(crate) trait GraphPayload {
-    fn as_bytes(&self) -> &[u8];
-
-    fn verified_checksum(&self) -> Option<[u8; 16]> {
-        None
-    }
-}
-
-impl GraphPayload for [u8] {
-    fn as_bytes(&self) -> &[u8] {
-        self
-    }
-}
-
-impl GraphPayload for VerifiedGraphPayload {
-    fn as_bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-
-    fn verified_checksum(&self) -> Option<[u8; 16]> {
-        Some(self.checksum)
-    }
-}
-
 /// Assembles ordered graph chunks, verifying ordinals, chunk lengths, exact
 /// total length, and XXH3-128 checksum against `descriptor`.
 fn assemble_verified_chunks(
@@ -874,18 +845,18 @@ pub(crate) fn validate_encoded(
     Ok(identity)
 }
 
-/// Restores a complete graph for cold search loading directly from an assembled
-/// encoded buffer or checksum-verified [`VerifiedGraphPayload`] under ADR 0019.
+/// Restores a complete graph for cold search loading from a checksum-verified
+/// [`VerifiedGraphPayload`] under ADR 0019.
 ///
 /// Enforces descriptor envelope, exact length, payload XXH3-128 checksum, and
 /// all structural CSR invariants fail-closed (panic-free decoding), while
 /// deferring 50 MiB centroid identity hashing and full layer-0 reachability DFS
 /// to `Index::verify`.
-pub(crate) fn restore_graph_from_bytes<P: GraphPayload + ?Sized>(
+pub(crate) fn restore_graph_from_bytes(
     source: GraphSource<'_>,
     nodes: usize,
     descriptor: &GraphDescriptor,
-    encoded: &P,
+    encoded: &VerifiedGraphPayload,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Graph> {
     check()?;
@@ -894,11 +865,7 @@ pub(crate) fn restore_graph_from_bytes<P: GraphPayload + ?Sized>(
     if bytes.len() != length {
         return Err(corrupt());
     }
-    let checksum = match encoded.verified_checksum() {
-        Some(checksum) => checksum,
-        None => payload_checksum(bytes, check)?,
-    };
-    if checksum != descriptor.checksum {
+    if encoded.checksum != descriptor.checksum {
         return Err(corrupt());
     }
     Graph::decode_for_search(bytes, nodes, source.parameters.m, check)

@@ -331,11 +331,9 @@ impl Frontier {
         context: &VisitContext<'_>,
         children: usize,
         cap: usize,
-        candidate_bytes: usize,
     ) -> Result<usize> {
         self.routing_bytes(children, cap)?
-            .checked_add(candidate_bytes)
-            .and_then(|bytes| bytes.checked_add(context.input_bytes))
+            .checked_add(context.input_bytes)
             .ok_or_else(limit)
     }
 
@@ -346,9 +344,8 @@ impl Frontier {
         context: &VisitContext<'_>,
         children: usize,
         cap: usize,
-        candidate_bytes: usize,
     ) -> Result<()> {
-        if self.total_retained_bytes(context, children, cap, candidate_bytes)?
+        if self.total_retained_bytes(context, children, cap)?
             > context.execution.working_byte_limit()
         {
             return Err(limit());
@@ -396,7 +393,6 @@ impl Frontier {
         context: &VisitContext<'_>,
         header: &PartitionHeader,
         remaining: u32,
-        candidate_bytes: usize,
     ) -> Result<usize> {
         let child_level = child_level_of(header)?;
         let beam = beam_width(context.request.leaf_beam, child_level.get()) as usize;
@@ -404,7 +400,7 @@ impl Frontier {
             .pending
             .cap_for(child_level.get(), context.request.leaf_beam, remaining);
         let emitted = (header.entry_count() as usize).min(beam);
-        self.total_retained_bytes(context, emitted, cap, candidate_bytes)?
+        self.total_retained_bytes(context, emitted, cap)?
             .checked_add(self.fallback_entry_bytes(emitted))
             .ok_or_else(limit)
     }
@@ -417,11 +413,9 @@ impl Frontier {
         header: &PartitionHeader,
         max_nodes: usize,
         remaining: u32,
-        candidate_bytes: usize,
         max_run: usize,
     ) -> Result<BatchMemory> {
-        let retained_now =
-            self.graph_retained_bytes(context, header, remaining, candidate_bytes)?;
+        let retained_now = self.graph_retained_bytes(context, header, remaining)?;
         let max_emitted = (context.request.leaf_beam as usize).min(max_nodes);
         let cap_max = self
             .pending
@@ -430,7 +424,7 @@ impl Frontier {
         // Bound existing-bucket doubling once in the base and each extra parent's
         // bucket/fallback growth per step; saturation falls back to 1-at-a-time.
         let batch_base_retained = self
-            .total_retained_bytes(context, max_emitted, cap_max, candidate_bytes)
+            .total_retained_bytes(context, max_emitted, cap_max)
             .unwrap_or(usize::MAX)
             .saturating_add(fallback)
             .saturating_add(
@@ -565,7 +559,6 @@ impl Frontier {
         header: &PartitionHeader,
         body: &CachedBody,
         remaining: u32,
-        candidate_bytes: usize,
         skip_sorted: &[PartitionKey],
         coop: &mut CoopBudget,
     ) -> Result<()> {
@@ -593,7 +586,7 @@ impl Frontier {
         let cap = self
             .pending
             .cap_for(child_level.get(), context.request.leaf_beam, remaining);
-        self.check_retained(context, n, cap, candidate_bytes)?;
+        self.check_retained(context, n, cap)?;
         #[cfg(feature = "benchmark")]
         ::metrics::counter!("ktann.routing.distances").increment(n as u64);
         if n == 0 {
@@ -1179,79 +1172,54 @@ impl PendingLevels {
             targets.push((chosen_level, tree, (width as usize).min(global_cap)));
         }
 
-        if targets.len() == 1 {
-            let (level, tree, width) = targets[0];
-            if let BTreeEntry::Occupied(mut entry) = self.buckets.entry((level, tree)) {
-                let bucket = entry.get_mut();
-                let take = width.min(bucket.len());
-                frontier.try_reserve(take).map_err(|_| limit())?;
-                referenced.try_reserve(take).map_err(|_| limit())?;
-                for _ in 0..take {
-                    let Some(item) = bucket.pop_min() else {
-                        break;
-                    };
-                    if !referenced.insert((item.tree, item.partition)) {
-                        return Err(Error::new(ErrorKind::Corruption));
-                    }
-                    frontier.push(item);
-                }
-                frontier.reverse();
-                if bucket.is_empty() {
-                    let removed = entry.remove();
-                    self.pending_capacity =
-                        self.pending_capacity.saturating_sub(removed.capacity());
-                }
-            }
-        } else {
-            // K-way merge across unfinished trees bounded globally by
-            // `global_cap = remaining + 1`, leaving any unpromoted entries
-            // safely inside their buckets for later waves.
-            let mut heap: BinaryHeap<Reverse<(FrontierEntry, usize)>> = BinaryHeap::new();
-            heap.try_reserve_exact(targets.len()).map_err(|_| limit())?;
-            let mut remaining_for_target: Vec<usize> = Vec::new();
-            remaining_for_target
-                .try_reserve_exact(targets.len())
-                .map_err(|_| limit())?;
-            remaining_for_target.extend(targets.iter().map(|&(_, _, w)| w));
-            for (slot, &(level, tree, width)) in targets.iter().enumerate() {
-                if width > 0
-                    && let Some(min_entry) = self
-                        .buckets
-                        .get_mut(&(level, tree))
-                        .and_then(PendingBucket::peek_min)
-                {
-                    heap.push(Reverse((min_entry, slot)));
-                }
-            }
-            let mut promoted = 0_usize;
-            while promoted < global_cap
-                && let Some(Reverse((_, slot))) = heap.pop()
+        // K-way merge across unfinished trees bounded globally by
+        // `global_cap = remaining + 1`, leaving any unpromoted entries
+        // safely inside their buckets for later waves.
+        let mut heap: BinaryHeap<Reverse<(FrontierEntry, usize)>> = BinaryHeap::new();
+        heap.try_reserve_exact(targets.len()).map_err(|_| limit())?;
+        let mut remaining_for_target: Vec<usize> = Vec::new();
+        remaining_for_target
+            .try_reserve_exact(targets.len())
+            .map_err(|_| limit())?;
+        remaining_for_target.extend(targets.iter().map(|&(_, _, w)| w));
+        for (slot, &(level, tree, width)) in targets.iter().enumerate() {
+            if width > 0
+                && let Some(min_entry) = self
+                    .buckets
+                    .get_mut(&(level, tree))
+                    .and_then(PendingBucket::peek_min)
             {
-                let (level, tree, _) = targets[slot];
-                let Some(bucket) = self.buckets.get_mut(&(level, tree)) else {
-                    continue;
-                };
-                let Some(entry) = bucket.pop_min() else {
-                    continue;
-                };
-                referenced.try_reserve(1).map_err(|_| limit())?;
-                if !referenced.insert((entry.tree, entry.partition)) {
-                    return Err(Error::new(ErrorKind::Corruption));
-                }
-                frontier.try_reserve(1).map_err(|_| limit())?;
-                frontier.push(entry);
-                promoted += 1;
-                remaining_for_target[slot] -= 1;
-                if remaining_for_target[slot] > 0
-                    && let Some(next_entry) = bucket.peek_min()
-                {
-                    heap.push(Reverse((next_entry, slot)));
-                }
+                heap.push(Reverse((min_entry, slot)));
             }
-            frontier.reverse();
-            for (level, tree, _) in targets {
-                self.remove_if_empty(&(level, tree));
+        }
+        let mut promoted = 0_usize;
+        while promoted < global_cap
+            && let Some(Reverse((_, slot))) = heap.pop()
+        {
+            let (level, tree, _) = targets[slot];
+            let Some(bucket) = self.buckets.get_mut(&(level, tree)) else {
+                continue;
+            };
+            let Some(entry) = bucket.pop_min() else {
+                continue;
+            };
+            referenced.try_reserve(1).map_err(|_| limit())?;
+            if !referenced.insert((entry.tree, entry.partition)) {
+                return Err(Error::new(ErrorKind::Corruption));
             }
+            frontier.try_reserve(1).map_err(|_| limit())?;
+            frontier.push(entry);
+            promoted += 1;
+            remaining_for_target[slot] -= 1;
+            if remaining_for_target[slot] > 0
+                && let Some(next_entry) = bucket.peek_min()
+            {
+                heap.push(Reverse((next_entry, slot)));
+            }
+        }
+        frontier.reverse();
+        for (level, tree, _) in targets {
+            self.remove_if_empty(&(level, tree));
         }
         Ok(())
     }

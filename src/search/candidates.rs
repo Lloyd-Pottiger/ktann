@@ -13,7 +13,7 @@ use std::fmt;
 
 use bytes::Bytes;
 
-use crate::api::{Error, ErrorKind, Metric, PartitionKey, Result, SearchRequest};
+use crate::api::{Error, ErrorKind, MAX_K, Metric, PartitionKey, Result};
 use crate::storage::keys::MAX_RECORD_ID_BYTES;
 
 use super::CoopBudget;
@@ -49,8 +49,8 @@ const fn metric_from_tag(tag: u8) -> Metric {
 /// comes from a validated `SearchRequest` (`1..=MAX_K`), so the sum cannot
 /// overflow.
 pub(crate) fn exact_rerank_capacity(k: usize) -> usize {
-    debug_assert!((1..=SearchRequest::MAX_K).contains(&k));
-    (k + k.div_ceil(4)).clamp(DEFAULT_EXACT_RERANK_FLOOR, SearchRequest::MAX_K)
+    debug_assert!((1..=MAX_K).contains(&k));
+    (k + k.div_ceil(4)).clamp(DEFAULT_EXACT_RERANK_FLOOR, MAX_K)
 }
 
 /// Snapshot-validated `Ready` leaf provenance carried by admitted candidates so
@@ -149,17 +149,26 @@ impl fmt::Debug for LeafCandidate {
 pub(crate) struct GlobalCandidatePool {
     capacity: usize,
     candidates: BinaryHeap<LeafCandidate>,
-    id_bytes: usize,
 }
 
 impl GlobalCandidatePool {
-    /// Owns the global retention limit for one search.
-    pub(crate) fn new(capacity: usize) -> Self {
-        Self {
+    /// Owns the global retention limit for one search, reserving the whole
+    /// heap up front so admission never reallocates.
+    pub(crate) fn new(capacity: usize) -> Result<Self> {
+        let mut candidates = BinaryHeap::new();
+        candidates
+            .try_reserve_exact(capacity)
+            .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
+        Ok(Self {
             capacity,
-            candidates: BinaryHeap::new(),
-            id_bytes: 0,
-        }
+            candidates,
+        })
+    }
+
+    /// Bounds the reserved heap plus retained Record ID payloads of a pool
+    /// with `capacity`, charged to routing working memory once per search.
+    pub(crate) fn max_heap_bytes(capacity: usize) -> Option<usize> {
+        capacity.checked_mul(size_of::<LeafCandidate>() + MAX_RECORD_ID_BYTES)
     }
 
     /// Returns how many candidates are currently retained in the bounded pool.
@@ -207,16 +216,6 @@ impl GlobalCandidatePool {
         if len == 0 {
             return Ok(());
         }
-        // Pre-size up to this leaf's maximum possible contribution so warm
-        // searches avoid repeated doubling reallocations while keeping
-        // `heap_bytes() <= projected_heap_bytes(len)`.
-        let target = self.candidates.len().saturating_add(len).min(self.capacity);
-        if target > self.candidates.capacity() {
-            self.candidates
-                .try_reserve_exact(target - self.candidates.len())
-                .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-        }
-
         match query.metric() {
             Metric::L2 => {
                 self.push_leaf_metric::<METRIC_L2>(leaf, query, eligible, ready_leaf, coop, check)
@@ -384,71 +383,21 @@ impl GlobalCandidatePool {
                     if worst.record_id.as_ref() == id {
                         return Err(Error::new(ErrorKind::Corruption));
                     }
-                    let next_id_bytes = self
-                        .id_bytes
-                        .checked_sub(worst.record_id.len())
-                        .and_then(|bytes| bytes.checked_add(id.len()))
-                        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
                     *worst = LeafCandidate {
                         record_id: Bytes::copy_from_slice(id),
                         rough,
                         ready_leaf,
                     };
-                    self.id_bytes = next_id_bytes;
                     return Ok(true);
                 }
             }
         }
-        let next_id_bytes = self
-            .id_bytes
-            .checked_add(id.len())
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-        self.candidates
-            .try_reserve(1)
-            .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
         self.candidates.push(LeafCandidate {
             record_id: Bytes::copy_from_slice(id),
             rough,
             ready_leaf,
         });
-        self.id_bytes = next_id_bytes;
         Ok(self.candidates.len() == self.capacity)
-    }
-
-    /// Conservatively bounds [`Self::heap_bytes`] after admitting up to
-    /// `additional_entries` from one leaf into this fixed-capacity pool.
-    pub(crate) fn projected_heap_bytes(&self, additional_entries: usize) -> Result<usize> {
-        let limit = || Error::new(ErrorKind::LimitExceeded);
-        let next_len = self
-            .candidates
-            .len()
-            .saturating_add(additional_entries)
-            .min(self.capacity);
-        if next_len == 0 {
-            return Ok(0);
-        }
-        let slots = next_len
-            .max(4)
-            .max(self.candidates.capacity())
-            .checked_next_power_of_two()
-            .ok_or_else(limit)?;
-        let candidate_bytes = slots
-            .checked_mul(size_of::<LeafCandidate>())
-            .ok_or_else(limit)?;
-        let id_bytes = next_len
-            .checked_mul(MAX_RECORD_ID_BYTES)
-            .ok_or_else(limit)?;
-        candidate_bytes.checked_add(id_bytes).ok_or_else(limit)
-    }
-
-    /// Charges the bounded candidate heap and retained Record ID payloads to
-    /// routing working memory.
-    pub(crate) fn heap_bytes(&self) -> Result<usize> {
-        self.candidates
-            .capacity()
-            .checked_mul(size_of::<LeafCandidate>())
-            .and_then(|bytes| bytes.checked_add(self.id_bytes))
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))
     }
 
     /// Checks uniqueness over the `<= capacity` surviving candidates and orders
@@ -512,7 +461,7 @@ mod tests {
     fn bounded_heap_matches_global_sort_and_does_not_pin_leaves() {
         for budget in [0, 1, 7, 125, 180, 1000] {
             for reverse in [false, true] {
-                let mut pool = GlobalCandidatePool::new(budget);
+                let mut pool = GlobalCandidatePool::new(budget).unwrap();
                 let mut expected = Vec::new();
                 for n in if reverse {
                     (0..30).rev().collect::<Vec<_>>()
@@ -526,13 +475,12 @@ mod tests {
                         expected.push((rough, Bytes::copy_from_slice(entries.record_id(i))));
                         (i, rough)
                     });
-                    let projected = pool.projected_heap_bytes(scored.len()).unwrap();
                     push_scored(&mut pool, &entries, &scored).unwrap();
                     drop(entries);
                     // Candidates never pin the source leaf body.
                     assert!(weak.upgrade().is_none());
                     assert!(pool.candidates.len() <= budget);
-                    assert!(pool.heap_bytes().unwrap() <= projected);
+                    assert_eq!(pool.candidates.capacity(), budget);
                 }
                 expected.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
                 expected.truncate(budget);
@@ -549,7 +497,7 @@ mod tests {
 
     #[test]
     fn signed_zero_distances_use_record_id_ties() {
-        let mut pool = GlobalCandidatePool::new(1);
+        let mut pool = GlobalCandidatePool::new(1).unwrap();
         let entries = leaf(0);
         let scored = [(0, 0.0), (1, -0.0)];
         push_scored(&mut pool, &entries, &scored).unwrap();
@@ -588,7 +536,7 @@ mod tests {
                 Ok(())
             }
         };
-        let mut pool = GlobalCandidatePool::new(1);
+        let mut pool = GlobalCandidatePool::new(1).unwrap();
         let mut coop = CoopBudget::new();
         let error = pool
             .push_leaf(&entries, &query, None, None, &mut coop, &check)
@@ -618,7 +566,7 @@ mod tests {
                 })
                 .collect(),
         );
-        let mut pool = GlobalCandidatePool::new(1);
+        let mut pool = GlobalCandidatePool::new(1).unwrap();
         let mut coop = CoopBudget::new();
         assert_eq!(pool.rough_cutoff(), None);
         pool.push_leaf(&entries, &query, Some(&[0]), None, &mut coop, &|| Ok(()))
@@ -633,11 +581,9 @@ mod tests {
                 &query
             ) > cutoff
         );
-        let before = pool.heap_bytes().unwrap();
         pool.push_leaf(&entries, &query, Some(&[1, 2]), None, &mut coop, &|| Ok(()))
             .await
             .unwrap();
-        assert_eq!(pool.heap_bytes().unwrap(), before);
         let selected = pool.select().unwrap();
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].record_id().as_ref(), b"r0");
@@ -655,7 +601,7 @@ mod tests {
             vec![255; 256],
         ];
         for duplicate in std::iter::once(None).chain((0..ids.len()).map(Some)) {
-            let mut pool = GlobalCandidatePool::new(64);
+            let mut pool = GlobalCandidatePool::new(64).unwrap();
             for (ordinal, id) in (0..ids.len()).chain(duplicate).enumerate() {
                 let entries = LeafBody::from_test_entries(
                     4,
@@ -685,13 +631,13 @@ mod tests {
         let entries = leaf(0);
 
         // Identical rough score and Record ID colliding with the full root.
-        let mut pool = GlobalCandidatePool::new(1);
+        let mut pool = GlobalCandidatePool::new(1).unwrap();
         push_scored(&mut pool, &entries, &[(0, 5.0)]).unwrap();
         let error = push_scored(&mut pool, &entries, &[(0, 5.0)]).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Corruption);
 
         // Better rough score for the same Record ID replacing the full root.
-        let mut pool = GlobalCandidatePool::new(1);
+        let mut pool = GlobalCandidatePool::new(1).unwrap();
         push_scored(&mut pool, &entries, &[(0, 5.0)]).unwrap();
         let error = push_scored(&mut pool, &entries, &[(0, 1.0)]).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Corruption);
@@ -740,8 +686,8 @@ mod tests {
                 let query = RaBitQQuery::new(&query_components, metric).unwrap();
                 for budget in [0, 1, 7, 125] {
                     for filtered in [false, true] {
-                        let mut reference = GlobalCandidatePool::new(budget);
-                        let mut screened = GlobalCandidatePool::new(budget);
+                        let mut reference = GlobalCandidatePool::new(budget).unwrap();
+                        let mut screened = GlobalCandidatePool::new(budget).unwrap();
                         let mut coop = CoopBudget::new();
                         for (leaf_idx, leaf) in leaves.iter().enumerate() {
                             let indices: Vec<_> = (0..leaf.len())
@@ -760,7 +706,6 @@ mod tests {
                                 })
                                 .collect();
                             push_scored(&mut reference, leaf, &scored).unwrap();
-                            let projected = screened.projected_heap_bytes(indices.len()).unwrap();
                             screened
                                 .push_leaf(
                                     leaf,
@@ -772,7 +717,6 @@ mod tests {
                                 )
                                 .await
                                 .unwrap();
-                            assert!(screened.heap_bytes().unwrap() <= projected);
                             let ordered = |pool: &GlobalCandidatePool| {
                                 let mut values: Vec<_> = pool
                                     .candidates()

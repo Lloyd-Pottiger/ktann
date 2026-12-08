@@ -17,9 +17,9 @@ use crate::search::local_hnsw::{
     },
 };
 use crate::search::numeric::MetricKernel;
-use crate::storage::keys::{LogicalKey, parse_raw_graph_chunk_key};
+use crate::storage::keys::{GraphBodyKey, parse_raw_graph_body_key};
 use crate::storage::values::{
-    GraphChunk, GraphDescriptor, PersistentValue, requires_persisted_graph,
+    GraphChunk, GraphDescriptor, graph_encoded_bound, requires_persisted_graph,
 };
 
 /// Query-owned reusable `ef`-sized HNSW scratch and mapped candidate buffer
@@ -269,137 +269,172 @@ impl GraphLoad {
     }
 }
 
-/// Source of SoA child projections during a lockstep cold scan.
-enum ChildScan {
+/// Source of SoA child projections during a cold graph body scan.
+enum ChildProjections {
     Cached(Arc<InternalBody>),
-    Scanning(
-        Box<(
-            LogicalRange,
-            Option<LogicalScanCursor>,
-            bool,
-            InternalBodyBuilder,
-        )>,
-    ),
+    Building(InternalBodyBuilder),
 }
 
-/// Per-partition lockstep raw scan state for `(ChildEntry, GraphChunk)` ranges.
-struct GraphScanState {
+/// Destination of the `GraphDescriptor` and `GraphChunk`s met by a scan.
+enum ChunkSink<'a> {
+    /// Cold search/write loads: validate the descriptor envelope against the
+    /// snapshot Header and stream chunks into a checksum-fused assembler.
+    Assemble {
+        source: GraphSource<'a>,
+        // Boxed: the XXH3 streaming state dwarfs the `Collect` variant.
+        assembler: Option<Box<(GraphDescriptor, ChunkAssembler)>>,
+    },
+    /// Maintenance transitions: require the descriptor read with the Header
+    /// and retain the zero-copy chunks in ordinal order.
+    Collect {
+        expected: Option<&'a GraphDescriptor>,
+        seen_descriptor: bool,
+        chunks: Vec<(u32, GraphChunk)>,
+    },
+}
+
+/// One internal partition's graph body span, read as a single range leg:
+/// Child Entries (unless projections are already cached), then the
+/// `GraphDescriptor`, then contiguous `GraphChunk`s, in key order.
+struct GraphScanState<'a> {
     expected_children: usize,
-    children: ChildScan,
-    chunk_range: LogicalRange,
-    chunk_cursor: Option<LogicalScanCursor>,
-    chunk_done: bool,
+    children: ChildProjections,
+    range: LogicalRange,
+    cursor: Option<LogicalScanCursor>,
+    done: bool,
+    sink: ChunkSink<'a>,
 }
 
-impl GraphScanState {
+impl<'a> GraphScanState<'a> {
     fn new(
         manifest: &IndexManifest,
         tree: &TreeKey,
         parent: PartitionKey,
         expected_children: usize,
         cached_children: Option<Arc<InternalBody>>,
+        sink: ChunkSink<'a>,
     ) -> Result<Self> {
+        let range = LogicalRange::graph_body(manifest, tree, parent, cached_children.is_none())?;
         let children = match cached_children {
-            Some(cached) => ChildScan::Cached(cached),
-            None => ChildScan::Scanning(Box::new((
-                LogicalRange::child_entries(manifest, tree, parent)?,
-                None,
-                false,
-                InternalBodyBuilder::try_with_exact_capacity(
-                    manifest.config().dimension(),
-                    expected_children,
-                )?,
-            ))),
+            Some(cached) => ChildProjections::Cached(cached),
+            None => ChildProjections::Building(InternalBodyBuilder::try_with_exact_capacity(
+                manifest.config().dimension(),
+                expected_children,
+            )?),
         };
         Ok(Self {
             expected_children,
             children,
-            chunk_range: LogicalRange::graph_chunks(manifest, tree, parent)?,
-            chunk_cursor: None,
-            chunk_done: false,
+            range,
+            cursor: None,
+            done: false,
+            sink,
         })
     }
 
-    fn finish_children(self) -> Result<Arc<InternalBody>> {
-        match self.children {
-            ChildScan::Cached(body) => Ok(body),
-            ChildScan::Scanning(scan) => Ok(Arc::new(scan.3.finish(self.expected_children)?)),
+    fn finish_children(children: ChildProjections, expected: usize) -> Result<Arc<InternalBody>> {
+        match children {
+            ChildProjections::Cached(body) => Ok(body),
+            ChildProjections::Building(builder) => Ok(Arc::new(builder.finish(expected)?)),
         }
     }
 }
 
-/// Unified lockstep `(ChildEntry, GraphChunk)` raw range scanner shared by
-/// single-graph reads, maintenance transitions, and multi-parent cold runs.
-async fn scan_graph_states_lockstep<T: LogicalReader, C: Fn() -> Result<()> + ?Sized>(
-    txn: &mut T,
-    manifest: &IndexManifest,
-    states: &mut [GraphScanState],
-    limits: ScanLimits,
-    check: &C,
-    mut on_chunk: impl FnMut(usize, u32, GraphChunk) -> Result<()>,
-) -> Result<()> {
-    let codec = ValueCodec::for_index(manifest);
-    let mut active = Vec::with_capacity(states.len() * 2);
-    loop {
-        active.clear();
-        let mut legs = Vec::with_capacity(states.len() * 2);
-        for (idx, state) in states.iter().enumerate() {
-            if let ChildScan::Scanning(scan) = &state.children
-                && !scan.2
-            {
-                active.push((idx, false));
-                legs.push((&scan.0, scan.1.as_ref()));
-            }
-            if !state.chunk_done {
-                active.push((idx, true));
-                legs.push((&state.chunk_range, state.chunk_cursor.as_ref()));
-            }
-        }
-        if active.is_empty() {
-            return Ok(());
-        }
-        check()?;
-        let (pages, ready) =
-            await_observing_readiness(txn.batch_scan_raw_validated(&legs, limits)).await;
-        let pages = pages?;
-        drop(legs);
-        if pages.len() != active.len() {
-            return Err(backend());
-        }
-        let mut any_remaining = false;
-        for (&(idx, is_chunk), (items, next)) in active.iter().zip(pages) {
-            any_remaining |= next.is_some();
-            let state = &mut states[idx];
-            if is_chunk {
-                let prefix = state.chunk_range.prefix();
-                for (raw_key, raw_value) in items {
-                    let ordinal = parse_raw_graph_chunk_key(prefix, &raw_key)?;
-                    on_chunk(idx, ordinal, GraphChunk::decode_raw(raw_value)?)?;
+impl ChunkSink<'_> {
+    fn accept_descriptor(&mut self, nodes: usize, descriptor: GraphDescriptor) -> Result<()> {
+        match self {
+            ChunkSink::Assemble { source, assembler } => {
+                if assembler.is_some() {
+                    return Err(corrupt());
                 }
-                state.chunk_done = next.is_none();
-                state.chunk_cursor = next;
-            } else if let ChildScan::Scanning(scan) = &mut state.children {
-                scan.3
-                    .push_raw_page(scan.0.prefix(), codec, state.expected_children, items)?;
-                scan.2 = next.is_none();
-                scan.1 = next;
+                let length = validate_descriptor_envelope(*source, nodes, &descriptor)?;
+                let chunks = ChunkAssembler::new(&descriptor, length)?;
+                *assembler = Some(Box::new((descriptor, chunks)));
+            }
+            ChunkSink::Collect {
+                expected,
+                seen_descriptor,
+                ..
+            } => {
+                if *seen_descriptor || *expected != Some(&descriptor) {
+                    return Err(corrupt());
+                }
+                *seen_descriptor = true;
             }
         }
-        if ready && any_remaining {
-            check()?;
-            tokio::task::yield_now().await;
-            check()?;
+        Ok(())
+    }
+
+    fn accept_chunk(&mut self, ordinal: u32, chunk: GraphChunk) -> Result<()> {
+        match self {
+            ChunkSink::Assemble { assembler, .. } => assembler
+                .as_mut()
+                .ok_or_else(corrupt)?
+                .1
+                .push_bytes(ordinal, chunk.bytes()),
+            ChunkSink::Collect {
+                expected, chunks, ..
+            } => {
+                let count = expected.map_or(0, GraphDescriptor::chunks);
+                if ordinal as usize != chunks.len() || ordinal >= count {
+                    return Err(corrupt());
+                }
+                chunks.try_reserve(1).map_err(|_| limit())?;
+                chunks.push((ordinal, chunk));
+                Ok(())
+            }
         }
     }
 }
 
-/// Scans an internal partition's `ChildEntry` range (unless `cached_children`
-/// is already supplied) and `GraphChunk` range in lockstep via
-/// `batch_scan_raw_validated`, streaming each decoded `(ordinal, GraphChunk)`
-/// into `on_chunk` without allocating `LogicalKey` or `PersistentValue` wrappers.
+impl super::LockstepDecoder for GraphScanState<'_> {
+    fn next_leg(&self) -> Option<(&LogicalRange, Option<&LogicalScanCursor>)> {
+        (!self.done).then_some((&self.range, self.cursor.as_ref()))
+    }
+
+    fn push_page(
+        &mut self,
+        items: Vec<(Bytes, Bytes)>,
+        next_cursor: Option<LogicalScanCursor>,
+        manifest: &IndexManifest,
+    ) -> Result<()> {
+        self.done = next_cursor.is_none();
+        self.cursor = next_cursor;
+        let codec = ValueCodec::for_index(manifest);
+        // The range starts at one subkind byte past the partition prefix.
+        let start = self.range.prefix();
+        let partition_prefix = &start[..start.len() - 1];
+        for (raw_key, raw_value) in items {
+            match parse_raw_graph_body_key(partition_prefix, &raw_key)? {
+                GraphBodyKey::Child(child) => match &mut self.children {
+                    ChildProjections::Building(builder) => {
+                        builder.push_raw(child, raw_value, codec, self.expected_children)?;
+                    }
+                    ChildProjections::Cached(_) => return Err(corrupt()),
+                },
+                GraphBodyKey::Descriptor => {
+                    self.sink.accept_descriptor(
+                        self.expected_children,
+                        GraphDescriptor::decode_raw(raw_value)?,
+                    )?;
+                }
+                GraphBodyKey::Chunk(ordinal) => {
+                    self.sink
+                        .accept_chunk(ordinal, GraphChunk::decode_raw(raw_value)?)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Scans an internal partition's graph body span (Child Entries unless
+/// `cached_children` is supplied) in one range leg for maintenance
+/// transitions, requiring exactly the `expected_descriptor` read alongside its
+/// Header and returning the projections with zero-copy chunks in ordinal order.
 #[expect(
     clippy::too_many_arguments,
-    reason = "shared raw child+chunk lockstep scanner binds transaction, manifest, partition identity, optional cached body, limits, control check, and chunk sink"
+    reason = "binds transaction, manifest, partition identity, expected descriptor, optional cached body, limits, and control check"
 )]
 pub(crate) async fn scan_internal_and_graph_chunks<
     T: LogicalReader,
@@ -410,28 +445,49 @@ pub(crate) async fn scan_internal_and_graph_chunks<
     tree: &TreeKey,
     parent: PartitionKey,
     expected_children: usize,
+    expected_descriptor: Option<&GraphDescriptor>,
     cached_children: Option<Arc<InternalBody>>,
     limits: ScanLimits,
     check: &C,
-    mut on_chunk: impl FnMut(u32, GraphChunk) -> Result<()>,
-) -> Result<Arc<InternalBody>> {
+) -> Result<(Arc<InternalBody>, Vec<(u32, GraphChunk)>)> {
+    let mut chunks = Vec::new();
+    chunks
+        .try_reserve_exact(expected_descriptor.map_or(0, GraphDescriptor::chunks) as usize)
+        .map_err(|_| limit())?;
     let mut state = [GraphScanState::new(
         manifest,
         tree,
         parent,
         expected_children,
         cached_children,
+        ChunkSink::Collect {
+            expected: expected_descriptor,
+            seen_descriptor: false,
+            chunks,
+        },
     )?];
-    scan_graph_states_lockstep(txn, manifest, &mut state, limits, check, |_, ord, chunk| {
-        on_chunk(ord, chunk)
-    })
-    .await?;
+    super::scan_lockstep(txn, manifest, &mut state, limits, check).await?;
     let [state] = state;
-    state.finish_children()
+    let ChunkSink::Collect {
+        expected,
+        seen_descriptor,
+        chunks,
+    } = state.sink
+    else {
+        return Err(backend());
+    };
+    if seen_descriptor != expected.is_some()
+        || chunks.len() != expected.map_or(0, GraphDescriptor::chunks) as usize
+    {
+        return Err(corrupt());
+    }
+    let children = GraphScanState::finish_children(state.children, state.expected_children)?;
+    Ok((children, chunks))
 }
 
-/// Scans `1..` validated cold graph specs in lockstep and assembles unpublished
-/// [`GraphLoad`]s paired with `(cold_restore_bytes, buffered_bytes)`.
+/// Scans `1..` admitted cold graph specs in lockstep, one range leg each, and
+/// assembles unpublished [`GraphLoad`]s paired with
+/// `(cold_restore_bytes, buffered_bytes)`.
 async fn scan_cold_specs<T: LogicalReader>(
     txn: &mut T,
     manifest: &IndexManifest,
@@ -440,7 +496,6 @@ async fn scan_cold_specs<T: LogicalReader>(
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<Vec<(Box<GraphLoad>, usize, usize)>> {
     let mut states = Vec::with_capacity(specs.len());
-    let mut assemblers = Vec::with_capacity(specs.len());
     for spec in &mut specs {
         states.push(GraphScanState::new(
             manifest,
@@ -448,24 +503,31 @@ async fn scan_cold_specs<T: LogicalReader>(
             spec.partition,
             spec.header.entry_count() as usize,
             spec.cached_projections.take(),
-        )?);
-        assemblers.push(ChunkAssembler::new(
-            &spec.descriptor,
-            spec.descriptor.bytes as usize,
+            ChunkSink::Assemble {
+                source: GraphSource {
+                    index: ctx.index,
+                    tree: spec.tree_key,
+                    parent: spec.partition,
+                    header: spec.header,
+                    parameters: ctx.parameters,
+                },
+                assembler: None,
+            },
         )?);
     }
-    scan_graph_states_lockstep(
-        txn,
-        manifest,
-        &mut states,
-        BODY_SCAN_LIMITS,
-        check,
-        |i, ordinal, chunk| assemblers[i].push_bytes(ordinal, chunk.bytes()),
-    )
-    .await?;
+    super::scan_lockstep(txn, manifest, &mut states, BODY_SCAN_LIMITS, check).await?;
     let mut out = Vec::with_capacity(specs.len());
-    for ((spec, state), assembler) in specs.into_iter().zip(states).zip(assemblers) {
-        let children = state.finish_children()?;
+    for (spec, state) in specs.into_iter().zip(states) {
+        let ChunkSink::Assemble {
+            assembler: Some(assembled),
+            ..
+        } = state.sink
+        else {
+            // A persisted graph is required for this Header shape.
+            return Err(corrupt());
+        };
+        let (descriptor, assembler) = *assembled;
+        let children = GraphScanState::finish_children(state.children, state.expected_children)?;
         let encoded = assembler.finish()?;
         check()?;
         let body_bytes =
@@ -484,7 +546,7 @@ async fn scan_cold_specs<T: LogicalReader>(
             kernel: ctx.kernel,
             children,
             body_bytes,
-            descriptor: spec.descriptor,
+            descriptor,
             encoded,
             working_bytes: 0,
             restore_phase_bytes: spec.restore_phase_bytes,
@@ -504,7 +566,6 @@ struct ColdGraphSpec<'a> {
     partition: PartitionKey,
     header: PartitionHeader,
     cached_projections: Option<Arc<InternalBody>>,
-    descriptor: GraphDescriptor,
     restore_phase_bytes: usize,
     cold_restore_bytes: usize,
     buffered_bytes: usize,
@@ -532,14 +593,6 @@ impl GraphContext {
             max_nodes: cfg.max_internal_partition_entries() + 2,
             kernel: MetricKernel::new(cfg.dimension(), cfg.metric())?,
         })
-    }
-
-    fn descriptor_key(self, req: &BodyRequest<'_>) -> LogicalKey {
-        LogicalKey::GraphDescriptor {
-            index: self.index,
-            tree_key: req.tree_key.clone(),
-            partition: req.partition,
-        }
     }
 
     fn validate_header(self, header: PartitionHeader) -> Result<GraphMemoryModel> {
@@ -593,28 +646,19 @@ impl GraphContext {
         Ok(CachedGraphLookup::Cold(projections))
     }
 
+    /// Admits one cold graph from its snapshot Header alone, bounding the
+    /// encoded topology by its format maximum for `(n, m)` because the
+    /// `GraphDescriptor` arrives within the same body scan.
     fn build_cold_spec<'a>(
         self,
         req: &BodyRequest<'a>,
         model: GraphMemoryModel,
         cached_projections: Option<Arc<InternalBody>>,
-        value: Option<PersistentValue>,
         available: usize,
     ) -> Result<ColdGraphSpec<'a>> {
-        let Some(PersistentValue::GraphDescriptor(descriptor)) = value else {
-            return Err(corrupt());
-        };
         let header = *req.header;
-        let n = header.entry_count() as usize;
         let tree_bytes = req.tree_key.as_bytes().len();
-        let source = GraphSource {
-            index: self.index,
-            tree: req.tree_key,
-            parent: req.partition,
-            header,
-            parameters: self.parameters,
-        };
-        let encoded_len = validate_descriptor_envelope(source, n, &descriptor)?;
+        let encoded_len = graph_encoded_bound(header.entry_count() as usize, self.parameters.m)?;
         let projections = model.projections_bytes()?;
         let restore_phase_bytes = checked_sum(&[
             model.restore_bytes(projections, encoded_len)?,
@@ -632,7 +676,6 @@ impl GraphContext {
             partition: req.partition,
             header,
             cached_projections,
-            descriptor,
             restore_phase_bytes,
             cold_restore_bytes,
             buffered_bytes,
@@ -686,10 +729,10 @@ pub(crate) struct GraphBatch<'a> {
 }
 
 impl<'a> GraphBatch<'a> {
-    /// Probes `cache` once (`lookup_payload_batch`) and fetches all missing
-    /// `GraphDescriptor` records in one `batch_get` (or `get` for 1 miss).
-    pub(crate) async fn prepare<T: LogicalReader>(
-        txn: &mut T,
+    /// Probes `cache` once (`lookup_payload_batch`) and admits every cold
+    /// graph from its snapshot Header; cold bodies are read by
+    /// [`Self::next_read`].
+    pub(crate) fn prepare(
         cache: &PartitionCache,
         manifest: &'a IndexManifest,
         requests: &[BodyRequest<'a>],
@@ -699,10 +742,6 @@ impl<'a> GraphBatch<'a> {
     ) -> Result<Self> {
         check()?;
         let ctx = GraphContext::new(manifest)?;
-        let models: Vec<_> = requests
-            .iter()
-            .map(|req| ctx.validate_header(*req.header))
-            .collect::<Result<_>>()?;
         let base_avail = working_limit.checked_sub(base_retained).ok_or_else(limit)?;
         let hits = cache.lookup_payload_batch(
             requests.len(),
@@ -715,44 +754,13 @@ impl<'a> GraphBatch<'a> {
             },
             CachePayload::as_body,
         );
-        let mut cold_keys = Vec::new();
-        let mut probed = Vec::with_capacity(requests.len());
-        for ((req, &model), hit) in requests.iter().zip(&models).zip(hits) {
-            let lookup = ctx.classify_cached(hit, req, model, base_avail)?;
-            if matches!(lookup, CachedGraphLookup::Cold(_)) {
-                cold_keys.push(ctx.descriptor_key(req));
-            }
-            probed.push(lookup);
-        }
-        let mut raw_descs = match cold_keys.len() {
-            0 => Vec::new(),
-            1 => {
-                check()?;
-                vec![txn.get(cold_keys.pop().ok_or_else(backend)?).await?]
-            }
-            n => {
-                check()?;
-                let values = txn.batch_get(cold_keys).await?;
-                if values.len() != n {
-                    return Err(backend());
-                }
-                values
-            }
-        }
-        .into_iter();
         let mut slots = VecDeque::with_capacity(requests.len());
-        for ((req, model), lookup) in requests.iter().zip(models).zip(probed) {
-            let slot = match lookup {
+        for (req, hit) in requests.iter().zip(hits) {
+            let model = ctx.validate_header(*req.header)?;
+            let slot = match ctx.classify_cached(hit, req, model, base_avail)? {
                 CachedGraphLookup::Warm(body, warm_bytes) => GraphSlot::Warm(body, warm_bytes),
                 CachedGraphLookup::Cold(projections) => {
-                    let value = raw_descs.next().ok_or_else(backend)?;
-                    GraphSlot::Cold(ctx.build_cold_spec(
-                        req,
-                        model,
-                        projections,
-                        value,
-                        base_avail,
-                    )?)
+                    GraphSlot::Cold(ctx.build_cold_spec(req, model, projections, base_avail)?)
                 }
             };
             slots.push_back(slot);
@@ -825,7 +833,7 @@ impl<'a> GraphBatch<'a> {
         if checked_sum(&[mem.retained_now, first.cold_restore_bytes])? > mem.working_limit {
             return Err(limit());
         }
-        let mut legs = 1 + usize::from(first.cached_projections.is_none());
+        let mut legs = 1_usize;
         let mut trailing_buf = 0_usize;
         let mut max_restore = first.cold_restore_bytes;
         let mut extra = 0_usize;
@@ -833,7 +841,7 @@ impl<'a> GraphBatch<'a> {
             let Some(GraphSlot::Cold(spec)) = self.slots.get(extra) else {
                 break;
             };
-            legs += 1 + usize::from(spec.cached_projections.is_none());
+            legs += 1;
             let Ok(next_trailing) = checked_sum(&[trailing_buf, spec.buffered_bytes]) else {
                 break;
             };

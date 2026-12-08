@@ -496,8 +496,8 @@ fn numbered_chunks_are_bounded_complete_and_integrity_checked() {
     .unwrap();
     assert_eq!(records(&restored).descriptor, encoded.descriptor);
 
-    // Streaming ChunkAssembler verified-payload restore matches raw-slice
-    // restore bit-for-bit and fails closed on descriptor checksum mismatch.
+    // Streaming ChunkAssembler verified-payload restore matches the encoded
+    // topology and fails closed on descriptor checksum mismatch.
     {
         use super::super::body::InternalGraphBody;
         use super::super::persistence::{ChunkAssembler, restore_graph_from_bytes};
@@ -511,9 +511,8 @@ fn numbered_chunks_are_bounded_complete_and_integrity_checked() {
             assembler.push(*ordinal, chunk).unwrap();
         }
         let verified = assembler.finish().unwrap();
-        let body_arc = std::sync::Arc::new(graph.body.clone());
         let from_verified = InternalGraphBody::restore_from_bytes(
-            std::sync::Arc::clone(&body_arc),
+            std::sync::Arc::new(graph.body.clone()),
             graph.kernel,
             src,
             desc.clone(),
@@ -521,18 +520,9 @@ fn numbered_chunks_are_bounded_complete_and_integrity_checked() {
             &|| Ok(()),
         )
         .unwrap();
-        let from_slice = InternalGraphBody::restore_from_bytes(
-            body_arc,
-            graph.kernel,
-            src,
-            desc.clone(),
-            verified.as_bytes(),
-            &|| Ok(()),
-        )
-        .unwrap();
         assert_eq!(
             from_verified.graph().encode(&|| Ok(())).unwrap(),
-            from_slice.graph().encode(&|| Ok(())).unwrap()
+            verified.as_bytes()
         );
         let mut other_desc = desc.clone();
         other_desc.checksum[0] ^= 1;

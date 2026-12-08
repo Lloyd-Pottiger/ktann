@@ -101,12 +101,13 @@ pub mod keys {
     };
 
     pub(crate) use super::logical_keys::{
-        PartitionMetaKey, PartitionMetaKind, build_metadata_range, build_unit_stage_range_from,
-        build_workspace_range, child_entry_range, encode_key, encode_partition_meta_key,
-        encode_partition_meta_keys_slab, encode_record_keys, leaf_entry_range,
-        maintenance_hint_key_len, maximum_leaf_entry_key_len, maximum_location_key_len,
-        parse_raw_graph_chunk_key, partition_metadata_key_len, serving_data_range, successor,
-        transient_build_unit_range, tree_key_hash, tree_manifest_plan_range,
+        GraphBodyKey, PartitionMetaKey, PartitionMetaKind, build_metadata_range,
+        build_unit_stage_range_from, build_workspace_range, child_entry_range, encode_key,
+        encode_partition_meta_key, encode_partition_meta_keys_slab, encode_record_keys,
+        graph_body_range, leaf_entry_range, maintenance_hint_key_len, maximum_leaf_entry_key_len,
+        maximum_location_key_len, parse_raw_graph_body_key, partition_metadata_key_len,
+        serving_data_range, successor, transient_build_unit_range, tree_key_hash,
+        tree_manifest_plan_range,
     };
 }
 

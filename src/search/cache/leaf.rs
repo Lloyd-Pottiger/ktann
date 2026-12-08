@@ -1,7 +1,6 @@
 //! Compact Structure-of-Arrays representation of one decoded Leaf Partition.
 //!
-//! Replaces per-entry `CachedLeafEntry` allocations (`Bytes`, `Box<[Value]>`,
-//! `Range<usize>`) with flat contiguous arrays:
+//! Every entry lives in flat contiguous arrays rather than per-entry allocations:
 //! - Record IDs packed into `(id_bytes, id_offsets)` and cloned as `Bytes` only
 //!   for the small fraction admitted to `GlobalCandidatePool`.
 //! - Fixed-stride `i8` RaBitQ codes with `scales: Box<[f32]>` and optional L2

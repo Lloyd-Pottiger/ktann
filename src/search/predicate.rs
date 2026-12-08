@@ -1140,7 +1140,11 @@ fn fold_non_null_compare(op: CompareOp, value: &TypedLiteral) -> Option<bool> {
     None
 }
 
-fn tree_ordinal(ordinals: &[Option<NonZeroU8>; MAX_FIELDS], field: usize) -> Option<usize> {
+/// Returns the zero-based Tree Key position of `field`, if it is a Tree Key field.
+pub(super) fn tree_ordinal(
+    ordinals: &[Option<NonZeroU8>; MAX_FIELDS],
+    field: usize,
+) -> Option<usize> {
     ordinals
         .get(field)
         .copied()

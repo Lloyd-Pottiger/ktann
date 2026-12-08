@@ -9,8 +9,9 @@ use bytes::Bytes;
 use metrics_util::debugging::DebuggingRecorder;
 
 use crate::api::{
-    CompareOp, DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, LocalGraphConfig,
-    LogicalIndexId, Metric, Predicate, Result, SearchBudgets, SynopsisConfig, Value,
+    CompareOp, DEFAULT_EF_SEARCH, DataType, ErrorKind, FieldId, FieldSchema, IndexConfig,
+    LocalGraphConfig, LogicalIndexId, Metric, Predicate, Result, SearchBudgets, SynopsisConfig,
+    Value,
 };
 use crate::observe::test_support::{counter_sum, snapshot_counters};
 use crate::search::cache::{
@@ -684,23 +685,17 @@ impl<'a> Query<'a> {
         let mut txn = ReadLogicalTxn::for_index(mock, self.manifest);
         let execution = RoutingExecution::for_tests(self.working_bytes);
         let mut coop = CoopBudget::new();
-        let mut req = TraversalRequest::new(
-            &QUERY,
-            self.trees,
-            &self.predicates,
-            budgets(self.visits),
-            self.beam,
-        )
-        .with_routing_mode(self.mode);
-        if let Some(ef) = self.ef_search {
-            req = req.with_ef_search(ef);
-        }
-        if let Some(cap) = self.rerank_capacity {
-            req = req.with_rerank_capacity(cap);
-        }
-        if let Some(header) = self.prefetched_root {
-            req = req.with_prefetched_root_header(Some(header));
-        }
+        let req = TraversalRequest {
+            routing: &QUERY,
+            trees: self.trees,
+            predicates: &self.predicates,
+            prefetched_root_header: self.prefetched_root,
+            budgets: budgets(self.visits),
+            rerank_capacity: self.rerank_capacity.unwrap_or(64),
+            leaf_beam: self.beam,
+            routing_mode: self.mode,
+            ef_search: self.ef_search.unwrap_or(DEFAULT_EF_SEARCH),
+        };
         let outcome = super::traverse(
             &mut txn,
             cache,
@@ -869,9 +864,17 @@ async fn mixed_depth_graph_prefetch_preserves_routing_budgets_and_admission() {
             for (tree, level) in [(0, 1), (1, 2)] {
                 state.frontier.inject(tree, pk(2), level).unwrap();
             }
-            let req =
-                TraversalRequest::new(&QUERY, &g.trees, &TreePredicates::None, budgets(10), 128)
-                    .with_routing_mode(mode);
+            let req = TraversalRequest {
+                routing: &QUERY,
+                trees: &g.trees,
+                predicates: &TreePredicates::None,
+                prefetched_root_header: None,
+                budgets: budgets(10),
+                rerank_capacity: 64,
+                leaf_beam: 128,
+                routing_mode: mode,
+                ef_search: DEFAULT_EF_SEARCH,
+            };
             let query = RaBitQQuery::new(&QUERY, Metric::L2).unwrap();
             let ctx = VisitContext {
                 input_bytes: 0,

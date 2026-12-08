@@ -302,9 +302,12 @@ The graph reader reuses the query's validated transaction and snapshot Header.
 On `InternalGraph` cache hits, matching Header level, count, and epoch skips the
 `GraphDescriptor` KV read ([ADR 0019](../adr/0019-fail-closed-and-verify-offline.md)).
 On misses or `Internal -> InternalGraph` upgrades (where a late
-projections-only fill cannot downgrade a complete graph body), it pipelines
-`ChildEntry` and `GraphChunk` raw scans via `batch_scan_raw_validated` (2 RTTs)
-and restores the flat-CSR graph (`restore_graph_from_bytes`), validating
+projections-only fill cannot downgrade a complete graph body), it admits the
+load from the snapshot Header alone (bounding the encoded topology by its format
+maximum for the node count and `M`), reads the adjacent `ChildEntry` (skipped on
+upgrades), `GraphDescriptor`, and `GraphChunk` keys as one range leg per parent
+in a shared lockstep `batch_scan_raw_validated` (one RTT for single-page
+bodies), and restores the flat-CSR graph (`restore_graph_from_bytes`), validating
 descriptor envelope, XXH3-128 payload checksum, and structural CSR invariants
 fail-closed while deferring the 50 MiB centroid `identity()` hash and full
 layer-0 reachability DFS to `Index::verify` and maintenance transitions.
@@ -316,8 +319,9 @@ via exact scan; missing or corrupt graphs on `>= 64`-entry partitions under
 retained routing state and graph work independently of cache capacity, admitted
 before each parent expansion via unified `GraphMemoryModel` (`warm_search`,
 `cold_preflight`, `cold_restore`, `restore_bytes`, `build_or_update`,
-`validate_only`) alongside frontier, fallback-parent, and candidate-pool state;
-exceeding it returns `LimitExceeded`. Each parent handle is consumed before
+`validate_only`) alongside frontier and fallback-parent state; the candidate
+pool's worst case (rerank capacity × maximum Record ID size) is reserved and
+charged once at traversal start. Exceeding it returns `LimitExceeded`. Each parent handle is consumed before
 loading the next; `QueryWorkspace` scratch is private to each query and reused
 across internal visits. Graph exploration consumes no logical partition visits.
 

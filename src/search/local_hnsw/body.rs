@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use super::persistence::{GraphPayload, GraphSource, binding, restore_graph_from_bytes};
+use super::persistence::{GraphSource, VerifiedGraphPayload, binding, restore_graph_from_bytes};
 use super::*;
 use crate::api::Metric;
 use crate::search::cache::InternalBody;
@@ -60,20 +60,20 @@ impl InternalGraphBody {
             .saturating_add(self.additional_bytes())
     }
 
-    /// Restores persisted topology for cold search loading directly from an
-    /// assembled encoded buffer (or checksum-verified [`persistence::VerifiedGraphPayload`])
-    /// and canonically decoded SoA child projections.
+    /// Restores persisted topology for cold search loading from a
+    /// checksum-verified [`VerifiedGraphPayload`] and canonically decoded SoA
+    /// child projections.
     ///
     /// Enforces header/envelope bounds, payload XXH3-128 checksum, and all
     /// structural CSR bounds fail-closed while relying on `InternalBody`
     /// construction for strictly ascending child keys and deferring centroid
     /// hashing and full reachability DFS to `Index::verify` (ADR 0019).
-    pub(crate) fn restore_from_bytes<P: GraphPayload + ?Sized>(
+    pub(crate) fn restore_from_bytes(
         children: Arc<InternalBody>,
         kernel: MetricKernel,
         source: GraphSource<'_>,
         descriptor: GraphDescriptor,
-        encoded: &P,
+        encoded: &VerifiedGraphPayload,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Self> {
         if children.len() > graph::MAX_ENGINE_NODES || children.dimension() != kernel.dimension() {

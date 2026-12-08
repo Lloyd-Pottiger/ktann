@@ -1180,15 +1180,13 @@ async fn score_wave_bodies<R: LogicalReader>(
         };
         let requests: Vec<_> = graph_indices.iter().map(|&i| body_req(i)).collect();
         let mut graph_batch = GraphBatch::prepare(
-            reader,
             cache,
             manifest,
             &requests,
             control.working_byte_limit(),
             bookkeeping,
             &check,
-        )
-        .await?;
+        )?;
         for &index in &graph_indices {
             let body = bodies[index].0;
             let members = &body_members[index];
