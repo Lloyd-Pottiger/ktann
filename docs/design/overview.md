@@ -16,9 +16,14 @@ at every level; online maintenance uses balanced binary splits. Search uses
 conservative predicate pruning, RaBitQ approximate ranking, and exact reranking
 over the original vectors.
 
-KTANN supports Memory, FoundationDB, and RocksDB through one logical
-storage contract. The adapters share Rust interfaces and logical codecs, but
-their physical keyspaces are neither portable nor mutually compatible.
+KTANN primarily targets large-scale datasets on distributed transactional KV
+storage under continuous online updates and concurrent readers and writers (see
+[Project goals](../../README.md#project-goals)). FoundationDB serves distributed
+deployments, RocksDB provides an embedded single-node option for smaller
+datasets, and Memory supports ephemeral and local use. All adapters implement
+one logical storage contract with shared Rust interfaces, logical codecs, and
+core algorithms, though their physical keyspaces are neither portable nor
+mutually compatible.
 
 ## 2. Goals
 
@@ -90,9 +95,9 @@ The serving implementation spans the core and three storage adapters:
 
 ```text
 ktann/                  public API, algorithms (including pure-Rust local HNSW), logical storage and codecs
-ktann-memory/          ephemeral in-process transactional adapter
-ktann-foundationdb/     FoundationDB transaction and physical-key adapter
-ktann-rocksdb/          RocksDB OptimisticTransactionDB adapter
+ktann-foundationdb/     FoundationDB distributed transactional adapter (primary target)
+ktann-rocksdb/          RocksDB embedded single-node adapter (OptimisticTransactionDB)
+ktann-memory/           ephemeral in-process transactional adapter
 ```
 
 Rust Edition 2024 and the latest stable toolchain are required. Development and

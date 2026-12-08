@@ -3,13 +3,13 @@
 KTANN (**K-means Tree Approximate Nearest Neighbor**) is an embeddable Rust
 library that combines approximate nearest-neighbor search, typed metadata
 filtering, and transactional updates. It keeps vectors and their index membership
-in sync as records are inserted, updated, and deleted, with storage backends for
-in-memory, embedded, and distributed deployments.
+in sync under continuous online writes, targeting distributed transactional KV
+storage at scale alongside embedded and in-memory adapters.
 
 **Status:** active development, with no stable release. Search, filtering, online
-updates, resumable initial builds, and Memory, RocksDB, and FoundationDB adapters
+updates, resumable initial builds, and FoundationDB, RocksDB, and Memory adapters
 are implemented. APIs and persistent formats may change without backward
-compatibility. Distributed execution and scalability goals are described under
+compatibility. Product positioning and scalability goals are described under
 [Project goals](#project-goals).
 
 ## Quick start
@@ -44,10 +44,10 @@ let result = index
 ```
 
 To embed KTANN, use the `ktann` crate and a storage adapter from this checkout as
-path dependencies. Start with the [Memory](ktann-memory/README.md),
-[RocksDB](ktann-rocksdb/README.md), or [FoundationDB](ktann-foundationdb/README.md)
-adapter guide, then see the [API guide](docs/design/api.md) for schemas,
-filters, updates, and search options. For initial datasets, see
+path dependencies. Start with the [FoundationDB](ktann-foundationdb/README.md),
+[RocksDB](ktann-rocksdb/README.md), or [Memory](ktann-memory/README.md) adapter
+guide, then see the [API guide](docs/design/api.md) for schemas, filters,
+updates, and search options. For initial datasets, see
 [Bulk Build](docs/design/bulk-build.md).
 
 ## Capabilities
@@ -70,9 +70,10 @@ filters, updates, and search options. For initial datasets, see
   screen leaf candidates before exact `f64` reranking over original vectors,
   backed by a runtime-owned **Partition Cache**. L2, cosine, and inner-product
   metrics are supported.
-- **Choose storage to fit the application.** Use Memory for ephemeral indexes,
-  RocksDB for embedded persistence, or FoundationDB for distributed transactional
-  storage, through the same index API and logical transaction contract.
+- **Choose storage to fit the deployment.** Use FoundationDB for distributed
+  transactional storage, RocksDB for embedded persistence on smaller datasets,
+  or Memory for ephemeral indexes, through the same index API and logical
+  transaction contract.
 - **Load existing datasets with resumable builds.** Bulk Build prepares an index
   from an immutable `InputSnapshot`, verifies exact-membership and tree-closure
   digests, and publishes the index atomically. Interrupted work can resume
@@ -137,9 +138,9 @@ contract and core index algorithms.
 
 | Backend | Use | Setup |
 | --- | --- | --- |
+| [FoundationDB](ktann-foundationdb/README.md) | Distributed transactional storage (primary large-scale target) | FoundationDB 7.3 client library and a running cluster |
+| [RocksDB](ktann-rocksdb/README.md) | Embedded single-node storage for smaller datasets | C++ toolchain and Clang/libclang for builds |
 | [Memory](ktann-memory/README.md) | Ephemeral indexes and local development | No external service; data is lost on restart |
-| [RocksDB](ktann-rocksdb/README.md) | Persistent embedded storage | C++ toolchain and Clang/libclang for builds |
-| [FoundationDB](ktann-foundationdb/README.md) | Distributed transactional storage | FoundationDB 7.3 client library and a running cluster |
 
 Your application owns backend initialization and lifetime. Shut down the KTANN
 runtime before the backend. Physical index data is not portable between backends.
@@ -147,25 +148,32 @@ runtime before the backend. Physical index data is not portable between backends
 ## Project goals
 
 Strong scalability, query and filtering capabilities, continuous updates, and
-ease of use define the product requirements. KTANN targets both large datasets
-that need distributed storage and execution, and small datasets that should run
-efficiently on a single machine. These goals are not tied to particular backends.
-High recall, fast construction, high query throughput, and low latency matter
-across all backends.
+ease of use define the product requirements. KTANN primarily targets large-scale
+datasets on distributed transactional KV storage (such as FoundationDB) with
+continuous online updates and concurrent readers and writers, while RocksDB
+serves as an embedded single-node optimization for smaller datasets and Memory
+supports ephemeral indexes and local development. All adapters share the logical
+transaction contract and core algorithms; where trade-offs arise, the design
+prioritizes distributed multi-reader/multi-writer KV scalability.
 
 Distributed Bulk Build is supported both across independent jobs and
 collaboratively across multiple workers within a single job through KV-leased
-Build Units and shared coarse-shard workspace storage; distributed incremental
-writes are also a desired capability.
+Build Units and shared coarse-shard workspace storage. On the online path,
+concurrent writers commit atomic Foreground Mutations while Demand-Driven
+Maintenance advances partition splits and merges through short atomic
+transactions and advisory Maintenance Hints, without a durable work queue,
+leader, or lease.
 
-Strict read/write separation keeps queries free of index mutations and structure
-maintenance, with the goal of scaling read capacity independently of writes.
+Strict read/write separation keeps queries free of index mutations and Structure
+Maintenance over a single consistent snapshot, supporting independent read
+scaling alongside concurrent writers subject to shared-storage contention.
 
 Within the required capabilities and correctness guarantees, continuously pursue
-better whole-system performance at comparable recall. Additional complexity must
-provide a required capability or a meaningful, measured benefit; when outcomes
-are comparable, choose the simpler design. Observability supports validation and
-operation. [AGENTS.md](AGENTS.md) records the engineering rules.
+faster Bulk Build, higher query throughput, and lower latency at comparable
+recall. Additional complexity must provide a required capability or a meaningful,
+measured benefit; when outcomes are comparable, choose the simpler design.
+Observability supports validation and operation. [AGENTS.md](AGENTS.md) records
+the engineering rules.
 
 ## Development and benchmarks
 
