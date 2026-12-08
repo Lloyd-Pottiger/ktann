@@ -20,35 +20,37 @@ pub const GRAPH_CHUNK_BYTES: usize = MAX_GRAPH_VALUE_BYTES - 5;
 /// graph.
 ///
 /// For a Local Graph Index, internal partitions with `entry_count < GRAPH_MIN_NODES`
-/// must have no persisted `GraphDescriptor` or `GraphChunk` records and route via
-/// exact scan; internal partitions with `entry_count >= GRAPH_MIN_NODES` must have
-/// exactly one snapshot-bound persisted graph.
+/// route via exact scan and drop any stale persisted graph asynchronously;
+/// internal partitions with `entry_count >= GRAPH_MIN_NODES` build and refresh
+/// a decoupled persisted graph asynchronously.
 pub const GRAPH_MIN_NODES: u32 = 64;
 
-/// Maximum Child Entry count permitted in one persisted partition-local HNSW graph
-/// (`max_internal_partition_entries <= 16_384` plus two transient split-exposure
-/// entries).
+/// Maximum Child Entry count permitted in one persisted partition-local HNSW graph.
 pub const MAX_GRAPH_NODES: u32 = 16_386;
 
-/// Returns whether a partition at `level` with `entry_count` entries must persist
-/// a partition-local HNSW graph in a Local Graph Index.
+/// Returns whether a partition at `level` with `entry_count` entries is eligible
+/// to hold a persisted partition-local HNSW graph in a Local Graph Index.
 #[must_use]
-pub const fn requires_persisted_graph(level: u32, entry_count: u32) -> bool {
+pub const fn eligible_for_persisted_graph(level: u32, entry_count: u32) -> bool {
     level > 1 && entry_count >= GRAPH_MIN_NODES
 }
 
-/// Returns the worst-case compact encoded byte bound for a persisted graph with
-/// `nodes` nodes and upper-layer connectivity `m`.
-pub fn graph_encoded_bound(nodes: usize, m: usize) -> Result<usize> {
-    encoded_bound(nodes, m)
+/// Returns the soft drift edit threshold `(entry_count / 32).max(64)` at which
+/// an internal partition with an existing persisted graph becomes actionable
+/// for an asynchronous rebuild.
+#[must_use]
+pub const fn graph_drift_soft(entry_count: u32) -> u64 {
+    let scaled = (entry_count as u64) / 32;
+    if scaled > 64 { scaled } else { 64 }
 }
 
 /// Integrity envelope for one internal partition's immutable topology.
 ///
-/// The Header epoch remains the body-version authority. Entry, levels, and
-/// adjacency exist only in the compact little-endian topology payload; centroid
-/// projections remain exclusively in Child Entries. Both `binding` and `checksum`
-/// use domain-separated 128-bit XXH3 digests.
+/// The Header's `graph_epoch` is the persisted-graph existence and version
+/// authority. Entry, `base_keys`, levels, and adjacency exist only in the
+/// compact little-endian chunked topology payload; centroid projections remain
+/// exclusively in Child Entries. Both `binding` and `checksum` use
+/// domain-separated 128-bit XXH3 digests.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GraphDescriptor {
     pub(crate) nodes: u32,
@@ -65,9 +67,13 @@ impl GraphDescriptor {
     }
 
     fn validate(&self) -> Result<()> {
-        if self.nodes < GRAPH_MIN_NODES
+        let min_bytes = (COMPACT_HEADER_BYTES as u64)
+            .checked_add(u64::from(self.nodes) * 8)
+            .ok_or_else(corrupt)?;
+        if self.epoch == 0
+            || self.nodes < GRAPH_MIN_NODES
             || self.nodes > MAX_GRAPH_NODES
-            || self.bytes < COMPACT_HEADER_BYTES as u64
+            || self.bytes < min_bytes
             || self.bytes
                 > encoded_bound(self.nodes as usize, MAX_CONNECTIVITY).map_err(|_| corrupt())?
                     as u64
@@ -158,21 +164,29 @@ mod tests {
 
     #[test]
     fn persisted_graph_obeys_threshold_and_internal_capacity_bounds() {
+        let min_bytes = COMPACT_HEADER_BYTES as u64 + u64::from(GRAPH_MIN_NODES) * 8;
         let mut descriptor = GraphDescriptor {
             nodes: GRAPH_MIN_NODES,
-            epoch: 0,
-            bytes: COMPACT_HEADER_BYTES as u64,
+            epoch: 1,
+            bytes: min_bytes,
             binding: [0; 16],
             checksum: [0; 16],
         };
         descriptor.validate().unwrap();
 
-        descriptor.bytes = COMPACT_HEADER_BYTES as u64 - 1;
+        descriptor.epoch = 0;
         assert_eq!(
             descriptor.validate().unwrap_err().kind(),
             crate::api::ErrorKind::Corruption
         );
-        descriptor.bytes = COMPACT_HEADER_BYTES as u64;
+        descriptor.epoch = 1;
+
+        descriptor.bytes = min_bytes - 1;
+        assert_eq!(
+            descriptor.validate().unwrap_err().kind(),
+            crate::api::ErrorKind::Corruption
+        );
+        descriptor.bytes = min_bytes;
 
         descriptor.nodes = GRAPH_MIN_NODES - 1;
         assert_eq!(
@@ -181,6 +195,7 @@ mod tests {
         );
 
         descriptor.nodes = MAX_GRAPH_NODES;
+        descriptor.bytes = COMPACT_HEADER_BYTES as u64 + u64::from(MAX_GRAPH_NODES) * 8;
         descriptor.validate().unwrap();
 
         descriptor.nodes = MAX_GRAPH_NODES + 1;

@@ -277,6 +277,7 @@ const ALLOWED_LABEL_VALUES: &[(&str, &[&str])] = &[
             "verify",
             "split_fixup",
             "merge_fixup",
+            "graph_fixup",
         ],
     ),
     (
@@ -367,6 +368,7 @@ const ALLOWED_LABEL_VALUES: &[(&str, &[&str])] = &[
         &[
             "split",
             "merge",
+            "graph",
             "invalid_encoding",
             "reachability",
             "membership",

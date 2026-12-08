@@ -101,7 +101,20 @@ async fn settle<B: Backend>(
                         > index.config().max_partition_entries(header.level())
                         || (partition.get() != 1
                             && header.entry_count()
-                                < index.config().min_partition_entries(header.level()))))
+                                < index.config().min_partition_entries(header.level()))
+                        || (header.level() > 1
+                            && ((header.entry_count()
+                                >= ktann::storage::values::GRAPH_MIN_NODES
+                                && (header.graph_epoch() == 0
+                                    || header
+                                        .child_edits()
+                                        .saturating_sub(header.graph_edits())
+                                        >= ktann::storage::values::graph_drift_soft(
+                                            header.entry_count(),
+                                        )))
+                                || (header.entry_count()
+                                    < ktann::storage::values::GRAPH_MIN_NODES
+                                    && header.graph_epoch() > 0)))))
             })
             .min_by_key(|(_, _, header)| {
                 if matches!(
@@ -124,8 +137,14 @@ async fn settle<B: Backend>(
         };
         *clock += 100;
         fault("topology", attempt);
-        let result = ktann::maintenance::graph_topology::advance(
-            backend, &manifest, tree, *partition, *clock, &retry, executor,
+        let result = ktann::maintenance::fixup::advance_partition(
+            backend,
+            &manifest,
+            tree,
+            *partition,
+            *clock,
+            &retry,
+            Some(executor),
         )
         .await;
         fault("topology-finished", attempt);

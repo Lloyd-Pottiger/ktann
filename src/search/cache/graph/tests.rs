@@ -5,11 +5,9 @@ use crate::api::{IndexConfig, LocalGraphConfig, LogicalIndexId, Metric};
 use crate::search::local_hnsw::persistence::build_records;
 use crate::search::local_hnsw::tests::{TestGraph, exact_search};
 use crate::storage::keys;
-use crate::storage::keys::LogicalKey;
 use crate::storage::test_support::{MockReadTxn, pk};
-use crate::storage::values::expect_header;
 use crate::storage::values::{
-    GraphChunk, IndexLifecycle, PartitionState, PersistentValue, ValueCodec,
+    ChildEntry, GraphChunk, IndexLifecycle, PartitionState, ValueCodec, expect_header,
 };
 
 const W: usize = 16 * 1024 * 1024;
@@ -24,13 +22,15 @@ async fn read_graph<T: LogicalReader>(
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<GraphRead> {
     let mut batch = GraphBatch::prepare(
+        txn,
         cache,
         manifest,
         &[request],
         working_bytes,
         retained_bytes,
         check,
-    )?;
+    )
+    .await?;
     batch
         .next_read(
             txn,
@@ -140,7 +140,7 @@ impl Fixture {
         )
         .unwrap();
         let tree = TreeKey::encode(&[], &[]).unwrap();
-        let header = PartitionHeader::new(2, count, epoch, PartitionState::Ready).unwrap();
+        let epoch = epoch.max(1);
         let children: Vec<_> = (0..count)
             .map(|i| {
                 let mut vec = Vec::with_capacity(dim);
@@ -157,6 +157,18 @@ impl Fixture {
                 ChildEntry::new(pk(u64::from(i) + 2), vec)
             })
             .collect();
+        let body = InternalBody::try_from_child_entries(&children, dim, &|| Ok(())).unwrap();
+        let header = PartitionHeader::new_internal(
+            2,
+            count,
+            epoch,
+            PartitionState::Ready,
+            u64::from(count),
+            epoch,
+            u64::from(count),
+            body.child_digest(),
+        )
+        .unwrap();
         let mut fixture = Self {
             manifest,
             tree,
@@ -308,8 +320,8 @@ async fn pagination_and_snapshot_expiry_never_publish_partial_graphs() {
             let graph = result.unwrap().restore(&cache, &|| Ok(())).unwrap();
             let raw = txn.into_raw();
             assert!(
-                raw.batch_scan_sizes.is_empty() && raw.batch_sizes.is_empty(),
-                "cold graph load must read its whole body span as one range leg"
+                raw.batch_scan_sizes.contains(&2),
+                "cold graph load must pipeline ChildEntry and GraphChunk ranges via batch_scan"
             );
             assert!(raw.scans > 3001, "multiple graph pages were read");
             assert_eq!(
@@ -709,11 +721,41 @@ async fn warm_hit_skips_descriptor_and_binding_tampering_is_caught_by_verify_and
     assert_eq!(raw.gets, 0);
     assert_eq!(raw.scans, 0);
 
-    // Same-epoch snapshot Header disagreement on count, threshold, or level still fails closed.
+    // Same-epoch snapshot Header disagreement on count, digest, or level fails closed.
     for bad_header in [
-        PartitionHeader::new(2, 63, 1, PartitionState::Ready).unwrap(),
-        PartitionHeader::new(2, 65, 1, PartitionState::Ready).unwrap(),
-        PartitionHeader::new(3, 64, 1, PartitionState::Ready).unwrap(),
+        PartitionHeader::new_internal(
+            2,
+            63,
+            1,
+            PartitionState::Ready,
+            63,
+            1,
+            63,
+            fixture.header.child_digest(),
+        )
+        .unwrap(),
+        PartitionHeader::new_internal(
+            2,
+            65,
+            1,
+            PartitionState::Ready,
+            65,
+            1,
+            65,
+            fixture.header.child_digest(),
+        )
+        .unwrap(),
+        PartitionHeader::new_internal(
+            3,
+            64,
+            1,
+            PartitionState::Ready,
+            64,
+            1,
+            64,
+            fixture.header.child_digest(),
+        )
+        .unwrap(),
     ] {
         let mut txn = fixture.txn();
         let error = read_graph(
@@ -735,10 +777,8 @@ async fn warm_hit_skips_descriptor_and_binding_tampering_is_caught_by_verify_and
         assert_eq!(error.kind(), ErrorKind::Corruption);
     }
 
-    // ADR 0019: Cold search defers 50 MiB centroid identity hashing to Index::verify
-    // and maintenance transitions. Tampered GraphDescriptor binding or ChildEntry
-    // centroids still restore panic-free on search, and fail closed in validate_encoded
-    // (Index::verify) and admit_cached_validation (maintenance).
+    // Tampered GraphDescriptor binding fails closed immediately on cold search
+    // restore (offline `base_keys` binding is verified in `restore_graph_from_bytes`).
     let descriptor_key = keys::graph_descriptor_key(fixture.index(), &fixture.tree, pk(1));
     let codec = ValueCodec::for_index(&fixture.manifest);
     let PersistentValue::GraphDescriptor(mut descriptor) = codec
@@ -755,43 +795,15 @@ async fn warm_hit_skips_descriptor_and_binding_tampering_is_caught_by_verify_and
         panic!()
     };
     descriptor.binding[0] ^= 1;
-    fixture.put(
-        descriptor_key,
-        PersistentValue::GraphDescriptor(descriptor.clone()),
-    );
+    fixture.put(descriptor_key, PersistentValue::GraphDescriptor(descriptor));
 
     let cold_cache = PartitionCache::new(W as u64);
-    let restored = fixture.load(&cold_cache).await;
-    assert_eq!(cold_cache.len(), 1);
-    let kernel = MetricKernel::new(3, Metric::L2).unwrap();
-    let body = InternalBody::try_from_child_entries(&fixture.children, 3, &|| Ok(())).unwrap();
-    let source = GraphSource {
-        index: fixture.index(),
-        tree: &fixture.tree,
-        parent: pk(1),
-        header: fixture.header,
-        parameters: fixture
-            .manifest
-            .config()
-            .local_graph()
-            .unwrap()
-            .parameters(),
+    let binding_err = match fixture.read(&cold_cache, W, 0).await {
+        Ok(input) => input.restore(&cold_cache, &|| Ok(())).err().unwrap(),
+        Err(error) => error,
     };
-    assert_eq!(
-        crate::search::local_hnsw::persistence::admit_cached_validation(
-            &body,
-            kernel,
-            source,
-            &descriptor,
-            restored.partition(),
-            W,
-            &|| Ok(()),
-        )
-        .unwrap_err()
-        .kind(),
-        ErrorKind::Corruption,
-        "maintenance must still reject search-cached graph with tampered binding"
-    );
+    assert_eq!(binding_err.kind(), ErrorKind::Corruption);
+    assert_eq!(cold_cache.len(), 0, "corrupt graph must never be cached");
 
     // Tampered chunk checksum still fails closed on cold search load and projections upgrade.
     let chunk_key = keys::graph_chunk_key(fixture.index(), &fixture.tree, pk(1), 0);
@@ -802,6 +814,7 @@ async fn warm_hit_skips_descriptor_and_binding_tampering_is_caught_by_verify_and
         .last_mut()
         .unwrap() ^= 1;
     let upgrade_cache = PartitionCache::new(W as u64);
+    let body = InternalBody::try_from_child_entries(&fixture.children, 3, &|| Ok(())).unwrap();
     upgrade_cache.install(
         CacheKey::new(
             fixture.index(),
@@ -811,7 +824,8 @@ async fn warm_hit_skips_descriptor_and_binding_tampering_is_caught_by_verify_and
         ),
         Arc::new(CachedBody::from_internal_body(
             fixture.header.cache_epoch(),
-            loaded.children().clone(),
+            2,
+            body,
         )),
     );
     let upgrade_err = match fixture.read(&upgrade_cache, W, 0).await {
@@ -819,6 +833,7 @@ async fn warm_hit_skips_descriptor_and_binding_tampering_is_caught_by_verify_and
         Err(error) => error,
     };
     assert_eq!(upgrade_err.kind(), ErrorKind::Corruption);
+    let _ = loaded;
 }
 
 #[tokio::test]
@@ -832,14 +847,16 @@ async fn projection_cache_upgrades_to_graph_and_ignores_same_epoch_projection_fi
         pk(1),
         PartitionKind::Internal,
     );
+    let body = graph.partition().compact_internal_body().unwrap();
     let projections = Arc::new(CachedBody::from_internal_body(
         fixture.header.cache_epoch(),
-        graph.children().clone(),
+        2,
+        body.clone(),
     ));
     let cache = PartitionCache::new(W as u64);
     cache.install(key.clone(), Arc::clone(&projections));
     let upgraded = fixture.load(&cache).await;
-    assert_eq!(upgraded.children(), graph.children());
+    assert_eq!(upgraded.partition().compact_internal_body().unwrap(), body);
     let complete = cache
         .lookup_ref(key.as_ref(), fixture.header.cache_epoch())
         .unwrap();
@@ -858,20 +875,17 @@ async fn projection_cache_upgrades_to_graph_and_ignores_same_epoch_projection_fi
     let next_epoch = fixture.header.cache_epoch() + 1;
     cache.install(
         key.clone(),
-        Arc::new(CachedBody::from_internal_body(
-            next_epoch,
-            graph.children().clone(),
-        )),
+        Arc::new(CachedBody::from_internal_body(next_epoch, 2, body.clone())),
     );
     let newer = cache.lookup_ref(key.as_ref(), next_epoch).unwrap();
-    assert!(matches!(&newer.entries, BodyEntries::Internal(_)));
+    assert!(matches!(&newer.entries, BodyEntries::Internal { .. }));
 }
 
 #[tokio::test]
 async fn query_workspace_reuses_and_grows_across_graphs_and_skips_exhaustive() {
     let small = Fixture::with_size(Metric::L2, 1, 1, 64, 4);
-    let medium = Fixture::with_size(Metric::L2, 2, 1, 128, 4);
-    let large = Fixture::with_size(Metric::L2, 3, 1, 256, 4);
+    let medium = Fixture::with_size(Metric::L2, 1, 2, 128, 4);
+    let large = Fixture::with_size(Metric::L2, 1, 3, 256, 4);
     let cache = PartitionCache::new(W as u64);
     let small_graph = small.load(&cache).await;
     let medium_graph = medium.load(&cache).await;
@@ -902,12 +916,7 @@ async fn query_workspace_reuses_and_grows_across_graphs_and_skips_exhaustive() {
         128,
     )
     .into_iter()
-    .map(|hit| {
-        (
-            medium_graph.children().keys()[hit.node as usize],
-            hit.distance,
-        )
-    })
+    .map(|hit| (medium_body.keys()[hit.node as usize], hit.distance))
     .collect();
     assert_eq!(exhaustive, exact_expected);
 
@@ -943,7 +952,7 @@ async fn query_workspace_reuses_and_grows_across_graphs_and_skips_exhaustive() {
     );
 
     // Growing `n` (70 -> 128) prepares the retained workspace for the larger graph.
-    let mid70 = Fixture::with_size(Metric::L2, 4, 1, 70, 4)
+    let mid70 = Fixture::with_size(Metric::L2, 1, 4, 70, 4)
         .load(&cache)
         .await;
     let mut inplace_ws = QueryWorkspace::default();
@@ -971,7 +980,7 @@ async fn query_workspace_reuses_and_grows_across_graphs_and_skips_exhaustive() {
 #[tokio::test]
 async fn oversized_query_workspace_shrinks_cleanly_under_tight_admit_ceiling() {
     let small = Fixture::with_size(Metric::L2, 1, 1, 64, 4);
-    let large = Fixture::with_size(Metric::L2, 2, 1, 1024, 4);
+    let large = Fixture::with_size(Metric::L2, 1, 2, 1024, 4);
     let cache = PartitionCache::new(W as u64);
     let small_graph = small.load(&cache).await;
     let large_graph = large.load(&cache).await;
@@ -1137,10 +1146,19 @@ async fn graph_batch_coalesces_cold_runs_and_falls_back_on_tight_headroom() {
         .collect();
     let cold_cache = PartitionCache::new(0);
 
-    // 1. Ample headroom: one coalesced 3-leg graph-body batch_scan, no point reads.
+    // 1. Ample headroom: 1 batch_get(3) + 1 coalesced 6-leg batch_scan(6).
     let mut txn = fixture.txn();
-    let mut batch =
-        GraphBatch::prepare(&cold_cache, &fixture.manifest, &requests, W, 0, &|| Ok(())).unwrap();
+    let mut batch = GraphBatch::prepare(
+        &mut txn,
+        &cold_cache,
+        &fixture.manifest,
+        &requests,
+        W,
+        0,
+        &|| Ok(()),
+    )
+    .await
+    .unwrap();
     let max_cold = batch
         .slots
         .iter()
@@ -1161,13 +1179,14 @@ async fn graph_batch_coalesces_cold_runs_and_falls_back_on_tight_headroom() {
     let raw = txn.into_raw();
     assert_eq!(
         (raw.gets, raw.batch_sizes, raw.batch_scan_sizes),
-        (0, vec![], vec![3])
+        (0, vec![3], vec![6])
     );
 
-    // 2. Tight headroom (`working_limit == max_cold`): scans fall back cleanly
-    //    to 1-at-a-time.
+    // 2. Tight headroom (`working_limit == max_cold`): single batch_get(3) still
+    //    coalesces descriptors while scans fall back cleanly to 1-at-a-time.
     let mut tight_txn = fixture.txn();
     let mut tight = GraphBatch::prepare(
+        &mut tight_txn,
         &cold_cache,
         &fixture.manifest,
         &requests,
@@ -1175,6 +1194,7 @@ async fn graph_batch_coalesces_cold_runs_and_falls_back_on_tight_headroom() {
         0,
         &|| Ok(()),
     )
+    .await
     .unwrap();
     for _ in 0..3 {
         tight
@@ -1187,10 +1207,10 @@ async fn graph_batch_coalesces_cold_runs_and_falls_back_on_tight_headroom() {
             .unwrap();
     }
     let tight_raw = tight_txn.into_raw();
-    assert!(tight_raw.batch_sizes.is_empty() && tight_raw.batch_scan_sizes.is_empty());
-    assert_eq!(tight_raw.scans, 3);
+    assert_eq!(tight_raw.batch_sizes, vec![3]);
+    assert_eq!(tight_raw.batch_scan_sizes, vec![2, 2, 2]);
 
-    // 3. Mixed warm/cold: warm pk(2) reads nothing and breaks the cold run.
+    // 3. Mixed warm/cold: warm pk(2) skips GraphDescriptor and breaks the run.
     let warm_cache = PartitionCache::new(W as u64);
     let warm_read = read_graph(
         &mut fixture.txn(),
@@ -1209,8 +1229,17 @@ async fn graph_batch_coalesces_cold_runs_and_falls_back_on_tight_headroom() {
     .unwrap();
     warm_read.restore(&warm_cache, &|| Ok(())).unwrap();
     let mut mixed_txn = fixture.txn();
-    let mut mixed =
-        GraphBatch::prepare(&warm_cache, &fixture.manifest, &requests, W, 0, &|| Ok(())).unwrap();
+    let mut mixed = GraphBatch::prepare(
+        &mut mixed_txn,
+        &warm_cache,
+        &fixture.manifest,
+        &requests,
+        W,
+        0,
+        &|| Ok(()),
+    )
+    .await
+    .unwrap();
     let r0 = mixed
         .next_read(&mut mixed_txn, BatchMemory::fixed(W, 0, 0), &|| Ok(()))
         .await
@@ -1229,17 +1258,14 @@ async fn graph_batch_coalesces_cold_runs_and_falls_back_on_tight_headroom() {
     ));
     let mixed_raw = mixed_txn.into_raw();
     assert_eq!(
-        (
-            mixed_raw.batch_sizes,
-            mixed_raw.batch_scan_sizes,
-            mixed_raw.scans
-        ),
-        (vec![], vec![], 2)
+        (mixed_raw.batch_sizes, mixed_raw.batch_scan_sizes),
+        (vec![2], vec![2, 2])
     );
 
     // 4. Genuine LimitExceeded (`retained_now + cold > working_limit`) fails closed.
     let mut fail_txn = fixture.txn();
     let mut fail = GraphBatch::prepare(
+        &mut fail_txn,
         &cold_cache,
         &fixture.manifest,
         &requests,
@@ -1247,6 +1273,7 @@ async fn graph_batch_coalesces_cold_runs_and_falls_back_on_tight_headroom() {
         0,
         &|| Ok(()),
     )
+    .await
     .unwrap();
     let err = fail
         .next_read(

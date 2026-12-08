@@ -44,7 +44,7 @@ pub(crate) fn beam_width(leaf_beam: u32, level: u32) -> u32 {
 /// admitted entry in order. Check both sides so cancellation cannot start a new
 /// batch after another task runs.
 pub(crate) async fn cooperate(
-    check: &(impl Fn() -> crate::api::Result<()> + Sync),
+    check: &(impl Fn() -> crate::api::Result<()> + Sync + ?Sized),
 ) -> crate::api::Result<()> {
     check()?;
     tokio::task::yield_now().await;

@@ -284,7 +284,7 @@ digests:
 | `PartitionKind` | `level` label | Cached payload | Epoch validation / scope |
 | --- | --- | --- | --- |
 | `Leaf` | `"leaf"` | Columnar SoA `LeafBody` (packed IDs, flat `i8` RaBitQ, `scales`, L2-only `recon_norm_sq`, columnar `LeafColumns`) | Validated against snapshot `Header::cache_epoch`; body counts verified before install |
-| `Internal` / `InternalGraph` | `"internal"` | Shared `Arc<InternalBody>` (child keys, centroids, optional dispersions) or `InternalGraphBody` (plus flat-CSR graph & `GraphDescriptor` metadata) | Validated against snapshot `Header::cache_epoch`; shared across `Internal -> InternalGraph` upgrades and maintenance ([ADR 0023](../adr/0023-committed-internal-routing-cache.md)) |
+| `Internal` / `InternalGraph` | `"internal"` | Shared `Arc<InternalBody>` (child keys, centroids, optional dispersions) or `InternalGraphBody` (`Arc<InternalBody>` anchor + `Arc<Graph>` with embedded `base_keys` + lightweight catch-up overlay) | Validated against snapshot `(Header::cache_epoch, Header::graph_epoch, Header::child_digest)`; supports O(delta) `ChildDelta` catch-up via `lookup_latest_internal` and sharing across `Internal -> InternalGraph` upgrades and maintenance ([ADR 0023](../adr/0023-committed-internal-routing-cache.md), [ADR 0029](../adr/0029-atomic-local-graph-updates.md)) |
 | `Synopsis` | `"synopsis"` | Decoded `PartitionSynopsis` | Non-draining leaves (`state != ReceivingSplit`) keyed by `Header::cache_epoch`; never synthesized from `LeafBody` |
 | `Record` | `"record"` | Validated `Arc<[f32]>` canonical vector (`dim` floats; no payload/fields) | `Ready` leaves only, keyed by `(index_id, tree_key, pk, record_id)` + `Header::cache_epoch` |
 
@@ -296,34 +296,61 @@ historical snapshots). Batch APIs lock each touched shard once per batch and emi
 race to install; items exceeding capacity are served without installation;
 corruption is never cached.
 
-### Graph index bodies
+### Graph index bodies and `ChildDelta` catch-up
 
 The graph reader reuses the query's validated transaction and snapshot Header.
-On `InternalGraph` cache hits, matching Header level, count, and epoch skips the
-`GraphDescriptor` KV read ([ADR 0019](../adr/0019-fail-closed-and-verify-offline.md)).
-On misses or `Internal -> InternalGraph` upgrades (where a late
-projections-only fill cannot downgrade a complete graph body), it admits the
-load from the snapshot Header alone (bounding the encoded topology by its format
-maximum for the node count and `M`), reads the adjacent `ChildEntry` (skipped on
-upgrades), `GraphDescriptor`, and `GraphChunk` keys as one range leg per parent
-in a shared lockstep `batch_scan_raw_validated` (one RTT for single-page
-bodies), and restores the flat-CSR graph (`restore_graph_from_bytes`), validating
-descriptor envelope, XXH3-128 payload checksum, and structural CSR invariants
-fail-closed while deferring the 50 MiB centroid `identity()` hash and full
-layer-0 reachability DFS to `Index::verify` and maintenance transitions.
-Internal partitions with `< GRAPH_MIN_NODES` (64) entries have no graph and route
-via exact scan; missing or corrupt graphs on `>= 64`-entry partitions under
-`PartitionLocalHnsw` fail closed as `Corruption`.
+`Header::graph_epoch` (`0` = no persisted graph; `> 0` = persisted graph
+required) and `Header::cache_epoch` govern cache reuse and loading:
+
+- **Exact cache hit (`cached.cache_epoch == snap.cache_epoch` and `cached.graph_epoch == snap.graph_epoch`)**:
+  Skips `GraphDescriptor`, `GraphChunk`, `ChildDelta`, and `ChildEntry` reads
+  ([ADR 0019](../adr/0019-fail-closed-and-verify-offline.md)).
+- **Warm remote-reader `ChildDelta` catch-up (`cached.cache_epoch <= snap.cache_epoch` and `snap.cache_epoch - cached.cache_epoch <= CHILD_DELTA_WINDOW`)**:
+  `PartitionCache::lookup_latest_internal` (and non-metric `peek_latest_internal`
+  after an already-accounted batch probe) locates the latest cached internal
+  body. When `cached.cache_epoch < snap.cache_epoch`, the reader scans
+  `ChildDelta(P, cached_epoch + 1 ..= snap_epoch)`, verifies exact contiguous
+  epochs fail-closed, replays into net `(added, removed)` canceling add-then-delete
+  pairs, `batch_get`s `ChildEntry(P, net_added)`, updates the homomorphic
+  `child_digest`, and asserts `== header.child_digest` fail-closed (`Corruption`
+  on mismatch):
+  - If `header.graph_epoch == cached.graph_epoch` (and `> 0`): shares the
+    existing `Arc<InternalBody>` anchor and `Arc<Graph>` with zero `GraphChunk`
+    reads and zero full-body copies, attaching only the updated overlay
+    (`anchor_live` bitset + sorted `overlay_added` SoA) at `snap_epoch`.
+  - If `header.graph_epoch > cached.graph_epoch`: fetches only the new
+    `GraphDescriptor` + `GraphChunk`s (streamed via `ChunkAssembler`), compacts
+    `InternalBody` from the cached body + deltas without scanning all
+    `ChildEntry`s, aligns `graph.base_keys`, and attaches the new `Arc<Graph>`.
+- **Cold load (or delta gap `> CHILD_DELTA_WINDOW`)**:
+  Scans `ChildEntry`s (asserting `child_digest` == `header.child_digest`). When
+  `header.graph_epoch > 0` under `PartitionLocalHnsw` (or write HNSW routing),
+  pipelines `ChildEntry` and `GraphChunk` raw scans via `batch_scan_raw_validated`,
+  restores the flat-CSR graph (`restore_graph_from_bytes`), verifies descriptor
+  envelope, offline `base_keys` binding, XXH3-128 payload checksum, and
+  structural CSR invariants fail-closed (missing or corrupt graphs when
+  `graph_epoch > 0` fail closed as `Corruption`), and aligns `graph.base_keys`
+  against the scanned `InternalBody` in one `O(n)` merge (`base_to_anchor` +
+  `anchor_extra_ordinals`). Full layer-0 reachability DFS remains deferred to
+  `Index::verify`. When `header.graph_epoch == 0`, routing falls back to exact
+  scan over `InternalBody`.
+- **100% cache-warmth determinism**: Both warm (`Base + Overlay`) and cold
+  (`base_to_anchor`) `InternalGraphBody` views execute bit-identical
+  tombstone-bridged HNSW search (never scoring tombstoned base nodes),
+  deterministic `added` child scoring, and snapshot-determined
+  `Δ_hard = max(256, n_base / 8)` Exact fallback
+  ([Partition-local HNSW](partition-local-hnsw.md#deterministic-1-hop-tombstone-bridging-and-hard-drift-fallback)).
 
 `RuntimeConfig::routing_working_bytes` (default `256 MiB`) bounds one query's
 retained routing state and graph work independently of cache capacity, admitted
 before each parent expansion via unified `GraphMemoryModel` (`warm_search`,
-`cold_preflight`, `cold_restore`, `restore_bytes`, `build_or_update`,
-`validate_only`) alongside frontier and fallback-parent state; the candidate
-pool's worst case (rerank capacity × maximum Record ID size) is reserved and
-charged once at traversal start. Exceeding it returns `LimitExceeded`. Each parent handle is consumed before
-loading the next; `QueryWorkspace` scratch is private to each query and reused
-across internal visits. Graph exploration consumes no logical partition visits.
+`cold_preflight`, `cold_restore`, `restore_bytes`, `build`, `validate_only`)
+alongside frontier and fallback-parent state; the candidate pool's worst case
+(rerank capacity × maximum Record ID size) is reserved and charged once at
+traversal start. Exceeding it returns `LimitExceeded`. Each parent handle is
+consumed before loading the next; `QueryWorkspace` scratch is private to each
+query and reused across internal visits. Graph exploration consumes no logical
+partition visits.
 
 ## 9. Validation
 

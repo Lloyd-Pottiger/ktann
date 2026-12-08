@@ -22,13 +22,14 @@ use crate::storage::keys::TreeKey;
 use crate::storage::values::{IndexManifest, PartitionHeader, PartitionState, PartitionTransition};
 use crate::storage::{maintenance_hints, topology};
 
-use super::{merge, split};
+use super::{graph, merge, split};
 
 /// The state machine selected by one committed Partition Header.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Action {
     Split,
     Merge,
+    Graph,
 }
 
 /// One directly dispatched Fixup step.
@@ -39,10 +40,6 @@ pub(crate) enum Advance {
     /// An in-flight split or merge is younger than `stalled_timeout`; keep its
     /// persistent hint and re-check after `wait`.
     Deferred { wait: Duration },
-    /// A graph split exposure is waiting on its parent's own topology
-    /// transition; keep its persistent hint, offer `followup` if actionable,
-    /// and rescan once any topology transition completes.
-    WaitingOnTopology { followup: Option<PartitionKey> },
     /// The split state machine ran one bounded step, plus any actionable
     /// post-completion follow-up keys.
     Split {
@@ -56,23 +53,26 @@ pub(crate) enum Advance {
         followups: Vec<PartitionKey>,
         no_ready_target: bool,
     },
+    /// Decoupled asynchronous graph maintenance ran one bounded step.
+    Graph {
+        step: Result<graph::Advance>,
+        /// Whether the committed Header remains immediately actionable
+        /// (e.g., concurrent edits crossed split or soft-drift thresholds).
+        recheck: bool,
+    },
 }
 
 impl Advance {
-    pub(super) const fn split(step: Result<split::Advance>) -> Self {
-        Self::Split {
-            step,
-            followups: [None; 3],
-        }
-    }
-
     pub(super) fn from_split(result: Result<(split::Advance, [Option<PartitionKey>; 3])>) -> Self {
         match result {
             Ok((step, followups)) => Self::Split {
                 step: Ok(step),
                 followups,
             },
-            Err(err) => Self::split(Err(err)),
+            Err(err) => Self::Split {
+                step: Err(err),
+                followups: [None; 3],
+            },
         }
     }
 
@@ -87,6 +87,19 @@ impl Advance {
                 step: Err(err),
                 followups: Vec::new(),
                 no_ready_target: false,
+            },
+        }
+    }
+
+    pub(super) fn from_graph(result: Result<(graph::Advance, bool)>) -> Self {
+        match result {
+            Ok((step, recheck)) => Self::Graph {
+                step: Ok(step),
+                recheck,
+            },
+            Err(err) => Self::Graph {
+                step: Err(err),
+                recheck: false,
             },
         }
     }
@@ -132,6 +145,7 @@ pub(super) fn observe_state_age(state: PartitionTransition, now_unix_millis: u64
 pub(crate) struct StepContext<'a, B: Backend> {
     pub(crate) retry: &'a RetryPolicy,
     pub(crate) runtime: Option<&'a crate::runtime::RuntimeInner<B>>,
+    pub(crate) graph: Option<&'a crate::runtime::graph_maintenance::GraphMaintenance>,
     pub(crate) cache: Option<&'a crate::search::cache::PartitionCache>,
     pub(crate) cancel: Option<&'a tokio_util::sync::CancellationToken>,
     pub(crate) working_bytes: usize,
@@ -151,6 +165,7 @@ impl<'a, B: Backend> StepContext<'a, B> {
         Self {
             retry,
             runtime: None,
+            graph: None,
             cache: None,
             cancel: None,
             working_bytes: RuntimeConfig::default().routing_working_bytes(),
@@ -215,6 +230,7 @@ impl<'a, B: Backend> StepPolicy<'a, B> {
         StepContext {
             retry: self.retry,
             runtime: self.runtime,
+            graph: self.graph,
             cache: self.partition_cache(),
             cancel: self.cancellation(),
             working_bytes: self.working_bytes(),
@@ -282,70 +298,6 @@ pub(crate) async fn advance<B: Backend>(
     let ctx = policy.context();
     observe_state_age(state, started_at_unix_millis);
 
-    if manifest.config().local_graph().is_some() {
-        // Beginning maintenance is state-only (never modifies internal graphs),
-        // and level-1 leaf drains move only leaf entries; only the four
-        // body-modifying transitions (`Splitting`, internal drains, and
-        // zero-count completions) require `graph_topology`.
-        match state {
-            PartitionTransition::Ready { .. } => {}
-            PartitionTransition::DrainingSplit { .. }
-                if header.level() == 1 && header.entry_count() > 0 =>
-            {
-                return Ok(Advance::split(
-                    split::drain_observed(backend, manifest, tree_key, partition, ctx, authority)
-                        .await
-                        .map(|step| match step {
-                            split::DrainStep::Drained { moved, remaining } => {
-                                split::Advance::Drained { moved, remaining }
-                            }
-                            _ => split::Advance::Idle,
-                        }),
-                ));
-            }
-            PartitionTransition::Merging { .. }
-                if header.level() == 1 && header.entry_count() > 0 =>
-            {
-                return Ok(
-                    match merge::drain_observed(
-                        backend, manifest, tree_key, partition, ctx, authority,
-                    )
-                    .await
-                    {
-                        Ok((merge::DrainStep::Drained { moved, remaining }, followups)) => {
-                            Advance::Merge {
-                                step: Ok(merge::Advance::Drained { moved, remaining }),
-                                followups,
-                                no_ready_target: false,
-                            }
-                        }
-                        Ok((merge::DrainStep::NoReadyTarget, _)) => Advance::Merge {
-                            step: Ok(merge::Advance::Stalled),
-                            followups: Vec::new(),
-                            no_ready_target: true,
-                        },
-                        Ok((_, followups)) => Advance::Merge {
-                            step: Ok(merge::Advance::Idle),
-                            followups,
-                            no_ready_target: false,
-                        },
-                        Err(err) => Advance::Merge {
-                            step: Err(err),
-                            followups: Vec::new(),
-                            no_ready_target: false,
-                        },
-                    },
-                );
-            }
-            _ => {
-                return super::graph_topology::advance_graph_step(
-                    backend, manifest, tree_key, partition, policy, authority,
-                )
-                .await;
-            }
-        }
-    }
-
     match selected {
         Action::Split => Ok(Advance::from_split(
             split::advance_observed(
@@ -371,6 +323,43 @@ pub(crate) async fn advance<B: Backend>(
             )
             .await,
         )),
+        Action::Graph => Ok(Advance::from_graph(
+            graph::advance_observed(backend, manifest, tree_key, partition, ctx, authority).await,
+        )),
+    }
+}
+
+/// Runs one unified Fixup step (split, merge, or decoupled graph maintenance)
+/// for integration and crash-recovery tests without spawning background workers.
+#[cfg(feature = "test-support")]
+pub async fn advance_partition<B: Backend>(
+    backend: &B,
+    manifest: &IndexManifest,
+    tree_key: &TreeKey,
+    partition: PartitionKey,
+    now_unix_millis: u64,
+    retry: &RetryPolicy,
+    graph_maint: Option<&crate::runtime::graph_maintenance::GraphMaintenance>,
+) -> Result<()> {
+    let step = advance(
+        backend,
+        manifest,
+        tree_key,
+        partition,
+        StepPolicy {
+            now_unix_millis,
+            recovery: None,
+            runtime: None,
+            graph: graph_maint,
+            retry,
+        },
+    )
+    .await?;
+    match step {
+        Advance::Stale { .. } | Advance::Deferred { .. } => Ok(()),
+        Advance::Split { step, .. } => step.map(|_| ()),
+        Advance::Merge { step, .. } => step.map(|_| ()),
+        Advance::Graph { step, .. } => step.map(|_| ()),
     }
 }
 
@@ -391,6 +380,9 @@ pub(super) fn action(
                 && header.entry_count() < config.min_partition_entries(header.level()) =>
         {
             Some(Action::Merge)
+        }
+        PartitionState::Ready if maintenance_hints::needs_graph_maintenance(config, header) => {
+            Some(Action::Graph)
         }
         PartitionState::Splitting | PartitionState::DrainingSplit => Some(Action::Split),
         PartitionState::Merging => Some(Action::Merge),

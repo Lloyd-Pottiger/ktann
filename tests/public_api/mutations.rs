@@ -14,14 +14,16 @@ use ktann::runtime::Runtime;
 use ktann::storage::backend::{AdmissionBudget, Backend};
 use ktann::storage::keys::{LogicalKey, TreeKey};
 use ktann::storage::values::{
-    ChildEntry, IndexLifecycle, IndexManifest, PartitionHeader, PartitionState, PartitionSynopsis,
-    PartitionTransition, PersistentValue,
+    ChildDelta, ChildEntry, IndexLifecycle, IndexManifest, PartitionHeader, PartitionState,
+    PartitionSynopsis, PartitionTransition, PersistentValue,
 };
 use ktann::storage::{WriteLogicalTxn, tree_manifest};
 use tokio_util::sync::CancellationToken;
 
 use crate::support::builders::{pk, tree_key};
-use crate::support::topology_probe::{header_of, leaf_member_ids, location_of};
+use crate::support::topology_probe::{
+    header_of, leaf_member_ids, location_of, populate_internal_digests, sync_internal_digests,
+};
 use crate::support::{CommitFault, CommitOutcome, MemoryBackend, TestConfig, read_manifest};
 
 fn backend(config: TestConfig) -> MemoryBackend {
@@ -616,7 +618,7 @@ async fn seed_grown_tree(backend: &MemoryBackend, manifest: &IndexManifest, buck
     tree_manifest::create_tree(&mut txn, &key, 0)
         .await
         .expect("create tree");
-    for (key, value) in [
+    let mut seeded = vec![
         header_entry(index, &key, pk(1), 2, 2),
         header_entry(index, &key, pk(2), 1, 0),
         header_entry(index, &key, pk(3), 1, 0),
@@ -624,7 +626,9 @@ async fn seed_grown_tree(backend: &MemoryBackend, manifest: &IndexManifest, buck
         state_entry(index, &key, pk(3)),
         edge_entry(index, &key, pk(1), pk(2), 0.0),
         edge_entry(index, &key, pk(1), pk(3), 10.0),
-    ] {
+    ];
+    populate_internal_digests(&mut seeded);
+    for (key, value) in seeded {
         txn.put(key, value).await.expect("seed topology");
     }
     if manifest.has_synopsis() {
@@ -664,7 +668,9 @@ async fn deepen_tree(backend: &MemoryBackend, manifest: &IndexManifest, bucket: 
             entries.push(synopsis_entry(manifest, &key, partition));
         }
     }
+    populate_internal_digests(&mut entries);
     seed_topology(backend, manifest, entries).await;
+    sync_internal_digests(backend, manifest, &key, &[pk(1)]).await;
 }
 
 /// Widens the seeded three-level tree so each level-two body holds 520 Child
@@ -706,6 +712,7 @@ async fn widen_tree(backend: &MemoryBackend, manifest: &IndexManifest, bucket: i
             }
         }
     }
+    populate_internal_digests(&mut entries);
     for chunk in entries.chunks(128) {
         seed_topology(backend, manifest, chunk.iter().cloned()).await;
     }
@@ -1194,6 +1201,7 @@ async fn batched_routing_scans_each_split_family_body_once() {
         for chunk in entries.chunks(128) {
             seed_topology(&backend, &manifest, chunk.iter().cloned()).await;
         }
+        sync_internal_digests(&backend, &manifest, &key, &[pk(1), pk(2), pk(3)]).await;
 
         for pass in 0..2_u8 {
             backend.reset_operation_counts();
@@ -1313,6 +1321,17 @@ async fn write_routing_cache_reuses_only_matching_committed_bodies() {
                     PartitionHeader::new(2, 3, 1, PartitionState::Ready).expect("header"),
                 ),
             ),
+            (
+                LogicalKey::ChildDelta {
+                    index: id,
+                    tree_key: key.clone(),
+                    partition: pk(1),
+                    epoch: 1,
+                },
+                PersistentValue::ChildDelta(
+                    ChildDelta::new(vec![pk(4)], Vec::new()).expect("child delta"),
+                ),
+            ),
             header_entry(id, &key, pk(4), 1, 0),
             state_entry(id, &key, pk(4)),
             edge_entry(id, &key, pk(1), pk(4), 20.0),
@@ -1321,6 +1340,7 @@ async fn write_routing_cache_reuses_only_matching_committed_bodies() {
             update_entries.push(synopsis_entry(&manifest, &key, pk(4)));
         }
         seed_topology(&backend, &manifest, update_entries).await;
+        sync_internal_digests(&backend, &manifest, &key, &[pk(1)]).await;
         backend.reset_operation_counts();
         index
             .insert(record_1d(b"c", 20.0, 1))

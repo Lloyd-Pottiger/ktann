@@ -41,10 +41,6 @@
 //!   at exact count zero. A merge with no legal target never starts; a
 //!   `Merging` partition whose targets disappeared stalls searchable and
 //!   never reverts to `Ready`.
-//!
-//! Graph indexes use [`super::graph_topology::advance`] for body-changing
-//! steps. These direct drivers reject such operations because graph preparation
-//! requires the caller's bounded native executor.
 
 use bytes::Bytes;
 
@@ -197,9 +193,6 @@ pub async fn drain_batch<B: Backend>(
     else {
         return Ok(DrainStep::SourceAdvanced);
     };
-    if manifest.config().local_graph().is_some() && observed.header.level() > 1 {
-        return Err(Error::invalid_argument());
-    }
     drain_observed(
         backend,
         manifest,
@@ -396,9 +389,6 @@ pub async fn complete_merge<B: Backend>(
     source: PartitionKey,
     retry: &RetryPolicy,
 ) -> Result<topology::MergeCompletion> {
-    if manifest.config().local_graph().is_some() {
-        return Err(Error::invalid_argument());
-    }
     complete_merge_outcome(
         backend,
         manifest,
@@ -427,8 +417,7 @@ async fn complete_merge_outcome<B: Backend>(
         |txn| {
             writes::boxed_step(async move {
                 let outcome =
-                    topology::finalize_merge_with_parent(txn, tree_key, source, removal, None)
-                        .await?;
+                    topology::finalize_merge_outcome(txn, tree_key, source, removal).await?;
                 Ok(writes::StepControl::Commit(outcome))
             })
         },
@@ -455,9 +444,6 @@ pub async fn advance<B: Backend>(
     started_at_unix_millis: u64,
     retry: &RetryPolicy,
 ) -> Result<Advance> {
-    if manifest.config().local_graph().is_some() {
-        return Err(Error::invalid_argument());
-    }
     let observed = reads::open_authority_read(backend, manifest, tree_key, partition).await?;
     // Nothing was ever persisted here, or a completed merge already removed
     // every value: nothing to advance.

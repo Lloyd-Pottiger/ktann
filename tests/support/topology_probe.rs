@@ -11,11 +11,12 @@ use ktann::api::{
 use ktann::maintenance::routing::route_leaf;
 use ktann::maintenance::{merge, split};
 use ktann::runtime::{RetryPolicy, Runtime};
-use ktann::storage::backend::{AdmissionBudget, Capabilities, ScanLimits, WriteTxn};
+use ktann::storage::backend::{AdmissionBudget, Backend, Capabilities, ScanLimits, WriteTxn};
 use ktann::storage::keys::{LogicalKey, TreeKey};
 use ktann::storage::values::{
     ChildEntry, DrainHeader, IndexManifest, LeafEntry, PartitionCentroid, PartitionHeader,
     PartitionState, PartitionSynopsis, PartitionTransition, PersistentValue, RecordLocation,
+    child_entry_digest_u128,
 };
 use ktann::storage::{LogicalRange, WriteLogicalTxn};
 
@@ -740,6 +741,9 @@ pub async fn stage_drained_branch<T: WriteTxn>(
     source_state: PartitionTransition,
 ) {
     let index = manifest.logical_index_id();
+    let root_digest = child_entry_digest_u128(pk(2), &[0.0], 0.0)
+        .wrapping_add(child_entry_digest_u128(pk(3), &[10.0], 0.0))
+        .to_be_bytes();
     txn.put(
         LogicalKey::Header {
             index,
@@ -747,7 +751,8 @@ pub async fn stage_drained_branch<T: WriteTxn>(
             partition: pk(1),
         },
         PersistentValue::PartitionHeader(
-            PartitionHeader::new(2, 2, 0, PartitionState::Ready).unwrap(),
+            PartitionHeader::new_internal(2, 2, 0, PartitionState::Ready, 2, 0, 0, root_digest)
+                .unwrap(),
         ),
     )
     .await
@@ -913,11 +918,121 @@ impl<'a> TreeKeys<'a> {
     }
 }
 
-/// Applies a sequence of typed puts inside the caller's explicit transaction.
+/// Fills canonical `child_digest` values on synthetic internal `PartitionHeader`s
+/// whose digest is still zero when their `ChildEntry` rows are present in `entries`.
+pub fn populate_internal_digests(entries: &mut [(LogicalKey, PersistentValue)]) {
+    let mut digests: BTreeMap<(LogicalIndexId, TreeKey, PartitionKey), u128> = BTreeMap::new();
+    for (key, value) in entries.iter() {
+        if let (
+            LogicalKey::ChildEntry {
+                index,
+                tree_key,
+                partition,
+                ..
+            },
+            PersistentValue::ChildEntry(entry),
+        ) = (key, value)
+        {
+            let sum = digests
+                .entry((*index, tree_key.clone(), *partition))
+                .or_insert(0);
+            *sum = sum.wrapping_add(child_entry_digest_u128(
+                entry.child(),
+                entry.centroid(),
+                entry.model().dispersion(),
+            ));
+        }
+    }
+    for (key, value) in entries.iter_mut() {
+        if let (
+            LogicalKey::Header {
+                index,
+                tree_key,
+                partition,
+            },
+            PersistentValue::PartitionHeader(hdr),
+        ) = (key, value)
+            && hdr.level() > 1
+            && hdr.child_digest() == [0; 16]
+            && let Some(&sum) = digests.get(&(*index, tree_key.clone(), *partition))
+        {
+            *hdr = PartitionHeader::new_internal(
+                hdr.level(),
+                hdr.entry_count(),
+                hdr.cache_epoch(),
+                hdr.state(),
+                hdr.child_edits().max(u64::from(hdr.entry_count())),
+                hdr.graph_epoch(),
+                hdr.graph_edits(),
+                sum.to_be_bytes(),
+            )
+            .expect("valid internal header");
+        }
+    }
+}
+
+/// Recomputes and writes canonical `child_digest` on the committed `Header`s of
+/// `partitions` from their current committed `ChildEntry` rows.
+pub async fn sync_internal_digests(
+    backend: &MemoryBackend,
+    manifest: &IndexManifest,
+    tree_key: &TreeKey,
+    partitions: &[PartitionKey],
+) {
+    let mut txn = WriteLogicalTxn::for_index(
+        backend.begin_write().await.expect("begin write"),
+        manifest,
+        backend.hard_limits(),
+        backend.admission_budget(),
+    );
+    for &partition in partitions {
+        let Some(hdr) = header_of(backend, manifest, tree_key, partition).await else {
+            continue;
+        };
+        if hdr.level() <= 1 {
+            continue;
+        }
+        let mut sum = 0_u128;
+        for entry in scan_child_entries(backend, manifest, tree_key, partition).await {
+            sum = sum.wrapping_add(child_entry_digest_u128(
+                entry.child(),
+                entry.centroid(),
+                entry.model().dispersion(),
+            ));
+        }
+        let updated = PartitionHeader::new_internal(
+            hdr.level(),
+            hdr.entry_count(),
+            hdr.cache_epoch(),
+            hdr.state(),
+            hdr.child_edits().max(u64::from(hdr.entry_count())),
+            hdr.graph_epoch(),
+            hdr.graph_edits(),
+            sum.to_be_bytes(),
+        )
+        .expect("internal header");
+        txn.put(
+            LogicalKey::Header {
+                index: manifest.logical_index_id(),
+                tree_key: tree_key.clone(),
+                partition,
+            },
+            PersistentValue::PartitionHeader(updated),
+        )
+        .await
+        .expect("put synced header");
+    }
+    txn.commit().await.expect("commit synced digests");
+}
+
+/// Applies a sequence of typed puts inside the caller's explicit transaction,
+/// populating canonical `child_digest` on staged internal headers.
 pub async fn put_entries<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     entries: impl IntoIterator<Item = (LogicalKey, PersistentValue)>,
 ) {
+    let mut entries: Vec<_> = entries.into_iter().collect();
+    populate_internal_digests(&mut entries);
     for (key, value) in entries {
         txn.put(key, value).await.expect("put fixture entry");
     }

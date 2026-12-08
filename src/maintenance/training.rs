@@ -47,7 +47,7 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
-use crate::search::cache::{CacheKeyRef, CachedBody, PartitionCache, PartitionKind};
+use crate::search::cache::PartitionCache;
 use crate::search::numeric::{
     VectorKernel, add_to_centroid_sum, compare_finite, finish_centroid_mean_raw,
 };
@@ -162,39 +162,28 @@ pub async fn train_split_centroids<T: ReadOps>(
 /// never copy tens of megabytes on the Tokio async executor thread.
 enum TrainingVectors {
     Owned(Vec<f32>),
-    Cached(Arc<CachedBody>),
+    Cached(Arc<crate::search::cache::InternalBody>),
 }
 
 impl TrainingVectors {
     fn len(&self) -> Result<usize> {
         match self {
             Self::Owned(flat) => Ok(flat.len()),
-            Self::Cached(cached) => Ok(cached
-                .internal_body()
-                .ok_or_else(|| Error::new(ErrorKind::Corruption))?
-                .centroids()
-                .len()),
+            Self::Cached(body) => Ok(body.centroids().len()),
         }
     }
 
     fn as_slice(&self) -> Result<&[f32]> {
         match self {
             Self::Owned(flat) => Ok(flat.as_slice()),
-            Self::Cached(cached) => Ok(cached
-                .internal_body()
-                .ok_or_else(|| Error::new(ErrorKind::Corruption))?
-                .centroids()),
+            Self::Cached(body) => Ok(body.centroids()),
         }
     }
 
     fn into_owned_vec(self) -> Result<Vec<f32>> {
         match self {
             Self::Owned(flat) => Ok(flat),
-            Self::Cached(cached) => Ok(cached
-                .internal_body()
-                .ok_or_else(|| Error::new(ErrorKind::Corruption))?
-                .centroids()
-                .to_vec()),
+            Self::Cached(body) => Ok(body.centroids().to_vec()),
         }
     }
 }
@@ -327,21 +316,37 @@ async fn load_internal_source<T: ReadOps>(
     cancel: Option<&CancellationToken>,
 ) -> Result<TrainingVectors> {
     let dim = manifest.config().dimension();
-    if let Some(cache) = cache.filter(|cache| cache.capacity_bytes() > 0) {
-        let key = CacheKeyRef::new(
+    if let Some(cache) = cache.filter(|cache| cache.capacity_bytes() > 0)
+        && let Some(cached) = cache.lookup_latest_internal(
             manifest.logical_index_id(),
             tree_key,
             source,
-            PartitionKind::Internal,
-        );
-        if let Some(cached) = cache.lookup_ref(key, header.cache_epoch()) {
-            let body = cached
-                .internal_body()
-                .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-            if body.len() != header.entry_count() as usize || body.dimension() != dim {
+            header.cache_epoch(),
+        )
+    {
+        if cached.matches_internal_header(header) {
+            let body = cached.compact_internal_body()?;
+            if body.dimension() != dim {
                 return Err(Error::new(ErrorKind::Corruption));
             }
-            return Ok(TrainingVectors::Cached(cached));
+            return Ok(TrainingVectors::Cached(body));
+        }
+        if cached.can_catch_up_internal(header) {
+            let body = crate::search::cache::catch_up_internal_body(
+                txn,
+                manifest,
+                tree_key,
+                source,
+                header,
+                &cached,
+                Some(cache),
+                &|| check_cancel(cancel),
+            )
+            .await?;
+            if body.dimension() != dim {
+                return Err(Error::new(ErrorKind::Corruption));
+            }
+            return Ok(TrainingVectors::Cached(body));
         }
     }
 
@@ -601,7 +606,7 @@ mod tests {
 
     use super::*;
     use crate::api::{IndexConfig, Metric};
-    use crate::search::cache::{CacheKey, CachedBody, InternalBody};
+    use crate::search::cache::{CacheKey, CachedBody, InternalBody, PartitionKind};
     use crate::storage::keys;
     use crate::storage::test_support::{MockReadTxn, empty_tree_key, id, pk};
     use crate::storage::values::{ChildEntry, IndexLifecycle, PartitionState, PersistentValue};
@@ -1103,13 +1108,22 @@ mod tests {
             ChildEntry::new(pk(12), vec![10.0, 0.0]),
             ChildEntry::new(pk(13), vec![11.0, 0.0]),
         ];
-        let header =
-            PartitionHeader::new(2, entries.len() as u32, 7, PartitionState::Splitting).unwrap();
         let body = InternalBody::try_from_child_entries(&entries, 2, &|| Ok(())).unwrap();
+        let header = PartitionHeader::new_internal(
+            2,
+            entries.len() as u32,
+            7,
+            PartitionState::Splitting,
+            entries.len() as u64,
+            0,
+            0,
+            body.child_digest(),
+        )
+        .unwrap();
         let cache = PartitionCache::new(1 << 20);
         cache.install(
             CacheKey::new(index, tree.clone(), pk(1), PartitionKind::Internal),
-            std::sync::Arc::new(CachedBody::from_internal_body(7, body)),
+            std::sync::Arc::new(CachedBody::from_internal_body(7, 2, body)),
         );
 
         // Warm epoch hit must succeed with zero scans (MockReadTxn::with_failing_scans).
@@ -1139,8 +1153,17 @@ mod tests {
                 )
             })
             .collect();
-        let stale_header =
-            PartitionHeader::new(2, entries.len() as u32, 8, PartitionState::Splitting).unwrap();
+        let stale_header = PartitionHeader::new_internal(
+            2,
+            entries.len() as u32,
+            7 + crate::storage::values::CHILD_DELTA_WINDOW + 1,
+            PartitionState::Splitting,
+            entries.len() as u64,
+            0,
+            0,
+            header.child_digest(),
+        )
+        .unwrap();
         let read = ReadLogicalTxn::for_index(MockReadTxn::new(rows), &manifest);
         let scanned =
             train_split_centroids_observed(read, &tree, pk(1), stale_header, Some(&cache), None)
@@ -1169,12 +1192,22 @@ mod tests {
             entries.push(ChildEntry::new(child, vec.clone()));
             ref_entries.push((child, vec.into_boxed_slice()));
         }
-        let header = PartitionHeader::new(2, count as u32, 3, PartitionState::Splitting).unwrap();
         let body = InternalBody::try_from_child_entries(&entries, dim, &|| Ok(())).unwrap();
+        let header = PartitionHeader::new_internal(
+            2,
+            count as u32,
+            3,
+            PartitionState::Splitting,
+            count as u64,
+            0,
+            0,
+            body.child_digest(),
+        )
+        .unwrap();
         let cache = PartitionCache::new(4 * 1024 * 1024);
         cache.install(
             CacheKey::new(index, tree.clone(), pk(1), PartitionKind::Internal),
-            std::sync::Arc::new(CachedBody::from_internal_body(3, body)),
+            std::sync::Arc::new(CachedBody::from_internal_body(3, 2, body)),
         );
 
         let expected = reference_train(manifest.vector_kernel().unwrap(), 2, ref_entries)

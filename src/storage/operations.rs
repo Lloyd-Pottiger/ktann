@@ -243,27 +243,6 @@ impl LogicalRange {
         )
     }
 
-    /// Selects one internal partition's complete local graph body span:
-    /// Child Entries (when `include_children`), `GraphDescriptor`, and every
-    /// `GraphChunk`, in key order.
-    pub(crate) fn graph_body(
-        manifest: &IndexManifest,
-        tree_key: &TreeKey,
-        partition: crate::api::PartitionKey,
-        include_children: bool,
-    ) -> Result<Self> {
-        Self::bind_partition(
-            manifest,
-            tree_key,
-            keys::graph_body_range(
-                manifest.logical_index_id(),
-                tree_key,
-                partition,
-                include_children,
-            ),
-        )
-    }
-
     /// Scans the complete numbered chunk range of one partition-local graph.
     pub fn graph_chunks(
         manifest: &IndexManifest,
@@ -275,6 +254,39 @@ impl LogicalRange {
             tree_key,
             keys::graph_chunk_range(manifest.logical_index_id(), tree_key, partition),
         )
+    }
+
+    /// Selects every persisted `ChildDelta` owned by one internal partition.
+    pub fn child_deltas(
+        manifest: &IndexManifest,
+        tree_key: &TreeKey,
+        partition: crate::api::PartitionKey,
+    ) -> Result<Self> {
+        Self::bind_partition(
+            manifest,
+            tree_key,
+            keys::child_delta_range(manifest.logical_index_id(), tree_key, partition),
+        )
+    }
+
+    /// Selects the exact inclusive `ChildDelta` epoch window `from_epoch..=to_epoch`
+    /// owned by one internal partition.
+    pub(crate) fn child_deltas_window(
+        manifest: &IndexManifest,
+        tree_key: &TreeKey,
+        partition: crate::api::PartitionKey,
+        from_epoch: u64,
+        to_epoch: u64,
+    ) -> Result<Self> {
+        let raw = keys::child_delta_epoch_range(
+            manifest.logical_index_id(),
+            tree_key,
+            partition,
+            from_epoch,
+            to_epoch,
+        )
+        .ok_or_else(Error::invalid_argument)?;
+        Self::bind_partition(manifest, tree_key, raw)
     }
 
     /// Binds one raw range to the Manifest's Logical Index ID and Tree Key

@@ -1423,10 +1423,11 @@ fn graph_envelope_golden_bounds_and_malformed_values() {
     };
     // Canonical GraphDescriptor: 1B tag (0x12) + 4B nodes + 8B epoch + 8B bytes +
     // 16B XXH3-128 binding + 16B XXH3-128 checksum (53 bytes total).
+    let min_bytes = 16_u64 + u64::from(GRAPH_MIN_NODES) * 8;
     let mut golden = vec![0x12];
     golden.extend_from_slice(&GRAPH_MIN_NODES.to_be_bytes());
     golden.extend_from_slice(&42_u64.to_be_bytes());
-    golden.extend_from_slice(&128_u64.to_be_bytes());
+    golden.extend_from_slice(&min_bytes.to_be_bytes());
     golden.extend_from_slice(&[7; 16]);
     golden.extend_from_slice(&[8; 16]);
     assert_eq!(golden.len(), 53);
@@ -1437,13 +1438,14 @@ fn graph_envelope_golden_bounds_and_malformed_values() {
     for length in 0..golden.len() {
         assert_corrupt(codec.decode(&descriptor_key, Bytes::copy_from_slice(&golden[..length])));
     }
-    // Reject wrong value tag, nodes < GRAPH_MIN_NODES (0, 63), nodes > MAX_GRAPH_NODES,
-    // and bytes < COMPACT_HEADER_BYTES (16) or > encoded_bound.
+    // Reject wrong value tag, nodes < GRAPH_MIN_NODES (0, 63), epoch == 0,
+    // nodes > MAX_GRAPH_NODES, and bytes < COMPACT_HEADER_BYTES + nodes * 8 or > encoded_bound.
     for (offset, value) in [
         (0, 0x13),
         (4, 0),
         (4, (GRAPH_MIN_NODES - 1) as u8),
-        (20, 15),
+        (12, 0),
+        (20, (min_bytes as u8).wrapping_sub(1)),
         (1, 255),
         (13, 255),
     ] {
@@ -1471,6 +1473,51 @@ fn graph_envelope_golden_bounds_and_malformed_values() {
         ))
         .unwrap();
     assert_eq!(full.len(), MAX_GRAPH_VALUE_BYTES);
+
+    // Internal PartitionHeader invariants:
+    // - graph_epoch > 0 requires graph_edits > 0
+    // - graph_epoch > 0 && graph_epoch == cache_epoch requires graph_edits == child_edits
+    // - graph_epoch == 0 at cache_epoch == 0 allows child_edits >= entry_count and graph_edits == 0
+    let valid_zero_graph =
+        PartitionHeader::new_internal(2, 2, 0, PartitionState::Ready, 2, 0, 0, [1; 16])
+            .expect("zero graph_epoch at epoch 0 is valid");
+    let valid_synced_graph =
+        PartitionHeader::new_internal(2, 64, 5, PartitionState::Ready, 70, 5, 70, [2; 16])
+            .expect("synced graph_epoch == cache_epoch with graph_edits == child_edits is valid");
+    assert_eq!(valid_zero_graph.graph_epoch(), 0);
+    assert_eq!(valid_synced_graph.graph_edits(), 70);
+    assert!(
+        PartitionHeader::new_internal(2, 64, 5, PartitionState::Ready, 70, 5, 0, [2; 16]).is_err()
+    );
+    assert!(
+        PartitionHeader::new_internal(2, 64, 5, PartitionState::Ready, 70, 5, 69, [2; 16]).is_err()
+    );
+    // Tampering encoded internal header bytes on disk fails closed as Corruption.
+    let index_manifest = minimal_manifest();
+    let index_codec = ValueCodec::for_index(&index_manifest);
+    let header_key = LogicalKey::Header {
+        index: index_manifest.logical_index_id(),
+        tree_key: TreeKey::encode(&[], &[]).unwrap(),
+        partition: pk(2),
+    };
+    let encoded_hdr = index_codec
+        .encode(&PersistentValue::PartitionHeader(valid_synced_graph))
+        .unwrap();
+    // Layout: [0x07][level:4][count:4][cache_epoch:8][state:1][child_edits:8][graph_epoch:8][graph_edits:8][digest:16]
+    let mut bad_zero_edits = encoded_hdr.clone();
+    bad_zero_edits[34..42].copy_from_slice(&0_u64.to_be_bytes());
+    assert_corrupt(index_codec.decode(&header_key, Bytes::from(bad_zero_edits.clone())));
+    assert_corrupt(
+        PartitionHeader::decode_raw(Bytes::from(bad_zero_edits))
+            .map(PersistentValue::PartitionHeader),
+    );
+    let mut bad_mismatched_edits = encoded_hdr;
+    bad_mismatched_edits[34..42].copy_from_slice(&69_u64.to_be_bytes());
+    assert_corrupt(index_codec.decode(&header_key, Bytes::from(bad_mismatched_edits.clone())));
+    assert_corrupt(
+        PartitionHeader::decode_raw(Bytes::from(bad_mismatched_edits))
+            .map(PersistentValue::PartitionHeader),
+    );
     assert_corrupt(codec.decode(&chunk_key, Bytes::from_static(&[0x13, 0, 0, 0, 0])));
     let mut oversize = vec![0x13];
     oversize.extend_from_slice(&((GRAPH_CHUNK_BYTES + 1) as u32).to_be_bytes());

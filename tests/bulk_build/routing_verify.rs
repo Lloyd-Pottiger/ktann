@@ -192,6 +192,9 @@ async fn every_graph_partition_is_audited_even_after_warming_search() {
             vec![900.0; 3],
         )))
         .unwrap();
+    // Modifying a ChildEntry centroid breaks both the parent Header's
+    // homomorphic `child_digest` and the cross-partition `Centroid == ChildEntry`
+    // invariant while keeping the graph's offline `base_keys` binding intact.
     replace(&memory, child.key().clone(), Some(Bytes::from(changed))).await;
     let report = index.verify(VerifyOptions::default()).await.unwrap();
     assert!(
@@ -199,7 +202,7 @@ async fn every_graph_partition_is_audited_even_after_warming_search() {
             && report
                 .issues
                 .iter()
-                .any(|i| i.kind == VerifyIssueKind::InvalidEncoding)
+                .any(|i| i.kind == VerifyIssueKind::Membership)
     );
     replace(&memory, child.key().clone(), Some(child.value().clone())).await;
     // The graph still matches its Child Entries, but those projections no
@@ -238,15 +241,26 @@ async fn every_graph_partition_is_audited_even_after_warming_search() {
         .filter(|(p, _)| p == disconnected_parent)
         .collect();
     assert_eq!(parent_chunks.len(), 1);
-    let m = manifest.config().local_graph().unwrap().m() as u16;
+    let m = manifest.config().local_graph().unwrap().m() as u8;
     let n = nodes as usize;
-    let mut disconnected_bytes = Vec::with_capacity(12 + 2 * n);
-    disconnected_bytes.extend_from_slice(&nodes.to_le_bytes());
-    disconnected_bytes.extend_from_slice(&m.to_le_bytes());
+    let orig_chunk_key = keys::decode_key(&[], parent_chunks[0].1.key()).unwrap();
+    let PersistentValue::GraphChunk(orig_chunk) = codec
+        .decode(&orig_chunk_key, parent_chunks[0].1.value().clone())
+        .unwrap()
+    else {
+        panic!("expected graph chunk");
+    };
+    let orig_base_keys = &orig_chunk.bytes()[16..16 + n * 8];
+    let mut disconnected_bytes = Vec::with_capacity(16 + n * 10);
+    disconnected_bytes.extend_from_slice(&(nodes as u16).to_le_bytes());
+    disconnected_bytes.push(m);
     disconnected_bytes.push(0); // max_level
-    disconnected_bytes.push(0); // reserved
-    disconnected_bytes.extend_from_slice(&0_u32.to_le_bytes()); // entry
-    disconnected_bytes.resize(12 + 2 * n, 0); // all levels 0, all layer-0 degrees 0
+    disconnected_bytes.extend_from_slice(&0_u16.to_le_bytes()); // entry
+    disconnected_bytes.extend_from_slice(&0_u16.to_le_bytes()); // reserved
+    disconnected_bytes.extend_from_slice(&0_u32.to_le_bytes()); // total_l0_edges
+    disconnected_bytes.extend_from_slice(&0_u32.to_le_bytes()); // total_upper_edges
+    disconnected_bytes.extend_from_slice(orig_base_keys);
+    disconnected_bytes.resize(16 + n * 10, 0); // all levels 0, all layer-0 degrees 0
     let mut payload_hash = xxhash_rust::xxh3::Xxh3::with_seed(0x4b54_414e_4e01_6703);
     payload_hash.update(&disconnected_bytes);
     // Patch only `bytes` (13..21) and `checksum` (37..53), preserving `nodes`,

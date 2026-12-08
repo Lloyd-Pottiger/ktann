@@ -6,8 +6,8 @@ search internals, and maintenance states are defined by their own modules.
 Public crate modules are narrowed to `api`, `bulk`, `runtime`, and `storage`
 (where `storage` publicly exposes only the adapter seam `storage::backend`,
 `storage::TransactionSize`, and `storage::keys::KeyRange`), plus opt-in
-`benchmark` (`feature = "benchmark"`) and hidden `test_support`
-(`feature = "test-support"`). Internal storage codecs/operations, `maintenance`,
+`benchmark` (`feature = "benchmark"`) and internal test helpers exposed only
+under `feature = "test-support"`. Internal storage codecs/operations, `maintenance`,
 and `search` remain crate-private in production builds.
 
 ## 1. Handles and lifecycle

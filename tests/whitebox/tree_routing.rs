@@ -74,8 +74,9 @@ fn edge(child: PartitionKey, centroid: f32) -> PersistentValue {
 async fn write_topology(
     backend: &MemoryBackend,
     manifest: &IndexManifest,
-    values: Vec<(LogicalKey, PersistentValue)>,
+    mut values: Vec<(LogicalKey, PersistentValue)>,
 ) {
+    crate::support::topology_probe::populate_internal_digests(&mut values);
     let mut txn = write_txn(backend, manifest).await;
     for (key, value) in values {
         txn.put(key, value).await.expect("put topology");
@@ -119,7 +120,7 @@ async fn move_edge_under_new_parent(
     txn.delete(edge_key_at(key, pk(1), pk(3)))
         .await
         .expect("delete sibling edge");
-    for (key, value) in [
+    let mut entries = vec![
         (header_key_at(key, pk(1)), header(3, 2)),
         (header_key_at(key, pk(4)), header(2, 2)),
         (header_key_at(key, pk(6)), header(2, 2)),
@@ -135,7 +136,9 @@ async fn move_edge_under_new_parent(
         (edge_key_at(key, pk(4), pk(5)), edge(pk(5), 2.0)),
         (edge_key_at(key, pk(6), pk(3)), edge(pk(3), 10.0)),
         (edge_key_at(key, pk(6), pk(7)), edge(pk(7), 12.0)),
-    ] {
+    ];
+    crate::support::topology_probe::populate_internal_digests(&mut entries);
+    for (key, value) in entries {
         txn.put(key, value).await.expect("put moved topology");
     }
     txn.commit().await.expect("commit move");

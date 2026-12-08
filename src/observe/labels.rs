@@ -149,6 +149,8 @@ define_label_enum! {
         SplitFixup => "split_fixup",
         /// One merge Fixup write step.
         MergeFixup => "merge_fixup",
+        /// One asynchronous partition-local graph Fixup write step.
+        GraphFixup => "graph_fixup",
     }
 }
 
@@ -356,6 +358,8 @@ define_label_enum! {
         Split => "split",
         /// The merge state machine.
         Merge => "merge",
+        /// Asynchronous partition-local graph build, rebuild, or drop.
+        Graph => "graph",
     }
 }
 

@@ -26,7 +26,7 @@ use ktann::api::{
     DataType, FieldId, FieldSchema, Index, IndexConfig, LogicalIndexId, Metric, Mutation,
     PartitionKey, Record, RuntimeConfig, SearchRequest, Value,
 };
-use ktann::maintenance::graph_topology;
+use ktann::maintenance::fixup;
 use ktann::runtime::{GraphMaintenance, RetryPolicy, Runtime};
 use ktann::storage::ReadLogicalTxn;
 use ktann::storage::backend::{Backend, Capabilities, ReadOps, ScanLimits, WriteTxn};
@@ -811,38 +811,38 @@ async fn crash_restart_recovers_all_actionable_and_intermediate_states_without_s
     // Bucket 1: oversized Ready root (already actionable with persisted hint).
 
     // Bucket 2: Splitting source.
-    graph_topology::advance(
+    fixup::advance_partition(
         &backend,
         &manifest,
         &tree_key_for(2),
         root,
         1_000,
         &retry,
-        &graph,
+        Some(&graph),
     )
     .await
     .expect("begin split bucket 2");
 
     // Bucket 3: DrainingSplit source + two ReceivingSplit targets.
-    graph_topology::advance(
+    fixup::advance_partition(
         &backend,
         &manifest,
         &tree_key_for(3),
         root,
         1_000,
         &retry,
-        &graph,
+        Some(&graph),
     )
     .await
     .expect("begin split bucket 3");
-    graph_topology::advance(
+    fixup::advance_partition(
         &backend,
         &manifest,
         &tree_key_for(3),
         root,
         1_001,
         &retry,
-        &graph,
+        Some(&graph),
     )
     .await
     .expect("expose split bucket 3");
@@ -853,9 +853,17 @@ async fn crash_restart_recovers_all_actionable_and_intermediate_states_without_s
     for bucket in [4_i64, 5_i64] {
         let tk = tree_key_for(bucket);
         for step in 0..16_u64 {
-            graph_topology::advance(&backend, &manifest, &tk, root, 1_000 + step, &retry, &graph)
-                .await
-                .expect("complete split");
+            fixup::advance_partition(
+                &backend,
+                &manifest,
+                &tk,
+                root,
+                1_000 + step,
+                &retry,
+                Some(&graph),
+            )
+            .await
+            .expect("complete split");
             let partitions = audit::list_partitions(&backend, index_id)
                 .await
                 .expect("list partitions");
@@ -885,14 +893,14 @@ async fn crash_restart_recovers_all_actionable_and_intermediate_states_without_s
     }
 
     // Bucket 5: advance the undersized leaf into durable Merging state.
-    graph_topology::advance(
+    fixup::advance_partition(
         &backend,
         &manifest,
         &tree_key_for(5),
         underfilled_leaf_5.expect("bucket 5 leaf"),
         1_000,
         &retry,
-        &graph,
+        Some(&graph),
     )
     .await
     .expect("begin merge bucket 5");
@@ -1022,14 +1030,14 @@ async fn search_is_strictly_read_only_and_enqueues_no_fixups() {
     let seed_config = runtime_config(0, 4, 1);
     let retry = RetryPolicy::for_fixup(&seed_config);
     let graph = GraphMaintenance::new(&seed_config, CancellationToken::new());
-    graph_topology::advance(
+    fixup::advance_partition(
         &backend,
         &manifest,
         &tree_key_for(7),
         PartitionKey::new(1).expect("root"),
         1_000,
         &retry,
-        &graph,
+        Some(&graph),
     )
     .await
     .expect("begin split");

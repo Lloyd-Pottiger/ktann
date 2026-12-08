@@ -1,4 +1,4 @@
-//! Paged discovery, snapshot-proof rejection, and conflict-read coverage.
+//! Paged discovery, incoming-edge resolution, and conflict-read coverage.
 use super::*;
 use crate::api::{IndexConfig, LogicalIndexId, Metric};
 use crate::storage::ReadLogicalTxn;
@@ -113,178 +113,6 @@ fn raw(manifest: &IndexManifest, rows: &[(LogicalKey, PersistentValue)]) -> Mock
             codec.encode_for_key(key, value).unwrap(),
         )
     }))
-}
-
-#[tokio::test]
-async fn proof_isolates_distinct_parents_and_rejects_stale_or_corrupt_edges() {
-    let (manifest, tree, rows) = fixture();
-    let index = manifest.logical_index_id();
-    let mut read = ReadLogicalTxn::for_index(raw(&manifest, &rows), &manifest);
-    let incoming = find_incoming_edge(&mut read, &manifest, &tree, pk(4), 1)
-        .await
-        .unwrap();
-    assert_eq!(incoming.as_ref().unwrap().0, pk(2));
-    let proof = IncomingEdgeProof::read(&mut read, &manifest, &tree, pk(4), 1)
-        .await
-        .unwrap();
-    assert_eq!(proof.parent(), pk(2));
-    // Each call descends from level 3 to level 2 by scanning only the root's
-    // child range raw-only (single leg -> `scan`, skipping root State and
-    // redundant root Header reads), then resolves `pk(4)` at level 2 via point
-    // reads without scanning the two level-2 bodies.
-    let raw_stats = read.into_raw();
-    assert_eq!(raw_stats.scans, 2);
-    assert!(raw_stats.batch_scan_sizes.is_empty());
-    assert_eq!(raw_stats.gets, 2);
-
-    // Missing or duplicate incoming edges in the discovery snapshot fail closed.
-    let mut missing_edge = rows.clone();
-    missing_edge.retain(|(key, _)| {
-        !matches!(
-            key,
-            LogicalKey::ChildEntry { partition, child, .. }
-                if *partition == pk(2) && *child == pk(4)
-        )
-    });
-    let mut read = ReadLogicalTxn::for_index(raw(&manifest, &missing_edge), &manifest);
-    assert_eq!(
-        IncomingEdgeProof::read(&mut read, &manifest, &tree, pk(4), 1)
-            .await
-            .unwrap_err()
-            .kind(),
-        crate::api::ErrorKind::Corruption,
-    );
-
-    let mut duplicate_edge = rows.clone();
-    duplicate_edge.push((
-        LogicalKey::ChildEntry {
-            index,
-            tree_key: tree.clone(),
-            partition: pk(3),
-            child: pk(4),
-        },
-        PersistentValue::ChildEntry(ChildEntry::new(pk(4), vec![1.0, 0.0])),
-    ));
-    let mut read = ReadLogicalTxn::for_index(raw(&manifest, &duplicate_edge), &manifest);
-    assert_eq!(
-        IncomingEdgeProof::read(&mut read, &manifest, &tree, pk(4), 1)
-            .await
-            .unwrap_err()
-            .kind(),
-        crate::api::ErrorKind::Corruption,
-    );
-
-    let make_write = |changed: Vec<(LogicalKey, PersistentValue)>| {
-        let protected = Arc::new(Mutex::new(Vec::new()));
-        let write = WriteLogicalTxn::for_index(
-            ProofTxn {
-                read: raw(&manifest, &changed),
-                protected: protected.clone(),
-            },
-            &manifest,
-            HardLimits {
-                max_key_bytes: 10000,
-                max_value_bytes: 1 << 20,
-            },
-            AdmissionBudget {
-                max_mutations: 1000,
-                max_mutation_bytes: 1 << 20,
-                mutation_key_overhead_bytes: 0,
-            },
-        );
-        (write, protected)
-    };
-
-    // Unchanged state and unrelated sibling-parent Header updates both validate
-    // without update-protecting sibling parent `pk(3)`.
-    for bump_sibling_parent in [false, true] {
-        let mut changed = rows.clone();
-        if bump_sibling_parent {
-            let (_, value) = changed
-                .iter_mut()
-                .find(|(key, _)| {
-                    matches!(key, LogicalKey::Header { partition, .. } if *partition == pk(3))
-                })
-                .unwrap();
-            *value = PersistentValue::PartitionHeader(
-                PartitionHeader::new(2, 1, 8, PartitionState::Ready).unwrap(),
-            );
-        }
-        let (mut write, protected) = make_write(changed);
-        assert!(proof.validate(&mut write, &tree).await.unwrap());
-        let locked = protected.lock().unwrap().clone();
-        assert!(
-            locked.contains(&Bytes::from(
-                keys::encode_key(&LogicalKey::Header {
-                    index,
-                    tree_key: tree.clone(),
-                    partition: pk(2),
-                })
-                .unwrap()
-            ))
-        );
-        assert!(
-            locked.contains(&Bytes::from(
-                keys::encode_key(&LogicalKey::ChildEntry {
-                    index,
-                    tree_key: tree.clone(),
-                    partition: pk(2),
-                    child: pk(4),
-                })
-                .unwrap()
-            ))
-        );
-        assert!(
-            !locked.contains(&Bytes::from(
-                keys::encode_key(&LogicalKey::Header {
-                    index,
-                    tree_key: tree.clone(),
-                    partition: pk(3),
-                })
-                .unwrap()
-            ))
-        );
-    }
-
-    // Relocating `pk(4)` from `pk(2)` to `pk(3)` invalidates the proof cleanly (`Ok(false)`).
-    let mut moved = missing_edge;
-    moved.push((
-        LogicalKey::ChildEntry {
-            index,
-            tree_key: tree.clone(),
-            partition: pk(3),
-            child: pk(4),
-        },
-        PersistentValue::ChildEntry(ChildEntry::new(pk(4), vec![1.0, 0.0])),
-    ));
-    let (mut write, _) = make_write(moved);
-    assert!(!proof.validate(&mut write, &tree).await.unwrap());
-
-    // Per ADR 0019, `IncomingEdgeProof::validate` checks only the update-protected
-    // `(parent Header, (parent, child) ChildEntry)` pair without rescanning
-    // sibling bodies; tree-wide duplicate/orphan audits run offline in
-    // `Index::verify`. Wrong parent level invalidates the proof cleanly.
-    let mut wrong_level = rows.clone();
-    let (_, value) = wrong_level
-        .iter_mut()
-        .find(|(key, _)| matches!(key, LogicalKey::Header { partition, .. } if *partition == pk(2)))
-        .unwrap();
-    *value = PersistentValue::PartitionHeader(
-        PartitionHeader::new(3, 1, 8, PartitionState::Ready).unwrap(),
-    );
-    let (mut write, _) = make_write(wrong_level);
-    assert!(!proof.validate(&mut write, &tree).await.unwrap());
-    let stats = write.into_raw().read;
-    assert_eq!(stats.scans, 0);
-    assert!(stats.batch_scan_sizes.is_empty());
-
-    // Confirm valid validation issues zero scans and zero plain reads.
-    let (mut write, _) = make_write(rows);
-    assert!(proof.validate(&mut write, &tree).await.unwrap());
-    let stats = write.into_raw().read;
-    assert_eq!(stats.scans, 0);
-    assert!(stats.batch_scan_sizes.is_empty());
-    assert_eq!(stats.gets, 0);
 }
 
 #[tokio::test]
@@ -660,7 +488,7 @@ async fn discovery_fails_closed_on_invalid_root_state_and_malformed_child_entry_
             async move {
                 let mut read = ReadLogicalTxn::for_index(raw(&manifest, &rows), &manifest);
                 assert_eq!(
-                    find_incoming_edge(&mut read, &manifest, &tree, pk(4), 1)
+                    level_bodies(&mut read, &manifest, &tree, 2)
                         .await
                         .unwrap_err()
                         .kind(),
@@ -766,7 +594,7 @@ async fn discovery_fails_closed_on_invalid_root_state_and_malformed_child_entry_
         }
         let mut read = ReadLogicalTxn::for_index(MockReadTxn::new(raw_rows), &manifest);
         assert_eq!(
-            find_incoming_edge(&mut read, &manifest, &tree, pk(4), 1)
+            level_bodies(&mut read, &manifest, &tree, 2)
                 .await
                 .unwrap_err()
                 .kind(),

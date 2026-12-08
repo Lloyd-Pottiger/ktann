@@ -2359,7 +2359,33 @@ pub(crate) fn encode_upper_tree_nodes(
                 check()?;
                 let count = u32::try_from(node_children.len())
                     .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-                let header = PartitionHeader::new(*node_level, count, 1, PartitionState::Ready)?;
+                let mut digest_sum = 0_u128;
+                for (child_pk, child_centroid) in node_children {
+                    digest_sum =
+                        digest_sum.wrapping_add(crate::storage::values::child_entry_digest_u128(
+                            *child_pk,
+                            child_centroid.components(),
+                            child_centroid.dispersion(),
+                        ));
+                }
+                let child_digest = digest_sum.to_be_bytes();
+                let has_graph = manifest.config().local_graph().is_some()
+                    && crate::storage::values::eligible_for_persisted_graph(*node_level, count);
+                let (graph_epoch, graph_edits) = if has_graph {
+                    (1_u64, u64::from(count))
+                } else {
+                    (0_u64, 0_u64)
+                };
+                let header = PartitionHeader::new_internal(
+                    *node_level,
+                    count,
+                    1,
+                    PartitionState::Ready,
+                    u64::from(count),
+                    graph_epoch,
+                    graph_edits,
+                    child_digest,
+                )?;
                 acc.push_encoded(
                     codec,
                     hard_limits,
@@ -2425,12 +2451,7 @@ pub(crate) fn encode_upper_tree_nodes(
                     acc.push(ce_kv);
                 }
 
-                if manifest.config().local_graph().is_some()
-                    && crate::storage::values::requires_persisted_graph(
-                        header.level(),
-                        header.entry_count(),
-                    )
-                {
+                if has_graph {
                     let body = crate::search::cache::InternalBody::try_from_centroids(
                         node_children,
                         manifest.config().dimension(),

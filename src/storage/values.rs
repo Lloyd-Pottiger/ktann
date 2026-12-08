@@ -39,6 +39,8 @@
 //! 05 OpaquePayload      sized<u8>
 //! 06 RecordLocation     sized<u8 tree_key>, u64 leaf
 //! 07 PartitionHeader    u32 level, u32 count, u64 epoch, u8 state
+//!                       [, u64 child_edits, u64 graph_epoch, u64 graph_edits,
+//!                        bytes16 child_digest when level > 1]
 //! 08 PartitionCentroid  [f32 LE; dim], f64 dispersion
 //! 09 ChildEntry         u64 child, [f32 LE; dim], f64 dispersion
 //! 0a LeafEntry          sized16<u8 record_id>, [TypedValue; leaf_fields],
@@ -63,6 +65,7 @@
 //!                       bytes16 binding, bytes16 checksum
 //! 13 GraphChunk         sized<u8>
 //! 14 DrainHeader        u32 count, u64 epoch
+//! 15 ChildDelta         sized<u64 added>, sized<u64 removed>
 //! -- MaintenanceHint    (0-byte empty payload, no tag byte)
 //! ```
 //!
@@ -104,17 +107,18 @@ mod unit;
 mod wire;
 #[cfg(any(test, feature = "test-support"))]
 pub use graph::MAX_GRAPH_VALUE_BYTES;
-pub use graph::graph_encoded_bound;
 pub use graph::{
     GRAPH_CHUNK_BYTES, GRAPH_MIN_NODES, GraphChunk, GraphDescriptor, MAX_GRAPH_NODES,
-    requires_persisted_graph,
+    eligible_for_persisted_graph, graph_drift_soft,
 };
 mod workspace;
 
+pub(crate) use authority::child_entry_digest_from_raw;
 #[doc(inline)]
 pub use authority::{
-    DrainHeader, PartitionCentroid, PartitionHeader, PartitionState, PartitionTransition,
-    TreeManifest,
+    CHILD_DELTA_WINDOW, ChildDelta, DrainHeader, PartitionCentroid, PartitionHeader,
+    PartitionState, PartitionTransition, TreeManifest, child_entry_digest_u128,
+    compute_child_digest,
 };
 pub(crate) use build::MAX_SPLIT_KEYS;
 #[doc(inline)]
@@ -189,6 +193,7 @@ const TAG_BUILD_UNIT: u8 = 0x10;
 const TAG_GRAPH_DESCRIPTOR: u8 = 0x12;
 const TAG_GRAPH_CHUNK: u8 = 0x13;
 const TAG_DRAIN_HEADER: u8 = 0x14;
+const TAG_CHILD_DELTA: u8 = 0x15;
 
 /// The persistent value family expected at a logical key.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -226,6 +231,8 @@ pub enum ValueKind {
     PartitionCentroid,
     /// A Child Entry envelope.
     ChildEntry,
+    /// A key-only internal membership delta for one cache epoch.
+    ChildDelta,
     /// A Leaf Entry envelope.
     LeafEntry,
     /// A Partition Synopsis.
@@ -255,6 +262,7 @@ impl ValueKind {
             Self::DrainHeader => Some(TAG_DRAIN_HEADER),
             Self::PartitionCentroid => Some(TAG_PARTITION_CENTROID),
             Self::ChildEntry => Some(TAG_CHILD_ENTRY),
+            Self::ChildDelta => Some(TAG_CHILD_DELTA),
             Self::LeafEntry => Some(TAG_LEAF_ENTRY),
             Self::PartitionSynopsis => Some(TAG_PARTITION_SYNOPSIS),
             Self::PartitionState => Some(TAG_PARTITION_STATE),
@@ -300,6 +308,8 @@ pub enum PersistentValue {
     PartitionCentroid(PartitionCentroid),
     /// A Child Entry envelope.
     ChildEntry(ChildEntry),
+    /// A key-only internal membership delta for one cache epoch.
+    ChildDelta(ChildDelta),
     /// A Leaf Entry envelope.
     LeafEntry(LeafEntry),
     /// A Partition Synopsis.
@@ -331,6 +341,7 @@ impl PersistentValue {
             Self::DrainHeader(_) => ValueKind::DrainHeader,
             Self::PartitionCentroid(_) => ValueKind::PartitionCentroid,
             Self::ChildEntry(_) => ValueKind::ChildEntry,
+            Self::ChildDelta(_) => ValueKind::ChildDelta,
             Self::LeafEntry(_) => ValueKind::LeafEntry,
             Self::PartitionSynopsis(_) => ValueKind::PartitionSynopsis,
             Self::PartitionState(_) => ValueKind::PartitionState,
@@ -362,6 +373,7 @@ expect_variant!(expect_header, PartitionHeader, PartitionHeader);
 expect_variant!(expect_drain_header, DrainHeader, DrainHeader);
 expect_variant!(expect_centroid, PartitionCentroid, PartitionCentroid);
 expect_variant!(expect_child_entry, ChildEntry, ChildEntry);
+expect_variant!(expect_graph_descriptor, GraphDescriptor, GraphDescriptor);
 expect_variant!(expect_synopsis, PartitionSynopsis, PartitionSynopsis);
 expect_variant!(expect_state, PartitionState, PartitionTransition);
 
@@ -447,6 +459,10 @@ impl<'a> ValueCodec<'a> {
             }
             PersistentValue::ChildEntry(value) => {
                 entry::encode_child_entry(&mut encoder, self.require_manifest()?, value)?;
+            }
+            PersistentValue::ChildDelta(value) => {
+                self.require_manifest()?;
+                authority::encode_child_delta(&mut encoder, value)?;
             }
             PersistentValue::LeafEntry(value) => {
                 entry::encode_leaf_entry(&mut encoder, self.require_manifest()?, value)?;
@@ -592,6 +608,10 @@ impl<'a> ValueCodec<'a> {
                 &mut decoder,
                 self.require_manifest()?,
             )?),
+            ValueKind::ChildDelta => {
+                self.require_manifest()?;
+                PersistentValue::ChildDelta(authority::decode_child_delta(&mut decoder)?)
+            }
             ValueKind::LeafEntry => PersistentValue::LeafEntry(entry::decode_leaf_entry(
                 &mut decoder,
                 self.require_manifest()?,
@@ -786,17 +806,6 @@ impl<'a> ValueCodec<'a> {
     }
 }
 
-impl GraphDescriptor {
-    /// Decodes one raw persisted `GraphDescriptor` value fail-closed without
-    /// allocating a `LogicalKey` or `PersistentValue` wrapper.
-    pub(crate) fn decode_raw(bytes: Bytes) -> Result<Self> {
-        let mut decoder = Decoder::framed(ValueKind::GraphDescriptor, bytes)?;
-        let value = graph::decode_descriptor(&mut decoder)?;
-        decoder.finish()?;
-        Ok(value)
-    }
-}
-
 const fn value_kind_for_key(key: &LogicalKey) -> ValueKind {
     match key {
         LogicalKey::GraphDescriptor { .. } => ValueKind::GraphDescriptor,
@@ -820,6 +829,7 @@ const fn value_kind_for_key(key: &LogicalKey) -> ValueKind {
         LogicalKey::Centroid { .. } => ValueKind::PartitionCentroid,
         LogicalKey::LeafEntry { .. } => ValueKind::LeafEntry,
         LogicalKey::ChildEntry { .. } => ValueKind::ChildEntry,
+        LogicalKey::ChildDelta { .. } => ValueKind::ChildDelta,
         LogicalKey::MaintenanceHint { .. } => ValueKind::MaintenanceHint,
     }
 }

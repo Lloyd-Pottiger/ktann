@@ -37,10 +37,10 @@
 //!   of a `DrainingSplit` one, and completing at exact count zero. Repeating
 //!   `advance` converges a split; abandoning it at any point leaves a
 //!   searchable state.
-//!
-//! Graph indexes use [`super::graph_topology::advance`] for body-changing
-//! steps. These direct drivers reject such operations because graph preparation
-//! requires the caller's bounded native executor.
+//! - **Pre-`Ready` target graphs.** On Local Graph Indexes, when an internal
+//!   `DrainingSplit` source reaches exact count zero, [`advance`] builds and
+//!   commits each eligible `ReceivingSplit` target's local HNSW graph in its
+//!   own independent single-partition transaction before finalizing the split.
 
 use bytes::Bytes;
 
@@ -52,8 +52,8 @@ use crate::runtime::{reads, writes};
 use crate::storage::backend::{Backend, WriteTxn};
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
-    IndexManifest, PartitionCentroid, PartitionTransition, PersistentValue, expect_centroid,
-    expect_drain_header, expect_header,
+    IndexManifest, PartitionTransition, PersistentValue, expect_centroid, expect_drain_header,
+    expect_header,
 };
 use crate::storage::{WriteLogicalTxn, topology};
 
@@ -231,9 +231,6 @@ pub async fn expose_targets<B: Backend>(
     started_at_unix_millis: u64,
     retry: &RetryPolicy,
 ) -> Result<TargetExposure> {
-    if manifest.config().local_graph().is_some() {
-        return Err(Error::invalid_argument());
-    }
     let Some(observed) = reads::open_authority_read(backend, manifest, tree_key, source).await?
     else {
         return Ok(TargetExposure::SourceAdvanced);
@@ -346,9 +343,6 @@ pub async fn drain_batch<B: Backend>(
     else {
         return Ok(DrainStep::SourceAdvanced);
     };
-    if manifest.config().local_graph().is_some() && observed.header.level() > 1 {
-        return Err(Error::invalid_argument());
-    }
     drain_observed(
         backend,
         manifest,
@@ -747,9 +741,6 @@ pub async fn complete_split<B: Backend>(
     started_at_unix_millis: u64,
     retry: &RetryPolicy,
 ) -> Result<topology::SplitCompletion> {
-    if manifest.config().local_graph().is_some() {
-        return Err(Error::invalid_argument());
-    }
     complete_split_outcome(
         backend,
         manifest,
@@ -779,13 +770,12 @@ async fn complete_split_outcome<B: Backend>(
         Operation::SplitFixup,
         |txn| {
             writes::boxed_step(async move {
-                let outcome = topology::finalize_split_with_parent(
+                let outcome = topology::finalize_split_outcome(
                     txn,
                     tree_key,
                     source,
                     started_at_unix_millis,
                     removal,
-                    None,
                 )
                 .await?;
                 Ok(writes::StepControl::Commit(outcome))
@@ -813,9 +803,6 @@ pub async fn advance<B: Backend>(
     started_at_unix_millis: u64,
     retry: &RetryPolicy,
 ) -> Result<Advance> {
-    if manifest.config().local_graph().is_some() {
-        return Err(Error::invalid_argument());
-    }
     let observed = reads::open_authority_read(backend, manifest, tree_key, partition).await?;
     // Nothing was ever persisted here, or a completed split already removed
     // every value: nothing to advance.
@@ -899,6 +886,20 @@ pub(crate) async fn advance_observed<B: Backend>(
             match drain_observed(backend, manifest, tree_key, partition, ctx, authority).await? {
                 DrainStep::Drained { moved, remaining } => {
                     if remaining == 0 {
+                        // On Local Graph Indexes, build and commit each eligible
+                        // `ReceivingSplit` internal target's graph in its own
+                        // independent single-partition write transaction before
+                        // promoting them to `Ready` (zero parent contention,
+                        // zero post-promotion P99 spike, crash-safe via source
+                        // `MaintenanceHint`).
+                        if header.level() > 1 && manifest.config().local_graph().is_some() {
+                            for target in [left, right] {
+                                super::graph::build_target_before_finalize(
+                                    backend, manifest, tree_key, target, ctx,
+                                )
+                                .await?;
+                            }
+                        }
                         match complete_split_outcome(
                             backend,
                             manifest,
@@ -958,25 +959,6 @@ pub(crate) async fn advance_observed<B: Backend>(
             Ok((Advance::Idle, [None; 3]))
         }
     }
-}
-
-/// Chooses the nearer of two split targets for one routing-space vector.
-///
-/// Both centroids are persisted routing models, so kernel errors here are
-/// fail-closed Corruption rather than caller error. `balance` reserves entries
-/// needed to reach the deterministic half-total target quotas.
-pub(crate) fn nearer_target(
-    kernel: &crate::search::numeric::VectorKernel,
-    routing: &[f32],
-    left: PartitionKey,
-    left_centroid: &PartitionCentroid,
-    right: PartitionKey,
-    right_centroid: &PartitionCentroid,
-    balance: &mut SplitBalance,
-) -> Result<PartitionKey> {
-    let left_distance = kernel.placement_distance_validated(left_centroid.components(), routing);
-    let right_distance = kernel.placement_distance_validated(right_centroid.components(), routing);
-    balance.choose(left, left_distance, right, right_distance)
 }
 
 /// Exact remaining counts that keep both split targets viable while preserving

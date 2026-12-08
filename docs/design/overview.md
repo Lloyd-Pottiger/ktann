@@ -109,7 +109,7 @@ CI both follow stable. Production code uses no nightly features.
 | [Bulk Build](bulk-build.md) | segmented input snapshots, coarse-shard planning, intra-shard balanced Lloyd refinement, direct KV loading, collaborative Build Units, exact publication, cleanup |
 | [Storage](storage.md) | backend transaction contract, logical keys/codecs, typed atomic operations, manifests |
 | [Filtering](filtering.md) | predicate semantics, Tree Key range planning, synopsis classification |
-| [Partition-local HNSW](partition-local-hnsw.md) | local graph model, source binding, candidate contract, and atomic graph maintenance |
+| [Partition-local HNSW](partition-local-hnsw.md) | local graph model, source binding, deterministic tombstone bridging, and decoupled async graph maintenance |
 | [Search](search.md) | numeric semantics, RaBitQ, traversal, rerank, budgets, cache correctness |
 | [Maintenance](maintenance.md) | foreground routing and mutation protocol, tree shape, split/merge state machines |
 | [Runtime and operations](runtime-operations.md) | admission, workers, recovery age, shutdown, observability, verification and validation |

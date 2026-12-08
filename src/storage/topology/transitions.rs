@@ -2,14 +2,14 @@
 //! Each operation leaves committed topology searchable and rolls back on error.
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
-use crate::storage::backend::{Capabilities, WriteTxn};
-use crate::storage::keys::{LogicalKey, TreeKey};
+use crate::storage::backend::{Capabilities, ScanLimits, WriteTxn};
+use crate::storage::keys::{self, LogicalKey, TreeKey};
 use crate::storage::maintenance_hints;
-use crate::storage::membership::{added_entry, removed_entry};
 use crate::storage::tree_manifest::reserve_partition_keys;
 use crate::storage::values::{
-    ChildEntry, DrainHeader, IndexManifest, PartitionCentroid, PartitionHeader, PartitionState,
-    PartitionSynopsis, PartitionTransition, PersistentValue, expect_centroid, expect_drain_header,
+    CHILD_DELTA_WINDOW, ChildEntry, DrainHeader, IndexManifest, PartitionCentroid, PartitionHeader,
+    PartitionState, PartitionSynopsis, PartitionTransition, PersistentValue,
+    child_entry_digest_u128, expect_centroid, expect_drain_header, expect_graph_descriptor,
     expect_header, expect_state, expect_synopsis,
 };
 use crate::storage::{LogicalRange, MutationBuilder, WriteLogicalTxn};
@@ -18,7 +18,7 @@ use super::authority::{authority_keys, authority_pair, expect_agreement};
 use super::discovery::{
     lock_incoming_edge_and_has_ready_peer, lock_incoming_edge_and_parent_header,
 };
-use super::{corrupt, expect_all_absent, root_partition};
+use super::{corrupt, expect_all_absent, root_partition, stage_child_delta};
 
 /// The number of split targets one split reserves and exposes; binary fanout
 /// is a fixed persistent format protocol choice.
@@ -61,9 +61,9 @@ pub enum SplitExposure {
     /// The source no longer `Splitting`-names the targets (the split
     /// completed); the step wrote nothing and must be abandoned.
     SourceAdvanced,
-    /// The source's current parent cannot accept the new Child Entries (it
-    /// is draining, merging, or lacks graph headroom); the step wrote nothing
-    /// and must be abandoned so a later attempt can rediscover the source's parent.
+    /// The source's current parent cannot accept the new Child Entries (it is
+    /// draining or merging); the step wrote nothing and must be abandoned so a
+    /// later attempt can rediscover the source's parent.
     ParentNotAccepting,
 }
 
@@ -86,8 +86,12 @@ pub enum SplitCompletion {
     NotDraining,
 }
 
-/// Internal [`finalize_split_with_parent`] outcome retaining the committed
-/// Headers of the promoted targets and updated parent for follow-up admission.
+/// Internal [`finalize_split_outcome`] result retaining the committed Headers
+/// of the promoted targets and updated parent for follow-up admission.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "returned once per split completion off hot paths; keeping Copy avoids heap allocation"
+)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum FinalizeOutcome {
     /// This transaction promoted `[left, right]` and updated `updated_parent`
@@ -224,26 +228,12 @@ async fn begin_split_inner<T: WriteTxn>(
 }
 
 /// Returns whether a non-root parent partition's committed Header permits
-/// installing two new child split targets without violating graph capacity
-/// invariants.
-pub(crate) fn parent_accepts_split_exposure(
-    config: &crate::api::IndexConfig,
-    parent_header: PartitionHeader,
-) -> bool {
-    if config.local_graph().is_some() {
-        // A receiving parent must finish draining its source before adding new
-        // edges; other parents reserve two slots for exposure and must split
-        // before consuming further headroom.
-        matches!(
-            parent_header.state(),
-            PartitionState::Ready | PartitionState::Splitting
-        ) && parent_header.entry_count() <= config.max_internal_partition_entries()
-    } else {
-        matches!(
-            parent_header.state(),
-            PartitionState::Ready | PartitionState::Splitting | PartitionState::ReceivingSplit
-        )
-    }
+/// installing two new child split targets.
+const fn parent_accepts_split_exposure(parent_header: PartitionHeader) -> bool {
+    matches!(
+        parent_header.state(),
+        PartitionState::Ready | PartitionState::Splitting | PartitionState::ReceivingSplit
+    )
 }
 
 #[expect(
@@ -263,7 +253,7 @@ async fn stage_begin_split<T: WriteTxn>(
 ) -> Result<SplitStart> {
     let (left, right) = targets;
     let index = manifest.logical_index_id();
-    let updated_header = with_state(header, PartitionState::Splitting)?;
+    let updated_header = header.with_state(PartitionState::Splitting);
     let mut mutations = txn.mutations();
     mutations.put(
         state_key,
@@ -328,19 +318,6 @@ pub async fn expose_split_targets<T: WriteTxn>(
     targets: [(PartitionKey, &PartitionCentroid); 2],
     started_at_unix_millis: u64,
 ) -> Result<SplitExposure> {
-    expose_split_targets_with_parent(txn, tree_key, source, targets, started_at_unix_millis, None)
-        .await
-}
-
-/// Uses a parent only after the caller validates its complete discovery proof.
-pub(crate) async fn expose_split_targets_with_parent<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    tree_key: &TreeKey,
-    source: PartitionKey,
-    targets: [(PartitionKey, &PartitionCentroid); 2],
-    started_at_unix_millis: u64,
-    parent: Option<PartitionKey>,
-) -> Result<SplitExposure> {
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
     let (source_header_key, source_state_key) = authority_keys(index, tree_key, source);
@@ -386,12 +363,11 @@ pub(crate) async fn expose_split_targets_with_parent<T: WriteTxn>(
     let parent = if source == root_partition() {
         None
     } else {
-        let (parent, parent_header) =
-            lock_incoming_edge_and_parent_header(txn, tree_key, source, level, parent).await?;
-        if !parent_accepts_split_exposure(manifest.config(), parent_header) {
-            // A draining, merging, or graph-headroom-blocked parent is
-            // completing its own maintenance; abandoning lets a later attempt
-            // rediscover the moved edge or retry after headroom frees up.
+        let (parent, parent_header, _) =
+            lock_incoming_edge_and_parent_header(txn, tree_key, source, level).await?;
+        if !parent_accepts_split_exposure(parent_header) {
+            // A draining or merging parent is completing its own maintenance;
+            // abandoning lets a later attempt rediscover the moved edge.
             return Ok(SplitExposure::ParentNotAccepting);
         }
         Some((parent, parent_header))
@@ -508,7 +484,26 @@ pub(crate) async fn expose_split_targets_with_parent<T: WriteTxn>(
         }
     }
     if let Some((parent, parent_header)) = parent {
-        let updated_parent_header = added_entry(added_entry(parent_header)?)?;
+        let digest_added =
+            child_entry_digest_u128(left, left_centroid.components(), left_centroid.dispersion())
+                .wrapping_add(child_entry_digest_u128(
+                    right,
+                    right_centroid.components(),
+                    right_centroid.dispersion(),
+                ));
+        let updated_parent_header =
+            parent_header.apply_internal_membership_commit(2, 0, digest_added, 0)?;
+        let mut added = vec![left, right];
+        added.sort_unstable();
+        stage_child_delta(
+            &mut mutations,
+            index,
+            tree_key,
+            parent,
+            updated_parent_header.cache_epoch(),
+            added,
+            Vec::new(),
+        )?;
         mutations.put(
             LogicalKey::Header {
                 index,
@@ -528,7 +523,7 @@ pub(crate) async fn expose_split_targets_with_parent<T: WriteTxn>(
         )?;
     }
 
-    let updated_source_header = with_state(source_header, PartitionState::DrainingSplit)?;
+    let updated_source_header = source_header.with_state(PartitionState::DrainingSplit);
     mutations.put(
         source_state_key,
         PersistentValue::PartitionState(PartitionTransition::DrainingSplit {
@@ -603,26 +598,25 @@ pub async fn finalize_split<T: WriteTxn>(
     started_at_unix_millis: u64,
     source_removal: SourceRemoval,
 ) -> Result<SplitCompletion> {
-    finalize_split_with_parent(
+    finalize_split_outcome(
         txn,
         tree_key,
         source,
         started_at_unix_millis,
         source_removal,
-        None,
     )
     .await
     .map(FinalizeOutcome::into_public)
 }
 
-/// Uses a parent only after the caller validates its complete discovery proof.
-pub(crate) async fn finalize_split_with_parent<T: WriteTxn>(
+/// Internal finalize split returning promoted target Headers and the updated
+/// parent Header for follow-up maintenance admission.
+pub(crate) async fn finalize_split_outcome<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_key: &TreeKey,
     source: PartitionKey,
     started_at_unix_millis: u64,
     source_removal: SourceRemoval,
-    parent: Option<PartitionKey>,
 ) -> Result<FinalizeOutcome> {
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
@@ -734,7 +728,7 @@ pub(crate) async fn finalize_split_with_parent<T: WriteTxn>(
             })?;
             target_header.fold_drain_to_ready(drain_header)?
         } else {
-            with_state(target_header, PartitionState::Ready)?
+            target_header.with_state(PartitionState::Ready)
         };
         mutations.put(
             target_state_key,
@@ -783,18 +777,33 @@ pub(crate) async fn finalize_split_with_parent<T: WriteTxn>(
         // The drained root holds no entries, so both Child Entries must be
         // absent.
         expect_all_absent(txn, child_keys.to_vec()).await?;
-        let mut promoted = header;
+        if level > 1 {
+            stage_delete_internal_aux_keys(
+                txn,
+                &mut mutations,
+                manifest,
+                tree_key,
+                root_partition(),
+                header,
+            )
+            .await?;
+        }
+        let mut digest_added = 0_u128;
         for (target, child_key) in [left, right].into_iter().zip(child_keys) {
             let Some(centroid_value) = centroids.next() else {
                 // The typed batch read returns exactly one value per input key.
                 return Err(Error::new(ErrorKind::Backend));
             };
             let centroid = expect_centroid(centroid_value)?.ok_or_else(corrupt)?;
+            digest_added = digest_added.wrapping_add(child_entry_digest_u128(
+                target,
+                centroid.components(),
+                centroid.dispersion(),
+            ));
             mutations.put(
                 child_key,
                 PersistentValue::ChildEntry(ChildEntry::from_centroid(target, centroid)),
             )?;
-            promoted = added_entry(promoted)?;
         }
         // The leaf root's Synopsis is obsolete one level up.
         if level == 1 && has_synopsis {
@@ -804,13 +813,18 @@ pub(crate) async fn finalize_split_with_parent<T: WriteTxn>(
                 partition: root_partition(),
             })?;
         }
-        let promoted = PartitionHeader::new(
-            promoted.level().checked_add(1).ok_or_else(corrupt)?,
-            promoted.entry_count(),
+        let promoted = header.promote_root_to_internal(digest_added.to_be_bytes())?;
+        let mut added = vec![left, right];
+        added.sort_unstable();
+        stage_child_delta(
+            &mut mutations,
+            index,
+            tree_key,
+            root_partition(),
             promoted.cache_epoch(),
-            PartitionState::Ready,
-        )
-        .map_err(|_| corrupt())?;
+            added,
+            Vec::new(),
+        )?;
         mutations.put(header_key, PersistentValue::PartitionHeader(promoted))?;
         mutations.put(
             state_key,
@@ -838,14 +852,14 @@ pub(crate) async fn finalize_split_with_parent<T: WriteTxn>(
     // Remove the source's unique incoming reference, rediscovered on this
     // transaction's snapshot and update-protected (ADR 0007).
     let (parent, parent_header) =
-        stage_remove_incoming_edge(txn, &mut mutations, tree_key, source, level, parent).await?;
+        stage_remove_incoming_edge(txn, &mut mutations, tree_key, source, level).await?;
     apply_remove_source_prefix(
         txn,
         mutations,
         manifest,
         tree_key,
         source,
-        level,
+        header,
         header_key,
         state_key,
         source_removal,
@@ -932,7 +946,7 @@ pub async fn begin_merge<T: WriteTxn>(
         return Ok(MergeStart::NoReadyTarget);
     }
 
-    let updated_header = with_state(header, PartitionState::Merging)?;
+    let updated_header = header.with_state(PartitionState::Merging);
     let mut mutations = txn.mutations();
     mutations.put(
         state_key,
@@ -969,7 +983,7 @@ pub enum MergeCompletion {
     NotMerging,
 }
 
-/// Internal [`finalize_merge_with_parent`] outcome retaining the updated parent
+/// Internal [`finalize_merge_outcome`] result retaining the updated parent
 /// Header for follow-up admission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum FinalizeMergeOutcome {
@@ -1012,18 +1026,18 @@ pub async fn finalize_merge<T: WriteTxn>(
     source: PartitionKey,
     source_removal: SourceRemoval,
 ) -> Result<MergeCompletion> {
-    finalize_merge_with_parent(txn, tree_key, source, source_removal, None)
+    finalize_merge_outcome(txn, tree_key, source, source_removal)
         .await
         .map(FinalizeMergeOutcome::into_public)
 }
 
-/// Uses a parent only after the caller validates its complete discovery proof.
-pub(crate) async fn finalize_merge_with_parent<T: WriteTxn>(
+/// Internal finalize merge returning the updated parent Header for follow-up
+/// maintenance admission.
+pub(crate) async fn finalize_merge_outcome<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_key: &TreeKey,
     source: PartitionKey,
     source_removal: SourceRemoval,
-    parent: Option<PartitionKey>,
 ) -> Result<FinalizeMergeOutcome> {
     let manifest = txn.require_manifest()?;
     let (header_key, state_key) = authority_keys(manifest.logical_index_id(), tree_key, source);
@@ -1047,14 +1061,14 @@ pub(crate) async fn finalize_merge_with_parent<T: WriteTxn>(
     let level = header.level();
     let mut mutations = txn.mutations();
     let updated_parent =
-        stage_remove_incoming_edge(txn, &mut mutations, tree_key, source, level, parent).await?;
+        stage_remove_incoming_edge(txn, &mut mutations, tree_key, source, level).await?;
     apply_remove_source_prefix(
         txn,
         mutations,
         manifest,
         tree_key,
         source,
-        level,
+        header,
         header_key,
         state_key,
         source_removal,
@@ -1078,18 +1092,29 @@ async fn stage_remove_incoming_edge<T: WriteTxn>(
     tree_key: &TreeKey,
     source: PartitionKey,
     level: u32,
-    parent: Option<PartitionKey>,
 ) -> Result<(PartitionKey, PartitionHeader)> {
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
-    let (parent, parent_header) =
-        lock_incoming_edge_and_parent_header(txn, tree_key, source, level, parent).await?;
+    let (parent, parent_header, edge) =
+        lock_incoming_edge_and_parent_header(txn, tree_key, source, level).await?;
     let parent_header_key = LogicalKey::Header {
         index,
         tree_key: tree_key.clone(),
         partition: parent,
     };
-    let updated_parent_header = removed_entry(parent_header)?;
+    let digest_removed =
+        child_entry_digest_u128(edge.child(), edge.centroid(), edge.model().dispersion());
+    let updated_parent_header =
+        parent_header.apply_internal_membership_commit(0, 1, 0, digest_removed)?;
+    stage_child_delta(
+        mutations,
+        index,
+        tree_key,
+        parent,
+        updated_parent_header.cache_epoch(),
+        Vec::new(),
+        vec![source],
+    )?;
     mutations.delete(LogicalKey::ChildEntry {
         index,
         tree_key: tree_key.clone(),
@@ -1112,10 +1137,74 @@ async fn stage_remove_incoming_edge<T: WriteTxn>(
     Ok((parent, updated_parent_header))
 }
 
+/// Stages point deletes for any persisted `GraphDescriptor`, `GraphChunk`s,
+/// and `ChildDelta` keys owned by an internal partition (`level > 1`).
+async fn stage_delete_internal_aux_keys<T: WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    mutations: &mut MutationBuilder<'_>,
+    manifest: &IndexManifest,
+    tree_key: &TreeKey,
+    partition: PartitionKey,
+    header: PartitionHeader,
+) -> Result<()> {
+    let index = manifest.logical_index_id();
+    if header.graph_epoch() > 0 {
+        let desc_key = LogicalKey::GraphDescriptor {
+            index,
+            tree_key: tree_key.clone(),
+            partition,
+        };
+        let descriptor = expect_graph_descriptor(txn.get_for_update(desc_key.clone()).await?)?
+            .ok_or_else(corrupt)?;
+        if descriptor.epoch != header.graph_epoch() {
+            return Err(corrupt());
+        }
+        mutations.delete(desc_key)?;
+        for chunk in 0..descriptor.chunks() {
+            mutations.delete(LogicalKey::GraphChunk {
+                index,
+                tree_key: tree_key.clone(),
+                partition,
+                chunk,
+            })?;
+        }
+    }
+    let range = LogicalRange::child_deltas(manifest, tree_key, partition)?;
+    let prefix = keys::child_delta_prefix(index, tree_key, partition);
+    let mut cursor = None;
+    let limits = ScanLimits {
+        item_limit: CHILD_DELTA_WINDOW as usize + 1,
+        byte_limit: 1_048_576,
+    };
+    loop {
+        let mut pages = txn
+            .batch_scan_raw_validated(&[(&range, cursor.as_ref())], limits)
+            .await?;
+        let Some((items, next_cursor)) = pages.pop() else {
+            return Err(Error::new(ErrorKind::Backend));
+        };
+        for (raw_key, _) in items {
+            let epoch = keys::parse_raw_child_delta_key(&prefix, &raw_key)?;
+            mutations.delete(LogicalKey::ChildDelta {
+                index,
+                tree_key: tree_key.clone(),
+                partition,
+                epoch,
+            })?;
+        }
+        if next_cursor.is_none() {
+            break;
+        }
+        cursor = next_cursor;
+    }
+    Ok(())
+}
+
 /// Applies `mutations` together with removal of one fully drained source's
 /// partition prefix per the backend's capability branch.
 ///
-/// After exact count zero the prefix holds only the fixed metadata keys, so
+/// After exact count zero the prefix holds only fixed metadata keys (plus any
+/// internal `ChildDelta` window and persisted graph keys on `level > 1`), so
 /// both forms are bounded; only the exact-count-zero invariant makes the point
 /// form complete without a rescan. Internal partitions (`level > 1`) carry no
 /// `Synopsis` key, so `PointDeletes` emits its delete only for `level == 1`
@@ -1130,7 +1219,7 @@ async fn apply_remove_source_prefix<T: WriteTxn>(
     manifest: &IndexManifest,
     tree_key: &TreeKey,
     source: PartitionKey,
-    level: u32,
+    header: PartitionHeader,
     header_key: LogicalKey,
     state_key: LogicalKey,
     source_removal: SourceRemoval,
@@ -1147,12 +1236,22 @@ async fn apply_remove_source_prefix<T: WriteTxn>(
                 .await?;
         }
         SourceRemoval::PointDeletes => {
-            if level == 1 && manifest.has_synopsis() {
+            if header.level() == 1 && manifest.has_synopsis() {
                 mutations.delete(LogicalKey::Synopsis {
                     index,
                     tree_key: tree_key.clone(),
                     partition: source,
                 })?;
+            } else if header.level() > 1 {
+                stage_delete_internal_aux_keys(
+                    txn,
+                    &mut mutations,
+                    manifest,
+                    tree_key,
+                    source,
+                    header,
+                )
+                .await?;
             }
             for key in [
                 LogicalKey::Centroid {
@@ -1169,17 +1268,6 @@ async fn apply_remove_source_prefix<T: WriteTxn>(
         }
     }
     Ok(())
-}
-
-/// Returns `header` with only its state discriminator replaced.
-fn with_state(header: PartitionHeader, state: PartitionState) -> Result<PartitionHeader> {
-    PartitionHeader::new(
-        header.level(),
-        header.entry_count(),
-        header.cache_epoch(),
-        state,
-    )
-    .map_err(|_| corrupt())
 }
 
 #[cfg(test)]

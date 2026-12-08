@@ -45,9 +45,10 @@ Foreground admission and CPU/IO scheduling follow one bounded pipeline:
   blocking-CPU boundary, retaining `OwnedAdmission` until actual task exit.
 - **Working memory & maintenance admission**: Filtered `EffectiveLeaves`
   traversal and graph routing enforce `RuntimeConfig::routing_working_bytes` via
-  `GraphMemoryModel` ([Search](search.md#graph-index-bodies)). `GraphMaintenance`
-  bounds private graph preparations by maintenance-worker count and holds body
-  ownership through detached CPU exit.
+  `GraphMemoryModel` ([Search](search.md#graph-index-bodies-and-childdelta-catch-up)).
+  `GraphMaintenance` bounds concurrent private graph builds by maintenance-worker
+  count, deduplicates local per-partition rebuilds, and holds admission through
+  detached CPU exit.
 
 ## 2. Shutdown
 
@@ -103,14 +104,15 @@ cancellation-aware, update-protected write attempt (dropping on conflict) after
 confirming absence or non-actionability, retaining hints for deferred or
 stalled intermediate states.
 
-A fixup reads one Header/State pair, dispatches to the split or merge driver,
-and runs a bounded number of steps with jittered backoff, returning unfinished
-progress to the queue tail. Completing a split or merge replaces the source's
-queue slot with best-effort offers for actionable newly `Ready` targets and the
-updated parent in one transition before publishing `FixupBacklog` via lock-free
-gauge deltas. Zero `maintenance_workers` (including `RuntimeConfig::read_only()`
-and `with_maintenance(0, 0)`) disables scheduling, hint scanning, and
-maintenance-state allocation; topology still remains searchable.
+A fixup reads one Header/State pair, dispatches to the split, merge, or
+decoupled async graph driver, and runs a bounded number of steps with jittered
+backoff, returning unfinished progress to the queue tail. Completing a split or
+merge replaces the source's queue slot with best-effort offers for actionable
+newly `Ready` targets and the updated parent in one transition before publishing
+`FixupBacklog` via lock-free gauge deltas. Zero `maintenance_workers` (including
+`RuntimeConfig::read_only()` and `with_maintenance(0, 0)`) disables scheduling,
+hint scanning, and maintenance-state allocation; topology still remains
+searchable.
 
 ### 3.2 Recovery age and timestamps
 
@@ -169,9 +171,9 @@ Metric names and span nesting are internal observability details, not public API
 snapshot (`src/runtime/verify/`). Following the ordered index keyspace, one
 streaming merge pass processes `RecordGroup` -> `TreeManifest` -> `Partition`
 subkeys (`Header`, `Synopsis`, `State`, `Centroid`, `LeafEntry`, `ChildEntry`,
-`GraphDescriptor`, `GraphChunk`, `DrainHeader`, `DrainSynopsis`) while charging
-every visited object, issue, and resident buffer/map byte against `VerifyOptions`
-limits ([Public API](api.md#73-verification)):
+`GraphDescriptor`, `GraphChunk`, `DrainHeader`, `DrainSynopsis`, `ChildDelta`)
+while charging every visited object, issue, and resident buffer/map byte against
+`VerifyOptions` limits ([Public API](api.md#73-verification)):
 
 - canonical decodability of all keys and values;
 - `TreeManifest`/root reachability (including zero-Tree-Key `TreeManifest`
@@ -189,11 +191,18 @@ limits ([Public API](api.md#73-verification)):
 - absent leftover `BuildState` keys on `Active` indexes (tolerating deferred
   `BuildUnit` keys until cleanup), valid canonical `MaintenanceHint` framing and
   `b""` values (tolerating stale advisory hints);
+- internal `Header::child_digest` exact agreement with folded `ChildEntry`
+  digests, contiguous bounded `ChildDelta` epoch windows (`<= CHILD_DELTA_WINDOW`),
+  and absence of `ChildDelta` keys on leaf partitions;
 - for graph-enabled indexes, valid complete CSR graphs on every internal
-  partition with `>= GRAPH_MIN_NODES` (64) Child Entries via `validate_encoded`
-  (checking full centroid `identity()` hashing and directed layer-0 reachability
-  DFS deferred from cold search load), no stray graph keys on `< 64`-entry or
-  graphless partitions, and non-root `Centroid` == `ChildEntry` agreement.
+  partition with `Header::graph_epoch > 0` via streaming `ChunkAssembler` +
+  `validate_encoded_payload` (checking offline `base_keys` binding, XXH3-128
+  checksum, and full layer-0 reachability DFS deferred from cold search load),
+  exact conservation `base_keys + Σ added - Σ removed == live_keys` whenever
+  `graph_epoch == cache_epoch` or the `ChildDelta` window covers
+  `(graph_epoch + 1)..=cache_epoch`, zero graph keys when `graph_epoch == 0`
+  or on non-graph/leaf partitions, and non-root `Centroid` == `ChildEntry`
+  agreement.
 
 `VerifyReport` includes `complete`, coarse issue kinds (`InvalidEncoding`,
 `Reachability`, `Membership`, `CountMismatch`, `RecordProjectionMismatch`,

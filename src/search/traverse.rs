@@ -30,7 +30,6 @@ use crate::storage::backend::ReadOps;
 use crate::storage::keys::TreeKey;
 use crate::storage::values::{
     DrainHeader, IndexManifest, PartitionHeader, PartitionState, PartitionSynopsis,
-    requires_persisted_graph,
 };
 use crate::storage::{PartitionMetaKey, PartitionMetaKind, ReadLogicalTxn};
 
@@ -819,7 +818,10 @@ impl Traversal<'_> {
         let index = context.manifest.logical_index_id();
         let use_hnsw = context.request.routing_mode == RoutingMode::PartitionLocalHnsw;
         let is_graph_routed = |visit: &PreparedVisit<'_>| {
-            use_hnsw && requires_persisted_graph(visit.header.level(), visit.header.entry_count())
+            use_hnsw
+                && visit.header.level() > 1
+                && visit.header.graph_epoch() > 0
+                && visit.header.entry_count() > 0
         };
         let lookup_keys: Vec<_> = prepared
             .iter()
@@ -864,14 +866,18 @@ impl Traversal<'_> {
                             })
                             .collect();
                         let base_retained = self.frontier.total_retained_bytes(context, 0, 0)?;
-                        graph_batch.insert(GraphBatch::prepare(
-                            context.cache,
-                            context.manifest,
-                            &graph_reqs,
-                            context.execution.working_byte_limit(),
-                            base_retained,
-                            &check,
-                        )?)
+                        graph_batch.insert(
+                            GraphBatch::prepare(
+                                txn,
+                                context.cache,
+                                context.manifest,
+                                &graph_reqs,
+                                context.execution.working_byte_limit(),
+                                base_retained,
+                                &check,
+                            )
+                            .await?,
+                        )
                     }
                 };
                 let remaining = self.remaining_partition_budget(context);

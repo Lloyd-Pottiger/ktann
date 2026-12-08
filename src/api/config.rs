@@ -194,14 +194,6 @@ impl IndexConfig {
         Ok(self)
     }
 
-    /// Hard transient child-count ceiling for graph-enabled internal partitions
-    /// (`max_internal_partition_entries + 2`), leaving headroom for one atomic
-    /// two-target child split exposure before the parent splits.
-    #[must_use]
-    pub(crate) const fn graph_internal_ceiling(&self) -> u32 {
-        self.max_internal_partition_entries.saturating_add(2)
-    }
-
     /// Validates every immutable and cross-field invariant.
     pub fn validate(&self) -> Result<()> {
         if !(1..=MAX_DIMENSION).contains(&self.dimension) {

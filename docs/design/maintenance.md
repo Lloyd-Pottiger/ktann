@@ -101,7 +101,7 @@ Every durable transition writes `PartitionState` with `started_at_unix_millis`
 
 | `PartitionState` | Entry trigger | Search traversal | Foreground Insert / Upsert / Delete | Level-1 sidecars | `MaintenanceHint` |
 | --- | --- | --- | --- | --- | --- |
-| `Ready` | Initial root, split target promotion, merge N/A | Visited via root or incoming `ChildEntry` | Accepts all; updates primary `Header` + `Synopsis` | None | Present iff oversized or undersized non-root |
+| `Ready` | Initial root, split target promotion, merge N/A | Visited via root or incoming `ChildEntry` | Accepts all; updates primary `Header` + `Synopsis` | None | Present iff oversized, undersized non-root, or graph-actionable internal |
 | `Splitting { left, right }` | `Ready` crosses level max | Visited normally (targets not yet exposed) | Accepts all; updates primary `Header` + `Synopsis` | None | Present on source |
 | `ReceivingSplit { source }` | Atomic split exposure | Visited via own incoming `ChildEntry` (root-split targets injected by root) | Accepts inserts/relocations on primary `Header`/`Synopsis`; deletes/move-outs decrement primary `Header`, then `DrainHeader` if primary is 0 | Level-1 only: `DrainHeader` (+ `DrainSynopsis` if synopsis-tracked) | Absent (owned by draining source) |
 | `DrainingSplit { left, right }` | Atomic split exposure | Non-root via `ChildEntry`; root injects `left`/`right` | Redirects inserts/upserts to nearer target; deletes follow `RecordLocation` | None | Present on source |
@@ -162,12 +162,18 @@ Exact source `Header` count `0` is the sole proof that draining is complete; no
 entry rescan runs. For a level-1 split, completion atomically folds each
 target's `DrainHeader` into primary `Header` (`entry_count = header + drain`,
 `cache_epoch = header + drain + 1`), unions `DrainSynopsis` into `Synopsis` when
-present, and deletes the sidecar keys as both targets become `Ready`. On
-non-root completion, the transaction validates the unique incoming `ChildEntry`
-and removes the source via transactional range clear or bounded point deletes of
-its fixed metadata keys ([Storage](storage.md#8-partition-deletion)). Root
-completion converts `PartitionKey(1)` in place into a `Ready` internal root
-holding the two target `ChildEntry` edges.
+present, and deletes the sidecar keys as both targets become `Ready`. Every internal membership commit (`expose_split_targets`, `relocate_child_entries`,
+`finalize_split`, `finalize_merge`, and root split promotion) increments the
+touched internal partition's `Header::cache_epoch` by `+1`, increments
+`child_edits` by `added.len() + removed.len()`, updates `child_digest`, stages
+one `ChildDelta` at `new_cache_epoch`, and deletes any expired `ChildDelta` at
+`new_cache_epoch - CHILD_DELTA_WINDOW`. On non-root completion, the transaction
+validates the unique incoming `ChildEntry` and removes the source via
+transactional range clear or bounded point deletes of its fixed metadata keys
+(plus any retained internal `ChildDelta`/`GraphDescriptor`/`GraphChunk` keys;
+see [Storage](storage.md#8-partition-deletion)). Root completion converts
+`PartitionKey(1)` in place into a `Ready` internal root holding the two target
+`ChildEntry` edges.
 
 ## 5. Merge
 
@@ -199,39 +205,41 @@ relocations, and completion/retirement across both clear-range and point-delete
 branches). Natural invariant violations fail closed as `Corruption` without
 automatic repair.
 
-## 7. Graph-aware topology
+## 7. Decoupled asynchronous local graph maintenance
 
-[`maintenance::graph_topology`](../../src/maintenance/graph_topology.rs) wraps
-topology transitions with atomic local graph publication
-([ADR 0029](../adr/0029-atomic-local-graph-updates.md)) along one ordered
-critical path:
+All indexes — both Local Graph Indexes and non-graph indexes — run the exact
+same unified `split` and `merge` topology engine
+([ADR 0029](../adr/0029-atomic-local-graph-updates.md)). Topology transactions
+never synchronously build, patch, or rewrite persisted HNSW graphs, never enforce
+a graph headroom ceiling or single-receiver drain cap, and never block child
+splits into a `ReceivingSplit` internal parent.
 
-1. **Snapshot plan & early training**: Inspect source/receiver state in a read
-   snapshot; if the source is `Splitting`, train target centroids before
-   acquiring graph body locks.
-2. **`PartitionKey`-ordered body guards**: Acquire process-local
-   `GraphMaintenance` locks over participating internal bodies in ascending
-   `PartitionKey` order (including the split-drain balancing sibling; incoming
-   edges resolve via exact `(parent, child)` point reads so independent parents
-   never co-lock). If waiting occurs, refresh the snapshot and re-resolve
-   ownership after lock acquisition.
-3. **Private CSR preparation (`storage::graph_transitions`)**: Under
-   `GraphMemoryModel` admission, reuse matching epoch-validated cached
-   `Arc<InternalBody>` + `Graph` topologies (running full centroid `identity()`
-   and layer-0 reachability checks first if the cached body came from a cold
-   search load) or scan misses, then prepare updated flat-CSR payloads outside
-   any write transaction.
-4. **Fenced atomic commit**: Protect source versions (`protect_sources`), apply
-   child/header/state edits, and publish replacement `GraphDescriptor` +
-   `GraphChunk` records + obsolete tail deletes (`publish_batch`) in one
-   transaction under the `900,000`-byte authority envelope
-   ([Partition-local HNSW](partition-local-hnsw.md#resource-admission-and-failures)).
-5. **Post-commit cache seed**: Seed prepared immutable `InternalGraphBody`
-   entries into `PartitionCache` only after known successful commit.
+Instead, [`maintenance::graph`](../../src/maintenance/graph.rs) executes local
+graph builds, soft-drift rebuilds, and below-`64` drops asynchronously as
+single-partition write transactions:
 
-Internal drains move one receiver per transaction, child split exposure waits
-for `ReceivingSplit` parent headroom, state-only transitions preserve body
-epochs and graphs, and leaf membership edits never rebuild parent graphs.
+1. **Pre-`Ready` independent target builds**: When an internal `DrainingSplit`
+   source reaches `entry_count == 0` on a Local Graph Index, `split::advance_observed`
+   runs `graph::build_target_before_finalize` for each `ReceivingSplit` target
+   (`left`, `right`) with `entry_count >= GRAPH_MIN_NODES && graph_epoch == 0`
+   before calling `finalize_split`. Each target commits in its own independent
+   single-partition transaction with zero parent lock contention; crash recovery
+   resumes cleanly because `MaintenanceHint` stays on the draining source until
+   finalization.
+2. **Steady-state `Ready` graph fixups**: `fixup::action` dispatches `Ready`
+   internal partitions with `needs_graph_maintenance` (missing graph at
+   `>= 64` entries, edit drift `child_edits - graph_edits >= graph_drift_soft`,
+   or stale graph at `< 64` entries) to `graph::advance_observed` whenever the
+   partition is not already eligible for split or merge.
+3. **Livelock-free single-partition publication**: `GraphMaintenance` deduplicates
+   local rebuilds per partition and bounds concurrent blocking builds by
+   worker count. Builds load the snapshot internal body (reusing warm
+   `PartitionCache` and `ChildDelta` catch-up), construct `GraphRecords`
+   off-transaction, and commit under monotonic `header.graph_epoch < build_epoch`
+   fencing without bumping `cache_epoch` or writing a `ChildDelta` — reusing the
+   prebuilt `GraphRecords` in RAM across `RetryableAbort` retries with zero CPU
+   redo, and seeding `PartitionCache` only after known commit success
+   ([Partition-local HNSW](partition-local-hnsw.md#decoupled-asynchronous-graph-maintenance)).
 
 ## 8. Validation
 

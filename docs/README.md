@@ -55,7 +55,7 @@ are the single source of truth for current contracts and constants.
 | 0024 | [Support an ephemeral production Memory adapter](adr/0024-production-memory-adapter.md) |
 | 0026 | [Reserve Bulk Builds through the Index lifecycle](adr/0026-building-reservations.md) |
 | 0027 | [Durable workspace ownership and exact Bulk Build publication](adr/0027-bulk-workspace-and-publication.md) |
-| 0029 | [Publish bounded local graph replacements atomically](adr/0029-atomic-local-graph-updates.md) |
+| 0029 | [Decouple asynchronous local graph maintenance and epoch-log catch-up](adr/0029-atomic-local-graph-updates.md) |
 | 0030 | [Sharded, direct-loading, and collaborative Bulk Build](adr/0030-sharded-collaborative-bulk-build.md) |
 | 0031 | [Intra-shard Bulk Build refinement and fixed-order f32 clustering](adr/0031-intra-shard-bulk-refinement-and-fixed-f32-clustering.md) |
 

@@ -11,9 +11,6 @@ use ktann::bulk::InputSnapshot;
 use ktann::runtime::Runtime;
 use ktann::storage::backend::Backend;
 
-#[path = "graph_updates.rs"]
-mod graph_updates;
-
 #[path = "graph_history.rs"]
 pub mod graph_history;
 
@@ -177,7 +174,7 @@ async fn exercise_mode<B: Backend>(
     );
     assert_eq!(verified.objects.vector_records, record_count);
     if updates {
-        graph_updates::exercise(&raw, &index, id, fault).await;
+        exercise_decoupled_graph_updates(&raw, &index, id, fault).await;
     }
 
     let mut query_vec = vec![0.0_f32; dim];
@@ -297,4 +294,238 @@ async fn exercise_mode<B: Backend>(
         0
     );
     runtime.shutdown().await.unwrap();
+}
+
+/// Exercises decoupled asynchronous local-HNSW updates, `ChildDelta` catch-up,
+/// and commit-fault recovery on a bulk-loaded Local Graph Index across every
+/// storage adapter (`MemoryBackend`, `RocksDbBackend`, `FoundationDbBackend`).
+async fn exercise_decoupled_graph_updates<B: Backend>(
+    backend: &B,
+    index: &ktann::api::Index<B>,
+    index_id: ktann::api::LogicalIndexId,
+    fault: &dyn Fn(&'static str, usize),
+) {
+    use ktann::api::{
+        IndexConfig, PartitionKey, RoutingMode, SearchOptions, SearchRequest, VerifyOptions,
+    };
+    use ktann::maintenance::{fixup, graph};
+    use ktann::runtime::{GraphMaintenance, RetryPolicy};
+    use ktann::storage::ReadLogicalTxn;
+    use ktann::storage::keys::{LogicalKey, TreeKey};
+    use ktann::storage::values::{PartitionState, PersistentValue, graph_drift_soft};
+
+    let mut read = ReadLogicalTxn::bootstrap(backend.begin_read().await.unwrap());
+    let Some(PersistentValue::IndexManifest(manifest)) =
+        read.get(LogicalKey::Manifest(index_id)).await.unwrap()
+    else {
+        panic!("missing manifest");
+    };
+    drop(read);
+    let tree = TreeKey::encode(&[DataType::I64], &[Value::I64(0)]).unwrap();
+    let root = PartitionKey::new(1).unwrap();
+    let dim = manifest.config().dimension();
+
+    let header_of = |pk: PartitionKey| {
+        let manifest = manifest.clone();
+        let tree = tree.clone();
+        async move {
+            let mut read =
+                ReadLogicalTxn::for_index(backend.begin_read().await.unwrap(), &manifest);
+            match read
+                .get(LogicalKey::Header {
+                    index: index_id,
+                    tree_key: tree,
+                    partition: pk,
+                })
+                .await
+                .unwrap()
+            {
+                Some(PersistentValue::PartitionHeader(h)) => Some(h),
+                _ => None,
+            }
+        }
+    };
+    let root_before = header_of(root).await.expect("root header");
+    assert_eq!(root_before.level(), 2);
+    assert_eq!(root_before.graph_epoch(), 1);
+    assert_eq!(root_before.cache_epoch(), 1);
+
+    // Warm the handle's PartitionCache at (cache_epoch = 1, graph_epoch = 1).
+    let mut query = vec![0.0_f32; dim];
+    query[1] = 1.0;
+    let hnsw_opts = SearchOptions::default()
+        .with_routing_mode(RoutingMode::PartitionLocalHnsw)
+        .with_ef_search(64)
+        .unwrap()
+        .with_leaf_beam_size(32)
+        .unwrap();
+    let _ = index
+        .search(
+            SearchRequest::new(query.clone(), 4)
+                .unwrap()
+                .with_options(hnsw_opts),
+        )
+        .await
+        .unwrap();
+
+    // Insert temporary records far from the query to force enough leaf splits
+    // that root pk(1) accumulates `ChildDelta`s and crosses `graph_drift_soft`
+    // at its updated post-split `entry_count`.
+    let mut temp_ids = Vec::new();
+    let mut seq = 0_u64;
+    let runtime_config = RuntimeConfig::default().with_maintenance(0, 1).unwrap();
+    let retry = RetryPolicy::for_fixup(&runtime_config);
+    let graph_maint =
+        GraphMaintenance::new(&runtime_config, tokio_util::sync::CancellationToken::new());
+
+    let advance_under_fault =
+        |pk: PartitionKey, phase: &'static str, attempt: usize, clock: u64| {
+            let manifest = manifest.clone();
+            let tree = tree.clone();
+            let graph_maint = &graph_maint;
+            async move {
+                for round in 0..16_usize {
+                    fault(phase, attempt.saturating_add(round));
+                    let res = fixup::advance_partition(
+                        backend,
+                        &manifest,
+                        &tree,
+                        pk,
+                        clock + round as u64,
+                        &retry,
+                        Some(graph_maint),
+                    )
+                    .await;
+                    match res {
+                        Ok(()) => return,
+                        Err(err)
+                            if matches!(
+                                err.kind(),
+                                ErrorKind::RetryableAbort
+                                    | ErrorKind::CommitOutcomeUnknown
+                                    | ErrorKind::ContentionExhausted
+                            ) => {}
+                        Err(err) => panic!("{phase} unexpected error: {err:?}"),
+                    }
+                }
+                panic!("{phase} did not converge under fault");
+            }
+        };
+
+    let mut clock = 10_000_u64;
+    let mut splits_done = 0_usize;
+    let mut fault_attempt = 0_usize;
+    loop {
+        let current = header_of(root).await.expect("root header");
+        if current.child_edits().saturating_sub(current.graph_edits())
+            >= graph_drift_soft(current.entry_count())
+        {
+            break;
+        }
+        assert!(splits_done < 128, "root did not cross soft drift threshold");
+        // Insert 3 far-away records targeting the same leaf to exceed max_leaf = 2.
+        let mut batch_ids = Vec::new();
+        for k in 0..3_u64 {
+            let rid = Bytes::from(format!("tmp-graph-update-{seq}"));
+            seq += 1;
+            let mut v = vec![500.0 + (splits_done as f32) * 10.0; dim];
+            v[0] += k as f32 * 0.01;
+            index
+                .insert(Record::new(rid.clone(), v, vec![Value::I64(0)]).unwrap())
+                .await
+                .unwrap();
+            batch_ids.push(rid);
+        }
+        // Find the overfull leaf owning `batch_ids[0]` via RecordLocation.
+        let mut read = ReadLogicalTxn::for_index(backend.begin_read().await.unwrap(), &manifest);
+        let Some(PersistentValue::RecordLocation(loc)) = read
+            .get(LogicalKey::Location {
+                index: index_id,
+                id: batch_ids[0].clone(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("missing location");
+        };
+        drop(read);
+        let leaf = loc.leaf();
+        temp_ids.extend(batch_ids);
+
+        // Drive leaf split to completion; root pk(1)'s graph stays untouched at epoch 1!
+        for _ in 0..16 {
+            let Some(h) = header_of(leaf).await else {
+                break;
+            };
+            if h.state() == PartitionState::Ready
+                && h.entry_count() <= IndexConfig::max_partition_entries(manifest.config(), 1)
+            {
+                break;
+            }
+            clock += 10;
+            advance_under_fault(leaf, "leaf-split", fault_attempt, clock).await;
+            fault_attempt += 1;
+        }
+        splits_done += 1;
+    }
+
+    let root_drifted = header_of(root).await.expect("drifted root header");
+    assert!(root_drifted.cache_epoch() > root_before.cache_epoch());
+    assert_eq!(
+        root_drifted.graph_epoch(),
+        1,
+        "leaf splits must never synchronously rewrite parent graph"
+    );
+    assert!(
+        root_drifted
+            .child_edits()
+            .saturating_sub(root_drifted.graph_edits())
+            >= graph_drift_soft(root_drifted.entry_count()),
+        "root must cross soft drift threshold"
+    );
+
+    // Warm search catches up via `ChildDelta` with zero graph rewrite.
+    let _ = index
+        .search(
+            SearchRequest::new(query.clone(), 4)
+                .unwrap()
+                .with_options(hnsw_opts),
+        )
+        .await
+        .unwrap();
+
+    // Asynchronous graph rebuild updates `graph_epoch` without bumping `cache_epoch`.
+    for round in 0..8_usize {
+        fault("graph-rebuild", round);
+        match graph::advance(backend, &manifest, &tree, root, &retry, &graph_maint).await {
+            Ok(_) => break,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::RetryableAbort
+                        | ErrorKind::CommitOutcomeUnknown
+                        | ErrorKind::ContentionExhausted
+                ) => {}
+            Err(err) => panic!("async graph rebuild failed: {err:?}"),
+        }
+    }
+    let root_rebuilt = header_of(root).await.expect("rebuilt root header");
+    assert_eq!(
+        root_rebuilt.cache_epoch(),
+        root_drifted.cache_epoch(),
+        "async graph publish must not bump cache_epoch"
+    );
+    assert_eq!(root_rebuilt.graph_epoch(), root_drifted.cache_epoch());
+    assert_eq!(root_rebuilt.graph_edits(), root_drifted.child_edits());
+
+    // Delete temporary records so caller's exact `0..record_count` check matches.
+    for rid in temp_ids {
+        assert!(index.delete(rid).await.unwrap());
+    }
+    let verified = index.verify(VerifyOptions::default()).await.unwrap();
+    assert!(
+        verified.complete && verified.issues.is_empty(),
+        "{:?}",
+        verified.issues
+    );
 }

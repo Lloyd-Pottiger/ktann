@@ -26,8 +26,8 @@ use crate::api::{PartitionKey, VerifyIssueKind, typed_order};
 use crate::storage::keys::TreeKey;
 use crate::storage::topology::root_partition;
 use crate::storage::values::{
-    DrainHeader, FieldSynopsis, IndexManifest, LeafEntry, PartitionHeader, PartitionSynopsis,
-    PartitionTransition, TreeManifest,
+    CHILD_DELTA_WINDOW, DrainHeader, FieldSynopsis, IndexManifest, LeafEntry, PartitionHeader,
+    PartitionSynopsis, PartitionTransition, TreeManifest, child_entry_digest_from_raw,
 };
 
 use super::Context;
@@ -58,6 +58,13 @@ struct PartitionFacts {
     recomputed: PartitionSynopsis,
     leaf_entries: u64,
     child_entries: u64,
+    /// Commutative homomorphic wrapping sum over scanned `ChildEntry` payloads.
+    child_digest_sum: u128,
+    /// Streaming `ChildDelta` epoch-window tracker (zero heap allocation).
+    child_delta_count: u64,
+    child_delta_first: Option<u64>,
+    child_delta_last: Option<u64>,
+    child_delta_noncontiguous: bool,
     /// The bytes this accumulator charges the memory limit.
     charged: u64,
 }
@@ -74,6 +81,11 @@ impl PartitionFacts {
             recomputed: PartitionSynopsis::empty(manifest),
             leaf_entries: 0,
             child_entries: 0,
+            child_digest_sum: 0,
+            child_delta_count: 0,
+            child_delta_first: None,
+            child_delta_last: None,
+            child_delta_noncontiguous: false,
             charged: (size_of::<PartitionFacts>() as u64).saturating_add(synopsis_estimate),
         }
     }
@@ -272,13 +284,15 @@ impl TopologyLedger {
         records.join_leaf_entry(cx, tree_key, partition, id, item.raw_value);
     }
 
-    /// Notes one decoded Child Entry: counts it and records its edge.
+    /// Notes one decoded Child Entry: counts it, folds its homomorphic digest,
+    /// and records its edge.
     pub(super) fn absorb_child_entry(
         &mut self,
         cx: &mut Context<'_>,
         tree_key: &TreeKey,
         partition: PartitionKey,
         child: PartitionKey,
+        raw_value: &[u8],
     ) {
         self.open_partition(cx, tree_key, partition);
         if cx.truncated() {
@@ -291,6 +305,9 @@ impl TopologyLedger {
             return;
         };
         facts.child_entries = facts.child_entries.saturating_add(1);
+        facts.child_digest_sum = facts
+            .child_digest_sum
+            .wrapping_add(child_entry_digest_from_raw(raw_value));
         if facts.header.is_some_and(|header| header.level() == 1) || child == partition {
             // A leaf holds a Child Entry, or a partition parents itself.
             cx.issue(
@@ -307,6 +324,32 @@ impl TopologyLedger {
         }
         walk.edges.push((partition, child));
         walk.charged = walk.charged.saturating_add(edge_bytes());
+    }
+
+    /// Notes one decoded `ChildDelta` epoch under `partition`.
+    pub(super) fn absorb_child_delta(
+        &mut self,
+        cx: &mut Context<'_>,
+        tree_key: &TreeKey,
+        partition: PartitionKey,
+        epoch: u64,
+    ) {
+        self.open_partition(cx, tree_key, partition);
+        if cx.truncated() {
+            return;
+        }
+        if let Some(facts) = self.current_facts() {
+            if let Some(prev) = facts.child_delta_last
+                && prev.checked_add(1) != Some(epoch)
+            {
+                facts.child_delta_noncontiguous = true;
+            }
+            if facts.child_delta_first.is_none() {
+                facts.child_delta_first = Some(epoch);
+            }
+            facts.child_delta_last = Some(epoch);
+            facts.child_delta_count = facts.child_delta_count.saturating_add(1);
+        }
     }
 
     /// Closes the open tree and reports every unclaimed Tree Manifest: its
@@ -526,11 +569,51 @@ impl TreeWalk {
                         None,
                     );
                 }
+                if facts.child_delta_count > 0 {
+                    // Leaves never carry `ChildDelta` keys.
+                    cx.issue(
+                        VerifyIssueKind::Membership,
+                        Some(&self.tree_key),
+                        Some(partition),
+                        None,
+                    );
+                }
             } else {
                 let expected = u64::from(header.entry_count());
                 if facts.child_entries != expected {
                     cx.issue(
                         VerifyIssueKind::CountMismatch,
+                        Some(&self.tree_key),
+                        Some(partition),
+                        None,
+                    );
+                }
+                if facts.child_digest_sum.to_be_bytes() != header.child_digest() {
+                    cx.issue(
+                        VerifyIssueKind::Membership,
+                        Some(&self.tree_key),
+                        Some(partition),
+                        None,
+                    );
+                }
+                let ce = header.cache_epoch();
+                let deltas_valid = if ce == 0 {
+                    facts.child_delta_count == 0
+                } else if facts.child_delta_count == 0 {
+                    // Bulk-built internal partitions start at `cache_epoch = 1`
+                    // with zero `ChildDelta`s; every subsequent epoch writes one.
+                    ce == 1
+                } else {
+                    let min_epoch = ce.saturating_sub(CHILD_DELTA_WINDOW).saturating_add(1);
+                    !facts.child_delta_noncontiguous
+                        && facts
+                            .child_delta_first
+                            .is_some_and(|first| first >= min_epoch)
+                        && facts.child_delta_last == Some(ce)
+                };
+                if !deltas_valid {
+                    cx.issue(
+                        VerifyIssueKind::Membership,
                         Some(&self.tree_key),
                         Some(partition),
                         None,

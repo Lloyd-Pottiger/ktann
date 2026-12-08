@@ -18,17 +18,41 @@
 use crate::api::{Error, ErrorKind, IndexConfig, LogicalIndexId, PartitionKey, Result};
 use crate::storage::backend::{ReadOps, ScanLimits, WriteTxn};
 use crate::storage::keys::{LogicalKey, TreeKey};
-use crate::storage::values::{IndexManifest, PartitionHeader, PartitionState, PersistentValue};
+use crate::storage::values::{
+    GRAPH_MIN_NODES, IndexManifest, PartitionHeader, PartitionState, PersistentValue,
+    graph_drift_soft,
+};
 use crate::storage::{
     LogicalRange, LogicalScanCursor, MutationBuilder, ReadLogicalTxn, WriteLogicalTxn, topology,
 };
+
+/// Returns whether an internal `Ready` partition on a Local Graph Index needs
+/// asynchronous graph build, rebuild, or stale-graph drop.
+#[must_use]
+pub(crate) fn needs_graph_maintenance(config: &IndexConfig, header: PartitionHeader) -> bool {
+    if config.local_graph().is_none()
+        || header.level() <= 1
+        || header.state() != PartitionState::Ready
+    {
+        return false;
+    }
+    if header.entry_count() >= GRAPH_MIN_NODES {
+        header.graph_epoch() == 0
+            || header.child_edits().saturating_sub(header.graph_edits())
+                >= graph_drift_soft(header.entry_count())
+    } else {
+        header.graph_epoch() > 0
+    }
+}
 
 /// Returns whether one committed Header identifies actionable Structure Maintenance.
 ///
 /// The stable root never merges. Intermediate split/merge source states remain
 /// actionable regardless of count, while `ReceivingSplit` targets cannot
 /// advance independently (their `DrainingSplit` source owns the hint until
-/// completion promotes both targets to `Ready`).
+/// completion promotes both targets to `Ready`). On Local Graph Indexes,
+/// `Ready` internal partitions are also actionable when they need a decoupled
+/// asynchronous graph build, drift rebuild, or below-threshold graph drop.
 #[must_use]
 pub(crate) fn is_actionable(
     config: &IndexConfig,
@@ -40,6 +64,7 @@ pub(crate) fn is_actionable(
             header.entry_count() > config.max_partition_entries(header.level())
                 || (partition != PartitionKey::ROOT
                     && header.entry_count() < config.min_partition_entries(header.level()))
+                || needs_graph_maintenance(config, header)
         }
         PartitionState::Splitting | PartitionState::DrainingSplit | PartitionState::Merging => true,
         PartitionState::ReceivingSplit => false,

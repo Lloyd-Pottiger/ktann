@@ -738,16 +738,20 @@ pub(crate) fn touched_entry(header: PartitionHeader) -> Result<PartitionHeader> 
     adjust_header(header, header.entry_count())
 }
 
-/// Rebuilds `header` with `entry_count` and the next cache epoch.
+/// Rebuilds a leaf `header` with `entry_count` and the next cache epoch.
 ///
-/// The input Header was structurally valid at decode, so a construction or
-/// epoch-overflow failure here is impossible arithmetic and fails closed.
+/// Internal (`level > 1`) membership commits must use
+/// `PartitionHeader::apply_internal_membership_commit` so `child_edits`,
+/// `child_digest`, and `ChildDelta` stay atomic and consistent.
 fn adjust_header(header: PartitionHeader, entry_count: u32) -> Result<PartitionHeader> {
+    if header.level() != 1 {
+        return Err(Error::new(ErrorKind::Corruption));
+    }
     let cache_epoch = header
         .cache_epoch()
         .checked_add(1)
         .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-    PartitionHeader::new(header.level(), entry_count, cache_epoch, header.state())
+    PartitionHeader::new(1, entry_count, cache_epoch, header.state())
         .map_err(|_| Error::new(ErrorKind::Corruption))
 }
 

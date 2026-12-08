@@ -1112,9 +1112,9 @@ async fn score_wave_bodies<R: LogicalReader>(
 ) -> Result<()> {
     let graph_route = cache.zip(control).filter(|_| {
         manifest.config().local_graph().is_some()
-            && bodies
-                .iter()
-                .any(|(_, header)| header.entry_count() >= WRITE_HNSW_MIN_NODES)
+            && bodies.iter().any(|(_, header)| {
+                header.graph_epoch() > 0 && header.entry_count() >= WRITE_HNSW_MIN_NODES
+            })
     });
     // Keep the ordinary exact arm allocation-free beyond its existing wave
     // state. Mixed waves batch all exact-scored bodies (including empty
@@ -1162,7 +1162,7 @@ async fn score_wave_bodies<R: LogicalReader>(
         let mut exact_body = Vec::new();
         let mut graph_indices = Vec::new();
         for (index, &(partition, header)) in bodies.iter().enumerate() {
-            if header.entry_count() >= WRITE_HNSW_MIN_NODES {
+            if header.graph_epoch() > 0 && header.entry_count() >= WRITE_HNSW_MIN_NODES {
                 graph_indices.push(index);
             } else {
                 exact_idx.push(index);
@@ -1180,13 +1180,15 @@ async fn score_wave_bodies<R: LogicalReader>(
         };
         let requests: Vec<_> = graph_indices.iter().map(|&i| body_req(i)).collect();
         let mut graph_batch = GraphBatch::prepare(
+            reader,
             cache,
             manifest,
             &requests,
             control.working_byte_limit(),
             bookkeeping,
             &check,
-        )?;
+        )
+        .await?;
         for &index in &graph_indices {
             let body = bodies[index].0;
             let members = &body_members[index];
@@ -1981,14 +1983,21 @@ mod tests {
         let entries: Vec<ChildEntry> = (0..130_u64)
             .map(|i| ChildEntry::new(pk(i + 2), vec![i as f32]))
             .collect();
-        let header = PartitionHeader::new(2, entries.len() as u32, 5, PartitionState::Ready)
-            .expect("header");
+        let body = InternalBody::try_from_child_entries(&entries, 1, &|| Ok(())).unwrap();
+        let header = PartitionHeader::new_internal(
+            2,
+            entries.len() as u32,
+            5,
+            PartitionState::Ready,
+            entries.len() as u64,
+            0,
+            0,
+            body.child_digest(),
+        )
+        .expect("header");
         cache.install(
             CacheKey::new(index, tree.clone(), pk(1), PartitionKind::Internal),
-            Arc::new(CachedBody::from_internal_body(
-                5,
-                InternalBody::try_from_child_entries(&entries, 1, &|| Ok(())).unwrap(),
-            )),
+            Arc::new(CachedBody::from_internal_body(5, 2, body)),
         );
 
         let mut reader = ReadLogicalTxn::for_index(MockReadTxn::new(BTreeMap::new()), &manifest);
@@ -2025,6 +2034,7 @@ mod tests {
             CacheKey::new(index, tree.clone(), pk(99), PartitionKind::Internal),
             Arc::new(CachedBody::from_internal_body(
                 1,
+                2,
                 InternalBody::try_from_child_entries(&Vec::new(), 1, &|| Ok(())).unwrap(),
             )),
         );
@@ -2067,20 +2077,34 @@ mod tests {
         };
 
         // Level-3 root -> two 1024-node level-2 parents pk(2) and pk(3).
+        let root_children = [
+            ChildEntry::new(pk(2), vec![0.0]),
+            ChildEntry::new(pk(3), vec![1.0]),
+        ];
+        let root_body =
+            InternalBody::try_from_child_entries(&root_children, 1, &|| Ok(())).expect("root body");
         put(
             keys::header_key(index, &tree, pk(1)),
             PersistentValue::PartitionHeader(
-                PartitionHeader::new(3, 2, 1, PartitionState::Ready).expect("root header"),
+                PartitionHeader::new_internal(
+                    3,
+                    2,
+                    1,
+                    PartitionState::Ready,
+                    2,
+                    0,
+                    0,
+                    root_body.child_digest(),
+                )
+                .expect("root header"),
             ),
         );
-        put(
-            keys::child_entry_key(index, &tree, pk(1), pk(2)),
-            PersistentValue::ChildEntry(ChildEntry::new(pk(2), vec![0.0])),
-        );
-        put(
-            keys::child_entry_key(index, &tree, pk(1), pk(3)),
-            PersistentValue::ChildEntry(ChildEntry::new(pk(3), vec![1.0])),
-        );
+        for child in root_children {
+            put(
+                keys::child_entry_key(index, &tree, pk(1), child.child()),
+                PersistentValue::ChildEntry(child),
+            );
+        }
 
         // Both level-2 parents own disjoint near leaves plus one shared
         // duplicate far-away child pk(99_999) at centroid 10_000.0.
@@ -2090,7 +2114,6 @@ mod tests {
             PartitionHeader::new(1, 0, 1, PartitionState::Ready).expect("leaf header"),
         );
         for (parent, base, near_centroid) in [(pk(2), 1_000_u64, 0.0_f32), (pk(3), 3_000, 10.0)] {
-            let header = PartitionHeader::new(2, n, 1, PartitionState::Ready).expect("header");
             let mut children = Vec::with_capacity(n as usize);
             children.push(ChildEntry::new(pk(base), vec![near_centroid]));
             for offset in 1..u64::from(n - 1) {
@@ -2103,6 +2126,17 @@ mod tests {
 
             let body =
                 InternalBody::try_from_child_entries(&children, 1, &|| Ok(())).expect("body");
+            let header = PartitionHeader::new_internal(
+                2,
+                n,
+                1,
+                PartitionState::Ready,
+                u64::from(n),
+                1,
+                u64::from(n),
+                body.child_digest(),
+            )
+            .expect("header");
             let records = build_records(
                 &body,
                 metric_kernel,
@@ -2273,13 +2307,29 @@ mod tests {
             );
         }
 
+        let root_body = InternalBody::try_from_child_entries(&children, 1, &|| Ok(())).unwrap();
+        data.insert(
+            keys::header_key(index, &tree, pk(1)),
+            codec
+                .encode(&PersistentValue::PartitionHeader(
+                    PartitionHeader::new_internal(
+                        2,
+                        children.len() as u32,
+                        4,
+                        PartitionState::Ready,
+                        children.len() as u64,
+                        0,
+                        0,
+                        root_body.child_digest(),
+                    )
+                    .unwrap(),
+                ))
+                .unwrap(),
+        );
         let cache = PartitionCache::new(1 << 20);
         cache.install(
             CacheKey::new(index, tree.clone(), pk(1), PartitionKind::Internal),
-            Arc::new(CachedBody::from_internal_body(
-                4,
-                InternalBody::try_from_child_entries(&children, 1, &|| Ok(())).unwrap(),
-            )),
+            Arc::new(CachedBody::from_internal_body(4, 2, root_body)),
         );
 
         // Case 1: Normal top-K selection reads only root Header + <= 16 leaf Headers (not 64!).
@@ -2479,24 +2529,36 @@ mod tests {
         let kernel = manifest.vector_kernel().unwrap();
         let tree = TreeKey::encode(&[], &[]).unwrap();
         let codec = ValueCodec::for_index(&manifest);
+        let root_children = [
+            ChildEntry::new(pk(2), vec![0.0_f32]),
+            ChildEntry::new(pk(3), vec![10.0_f32]),
+        ];
+        let root_body =
+            InternalBody::try_from_child_entries(&root_children, 1, &|| Ok(())).unwrap();
         let mut data = BTreeMap::new();
         data.insert(
             keys::header_key(index, &tree, pk(1)),
             codec
                 .encode(&PersistentValue::PartitionHeader(
-                    PartitionHeader::new(2, 2, 1, PartitionState::Ready).unwrap(),
+                    PartitionHeader::new_internal(
+                        2,
+                        2,
+                        1,
+                        PartitionState::Ready,
+                        2,
+                        0,
+                        0,
+                        root_body.child_digest(),
+                    )
+                    .unwrap(),
                 ))
                 .unwrap(),
         );
-        for (leaf, centroid) in [(pk(2), 0.0_f32), (pk(3), 10.0_f32)] {
+        for child in root_children {
+            let leaf = child.child();
             data.insert(
                 keys::child_entry_key(index, &tree, pk(1), leaf),
-                codec
-                    .encode(&PersistentValue::ChildEntry(ChildEntry::new(
-                        leaf,
-                        vec![centroid],
-                    )))
-                    .unwrap(),
+                codec.encode(&PersistentValue::ChildEntry(child)).unwrap(),
             );
             data.insert(
                 keys::header_key(index, &tree, leaf),

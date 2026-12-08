@@ -21,7 +21,7 @@ use ktann::api::{
 use ktann::maintenance::merge;
 use ktann::maintenance::split::{self, Advance};
 use ktann::runtime::{RetryPolicy, Runtime};
-use ktann::storage::backend::{Backend, WriteTxn};
+use ktann::storage::backend::{Backend, ReadOps, ScanLimits, WriteTxn};
 use ktann::storage::keys::{self, LogicalKey, TreeKey};
 use ktann::storage::values::{
     ChildEntry, DrainHeader, IndexIdAllocator, IndexManifest, LeafEntry, OpaquePayload,
@@ -635,17 +635,57 @@ async fn duplicate_incoming_child_reference_is_membership() {
     let ready = PersistentValue::PartitionState(PartitionTransition::Ready {
         started_at_unix_millis: 0,
     });
-    let hdr = |level, count| {
+    let hdr = |level, count, children: &[(PartitionKey, f32)]| {
+        let mut digest = 0_u128;
+        for &(child, c) in children {
+            digest = digest.wrapping_add(ktann::storage::values::child_entry_digest_u128(
+                child,
+                &[c],
+                0.0,
+            ));
+        }
         PersistentValue::PartitionHeader(
-            PartitionHeader::new(level, count, 1, PartitionState::Ready).expect("header"),
+            PartitionHeader::new_internal(
+                level,
+                count,
+                1,
+                PartitionState::Ready,
+                u64::from(count),
+                0,
+                0,
+                digest.to_be_bytes(),
+            )
+            .expect("header"),
         )
     };
     let edge =
         |child, centroid| PersistentValue::ChildEntry(ChildEntry::new(child, vec![centroid]));
-    // Remove root's direct edges to leaves pk(2) and pk(3), then wire:
+    // Remove root's direct edges to leaves pk(2) and pk(3) and any prior
+    // ChildDeltas from the real root split so epoch 1 is clean, then wire:
     // pk(1) (L3) -> pk(4) (L2, owns pk(2)) and pk(5) (L2, owns pk(2) and pk(3)).
     raw_delete(&backend, keys::child_entry_key(id, &tk, pk(1), pk(2))).await;
     raw_delete(&backend, keys::child_entry_key(id, &tk, pk(1), pk(3))).await;
+    let index_page = backend
+        .begin_read()
+        .await
+        .expect("read")
+        .scan(
+            &keys::index_range(id),
+            ScanLimits {
+                item_limit: 4096,
+                byte_limit: 4 << 20,
+            },
+        )
+        .await
+        .expect("scan index");
+    for item in index_page.items() {
+        if matches!(
+            keys::decode_key(&[DataType::I64], item.key()),
+            Ok(LogicalKey::ChildDelta { partition, .. }) if partition == pk(1)
+        ) {
+            raw_delete(&backend, item.key().to_vec()).await;
+        }
+    }
     for (k, v) in [
         (
             LogicalKey::TreeManifest {
@@ -660,7 +700,7 @@ async fn duplicate_incoming_child_reference_is_membership() {
                 tree_key: tk.clone(),
                 partition: pk(1),
             },
-            hdr(3, 2),
+            hdr(3, 2, &[(pk(4), 0.0), (pk(5), 10.0)]),
         ),
         (
             LogicalKey::Header {
@@ -668,7 +708,7 @@ async fn duplicate_incoming_child_reference_is_membership() {
                 tree_key: tk.clone(),
                 partition: pk(4),
             },
-            hdr(2, 1),
+            hdr(2, 1, &[(pk(2), 0.0)]),
         ),
         (
             LogicalKey::State {
@@ -684,7 +724,7 @@ async fn duplicate_incoming_child_reference_is_membership() {
                 tree_key: tk.clone(),
                 partition: pk(5),
             },
-            hdr(2, 2),
+            hdr(2, 2, &[(pk(2), 0.0), (pk(3), 10.0)]),
         ),
         (
             LogicalKey::State {

@@ -13,8 +13,8 @@ use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::num::NonZeroU32;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
+use crate::search::cache::CachedBody;
 use crate::search::cache::graph::{BatchMemory, GraphRead, QueryWorkspace};
-use crate::search::cache::{BodyEntries, CachedBody};
 use crate::search::numeric::compare_finite;
 use crate::search::{CoopBudget, beam_width};
 use crate::storage::keys::TreeKey;
@@ -563,26 +563,7 @@ impl Frontier {
         coop: &mut CoopBudget,
     ) -> Result<()> {
         let child_level = child_level_of(header)?;
-        let entries = match body.entries() {
-            BodyEntries::Internal(entries) => {
-                if entries.len() != header.entry_count() as usize
-                    || entries.dimension() != context.kernel.dimension()
-                {
-                    return Err(Error::new(ErrorKind::Corruption));
-                }
-                entries
-            }
-            BodyEntries::InternalGraph(graph) => {
-                if !graph.matches_header(*header)
-                    || graph.body().dimension() != context.kernel.dimension()
-                {
-                    return Err(Error::new(ErrorKind::Corruption));
-                }
-                graph.body()
-            }
-            BodyEntries::Leaf { .. } => return Err(Error::new(ErrorKind::Corruption)),
-        };
-        let n = entries.len();
+        let (n, iter) = body.internal_live_iter(*header, context.kernel.dimension())?;
         let cap = self
             .pending
             .cap_for(child_level.get(), context.request.leaf_beam, remaining);
@@ -592,8 +573,6 @@ impl Frontier {
         if n == 0 {
             return Ok(());
         }
-        let keys = entries.keys();
-        debug_assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
         debug_assert!(skip_sorted.windows(2).all(|pair| pair[0] <= pair[1]));
         let query = context.request.routing;
         let kernel = context.kernel;
@@ -603,7 +582,7 @@ impl Frontier {
         };
         let mut uncharged = 0_usize;
         let mut skip_idx = 0_usize;
-        for (idx, &partition) in keys.iter().enumerate() {
+        for (partition, centroid, dispersion) in iter {
             if uncharged >= 64 {
                 coop.consume(uncharged * child_work, &|| context.execution.checkpoint())
                     .await?;
@@ -617,10 +596,10 @@ impl Frontier {
                 uncharged += 1;
                 continue;
             }
-            let distance = kernel.routing_distance_validated(entries.centroid(idx), query);
+            let distance = kernel.routing_distance_validated(centroid, query);
             bucket.push_bounded(
                 FrontierEntry {
-                    distance: kernel.leaf_routing_score(distance, entries.dispersion(idx)),
+                    distance: kernel.leaf_routing_score(distance, dispersion),
                     partition,
                     tree,
                     expected_level: Some(child_level),

@@ -97,6 +97,7 @@ impl GraphMemoryModel {
     }
 
     /// Preflight admission required before scanning a cold partition's projections.
+    #[cfg(test)]
     pub(crate) fn cold_preflight(self, tree_bytes: usize) -> Result<usize> {
         self.projections_bytes()?
             .checked_add(tree_bytes)
@@ -121,23 +122,52 @@ impl GraphMemoryModel {
             .ok_or_else(limit)
     }
 
-    /// Total working bytes required to cold-restore a graph from `encoded_bytes`
-    /// and subsequently query it, taking the peak across the restore and query
-    /// phases without double-counting sequential buffers.
-    pub(crate) fn cold_restore(self, encoded_bytes: usize, tree_bytes: usize) -> Result<usize> {
-        let projections = self.projections_bytes()?;
+    /// Total working bytes required to cold-restore a graph of `self.nodes`
+    /// base nodes over a live snapshot of `live_children` entries from
+    /// `encoded_bytes` and subsequently query it.
+    pub(crate) fn cold_restore_for_live(
+        self,
+        live_children: usize,
+        encoded_bytes: usize,
+        tree_bytes: usize,
+    ) -> Result<usize> {
+        let projections =
+            InternalBody::checked_bytes(live_children, self.dimension).ok_or_else(limit)?;
         let csr = codec::csr_resident_bound(self.nodes, self.m)?;
+        let alignment_bytes = self
+            .nodes
+            .checked_mul(size_of::<u16>())
+            .and_then(|v| v.checked_add(live_children.div_ceil(64) * size_of::<u64>()))
+            .and_then(|v| v.checked_add(live_children.checked_mul(size_of::<u32>())?))
+            .ok_or_else(limit)?;
         let restore_phase = self
             .restore_bytes(projections, encoded_bytes)?
-            .checked_add(tree_bytes)
+            .checked_add(alignment_bytes)
+            .and_then(|v| v.checked_add(tree_bytes))
             .and_then(|v| v.checked_add(3072))
             .ok_or_else(limit)?;
         let resident_body = projections
             .checked_add(size_of::<body::InternalGraphBody>() + 128)
+            .and_then(|v| v.checked_add(alignment_bytes))
             .and_then(|v| v.checked_add(csr))
             .ok_or_else(limit)?;
-        let query_phase = self.warm_search(resident_body, tree_bytes)?;
+        let added_out_bytes = live_children
+            .saturating_sub(self.nodes)
+            .checked_mul(size_of::<(PartitionKey, f64)>())
+            .ok_or_else(limit)?;
+        let query_phase = self
+            .warm_search(resident_body, tree_bytes)?
+            .checked_add(added_out_bytes)
+            .ok_or_else(limit)?;
         Ok(restore_phase.max(query_phase))
+    }
+
+    /// Total working bytes required to cold-restore a graph from `encoded_bytes`
+    /// and subsequently query it, taking the peak across the restore and query
+    /// phases without double-counting sequential buffers.
+    #[cfg(test)]
+    pub(crate) fn cold_restore(self, encoded_bytes: usize, tree_bytes: usize) -> Result<usize> {
+        self.cold_restore_for_live(self.nodes, encoded_bytes, tree_bytes)
     }
 
     /// Total working bytes required for offline pure-Rust graph validation
@@ -292,7 +322,7 @@ impl BuildGeometry {
     }
 }
 
-/// Inlined scalar distance evaluator for `build` and `retain`.
+/// Inlined scalar distance evaluator for `build`.
 pub(super) struct BuildDistance<'a> {
     pub(super) body: &'a InternalBody,
     pub(super) kernel: MetricKernel,
@@ -307,42 +337,44 @@ impl graph::DistanceEval for BuildDistance<'_> {
     }
 }
 
-/// Inlined scalar distance evaluator for incremental `insert` using pre-permutation slots.
-pub(super) struct MappedBuildDistance<'a> {
-    pub(super) body: &'a InternalBody,
-    pub(super) kernel: MetricKernel,
-    pub(super) geometry: &'a BuildGeometry,
-    pub(super) mapping: &'a [u32],
-}
-
-impl graph::DistanceEval for MappedBuildDistance<'_> {
-    #[inline]
-    fn distance(&self, a: u32, b: u32) -> f64 {
-        self.geometry.distance(
-            self.kernel,
-            self.body,
-            self.mapping[a as usize] as usize,
-            self.mapping[b as usize] as usize,
-        )
-    }
-}
-
 /// Returns whether `(kernel, mode)` evaluates squared Euclidean (`L2`) distance
 /// rather than negated dot product.
 #[inline]
-const fn uses_l2_kernel(kernel: MetricKernel, mode: SearchMode) -> bool {
+pub(super) const fn uses_l2_kernel(kernel: MetricKernel, mode: SearchMode) -> bool {
     match mode {
         SearchMode::Query => matches!(kernel.metric(), Metric::L2),
         SearchMode::Write => matches!(kernel.clustering_metric(), Metric::L2),
     }
 }
 
+/// Evaluates one centroid against `query` using the compile-time specialized
+/// `(IS_L2, HAS_DISPERSION)` shared distance kernel.
+#[inline]
+pub(super) fn eval_centroid_soa<const IS_L2: bool, const HAS_DISPERSION: bool>(
+    query: &[f32],
+    centroid: &[f32],
+    dispersion: f64,
+) -> f64 {
+    // A constant metric lets the shared kernel fold its dispatch away;
+    // `InnerProduct` is the negated dot product used by Cosine routing.
+    let metric = if IS_L2 {
+        Metric::L2
+    } else {
+        Metric::InnerProduct
+    };
+    let raw = distance_validated(metric, query, centroid);
+    if HAS_DISPERSION && dispersion > 0.0 {
+        raw + 0.1 * dispersion
+    } else {
+        raw
+    }
+}
+
 /// Compile-time specialized SoA centroid scorer hoisting both `L2`/`NegDot`
-/// kernel selection and Cosine leaf dispersion outside HNSW and exhaustive
-/// inner loops.
-struct SoaDistance<'a, const IS_L2: bool, const HAS_DISPERSION: bool> {
-    body: &'a InternalBody,
-    query: &'a [f32],
+/// kernel selection and Cosine leaf dispersion outside HNSW inner loops.
+pub(super) struct SoaDistance<'a, const IS_L2: bool, const HAS_DISPERSION: bool> {
+    pub(super) body: &'a InternalBody,
+    pub(super) query: &'a [f32],
 }
 
 impl<const IS_L2: bool, const HAS_DISPERSION: bool> graph::DistanceEval
@@ -351,25 +383,34 @@ impl<const IS_L2: bool, const HAS_DISPERSION: bool> graph::DistanceEval
     #[inline]
     fn distance(&self, _a: u32, node: u32) -> f64 {
         let idx = node as usize;
-        let centroid = self.body.centroid(idx);
-        // A constant metric lets the shared kernel fold its dispatch away;
-        // `InnerProduct` is the negated dot product used by Cosine routing.
-        let metric = if IS_L2 {
-            Metric::L2
-        } else {
-            Metric::InnerProduct
-        };
-        let raw = distance_validated(metric, self.query, centroid);
-        if HAS_DISPERSION {
-            let dispersion = self.body.dispersion(idx);
-            if dispersion > 0.0 {
-                raw + 0.1 * dispersion
-            } else {
-                raw
-            }
-        } else {
-            raw
-        }
+        eval_centroid_soa::<IS_L2, HAS_DISPERSION>(
+            self.query,
+            self.body.centroid(idx),
+            self.body.dispersion(idx),
+        )
+    }
+}
+
+/// Compile-time specialized SoA centroid scorer mapping live graph base
+/// ordinals through `base_to_anchor` into the shared anchor body.
+pub(super) struct MappedSoaDistance<'a, const IS_L2: bool, const HAS_DISPERSION: bool> {
+    pub(super) body: &'a InternalBody,
+    pub(super) base_to_anchor: &'a [u16],
+    pub(super) query: &'a [f32],
+}
+
+impl<const IS_L2: bool, const HAS_DISPERSION: bool> graph::DistanceEval
+    for MappedSoaDistance<'_, IS_L2, HAS_DISPERSION>
+{
+    #[inline]
+    fn distance(&self, _a: u32, node: u32) -> f64 {
+        let slot = usize::from(self.base_to_anchor[node as usize]);
+        debug_assert_ne!(slot, usize::from(u16::MAX));
+        eval_centroid_soa::<IS_L2, HAS_DISPERSION>(
+            self.query,
+            self.body.centroid(slot),
+            self.body.dispersion(slot),
+        )
     }
 }
 
@@ -386,6 +427,7 @@ pub(crate) struct Parameters {
 /// Enforces `1 <= capacity <= MAX_ENGINE_NODES`, `body.len() <= capacity`,
 /// exact dimension, strictly ascending keys, and (when `validate_coords` is
 /// true) finite centroid coordinates.
+#[cfg(test)]
 pub(crate) fn validate_body(
     kernel: MetricKernel,
     body: &InternalBody,
@@ -420,7 +462,7 @@ pub(crate) fn validate_body(
 }
 
 /// Builds flat-CSR topology over contiguous SoA projections using inlined `f64`
-/// scoring, returning `(graph, source_identity, peak_working_bytes)`.
+/// scoring, returning `(graph, peak_working_bytes)`.
 pub(crate) fn build_graph(
     body: &InternalBody,
     kernel: MetricKernel,
@@ -429,7 +471,7 @@ pub(crate) fn build_graph(
     parent: PartitionKey,
     working_bytes: usize,
     check: &dyn Fn() -> Result<()>,
-) -> Result<(Graph, [u8; 16], usize)> {
+) -> Result<(Graph, usize)> {
     if parameters.ef_construction < parameters.m || body.dimension() != kernel.dimension() {
         return Err(Error::invalid_argument());
     }
@@ -445,8 +487,9 @@ pub(crate) fn build_graph(
         kernel,
         geometry: &geometry,
     };
+    let base_keys = body.keys().to_vec().into_boxed_slice();
     let (graph, peak_bytes) = Graph::build(
-        body.len(),
+        base_keys,
         parameters.m,
         parameters.ef_construction,
         seed,
@@ -454,13 +497,13 @@ pub(crate) fn build_graph(
         check,
     )?;
     drop(geometry);
-    let identity = persistence::identity(body, kernel, parameters, tree, parent, check)?;
-    Ok((graph, identity, peak_bytes))
+    Ok((graph, peak_bytes))
 }
 
 /// Evaluates all `n` centroids sequentially using a compile-time specialized
 /// [`graph::DistanceEval`] and appends mapped results directly into `out`
 /// without sorting.
+#[cfg(test)]
 fn score_exhaustive_loop<D: graph::DistanceEval, T>(
     n: usize,
     distance: &D,
@@ -489,6 +532,7 @@ fn score_exhaustive_loop<D: graph::DistanceEval, T>(
 /// exhaustive scan (`None`) over `body` with a single compile-time
 /// `(IS_L2, HAS_DISPERSION)` dispatch, writing mapped results into `out`
 /// without sorting.
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "shared compile-time specialized SoA dispatch for graph and exhaustive search"
@@ -541,12 +585,8 @@ fn run_soa_search<T>(
 }
 
 /// Specialized zero-branch graph or exhaustive search directly over contiguous
-/// SoA projections for already-validated routing queries, writing mapped
-/// `(PartitionKey, f64)` candidates directly into `out` in deterministic
-/// arbitrary order.
-///
-/// When `beam >= body.len()`, runs an exhaustive scan without touching
-/// `scratch`; otherwise requires `Some(scratch)` for flat-CSR HNSW traversal.
+/// SoA projections for unit tests.
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "specialized SoA graph search avoiding enum dispatch and intermediate allocations"

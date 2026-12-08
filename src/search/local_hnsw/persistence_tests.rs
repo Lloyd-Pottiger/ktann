@@ -1,6 +1,12 @@
+use std::sync::Arc;
+
 use super::*;
 use crate::api::LogicalIndexId;
-use crate::search::local_hnsw::persistence::{GraphRecords, GraphSource};
+use crate::search::local_hnsw::body::InternalGraphBody;
+use crate::search::local_hnsw::persistence::{
+    ChunkAssembler, GraphRecords, GraphSource, base_keys_digest, descriptor_binding, persist_graph,
+    restore_graph_from_bytes, validate_descriptor_envelope, validate_encoded_payload,
+};
 use crate::storage::keys::LogicalKey;
 use crate::storage::values::{
     GRAPH_CHUNK_BYTES, GraphChunk, MAX_GRAPH_VALUE_BYTES, PartitionHeader, PartitionState,
@@ -12,17 +18,25 @@ impl TestGraph {
     fn persist(
         &self,
         index: LogicalIndexId,
+        tree: &TreeKey,
         header: PartitionHeader,
+        parameters: Parameters,
         working_bytes: usize,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<GraphRecords> {
-        super::super::persistence::persist_graph(
+        let source = GraphSource {
+            index,
+            tree,
+            parent: key(1),
+            header,
+            parameters,
+        };
+        persist_graph(
             &self.body,
             self.kernel,
             &self.graph,
-            self.identity,
-            index,
-            header,
+            source,
+            header.graph_epoch().max(header.cache_epoch()),
             working_bytes,
             check,
         )
@@ -37,39 +51,20 @@ impl TestGraph {
         working_bytes: usize,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Self> {
-        let chunks: Vec<_> = chunks.into_iter().collect();
-        // Full verification (`Index::verify`) followed by the cold-search
-        // restore path covers every persisted-graph integrity check.
-        let identity = super::super::persistence::validate_encoded(
-            &body,
-            kernel,
-            source,
-            descriptor,
-            chunks.iter().cloned(),
-            working_bytes,
-            check,
-        )?;
-        let length = super::super::persistence::validate_descriptor_envelope(
-            source,
-            body.len(),
-            descriptor,
-        )?;
-        let mut assembler = super::super::persistence::ChunkAssembler::new(descriptor, length)?;
-        for (ordinal, chunk) in &chunks {
-            assembler.push(*ordinal, chunk)?;
+        let length = validate_descriptor_envelope(source, descriptor)?;
+        let mut assembler = ChunkAssembler::new(descriptor, length)?;
+        for (ordinal, chunk) in chunks {
+            assembler.push(ordinal, &chunk)?;
         }
-        let graph = super::super::persistence::restore_graph_from_bytes(
-            source,
-            body.len(),
-            descriptor,
-            &assembler.finish()?,
-            check,
-        )?;
+        let verified = assembler.finish()?;
+        let base_keys =
+            validate_encoded_payload(source, kernel, descriptor, &verified, working_bytes, check)?;
+        let graph = restore_graph_from_bytes(source, kernel, descriptor, &verified, check)?;
+        assert_eq!(graph.base_keys(), base_keys.as_ref());
         Ok(Self {
             body,
             kernel,
             graph,
-            identity,
             peak_bytes: 0,
         })
     }
@@ -79,8 +74,33 @@ fn index() -> LogicalIndexId {
     LogicalIndexId::new(7).unwrap()
 }
 
+fn header_for(body: &InternalBody, epoch: u64, state: PartitionState) -> PartitionHeader {
+    let n = body.len() as u32;
+    PartitionHeader::new_internal(
+        2,
+        n,
+        epoch,
+        state,
+        u64::from(n),
+        epoch,
+        u64::from(n),
+        body.child_digest(),
+    )
+    .unwrap()
+}
+
 fn header(n: usize) -> PartitionHeader {
-    PartitionHeader::new(2, n as u32, 42, PartitionState::Ready).unwrap()
+    PartitionHeader::new_internal(
+        2,
+        n as u32,
+        42,
+        PartitionState::Ready,
+        n as u64,
+        42,
+        n as u64,
+        [0; 16],
+    )
+    .unwrap()
 }
 
 fn parameters() -> Parameters {
@@ -91,24 +111,25 @@ fn parameters() -> Parameters {
     }
 }
 
-fn source(tree: &TreeKey, n: usize) -> GraphSource<'_> {
+fn source(tree: &TreeKey, hdr: PartitionHeader) -> GraphSource<'_> {
     GraphSource {
         index: index(),
         tree,
         parent: key(1),
-        header: header(n),
+        header: hdr,
         parameters: parameters(),
     }
 }
 
 fn records(graph: &TestGraph) -> GraphRecords {
+    let hdr = header_for(&graph.body, 42, PartitionState::Ready);
     graph
-        .persist(index(), header(graph.body.len()), MEMORY, &|| Ok(()))
+        .persist(index(), &tree(), hdr, parameters(), MEMORY, &|| Ok(()))
         .unwrap()
 }
 
 #[test]
-fn topology_states_preserve_graph_binding_and_batched_body_epochs() {
+fn topology_states_preserve_offline_graph_binding() {
     let kernel = VectorKernel::new(3, Metric::L2, [0; 32]).unwrap();
     let rows = children(fixture(68, 3, 33));
     let graph = build(&kernel, &rows, parameters());
@@ -121,154 +142,29 @@ fn topology_states_preserve_graph_binding_and_batched_body_epochs() {
         PartitionState::DrainingSplit,
         PartitionState::Merging,
     ] {
-        let source = GraphSource {
-            header: PartitionHeader::new(2, rows.len() as u32, 42, state).unwrap(),
-            ..source(&tree, rows.len())
-        };
-        // State changes neither replace the graph nor change its body identity.
+        // State changes and post-build membership drift do not break offline binding.
+        let hdr = PartitionHeader::new_internal(
+            2,
+            (rows.len() - 5) as u32,
+            50,
+            state,
+            rows.len() as u64 + 5,
+            42,
+            rows.len() as u64,
+            graph.body.child_digest(),
+        )
+        .unwrap();
+        let src = source(&tree, hdr);
         TestGraph::restore(
             graph.body.clone(),
             graph.kernel,
-            source,
+            src,
             &encoded.descriptor,
             encoded.chunks(),
             MEMORY,
             &|| Ok(()),
         )
         .unwrap();
-        let next = &rows[2..];
-        let next_body = body_from_entries(&kernel, next);
-        for epoch in [41, 42, 44] {
-            let header = PartitionHeader::new(2, next.len() as u32, epoch, state).unwrap();
-            let updated = super::super::persistence::update_records(
-                &graph.body,
-                &next_body,
-                graph.kernel,
-                source,
-                &encoded.descriptor,
-                encoded.chunks(),
-                header,
-                MEMORY,
-                &|| Ok(()),
-            );
-            if epoch <= 42 {
-                assert_eq!(updated.unwrap_err().kind(), ErrorKind::InvalidArgument);
-            } else {
-                let updated = updated.unwrap().records;
-                TestGraph::restore(
-                    next_body.clone(),
-                    graph.kernel,
-                    GraphSource { header, ..source },
-                    &updated.descriptor,
-                    updated.chunks(),
-                    MEMORY,
-                    &|| Ok(()),
-                )
-                .unwrap();
-            }
-        }
-    }
-}
-
-#[test]
-fn ordinary_updates_preserve_metric_scores_canonical_children_and_source_integrity() {
-    for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
-        let kernel = VectorKernel::new(8, metric, [0; 32]).unwrap();
-        for duplicate in [false, true] {
-            let rows = children(if duplicate {
-                vec![vec![0.0; 8]; 84]
-            } else {
-                fixture(84, 8, 91)
-            });
-            let graph = build(&kernel, &rows, parameters());
-            let encoded = records(&graph);
-            for operation in 0..3 {
-                let mut next = rows.clone();
-                match operation {
-                    0 => next.insert(1, ChildEntry::new(key(11), vec![0.0; 8])),
-                    1 => {
-                        next.remove(1);
-                    }
-                    _ => {
-                        next.drain(4..20);
-                    }
-                }
-                let next_body = body_from_entries(&kernel, &next);
-                let next_header =
-                    PartitionHeader::new(2, next.len() as u32, 43, PartitionState::Ready).unwrap();
-                let updated = super::super::persistence::update_records(
-                    &graph.body,
-                    &next_body,
-                    graph.kernel,
-                    source(&tree(), rows.len()),
-                    &encoded.descriptor,
-                    encoded.chunks(),
-                    next_header,
-                    MEMORY,
-                    &|| Ok(()),
-                )
-                .unwrap()
-                .records;
-                let restored = TestGraph::restore(
-                    next_body.clone(),
-                    graph.kernel,
-                    GraphSource {
-                        header: next_header,
-                        ..source(&tree(), next.len())
-                    },
-                    &updated.descriptor,
-                    updated.chunks(),
-                    MEMORY,
-                    &|| Ok(()),
-                )
-                .unwrap();
-                let mut scratch = Workspace::new(next.len(), parameters().m).unwrap();
-                for query in fixture(3, 8, 301) {
-                    let expected = exact_search(&next_body, graph.kernel, &query, 8);
-                    let (actual, _) = restored
-                        .search(&query, 8, next.len(), &mut scratch, &|| Ok(()))
-                        .unwrap();
-                    assert_eq!(
-                        actual, expected,
-                        "{metric:?} operation {operation}, duplicate={duplicate}"
-                    );
-                }
-                assert_eq!(
-                    super::super::persistence::update_records(
-                        &graph.body,
-                        &next_body,
-                        graph.kernel,
-                        source(&tree(), rows.len()),
-                        &encoded.descriptor,
-                        encoded.chunks(),
-                        next_header,
-                        0,
-                        &|| Ok(())
-                    )
-                    .unwrap_err()
-                    .kind(),
-                    ErrorKind::LimitExceeded
-                );
-                let mut corrupted = encoded.descriptor.clone();
-                corrupted.checksum[0] ^= 1;
-                assert_eq!(
-                    super::super::persistence::update_records(
-                        &graph.body,
-                        &next_body,
-                        graph.kernel,
-                        source(&tree(), rows.len()),
-                        &corrupted,
-                        encoded.chunks(),
-                        next_header,
-                        MEMORY,
-                        &|| Ok(())
-                    )
-                    .unwrap_err()
-                    .kind(),
-                    ErrorKind::Corruption
-                );
-            }
-        }
     }
 }
 
@@ -280,10 +176,11 @@ fn snapshot_roundtrip_preserves_topology_scores_and_queries() {
             let rows = children(fixture(n, 4, 33));
             let graph = build(&kernel, &rows, parameters());
             let encoded = records(&graph);
+            let hdr = header_for(&graph.body, 42, PartitionState::Ready);
             let restored = TestGraph::restore(
                 graph.body.clone(),
                 graph.kernel,
-                source(&tree(), n),
+                source(&tree(), hdr),
                 &encoded.descriptor,
                 encoded.chunks(),
                 MEMORY,
@@ -318,13 +215,14 @@ fn snapshot_roundtrip_preserves_topology_scores_and_queries() {
 }
 
 #[test]
-fn source_binding_covers_identity_header_configuration_and_centroids() {
+fn source_binding_covers_identity_header_configuration_and_base_keys() {
     let kernel = VectorKernel::new(3, Metric::L2, [0; 32]).unwrap();
     let rows = children(fixture(64, 3, 33));
     let graph = build(&kernel, &rows, parameters());
     let encoded = records(&graph);
     let tree = tree();
-    let expected = source(&tree, rows.len());
+    let hdr = header_for(&graph.body, 42, PartitionState::Ready);
+    let expected = source(&tree, hdr);
     let other_tree = TreeKey::encode(&[DataType::I64], &[Value::I64(1)]).unwrap();
     let mut cases = vec![
         GraphSource {
@@ -341,11 +239,22 @@ fn source_binding_covers_identity_header_configuration_and_centroids() {
         },
     ];
     for h in [
-        PartitionHeader::new(3, 64, 42, PartitionState::Ready).unwrap(),
-        PartitionHeader::new(2, 64, 43, PartitionState::Ready).unwrap(),
-        header(63),
-        header(65),
+        // Wrong graph_epoch (43 != descriptor.epoch 42)
+        header_for(&graph.body, 43, PartitionState::Ready),
+        // Leaf level (level == 1)
         PartitionHeader::new(1, 64, 42, PartitionState::Ready).unwrap(),
+        // graph_epoch == 0
+        PartitionHeader::new_internal(
+            2,
+            64,
+            42,
+            PartitionState::Ready,
+            64,
+            0,
+            0,
+            graph.body.child_digest(),
+        )
+        .unwrap(),
     ] {
         cases.push(GraphSource {
             header: h,
@@ -371,34 +280,12 @@ fn source_binding_covers_identity_header_configuration_and_centroids() {
             ..expected
         });
     }
-    for source in cases {
+    for src in cases {
         assert_eq!(
             TestGraph::restore(
                 graph.body.clone(),
                 graph.kernel,
-                source,
-                &encoded.descriptor,
-                encoded.chunks(),
-                MEMORY,
-                &|| Ok(())
-            )
-            .unwrap_err()
-            .kind(),
-            ErrorKind::Corruption
-        );
-    }
-    for replacement in [
-        ChildEntry::new(key(9), rows[0].centroid().to_vec()),
-        ChildEntry::new(rows[0].child(), vec![2.0; 3]),
-    ] {
-        let mut changed = rows.clone();
-        changed[0] = replacement;
-        let changed_body = body_from_entries(&kernel, &changed);
-        assert_eq!(
-            TestGraph::restore(
-                changed_body,
-                graph.kernel,
-                expected,
+                src,
                 &encoded.descriptor,
                 encoded.chunks(),
                 MEMORY,
@@ -432,9 +319,9 @@ fn numbered_chunks_are_bounded_complete_and_integrity_checked() {
     let rows = children(fixture(6000, 4, 33));
     let graph = build(&kernel, &rows, parameters());
     let encoded = records(&graph);
+    let hdr = header_for(&graph.body, 42, PartitionState::Ready);
     let chunks: Vec<_> = encoded.chunks().collect();
     assert!(chunks.len() > 1);
-    // Value codecs and logical-key identity validation are on the real storage path.
     let codec = ValueCodec::bootstrap();
     for (ordinal, chunk) in &chunks {
         let value = PersistentValue::GraphChunk(chunk.clone());
@@ -473,7 +360,7 @@ fn numbered_chunks_are_bounded_complete_and_integrity_checked() {
             TestGraph::restore(
                 graph.body.clone(),
                 graph.kernel,
-                source(&tree(), rows.len()),
+                source(&tree(), hdr),
                 &encoded.descriptor,
                 chunks,
                 MEMORY,
@@ -487,7 +374,7 @@ fn numbered_chunks_are_bounded_complete_and_integrity_checked() {
     let restored = TestGraph::restore(
         graph.body.clone(),
         graph.kernel,
-        source(&tree(), rows.len()),
+        source(&tree(), hdr),
         &encoded.descriptor,
         chunks.clone(),
         MEMORY,
@@ -499,20 +386,17 @@ fn numbered_chunks_are_bounded_complete_and_integrity_checked() {
     // Streaming ChunkAssembler verified-payload restore matches the encoded
     // topology and fails closed on descriptor checksum mismatch.
     {
-        use super::super::body::InternalGraphBody;
-        use super::super::persistence::{ChunkAssembler, restore_graph_from_bytes};
-
         let desc = &encoded.descriptor;
         let length = usize::try_from(desc.bytes).unwrap();
         let tree = tree();
-        let src = source(&tree, rows.len());
+        let src = source(&tree, hdr);
         let mut assembler = ChunkAssembler::new(desc, length).unwrap();
         for (ordinal, chunk) in &chunks {
             assembler.push(*ordinal, chunk).unwrap();
         }
         let verified = assembler.finish().unwrap();
         let from_verified = InternalGraphBody::restore_from_bytes(
-            std::sync::Arc::new(graph.body.clone()),
+            Arc::new(graph.body.clone()),
             graph.kernel,
             src,
             desc.clone(),
@@ -527,7 +411,7 @@ fn numbered_chunks_are_bounded_complete_and_integrity_checked() {
         let mut other_desc = desc.clone();
         other_desc.checksum[0] ^= 1;
         assert_eq!(
-            restore_graph_from_bytes(src, rows.len(), &other_desc, &verified, &|| Ok(()))
+            restore_graph_from_bytes(src, graph.kernel, &other_desc, &verified, &|| Ok(()))
                 .unwrap_err()
                 .kind(),
             ErrorKind::Corruption
@@ -535,7 +419,7 @@ fn numbered_chunks_are_bounded_complete_and_integrity_checked() {
     }
     assert_eq!(
         graph
-            .persist(index(), header(rows.len()), 0, &|| Ok(()))
+            .persist(index(), &tree(), hdr, parameters(), 0, &|| Ok(()))
             .unwrap_err()
             .kind(),
         ErrorKind::LimitExceeded
@@ -544,7 +428,7 @@ fn numbered_chunks_are_bounded_complete_and_integrity_checked() {
         TestGraph::restore(
             graph.body.clone(),
             graph.kernel,
-            source(&tree(), rows.len()),
+            source(&tree(), hdr),
             &encoded.descriptor,
             encoded.chunks(),
             0,
@@ -558,7 +442,7 @@ fn numbered_chunks_are_bounded_complete_and_integrity_checked() {
         TestGraph::restore(
             graph.body.clone(),
             graph.kernel,
-            source(&tree(), rows.len()),
+            source(&tree(), hdr),
             &encoded.descriptor,
             encoded.chunks(),
             MEMORY,
@@ -582,6 +466,7 @@ async fn typed_snapshot_scan_restores_a_usable_body() {
     let kernel = VectorKernel::new(4, Metric::L2, [0; 32]).unwrap();
     let graph = build(&kernel, &rows, parameters());
     let encoded = records(&graph);
+    let hdr = header_for(&graph.body, 42, PartitionState::Ready);
     let manifest = IndexManifest::new(
         IndexLifecycle::Active,
         index(),
@@ -610,10 +495,7 @@ async fn typed_snapshot_scan_restores_a_usable_body() {
             codec.encode_for_key(&key, &value).unwrap(),
         ));
     };
-    push(
-        header_key.clone(),
-        PersistentValue::PartitionHeader(header(rows.len())),
-    );
+    push(header_key.clone(), PersistentValue::PartitionHeader(hdr));
     push(
         descriptor_key.clone(),
         PersistentValue::GraphDescriptor(encoded.descriptor.clone()),
@@ -646,7 +528,7 @@ async fn typed_snapshot_scan_restores_a_usable_body() {
     else {
         panic!()
     };
-    let PersistentValue::PartitionHeader(header) = txn.get(header_key).await.unwrap().unwrap()
+    let PersistentValue::PartitionHeader(read_hdr) = txn.get(header_key).await.unwrap().unwrap()
     else {
         panic!()
     };
@@ -688,10 +570,7 @@ async fn typed_snapshot_scan_restores_a_usable_body() {
     let restored = TestGraph::restore(
         body,
         kernel.metric_kernel(),
-        GraphSource {
-            header,
-            ..source(&tree(), rows.len())
-        },
+        source(&tree(), read_hdr),
         &descriptor,
         chunks,
         MEMORY,
@@ -712,114 +591,45 @@ async fn typed_snapshot_scan_restores_a_usable_body() {
 }
 
 #[test]
-fn snapshot_binding_has_golden_bytes_and_canonical_zero() {
+fn offline_descriptor_binding_has_golden_bytes_and_is_independent_of_centroids() {
     use xxhash_rust::xxh3::xxh3_128_with_seed;
 
     let kernel = VectorKernel::new(3, Metric::L2, [0; 32]).unwrap();
     let tree_key = tree();
-    let mut source_buf = Vec::new();
-    source_buf.extend_from_slice(b"ktann/local-hnsw/source/v1\0");
-    source_buf.extend_from_slice(&(tree_key.as_bytes().len() as u64).to_be_bytes());
-    source_buf.extend_from_slice(tree_key.as_bytes());
-    source_buf.extend_from_slice(&key(1).get().to_be_bytes());
-    source_buf.extend_from_slice(&(parameters().m as u64).to_be_bytes());
-    source_buf.extend_from_slice(&(parameters().ef_construction as u64).to_be_bytes());
-    source_buf.extend_from_slice(&parameters().seed);
-    source_buf.push(0); // Metric::L2
-    source_buf.extend_from_slice(&3_u64.to_be_bytes());
-    source_buf.extend_from_slice(&1_u64.to_be_bytes());
-    source_buf.extend_from_slice(&key(10).get().to_be_bytes());
-    for coord in [1.0_f32, 0.0_f32, -2.0_f32] {
-        source_buf.extend_from_slice(&coord.to_bits().to_le_bytes());
+    let bkeys = [key(10), key(20), key(30)];
+    let mut bk_buf = Vec::new();
+    bk_buf.extend_from_slice(b"ktann/local-hnsw/base-keys/v1\0");
+    bk_buf.extend_from_slice(&(bkeys.len() as u64).to_be_bytes());
+    for &k in &bkeys {
+        bk_buf.extend_from_slice(&k.get().to_be_bytes());
     }
-    let expected_identity = xxh3_128_with_seed(&source_buf, 0x4b54_414e_4e01_6701).to_le_bytes();
+    let expected_bk_digest = xxh3_128_with_seed(&bk_buf, 0x4b54_414e_4e01_6701).to_le_bytes();
+    assert_eq!(
+        base_keys_digest(&bkeys, &|| Ok(())).unwrap(),
+        expected_bk_digest
+    );
 
     let hdr = header(64);
-    let mut binding_buf = Vec::new();
-    binding_buf.extend_from_slice(b"ktann/local-hnsw/snapshot/v1\0");
-    binding_buf.extend_from_slice(&expected_identity);
-    binding_buf.extend_from_slice(&index().get().to_be_bytes());
-    binding_buf.extend_from_slice(&hdr.level().to_be_bytes());
-    binding_buf.extend_from_slice(&hdr.entry_count().to_be_bytes());
-    binding_buf.extend_from_slice(&hdr.cache_epoch().to_be_bytes());
-    let expected_binding = xxh3_128_with_seed(&binding_buf, 0x4b54_414e_4e01_6702).to_le_bytes();
+    let src = source(&tree_key, hdr);
+    let mut bind_buf = Vec::new();
+    bind_buf.extend_from_slice(b"ktann/local-hnsw/binding/v1\0");
+    bind_buf.extend_from_slice(&index().get().to_be_bytes());
+    bind_buf.extend_from_slice(&(tree_key.as_bytes().len() as u64).to_be_bytes());
+    bind_buf.extend_from_slice(tree_key.as_bytes());
+    bind_buf.extend_from_slice(&key(1).get().to_be_bytes());
+    bind_buf.extend_from_slice(&(parameters().m as u64).to_be_bytes());
+    bind_buf.extend_from_slice(&(parameters().ef_construction as u64).to_be_bytes());
+    bind_buf.extend_from_slice(&parameters().seed);
+    bind_buf.push(0); // Metric::L2
+    bind_buf.extend_from_slice(&3_u64.to_be_bytes());
+    bind_buf.extend_from_slice(&42_u64.to_be_bytes());
+    bind_buf.extend_from_slice(&expected_bk_digest);
+    let expected_binding = xxh3_128_with_seed(&bind_buf, 0x4b54_414e_4e01_6702).to_le_bytes();
 
-    for zero in [0.0, -0.0] {
-        let rows = children(vec![vec![1.0, zero, -2.0]]);
-        let body = body_from_entries(&kernel, &rows);
-        let id = super::super::persistence::identity(
-            &body,
-            kernel.metric_kernel(),
-            parameters(),
-            &tree_key,
-            key(1),
-            &|| Ok(()),
-        )
-        .unwrap();
-        assert_eq!(id, expected_identity);
-        assert_eq!(
-            super::super::persistence::binding(id, index(), hdr),
-            expected_binding
-        );
-    }
-}
-
-#[test]
-fn source_identity_has_golden_bytes_across_coordinate_blocks() {
-    use xxhash_rust::xxh3::xxh3_128_with_seed;
-
-    let tree_key = tree();
-    for dimension in [257_usize, 768_usize] {
-        let kernel = VectorKernel::new(dimension, Metric::L2, [0; 32]).unwrap();
-        let mut expected_buf = Vec::new();
-        expected_buf.extend_from_slice(b"ktann/local-hnsw/source/v1\0");
-        expected_buf.extend_from_slice(&(tree_key.as_bytes().len() as u64).to_be_bytes());
-        expected_buf.extend_from_slice(tree_key.as_bytes());
-        expected_buf.extend_from_slice(&key(1).get().to_be_bytes());
-        expected_buf.extend_from_slice(&(parameters().m as u64).to_be_bytes());
-        expected_buf.extend_from_slice(&(parameters().ef_construction as u64).to_be_bytes());
-        expected_buf.extend_from_slice(&parameters().seed);
-        expected_buf.push(0); // Metric::L2
-        expected_buf.extend_from_slice(&(dimension as u64).to_be_bytes());
-        expected_buf.extend_from_slice(&2_u64.to_be_bytes());
-        for row in 0..2 {
-            expected_buf.extend_from_slice(&key(row as u64 * 3 + 10).get().to_be_bytes());
-            for i in 0..dimension {
-                let value = ((row * dimension + i) % 17) as f32 - 8.0;
-                let bits = if value == 0.0 { 0_u32 } else { value.to_bits() };
-                expected_buf.extend_from_slice(&bits.to_le_bytes());
-            }
-        }
-        let expected = xxh3_128_with_seed(&expected_buf, 0x4b54_414e_4e01_6701).to_le_bytes();
-
-        for zero in [0.0, -0.0] {
-            let rows = children(
-                (0..2)
-                    .map(|row| {
-                        (0..dimension)
-                            .map(|i| {
-                                let value = ((row * dimension + i) % 17) as f32 - 8.0;
-                                if value == 0.0 { zero } else { value }
-                            })
-                            .collect()
-                    })
-                    .collect(),
-            );
-            let body = body_from_entries(&kernel, &rows);
-            assert_eq!(
-                super::super::persistence::identity(
-                    &body,
-                    kernel.metric_kernel(),
-                    parameters(),
-                    &tree_key,
-                    key(1),
-                    &|| Ok(())
-                )
-                .unwrap(),
-                expected
-            );
-        }
-    }
+    assert_eq!(
+        descriptor_binding(src, kernel.metric_kernel(), 42, expected_bk_digest),
+        expected_binding
+    );
 }
 
 #[test]
@@ -828,9 +638,10 @@ fn below_graph_min_nodes_is_rejected_by_persistence_and_validation() {
     let count = crate::storage::values::GRAPH_MIN_NODES as usize - 1;
     let rows = children(fixture(count, 4, 33));
     let graph = build(&kernel, &rows, parameters());
+    let hdr = header_for(&graph.body, 42, PartitionState::Ready);
     assert_eq!(
         graph
-            .persist(index(), header(count), MEMORY, &|| Ok(()))
+            .persist(index(), &tree(), hdr, parameters(), MEMORY, &|| Ok(()))
             .unwrap_err()
             .kind(),
         ErrorKind::InvalidArgument
@@ -839,7 +650,7 @@ fn below_graph_min_nodes_is_rejected_by_persistence_and_validation() {
         super::super::persistence::build_records(
             &graph.body,
             graph.kernel,
-            source(&tree(), count),
+            source(&tree(), hdr),
             MEMORY,
             &|| Ok(()),
         )
@@ -850,195 +661,7 @@ fn below_graph_min_nodes_is_rejected_by_persistence_and_validation() {
 }
 
 #[test]
-fn inner_product_updates_handle_in_ball_insert_norm_growth_rebuild_and_max_norm_delete() {
-    let dim = 8_usize;
-    let shells = [0.5_f32, 1.0, 2.0, 4.0];
-    let mut rng = 0x517c_c1b7_2722_0a95_u64;
-    let kernel = VectorKernel::new(dim, Metric::InnerProduct, [9; 32]).unwrap();
-    let initial_n = 128_usize;
-    let mut rows: Vec<ChildEntry> = (0..initial_n)
-        .map(|i| {
-            let v = shell_vector(&mut rng, dim, shells[i % shells.len()]);
-            ChildEntry::new(
-                key((i as u64 + 1) * 10),
-                kernel.preprocess(&v).unwrap().into_vec(),
-            )
-        })
-        .collect();
-    let params = Parameters {
-        m: 12,
-        ef_construction: 128,
-        seed: [7; 32],
-    };
-    let tree = tree();
-    let make_source = |n: usize, epoch: u64| GraphSource {
-        index: index(),
-        tree: &tree,
-        parent: key(1),
-        header: PartitionHeader::new(2, n as u32, epoch, PartitionState::Ready).unwrap(),
-        parameters: params,
-    };
-
-    let base = build(&kernel, &rows, params);
-    let base_records = base
-        .persist(index(), make_source(rows.len(), 10).header, MEMORY, &|| {
-            Ok(())
-        })
-        .unwrap();
-
-    // 1. Insert within existing M_p (norm 2.0 <= 4.0): incremental path succeeds and keeps recall.
-    let mut in_ball = rows.clone();
-    let in_ball_vec = kernel
-        .preprocess(&shell_vector(&mut rng, dim, 2.0))
-        .unwrap()
-        .into_vec();
-    in_ball.push(ChildEntry::new(key(2000), in_ball_vec));
-    let in_ball_body = body_from_entries(&kernel, &in_ball);
-    let in_ball_header =
-        PartitionHeader::new(2, in_ball.len() as u32, 11, PartitionState::Ready).unwrap();
-    let in_ball_updated = super::super::persistence::update_records(
-        &base.body,
-        &in_ball_body,
-        base.kernel,
-        make_source(rows.len(), 10),
-        &base_records.descriptor,
-        base_records.chunks(),
-        in_ball_header,
-        MEMORY,
-        &|| Ok(()),
-    )
-    .unwrap()
-    .records;
-    let in_ball_restored = TestGraph::restore(
-        in_ball_body.clone(),
-        base.kernel,
-        make_source(in_ball.len(), 11),
-        &in_ball_updated.descriptor,
-        in_ball_updated.chunks(),
-        MEMORY,
-        &|| Ok(()),
-    )
-    .unwrap();
-    let mut scratch = Workspace::new(in_ball.len() + 8, params.m).unwrap();
-    for _ in 0..8 {
-        let q = kernel
-            .preprocess(&shell_vector(&mut rng, dim, 1.0))
-            .unwrap();
-        let exact = exact_search(&in_ball_body, base.kernel, &q, 8);
-        let (actual, _) = in_ball_restored
-            .search(&q, 8, in_ball.len(), &mut scratch, &|| Ok(()))
-            .unwrap();
-        assert_eq!(actual, exact);
-    }
-
-    // 2. Insert at 10x initial M_p (norm 40.0 > 4.0): must fall back to full single-parent
-    // `build_graph`, matching a fresh build bit-for-bit and achieving > 95% MIPS recall.
-    let mut grown = rows.clone();
-    for extra in 0..8_u64 {
-        let v = kernel
-            .preprocess(&shell_vector(&mut rng, dim, 40.0))
-            .unwrap()
-            .into_vec();
-        grown.push(ChildEntry::new(key(3000 + extra), v));
-    }
-    let grown_body = body_from_entries(&kernel, &grown);
-    let grown_header =
-        PartitionHeader::new(2, grown.len() as u32, 12, PartitionState::Ready).unwrap();
-    let grown_updated = super::super::persistence::update_records(
-        &base.body,
-        &grown_body,
-        base.kernel,
-        make_source(rows.len(), 10),
-        &base_records.descriptor,
-        base_records.chunks(),
-        grown_header,
-        MEMORY,
-        &|| Ok(()),
-    )
-    .unwrap()
-    .records;
-    let fresh_grown = build(&kernel, &grown, params);
-    let fresh_records = fresh_grown
-        .persist(index(), grown_header, MEMORY, &|| Ok(()))
-        .unwrap();
-    assert_eq!(
-        grown_updated.descriptor, fresh_records.descriptor,
-        "M_p growth must fall back cleanly to build_graph"
-    );
-    assert_eq!(
-        grown_updated.chunks().collect::<Vec<_>>(),
-        fresh_records.chunks().collect::<Vec<_>>()
-    );
-    let grown_restored = TestGraph::restore(
-        grown_body.clone(),
-        base.kernel,
-        make_source(grown.len(), 12),
-        &grown_updated.descriptor,
-        grown_updated.chunks(),
-        MEMORY,
-        &|| Ok(()),
-    )
-    .unwrap();
-    let mut hits_ok = 0_usize;
-    let queries = 24_usize;
-    for _ in 0..queries {
-        let q = kernel
-            .preprocess(&shell_vector(&mut rng, dim, 1.0))
-            .unwrap();
-        let exact = exact_search(&grown_body, base.kernel, &q, 8);
-        let (actual, _) = grown_restored
-            .search(&q, 8, 64, &mut scratch, &|| Ok(()))
-            .unwrap();
-        for hit in &actual {
-            hits_ok += usize::from(exact.iter().any(|e| e.node == hit.node));
-        }
-    }
-    let recall = hits_ok as f64 / (queries * 8) as f64;
-    assert!(
-        recall > 0.95,
-        "rebuilt M_p-grown IP graph must maintain >95% MIPS recall, got {recall:.4}"
-    );
-
-    // 3. Delete all 10x-norm children via `retain`: succeeds and stays exact at full ef.
-    rows.pop();
-    let shrunk_body = body_from_entries(&kernel, &rows);
-    let shrunk_header =
-        PartitionHeader::new(2, rows.len() as u32, 13, PartitionState::Ready).unwrap();
-    let shrunk_updated = super::super::persistence::update_records(
-        &grown_body,
-        &shrunk_body,
-        base.kernel,
-        make_source(grown.len(), 12),
-        &grown_updated.descriptor,
-        grown_updated.chunks(),
-        shrunk_header,
-        MEMORY,
-        &|| Ok(()),
-    )
-    .unwrap()
-    .records;
-    let shrunk_restored = TestGraph::restore(
-        shrunk_body.clone(),
-        base.kernel,
-        make_source(rows.len(), 13),
-        &shrunk_updated.descriptor,
-        shrunk_updated.chunks(),
-        MEMORY,
-        &|| Ok(()),
-    )
-    .unwrap();
-    let q = kernel
-        .preprocess(&shell_vector(&mut rng, dim, 1.0))
-        .unwrap();
-    assert_eq!(
-        shrunk_restored
-            .search(&q, 8, rows.len(), &mut scratch, &|| Ok(()))
-            .unwrap()
-            .0,
-        exact_search(&shrunk_body, base.kernel, &q, 8)
-    );
-
-    // 4. Extreme finite coordinates (`f32::MAX`) never overflow `BuildGeometry` in `f64`.
+fn extreme_inner_product_coordinates_never_overflow_build_geometry() {
     let extreme_kernel = VectorKernel::new(4, Metric::InnerProduct, [0; 32]).unwrap();
     let extreme_rows = children(vec![
         vec![f32::MAX, 0.0, 0.0, 0.0],
@@ -1046,8 +669,8 @@ fn inner_product_updates_handle_in_ball_insert_norm_growth_rebuild_and_max_norm_
         vec![1.0, 0.0, 0.0, 0.0],
         vec![0.0, 0.0, 0.0, 0.0],
     ]);
-    let extreme_graph = build(&extreme_kernel, &extreme_rows, params);
-    validated_encoding(&extreme_graph, params.m);
+    let extreme_graph = build(&extreme_kernel, &extreme_rows, parameters());
+    validated_encoding(&extreme_graph, parameters().m);
 }
 
 #[test]
@@ -1057,35 +680,42 @@ fn pure_rust_validate_encoded_checks_integrity_without_native_restore_budget() {
     let graph = build(&kernel, &rows, parameters());
     let encoded = records(&graph);
     let tree = tree();
-    let src = source(&tree, rows.len());
+    let hdr = header_for(&graph.body, 42, PartitionState::Ready);
+    let src = source(&tree, hdr);
     let length = usize::try_from(encoded.descriptor.bytes).unwrap();
 
-    // Exact pure-Rust validation budget excludes CSR decode allocation.
     let model = super::super::GraphMemoryModel::new(rows.len(), 4, parameters().m).unwrap();
-    let projections = model.projections_bytes().unwrap();
-    let validate_exact = model.validate_only(projections, length).unwrap();
-    let restore_exact = model.restore_bytes(projections, length).unwrap();
+    let validate_exact = model.validate_only(0, length).unwrap();
+    let restore_exact = model.restore_bytes(0, length).unwrap();
     assert!(validate_exact < restore_exact);
 
-    // Pure-Rust validation succeeds where native restore hits LimitExceeded.
-    let id = super::super::persistence::validate_encoded(
-        &graph.body,
-        graph.kernel,
+    let assemble = |desc: &crate::storage::values::GraphDescriptor,
+                    chunks: Vec<(u32, GraphChunk)>| {
+        let len = usize::try_from(desc.bytes).unwrap();
+        let mut a = ChunkAssembler::new(desc, len)?;
+        for (ord, chunk) in chunks {
+            a.push(ord, &chunk)?;
+        }
+        a.finish()
+    };
+    let verified = assemble(&encoded.descriptor, encoded.chunks().collect()).unwrap();
+
+    let base_keys = validate_encoded_payload(
         src,
+        graph.kernel,
         &encoded.descriptor,
-        encoded.chunks(),
+        &verified,
         validate_exact,
         &|| Ok(()),
     )
     .unwrap();
-    assert_eq!(id, graph.identity);
+    assert_eq!(base_keys.as_ref(), graph.body.keys());
     assert_eq!(
-        super::super::persistence::validate_encoded(
-            &graph.body,
-            graph.kernel,
+        validate_encoded_payload(
             src,
+            graph.kernel,
             &encoded.descriptor,
-            encoded.chunks(),
+            &verified,
             validate_exact - 1,
             &|| Ok(()),
         )
@@ -1094,21 +724,12 @@ fn pure_rust_validate_encoded_checks_integrity_without_native_restore_budget() {
         ErrorKind::LimitExceeded
     );
 
-    // Corruption and cancellation fail closed identically to restore_graph.
     let mut bad_desc = encoded.descriptor.clone();
     bad_desc.binding[0] ^= 1;
     assert_eq!(
-        super::super::persistence::validate_encoded(
-            &graph.body,
-            graph.kernel,
-            src,
-            &bad_desc,
-            encoded.chunks(),
-            MEMORY,
-            &|| Ok(()),
-        )
-        .unwrap_err()
-        .kind(),
+        validate_encoded_payload(src, graph.kernel, &bad_desc, &verified, MEMORY, &|| Ok(()),)
+            .unwrap_err()
+            .kind(),
         ErrorKind::Corruption
     );
     let mut bad_chunks: Vec<_> = encoded.chunks().collect();
@@ -1116,26 +737,17 @@ fn pure_rust_validate_encoded_checks_integrity_without_native_restore_budget() {
     bytes[0] ^= 1;
     bad_chunks[0].1 = GraphChunk::new(bytes.into()).unwrap();
     assert_eq!(
-        super::super::persistence::validate_encoded(
-            &graph.body,
-            graph.kernel,
-            src,
-            &encoded.descriptor,
-            bad_chunks,
-            MEMORY,
-            &|| Ok(()),
-        )
-        .unwrap_err()
-        .kind(),
+        assemble(&encoded.descriptor, bad_chunks)
+            .unwrap_err()
+            .kind(),
         ErrorKind::Corruption
     );
     assert_eq!(
-        super::super::persistence::validate_encoded(
-            &graph.body,
-            graph.kernel,
+        validate_encoded_payload(
             src,
+            graph.kernel,
             &encoded.descriptor,
-            encoded.chunks(),
+            &verified,
             MEMORY,
             &|| Err(Error::new(ErrorKind::Cancelled)),
         )
@@ -1146,48 +758,332 @@ fn pure_rust_validate_encoded_checks_integrity_without_native_restore_budget() {
 }
 
 #[test]
-fn cached_zero_delta_epoch_update_reuses_arc_graph_without_rebuilding() {
-    use std::sync::Arc;
-
-    let kernel = VectorKernel::new(4, Metric::InnerProduct, [0; 32]).unwrap();
-    let rows = children(fixture(96, 4, 51));
-    let body = Arc::new(body_from_entries(&kernel, &rows));
+fn warm_overlay_and_cold_restore_are_bit_identical_under_tombstone_bridging_and_hard_drift() {
+    let dim = 4;
+    let kernel = VectorKernel::new(dim, Metric::L2, [0; 32]).unwrap();
     let mk = kernel.metric_kernel();
+    let base_rows = children(fixture(96, dim, 51));
+    let base_body = Arc::new(body_from_entries(&kernel, &base_rows));
     let tree = tree();
-    let src = source(&tree, rows.len());
+    let base_hdr = header_for(&base_body, 10, PartitionState::Ready);
+    let base_src = source(&tree, base_hdr);
     let built =
-        super::super::persistence::build_records(&body, mk, src, MEMORY, &|| Ok(())).unwrap();
-    let cached = super::super::body::InternalGraphBody::prepared_from_body(
-        Arc::clone(&body),
+        super::super::persistence::build_records(&base_body, mk, base_src, MEMORY, &|| Ok(()))
+            .unwrap();
+    let warm_base = InternalGraphBody::prepared_from_body(
+        Arc::clone(&base_body),
         mk,
         Arc::clone(&built.graph),
-        built.identity,
         built.records.descriptor.clone(),
-        src.header.level(),
-    );
+        base_hdr,
+    )
+    .unwrap();
 
-    let next_header =
-        PartitionHeader::new(2, rows.len() as u32, 99, PartitionState::Ready).unwrap();
-    let updated = super::super::persistence::update_cached_records(
-        &body,
-        &body,
+    // Assemble encoded bytes for cold restore path.
+    let len = usize::try_from(built.records.descriptor.bytes).unwrap();
+    let mut assembler = ChunkAssembler::new(&built.records.descriptor, len).unwrap();
+    for (ord, chunk) in built.records.chunks() {
+        assembler.push(ord, &chunk).unwrap();
+    }
+    let verified = assembler.finish().unwrap();
+
+    // Case 1: Moderate drift below Δ_hard, INCLUDING tombstoned entry_point,
+    // additional deletions, AND newly added children.
+    let entry_idx = usize::from(built.graph.entry());
+    let mut removed = vec![base_rows[entry_idx].child()];
+    for i in (0..base_rows.len()).step_by(11) {
+        if i != entry_idx {
+            removed.push(base_rows[i].child());
+        }
+    }
+    removed.sort_unstable();
+    let added: Vec<ChildEntry> = (0..12_u64)
+        .map(|i| {
+            ChildEntry::new(
+                key(10_000 + i * 7),
+                vec![(i as f32) * 0.3, -0.4, 0.25, (i as f32) * -0.1],
+            )
+        })
+        .collect();
+    let added_body = body_from_entries(&kernel, &added);
+
+    let mut live_rows: Vec<ChildEntry> = base_rows
+        .iter()
+        .filter(|e| removed.binary_search(&e.child()).is_err())
+        .cloned()
+        .collect();
+    live_rows.extend(added.clone());
+    live_rows.sort_by_key(ChildEntry::child);
+    let live_body = Arc::new(body_from_entries(&kernel, &live_rows));
+
+    let drifted_hdr = PartitionHeader::new_internal(
+        2,
+        live_rows.len() as u32,
+        15,
+        PartitionState::Ready,
+        base_rows.len() as u64 + removed.len() as u64 + added.len() as u64,
+        10,
+        base_rows.len() as u64,
+        live_body.child_digest(),
+    )
+    .unwrap();
+
+    let warm_drifted = warm_base
+        .apply_delta(&removed, &added_body, drifted_hdr)
+        .unwrap();
+    assert!(
+        std::ptr::eq(warm_drifted.graph(), warm_base.graph()),
+        "same graph_epoch catch-up must share Arc<Graph> zero-copy"
+    );
+    assert!(!warm_drifted.is_delta_hard_exact());
+
+    let cold_drifted = InternalGraphBody::restore_from_bytes(
+        Arc::clone(&live_body),
         mk,
-        src,
-        &built.records.descriptor,
-        &cached,
-        next_header,
+        source(&tree, drifted_hdr),
+        built.records.descriptor.clone(),
+        &verified,
+        &|| Ok(()),
+    )
+    .unwrap();
+    assert!(!cold_drifted.is_delta_hard_exact());
+
+    let mut warm_ws = Workspace::new(base_rows.len(), 32).unwrap();
+    let mut cold_ws = Workspace::new(base_rows.len(), 32).unwrap();
+    for query in fixture(12, dim, 999) {
+        for beam in [1, 8, 24] {
+            let mut warm_out = Vec::new();
+            let mut cold_out = Vec::new();
+            let warm_stats = warm_drifted
+                .search_into(&query, beam, 32, Some(&mut warm_ws), &mut warm_out, &|| {
+                    Ok(())
+                })
+                .unwrap();
+            let cold_stats = cold_drifted
+                .search_into(&query, beam, 32, Some(&mut cold_ws), &mut cold_out, &|| {
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(
+                warm_out, cold_out,
+                "warm vs cold search output must be bit-identical"
+            );
+            assert_eq!(
+                warm_stats, cold_stats,
+                "warm vs cold stats must match identically"
+            );
+            for &(pk, _) in &warm_out {
+                assert!(
+                    removed.binary_search(&pk).is_err(),
+                    "tombstoned key {pk:?} must never be returned"
+                );
+            }
+        }
+    }
+
+    // Case 2: Drift crossing Δ_hard = max(256, n_base / 8) -> both warm and cold
+    // take Exact fallback and produce bit-identical exact top-beam results.
+    let hard_added: Vec<ChildEntry> = (0..260_u64)
+        .map(|i| ChildEntry::new(key(20_000 + i), vec![(i as f32) * 0.05, 0.1, -0.2, 0.3]))
+        .collect();
+    let hard_added_body = body_from_entries(&kernel, &hard_added);
+    let mut hard_live_rows = base_rows.clone();
+    hard_live_rows.extend(hard_added);
+    hard_live_rows.sort_by_key(ChildEntry::child);
+    let hard_live_body = Arc::new(body_from_entries(&kernel, &hard_live_rows));
+    let hard_hdr = PartitionHeader::new_internal(
+        2,
+        hard_live_rows.len() as u32,
+        20,
+        PartitionState::Ready,
+        base_rows.len() as u64 + 260,
+        10,
+        base_rows.len() as u64,
+        hard_live_body.child_digest(),
+    )
+    .unwrap();
+    let warm_hard = warm_base
+        .apply_delta(&[], &hard_added_body, hard_hdr)
+        .unwrap();
+    let cold_hard = InternalGraphBody::restore_from_bytes(
+        Arc::clone(&hard_live_body),
+        mk,
+        source(&tree, hard_hdr),
+        built.records.descriptor.clone(),
+        &verified,
+        &|| Ok(()),
+    )
+    .unwrap();
+    assert!(warm_hard.is_delta_hard_exact());
+    assert!(cold_hard.is_delta_hard_exact());
+    for query in fixture(6, dim, 777) {
+        let mut warm_out = Vec::new();
+        let mut cold_out = Vec::new();
+        warm_hard
+            .search_into(
+                &query,
+                10,
+                32,
+                Some(&mut warm_ws),
+                &mut warm_out,
+                &|| Ok(()),
+            )
+            .unwrap();
+        cold_hard
+            .search_into(
+                &query,
+                10,
+                32,
+                Some(&mut cold_ws),
+                &mut cold_out,
+                &|| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(warm_out, cold_out);
+        let exact: Vec<(PartitionKey, f64)> = exact_search(&hard_live_body, mk, &query, 10)
+            .into_iter()
+            .map(|c| (hard_live_body.keys()[c.node as usize], c.distance))
+            .collect();
+        assert_eq!(warm_out, exact);
+    }
+}
+
+#[test]
+fn drifted_graph_beam_exceeding_base_nodes_with_zero_deletions_is_bit_identical() {
+    let dim = 4;
+    let mk = MetricKernel::new(dim, Metric::L2).unwrap();
+    let kernel = VectorKernel::new(dim, Metric::L2, [19; 32]).unwrap();
+    let tree = TreeKey::encode(&[], &[]).unwrap();
+    let base_rows = children(fixture(64, dim, 404));
+    let base_body = Arc::new(body_from_entries(&kernel, &base_rows));
+    let base_hdr = PartitionHeader::new_internal(
+        2,
+        base_rows.len() as u32,
+        10,
+        PartitionState::Ready,
+        base_rows.len() as u64,
+        10,
+        base_rows.len() as u64,
+        base_body.child_digest(),
+    )
+    .unwrap();
+    let built = super::super::persistence::build_records(
+        &base_body,
+        mk,
+        source(&tree, base_hdr),
         MEMORY,
         &|| Ok(()),
     )
     .unwrap();
+    let len = usize::try_from(built.records.descriptor.bytes).unwrap();
+    let mut assembler = ChunkAssembler::new(&built.records.descriptor, len).unwrap();
+    for (ord, chunk) in built.records.chunks() {
+        assembler.push(ord, &chunk).unwrap();
+    }
+    let verified = assembler.finish().unwrap();
+    let warm_base = InternalGraphBody::prepared_from_body(
+        Arc::clone(&base_body),
+        mk,
+        Arc::clone(&built.graph),
+        built.records.descriptor.clone(),
+        base_hdr,
+    )
+    .unwrap();
+
+    // n_base = 64, deleted_base = 0, added_live = 100 => live_n = 164 < Δ_hard = 256.
+    // Querying with beam = 80 (> n_base = 64, < live_n = 164) must succeed on both
+    // warm (AllLive identity base + overlay) and cold (AllLive mapped base) paths
+    // with bit-identical results.
+    let added: Vec<ChildEntry> = (0..100_u64)
+        .map(|i| ChildEntry::new(key(5_000 + i), vec![(i as f32) * 0.1, -0.2, 0.3, -0.4]))
+        .collect();
+    let added_body = body_from_entries(&kernel, &added);
+    let mut live_rows = base_rows;
+    live_rows.extend(added);
+    live_rows.sort_by_key(ChildEntry::child);
+    let live_body = Arc::new(body_from_entries(&kernel, &live_rows));
+    let drifted_hdr = PartitionHeader::new_internal(
+        2,
+        live_rows.len() as u32,
+        11,
+        PartitionState::Ready,
+        live_rows.len() as u64,
+        10,
+        64,
+        live_body.child_digest(),
+    )
+    .unwrap();
+
+    let warm = warm_base
+        .apply_delta(&[], &added_body, drifted_hdr)
+        .unwrap();
+    let cold = InternalGraphBody::restore_from_bytes(
+        Arc::clone(&live_body),
+        mk,
+        source(&tree, drifted_hdr),
+        built.records.descriptor.clone(),
+        &verified,
+        &|| Ok(()),
+    )
+    .unwrap();
+    assert!(!warm.is_delta_hard_exact());
+    assert!(!cold.is_delta_hard_exact());
+
+    // Cold-restore memory model must account for `(live_children - n_base)` added
+    // candidate slots symmetrically with warm search admission.
+    let model = GraphMemoryModel::new(64, dim, parameters().m).unwrap();
+    let base_cold_bytes = model
+        .cold_restore_for_live(64, built.records.descriptor.bytes as usize, 0)
+        .unwrap();
+    let drifted_cold_bytes = model
+        .cold_restore_for_live(live_rows.len(), built.records.descriptor.bytes as usize, 0)
+        .unwrap();
+    let expected_extra = 100 * std::mem::size_of::<(PartitionKey, f64)>();
     assert!(
-        Arc::ptr_eq(&updated.graph, cached.graph_arc()),
-        "0-delta cached epoch bump must reuse Arc<Graph> directly"
+        drifted_cold_bytes >= base_cold_bytes + expected_extra,
+        "cold_restore_for_live must include added candidate slots: drifted={drifted_cold_bytes} base={base_cold_bytes}"
     );
-    assert_eq!(updated.identity, built.identity);
-    assert_eq!(updated.records.descriptor.epoch, 99);
-    assert_eq!(
-        updated.records.chunks().collect::<Vec<_>>(),
-        built.records.chunks().collect::<Vec<_>>()
-    );
+
+    let mut warm_ws = Workspace::new(64, 64).unwrap();
+    let mut cold_ws = Workspace::new(64, 64).unwrap();
+    for query in fixture(6, dim, 909) {
+        let mut warm_out = Vec::new();
+        let mut cold_out = Vec::new();
+        let warm_stats = warm
+            .search_into(
+                &query,
+                80,
+                64,
+                Some(&mut warm_ws),
+                &mut warm_out,
+                &|| Ok(()),
+            )
+            .unwrap();
+        let cold_stats = cold
+            .search_into(
+                &query,
+                80,
+                64,
+                Some(&mut cold_ws),
+                &mut cold_out,
+                &|| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(warm_out.len(), 80);
+        assert_eq!(warm_out, cold_out);
+        assert_eq!(warm_stats, cold_stats);
+
+        let mut warm_write = Vec::new();
+        let mut cold_write = Vec::new();
+        warm.write_search_into(&query, 80, 64, Some(&mut warm_ws), &mut warm_write, &|| {
+            Ok(())
+        })
+        .unwrap();
+        cold.write_search_into(&query, 80, 64, Some(&mut cold_ws), &mut cold_write, &|| {
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(warm_write.len(), 80);
+        assert_eq!(warm_write, cold_write);
+    }
 }

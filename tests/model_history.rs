@@ -1075,14 +1075,14 @@ impl Driver {
             self.backend.push_fault(fault).expect("push fault");
         }
         if let Some(executor) = &self.graph_maintenance {
-            let result = ktann::maintenance::graph_topology::advance(
+            let result = ktann::maintenance::fixup::advance_partition(
                 &self.backend,
                 &manifest,
                 &tree_key,
                 partition,
                 self.clock,
                 &self.retry,
-                executor,
+                Some(executor),
             )
             .await;
             if let Err(error) = result {

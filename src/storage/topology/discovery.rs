@@ -3,7 +3,7 @@
 
 use bytes::Bytes;
 
-use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result};
+use crate::api::{Error, ErrorKind, PartitionKey, Result};
 use crate::storage::backend::{ScanLimits, WriteTxn};
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
@@ -57,6 +57,40 @@ fn parse_raw_child_key(
     Ok(child)
 }
 
+/// Probes `parent_bodies` in bounded batches for `ChildEntry(parent, child)`,
+/// returning the unique owning parent or `Corruption` on missing/duplicate edge.
+async fn find_incoming_parent_in<R: LogicalReader>(
+    reader: &mut R,
+    manifest: &IndexManifest,
+    tree_key: &TreeKey,
+    child: PartitionKey,
+    parent_bodies: &[PartitionKey],
+) -> Result<PartitionKey> {
+    let index = manifest.logical_index_id();
+    let mut found: Option<PartitionKey> = None;
+    for chunk in parent_bodies.chunks(DISCOVERY_BODY_BATCH) {
+        let keys: Vec<LogicalKey> = chunk
+            .iter()
+            .copied()
+            .map(|parent| LogicalKey::ChildEntry {
+                index,
+                tree_key: tree_key.clone(),
+                partition: parent,
+                child,
+            })
+            .collect();
+        for (&parent, value) in chunk.iter().zip(reader.batch_get(keys).await?) {
+            if let Some(entry) = expect_child_entry(value)? {
+                if entry.child() != child || found.is_some() {
+                    return Err(corrupt());
+                }
+                found = Some(parent);
+            }
+        }
+    }
+    found.ok_or_else(corrupt)
+}
+
 /// Resolves `child`'s unique parent inside already-discovered `parent_bodies`,
 /// skipping the point-read probe when only one parent exists at that level.
 async fn resolve_parent_in_bodies<R: LogicalReader>(
@@ -68,181 +102,14 @@ async fn resolve_parent_in_bodies<R: LogicalReader>(
 ) -> Result<PartitionKey> {
     match parent_bodies {
         &[only_parent] => Ok(only_parent),
-        _ => Ok(
-            find_incoming_edge_in(reader, manifest, tree_key, child, parent_bodies)
-                .await?
-                .ok_or_else(corrupt)?
-                .0,
-        ),
+        _ => find_incoming_parent_in(reader, manifest, tree_key, child, parent_bodies).await,
     }
 }
 
-/// Rediscovers one partition's unique incoming Child Entry by walking from the
-/// root down to the required parent level and point-reading `(parent, child)`
-/// across that level's bodies (ADR 0007).
-///
-/// A duplicate match is Corruption; no match returns `None`.
-async fn find_incoming_edge<T: LogicalReader>(
-    txn: &mut T,
-    manifest: &IndexManifest,
-    tree_key: &TreeKey,
-    partition: PartitionKey,
-    level: u32,
-) -> Result<Option<(PartitionKey, ChildEntry)>> {
-    let parent_level = level.checked_add(1).ok_or_else(corrupt)?;
-    let bodies = level_bodies(txn, manifest, tree_key, parent_level).await?;
-    find_incoming_edge_in(txn, manifest, tree_key, partition, &bodies).await
-}
-
-/// Resolves a unique incoming edge within an already discovered parent level
-/// by exact `(parent, child)` point reads rather than scanning sibling entries.
-async fn find_incoming_edge_in<T: LogicalReader>(
-    txn: &mut T,
-    manifest: &IndexManifest,
-    tree_key: &TreeKey,
-    partition: PartitionKey,
-    bodies: &[PartitionKey],
-) -> Result<Option<(PartitionKey, ChildEntry)>> {
-    let index = manifest.logical_index_id();
-    let mut found: Option<(PartitionKey, ChildEntry)> = None;
-    for chunk in bodies.chunks(DISCOVERY_SCAN_LIMITS.item_limit) {
-        let keys = chunk
-            .iter()
-            .map(|&body| LogicalKey::ChildEntry {
-                index,
-                tree_key: tree_key.clone(),
-                partition: body,
-                child: partition,
-            })
-            .collect();
-        for (&body, value) in chunk.iter().zip(txn.batch_get(keys).await?) {
-            if let Some(entry) = expect_child_entry(value)? {
-                if entry.child() != partition || found.is_some() {
-                    return Err(corrupt());
-                }
-                found = Some((body, entry));
-            }
-        }
-    }
-    Ok(found)
-}
-
-/// Ephemeral proof of one non-root partition's unique incoming parent in a read
-/// snapshot.
-///
-/// Publication update-protects only the owning `parent` Header and `(parent,
-/// child)` Child Entry so transitions under distinct parents neither serialize
-/// on process-local body locks nor conflict on sibling parent Headers.
-/// Tree-wide unique parent ownership and reachability are verified offline by
-/// `Index::verify` (ADR 0019).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct IncomingEdgeProof {
-    child: PartitionKey,
-    level: u32,
-    parent: PartitionKey,
-}
-
-impl IncomingEdgeProof {
-    /// Resolves `child`'s unique incoming parent at `child_level + 1` in one
-    /// consistent read snapshot. Because the caller already observed `child` in
-    /// an active transition state in the same snapshot, an absent or duplicate
-    /// incoming edge is Corruption.
-    pub(crate) async fn read<R: LogicalReader>(
-        reader: &mut R,
-        manifest: &IndexManifest,
-        tree: &TreeKey,
-        child: PartitionKey,
-        child_level: u32,
-    ) -> Result<Self> {
-        let level = child_level.checked_add(1).ok_or_else(corrupt)?;
-        let (parent, _) = find_incoming_edge(reader, manifest, tree, child, child_level)
-            .await?
-            .ok_or_else(corrupt)?;
-        Ok(Self {
-            child,
-            level,
-            parent,
-        })
-    }
-
-    /// Returns the discovered owning parent Partition Key.
-    pub(crate) const fn parent(self) -> PartitionKey {
-        self.parent
-    }
-
-    /// Appends this proof's update-protected validation keys into `out` so a
-    /// caller can warm them alongside other transaction fences in one batch.
-    pub(crate) fn push_validation_keys(
-        self,
-        index: LogicalIndexId,
-        tree: &TreeKey,
-        out: &mut Vec<LogicalKey>,
-    ) {
-        out.push(LogicalKey::Header {
-            index,
-            tree_key: tree.clone(),
-            partition: self.parent,
-        });
-        out.push(LogicalKey::ChildEntry {
-            index,
-            tree_key: tree.clone(),
-            partition: self.parent,
-            child: self.child,
-        });
-    }
-
-    /// Validates that `self.parent` still owns `self.child`'s incoming edge at
-    /// `self.level` in `txn`. False means the edge moved or the parent level
-    /// changed so the caller must discard its private plan and rediscover;
-    /// structural contradictions fail closed with Corruption.
-    pub(crate) async fn validate<T: WriteTxn>(
-        self,
-        txn: &mut WriteLogicalTxn<'_, T>,
-        tree: &TreeKey,
-    ) -> Result<bool> {
-        let index = txn.require_manifest()?.logical_index_id();
-        let mut protected = txn
-            .batch_get_for_update(vec![
-                LogicalKey::Header {
-                    index,
-                    tree_key: tree.clone(),
-                    partition: self.parent,
-                },
-                LogicalKey::ChildEntry {
-                    index,
-                    tree_key: tree.clone(),
-                    partition: self.parent,
-                    child: self.child,
-                },
-            ])
-            .await?
-            .into_iter();
-        let parent_header = expect_header(
-            protected
-                .next()
-                .ok_or_else(|| Error::new(ErrorKind::Backend))?,
-        )?;
-        let edge = expect_child_entry(
-            protected
-                .next()
-                .ok_or_else(|| Error::new(ErrorKind::Backend))?,
-        )?;
-        let (Some(parent_header), Some(edge)) = (parent_header, edge) else {
-            return Ok(false);
-        };
-        if edge.child() != self.child {
-            return Err(corrupt());
-        }
-        if parent_header.level() != self.level {
-            return Ok(false);
-        }
-        Ok(true)
-    }
-}
-
-/// Rediscovers one non-root partition's unique incoming Child Entry (unless
-/// already resolved by a validated proof) and update-protects both
-/// `ChildEntry(parent, partition)` and `Header(parent)` in one batched read.
+/// Rediscovers one non-root partition's unique incoming Child Entry and
+/// update-protects both `ChildEntry(parent, partition)` and `Header(parent)`
+/// in one batched read, returning the owning parent, its Header, and the
+/// validated incoming `ChildEntry`.
 ///
 /// A missing or duplicate edge or level mismatch is Corruption; a concurrent
 /// edge move or parent Header edit aborts the commit through the protected
@@ -252,17 +119,12 @@ pub(super) async fn lock_incoming_edge_and_parent_header<T: WriteTxn>(
     tree_key: &TreeKey,
     partition: PartitionKey,
     level: u32,
-    parent: Option<PartitionKey>,
-) -> Result<(PartitionKey, PartitionHeader)> {
+) -> Result<(PartitionKey, PartitionHeader, ChildEntry)> {
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
     let parent_level = level.checked_add(1).ok_or_else(corrupt)?;
-    let parent = if let Some(parent) = parent {
-        parent
-    } else {
-        let bodies = level_bodies(txn, manifest, tree_key, parent_level).await?;
-        resolve_parent_in_bodies(txn, manifest, tree_key, partition, &bodies).await?
-    };
+    let bodies = level_bodies(txn, manifest, tree_key, parent_level).await?;
+    let parent = resolve_parent_in_bodies(txn, manifest, tree_key, partition, &bodies).await?;
     let mut protected = txn
         .batch_get_for_update(vec![
             LogicalKey::ChildEntry {
@@ -297,7 +159,7 @@ pub(super) async fn lock_incoming_edge_and_parent_header<T: WriteTxn>(
     if parent_header.level() != parent_level {
         return Err(corrupt());
     }
-    Ok((parent, parent_header))
+    Ok((parent, parent_header, edge))
 }
 
 /// Locks `source`'s unique incoming Child Entry and returns whether at least

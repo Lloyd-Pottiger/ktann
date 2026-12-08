@@ -341,6 +341,41 @@ impl Fixture {
             keys::child_entry_key(self.index(), tree, pk(parent), pk(child)),
             PersistentValue::ChildEntry(ChildEntry::new(pk(child), centroid)),
         );
+        // Keep synthetic internal Header's homomorphic `child_digest` consistent
+        // with every inserted ChildEntry.
+        let hkey = keys::header_key(self.index(), tree, pk(parent));
+        if let Some((_, raw_val)) = self.items.iter().find(|(k, _)| *k == hkey) {
+            let codec = ValueCodec::for_index(&self.manifest);
+            let lkey = crate::storage::keys::LogicalKey::Header {
+                index: self.index(),
+                tree_key: tree.clone(),
+                partition: pk(parent),
+            };
+            if let Ok(PersistentValue::PartitionHeader(header)) =
+                codec.decode(&lkey, Bytes::copy_from_slice(raw_val))
+                && header.level() > 1
+            {
+                let digest = u128::from_be_bytes(header.child_digest())
+                    .wrapping_add(crate::storage::values::child_entry_digest_u128(
+                        pk(child),
+                        &centroid,
+                        0.0,
+                    ))
+                    .to_be_bytes();
+                let updated = PartitionHeader::new_internal(
+                    header.level(),
+                    header.entry_count(),
+                    header.cache_epoch(),
+                    header.state(),
+                    header.child_edits(),
+                    header.graph_epoch(),
+                    header.graph_edits(),
+                    digest,
+                )
+                .expect("valid updated internal header");
+                self.upsert(hkey, PersistentValue::PartitionHeader(updated));
+            }
+        }
     }
 
     /// Creates a `Ready` single-entry leaf (without synopsis) linked to `parent`.
@@ -433,15 +468,24 @@ impl Fixture {
         children: &[ChildEntry],
     ) {
         let index = self.index();
-        let header = PartitionHeader::new(
-            level,
-            u32::try_from(children.len()).expect("child count fits u32"),
-            0,
-            PartitionState::Ready,
-        )
-        .expect("valid header");
         let body = InternalBody::try_from_child_entries(children, DIMENSION, &|| Ok(()))
             .expect("valid internal body");
+        let count = u32::try_from(children.len()).expect("child count fits u32");
+        let header = PartitionHeader::new_internal(
+            level,
+            count,
+            1,
+            PartitionState::Ready,
+            u64::from(count),
+            1,
+            u64::from(count),
+            body.child_digest(),
+        )
+        .expect("valid header");
+        self.upsert(
+            keys::header_key(index, tree, pk(parent)),
+            PersistentValue::PartitionHeader(header),
+        );
         let records = persistence::build_records(
             &body,
             self.kernel.metric_kernel(),
@@ -1093,7 +1137,13 @@ async fn prefetched_root_header_and_empty_internal_skip_redundant_kv_reads() {
     // Prefetched root Header avoids reading the root Header from KV (omitted from KV to prove it).
     let mut f = Fixture::graphless();
     let tree = f.tree(1);
-    let root_header = PartitionHeader::new(2, 2, 0, PartitionState::Ready).expect("header");
+    let root_digest = crate::storage::values::compute_child_digest([
+        (pk(2), [1.0_f32, 0.0].as_slice(), 0.0_f64),
+        (pk(3), [2.0_f32, 0.0].as_slice(), 0.0_f64),
+    ]);
+    let root_header =
+        PartitionHeader::new_internal(2, 2, 0, PartitionState::Ready, 2, 0, 0, root_digest)
+            .expect("header");
     f.child_leaf(&tree, 1, 2, "a", 1, 1.0);
     f.child_leaf(&tree, 1, 3, "b", 1, 2.0);
     let (out, raw) = f
@@ -2516,7 +2566,8 @@ fn multi_parent_cold_graph_wave_batches_descriptors_scans_and_respects_bounds() 
     mixed_cache.install(
         CacheKey::new(id(1), tree.clone(), pk(2), PartitionKind::Internal),
         Arc::new(CachedBody::from_internal_body(
-            0,
+            1,
+            2,
             InternalBody::try_from_child_entries(&parent_children[0], DIMENSION, &|| Ok(()))
                 .unwrap(),
         )),

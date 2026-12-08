@@ -21,7 +21,7 @@ use tracing::{Instrument as _, Span};
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::api::{ErrorKind, LogicalIndexId, PartitionKey, Result, RuntimeConfig};
-use crate::maintenance::{fixup as maintenance_fixup, merge, split};
+use crate::maintenance::{fixup as maintenance_fixup, graph, merge, split};
 use crate::observe::labels::{FixupAdmission, FixupExecution, FixupKind, FixupStepResult};
 use crate::observe::{metrics, trace};
 use crate::storage::backend::{Backend, ScanLimits};
@@ -1390,9 +1390,24 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
             Ok(maintenance_fixup::Advance::Deferred { wait }) => {
                 return out.finish(FixupExecution::Settled, RecoveryAction::Defer(wait));
             }
-            Ok(maintenance_fixup::Advance::WaitingOnTopology { followup }) => {
-                out.followups.extend(followup);
-                return out.finish(FixupExecution::Settled, RecoveryAction::WaitForCompletion);
+            Ok(maintenance_fixup::Advance::Graph { step, recheck }) => {
+                observe_graph_step(&step);
+                trace::fixup_kind(&Span::current(), FixupKind::Graph);
+                match step {
+                    Ok(graph::Advance::Idle) => {
+                        return out.finish(FixupExecution::Settled, RecoveryAction::None);
+                    }
+                    Ok(graph::Advance::Built { .. } | graph::Advance::Dropped) => {
+                        out.made_progress = true;
+                        if !recheck {
+                            return out.finish(FixupExecution::Settled, RecoveryAction::None);
+                        }
+                    }
+                    Err(error) => {
+                        return out
+                            .finish(FixupExecution::Retired, RecoveryAction::Error(error.kind()));
+                    }
+                }
             }
             Ok(maintenance_fixup::Advance::Split { step, followups }) => {
                 observe_split_step(&step);
@@ -1516,6 +1531,16 @@ fn observe_merge_step(step: &Result<merge::Advance>) {
         Err(_) => FixupStepResult::Failed,
     };
     metrics::fixup_step(FixupKind::Merge, result);
+}
+
+/// Records one decoupled graph advance result without exposing partition identity.
+fn observe_graph_step(step: &Result<graph::Advance>) {
+    let result = match step {
+        Ok(graph::Advance::Idle) => FixupStepResult::Idle,
+        Ok(graph::Advance::Built { .. } | graph::Advance::Dropped) => FixupStepResult::Completed,
+        Err(_) => FixupStepResult::Failed,
+    };
+    metrics::fixup_step(FixupKind::Graph, result);
 }
 
 #[cfg(test)]

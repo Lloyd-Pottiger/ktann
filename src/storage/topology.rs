@@ -31,7 +31,7 @@ mod relocation;
 mod transitions;
 
 pub(crate) use authority::{authority_for_update, read_authority_pair};
-pub(crate) use discovery::{IncomingEdgeProof, find_first_ready_peer};
+pub(crate) use discovery::find_first_ready_peer;
 pub use relocation::{
     Movement, RawLeafDrainEntry, read_child_drain_candidates, read_raw_leaf_drain_candidates,
     relocate_child_entries, relocate_raw_leaf_entries_with_followups,
@@ -39,8 +39,7 @@ pub use relocation::{
 };
 pub(crate) use relocation::{leaf_relocation_batch_limit, relocate_child_entries_with_followups};
 pub(crate) use transitions::{
-    FinalizeMergeOutcome, FinalizeOutcome, expose_split_targets_with_parent,
-    finalize_merge_with_parent, finalize_split_with_parent, parent_accepts_split_exposure,
+    FinalizeMergeOutcome, FinalizeOutcome, finalize_merge_outcome, finalize_split_outcome,
 };
 pub use transitions::{
     MergeCompletion, MergeStart, SourceRemoval, SplitCompletion, SplitExposure, SplitStart,
@@ -48,10 +47,46 @@ pub use transitions::{
     finalize_split,
 };
 
-use crate::api::{Error, ErrorKind, PartitionKey, Result};
-use crate::storage::WriteLogicalTxn;
+use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result};
 use crate::storage::backend::WriteTxn;
-use crate::storage::keys::LogicalKey;
+use crate::storage::keys::{LogicalKey, TreeKey};
+use crate::storage::values::{CHILD_DELTA_WINDOW, ChildDelta, PersistentValue};
+use crate::storage::{MutationBuilder, WriteLogicalTxn};
+
+/// Stages one internal partition's key-only `ChildDelta` at `epoch` (`>= 1`)
+/// together with its rolling-window expiry point delete when
+/// `epoch > CHILD_DELTA_WINDOW`.
+pub(super) fn stage_child_delta(
+    mutations: &mut MutationBuilder<'_>,
+    index: LogicalIndexId,
+    tree_key: &TreeKey,
+    partition: PartitionKey,
+    epoch: u64,
+    added: Vec<PartitionKey>,
+    removed: Vec<PartitionKey>,
+) -> Result<()> {
+    let delta = ChildDelta::new(added, removed).map_err(|_| corrupt())?;
+    mutations.put(
+        LogicalKey::ChildDelta {
+            index,
+            tree_key: tree_key.clone(),
+            partition,
+            epoch,
+        },
+        PersistentValue::ChildDelta(delta),
+    )?;
+    if let Some(expired) = epoch.checked_sub(CHILD_DELTA_WINDOW)
+        && expired > 0
+    {
+        mutations.delete(LogicalKey::ChildDelta {
+            index,
+            tree_key: tree_key.clone(),
+            partition,
+            epoch: expired,
+        })?;
+    }
+    Ok(())
+}
 
 /// The stable root Partition Key (`PartitionKey(1)`) of every tree.
 pub(crate) const fn root_partition() -> PartitionKey {

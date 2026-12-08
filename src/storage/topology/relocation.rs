@@ -12,12 +12,12 @@ use crate::storage::maintenance_hints;
 use crate::storage::membership::{added_entry, removed_entry};
 use crate::storage::values::{
     ChildEntry, DrainHeader, IndexManifest, PartitionHeader, PartitionState, PartitionTransition,
-    PersistentValue, RecordLocation, ValueCodec, expect_child_entry, expect_drain_header,
-    expect_header, expect_state, expect_synopsis, leaf_relocation_value_sizes,
+    PersistentValue, RecordLocation, ValueCodec, child_entry_digest_u128, expect_child_entry,
+    expect_drain_header, expect_header, expect_state, expect_synopsis, leaf_relocation_value_sizes,
 };
 use crate::storage::{MutationBuilder, WriteLogicalTxn};
 
-use super::corrupt;
+use super::{corrupt, stage_child_delta};
 
 /// The structural movement protocol one entry-relocation batch runs under.
 ///
@@ -674,8 +674,8 @@ pub(crate) async fn relocate_child_entries_with_followups<T: WriteTxn>(
     };
     let source_header = expect_header(source_value)?.ok_or_else(corrupt)?;
     // Movement is legal only inside the named protocol: the source must be
-    // draining into exactly these targets.
-    if source_header.state() != movement.source_state() {
+    // draining into exactly these targets at an internal level (`level > 1`).
+    if source_header.level() <= 1 || source_header.state() != movement.source_state() {
         return Err(corrupt());
     }
     for target_header in target_headers.values() {
@@ -684,35 +684,21 @@ pub(crate) async fn relocate_child_entries_with_followups<T: WriteTxn>(
         }
     }
 
-    // Graph-aware drains rewrite the source and one destination together.
-    // Their combined serialization bound depends on the small merge source and
-    // the hard transient destination ceiling, not on a statistical graph size.
-    if manifest.config().local_graph().is_some() {
-        let ceiling = manifest.config().graph_internal_ceiling();
-        let source_limit = match movement {
-            Movement::Merge => manifest.config().min_internal_partition_entries() - 1,
-            Movement::Split => ceiling,
-        };
-        if target_headers.len() != 1 || source_header.entry_count() > source_limit {
-            return Err(Error::new(ErrorKind::LimitExceeded));
-        }
-        let Some(&target_header) = target_headers.values().next() else {
-            return Err(Error::new(ErrorKind::LimitExceeded));
-        };
-        let target_count = target_header.entry_count();
-        if u64::from(target_count) + moves.len() as u64 > u64::from(ceiling)
-            || (movement == Movement::Split
-                && u64::from(source_header.entry_count()) + u64::from(target_count)
-                    > u64::from(ceiling))
-        {
-            return Err(Error::new(ErrorKind::LimitExceeded));
-        }
-    }
     let moved = moves.len();
+    let moved_u32 = u32::try_from(moved).map_err(|_| corrupt())?;
     let mut mutations = txn.mutations();
-    let mut source_header = source_header;
+    let mut source_removed = Vec::with_capacity(moved);
+    let mut source_digest_removed = 0_u128;
+    let mut target_deltas: BTreeMap<PartitionKey, (Vec<PartitionKey>, u128)> = BTreeMap::new();
     for (entry, target) in moves {
         let child = entry.child();
+        let entry_digest =
+            child_entry_digest_u128(child, entry.centroid(), entry.model().dispersion());
+        source_removed.push(child);
+        source_digest_removed = source_digest_removed.wrapping_add(entry_digest);
+        let (added, digest_added) = target_deltas.entry(target).or_default();
+        added.push(child);
+        *digest_added = digest_added.wrapping_add(entry_digest);
         mutations.put(
             LogicalKey::ChildEntry {
                 index,
@@ -728,11 +714,20 @@ pub(crate) async fn relocate_child_entries_with_followups<T: WriteTxn>(
             partition: source,
             child,
         })?;
-        source_header = removed_entry(source_header)?;
-        let target_header = target_headers.get_mut(&target).ok_or_else(corrupt)?;
-        *target_header = added_entry(*target_header)?;
     }
 
+    source_removed.sort_unstable();
+    let source_header =
+        source_header.apply_internal_membership_commit(0, moved_u32, 0, source_digest_removed)?;
+    stage_child_delta(
+        &mut mutations,
+        index,
+        tree_key,
+        source,
+        source_header.cache_epoch(),
+        Vec::new(),
+        source_removed,
+    )?;
     mutations.put(
         LogicalKey::Header {
             index,
@@ -743,13 +738,26 @@ pub(crate) async fn relocate_child_entries_with_followups<T: WriteTxn>(
     )?;
     let mut followups = Vec::new();
     for (target, header) in target_headers {
+        let (mut added, digest_added) = target_deltas.remove(&target).ok_or_else(corrupt)?;
+        added.sort_unstable();
+        let added_u32 = u32::try_from(added.len()).map_err(|_| corrupt())?;
+        let updated = header.apply_internal_membership_commit(added_u32, 0, digest_added, 0)?;
+        stage_child_delta(
+            &mut mutations,
+            index,
+            tree_key,
+            target,
+            updated.cache_epoch(),
+            added,
+            Vec::new(),
+        )?;
         mutations.put(
             LogicalKey::Header {
                 index,
                 tree_key: tree_key.clone(),
                 partition: target,
             },
-            PersistentValue::PartitionHeader(header),
+            PersistentValue::PartitionHeader(updated),
         )?;
         if let Some(&initial) = initial_target_headers.get(&target) {
             maintenance_hints::stage_transition(
@@ -759,9 +767,9 @@ pub(crate) async fn relocate_child_entries_with_followups<T: WriteTxn>(
                 tree_key,
                 target,
                 initial,
-                header,
+                updated,
             )?;
-            if maintenance_hints::is_actionable(manifest.config(), target, header) {
+            if maintenance_hints::is_actionable(manifest.config(), target, updated) {
                 followups.push(target);
             }
         }

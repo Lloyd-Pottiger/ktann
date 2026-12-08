@@ -14,7 +14,6 @@ pub(crate) struct TestGraph {
     body: InternalBody,
     kernel: MetricKernel,
     graph: Graph,
-    identity: [u8; 16],
     peak_bytes: usize,
 }
 
@@ -28,7 +27,7 @@ impl TestGraph {
         working_bytes: usize,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Self> {
-        let (graph, identity, peak_bytes) = build_graph(
+        let (graph, peak_bytes) = build_graph(
             &body,
             kernel,
             parameters,
@@ -41,7 +40,6 @@ impl TestGraph {
             body,
             kernel,
             graph,
-            identity,
             peak_bytes,
         })
     }
@@ -799,7 +797,7 @@ fn base_layer_topology_stats(encoded: &[u8], n: usize, m: usize) -> (usize, f64,
         n
     );
     assert_eq!(usize::from(encoded[2]), m);
-    let mut pos = codec::COMPACT_HEADER_BYTES;
+    let mut pos = codec::COMPACT_HEADER_BYTES + n * 8;
     let levels = &encoded[pos..pos + n];
     pos += n;
     let mut min_degree = usize::MAX;
@@ -1164,14 +1162,29 @@ fn compact_codec_rejects_malformed_noncanonical_and_disconnected_streams() {
         assert_corrupt(&bad_counts, rows.len(), p.m, label);
     }
 
-    // Node level > max_level.
+    // Embedded base_keys mutations: zero key and non-ascending keys fail closed.
+    let mut zero_base_key = encoded.clone();
+    zero_base_key[codec::COMPACT_HEADER_BYTES..codec::COMPACT_HEADER_BYTES + 8]
+        .copy_from_slice(&0_u64.to_le_bytes());
+    assert_corrupt(&zero_base_key, rows.len(), p.m, "zero base_key");
+    let mut unsorted_base_key = encoded.clone();
+    let k0 = &encoded[codec::COMPACT_HEADER_BYTES..codec::COMPACT_HEADER_BYTES + 8];
+    let k1 = &encoded[codec::COMPACT_HEADER_BYTES + 8..codec::COMPACT_HEADER_BYTES + 16];
+    unsorted_base_key[codec::COMPACT_HEADER_BYTES..codec::COMPACT_HEADER_BYTES + 8]
+        .copy_from_slice(k1);
+    unsorted_base_key[codec::COMPACT_HEADER_BYTES + 8..codec::COMPACT_HEADER_BYTES + 16]
+        .copy_from_slice(k0);
+    assert_corrupt(&unsorted_base_key, rows.len(), p.m, "unsorted base_keys");
+
+    // Node level > max_level (levels follow header + n * 8 base_keys).
+    let levels_start = codec::COMPACT_HEADER_BYTES + rows.len() * 8;
     let mut bad_level = encoded.clone();
     let max_level = encoded[3];
-    bad_level[codec::COMPACT_HEADER_BYTES] = max_level.saturating_add(1);
+    bad_level[levels_start] = max_level.saturating_add(1);
     assert_corrupt(&bad_level, rows.len(), p.m, "node level above max_level");
 
-    // Layer-0 adjacency mutations on node 0 (first list right after header + levels).
-    let l0_start = codec::COMPACT_HEADER_BYTES + rows.len();
+    // Layer-0 adjacency mutations on node 0 (first list right after header + base_keys + levels).
+    let l0_start = levels_start + rows.len();
     let deg0 = usize::from(encoded[l0_start]);
     assert!(deg0 >= 2, "node 0 must have >= 2 layer-0 neighbors");
 
@@ -1210,6 +1223,9 @@ fn compact_codec_rejects_malformed_noncanonical_and_disconnected_streams() {
     // closed during search if fewer than `beam` nodes are reachable.
     let mut disconnected = Vec::new();
     write_header(&mut disconnected, 3, 2, 0, 0, 0, 0);
+    for pk in [10_u64, 20, 30] {
+        disconnected.extend_from_slice(&pk.to_le_bytes());
+    }
     disconnected.extend_from_slice(&[0, 0, 0]); // levels
     disconnected.extend_from_slice(&[0, 0, 0]); // l0 deg=0 for all 3 nodes
     assert_eq!(
@@ -1324,92 +1340,96 @@ fn csr_graph_borrowed_retain_entry_delete_and_ef_workspace_preserve_invariants()
     };
     let built = build(&kernel, &rows, p);
     let original_encoded = built.graph.encode(&|| Ok(())).unwrap();
+    let decoded_keys = codec::validate_encoded(&original_encoded, rows.len(), p.m, &|| Ok(()))
+        .expect("encoded graph validates");
+    assert_eq!(decoded_keys.as_ref(), built.body.keys());
 
-    // Deleting the entry point via borrowed `retain(&self)` promotes a valid
-    // surviving node, leaves the source graph intact, and keeps full reachability.
+    // Tombstoning the entry point and several neighbors exercises deterministic
+    // ascending-CSR BFS entry promotion and 1-hop tombstone bridging while NEVER
+    // calling the distance evaluator on tombstoned nodes.
     let entry = usize::from(built.graph.entry());
-    let kept: Vec<ChildEntry> = rows
-        .iter()
-        .enumerate()
-        .filter(|(idx, _)| *idx != entry)
-        .map(|(_, row)| row.clone())
-        .collect();
-    let kept_body = body_from_entries(&kernel, &kept);
-    let kept_map: Vec<u32> = (0..rows.len())
-        .filter(|&idx| idx != entry)
-        .map(|idx| idx as u32)
-        .collect();
-    let geometry = BuildGeometry::prepare(mk, &kept_body, &|| Ok(())).unwrap();
-    let dist = BuildDistance {
-        body: &kept_body,
-        kernel: mk,
-        geometry: &geometry,
-    };
-    let retain_exact = graph::build_bound(built.graph.node_count(), p.m).unwrap();
-    let (retained, retain_peak) = built
-        .graph
-        .start_retain(&kept_map, p.ef_construction, &|| Ok(()))
-        .and_then(|pending| pending.finish(p.ef_construction, &dist, &|| Ok(())))
-        .unwrap();
-    assert!(
-        retain_peak <= retain_exact,
-        "retain peak ({retain_peak}) must not exceed admitted build_bound ({retain_exact})"
-    );
-    assert_eq!(
-        built.graph.encode(&|| Ok(())).unwrap(),
-        original_encoded,
-        "borrowed retain must leave source graph untouched"
-    );
-    let encoded = retained.encode(&|| Ok(())).unwrap();
-    codec::validate_encoded(&encoded, kept.len(), p.m, &|| Ok(())).unwrap();
-    assert_eq!(
-        built
-            .graph
-            .start_retain(&kept_map, p.ef_construction, &|| Ok(()))
-            .and_then(
-                |pending| pending.finish(p.ef_construction, &dist, &|| Err(Error::new(
-                    ErrorKind::Cancelled
-                )))
-            )
-            .unwrap_err()
-            .kind(),
-        ErrorKind::Cancelled
-    );
+    let mut live_flags = vec![true; rows.len()];
+    live_flags[entry] = false;
+    for idx in (0..rows.len()).step_by(5) {
+        live_flags[idx] = false;
+    }
+
+    struct FlagLive<'a>(&'a [bool]);
+    impl graph::LiveSet for FlagLive<'_> {
+        const HAS_TOMBSTONES: bool = true;
+
+        fn is_live(&self, node: u16) -> bool {
+            self.0[usize::from(node)]
+        }
+    }
+
+    struct GuardedDist<'a> {
+        body: &'a InternalBody,
+        kernel: MetricKernel,
+        query: &'a [f32],
+        live: &'a [bool],
+    }
+
+    impl graph::DistanceEval for GuardedDist<'_> {
+        fn distance(&self, _a: u32, b: u32) -> f64 {
+            let node = b as usize;
+            assert!(
+                self.live[node],
+                "tombstoned base node {node} must NEVER be scored"
+            );
+            self.kernel
+                .routing_distance_validated(self.query, self.body.centroid(node))
+        }
+    }
+
+    let live_count = live_flags.iter().filter(|&&f| f).count();
     let mut ws = Workspace::new(rows.len(), 16).unwrap();
     assert!(
         ws.allocated_bytes() < graph::workspace_bound(rows.len()).unwrap(),
         "Workspace::new must allocate ef-sized queues rather than n-sized buffers"
     );
     let query = [0.25_f32, -0.5, 0.75, 0.1];
-    // Mismatched graph/body node count fails closed before indexing into centroids.
-    assert_eq!(
-        search_graph(
-            &built.body,
-            mk,
-            &retained,
-            &query,
-            8,
+    let dist = GuardedDist {
+        body: &built.body,
+        kernel: mk,
+        query: &query,
+        live: &live_flags,
+    };
+    let mut hits = Vec::new();
+    let stats = built
+        .graph
+        .search_into_live(
             32,
-            &mut ws,
+            8,
+            live_count,
+            &FlagLive(&live_flags),
+            &dist,
             &|| Ok(()),
-            SearchMode::Query
+            &mut ws,
+            &mut hits,
+            |node, distance| (node, distance),
         )
-        .unwrap_err()
-        .kind(),
-        ErrorKind::InvalidArgument
-    );
-    let exact = exact_search(&kept_body, mk, &query, 8);
-    let (hits, _) = search_graph(
-        &kept_body,
-        mk,
-        &retained,
-        &query,
-        8,
-        kept.len(),
-        &mut ws,
-        &|| Ok(()),
-        SearchMode::Query,
-    )
-    .unwrap();
-    assert_eq!(hits, exact);
+        .unwrap();
+    assert_eq!(hits.len(), 8);
+    assert!(stats.distances > 0);
+    for &(node, _) in &hits {
+        assert!(live_flags[node as usize]);
+    }
+    // Determinism across repeated runs on the same workspace.
+    let mut hits_repeat = Vec::new();
+    built
+        .graph
+        .search_into_live(
+            32,
+            8,
+            live_count,
+            &FlagLive(&live_flags),
+            &dist,
+            &|| Ok(()),
+            &mut ws,
+            &mut hits_repeat,
+            |node, distance| (node, distance),
+        )
+        .unwrap();
+    assert_eq!(hits, hits_repeat);
 }

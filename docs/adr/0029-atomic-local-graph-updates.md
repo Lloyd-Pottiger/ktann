@@ -1,19 +1,40 @@
-# Publish bounded local graph replacements atomically
+# Decouple asynchronous local graph maintenance and epoch-log catch-up
 
-A Local Graph Index keeps every committed split and merge state searchable by
-preparing complete flat-CSR graph replacements privately outside write
-transactions and publishing replacement descriptors, chunks, and obsolete tail
-deletes in the same transaction as the topology and `Header::cache_epoch`
-update (state-only transitions preserve epoch and graph bytes). This avoids a
-separate graph generation, staging namespace, or asynchronous graph cleanup
-protocol.
+Synchronous transactional graph patching forced leaf splits and merges to lock,
+scan, rebuild, and commit full parent HNSW payloads inside the same transaction
+as Child Entry edits, creating severe write amplification, parent-headroom
+blocking, and separate graph-aware topology state machines.
 
-Internal partitions below `GRAPH_MIN_NODES` (64) persist no graph records;
-crossing that threshold builds or deletes graph records atomically. Bounded
-internal capacity, single-receiver drains, and a shared authority envelope
-keep complete graph/topology replacements within backend transaction limits.
-Stale sources or unknown commit outcomes return to topology rediscovery rather
-than replaying prepared mutations, and prepared immutable bodies enter
-`PartitionCache` only after known successful commit. See
-[Partition-local HNSW](../design/partition-local-hnsw.md) and
-[Maintenance](../design/maintenance.md#7-graph-aware-topology).
+Instead, KTANN decouples partition-local HNSW maintenance from tree topology
+transitions while keeping every committed state searchable and every search
+result 100% independent of `PartitionCache` warmth:
+
+- **Unified topology engine**: Internal and leaf splits/merges always run the
+  same single `split` / `merge` state machine and update only Child Entries,
+  internal `PartitionHeader` metadata (`cache_epoch += 1` per membership
+  commit, `child_edits += added + removed`, and a 16-byte commutative
+  homomorphic `child_digest`), and a bounded key-only `ChildDelta` epoch log
+  (`CHILD_DELTA_WINDOW = 256`). Topology transitions never synchronously rewrite
+  persisted graphs.
+- **Independent asynchronous graph commits with pre-`Ready` target builds**:
+  When an internal `DrainingSplit` source reaches zero entries on a Local Graph
+  Index, each eligible `ReceivingSplit` target builds and commits its own local
+  graph in an independent single-partition transaction before `finalize_split`
+  promotes it to `Ready`, avoiding post-promotion latency spikes and parent lock
+  contention. Steady-state `Ready` internal partitions build, drift-rebuild
+  (`child_edits - graph_edits >= graph_drift_soft`), or drop stale `< 64`-entry
+  graphs asynchronously under livelock-free monotonic `graph_epoch < build_epoch`
+  fencing without bumping `cache_epoch` or writing a `ChildDelta`.
+- **Chunked `base_keys` and 100% cache-warmth deterministic bridging**: Each
+  persisted graph embeds its sorted `base_keys` inside its chunked payload and
+  binds them offline via `GraphDescriptor::binding`, so graphs remain
+  self-verifying even after base children are deleted. Both warm remote readers
+  (`BaseInternalBody + Overlay` updated via `ChildDelta` catch-up) and cold
+  readers (`base_to_body` alignment) never score tombstoned base nodes, bridge
+  around tombstones deterministically via 1-hop layer-0 CSR traversal, score
+  live `added` children deterministically, and fall back to exact routing once
+  drift exceeds `Δ_hard`.
+
+See [Partition-local HNSW](../design/partition-local-hnsw.md),
+[Storage](../design/storage.md), [Search](../design/search.md#8-partition-cache),
+and [Maintenance](../design/maintenance.md#7-decoupled-asynchronous-local-graph-maintenance).

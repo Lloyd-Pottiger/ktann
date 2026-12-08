@@ -428,6 +428,7 @@ async fn process_item<B: Backend>(
             | LogicalKey::Centroid { .. }
             | LogicalKey::LeafEntry { .. }
             | LogicalKey::ChildEntry { .. }
+            | LogicalKey::ChildDelta { .. }
     ) {
         records.finalize_groups(cx);
     }
@@ -537,7 +538,18 @@ async fn process_item<B: Backend>(
             },
             PersistentValue::ChildEntry(_),
         ) => {
-            topology.absorb_child_entry(cx, tree_key, *partition, *child);
+            topology.absorb_child_entry(cx, tree_key, *partition, *child, item.value());
+        }
+        (
+            LogicalKey::ChildDelta {
+                tree_key,
+                partition,
+                epoch,
+                ..
+            },
+            PersistentValue::ChildDelta(_),
+        ) => {
+            topology.absorb_child_delta(cx, tree_key, *partition, *epoch);
         }
         // Graph integrity was checked by the graph ledger.
         (LogicalKey::GraphDescriptor { .. }, PersistentValue::GraphDescriptor(_))
@@ -583,7 +595,8 @@ fn partition_key(key: &LogicalKey) -> Option<PartitionKey> {
         | LogicalKey::LeafEntry { partition, .. }
         | LogicalKey::ChildEntry { partition, .. }
         | LogicalKey::GraphDescriptor { partition, .. }
-        | LogicalKey::GraphChunk { partition, .. } => Some(*partition),
+        | LogicalKey::GraphChunk { partition, .. }
+        | LogicalKey::ChildDelta { partition, .. } => Some(*partition),
         _ => None,
     }
 }

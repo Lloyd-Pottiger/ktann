@@ -222,7 +222,7 @@ impl RoutingExecution<'_> {
                 query,
                 |graph| {
                     should_run_hnsw_inline(
-                        graph.children().len(),
+                        graph.live_len(),
                         graph.connectivity(),
                         query_dim,
                         beam,
@@ -265,7 +265,7 @@ impl RoutingExecution<'_> {
         workspace: QueryWorkspace,
         mut on_hit: impl FnMut(usize, PartitionKey, f64),
     ) -> Result<QueryWorkspace> {
-        let (_graph, workspace, offloaded_hits) = self
+        let (workspace, offloaded_hits) = self
             .execute_prefetched_graph(
                 cache,
                 read,
@@ -273,7 +273,7 @@ impl RoutingExecution<'_> {
                 (),
                 |graph| {
                     should_run_hnsw_inline(
-                        graph.children().len(),
+                        graph.live_len(),
                         graph.connectivity(),
                         dimension,
                         beam,
@@ -294,7 +294,7 @@ impl RoutingExecution<'_> {
                             on_hit(member, child, distance);
                         }
                     }
-                    Ok((graph, workspace, None))
+                    Ok((workspace, None))
                 },
                 |()| {
                     let limit = || Error::new(ErrorKind::LimitExceeded);
@@ -334,7 +334,7 @@ impl RoutingExecution<'_> {
                                 hit_counts.push((member, hits.len()));
                                 flat_hits.extend_from_slice(hits);
                             }
-                            Ok((graph, scratch, Some((hit_counts, flat_hits))))
+                            Ok((scratch, Some((hit_counts, flat_hits))))
                         },
                     )
                 },
