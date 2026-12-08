@@ -265,17 +265,17 @@ async fn search_attempt<B: Backend>(
     context.checkpoint()?;
 
     let mut coop = CoopBudget::new();
-    let traversal_request = TraversalRequest::new(
-        &prepared.routing,
-        enumeration.trees(),
-        enumeration.predicates(),
-        prepared.budgets,
-        prepared.leaf_beam,
-    )
-    .with_rerank_capacity(prepared.rerank_capacity)
-    .with_prefetched_root_header(prefetched_root_header)
-    .with_routing_mode(prepared.routing_mode)
-    .with_ef_search(prepared.ef_search);
+    let traversal_request = TraversalRequest {
+        routing: &prepared.routing,
+        trees: enumeration.trees(),
+        predicates: enumeration.predicates(),
+        prefetched_root_header,
+        budgets: prepared.budgets,
+        rerank_capacity: prepared.rerank_capacity,
+        leaf_beam: prepared.leaf_beam,
+        routing_mode: prepared.routing_mode,
+        ef_search: prepared.ef_search,
+    };
     #[cfg(feature = "benchmark")]
     let mut on_leaf = observer
         .as_deref_mut()

@@ -100,62 +100,59 @@ impl PartitionReader {
             return Ok(None);
         }
 
-        let (header, effective_predicate) = if level > 1 {
-            (header, None)
+        if level > 1 {
+            return Ok(Some(PreparedVisit {
+                entry,
+                header,
+                predicate: None,
+            }));
+        }
+
+        frontier.record_leaf_visit(entry.tree);
+        let (header, predicate) = if header.has_drain_sidecar() {
+            // Level-1 ReceivingSplit leaves are treated as conservative
+            // MayMatch on search (skipping DrainSynopsis reads and merged
+            // synopsis caching) while DrainHeader still supplies exact
+            // emptiness and a strictly monotonic body cache epoch.
+            let drain = drain_header.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+            (header.with_drain(drain)?, predicate)
         } else {
-            frontier.record_leaf_visit(entry.tree);
-            let (header, effective_predicate) = if header.has_drain_sidecar() {
-                let drain = drain_header.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-                let combined = header.with_drain(drain)?;
-                // Level-1 ReceivingSplit leaves are treated as conservative
-                // MayMatch on search (skipping DrainSynopsis reads and merged
-                // synopsis caching) while DrainHeader still supplies exact
-                // emptiness and a strictly monotonic body cache epoch.
-                (combined, predicate)
-            } else {
-                let effective_predicate = match predicate {
-                    Some(predicate)
-                        if context.manifest.has_synopsis() && predicate.uses_synopsis() =>
-                    {
-                        let resolved = synopsis.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-                        let classification = Self::classify_and_cache_synopsis(
-                            context,
-                            tree_key,
-                            entry.partition,
-                            header,
-                            predicate,
-                            resolved,
-                            synopses_to_install,
-                        )?;
-                        match classification {
-                            // The synopsis proves no entry can satisfy the
-                            // predicate: prune the leaf without charging entries.
-                            SynopsisClassification::NoMatch => return Ok(None),
-                            // Every entry provably matches: skip per-entry
-                            // evaluation but still charge every entry read.
-                            SynopsisClassification::AllMatch => None,
-                            SynopsisClassification::MayMatch => Some(predicate),
-                        }
+            let predicate = match predicate {
+                Some(predicate) if predicate.uses_synopsis() => {
+                    let resolved = synopsis.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+                    match Self::classify_and_cache_synopsis(
+                        context,
+                        tree_key,
+                        entry.partition,
+                        header,
+                        predicate,
+                        resolved,
+                        synopses_to_install,
+                    )? {
+                        // The synopsis proves no entry can satisfy the
+                        // predicate: prune the leaf without charging entries.
+                        SynopsisClassification::NoMatch => return Ok(None),
+                        // Every entry provably matches: skip per-entry
+                        // evaluation but still charge every entry read.
+                        SynopsisClassification::AllMatch => None,
+                        SynopsisClassification::MayMatch => Some(predicate),
                     }
-                    // Predicates referencing only `SynopsisConfig::None` fields
-                    // (or schemas with no synopsis fields) skip synopsis reads
-                    // and evaluate directly as conservative `MayMatch`.
-                    Some(predicate) => Some(predicate),
-                    None => None,
-                };
-                (header, effective_predicate)
+                }
+                // Predicates referencing only `SynopsisConfig::None` fields
+                // skip synopsis reads and evaluate directly as `MayMatch`.
+                other => other,
             };
-            // The exact Header count (plus DrainHeader on ReceivingSplit)
-            // authoritatively proves emptiness.
-            if header.entry_count() == 0 {
-                return Ok(None);
-            }
-            (header, effective_predicate)
+            (header, predicate)
         };
+        // The exact Header count (plus DrainHeader on ReceivingSplit)
+        // authoritatively proves emptiness.
+        if header.entry_count() == 0 {
+            return Ok(None);
+        }
         Ok(Some(PreparedVisit {
             entry,
             header,
-            predicate: effective_predicate,
+            predicate,
         }))
     }
 

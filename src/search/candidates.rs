@@ -13,7 +13,7 @@ use std::fmt;
 
 use bytes::Bytes;
 
-use crate::api::{Error, ErrorKind, Metric, PartitionKey, Result, SearchRequest};
+use crate::api::{Error, ErrorKind, MAX_K, Metric, PartitionKey, Result};
 use crate::storage::keys::MAX_RECORD_ID_BYTES;
 
 use super::CoopBudget;
@@ -49,8 +49,8 @@ const fn metric_from_tag(tag: u8) -> Metric {
 /// comes from a validated `SearchRequest` (`1..=MAX_K`), so the sum cannot
 /// overflow.
 pub(crate) fn exact_rerank_capacity(k: usize) -> usize {
-    debug_assert!((1..=SearchRequest::MAX_K).contains(&k));
-    (k + k.div_ceil(4)).clamp(DEFAULT_EXACT_RERANK_FLOOR, SearchRequest::MAX_K)
+    debug_assert!((1..=MAX_K).contains(&k));
+    (k + k.div_ceil(4)).clamp(DEFAULT_EXACT_RERANK_FLOOR, MAX_K)
 }
 
 /// Snapshot-validated `Ready` leaf provenance carried by admitted candidates so

@@ -29,7 +29,9 @@ use crate::storage::keys::{self, KeyRange, LogicalKey, TreeKey};
 use crate::storage::values::{IndexManifest, PersistentValue, TypedScalarRef, ValueCodec};
 use crate::storage::{LogicalRange, LogicalScanCursor, ReadLogicalTxn};
 
-use super::predicate::{CompiledExpression, CompiledFilter, CompiledPredicate, TypedLiteral};
+use super::predicate::{
+    CompiledExpression, CompiledFilter, CompiledPredicate, TypedLiteral, tree_ordinal,
+};
 
 /// Internal cap on expanded Tree Key points or directory scan ranges.
 ///
@@ -881,14 +883,6 @@ impl Dnf {
             Self::Branches(vec![conj])
         }
     }
-}
-
-fn tree_ordinal(ordinals: &[Option<NonZeroU8>; MAX_FIELDS], field: usize) -> Option<usize> {
-    ordinals
-        .get(field)
-        .copied()
-        .flatten()
-        .map(|ord| usize::from(ord.get() - 1))
 }
 
 /// Extracts a sound bounded DNF (`<= limit` conjunctions) from an NNF
