@@ -316,8 +316,9 @@ via exact scan; missing or corrupt graphs on `>= 64`-entry partitions under
 retained routing state and graph work independently of cache capacity, admitted
 before each parent expansion via unified `GraphMemoryModel` (`warm_search`,
 `cold_preflight`, `cold_restore`, `restore_bytes`, `build_or_update`,
-`validate_only`) alongside frontier, fallback-parent, and candidate-pool state;
-exceeding it returns `LimitExceeded`. Each parent handle is consumed before
+`validate_only`) alongside frontier and fallback-parent state; the candidate
+pool's worst case (rerank capacity × maximum Record ID size) is reserved and
+charged once at traversal start. Exceeding it returns `LimitExceeded`. Each parent handle is consumed before
 loading the next; `QueryWorkspace` scratch is private to each query and reused
 across internal visits. Graph exploration consumes no logical partition visits.
 

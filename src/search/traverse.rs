@@ -465,12 +465,19 @@ pub(crate) async fn traverse<T: ReadOps>(
     // unfiltered searches use top-B, filtered searches use `EffectiveLeaves`
     // (with lazy per-parent Exact fallback when routing via HNSW).
     let enable_continuation = request.predicates.has_leaf_predicate();
+    // Fixed per-search inputs plus the candidate pool's worst case, so later
+    // admission checks need not track the pool's dynamic size.
     let input_bytes = request.trees.iter().try_fold(
         request
             .routing
             .len()
             .checked_mul(size_of::<f32>())
             .and_then(|bytes| bytes.checked_add(query.heap_bytes()))
+            .and_then(|bytes| {
+                bytes.checked_add(GlobalCandidatePool::max_heap_bytes(
+                    request.rerank_capacity,
+                )?)
+            })
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?,
         |bytes, tree_key| {
             bytes
@@ -496,9 +503,7 @@ pub(crate) async fn traverse<T: ReadOps>(
             context.request.trees.len(),
             context.request.budgets.visited_partitions(),
         )?;
-        state
-            .frontier
-            .check_retained(&context, 0, 0, state.candidates.heap_bytes()?)?;
+        state.frontier.check_retained(&context, 0, 0)?;
     }
     state.run(txn, &context, coop).await?;
     Ok(state.finish(context.request.budgets.visited_partitions()))
@@ -552,7 +557,7 @@ impl Traversal<'_> {
         Ok(Self {
             frontier: Frontier::seed(trees)?,
             partitions: PartitionReader::default(),
-            candidates: GlobalCandidatePool::new(capacity),
+            candidates: GlobalCandidatePool::new(capacity)?,
             visited_leaf_entries: 0,
             prefetched_root_header,
             prefetched_roots: VecDeque::new(),
@@ -627,7 +632,6 @@ impl Traversal<'_> {
                         &parent.header,
                         body,
                         remaining,
-                        self.candidates.heap_bytes()?,
                         &parent.hnsw_emitted,
                         coop,
                     )
@@ -817,7 +821,6 @@ impl Traversal<'_> {
             if is_graph_routed(visit) {
                 self.flush_wave(txn, context, &prepared, &mut wave, coop)
                     .await?;
-                let candidate_bytes = self.candidates.heap_bytes()?;
                 let check = || context.execution.checkpoint();
                 let batch = match &mut graph_batch {
                     Some(batch) => batch,
@@ -835,9 +838,7 @@ impl Traversal<'_> {
                                 }
                             })
                             .collect();
-                        let base_retained =
-                            self.frontier
-                                .total_retained_bytes(context, 0, 0, candidate_bytes)?;
+                        let base_retained = self.frontier.total_retained_bytes(context, 0, 0)?;
                         graph_batch.insert(
                             GraphBatch::prepare(
                                 txn,
@@ -862,7 +863,6 @@ impl Traversal<'_> {
                     &visit.header,
                     max_graph_nodes,
                     remaining,
-                    candidate_bytes,
                     max_run,
                 )?;
                 let read = batch.next_read(txn, mem, &check).await?;
@@ -1064,7 +1064,6 @@ impl Traversal<'_> {
                     &visit.header,
                     body,
                     remaining,
-                    self.candidates.heap_bytes()?,
                     &[],
                     coop,
                 )
@@ -1140,16 +1139,6 @@ impl Traversal<'_> {
         // Count exact eligibility, not admission to the bounded rough pool.
         // A far leaf with matches still satisfies one unit of search effort.
         self.frontier.record_effective_leaf(tree);
-        if self.frontier.retains_branches()
-            && self.candidates.len() < context.request.rerank_capacity
-        {
-            self.frontier.check_retained(
-                context,
-                0,
-                0,
-                self.candidates.projected_heap_bytes(eligible_count)?,
-            )?;
-        }
         let eligible = (eligible_count < entry_count).then_some(self.eligible_scratch.as_slice());
         self.candidates
             .push_leaf(leaf, context.query, eligible, ready_leaf, coop, &|| {
