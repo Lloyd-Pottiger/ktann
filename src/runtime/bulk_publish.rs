@@ -25,7 +25,7 @@ use crate::storage::{LogicalRange, LogicalScanCursor, ReadLogicalTxn, WriteLogic
 
 use super::bulk_worker::{
     self, BulkContext, StageFence, UnknownCommit,
-    bulk_pipeline::{StageEnv, UnitOutput, drive_stage},
+    bulk_pipeline::{StageEnv, UnitOutput, drive_leased_stage, drive_recorded_local_stage},
     corrupt, effective_budget, open_fenced_read, retry_ctx_write, retry_read,
     validate_split_keys_in_index,
 };
@@ -125,7 +125,11 @@ async fn publish_inner<B: Backend>(
         } else {
             begin_validation(bulk, &index, &descriptor, initial_epoch).await?
         };
-        validate_all_slices(bulk, &index, options, ws_opt.as_ref(), &state).await?;
+        let collaborative = options.map_or_else(
+            || ws_opt.as_ref().is_some_and(|w| w.collaborative),
+            |o| o.distributed_workers > 1,
+        );
+        validate_all_slices(bulk, &index, options, collaborative, &state).await?;
         match activate_index(
             bulk,
             &index,
@@ -470,20 +474,12 @@ async fn validate_all_slices<B: Backend>(
     bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
     options: Option<&BulkWorkerOptions>,
-    ws_opt: Option<&BuildWorkspace>,
+    collaborative: bool,
     state: &BuildState,
 ) -> Result<()> {
     let slices = state.validation_slices();
     let defaults = BulkWorkerOptions::new();
     let opts = options.unwrap_or(&defaults);
-    let distributed_workers = options.map_or(
-        if ws_opt.is_some_and(|w| w.collaborative) {
-            2
-        } else {
-            1
-        },
-        |o| o.distributed_workers,
-    );
     let budget = effective_budget(
         bulk.backend().admission_budget(),
         opts.max_txn_mutations,
@@ -495,7 +491,6 @@ async fn validate_all_slices<B: Backend>(
     let env = StageEnv {
         backend: bulk.backend(),
         control: bulk.options().clone(),
-        distributed_workers,
         writer_lanes: 1,
         commit_sem: Arc::new(tokio::sync::Semaphore::new(1)),
         admission: bulk.cpu_admission(),
@@ -506,15 +501,23 @@ async fn validate_all_slices<B: Backend>(
         retry: bulk.retry(),
     };
 
-    drive_stage(&env, STAGE_VALIDATE, slices, concurrency, {
-        let env = env.clone();
-        move |slice, _lease| {
-            let env_c = env.clone();
-            let splits = Arc::clone(&split_keys);
-            async move { scan_validation_slice(&env_c, &splits, slice).await }
-        }
-    })
-    .await?;
+    let scan_env = env.clone();
+    let scan = move |slice| {
+        let (env, splits) = (scan_env.clone(), Arc::clone(&split_keys));
+        async move { scan_validation_slice(&env, &splits, slice).await }
+    };
+    if collaborative {
+        drive_leased_stage(
+            &env,
+            STAGE_VALIDATE,
+            slices,
+            concurrency,
+            move |slice, _| scan(slice),
+        )
+        .await?;
+    } else {
+        drive_recorded_local_stage(&env, STAGE_VALIDATE, slices, concurrency, scan).await?;
+    }
     Ok(())
 }
 

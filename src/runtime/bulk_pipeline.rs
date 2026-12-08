@@ -177,7 +177,7 @@ impl UnitOutput {
 }
 
 /// Completed stage outputs plus deterministic single-owner scratch-reclamation ownership.
-struct StageOutcome {
+pub(crate) struct StageOutcome {
     outputs: Vec<UnitOutput>,
     /// True for single-worker runs or the single collaborative worker whose task
     /// atomically completed `unit == 0`.
@@ -187,7 +187,6 @@ struct StageOutcome {
 pub(crate) struct StageEnv<B: Backend> {
     pub backend: Arc<B>,
     pub control: OperationOptions,
-    pub distributed_workers: usize,
     pub writer_lanes: usize,
     pub commit_sem: Arc<Semaphore>,
     pub admission: CpuAdmission<B>,
@@ -203,7 +202,6 @@ impl<B: Backend> Clone for StageEnv<B> {
         Self {
             backend: Arc::clone(&self.backend),
             control: self.control.clone(),
-            distributed_workers: self.distributed_workers,
             writer_lanes: self.writer_lanes,
             commit_sem: Arc::clone(&self.commit_sem),
             admission: self.admission.clone(),
@@ -217,10 +215,6 @@ impl<B: Backend> Clone for StageEnv<B> {
 }
 
 impl<B: Backend> StageEnv<B> {
-    const fn persists_single_worker(&self) -> bool {
-        matches!(self.fence, StageFence::Validate { .. })
-    }
-
     pub(crate) async fn spawn_cpu<T: Send + 'static>(
         &self,
         work: impl FnOnce(&OperationOptions) -> Result<T> + Send + 'static,
@@ -1900,7 +1894,6 @@ pub(crate) async fn run_pipeline<B: Backend>(
     let env = StageEnv {
         backend: bulk.backend(),
         control: bulk.options().clone(),
-        distributed_workers: options.distributed_workers,
         writer_lanes,
         commit_sem: Arc::new(Semaphore::new(writer_lanes)),
         admission: bulk.cpu_admission(),
@@ -2087,7 +2080,13 @@ where
     Ok(results.into_iter().map(|(_, out)| out).collect())
 }
 
-pub(crate) async fn drive_stage<B, F, Fut>(
+/// Runs units like [`drive_local_stage`] but reuses outputs already completed in this epoch
+/// and records each new output as an unleased `Complete` `BuildUnit`.
+///
+/// A restarted single worker therefore resumes without waiting for its dead predecessor's
+/// leases to expire. Only deterministic stages may use it (frozen validation slices), since
+/// concurrent single workers may overwrite each other's identical records.
+pub(crate) async fn drive_recorded_local_stage<B, F, Fut>(
     env: &StageEnv<B>,
     stage: u8,
     unit_count: u32,
@@ -2096,76 +2095,20 @@ pub(crate) async fn drive_stage<B, F, Fut>(
 ) -> Result<Vec<UnitOutput>>
 where
     B: Backend,
-    F: Fn(u32, Option<UnitLease>) -> Fut + Send + Sync + 'static,
+    F: Fn(u32) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = Result<UnitOutput>> + Send + 'static,
 {
-    Ok(drive_stage_owned(env, stage, unit_count, concurrency, work)
-        .await?
-        .outputs)
-}
-
-async fn drive_stage_owned<B, F, Fut>(
-    env: &StageEnv<B>,
-    stage: u8,
-    unit_count: u32,
-    concurrency: usize,
-    work: F,
-) -> Result<StageOutcome>
-where
-    B: Backend,
-    F: Fn(u32, Option<UnitLease>) -> Fut + Send + Sync + 'static,
-    Fut: std::future::Future<Output = Result<UnitOutput>> + Send + 'static,
-{
-    if unit_count == 0 {
-        return Ok(StageOutcome {
-            outputs: Vec::new(),
-            owns_reclaim: env.distributed_workers == 1,
-        });
-    }
-    let work = Arc::new(work);
-    let worker_conc = concurrency.max(1).min(unit_count as usize);
-
-    if env.distributed_workers == 1 {
-        let next_unit = Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let mut tasks = tokio::task::JoinSet::<Result<Vec<(u32, UnitOutput)>>>::new();
-        for _ in 0..worker_conc {
-            let (counter, env_c, work_c) = (Arc::clone(&next_unit), env.clone(), Arc::clone(&work));
-            tasks.spawn(async move {
-                let task_token = non_zero_token()?;
-                let mut local_done = Vec::new();
-                loop {
-                    crate::runtime::check_control(&env_c.control)?;
-                    let u = counter.fetch_add(1, Ordering::SeqCst);
-                    if u >= unit_count {
-                        return Ok(local_done);
-                    }
-                    let persist = env_c.persists_single_worker();
-                    if persist && let Some(done) = read_completed_unit(&env_c, stage, u).await? {
-                        local_done.push((u, done));
-                        continue;
-                    }
-                    let out = work_c(u, None).await?;
-                    if persist {
-                        let lease = UnitLease::new(stage, u, task_token);
-                        let _ = complete_unit(&env_c, &lease, out, false).await?;
-                    }
-                    local_done.push((u, out));
-                }
-            });
+    let env_c = env.clone();
+    drive_local_stage(&env.control, unit_count, concurrency, move |unit| {
+        let (env, run) = (env_c.clone(), work(unit));
+        async move {
+            if let Some(done) = read_completed_unit(&env, stage, unit).await? {
+                return Ok(done);
+            }
+            let out = run.await?;
+            record_unleased_unit(&env, stage, unit, out).await?;
+            Ok(out)
         }
-        let mut results = Vec::with_capacity(unit_count as usize);
-        while let Some(res) = tasks.join_next().await {
-            results.extend(res.map_err(|e| Error::with_source(ErrorKind::Other, e))??);
-        }
-        results.sort_unstable_by_key(|(u, _)| *u);
-        return Ok(StageOutcome {
-            outputs: results.into_iter().map(|(_, uo)| uo).collect(),
-            owns_reclaim: true,
-        });
-    }
-
-    drive_leased_stage(env, stage, unit_count, worker_conc, move |u, lease| {
-        work(u, Some(lease))
     })
     .await
 }
@@ -2337,7 +2280,7 @@ async fn wait_for_stage_signal(
 /// worker already completed in this epoch, and polling peer-held units until every unit is
 /// `Complete`. Returns outputs in unit order; `owns_reclaim` is set only on the worker whose
 /// task atomically completed unit `0`.
-async fn drive_leased_stage<B, F, Fut>(
+pub(crate) async fn drive_leased_stage<B, F, Fut>(
     env: &StageEnv<B>,
     stage: u8,
     unit_count: u32,
@@ -2408,7 +2351,7 @@ where
                                     work_c(unit, lease.clone()),
                                 )
                                 .await?;
-                                complete_unit(&env_c, &lease, out, true).await
+                                complete_unit(&env_c, &lease, out).await
                             }
                             .await;
                             match outcome {
@@ -2525,6 +2468,28 @@ fn classify_unit(
         claimable.push(unit);
     }
     Ok(())
+}
+
+/// Blindly writes `out` as unit `(stage, unit)`'s `Complete` record without lease ownership.
+async fn record_unleased_unit<B: Backend>(
+    env: &StageEnv<B>,
+    stage: u8,
+    unit: u32,
+    out: UnitOutput,
+) -> Result<()> {
+    let ukey = env.unit_key(stage, unit);
+    let record =
+        PersistentValue::BuildUnit(Box::new(out.into_completed(env.fence.epoch(), [0; 32], 0)));
+    retry_raw_write(&env.control, env.fence.operation(), env.retry, || async {
+        let prepared = async {
+            let mut txn = env.begin_fenced_txn(false, Some(ukey.clone())).await?;
+            txn.put(ukey.clone(), record.clone()).await?;
+            Ok((Some(txn), ()))
+        }
+        .await;
+        commit_raw_prepared(prepared).await
+    })
+    .await
 }
 
 async fn read_completed_unit<B: Backend>(
@@ -2795,7 +2760,6 @@ async fn complete_unit<B: Backend>(
     env: &StageEnv<B>,
     lease: &UnitLease,
     out: UnitOutput,
-    require_owner: bool,
 ) -> Result<(UnitOutput, bool)> {
     let epoch = env.fence.epoch();
     let ukey = env.unit_key(lease.stage, lease.unit);
@@ -2818,15 +2782,10 @@ async fn complete_unit<B: Backend>(
                         epoch: u_epoch,
                         owner,
                         expires_ms,
-                    } if *u_epoch == epoch && (!require_owner || *owner == lease.owner) => {
-                        *expires_ms
-                    }
+                    } if *u_epoch == epoch && *owner == lease.owner => *expires_ms,
                     _ => return Err(Error::new(ErrorKind::BulkBuildSuperseded)),
                 },
-                None if !require_owner => 0,
-                None => {
-                    return Err(Error::new(ErrorKind::BulkBuildSuperseded));
-                }
+                None => return Err(Error::new(ErrorKind::BulkBuildSuperseded)),
                 _ => return Err(corrupt()),
             };
             txn.put(
