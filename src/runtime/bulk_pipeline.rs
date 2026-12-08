@@ -2,11 +2,11 @@
 //! and multi-worker collaborative `BuildUnit` execution.
 //!
 //! One stage graph (`Plan -> Scatter -> Dedup -> Leaves -> Emit`)
-//! executes via [`PipelineContext`] over a split [`StageStore`]: [`MemoryStore`] keeps resident per-slot structures and `Arc<ShardState>` in
-//! process memory (`0 B` scratch disk I/O, zero codec round-trips, zero whole-shard
-//! cloning), while [`DiskStore`] persists checksummed files under `ScratchQuota`
-//! and coordinates collaborative `BuildUnit` leases with deterministic single-owner
-//! post-barrier reclamation in [`BuildMode::Collaborative`].
+//! executes via [`PipelineContext`] over a split [`StageStore`]: [`MemoryStore`] keeps
+//! resident per-slot structures and built `ShardState`s in process memory (`0 B` scratch disk
+//! I/O, zero codec round-trips, zero whole-shard cloning), while [`DiskStore`] persists
+//! checksummed files under `ScratchQuota` and coordinates collaborative `BuildUnit` leases
+//! with deterministic single-owner post-barrier reclamation in [`BuildMode::Collaborative`].
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
@@ -25,13 +25,14 @@ use crate::bulk::files::io_error;
 use crate::bulk::graphs::GraphMemoryBudget;
 use crate::bulk::sharded::{
     EncodedUpperTree, INDEX_ENTRY_BYTES, IdFrameEntry, LeafPlan, ScratchQuota, SegmentIngest,
-    ShardRows, ShardState, assign_leaf_partition_keys, build_shard_leaves_with_parallelism,
-    compute_shard_remap, decode_id_entries, decode_locations_slice, decode_shard_centers,
-    decode_shard_slice, decode_shard_state, encode_id_buckets, encode_id_entries,
-    encode_leaf_shard, encode_record_group_bucket, encode_shard_slices, encode_shard_state,
-    encode_upper_tree_nodes, ingest_segment_range, plan_upper_tree_with_parallelism,
-    read_checksummed_bytes, read_indexed_counts, read_indexed_slice, verify_id_bucket,
-    write_checksummed_bytes, write_indexed_slices,
+    ShardLocation, ShardRows, ShardState, assign_leaf_partition_keys,
+    build_shard_leaves_with_parallelism, compute_shard_remap, decode_id_entries,
+    decode_shard_centers, decode_shard_locations, decode_shard_slice, decode_shard_state,
+    encode_id_buckets, encode_id_entries, encode_leaf_shard, encode_record_group_bucket,
+    encode_shard_locations, encode_shard_slices, encode_shard_state, encode_upper_tree_nodes,
+    ingest_segment_range, plan_upper_tree_with_parallelism, read_checksummed_bytes,
+    read_indexed_counts, read_indexed_slice, resolve_shard_locations, shard_locations_by_bucket,
+    verify_id_bucket, write_checksummed_bytes, write_indexed_slices,
 };
 use crate::bulk::{InputSnapshot, LtHash, ShardPlan, lock_mutex};
 use crate::observe::labels::Operation;
@@ -59,7 +60,6 @@ const STAGE_EMIT_LEAVES: u8 = 32;
 
 type UpperTreeBucket = (TreeKey, u64, Vec<(PartitionKey, PartitionCentroid)>);
 type RecordLocationEntry = (Bytes, TreeKey, PartitionKey);
-type LocationBucketSlots = Vec<Mutex<Option<Vec<RecordLocationEntry>>>>;
 
 fn get_or_init_slot<T>(
     slot: &Mutex<Option<Arc<T>>>,
@@ -412,8 +412,9 @@ struct MemoryStore {
     scatter_ids: Vec<Mutex<Vec<Vec<IdFrameEntry>>>>,
     scatter_shards: Vec<Mutex<Vec<ShardRows>>>,
     id_refs: Vec<Mutex<Option<Vec<IdFrameEntry>>>>,
-    shards: Vec<Mutex<Option<Arc<ShardState>>>>,
-    locs_by_bucket: Mutex<Option<Arc<LocationBucketSlots>>>,
+    shards: Vec<Mutex<Option<ShardState>>>,
+    /// Per Coarse Shard, its [`shard_locations_by_bucket`] lists (empty for leafless shards).
+    shard_locations: Vec<Mutex<Vec<Vec<ShardLocation>>>>,
 }
 
 impl MemoryStore {
@@ -423,56 +424,8 @@ impl MemoryStore {
             scatter_shards: slots(scatter_units as usize),
             id_refs: slots(id_buckets as usize),
             shards: slots(coarse_shards as usize),
-            locs_by_bucket: Mutex::new(None),
+            shard_locations: slots(coarse_shards as usize),
         }
-    }
-
-    fn shard_slot(&self, s: u32) -> Result<&Mutex<Option<Arc<ShardState>>>> {
-        self.shards.get(s as usize).ok_or_else(corrupt)
-    }
-
-    fn read_arc_shard(&self, s: u32) -> Result<Arc<ShardState>> {
-        lock_mutex(self.shard_slot(s)?)
-            .as_ref()
-            .map(Arc::clone)
-            .ok_or_else(corrupt)
-    }
-
-    fn build_locations_by_bucket(
-        &self,
-        leaf_plan: &LeafPlan,
-        plan: &ShardPlan,
-        check: &(dyn Fn() -> Result<()> + Sync),
-    ) -> Result<Vec<Mutex<Option<Vec<RecordLocationEntry>>>>> {
-        let mut by_bucket: Vec<Vec<RecordLocationEntry>> =
-            vec![Vec::new(); plan.id_bucket_count() as usize];
-        for (s, shard_assigned) in leaf_plan.assigned.iter().enumerate() {
-            if shard_assigned.is_empty() {
-                continue;
-            }
-            if s.is_multiple_of(64) {
-                check()?;
-            }
-            let state = self.read_arc_shard(s as u32)?;
-            if state.leaves.len() != shard_assigned.len() {
-                return Err(corrupt());
-            }
-            for (leaf, ak) in state.leaves.iter().zip(shard_assigned) {
-                let tk = &leaf_plan
-                    .trees
-                    .get(ak.tree_id as usize)
-                    .ok_or_else(corrupt)?
-                    .tree_key;
-                for &row_idx in &leaf.members {
-                    let id = &state.rows.rows.get(row_idx).ok_or_else(corrupt)?.id;
-                    by_bucket
-                        .get_mut(plan.id_bucket(id) as usize)
-                        .ok_or_else(corrupt)?
-                        .push((id.clone(), tk.clone(), ak.partition_key));
-                }
-            }
-        }
-        Ok(by_bucket.into_iter().map(|v| Mutex::new(Some(v))).collect())
     }
 
     fn reclaim(&self, stage: &ReclaimStage) {
@@ -481,7 +434,7 @@ impl MemoryStore {
             ReclaimStage::ScatterVecs(_) => clear_slots(&self.scatter_shards),
             ReclaimStage::EmitRecords(_, _) => {
                 clear_slots(&self.id_refs);
-                *lock_mutex(&self.locs_by_bucket) = None;
+                clear_slots(&self.shard_locations);
             }
             ReclaimStage::FinalShards => clear_slots(&self.shards),
         }
@@ -706,9 +659,15 @@ impl StageStore {
         state: ShardState,
         check: &(dyn Fn() -> Result<()> + Sync),
     ) -> Result<()> {
+        let locations = if state.leaves.is_empty() {
+            Vec::new()
+        } else {
+            shard_locations_by_bucket(plan, &state)?
+        };
         match self {
             Self::Memory(m) => {
-                *lock_mutex(m.shard_slot(s)?) = Some(Arc::new(state));
+                *slot_guard(&m.shard_locations, s)? = locations;
+                *slot_guard(&m.shards, s)? = Some(state);
                 Ok(())
             }
             Self::Disk(d) => {
@@ -717,11 +676,15 @@ impl StageStore {
                     d.key_path("centers", s),
                     d.key_path("loc", s),
                 );
-                let (centers_buf, rest) = encode_shard_state(manifest, plan, &state)?;
-                let Some((shard_buf, locs)) = rest else {
+                let (centers_buf, shard_buf) = encode_shard_state(manifest, &state)?;
+                let Some(shard_buf) = shard_buf else {
                     write_checksummed_bytes(&c_path, &centers_buf, false, &d.quota, check)?;
                     return Ok(());
                 };
+                let locs = locations
+                    .iter()
+                    .map(|l| encode_shard_locations(l))
+                    .collect::<Result<Vec<_>>>()?;
                 let loc_bytes = 4_u64
                     .saturating_add((locs.len() as u64).saturating_mul(INDEX_ENTRY_BYTES))
                     .saturating_add(locs.iter().map(|l| l.len() as u64).sum::<u64>());
@@ -744,8 +707,9 @@ impl StageStore {
         manifest: &IndexManifest,
     ) -> Result<Vec<(TreeKey, usize, PartitionCentroid)>> {
         match self {
-            Self::Memory(m) => Ok(m
-                .read_arc_shard(s)?
+            Self::Memory(m) => Ok(slot_guard(&m.shards, s)?
+                .as_ref()
+                .ok_or_else(corrupt)?
                 .leaves
                 .iter()
                 .map(|l| (l.tree_key.clone(), l.members.len(), l.centroid.clone()))
@@ -758,51 +722,44 @@ impl StageStore {
     }
 
     /// Moves shard `s`'s final state out of the store for `STAGE_EMIT_LEAVES`.
-    ///
-    /// Memory-mode readers (`read_shard_centers`, `build_locations_by_bucket`) hold their `Arc`
-    /// clones only within earlier, fully joined stages, so the slot is the sole owner here.
     fn take_shard_state(&self, s: u32, manifest: &IndexManifest) -> Result<ShardState> {
         match self {
-            Self::Memory(m) => {
-                let arc = lock_mutex(m.shard_slot(s)?).take().ok_or_else(corrupt)?;
-                Arc::try_unwrap(arc).map_err(|_| corrupt())
-            }
+            Self::Memory(m) => slot_guard(&m.shards, s)?.take().ok_or_else(corrupt),
             Self::Disk(d) => d.load_shard_state(s, manifest),
         }
     }
 
+    /// Gathers Record-ID bucket `bucket`'s locations from every leaf-bearing shard.
     fn load_bucket_locations(
         &self,
         bucket: u32,
         leaf_plan: &LeafPlan,
-        plan: &ShardPlan,
         check: &(dyn Fn() -> Result<()> + Sync),
     ) -> Result<Vec<RecordLocationEntry>> {
-        match self {
-            Self::Memory(m) => {
-                let buckets = get_or_init_slot(&m.locs_by_bucket, || {
-                    m.build_locations_by_bucket(leaf_plan, plan, check)
-                })?;
-                slot_guard(&buckets, bucket)?.take().ok_or_else(corrupt)
+        let mut out = Vec::new();
+        for (s, shard_assigned) in leaf_plan.assigned.iter().enumerate() {
+            if shard_assigned.is_empty() {
+                continue;
             }
-            Self::Disk(d) => {
-                let mut locs = Vec::new();
-                for (s, shard_assigned) in leaf_plan.assigned.iter().enumerate() {
-                    if shard_assigned.is_empty() {
-                        continue;
-                    }
-                    if s.is_multiple_of(64) {
-                        check()?;
-                    }
-                    if let Some(raw) =
-                        read_indexed_slice(&d.key_path("loc", s as u32), bucket as usize)?
-                    {
-                        decode_locations_slice(&raw, shard_assigned, &leaf_plan.trees, &mut locs)?;
+            if s.is_multiple_of(64) {
+                check()?;
+            }
+            let locs = match self {
+                Self::Memory(m) => std::mem::take(
+                    slot_guard(&m.shard_locations, s as u32)?
+                        .get_mut(bucket as usize)
+                        .ok_or_else(corrupt)?,
+                ),
+                Self::Disk(d) => {
+                    match read_indexed_slice(&d.key_path("loc", s as u32), bucket as usize)? {
+                        Some(raw) => decode_shard_locations(&raw)?,
+                        None => Vec::new(),
                     }
                 }
-                Ok(locs)
-            }
+            };
+            resolve_shard_locations(locs, shard_assigned, &leaf_plan.trees, &mut out)?;
         }
+        Ok(out)
     }
 }
 
@@ -1368,9 +1325,7 @@ impl<B: Backend> PipelineContext<B> {
         check: &(dyn Fn() -> Result<()> + Sync),
     ) -> Result<UnitOutput> {
         let id_refs = self.store.take_id_refs(bucket)?;
-        let mut locs = self
-            .store
-            .load_bucket_locations(bucket, leaf_plan, &self.plan, check)?;
+        let mut locs = self.store.load_bucket_locations(bucket, leaf_plan, check)?;
         if id_refs.len() != locs.len() {
             return Err(corrupt());
         }

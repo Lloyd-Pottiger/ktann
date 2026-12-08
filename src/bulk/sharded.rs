@@ -3063,13 +3063,11 @@ pub(crate) fn decode_shard_slice(
     r.finish()
 }
 
-pub(crate) type EncodedShardState = (Vec<u8>, Option<(Vec<u8>, Vec<Vec<u8>>)>);
-
+/// Encodes a built shard as its `centers-*` body plus, when it has leaves, its `shard-*` body.
 pub(crate) fn encode_shard_state(
     manifest: &IndexManifest,
-    plan: &ShardPlan,
     state: &ShardState,
-) -> Result<EncodedShardState> {
+) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
     let config = manifest.config();
     let has_fields = !config.fields().is_empty();
     let dim = config.dimension();
@@ -3091,24 +3089,56 @@ pub(crate) fn encode_shard_state(
         shard_w.compact_row(has_fields, row, state.rows.vector(row_idx))?;
     }
     shard_w.len_u32(state.leaves.len())?;
-    let mut loc_writers: Vec<ScratchWriter> = (0..plan.id_bucket_count() as usize)
-        .map(|_| ScratchWriter::new())
-        .collect();
-    for (local_l, leaf) in state.leaves.iter().enumerate() {
+    for leaf in &state.leaves {
         shard_w.len_u32(leaf.members.len())?;
         for &row_idx in &leaf.members {
             shard_w.len_u32(row_idx)?;
-            let id = &state.rows.rows[row_idx].id;
-            let dst = &mut loc_writers[plan.id_bucket(id) as usize];
-            dst.sized(id)?;
-            dst.u32(local_l as u32);
         }
     }
-    let loc_slices = loc_writers
-        .into_iter()
-        .map(ScratchWriter::into_bytes)
-        .collect();
-    Ok((centers_buf, Some((shard_w.into_bytes(), loc_slices))))
+    Ok((centers_buf, Some(shard_w.into_bytes())))
+}
+
+/// One Record ID's place in a built shard: `(record_id, shard-local leaf index)`.
+pub(crate) type ShardLocation = (Bytes, u32);
+
+/// Transposes a built shard's leaf membership into per-Record-ID-bucket location lists,
+/// the shared source of `STAGE_EMIT_RECORDS` locations in both resident and workspace stores.
+pub(crate) fn shard_locations_by_bucket(
+    plan: &ShardPlan,
+    state: &ShardState,
+) -> Result<Vec<Vec<ShardLocation>>> {
+    let mut by_bucket = vec![Vec::new(); plan.id_bucket_count() as usize];
+    for (local_l, leaf) in state.leaves.iter().enumerate() {
+        let local_l = u32::try_from(local_l).map_err(|_| corrupt())?;
+        for &row_idx in &leaf.members {
+            let id = &state.rows.rows.get(row_idx).ok_or_else(corrupt)?.id;
+            by_bucket
+                .get_mut(plan.id_bucket(id) as usize)
+                .ok_or_else(corrupt)?
+                .push((id.clone(), local_l));
+        }
+    }
+    Ok(by_bucket)
+}
+
+/// Encodes one bucket's shard locations as a `loc-*` slice body.
+pub(crate) fn encode_shard_locations(locs: &[ShardLocation]) -> Result<Vec<u8>> {
+    let mut w = ScratchWriter::new();
+    for (id, local_l) in locs {
+        w.sized(id)?;
+        w.u32(*local_l);
+    }
+    Ok(w.into_bytes())
+}
+
+pub(crate) fn decode_shard_locations(raw: &[u8]) -> Result<Vec<ShardLocation>> {
+    let mut r = ScratchCursor::new(raw);
+    let mut out = Vec::new();
+    while !r.is_empty() {
+        out.push((r.bytes(1, MAX_RECORD_ID_BYTES)?, r.u32()?));
+    }
+    r.finish()?;
+    Ok(out)
 }
 
 pub(crate) fn decode_shard_centers(
@@ -3176,20 +3206,21 @@ pub(crate) fn decode_shard_state(
     Ok(ShardState { rows, leaves })
 }
 
-pub(crate) fn decode_locations_slice(
-    raw: &[u8],
+/// Resolves shard-local locations to `(record_id, tree_key, partition_key)` through the
+/// shard's assigned leaf keys, failing closed on out-of-range leaf or tree indices.
+pub(crate) fn resolve_shard_locations(
+    locs: Vec<ShardLocation>,
     shard_assigned: &[AssignedLeafKey],
     trees: &[TreePlanEntry],
     out: &mut Vec<(Bytes, TreeKey, PartitionKey)>,
 ) -> Result<()> {
-    let mut r = ScratchCursor::new(raw);
-    while !r.is_empty() {
-        let id = r.bytes(1, MAX_RECORD_ID_BYTES)?;
-        let ak = shard_assigned.get(r.u32()? as usize).ok_or_else(corrupt)?;
+    out.reserve(locs.len());
+    for (id, local_l) in locs {
+        let ak = shard_assigned.get(local_l as usize).ok_or_else(corrupt)?;
         let tk = &trees.get(ak.tree_id as usize).ok_or_else(corrupt)?.tree_key;
         out.push((id, tk.clone(), ak.partition_key));
     }
-    r.finish()
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3410,15 +3441,7 @@ mod tests {
                 members: vec![0],
             }],
         };
-        let plan = ShardPlan {
-            id_bounds: Vec::new(),
-            heavy_trees: Vec::new(),
-            light_shard_start: 0,
-            light_shard_count: 1,
-            total_shards: 1,
-            target_shard_rows: 16,
-        };
-        let (centers_raw, _) = encode_shard_state(&m2, &plan, &st).unwrap();
+        let (centers_raw, _) = encode_shard_state(&m2, &st).unwrap();
         for (offset, patch) in [
             (
                 centers_raw.len() - 12,
