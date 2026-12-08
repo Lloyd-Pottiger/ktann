@@ -1,4 +1,4 @@
-//! Unified sharded Bulk Build worker claims, transaction chunking, and workspace reclamation.
+//! Sharded Bulk Build worker claims, transaction chunking, and workspace reclamation.
 //!
 //! Coordinates epoch and `BuildState.writer_token` fencing, renewable
 //! `BuildUnit` lease heartbeats (`unit_lease / 3`), fenced multi-lane
@@ -621,17 +621,16 @@ async fn run_normalized<B: Backend>(
         (options, lock)
     };
 
-    let (workspace, options, fence, compute_kv_lthash) =
-        match claim(bulk, &index, &descriptor, options, in_memory).await {
+    let (workspace, fence, compute_kv_lthash) =
+        match claim(bulk, &index, &descriptor, &options, in_memory).await {
             Ok(ClaimOutcome::AlreadyLoaded(s)) => {
                 return Ok(report_from_loaded(&index, s));
             }
             Ok(ClaimOutcome::Claimed {
                 workspace,
-                options,
                 fence,
                 compute_kv_lthash,
-            }) => (workspace, options, fence, compute_kv_lthash),
+            }) => (workspace, fence, compute_kv_lthash),
             Err(e) if collab && e.kind() == ErrorKind::BulkBuildSuperseded => {
                 if let Some(s) = peer_completed_loading(bulk, &index).await? {
                     return Ok(report_from_loaded(&index, s));
@@ -737,7 +736,6 @@ enum ClaimOutcome {
     AlreadyLoaded(Option<BuildState>),
     Claimed {
         workspace: Option<BuildWorkspace>,
-        options: BulkWorkerOptions,
         fence: WriteFence,
         compute_kv_lthash: bool,
     },
@@ -749,7 +747,7 @@ async fn claim<B: Backend>(
     bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
     descriptor: &BuildDescriptor,
-    options: BulkWorkerOptions,
+    options: &BulkWorkerOptions,
     in_memory: bool,
 ) -> Result<ClaimOutcome> {
     let ws_token = non_zero_token()?;
@@ -758,7 +756,6 @@ async fn claim<B: Backend>(
     let budget = backend.admission_budget();
     let _ = effective_budget(budget, options.max_txn_mutations, options.max_txn_bytes)?;
     let id = index.logical_index_id();
-    let options_ref = &options;
 
     retry_ctx_write(
         bulk,
@@ -771,7 +768,7 @@ async fn claim<B: Backend>(
             match current_manifest.lifecycle() {
                 IndexLifecycle::Building => {}
                 IndexLifecycle::Dropping => return Err(Error::new(ErrorKind::IndexDropping)),
-                IndexLifecycle::Active if options_ref.distributed_workers > 1 => {
+                IndexLifecycle::Active if options.distributed_workers > 1 => {
                     txn.rollback().await;
                     return Ok((None, ClaimOutcome::AlreadyLoaded(None)));
                 }
@@ -800,11 +797,11 @@ async fn claim<B: Backend>(
             let workspace = if in_memory {
                 None
             } else {
-                let root = options_ref
+                let root = options
                     .workspace
                     .as_ref()
                     .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-                let collaborative = options_ref.distributed_workers > 1;
+                let collaborative = options.distributed_workers > 1;
                 match expect_workspace(txn.get_for_update(LogicalKey::BuildWorkspace(id)).await?)? {
                     None => {
                         let ws = BuildWorkspace {
@@ -826,9 +823,9 @@ async fn claim<B: Backend>(
             };
 
             let (fence, compute_kv_lthash) =
-                if options_ref.distributed_workers > 1 && existing_state.epoch > 0 {
+                if options.distributed_workers > 1 && existing_state.epoch > 0 {
                     let epoch_computes_kv_lthash = existing_state.expected_kv_lthash.is_some();
-                    if options_ref.validate_before_activate && !epoch_computes_kv_lthash {
+                    if options.validate_before_activate && !epoch_computes_kv_lthash {
                         return Err(Error::invalid_argument());
                     }
                     (
@@ -847,7 +844,7 @@ async fn claim<B: Backend>(
                         epoch: next_epoch,
                         owner: writer_token,
                     };
-                    let compute_kv_lthash = options_ref.validate_before_activate;
+                    let compute_kv_lthash = options.validate_before_activate;
                     let state = BuildState {
                         phase: if in_memory {
                             BuildPhase::Loading
@@ -870,7 +867,6 @@ async fn claim<B: Backend>(
 
             let outcome = ClaimOutcome::Claimed {
                 workspace,
-                options: options_ref.clone(),
                 fence,
                 compute_kv_lthash,
             };

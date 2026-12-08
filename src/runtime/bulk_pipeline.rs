@@ -1,4 +1,4 @@
-//! Unified sharded Bulk Build pipeline across resident memory, bounded disk spill,
+//! Sharded Bulk Build pipeline across resident memory, bounded disk spill,
 //! and multi-worker collaborative `BuildUnit` execution.
 //!
 //! One stage graph (`Plan -> Scatter -> Dedup -> Leaves -> Emit`)
@@ -34,8 +34,9 @@ use crate::bulk::sharded::{
     parallel_chunks, plan_upper_tree_with_parallelism, read_checksummed_bytes, verify_id_bucket,
     write_checksummed_bytes, write_indexed_slices,
 };
-use crate::bulk::{InputSnapshot, LtHash, ShardPlan};
+use crate::bulk::{InputSnapshot, LtHash, ShardPlan, lock_mutex};
 use crate::observe::labels::Operation;
+use crate::search::numeric::VectorKernel;
 use crate::storage::backend::{AdmissionBudget, Backend, HardLimits, ScanLimits};
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
@@ -87,10 +88,6 @@ enum RemappedSources {
         scatter_units: u32,
         src_shards_by_dst: Vec<Vec<u32>>,
     },
-}
-
-fn lock_mutex<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn slot_guard<T>(slots: &[Mutex<T>], idx: u32) -> Result<std::sync::MutexGuard<'_, T>> {
@@ -787,19 +784,15 @@ impl StageStore {
         }
     }
 
-    #[cfg(test)]
-    fn read_shard_state(&self, s: u32, manifest: &IndexManifest) -> Result<Arc<ShardState>> {
-        match self {
-            Self::Memory(m) => m.read_arc_shard(s),
-            Self::Disk(d) => Ok(Arc::new(d.load_shard_state(s, manifest)?)),
-        }
-    }
-
+    /// Moves shard `s`'s final state out of the store for `STAGE_EMIT_LEAVES`.
+    ///
+    /// Memory-mode readers (`read_shard_centers`, `build_locations_by_bucket`) hold their `Arc`
+    /// clones only within earlier, fully joined stages, so the slot is the sole owner here.
     fn take_shard_state(&self, s: u32, manifest: &IndexManifest) -> Result<ShardState> {
         match self {
             Self::Memory(m) => {
                 let arc = lock_mutex(m.shard_slot(s)?).take().ok_or_else(corrupt)?;
-                Ok(Arc::try_unwrap(arc).unwrap_or_else(|shared| (*shared).clone()))
+                Arc::try_unwrap(arc).map_err(|_| corrupt())
             }
             Self::Disk(d) => d.load_shard_state(s, manifest),
         }
@@ -848,11 +841,12 @@ impl StageStore {
 
 /// Shared immutable execution state for one Bulk Build pipeline attempt.
 ///
-/// Wrapping all stage inputs in a single `Arc<PipelineContext<B>>` eliminates
-/// per-closure clone boilerplate and lets each pipeline stage live as a focused,
-/// flat method over [`StageStore`].
+/// Stage closures share one `Arc<PipelineContext<B>>`, and each pipeline stage is a
+/// method over [`StageStore`].
 struct PipelineContext<B: Backend> {
     env: StageEnv<B>,
+    /// `env.manifest`'s cached vector kernel, shared by every CPU stage.
+    kernel: Arc<VectorKernel>,
     snapshot: InputSnapshot,
     plan: ShardPlan,
     store: StageStore,
@@ -988,9 +982,11 @@ impl<B: Backend> PipelineContext<B> {
             })
         };
         let hard_limits = env.backend.hard_limits();
+        let kernel = env.manifest.vector_kernel_arc()?;
 
         Ok(Arc::new(Self {
             env,
+            kernel,
             snapshot,
             plan,
             store,
@@ -1122,6 +1118,7 @@ impl<B: Backend> PipelineContext<B> {
                         &ctx.snapshot,
                         seg_start..seg_end,
                         manifest,
+                        &ctx.kernel,
                         &ctx.plan,
                         ctx.hard_limits,
                         check,
@@ -1186,8 +1183,8 @@ impl<B: Backend> PipelineContext<B> {
                         compute_non_empty_runs_by_shard(
                             &ctx.store,
                             ctx.scatter_units,
-                            coarse_shards,
                             manifest,
+                            &ctx.kernel,
                             &ctx.plan,
                             ctx.effective_mem,
                             check,
@@ -1255,6 +1252,7 @@ impl<B: Backend> PipelineContext<B> {
             let intra_shard_parallelism = (self.parallelism / self.leaf_conc.max(1)).max(1);
             build_shard_leaves_with_parallelism(
                 manifest,
+                &self.kernel,
                 self.sample_items,
                 rows,
                 self.refinement_rounds,
@@ -1385,9 +1383,9 @@ impl<B: Backend> PipelineContext<B> {
                             .clone()
                             .spawn_cpu(move |ctrl| {
                                 let check = || crate::runtime::check_control(ctrl);
-                                let mut seg_reader = lock_mutex(&pool).pop().unwrap_or_else(|| {
-                                    ctx_u.snapshot.frame_reader().with_verify_segments(false)
-                                });
+                                let mut seg_reader = lock_mutex(&pool)
+                                    .pop()
+                                    .unwrap_or_else(|| ctx_u.snapshot.frame_reader());
                                 let res = ctx_u.encode_and_send_record_bucket(
                                     b,
                                     &lp_u,
@@ -1598,6 +1596,7 @@ impl<B: Backend> PipelineContext<B> {
             let plan_tree = |tk: &TreeKey, total_l, children| {
                 plan_upper_tree_with_parallelism(
                     &ctx_w.env.manifest,
+                    &ctx_w.kernel,
                     tk,
                     total_l,
                     children,
@@ -1613,6 +1612,7 @@ impl<B: Backend> PipelineContext<B> {
              -> Result<Vec<(Bytes, Bytes)>> {
                 let enc: EncodedUpperTree = encode_upper_tree_nodes(
                     &ctx_w.env.manifest,
+                    &ctx_w.kernel,
                     tk,
                     nodes,
                     &budget_w,
@@ -1862,7 +1862,7 @@ async fn load_or_build_plan<B: Backend>(
     .await
 }
 
-/// Executes the unified sharded Bulk Build pipeline over [`MemoryStore`] or [`DiskStore`].
+/// Executes the sharded Bulk Build pipeline over [`MemoryStore`] or [`DiskStore`].
 #[expect(
     clippy::too_many_arguments,
     reason = "pipeline entry binds bulk context, manifest, descriptor, options, optional workspace dir, writer fence, storage mode, and root lock"
@@ -2009,12 +2009,13 @@ pub(crate) async fn run_pipeline<B: Backend>(
 fn compute_non_empty_runs_by_shard(
     store: &StageStore,
     scatter_units: u32,
-    coarse_shards: u32,
     manifest: &IndexManifest,
+    kernel: &VectorKernel,
     plan: &ShardPlan,
     memory_budget_bytes: usize,
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<RemappedSources> {
+    let coarse_shards = plan.total_shards;
     // Keep buffered `(run, orig_shard)` pairs plus the transposed `by_dst` matrix
     // strictly within `memory_bytes / 4` so each `vec-*` index table is read once.
     let pair_budget_bytes = (memory_budget_bytes / 4).max(64 * 1024);
@@ -2039,7 +2040,6 @@ fn compute_non_empty_runs_by_shard(
             }
         }
     }
-    let kernel = manifest.vector_kernel()?;
     let remap = compute_shard_remap(
         kernel,
         plan,
@@ -2826,7 +2826,7 @@ mod tests {
     use crate::bulk::sharded::ShardLeaf;
 
     #[test]
-    fn memory_store_shares_arc_shards_and_disk_reclaim_is_single_owner() {
+    fn memory_store_takes_shard_once_and_disk_reclaim_is_single_owner() {
         let manifest = IndexManifest::new(
             crate::storage::values::IndexLifecycle::Building,
             crate::api::LogicalIndexId::new(1).unwrap(),
@@ -2862,12 +2862,6 @@ mod tests {
         store
             .put_shard_state(0, &manifest, &plan, state, &|| Ok(()))
             .unwrap();
-        let (a, b) = (
-            store.read_shard_state(0, &manifest).unwrap(),
-            store.read_shard_state(0, &manifest).unwrap(),
-        );
-        assert!(Arc::ptr_eq(&a, &b));
-        drop((a, b));
         assert_eq!(
             store
                 .take_shard_state(0, &manifest)
@@ -2878,7 +2872,7 @@ mod tests {
             1
         );
         assert_eq!(
-            store.read_shard_state(0, &manifest).err().unwrap().kind(),
+            store.take_shard_state(0, &manifest).err().unwrap().kind(),
             ErrorKind::Corruption
         );
 

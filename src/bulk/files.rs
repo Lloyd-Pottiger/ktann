@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
@@ -442,7 +442,6 @@ pub(crate) struct SegmentReader {
     consumed: u64,
     maximum_frame: usize,
     done: bool,
-    verified_tracker: Option<(Arc<[Mutex<bool>]>, usize)>,
 }
 
 impl SegmentReader {
@@ -452,7 +451,6 @@ impl SegmentReader {
         binding: [u8; 32],
         meta: SegmentMeta,
         maximum_frame: usize,
-        verified_tracker: Option<(Arc<[Mutex<bool>]>, usize)>,
     ) -> Result<Self> {
         let file = File::open(directory.join(segment_file_name(index))).map_err(io_error)?;
         if file.metadata().map_err(io_error)?.len() != meta.bytes {
@@ -466,7 +464,6 @@ impl SegmentReader {
             consumed: 0,
             maximum_frame,
             done: false,
-            verified_tracker,
         };
         let mut header = [0; HEADER_BYTES as usize];
         reader.read(&mut header)?;
@@ -504,11 +501,6 @@ impl SegmentReader {
                 || <[u8; 32]>::from(self.hash.clone().finalize()) != self.meta.sha256
             {
                 return Err(corrupt());
-            }
-            if let Some((flags, idx)) = &self.verified_tracker
-                && let Some(flag) = flags.get(*idx)
-            {
-                *flag.lock().unwrap_or_else(|e| e.into_inner()) = true;
             }
             return Ok(None);
         }
@@ -626,44 +618,30 @@ struct OpenSegment {
 }
 
 /// Bounded segment-handle cache (`<= 32` open FDs) with exact-frame `pread`, true LRU FD
-/// eviction, per-frame `xxh3_64` validation, and optional whole-segment SHA-256 verification.
+/// eviction, header binding checks, and per-frame `xxh3_64` validation.
+///
+/// Random frame access never re-hashes whole segments; full sequential reads through
+/// [`SegmentReader`] (for example `STAGE_SCATTER`) verify each segment's SHA-256.
 pub(crate) struct SegmentFileReader {
     directory: PathBuf,
     binding: [u8; 32],
     segments: Arc<[SegmentMeta]>,
-    verified: Arc<[Mutex<bool>]>,
     open_files: HashMap<u32, OpenSegment>,
     access_tick: u64,
-    verify_segments: bool,
     scratch: Vec<u8>,
 }
 
 impl SegmentFileReader {
     #[must_use]
-    pub(crate) fn new(
-        directory: PathBuf,
-        binding: [u8; 32],
-        segments: Arc<[SegmentMeta]>,
-        verified: Arc<[Mutex<bool>]>,
-    ) -> Self {
+    pub(crate) fn new(directory: PathBuf, binding: [u8; 32], segments: Arc<[SegmentMeta]>) -> Self {
         Self {
             directory,
             binding,
             segments,
-            verified,
             open_files: HashMap::with_capacity(MAX_OPEN_SEGMENTS),
             access_tick: 0,
-            verify_segments: true,
             scratch: Vec::with_capacity(4096),
         }
-    }
-
-    /// Controls whether newly opened segments run full-file SHA-256 verification before `pread`.
-    /// Header validation and per-frame `xxh3_64` verification always remain active.
-    #[must_use]
-    pub(crate) fn with_verify_segments(mut self, verify: bool) -> Self {
-        self.verify_segments = verify;
-        self
     }
 
     pub(crate) fn read_frame(&mut self, seg_idx: u32, offset: u64, body_len: u32) -> Result<Bytes> {
@@ -678,19 +656,7 @@ impl SegmentFileReader {
             if file.metadata().map_err(io_error)?.len() != meta.bytes || meta.bytes < HEADER_BYTES {
                 return Err(corrupt());
             }
-            let mut verified_guard = self
-                .verify_segments
-                .then(|| self.verified.get(seg_idx as usize))
-                .flatten()
-                .map(|lock| lock.lock().unwrap_or_else(|e| e.into_inner()));
-            if !self.verify_segments || verified_guard.as_deref() == Some(&true) {
-                verify_segment_header(&mut file, self.binding)?;
-            } else {
-                verify_whole_segment(&mut file, self.binding, meta)?;
-                if let Some(done) = verified_guard.as_deref_mut() {
-                    *done = true;
-                }
-            }
+            verify_segment_header(&mut file, self.binding)?;
             if self.open_files.len() >= MAX_OPEN_SEGMENTS
                 && let Some((&lru_key, _)) = self
                     .open_files
@@ -735,37 +701,10 @@ impl SegmentFileReader {
     }
 }
 
-fn verify_segment_header(
-    file: &mut File,
-    expected_binding: [u8; 32],
-) -> Result<[u8; HEADER_BYTES as usize]> {
+fn verify_segment_header(file: &mut File, expected_binding: [u8; 32]) -> Result<()> {
     let mut header = [0_u8; HEADER_BYTES as usize];
     file.read_exact(&mut header).map_err(io_error)?;
     if parse_header(&header, KIND_SEGMENT_DATA)? != expected_binding {
-        return Err(corrupt());
-    }
-    Ok(header)
-}
-
-fn verify_whole_segment(
-    file: &mut File,
-    expected_binding: [u8; 32],
-    meta: SegmentMeta,
-) -> Result<()> {
-    use std::io::{Seek as _, SeekFrom};
-    file.seek(SeekFrom::Start(0)).map_err(io_error)?;
-    let header = verify_segment_header(file, expected_binding)?;
-    let mut hasher = Sha256::new();
-    hasher.update(header);
-    let mut buf = vec![0_u8; IO_BUFFER_BYTES];
-    let mut remaining = meta.bytes - HEADER_BYTES;
-    while remaining > 0 {
-        let to_read = (remaining as usize).min(buf.len());
-        file.read_exact(&mut buf[..to_read]).map_err(io_error)?;
-        hasher.update(&buf[..to_read]);
-        remaining -= to_read as u64;
-    }
-    if <[u8; 32]>::from(hasher.finalize()) != meta.sha256 {
         return Err(corrupt());
     }
     Ok(())
@@ -862,7 +801,7 @@ mod tests {
     }
 
     #[test]
-    fn segment_file_reader_evicts_true_lru_and_respects_verify_toggle() {
+    fn segment_file_reader_evicts_true_lru_and_detects_frame_tampering() {
         let dir = tempfile::tempdir().unwrap();
         let (binding, n) = ([0xab_u8; 32], MAX_OPEN_SEGMENTS + 3);
         let payloads: Vec<Vec<Vec<u8>>> = (0..n)
@@ -874,13 +813,9 @@ mod tests {
             })
             .collect();
         let metas = write_test_segments(dir.path(), binding, &payloads);
-        let mk_ver = || -> Arc<[Mutex<bool>]> { (0..n).map(|_| Mutex::new(false)).collect() };
-        let open = |ver, verify| {
-            SegmentFileReader::new(dir.path().to_path_buf(), binding, Arc::clone(&metas), ver)
-                .with_verify_segments(verify)
-        };
+        let open = || SegmentFileReader::new(dir.path().to_path_buf(), binding, Arc::clone(&metas));
 
-        let mut reader = open(mk_ver(), true);
+        let mut reader = open();
         for (s, frames) in payloads.iter().enumerate().take(MAX_OPEN_SEGMENTS) {
             assert_eq!(
                 reader
@@ -914,22 +849,14 @@ mod tests {
         raw[f1_off as usize + 5] ^= 0xff;
         fs::write(&seg2_path, &raw).unwrap();
 
-        let fresh = mk_ver();
-        let mut fast = open(Arc::clone(&fresh), false);
+        let mut fresh = open();
         assert_eq!(
-            fast.read_frame(2, HEADER_BYTES, f0_len as u32).unwrap(),
+            fresh.read_frame(2, HEADER_BYTES, f0_len as u32).unwrap(),
             payloads[2][0]
         );
-        assert!(!*fresh[2].lock().unwrap());
         assert_eq!(
-            fast.read_frame(2, f1_off, payloads[2][1].len() as u32)
-                .unwrap_err()
-                .kind(),
-            ErrorKind::Corruption
-        );
-        assert_eq!(
-            open(fresh, true)
-                .read_frame(2, HEADER_BYTES, f0_len as u32)
+            fresh
+                .read_frame(2, f1_off, payloads[2][1].len() as u32)
                 .unwrap_err()
                 .kind(),
             ErrorKind::Corruption
@@ -946,9 +873,8 @@ mod tests {
             })
             .collect();
         let metas = write_test_segments(dir.path(), binding, std::slice::from_ref(&frames));
-        let open = || {
-            SegmentReader::open(dir.path(), 0, binding, metas[0], MAX_VALUE_BYTES, None).unwrap()
-        };
+        let open =
+            || SegmentReader::open(dir.path(), 0, binding, metas[0], MAX_VALUE_BYTES).unwrap();
         let mut visited = Vec::new();
         open()
             .visit_strided_frames(5, |bytes| {

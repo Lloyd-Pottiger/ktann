@@ -106,7 +106,8 @@ async fn set_build_phase(memory: &MemoryBackend, id: LogicalIndexId, phase: u8) 
     let mut rtxn = memory.begin_read().await.unwrap();
     let mut raw = rtxn.get(state_key.clone()).await.unwrap().unwrap().to_vec();
     drop(rtxn);
-    // Descriptor prefix: tag(1) + len(4) + source + len(4) + input(90) + seed(8) + flags(1).
+    // Descriptor prefix: tag(1) + len(4) + source + len(4) + input(90) + sample_items(8)
+    // + refinement_rounds(1).
     let source_len = u32::from_be_bytes(raw[1..5].try_into().unwrap()) as usize;
     raw[1 + 4 + source_len + 4 + 90 + 8 + 1] = phase;
     let mut wtxn = memory.begin_write().await.unwrap();

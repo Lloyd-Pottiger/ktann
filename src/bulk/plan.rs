@@ -102,7 +102,7 @@ impl ShardPlan {
     ///
     /// Persisted layout parameters (`target_shard_rows`, shard splitters, and coarse
     /// centroids) are derived once from the planner's `worker_memory_bytes` and shared
-    /// via `plan.bin` so collaborative peers produce identical layouts regardless of
+    /// via `plan-e{epoch}.bin` so collaborative peers produce identical layouts regardless of
     /// local `memory_bytes`.
     pub(crate) fn build(
         snapshot: &InputSnapshot,

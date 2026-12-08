@@ -28,10 +28,7 @@ use crate::storage::values::{
     TreeManifest, ValueCodec, source,
 };
 
-#[cfg(test)]
-use super::clustering::compare_finite_f32;
 use super::clustering::{self, DistScalar, dispatch_clustering_metric, max_abs_finite};
-
 use super::digest::LtHash;
 use super::files::{
     SegmentFileReader, corrupt, io_error, make_temp_path, read_at_exact, sync_parent_dir,
@@ -39,6 +36,7 @@ use super::files::{
 };
 use super::graphs::{GraphMemoryBudget, build_internal_graph};
 use super::input::InputSnapshot;
+use super::lock_mutex;
 use super::plan::{
     ClusteringProfile, MAX_TOTAL_SHARDS, SAMPLE_SEED, ShardPlan, train_centers_flat,
     train_centers_flat_with_profile,
@@ -171,7 +169,7 @@ impl ScratchQuota {
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, QuotaState> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        lock_mutex(&self.state)
     }
 
     pub(crate) fn ensure_headroom(
@@ -310,10 +308,12 @@ pub(crate) struct CompactMeta {
     pub tree_key: TreeKey,
     pub id: Bytes,
     pub fields: Bytes,
-    pub vec_slot: usize,
 }
 
 /// Contiguous column-style storage for one Coarse Shard's routing rows.
+///
+/// Invariant: `vectors` holds exactly `rows.len() * dim` components and row `i`'s vector is
+/// `vectors[i * dim..(i + 1) * dim]`; rows are only appended, never reordered or removed.
 #[derive(Clone)]
 pub(crate) struct ShardRows {
     pub dim: usize,
@@ -337,41 +337,28 @@ impl ShardRows {
         fields: Bytes,
         rot_vec: &[f32],
     ) {
-        let vec_slot = self.vectors.len() / self.dim;
         self.vectors.extend_from_slice(rot_vec);
         self.rows.push(CompactMeta {
             tree_key,
             id,
             fields,
-            vec_slot,
         });
     }
 
+    /// Returns the rotated vector of row `row_idx`.
     #[must_use]
-    pub(crate) fn vector(&self, vec_slot: usize) -> &[f32] {
-        let start = vec_slot * self.dim;
+    pub(crate) fn vector(&self, row_idx: usize) -> &[f32] {
+        let start = row_idx * self.dim;
         &self.vectors[start..start + self.dim]
     }
 
-    pub(crate) fn append(&mut self, mut other: Self) {
-        if other.rows.is_empty() {
-            return;
-        }
+    pub(crate) fn append(&mut self, other: Self) {
         if self.rows.is_empty() {
             *self = other;
             return;
         }
-        let slot_offset = self.vectors.len() / self.dim;
         self.vectors.extend_from_slice(&other.vectors);
-        self.rows.reserve(other.rows.len());
-        for row in other.rows.drain(..) {
-            self.rows.push(CompactMeta {
-                tree_key: row.tree_key,
-                id: row.id,
-                fields: row.fields,
-                vec_slot: row.vec_slot + slot_offset,
-            });
-        }
+        self.rows.extend(other.rows);
     }
 }
 
@@ -399,6 +386,7 @@ pub(crate) fn ingest_segment_range(
     snapshot: &InputSnapshot,
     seg_range: std::ops::Range<usize>,
     manifest: &IndexManifest,
+    kernel: &VectorKernel,
     plan: &ShardPlan,
     hard_limits: HardLimits,
     check: &(dyn Fn() -> Result<()> + Sync),
@@ -406,7 +394,6 @@ pub(crate) fn ingest_segment_range(
     let config = manifest.config();
     let dim = config.dimension();
     let index_id = manifest.logical_index_id();
-    let kernel = manifest.vector_kernel()?;
     let num_shards = plan.total_shards as usize;
     let num_buckets = plan.id_bucket_count() as usize;
     let empty_tree_key = if config.tree_key_fields().is_empty() {
@@ -440,21 +427,6 @@ pub(crate) fn ingest_segment_range(
                        rows_by_shard: &mut [ShardRows]| {
         let n = batch_meta.len();
         if n == 0 {
-            return;
-        }
-        if n == 1 {
-            let (tree_key, id, packed_fields, heavy_idx) =
-                batch_meta.pop().expect("single buffered row");
-            let shard = match heavy_idx {
-                Some(h_idx) => {
-                    let mut out = [0_u32; 1];
-                    plan.route_heavy_batch(kernel, h_idx, &batch_vecs[..dim], &mut out);
-                    out[0]
-                }
-                None => plan.route_light_shard(&tree_key),
-            } as usize;
-            rows_by_shard[shard].push_packed(tree_key, id, packed_fields, &batch_vecs[..dim]);
-            batch_vecs.clear();
             return;
         }
         let first_heavy = batch_meta[0].3;
@@ -658,7 +630,6 @@ pub(crate) fn compute_shard_remap(
 }
 
 /// One constructed Leaf Partition inside a Coarse Shard.
-#[derive(Clone)]
 pub(crate) struct ShardLeaf {
     pub tree_key: TreeKey,
     pub centroid: PartitionCentroid,
@@ -667,7 +638,6 @@ pub(crate) struct ShardLeaf {
 }
 
 /// Complete leaf state of one Coarse Shard.
-#[derive(Clone)]
 pub(crate) struct ShardState {
     pub rows: ShardRows,
     pub leaves: Vec<ShardLeaf>,
@@ -693,7 +663,7 @@ impl PartitionItem for LeafMember<'_> {
     }
 
     fn vec(&self) -> &[f32] {
-        self.rows.vector(self.rows.rows[self.row_idx].vec_slot)
+        self.rows.vector(self.row_idx)
     }
 
     fn cmp_tie(&self, other: &Self) -> Ordering {
@@ -871,9 +841,7 @@ where
         run_scoped_workers(parallelism.min(num_children), num_children, || {
             let mut local = Vec::new();
             while !failed.load(AtomicOrdering::Relaxed) {
-                let Some((idx, child, budget)) =
-                    queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
-                else {
+                let Some((idx, child, budget)) = lock_mutex(&queue).pop_front() else {
                     break;
                 };
                 let res = partition_recursively(
@@ -906,6 +874,7 @@ where
 /// each Tree Key's leaves inside this shard (covering both heavy and light shards).
 pub(crate) fn build_shard_leaves_with_parallelism(
     manifest: &IndexManifest,
+    kernel: &VectorKernel,
     sample_items: usize,
     rows: ShardRows,
     refinement_rounds: u8,
@@ -914,7 +883,6 @@ pub(crate) fn build_shard_leaves_with_parallelism(
 ) -> Result<ShardState> {
     check()?;
     let config = manifest.config();
-    let kernel = manifest.vector_kernel()?;
 
     let mut by_tree: BTreeMap<&[u8], (&TreeKey, Vec<usize>)> = BTreeMap::new();
     for (idx, meta) in rows.rows.iter().enumerate() {
@@ -1007,12 +975,7 @@ pub(crate) fn compute_leaf_centroid(
     rows: &ShardRows,
     members: &[usize],
 ) -> Result<PartitionCentroid> {
-    kernel.centroid_mean(
-        members
-            .iter()
-            .map(|&idx| rows.vector(rows.rows[idx].vec_slot)),
-        1,
-    )
+    kernel.centroid_mean(members.iter().map(|&idx| rows.vector(idx)), 1)
 }
 
 fn migrate_boundary_points<T: PartitionItem>(
@@ -1205,10 +1168,10 @@ fn retain_top_k<S: DistScalar>(
     list[pos] = (d, target);
 }
 
-/// Discovers intra-shard neighbor leaves without native HNSW:
+/// Discovers intra-shard neighbor leaves:
 /// - `L_s <= 64`: score all other leaves directly.
 /// - `64 < L_s <= 4,096`: exact cache-blocked eight-chain `f32` pairwise top-48 (`f64` fallback if out of range).
-/// - `L_s > 4,096`: pure-Rust 2-level coarse bucketing + eight-chain `f32` scoring.
+/// - `L_s > 4,096`: two-level coarse bucketing + eight-chain `f32` scoring.
 fn compute_intra_shard_neighbors(
     kernel: &VectorKernel,
     flat_centers: &[f32],
@@ -1248,7 +1211,7 @@ fn exact_top_k_neighbors(
     // Parallel row-chunked asymmetric pass (bit-identical to symmetric upper-triangle because
     // both `f32` and `f64` kernels are bitwise symmetric in their two operands).
     let leaf_ids: Vec<u32> = (0..n as u32).collect();
-    let chunks = parallel_chunks(&leaf_ids, parallelism, |base, chunk| {
+    let flat = parallel_chunks(&leaf_ids, parallelism, |base, chunk| {
         let mut out = vec![u32::MAX; chunk.len() * k_nbr];
         score_rows_against_candidates(
             kernel,
@@ -1262,11 +1225,8 @@ fn exact_top_k_neighbors(
             check,
         )?;
         Ok(out)
-    })?;
-    let mut flat = Vec::with_capacity(n * k_nbr);
-    for chunk in chunks {
-        flat.extend_from_slice(&chunk);
-    }
+    })?
+    .concat();
     Ok(IntraShardNeighbors::Lists { k_nbr, flat })
 }
 
@@ -1379,7 +1339,7 @@ fn score_rows_against_candidates_with<S: DistScalar>(
     Ok(())
 }
 
-/// Pure-Rust 2-level coarse bucketing for shards with `L_s > 4,096` leaves (zero HNSW).
+/// Two-level coarse bucketing for shards with `L_s > 4,096` leaves.
 fn bucketed_top_k_neighbors(
     kernel: &VectorKernel,
     flat_centers: &[f32],
@@ -1434,7 +1394,6 @@ fn bucketed_top_k_neighbors(
         let mut ranked_buckets: Vec<(f64, usize)> = Vec::with_capacity(b_count);
         let mut cand_ids: Vec<u32> = Vec::with_capacity(target_cands + 256);
         let mut cand_mat: Vec<f32> = Vec::new();
-        let mut src_mat: Vec<f32> = Vec::new();
         let mut out_buf: Vec<u32> = Vec::new();
 
         for &g in chunk {
@@ -1472,18 +1431,13 @@ fn bucketed_top_k_neighbors(
                     .extend_from_slice(&flat_centers[cid as usize * dim..(cid as usize + 1) * dim]);
             }
 
+            // `cand_ids` starts with this bucket's own leaves, so the source matrix is the
+            // matching prefix of `cand_mat`.
             let src_ids = &buckets[g];
-            src_mat.clear();
-            src_mat.reserve(src_ids.len().saturating_mul(dim));
-            for &sid in src_ids {
-                src_mat
-                    .extend_from_slice(&flat_centers[sid as usize * dim..(sid as usize + 1) * dim]);
-            }
-
             out_buf.resize(src_ids.len() * k_nbr, u32::MAX);
             score_rows_against_candidates(
                 kernel,
-                &src_mat,
+                &cand_mat[..src_ids.len() * dim],
                 src_ids,
                 &cand_mat,
                 &cand_ids,
@@ -1639,7 +1593,7 @@ fn score_leaf_members(
 
     dispatch_clustering_metric!(kernel, use_f32, |dist| {
         for &row_idx in members {
-            let vec = rows.vector(rows.rows[row_idx].vec_slot);
+            let vec = rows.vector(row_idx);
             let (d_src, b1_d, b1_l, b2_d, b2_l) =
                 find_top2_improving(dim, vec, packed_centers, nbr_buf, dist);
             if b1_l == u32::MAX {
@@ -1771,14 +1725,7 @@ fn refine_tree_leaves_flat(
             Ok(local_moves)
         };
         let mut moves: Vec<LocalMove> = if parallelism > 1 && active_leaves.len() >= 4 {
-            let batches =
-                parallel_chunks(&active_leaves, parallelism, |_, chunk| score_chunk(chunk))?;
-            let total_cap: usize = batches.iter().map(Vec::len).sum();
-            let mut merged = Vec::with_capacity(total_cap);
-            for batch in batches {
-                merged.extend_from_slice(&batch);
-            }
-            merged
+            parallel_chunks(&active_leaves, parallelism, |_, chunk| score_chunk(chunk))?.concat()
         } else {
             score_chunk(&active_leaves)?
         };
@@ -2086,7 +2033,7 @@ pub(crate) fn encode_leaf_shard(
             if let Some(syn) = synopsis.as_mut() {
                 syn.expand_validated(manifest, &leaf_fields);
             }
-            let rabitq = ValidatedRaBitQ::quantize(shard.rows.vector(row.vec_slot))?;
+            let rabitq = ValidatedRaBitQ::quantize(shard.rows.vector(row_idx))?;
             let rabitq_len = rabitq.as_bytes().len();
             let kv = encode_kv(
                 codec,
@@ -2192,32 +2139,26 @@ pub(crate) fn encode_leaf_shard(
 
 /// Encodes all `Record`, `Payload`, and `RecordLocation` entries in one disjoint Record-ID
 /// bucket in strict ascending `[index, 0x01, escaped_id, subkind]` key order.
+///
+/// `id_refs` (from `STAGE_DEDUP`) and `locations` must both be sorted by Record ID and pair
+/// up one-to-one; any mismatch or non-ascending ID is `Corruption`.
 pub(crate) fn encode_record_group_bucket(
     manifest: &IndexManifest,
     seg_reader: &mut SegmentFileReader,
-    mut id_refs: Vec<IdFrameEntry>,
-    mut locations: Vec<(Bytes, TreeKey, PartitionKey)>,
+    id_refs: Vec<IdFrameEntry>,
+    locations: Vec<(Bytes, TreeKey, PartitionKey)>,
     hard_limits: HardLimits,
     compute_kv_lthash: bool,
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<EncodedLocationBatch> {
-    if id_refs.len() != locations.len() {
+    if id_refs.len() != locations.len()
+        || id_refs.windows(2).any(|w| w[0].0 >= w[1].0)
+        || id_refs
+            .iter()
+            .zip(&locations)
+            .any(|((id_a, _), (id_b, _, _))| id_a != id_b)
+    {
         return Err(corrupt());
-    }
-    if !id_refs.windows(2).all(|w| w[0].0 < w[1].0) {
-        id_refs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        if id_refs.windows(2).any(|w| w[0].0 == w[1].0) {
-            return Err(Error::new(ErrorKind::RecordAlreadyExists));
-        }
-    }
-    locations.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    if locations.windows(2).any(|w| w[0].0 == w[1].0) {
-        return Err(corrupt());
-    }
-    for ((id_a, _), (id_b, _, _)) in id_refs.iter().zip(locations.iter()) {
-        if id_a != id_b {
-            return Err(corrupt());
-        }
     }
 
     let n = locations.len();
@@ -2304,10 +2245,11 @@ pub(crate) struct UpperTreePlan {
 /// explicit partitioning parallelism.
 #[expect(
     clippy::too_many_arguments,
-    reason = "upper-tree planner binds manifest, tree key, leaf count, children, sampling, limits, parallelism, and cancellation"
+    reason = "upper-tree planner binds manifest, kernel, tree key, leaf count, children, sampling, limits, parallelism, and cancellation"
 )]
 pub(crate) fn plan_upper_tree_with_parallelism(
     manifest: &IndexManifest,
+    kernel: &VectorKernel,
     tree_key: &TreeKey,
     total_leaves: u64,
     mut children: Vec<(PartitionKey, PartitionCentroid)>,
@@ -2317,27 +2259,26 @@ pub(crate) fn plan_upper_tree_with_parallelism(
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<UpperTreePlan> {
     check()?;
-    let index_id = manifest.logical_index_id();
-    let codec = ValueCodec::for_index(manifest);
-
-    if total_leaves == 1 {
-        let tree_manifest_kv = encode_kv(
-            codec,
+    // `high_water` is the largest Partition Key allocated in this Tree Key.
+    let encode_tree_manifest = |high_water: u64| {
+        encode_kv(
+            ValueCodec::for_index(manifest),
             hard_limits,
             LogicalKey::TreeManifest {
-                index: index_id,
+                index: manifest.logical_index_id(),
                 tree_key: tree_key.clone(),
             },
-            PersistentValue::TreeManifest(TreeManifest::new(PartitionKey::new(1)?)),
-        )?;
+            PersistentValue::TreeManifest(TreeManifest::new(PartitionKey::new(high_water)?)),
+        )
+    };
+    if total_leaves == 1 {
         return Ok(UpperTreePlan {
-            tree_manifest_kv,
+            tree_manifest_kv: encode_tree_manifest(1)?,
             internal_nodes: Vec::new(),
         });
     }
 
     let config = manifest.config();
-    let kernel = manifest.vector_kernel()?;
     let max_internal = config.max_internal_partition_entries() as usize;
     let min_internal = u64::from(config.min_internal_partition_entries());
 
@@ -2386,17 +2327,8 @@ pub(crate) fn plan_upper_tree_with_parallelism(
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
     }
     internal_nodes.sort_unstable_by_key(|(pk, ..)| *pk);
-    let tree_manifest_kv = encode_kv(
-        codec,
-        hard_limits,
-        LogicalKey::TreeManifest {
-            index: index_id,
-            tree_key: tree_key.clone(),
-        },
-        PersistentValue::TreeManifest(TreeManifest::new(PartitionKey::new(high_water)?)),
-    )?;
     Ok(UpperTreePlan {
-        tree_manifest_kv,
+        tree_manifest_kv: encode_tree_manifest(high_water)?,
         internal_nodes,
     })
 }
@@ -2404,10 +2336,11 @@ pub(crate) fn plan_upper_tree_with_parallelism(
 /// Encodes a slice of planned internal partitions and builds their partition-local HNSW graphs.
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal node encoder binds manifest, tree key, planned nodes, graph budget, limits, parallelism, KV digest mode, and cancellation"
+    reason = "internal node encoder binds manifest, kernel, tree key, planned nodes, graph budget, limits, parallelism, KV digest mode, and cancellation"
 )]
 pub(crate) fn encode_upper_tree_nodes(
     manifest: &IndexManifest,
+    kernel: &VectorKernel,
     tree_key: &TreeKey,
     internal_nodes: &[InternalNodePlan],
     graph_budget: &GraphMemoryBudget,
@@ -2428,7 +2361,6 @@ pub(crate) fn encode_upper_tree_nodes(
     }
     let index_id = manifest.logical_index_id();
     let codec = ValueCodec::for_index(manifest);
-    let kernel = manifest.vector_kernel()?;
     let workers = parallelism.max(1).min(internal_nodes.len());
 
     let node_results: Vec<EncodedNodeBatch> =
@@ -2998,24 +2930,16 @@ impl IndexedFileCache {
     }
 
     pub(crate) fn invalidate(&self, path: &Path) {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .0
-            .remove(path);
+        lock_mutex(&self.state).0.remove(path);
     }
 
     pub(crate) fn clear(&self) {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .0
-            .clear();
+        lock_mutex(&self.state).0.clear();
     }
 
     fn get_or_open(&self, path: &Path, max_slices: usize) -> Result<Arc<CachedIndexedFile>> {
         {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = lock_mutex(&self.state);
             if st.0.contains_key(path) {
                 st.1 = st.1.wrapping_add(1);
                 let tick = st.1;
@@ -3026,7 +2950,7 @@ impl IndexedFileCache {
         }
         // Open and validate the header table outside the lock so misses do not serialize on I/O.
         let opened = Arc::new(open_and_parse_indexed_file(path, max_slices)?);
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = lock_mutex(&self.state);
         st.1 = st.1.wrapping_add(1);
         let tick = st.1;
         if let Some(existing) = st.0.get_mut(path) {
@@ -3149,8 +3073,8 @@ pub(crate) fn encode_shard_slices(
         shards,
         |s| s.rows.len(),
         |shard, w| {
-            for row in &shard.rows {
-                w.compact_row(has_fields, row, shard.vector(row.vec_slot))?;
+            for (row_idx, row) in shard.rows.iter().enumerate() {
+                w.compact_row(has_fields, row, shard.vector(row_idx))?;
             }
             Ok(())
         },
@@ -3214,8 +3138,8 @@ pub(crate) fn encode_shard_state(
 
     let mut shard_w = ScratchWriter::new();
     shard_w.len_u32(state.rows.rows.len())?;
-    for row in &state.rows.rows {
-        shard_w.compact_row(has_fields, row, state.rows.vector(row.vec_slot))?;
+    for (row_idx, row) in state.rows.rows.iter().enumerate() {
+        shard_w.compact_row(has_fields, row, state.rows.vector(row_idx))?;
     }
     shard_w.len_u32(state.leaves.len())?;
     let mut loc_writers: Vec<ScratchWriter> = (0..plan.id_bucket_count() as usize)
@@ -3439,6 +3363,7 @@ mod tests {
         for rounds in [0_u8, 2] {
             let seq = build_shard_leaves_with_parallelism(
                 &manifest,
+                kernel,
                 256,
                 rows.clone(),
                 rounds,
@@ -3456,6 +3381,7 @@ mod tests {
             for p in [2, 4] {
                 let par = build_shard_leaves_with_parallelism(
                     &manifest,
+                    kernel,
                     256,
                     rows.clone(),
                     rounds,
@@ -3707,7 +3633,7 @@ mod tests {
                     )
                 })
                 .collect();
-            expected.sort_by(|a, b| compare_finite_f32(a.0, b.0).then_with(|| a.1.cmp(&b.1)));
+            expected.sort_by(|a, b| compare_finite(a.0, b.0).then_with(|| a.1.cmp(&b.1)));
             expected.truncate(FLAT_LLOYD_K_NBR);
             let exp_ids: Vec<u32> = expected.into_iter().map(|(_, j)| j).collect();
             assert_eq!(&fs[src * ks..(src + 1) * ks], exp_ids.as_slice());

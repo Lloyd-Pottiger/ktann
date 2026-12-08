@@ -441,14 +441,14 @@ async fn begin_validation<B: Backend>(
     .await
 }
 
+/// Returns validation slice `slice` bounded by `split_keys`, which `read_publishable_state`
+/// has already checked to be strictly ascending inside the serving data range.
 fn slice_logical_range(
     manifest: &IndexManifest,
     split_keys: &[Bytes],
     slice: u32,
 ) -> Result<LogicalRange> {
-    let id = manifest.logical_index_id();
-    validate_split_keys_in_index(id, split_keys)?;
-    let full = keys::serving_data_range(id);
+    let full = keys::serving_data_range(manifest.logical_index_id());
     let idx = slice as usize;
     if idx > split_keys.len() {
         return Err(corrupt());
