@@ -483,13 +483,9 @@ async fn complete_attempt<B: Backend>(
         report.publish = pub_elapsed;
     }
     let started = Instant::now();
-    let publication = super::bulk_publish::publish_with_bulk(
-        bulk,
-        index.clone(),
-        descriptor.clone(),
-        Some(options),
-    )
-    .await;
+    let publication =
+        super::bulk_publish::publish_with_bulk(bulk, index.clone(), descriptor.clone(), options)
+            .await;
     report.publish += started.elapsed();
     publication
 }

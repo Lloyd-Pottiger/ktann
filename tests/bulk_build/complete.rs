@@ -19,7 +19,7 @@ use ktann::storage::backend::{
     WriteTxn,
 };
 use ktann::storage::keys::{self, KeyRange, LogicalKey};
-use ktann::storage::values::{BuildState, PersistentValue, ValueCodec, VectorRecord};
+use ktann::storage::values::{BuildState, BuildUnit, PersistentValue, ValueCodec, VectorRecord};
 use ktann_memory::test_support::{CommitFault, TestConfig};
 use ktann_memory::{MemoryBackend, MemoryReadTxn, MemoryWriteTxn};
 use tokio_util::sync::CancellationToken;
@@ -645,6 +645,39 @@ async fn complete_resumes_after_concurrent_publication_and_reclaimed_paths() {
     let recovered = job.complete(options).await.unwrap();
     assert_eq!(recovered.logical_index_id(), first.logical_index_id());
     assert_verified(&recovered, Some(73)).await;
+    rt.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_worker_caller_validates_loaded_collaborative_build_under_leases() {
+    let dir = tempfile::tempdir().unwrap();
+    let (memory, gate, rt) = gated_runtime();
+    let (job, _) = reservation(&rt, &dir, 19).await;
+    let single = worker_options(&dir).with_validate_before_activate(true);
+    job.run_worker(single.clone().with_distributed_workers(2).unwrap())
+        .await
+        .unwrap();
+
+    // Commit 1 freezes `Validating`; commit 2 claims the only slice. The persisted
+    // collaborative workspace, not the caller's `distributed_workers = 1`, selects leases.
+    gate.arm(3);
+    let worker = job.clone();
+    let pending = tokio::spawn(async move { worker.complete(single).await });
+    gate.wait().await;
+    let unit = ReadLogicalTxn::bootstrap(memory.begin_read().await.unwrap())
+        .get(LogicalKey::BuildUnit {
+            index: job.logical_index_id(),
+            stage: 40,
+            unit: 0,
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(&unit, Some(PersistentValue::BuildUnit(u)) if matches!(**u, BuildUnit::Leased { .. })),
+        "{unit:?}"
+    );
+    gate.release.notify_one();
+    assert_verified(&pending.await.unwrap().unwrap(), None).await;
     rt.shutdown().await.unwrap();
 }
 
