@@ -30,30 +30,17 @@ pub(crate) mod graph;
 #[doc(hidden)]
 pub mod merge;
 #[cfg(not(feature = "test-support"))]
-#[expect(
-    dead_code,
-    reason = "step-level merge helpers are exposed for integration tests under feature = \"test-support\""
-)]
 pub(crate) mod merge;
 pub(crate) mod mutation;
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub mod routing;
 #[cfg(not(feature = "test-support"))]
-#[expect(
-    dead_code,
-    reason = "Route inspection accessors are exposed for integration tests under feature = \"test-support\""
-)]
 pub(crate) mod routing;
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub mod split;
 #[cfg(not(feature = "test-support"))]
-#[expect(
-    dead_code,
-    unused_imports,
-    reason = "step-level split helpers are exposed for integration tests under feature = \"test-support\""
-)]
 pub(crate) mod split;
 #[cfg(feature = "test-support")]
 #[doc(hidden)]

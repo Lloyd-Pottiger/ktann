@@ -113,13 +113,12 @@ pub(crate) struct MergeTarget {
 /// The stable-topology route of one routing vector through one tree.
 ///
 /// A Route is the observed descent outcome: the Leaf Partition the vector
-/// routes to, its observed Header, and the observed parent whose Child Entry
-/// is the leaf's one incoming topology reference. The carried parent
-/// substitutes for a persistent reverse pointer (ADR 0007).
+/// routes to and the observed parent whose Child Entry is the leaf's one
+/// incoming topology reference. The carried parent substitutes for a persistent
+/// reverse pointer (ADR 0007).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Route {
     leaf: PartitionKey,
-    leaf_header: PartitionHeader,
     parent: Option<PartitionKey>,
     incoming: Incoming,
 }
@@ -150,14 +149,9 @@ impl Route {
         self.leaf
     }
 
-    /// Returns the observed leaf Header.
-    #[must_use]
-    pub const fn leaf_header(self) -> PartitionHeader {
-        self.leaf_header
-    }
-
     /// Returns the observed parent of the leaf, or `None` when the leaf is
     /// the tree root.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub const fn parent(self) -> Option<PartitionKey> {
         self.parent
@@ -318,7 +312,7 @@ async fn ensure_tree<T: WriteTxn>(
     tree_key: &TreeKey,
 ) -> Result<PartitionKey> {
     let index = txn.require_manifest()?.logical_index_id();
-    let root = topology::root_partition();
+    let root = PartitionKey::ROOT;
     let root_header = expect_header(
         txn.get(LogicalKey::Header {
             index,
@@ -462,179 +456,42 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
             .collect(),
     )]);
     let mut expected_level: Option<u32> = None;
-    // Track the owner of every child reference observed during the descent
+    // Track the owner of every child reference observed across multi-body waves
     // (all scanned children on exact bodies and HNSW-selected children on
     // graph-routed bodies; unselected sibling ownership is audited offline by
-    // `Index::verify`, ADR 0019). The same edge may be revisited through a
-    // split-family sideways hop, but a child referenced by two different bodies
-    // violates the tree invariant.
-    let mut incoming_owners = HashMap::from([(root, root)]);
+    // `Index::verify`, ADR 0019). `PartitionKey::ROOT` and direct self-loops
+    // are always rejected inline, so single-body waves leave this map empty
+    // with zero heap allocation or inserts.
+    let mut incoming_owners: HashMap<PartitionKey, PartitionKey> = HashMap::new();
     let mut write_workspace = QueryWorkspace::default();
 
     while !pending.is_empty() {
         // Process one level as a wave. Descent is inductively level-uniform:
         // `pending` starts at `(root, None)` and `Hop::Children` enforces that
         // every internal hop in a wave descends to the same `next_level`.
-        let mut wave = std::mem::take(&mut pending);
-
-        let mut nearest = None;
-        let mut child_level = None;
-        // Every Child Entry body the wave's resolved hops ask for, collected
-        // during resolution and then scanned in batched lockstep rounds, so
-        // one level's bodies share each backend round trip. Split-family
-        // hops can overlap: each body retains all requesting hop slots but
-        // is scanned only once. Members stay grouped by hop without copying
-        // their vectors or changing the candidates contributed by each path.
-        let mut bodies = WaveBodies::default();
-        // Read the complete current wave plain (`Snapshot`) before doing any
-        // routing work. Keeping all descent authority reads unlocked avoids
-        // locking unchosen beam siblings as well as `DrainingSplit` / `Merging`
-        // sources before redirect (preserving ADR 0014 `DrainHeader` conflict
-        // isolation); only the final chosen target `Header`s are locked later
-        // in the caller's combined `warm_for_update` batch.
-        let partitions: Vec<PartitionKey> = wave.keys().copied().collect();
-        let mut headers: HashMap<PartitionKey, PartitionHeader> =
-            read_routing_header_batch(reader, manifest.logical_index_id(), tree_key, &partitions)
-                .await?
-                .into_iter()
-                .zip(&partitions)
-                .map(|(header, partition)| (*partition, header))
-                .collect();
-        while let Some((partition, members)) = wave.pop_first() {
-            // A partition re-added by a sideways or merge hop during this wave
-            // was not in its batch and is read on demand.
-            let header = match headers.remove(&partition) {
-                Some(header) => header,
-                None => {
-                    read_routing_header(reader, manifest.logical_index_id(), tree_key, partition)
-                        .await?
-                }
-            };
-            match resolve_hop(
-                reader,
-                manifest,
-                tree_key,
-                root,
-                partition,
-                expected_level,
-                header,
-            )
-            .await?
-            {
-                Hop::Leaf(header) => {
-                    for member in members {
-                        consider_write_route(
-                            &mut routes,
-                            member.member,
-                            member.distance,
-                            Route {
-                                leaf: partition,
-                                leaf_header: header,
-                                parent: member.parent,
-                                incoming: Incoming::ParentEdge,
-                            },
-                        );
-                    }
-                }
-                Hop::DrainRedirect {
-                    source,
-                    left,
-                    right,
-                } => {
-                    for member in members {
-                        let (distance, target) =
-                            nearer_redirect_target(kernel, routings[member.member], &left, &right)?;
-                        consider_write_route(
-                            &mut routes,
-                            member.member,
-                            distance,
-                            Route {
-                                leaf: target.partition,
-                                leaf_header: target.header,
-                                parent: member.parent,
-                                incoming: Incoming::SourceSlot(source),
-                            },
-                        );
-                    }
-                }
-                Hop::Children {
-                    bodies: hop_bodies,
-                    next_level,
-                } => {
-                    if child_level.is_some_and(|level| level != next_level) {
-                        return Err(Error::new(ErrorKind::Corruption));
-                    }
-                    child_level = Some(next_level);
-                    nearest.get_or_insert_with(|| {
-                        vec![
-                            NearestChildren::new(
-                                usize::try_from(beam_width(write_beam_size, next_level))
-                                    .unwrap_or(usize::MAX),
-                            );
-                            routings.len()
-                        ]
-                    });
-                    // Scanning is deferred until the wave is fully resolved;
-                    // the nearest candidates are then accumulated across every
-                    // collected body of the level in batched lockstep rounds.
-                    bodies.push(
-                        members.into_iter().map(|member| member.member).collect(),
-                        hop_bodies,
-                    );
-                    debug_assert!(
-                        expected_level.is_none_or(|level| level > next_level),
-                        "child level must descend"
-                    );
-                }
-                Hop::MergeReroute { level } => {
-                    let member_routings: Vec<&[f32]> = members
-                        .iter()
-                        .map(|member| routings[member.member])
-                        .collect();
-                    let Some(targets) = select_merge_targets(
-                        reader,
-                        manifest,
-                        kernel,
-                        tree_key,
-                        level,
-                        partition,
-                        &member_routings,
-                        None,
-                        cache,
-                        control,
-                    )
-                    .await?
-                    else {
-                        return Ok(GroupedDescent::NoReadyMergeTarget);
-                    };
-                    for (member, target) in members.into_iter().zip(targets) {
-                        if level == 1 {
-                            consider_write_route(
-                                &mut routes,
-                                member.member,
-                                target.distance,
-                                Route {
-                                    leaf: target.partition,
-                                    leaf_header: target.header,
-                                    parent: Some(target.parent),
-                                    incoming: Incoming::ParentEdge,
-                                },
-                            );
-                        } else {
-                            debug_assert_eq!(expected_level, Some(level));
-                            headers.entry(target.partition).or_insert(target.header);
-                            wave.entry(target.partition)
-                                .or_default()
-                                .push(PendingBeamMember {
-                                    member: member.member,
-                                    parent: Some(target.parent),
-                                    distance: target.distance,
-                                });
-                        }
-                    }
-                }
-            }
-        }
+        let wave = std::mem::take(&mut pending);
+        let WaveResolution::Resolved {
+            bodies,
+            child_level,
+            mut nearest,
+        } = resolve_wave_hops(
+            reader,
+            manifest,
+            kernel,
+            tree_key,
+            root,
+            expected_level,
+            wave,
+            routings,
+            write_beam_size,
+            cache,
+            control,
+            &mut routes,
+        )
+        .await?
+        else {
+            return Ok(GroupedDescent::NoReadyMergeTarget);
+        };
 
         // The wave's hops are resolved; now every collected Child Entry body
         // is scanned in batched lockstep rounds, feeding the shared per-vector
@@ -689,6 +546,193 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
             })
             .collect::<Result<Vec<_>>>()?,
     ))
+}
+
+/// Outcome of resolving all hops at one level wave.
+enum WaveResolution {
+    /// Every hop in the wave resolved into terminal routes or internal bodies
+    /// to score before descending to `child_level`.
+    Resolved {
+        bodies: WaveBodies,
+        child_level: Option<u32>,
+        nearest: Option<Vec<NearestChildren>>,
+    },
+    /// A `Merging` partition had no legal same-level `Ready` target.
+    NoReadyMergeTarget,
+}
+
+/// Resolves every partition in one level `wave`, batch-reading its plain
+/// `Header`s, recording terminal leaf / drain-redirect routes, handling
+/// `Merging` reroutes, and collecting internal child bodies for batched scoring.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "wave hop resolution threads snapshot reader, manifest, kernel, tree, wave state, beam config, cache/control, and route sink"
+)]
+async fn resolve_wave_hops<R: LogicalReader>(
+    reader: &mut R,
+    manifest: &IndexManifest,
+    kernel: &VectorKernel,
+    tree_key: &TreeKey,
+    root: PartitionKey,
+    expected_level: Option<u32>,
+    mut wave: BTreeMap<PartitionKey, Vec<PendingBeamMember>>,
+    routings: &[&[f32]],
+    write_beam_size: u32,
+    cache: Option<&PartitionCache>,
+    control: Option<&RoutingExecution<'_>>,
+    routes: &mut [Option<(f64, Route)>],
+) -> Result<WaveResolution> {
+    let mut nearest = None;
+    let mut child_level = None;
+    let mut bodies = WaveBodies::default();
+    // Read the complete current wave plain (`Snapshot`) before doing any
+    // routing work. Keeping all descent authority reads unlocked avoids
+    // locking unchosen beam siblings as well as `DrainingSplit` / `Merging`
+    // sources before redirect (preserving ADR 0014 `DrainHeader` conflict
+    // isolation); only the final chosen target `Header`s are locked later
+    // in the caller's combined `warm_for_update` batch.
+    let partitions: Vec<PartitionKey> = wave.keys().copied().collect();
+    let mut headers: HashMap<PartitionKey, PartitionHeader> =
+        read_routing_header_batch(reader, manifest.logical_index_id(), tree_key, &partitions)
+            .await?
+            .into_iter()
+            .zip(&partitions)
+            .map(|(header, partition)| (*partition, header))
+            .collect();
+    while let Some((partition, members)) = wave.pop_first() {
+        // A partition re-added by a sideways or merge hop during this wave
+        // was not in its batch and is read on demand.
+        let header = match headers.remove(&partition) {
+            Some(header) => header,
+            None => {
+                read_routing_header(reader, manifest.logical_index_id(), tree_key, partition)
+                    .await?
+            }
+        };
+        match resolve_hop(
+            reader,
+            manifest,
+            tree_key,
+            root,
+            partition,
+            expected_level,
+            header,
+        )
+        .await?
+        {
+            Hop::Leaf => {
+                for member in members {
+                    consider_write_route(
+                        routes,
+                        member.member,
+                        member.distance,
+                        Route {
+                            leaf: partition,
+                            parent: member.parent,
+                            incoming: Incoming::ParentEdge,
+                        },
+                    );
+                }
+            }
+            Hop::DrainRedirect {
+                source,
+                left,
+                right,
+            } => {
+                for member in members {
+                    let (distance, target) =
+                        nearer_redirect_target(kernel, routings[member.member], &left, &right)?;
+                    consider_write_route(
+                        routes,
+                        member.member,
+                        distance,
+                        Route {
+                            leaf: target.partition,
+                            parent: member.parent,
+                            incoming: Incoming::SourceSlot(source),
+                        },
+                    );
+                }
+            }
+            Hop::Children {
+                bodies: hop_bodies,
+                next_level,
+            } => {
+                if child_level.is_some_and(|level| level != next_level) {
+                    return Err(Error::new(ErrorKind::Corruption));
+                }
+                child_level = Some(next_level);
+                nearest.get_or_insert_with(|| {
+                    vec![
+                        NearestChildren::new(
+                            usize::try_from(beam_width(write_beam_size, next_level))
+                                .unwrap_or(usize::MAX),
+                        );
+                        routings.len()
+                    ]
+                });
+                bodies.push(
+                    members.into_iter().map(|member| member.member).collect(),
+                    hop_bodies,
+                );
+                debug_assert!(
+                    expected_level.is_none_or(|level| level > next_level),
+                    "child level must descend"
+                );
+            }
+            Hop::MergeReroute { level } => {
+                let member_routings: Vec<&[f32]> = members
+                    .iter()
+                    .map(|member| routings[member.member])
+                    .collect();
+                let Some(targets) = select_merge_targets(
+                    reader,
+                    manifest,
+                    kernel,
+                    tree_key,
+                    level,
+                    partition,
+                    &member_routings,
+                    None,
+                    cache,
+                    control,
+                )
+                .await?
+                else {
+                    return Ok(WaveResolution::NoReadyMergeTarget);
+                };
+                for (member, target) in members.into_iter().zip(targets) {
+                    if level == 1 {
+                        consider_write_route(
+                            routes,
+                            member.member,
+                            target.distance,
+                            Route {
+                                leaf: target.partition,
+                                parent: Some(target.parent),
+                                incoming: Incoming::ParentEdge,
+                            },
+                        );
+                    } else {
+                        debug_assert_eq!(expected_level, Some(level));
+                        headers.entry(target.partition).or_insert(target.header);
+                        wave.entry(target.partition)
+                            .or_default()
+                            .push(PendingBeamMember {
+                                member: member.member,
+                                parent: Some(target.parent),
+                                distance: target.distance,
+                            });
+                    }
+                }
+            }
+        }
+    }
+    Ok(WaveResolution::Resolved {
+        bodies,
+        child_level,
+        nearest,
+    })
 }
 
 /// Keeps the best terminal leaf for one member of a write beam.
@@ -781,7 +825,7 @@ impl Eq for WriteChildCandidate {}
 enum Hop {
     /// A write-accepting leaf — `Ready` or `ReceivingSplit` — ends the descent
     /// here.
-    Leaf(PartitionHeader),
+    Leaf,
     /// A draining leaf accepts no writes: each vector redirects to its nearer
     /// persisted target, validated via the target's `ReceivingSplit { source }`
     /// Header transition. Both targets' Headers and transient Centroids were
@@ -812,10 +856,9 @@ enum Hop {
     },
 }
 
-/// One draining leaf's redirect target with its validated authority values.
+/// One draining leaf's redirect target with its validated centroid.
 struct DrainTarget {
     partition: PartitionKey,
-    header: PartitionHeader,
     centroid: PartitionCentroid,
 }
 
@@ -840,7 +883,7 @@ async fn resolve_hop<R: LogicalReader>(
     check_root_state(root, partition, state)?;
     // A write-accepting leaf — Ready or ReceivingSplit — is the descent's end.
     if header.level() == 1 && header.state().accepts_writes() {
-        return Ok(Hop::Leaf(header));
+        return Ok(Hop::Leaf);
     }
     match state {
         PartitionTransition::Ready => Ok(Hop::Children {
@@ -945,7 +988,6 @@ async fn drain_redirect<R: LogicalReader>(
         }
         Ok(DrainTarget {
             partition,
-            header,
             centroid,
         })
     };
@@ -1092,6 +1134,11 @@ async fn score_wave_bodies<R: LogicalReader>(
     incoming_owners: &mut HashMap<PartitionKey, PartitionKey>,
     nearest: &mut [NearestChildren],
 ) -> Result<()> {
+    // On single-body waves with no prior owners recorded, each ChildEntry key
+    // under one parent is unique by KV structure; checking only
+    // `child == PartitionKey::ROOT || child == body` skips populating the
+    // `incoming_owners` HashMap for up to 1,023 children per write.
+    let skip_owners = bodies.len() == 1 && incoming_owners.is_empty();
     let graph_route = cache.zip(control).filter(|_| {
         manifest.config().local_graph().is_some()
             && bodies.iter().any(|(_, header)| {
@@ -1129,16 +1176,6 @@ async fn score_wave_bodies<R: LogicalReader>(
                     .and_then(|body_bytes| bytes.checked_add(body_bytes))
             })
             .ok_or_else(limit)?;
-        let bookkeeping = bodies.iter().try_fold(query_bytes, |bytes, (_, header)| {
-            (header.entry_count() as usize)
-                .checked_mul(128)
-                .and_then(|entry_bytes| bytes.checked_add(entry_bytes))
-                .ok_or_else(limit)
-        })?;
-        control
-            .working_byte_limit()
-            .checked_sub(bookkeeping)
-            .ok_or_else(limit)?;
 
         let mut exact_idx = Vec::new();
         let mut exact_body = Vec::new();
@@ -1151,6 +1188,42 @@ async fn score_wave_bodies<R: LogicalReader>(
                 exact_body.push((partition, header));
             }
         }
+        // Charge `incoming_owners` bookkeeping only for entries actually
+        // inserted: zero on single-body waves, bounded by HNSW-selected
+        // candidates (`members * beam`) on graph bodies, and `entry_count` on
+        // exact bodies.
+        let bookkeeping = if skip_owners {
+            query_bytes
+        } else {
+            let extra = usize::from(exclude_child.is_some());
+            let mut total = query_bytes;
+            for &index in &graph_indices {
+                let members = &body_members[index];
+                let beam_with_exclude = members
+                    .first()
+                    .map_or(1, |&member| nearest[member].beam)
+                    .saturating_add(extra);
+                let selected_bound = members
+                    .len()
+                    .saturating_mul(beam_with_exclude)
+                    .min(bodies[index].1.entry_count() as usize);
+                total = selected_bound
+                    .checked_mul(128)
+                    .and_then(|entry_bytes| total.checked_add(entry_bytes))
+                    .ok_or_else(limit)?;
+            }
+            for &index in &exact_idx {
+                total = (bodies[index].1.entry_count() as usize)
+                    .checked_mul(128)
+                    .and_then(|entry_bytes| total.checked_add(entry_bytes))
+                    .ok_or_else(limit)?;
+            }
+            total
+        };
+        control
+            .working_byte_limit()
+            .checked_sub(bookkeeping)
+            .ok_or_else(limit)?;
         exact_indices = Some(exact_idx);
         exact_bodies = Some(exact_body);
 
@@ -1195,9 +1268,12 @@ async fn score_wave_bodies<R: LogicalReader>(
                     beam,
                     std::mem::take(write_workspace),
                     |member, child, distance| {
-                        if incoming_owners
-                            .insert(child, body)
-                            .is_some_and(|owner| owner != body)
+                        if child == PartitionKey::ROOT
+                            || child == body
+                            || (!skip_owners
+                                && incoming_owners
+                                    .insert(child, body)
+                                    .is_some_and(|owner| owner != body))
                         {
                             duplicate_owner = true;
                         }
@@ -1229,9 +1305,13 @@ async fn score_wave_bodies<R: LogicalReader>(
                     .as_ref()
                     .map_or(index, |indices| indices[index]);
                 let (body, _) = bodies[index];
-                if incoming_owners
-                    .insert(child, body)
-                    .is_some_and(|owner| owner != body)
+                if child == PartitionKey::ROOT || child == body {
+                    return Err(Error::new(ErrorKind::Corruption));
+                }
+                if !skip_owners
+                    && incoming_owners
+                        .insert(child, body)
+                        .is_some_and(|owner| owner != body)
                 {
                     return Err(Error::new(ErrorKind::Corruption));
                 }
@@ -1287,7 +1367,7 @@ pub(crate) async fn select_merge_targets<R: LogicalReader>(
         return Err(Error::new(ErrorKind::Corruption));
     }
     let index = manifest.logical_index_id();
-    let root = topology::root_partition();
+    let root = PartitionKey::ROOT;
     let root_header = read_routing_header(reader, index, tree_key, root).await?;
     check_root_state(root, root, root_header.transition())?;
     if root_header.level() <= target_level {
@@ -1297,7 +1377,7 @@ pub(crate) async fn select_merge_targets<R: LogicalReader>(
     let mut current_level = root_header.level();
     let mut wave: BTreeMap<PartitionKey, Vec<usize>> =
         BTreeMap::from([(root, (0..routings.len()).collect())]);
-    let mut incoming_owners = HashMap::from([(root, root)]);
+    let mut incoming_owners: HashMap<PartitionKey, PartitionKey> = HashMap::new();
     let mut write_workspace = QueryWorkspace::default();
     let mut cached_root = Some(root_header);
 
@@ -2329,8 +2409,8 @@ mod tests {
 
         use crate::storage::WriteLogicalTxn;
         use crate::storage::backend::{
-            AdmissionBudget, CommitStart, HardLimits, InsertOutcome, Mutation, ReadOps, ScanLimits,
-            ScanPage, WriteTxn,
+            AdmissionBudget, CommitStart, HardLimits, Mutation, ReadOps, ScanLimits, ScanPage,
+            WriteTxn,
         };
         use crate::storage::keys::KeyRange;
 
@@ -2386,10 +2466,6 @@ mod tests {
 
             async fn put(&mut self, _k: Bytes, _v: Bytes) -> Result<()> {
                 Ok(())
-            }
-
-            async fn insert(&mut self, _k: Bytes, _v: Bytes) -> Result<InsertOutcome> {
-                Ok(InsertOutcome::Inserted)
             }
 
             async fn delete(&mut self, _k: Bytes) -> Result<()> {
@@ -2609,5 +2685,242 @@ mod tests {
             "DrainingSplit redirect must never lock Header(source)"
         );
         txn.rollback().await;
+    }
+
+    #[tokio::test]
+    async fn single_body_wave_skips_incoming_owners_map_and_still_rejects_root_cycles() {
+        let index = LogicalIndexId::new(14).unwrap();
+        let config = IndexConfig::new(1, Metric::L2).unwrap();
+        let manifest = IndexManifest::new(IndexLifecycle::Active, index, config, [3; 32]).unwrap();
+        let kernel = manifest.vector_kernel().unwrap();
+        let tree = TreeKey::encode(&[], &[]).unwrap();
+        let codec = ValueCodec::for_index(&manifest);
+
+        let children = [
+            (pk(2), ChildEntry::new(vec![0.0_f32])),
+            (pk(3), ChildEntry::new(vec![10.0_f32])),
+            (pk(4), ChildEntry::new(vec![20.0_f32])),
+        ];
+        let body = InternalBody::try_from_child_entries(&children, 1, &|| Ok(())).unwrap();
+        let root_header = PartitionHeader::new_internal(
+            2,
+            children.len() as u32,
+            1,
+            None,
+            PartitionTransition::Ready,
+            children.len() as u64,
+            0,
+            0,
+            body.child_digest(),
+        )
+        .unwrap();
+        let mut data = BTreeMap::new();
+        for (child, entry) in &children {
+            data.insert(
+                keys::child_entry_key(index, &tree, pk(1), *child),
+                codec
+                    .encode(&PersistentValue::ChildEntry(entry.clone()))
+                    .unwrap(),
+            );
+        }
+
+        let query = kernel.preprocess(&[9.5]).unwrap();
+        let mut reader = ReadLogicalTxn::for_index(MockReadTxn::new(data), &manifest);
+        let mut incoming_owners = std::collections::HashMap::new();
+        let mut ws = super::QueryWorkspace::default();
+        let mut nearest = vec![super::NearestChildren::new(2)];
+        super::score_wave_bodies(
+            &mut reader,
+            &manifest,
+            kernel,
+            &tree,
+            &[(pk(1), root_header)],
+            &[vec![0]],
+            &[&query],
+            None,
+            None,
+            None,
+            &mut ws,
+            &mut incoming_owners,
+            &mut nearest,
+        )
+        .await
+        .expect("single-body wave succeeds");
+        assert!(
+            incoming_owners.is_empty(),
+            "single-body wave must skip populating incoming_owners HashMap"
+        );
+        let best: Vec<_> = nearest.pop().unwrap().into_best().collect();
+        assert_eq!(best[0].1, pk(3));
+
+        // Corrupt child pointing back to ROOT still fails closed on the fast path.
+        let cyclic = [(pk(1), ChildEntry::new(vec![0.0_f32]))];
+        let cyclic_body = InternalBody::try_from_child_entries(&cyclic, 1, &|| Ok(())).unwrap();
+        let cyclic_header = PartitionHeader::new_internal(
+            2,
+            1,
+            1,
+            None,
+            PartitionTransition::Ready,
+            1,
+            0,
+            0,
+            cyclic_body.child_digest(),
+        )
+        .unwrap();
+        let mut cyclic_data = BTreeMap::new();
+        cyclic_data.insert(
+            keys::child_entry_key(index, &tree, pk(1), pk(1)),
+            codec
+                .encode(&PersistentValue::ChildEntry(cyclic[0].1.clone()))
+                .unwrap(),
+        );
+        let mut cyclic_reader = ReadLogicalTxn::for_index(MockReadTxn::new(cyclic_data), &manifest);
+        let mut nearest = vec![super::NearestChildren::new(2)];
+        let err = super::score_wave_bodies(
+            &mut cyclic_reader,
+            &manifest,
+            kernel,
+            &tree,
+            &[(pk(1), cyclic_header)],
+            &[vec![0]],
+            &[&query],
+            None,
+            None,
+            None,
+            &mut ws,
+            &mut incoming_owners,
+            &mut nearest,
+        )
+        .await
+        .expect_err("root cycle must fail closed on single-body fast path");
+        assert_eq!(err.kind(), ErrorKind::Corruption);
+    }
+
+    #[tokio::test]
+    async fn hnsw_bookkeeping_does_not_overcharge_unselected_entries() {
+        let index = LogicalIndexId::new(15).unwrap();
+        let n = WRITE_HNSW_MIN_NODES;
+        let config = IndexConfig::new(1, Metric::L2)
+            .unwrap()
+            .with_internal_partition_entries(1, n)
+            .unwrap()
+            .with_local_graph(LocalGraphConfig::new(4, 16, [5; 32]).unwrap());
+        let manifest = IndexManifest::new(IndexLifecycle::Active, index, config, [7; 32]).unwrap();
+        let tree = TreeKey::encode(&[], &[]).unwrap();
+        let codec = ValueCodec::for_index(&manifest);
+        let kernel = manifest.vector_kernel().unwrap();
+        let metric_kernel = MetricKernel::new(1, Metric::L2).unwrap();
+
+        let children: Vec<_> = (0..u64::from(n))
+            .map(|i| (pk(100 + i), ChildEntry::new(vec![i as f32])))
+            .collect();
+        let body = InternalBody::try_from_child_entries(&children, 1, &|| Ok(())).unwrap();
+        let header = PartitionHeader::new_internal(
+            2,
+            n,
+            1,
+            None,
+            PartitionTransition::Ready,
+            u64::from(n),
+            1,
+            u64::from(n),
+            body.child_digest(),
+        )
+        .unwrap();
+        let built = build_records(
+            &body,
+            metric_kernel,
+            GraphSource {
+                index,
+                tree: &tree,
+                parent: pk(1),
+                header,
+                parameters: manifest.config().local_graph().unwrap().parameters(),
+            },
+            64 * 1024 * 1024,
+            &|| Ok(()),
+        )
+        .unwrap();
+
+        let mut data = BTreeMap::new();
+        data.insert(
+            keys::header_key(index, &tree, pk(1)),
+            codec
+                .encode(&PersistentValue::PartitionHeader(header))
+                .unwrap(),
+        );
+        let leaf_header = codec
+            .encode(&PersistentValue::PartitionHeader(
+                PartitionHeader::new(1, 0, 1, Some(pk(1)), PartitionTransition::Ready).unwrap(),
+            ))
+            .unwrap();
+        for (child, entry) in &children {
+            data.insert(
+                keys::child_entry_key(index, &tree, pk(1), *child),
+                codec
+                    .encode(&PersistentValue::ChildEntry(entry.clone()))
+                    .unwrap(),
+            );
+            data.insert(keys::header_key(index, &tree, *child), leaf_header.clone());
+        }
+        data.insert(
+            keys::graph_descriptor_key(index, &tree, pk(1)),
+            codec
+                .encode(&PersistentValue::GraphDescriptor(
+                    built.records.descriptor.clone(),
+                ))
+                .unwrap(),
+        );
+        for (ordinal, chunk) in built.records.chunks() {
+            data.insert(
+                keys::graph_chunk_key(index, &tree, pk(1), ordinal),
+                codec.encode(&PersistentValue::GraphChunk(chunk)).unwrap(),
+            );
+        }
+
+        // Pre-warm the graph in PartitionCache, then route with a working-byte
+        // ceiling strictly smaller than the old `128 * n` (131 KiB) + graph
+        // bookkeeping charge on a cached hit: the fixed selected-candidate /
+        // single-body bookkeeping fits cleanly.
+        let cache = PartitionCache::new(64 * 1024 * 1024);
+        let warm_control = RoutingExecution::for_tests(64 * 1024 * 1024);
+        let query = kernel.preprocess(&[0.0]).unwrap();
+        let mut reader = ReadLogicalTxn::for_index(MockReadTxn::new(data.clone()), &manifest);
+        let _ = descend_grouped_with_beam(
+            &mut reader,
+            &manifest,
+            kernel,
+            &tree,
+            pk(1),
+            &[&query],
+            1,
+            Some(&cache),
+            Some(&warm_control),
+        )
+        .await
+        .expect("warm HNSW graph");
+
+        // Tight ceiling below `128 * 1024` (131,072 bytes) fails under old
+        // `128 * entry_count` over-charge even before loading the graph body!
+        let old_overcharge = (n as usize) * 128;
+        let tight_control = RoutingExecution::for_tests(old_overcharge - 1);
+        let mut reader = ReadLogicalTxn::for_index(MockReadTxn::new(data), &manifest);
+        let GroupedDescent::Routed(routes) = descend_grouped_with_beam(
+            &mut reader,
+            &manifest,
+            kernel,
+            &tree,
+            pk(1),
+            &[&query],
+            1,
+            Some(&cache),
+            Some(&tight_control),
+        )
+        .await
+        .expect("fixed HNSW bookkeeping succeeds under tight working-byte ceiling") else {
+            panic!("expected routed result");
+        };
+        assert_eq!(routes[0].leaf(), pk(100));
     }
 }

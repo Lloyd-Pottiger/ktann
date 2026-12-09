@@ -17,7 +17,7 @@ use std::fmt;
 
 use bytes::Bytes;
 use ktann::api::ErrorKind;
-use ktann::storage::backend::{Backend, InsertOutcome, Mutation, ReadOps, ScanLimits, WriteTxn};
+use ktann::storage::backend::{Backend, Mutation, ReadOps, ScanLimits, WriteTxn};
 use ktann::storage::keys::KeyRange;
 
 /// Whether a harness can inject controlled commit faults.
@@ -117,7 +117,6 @@ pub async fn run_suite<H: BackendHarness>(harness: &H) {
     case_read_your_writes(harness, "read_your_writes").await;
     case_ordered_writes(harness, "ordered_writes").await;
     case_scan_pagination(harness, "scan_pagination").await;
-    case_unique_insert(harness, "unique_insert").await;
     case_update_protected_conflict(harness, "update_protected_conflict").await;
     case_aba_conflict(harness, "aba_conflict").await;
     case_rollback_and_drop(harness, "rollback_and_drop").await;
@@ -770,50 +769,6 @@ async fn case_batch_scan<H: BackendHarness>(harness: &H, ctx: &str) {
         "case `{ctx}`: committed range count"
     );
     txn.rollback().await;
-}
-
-/// Unique insertion distinguishes inserted from existing and conflicts on
-/// concurrent insertion.
-async fn case_unique_insert<H: BackendHarness>(harness: &H, ctx: &str) {
-    let backend = harness.backend();
-    {
-        let mut txn = backend.begin_write().await.expect("begin seed");
-        txn.put(case_key(ctx, "existing"), value(b"old"))
-            .await
-            .expect("put seed");
-        txn.commit().await.expect("commit seed");
-    }
-
-    let mut txn = backend.begin_write().await.expect("begin write");
-    assert_eq!(
-        txn.insert(case_key(ctx, "fresh"), value(b"v"))
-            .await
-            .expect("insert"),
-        InsertOutcome::Inserted,
-        "case `{ctx}`: fresh insert"
-    );
-    assert_eq!(
-        txn.insert(case_key(ctx, "existing"), value(b"v"))
-            .await
-            .expect("insert"),
-        InsertOutcome::AlreadyExists,
-        "case `{ctx}`: existing insert"
-    );
-    let existing = txn.get(case_key(ctx, "existing")).await.expect("get");
-    check_value(
-        ctx,
-        "existing value unchanged",
-        existing.as_deref(),
-        Some(b"old"),
-    );
-    assert_eq!(
-        txn.insert(case_key(ctx, "fresh"), value(b"again"))
-            .await
-            .expect("insert"),
-        InsertOutcome::AlreadyExists,
-        "case `{ctx}`: re-insert own write"
-    );
-    txn.commit().await.expect("commit");
 }
 
 /// An update-protected read conflicts with a concurrent write.

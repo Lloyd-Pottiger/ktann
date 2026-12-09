@@ -33,20 +33,17 @@ mod discovery;
 mod relocation;
 mod transitions;
 
-pub(crate) use discovery::find_first_ready_peer;
+pub(crate) use discovery::{find_first_ready_peer, find_first_ready_peer_with_hint};
 pub use relocation::{
-    Movement, RawLeafDrainEntry, read_child_drain_candidates, read_raw_leaf_drain_candidates,
-    relocate_child_entries, relocate_raw_leaf_entries_with_followups,
-    relocate_split_raw_leaf_entries,
+    LockedChildTargets, LockedLeafTargets, RawLeafDrainEntry, read_child_drain_candidates,
+    read_raw_leaf_drain_candidates, relocate_child_entries, relocate_raw_leaf_entries,
 };
-pub(crate) use relocation::{leaf_relocation_batch_limit, relocate_child_entries_with_followups};
-pub(crate) use transitions::{
-    AtomicLeafSplitPlan, ExposeOutcome, FinalizeMergeOutcome, FinalizeOutcome, SplitStart,
-    finalize_merge_outcome, finalize_split_outcome, split_or_expose,
-};
+#[cfg(any(test, feature = "test-support"))]
+pub use transitions::begin_merge;
 pub use transitions::{
-    MergeCompletion, MergeStart, SourceRemoval, SplitCompletion, SplitExposure, begin_merge,
-    expose_split, expose_split_with_reserved_keys, finalize_merge, finalize_split,
+    AtomicLeafMergeKind, AtomicLeafMergePlan, AtomicLeafSplitPlan, ExposeOutcome,
+    FinalizeMergeOutcome, FinalizeOutcome, MergeOrBegin, MergeStart, SourceRemoval, SplitStart,
+    finalize_merge, finalize_split, merge_or_begin, split_or_expose,
 };
 
 use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result};
@@ -91,7 +88,7 @@ pub(crate) async fn read_header<R: LogicalReader>(
 
 /// Reads one partition's single-key [`PartitionHeader`] authority with update
 /// protection, returning `None` when the partition does not exist.
-pub(crate) async fn header_for_update<T: WriteTxn>(
+pub async fn header_for_update<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     index: LogicalIndexId,
     tree_key: &TreeKey,
@@ -140,11 +137,6 @@ pub(super) fn stage_child_delta(
         })?;
     }
     Ok(())
-}
-
-/// The stable root Partition Key (`PartitionKey(1)`) of every tree.
-pub(crate) const fn root_partition() -> PartitionKey {
-    PartitionKey::ROOT
 }
 
 fn corrupt() -> Error {

@@ -7,11 +7,12 @@ use std::time::Duration;
 
 use sysinfo::{MemoryRefreshKind, System};
 
-use super::schema::{
-    MAX_ENCODED_SYNOPSIS_BYTES, MAX_FIELDS, MAX_STRING_BYTES, maximum_typed_value_len,
-};
+use super::schema::{MAX_ENCODED_SYNOPSIS_BYTES, MAX_FIELDS, MAX_STRING_BYTES};
 use super::search::{DEFAULT_LEAF_BEAM_SIZE, MAX_LEAF_BEAM_SIZE};
-use super::{DataType, Error, FieldId, FieldSchema, Metric, Result, SearchBudgets, SynopsisConfig};
+use super::{
+    DataType, Error, FieldId, FieldSchema, Metric, Result, SearchBudgets, SynopsisConfig,
+    maximum_typed_value_len,
+};
 
 pub(crate) const MAX_DIMENSION: usize = 16_384;
 const MAX_BLOOM_FIELDS: usize = 4;
@@ -28,6 +29,7 @@ const DEFAULT_FIXUP_QUEUE_CAPACITY: usize = 1_024;
 const DEFAULT_FOREGROUND_OPERATION_LIMIT: usize = 1_024;
 const MAX_FOREGROUND_OPERATION_LIMIT: usize = 65_536;
 const DEFAULT_ATTEMPTS: u32 = 8;
+const MAX_ATTEMPTS: u32 = 256;
 const DEFAULT_WRITE_BEAM_SIZE: u32 = 4;
 const MAX_WRITE_BEAM_SIZE: u32 = 16_384;
 const DEFAULT_BACKGROUND_HINT_SWEEP: Duration = Duration::from_secs(30);
@@ -585,9 +587,10 @@ impl RuntimeConfig {
         Ok(self)
     }
 
-    /// Sets whole-operation Fixup and Foreground Mutation attempt limits.
+    /// Sets per-transaction conflict-retry attempt limits (`1..=256`) for
+    /// Fixup steps and Foreground Mutations.
     pub fn with_attempts(mut self, fixup: u32, foreground: u32) -> Result<Self> {
-        if fixup == 0 || foreground == 0 {
+        if fixup == 0 || fixup > MAX_ATTEMPTS || foreground == 0 || foreground > MAX_ATTEMPTS {
             return Err(Error::invalid_argument());
         }
         self.fixup_attempts = fixup;
@@ -663,13 +666,13 @@ impl RuntimeConfig {
         self.fixup_queue_capacity
     }
 
-    /// Returns the whole-operation Fixup attempt limit.
+    /// Returns the per-transaction Fixup conflict-retry attempt limit.
     #[must_use]
     pub const fn fixup_attempts(&self) -> u32 {
         self.fixup_attempts
     }
 
-    /// Returns the whole-operation Foreground Mutation attempt limit.
+    /// Returns the per-transaction Foreground Mutation conflict-retry attempt limit.
     #[must_use]
     pub const fn foreground_attempts(&self) -> u32 {
         self.foreground_attempts

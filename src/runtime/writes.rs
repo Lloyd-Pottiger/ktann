@@ -25,12 +25,21 @@ use super::OperationContext;
 use super::lifecycle::RetryPolicy;
 use super::reads;
 
-/// One boxed attempt step future, tied to the transaction borrow.
+/// One zero-allocation write-attempt step executed inside [`run_write_attempt`],
+/// [`run_write_step`], or [`run_write_step_budgeted`].
 ///
-/// The explicit `Send` bound keeps the whole-attempt loop's future `Send`
-/// under the Runtime's foreground executor; the higher-ranked transaction
-/// lifetime would otherwise defeat the `Send` analysis.
-pub(crate) type StepFuture<'a, O> = std::pin::Pin<Box<dyn Future<Output = Result<O>> + Send + 'a>>;
+/// Passing both `self` and the transaction by value avoids higher-ranked
+/// borrows across the trait boundary, proving every calling future is `Send`
+/// without per-attempt `Box::pin` heap allocation.
+pub(crate) trait WriteStep<'m, T: WriteTxn, O>: Sized + Send {
+    /// Executes one attempt body against the manifest-validated transaction,
+    /// returning `(self, txn, outcome)` so retry loops reuse the step without
+    /// cloning or re-allocating.
+    fn execute(
+        self,
+        txn: WriteLogicalTxn<'m, T>,
+    ) -> impl Future<Output = (Self, WriteLogicalTxn<'m, T>, Result<StepControl<O>>)> + Send;
+}
 
 /// Control-flow outcome of one write-attempt step inside [`run_write_step`].
 pub(crate) enum StepControl<O> {
@@ -126,73 +135,71 @@ pub(crate) enum AttemptOutcome<O> {
     Retry,
 }
 
-/// Executes one manifest-validated write attempt with full metrics observation.
-///
-/// Commits non-empty mutations, rolls back cleanly on zero-mutation
-/// `Commit`/`Noop`, and returns `Ok(AttemptOutcome::Retry)` on
-/// `StepControl::Retry` or `ErrorKind::RetryableAbort`. Non-retryable errors —
-/// including `ErrorKind::CommitOutcomeUnknown` (ADR 0012) — propagate
-/// immediately without retry.
-pub(crate) async fn run_write_attempt<'b, 'm, B: Backend, O>(
+async fn run_write_attempt_inner<'b, 'm, B: Backend, O: Send, S>(
     backend: &'b B,
     control: &mut WriteControl<'_, B>,
     handle_manifest: &'m IndexManifest,
     operation: Operation,
-    step: impl for<'a> FnOnce(
-        &'a mut WriteLogicalTxn<'m, B::WriteTxn<'b>>,
-    ) -> StepFuture<'a, StepControl<O>>,
-) -> Result<AttemptOutcome<O>> {
+    step: S,
+) -> Result<(S, AttemptOutcome<O>)>
+where
+    S: WriteStep<'m, B::WriteTxn<'b>, O>,
+{
     control.checkpoint()?;
     let mut size = TransactionSize::default();
-    let attempted = async {
-        let mut txn = open_validated_write(backend, handle_manifest).await?;
-        let stepped = step(&mut txn).await;
-        size = txn.size();
-        match stepped {
-            Ok(StepControl::Commit(outcome)) => {
-                if size.mutations() == 0 {
-                    txn.rollback().await;
-                    return Ok(outcome);
+    let (step, attempted) = match open_validated_write(backend, handle_manifest).await {
+        Ok(txn) => {
+            let (step, txn, stepped) = step.execute(txn).await;
+            size = txn.size();
+            let outcome = match stepped {
+                Ok(StepControl::Commit(outcome)) => {
+                    if size.mutations() == 0 {
+                        txn.rollback().await;
+                        Ok(outcome)
+                    } else {
+                        let committed = match control {
+                            WriteControl::Foreground(context) => {
+                                context
+                                    .commit(move |start| async move {
+                                        let commit_started = Instant::now();
+                                        let committed = txn.commit_with(start).await;
+                                        observe_commit(operation, &committed, commit_started);
+                                        committed
+                                    })
+                                    .await
+                            }
+                            WriteControl::Background(cancel) => {
+                                if cancel.is_some_and(CancellationToken::is_cancelled) {
+                                    txn.rollback().await;
+                                    Err(Error::new(ErrorKind::Cancelled))
+                                } else {
+                                    let commit_started = Instant::now();
+                                    let committed = txn.commit().await;
+                                    observe_commit(operation, &committed, commit_started);
+                                    committed
+                                }
+                            }
+                        };
+                        committed.map(|()| outcome)
+                    }
                 }
-                let committed = match control {
-                    WriteControl::Foreground(context) => {
-                        context
-                            .commit(move |start| async move {
-                                let commit_started = Instant::now();
-                                let committed = txn.commit_with(start).await;
-                                observe_commit(operation, &committed, commit_started);
-                                committed
-                            })
-                            .await
-                    }
-                    WriteControl::Background(cancel) => {
-                        if cancel.is_some_and(CancellationToken::is_cancelled) {
-                            txn.rollback().await;
-                            return Err(Error::new(ErrorKind::Cancelled));
-                        }
-                        let commit_started = Instant::now();
-                        let committed = txn.commit().await;
-                        observe_commit(operation, &committed, commit_started);
-                        committed
-                    }
-                };
-                committed.map(|()| outcome)
-            }
-            Ok(StepControl::Noop(outcome)) => {
-                txn.rollback().await;
-                Ok(outcome)
-            }
-            Ok(StepControl::Retry) => {
-                txn.rollback().await;
-                Err(Error::new(ErrorKind::RetryableAbort))
-            }
-            Err(error) => {
-                txn.rollback().await;
-                Err(error)
-            }
+                Ok(StepControl::Noop(outcome)) => {
+                    txn.rollback().await;
+                    Ok(outcome)
+                }
+                Ok(StepControl::Retry) => {
+                    txn.rollback().await;
+                    Err(Error::new(ErrorKind::RetryableAbort))
+                }
+                Err(error) => {
+                    txn.rollback().await;
+                    Err(error)
+                }
+            };
+            (step, outcome)
         }
-    }
-    .await;
+        Err(error) => (step, Err(error)),
+    };
     metrics::write_attempt_finished(
         operation,
         WriteAttemptOutcome::from_result(&attempted),
@@ -200,36 +207,73 @@ pub(crate) async fn run_write_attempt<'b, 'm, B: Backend, O>(
         size.bytes(),
     );
     match attempted {
-        Ok(outcome) => Ok(AttemptOutcome::Done(outcome)),
+        Ok(outcome) => Ok((step, AttemptOutcome::Done(outcome))),
         // The commit boundary is included in the whole-attempt retry;
         // an unknown outcome is returned, never retried.
-        Err(error) if error.kind() == ErrorKind::RetryableAbort => Ok(AttemptOutcome::Retry),
+        Err(error) if error.kind() == ErrorKind::RetryableAbort => {
+            Ok((step, AttemptOutcome::Retry))
+        }
         Err(error) => Err(error),
+    }
+}
+
+/// Executes one manifest-validated write attempt with full metrics observation.
+///
+/// Commits non-empty mutations, rolls back cleanly on zero-mutation
+/// `Commit`/`Noop`, and returns `Ok(AttemptOutcome::Retry)` on
+/// `StepControl::Retry` or `ErrorKind::RetryableAbort`. Non-retryable errors —
+/// including `ErrorKind::CommitOutcomeUnknown` (ADR 0012) — propagate
+/// immediately without retry.
+#[expect(
+    clippy::manual_async_fn,
+    reason = "explicit `+ Send` opaque return keeps spawned callers from leaking WriteStep GAT lifetimes (rustc #100013)"
+)]
+pub(crate) fn run_write_attempt<'b, 'm, B: Backend, O: Send>(
+    backend: &'b B,
+    control: &mut WriteControl<'_, B>,
+    handle_manifest: &'m IndexManifest,
+    operation: Operation,
+    step: impl WriteStep<'m, B::WriteTxn<'b>, O>,
+) -> impl Future<Output = Result<AttemptOutcome<O>>> + Send {
+    async move {
+        run_write_attempt_inner(backend, control, handle_manifest, operation, step)
+            .await
+            .map(|(_, outcome)| outcome)
     }
 }
 
 /// Runs one bounded write operation sharing a caller-owned `failed_attempts`
 /// counter across inner commit retries and any enclosing rediscovery loop.
-pub(crate) async fn run_write_step_budgeted<'b, 'm, B: Backend, O>(
+#[expect(
+    clippy::manual_async_fn,
+    reason = "explicit `+ Send` opaque return keeps spawned callers from leaking WriteStep GAT lifetimes (rustc #100013)"
+)]
+pub(crate) fn run_write_step_budgeted<'b, 'm, B: Backend, O: Send>(
     backend: &'b B,
     mut control: WriteControl<'_, B>,
     handle_manifest: &'m IndexManifest,
     retry: &RetryPolicy,
     failed_attempts: &mut u32,
     operation: Operation,
-    mut step: impl for<'a> FnMut(
-        &'a mut WriteLogicalTxn<'m, B::WriteTxn<'b>>,
-    ) -> StepFuture<'a, StepControl<O>>,
-) -> Result<O> {
-    loop {
-        match run_write_attempt(backend, &mut control, handle_manifest, operation, &mut step)
-            .await?
-        {
-            AttemptOutcome::Done(outcome) => return Ok(outcome),
-            AttemptOutcome::Retry => {
-                retry
-                    .wait_or_exhaust_cancellable(operation, failed_attempts, control.cancel_token())
+    mut step: impl WriteStep<'m, B::WriteTxn<'b>, O>,
+) -> impl Future<Output = Result<O>> + Send {
+    async move {
+        loop {
+            let (returned, outcome) =
+                run_write_attempt_inner(backend, &mut control, handle_manifest, operation, step)
                     .await?;
+            step = returned;
+            match outcome {
+                AttemptOutcome::Done(outcome) => return Ok(outcome),
+                AttemptOutcome::Retry => {
+                    retry
+                        .wait_or_exhaust_cancellable(
+                            operation,
+                            failed_attempts,
+                            control.cancel_token(),
+                        )
+                        .await?;
+                }
             }
         }
     }
@@ -237,35 +281,31 @@ pub(crate) async fn run_write_step_budgeted<'b, 'm, B: Backend, O>(
 
 /// Runs one bounded write operation as a single-loop sequence of whole
 /// attempts with explicit [`StepControl`] outcomes and [`WriteControl`].
-pub(crate) async fn run_write_step<'b, 'm, B: Backend, O>(
+#[expect(
+    clippy::manual_async_fn,
+    reason = "explicit `+ Send` opaque return keeps spawned callers from leaking WriteStep GAT lifetimes (rustc #100013)"
+)]
+pub(crate) fn run_write_step<'b, 'm, B: Backend, O: Send>(
     backend: &'b B,
     control: WriteControl<'_, B>,
     handle_manifest: &'m IndexManifest,
     retry: &RetryPolicy,
     operation: Operation,
-    step: impl for<'a> FnMut(
-        &'a mut WriteLogicalTxn<'m, B::WriteTxn<'b>>,
-    ) -> StepFuture<'a, StepControl<O>>,
-) -> Result<O> {
-    let mut failed_attempts = 0_u32;
-    run_write_step_budgeted(
-        backend,
-        control,
-        handle_manifest,
-        retry,
-        &mut failed_attempts,
-        operation,
-        step,
-    )
-    .await
-}
-
-/// Boxes one attempt step future with the `Send` bound
-/// [`run_write_step`] requires.
-pub(crate) fn boxed_step<'a, O>(
-    future: impl Future<Output = Result<O>> + Send + 'a,
-) -> StepFuture<'a, O> {
-    Box::pin(future)
+    step: impl WriteStep<'m, B::WriteTxn<'b>, O>,
+) -> impl Future<Output = Result<O>> + Send {
+    async move {
+        let mut failed_attempts = 0_u32;
+        run_write_step_budgeted(
+            backend,
+            control,
+            handle_manifest,
+            retry,
+            &mut failed_attempts,
+            operation,
+            step,
+        )
+        .await
+    }
 }
 
 #[cfg(test)]
@@ -279,8 +319,8 @@ pub(super) mod test_backend {
 
     use crate::api::{Error, ErrorKind, Result};
     use crate::storage::backend::{
-        AdmissionBudget, Backend, Capabilities, CommitStart, HardLimits, InsertOutcome, Mutation,
-        ReadOps, ReadTxn, ScanLimits, ScanPage, ScanPageBuilder, WriteTxn,
+        AdmissionBudget, Backend, Capabilities, CommitStart, HardLimits, Mutation, ReadOps,
+        ReadTxn, ScanLimits, ScanPage, ScanPageBuilder, WriteTxn,
     };
     use crate::storage::keys::{self, KeyRange};
 
@@ -518,14 +558,6 @@ pub(super) mod test_backend {
             Ok(())
         }
 
-        async fn insert(&mut self, key: Bytes, value: Bytes) -> Result<InsertOutcome> {
-            if self.view().contains_key(key.as_ref()) {
-                return Ok(InsertOutcome::AlreadyExists);
-            }
-            self.staged.push(StagedOp::Put { key, value });
-            Ok(InsertOutcome::Inserted)
-        }
-
         async fn delete(&mut self, key: Bytes) -> Result<()> {
             self.staged.push(StagedOp::Delete { key });
             Ok(())
@@ -714,6 +746,57 @@ mod tests {
         runtime.shutdown().await.expect("shutdown");
     }
 
+    struct StaticStep<F>(F);
+
+    impl<'m, T: WriteTxn, O: Send, F> WriteStep<'m, T, O> for StaticStep<F>
+    where
+        F: FnMut() -> Result<StepControl<O>> + Send,
+    {
+        async fn execute(
+            mut self,
+            txn: WriteLogicalTxn<'m, T>,
+        ) -> (Self, WriteLogicalTxn<'m, T>, Result<StepControl<O>>) {
+            let outcome = (self.0)();
+            (self, txn, outcome)
+        }
+    }
+
+    struct CreateTreeStep {
+        tree_key: TreeKey,
+        attempts: Option<Arc<AtomicUsize>>,
+    }
+
+    impl<'m, T: WriteTxn> WriteStep<'m, T, bool> for CreateTreeStep {
+        async fn execute(
+            self,
+            mut txn: WriteLogicalTxn<'m, T>,
+        ) -> (Self, WriteLogicalTxn<'m, T>, Result<StepControl<bool>>) {
+            if let Some(attempts) = &self.attempts {
+                attempts.fetch_add(1, Ordering::SeqCst);
+            }
+            let outcome = tree_manifest::create_tree(&mut txn, &self.tree_key)
+                .await
+                .map(|_| StepControl::Commit(true));
+            (self, txn, outcome)
+        }
+    }
+
+    struct ReserveOneStep {
+        tree_key: TreeKey,
+    }
+
+    impl<'m, T: WriteTxn> WriteStep<'m, T, ()> for ReserveOneStep {
+        async fn execute(
+            self,
+            mut txn: WriteLogicalTxn<'m, T>,
+        ) -> (Self, WriteLogicalTxn<'m, T>, Result<StepControl<()>>) {
+            let outcome = tree_manifest::reserve_partition_keys(&mut txn, &self.tree_key, 1)
+                .await
+                .map(|_| StepControl::Commit(()));
+            (self, txn, outcome)
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn zero_mutation_commit_and_noop_roll_back_without_backend_commit() {
         let (backend, runtime, manifest) = setup_index().await;
@@ -727,7 +810,7 @@ mod tests {
             &manifest,
             &retry,
             Operation::Delete,
-            |_txn| boxed_step(async { Ok(StepControl::Commit(42_u32)) }),
+            StaticStep(|| Ok(StepControl::Commit(42_u32))),
         )
         .await
         .expect("zero-mutation commit succeeds");
@@ -742,7 +825,7 @@ mod tests {
             &manifest,
             &retry,
             Operation::SplitFixup,
-            |_txn| boxed_step(async { Ok(StepControl::Noop("idle")) }),
+            StaticStep(|| Ok(StepControl::Noop("idle"))),
         )
         .await
         .expect("noop succeeds");
@@ -769,10 +852,10 @@ mod tests {
                         &manifest_for_fg,
                         &retry,
                         Operation::Insert,
-                        |_txn| {
+                        StaticStep(move || {
                             attempts_fg.fetch_add(1, Ordering::SeqCst);
-                            boxed_step(async { Ok(StepControl::Commit(false)) })
-                        },
+                            Ok(StepControl::Commit(false))
+                        }),
                     )
                     .await?;
                     assert!(!skipped);
@@ -787,12 +870,9 @@ mod tests {
                         &manifest_for_fg,
                         &retry,
                         Operation::Insert,
-                        |txn| {
-                            let tk = tree_key.clone();
-                            boxed_step(async move {
-                                tree_manifest::create_tree(txn, &tk).await?;
-                                Ok(StepControl::Commit(true))
-                            })
+                        CreateTreeStep {
+                            tree_key: tree_key.clone(),
+                            attempts: None,
                         },
                     )
                     .await?;
@@ -826,10 +906,10 @@ mod tests {
             &manifest,
             &retry,
             Operation::MergeFixup,
-            |_txn| {
+            StaticStep(move || {
                 attempts_c.fetch_add(1, Ordering::SeqCst);
-                boxed_step(async { Ok(StepControl::<()>::Retry) })
-            },
+                Ok(StepControl::<()>::Retry)
+            }),
         )
         .await
         .expect_err("retry exhausts");
@@ -860,7 +940,7 @@ mod tests {
                 &manifest,
                 &slow_retry,
                 Operation::SplitFixup,
-                |_txn| boxed_step(async { Ok(StepControl::<()>::Retry) }),
+                StaticStep(|| Ok(StepControl::<()>::Retry)),
             ),
         )
         .await
@@ -880,14 +960,9 @@ mod tests {
             &manifest,
             &retry,
             Operation::SplitFixup,
-            |txn| {
-                let tk = tree_key.clone();
-                let count = Arc::clone(&commit_attempts_c);
-                boxed_step(async move {
-                    count.fetch_add(1, Ordering::SeqCst);
-                    tree_manifest::create_tree(txn, &tk).await?;
-                    Ok(StepControl::Commit(()))
-                })
+            CreateTreeStep {
+                tree_key: tree_key.clone(),
+                attempts: Some(commit_attempts_c),
             },
         )
         .await
@@ -902,13 +977,7 @@ mod tests {
             &manifest,
             &retry,
             Operation::SplitFixup,
-            |txn| {
-                let tk = tree_key.clone();
-                boxed_step(async move {
-                    let _ = tree_manifest::reserve_partition_keys(txn, &tk, 1).await?;
-                    Ok(StepControl::Commit(()))
-                })
-            },
+            ReserveOneStep { tree_key },
         )
         .await
         .expect_err("unknown commit surfaces without retry");

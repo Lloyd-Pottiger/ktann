@@ -4,12 +4,13 @@ use bytes::Bytes;
 use ktann::api::{DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, Metric, Value};
 use ktann::storage::backend::Backend;
 use ktann::storage::keys::{LogicalKey, TreeKey};
-use ktann::storage::membership::{self, DeleteOutcome};
+use ktann::storage::membership::{self, LeafAccumulator, PreparedWrite, WriteSinks};
 use ktann::storage::values::{
     ChildEntry, IndexLifecycle, IndexManifest, LeafEntry, OpaquePayload, PartitionHeader,
-    PartitionSynopsis, PartitionTransition, PersistentValue, RecordLocation, VectorRecord,
+    PartitionSynopsis, PartitionTransition, PersistentValue, RecordLocation, ValueCodec,
+    VectorRecord,
 };
-use ktann::storage::{RecordGroupRead, WriteLogicalTxn};
+use ktann::storage::{MutationBuilder, RecordGroupRead, WriteLogicalTxn};
 
 use crate::support::MemoryBackend;
 use crate::support::builders::{create_committed_tree, id, pk, read_txn, tree_key, write_txn};
@@ -107,6 +108,139 @@ async fn seed_grown_root(backend: &MemoryBackend, manifest: &IndexManifest, key:
     txn.commit().await.expect("commit grown root");
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test helper encoding one insert over the unified prepared membership API"
+)]
+async fn insert_one<T: ktann::storage::backend::WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    manifest: &IndexManifest,
+    deferred: &mut MutationBuilder<'_>,
+    id: &Bytes,
+    record: &VectorRecord,
+    payload: Option<&OpaquePayload>,
+    target: &RecordLocation,
+    entry: &LeafEntry,
+) -> ktann::api::Result<()> {
+    let codec = ValueCodec::for_index(manifest);
+    let encoded_record = Bytes::from(codec.encode(&PersistentValue::VectorRecord(record.clone()))?);
+    let encoded_payload = payload
+        .map(|p| {
+            codec
+                .encode(&PersistentValue::OpaquePayload(p.clone()))
+                .map(Bytes::from)
+        })
+        .transpose()?;
+    let encoded_entry = Bytes::from(codec.encode(&PersistentValue::LeafEntry(entry.clone()))?);
+    let mut leaves = LeafAccumulator::new();
+    membership::insert_prepared_record(
+        txn,
+        &mut WriteSinks {
+            deferred: &mut *deferred,
+            leaves: &mut leaves,
+        },
+        PreparedWrite {
+            id,
+            encoded_record: &encoded_record,
+            encoded_payload: encoded_payload.as_ref(),
+            encoded_entry: &encoded_entry,
+            synopsis_fields: entry.fields(),
+        },
+        target,
+    )
+    .await?;
+    leaves.flush_actionable(txn, deferred).map(|_| ())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test helper encoding one replacement over the unified prepared membership API"
+)]
+async fn replace_one<T: ktann::storage::backend::WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    manifest: &IndexManifest,
+    deferred: &mut MutationBuilder<'_>,
+    id: &Bytes,
+    record: &VectorRecord,
+    payload: Option<&OpaquePayload>,
+    expected: &RecordLocation,
+    target: &RecordLocation,
+    entry: &LeafEntry,
+) -> ktann::api::Result<()> {
+    let index = manifest.logical_index_id();
+    if txn
+        .get_for_update(LogicalKey::Record {
+            index,
+            id: id.clone(),
+        })
+        .await?
+        .is_none()
+    {
+        return Err(ktann::api::Error::new(ErrorKind::Corruption));
+    }
+    let Some(PersistentValue::RecordLocation(location)) = txn
+        .get_for_update(LogicalKey::Location {
+            index,
+            id: id.clone(),
+        })
+        .await?
+    else {
+        return Err(ktann::api::Error::new(ErrorKind::Corruption));
+    };
+    if &location != expected {
+        return Err(ktann::api::Error::new(ErrorKind::Corruption));
+    }
+    let codec = ValueCodec::for_index(manifest);
+    let encoded_record = Bytes::from(codec.encode(&PersistentValue::VectorRecord(record.clone()))?);
+    let encoded_payload = payload
+        .map(|p| {
+            codec
+                .encode(&PersistentValue::OpaquePayload(p.clone()))
+                .map(Bytes::from)
+        })
+        .transpose()?;
+    let encoded_entry = Bytes::from(codec.encode(&PersistentValue::LeafEntry(entry.clone()))?);
+    let mut leaves = LeafAccumulator::new();
+    membership::replace_prepared_record(
+        txn,
+        &mut WriteSinks {
+            deferred: &mut *deferred,
+            leaves: &mut leaves,
+        },
+        PreparedWrite {
+            id,
+            encoded_record: &encoded_record,
+            encoded_payload: encoded_payload.as_ref(),
+            encoded_entry: &encoded_entry,
+            synopsis_fields: entry.fields(),
+        },
+        expected,
+        target,
+    )
+    .await?;
+    leaves.flush_actionable(txn, deferred).map(|_| ())
+}
+
+async fn delete_one<T: ktann::storage::backend::WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    deferred: &mut MutationBuilder<'_>,
+    id: &Bytes,
+) -> ktann::api::Result<Option<RecordLocation>> {
+    let mut leaves = LeafAccumulator::new();
+    let deleted = membership::delete_record_in_batch(
+        txn,
+        &mut WriteSinks {
+            deferred: &mut *deferred,
+            leaves: &mut leaves,
+        },
+        id,
+        None,
+    )
+    .await?;
+    leaves.flush_actionable(txn, deferred)?;
+    Ok(deleted)
+}
+
 async fn insert_committed(
     backend: &MemoryBackend,
     manifest: &IndexManifest,
@@ -118,9 +252,18 @@ async fn insert_committed(
 ) {
     let mut txn = write_txn(backend, manifest).await;
     let mut deferred = txn.mutations();
-    membership::insert_record(&mut txn, &mut deferred, id, record, payload, target, entry)
-        .await
-        .expect("insert");
+    insert_one(
+        &mut txn,
+        manifest,
+        &mut deferred,
+        id,
+        record,
+        payload,
+        target,
+        entry,
+    )
+    .await
+    .expect("insert");
     txn.apply(deferred).await.expect("apply deferred");
     txn.commit().await.expect("commit insert");
 }
@@ -177,8 +320,9 @@ async fn same_leaf_replace_rewrites_entry_payload_and_epoch() {
     {
         let mut txn = write_txn(&backend, &manifest).await;
         let mut deferred = txn.mutations();
-        membership::replace_record(
+        replace_one(
             &mut txn,
+            &manifest,
             &mut deferred,
             &rid(1),
             &record(7),
@@ -212,8 +356,9 @@ async fn same_leaf_replace_rewrites_entry_payload_and_epoch() {
     {
         let mut txn = write_txn(&backend, &manifest).await;
         let mut deferred = txn.mutations();
-        membership::replace_record(
+        replace_one(
             &mut txn,
+            &manifest,
             &mut deferred,
             &rid(1),
             &record(9),
@@ -262,8 +407,9 @@ async fn cross_leaf_and_cross_tree_moves_retarget_membership_and_counts() {
     // A same-tree cross-leaf move from PK 2 to PK 3.
     let mut txn = write_txn(&backend, &manifest).await;
     let mut deferred = txn.mutations();
-    membership::replace_record(
+    replace_one(
         &mut txn,
+        &manifest,
         &mut deferred,
         &rid(1),
         &record(5),
@@ -336,8 +482,9 @@ async fn cross_leaf_and_cross_tree_moves_retarget_membership_and_counts() {
 
     let mut txn = write_txn(&backend, &manifest).await;
     let mut deferred = txn.mutations();
-    membership::replace_record(
+    replace_one(
         &mut txn,
+        &manifest,
         &mut deferred,
         &rid(2),
         &record(3),
@@ -412,12 +559,10 @@ async fn delete_uses_the_stored_location_not_routing() {
     let mut txn = write_txn(&backend, &manifest).await;
     let mut deferred = txn.mutations();
     assert_eq!(
-        membership::delete_record(&mut txn, &mut deferred, &rid(1))
+        delete_one(&mut txn, &mut deferred, &rid(1))
             .await
             .expect("delete"),
-        DeleteOutcome::Deleted {
-            location: stored.clone()
-        }
+        Some(stored.clone())
     );
     txn.apply(deferred).await.expect("apply deferred");
     txn.commit().await.expect("commit delete");
@@ -446,8 +591,9 @@ async fn rollback_discards_the_whole_mutation() {
 
     let mut txn = write_txn(&backend, &manifest).await;
     let mut deferred = txn.mutations();
-    membership::insert_record(
+    insert_one(
         &mut txn,
+        &manifest,
         &mut deferred,
         &rid(1),
         &record(5),
@@ -477,8 +623,9 @@ async fn concurrent_leaf_mutations_conflict_and_retry_cleanly() {
     // Both transactions update-protect the same leaf Header.
     let mut first = write_txn(&backend, &manifest).await;
     let mut first_deferred = first.mutations();
-    membership::insert_record(
+    insert_one(
         &mut first,
+        &manifest,
         &mut first_deferred,
         &rid(1),
         &record(1),
@@ -490,8 +637,9 @@ async fn concurrent_leaf_mutations_conflict_and_retry_cleanly() {
     .expect("first insert");
     let mut second = write_txn(&backend, &manifest).await;
     let mut second_deferred = second.mutations();
-    membership::insert_record(
+    insert_one(
         &mut second,
+        &manifest,
         &mut second_deferred,
         &rid(2),
         &record(2),
@@ -523,8 +671,9 @@ async fn concurrent_leaf_mutations_conflict_and_retry_cleanly() {
     // The retried attempt observes the winner and commits cleanly.
     let mut retry = write_txn(&backend, &manifest).await;
     let mut deferred = retry.mutations();
-    membership::insert_record(
+    insert_one(
         &mut retry,
+        &manifest,
         &mut deferred,
         &rid(2),
         &record(2),
@@ -553,8 +702,9 @@ async fn invalid_caller_input_is_rejected_before_any_write() {
     // Empty Record ID is rejected before any write.
     let mut txn = write_txn(&backend, &manifest).await;
     let mut deferred = txn.mutations();
-    let error = membership::insert_record(
+    let error = insert_one(
         &mut txn,
+        &manifest,
         &mut deferred,
         &Bytes::new(),
         &record(5),
@@ -574,8 +724,9 @@ async fn invalid_caller_input_is_rejected_before_any_write() {
     let mut txn =
         WriteLogicalTxn::bootstrap(raw, backend.hard_limits(), backend.admission_budget());
     let mut deferred = txn.mutations();
-    let error = membership::insert_record(
+    let error = insert_one(
         &mut txn,
+        &manifest,
         &mut deferred,
         &rid(1),
         &record(5),
@@ -586,7 +737,7 @@ async fn invalid_caller_input_is_rejected_before_any_write() {
     .await
     .expect_err("unbound transaction");
     assert_eq!(error.kind(), ErrorKind::InvalidArgument);
-    let error = membership::delete_record(&mut txn, &mut deferred, &rid(1))
+    let error = delete_one(&mut txn, &mut deferred, &rid(1))
         .await
         .expect_err("unbound transaction");
     assert_eq!(error.kind(), ErrorKind::InvalidArgument);
@@ -614,8 +765,9 @@ async fn replace_fails_closed_on_absent_or_stale_membership() {
     // Replacing a record that does not exist is corruption, not an insert.
     let mut txn = write_txn(&backend, &manifest).await;
     let mut deferred = txn.mutations();
-    let error = membership::replace_record(
+    let error = replace_one(
         &mut txn,
+        &manifest,
         &mut deferred,
         &rid(9),
         &record(5),
@@ -632,8 +784,9 @@ async fn replace_fails_closed_on_absent_or_stale_membership() {
     // A stale expected location mismatches the authoritative stored location.
     let mut txn = write_txn(&backend, &manifest).await;
     let mut deferred = txn.mutations();
-    let error = membership::replace_record(
+    let error = replace_one(
         &mut txn,
+        &manifest,
         &mut deferred,
         &rid(1),
         &record(6),
@@ -680,8 +833,9 @@ async fn a_target_that_no_longer_accepts_writes_is_corruption() {
 
     let mut txn = write_txn(&backend, &manifest).await;
     let mut deferred = txn.mutations();
-    let error = membership::insert_record(
+    let error = insert_one(
         &mut txn,
+        &manifest,
         &mut deferred,
         &rid(1),
         &record(5),

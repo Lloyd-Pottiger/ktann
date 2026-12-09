@@ -20,8 +20,8 @@ use bytes::Bytes;
 use crate::api::{DataType, Error, ErrorKind, LogicalIndexId, MAX_FIELDS, Result};
 
 use super::backend::{
-    AdmissionBudget, CommitStart, HardLimits, InsertOutcome, Mutation, ReadOps, ScanItem,
-    ScanLimits, ScanPage, TransactionSize, WriteTxn,
+    AdmissionBudget, CommitStart, HardLimits, Mutation, ReadOps, ScanItem, ScanLimits, ScanPage,
+    TransactionSize, WriteTxn,
 };
 use super::keys::{self, KeyRange, LogicalKey, TreeKey};
 use super::values::{
@@ -1674,6 +1674,16 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         decode_batch(&self.binding, &keys, values)
     }
 
+    /// Reads raw value bytes in input order without update protection,
+    /// populating `read_cache` without decoding `PersistentValue` wrappers.
+    pub(crate) async fn batch_get_raw_plain(
+        &mut self,
+        keys: Vec<LogicalKey>,
+    ) -> Result<Vec<Option<Bytes>>> {
+        let encoded = encode_input_keys(&self.binding, &keys)?;
+        self.batch_get_raw(encoded, false).await
+    }
+
     /// Reads raw value bytes and establishes point conflicts in input order,
     /// populating `read_cache` without decoding `PersistentValue` wrappers.
     pub(crate) async fn batch_get_raw_for_update(
@@ -1851,45 +1861,6 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         let mut mutations = self.mutations();
         mutations.delete(key)?;
         self.apply(mutations).await
-    }
-
-    /// Inserts a typed value only when its key is absent.
-    pub async fn insert(
-        &mut self,
-        key: LogicalKey,
-        value: PersistentValue,
-    ) -> Result<InsertOutcome> {
-        let encoded_key = encode_input_key(&self.binding, &key)?;
-        let encoded_value = Bytes::from(self.binding.codec().encode_for_key(&key, &value)?);
-        check_hard_limits(self.hard_limits, &encoded_key, Some(&encoded_value))?;
-        let bytes = mutation_bytes(&encoded_key, Some(&encoded_value))?;
-
-        // An update-protected read both establishes a conflict on the target key
-        // and decodes the existing value fail-closed, so a duplicate insert is
-        // always validated and conflict-safe regardless of the remaining budget.
-        // The read is served from the transaction-local cache when this
-        // transaction already conflict-established the key.
-        if let Some(existing) = self.get_raw(encoded_key.clone(), true).await? {
-            self.binding.codec().decode(&key, existing)?;
-            return Ok(InsertOutcome::AlreadyExists);
-        }
-
-        let next = self.size.with_charge(1, bytes, self.budget)?;
-        let next_affected = self.add_affected(
-            self.affected_key_bytes(&encoded_key, 3)?
-                .checked_add(encoded_value.len())
-                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?,
-        )?;
-        let outcome = self
-            .raw
-            .insert(encoded_key.clone(), encoded_value.clone())
-            .await?;
-        if outcome == InsertOutcome::Inserted {
-            self.affected_bytes = next_affected;
-            self.size = next;
-            self.cache_write(encoded_key, Some(encoded_value));
-        }
-        Ok(outcome)
     }
 
     /// Validates `builder` against this transaction's binding, hard limits,
@@ -2244,10 +2215,6 @@ mod tests {
         async fn put(&mut self, k: Bytes, v: Bytes) -> Result<()> {
             self.data.insert(k, v);
             Ok(())
-        }
-
-        async fn insert(&mut self, _: Bytes, _: Bytes) -> Result<InsertOutcome> {
-            unreachable!()
         }
 
         async fn delete(&mut self, k: Bytes) -> Result<()> {

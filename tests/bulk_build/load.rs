@@ -13,8 +13,8 @@ use ktann::api::{
 use ktann::bulk::InputSnapshot;
 use ktann::runtime::Runtime;
 use ktann::storage::backend::{
-    AdmissionBudget, Backend, Capabilities, CommitStart, HardLimits, InsertOutcome,
-    Mutation as RawMutation, ReadOps, ScanLimits, ScanPage, WriteTxn,
+    AdmissionBudget, Backend, Capabilities, CommitStart, HardLimits, Mutation as RawMutation,
+    ReadOps, ScanLimits, ScanPage, WriteTxn,
 };
 use ktann::storage::keys::{self, KeyRange};
 use ktann_memory::test_support::{CommitFault, CommitOutcome, TestConfig};
@@ -145,10 +145,6 @@ impl WriteTxn for GatedTxn<'_> {
 
     async fn put(&mut self, k: Bytes, v: Bytes) -> Result<()> {
         self.inner.put(k, v).await
-    }
-
-    async fn insert(&mut self, k: Bytes, v: Bytes) -> Result<InsertOutcome> {
-        self.inner.insert(k, v).await
     }
 
     async fn delete(&mut self, k: Bytes) -> Result<()> {

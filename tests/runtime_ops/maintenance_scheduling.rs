@@ -26,7 +26,7 @@ use ktann::api::{
     DataType, FieldId, FieldSchema, Index, IndexConfig, LogicalIndexId, Metric, Mutation,
     PartitionKey, Record, RuntimeConfig, SearchRequest, Value,
 };
-use ktann::maintenance::{fixup, split};
+use ktann::maintenance::{fixup, merge, split};
 use ktann::runtime::{GraphMaintenance, RetryPolicy, Runtime};
 use ktann::storage::ReadLogicalTxn;
 use ktann::storage::backend::{
@@ -348,24 +348,41 @@ async fn split_completion_cascades_overfull_targets_without_rediscovery() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn successful_step_exhaustion_yields_without_rediscovery() {
-    let backend = backend();
-    let runtime = Runtime::new(backend.clone(), runtime_config(1, 16, 1)).expect("runtime");
+    // A tight mutation budget (max_mutations = 15) bounds each split drain batch
+    // to 4 entries (`1 source + 2 targets + 4*3 = 15`), so splitting a 33-entry
+    // leaf needs 1 expose + 9 drains = 10 steps (> MAX_STEPS_PER_TURN = 8),
+    // exercising turn yielding independently of `fixup_attempts`.
+    let backend = MemoryBackend::with_test_config(TestConfig {
+        admission_budget: AdmissionBudget {
+            max_mutations: 15,
+            max_mutation_bytes: 1 << 20,
+            mutation_key_overhead_bytes: 0,
+        },
+        ..TestConfig::default()
+    });
+    let runtime = Runtime::new(backend.clone(), runtime_config(1, 16, 8)).expect("runtime");
     let index = runtime
-        .create_index("split-yield", index_config(1, 4))
+        .create_index("split-yield", index_config(1, 32))
         .await
         .expect("create index");
-    let mutations = (0..8_u8)
-        .map(|id| Mutation::Insert(record(id, f32::from(id))))
-        .collect();
-    index.batch_mutate(mutations).await.expect("burst insert");
+    for id in 0..33_u8 {
+        index
+            .insert(record(id, f32::from(id)))
+            .await
+            .expect("insert");
+    }
 
     wait_for_ready_partitions(
         &backend,
         &index,
-        4,
-        "split did not yield across one-step executions",
+        32,
+        "split did not yield and resume across per-turn step quanta",
     )
     .await;
+    assert!(
+        !format!("{runtime:?}").contains("yielded: 0"),
+        "expected >= 1 yielded fixup turn across >8 split steps, got {runtime:?}"
+    );
 
     runtime.shutdown().await.expect("shutdown");
 }
@@ -864,14 +881,13 @@ async fn crash_restart_recovers_all_actionable_and_intermediate_states_without_s
         }
     }
 
-    // Bucket 4: advance the undersized leaf into durable Merging state.
-    fixup::advance_partition(
+    // Bucket 4: place the undersized leaf into durable Merging state.
+    merge::begin_merge(
         &backend,
         &manifest,
         &tree_key_for(4),
         underfilled_leaf_4.expect("bucket 4 leaf"),
         &retry,
-        Some(&graph),
     )
     .await
     .expect("begin merge bucket 4");
@@ -986,7 +1002,6 @@ async fn search_is_strictly_read_only_and_enqueues_no_fixups() {
         "search opened a write txn: {counts:?}"
     );
     assert_eq!(counts.put, 0, "search wrote keys: {counts:?}");
-    assert_eq!(counts.insert, 0, "search inserted keys: {counts:?}");
     assert_eq!(counts.delete, 0, "search deleted keys: {counts:?}");
     assert_eq!(counts.batch_mutate, 0, "search batch-mutated: {counts:?}");
     assert_eq!(counts.clear_range, 0, "search cleared ranges: {counts:?}");
@@ -1047,7 +1062,6 @@ async fn search_is_strictly_read_only_and_enqueues_no_fixups() {
     let counts = backend.operation_counts();
     assert_eq!(counts.begin_write, 0, "search triggered writes: {counts:?}");
     assert_eq!(counts.put, 0);
-    assert_eq!(counts.insert, 0);
     assert_eq!(counts.delete, 0);
     assert_eq!(counts.batch_mutate, 0);
     assert_eq!(counts.clear_range, 0);

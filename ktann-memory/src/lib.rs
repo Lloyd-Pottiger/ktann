@@ -21,8 +21,8 @@ use imbl::OrdMap;
 use ktann::api::{Error, ErrorKind, Result};
 use ktann::storage::TransactionSize;
 use ktann::storage::backend::{
-    AdmissionBudget, Backend, Capabilities, CommitStart, HardLimits, InsertOutcome, Mutation,
-    ReadOps, ReadTxn, ScanLimits, ScanPage, ScanPageBuilder, WriteTxn,
+    AdmissionBudget, Backend, Capabilities, CommitStart, HardLimits, Mutation, ReadOps, ReadTxn,
+    ScanLimits, ScanPage, ScanPageBuilder, WriteTxn,
 };
 use ktann::storage::keys::KeyRange;
 
@@ -493,21 +493,6 @@ impl WriteTxn for MemoryWriteTxn<'_> {
         #[cfg(feature = "test-support")]
         self.backend.control.count(|c| c.put += 1);
         self.stage(key, Some(value))
-    }
-
-    async fn insert(&mut self, key: Bytes, value: Bytes) -> Result<InsertOutcome> {
-        #[cfg(feature = "test-support")]
-        self.backend.control.count(|c| c.insert += 1);
-        if value.len() > self.backend.hard_limits().max_value_bytes {
-            return Err(Error::new(ErrorKind::LimitExceeded));
-        }
-        let previous = self.view.lookup(&key)?;
-        self.protect(std::slice::from_ref(&key))?;
-        if previous.is_some() {
-            return Ok(InsertOutcome::AlreadyExists);
-        }
-        self.stage(key, Some(value))?;
-        Ok(InsertOutcome::Inserted)
     }
 
     async fn delete(&mut self, key: Bytes) -> Result<()> {

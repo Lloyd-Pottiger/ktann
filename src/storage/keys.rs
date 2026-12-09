@@ -788,13 +788,6 @@ pub fn location_key(index: LogicalIndexId, id: &Bytes) -> Result<Vec<u8>> {
     record_group_key(index, id, RECORD_LOCATION)
 }
 
-/// Returns the maximum encoded Record Location key length.
-pub(crate) const fn maximum_location_key_len() -> usize {
-    // Index prefix, record-group kind, maximally escaped terminated Record ID,
-    // and Record Location subkind.
-    1 + LOGICAL_INDEX_ID_BYTES + 1 + (2 * MAX_RECORD_ID_BYTES + 2) + 1
-}
-
 /// The Opaque Payload key for `id` in `index`.
 pub fn payload_key(index: LogicalIndexId, id: &Bytes) -> Result<Vec<u8>> {
     record_group_key(index, id, RECORD_PAYLOAD)
@@ -1013,11 +1006,6 @@ pub fn leaf_entry_key(
     bytes.push(SUB_LEAF_ENTRY);
     bytes.extend_from_slice(id);
     Ok(bytes)
-}
-
-/// Returns the maximum encoded Leaf Entry key length for `tree_key`.
-pub(crate) fn maximum_leaf_entry_key_len(tree_key: &TreeKey) -> usize {
-    partition_metadata_key_len(tree_key) + MAX_RECORD_ID_BYTES
 }
 
 /// The Child Entry key for child partition `child` in `partition`.

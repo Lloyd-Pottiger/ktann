@@ -25,35 +25,17 @@ use crate::storage::values::{
     PersistentValue, RecordLocation, ValueCodec, expect_drain_header, expect_header,
     expect_location, expect_synopsis,
 };
-#[cfg(any(test, feature = "test-support"))]
-use crate::storage::values::{LeafEntry, OpaquePayload, VectorRecord};
 use crate::storage::{MutationBuilder, WriteLogicalTxn};
-
-/// The outcome of an idempotent delete.
-#[cfg(any(test, feature = "test-support"))]
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[non_exhaustive]
-pub enum DeleteOutcome {
-    /// The record existed and its whole membership group was deleted; carries
-    /// the exact location it was deleted from, so the caller may offer the
-    /// shrunken leaf to demand-driven maintenance.
-    Deleted {
-        /// The deleted record's authoritative Record Location.
-        location: RecordLocation,
-    },
-    /// No Vector Record with the Record ID exists; nothing was touched.
-    NotFound,
-}
 
 /// Pre-encoded canonical bytes for one validated foreground record write,
 /// reusable across retry attempts without cloning vectors, payloads, or leaf
 /// entries or re-encoding them.
-pub(crate) struct PreparedWrite<'a> {
-    pub(crate) id: &'a Bytes,
-    pub(crate) encoded_record: &'a Bytes,
-    pub(crate) encoded_payload: Option<&'a Bytes>,
-    pub(crate) encoded_entry: &'a Bytes,
-    pub(crate) synopsis_fields: &'a [Value],
+pub struct PreparedWrite<'a> {
+    pub id: &'a Bytes,
+    pub encoded_record: &'a Bytes,
+    pub encoded_payload: Option<&'a Bytes>,
+    pub encoded_entry: &'a Bytes,
+    pub synopsis_fields: &'a [Value],
 }
 
 /// Per-leaf Header and Synopsis write state for one mutation batch.
@@ -72,7 +54,7 @@ pub(crate) struct PreparedWrite<'a> {
 /// committed values and every per-item error are identical to the unbatched
 /// sequence.
 #[derive(Default)]
-pub(crate) struct LeafAccumulator {
+pub struct LeafAccumulator {
     headers: BTreeMap<(TreeKey, PartitionKey), HeaderUpdate>,
     drain_headers: BTreeMap<(TreeKey, PartitionKey), DrainHeader>,
     synopses: BTreeMap<(TreeKey, PartitionKey), SynopsisExpansion>,
@@ -94,7 +76,8 @@ struct SynopsisExpansion {
 
 impl LeafAccumulator {
     /// Creates an empty accumulator.
-    pub(crate) fn new() -> Self {
+    #[must_use]
+    pub fn new() -> Self {
         Self::default()
     }
 
@@ -224,7 +207,7 @@ impl LeafAccumulator {
     /// (`false -> true`) or when an already-oversized `Ready` leaf grows
     /// across a multiple of its configured split threshold
     /// (`entry_count > max && entry_count / max > initial.entry_count / max`).
-    pub(crate) fn flush_actionable<T>(
+    pub fn flush_actionable<T>(
         self,
         txn: &WriteLogicalTxn<'_, T>,
         deferred: &mut MutationBuilder<'_>,
@@ -293,14 +276,15 @@ impl LeafAccumulator {
 /// travel together because every membership write joins the batch's single
 /// backend write call — the record groups queued directly, the accumulated
 /// leaf writes at the accumulator's flush.
-pub(crate) struct WriteSinks<'a, 'manifest> {
+pub struct WriteSinks<'a, 'manifest> {
     /// The shared builder record-group writes queue into.
-    pub(crate) deferred: &'a mut MutationBuilder<'manifest>,
+    pub deferred: &'a mut MutationBuilder<'manifest>,
     /// The per-leaf Header and Synopsis write state.
-    pub(crate) leaves: &'a mut LeafAccumulator,
+    pub leaves: &'a mut LeafAccumulator,
 }
 
-/// Inserts one new Vector Record's complete membership at `target`.
+/// Inserts one pre-encoded record into `target`, queueing raw validated wire
+/// bytes without cloning or re-encoding vectors, payloads, or leaf entries.
 ///
 /// The update-protected Record existence check runs first, so an existing
 /// Record ID fails with [`ErrorKind::RecordAlreadyExists`] before any other
@@ -313,52 +297,7 @@ pub(crate) struct WriteSinks<'a, 'manifest> {
 /// Synopsis are [`ErrorKind::Corruption`]. The Header's exact count and cache
 /// epoch increase by one, and the Synopsis expands with the entry's exact
 /// projection.
-///
-/// On any error the caller must not commit the transaction.
-#[cfg(any(test, feature = "test-support"))]
-pub async fn insert_record<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    deferred: &mut MutationBuilder<'_>,
-    id: &Bytes,
-    record: &VectorRecord,
-    payload: Option<&OpaquePayload>,
-    target: &RecordLocation,
-    entry: &LeafEntry,
-) -> Result<()> {
-    let manifest = txn.require_manifest()?;
-    let codec = ValueCodec::for_index(manifest);
-    let encoded_record = Bytes::from(codec.encode(&PersistentValue::VectorRecord(record.clone()))?);
-    let encoded_payload = payload
-        .map(|p| {
-            codec
-                .encode(&PersistentValue::OpaquePayload(p.clone()))
-                .map(Bytes::from)
-        })
-        .transpose()?;
-    let encoded_entry = Bytes::from(codec.encode(&PersistentValue::LeafEntry(entry.clone()))?);
-    let mut leaves = LeafAccumulator::new();
-    insert_prepared_record(
-        txn,
-        &mut WriteSinks {
-            deferred: &mut *deferred,
-            leaves: &mut leaves,
-        },
-        PreparedWrite {
-            id,
-            encoded_record: &encoded_record,
-            encoded_payload: encoded_payload.as_ref(),
-            encoded_entry: &encoded_entry,
-            synopsis_fields: entry.fields(),
-        },
-        target,
-    )
-    .await?;
-    leaves.flush_actionable(txn, deferred).map(|_| ())
-}
-
-/// Inserts one pre-encoded record into `target`, queueing raw validated wire
-/// bytes without cloning or re-encoding vectors, payloads, or leaf entries.
-pub(crate) async fn insert_prepared_record<T: WriteTxn>(
+pub async fn insert_prepared_record<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     writes: &mut WriteSinks<'_, '_>,
     prepared: PreparedWrite<'_>,
@@ -402,97 +341,12 @@ pub(crate) async fn insert_prepared_record<T: WriteTxn>(
     Ok(())
 }
 
-/// Replaces one existing Vector Record's complete membership, last-write-wins.
-///
-/// The caller routes insert versus replace from a same-snapshot read and
-/// carries the record's exact current location in `expected`; the stored
-/// Record must exist with the same Record ID and the stored Record Location
-/// must equal `expected`, or the mutation fails closed with
-/// [`ErrorKind::Corruption`]. The new Record body replaces the old one, the
-/// Location moves to `target` when it differs, and the Opaque Payload follows
-/// upsert semantics: `Some` replaces the old payload while `None` deletes it.
-///
-/// A same-leaf replacement (`expected == target`) requires the stored Leaf
-/// Entry to exist, rewrites it, and bumps the leaf cache epoch with its exact
-/// count unchanged. A cross-leaf replacement — including a cross-tree move,
-/// since keys embed the Tree Key — deletes the source Leaf Entry (which must
-/// exist), inserts the target Leaf Entry, decrements the source Header
-/// count (which must be positive), and increments the target Header count;
-/// only the cache epochs move by one on both sides. A source accepts the
-/// move-out in any state because it follows the exact stored location; a
-/// target must satisfy the same leaf validation as an insert. Synopses only
-/// ever expand: the target Synopsis expands with the entry's exact projection
-/// and the source Synopsis is left untouched.
-///
-/// Record-group writes for `id` are queued into `deferred`; Header and
-/// Synopsis adjustments accumulate and join the queued writes. On any error
-/// the caller must not commit the transaction.
-#[cfg(any(test, feature = "test-support"))]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "test-support helper taking explicit key id alongside record, payload, locations, and leaf entry"
-)]
-pub async fn replace_record<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    deferred: &mut MutationBuilder<'_>,
-    id: &Bytes,
-    record: &VectorRecord,
-    payload: Option<&OpaquePayload>,
-    expected: &RecordLocation,
-    target: &RecordLocation,
-    entry: &LeafEntry,
-) -> Result<()> {
-    let manifest = txn.require_manifest()?;
-    let index = manifest.logical_index_id();
-    if !txn
-        .exists_validated_for_update(record_key(index, id))
-        .await?
-    {
-        return Err(Error::new(ErrorKind::Corruption));
-    }
-    let location = expect_location(txn.get_for_update(location_key(index, id)).await?)?
-        .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-    if &location != expected {
-        return Err(Error::new(ErrorKind::Corruption));
-    }
-    let codec = ValueCodec::for_index(manifest);
-    let encoded_record = Bytes::from(codec.encode(&PersistentValue::VectorRecord(record.clone()))?);
-    let encoded_payload = payload
-        .map(|p| {
-            codec
-                .encode(&PersistentValue::OpaquePayload(p.clone()))
-                .map(Bytes::from)
-        })
-        .transpose()?;
-    let encoded_entry = Bytes::from(codec.encode(&PersistentValue::LeafEntry(entry.clone()))?);
-
-    let mut leaves = LeafAccumulator::new();
-    replace_prepared_record(
-        txn,
-        &mut WriteSinks {
-            deferred: &mut *deferred,
-            leaves: &mut leaves,
-        },
-        PreparedWrite {
-            id,
-            encoded_record: &encoded_record,
-            encoded_payload: encoded_payload.as_ref(),
-            encoded_entry: &encoded_entry,
-            synopsis_fields: entry.fields(),
-        },
-        expected,
-        target,
-    )
-    .await?;
-    leaves.flush_actionable(txn, deferred).map(|_| ())
-}
-
 /// Replaces one existing pre-encoded record inside a foreground batch.
 ///
 /// The caller must have update-protected and validated this Record/Location
 /// pair in the same transaction, with its location equal to `expected`. No
 /// intervening write may change that pair.
-pub(crate) async fn replace_prepared_record<T: WriteTxn>(
+pub async fn replace_prepared_record<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     writes: &mut WriteSinks<'_, '_>,
     prepared: PreparedWrite<'_>,
@@ -565,59 +419,13 @@ pub(crate) async fn replace_prepared_record<T: WriteTxn>(
     Ok(())
 }
 
-/// Deletes one Vector Record's complete membership, idempotently.
-///
-/// Delete never routes: the exact tree and leaf come from the stored Record
-/// Location. An absent Vector Record returns [`DeleteOutcome::NotFound`] and
-/// touches nothing else; otherwise the Location and the Leaf Entry at the
-/// stored location must exist or the mutation fails closed with
-/// [`ErrorKind::Corruption`]. The Record, Location, Leaf Entry, and any
-/// Opaque Payload deletes are queued into `deferred`, the leaf Header count
-/// decrements (and must be positive) with its cache epoch bumped, and the
-/// Synopsis stays untouched because synopses never shrink. On any error the
-/// caller must not commit the transaction.
-#[cfg(any(test, feature = "test-support"))]
-pub async fn delete_record<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    deferred: &mut MutationBuilder<'_>,
-    id: &Bytes,
-) -> Result<DeleteOutcome> {
-    let mut leaves = LeafAccumulator::new();
-    let outcome = delete_record_inner(
-        txn,
-        &mut WriteSinks {
-            deferred: &mut *deferred,
-            leaves: &mut leaves,
-        },
-        id,
-        None,
-    )
-    .await?;
-    leaves.flush_actionable(txn, deferred)?;
-    Ok(match outcome {
-        Some(location) => DeleteOutcome::Deleted { location },
-        None => DeleteOutcome::NotFound,
-    })
-}
-
-/// Deletes one record inside a foreground mutation batch, returning whether
-/// the record existed.
+/// Deletes one record inside a foreground mutation batch, returning its
+/// deleted [`RecordLocation`] or `None` when the record did not exist.
 ///
 /// When `prefetched_location` is `Some(location)`, the caller must have
 /// already update-protected and validated both `Record(id)` and `Location(id)`
 /// in this transaction so the full `VectorRecord` payload is not decoded twice.
-pub(crate) async fn delete_record_in_batch<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    writes: &mut WriteSinks<'_, '_>,
-    id: &Bytes,
-    prefetched_location: Option<RecordLocation>,
-) -> Result<bool> {
-    Ok(delete_record_inner(txn, writes, id, prefetched_location)
-        .await?
-        .is_some())
-}
-
-async fn delete_record_inner<T: WriteTxn>(
+pub async fn delete_record_in_batch<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     writes: &mut WriteSinks<'_, '_>,
     id: &Bytes,

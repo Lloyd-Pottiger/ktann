@@ -739,7 +739,6 @@ async fn batched_inserts_share_routing_and_apply_writes_once() {
     // The whole attempt lands in one backend write call: every record-group
     // write plus one Header and one changed Synopsis per touched leaf join
     // the single deferred apply.
-    assert_eq!(counts.insert, 0, "unique inserts: {counts:?}");
     assert_eq!(counts.batch_mutate, 1, "one write call: {counts:?}");
     // The Manifest validation is the only update-protected point read: every
     // membership read rides one coalesced batch — routed leaf Headers, incoming

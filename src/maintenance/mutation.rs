@@ -94,22 +94,51 @@ pub(crate) async fn mutate<B: Backend>(
         .map(|_| context.write_routing_control());
     let cache = context.partition_cache();
     let backend = context.backend();
+    struct ApplyAllStep<'a> {
+        kernel: &'a VectorKernel,
+        mutations: &'a [Mutation],
+        prepared: &'a [Option<PreparedRecord>],
+        write_beam_size: u32,
+        cache: &'a crate::search::cache::PartitionCache,
+        routing_control: Option<&'a crate::runtime::routing_graph::RoutingExecution<'a>>,
+    }
+
+    impl<'m, T: WriteTxn> writes::WriteStep<'m, T, MutationReport> for ApplyAllStep<'_> {
+        async fn execute(
+            self,
+            mut txn: WriteLogicalTxn<'m, T>,
+        ) -> (
+            Self,
+            WriteLogicalTxn<'m, T>,
+            Result<writes::StepControl<MutationReport>>,
+        ) {
+            let outcome = apply_all(
+                &mut txn,
+                self.kernel,
+                self.mutations,
+                self.prepared,
+                self.write_beam_size,
+                self.cache,
+                self.routing_control,
+            )
+            .await;
+            (self, txn, outcome)
+        }
+    }
+
     writes::run_write_step(
         backend.as_ref(),
         writes::WriteControl::Foreground(&mut *context),
         handle_manifest,
         &retry,
         operation,
-        |txn| {
-            writes::boxed_step(apply_all(
-                txn,
-                kernel,
-                mutations,
-                &prepared,
-                write_beam_size,
-                &cache,
-                routing_control.as_ref(),
-            ))
+        ApplyAllStep {
+            kernel,
+            mutations,
+            prepared: &prepared,
+            write_beam_size,
+            cache: &cache,
+            routing_control: routing_control.as_ref(),
         },
     )
     .await
@@ -365,6 +394,31 @@ async fn route_all<'a, T: WriteTxn>(
             }
         }
     }
+    if groups.len() > 1 {
+        let index = txn.require_manifest()?.logical_index_id();
+        let root_keys: Vec<LogicalKey> = groups
+            .iter()
+            .map(|group| LogicalKey::Header {
+                index,
+                tree_key: group.tree_key.clone(),
+                partition: PartitionKey::ROOT,
+            })
+            .collect();
+        let root_values = txn.batch_get_raw_plain(root_keys).await?;
+        let missing_manifests: Vec<LogicalKey> = groups
+            .iter()
+            .zip(root_values)
+            .filter_map(|(group, value)| {
+                value.is_none().then(|| LogicalKey::TreeManifest {
+                    index,
+                    tree_key: group.tree_key.clone(),
+                })
+            })
+            .collect();
+        if missing_manifests.len() > 1 {
+            txn.warm_for_update(missing_manifests).await?;
+        }
+    }
     let mut routed_groups = Vec::with_capacity(groups.len());
     for group in groups {
         let routings: Vec<&[f32]> = group
@@ -538,7 +592,9 @@ async fn apply_one<T: WriteTxn>(
             }
         }
         Mutation::Delete(id) => {
-            let existed = membership::delete_record_in_batch(txn, writes, id, expected).await?;
+            let existed = membership::delete_record_in_batch(txn, writes, id, expected)
+                .await?
+                .is_some();
             Ok(MutationOutcome::Deleted { existed })
         }
     }

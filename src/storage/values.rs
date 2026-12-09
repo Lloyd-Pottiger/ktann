@@ -145,27 +145,16 @@ pub const MAX_PAYLOAD_BYTES: usize = crate::api::MAX_PAYLOAD_BYTES;
 /// The maximum encoded Partition Synopsis size.
 pub const MAX_SYNOPSIS_BYTES: usize = MAX_ENCODED_SYNOPSIS_BYTES;
 
-/// Maximum encoded value lengths involved in one leaf relocation transaction.
-pub(crate) struct LeafRelocationValueSizes {
-    pub(crate) leaf_entry: usize,
-    pub(crate) record_location: usize,
-    pub(crate) partition_header: usize,
-    pub(crate) drain_header: usize,
-    pub(crate) partition_synopsis: usize,
-}
+/// Exact encoded byte length of a `DrainHeader` sidecar value.
+pub(crate) const DRAIN_HEADER_ENCODED_LEN: usize = authority::DRAIN_HEADER_ENCODED_LEN;
 
-/// Returns exact worst-case value lengths for the current Manifest and Tree Key.
-pub(crate) fn leaf_relocation_value_sizes(
-    manifest: &IndexManifest,
-    tree_key: &TreeKey,
-) -> Result<LeafRelocationValueSizes> {
-    Ok(LeafRelocationValueSizes {
-        leaf_entry: entry::maximum_leaf_entry_encoded_len(manifest)?,
-        record_location: record::record_location_encoded_len(tree_key),
-        partition_header: authority::MAX_LEAF_PARTITION_HEADER_ENCODED_LEN,
-        drain_header: authority::DRAIN_HEADER_ENCODED_LEN,
-        partition_synopsis: manifest.maximum_synopsis_encoded_len(),
-    })
+/// Maximum encoded byte length of any level-1 (leaf) `PartitionHeader` value.
+pub(crate) const MAX_LEAF_PARTITION_HEADER_ENCODED_LEN: usize =
+    authority::MAX_LEAF_PARTITION_HEADER_ENCODED_LEN;
+
+/// Exact encoded byte length of a `RecordLocation` value for `tree_key`.
+pub(crate) fn record_location_encoded_len(tree_key: &TreeKey) -> usize {
+    record::record_location_encoded_len(tree_key)
 }
 
 pub(crate) const MAX_VALUE_BYTES: usize = 1024 * 1024;

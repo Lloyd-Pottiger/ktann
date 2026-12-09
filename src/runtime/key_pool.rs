@@ -261,19 +261,41 @@ impl PartitionKeyPool {
 
         // Refill from storage in a short, manifest-validated write transaction.
         // Unknown commit outcomes propagate directly without populating the pool.
+        struct ReserveKeysStep<'a> {
+            tree_key: &'a TreeKey,
+        }
+
+        impl<'m, T: crate::storage::backend::WriteTxn>
+            writes::WriteStep<'m, T, tree_manifest::PartitionKeyReservation>
+            for ReserveKeysStep<'_>
+        {
+            async fn execute(
+                self,
+                mut txn: crate::storage::WriteLogicalTxn<'m, T>,
+            ) -> (
+                Self,
+                crate::storage::WriteLogicalTxn<'m, T>,
+                Result<StepControl<tree_manifest::PartitionKeyReservation>>,
+            ) {
+                let outcome = tree_manifest::reserve_partition_keys(
+                    &mut txn,
+                    self.tree_key,
+                    RESERVATION_CHUNK,
+                )
+                .await
+                .map(StepControl::Commit);
+                (self, txn, outcome)
+            }
+        }
+
         let reservation = writes::run_write_step(
             backend,
             writes::WriteControl::Background(cancel),
             manifest,
             retry,
             Operation::SplitFixup,
-            |txn| {
-                let tk = key.tree_key.clone();
-                writes::boxed_step(async move {
-                    let res =
-                        tree_manifest::reserve_partition_keys(txn, &tk, RESERVATION_CHUNK).await?;
-                    Ok(StepControl::Commit(res))
-                })
+            ReserveKeysStep {
+                tree_key: &key.tree_key,
             },
         )
         .await?;

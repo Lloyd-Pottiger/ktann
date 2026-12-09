@@ -13,7 +13,7 @@ use crate::storage::values::{
 };
 use crate::storage::{LogicalRange, LogicalReader, WriteLogicalTxn};
 
-use super::{corrupt, read_header, root_partition};
+use super::{corrupt, read_header};
 
 /// Maximum concurrent discovery pages, independent of the tree's fanout.
 /// Each leg retains the ordinary page bound; at most eight pages are live.
@@ -393,7 +393,7 @@ async fn level_bodies<R: LogicalReader>(
     level: u32,
 ) -> Result<Vec<PartitionKey>> {
     let index = manifest.logical_index_id();
-    let root = root_partition();
+    let root = PartitionKey::ROOT;
     let root_header = read_header(reader, index, tree_key, root).await?;
     if root_header.level() < level {
         return Err(corrupt());
@@ -559,6 +559,44 @@ pub(crate) async fn find_first_ready_peer<R: LogicalReader>(
         }
     }
     Ok(None)
+}
+
+/// Finds one legal same-level `Ready` merge peer (`!= source`) starting with
+/// `source_header.parent_hint()` in O(1) and falling back to root-down level
+/// discovery only on a stale hint or when the hinted parent holds no `Ready`
+/// sibling.
+pub(crate) async fn find_first_ready_peer_with_hint<R: LogicalReader>(
+    reader: &mut R,
+    manifest: &IndexManifest,
+    tree_key: &TreeKey,
+    source: PartitionKey,
+    source_header: PartitionHeader,
+) -> Result<Option<PartitionKey>> {
+    let index = manifest.logical_index_id();
+    let level = source_header.level();
+    if let Some(hint) = source_header.parent_hint()
+        && expect_child_entry(
+            reader
+                .get(LogicalKey::ChildEntry {
+                    index,
+                    tree_key: tree_key.clone(),
+                    partition: hint,
+                    child: source,
+                })
+                .await?,
+        )?
+        .is_some()
+        && let Some((peer, _, _)) =
+            find_first_ready_peer_in_body(reader, manifest, tree_key, hint, source, level, None)
+                .await?
+    {
+        return Ok(Some(peer));
+    }
+    Ok(
+        find_first_ready_peer(reader, manifest, tree_key, level, source, None)
+            .await?
+            .map(|candidate| candidate.partition()),
+    )
 }
 
 #[cfg(test)]

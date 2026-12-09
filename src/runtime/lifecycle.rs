@@ -321,35 +321,28 @@ pub(crate) async fn reserve_index<B: Backend>(
                 derive_rotation_seed(logical_index_id),
             )?;
 
-            let inserted = txn
-                .insert(
-                    name_key,
-                    PersistentValue::IndexNameEntry(IndexNameEntry::new(logical_index_id)),
-                )
-                .await?;
-            if inserted != crate::storage::backend::InsertOutcome::Inserted {
-                return Err(Error::new(ErrorKind::Backend));
-            }
-            txn.put(
+            let mut mutations = txn.mutations();
+            mutations.put(
+                name_key,
+                PersistentValue::IndexNameEntry(IndexNameEntry::new(logical_index_id)),
+            )?;
+            mutations.put(
                 LogicalKey::IndexIdAllocator,
                 PersistentValue::IndexIdAllocator(IndexIdAllocator::new(next_high_water)),
-            )
-            .await?;
-            txn.put(
+            )?;
+            mutations.put(
                 LogicalKey::Manifest(logical_index_id),
                 PersistentValue::IndexManifest(Box::new(manifest.clone())),
-            )
-            .await?;
-
+            )?;
             if let Some(descriptor) = &descriptor {
-                txn.put(
+                mutations.put(
                     LogicalKey::BuildState(logical_index_id),
                     PersistentValue::BuildState(Box::new(
                         crate::storage::values::BuildState::reserved(descriptor.clone()),
                     )),
-                )
-                .await?;
+                )?;
             }
+            txn.apply_final(mutations).await?;
 
             match context.commit(move |start| txn.commit_with(start)).await {
                 Ok(()) => Ok(ReservationAttempt::Complete(CreateOutcome {

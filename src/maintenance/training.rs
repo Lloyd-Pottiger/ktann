@@ -336,7 +336,7 @@ fn check_cancel(cancel: Option<&CancellationToken>) -> Result<()> {
 /// buffers. An absent Vector Record, a malformed `LeafEntry`, or a record that
 /// no longer passes the ingest-time preprocessing contract is Corruption
 /// (ADR 0015).
-async fn load_leaf_source<T: ReadOps>(
+pub(super) async fn load_leaf_source<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     manifest: &IndexManifest,
     tree_key: &TreeKey,

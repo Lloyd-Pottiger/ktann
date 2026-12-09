@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
-use crate::api::{Error, Result, Value, maximum_typed_value_len};
+use crate::api::{Error, Result, Value};
 use crate::search::rabitq::{self, ValidatedRaBitQ};
 
 use super::authority::{PartitionCentroid, decode_partition_centroid, encode_partition_centroid};
@@ -251,24 +251,6 @@ fn encode_leaf_entry_raw(
     );
     encoder.bytes(rabitq_bytes);
     Ok(())
-}
-
-/// Returns the exact maximum encoded Leaf Entry length for one Manifest.
-pub(super) fn maximum_leaf_entry_encoded_len(manifest: &IndexManifest) -> Result<usize> {
-    let field_bytes = manifest
-        .leaf_field_schemas()
-        .iter()
-        .try_fold(0_usize, |size, field| {
-            size.checked_add(maximum_typed_value_len(field.data_type()))
-                .ok_or_else(Error::invalid_argument)
-        })?;
-    let rabitq_bytes = rabitq::encoded_len(manifest.config().dimension())?;
-
-    // Frame, non-Tree-Key typed fields (0 bytes when none), and fixed-length RaBitQ.
-    1_usize
-        .checked_add(field_bytes)
-        .and_then(|size| size.checked_add(rabitq_bytes))
-        .ok_or_else(Error::invalid_argument)
 }
 
 pub(super) fn decode_leaf_entry(

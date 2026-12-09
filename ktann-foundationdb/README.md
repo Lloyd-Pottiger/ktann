@@ -80,8 +80,7 @@ final authority and maps an oversized transaction to `TransactionTooLarge`.
 The tests use dedicated Backend Namespaces and clear their test keys after
 execution. The adapter test runs every in-process case from the unchanged shared
 backend suite, including snapshot consistency, read-your-writes, point conflict
-ranges, item/byte-bounded ordered scan pagination, unique insertion, rollback,
-and atomic range clear. It also lowers the native transaction-size limit on one
+ranges, item/byte-bounded ordered scan pagination, rollback, and atomic range clear. It also lowers the native transaction-size limit on one
 database handle to prove the adapter's `TransactionTooLarge` mapping without
 generating a large cluster workload.
 

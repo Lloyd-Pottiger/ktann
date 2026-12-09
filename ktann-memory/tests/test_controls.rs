@@ -7,8 +7,7 @@
 use bytes::Bytes;
 use ktann::api::ErrorKind;
 use ktann::storage::backend::{
-    AdmissionBudget, Backend, Capabilities, HardLimits, InsertOutcome, ReadOps, ScanLimits,
-    ScanPage, WriteTxn,
+    AdmissionBudget, Backend, Capabilities, HardLimits, ReadOps, ScanLimits, ScanPage, WriteTxn,
 };
 use ktann::storage::keys::KeyRange;
 use ktann_memory::MemoryBackend;
@@ -559,18 +558,26 @@ async fn unknown_applied_fault_does_not_bypass_point_conflicts() {
     let mut second = backend.begin_write().await.expect("begin second");
     assert_eq!(
         first
-            .insert(key(b"unique"), key(b"first"))
+            .get_for_update(key(b"unique"))
             .await
-            .expect("first insert"),
-        InsertOutcome::Inserted,
+            .expect("first read"),
+        None,
     );
     assert_eq!(
         second
-            .insert(key(b"unique"), key(b"second"))
+            .get_for_update(key(b"unique"))
             .await
-            .expect("second insert"),
-        InsertOutcome::Inserted,
+            .expect("second read"),
+        None,
     );
+    first
+        .put(key(b"unique"), key(b"first"))
+        .await
+        .expect("first put");
+    second
+        .put(key(b"unique"), key(b"second"))
+        .await
+        .expect("second put");
 
     first.commit().await.expect("first commit");
     backend

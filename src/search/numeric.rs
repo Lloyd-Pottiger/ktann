@@ -65,8 +65,8 @@ impl MetricKernel {
     /// The fixed cosine weight penalizes diffuse leaves; build and write distances stay geometric.
     #[inline]
     pub(crate) fn leaf_routing_score(self, distance: f64, dispersion: f64) -> f64 {
-        if self.is_cosine() && dispersion > 0.0 {
-            distance + 0.1 * dispersion
+        if self.is_cosine() {
+            apply_cosine_dispersion(distance, dispersion)
         } else {
             distance
         }
@@ -311,6 +311,19 @@ impl VectorKernel {
     #[inline]
     pub(crate) fn placement_distance_f64(&self, routing: &[f32], centroid: &[f32]) -> f64 {
         self.metric.placement_distance_f64(routing, centroid)
+    }
+}
+
+/// Fixed Cosine leaf-dispersion routing penalty weight.
+const COSINE_DISPERSION_WEIGHT: f64 = 0.1;
+
+/// Applies the Cosine leaf-dispersion routing penalty to a raw distance.
+#[inline]
+pub(crate) fn apply_cosine_dispersion(distance: f64, dispersion: f64) -> f64 {
+    if dispersion > 0.0 {
+        distance + COSINE_DISPERSION_WEIGHT * dispersion
+    } else {
+        distance
     }
 }
 

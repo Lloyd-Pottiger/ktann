@@ -27,7 +27,6 @@ use xxhash_rust::xxh3::Xxh3;
 
 use crate::api::{PartitionKey, VerifyIssueKind, typed_order};
 use crate::storage::keys::TreeKey;
-use crate::storage::topology::root_partition;
 use crate::storage::values::{
     CHILD_DELTA_WINDOW, ChildEntry, DrainHeader, FieldSynopsis, IndexManifest, LeafEntry,
     PartitionCentroid, PartitionHeader, PartitionState, PartitionSynopsis, PartitionTransition,
@@ -366,7 +365,7 @@ impl TopologyLedger {
             cx.issue(
                 VerifyIssueKind::Reachability,
                 Some(&tree_key),
-                Some(root_partition()),
+                Some(PartitionKey::ROOT),
                 None,
             );
             cx.release_memory(tree_manifest_bytes(&tree_key));

@@ -29,7 +29,10 @@ Foreground writes execute along a single atomic pipeline across
 4. **Grouped tree descent (`descend_grouped_with_beam`)**: For inserts and
    upserts, group vectors by distinct Tree Key so each steady-state tree reads
    only `Header(PartitionKey::ROOT)` (skipping `TreeManifest`) and each visited
-   internal partition once per attempt:
+   internal partition once per attempt; batches spanning multiple Tree Keys
+   coalesce all initial `Header(PartitionKey::ROOT)` reads into one plain
+   `batch_get` (and coalesce missing `TreeManifest` locks into one
+   `warm_for_update` when creating multiple new trees):
    - Missing Tree Keys lazily create the `TreeManifest` and initial empty level-1
      root (`tree_manifest::create_tree`); concurrent racers retry on unique
      insertion conflict.
@@ -210,20 +213,34 @@ protocol (`Ready -> DrainingSplit -> completed`):
 
 ### 4.2 Drain
 
-Each drain iteration reads a bounded lowest-key source-entry page from the
-validated snapshot (extracting leaf Record IDs directly from raw keys without
-decoding `LeafEntry` payloads), loads `VectorRecord`s and computes routing
-vectors/distances in that read snapshot, closes that snapshot, opens a short
-write transaction, and revalidates raw `LeafEntry` + `RecordLocation` keys
-without reading `VectorRecord`s or running FWHT inside the write transaction.
+Split and merge share one two-phase bounded drain engine
+([`maintenance::drain`](../../src/maintenance/drain.rs)). Each drain iteration
+scans the source's lowest-key entries across bounded `1 MiB` pages inside one
+validated read snapshot (extracting leaf Record IDs directly from raw keys
+without decoding `LeafEntry` payloads), cuts the batch dynamically against
+actual scanned key/value byte lengths, distinct target counts, `AdmissionBudget`,
+and `MAX_TXN_AFFECTED_BYTES` (failing closed with `LimitExceeded` if even one
+entry cannot fit), loads `VectorRecord`s and computes routing vectors/distances
+in that read snapshot, closes the snapshot, opens a short write transaction, and
+revalidates raw `LeafEntry` + `RecordLocation` (or `ChildEntry`) keys without
+reading `VectorRecord`s or running FWHT inside the write transaction. The driver
+passes its already-locked source and target headers/sidecars directly into
+`storage::topology::relocation`, avoiding redundant header reads and decodes.
 Each still-present entry copies its validated raw `LeafEntry` bytes verbatim to
 its chosen target (skipping concurrently deleted entries; any remaining
 inconsistency is `Corruption`):
 
-- Leaf relocation derives the largest batch fitting the `AdmissionBudget`
-  (accounting for worst-case two-target split or distinct-target merge charges),
-  capped at `2 * max_leaf_partition_entries` so newly-split leaves (`max + 1`)
-  drain in a single transaction instead of leaving a one-entry tail.
+- Leaf drain batches cut dynamically from actual scanned entry byte lengths and
+  distinct targets (for merge, cutting the scanned prefix via
+  `cut_merge_prefix` against actual distinct selected targets so Bloom/String
+  schemas with few targets do not collapse), capped at
+  `2 * max_leaf_partition_entries` so newly-split leaves (`max + 1`) drain in a
+  single transaction instead of leaving a one-entry tail.
+- Internal drain batches cut dynamically from actual scanned `ChildEntry` byte
+  lengths up to a `4 MiB` physical mutation byte target (capped by
+  `AdmissionBudget`, `MAX_TXN_AFFECTED_BYTES`, and `1,024` Child Entries per
+  transaction), reducing internal drain transactions and `ChildDelta` epoch
+  bumps on high-dimensional indexes.
 - Level-1 split draining writes target `DrainHeader` (and `DrainSynopsis` when
   present) and validates `drain.source() == source` directly from `DrainHeader`
   without ever reading or locking `Header(target)` — keeping primary `Header`
@@ -242,11 +259,12 @@ split, completion also atomically folds each target's `DrainHeader` into primary
 `Header` (`entry_count = header + drain`, `cache_epoch = header + drain + 1`),
 unions `DrainSynopsis` into `Synopsis` when present, and deletes both sidecar
 keys. Every internal membership commit (`split_leaf_atomic`, `expose_split`,
-`relocate_child_entries`, `finalize_split`, `finalize_merge`, and root split
-promotion) increments the touched internal partition's `Header::cache_epoch` by
-`+1`, increments `child_edits` by `added.len() + removed.len()`, updates
-`child_digest`, stages one `ChildDelta` at `new_cache_epoch`, and deletes any
-expired `ChildDelta` at `new_cache_epoch - CHILD_DELTA_WINDOW`. On non-root completion, the transaction
+`relocate_child_entries`, `finalize_split`, `merge_leaf_atomic`,
+`finalize_merge`, and root split promotion) increments the touched internal
+partition's `Header::cache_epoch` by `+1`, increments `child_edits` by
+`added.len() + removed.len()`, updates `child_digest`, stages one `ChildDelta`
+at `new_cache_epoch`, and deletes any expired `ChildDelta` at
+`new_cache_epoch - CHILD_DELTA_WINDOW`. On non-root completion, the transaction
 resolves and update-protects the unique incoming `ChildEntry` via
 `resolve_and_lock_parent` and removes the source via transactional range clear
 or bounded point deletes of its fixed metadata keys (plus any retained internal
@@ -258,20 +276,70 @@ or bounded point deletes of its fixed metadata keys (plus any retained internal
 
 ## 5. Merge
 
-A worker encountering an eligible undersized non-root `Ready` partition resolves
-and locks its parent via `resolve_and_lock_parent` and verifies at least one
-legal same-level `Ready` target exists before setting `Merging` (scanning raw
-`ChildEntry` keys in bounded chunks and short-circuiting on the first `Ready`
-peer). `Merging` stores no fixed target and no drain cursor: each batch selects
-current `Ready` targets via bounded O(log N) cached/HNSW top-`K` (`K = 16`)
-descent under `clustering_metric` (reading `Header`s only for top-`K` peers,
-falling back to a stop-on-first-`Ready` peer scan only when all top-`K`
-candidates are non-`Ready`) and moves entries atomically using the raw
-zero-`VectorRecord` relocation path. If no `Ready` target exists, the searchable
-`Merging` source remains and reports `FixupExecution::Stalled`; it never creates
-a target or reverts to `Ready`. Once exact count hits `0`, completion resolves
-and validates the incoming edge via `resolve_and_lock_parent` and removes the
-source prefix or fixed metadata keys atomically without changing target state.
+A merge uses a 1-transaction atomic fast path (`merge_leaf_atomic`) for quiet
+undersized non-root level-1 leaves, falling back within the same transaction to
+the multi-step reselect-then-drain protocol (`Ready -> Merging -> completed`)
+for concurrently mutated leaves, leaves whose planned targets/witness leave
+`Ready`, over-budget leaves, and all internal partitions (`level > 1`)
+([ADR 0008](../adr/0008-reselect-merge-targets.md)).
+
+### 5.1 1-transaction atomic leaf merge (`merge_leaf_atomic`)
+
+When `merge::advance_observed` observes an undersized non-root `Ready` leaf
+(`level == 1`, `partition != PartitionKey(1)`,
+`entry_count < min_leaf_partition_entries`):
+
+1. **Snapshot plan outside write locks (`merge_leaf_start`)**: Reusing the
+   caller's validated read snapshot at `snapshot_epoch = Header(L).cache_epoch()`:
+   - **Empty leaf (`entry_count == 0`)**: locate one legal same-level `Ready`
+     witness peer (`!= L`) via O(1) advisory `parent_hint` lookup with
+     root-down fallback; if none exists, return `NoReadyTarget` without opening
+     a write transaction.
+   - **Non-empty leaf (`0 < entry_count < min_leaf`)**: if the minimum mutation
+     count alone exceeds `AdmissionBudget::max_mutations`, skip planning and go
+     straight to `begin_merge`. Otherwise scan all validated raw `LeafEntry`
+     pairs (`training::load_leaf_source`, failing closed if the count disagrees
+     with `Header(L).entry_count()`), load preprocessed routing vectors, select
+     per-entry `Ready` targets via bounded O(log N) top-`K` (`K = 16`) descent,
+     and close the read snapshot (returning `NoReadyTarget` if none exists).
+2. **Atomic commit (`cache_epoch == snapshot_epoch`)**: Inside `merge_or_begin`,
+   update-protect `Header(L)` (revalidating `Ready && level == 1 && entry_count
+   < min_leaf`). When `cache_epoch == snapshot_epoch`, coalesce
+   `[Header(parent_hint)?, ChildEntry(parent_hint, L)?, Header(witness | T_i)...,
+   Synopsis(T_i)...]` into one `warm_for_update` round trip, revalidate that the
+   witness or every distinct target `T_i` remains `Ready` at level 1, and
+   resolve/lock the parent via `resolve_and_lock_parent`. For non-empty leaves,
+   copy raw `LeafEntry` bytes verbatim, repoint `RecordLocation`s (write-conflicting
+   any racing remote mutation), increment target `Header`s/`Synopsis`es and
+   update target `MaintenanceHint`s. For both empty and non-empty leaves, delete
+   `ChildEntry(P, L)`, update `Header(P)` (`entry_count - 1`, `cache_epoch + 1`,
+   `child_edits + 1`, homomorphic `child_digest - H(L)`), stage ONE
+   `ChildDelta(P, new_epoch) = { added: [], removed: [L] }` (plus window expiry
+   delete), update `MaintenanceHint(P)`, delete `MaintenanceHint(L)`, and retire
+   `L` via `TransactionalClear` or `PointDeletes` whenever the staged mutations
+   fit `AdmissionBudget` and `MAX_TXN_AFFECTED_BYTES`.
+3. **Same-transaction `begin_merge` fallback**: If `cache_epoch` changed, any
+   target or witness left `Ready`, or staging exceeds `AdmissionBudget` /
+   `MAX_TXN_AFFECTED_BYTES`, the exact same transaction falls back to
+   `begin_merge` (`Ready -> Merging`, or `NoReadyTarget` if no legal `Ready`
+   peer remains).
+
+### 5.2 Multi-transaction reselect-then-drain (`Merging`)
+
+Fallback leaf merges and all internal merges (`level > 1`) lock `source`'s
+incoming edge and verify at least one legal same-level `Ready` target exists
+before setting `Merging` (scanning raw `ChildEntry` keys in bounded chunks and
+short-circuiting on the first `Ready` peer). `Merging` stores no fixed target
+and no drain cursor: each batch selects current `Ready` targets via bounded
+O(log N) cached/HNSW top-`K` (`K = 16`) descent under `clustering_metric`
+(reading `Header`s only for top-`K` peers, falling back to a
+stop-on-first-`Ready` peer scan only when all top-`K` candidates are
+non-`Ready`) and moves entries atomically using the raw zero-`VectorRecord`
+relocation path. If no `Ready` target exists, the searchable `Merging` source
+remains and reports `FixupExecution::Stalled`; it never creates a target or
+reverts to `Ready`. Once exact count hits `0`, completion resolves and validates
+the incoming edge via `resolve_and_lock_parent` and removes the source prefix or
+fixed metadata keys atomically without changing target state.
 
 ## 6. Contention and recovery
 
@@ -282,9 +350,9 @@ whole mutation from a fresh snapshot. Externally rediscovered `DrainingSplit` or
 before takeover; same-process work and retries continue without delay.
 
 All transitions update hash-sharded `MaintenanceHint` keys atomically in the
-same transaction (`split_leaf_atomic`, `expose_split`, `begin_merge`, merge
-relocations, and completion/retirement across both clear-range and point-delete
-branches).
+same transaction (`split_leaf_atomic`, `expose_split`, `merge_leaf_atomic`,
+`begin_merge`, merge relocations, and completion/retirement across both
+clear-range and point-delete branches).
 Natural invariant violations fail closed as `Corruption` without automatic
 repair.
 
@@ -308,11 +376,12 @@ single-partition write transactions:
    single-partition transaction with zero parent lock contention; crash recovery
    resumes cleanly because `MaintenanceHint` stays on the draining source until
    finalization.
-2. **Steady-state `Ready` graph fixups**: `fixup::action` dispatches `Ready`
-   internal partitions with `needs_graph_maintenance` (missing graph at
-   `>= 64` entries, edit drift `child_edits - graph_edits >= graph_drift_soft`,
-   or stale graph at `< 64` entries) to `graph::advance_observed` whenever the
-   partition is not already eligible for split or merge.
+2. **Steady-state `Ready` graph fixups**: `storage::maintenance_hints::classify`
+   dispatches `Ready` internal partitions with `needs_graph_maintenance`
+   (missing graph at `>= 64` entries, edit drift
+   `child_edits - graph_edits >= graph_drift_soft`, or stale graph at `< 64`
+   entries) to `graph::advance_observed` whenever the partition is not already
+   eligible for split or merge.
 3. **Livelock-free single-partition publication**: `GraphMaintenance` deduplicates
    local rebuilds per partition and bounds concurrent blocking builds by
    worker count. Builds load the snapshot internal body (reusing warm

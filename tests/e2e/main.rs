@@ -31,6 +31,7 @@ use ktann::runtime::Runtime;
 use ktann::storage::LogicalRange;
 use ktann::storage::backend::HardLimits;
 use ktann::storage::keys::{LogicalKey, TreeKey};
+use ktann::storage::topology::MergeStart;
 use ktann::storage::values::PartitionState;
 
 #[path = "../support/mod.rs"]
@@ -777,7 +778,6 @@ impl Harness {
                 (
                     after.begin_write,
                     after.put,
-                    after.insert,
                     after.delete,
                     after.batch_mutate,
                     after.clear_range,
@@ -785,7 +785,6 @@ impl Harness {
                 (
                     before.begin_write,
                     before.put,
-                    before.insert,
                     before.delete,
                     before.batch_mutate,
                     before.clear_range,
@@ -990,10 +989,32 @@ impl Harness {
     }
 
     async fn merge_step(&mut self, directive: &Directive) -> String {
-        directive.validate_args(&["tree", "partition"], &[], &[]);
+        directive.validate_args(&["tree", "partition"], &["begin"], &[]);
         let Some((tree_key, source)) = self.maintenance_source(directive, Work::Merge).await else {
             return "idle: nothing to merge\n".to_string();
         };
+        if directive.flag("begin") {
+            let backend = self.backend();
+            let manifest = support::read_manifest(backend, self.index().logical_index_id()).await;
+            return match merge::begin_merge(
+                backend,
+                &manifest,
+                &tree_key,
+                source,
+                &topology_probe::retry(),
+            )
+            .await
+            {
+                Ok(MergeStart::Started | MergeStart::AlreadyMerging) => {
+                    format!("pk={}: began\n", source.get())
+                }
+                Ok(MergeStart::NotEligible | MergeStart::NoReadyTarget) => {
+                    format!("pk={}: idle\n", source.get())
+                }
+                Ok(other) => panic!("unexpected merge start {other:?}"),
+                Err(error) => format!("pk={}: error {:?}\n", source.get(), error.kind()),
+            };
+        }
         match self.advance_merge_once(&tree_key, source).await {
             Ok(outcome) => format!("pk={}: {}\n", source.get(), describe_merge(&outcome)),
             Err(error) => format!("pk={}: error {:?}\n", source.get(), error.kind()),

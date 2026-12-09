@@ -3,7 +3,7 @@ use super::*;
 use crate::api::{IndexConfig, LogicalIndexId, Metric};
 use crate::storage::ReadLogicalTxn;
 use crate::storage::backend::{
-    AdmissionBudget, CommitStart, HardLimits, InsertOutcome, Mutation, ReadOps, ScanPage,
+    AdmissionBudget, CommitStart, HardLimits, Mutation, ReadOps, ScanPage,
 };
 use crate::storage::keys;
 use crate::storage::test_support::{MockReadTxn, pk};
@@ -45,9 +45,6 @@ impl WriteTxn for ProofTxn {
         self.read.batch_get(keys).await
     }
     async fn put(&mut self, _: Bytes, _: Bytes) -> Result<()> {
-        unreachable!("proof only reads")
-    }
-    async fn insert(&mut self, _: Bytes, _: Bytes) -> Result<InsertOutcome> {
         unreachable!("proof only reads")
     }
     async fn delete(&mut self, _: Bytes) -> Result<()> {

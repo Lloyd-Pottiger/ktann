@@ -24,7 +24,7 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result};
-use crate::observe::labels::Operation;
+use crate::observe::labels::{FixupKind, Operation};
 use crate::runtime::{reads, writes};
 use crate::search::cache;
 use crate::search::local_hnsw::{
@@ -32,7 +32,6 @@ use crate::search::local_hnsw::{
     persistence::{self, GraphSource},
 };
 use crate::search::numeric::MetricKernel;
-use crate::storage::MutationBuilder;
 use crate::storage::backend::{Backend, ScanLimits, WriteTxn};
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::maintenance_hints;
@@ -40,31 +39,15 @@ use crate::storage::values::{
     GRAPH_MIN_NODES, IndexManifest, MAX_GRAPH_NODES, PartitionHeader, PartitionState,
     PartitionTransition, PersistentValue, expect_graph_descriptor, expect_header,
 };
+use crate::storage::{MutationBuilder, WriteLogicalTxn};
 
-use super::fixup::StepContext;
+use super::fixup::{StepContext, StepOutcome, StepStatus};
 
 /// Bounded scan page limits used when loading a cold internal body for graph build.
 const GRAPH_BODY_SCAN_LIMITS: ScanLimits = ScanLimits {
     item_limit: 4_096,
     byte_limit: 1_048_576,
 };
-
-/// What one decoupled asynchronous graph maintenance step did.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[non_exhaustive]
-pub enum Advance {
-    /// No graph work was needed, the partition transitioned concurrently, or
-    /// another local worker is already building this partition's graph.
-    Idle,
-    /// Built and published a complete partition-local HNSW graph at `graph_epoch`.
-    Built {
-        /// Snapshot `cache_epoch` published as `header.graph_epoch()`.
-        graph_epoch: u64,
-    },
-    /// Dropped a stale persisted graph after the partition fell below
-    /// `GRAPH_MIN_NODES`.
-    Dropped,
-}
 
 /// Partition state under which a graph build is published.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -88,9 +71,6 @@ impl BuildTarget {
 }
 
 /// Runs one asynchronous graph step from an already-validated authority snapshot.
-///
-/// Returns `(step, still_actionable)` so the Runtime Fixup worker can settle
-/// immediately with zero extra read RTT when the committed Header is healthy.
 pub(crate) async fn advance_observed<B: Backend>(
     backend: &B,
     manifest: &IndexManifest,
@@ -98,31 +78,41 @@ pub(crate) async fn advance_observed<B: Backend>(
     partition: PartitionKey,
     ctx: StepContext<'_, B>,
     authority: reads::PartitionRead<'_, B::ReadTxn<'_>>,
-) -> Result<(Advance, bool)> {
+) -> Result<StepOutcome> {
     let header = authority.header;
-    if manifest.config().local_graph().is_none()
+    let status = if manifest.config().local_graph().is_none()
         || header.level() <= 1
         || !matches!(header.transition(), PartitionTransition::Ready)
     {
-        return Ok((Advance::Idle, false));
-    }
-    if header.entry_count() < GRAPH_MIN_NODES {
+        StepStatus::Idle {
+            wait_for_completion: false,
+        }
+    } else if header.entry_count() < GRAPH_MIN_NODES {
         drop(authority);
         if header.graph_epoch() == 0 {
-            return Ok((Advance::Idle, false));
+            StepStatus::Idle {
+                wait_for_completion: false,
+            }
+        } else {
+            drop_stale_graph(backend, manifest, tree_key, partition, ctx).await?
         }
-        return drop_stale_graph(backend, manifest, tree_key, partition, ctx).await;
-    }
-    build_and_publish(
-        backend,
-        manifest,
-        tree_key,
-        partition,
-        BuildTarget::Ready,
-        ctx,
-        authority,
-    )
-    .await
+    } else {
+        build_and_publish(
+            backend,
+            manifest,
+            tree_key,
+            partition,
+            BuildTarget::Ready,
+            ctx,
+            authority,
+        )
+        .await?
+    };
+    Ok(StepOutcome {
+        kind: FixupKind::Graph,
+        status,
+        followups: Vec::new(),
+    })
 }
 
 /// Builds and commits an independent single-partition graph for one
@@ -131,7 +121,7 @@ pub(crate) async fn advance_observed<B: Backend>(
 ///
 /// A crash between target graph commits and `finalize_split` leaves the
 /// persistent `MaintenanceHint` on the `DrainingSplit` source; recovery
-/// observes already-built targets (`graph_epoch > 0`) as `Idle` and finishes
+/// observes already-built targets (`graph_epoch > 0`) as idle and finishes
 /// the remaining target and finalization cleanly.
 pub(crate) async fn build_target_before_finalize<B: Backend>(
     backend: &B,
@@ -139,13 +129,13 @@ pub(crate) async fn build_target_before_finalize<B: Backend>(
     tree_key: &TreeKey,
     target: PartitionKey,
     ctx: StepContext<'_, B>,
-) -> Result<Advance> {
+) -> Result<()> {
     if manifest.config().local_graph().is_none() {
-        return Ok(Advance::Idle);
+        return Ok(());
     }
     let Some(authority) = reads::open_authority_read(backend, manifest, tree_key, target).await?
     else {
-        return Ok(Advance::Idle);
+        return Ok(());
     };
     if authority.header.level() <= 1
         || !matches!(
@@ -155,9 +145,9 @@ pub(crate) async fn build_target_before_finalize<B: Backend>(
         || authority.header.graph_epoch() > 0
         || authority.header.entry_count() < GRAPH_MIN_NODES
     {
-        return Ok(Advance::Idle);
+        return Ok(());
     }
-    build_and_publish(
+    let _ = build_and_publish(
         backend,
         manifest,
         tree_key,
@@ -166,8 +156,8 @@ pub(crate) async fn build_target_before_finalize<B: Backend>(
         ctx,
         authority,
     )
-    .await
-    .map(|(step, _)| step)
+    .await?;
+    Ok(())
 }
 
 /// Reads the snapshot internal body (reusing warm cache or `ChildDelta`
@@ -185,9 +175,11 @@ async fn build_and_publish<B: Backend>(
     target: BuildTarget,
     ctx: StepContext<'_, B>,
     authority: reads::PartitionRead<'_, B::ReadTxn<'_>>,
-) -> Result<(Advance, bool)> {
+) -> Result<StepStatus> {
     let Some(graph_config) = manifest.config().local_graph() else {
-        return Ok((Advance::Idle, false));
+        return Ok(StepStatus::Idle {
+            wait_for_completion: false,
+        });
     };
     let build_header = authority.header;
     let max_build_nodes = manifest
@@ -201,7 +193,9 @@ async fn build_and_publish<B: Backend>(
         BuildTarget::ReceivingSplit => true,
     };
     if !needs_build || build_header.entry_count() > max_build_nodes {
-        return Ok((Advance::Idle, false));
+        return Ok(StepStatus::Idle {
+            wait_for_completion: false,
+        });
     }
     let build_epoch = build_header.cache_epoch();
     let build_edits = build_header.child_edits();
@@ -213,7 +207,11 @@ async fn build_and_publish<B: Backend>(
     let dedup_guard = match ctx.graph {
         Some(graph_maint) => match graph_maint.try_begin_rebuild(index, tree_key, partition)? {
             Some(guard) => Some(guard),
-            None => return Ok((Advance::Idle, false)),
+            None => {
+                return Ok(StepStatus::Idle {
+                    wait_for_completion: false,
+                });
+            }
         },
         None => {
             check_cancel(ctx.cancel)?;
@@ -261,6 +259,42 @@ async fn build_and_publish<B: Backend>(
 
     // Every `RetryableAbort` retry commits the same prepared records; fencing
     // requires only monotonic `graph_epoch < build_epoch`.
+    struct CommitGraphStep<'a> {
+        manifest: &'a IndexManifest,
+        tree_key: &'a TreeKey,
+        partition: PartitionKey,
+        build_header: PartitionHeader,
+        build_epoch: u64,
+        build_edits: u64,
+        target: BuildTarget,
+        records: &'a persistence::GraphRecords,
+    }
+
+    impl<'m, T: WriteTxn> writes::WriteStep<'m, T, StepStatus> for CommitGraphStep<'_> {
+        async fn execute(
+            self,
+            mut txn: WriteLogicalTxn<'m, T>,
+        ) -> (
+            Self,
+            WriteLogicalTxn<'m, T>,
+            Result<writes::StepControl<StepStatus>>,
+        ) {
+            let outcome = commit_built_graph(
+                &mut txn,
+                self.manifest,
+                self.tree_key,
+                self.partition,
+                self.build_header,
+                self.build_epoch,
+                self.build_edits,
+                self.target,
+                self.records,
+            )
+            .await;
+            (self, txn, outcome)
+        }
+    }
+
     let records = &prepared.records;
     let outcome = writes::run_write_step(
         backend,
@@ -268,26 +302,20 @@ async fn build_and_publish<B: Backend>(
         manifest,
         ctx.retry,
         Operation::GraphFixup,
-        |txn| {
-            writes::boxed_step(async move {
-                commit_built_graph(
-                    txn,
-                    manifest,
-                    tree_key,
-                    partition,
-                    build_header,
-                    build_epoch,
-                    build_edits,
-                    target,
-                    records,
-                )
-                .await
-            })
+        CommitGraphStep {
+            manifest,
+            tree_key,
+            partition,
+            build_header,
+            build_epoch,
+            build_edits,
+            target,
+            records,
         },
     )
     .await?;
 
-    if matches!(outcome.0, Advance::Built { .. })
+    if matches!(outcome, StepStatus::GraphCompleted { .. })
         && let Some(partition_cache) = ctx.cache
         && partition_cache.capacity_bytes() > 0
     {
@@ -322,7 +350,12 @@ async fn commit_built_graph<T: WriteTxn>(
     build_edits: u64,
     target: BuildTarget,
     records: &persistence::GraphRecords,
-) -> Result<writes::StepControl<(Advance, bool)>> {
+) -> Result<writes::StepControl<StepStatus>> {
+    let idle = || {
+        writes::StepControl::Noop(StepStatus::Idle {
+            wait_for_completion: false,
+        })
+    };
     let index = manifest.logical_index_id();
     let keys = vec![
         LogicalKey::Header {
@@ -341,19 +374,19 @@ async fn commit_built_graph<T: WriteTxn>(
         return Err(Error::new(ErrorKind::Backend));
     };
     let Some(header) = expect_header(header_val)? else {
-        return Ok(writes::StepControl::Noop((Advance::Idle, false)));
+        return Ok(idle());
     };
     if header.level() != build_header.level() {
         if partition == PartitionKey::ROOT && header.level() > build_header.level() {
-            return Ok(writes::StepControl::Noop((Advance::Idle, false)));
+            return Ok(idle());
         }
         return Err(Error::new(ErrorKind::Corruption));
     }
     if !target.admits(header.transition()) || header.entry_count() < GRAPH_MIN_NODES {
-        return Ok(writes::StepControl::Noop((Advance::Idle, false)));
+        return Ok(idle());
     }
     if header.graph_epoch() >= build_epoch {
-        return Ok(writes::StepControl::Noop((Advance::Idle, false)));
+        return Ok(idle());
     }
     if header.cache_epoch() < build_epoch || header.child_edits() < build_edits {
         return Err(Error::new(ErrorKind::Corruption));
@@ -415,12 +448,9 @@ async fn commit_built_graph<T: WriteTxn>(
     txn.apply_final(mutations).await?;
 
     let recheck = maintenance_hints::is_actionable(manifest.config(), partition, updated_header);
-    Ok(writes::StepControl::Commit((
-        Advance::Built {
-            graph_epoch: build_epoch,
-        },
+    Ok(writes::StepControl::Commit(StepStatus::GraphCompleted {
         recheck,
-    )))
+    }))
 }
 
 /// Drops persisted graph keys from a `Ready` internal partition whose exact
@@ -431,80 +461,125 @@ async fn drop_stale_graph<B: Backend>(
     tree_key: &TreeKey,
     partition: PartitionKey,
     ctx: StepContext<'_, B>,
-) -> Result<(Advance, bool)> {
+) -> Result<StepStatus> {
     let index = manifest.logical_index_id();
+    struct DropStaleGraphStep<'a> {
+        manifest: &'a IndexManifest,
+        tree_key: &'a TreeKey,
+        partition: PartitionKey,
+        index: LogicalIndexId,
+    }
+
+    impl<'m, T: WriteTxn> writes::WriteStep<'m, T, StepStatus> for DropStaleGraphStep<'_> {
+        async fn execute(
+            self,
+            mut txn: WriteLogicalTxn<'m, T>,
+        ) -> (
+            Self,
+            WriteLogicalTxn<'m, T>,
+            Result<writes::StepControl<StepStatus>>,
+        ) {
+            let outcome = drop_stale_graph_txn(
+                &mut txn,
+                self.manifest,
+                self.tree_key,
+                self.partition,
+                self.index,
+            )
+            .await;
+            (self, txn, outcome)
+        }
+    }
+
     writes::run_write_step(
         backend,
         writes::WriteControl::Background(ctx.cancel),
         manifest,
         ctx.retry,
         Operation::GraphFixup,
-        |txn| {
-            writes::boxed_step(async move {
-                let keys = vec![
-                    LogicalKey::Header {
-                        index,
-                        tree_key: tree_key.clone(),
-                        partition,
-                    },
-                    LogicalKey::GraphDescriptor {
-                        index,
-                        tree_key: tree_key.clone(),
-                        partition,
-                    },
-                ];
-                let mut values = txn.batch_get_for_update(keys).await?.into_iter();
-                let (Some(header_val), Some(desc_val)) = (values.next(), values.next()) else {
-                    return Err(Error::new(ErrorKind::Backend));
-                };
-                let Some(header) = expect_header(header_val)? else {
-                    return Ok(writes::StepControl::Noop((Advance::Idle, false)));
-                };
-                if header.level() <= 1
-                    || header.state() != PartitionState::Ready
-                    || header.entry_count() >= GRAPH_MIN_NODES
-                    || header.graph_epoch() == 0
-                {
-                    return Ok(writes::StepControl::Noop((Advance::Idle, false)));
-                }
-                let Some(desc) = expect_graph_descriptor(desc_val)? else {
-                    return Err(Error::new(ErrorKind::Corruption));
-                };
-
-                let updated_header = header.with_graph_dropped()?;
-                let mut mutations = txn.mutations();
-                mutations.delete(LogicalKey::GraphDescriptor {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition,
-                })?;
-                delete_graph_chunks(&mut mutations, index, tree_key, partition, 0..desc.chunks())?;
-                mutations.put(
-                    LogicalKey::Header {
-                        index,
-                        tree_key: tree_key.clone(),
-                        partition,
-                    },
-                    PersistentValue::PartitionHeader(updated_header),
-                )?;
-                maintenance_hints::stage_transition(
-                    &mut mutations,
-                    manifest.config(),
-                    index,
-                    tree_key,
-                    partition,
-                    header,
-                    updated_header,
-                )?;
-                txn.apply_final(mutations).await?;
-
-                let recheck =
-                    maintenance_hints::is_actionable(manifest.config(), partition, updated_header);
-                Ok(writes::StepControl::Commit((Advance::Dropped, recheck)))
-            })
+        DropStaleGraphStep {
+            manifest,
+            tree_key,
+            partition,
+            index,
         },
     )
     .await
+}
+
+async fn drop_stale_graph_txn<T: WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    manifest: &IndexManifest,
+    tree_key: &TreeKey,
+    partition: PartitionKey,
+    index: LogicalIndexId,
+) -> Result<writes::StepControl<StepStatus>> {
+    let idle = || {
+        writes::StepControl::Noop(StepStatus::Idle {
+            wait_for_completion: false,
+        })
+    };
+    let keys = vec![
+        LogicalKey::Header {
+            index,
+            tree_key: tree_key.clone(),
+            partition,
+        },
+        LogicalKey::GraphDescriptor {
+            index,
+            tree_key: tree_key.clone(),
+            partition,
+        },
+    ];
+    let mut values = txn.batch_get_for_update(keys).await?.into_iter();
+    let (Some(header_val), Some(desc_val)) = (values.next(), values.next()) else {
+        return Err(Error::new(ErrorKind::Backend));
+    };
+    let Some(header) = expect_header(header_val)? else {
+        return Ok(idle());
+    };
+    if header.level() <= 1
+        || header.state() != PartitionState::Ready
+        || header.entry_count() >= GRAPH_MIN_NODES
+        || header.graph_epoch() == 0
+    {
+        return Ok(idle());
+    }
+    let Some(desc) = expect_graph_descriptor(desc_val)? else {
+        return Err(Error::new(ErrorKind::Corruption));
+    };
+
+    let updated_header = header.with_graph_dropped()?;
+    let mut mutations = txn.mutations();
+    mutations.delete(LogicalKey::GraphDescriptor {
+        index,
+        tree_key: tree_key.clone(),
+        partition,
+    })?;
+    delete_graph_chunks(&mut mutations, index, tree_key, partition, 0..desc.chunks())?;
+    mutations.put(
+        LogicalKey::Header {
+            index,
+            tree_key: tree_key.clone(),
+            partition,
+        },
+        PersistentValue::PartitionHeader(updated_header),
+    )?;
+    maintenance_hints::stage_transition(
+        &mut mutations,
+        manifest.config(),
+        index,
+        tree_key,
+        partition,
+        header,
+        updated_header,
+    )?;
+    txn.apply_final(mutations).await?;
+
+    let recheck = maintenance_hints::is_actionable(manifest.config(), partition, updated_header);
+    Ok(writes::StepControl::Commit(StepStatus::GraphCompleted {
+        recheck,
+    }))
 }
 
 /// Stages deletion of the `GraphChunk` ordinals in `chunks`.

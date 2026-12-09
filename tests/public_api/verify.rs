@@ -239,7 +239,6 @@ async fn healthy_index_verifies_complete_and_writes_nothing() {
     // The audit is read-only: no mutation or clear calls reached the backend.
     let counts = backend.operation_counts();
     assert_eq!(counts.put, 0);
-    assert_eq!(counts.insert, 0);
     assert_eq!(counts.delete, 0);
     assert_eq!(counts.batch_mutate, 0);
     assert_eq!(counts.clear_range, 0);

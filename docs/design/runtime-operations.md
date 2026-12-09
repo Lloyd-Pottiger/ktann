@@ -107,9 +107,13 @@ cancellation-aware, update-protected write attempt (dropping on conflict) after
 confirming absence or non-actionability, retaining hints for deferred or
 stalled intermediate states.
 
-A fixup reads one single-key `PartitionHeader`, dispatches to the split, merge,
-or decoupled async graph driver, and runs a bounded number of steps with
-jittered backoff, returning unfinished progress to the queue tail. Completing a
+A fixup reads one single-key `PartitionHeader`, classifies it via
+`maintenance_hints::classify`, dispatches to the split, merge, or decoupled
+async graph driver, observes every flat `StepOutcome` uniformly at one hook,
+and runs at most `8` steps per worker turn (`MAX_STEPS_PER_TURN = 8`,
+independent of `RuntimeConfig::fixup_attempts`, which strictly bounds
+per-transaction conflict retries) before yielding unfinished progress to the
+queue tail. Completing a
 split or merge replaces the source's queue slot with best-effort offers for
 actionable newly `Ready` targets and the updated parent (only on an actionable
 boundary crossing) in one transition before publishing `FixupBacklog` via

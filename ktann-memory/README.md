@@ -40,9 +40,9 @@ async fn main() -> ktann::api::Result<()> {
   indexes while a backend handle remains alive. There is no namespace prefix.
 - Commits are atomic and immediately visible to new transactions. Existing
   snapshots remain unchanged. A write transaction sees its own staged writes.
-- Protected point reads and unique insertions detect concurrent changes,
-  including insert/delete ABA changes on absent keys. Conflicts return
-  `RetryableAbort`; ordinary reads and scans establish no conflicts.
+- Protected point reads detect concurrent changes, including insert/delete ABA
+  changes on absent keys. Conflicts return `RetryableAbort`; ordinary reads and
+  scans establish no conflicts.
 - There is no persistence, export format, or eviction. Dropping all backend
   handles loses the keyspace; outstanding read snapshots retain their own data
   until dropped. Process restart always starts empty.

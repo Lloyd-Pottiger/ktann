@@ -18,7 +18,7 @@ use crate::api::{Error, ErrorKind, Metric, PartitionKey, Result};
 use crate::search::cache::InternalBody;
 use crate::storage::keys::TreeKey;
 
-use super::numeric::{MetricKernel, distance_validated};
+use super::numeric::{MetricKernel, apply_cosine_dispersion, distance_validated};
 
 /// Domain seed for deterministic per-partition HNSW level-sampler derivation.
 const PARTITION_SEED_DOMAIN: u64 = 0x4b54_414e_4e01_6700;
@@ -202,14 +202,24 @@ impl GraphMemoryModel {
             .ok_or_else(limit)
     }
 
-    /// Conservative total working bytes required to build and encode a graph
-    /// from its SoA projections (peak across construction and encoding phases).
-    pub(crate) fn build_and_encode(self, metric: Metric) -> Result<usize> {
+    /// Conservative total working bytes required to build and directly encode a
+    /// graph from sorted [`graph::MutableGraph`] without freezing a throwaway
+    /// flat-CSR [`Graph`] (Bulk Build).
+    pub(crate) fn build_and_encode_direct(self, metric: Metric) -> Result<usize> {
         let projections = self.projections_bytes()?;
-        let build = self.build_or_update(projections, metric)?;
+        let aug = if metric == Metric::InnerProduct {
+            self.nodes.checked_mul(size_of::<f64>()).ok_or_else(limit)?
+        } else {
+            0
+        };
+        let mutable_build = graph::mutable_build_bound(self.nodes, self.m)?;
+        let build = projections
+            .checked_add(aug)
+            .and_then(|v| v.checked_add(mutable_build))
+            .ok_or_else(limit)?;
         let encode = self.encode_bytes(
             projections,
-            codec::csr_resident_bound(self.nodes, self.m)?,
+            graph::mutable_graph_bound(self.nodes, self.m)?,
             codec::encoded_bound(self.nodes, self.m)?,
         )?;
         Ok(build.max(encode))
@@ -236,99 +246,78 @@ pub(crate) enum SearchMode {
     Write,
 }
 
-/// Per-parent geometry used during HNSW graph construction and incremental updates.
+/// Computes per-parent hemisphere augmentation heights `z_i` in `f64` for
+/// `Metric::InnerProduct`.
 ///
-/// For `Metric::InnerProduct`, maps each child centroid `c_i` onto the upper
-/// hemisphere of radius `M_p = max_i ||c_i||_2` via `phi(c_i) = (c_i, z_i)` where
+/// Maps each child centroid `c_i` onto the upper hemisphere of radius
+/// `M_p = max_i ||c_i||_2` via `phi(c_i) = (c_i, z_i)` where
 /// `z_i = sqrt(max(0.0, (M_p - ||c_i||) * (M_p + ||c_i||)))`. The induced metric
 /// `||c_a - c_b||^2 + (z_a - z_b)^2` is genuine Euclidean squared distance in
 /// `R^(d+1)` with every centroid on the convex hull, preventing `-dot` hub
 /// pruning and interior norm-shell shadowing while staying strictly rank-identical
 /// to `-dot(q, c)` for any lifted query `(q, 0)` without persisting `M_p`.
-pub(super) enum BuildGeometry {
-    Direct,
-    InnerProductAugL2 { z: Vec<f64> },
+fn prepare_inner_product_aug_z(
+    kernel: MetricKernel,
+    body: &InternalBody,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Vec<f64>> {
+    let n = body.len();
+    let mut z = Vec::new();
+    z.try_reserve_exact(n).map_err(|_| limit())?;
+    let mut max_norm = 0.0_f64;
+    for idx in 0..n {
+        if idx % 64 == 0 {
+            check()?;
+        }
+        let norm = kernel.norm_validated(body.centroid(idx));
+        if norm > max_norm {
+            max_norm = norm;
+        }
+        z.push(norm);
+    }
+    for (idx, norm) in z.iter_mut().enumerate() {
+        if idx % 64 == 0 {
+            check()?;
+        }
+        let r = *norm;
+        // Cancellation-free `(M_p - r) * (M_p + r)` with `max(0.0)` guard for ULP rounding.
+        *norm = ((max_norm - r) * (max_norm + r)).max(0.0).sqrt();
+    }
+    Ok(z)
 }
 
-impl BuildGeometry {
-    /// Computes per-parent augmentation coordinates in `f64` for `InnerProduct`.
-    pub(super) fn prepare(
-        kernel: MetricKernel,
-        body: &InternalBody,
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<Self> {
-        if kernel.metric() != Metric::InnerProduct {
-            return Ok(Self::Direct);
-        }
-        let n = body.len();
-        let mut norms = Vec::new();
-        norms.try_reserve_exact(n).map_err(|_| limit())?;
-        let mut max_norm = 0.0_f64;
-        for idx in 0..n {
-            if idx % 64 == 0 {
-                check()?;
-            }
-            let norm = kernel.norm_validated(body.centroid(idx));
-            if norm > max_norm {
-                max_norm = norm;
-            }
-            norms.push(norm);
-        }
-        Self::from_norms(norms, max_norm, check)
-    }
-
-    /// Converts precomputed `f64` Euclidean norms and their parent maximum
-    /// `max_norm` into hemisphere augmentation heights `z_i` in place.
-    pub(super) fn from_norms(
-        mut norms: Vec<f64>,
-        max_norm: f64,
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<Self> {
-        for (idx, norm) in norms.iter_mut().enumerate() {
-            if idx % 64 == 0 {
-                check()?;
-            }
-            let r = *norm;
-            // Cancellation-free `(M_p - r) * (M_p + r)` with `max(0.0)` guard for ULP rounding.
-            *norm = ((max_norm - r) * (max_norm + r)).max(0.0).sqrt();
-        }
-        Ok(Self::InnerProductAugL2 { z: norms })
-    }
-
-    /// Evaluates the symmetric graph-construction distance between child ordinals `a` and `b`.
-    #[inline]
-    pub(super) fn distance(
-        &self,
-        kernel: MetricKernel,
-        body: &InternalBody,
-        a: usize,
-        b: usize,
-    ) -> f64 {
-        let ca = body.centroid(a);
-        let cb = body.centroid(b);
-        match self {
-            Self::Direct => kernel.routing_distance_validated(ca, cb),
-            Self::InnerProductAugL2 { z } => {
-                let l2 = kernel.placement_distance_validated(ca, cb);
-                let dz = z[a] - z[b];
-                l2 + dz * dz
-            }
-        }
-    }
+/// Compile-time specialized direct centroid distance evaluator for `L2` and
+/// `Cosine` HNSW construction, hoisting metric dispatch outside build loops.
+struct BuildDirectDistance<'a, const IS_L2: bool> {
+    body: &'a InternalBody,
 }
 
-/// Inlined scalar distance evaluator for `build`.
-pub(super) struct BuildDistance<'a> {
-    pub(super) body: &'a InternalBody,
-    pub(super) kernel: MetricKernel,
-    pub(super) geometry: &'a BuildGeometry,
-}
-
-impl graph::DistanceEval for BuildDistance<'_> {
+impl<const IS_L2: bool> graph::DistanceEval for BuildDirectDistance<'_, IS_L2> {
     #[inline]
     fn distance(&self, a: u32, b: u32) -> f64 {
-        self.geometry
-            .distance(self.kernel, self.body, a as usize, b as usize)
+        let metric = if IS_L2 { Metric::L2 } else { Metric::Cosine };
+        distance_validated(
+            metric,
+            self.body.centroid(a as usize),
+            self.body.centroid(b as usize),
+        )
+    }
+}
+
+/// Compile-time specialized hemisphere-augmented squared-L2 distance evaluator
+/// for `Metric::InnerProduct` HNSW construction.
+struct BuildAugL2Distance<'a> {
+    body: &'a InternalBody,
+    z: &'a [f64],
+}
+
+impl graph::DistanceEval for BuildAugL2Distance<'_> {
+    #[inline]
+    fn distance(&self, a: u32, b: u32) -> f64 {
+        let (a, b) = (a as usize, b as usize);
+        let l2 = distance_validated(Metric::L2, self.body.centroid(a), self.body.centroid(b));
+        let dz = self.z[a] - self.z[b];
+        l2 + dz * dz
     }
 }
 
@@ -358,8 +347,8 @@ pub(super) fn eval_centroid_soa<const IS_L2: bool, const HAS_DISPERSION: bool>(
         Metric::InnerProduct
     };
     let raw = distance_validated(metric, query, centroid);
-    if HAS_DISPERSION && dispersion > 0.0 {
-        raw + 0.1 * dispersion
+    if HAS_DISPERSION {
+        apply_cosine_dispersion(raw, dispersion)
     } else {
         raw
     }
@@ -417,8 +406,53 @@ pub(crate) struct Parameters {
     pub(crate) seed: [u8; 32],
 }
 
-/// Builds flat-CSR topology over contiguous SoA projections using inlined `f64`
-/// scoring, returning `(graph, peak_working_bytes)`.
+/// Builds a mutable HNSW topology over contiguous SoA projections using
+/// compile-time monomorphized distance evaluators, returning
+/// `(mutable_graph, build_peak_bytes)` after releasing construction scratch.
+fn build_mutable_for_body(
+    body: &InternalBody,
+    kernel: MetricKernel,
+    parameters: Parameters,
+    tree: &TreeKey,
+    parent: PartitionKey,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<(graph::MutableGraph, usize)> {
+    let seed = partition_seed(parameters.seed, tree, parent);
+    match kernel.metric() {
+        Metric::L2 => graph::MutableGraph::build(
+            body.len(),
+            parameters.m,
+            parameters.ef_construction,
+            seed,
+            &BuildDirectDistance::<true> { body },
+            check,
+        ),
+        Metric::Cosine => graph::MutableGraph::build(
+            body.len(),
+            parameters.m,
+            parameters.ef_construction,
+            seed,
+            &BuildDirectDistance::<false> { body },
+            check,
+        ),
+        Metric::InnerProduct => {
+            let z = prepare_inner_product_aug_z(kernel, body, check)?;
+            let built = graph::MutableGraph::build(
+                body.len(),
+                parameters.m,
+                parameters.ef_construction,
+                seed,
+                &BuildAugL2Distance { body, z: &z },
+                check,
+            );
+            drop(z);
+            built
+        }
+    }
+}
+
+/// Builds flat-CSR topology over contiguous SoA projections using monomorphized
+/// distance evaluation, returning `(graph, peak_working_bytes)`.
 pub(crate) fn build_graph(
     body: &InternalBody,
     kernel: MetricKernel,
@@ -436,24 +470,9 @@ pub(crate) fn build_graph(
     if model.build_or_update(projections, kernel.metric())? > working_bytes {
         return Err(limit());
     }
-    let geometry = BuildGeometry::prepare(kernel, body, check)?;
-    let seed = partition_seed(parameters.seed, tree, parent);
-    let distance = BuildDistance {
-        body,
-        kernel,
-        geometry: &geometry,
-    };
+    let (mg, prior_peak) = build_mutable_for_body(body, kernel, parameters, tree, parent, check)?;
     let base_keys = body.keys().to_vec().into_boxed_slice();
-    let (graph, peak_bytes) = Graph::build(
-        base_keys,
-        parameters.m,
-        parameters.ef_construction,
-        seed,
-        &distance,
-        check,
-    )?;
-    drop(geometry);
-    Ok((graph, peak_bytes))
+    mg.freeze(base_keys, prior_peak, check)
 }
 
 /// Domain-separated seed framing uses the canonical Tree Key bytes and parent ID.

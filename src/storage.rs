@@ -30,11 +30,6 @@ pub(crate) mod test_support;
 #[doc(hidden)]
 pub mod topology;
 #[cfg(not(feature = "test-support"))]
-#[expect(
-    dead_code,
-    unused_imports,
-    reason = "topology transition helpers are exposed for integration tests under feature = \"test-support\""
-)]
 pub(crate) mod topology;
 #[cfg_attr(
     not(any(test, feature = "test-support")),
@@ -101,10 +96,9 @@ pub mod keys {
         PartitionMetaKey, PartitionMetaKind, build_metadata_range, build_unit_stage_range_from,
         build_workspace_range, child_delta_epoch_range, child_delta_prefix, child_entry_range,
         encode_key, encode_partition_meta_key, encode_partition_meta_keys_slab, encode_record_keys,
-        leaf_entry_range, maintenance_hint_key_len, maximum_leaf_entry_key_len,
-        maximum_location_key_len, parse_raw_child_delta_key, parse_raw_graph_chunk_key,
-        partition_metadata_key_len, serving_data_range, successor, transient_build_unit_range,
-        tree_key_hash, tree_manifest_plan_range,
+        leaf_entry_range, maintenance_hint_key_len, parse_raw_child_delta_key,
+        parse_raw_graph_chunk_key, partition_metadata_key_len, serving_data_range, successor,
+        transient_build_unit_range, tree_key_hash, tree_manifest_plan_range,
     };
 }
 
@@ -121,7 +115,7 @@ pub(crate) use operations::{
     LogicalRange, LogicalScanCursor, MutationBuilder, ReadLogicalTxn, RecordGroupRead,
     WriteLogicalTxn,
 };
-pub(crate) use operations::{LogicalReader, mutation_affected_bytes};
+pub(crate) use operations::{LogicalReader, MAX_TXN_AFFECTED_BYTES, mutation_affected_bytes};
 
 /// Shared format of index storage and bulk artifacts emitted and accepted by this build.
 #[cfg(feature = "test-support")]

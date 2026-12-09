@@ -59,7 +59,6 @@ use crate::observe::metrics;
 use crate::storage::backend::{Backend, ReadOps, ScanItem, ScanLimits};
 use crate::storage::keys::{self, KeyRange, LogicalKey, TreeKey, tree_key_hash};
 use crate::storage::maintenance_hints;
-use crate::storage::topology::root_partition;
 use crate::storage::values::{IndexManifest, PartitionState, PersistentValue, ValueCodec};
 
 use super::OperationContext;
@@ -190,7 +189,7 @@ impl<'m> Context<'m> {
             kind,
             logical_index_id: self.index(),
             tree_key_hash: tree_key.map(tree_key_hash).unwrap_or([0; 32]),
-            partition_key: partition.unwrap_or_else(root_partition),
+            partition_key: partition.unwrap_or(PartitionKey::ROOT),
             record_id,
         });
     }
