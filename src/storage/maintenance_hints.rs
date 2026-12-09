@@ -6,9 +6,9 @@
 //! zero-value [`LogicalKey::MaintenanceHint`] under the owning Logical Index's
 //! hash-sharded hint prefix (`0x07`). Hints are updated atomically inside the
 //! same Foreground Mutation or topology transaction that changes the
-//! partition's Header, so search remains 100% read-only while process restarts
-//! and queue overflows recover pending maintenance via a bounded wraparound
-//! scan of the hint prefix.
+//! partition's Header. Search never writes hints; process restarts and queue
+//! overflows recover pending maintenance via a bounded wraparound scan of the
+//! hint prefix.
 //!
 //! Hints are advisory scheduling pointers, never topology authority: workers
 //! always re-read the partition's Header before acting, and delete a stale

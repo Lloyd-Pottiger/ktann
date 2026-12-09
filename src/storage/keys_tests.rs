@@ -891,7 +891,7 @@ fn build_state_and_unit_keys_are_canonical_and_index_owned() {
     let mut bad_unit = unit_enc;
     bad_unit.push(0);
     assert!(decode_key(&[], &Bytes::from(bad_unit)).is_err());
-    // Removed legacy 0x07 kind must fail closed.
+    // A truncated `MaintenanceHint` (0x07) key fails closed.
     assert!(is_corrupt(
         &[],
         b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x07\x28\x00\x00\x00\x07"

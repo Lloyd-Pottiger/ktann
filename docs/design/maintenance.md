@@ -113,7 +113,7 @@ searchable:
 ## 4. Split
 
 A split uses a 1-transaction atomic fast path (`split_leaf_atomic`) for cold
-and warm level-1 leaves, with seamless same-transaction fallback to the
+and warm level-1 leaves, falling back within the same transaction to the
 multi-step expose-then-drain protocol (`Ready -> DrainingSplit -> completed`)
 for concurrently mutated hot leaves, over-budget leaves, and all internal
 partitions (`level > 1`) ([ADR 0014](../adr/0014-expose-then-drain-splits.md)).
@@ -131,14 +131,11 @@ When `split::advance_observed` observes an over-maximum `Ready` leaf
    `LeafEntry` bytes and preprocessed `VectorRecord` routing vectors, close the
    read snapshot, and run deterministic balanced Lloyd training
    ([ADR 0015](../adr/0015-incremental-binary-kmeans-tree.md)) to
-   produce bit-identical `(left_centroid, right_centroid)`. Conservatively check
-   whether the full atomic leaf split fits `AdmissionBudget` (mutation count,
-   physical mutation bytes including adapter per-key overhead, and
-   `MAX_TXN_AFFECTED_BYTES`); when it fits, partition all entries using the
-   exact `SplitBalance` tie-breaking rule (`left < right`) and compute exact
-   `left`/`right` `PartitionSynopsis` values in memory when
-   `manifest.has_synopsis()`. When it does not fit, drop the raw `LeafEntry`
-   bytes early while retaining `(left_centroid, right_centroid)` for fallback.
+   produce bit-identical `(left_centroid, right_centroid)`. Partition all
+   entries using the exact `SplitBalance` tie-breaking rule (`left < right`)
+   and compute exact `left`/`right` `PartitionSynopsis` values in memory when
+   `manifest.has_synopsis()`. No admission estimate is made here: the write
+   transaction's `MutationBuilder` admission is the single budget authority.
 2. **Reserve target keys & minimal lock set**: Reserve `(left, right)` from the
    Runtime's ADR 0013 `PartitionKeyPool` before opening the write transaction
    (or inline from `TreeManifest` for standalone callers). The write transaction
@@ -174,10 +171,11 @@ When `split::advance_observed` observes an over-maximum `Ready` leaf
      `child_digest = H(left) + H(right)`), stages
      `ChildDelta(ROOT, new_epoch) = { added: [left, right], removed: [] }`, and
      clears `MaintenanceHint(ROOT)`.
-4. **Seamless same-transaction `expose_split` fallback**: If
-   `Header(L).cache_epoch() != snapshot_epoch` (concurrent mutation) or if the
-   mutation set exceeds `AdmissionBudget` or `MAX_TXN_AFFECTED_BYTES`, the exact
-   same write transaction reuses the already-trained `(left_centroid, right_centroid)`
+4. **Same-transaction `expose_split` fallback**: If
+   `Header(L).cache_epoch() != snapshot_epoch` (concurrent mutation) or if
+   staging the mutation set exceeds `AdmissionBudget` or
+   `MAX_TXN_AFFECTED_BYTES` (`LimitExceeded` from `MutationBuilder` or a failed
+   `can_apply_with_clear` check), the exact same write transaction reuses the already-trained `(left_centroid, right_centroid)`
    and reserved `(left, right)` keys to commit `expose_split`
    (`Ready -> DrainingSplit` + `ReceivingSplit` targets) without returning
    `LimitExceeded` or repeating training.
@@ -201,8 +199,8 @@ protocol (`Ready -> DrainingSplit -> completed`):
    `Header(source)` (revalidating `Ready && entry_count > max`), resolves and
    update-protects the non-root parent via O(1) advisory `parent_hint`
    (`resolve_and_lock_parent`, falling back to bounded root-down edge discovery
-   only on hint miss), unique-creates both `ReceivingSplit { source }` targets
-   with exact `parent_hint`, transient `LogicalKey::Centroid`, and level-1
+   only on hint miss), creates both `ReceivingSplit { source }` targets
+   (without reading their never-reused keys) with exact `parent_hint`, transient `LogicalKey::Centroid`, and level-1
    `DrainHeader { source }` / optional `DrainSynopsis`, installs both
    `ChildEntry` edges into the parent (for non-root splits), transitions
    `source` directly to `DrainingSplit { left, right }`, and stages

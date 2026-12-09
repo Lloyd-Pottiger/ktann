@@ -17,7 +17,7 @@ use crate::storage::values::{
 use crate::storage::{LogicalRange, MutationBuilder, WriteLogicalTxn};
 
 use super::discovery::{lock_incoming_edge_and_has_ready_peer, resolve_and_lock_parent};
-use super::{corrupt, expect_all_absent, header_for_update, root_partition, stage_child_delta};
+use super::{corrupt, header_for_update, root_partition, stage_child_delta};
 
 /// The number of split targets one split reserves and exposes; binary fanout
 /// is a fixed persistent format protocol choice.
@@ -27,7 +27,7 @@ const SPLIT_TARGETS: u32 = 2;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum SplitExposure {
-    /// This transaction unique-created both targets and advanced the source
+    /// This transaction created both targets and advanced the source
     /// atomically from `Ready` to `DrainingSplit`.
     Exposed {
         /// The published left target.
@@ -54,11 +54,27 @@ pub enum SplitExposure {
     ParentNotAccepting,
 }
 
-/// Internal [`expose_split_outcome`] result retaining the updated parent's
-/// before/after Headers for boundary-crossing follow-up admission.
+/// Internal [`split_or_expose`] result retaining the committed Headers needed
+/// for boundary-crossing follow-up admission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ExposeOutcome {
-    /// This transaction created `[left, right]` and advanced `source` to `DrainingSplit`.
+    /// This transaction committed a complete 1-transaction leaf split: both
+    /// targets are `Ready`, the parent (or in-place promoted root) switched
+    /// with one `ChildDelta`, and a non-root source was retired. Produced
+    /// only when the caller supplied an [`AtomicLeafSplitPlan`].
+    CompletedAtomic {
+        left: PartitionKey,
+        right: PartitionKey,
+        /// `Some(parent)` for a non-root split, `None` for a root split.
+        parent: Option<PartitionKey>,
+        /// Committed `Ready` target Headers `[left, right]`.
+        targets: [PartitionHeader; 2],
+        /// `(updated_parent, before, after)`; for a root split this is
+        /// `(ROOT, old_leaf_root_header, promoted_root_header)`.
+        updated_parent: (PartitionKey, PartitionHeader, PartitionHeader),
+    },
+    /// This transaction created `[left, right]` as `ReceivingSplit` targets and
+    /// advanced `source` to `DrainingSplit`.
     Exposed {
         left: PartitionKey,
         right: PartitionKey,
@@ -79,14 +95,22 @@ pub(crate) enum ExposeOutcome {
 }
 
 impl ExposeOutcome {
-    /// Projects into the public [`SplitExposure`] contract.
-    pub(crate) const fn into_public(self) -> SplitExposure {
+    /// Projects a plan-less exposure into the public [`SplitExposure`] contract.
+    ///
+    /// # Panics
+    ///
+    /// Never in practice: [`ExposeOutcome::CompletedAtomic`] requires an
+    /// [`AtomicLeafSplitPlan`], which the public exposure entry points never pass.
+    fn into_public(self) -> SplitExposure {
         match self {
             Self::Exposed { left, right, .. } => SplitExposure::Exposed { left, right },
             Self::AlreadyExposed { left, right } => SplitExposure::AlreadyExposed { left, right },
             Self::NotEligible => SplitExposure::NotEligible,
             Self::SourceAdvanced => SplitExposure::SourceAdvanced,
             Self::ParentNotAccepting => SplitExposure::ParentNotAccepting,
+            Self::CompletedAtomic { .. } => {
+                unreachable!("public split exposure never supplies an atomic plan")
+            }
         }
     }
 }
@@ -154,7 +178,7 @@ const fn parent_accepts_split_exposure(parent_header: PartitionHeader) -> bool {
     )
 }
 
-/// Reserves two target Partition Keys inline from `TreeManifest`, unique-creates
+/// Reserves two target Partition Keys inline from `TreeManifest`, creates
 /// both `ReceivingSplit` targets with transient centroids, installs their
 /// incoming Child Entries (for non-root splits), and atomically transitions
 /// `source` from `Ready` to `DrainingSplit` (ADR 0014).
@@ -164,7 +188,7 @@ pub async fn expose_split<T: WriteTxn>(
     source: PartitionKey,
     centroids: [&PartitionCentroid; 2],
 ) -> Result<SplitExposure> {
-    expose_split_outcome(txn, tree_key, source, None, centroids)
+    split_or_expose(txn, tree_key, source, None, centroids, None)
         .await
         .map(ExposeOutcome::into_public)
 }
@@ -179,12 +203,13 @@ pub async fn expose_split_with_reserved_keys<T: WriteTxn>(
     targets: [(PartitionKey, &PartitionCentroid); 2],
 ) -> Result<SplitExposure> {
     let [(left, left_centroid), (right, right_centroid)] = targets;
-    expose_split_outcome(
+    split_or_expose(
         txn,
         tree_key,
         source,
         Some((left, right)),
         [left_centroid, right_centroid],
+        None,
     )
     .await
     .map(ExposeOutcome::into_public)
@@ -207,69 +232,38 @@ pub(crate) struct AtomicLeafSplitPlan<'a> {
     /// Per-entry routing bit aligned with `entries`: `true` routes to `left`,
     /// `false` routes to `right`.
     pub assign_left: &'a [bool],
-    /// Exact entry counts `[left_count, right_count]` matching `assign_left`.
-    pub target_counts: [u32; 2],
     /// Exact precomputed `[left, right]` Synopses when `manifest.has_synopsis()`.
     pub target_synopses: Option<&'a [PartitionSynopsis; 2]>,
+    /// How a non-root source prefix is retired; a root leaf always uses point
+    /// deletes because the root survives in place.
+    pub source_removal: SourceRemoval,
 }
 
-/// Internal outcome of [`split_leaf_atomic_or_expose_outcome`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum LeafSplitOutcome {
-    /// Committed the complete leaf split in one write transaction: both targets
-    /// are `Ready`, parent/root was switched with one `ChildDelta`, and `source`
-    /// was retired (or promoted in place for root).
-    CompletedAtomic {
-        left: PartitionKey,
-        right: PartitionKey,
-        /// `Some(parent)` for a non-root split, `None` for a root split.
-        parent: Option<PartitionKey>,
-        /// Committed `Ready` target Headers `[left_header, right_header]`.
-        targets: [PartitionHeader; 2],
-        /// `(updated_parent_pk, parent_before, parent_after)` — for a root split
-        /// this is `(ROOT, old_root_leaf_header, promoted_level2_root_header)`.
-        updated_parent: (PartitionKey, PartitionHeader, PartitionHeader),
-    },
-    /// Fell back seamlessly in the same write transaction to `expose_split`
-    /// (`Ready -> DrainingSplit` + `ReceivingSplit` targets) because the leaf
-    /// mutated since the snapshot or exceeded the atomic transaction budget.
-    ExposedFallback {
-        left: PartitionKey,
-        right: PartitionKey,
-        /// For non-root splits: `(parent, parent_before, parent_after)`.
-        updated_parent: Option<(PartitionKey, PartitionHeader, PartitionHeader)>,
-    },
-    /// The source was already `DrainingSplit` with `(left, right)`.
-    AlreadyExposed {
-        left: PartitionKey,
-        right: PartitionKey,
-    },
-    /// The source is `Ready` at or below `max_leaf_partition_entries`.
-    NotEligible,
-    /// The source is absent, promoted to an internal level (`level > 1`), or
-    /// in `ReceivingSplit`/`Merging`.
-    SourceAdvanced,
-    /// The source's current parent cannot accept new children right now.
-    ParentNotAccepting,
-}
-
-/// Internal atomic 2-state split exposure (`Ready -> DrainingSplit`) returning
-/// parent before/after Headers for boundary-crossing follow-up admission.
-pub(crate) async fn expose_split_outcome<T: WriteTxn>(
+/// Starts one split of `source` in a single write transaction: a complete
+/// 1-transaction leaf split when `atomic_plan` still applies, otherwise the
+/// `Ready -> DrainingSplit` exposure of two `ReceivingSplit` targets (ADR 0014).
+///
+/// The transaction update-protects `Header(source)` and, for a non-root
+/// source, `Header(parent)` and `ChildEntry(parent, source)` via the advisory
+/// `parent_hint`; with `open_validated_write`'s `Manifest` read conflict that
+/// is a 4-key conflict set (2 keys for root) when targets come from
+/// `reserved`. The atomic path runs only for a level-1 source whose
+/// `cache_epoch` still equals `atomic_plan.snapshot_epoch`: every mutation to
+/// a `Ready` leaf bumps that epoch, so equality proves every snapshot
+/// `LeafEntry` and `RecordLocation` is current. When the staged atomic split
+/// exceeds the transaction's admission budget, the same transaction exposes
+/// instead, reusing the trained centroids and target keys.
+pub(crate) async fn split_or_expose<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_key: &TreeKey,
     source: PartitionKey,
     reserved: Option<(PartitionKey, PartitionKey)>,
     centroids: [&PartitionCentroid; 2],
+    atomic_plan: Option<&AtomicLeafSplitPlan<'_>>,
 ) -> Result<ExposeOutcome> {
     validate_reserved_targets(source, reserved)?;
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
-    let source_header_key = LogicalKey::Header {
-        index,
-        tree_key: tree_key.clone(),
-        partition: source,
-    };
 
     // Update-protect `Header(source)` so concurrent splits or foreground writes
     // serialize cleanly; its absence means a completed split/merge retired it.
@@ -285,8 +279,11 @@ pub(crate) async fn expose_split_outcome<T: WriteTxn>(
             return Ok(ExposeOutcome::SourceAdvanced);
         }
     }
-    let level = source_header.level();
-    if source_header.entry_count() <= manifest.config().max_partition_entries(level) {
+    if source_header.entry_count()
+        <= manifest
+            .config()
+            .max_partition_entries(source_header.level())
+    {
         return Ok(ExposeOutcome::NotEligible);
     }
 
@@ -296,142 +293,65 @@ pub(crate) async fn expose_split_outcome<T: WriteTxn>(
     let parent = if source == root_partition() {
         None
     } else {
-        let (parent, parent_header, _) =
+        let (parent, parent_header, edge) =
             resolve_and_lock_parent(txn, tree_key, source, source_header).await?;
         if !parent_accepts_split_exposure(parent_header) {
             return Ok(ExposeOutcome::ParentNotAccepting);
         }
-        Some((parent, parent_header))
-    };
-
-    let targets = resolve_split_targets(txn, tree_key, reserved).await?;
-    apply_expose_split_locked(
-        txn,
-        manifest,
-        tree_key,
-        source,
-        source_header_key,
-        source_header,
-        parent,
-        targets,
-        centroids,
-    )
-    .await
-}
-
-/// Attempts a 1-transaction atomic leaf split (`Ready` -> two `Ready` targets)
-/// and seamlessly falls back to `expose_split` (`Ready -> DrainingSplit`) in
-/// the exact same write transaction if `Header(source).cache_epoch()` advanced
-/// since `atomic_plan`'s snapshot or if staging exceeds the transaction budget.
-///
-/// The atomic fast path update-protects only `Header(source)` (and, for non-root
-/// leaves on a `parent_hint` hit, `Header(parent)` and `ChildEntry(parent, source)`):
-/// together with `open_validated_write`'s `Manifest` read conflict, that forms a
-/// strict 4-key conflict set (2 keys for root). Because every mutation to a
-/// `Ready` leaf bumps `Header(source).cache_epoch()`, an unchanged epoch proves
-/// all snapshot `LeafEntry`s and `RecordLocation`s remain current.
-pub(crate) async fn split_leaf_atomic_or_expose_outcome<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    tree_key: &TreeKey,
-    source: PartitionKey,
-    reserved: Option<(PartitionKey, PartitionKey)>,
-    centroids: [&PartitionCentroid; 2],
-    atomic_plan: Option<&AtomicLeafSplitPlan<'_>>,
-    source_removal: SourceRemoval,
-) -> Result<LeafSplitOutcome> {
-    validate_reserved_targets(source, reserved)?;
-    let manifest = txn.require_manifest()?;
-    let index = manifest.logical_index_id();
-    let source_header_key = LogicalKey::Header {
-        index,
-        tree_key: tree_key.clone(),
-        partition: source,
-    };
-
-    let Some(source_header) = header_for_update(txn, index, tree_key, source).await? else {
-        return Ok(LeafSplitOutcome::SourceAdvanced);
-    };
-    if source_header.level() != 1 {
-        return if source == root_partition() {
-            Ok(LeafSplitOutcome::SourceAdvanced)
-        } else {
-            Err(corrupt())
-        };
-    }
-    match source_header.transition() {
-        PartitionTransition::Ready => {}
-        PartitionTransition::DrainingSplit { left, right } => {
-            return Ok(LeafSplitOutcome::AlreadyExposed { left, right });
-        }
-        PartitionTransition::ReceivingSplit { .. } | PartitionTransition::Merging => {
-            return Ok(LeafSplitOutcome::SourceAdvanced);
-        }
-    }
-    if source_header.entry_count() <= manifest.config().max_leaf_partition_entries() {
-        return Ok(LeafSplitOutcome::NotEligible);
-    }
-
-    let parent = if source == root_partition() {
-        None
-    } else {
-        let (parent, parent_header, edge) =
-            resolve_and_lock_parent(txn, tree_key, source, source_header).await?;
-        if !parent_accepts_split_exposure(parent_header) {
-            return Ok(LeafSplitOutcome::ParentNotAccepting);
-        }
         Some((parent, parent_header, edge))
     };
-
-    let (left, right) = resolve_split_targets(txn, tree_key, reserved).await?;
-    if let Some((parent_pk, _, _)) = &parent
-        && (left == *parent_pk || right == *parent_pk)
-    {
-        return Err(corrupt());
-    }
+    let split = SplitTargets {
+        source,
+        source_header,
+        targets: resolve_split_targets(txn, tree_key, reserved).await?,
+        centroids,
+    };
 
     if let Some(plan) = atomic_plan
+        && source_header.level() == 1
         && source_header.cache_epoch() == plan.snapshot_epoch
-        && let Some(outcome) = try_apply_atomic_leaf_split(
-            txn,
-            manifest,
-            tree_key,
-            source,
-            source_header_key.clone(),
-            source_header,
-            parent.as_ref().map(|(pk, hdr, edge)| (*pk, *hdr, edge)),
-            (left, right),
-            centroids,
-            plan,
-            source_removal,
-        )
-        .await?
     {
-        return Ok(outcome);
+        let parent = parent
+            .as_ref()
+            .map(|(pk, header, edge)| (*pk, *header, edge));
+        match stage_atomic_leaf_split(txn, manifest, tree_key, &split, parent, plan) {
+            Ok((mutations, clear, outcome))
+                if txn.can_apply_with_clear(&mutations, clear.as_ref()) =>
+            {
+                txn.apply_final(mutations).await?;
+                if let Some(range) = clear {
+                    txn.clear_range(&range).await?;
+                }
+                return Ok(outcome);
+            }
+            // The complete split exceeds this transaction's admission budget:
+            // expose in the same transaction instead. Only `MutationBuilder`
+            // admission returns `LimitExceeded` while staging.
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::LimitExceeded => {}
+            Err(error) => return Err(error),
+        }
     }
 
-    match apply_expose_split_locked(
-        txn,
-        manifest,
-        tree_key,
-        source,
-        source_header_key,
-        source_header,
-        parent.map(|(pk, hdr, _)| (pk, hdr)),
-        (left, right),
-        centroids,
-    )
-    .await?
-    {
-        ExposeOutcome::Exposed {
-            left,
-            right,
-            updated_parent,
-        } => Ok(LeafSplitOutcome::ExposedFallback {
-            left,
-            right,
-            updated_parent,
-        }),
-        _ => Err(corrupt()),
+    let parent = parent.map(|(pk, header, _)| (pk, header));
+    apply_expose_split_locked(txn, manifest, tree_key, &split, parent).await
+}
+
+/// One split's revalidated source and its two never-reused target keys
+/// (ADR 0013) with their trained centroids, shared by both split commits.
+struct SplitTargets<'a> {
+    source: PartitionKey,
+    source_header: PartitionHeader,
+    targets: (PartitionKey, PartitionKey),
+    centroids: [&'a PartitionCentroid; 2],
+}
+
+impl SplitTargets<'_> {
+    /// `[(left, left_centroid), (right, right_centroid)]`.
+    fn pairs(&self) -> [(PartitionKey, &PartitionCentroid); 2] {
+        let (left, right) = self.targets;
+        let [left_centroid, right_centroid] = self.centroids;
+        [(left, left_centroid), (right, right_centroid)]
     }
 }
 
@@ -468,127 +388,133 @@ async fn resolve_split_targets<T: WriteTxn>(
     }
 }
 
-/// Stages and applies the 1-transaction atomic leaf split mutations when they
-/// fit the transaction's admission budget; returns `Ok(None)` without mutating
-/// `txn` when staging exceeds the budget so the caller falls back cleanly to
-/// `expose_split` in the same transaction.
+/// The homomorphic `child_digest` contribution of `children`' Child Entries.
+fn children_digest(children: &[(PartitionKey, &PartitionCentroid)]) -> u128 {
+    children.iter().fold(0, |digest, (child, centroid)| {
+        digest.wrapping_add(child_entry_digest_u128(
+            *child,
+            centroid.components(),
+            centroid.dispersion(),
+        ))
+    })
+}
+
+/// Stages one atomic internal membership edit of `parent` whose Header moves
+/// from `before` to `after`: installs the `added` Child Entries, deletes the
+/// `removed` one, records the matching key-only `ChildDelta` at `after`'s
+/// epoch, writes `after`, and keeps `parent`'s `MaintenanceHint` exact.
 #[expect(
     clippy::too_many_arguments,
-    reason = "atomic leaf split commits targets, relocated entries, parent/root switch, and source retirement together"
+    reason = "one parent membership edit: identity, Header transition, and edge changes"
 )]
-async fn try_apply_atomic_leaf_split<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
+fn stage_membership_edit(
+    mutations: &mut MutationBuilder<'_>,
     manifest: &IndexManifest,
     tree_key: &TreeKey,
-    source: PartitionKey,
-    source_header_key: LogicalKey,
-    source_header: PartitionHeader,
+    parent: PartitionKey,
+    before: PartitionHeader,
+    after: PartitionHeader,
+    added: &[(PartitionKey, &PartitionCentroid)],
+    removed: Option<PartitionKey>,
+) -> Result<()> {
+    let index = manifest.logical_index_id();
+    for (child, centroid) in added {
+        mutations.put(
+            LogicalKey::ChildEntry {
+                index,
+                tree_key: tree_key.clone(),
+                partition: parent,
+                child: *child,
+            },
+            PersistentValue::ChildEntry(ChildEntry::from_centroid((*centroid).clone())),
+        )?;
+    }
+    if let Some(child) = removed {
+        mutations.delete(LogicalKey::ChildEntry {
+            index,
+            tree_key: tree_key.clone(),
+            partition: parent,
+            child,
+        })?;
+    }
+    let mut added_keys: Vec<PartitionKey> = added.iter().map(|(child, _)| *child).collect();
+    added_keys.sort_unstable();
+    stage_child_delta(
+        mutations,
+        index,
+        tree_key,
+        parent,
+        after.cache_epoch(),
+        added_keys,
+        removed.into_iter().collect(),
+    )?;
+    mutations.put(
+        LogicalKey::Header {
+            index,
+            tree_key: tree_key.clone(),
+            partition: parent,
+        },
+        PersistentValue::PartitionHeader(after),
+    )?;
+    maintenance_hints::stage_transition(
+        mutations,
+        manifest.config(),
+        index,
+        tree_key,
+        parent,
+        before,
+        after,
+    )?;
+    Ok(())
+}
+
+/// Stages the complete 1-transaction leaf split without applying it.
+///
+/// Returns the staged mutations, the source prefix to clear afterwards (only
+/// for a non-root source under [`SourceRemoval::TransactionalClear`]), and the
+/// outcome to report once both are applied. `LimitExceeded` means the split
+/// does not fit this transaction's admission budget.
+fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
+    txn: &WriteLogicalTxn<'manifest, T>,
+    manifest: &'manifest IndexManifest,
+    tree_key: &TreeKey,
+    split: &SplitTargets<'_>,
     parent: Option<(PartitionKey, PartitionHeader, &ChildEntry)>,
-    targets: (PartitionKey, PartitionKey),
-    centroids: [&PartitionCentroid; 2],
     plan: &AtomicLeafSplitPlan<'_>,
-    source_removal: SourceRemoval,
-) -> Result<Option<LeafSplitOutcome>> {
+) -> Result<(
+    MutationBuilder<'manifest>,
+    Option<LogicalRange>,
+    ExposeOutcome,
+)> {
+    let index = manifest.logical_index_id();
+    let SplitTargets {
+        source,
+        source_header,
+        targets: (left, right),
+        ..
+    } = *split;
+    let entry_count = source_header.entry_count();
     if plan.entries.len() != plan.assign_left.len()
-        || plan.entries.len() as u64 != u64::from(source_header.entry_count())
+        || plan.entries.len() as u64 != u64::from(entry_count)
         || plan.target_synopses.is_some() != manifest.has_synopsis()
     {
         return Err(corrupt());
     }
-    let [left_count, right_count] = plan.target_counts;
-    let Some(total_count) = left_count.checked_add(right_count) else {
+    let left_count = u32::try_from(plan.assign_left.iter().filter(|&&go_left| go_left).count())
+        .map_err(|_| corrupt())?;
+    let right_count = entry_count.checked_sub(left_count).ok_or_else(corrupt)?;
+    if left_count == 0 || right_count == 0 {
         return Err(corrupt());
-    };
-    if total_count != source_header.entry_count() || left_count == 0 || right_count == 0 {
-        return Err(corrupt());
     }
-
-    let is_root = source == root_partition();
-    let uses_clear_range = !is_root && source_removal == SourceRemoval::TransactionalClear;
-    let clear_range = if uses_clear_range {
-        Some(LogicalRange::partition(manifest, tree_key, source)?)
-    } else {
-        None
-    };
-
-    let Some((mutations, target_headers, updated_parent)) = stage_atomic_leaf_split_mutations(
-        txn,
-        manifest,
-        tree_key,
-        source,
-        source_header_key,
-        source_header,
-        parent,
-        targets,
-        centroids,
-        plan,
-        uses_clear_range,
-    )?
-    else {
-        return Ok(None);
-    };
-
-    if !txn.can_apply_with_clear(&mutations, clear_range.as_ref()) {
-        return Ok(None);
-    }
-
-    txn.apply_final(mutations).await?;
-    if let Some(range) = clear_range {
-        txn.clear_range(&range).await?;
-    }
-
-    let (left, right) = targets;
-    Ok(Some(LeafSplitOutcome::CompletedAtomic {
-        left,
-        right,
-        parent: parent.map(|(pk, _, _)| pk),
-        targets: target_headers,
-        updated_parent,
-    }))
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    clippy::type_complexity,
-    reason = "single helper isolates LimitExceeded budget fallback from transaction apply"
-)]
-fn stage_atomic_leaf_split_mutations<'manifest, T: WriteTxn>(
-    txn: &WriteLogicalTxn<'manifest, T>,
-    manifest: &'manifest IndexManifest,
-    tree_key: &TreeKey,
-    source: PartitionKey,
-    source_header_key: LogicalKey,
-    source_header: PartitionHeader,
-    parent: Option<(PartitionKey, PartitionHeader, &ChildEntry)>,
-    targets: (PartitionKey, PartitionKey),
-    centroids: [&PartitionCentroid; 2],
-    plan: &AtomicLeafSplitPlan<'_>,
-    uses_clear_range: bool,
-) -> Result<
-    Option<(
-        MutationBuilder<'manifest>,
-        [PartitionHeader; 2],
-        (PartitionKey, PartitionHeader, PartitionHeader),
-    )>,
-> {
-    macro_rules! stage_or_fallback {
-        ($expr:expr) => {
-            match $expr {
-                Ok(value) => value,
-                Err(err) if err.kind() == ErrorKind::LimitExceeded => return Ok(None),
-                Err(err) => return Err(err),
-            }
-        };
-    }
-
-    let index = manifest.logical_index_id();
-    let (left, right) = targets;
-    let [left_count, right_count] = plan.target_counts;
-    let target_parent_hint = Some(parent.map_or(root_partition(), |(pk, _, _)| pk));
+    // A non-root source prefix may be range-cleared after the point writes;
+    // otherwise every source LeafEntry is point-deleted.
+    let clears_prefix =
+        parent.is_some() && plan.source_removal == SourceRemoval::TransactionalClear;
     let mut mutations = txn.mutations();
 
-    // Create two Ready leaf targets with exact counts, cache_epoch = 1,
-    // exact Synopses (if enabled), and zero sidecars/centroids.
+    // Create two Ready leaf targets with exact counts, cache_epoch = 1, exact
+    // Synopses (if enabled), and no transient centroid or drain sidecars.
+    let target_parent_hint = Some(parent.map_or(root_partition(), |(pk, _, _)| pk));
     let mut target_headers = [source_header; 2];
     for (slot, (target, count)) in [(left, left_count), (right, right_count)]
         .into_iter()
@@ -597,49 +523,40 @@ fn stage_atomic_leaf_split_mutations<'manifest, T: WriteTxn>(
         let target_header =
             PartitionHeader::new(1, count, 1, target_parent_hint, PartitionTransition::Ready)
                 .map_err(|_| corrupt())?;
-        stage_or_fallback!(mutations.put(
+        mutations.put(
             LogicalKey::Header {
                 index,
                 tree_key: tree_key.clone(),
                 partition: target,
             },
             PersistentValue::PartitionHeader(target_header),
-        ));
+        )?;
         if let Some(synopses) = plan.target_synopses {
-            stage_or_fallback!(mutations.put(
+            mutations.put(
                 LogicalKey::Synopsis {
                     index,
                     tree_key: tree_key.clone(),
                     partition: target,
                 },
                 PersistentValue::PartitionSynopsis(synopses[slot].clone()),
-            ));
+            )?;
         }
-        stage_or_fallback!(maintenance_hints::stage_new_partition(
+        maintenance_hints::stage_new_partition(
             &mut mutations,
             manifest.config(),
             index,
             tree_key,
             target,
             target_header,
-        ));
+        )?;
         target_headers[slot] = target_header;
     }
 
     // Relocate every snapshot LeafEntry verbatim and repoint its RecordLocation
     // (establishing write conflicts against any racing remote mutation).
-    let mut actual_left = 0_u32;
-    let mut actual_right = 0_u32;
-    for ((record_id, raw_leaf_entry), &go_left) in plan.entries.iter().zip(plan.assign_left.iter())
-    {
-        let target = if go_left {
-            actual_left = actual_left.checked_add(1).ok_or_else(corrupt)?;
-            left
-        } else {
-            actual_right = actual_right.checked_add(1).ok_or_else(corrupt)?;
-            right
-        };
-        stage_or_fallback!(mutations.put_raw_validated(
+    for ((record_id, raw_leaf_entry), &go_left) in plan.entries.iter().zip(plan.assign_left) {
+        let target = if go_left { left } else { right };
+        mutations.put_raw_validated(
             LogicalKey::LeafEntry {
                 index,
                 tree_key: tree_key.clone(),
@@ -647,225 +564,117 @@ fn stage_atomic_leaf_split_mutations<'manifest, T: WriteTxn>(
                 id: record_id.clone(),
             },
             raw_leaf_entry.clone(),
-        ));
-        stage_or_fallback!(mutations.put(
+        )?;
+        mutations.put(
             LogicalKey::Location {
                 index,
                 id: record_id.clone(),
             },
             PersistentValue::RecordLocation(RecordLocation::new(tree_key.clone(), target)),
-        ));
-        if !uses_clear_range {
-            stage_or_fallback!(mutations.delete(LogicalKey::LeafEntry {
+        )?;
+        if !clears_prefix {
+            mutations.delete(LogicalKey::LeafEntry {
                 index,
                 tree_key: tree_key.clone(),
                 partition: source,
                 id: record_id.clone(),
-            }));
+            })?;
         }
     }
-    if actual_left != left_count || actual_right != right_count {
-        return Err(corrupt());
-    }
 
-    let [left_centroid, right_centroid] = centroids;
-    let digest_added =
-        child_entry_digest_u128(left, left_centroid.components(), left_centroid.dispersion())
-            .wrapping_add(child_entry_digest_u128(
-                right,
-                right_centroid.components(),
-                right_centroid.dispersion(),
-            ));
-    let mut added = vec![left, right];
-    added.sort_unstable();
-
-    let updated_parent = if let Some((parent_pk, parent_header, edge)) = parent {
-        // Non-root leaf: replace parent's ChildEntry(P, L) with (left, right),
-        // record one +2/-1 ChildDelta, update parent hint, and retire source.
-        for (target, centroid) in [(left, left_centroid), (right, right_centroid)] {
-            stage_or_fallback!(mutations.put(
-                LogicalKey::ChildEntry {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition: parent_pk,
-                    child: target,
-                },
-                PersistentValue::ChildEntry(ChildEntry::from_centroid(centroid.clone())),
-            ));
+    // Switch topology with one ChildDelta: a non-root parent swaps
+    // ChildEntry(P, source) for both targets and retires the source; the root
+    // leaf is promoted in place to a level-2 internal root (never range-cleared).
+    let added = split.pairs();
+    let digest_added = children_digest(&added);
+    let mut clear_range = None;
+    let updated_parent = match parent {
+        Some((parent, before, edge)) => {
+            let digest_removed =
+                child_entry_digest_u128(source, edge.centroid(), edge.model().dispersion());
+            let after =
+                before.apply_internal_membership_commit(2, 1, digest_added, digest_removed)?;
+            stage_membership_edit(
+                &mut mutations,
+                manifest,
+                tree_key,
+                parent,
+                before,
+                after,
+                &added,
+                Some(source),
+            )?;
+            clear_range = stage_source_retirement(
+                &mut mutations,
+                manifest,
+                tree_key,
+                source,
+                source_header,
+                plan.source_removal,
+            )?;
+            (parent, before, after)
         }
-        stage_or_fallback!(mutations.delete(LogicalKey::ChildEntry {
-            index,
-            tree_key: tree_key.clone(),
-            partition: parent_pk,
-            child: source,
-        }));
-        let digest_removed =
-            child_entry_digest_u128(source, edge.centroid(), edge.model().dispersion());
-        let updated_parent_header =
-            parent_header.apply_internal_membership_commit(2, 1, digest_added, digest_removed)?;
-        stage_or_fallback!(stage_child_delta(
-            &mut mutations,
-            index,
-            tree_key,
-            parent_pk,
-            updated_parent_header.cache_epoch(),
-            added,
-            vec![source],
-        ));
-        stage_or_fallback!(mutations.put(
-            LogicalKey::Header {
-                index,
-                tree_key: tree_key.clone(),
-                partition: parent_pk,
-            },
-            PersistentValue::PartitionHeader(updated_parent_header),
-        ));
-        stage_or_fallback!(maintenance_hints::stage_transition(
-            &mut mutations,
-            manifest.config(),
-            index,
-            tree_key,
-            parent_pk,
-            parent_header,
-            updated_parent_header,
-        ));
-        // MaintenanceHint lives under `0x07` outside `source`'s partition prefix.
-        stage_or_fallback!(maintenance_hints::stage_delete(
-            &mut mutations,
-            index,
-            tree_key,
-            source,
-        ));
-        if !uses_clear_range {
+        None => {
             if manifest.has_synopsis() {
-                stage_or_fallback!(mutations.delete(LogicalKey::Synopsis {
+                mutations.delete(LogicalKey::Synopsis {
                     index,
                     tree_key: tree_key.clone(),
                     partition: source,
-                }));
+                })?;
             }
-            stage_or_fallback!(mutations.delete(source_header_key));
+            let promoted = source_header.promote_root(digest_added.to_be_bytes())?;
+            stage_membership_edit(
+                &mut mutations,
+                manifest,
+                tree_key,
+                source,
+                source_header,
+                promoted,
+                &added,
+                None,
+            )?;
+            (source, source_header, promoted)
         }
-        (parent_pk, parent_header, updated_parent_header)
-    } else {
-        // Root leaf: promote ROOT in place from level 1 to level 2 using point
-        // deletes only (never clear_range(ROOT)).
-        for (target, centroid) in [(left, left_centroid), (right, right_centroid)] {
-            stage_or_fallback!(mutations.put(
-                LogicalKey::ChildEntry {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition: root_partition(),
-                    child: target,
-                },
-                PersistentValue::ChildEntry(ChildEntry::from_centroid(centroid.clone())),
-            ));
-        }
-        if manifest.has_synopsis() {
-            stage_or_fallback!(mutations.delete(LogicalKey::Synopsis {
-                index,
-                tree_key: tree_key.clone(),
-                partition: root_partition(),
-            }));
-        }
-        let promoted = source_header.promote_root_leaf_to_internal(digest_added.to_be_bytes())?;
-        stage_or_fallback!(stage_child_delta(
-            &mut mutations,
-            index,
-            tree_key,
-            root_partition(),
-            promoted.cache_epoch(),
-            added,
-            Vec::new(),
-        ));
-        stage_or_fallback!(mutations.put(
-            source_header_key,
-            PersistentValue::PartitionHeader(promoted),
-        ));
-        stage_or_fallback!(maintenance_hints::stage_transition(
-            &mut mutations,
-            manifest.config(),
-            index,
-            tree_key,
-            root_partition(),
-            source_header,
-            promoted,
-        ));
-        (root_partition(), source_header, promoted)
     };
 
-    Ok(Some((mutations, target_headers, updated_parent)))
+    let outcome = ExposeOutcome::CompletedAtomic {
+        left,
+        right,
+        parent: parent.map(|(pk, _, _)| pk),
+        targets: target_headers,
+        updated_parent,
+    };
+    Ok((mutations, clear_range, outcome))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared locked split-exposure commit used by both expose_split_outcome and atomic fallback"
-)]
+/// Creates both `ReceivingSplit` targets (with transient centroids and, for
+/// leaves, empty drain sidecars), installs their Child Entries in a non-root
+/// `parent`, and advances the locked source to `DrainingSplit`.
+///
+/// Target keys come from the never-reused Partition Key allocator (ADR 0013),
+/// so no target key can already exist and none is read.
 async fn apply_expose_split_locked<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     manifest: &IndexManifest,
     tree_key: &TreeKey,
-    source: PartitionKey,
-    source_header_key: LogicalKey,
-    source_header: PartitionHeader,
+    split: &SplitTargets<'_>,
     parent: Option<(PartitionKey, PartitionHeader)>,
-    targets: (PartitionKey, PartitionKey),
-    centroids: [&PartitionCentroid; 2],
 ) -> Result<ExposeOutcome> {
     let index = manifest.logical_index_id();
+    let SplitTargets {
+        source,
+        source_header,
+        targets: (left, right),
+        ..
+    } = *split;
     let level = source_header.level();
-    let (left, right) = targets;
-    let [left_centroid, right_centroid] = centroids;
     let has_synopsis = manifest.has_synopsis();
-
-    // Every key of each newly created target must be absent (never-reused keys).
-    let mut unique_keys = Vec::with_capacity(if level == 1 { 12 } else { 6 });
-    for target in [left, right] {
-        unique_keys.push(LogicalKey::Header {
-            index,
-            tree_key: tree_key.clone(),
-            partition: target,
-        });
-        unique_keys.push(LogicalKey::Centroid {
-            index,
-            tree_key: tree_key.clone(),
-            partition: target,
-        });
-        if level == 1 {
-            unique_keys.push(LogicalKey::DrainHeader {
-                index,
-                tree_key: tree_key.clone(),
-                partition: target,
-            });
-            if has_synopsis {
-                unique_keys.push(LogicalKey::Synopsis {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition: target,
-                });
-                unique_keys.push(LogicalKey::DrainSynopsis {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition: target,
-                });
-            }
-        }
-        if let Some((parent, _)) = &parent {
-            unique_keys.push(LogicalKey::ChildEntry {
-                index,
-                tree_key: tree_key.clone(),
-                partition: *parent,
-                child: target,
-            });
-        }
-    }
-    expect_all_absent(txn, unique_keys).await?;
 
     // Every non-root partition receives an exact advisory `parent_hint`:
     // non-root split targets point to `parent`; root split targets point to `ROOT`.
     let target_parent_hint = Some(parent.map_or(root_partition(), |(p, _)| p));
     let mut mutations = txn.mutations();
-    for (target, centroid) in [(left, left_centroid), (right, right_centroid)] {
+    for (target, centroid) in split.pairs() {
         mutations.put(
             LogicalKey::Header {
                 index,
@@ -920,66 +729,36 @@ async fn apply_expose_split_locked<T: WriteTxn>(
                 )?;
             }
         }
-        if let Some((parent, _)) = &parent {
-            mutations.put(
-                LogicalKey::ChildEntry {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition: *parent,
-                    child: target,
-                },
-                PersistentValue::ChildEntry(ChildEntry::from_centroid(centroid.clone())),
-            )?;
-        }
     }
-    let updated_parent = if let Some((parent, parent_header)) = parent {
-        let digest_added =
-            child_entry_digest_u128(left, left_centroid.components(), left_centroid.dispersion())
-                .wrapping_add(child_entry_digest_u128(
-                    right,
-                    right_centroid.components(),
-                    right_centroid.dispersion(),
-                ));
-        let updated_parent_header =
-            parent_header.apply_internal_membership_commit(2, 0, digest_added, 0)?;
-        let mut added = vec![left, right];
-        added.sort_unstable();
-        stage_child_delta(
-            &mut mutations,
-            index,
-            tree_key,
-            parent,
-            updated_parent_header.cache_epoch(),
-            added,
-            Vec::new(),
-        )?;
-        mutations.put(
-            LogicalKey::Header {
-                index,
-                tree_key: tree_key.clone(),
-                partition: parent,
-            },
-            PersistentValue::PartitionHeader(updated_parent_header),
-        )?;
-        maintenance_hints::stage_transition(
-            &mut mutations,
-            manifest.config(),
-            index,
-            tree_key,
-            parent,
-            parent_header,
-            updated_parent_header,
-        )?;
-        Some((parent, parent_header, updated_parent_header))
-    } else {
-        None
+    let updated_parent = match parent {
+        Some((parent, before)) => {
+            let added = split.pairs();
+            let after =
+                before.apply_internal_membership_commit(2, 0, children_digest(&added), 0)?;
+            stage_membership_edit(
+                &mut mutations,
+                manifest,
+                tree_key,
+                parent,
+                before,
+                after,
+                &added,
+                None,
+            )?;
+            Some((parent, before, after))
+        }
+        None => None,
     };
 
     let updated_source_header = source_header
         .with_transition(PartitionTransition::DrainingSplit { left, right })
         .map_err(|_| corrupt())?;
     mutations.put(
-        source_header_key,
+        LogicalKey::Header {
+            index,
+            tree_key: tree_key.clone(),
+            partition: source,
+        },
         PersistentValue::PartitionHeader(updated_source_header),
     )?;
     maintenance_hints::stage_transition(
@@ -1065,11 +844,6 @@ pub(crate) async fn finalize_split_outcome<T: WriteTxn>(
 ) -> Result<FinalizeOutcome> {
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
-    let header_key = LogicalKey::Header {
-        index,
-        tree_key: tree_key.clone(),
-        partition: source,
-    };
     let Some(header) = header_for_update(txn, index, tree_key, source).await? else {
         // Header is gone: a previous committed finalize completed this split.
         return Ok(FinalizeOutcome::AlreadyCompleted);
@@ -1218,13 +992,6 @@ pub(crate) async fn finalize_split_outcome<T: WriteTxn>(
             )
             .await?
             .into_iter();
-        let child_keys = [left, right].map(|target| LogicalKey::ChildEntry {
-            index,
-            tree_key: tree_key.clone(),
-            partition: root_partition(),
-            child: target,
-        });
-        expect_all_absent(txn, child_keys.to_vec()).await?;
         if level > 1 {
             stage_delete_internal_aux_keys(
                 txn,
@@ -1236,22 +1003,12 @@ pub(crate) async fn finalize_split_outcome<T: WriteTxn>(
             )
             .await?;
         }
-        let mut digest_added = 0_u128;
-        for (target, child_key) in [left, right].into_iter().zip(child_keys) {
-            let Some(centroid_value) = centroids.next() else {
-                return Err(Error::new(ErrorKind::Backend));
-            };
-            let centroid = expect_centroid(centroid_value)?.ok_or_else(corrupt)?;
-            digest_added = digest_added.wrapping_add(child_entry_digest_u128(
-                target,
-                centroid.components(),
-                centroid.dispersion(),
-            ));
-            mutations.put(
-                child_key,
-                PersistentValue::ChildEntry(ChildEntry::from_centroid(centroid)),
-            )?;
-        }
+        let (Some(left_centroid), Some(right_centroid)) = (centroids.next(), centroids.next())
+        else {
+            return Err(Error::new(ErrorKind::Backend));
+        };
+        let left_centroid = expect_centroid(left_centroid)?.ok_or_else(corrupt)?;
+        let right_centroid = expect_centroid(right_centroid)?.ok_or_else(corrupt)?;
         if level == 1 && has_synopsis {
             mutations.delete(LogicalKey::Synopsis {
                 index,
@@ -1259,27 +1016,17 @@ pub(crate) async fn finalize_split_outcome<T: WriteTxn>(
                 partition: root_partition(),
             })?;
         }
-        let promoted = header.promote_root_to_internal(digest_added.to_be_bytes())?;
-        let mut added = vec![left, right];
-        added.sort_unstable();
-        stage_child_delta(
+        let added = [(left, &left_centroid), (right, &right_centroid)];
+        let promoted = header.promote_root(children_digest(&added).to_be_bytes())?;
+        stage_membership_edit(
             &mut mutations,
-            index,
-            tree_key,
-            root_partition(),
-            promoted.cache_epoch(),
-            added,
-            Vec::new(),
-        )?;
-        mutations.put(header_key, PersistentValue::PartitionHeader(promoted))?;
-        maintenance_hints::stage_transition(
-            &mut mutations,
-            manifest.config(),
-            index,
+            manifest,
             tree_key,
             root_partition(),
             header,
             promoted,
+            &added,
+            None,
         )?;
         txn.apply_final(mutations).await?;
         return Ok(FinalizeOutcome::Finalized {
@@ -1300,7 +1047,6 @@ pub(crate) async fn finalize_split_outcome<T: WriteTxn>(
         tree_key,
         source,
         header,
-        header_key,
         source_removal,
     )
     .await?;
@@ -1471,11 +1217,6 @@ pub(crate) async fn finalize_merge_outcome<T: WriteTxn>(
 ) -> Result<FinalizeMergeOutcome> {
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
-    let header_key = LogicalKey::Header {
-        index,
-        tree_key: tree_key.clone(),
-        partition: source,
-    };
     let Some(header) = header_for_update(txn, index, tree_key, source).await? else {
         return Ok(FinalizeMergeOutcome::AlreadyCompleted);
     };
@@ -1498,7 +1239,6 @@ pub(crate) async fn finalize_merge_outcome<T: WriteTxn>(
         tree_key,
         source,
         header,
-        header_key,
         source_removal,
     )
     .await?;
@@ -1518,47 +1258,22 @@ async fn stage_remove_incoming_edge<T: WriteTxn>(
     source_header: PartitionHeader,
 ) -> Result<(PartitionKey, PartitionHeader, PartitionHeader)> {
     let manifest = txn.require_manifest()?;
-    let index = manifest.logical_index_id();
-    let (parent, parent_header, edge) =
+    let (parent, before, edge) =
         resolve_and_lock_parent(txn, tree_key, source, source_header).await?;
-    let parent_header_key = LogicalKey::Header {
-        index,
-        tree_key: tree_key.clone(),
-        partition: parent,
-    };
     let digest_removed =
         child_entry_digest_u128(source, edge.centroid(), edge.model().dispersion());
-    let updated_parent_header =
-        parent_header.apply_internal_membership_commit(0, 1, 0, digest_removed)?;
-    stage_child_delta(
+    let after = before.apply_internal_membership_commit(0, 1, 0, digest_removed)?;
+    stage_membership_edit(
         mutations,
-        index,
+        manifest,
         tree_key,
         parent,
-        updated_parent_header.cache_epoch(),
-        Vec::new(),
-        vec![source],
+        before,
+        after,
+        &[],
+        Some(source),
     )?;
-    mutations.delete(LogicalKey::ChildEntry {
-        index,
-        tree_key: tree_key.clone(),
-        partition: parent,
-        child: source,
-    })?;
-    mutations.put(
-        parent_header_key,
-        PersistentValue::PartitionHeader(updated_parent_header),
-    )?;
-    maintenance_hints::stage_transition(
-        mutations,
-        manifest.config(),
-        index,
-        tree_key,
-        parent,
-        parent_header,
-        updated_parent_header,
-    )?;
-    Ok((parent, parent_header, updated_parent_header))
+    Ok((parent, before, after))
 }
 
 /// Stages point deletes for any persisted `GraphDescriptor`, `GraphChunk`s,
@@ -1624,19 +1339,13 @@ async fn stage_delete_internal_aux_keys<T: WriteTxn>(
     Ok(())
 }
 
-/// Applies `mutations` together with removal of one fully drained source's
-/// partition prefix per the backend's capability branch.
+/// Applies `mutations` together with removal of one fully drained non-root
+/// source's partition prefix per the backend's capability branch.
 ///
 /// After exact count zero the prefix holds only fixed metadata keys (plus any
 /// internal `ChildDelta` window and persisted graph keys on `level > 1`), so
 /// both forms are bounded; only the exact-count-zero invariant makes the point
-/// form complete without a rescan. Internal partitions (`level > 1`) carry no
-/// `Synopsis` key, so `PointDeletes` emits its delete only for `level == 1`
-/// leaves when the index tracks synopses.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared prefix-cleanup arguments plus the batched transition mutations"
-)]
+/// form complete without a rescan.
 async fn apply_remove_source_prefix<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     mut mutations: MutationBuilder<'_>,
@@ -1644,43 +1353,65 @@ async fn apply_remove_source_prefix<T: WriteTxn>(
     tree_key: &TreeKey,
     source: PartitionKey,
     header: PartitionHeader,
-    header_key: LogicalKey,
     source_removal: SourceRemoval,
 ) -> Result<()> {
+    if source_removal == SourceRemoval::PointDeletes && header.level() > 1 {
+        stage_delete_internal_aux_keys(txn, &mut mutations, manifest, tree_key, source, header)
+            .await?;
+    }
+    let clear_range = stage_source_retirement(
+        &mut mutations,
+        manifest,
+        tree_key,
+        source,
+        header,
+        source_removal,
+    )?;
+    txn.apply_final(mutations).await?;
+    if let Some(range) = clear_range {
+        txn.clear_range(&range).await?;
+    }
+    Ok(())
+}
+
+/// Stages retirement of one non-root source whose entries are gone or staged
+/// for relocation: deletes its `MaintenanceHint` (outside the partition
+/// prefix) and, under [`SourceRemoval::PointDeletes`], its leaf `Synopsis`
+/// and `Header`. Internal auxiliary keys are the caller's responsibility.
+///
+/// Returns the partition range the caller must clear after applying
+/// `mutations` under [`SourceRemoval::TransactionalClear`].
+fn stage_source_retirement(
+    mutations: &mut MutationBuilder<'_>,
+    manifest: &IndexManifest,
+    tree_key: &TreeKey,
+    source: PartitionKey,
+    header: PartitionHeader,
+    source_removal: SourceRemoval,
+) -> Result<Option<LogicalRange>> {
     let index = manifest.logical_index_id();
-    // The retired source's persistent hint lives under KIND_MAINTENANCE_HINT
-    // (outside LogicalRange::partition), so delete it explicitly on both
-    // capability branches in the same atomic commit.
-    maintenance_hints::stage_delete(&mut mutations, index, tree_key, source)?;
+    maintenance_hints::stage_delete(mutations, index, tree_key, source)?;
     match source_removal {
         SourceRemoval::TransactionalClear => {
-            txn.apply(mutations).await?;
-            txn.clear_range(&LogicalRange::partition(manifest, tree_key, source)?)
-                .await?;
+            Ok(Some(LogicalRange::partition(manifest, tree_key, source)?))
         }
         SourceRemoval::PointDeletes => {
+            // Internal partitions (`level > 1`) carry no `Synopsis` key.
             if header.level() == 1 && manifest.has_synopsis() {
                 mutations.delete(LogicalKey::Synopsis {
                     index,
                     tree_key: tree_key.clone(),
                     partition: source,
                 })?;
-            } else if header.level() > 1 {
-                stage_delete_internal_aux_keys(
-                    txn,
-                    &mut mutations,
-                    manifest,
-                    tree_key,
-                    source,
-                    header,
-                )
-                .await?;
             }
-            mutations.delete(header_key)?;
-            txn.apply_final(mutations).await?;
+            mutations.delete(LogicalKey::Header {
+                index,
+                tree_key: tree_key.clone(),
+                partition: source,
+            })?;
+            Ok(None)
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1705,8 +1436,8 @@ mod tests {
     };
 
     use super::{
-        AtomicLeafSplitPlan, LeafSplitOutcome, SourceRemoval, SplitExposure,
-        expose_split_with_reserved_keys, split_leaf_atomic_or_expose_outcome,
+        AtomicLeafSplitPlan, ExposeOutcome, SourceRemoval, SplitExposure,
+        expose_split_with_reserved_keys, split_or_expose,
     };
 
     #[derive(Default)]
@@ -2065,22 +1796,21 @@ mod tests {
                 snapshot_epoch: 7,
                 entries: &entries,
                 assign_left: &assign_left,
-                target_counts: [3, 2],
                 target_synopses: Some(&synopses),
+                source_removal: removal,
             };
             let mut txn = WriteLogicalTxn::for_index(raw, &manifest, limits, budget);
-            let outcome = split_leaf_atomic_or_expose_outcome(
+            let outcome = split_or_expose(
                 &mut txn,
                 &tree_key,
                 pk(2),
                 Some((pk(10), pk(11))),
                 [&left_c, &right_c],
                 Some(&plan),
-                removal,
             )
             .await
             .unwrap();
-            let LeafSplitOutcome::CompletedAtomic {
+            let ExposeOutcome::CompletedAtomic {
                 left,
                 right,
                 parent,
@@ -2173,227 +1903,6 @@ mod tests {
             };
             assert_eq!(delta.added(), &[pk(10), pk(11)]);
             assert_eq!(delta.removed(), &[pk(2)]);
-        }
-    }
-
-    #[tokio::test]
-    async fn atomic_leaf_split_root_promotes_in_place_without_clear_range_and_falls_back_on_epoch_or_budget()
-     {
-        let config = IndexConfig::new(2, Metric::L2)
-            .unwrap()
-            .with_fields(vec![FieldSchema::new("tag", DataType::I64).unwrap()])
-            .unwrap()
-            .with_leaf_partition_entries(2, 4)
-            .unwrap();
-        let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [7; 32]).unwrap();
-        let codec = ValueCodec::for_index(&manifest);
-        let tree_key = empty_tree_key();
-        let limits = HardLimits {
-            max_key_bytes: 1_024,
-            max_value_bytes: 4_096,
-        };
-        let left_c = PartitionCentroid::new([0.0_f32, 0.0]);
-        let right_c = PartitionCentroid::new([10.0_f32, 10.0]);
-
-        let mut entries = Vec::new();
-        let mut left_syn = PartitionSynopsis::empty(&manifest);
-        let mut right_syn = PartitionSynopsis::empty(&manifest);
-        for i in 0_i64..5 {
-            let rec_id = Bytes::from(format!("k{i}"));
-            let field = vec![Value::I64(i)];
-            let code = ValidatedRaBitQ::quantize(&[i as f32, 0.5_f32])
-                .unwrap()
-                .into_bytes();
-            let entry = LeafEntry::new(field.clone(), code);
-            let raw_entry = Bytes::from(codec.encode(&PersistentValue::LeafEntry(entry)).unwrap());
-            if i < 3 {
-                left_syn.expand(&manifest, &field).unwrap();
-            } else {
-                right_syn.expand(&manifest, &field).unwrap();
-            }
-            entries.push((rec_id, raw_entry));
-        }
-        let assign_left = [true, true, true, false, false];
-        let synopses = [left_syn, right_syn];
-
-        let seed_root = || {
-            let mut raw = MapWriteTxn::default();
-            raw.data.insert(
-                Bytes::from(keys::header_key(id(1), &tree_key, pk(1))),
-                Bytes::from(
-                    codec
-                        .encode(&PersistentValue::PartitionHeader(
-                            PartitionHeader::new(1, 5, 5, None, PartitionTransition::Ready)
-                                .unwrap(),
-                        ))
-                        .unwrap(),
-                ),
-            );
-            raw.data.insert(
-                Bytes::from(keys::synopsis_key(id(1), &tree_key, pk(1))),
-                Bytes::from(
-                    codec
-                        .encode(&PersistentValue::PartitionSynopsis(
-                            PartitionSynopsis::empty(&manifest),
-                        ))
-                        .unwrap(),
-                ),
-            );
-            raw.data.insert(
-                Bytes::from(keys::maintenance_hint_key(id(1), &tree_key, pk(1))),
-                Bytes::from(codec.encode(&PersistentValue::MaintenanceHint).unwrap()),
-            );
-            for (rec_id, raw_entry) in &entries {
-                raw.data.insert(
-                    Bytes::from(keys::leaf_entry_key(id(1), &tree_key, pk(1), rec_id).unwrap()),
-                    raw_entry.clone(),
-                );
-                raw.data.insert(
-                    Bytes::from(keys::location_key(id(1), rec_id).unwrap()),
-                    Bytes::from(
-                        codec
-                            .encode(&PersistentValue::RecordLocation(RecordLocation::new(
-                                tree_key.clone(),
-                                pk(1),
-                            )))
-                            .unwrap(),
-                    ),
-                );
-            }
-            raw
-        };
-
-        let plan = AtomicLeafSplitPlan {
-            snapshot_epoch: 5,
-            entries: &entries,
-            assign_left: &assign_left,
-            target_counts: [3, 2],
-            target_synopses: Some(&synopses),
-        };
-
-        // 1. Root atomic split promotes ROOT in place using point deletes only (never clear_range).
-        let big_budget = AdmissionBudget {
-            max_mutations: 64,
-            max_mutation_bytes: 32_768,
-            mutation_key_overhead_bytes: 0,
-        };
-        let mut txn = WriteLogicalTxn::for_index(seed_root(), &manifest, limits, big_budget);
-        let outcome = split_leaf_atomic_or_expose_outcome(
-            &mut txn,
-            &tree_key,
-            pk(1),
-            Some((pk(2), pk(3))),
-            [&left_c, &right_c],
-            Some(&plan),
-            SourceRemoval::TransactionalClear,
-        )
-        .await
-        .unwrap();
-        let LeafSplitOutcome::CompletedAtomic {
-            left,
-            right,
-            parent,
-            targets,
-            updated_parent,
-        } = outcome
-        else {
-            panic!("expected root atomic completion, got {outcome:?}");
-        };
-        assert_eq!((left, right, parent), (pk(2), pk(3), None));
-        assert_eq!(targets[0].parent_hint(), Some(pk(1)));
-        assert_eq!(targets[1].parent_hint(), Some(pk(1)));
-        assert_eq!(updated_parent.2.level(), 2);
-        assert_eq!(updated_parent.2.entry_count(), 2);
-        assert_eq!(updated_parent.2.cache_epoch(), 6);
-        assert_eq!(updated_parent.2.child_edits(), 2);
-
-        let after = txn.into_raw();
-        assert_eq!(
-            after.protected_keys,
-            vec![Bytes::from(keys::header_key(id(1), &tree_key, pk(1)))]
-        );
-        assert!(after.cleared_ranges.is_empty());
-        assert!(!after.data.contains_key(&Bytes::from(keys::synopsis_key(
-            id(1),
-            &tree_key,
-            pk(1)
-        ))));
-        assert!(
-            !after
-                .data
-                .contains_key(&Bytes::from(keys::maintenance_hint_key(
-                    id(1),
-                    &tree_key,
-                    pk(1)
-                )))
-        );
-        for (rec_id, _) in &entries {
-            assert!(!after.data.contains_key(&Bytes::from(
-                keys::leaf_entry_key(id(1), &tree_key, pk(1), rec_id).unwrap()
-            )));
-        }
-
-        // 2. Stale snapshot_epoch falls back in the exact same transaction to expose_split.
-        let stale_plan = AtomicLeafSplitPlan {
-            snapshot_epoch: 4,
-            ..plan
-        };
-        let mut stale_txn = WriteLogicalTxn::for_index(seed_root(), &manifest, limits, big_budget);
-        let stale_outcome = split_leaf_atomic_or_expose_outcome(
-            &mut stale_txn,
-            &tree_key,
-            pk(1),
-            Some((pk(2), pk(3))),
-            [&left_c, &right_c],
-            Some(&stale_plan),
-            SourceRemoval::PointDeletes,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            stale_outcome,
-            LeafSplitOutcome::ExposedFallback {
-                left: pk(2),
-                right: pk(3),
-                updated_parent: None,
-            }
-        );
-
-        // 3. Tight mutation count OR physical byte budget (with overhead) falls back cleanly
-        // without returning LimitExceeded.
-        for tight_budget in [
-            AdmissionBudget {
-                max_mutations: 16,
-                max_mutation_bytes: 32_768,
-                mutation_key_overhead_bytes: 0,
-            },
-            AdmissionBudget {
-                max_mutations: 64,
-                max_mutation_bytes: 1_500,
-                mutation_key_overhead_bytes: 40,
-            },
-        ] {
-            let mut tight_txn =
-                WriteLogicalTxn::for_index(seed_root(), &manifest, limits, tight_budget);
-            let tight_outcome = split_leaf_atomic_or_expose_outcome(
-                &mut tight_txn,
-                &tree_key,
-                pk(1),
-                Some((pk(2), pk(3))),
-                [&left_c, &right_c],
-                Some(&plan),
-                SourceRemoval::PointDeletes,
-            )
-            .await
-            .unwrap();
-            assert_eq!(
-                tight_outcome,
-                LeafSplitOutcome::ExposedFallback {
-                    left: pk(2),
-                    right: pk(3),
-                    updated_parent: None,
-                }
-            );
         }
     }
 }

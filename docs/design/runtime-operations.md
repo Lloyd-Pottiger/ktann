@@ -121,13 +121,15 @@ searchable.
 ### 3.2 Clock-free progress-probe recovery
 
 Persistent headers carry no wall-clock timestamps and recovery never depends on
-synchronized clocks across hosts. Instead, `FixupQueue` maintains a bounded
-`observed_progress` map (capped at `fixup_queue_capacity`; when full, evicting
-only stale entries once `now >= ready_at + interval` and otherwise deferring
-without eviction so fresh entries deterministically reach takeover) tracking
-`(state, entry_count, built_target_graphs: u8)` snapshots for externally
-rediscovered `DrainingSplit` and `Merging` partitions (discovered via hint scan
-and not marked locally owned):
+synchronized clocks across hosts. Instead, `FixupQueue` maintains one bounded
+per-partition tracking map (capped at `fixup_queue_capacity`) whose entries are
+either locally owned or an observed `(state, entry_count,
+built_target_graphs: u8)` snapshot of an externally rediscovered
+`DrainingSplit` or `Merging` partition (discovered via hint scan and not
+locally owned). When the map is full, a new entry replaces the least recently
+touched evictable entry — any locally owned entry, or an observation once
+`now >= ready_at + interval` — and is otherwise dropped, so fresh observations
+deterministically reach takeover:
 
 - **First external sight**: record `(state, entry_count, built_target_graphs)`
   and defer with zero write locks for a jittered `[interval, 1.25 * interval]`
@@ -140,11 +142,11 @@ and not marked locally owned):
   disappeared, retire with zero conflicts; if `entry_count` decreased, `state`
   changed, or `built_target_graphs` increased, an active remote writer is making
   progress — update the snapshot and re-defer; if unchanged after the full
-  interval, the remote writer stalled or crashed — evict from
-  `observed_progress`, mark locally owned, and take over immediately.
+  interval, the remote writer stalled or crashed — replace the observation
+  with local ownership and take over immediately.
 - **No self-deferral & zero-interval override**: same-process local offers,
   continuing loops, and transient-error retries after a local write attempt
-  retain bounded `locally_owned` tracking and never self-defer. Setting
+  retain bounded local-ownership tracking and never self-defer. Setting
   `with_recovery_probe_interval(Duration::ZERO)` disables deferral so
   rediscovered partitions are taken over immediately. With
   `with_background_hint_sweep(None)`, deferred waits schedule one single-owner

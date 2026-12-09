@@ -5,8 +5,12 @@
 //! uses update-protected authority reads and recognizes previously committed
 //! progress, allowing recovery from unknown commit outcomes.
 //!
-//! - Split exposure atomically creates both `ReceivingSplit` targets with
-//!   transient centroids and advances the source from `Ready` to `DrainingSplit`.
+//! - A leaf split whose source is unchanged since its planning snapshot
+//!   commits completely in one transaction when it fits the admission budget.
+//! - Otherwise split exposure atomically creates both `ReceivingSplit` targets
+//!   with transient centroids and advances the source from `Ready` to
+//!   `DrainingSplit`. Targets use never-reused Partition Keys (ADR 0013), so
+//!   creation reads no target key.
 //! - Every non-root target has one Child Entry installed with its creation;
 //!   root targets occupy exclusive slots in Partition Key 1's inline `Header`
 //!   transition. Stale source or parent authority aborts before writes.
@@ -35,14 +39,10 @@ pub use relocation::{
     relocate_child_entries, relocate_raw_leaf_entries_with_followups,
     relocate_split_raw_leaf_entries,
 };
-pub(crate) use relocation::{
-    atomic_leaf_split_fits_budget, leaf_relocation_batch_limit,
-    relocate_child_entries_with_followups,
-};
+pub(crate) use relocation::{leaf_relocation_batch_limit, relocate_child_entries_with_followups};
 pub(crate) use transitions::{
-    AtomicLeafSplitPlan, ExposeOutcome, FinalizeMergeOutcome, FinalizeOutcome, LeafSplitOutcome,
-    expose_split_outcome, finalize_merge_outcome, finalize_split_outcome,
-    split_leaf_atomic_or_expose_outcome,
+    AtomicLeafSplitPlan, ExposeOutcome, FinalizeMergeOutcome, FinalizeOutcome,
+    finalize_merge_outcome, finalize_split_outcome, split_or_expose,
 };
 pub use transitions::{
     MergeCompletion, MergeStart, SourceRemoval, SplitCompletion, SplitExposure, begin_merge,
@@ -145,26 +145,6 @@ pub(super) fn stage_child_delta(
 /// The stable root Partition Key (`PartitionKey(1)`) of every tree.
 pub(crate) const fn root_partition() -> PartitionKey {
     PartitionKey::ROOT
-}
-
-/// Verifies that every key in `keys` is absent, establishing point conflicts
-/// on all of them in a single batched update-protected read.
-///
-/// Any existing key contradicts the unique-creation invariant and fails closed
-/// with [`ErrorKind::Corruption`].
-pub(super) async fn expect_all_absent<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    keys: Vec<LogicalKey>,
-) -> Result<()> {
-    if keys.is_empty() {
-        return Ok(());
-    }
-    for value in txn.batch_get_for_update(keys).await? {
-        if value.is_some() {
-            return Err(corrupt());
-        }
-    }
-    Ok(())
 }
 
 fn corrupt() -> Error {

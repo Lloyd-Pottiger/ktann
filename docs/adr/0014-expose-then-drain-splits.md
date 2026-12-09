@@ -22,7 +22,7 @@ clear or point deletes.
 When a level-1 leaf mutated concurrently (`cache_epoch` advanced), when an
 atomic leaf split would exceed the transaction admission budget, or for any
 internal partition (`level > 1`), the exact same write transaction falls back
-seamlessly — reusing the already-trained centroids and reserved target keys — to
+— reusing the already-trained centroids and reserved target keys — to
 atomically exposing both `ReceivingSplit { source }` targets with transient
 `LogicalKey::Centroid` keys, installing their incoming `ChildEntry` edges, and
 transitioning the source from `Ready` to `DrainingSplit { left, right }`.

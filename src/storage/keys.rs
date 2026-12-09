@@ -638,9 +638,6 @@ pub fn name_directory_key(name: &IndexName) -> Vec<u8> {
     bytes
 }
 
-/// Exact encoded byte length of every `LogicalKey::Manifest`.
-pub(crate) const MANIFEST_KEY_LEN: usize = INDEX_PREFIX_BYTES + 1;
-
 /// The Index Manifest key for `index`.
 #[must_use]
 pub fn manifest_key(index: LogicalIndexId) -> Vec<u8> {
@@ -798,12 +795,6 @@ pub(crate) const fn maximum_location_key_len() -> usize {
     1 + LOGICAL_INDEX_ID_BYTES + 1 + (2 * MAX_RECORD_ID_BYTES + 2) + 1
 }
 
-/// Returns the exact encoded Record Location key length for `id`.
-pub(crate) fn location_key_len(id: &[u8]) -> usize {
-    let zeros = id.iter().filter(|&&byte| byte == 0x00).count();
-    INDEX_PREFIX_BYTES + 1 + id.len() + zeros + 2 + 1
-}
-
 /// The Opaque Payload key for `id` in `index`.
 pub fn payload_key(index: LogicalIndexId, id: &Bytes) -> Result<Vec<u8>> {
     record_group_key(index, id, RECORD_PAYLOAD)
@@ -828,11 +819,6 @@ pub fn tree_manifest_key(index: LogicalIndexId, tree_key: &TreeKey) -> Vec<u8> {
     bytes.push(KIND_TREE_MANIFEST);
     bytes.extend_from_slice(tree_key_bytes);
     bytes
-}
-
-/// Returns the exact encoded Tree Manifest key length for `tree_key`.
-pub(crate) fn tree_manifest_key_len(tree_key: &TreeKey) -> usize {
-    INDEX_PREFIX_BYTES + 1 + tree_key.as_bytes().len()
 }
 
 /// The partition Header key.
@@ -950,13 +936,16 @@ pub(crate) fn parse_raw_graph_chunk_key(prefix: &[u8], raw_key: &[u8]) -> Result
 /// Validates one raw `ChildDelta` key against its `SUB_CHILD_DELTA` prefix and
 /// returns the nonzero big-endian `u64` epoch without allocating a [`LogicalKey`].
 pub(crate) fn parse_raw_child_delta_key(prefix: &[u8], raw_key: &[u8]) -> Result<u64> {
-    let suffix = raw_key.strip_prefix(prefix).ok_or_else(corrupt)?;
-    let bytes: [u8; 8] = suffix.try_into().map_err(|_| corrupt())?;
-    let epoch = u64::from_be_bytes(bytes);
-    if epoch == 0 {
-        return Err(corrupt());
+    child_delta_epoch(raw_key.strip_prefix(prefix).ok_or_else(corrupt)?)
+}
+
+/// Decodes a `ChildDelta` key terminal: exactly one nonzero big-endian `u64` epoch.
+fn child_delta_epoch(terminal: &[u8]) -> Result<u64> {
+    let bytes: [u8; 8] = terminal.try_into().map_err(|_| corrupt())?;
+    match u64::from_be_bytes(bytes) {
+        0 => Err(corrupt()),
+        epoch => Ok(epoch),
     }
-    Ok(epoch)
 }
 
 /// Returns the exact `SUB_CHILD_DELTA` prefix bytes for raw `ChildDelta` scans.
@@ -966,7 +955,10 @@ pub(crate) fn child_delta_prefix(
     tree_key: &TreeKey,
     partition: PartitionKey,
 ) -> Vec<u8> {
-    partition_subkind_key(index, tree_key, partition, SUB_CHILD_DELTA)
+    // Reserve the epoch terminal so `child_delta_key` extends without reallocating.
+    let mut bytes = partition_prefix_with_extra(index, tree_key, partition, 1 + 8);
+    bytes.push(SUB_CHILD_DELTA);
+    bytes
 }
 
 /// The transient centroid key persisted only while a split target is `ReceivingSplit`.
@@ -1028,11 +1020,6 @@ pub(crate) fn maximum_leaf_entry_key_len(tree_key: &TreeKey) -> usize {
     partition_metadata_key_len(tree_key) + MAX_RECORD_ID_BYTES
 }
 
-/// Returns the exact encoded Child Entry (and Child Delta) key length for `tree_key`.
-pub(crate) fn child_entry_key_len(tree_key: &TreeKey) -> usize {
-    partition_metadata_key_len(tree_key) + PARTITION_KEY_BYTES
-}
-
 /// The Child Entry key for child partition `child` in `partition`.
 #[must_use]
 pub fn child_entry_key(
@@ -1056,8 +1043,7 @@ pub fn child_delta_key(
     partition: PartitionKey,
     epoch: u64,
 ) -> Vec<u8> {
-    let mut bytes = partition_prefix_with_extra(index, tree_key, partition, 1 + 8);
-    bytes.push(SUB_CHILD_DELTA);
+    let mut bytes = child_delta_prefix(index, tree_key, partition);
     bytes.extend_from_slice(&epoch.to_be_bytes());
     bytes
 }
@@ -1369,18 +1355,12 @@ fn decode_partition_key(
                 child,
             })
         }
-        SUB_CHILD_DELTA if terminal.len() == 8 => {
-            let epoch = u64::from_be_bytes(terminal.try_into().map_err(|_| corrupt())?);
-            if epoch == 0 {
-                return Err(corrupt());
-            }
-            Ok(LogicalKey::ChildDelta {
-                index,
-                tree_key,
-                partition,
-                epoch,
-            })
-        }
+        SUB_CHILD_DELTA => Ok(LogicalKey::ChildDelta {
+            index,
+            tree_key,
+            partition,
+            epoch: child_delta_epoch(terminal)?,
+        }),
         _ => Err(corrupt()),
     }
 }
@@ -1447,9 +1427,7 @@ pub fn tree_manifest_range(index: LogicalIndexId) -> KeyRange {
 /// The contiguous range of every persistent Structure Maintenance hint in one index.
 #[must_use]
 pub fn maintenance_hint_range(index: LogicalIndexId) -> KeyRange {
-    let mut start = index_prefix_with_extra(index, 1);
-    start.push(KIND_MAINTENANCE_HINT);
-    KeyRange::for_prefix(start)
+    KeyRange::for_prefix(hint_bucket_prefix(index, None))
 }
 
 /// The half-open byte range covering `MaintenanceHint` hash buckets
@@ -1465,30 +1443,23 @@ pub fn maintenance_hint_bucket_range(
     start_bucket: u16,
     end_bucket: Option<u16>,
 ) -> KeyRange {
-    let start = if start_bucket == 0 {
-        let mut s = index_prefix_with_extra(index, 1);
-        s.push(KIND_MAINTENANCE_HINT);
-        s
-    } else {
-        let mut s = index_prefix_with_extra(index, 1 + 2);
-        s.push(KIND_MAINTENANCE_HINT);
-        s.extend_from_slice(&start_bucket.to_be_bytes());
-        s
-    };
+    let start = hint_bucket_prefix(index, (start_bucket != 0).then_some(start_bucket));
     let end = match end_bucket {
-        Some(end_bucket) => {
-            let mut end = index_prefix_with_extra(index, 1 + 2);
-            end.push(KIND_MAINTENANCE_HINT);
-            end.extend_from_slice(&end_bucket.to_be_bytes());
-            end
-        }
-        None => {
-            let mut prefix = index_prefix_with_extra(index, 1);
-            prefix.push(KIND_MAINTENANCE_HINT);
-            successor_in_place(prefix)
-        }
+        Some(end_bucket) => hint_bucket_prefix(index, Some(end_bucket)),
+        None => successor_in_place(hint_bucket_prefix(index, None)),
     };
     KeyRange::new(start, end)
+}
+
+/// The `MaintenanceHint` family prefix, optionally extended by one big-endian
+/// hash bucket.
+fn hint_bucket_prefix(index: LogicalIndexId, bucket: Option<u16>) -> Vec<u8> {
+    let mut prefix = index_prefix_with_extra(index, 1 + 2);
+    prefix.push(KIND_MAINTENANCE_HINT);
+    if let Some(bucket) = bucket {
+        prefix.extend_from_slice(&bucket.to_be_bytes());
+    }
+    prefix
 }
 
 /// The contiguous range of every key owned by one partition.

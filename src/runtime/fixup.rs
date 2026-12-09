@@ -2,19 +2,17 @@
 //!
 //! Each `(LogicalIndexId, TreeKey, PartitionKey)` occupies at most one
 //! admission slot across pending and running work. Capacity, worker count,
-//! retry backoff, and steps per execution are bounded. Active indexes register
-//! for bounded, 2-phase randomized wraparound ring scans over their `u16`
-//! hash-sharded persistent `MaintenanceHint` prefix (`0x07`) on open,
-//! idempotent reopen, queue saturation, deferred remote-progress probe expiry,
-//! per-tree topology-blocked completion, capped transient-error backoff, and
-//! optional low-frequency jittered background sweeps. External rediscovery of
-//! in-flight `DrainingSplit` or `Merging` partitions uses a clock-free
-//! `(state, entry_count, built_target_graphs)` progress probe before taking
-//! over, eliminating wall-clock skew sensitivity and multi-writer thrashing.
-//! Only one idle worker owns the wakeup timer at a time (eliminating W-worker
-//! thundering herds), tracked indexes scan round-robin, and scanned hint pages
-//! shuffle before admission to prevent multi-writer stampedes. The split and
-//! merge state machines live in [`crate::maintenance`].
+//! retry backoff, steps per execution, and per-partition tracking are bounded.
+//! Active indexes register for bounded, randomized wraparound scans of their
+//! hash-sharded persistent `MaintenanceHint` prefix; a scan is requested on
+//! open, queue saturation, deferred remote-progress probe expiry, per-tree
+//! topology-blocked completion, transient-error backoff, and optional
+//! periodic sweeps. A partition rediscovered in `DrainingSplit` or `Merging`
+//! is taken over only after a clock-free `(state, entry_count,
+//! built_target_graphs)` probe shows no progress for one probe interval.
+//! At most one idle worker owns the wakeup timer, tracked indexes scan
+//! round-robin, and scanned hint pages are shuffled before admission. The
+//! split and merge state machines live in [`crate::maintenance`].
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
@@ -327,10 +325,51 @@ struct ObservedProgress {
     state: PartitionState,
     entry_count: u32,
     built_target_graphs: u8,
+    /// When an unchanged observation proves the remote writer stalled.
     ready_at: Instant,
+    /// The probe interval this observation was taken under.
+    interval: Duration,
+}
+
+impl ObservedProgress {
     /// Deadline after which an unrevisited observation (e.g., a partition that
     /// completed remotely and lost its hint) may be evicted to free capacity.
-    stale_at: Instant,
+    fn stale_at(&self) -> Instant {
+        self.ready_at
+            .checked_add(self.interval)
+            .unwrap_or(self.ready_at)
+    }
+}
+
+/// Process-local tracking of one partition for the remote-progress probe.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PartitionTracking {
+    /// Locally offered, actively progressed, or taken over by this process,
+    /// so hint-scan rediscovery resumes it without remote deferral.
+    Owned,
+    /// Another writer appears to be advancing it.
+    Observed(ObservedProgress),
+}
+
+/// One bounded [`FixupQueue::tracking`] entry.
+#[derive(Clone, Copy, Debug)]
+struct TrackedPartition {
+    tracking: PartitionTracking,
+    /// Queue-wide touch sequence ordering least-recently-used eviction.
+    touched: u64,
+}
+
+impl TrackedPartition {
+    /// Whether this entry may make room for another: owned entries always
+    /// (least recently used first), observations only once stale so that more
+    /// than `capacity` simultaneously stalled remote partitions cannot thrash
+    /// fresh observations before they reach takeover.
+    fn evictable(&self, now: Instant) -> bool {
+        match self.tracking {
+            PartitionTracking::Owned => true,
+            PartitionTracking::Observed(observed) => now >= observed.stale_at(),
+        }
+    }
 }
 
 /// Result of consulting the bounded remote-progress probe before taking over
@@ -473,16 +512,10 @@ pub(crate) struct FixupQueue {
     /// Global monotonic counter backing per-index `topology_epoch` (including
     /// untracked indexes so racing completions never strand `WaitForCompletion`).
     topology_epoch: u64,
-    /// Bounded map (`<= capacity`) of clock-free progress snapshots for
-    /// externally rediscovered in-flight `DrainingSplit` / `Merging` partitions.
-    /// Protects fresh entries (`now < stale_at`) against thrashing when more
-    /// than `capacity` remote partitions stall simultaneously, evicting only
-    /// stale entries once `now >= stale_at`.
-    observed_progress: HashMap<FixupKey, ObservedProgress>,
-    /// Bounded LRU set (`<= capacity`) of partitions owned by this process
-    /// (locally offered, actively progressed, or taken over) so same-process
-    /// transient-error rescans resume immediately without remote deferral.
-    locally_owned: HashMap<FixupKey, u64>,
+    /// Bounded map (`<= capacity`) of locally owned partitions and clock-free
+    /// progress observations of externally rediscovered in-flight
+    /// `DrainingSplit` / `Merging` partitions; see [`TrackedPartition::evictable`].
+    tracking: HashMap<FixupKey, TrackedPartition>,
 }
 
 impl FixupQueue {
@@ -502,54 +535,46 @@ impl FixupQueue {
             closed: false,
             touch_seq: 0,
             topology_epoch: 0,
-            observed_progress: HashMap::new(),
-            locally_owned: HashMap::new(),
+            tracking: HashMap::new(),
         }
     }
 
-    fn mark_locally_owned(&mut self, key: FixupKey) {
-        self.observed_progress.remove(&key);
+    /// Records or refreshes `key`'s tracking. A new key at capacity replaces
+    /// the least recently touched evictable entry, or is dropped when none is
+    /// evictable; dropping only costs one extra probe interval later.
+    fn track(&mut self, key: FixupKey, tracking: PartitionTracking, now: Instant) {
         self.touch_seq = self.touch_seq.saturating_add(1);
-        let seq = self.touch_seq;
-        if let Some(touched) = self.locally_owned.get_mut(&key) {
-            *touched = seq;
+        let entry = TrackedPartition {
+            tracking,
+            touched: self.touch_seq,
+        };
+        if let Some(existing) = self.tracking.get_mut(&key) {
+            *existing = entry;
             return;
         }
-        if self.locally_owned.len() >= self.capacity
-            && let Some(victim) = self
-                .locally_owned
-                .iter()
-                .min_by_key(|(_, touched)| **touched)
-                .map(|(k, _)| k.clone())
-        {
-            self.locally_owned.remove(&victim);
-        }
-        self.locally_owned.insert(key, seq);
-    }
-
-    fn try_insert_observed_progress(
-        &mut self,
-        key: FixupKey,
-        snapshot: ObservedProgress,
-        now: Instant,
-    ) {
-        if let Some(existing) = self.observed_progress.get_mut(&key) {
-            *existing = snapshot;
-            return;
-        }
-        if self.observed_progress.len() >= self.capacity {
+        if self.tracking.len() >= self.capacity {
             let Some(victim) = self
-                .observed_progress
+                .tracking
                 .iter()
-                .filter(|(_, entry)| now >= entry.stale_at)
-                .min_by_key(|(_, entry)| entry.stale_at)
-                .map(|(k, _)| k.clone())
+                .filter(|(_, entry)| entry.evictable(now))
+                .min_by_key(|(_, entry)| entry.touched)
+                .map(|(key, _)| key.clone())
             else {
                 return;
             };
-            self.observed_progress.remove(&victim);
+            self.tracking.remove(&victim);
         }
-        self.observed_progress.insert(key, snapshot);
+        self.tracking.insert(key, entry);
+    }
+
+    fn mark_locally_owned(&mut self, key: FixupKey, now: Instant) {
+        self.track(key, PartitionTracking::Owned, now);
+    }
+
+    fn is_locally_owned(&self, key: &FixupKey) -> bool {
+        self.tracking
+            .get(key)
+            .is_some_and(|entry| entry.tracking == PartitionTracking::Owned)
     }
 
     /// Evaluates the clock-free `(state, entry_count, built_target_graphs)`
@@ -568,64 +593,53 @@ impl FixupQueue {
             state,
             PartitionState::DrainingSplit | PartitionState::Merging
         ));
-        if probe_interval.is_zero() || self.locally_owned.contains_key(key) {
-            self.mark_locally_owned(key.clone());
+        if probe_interval.is_zero() || self.is_locally_owned(key) {
+            self.mark_locally_owned(key.clone(), now);
             return ProbeDecision::TakeOver;
         }
-        let jittered_wait = |interval: Duration| -> Duration {
-            let extra = interval / 4;
-            if extra.is_zero() {
-                interval
-            } else {
-                interval.saturating_add(full_jitter(extra, next_jitter_word()))
-            }
-        };
-        if let Some(prev) = self.observed_progress.get_mut(key) {
+        if let Some(PartitionTracking::Observed(prev)) =
+            self.tracking.get(key).map(|entry| entry.tracking)
+        {
             let progressed = entry_count < prev.entry_count
                 || state != prev.state
                 || built_target_graphs > prev.built_target_graphs;
-            if progressed {
-                let wait = jittered_wait(probe_interval);
-                let ready_at = now + wait;
-                prev.state = state;
-                prev.entry_count = entry_count;
-                prev.built_target_graphs = built_target_graphs;
-                prev.ready_at = ready_at;
-                prev.stale_at = ready_at.checked_add(probe_interval).unwrap_or(ready_at);
-                return ProbeDecision::Defer(wait);
+            if !progressed {
+                if now < prev.ready_at {
+                    return ProbeDecision::Defer(prev.ready_at.saturating_duration_since(now));
+                }
+                // No progress over at least one full probe interval: remote
+                // writer stalled or crashed; claim local ownership and take
+                // over immediately.
+                self.mark_locally_owned(key.clone(), now);
+                return ProbeDecision::TakeOver;
             }
-            if now < prev.ready_at {
-                return ProbeDecision::Defer(prev.ready_at.saturating_duration_since(now));
-            }
-            // No progress over at least one full probe interval: remote writer
-            // stalled or crashed; evict probe entry, claim local ownership, and
-            // take over immediately.
-            self.mark_locally_owned(key.clone());
-            return ProbeDecision::TakeOver;
         }
 
-        // First sight on external hint scan: record observation (evicting only
-        // stale entries if full so fresh entries deterministically reach
+        // First sight or observed progress: record the observation (a full
+        // map evicts only stale entries so fresh ones deterministically reach
         // TakeOver without LRU thrashing) and defer without write locks.
-        let wait = jittered_wait(probe_interval);
-        let ready_at = now + wait;
-        self.try_insert_observed_progress(
+        let extra = probe_interval / 4;
+        let wait = if extra.is_zero() {
+            probe_interval
+        } else {
+            probe_interval.saturating_add(full_jitter(extra, next_jitter_word()))
+        };
+        self.track(
             key.clone(),
-            ObservedProgress {
+            PartitionTracking::Observed(ObservedProgress {
                 state,
                 entry_count,
                 built_target_graphs,
-                ready_at,
-                stale_at: ready_at.checked_add(probe_interval).unwrap_or(ready_at),
-            },
+                ready_at: now + wait,
+                interval: probe_interval,
+            }),
             now,
         );
         ProbeDecision::Defer(wait)
     }
 
     fn clear_partition_tracking(&mut self, key: &FixupKey) {
-        self.observed_progress.remove(key);
-        self.locally_owned.remove(key);
+        self.tracking.remove(key);
     }
 
     fn topology_epoch_for(&self, index: LogicalIndexId) -> u64 {
@@ -701,8 +715,7 @@ impl FixupQueue {
 
     fn unregister_index(&mut self, index: LogicalIndexId) {
         self.tracked_indexes.remove(&index);
-        self.observed_progress.retain(|key, _| key.index != index);
-        self.locally_owned.retain(|key, _| key.index != index);
+        self.tracking.retain(|key, _| key.index != index);
         if self.tracked_indexes.is_empty() {
             self.next_sweep_at = None;
         }
@@ -926,11 +939,11 @@ impl FixupQueue {
                 self.clear_partition_tracking(key);
             }
             RecoveryAction::Yielded => {
-                self.mark_locally_owned(key.clone());
+                self.mark_locally_owned(key.clone(), now);
             }
             RecoveryAction::Error(_) => {
                 if origin == FixupOrigin::Local || made_progress {
-                    self.mark_locally_owned(key.clone());
+                    self.mark_locally_owned(key.clone(), now);
                 }
             }
             RecoveryAction::Defer(_) | RecoveryAction::WaitForCompletion => {}
@@ -1010,11 +1023,11 @@ impl FixupQueue {
         debug_assert!(!self.closed);
         let effective_origin = match origin {
             FixupOrigin::Local => {
-                self.mark_locally_owned(key.clone());
+                self.mark_locally_owned(key.clone(), Instant::now());
                 FixupOrigin::Local
             }
             FixupOrigin::HintScan => {
-                if self.locally_owned.contains_key(&key) {
+                if self.is_locally_owned(&key) {
                     FixupOrigin::Local
                 } else {
                     FixupOrigin::HintScan
@@ -1098,7 +1111,7 @@ impl FixupQueue {
 
     fn yield_back(&mut self, offer: &FixupOffer) {
         debug_assert!(self.admitted.contains(&offer.key));
-        self.mark_locally_owned(offer.key.clone());
+        self.mark_locally_owned(offer.key.clone(), Instant::now());
         self.pending.push_back(FixupOffer {
             key: offer.key.clone(),
             manifest: Arc::clone(&offer.manifest),
@@ -1124,8 +1137,7 @@ impl FixupQueue {
         self.closed = true;
         let drained = self.drain_pending();
         self.tracked_indexes.clear();
-        self.observed_progress.clear();
-        self.locally_owned.clear();
+        self.tracking.clear();
         self.next_sweep_at = None;
         self.active_timer = None;
         drained
@@ -1972,6 +1984,13 @@ mod tests {
         ))
     }
 
+    fn observed(queue: &FixupQueue, key: &FixupKey) -> Option<ObservedProgress> {
+        match queue.tracking.get(key)?.tracking {
+            PartitionTracking::Observed(observed) => Some(observed),
+            PartitionTracking::Owned => None,
+        }
+    }
+
     fn key(manifest: &Arc<IndexManifest>, bucket: i64, partition: u64) -> FixupKey {
         FixupKey {
             index: manifest.logical_index_id(),
@@ -2477,8 +2496,8 @@ mod tests {
             queue.probe_remote_progress(&k, PartitionState::DrainingSplit, 0, 2, interval, t5),
             ProbeDecision::TakeOver
         );
-        assert!(!queue.observed_progress.contains_key(&k));
-        assert!(queue.locally_owned.contains_key(&k));
+        assert!(observed(&queue, &k).is_none());
+        assert!(queue.is_locally_owned(&k));
     }
 
     #[test]
@@ -2564,7 +2583,7 @@ mod tests {
             &mut batch,
         );
         assert!(
-            queue.locally_owned.contains_key(&k_local),
+            queue.is_locally_owned(&k_local),
             "yielded continuation must keep local ownership"
         );
         assert_eq!(
@@ -2591,9 +2610,9 @@ mod tests {
             now,
             &mut batch,
         );
-        assert!(!queue.locally_owned.contains_key(&k_local));
+        assert!(!queue.is_locally_owned(&k_local));
 
-        // Bounded observed_progress map caps at fixup_queue_capacity (2) and
+        // The bounded tracking map caps at fixup_queue_capacity (2) and
         // protects fresh entries against LRU thrashing when N > capacity remote
         // partitions stall simultaneously.
         let k10 = key(&m, 1, 10);
@@ -2608,7 +2627,7 @@ mod tests {
         else {
             panic!("second sight defers");
         };
-        assert_eq!(queue.observed_progress.len(), 2);
+        assert_eq!(queue.tracking.len(), 2);
         // Additional stalled partitions arriving while k10 & k11 are fresh must
         // defer without evicting k10 or k11.
         for p in 12..=15_u64 {
@@ -2617,9 +2636,9 @@ mod tests {
                 queue.probe_remote_progress(&k, PartitionState::DrainingSplit, 5, 0, interval, now),
                 ProbeDecision::Defer(_)
             ));
-            assert_eq!(queue.observed_progress.len(), 2);
-            assert!(queue.observed_progress.contains_key(&k10));
-            assert!(queue.observed_progress.contains_key(&k11));
+            assert_eq!(queue.tracking.len(), 2);
+            assert!(observed(&queue, &k10).is_some());
+            assert!(observed(&queue, &k11).is_some());
         }
         // Tracked fresh entries deterministically reach TakeOver once ready_at elapses.
         let ready_t = now + w10.max(w11);
@@ -2634,8 +2653,8 @@ mod tests {
             ),
             ProbeDecision::TakeOver
         );
-        assert!(!queue.observed_progress.contains_key(&k10));
-        assert!(queue.observed_progress.contains_key(&k11));
+        assert!(observed(&queue, &k10).is_none());
+        assert!(observed(&queue, &k11).is_some());
 
         // Re-fill slot 2 with k12 at `ready_t` (so k12's stale_at is strictly
         // later than k11's regardless of jitter). Before k11's stale_at, k13
@@ -2651,8 +2670,8 @@ mod tests {
             interval,
             ready_t,
         );
-        assert_eq!(queue.observed_progress.len(), 2);
-        let stale_t = queue.observed_progress.get(&k11).unwrap().stale_at;
+        assert_eq!(queue.tracking.len(), 2);
+        let stale_t = observed(&queue, &k11).unwrap().stale_at();
         let before_stale_t = stale_t - Duration::from_millis(1);
         assert!(matches!(
             queue.probe_remote_progress(
@@ -2666,7 +2685,7 @@ mod tests {
             ProbeDecision::Defer(_)
         ));
         assert!(
-            queue.observed_progress.contains_key(&k11),
+            observed(&queue, &k11).is_some(),
             "fresh observation must not be evicted before stale_at"
         );
         assert!(matches!(
@@ -2680,13 +2699,13 @@ mod tests {
             ),
             ProbeDecision::Defer(_)
         ));
-        assert_eq!(queue.observed_progress.len(), 2);
+        assert_eq!(queue.tracking.len(), 2);
         assert!(
-            !queue.observed_progress.contains_key(&k11),
+            observed(&queue, &k11).is_none(),
             "stale observation must be evicted once now >= stale_at"
         );
-        assert!(queue.observed_progress.contains_key(&k12));
-        assert!(queue.observed_progress.contains_key(&k13));
+        assert!(observed(&queue, &k12).is_some());
+        assert!(observed(&queue, &k13).is_some());
     }
 
     #[test]

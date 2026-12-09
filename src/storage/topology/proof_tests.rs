@@ -187,7 +187,7 @@ async fn begin_merge_peer_check_short_circuits_on_own_parent_and_falls_back_when
         PartitionHeader::new(1, 1, 1, Some(pk(2)), PartitionTransition::Ready).unwrap();
 
     // Fast path: pk(4)'s advisory parent_hint (pk(2)) hits in O(1) and has Ready
-    // sibling pk(6) -> returns true without ever scanning root or sibling parent pk(3)!
+    // sibling pk(6) -> returns true without scanning root or sibling parent pk(3).
     let (mut write, protected) = make_write(&rows);
     assert!(
         lock_incoming_edge_and_has_ready_peer(&mut write, &tree, pk(4), leaf4_header)
@@ -275,7 +275,7 @@ async fn resolve_and_lock_parent_fast_paths_fresh_hint_and_falls_back_on_stale_h
         (write, protected)
     };
 
-    // Fresh hint: pk(4) points directly to pk(2) -> O(1) batch_get_for_update, zero scans!
+    // Fresh hint: pk(4) points directly to pk(2) -> O(1) batch_get_for_update and no scans.
     let fresh_header =
         PartitionHeader::new(1, 1, 1, Some(pk(2)), PartitionTransition::Ready).unwrap();
     let (mut write, protected) = make_write();

@@ -18,11 +18,6 @@ use super::wire::{Decoder, Encoder};
 /// `1 tag + 4 level + 4 count + 8 epoch + 8 parent_hint + 1 state + 16 targets`).
 pub(super) const MAX_LEAF_PARTITION_HEADER_ENCODED_LEN: usize = 1 + 4 + 4 + 8 + 8 + 1 + 16;
 
-/// The maximum encoded length of any internal (`level > 1`) Partition Header
-/// (common leaf header ceiling plus `8 child_edits + 8 graph_epoch + 8 graph_edits + 16 child_digest`).
-pub(super) const MAX_INTERNAL_PARTITION_HEADER_ENCODED_LEN: usize =
-    MAX_LEAF_PARTITION_HEADER_ENCODED_LEN + 8 + 8 + 8 + 16;
-
 /// Rolling window of retained key-only `ChildDelta` epochs per internal partition.
 ///
 /// Every internal membership commit writes `ChildDelta(new_cache_epoch)` and
@@ -362,6 +357,24 @@ impl PartitionHeader {
         Ok(())
     }
 
+    /// Re-runs the [`Self::new_internal`] structural validation on this
+    /// internal Header, mapping any violation to Corruption because derived
+    /// authority must never leave the valid state space.
+    fn revalidated_internal(self) -> Result<Self> {
+        Self::new_internal(
+            self.level,
+            self.entry_count,
+            self.cache_epoch,
+            self.parent_hint,
+            self.transition,
+            self.child_edits,
+            self.graph_epoch,
+            self.graph_edits,
+            self.child_digest,
+        )
+        .map_err(|_| corrupt())
+    }
+
     /// Applies one atomic internal membership commit: adjusts `entry_count`,
     /// increments `cache_epoch` by exactly `+1`, increments `child_edits` by
     /// `added_count + removed_count`, and homomorphically updates `child_digest`
@@ -393,18 +406,14 @@ impl PartitionHeader {
             .wrapping_add(digest_added)
             .wrapping_sub(digest_removed)
             .to_be_bytes();
-        Self::new_internal(
-            self.level,
+        Self {
             entry_count,
             cache_epoch,
-            self.parent_hint,
-            self.transition,
             child_edits,
-            self.graph_epoch,
-            self.graph_edits,
             child_digest,
-        )
-        .map_err(|_| corrupt())
+            ..self
+        }
+        .revalidated_internal()
     }
 
     /// Publishes an asynchronously built graph snapshot without bumping
@@ -413,18 +422,12 @@ impl PartitionHeader {
         if self.level <= 1 || graph_epoch <= self.graph_epoch {
             return Err(corrupt());
         }
-        Self::new_internal(
-            self.level,
-            self.entry_count,
-            self.cache_epoch,
-            self.parent_hint,
-            self.transition,
-            self.child_edits,
+        Self {
             graph_epoch,
             graph_edits,
-            self.child_digest,
-        )
-        .map_err(|_| corrupt())
+            ..self
+        }
+        .revalidated_internal()
     }
 
     /// Clears persisted graph metadata when dropping a below-threshold graph
@@ -433,56 +436,28 @@ impl PartitionHeader {
         if self.level <= 1 || self.graph_epoch == 0 {
             return Err(corrupt());
         }
-        Self::new_internal(
-            self.level,
-            self.entry_count,
-            self.cache_epoch,
-            self.parent_hint,
-            self.transition,
-            self.child_edits,
-            0,
-            0,
-            self.child_digest,
-        )
-        .map_err(|_| corrupt())
+        Self {
+            graph_epoch: 0,
+            graph_edits: 0,
+            ..self
+        }
+        .revalidated_internal()
     }
 
-    /// Promotes a drained root (`entry_count == 0`, `parent_hint == None`) in
-    /// place by one level with its two newly installed target Child Entries and
-    /// their homomorphic digest.
-    pub(crate) fn promote_root_to_internal(self, child_digest: [u8; 16]) -> Result<Self> {
-        if self.entry_count != 0 || self.parent_hint.is_some() {
+    /// Promotes the root (`parent_hint == None`) in place by one level to a
+    /// `Ready` internal root holding exactly its two newly installed split
+    /// target Child Entries with homomorphic digest `child_digest`.
+    ///
+    /// Callers own the split-state precondition: a drained `DrainingSplit`
+    /// root at finalize, or a `Ready` level-1 root during an atomic leaf split.
+    pub(crate) fn promote_root(self, child_digest: [u8; 16]) -> Result<Self> {
+        if self.parent_hint.is_some() {
             return Err(corrupt());
         }
         let level = self.level.checked_add(1).ok_or_else(corrupt)?;
         let cache_epoch = self.cache_epoch.checked_add(1).ok_or_else(corrupt)?;
         Self::new_internal(
             level,
-            2,
-            cache_epoch,
-            None,
-            PartitionTransition::Ready,
-            2,
-            0,
-            0,
-            child_digest,
-        )
-        .map_err(|_| corrupt())
-    }
-
-    /// Promotes a `Ready` level-1 leaf root (`parent_hint == None`) in place to
-    /// a `Ready` level-2 internal root with its two newly installed target Child
-    /// Entries and their homomorphic digest during a 1-transaction atomic leaf split.
-    pub(crate) fn promote_root_leaf_to_internal(self, child_digest: [u8; 16]) -> Result<Self> {
-        if self.level != 1
-            || !matches!(self.transition, PartitionTransition::Ready)
-            || self.parent_hint.is_some()
-        {
-            return Err(corrupt());
-        }
-        let cache_epoch = self.cache_epoch.checked_add(1).ok_or_else(corrupt)?;
-        Self::new_internal(
-            2,
             2,
             cache_epoch,
             None,

@@ -1368,15 +1368,6 @@ pub(crate) fn mutation_affected_bytes(
         .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))
 }
 
-/// Conservative affected-data bytes for one update-protected point read.
-pub(crate) fn read_conflict_affected_bytes(key_len: usize, key_overhead: usize) -> Result<usize> {
-    key_len
-        .checked_add(key_overhead)
-        .and_then(|n| n.checked_mul(2))
-        .and_then(|n| n.checked_add(64))
-        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))
-}
-
 /// Conservative affected-data bytes for one transactional range clear.
 pub(crate) fn clear_range_affected_bytes(
     start_len: usize,

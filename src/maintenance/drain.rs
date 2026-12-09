@@ -103,13 +103,13 @@ pub(super) fn parse_raw_child_entry(
 /// Loads raw `VectorRecord`s for `ids` in one read snapshot, decoding and
 /// FWHT-preprocessing each vector through reusable scratch buffers and
 /// invoking `on_vector(slot, routing_slice)` in input order.
-pub(super) async fn for_each_leaf_routing_vector<T: ReadOps>(
+pub(super) async fn for_each_leaf_routing_vector<'a, T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     manifest: &IndexManifest,
-    ids: &[Bytes],
+    ids: impl ExactSizeIterator<Item = &'a Bytes> + Clone,
     mut on_vector: impl FnMut(usize, &[f32]) -> Result<()>,
 ) -> Result<()> {
-    if ids.is_empty() {
+    if ids.len() == 0 {
         return Ok(());
     }
     let dim = manifest.config().dimension();
@@ -117,7 +117,7 @@ pub(super) async fn for_each_leaf_routing_vector<T: ReadOps>(
     let mut routing_scratch = vec![0.0_f32; dim];
     let codec = ValueCodec::for_index(manifest);
     let kernel = manifest.vector_kernel()?;
-    let raw_records = txn.batch_get_raw_records(ids.iter()).await?;
+    let raw_records = txn.batch_get_raw_records(ids).await?;
     for (slot, maybe_raw) in raw_records.into_iter().enumerate() {
         let raw = maybe_raw.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
         codec.decode_vector_record_with(&raw, |raw_vec| {
@@ -145,7 +145,7 @@ pub(super) async fn load_leaf_routing_vectors<T: ReadOps>(
         .checked_mul(dim)
         .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
     let mut flat = vec![0.0_f32; total];
-    for_each_leaf_routing_vector(txn, manifest, ids, |slot, routing| {
+    for_each_leaf_routing_vector(txn, manifest, ids.iter(), |slot, routing| {
         flat[slot * dim..(slot + 1) * dim].copy_from_slice(routing);
         Ok(())
     })

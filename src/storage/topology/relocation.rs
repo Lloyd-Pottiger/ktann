@@ -15,10 +15,7 @@ use crate::storage::values::{
     PersistentValue, RecordLocation, ValueCodec, child_entry_digest_u128, expect_child_entry,
     expect_drain_header, expect_header, expect_synopsis, leaf_relocation_value_sizes,
 };
-use crate::storage::{
-    MAX_TXN_AFFECTED_BYTES, MutationBuilder, WriteLogicalTxn, clear_range_affected_bytes,
-    mutation_affected_bytes, read_conflict_affected_bytes,
-};
+use crate::storage::{MutationBuilder, WriteLogicalTxn};
 
 use super::{corrupt, stage_child_delta};
 
@@ -173,176 +170,6 @@ impl LeafRelocationCharge {
                 if mutations <= budget.max_mutations && bytes <= budget.max_mutation_bytes
         )
     }
-}
-
-/// Exact encoded byte length of a `TreeManifest` value (`1 tag + 8 u64`).
-const TREE_MANIFEST_ENCODED_LEN: usize = 1 + 8;
-
-/// Maximum encoded byte length of an atomic leaf split's single `ChildDelta`
-/// (`1 tag + 4 added_len + 16 added_keys + 4 removed_len + 8 removed_key`).
-const ATOMIC_SPLIT_CHILD_DELTA_ENCODED_LEN: usize = 1 + 4 + 16 + 4 + 8;
-
-/// Running transaction-size and affected-data accumulator for conservative
-/// atomic leaf split admission planning.
-struct AtomicBudgetAccount {
-    overhead: usize,
-    mutations: usize,
-    physical_bytes: usize,
-    affected_bytes: usize,
-}
-
-impl AtomicBudgetAccount {
-    const fn new(overhead: usize) -> Self {
-        Self {
-            overhead,
-            mutations: 0,
-            physical_bytes: 0,
-            affected_bytes: 0,
-        }
-    }
-
-    fn charge_read(&mut self, key_len: usize) -> Option<()> {
-        let affected = read_conflict_affected_bytes(key_len, self.overhead).ok()?;
-        self.affected_bytes = self.affected_bytes.checked_add(affected)?;
-        Some(())
-    }
-
-    fn charge_mutation(&mut self, key_len: usize, value_len: usize) -> Option<()> {
-        let physical = key_len.checked_add(self.overhead)?.checked_add(value_len)?;
-        let affected = mutation_affected_bytes(key_len, value_len, self.overhead).ok()?;
-        self.mutations = self.mutations.checked_add(1)?;
-        self.physical_bytes = self.physical_bytes.checked_add(physical)?;
-        self.affected_bytes = self.affected_bytes.checked_add(affected)?;
-        Some(())
-    }
-
-    fn charge_clear_range(&mut self, start_len: usize, end_len: usize) -> Option<()> {
-        let physical = start_len
-            .checked_add(end_len)?
-            .checked_add(self.overhead.checked_mul(2)?)?;
-        let affected = clear_range_affected_bytes(start_len, end_len, self.overhead).ok()?;
-        self.mutations = self.mutations.checked_add(1)?;
-        self.physical_bytes = self.physical_bytes.checked_add(physical)?;
-        self.affected_bytes = self.affected_bytes.checked_add(affected)?;
-        Some(())
-    }
-
-    const fn fits(&self, budget: AdmissionBudget) -> bool {
-        self.mutations <= budget.max_mutations
-            && self.physical_bytes <= budget.max_mutation_bytes
-            && self.affected_bytes <= MAX_TXN_AFFECTED_BYTES
-    }
-}
-
-/// Conservatively estimates whether a 1-transaction atomic leaf split of
-/// `entries` (`(record_id, raw_leaf_entry)` pairs) fits `budget` across
-/// mutation count, physical mutation bytes, and affected-data bytes, including
-/// parent/root updates, optional `TreeManifest` key reservation, and either
-/// transactional range clear or point-delete source retirement.
-///
-/// Returns `false` whenever any bound is exceeded or overflows so callers fall
-/// back seamlessly to the multi-step `expose_split` protocol.
-pub(crate) fn atomic_leaf_split_fits_budget(
-    manifest: &IndexManifest,
-    tree_key: &TreeKey,
-    source: PartitionKey,
-    entries: &[(Bytes, Bytes)],
-    reserved_from_pool: bool,
-    source_removal: super::SourceRemoval,
-    budget: AdmissionBudget,
-) -> bool {
-    atomic_leaf_split_estimate(
-        manifest,
-        tree_key,
-        source,
-        entries,
-        reserved_from_pool,
-        source_removal,
-        budget.mutation_key_overhead_bytes,
-    )
-    .is_some_and(|account| account.fits(budget))
-}
-
-fn atomic_leaf_split_estimate(
-    manifest: &IndexManifest,
-    tree_key: &TreeKey,
-    source: PartitionKey,
-    entries: &[(Bytes, Bytes)],
-    reserved_from_pool: bool,
-    source_removal: super::SourceRemoval,
-    overhead: usize,
-) -> Option<AtomicBudgetAccount> {
-    let values = leaf_relocation_value_sizes(manifest, tree_key).ok()?;
-    let is_root = source == super::root_partition();
-    let uses_clear_range = !is_root && source_removal == super::SourceRemoval::TransactionalClear;
-    let has_synopsis = manifest.has_synopsis();
-    let meta_key = keys::partition_metadata_key_len(tree_key);
-    let child_key = keys::child_entry_key_len(tree_key);
-    let hint_key = keys::maintenance_hint_key_len(tree_key);
-
-    let mut account = AtomicBudgetAccount::new(overhead);
-
-    // Protected read-conflict keys: Manifest, Header(source), and (for non-root)
-    // parent Header + incoming ChildEntry.
-    account.charge_read(keys::MANIFEST_KEY_LEN)?;
-    account.charge_read(meta_key)?;
-    if !is_root {
-        account.charge_read(meta_key)?;
-        account.charge_read(child_key)?;
-    }
-    if !reserved_from_pool {
-        let tk_key = keys::tree_manifest_key_len(tree_key);
-        account.charge_read(tk_key)?;
-        account.charge_mutation(tk_key, TREE_MANIFEST_ENCODED_LEN)?;
-    }
-
-    // Per-entry target LeafEntry put, repointed RecordLocation put, and
-    // source LeafEntry point delete when not using a non-root range clear.
-    for (id, raw_leaf_entry) in entries {
-        let leaf_key = meta_key.checked_add(id.len())?;
-        let loc_key = keys::location_key_len(id);
-        account.charge_mutation(leaf_key, raw_leaf_entry.len())?;
-        account.charge_mutation(loc_key, values.record_location)?;
-        if !uses_clear_range {
-            account.charge_mutation(leaf_key, 0)?;
-        }
-    }
-
-    // Two new Ready targets: Header, optional Synopsis, and possible MaintenanceHint.
-    for _ in 0..2 {
-        account.charge_mutation(meta_key, values.partition_header)?;
-        if has_synopsis {
-            account.charge_mutation(meta_key, values.partition_synopsis)?;
-        }
-        account.charge_mutation(hint_key, 0)?;
-        account.charge_mutation(child_key, values.child_entry)?;
-    }
-
-    // Parent / promoted root Header, ChildDelta put + rolling-window delete,
-    // and source MaintenanceHint delete/transition.
-    account.charge_mutation(meta_key, values.internal_header)?;
-    account.charge_mutation(child_key, ATOMIC_SPLIT_CHILD_DELTA_ENCODED_LEN)?;
-    account.charge_mutation(child_key, 0)?;
-    account.charge_mutation(hint_key, 0)?;
-
-    if !is_root {
-        // Parent ChildEntry(P, L) delete and possible parent MaintenanceHint transition.
-        account.charge_mutation(child_key, 0)?;
-        account.charge_mutation(hint_key, 0)?;
-        if uses_clear_range {
-            let prefix_len = meta_key.checked_sub(1)?;
-            account.charge_clear_range(prefix_len, prefix_len)?;
-        } else {
-            account.charge_mutation(meta_key, 0)?;
-            if has_synopsis {
-                account.charge_mutation(meta_key, 0)?;
-            }
-        }
-    } else if has_synopsis {
-        account.charge_mutation(meta_key, 0)?;
-    }
-
-    Some(account)
 }
 
 /// Stages one verbatim raw leaf entry move without re-encoding the `LeafEntry`
@@ -556,7 +383,7 @@ async fn relocate_raw_leaf_entries_inner<T: WriteTxn>(
     let has_synopsis = manifest.has_synopsis();
     // FDB conflict isolation: split leaf drain reads ONLY `DrainHeader(target)`
     // (validating `drain_header.source() == source`) and optional `DrainSynopsis`,
-    // NEVER `Header(target)`!
+    // never `Header(target)`, so draining does not conflict with foreground writes.
     let per_target_reads = 1 + usize::from(has_synopsis);
     let mut read_keys = Vec::with_capacity(1 + targets.len() * per_target_reads);
     read_keys.push(LogicalKey::Header {
@@ -968,12 +795,9 @@ pub(crate) async fn relocate_child_entries_with_followups<T: WriteTxn>(
 
 #[cfg(test)]
 mod tests {
-    use bytes::Bytes;
-
     use crate::api::{DataType, FieldSchema, IndexConfig, LogicalIndexId, Metric, SynopsisConfig};
     use crate::storage::backend::AdmissionBudget;
     use crate::storage::keys::TreeKey;
-    use crate::storage::test_support::{empty_tree_key, id, pk};
     use crate::storage::values::{IndexLifecycle, IndexManifest};
 
     use super::{LeafRelocationCharge, Movement, leaf_relocation_batch_limit};
@@ -1528,122 +1352,5 @@ mod tests {
                 ErrorKind::Corruption
             );
         }
-    }
-
-    #[test]
-    fn atomic_leaf_split_budget_estimate_respects_count_bytes_overhead_and_removal_mode() {
-        let config = IndexConfig::new(4, Metric::L2)
-            .expect("config")
-            .with_fields(vec![FieldSchema::new("x", DataType::I64).expect("field")])
-            .expect("fields")
-            .with_leaf_partition_entries(2, 4)
-            .expect("leaf entries");
-        let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [3; 32]).unwrap();
-        let tk = empty_tree_key();
-        let entries: Vec<(Bytes, Bytes)> = (0_u32..5)
-            .map(|i| (Bytes::from(format!("rec-{i}")), Bytes::from(vec![0_u8; 64])))
-            .collect();
-
-        // Exact estimate on non-root TransactionalClear vs PointDeletes:
-        // PointDeletes adds `entries.len()` source LeafEntry deletes plus Header/Synopsis
-        // deletes instead of one range clear, so it requires strictly more mutations.
-        let clear_est = super::atomic_leaf_split_estimate(
-            &manifest,
-            &tk,
-            pk(2),
-            &entries,
-            true,
-            crate::storage::topology::SourceRemoval::TransactionalClear,
-            16,
-        )
-        .expect("clear estimate");
-        let point_est = super::atomic_leaf_split_estimate(
-            &manifest,
-            &tk,
-            pk(2),
-            &entries,
-            true,
-            crate::storage::topology::SourceRemoval::PointDeletes,
-            16,
-        )
-        .expect("point estimate");
-        assert!(point_est.mutations > clear_est.mutations);
-        assert!(point_est.physical_bytes > clear_est.physical_bytes);
-
-        // Exact boundary fit passes, and shaving 1 mutation or 1 byte rejects.
-        let exact_budget = AdmissionBudget {
-            max_mutations: clear_est.mutations,
-            max_mutation_bytes: clear_est.physical_bytes,
-            mutation_key_overhead_bytes: 16,
-        };
-        assert!(super::atomic_leaf_split_fits_budget(
-            &manifest,
-            &tk,
-            pk(2),
-            &entries,
-            true,
-            crate::storage::topology::SourceRemoval::TransactionalClear,
-            exact_budget,
-        ));
-        assert!(!super::atomic_leaf_split_fits_budget(
-            &manifest,
-            &tk,
-            pk(2),
-            &entries,
-            true,
-            crate::storage::topology::SourceRemoval::TransactionalClear,
-            AdmissionBudget {
-                max_mutations: clear_est.mutations - 1,
-                ..exact_budget
-            },
-        ));
-        assert!(!super::atomic_leaf_split_fits_budget(
-            &manifest,
-            &tk,
-            pk(2),
-            &entries,
-            true,
-            crate::storage::topology::SourceRemoval::TransactionalClear,
-            AdmissionBudget {
-                max_mutation_bytes: clear_est.physical_bytes - 1,
-                ..exact_budget
-            },
-        ));
-
-        // Inline TreeManifest reservation charges +1 mutation over pooled reservation.
-        assert!(!super::atomic_leaf_split_fits_budget(
-            &manifest,
-            &tk,
-            pk(2),
-            &entries,
-            false,
-            crate::storage::topology::SourceRemoval::TransactionalClear,
-            exact_budget,
-        ));
-
-        // Root never uses clear_range, so both removal modes yield identical estimates.
-        let root_clear = super::atomic_leaf_split_estimate(
-            &manifest,
-            &tk,
-            pk(1),
-            &entries,
-            true,
-            crate::storage::topology::SourceRemoval::TransactionalClear,
-            0,
-        )
-        .expect("root clear");
-        let root_point = super::atomic_leaf_split_estimate(
-            &manifest,
-            &tk,
-            pk(1),
-            &entries,
-            true,
-            crate::storage::topology::SourceRemoval::PointDeletes,
-            0,
-        )
-        .expect("root point");
-        assert_eq!(root_clear.mutations, root_point.mutations);
-        assert_eq!(root_clear.physical_bytes, root_point.physical_bytes);
-        assert_eq!(root_clear.affected_bytes, root_point.affected_bytes);
     }
 }

@@ -16,8 +16,8 @@ use ktann::runtime::Runtime;
 use ktann::storage::backend::{Backend, WriteTxn};
 use ktann::storage::keys::{self, LogicalKey, TreeKey};
 use ktann::storage::values::{
-    ChildEntry, DrainHeader, IndexManifest, LeafEntry, PartitionCentroid, PartitionState,
-    PartitionSynopsis, PartitionTransition, PersistentValue, RecordLocation, VectorRecord,
+    ChildEntry, DrainHeader, IndexManifest, LeafEntry, PartitionState, PartitionSynopsis,
+    PartitionTransition, PersistentValue, RecordLocation, VectorRecord,
 };
 use ktann::storage::{WriteLogicalTxn, membership, topology, tree_manifest};
 
@@ -1436,58 +1436,6 @@ async fn exposure_validates_the_source_before_reporting_targets() {
     runtime.shutdown().await.expect("shutdown");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn exposure_fails_closed_on_a_torn_target_without_committing() {
-    let backend = backend();
-    let (runtime, _index, manifest, key) = open_index(&backend, config(1, 4)).await;
-
-    // A Ready overfull leaf root whose reserved right target already carries a
-    // Header and Centroid — a torn/pre-existing target state.
-    create_committed_tree(&backend, &manifest, &key).await;
-    let k = TreeKeys::new(&manifest, &key);
-    let mut txn = write_txn(&backend, &manifest).await;
-    put_entries(
-        &mut txn,
-        [
-            k.header(pk(1), 1, 6, 0, PartitionTransition::Ready),
-            k.header(
-                pk(3),
-                1,
-                0,
-                0,
-                PartitionTransition::ReceivingSplit { source: pk(1) },
-            ),
-            k.centroid(pk(3), 1.0),
-        ],
-    )
-    .await;
-    txn.commit().await.expect("commit fixture");
-
-    // Exposure refuses to commit against a pre-existing target key.
-    let mut txn = write_txn(&backend, &manifest).await;
-    let error = topology::expose_split_with_reserved_keys(
-        &mut txn,
-        &key,
-        pk(1),
-        [
-            (pk(2), &PartitionCentroid::new(vec![0.0])),
-            (pk(3), &PartitionCentroid::new(vec![1.0])),
-        ],
-    )
-    .await
-    .expect_err("a pre-existing target fails closed");
-    assert_eq!(error.kind(), ErrorKind::Corruption);
-    txn.rollback().await;
-
-    // ...and the source stays Ready and therefore fully writable.
-    assert_eq!(
-        state_of(&backend, &manifest, &key, pk(1)).await,
-        Some(PartitionTransition::Ready)
-    );
-
-    runtime.shutdown().await.expect("shutdown");
-}
-
 /// Relocation rejects duplicate records within the same drain batch.
 /// (Orphan pre-existing target entries are audited offline by `Index::verify`
 /// per ADR 0019 rather than read on hot drain paths.)
@@ -1962,7 +1910,7 @@ async fn relocate_child_entries_accumulates_multiple_target_headers_directly() {
 }
 
 // ---------------------------------------------------------------------------
-// 1-transaction atomic leaf split + seamless same-txn expose_split fallback.
+// 1-transaction atomic leaf split with same-transaction expose_split fallback.
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2317,7 +2265,7 @@ async fn atomic_leaf_split_falls_back_to_expose_on_concurrent_epoch_bump() {
         "fallback to expose_split must commit in the exact same single write txn"
     );
     let Advance::Exposed { left, right } = step else {
-        panic!("expected seamless Exposed fallback on cache_epoch bump, got {step:?}");
+        panic!("expected same-transaction Exposed fallback on cache_epoch bump, got {step:?}");
     };
     assert_eq!(
         state_of(&raw_backend, &manifest, &key, pk(1)).await,
