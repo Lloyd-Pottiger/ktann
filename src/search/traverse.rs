@@ -963,8 +963,8 @@ impl Traversal<'_> {
                         .await?;
                 }
                 let prefetched = meta?;
-                if let Some(visit) = self
-                    .prepare_visit(context, entry, prefetched, &mut synopses_to_install)?
+                if let Some(visit) =
+                    self.prepare_visit(context, entry, prefetched, &mut synopses_to_install)?
                 {
                     if allow_early_stop && entry.is_leaf() {
                         self.sub_batch_counts.increment(entry.tree);
@@ -1039,8 +1039,8 @@ impl Traversal<'_> {
                     self.prefetched_roots.push_back((trailing.tree, meta));
                 }
             }
-            if let Some(visit) = self
-                .prepare_visit(context, entry, prefetched, &mut synopses_to_install)?
+            if let Some(visit) =
+                self.prepare_visit(context, entry, prefetched, &mut synopses_to_install)?
             {
                 prepared.push(visit);
             }

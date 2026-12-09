@@ -432,30 +432,15 @@ impl InternalGraphBody {
         debug_assert!(!use_dispersion || !is_l2);
 
         match (is_l2, use_dispersion) {
-            (true, _) => self.search_specialized::<true, false>(
-                query,
-                beam,
-                ef,
-                scratch,
-                out,
-                check,
-            ),
-            (false, false) => self.search_specialized::<false, false>(
-                query,
-                beam,
-                ef,
-                scratch,
-                out,
-                check,
-            ),
-            (false, true) => self.search_specialized::<false, true>(
-                query,
-                beam,
-                ef,
-                scratch,
-                out,
-                check,
-            ),
+            (true, _) => {
+                self.search_specialized::<true, false>(query, beam, ef, scratch, out, check)
+            }
+            (false, false) => {
+                self.search_specialized::<false, false>(query, beam, ef, scratch, out, check)
+            }
+            (false, true) => {
+                self.search_specialized::<false, true>(query, beam, ef, scratch, out, check)
+            }
         }
     }
 
@@ -479,11 +464,7 @@ impl InternalGraphBody {
                 if count.is_multiple_of(64) {
                     check()?;
                 }
-                let d = eval_centroid_soa::<IS_L2, HAS_DISPERSION>(
-                    query,
-                    centroid,
-                    dispersion,
-                    );
+                let d = eval_centroid_soa::<IS_L2, HAS_DISPERSION>(query, centroid, dispersion);
                 if !d.is_finite() {
                     return Err(Error::invalid_argument());
                 }
@@ -569,11 +550,7 @@ impl InternalGraphBody {
                     check()?;
                 }
                 scored += 1;
-                let d = eval_centroid_soa::<IS_L2, HAS_DISPERSION>(
-                    query,
-                    centroid,
-                    dispersion,
-                    );
+                let d = eval_centroid_soa::<IS_L2, HAS_DISPERSION>(query, centroid, dispersion);
                 if !d.is_finite() {
                     return Err(Error::invalid_argument());
                 }
