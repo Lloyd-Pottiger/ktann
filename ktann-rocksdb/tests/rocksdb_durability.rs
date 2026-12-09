@@ -57,7 +57,7 @@ async fn rocksdb_data_survives_process_restart() {
             if path.exists() {
                 fs::remove_dir_all(&path).expect("clear previous durability database");
             }
-            let backend = RocksDbBackend::new(open_database(&path), namespace);
+            let backend = RocksDbBackend::new(open_database(&path), namespace).expect("backend");
             let mut transaction = backend.begin_write().await.expect("begin durable write");
             for (key, value) in PROBE_ENTRIES {
                 transaction
@@ -72,7 +72,7 @@ async fn rocksdb_data_survives_process_restart() {
             std::process::exit(0);
         }
         Ok("verify") => {
-            let backend = RocksDbBackend::new(open_database(&path), namespace);
+            let backend = RocksDbBackend::new(open_database(&path), namespace).expect("backend");
             let mut transaction = backend.begin_read().await.expect("begin durable read");
             for (key, value) in PROBE_ENTRIES {
                 assert_eq!(

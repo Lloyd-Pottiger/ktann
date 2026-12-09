@@ -21,7 +21,7 @@ mod shared_backend_contract;
 mod support;
 
 use shared_backend_contract::{BackendHarness, Fault, FaultInjection, RestartMode};
-use support::{key, open_database, range};
+use support::{key, open_database, open_database_with, range};
 
 /// Adapts a [`RocksDbBackend`] to the shared harness seam.
 ///
@@ -75,8 +75,10 @@ async fn rocksdb_adapter_preserves_the_backend_contract() {
             .with_blocking_resource_limit(64)
             .expect("blocking limit");
         let primary =
-            RocksDbBackend::with_config(Arc::clone(&database), primary_namespace.clone(), config);
-        let isolated = RocksDbBackend::new(Arc::clone(&database), isolated_namespace.clone());
+            RocksDbBackend::with_config(Arc::clone(&database), primary_namespace.clone(), config)
+                .expect("backend");
+        let isolated = RocksDbBackend::new(Arc::clone(&database), isolated_namespace.clone())
+            .expect("backend");
 
         // Adapter-declared facts are asserted here; the shared suite checks the
         // rest of the common contract.
@@ -199,7 +201,8 @@ async fn rocksdb_adapter_preserves_the_backend_contract() {
     }
 
     // Adapter-specific: committed data survives a real reopen at the same path.
-    let reopened = RocksDbBackend::new(open_database(&database_path), primary_namespace);
+    let reopened =
+        RocksDbBackend::new(open_database(&database_path), primary_namespace).expect("backend");
     let mut durable = reopened.begin_read().await.expect("begin durable read");
     assert_eq!(
         durable.get(key(b"shared")).await.expect("durable get"),
@@ -208,7 +211,8 @@ async fn rocksdb_adapter_preserves_the_backend_contract() {
     drop(durable);
     reopened.shutdown().await;
 
-    let isolated = RocksDbBackend::new(open_database(&database_path), isolated_namespace);
+    let isolated =
+        RocksDbBackend::new(open_database(&database_path), isolated_namespace).expect("backend");
     let mut isolated_durable = isolated
         .begin_read()
         .await
@@ -228,7 +232,7 @@ async fn rocksdb_adapter_preserves_the_backend_contract() {
 async fn concurrent_unique_insert_conflicts_instead_of_overwriting() {
     let directory = tempfile::tempdir().expect("temporary database directory");
     let namespace = BackendNamespace::new("ktann-issue-34-insert-conflict").expect("namespace");
-    let backend = RocksDbBackend::new(open_database(directory.path()), namespace);
+    let backend = RocksDbBackend::new(open_database(directory.path()), namespace).expect("backend");
 
     let mut first = backend.begin_write().await.expect("begin first");
     let mut second = backend.begin_write().await.expect("begin second");
@@ -266,7 +270,7 @@ async fn concurrent_unique_insert_conflicts_instead_of_overwriting() {
 async fn open_snapshot_paginates_consistently_across_concurrent_commits() {
     let directory = tempfile::tempdir().expect("temporary database directory");
     let namespace = BackendNamespace::new("ktann-issue-34-snapshot-pages").expect("namespace");
-    let backend = RocksDbBackend::new(open_database(directory.path()), namespace);
+    let backend = RocksDbBackend::new(open_database(directory.path()), namespace).expect("backend");
 
     {
         let mut seed = backend.begin_write().await.expect("begin seed");
@@ -344,7 +348,8 @@ async fn blocking_resource_limit_waits_for_a_live_transaction_slot() {
     let config = RocksDbConfig::default()
         .with_blocking_resource_limit(1)
         .expect("blocking limit");
-    let backend = RocksDbBackend::with_config(open_database(directory.path()), namespace, config);
+    let backend = RocksDbBackend::with_config(open_database(directory.path()), namespace, config)
+        .expect("backend");
 
     {
         let mut seed = backend.begin_write().await.expect("begin seed");
@@ -384,7 +389,8 @@ async fn read_snapshots_do_not_pin_blocking_slots_across_awaits() {
     let config = RocksDbConfig::default()
         .with_blocking_resource_limit(1)
         .expect("blocking limit");
-    let backend = RocksDbBackend::with_config(open_database(directory.path()), namespace, config);
+    let backend = RocksDbBackend::with_config(open_database(directory.path()), namespace, config)
+        .expect("backend");
 
     {
         let mut seed = backend.begin_write().await.expect("begin seed");
@@ -434,7 +440,7 @@ async fn read_snapshots_do_not_pin_blocking_slots_across_awaits() {
 async fn current_thread_runtime_supports_reads_and_writes_without_panicking() {
     let directory = tempfile::tempdir().expect("temporary database directory");
     let namespace = BackendNamespace::new("ktann-current-thread").expect("namespace");
-    let backend = RocksDbBackend::new(open_database(directory.path()), namespace);
+    let backend = RocksDbBackend::new(open_database(directory.path()), namespace).expect("backend");
 
     let mut write = backend.begin_write().await.expect("begin write");
     write.put(key(b"ct/a"), key(b"1")).await.expect("put a");
@@ -478,11 +484,25 @@ async fn current_thread_runtime_supports_reads_and_writes_without_panicking() {
     backend.shutdown().await;
 }
 
+/// Snapshot batch reads require the default column family handle, which
+/// `OptimisticTransactionDB::open` leaves unpopulated; construction must reject
+/// such a database rather than serve reads through a slower path.
+#[test]
+fn construction_rejects_a_database_without_the_default_column_family_handle() {
+    let directory = tempfile::tempdir().expect("temporary database directory");
+    let mut options = Options::default();
+    options.create_if_missing(true);
+    let database = OptimisticTransactionDB::open(&options, directory.path()).expect("open RocksDB");
+    let namespace = BackendNamespace::new("ktann-default-cf").expect("namespace");
+    let error = RocksDbBackend::new(database, namespace).expect_err("missing default handle");
+    assert_eq!(error.kind(), ErrorKind::InvalidArgument);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn batch_get_preserves_unsorted_order_duplicates_missing_and_chunks() {
     let directory = tempfile::tempdir().expect("temporary database directory");
     let namespace = BackendNamespace::new("ktann-sorted-batch-get").expect("namespace");
-    let backend = RocksDbBackend::new(open_database(directory.path()), namespace);
+    let backend = RocksDbBackend::new(open_database(directory.path()), namespace).expect("backend");
 
     const COUNT: usize = 1_100;
     {
@@ -585,8 +605,8 @@ async fn scan_uses_total_order_with_a_hash_memtable() {
         height: 4,
         branching_factor: 4,
     });
-    let database = OptimisticTransactionDB::open(&options, directory.path()).expect("open RocksDB");
-    let backend = RocksDbBackend::new(database, namespace);
+    let database = open_database_with(directory.path(), &options);
+    let backend = RocksDbBackend::new(database, namespace).expect("backend");
 
     let mut seed = backend.begin_write().await.expect("begin seed");
     seed.put(key(b"a/item"), key(b"a")).await.expect("put a");
@@ -636,7 +656,7 @@ async fn scan_uses_total_order_with_a_hash_memtable() {
 async fn batch_scan_matches_single_scan_oracle_across_edge_cases() {
     let directory = tempfile::tempdir().expect("temporary database directory");
     let namespace = BackendNamespace::new("ktann-batch-scan-oracle").expect("namespace");
-    let backend = RocksDbBackend::new(open_database(directory.path()), namespace);
+    let backend = RocksDbBackend::new(open_database(directory.path()), namespace).expect("backend");
 
     {
         let mut seed = backend.begin_write().await.expect("begin seed");
@@ -921,7 +941,7 @@ async fn batch_scan_matches_single_scan_oracle_across_edge_cases() {
 async fn batch_get_for_update_rejects_oversized_key_without_registering_earlier_locks() {
     let directory = tempfile::tempdir().expect("temporary database directory");
     let namespace = BackendNamespace::new("ktann-bgfu-prevalidate").expect("namespace");
-    let backend = RocksDbBackend::new(open_database(directory.path()), namespace);
+    let backend = RocksDbBackend::new(open_database(directory.path()), namespace).expect("backend");
 
     {
         let mut seed = backend.begin_write().await.expect("begin seed");

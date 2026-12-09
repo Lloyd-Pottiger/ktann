@@ -8,8 +8,8 @@ cleanup, while read transactions own their snapshot directly and acquire a
 blocking permit only across each short native read call without pinning a
 worker thread across `.await` points.
 
-The caller opens an `OptimisticTransactionDB` and passes it, or a shared `Arc`
-containing it, to `RocksDbBackend`. Each adapter instance adds a
+The caller opens an `OptimisticTransactionDB` with an explicit default column
+family and passes it, or a shared `Arc` containing it, to `RocksDbBackend`. Each adapter instance adds a
 RocksDB-specific physical prefix containing its caller-selected Backend
 Namespace; logical codecs and index algorithms remain in `ktann`.
 
@@ -27,12 +27,18 @@ use bytes::Bytes;
 use ktann::api::{IndexConfig, Metric, Record, RuntimeConfig, SearchRequest};
 use ktann::runtime::Runtime;
 use ktann_rocksdb::{BackendNamespace, RocksDbBackend};
-use rocksdb::OptimisticTransactionDB;
+use rocksdb::{ColumnFamilyDescriptor, DEFAULT_COLUMN_FAMILY_NAME, OptimisticTransactionDB, Options};
 
 # async fn run() -> ktann::api::Result<()> {
-let db = Arc::new(OptimisticTransactionDB::open_default("/tmp/ktann-rocksdb-quickstart").unwrap());
+let mut options = Options::default();
+options.create_if_missing(true);
+let default_cf = ColumnFamilyDescriptor::new(DEFAULT_COLUMN_FAMILY_NAME, options.clone());
+let db = Arc::new(
+    OptimisticTransactionDB::open_cf_descriptors(&options, "/tmp/ktann-rocksdb-quickstart", [default_cf])
+        .unwrap(),
+);
 let namespace = BackendNamespace::new("example")?;
-let runtime = Runtime::new(RocksDbBackend::new(db, namespace), RuntimeConfig::default())?;
+let runtime = Runtime::new(RocksDbBackend::new(db, namespace)?, RuntimeConfig::default())?;
 let index = runtime.create_index("vectors", IndexConfig::new(3, Metric::L2)?).await?;
 
 index
@@ -62,6 +68,15 @@ limited to 255 bytes. Length delimiting keeps adjacent namespace values
 disjoint. The logical key bytes follow the namespace unchanged.
 
 ## Database configuration
+
+Open the database with an explicit default column family, as in the quick
+start. Read-snapshot `batch_get` uses RocksDB's batched `MultiGet` (sorted
+input, pinned values) on that handle, and `OptimisticTransactionDB::open` or
+`open_default` leaves it unavailable, so `RocksDbBackend` construction rejects
+such a database with `InvalidArgument`. RocksDB configures the column family
+from the descriptor's `Options`, not the database `Options`, so put block-based
+table, memtable, and prefix-extractor settings in the descriptor (cloning the
+database `Options` keeps them identical).
 
 The database must use a comparator whose ordering and equality exactly match
 lexicographic byte ordering. A comparator with different semantics is
@@ -149,7 +164,8 @@ database, the 1 MiB scan-page ceiling, admission-budget rejection, a real
 optimistic unique-insert conflict mapping to `RetryableAbort`, one open
 snapshot paginating consistently across concurrent commits, decoupled read
 snapshots under a single blocking slot, `current_thread` runtime support,
-sorted `batch_get` result ordering with duplicates, and the blocking resource
+sorted `batch_get` result ordering with duplicates, rejection of a database
+opened without the default column family handle, and the blocking resource
 limit delaying a new write transaction until a live one releases its slot.
 
 The fault test flushes one value into an on-disk SST, truncates the file, and
