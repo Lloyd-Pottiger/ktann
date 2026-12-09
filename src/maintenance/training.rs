@@ -539,12 +539,11 @@ async fn load_leaf_source<T: ReadOps>(
 }
 
 /// Loads one internal source's training centroids in canonical ascending child
-/// `PartitionKey` order.
+/// `PartitionKey` order through the shared count- and digest-validated
+/// [`crate::search::cache::load_internal_body`] path.
 ///
-/// Reuses an epoch-validated `PartitionCache` [`InternalBody`] (including
-/// `InternalGraphBody`) when warm — zero KV scans and zero async-thread copies
-/// — and falls back to raw `ChildEntry` scans decoding directly into a flat
-/// buffer on cache misses.
+/// Warm cached bodies (including `InternalGraphBody`) are borrowed without a
+/// KV scan or async-thread copy; caught-up and scanned bodies populate `cache`.
 async fn load_internal_source<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     manifest: &IndexManifest,
@@ -554,70 +553,18 @@ async fn load_internal_source<T: ReadOps>(
     cache: Option<&PartitionCache>,
     cancel: Option<&CancellationToken>,
 ) -> Result<TrainingVectors> {
-    let dim = manifest.config().dimension();
-    if let Some(cache) = cache.filter(|cache| cache.capacity_bytes() > 0)
-        && let Some(cached) = cache.lookup_latest_internal(
-            manifest.logical_index_id(),
-            tree_key,
-            source,
-            header.cache_epoch(),
-        )
-    {
-        if cached.matches_internal_header(header) {
-            let body = cached.compact_internal_body()?;
-            if body.dimension() != dim {
-                return Err(Error::new(ErrorKind::Corruption));
-            }
-            return Ok(TrainingVectors::Cached(body));
-        }
-        if cached.can_catch_up_internal(header) {
-            let body = crate::search::cache::catch_up_internal_body(
-                txn,
-                manifest,
-                tree_key,
-                source,
-                header,
-                &cached,
-                Some(cache),
-                &|| check_cancel(cancel),
-            )
-            .await?;
-            if body.dimension() != dim {
-                return Err(Error::new(ErrorKind::Corruption));
-            }
-            return Ok(TrainingVectors::Cached(body));
-        }
-    }
-
-    let range = LogicalRange::child_entries(manifest, tree_key, source)?;
-    let prefix = range.prefix();
-    let codec = ValueCodec::for_index(manifest);
-    let mut flat = Vec::with_capacity(
-        (header.entry_count() as usize)
-            .checked_mul(dim)
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?,
-    );
-    let mut prev_child: Option<PartitionKey> = None;
-    let mut cursor = None;
-    loop {
-        check_cancel(cancel)?;
-        let (items, next_cursor) = txn
-            .scan_raw_validated(&range, cursor.as_ref(), ENTRY_SCAN_LIMITS)
-            .await?;
-        for (raw_key, raw_value) in items {
-            let child =
-                drain::parse_raw_child_entry(prefix, &raw_key, &raw_value, codec, &mut flat)?;
-            if prev_child.is_some_and(|prev| prev >= child) {
-                return Err(Error::new(ErrorKind::Corruption));
-            }
-            prev_child = Some(child);
-        }
-        cursor = next_cursor;
-        if cursor.is_none() {
-            break;
-        }
-    }
-    Ok(TrainingVectors::Owned(flat))
+    let body = crate::search::cache::load_internal_body(
+        txn,
+        manifest,
+        tree_key,
+        source,
+        header,
+        cache,
+        ENTRY_SCAN_LIMITS,
+        &|| check_cancel(cancel),
+    )
+    .await?;
+    Ok(TrainingVectors::Cached(body))
 }
 
 /// The in-memory outcome of [`train_flat_sorted`]: the two target centroids

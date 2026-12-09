@@ -17,6 +17,7 @@ use crate::support::MemoryBackend;
 use crate::support::builders::{
     create_committed_tree, id, manifest, pk, read_txn, tree_key, write_txn,
 };
+use crate::support::topology_probe::populate_internal_digests;
 
 fn config(metric: Metric) -> IndexConfig {
     IndexConfig::new(1, metric)
@@ -193,6 +194,7 @@ async fn internal_training_reads_child_centroids_without_vector_records() {
             PersistentValue::ChildEntry(ChildEntry::new(vec![centroid])),
         ));
     }
+    populate_internal_digests(&mut values);
     write_values(&backend, &manifest, values).await;
 
     // Source mean 4.0 seeds 10.0, whose farthest partner is 0.0; the balanced

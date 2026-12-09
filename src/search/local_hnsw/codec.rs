@@ -421,14 +421,12 @@ pub(super) fn encode_graph(graph: &Graph, check: &dyn Fn() -> Result<()>) -> Res
 ///
 /// Always enforces every structural CSR invariant, strictly ascending nonzero
 /// `base_keys`, and exact header edge counts fail-closed so decoded graphs are
-/// panic-free. Directed layer-0 reachability DFS runs when
-/// `verify_reachability` is `true`; cold search restores defer reachability
-/// auditing to `Index::verify` (ADR 0019).
+/// panic-free. Directed layer-0 reachability is audited by `Index::verify`
+/// through [`validate_encoded`] rather than on cold search restores (ADR 0019).
 pub(super) fn decode_graph(
     bytes: &[u8],
     n: usize,
     m: usize,
-    verify_reachability: bool,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Graph> {
     let mut header = parse_header_and_levels(bytes, n, m, check)?;
@@ -475,7 +473,7 @@ pub(super) fn decode_graph(
     }
     check()?;
 
-    let graph = Graph::from_csr_parts(
+    Ok(Graph::from_csr_parts(
         n,
         m,
         max_level,
@@ -487,11 +485,7 @@ pub(super) fn decode_graph(
         upper_node_base.into_boxed_slice(),
         upper_offsets.into_boxed_slice(),
         upper_edges.into_boxed_slice(),
-    );
-    if verify_reachability && !graph.is_fully_reachable(check)? {
-        return Err(corrupt());
-    }
-    Ok(graph)
+    ))
 }
 
 fn corrupt() -> Error {

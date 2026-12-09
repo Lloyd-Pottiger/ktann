@@ -11,12 +11,12 @@ use std::sync::Arc;
 use bytes::Bytes;
 use xxhash_rust::xxh3::Xxh3;
 
-use super::codec::{self, COMPACT_HEADER_BYTES};
+use super::codec;
 use super::*;
 use crate::api::{LogicalIndexId, Metric};
 use crate::storage::values::{
-    GRAPH_CHUNK_BYTES, GRAPH_MIN_NODES, GraphChunk, GraphDescriptor, MAX_GRAPH_NODES,
-    PartitionHeader, eligible_for_persisted_graph,
+    GRAPH_CHUNK_BYTES, GraphChunk, GraphDescriptor, MAX_GRAPH_NODES, PartitionHeader,
+    eligible_for_persisted_graph,
 };
 
 /// Domain seed for `base_keys` digest embedded into `GraphDescriptor.binding`.
@@ -215,43 +215,67 @@ pub(super) fn persist_graph(
     })
 }
 
-/// Validates snapshot header, parameter, node-count, and encoded-length bounds
-/// for a persisted `descriptor` bound to `source.header.graph_epoch()`.
+/// A persisted [`GraphDescriptor`] whose envelope has been validated against
+/// one snapshot [`GraphSource`] by [`validate_descriptor_envelope`].
+#[derive(Debug)]
+pub(crate) struct GraphEnvelope {
+    descriptor: GraphDescriptor,
+    encoded_len: usize,
+}
+
+impl GraphEnvelope {
+    /// Returns the persisted graph's base node count.
+    pub(crate) const fn node_count(&self) -> usize {
+        self.descriptor.nodes as usize
+    }
+
+    /// Returns the exact encoded topology payload length in bytes.
+    pub(crate) const fn encoded_len(&self) -> usize {
+        self.encoded_len
+    }
+}
+
+/// Validates a decoded `descriptor` against its snapshot `source`: internal
+/// level, `descriptor.epoch == header.graph_epoch()`, and an encoded length
+/// within the Manifest connectivity bound.
+///
+/// Node-count and minimum-length bounds are enforced by the canonical
+/// `GraphDescriptor` codec.
 pub(crate) fn validate_descriptor_envelope(
     source: GraphSource<'_>,
-    descriptor: &GraphDescriptor,
-) -> Result<usize> {
+    descriptor: GraphDescriptor,
+) -> Result<GraphEnvelope> {
     if source.header.level() <= 1
         || source.header.graph_epoch() == 0
         || source.parameters.ef_construction < source.parameters.m
-        || descriptor.nodes < GRAPH_MIN_NODES
-        || descriptor.nodes > MAX_GRAPH_NODES
         || descriptor.epoch != source.header.graph_epoch()
     {
         return Err(corrupt());
     }
-    let nodes = descriptor.nodes as usize;
-    let length = usize::try_from(descriptor.bytes).map_err(|_| corrupt())?;
-    let min_bytes = COMPACT_HEADER_BYTES
-        .checked_add(nodes * size_of::<u64>())
-        .ok_or_else(corrupt)?;
-    if length < min_bytes
-        || length > codec::encoded_bound(nodes, source.parameters.m).map_err(|_| corrupt())?
+    let encoded_len = usize::try_from(descriptor.bytes).map_err(|_| corrupt())?;
+    if encoded_len
+        > codec::encoded_bound(descriptor.nodes as usize, source.parameters.m)
+            .map_err(|_| corrupt())?
     {
         return Err(corrupt());
     }
-    Ok(length)
+    Ok(GraphEnvelope {
+        descriptor,
+        encoded_len,
+    })
 }
 
 /// Chunk-assembled graph topology bytes whose exact byte length and XXH3-128
-/// payload checksum have already been verified against a [`GraphDescriptor`].
+/// payload checksum have been verified against their envelope-validated
+/// [`GraphDescriptor`].
 pub(crate) struct VerifiedGraphPayload {
     bytes: Vec<u8>,
-    checksum: [u8; 16],
+    descriptor: GraphDescriptor,
 }
 
 impl VerifiedGraphPayload {
     /// Returns the verified canonical topology payload bytes.
+    #[cfg(feature = "benchmark")]
     pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
@@ -268,39 +292,35 @@ impl std::fmt::Debug for VerifiedGraphPayload {
 /// Streaming chunk assembler that validates contiguous ordinals and chunk
 /// lengths while fusing XXH3-128 payload checksum hashing into each append.
 pub(crate) struct ChunkAssembler {
-    expected_chunks: u32,
-    expected_bytes: usize,
-    expected_checksum: [u8; 16],
+    envelope: GraphEnvelope,
     seen_chunks: u32,
     payload: Vec<u8>,
     hash: Xxh3,
 }
 
 impl ChunkAssembler {
-    /// Allocates an exact-capacity payload buffer for a `descriptor` whose
-    /// envelope has been validated to `length` bytes.
-    pub(crate) fn new(descriptor: &GraphDescriptor, length: usize) -> Result<Self> {
+    /// Allocates an exact-capacity payload buffer for a validated `envelope`.
+    pub(crate) fn new(envelope: GraphEnvelope) -> Result<Self> {
         Ok(Self {
-            expected_chunks: descriptor.chunks(),
-            expected_bytes: length,
-            expected_checksum: descriptor.checksum,
+            payload: reserved_vec::<u8>(envelope.encoded_len)?,
+            envelope,
             seen_chunks: 0,
-            payload: reserved_vec::<u8>(length)?,
             hash: Xxh3::with_seed(PAYLOAD_CHECKSUM_SEED),
         })
     }
 
     /// Validates the next contiguous chunk ordinal and payload width, hashing
     /// raw chunk bytes while hot in cache and appending them to the assembled
-    /// buffer without requiring a [`GraphChunk`] wrapper.
+    /// buffer.
     pub(crate) fn push_bytes(&mut self, ordinal: u32, bytes: &[u8]) -> Result<()> {
         let remaining = self
-            .expected_bytes
+            .envelope
+            .encoded_len
             .checked_sub(self.payload.len())
             .ok_or_else(corrupt)?;
         let expected = remaining.min(GRAPH_CHUNK_BYTES);
         if ordinal != self.seen_chunks
-            || self.seen_chunks >= self.expected_chunks
+            || self.seen_chunks >= self.envelope.descriptor.chunks()
             || bytes.len() != expected
         {
             return Err(corrupt());
@@ -311,25 +331,19 @@ impl ChunkAssembler {
         Ok(())
     }
 
-    /// Validates the next contiguous chunk ordinal and payload width, hashing
-    /// its bytes while hot in cache and appending them to the assembled buffer.
-    #[cfg(test)]
-    pub(crate) fn push(&mut self, ordinal: u32, chunk: &GraphChunk) -> Result<()> {
-        self.push_bytes(ordinal, chunk.bytes())
-    }
-
     /// Verifies complete chunk coverage, exact total length, and fused
     /// XXH3-128 checksum, returning the verified payload bytes.
     pub(crate) fn finish(self) -> Result<VerifiedGraphPayload> {
-        if self.seen_chunks != self.expected_chunks
-            || self.payload.len() != self.expected_bytes
-            || self.hash.digest128().to_le_bytes() != self.expected_checksum
+        let descriptor = self.envelope.descriptor;
+        if self.seen_chunks != descriptor.chunks()
+            || self.payload.len() != self.envelope.encoded_len
+            || self.hash.digest128().to_le_bytes() != descriptor.checksum
         {
             return Err(corrupt());
         }
         Ok(VerifiedGraphPayload {
             bytes: self.payload,
-            checksum: self.expected_checksum,
+            descriptor,
         })
     }
 }
@@ -338,63 +352,64 @@ impl ChunkAssembler {
 /// without allocating a flat-CSR graph instance (`Index::verify`), returning
 /// its validated strictly ascending `base_keys`.
 ///
-/// Enforces descriptor envelope, payload checksum, compact layout, strictly
-/// ascending `base_keys`, offline `GraphDescriptor.binding`, strictly ascending
-/// adjacency invariants, and directed layer-0 reachability.
+/// Enforces compact layout, strictly ascending `base_keys`, offline
+/// `GraphDescriptor.binding`, strictly ascending adjacency invariants, and
+/// directed layer-0 reachability.
 pub(crate) fn validate_encoded_payload(
     source: GraphSource<'_>,
     kernel: MetricKernel,
-    descriptor: &GraphDescriptor,
     encoded: &VerifiedGraphPayload,
     working_bytes: usize,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Box<[PartitionKey]>> {
     check()?;
-    let length = validate_descriptor_envelope(source, descriptor)?;
-    if encoded.as_bytes().len() != length || encoded.checksum != descriptor.checksum {
-        return Err(corrupt());
-    }
+    let descriptor = &encoded.descriptor;
     let nodes = descriptor.nodes as usize;
     let model = GraphMemoryModel::new(nodes, kernel.dimension(), source.parameters.m)?;
-    if model.validate_only(0, length)? > working_bytes {
+    if model.validate_only(0, encoded.bytes.len())? > working_bytes {
         return Err(limit());
     }
-    let base_keys = codec::validate_encoded(encoded.as_bytes(), nodes, source.parameters.m, check)?;
-    let bk_digest = base_keys_digest(&base_keys, check)?;
-    if descriptor.binding != descriptor_binding(source, kernel, descriptor.epoch, bk_digest) {
-        return Err(corrupt());
-    }
+    let base_keys = codec::validate_encoded(&encoded.bytes, nodes, source.parameters.m, check)?;
+    verify_binding(source, kernel, descriptor, &base_keys, check)?;
     Ok(base_keys)
 }
 
-/// Restores a complete graph for search loading from a checksum-verified
-/// [`VerifiedGraphPayload`].
+/// Restores a complete graph for search loading from a verified payload.
 ///
-/// Enforces descriptor envelope, exact length, payload XXH3-128 checksum,
-/// offline `GraphDescriptor.binding` over decoded `base_keys`, and all
-/// structural CSR invariants fail-closed (panic-free decoding), while deferring
-/// full layer-0 reachability DFS to `Index::verify`.
+/// Enforces offline `GraphDescriptor.binding` over decoded `base_keys` and all
+/// structural CSR invariants fail-closed (panic-free decoding), while
+/// deferring full layer-0 reachability DFS to `Index::verify`.
 pub(crate) fn restore_graph_from_bytes(
     source: GraphSource<'_>,
     kernel: MetricKernel,
-    descriptor: &GraphDescriptor,
     encoded: &VerifiedGraphPayload,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Graph> {
     check()?;
-    let length = validate_descriptor_envelope(source, descriptor)?;
-    let bytes = encoded.as_bytes();
-    if bytes.len() != length {
-        return Err(corrupt());
-    }
-    if encoded.checksum != descriptor.checksum {
-        return Err(corrupt());
-    }
-    let nodes = descriptor.nodes as usize;
-    let graph = Graph::decode_for_search(bytes, nodes, source.parameters.m, check)?;
-    let bk_digest = base_keys_digest(graph.base_keys(), check)?;
+    let descriptor = &encoded.descriptor;
+    let graph = Graph::decode_for_search(
+        &encoded.bytes,
+        descriptor.nodes as usize,
+        source.parameters.m,
+        check,
+    )?;
+    verify_binding(source, kernel, descriptor, graph.base_keys(), check)?;
+    Ok(graph)
+}
+
+/// Fails closed unless `descriptor.binding` matches `source`, `kernel`, and
+/// the decoded `base_keys`.
+fn verify_binding(
+    source: GraphSource<'_>,
+    kernel: MetricKernel,
+    descriptor: &GraphDescriptor,
+    base_keys: &[PartitionKey],
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    debug_assert_eq!(descriptor.epoch, source.header.graph_epoch());
+    let bk_digest = base_keys_digest(base_keys, check)?;
     if descriptor.binding != descriptor_binding(source, kernel, descriptor.epoch, bk_digest) {
         return Err(corrupt());
     }
-    Ok(graph)
+    Ok(())
 }

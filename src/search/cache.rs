@@ -27,8 +27,6 @@
 pub(crate) mod graph;
 mod leaf;
 
-#[cfg(test)]
-use std::collections::BTreeMap;
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -495,83 +493,6 @@ impl InternalBody {
         Ok(Self::from_parts(dimension, keys, centroids, dispersions))
     }
 
-    /// Produces a new `Arc<InternalBody>` by applying canonical sorted removals
-    /// and additions in a single linear merge without materializing `Vec<ChildEntry>`.
-    ///
-    /// Returns `Arc::clone(self)` without allocating when both edit sets are empty.
-    #[cfg(test)]
-    pub(crate) fn with_edits(
-        self: &Arc<Self>,
-        removed: &BTreeSet<PartitionKey>,
-        added: &BTreeMap<PartitionKey, PartitionCentroid>,
-    ) -> Result<Arc<Self>> {
-        if removed.is_empty() && added.is_empty() {
-            return Ok(Arc::clone(self));
-        }
-        let dim = self.dimension;
-        for centroid in added.values() {
-            if centroid.components().len() != dim {
-                return Err(Error::invalid_argument());
-            }
-        }
-        let surviving = self
-            .keys
-            .len()
-            .checked_sub(removed.len())
-            .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-        let out_len = surviving
-            .checked_add(added.len())
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-        let (mut keys, mut centroids) = try_alloc_soa_buffers(out_len, dim)?;
-        let mut dispersions = Vec::new();
-
-        let mut old_idx = 0_usize;
-        let mut removed_seen = 0_usize;
-        let mut added_iter = added.iter().peekable();
-
-        // Both inputs are strictly ascending (the `InternalBody` invariant and
-        // `BTreeMap` order), so this merge emits strictly ascending keys.
-        loop {
-            let old_key = self.keys.get(old_idx).copied();
-            if let Some(old) = old_key
-                && removed.contains(&old)
-            {
-                removed_seen += 1;
-                old_idx += 1;
-                continue;
-            }
-            if let (Some(old), Some(&(&add, _))) = (old_key, added_iter.peek())
-                && old == add
-            {
-                return Err(Error::invalid_argument());
-            }
-            let (key, coords, dispersion) = match old_key {
-                Some(old) if added_iter.peek().is_none_or(|&(&add, _)| old < add) => {
-                    let idx = old_idx;
-                    old_idx += 1;
-                    (old, self.centroid(idx), self.dispersion(idx))
-                }
-                _ => match added_iter.next() {
-                    Some((&add, centroid)) => (add, centroid.components(), centroid.dispersion()),
-                    None => break,
-                },
-            };
-            let out_idx = keys.len();
-            keys.push(key);
-            centroids.extend_from_slice(coords);
-            push_lazy_dispersion(&mut dispersions, out_idx, dispersion);
-        }
-        if removed_seen != removed.len() {
-            return Err(Error::new(ErrorKind::Corruption));
-        }
-        Ok(Arc::new(Self::from_parts(
-            dim,
-            keys,
-            centroids,
-            dispersions,
-        )))
-    }
-
     /// Returns the canonical 16-byte homomorphic `child_digest` over all
     /// entries in this internal body.
     #[must_use]
@@ -580,9 +501,10 @@ impl InternalBody {
     }
 
     /// Applies strictly ascending, disjoint `(net_removed, fetched_added)`
-    /// delta sets in one linear merge, updating the homomorphic `child_digest`
-    /// and failing closed with `Corruption` on count, membership, or digest
-    /// disagreement.
+    /// delta sets, failing closed with `Corruption` on count, membership, or
+    /// digest disagreement with the expected snapshot membership.
+    ///
+    /// Returns `Arc::clone(self)` without allocating when the delta is empty.
     pub(crate) fn apply_delta(
         self: &Arc<Self>,
         net_removed: &[PartitionKey],
@@ -590,100 +512,110 @@ impl InternalBody {
         expected_count: usize,
         expected_digest: [u8; 16],
     ) -> Result<Arc<Self>> {
-        if fetched_added.dimension != self.dimension {
-            return Err(Error::new(ErrorKind::Corruption));
-        }
         if net_removed.is_empty() && fetched_added.is_empty() {
-            if self.len() != expected_count || self.child_digest != expected_digest {
-                return Err(Error::new(ErrorKind::Corruption));
-            }
+            self.check_membership(expected_count, expected_digest)?;
             return Ok(Arc::clone(self));
         }
-        let surviving = self
-            .keys
-            .len()
-            .checked_sub(net_removed.len())
-            .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-        let out_len = surviving
-            .checked_add(fetched_added.len())
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-        if out_len != expected_count {
-            return Err(Error::new(ErrorKind::Corruption));
-        }
-        let dim = self.dimension;
-        let (mut keys, mut centroids) = try_alloc_soa_buffers(out_len, dim)?;
-        let mut dispersions = Vec::new();
-        let mut digest = u128::from_be_bytes(self.child_digest)
-            .wrapping_add(u128::from_be_bytes(fetched_added.child_digest));
+        let merged = Self::merge_delta(
+            self.dimension,
+            self.iter(),
+            self.len(),
+            self.child_digest,
+            net_removed,
+            fetched_added,
+        )?;
+        merged.check_membership(expected_count, expected_digest)?;
+        Ok(Arc::new(merged))
+    }
 
-        let mut old_idx = 0_usize;
-        let mut rm_idx = 0_usize;
-        let mut add_idx = 0_usize;
-        let add_keys = fetched_added.keys();
-        loop {
-            if let Some(&old) = self.keys.get(old_idx)
-                && rm_idx < net_removed.len()
-                && net_removed[rm_idx] == old
-            {
-                digest = digest.wrapping_sub(child_entry_digest_u128(
-                    old,
-                    self.centroid(old_idx),
-                    self.dispersion(old_idx),
-                ));
-                rm_idx += 1;
-                old_idx += 1;
-                continue;
-            }
-            let (key, coords, dispersion) = match (self.keys.get(old_idx), add_keys.get(add_idx)) {
-                (Some(&old), Some(&add)) => match old.cmp(&add) {
-                    std::cmp::Ordering::Equal => return Err(Error::new(ErrorKind::Corruption)),
-                    std::cmp::Ordering::Less => {
-                        let idx = old_idx;
-                        old_idx += 1;
-                        (old, self.centroid(idx), self.dispersion(idx))
-                    }
-                    std::cmp::Ordering::Greater => {
-                        let idx = add_idx;
-                        add_idx += 1;
-                        (
-                            add,
-                            fetched_added.centroid(idx),
-                            fetched_added.dispersion(idx),
-                        )
-                    }
-                },
-                (Some(&old), None) => {
-                    let idx = old_idx;
-                    old_idx += 1;
-                    (old, self.centroid(idx), self.dispersion(idx))
-                }
-                (None, Some(&add)) => {
-                    let idx = add_idx;
-                    add_idx += 1;
-                    (
-                        add,
-                        fetched_added.centroid(idx),
-                        fetched_added.dispersion(idx),
-                    )
-                }
-                (None, None) => break,
-            };
-            let out_idx = keys.len();
-            keys.push(key);
-            centroids.extend_from_slice(coords);
-            push_lazy_dispersion(&mut dispersions, out_idx, dispersion);
-        }
-        let final_digest = digest.to_be_bytes();
-        if rm_idx != net_removed.len() || keys.len() != out_len || final_digest != expected_digest {
+    /// Builds the strictly ascending body `live - removed + added` in one
+    /// linear merge.
+    ///
+    /// `live` yields exactly `live_len` strictly ascending children whose
+    /// homomorphic digest is `live_digest`; `removed` must be a strictly
+    /// ascending subset of those keys and `added` must be disjoint from them.
+    /// The output digest is derived homomorphically
+    /// (`live_digest - sum(removed) + added.child_digest()`), so surviving
+    /// children are never rehashed. Fails closed with `Corruption` when a
+    /// removed key is not live, an added key collides with a live key, or the
+    /// dimension or count disagrees; callers compare the result against the
+    /// snapshot Header.
+    pub(crate) fn merge_delta<'a>(
+        dimension: usize,
+        live: impl IntoIterator<Item = (PartitionKey, &'a [f32], f64)>,
+        live_len: usize,
+        live_digest: [u8; 16],
+        removed: &[PartitionKey],
+        added: &Self,
+    ) -> Result<Self> {
+        if added.dimension != dimension {
             return Err(Error::new(ErrorKind::Corruption));
         }
-        Ok(Arc::new(Self::from_parts_with_digest(
-            dim,
+        let out_len = live_len
+            .checked_sub(removed.len())
+            .and_then(|n| n.checked_add(added.len()))
+            .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+        let (mut keys, mut centroids) = try_alloc_soa_buffers(out_len, dimension)?;
+        let mut dispersions = Vec::new();
+        let mut push = |key: PartitionKey, centroid: &[f32], dispersion: f64| {
+            push_lazy_dispersion(&mut dispersions, keys.len(), dispersion);
+            keys.push(key);
+            centroids.extend_from_slice(centroid);
+        };
+        let mut digest =
+            u128::from_be_bytes(live_digest).wrapping_add(u128::from_be_bytes(added.child_digest));
+        let mut removed = removed.iter().copied().peekable();
+        let add_keys = added.keys();
+        let mut ai = 0_usize;
+        for (key, centroid, dispersion) in live {
+            while ai < add_keys.len() && add_keys[ai] < key {
+                push(add_keys[ai], added.centroid(ai), added.dispersion(ai));
+                ai += 1;
+            }
+            if add_keys.get(ai) == Some(&key) {
+                return Err(Error::new(ErrorKind::Corruption));
+            }
+            if removed.next_if_eq(&key).is_some() {
+                digest = digest.wrapping_sub(child_entry_digest_u128(key, centroid, dispersion));
+            } else {
+                push(key, centroid, dispersion);
+            }
+        }
+        for (idx, &key) in add_keys.iter().enumerate().skip(ai) {
+            push(key, added.centroid(idx), added.dispersion(idx));
+        }
+        if removed.next().is_some() || keys.len() != out_len {
+            return Err(Error::new(ErrorKind::Corruption));
+        }
+        Ok(Self::from_parts_with_digest(
+            dimension,
             keys,
             centroids,
             dispersions,
-            final_digest,
-        )))
+            digest.to_be_bytes(),
+        ))
+    }
+
+    /// Fails closed with `Corruption` unless this body holds exactly
+    /// `expected_count` children with homomorphic digest `expected_digest`.
+    pub(crate) fn check_membership(
+        &self,
+        expected_count: usize,
+        expected_digest: [u8; 16],
+    ) -> Result<()> {
+        if self.len() != expected_count || self.child_digest != expected_digest {
+            return Err(Error::new(ErrorKind::Corruption));
+        }
+        Ok(())
+    }
+
+    /// Iterates every `(PartitionKey, centroid, dispersion)` in strictly
+    /// ascending `PartitionKey` order.
+    pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = (PartitionKey, &[f32], f64)> + '_ {
+        self.keys
+            .iter()
+            .enumerate()
+            .map(|(idx, &key)| (key, self.centroid(idx), self.dispersion(idx)))
     }
 
     /// Returns whether this internal body has zero child entries.
@@ -3266,76 +3198,147 @@ async fn scan_bodies_lockstep<R: LogicalReader>(
     decoders.into_iter().map(BodyDecoder::finish).collect()
 }
 
-/// One internal partition's `ChildDelta` catch-up window request.
-pub(super) struct DeltaCatchupReq<'a> {
+/// Per-page byte bound for `ChildDelta` window scans; one window holds at most
+/// `CHILD_DELTA_WINDOW` key-only deltas.
+const CHILD_DELTA_SCAN_BYTES: usize = 1 << 20;
+
+/// Net membership change folded from one contiguous `ChildDelta` epoch window.
+///
+/// Owns the replay rules shared by search catch-up and `Index::verify`:
+/// epochs are folded contiguously from the window start through its end,
+/// Partition Keys are never reused (a key is added at most once, removed at
+/// most once, and never re-added after removal), and a key added then removed
+/// inside the window cancels out. Every violation is `Corruption`.
+pub(crate) struct ChildDeltaFold {
+    next_epoch: u64,
+    end_epoch: u64,
+    added: BTreeSet<PartitionKey>,
+    removed: BTreeSet<PartitionKey>,
+}
+
+impl ChildDeltaFold {
+    /// Starts a fold over `ChildDelta(from_epoch..=end_epoch)`.
+    pub(crate) const fn new(from_epoch: u64, end_epoch: u64) -> Self {
+        Self {
+            next_epoch: from_epoch,
+            end_epoch,
+            added: BTreeSet::new(),
+            removed: BTreeSet::new(),
+        }
+    }
+
+    /// Folds the delta committed at `epoch`, which must be the next epoch of
+    /// the window.
+    pub(crate) fn push(&mut self, epoch: u64, delta: &ChildDelta) -> Result<()> {
+        if epoch != self.next_epoch || epoch > self.end_epoch {
+            return Err(Error::new(ErrorKind::Corruption));
+        }
+        self.next_epoch = epoch
+            .checked_add(1)
+            .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+        for &child in delta.added() {
+            if self.removed.contains(&child) || !self.added.insert(child) {
+                return Err(Error::new(ErrorKind::Corruption));
+            }
+        }
+        for &child in delta.removed() {
+            if !self.added.remove(&child) && !self.removed.insert(child) {
+                return Err(Error::new(ErrorKind::Corruption));
+            }
+        }
+        Ok(())
+    }
+
+    /// Verifies every epoch through the window end was folded and returns the
+    /// disjoint `(net_added, net_removed)` key sets.
+    pub(crate) fn finish(self) -> Result<(BTreeSet<PartitionKey>, BTreeSet<PartitionKey>)> {
+        if self.end_epoch.checked_add(1) != Some(self.next_epoch) {
+            return Err(Error::new(ErrorKind::Corruption));
+        }
+        Ok((self.added, self.removed))
+    }
+}
+
+/// One stale cached internal body to advance to `header` through its
+/// `ChildDelta` window.
+pub(super) struct CatchUp<'a> {
     pub(super) tree_key: &'a TreeKey,
     pub(super) partition: PartitionKey,
-    pub(super) cached_epoch: u64,
-    pub(super) snap_epoch: u64,
+    pub(super) header: PartitionHeader,
+    pub(super) cached: Arc<CachedBody>,
 }
 
 /// Net strictly-ascending, pairwise-disjoint changes replayed from a contiguous
 /// `ChildDelta` epoch window together with fetched added `ChildEntry` projections.
-pub(super) struct ReplayedDelta {
-    pub(super) net_removed: Vec<PartitionKey>,
-    pub(super) fetched_added: InternalBody,
+struct ReplayedDelta {
+    net_removed: Vec<PartitionKey>,
+    fetched_added: InternalBody,
 }
 
-/// Scans `ChildDelta(cached_epoch + 1 ..= snap_epoch)` across `requests` in
-/// lockstep raw scan waves, verifies exact contiguous epochs fail-closed,
-/// cancels add-then-delete pairs, and fetches all `net_added` `ChildEntry`s in
-/// bounded batched point reads.
-pub(super) async fn fetch_child_deltas_batch<R: LogicalReader>(
+/// Advances every stale cached body in `items` to its snapshot Header in one
+/// batched `ChildDelta` wave, returning the advanced bodies in request order.
+///
+/// Callers own cache installation, which differs between search waves and
+/// maintenance loads.
+pub(super) async fn catch_up_bodies<R: LogicalReader>(
     reader: &mut R,
     manifest: &IndexManifest,
-    requests: &[DeltaCatchupReq<'_>],
+    items: &[CatchUp<'_>],
+    check: &(impl Fn() -> Result<()> + Sync + ?Sized),
+) -> Result<Vec<Arc<CachedBody>>> {
+    let deltas = fetch_child_deltas_batch(reader, manifest, items, check).await?;
+    items
+        .iter()
+        .zip(deltas)
+        .map(|(item, delta)| apply_cached_internal_delta(&item.cached, &delta, item.header))
+        .collect()
+}
+
+/// Scans `ChildDelta(cached_epoch + 1 ..= snap_epoch)` across `items` in
+/// lockstep raw scan waves, folds each window with [`ChildDeltaFold`], and
+/// fetches all net-added `ChildEntry`s in bounded batched point reads.
+async fn fetch_child_deltas_batch<R: LogicalReader>(
+    reader: &mut R,
+    manifest: &IndexManifest,
+    items: &[CatchUp<'_>],
     check: &(impl Fn() -> Result<()> + Sync + ?Sized),
 ) -> Result<Vec<ReplayedDelta>> {
-    if requests.is_empty() {
+    if items.is_empty() {
         return Ok(Vec::new());
     }
     let index = manifest.logical_index_id();
     let dim = manifest.config().dimension();
     let limits = ScanLimits {
         item_limit: CHILD_DELTA_WINDOW as usize + 1,
-        byte_limit: 1_048_576,
+        byte_limit: CHILD_DELTA_SCAN_BYTES,
     };
 
     struct DeltaLeg {
         range: LogicalRange,
         prefix: Vec<u8>,
         cursor: Option<LogicalScanCursor>,
-        expected_epoch: u64,
-        target_end_epoch: u64,
-        net_added: BTreeSet<PartitionKey>,
-        net_removed: BTreeSet<PartitionKey>,
+        fold: ChildDeltaFold,
     }
 
-    let mut legs = Vec::with_capacity(requests.len());
-    for req in requests {
-        if req.cached_epoch >= req.snap_epoch
-            || req.snap_epoch - req.cached_epoch > CHILD_DELTA_WINDOW
-        {
+    let mut legs = Vec::with_capacity(items.len());
+    for item in items {
+        let cached_epoch = item.cached.epoch();
+        let snap_epoch = item.header.cache_epoch();
+        if cached_epoch >= snap_epoch || snap_epoch - cached_epoch > CHILD_DELTA_WINDOW {
             return Err(Error::new(ErrorKind::Corruption));
         }
-        let from_epoch = req
-            .cached_epoch
-            .checked_add(1)
-            .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+        let from_epoch = cached_epoch + 1;
         legs.push(DeltaLeg {
             range: LogicalRange::child_deltas_window(
                 manifest,
-                req.tree_key,
-                req.partition,
+                item.tree_key,
+                item.partition,
                 from_epoch,
-                req.snap_epoch,
+                snap_epoch,
             )?,
-            prefix: keys::child_delta_prefix(index, req.tree_key, req.partition),
+            prefix: keys::child_delta_prefix(index, item.tree_key, item.partition),
             cursor: None,
-            expected_epoch: from_epoch,
-            target_end_epoch: req.snap_epoch,
-            net_added: BTreeSet::new(),
-            net_removed: BTreeSet::new(),
+            fold: ChildDeltaFold::new(from_epoch, snap_epoch),
         });
     }
 
@@ -3354,28 +3357,11 @@ pub(super) async fn fetch_child_deltas_batch<R: LogicalReader>(
             return Err(Error::new(ErrorKind::Backend));
         }
         next_active.clear();
-        for (&idx, (items, next_cursor)) in active.iter().zip(pages) {
+        for (&idx, (page, next_cursor)) in active.iter().zip(pages) {
             let leg = &mut legs[idx];
-            for (raw_key, raw_value) in items {
+            for (raw_key, raw_value) in page {
                 let epoch = keys::parse_raw_child_delta_key(&leg.prefix, &raw_key)?;
-                if epoch != leg.expected_epoch || epoch > leg.target_end_epoch {
-                    return Err(Error::new(ErrorKind::Corruption));
-                }
-                leg.expected_epoch = leg
-                    .expected_epoch
-                    .checked_add(1)
-                    .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-                let delta = ChildDelta::decode_raw(&raw_value)?;
-                for &child in delta.added() {
-                    if leg.net_removed.contains(&child) || !leg.net_added.insert(child) {
-                        return Err(Error::new(ErrorKind::Corruption));
-                    }
-                }
-                for &child in delta.removed() {
-                    if !leg.net_added.remove(&child) && !leg.net_removed.insert(child) {
-                        return Err(Error::new(ErrorKind::Corruption));
-                    }
-                }
+                leg.fold.push(epoch, &ChildDelta::decode_raw(&raw_value)?)?;
             }
             leg.cursor = next_cursor;
             if leg.cursor.is_some() {
@@ -3388,108 +3374,96 @@ pub(super) async fn fetch_child_deltas_batch<R: LogicalReader>(
         }
     }
 
-    // Verify exact contiguous coverage up to `snap_epoch` for every request
-    // and collect all net-added ChildEntry keys to fetch in one batched wave.
+    // Collect every net-added ChildEntry key to fetch in one batched wave.
+    let mut net_removed = Vec::with_capacity(legs.len());
     let mut flat_keys: Vec<(usize, PartitionKey, LogicalKey)> = Vec::new();
-    for (idx, leg) in legs.iter().enumerate() {
-        let expected_after = leg
-            .target_end_epoch
-            .checked_add(1)
-            .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-        if leg.expected_epoch != expected_after {
-            return Err(Error::new(ErrorKind::Corruption));
-        }
-        for &child in &leg.net_added {
+    let mut builders = Vec::with_capacity(legs.len());
+    for (idx, leg) in legs.into_iter().enumerate() {
+        let (added, removed) = leg.fold.finish()?;
+        builders.push(AddedChildren::new(added.len(), dim)?);
+        for child in added {
             flat_keys.push((
                 idx,
                 child,
                 LogicalKey::ChildEntry {
                     index,
-                    tree_key: requests[idx].tree_key.clone(),
-                    partition: requests[idx].partition,
+                    tree_key: items[idx].tree_key.clone(),
+                    partition: items[idx].partition,
                     child,
                 },
             ));
         }
+        net_removed.push(removed.into_iter().collect::<Vec<_>>());
     }
-
-    struct AddedChildParts {
-        keys: Vec<PartitionKey>,
-        centroids: Vec<f32>,
-        dispersions: Vec<f64>,
-        digest_sum: u128,
-    }
-
-    let mut per_req_added: Vec<AddedChildParts> = legs
-        .iter()
-        .map(|leg| {
-            let count = leg.net_added.len();
-            let (keys, centroids) = try_alloc_soa_buffers(count, dim)?;
-            Ok(AddedChildParts {
-                keys,
-                centroids,
-                dispersions: Vec::new(),
-                digest_sum: 0_u128,
-            })
-        })
-        .collect::<Result<_>>()?;
 
     const FETCH_CHUNK: usize = 256;
     for chunk in flat_keys.chunks(FETCH_CHUNK) {
         check()?;
         let keys: Vec<LogicalKey> = chunk.iter().map(|(_, _, k)| k.clone()).collect();
         let values = reader.batch_get(keys).await?;
-        for ((req_idx, expected_child, _), value) in chunk.iter().zip(values) {
+        for ((idx, child, _), value) in chunk.iter().zip(values) {
             let entry =
                 expect_child_entry(value)?.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
             if entry.centroid().len() != dim {
                 return Err(Error::new(ErrorKind::Corruption));
             }
-            let added = &mut per_req_added[*req_idx];
-            let slot = added.keys.len();
-            added.keys.push(*expected_child);
-            added.centroids.extend_from_slice(entry.centroid());
-            let disp = entry.model().dispersion();
-            push_lazy_dispersion(&mut added.dispersions, slot, disp);
-            added.digest_sum = added.digest_sum.wrapping_add(child_entry_digest_u128(
-                *expected_child,
-                entry.centroid(),
-                disp,
-            ));
+            builders[*idx].push(*child, entry.centroid(), entry.model().dispersion());
         }
     }
 
-    let mut out = Vec::with_capacity(legs.len());
-    for (
-        leg,
-        AddedChildParts {
-            keys: added_keys,
-            centroids: added_centroids,
-            dispersions: added_dispersions,
-            digest_sum,
-        },
-    ) in legs.into_iter().zip(per_req_added)
-    {
-        let fetched_added = InternalBody::from_parts_with_digest(
-            dim,
-            added_keys,
-            added_centroids,
-            added_dispersions,
-            digest_sum.to_be_bytes(),
-        );
-        let net_removed: Vec<PartitionKey> = leg.net_removed.into_iter().collect();
-        out.push(ReplayedDelta {
+    Ok(net_removed
+        .into_iter()
+        .zip(builders)
+        .map(|(net_removed, added)| ReplayedDelta {
             net_removed,
-            fetched_added,
-        });
+            fetched_added: added.finish(dim),
+        })
+        .collect())
+}
+
+/// Ascending SoA accumulator for one window's fetched net-added children.
+struct AddedChildren {
+    keys: Vec<PartitionKey>,
+    centroids: Vec<f32>,
+    dispersions: Vec<f64>,
+    digest: u128,
+}
+
+impl AddedChildren {
+    fn new(count: usize, dimension: usize) -> Result<Self> {
+        let (keys, centroids) = try_alloc_soa_buffers(count, dimension)?;
+        Ok(Self {
+            keys,
+            centroids,
+            dispersions: Vec::new(),
+            digest: 0,
+        })
     }
-    Ok(out)
+
+    fn push(&mut self, child: PartitionKey, centroid: &[f32], dispersion: f64) {
+        push_lazy_dispersion(&mut self.dispersions, self.keys.len(), dispersion);
+        self.keys.push(child);
+        self.centroids.extend_from_slice(centroid);
+        self.digest = self
+            .digest
+            .wrapping_add(child_entry_digest_u128(child, centroid, dispersion));
+    }
+
+    fn finish(self, dimension: usize) -> InternalBody {
+        InternalBody::from_parts_with_digest(
+            dimension,
+            self.keys,
+            self.centroids,
+            self.dispersions,
+            self.digest.to_be_bytes(),
+        )
+    }
 }
 
 /// Applies one replayed delta to a cached internal body (`Internal` or
 /// `InternalGraph`), preserving `Arc<Base>` + `Arc<Graph>` zero-copy when
 /// `header.graph_epoch()` matches the cached graph and compacting otherwise.
-pub(super) fn apply_cached_internal_delta(
+fn apply_cached_internal_delta(
     cached: &CachedBody,
     delta: &ReplayedDelta,
     header: PartitionHeader,
@@ -3527,6 +3501,26 @@ pub(super) fn apply_cached_internal_delta(
     }
 }
 
+/// How a probed cached internal body serves one snapshot Header.
+enum InternalProbe {
+    /// The cached body exactly matches the Header.
+    Hit(Arc<CachedBody>),
+    /// The cached body can be advanced through the `ChildDelta` window.
+    Stale(Arc<CachedBody>),
+    /// No usable cached body; a full `ChildEntry` scan is required.
+    Miss,
+}
+
+impl InternalProbe {
+    fn classify(cached: Option<Arc<CachedBody>>, header: PartitionHeader) -> Self {
+        match cached {
+            Some(body) if body.matches_internal_header(header) => Self::Hit(body),
+            Some(body) if body.can_catch_up_internal(header) => Self::Stale(body),
+            _ => Self::Miss,
+        }
+    }
+}
+
 /// Loads up to [`BODY_PREFETCH_BATCH`] cache misses in lockstep `batch_scan`
 /// rounds, catching up any warm-stale internal misses via `ChildDelta` when
 /// within `CHILD_DELTA_WINDOW`, and validating every body before batch-installing
@@ -3544,48 +3538,51 @@ pub(super) async fn load_bodies_lockstep<T: ReadOps>(
     let total = scans.len();
     let mut results: Vec<Option<Arc<CachedBody>>> = vec![None; total];
     let mut to_install: Vec<(CacheKey, Arc<CachedBody>)> = Vec::new();
-    let mut catchup_meta: Vec<(usize, CacheKey, PartitionHeader, Arc<CachedBody>)> = Vec::new();
+    let mut stale_scans: Vec<(usize, BodyScan)> = Vec::new();
+    let mut stale_bodies: Vec<Arc<CachedBody>> = Vec::new();
     let mut cold_indices: Vec<usize> = Vec::new();
     let mut cold_scans: Vec<BodyScan> = Vec::new();
 
     for (idx, scan) in scans.into_iter().enumerate() {
-        if matches!(scan.body, BodyKind::Internal)
-            && cache.capacity_bytes() > 0
-            && let Some(cached) = cache.peek_latest_internal(
-                scan.key.index,
-                &scan.key.tree_key,
-                scan.key.partition,
-                scan.header.cache_epoch(),
-            )
-        {
-            if cached.matches_internal_header(scan.header) {
-                results[idx] = Some(cached);
-                continue;
+        let cached = (matches!(scan.body, BodyKind::Internal) && cache.capacity_bytes() > 0)
+            .then(|| {
+                cache.peek_latest_internal(
+                    scan.key.index,
+                    &scan.key.tree_key,
+                    scan.key.partition,
+                    scan.header.cache_epoch(),
+                )
+            })
+            .flatten();
+        match InternalProbe::classify(cached, scan.header) {
+            InternalProbe::Hit(body) => results[idx] = Some(body),
+            InternalProbe::Stale(body) => {
+                stale_bodies.push(body);
+                stale_scans.push((idx, scan));
             }
-            if cached.can_catch_up_internal(scan.header) {
-                catchup_meta.push((idx, scan.key, scan.header, cached));
-                continue;
+            InternalProbe::Miss => {
+                cold_indices.push(idx);
+                cold_scans.push(scan);
             }
         }
-        cold_indices.push(idx);
-        cold_scans.push(scan);
     }
 
-    if !catchup_meta.is_empty() {
-        let reqs: Vec<DeltaCatchupReq<'_>> = catchup_meta
+    if !stale_scans.is_empty() {
+        let items: Vec<CatchUp<'_>> = stale_scans
             .iter()
-            .map(|(_, key, header, cached)| DeltaCatchupReq {
-                tree_key: &key.tree_key,
-                partition: key.partition,
-                cached_epoch: cached.epoch(),
-                snap_epoch: header.cache_epoch(),
+            .zip(stale_bodies)
+            .map(|((_, scan), cached)| CatchUp {
+                tree_key: &scan.key.tree_key,
+                partition: scan.key.partition,
+                header: scan.header,
+                cached,
             })
             .collect();
-        let deltas = fetch_child_deltas_batch(txn, manifest, &reqs, check).await?;
-        for ((idx, key, header, cached), delta) in catchup_meta.into_iter().zip(deltas) {
-            let updated = apply_cached_internal_delta(&cached, &delta, header)?;
-            results[idx] = Some(Arc::clone(&updated));
-            to_install.push((key, updated));
+        let updated = catch_up_bodies(txn, manifest, &items, check).await?;
+        drop(items);
+        for ((idx, scan), body) in stale_scans.into_iter().zip(updated) {
+            results[idx] = Some(Arc::clone(&body));
+            to_install.push((scan.key, body));
         }
     }
 
@@ -3607,51 +3604,14 @@ pub(super) async fn load_bodies_lockstep<T: ReadOps>(
         .collect()
 }
 
-/// Catches up an already-probed stale cached internal body to `header` via
-/// `ChildDelta`, installs the caught-up entry into `cache` when enabled, and
-/// returns the compacted [`InternalBody`] without repeating a cache lookup.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "single-partition delta catch-up helper avoiding duplicate cache lookup and metric emission"
-)]
-pub(crate) async fn catch_up_internal_body<R: LogicalReader>(
-    reader: &mut R,
-    manifest: &IndexManifest,
-    tree_key: &TreeKey,
-    partition: PartitionKey,
-    header: PartitionHeader,
-    cached: &CachedBody,
-    cache: Option<&PartitionCache>,
-    check: &(impl Fn() -> Result<()> + Sync),
-) -> Result<Arc<InternalBody>> {
-    let req = [DeltaCatchupReq {
-        tree_key,
-        partition,
-        cached_epoch: cached.epoch(),
-        snap_epoch: header.cache_epoch(),
-    }];
-    let mut deltas = fetch_child_deltas_batch(reader, manifest, &req, check).await?;
-    let delta = deltas.pop().ok_or_else(|| Error::new(ErrorKind::Backend))?;
-    let updated = apply_cached_internal_delta(cached, &delta, header)?;
-    let body = updated.compact_internal_body()?;
-    if let Some(cache) = cache.filter(|c| c.capacity_bytes() > 0) {
-        cache.install(
-            CacheKey::new(
-                manifest.logical_index_id(),
-                tree_key.clone(),
-                partition,
-                PartitionKind::Internal,
-            ),
-            updated,
-        );
-    }
-    Ok(body)
-}
-
 /// Loads one internal partition's contiguous `Arc<InternalBody>` for
 /// maintenance (training or asynchronous graph builds), reusing exact cache
 /// hits, catching up via `ChildDelta` when within `CHILD_DELTA_WINDOW`, and
 /// falling back to a full raw `ChildEntry` scan only on cold misses.
+///
+/// Every path validates the exact count and homomorphic `child_digest`
+/// against `header`; caught-up and scanned bodies are installed into `cache`
+/// when it is enabled.
 #[expect(
     clippy::too_many_arguments,
     reason = "shared single-partition internal body loader with cache catch-up and scan limits"
@@ -3670,44 +3630,51 @@ pub(crate) async fn load_internal_body<R: LogicalReader>(
         return Err(Error::new(ErrorKind::Corruption));
     }
     let cache = cache.filter(|c| c.capacity_bytes() > 0);
-    if let Some(cache) = cache
-        && let Some(cached) = cache.lookup_latest_internal(
+    let cached = cache.and_then(|cache| {
+        cache.lookup_latest_internal(
             manifest.logical_index_id(),
             tree_key,
             partition,
             header.cache_epoch(),
         )
-    {
-        if cached.matches_internal_header(header) {
-            return cached.compact_internal_body();
-        }
-        if cached.can_catch_up_internal(header) {
-            return catch_up_internal_body(
-                reader,
-                manifest,
+    });
+    let (key, loaded) = match InternalProbe::classify(cached, header) {
+        InternalProbe::Hit(cached) => return cached.compact_internal_body(),
+        InternalProbe::Stale(cached) => {
+            let item = [CatchUp {
                 tree_key,
                 partition,
                 header,
-                &cached,
-                Some(cache),
-                check,
-            )
-            .await;
+                cached,
+            }];
+            let updated = catch_up_bodies(reader, manifest, &item, check)
+                .await?
+                .pop()
+                .ok_or_else(|| Error::new(ErrorKind::Backend))?;
+            let key = CacheKey::new(
+                manifest.logical_index_id(),
+                tree_key.clone(),
+                partition,
+                PartitionKind::Internal,
+            );
+            (key, updated)
         }
-    }
-    let request = BodyRequest {
-        tree_key,
-        partition,
-        header: &header,
+        InternalProbe::Miss => {
+            let request = BodyRequest {
+                tree_key,
+                partition,
+                header: &header,
+            };
+            let scan = BodyScan::new(manifest, &request, BodyKind::Internal)?;
+            scan_bodies_lockstep(reader, manifest, vec![scan], limits, check)
+                .await?
+                .pop()
+                .ok_or_else(|| Error::new(ErrorKind::Backend))?
+        }
     };
-    let scan = BodyScan::new(manifest, &request, BodyKind::Internal)?;
-    let mut completed = scan_bodies_lockstep(reader, manifest, vec![scan], limits, check).await?;
-    let (key, cached) = completed
-        .pop()
-        .ok_or_else(|| Error::new(ErrorKind::Backend))?;
-    let body = cached.compact_internal_body()?;
+    let body = loaded.compact_internal_body()?;
     if let Some(cache) = cache {
-        cache.install(key, cached);
+        cache.install(key, loaded);
     }
     Ok(body)
 }
@@ -3750,52 +3717,49 @@ pub(crate) async fn visit_internal_bodies<R: LogicalReader>(
         None => vec![None; bodies.len()],
     };
 
-    let mut catchup_meta: Vec<(usize, PartitionKey, PartitionHeader, Arc<CachedBody>)> = Vec::new();
+    let mut stale_indices = Vec::new();
+    let mut stale: Vec<CatchUp<'_>> = Vec::new();
     let mut miss_indices = Vec::new();
     let mut miss_scans = Vec::new();
     for (index, (&(partition, header), hit)) in bodies.iter().zip(cached).enumerate() {
-        if let Some(body) = hit {
-            if body.matches_internal_header(header) {
-                visit_cached_internal_body(index, header, &body, check, visit)?;
-                continue;
+        match InternalProbe::classify(hit, header) {
+            InternalProbe::Hit(body) => {
+                visit_cached_internal_body(index, header, &body, check, visit)?
             }
-            if body.can_catch_up_internal(header) {
-                catchup_meta.push((index, partition, header, body));
-                continue;
+            InternalProbe::Stale(cached) => {
+                stale_indices.push(index);
+                stale.push(CatchUp {
+                    tree_key,
+                    partition,
+                    header,
+                    cached,
+                });
+            }
+            InternalProbe::Miss => {
+                let request = BodyRequest {
+                    tree_key,
+                    partition,
+                    header: &header,
+                };
+                miss_indices.push(index);
+                miss_scans.push(BodyScan::new(manifest, &request, BodyKind::Internal)?);
             }
         }
-        let request = BodyRequest {
-            tree_key,
-            partition,
-            header: &header,
-        };
-        miss_indices.push(index);
-        miss_scans.push(BodyScan::new(manifest, &request, BodyKind::Internal)?);
     }
 
     let mut to_install: Vec<(CacheKey, Arc<CachedBody>)> = Vec::new();
-    if !catchup_meta.is_empty() {
-        let reqs: Vec<DeltaCatchupReq<'_>> = catchup_meta
-            .iter()
-            .map(|(_, partition, header, body)| DeltaCatchupReq {
-                tree_key,
-                partition: *partition,
-                cached_epoch: body.epoch(),
-                snap_epoch: header.cache_epoch(),
-            })
-            .collect();
-        let deltas = fetch_child_deltas_batch(reader, manifest, &reqs, check).await?;
-        for ((index, partition, header, body), delta) in catchup_meta.into_iter().zip(deltas) {
-            let updated = apply_cached_internal_delta(&body, &delta, header)?;
-            visit_cached_internal_body(index, header, &updated, check, visit)?;
+    if !stale.is_empty() {
+        let updated = catch_up_bodies(reader, manifest, &stale, check).await?;
+        for ((index, item), body) in stale_indices.into_iter().zip(&stale).zip(updated) {
+            visit_cached_internal_body(index, item.header, &body, check, visit)?;
             to_install.push((
                 CacheKey::new(
                     manifest.logical_index_id(),
                     tree_key.clone(),
-                    partition,
+                    item.partition,
                     PartitionKind::Internal,
                 ),
-                updated,
+                body,
             ));
         }
     }
@@ -3853,7 +3817,7 @@ fn visit_cached_internal_body(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
     use std::sync::Arc;
 
     use bytes::Bytes;
@@ -4083,30 +4047,50 @@ mod tests {
         );
 
         let shared = Arc::new(zero);
+        let body = |entries: &[(u64, f32, f64)]| {
+            let centroids: Vec<_> = entries
+                .iter()
+                .map(|&(child, x, dispersion)| {
+                    let centroid = PartitionCentroid::with_dispersion(vec![x], dispersion);
+                    (pk(child), centroid.expect("centroid"))
+                })
+                .collect();
+            InternalBody::try_from_centroids(&centroids, 1, &|| Ok(())).expect("body")
+        };
+        let empty = InternalBody::empty(1);
         let unchanged = shared
-            .with_edits(&BTreeSet::new(), &BTreeMap::new())
+            .apply_delta(&[], &empty, 3, shared.child_digest())
             .expect("unchanged");
         assert!(Arc::ptr_eq(&shared, &unchanged));
 
-        let removed = BTreeSet::from([pk(20)]);
-        let mut added = BTreeMap::new();
-        added.insert(
-            pk(25),
-            PartitionCentroid::with_dispersion(vec![2.5], 0.25).expect("disp"),
-        );
-        let edited = shared.with_edits(&removed, &added).expect("edited");
-        assert_eq!(edited.keys(), &[pk(10), pk(25), pk(30)]);
+        let added = body(&[(25, 2.5, 0.25)]);
+        let expected = body(&[(10, 1.0, 0.0), (25, 2.5, 0.25), (30, 1.0, 0.0)]);
+        let edited = shared
+            .apply_delta(&[pk(20)], &added, 3, expected.child_digest())
+            .expect("edited");
+        assert_eq!(*edited, expected);
         assert!(edited.has_dispersions());
         assert_eq!(edited.dispersion(0), 0.0);
         assert_eq!(edited.dispersion(1), 0.25);
         assert_eq!(edited.dispersion(2), 0.0);
 
         // Removing the sole nonzero dispersion collapses dispersions back to empty.
+        let remaining = body(&[(10, 1.0, 0.0), (30, 1.0, 0.0)]);
         let collapsed = edited
-            .with_edits(&BTreeSet::from([pk(25)]), &BTreeMap::new())
+            .apply_delta(&[pk(25)], &empty, 2, remaining.child_digest())
             .expect("collapsed");
-        assert_eq!(collapsed.keys(), &[pk(10), pk(30)]);
+        assert_eq!(*collapsed, remaining);
         assert!(!collapsed.has_dispersions());
+
+        // Absent removals, colliding additions, and digest disagreement fail closed.
+        for (removed, added, digest) in [
+            (vec![pk(15)], &empty, remaining.child_digest()),
+            (vec![], &body(&[(30, 3.0, 0.0)]), remaining.child_digest()),
+            (vec![pk(25)], &empty, expected.child_digest()),
+        ] {
+            let error = edited.apply_delta(&removed, added, 2, digest).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Corruption);
+        }
     }
 
     #[test]

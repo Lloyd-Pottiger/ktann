@@ -11,22 +11,21 @@ use std::collections::BTreeSet;
 use super::Context;
 use crate::api::{Error, ErrorKind, PartitionKey, Result, VerifyIssueKind};
 use crate::runtime::{OperationContext, check_control, compute::controlled_compute};
+use crate::search::cache::ChildDeltaFold;
 use crate::search::local_hnsw::persistence::{
     ChunkAssembler, GraphSource, validate_descriptor_envelope, validate_encoded_payload,
 };
 use crate::search::numeric::MetricKernel;
 use crate::storage::backend::Backend;
 use crate::storage::keys::{LogicalKey, TreeKey};
-use crate::storage::values::{
-    CHILD_DELTA_WINDOW, ChildDelta, GraphDescriptor, PartitionHeader, PersistentValue,
-};
+use crate::storage::values::{CHILD_DELTA_WINDOW, ChildDelta, PartitionHeader, PersistentValue};
 
 #[derive(Default)]
 struct Body {
     header: Option<PartitionHeader>,
     keys: Vec<PartitionKey>,
     invalid_children: bool,
-    descriptor: Option<GraphDescriptor>,
+    saw_descriptor: bool,
     assembler: Option<ChunkAssembler>,
     saw_chunks: bool,
     graph_corrupt: bool,
@@ -119,7 +118,7 @@ impl GraphLedger {
                 }
             }
             PersistentValue::GraphDescriptor(descriptor) => {
-                self.body.descriptor = Some(descriptor.clone());
+                self.body.saw_descriptor = true;
                 if let Some(header) = self.body.header
                     && header.level() > 1
                     && header.graph_epoch() > 0
@@ -134,14 +133,15 @@ impl GraphLedger {
                         header,
                         parameters: local_graph.parameters(),
                     };
-                    match validate_descriptor_envelope(source, descriptor) {
-                        Ok(length) => {
+                    match validate_descriptor_envelope(source, descriptor.clone()) {
+                        Ok(envelope) => {
+                            let length = envelope.encoded_len();
                             let charge = length as u64;
                             cx.charge_memory(charge);
                             if !cx.truncated() {
                                 self.body.charged = self.body.charged.saturating_add(charge);
                                 self.body.payload_charged = length;
-                                match ChunkAssembler::new(descriptor, length) {
+                                match ChunkAssembler::new(envelope) {
                                     Ok(assembler) => self.body.assembler = Some(assembler),
                                     Err(err) if err.kind() == ErrorKind::LimitExceeded => {
                                         cx.truncated = true;
@@ -223,7 +223,7 @@ impl GraphLedger {
             Some(header) if header.level() == 1 || header.graph_epoch() == 0 => {
                 if header.graph_epoch() != 0
                     || header.graph_edits() != 0
-                    || body.descriptor.is_some()
+                    || body.saw_descriptor
                     || body.saw_chunks
                     || (header.level() > 1
                         && (body.invalid_children
@@ -239,7 +239,7 @@ impl GraphLedger {
             }
             Some(header) => {
                 // Internal partition with `header.graph_epoch() > 0`.
-                if let Some(descriptor) = body.descriptor {
+                if body.saw_descriptor {
                     if body.invalid_children || body.graph_corrupt {
                         cx.issue(
                             VerifyIssueKind::InvalidEncoding,
@@ -292,7 +292,6 @@ impl GraphLedger {
                                                     parameters,
                                                 },
                                                 kernel,
-                                                &descriptor,
                                                 &verified_payload,
                                                 working_bytes,
                                                 &check,
@@ -350,7 +349,7 @@ impl GraphLedger {
                     );
                 }
             }
-            None if body.descriptor.is_some() || body.saw_chunks => {
+            None if body.saw_descriptor || body.saw_chunks => {
                 cx.issue(
                     VerifyIssueKind::Membership,
                     Some(tree),
@@ -395,88 +394,26 @@ fn verify_base_key_conservation(
 ) {
     let ge = header.graph_epoch();
     let ce = header.cache_epoch();
-    if ge == ce {
-        if base_keys != live_keys {
-            cx.issue(
-                VerifyIssueKind::Membership,
-                Some(tree),
-                Some(partition),
-                None,
-            );
-        }
+    // Early deltas beyond the rolling window were legitimately evicted.
+    if ce > ge && ce - ge > CHILD_DELTA_WINDOW {
         return;
     }
-    let Some(span) = ce.checked_sub(ge) else {
-        cx.issue(
-            VerifyIssueKind::Membership,
-            Some(tree),
-            Some(partition),
-            None,
-        );
-        return;
+    // Replaying a delta window materializes the base and folded key sets.
+    let set_charge = if ge == ce {
+        0
+    } else {
+        (base_keys
+            .len()
+            .saturating_add(live_keys.len())
+            .saturating_mul(3 * size_of::<PartitionKey>())) as u64
     };
-    if span > CHILD_DELTA_WINDOW {
-        // Early deltas beyond the rolling window were legitimately evicted.
-        return;
-    }
-    let expected_len = match usize::try_from(span) {
-        Ok(len) => len,
-        Err(_) => {
-            cx.truncated = true;
-            return;
-        }
-    };
-    if deltas.len() != expected_len {
-        cx.issue(
-            VerifyIssueKind::Membership,
-            Some(tree),
-            Some(partition),
-            None,
-        );
-        return;
-    }
-    let set_charge = (base_keys
-        .len()
-        .saturating_add(live_keys.len())
-        .saturating_mul(3 * size_of::<PartitionKey>())) as u64;
     cx.charge_memory(set_charge);
     if cx.truncated() {
         return;
     }
-    let mut keys: BTreeSet<PartitionKey> = base_keys.iter().copied().collect();
-    let mut valid = true;
-    for (offset, (epoch, delta)) in deltas.iter().enumerate() {
-        let expected_epoch = ge.saturating_add(offset as u64).saturating_add(1);
-        if *epoch != expected_epoch {
-            valid = false;
-            break;
-        }
-        for &removed in delta.removed() {
-            if !keys.remove(&removed) {
-                valid = false;
-                break;
-            }
-        }
-        if !valid {
-            break;
-        }
-        for &added in delta.added() {
-            if !keys.insert(added) {
-                valid = false;
-                break;
-            }
-        }
-        if !valid {
-            break;
-        }
-    }
-    if valid
-        && (keys.len() != live_keys.len() || !keys.iter().copied().eq(live_keys.iter().copied()))
-    {
-        valid = false;
-    }
+    let conserved = base_keys_conserved(ge, ce, base_keys, live_keys, deltas);
     cx.release_memory(set_charge);
-    if !valid {
+    if !conserved {
         cx.issue(
             VerifyIssueKind::Membership,
             Some(tree),
@@ -484,6 +421,36 @@ fn verify_base_key_conservation(
             None,
         );
     }
+}
+
+/// Returns whether replaying `deltas` over `(graph_epoch + 1)..=cache_epoch`
+/// with the shared [`ChildDeltaFold`] rules turns `base_keys` into exactly
+/// `live_keys`: every net-removed key was a base key and no net-added key was.
+fn base_keys_conserved(
+    graph_epoch: u64,
+    cache_epoch: u64,
+    base_keys: &[PartitionKey],
+    live_keys: &[PartitionKey],
+    deltas: &[(u64, ChildDelta)],
+) -> bool {
+    if graph_epoch == cache_epoch {
+        return base_keys == live_keys;
+    }
+    if graph_epoch > cache_epoch {
+        return false;
+    }
+    let mut fold = ChildDeltaFold::new(graph_epoch + 1, cache_epoch);
+    let Ok((added, removed)) = deltas
+        .iter()
+        .try_for_each(|(epoch, delta)| fold.push(*epoch, delta))
+        .and_then(|()| fold.finish())
+    else {
+        return false;
+    };
+    let mut keys: BTreeSet<PartitionKey> = base_keys.iter().copied().collect();
+    removed.iter().all(|key| keys.remove(key))
+        && added.iter().all(|&key| keys.insert(key))
+        && keys.iter().copied().eq(live_keys.iter().copied())
 }
 
 /// Admit geometric Vec growth before allocation, including transient relocation
@@ -518,4 +485,37 @@ fn reserve_entry<T>(
     }
     *charged = charged.saturating_add(bytes);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pk(value: u64) -> PartitionKey {
+        PartitionKey::new(value).unwrap()
+    }
+
+    fn delta(added: &[u64], removed: &[u64]) -> ChildDelta {
+        ChildDelta::new(
+            added.iter().copied().map(pk).collect::<Vec<_>>(),
+            removed.iter().copied().map(pk).collect::<Vec<_>>(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn conservation_rejects_histories_the_search_reader_rejects() {
+        let base = [pk(1), pk(2), pk(3)];
+        let valid = [(5, delta(&[4], &[2])), (6, delta(&[], &[4]))];
+        assert!(base_keys_conserved(4, 6, &base, &[pk(1), pk(3)], &valid));
+        // Partition Keys are never reused: removing a base key and re-adding it
+        // later is corruption even though the final membership matches.
+        let readded = [(5, delta(&[], &[2])), (6, delta(&[2], &[]))];
+        assert!(!base_keys_conserved(4, 6, &base, &base, &readded));
+        // Gapped epochs and a net-added key already in the base are rejected.
+        let gapped = [(5, delta(&[4], &[])), (7, delta(&[5], &[]))];
+        assert!(!base_keys_conserved(4, 7, &base, &base, &gapped));
+        let duplicate = [(5, delta(&[3], &[]))];
+        assert!(!base_keys_conserved(4, 5, &base, &base, &duplicate));
+    }
 }

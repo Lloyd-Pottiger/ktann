@@ -33,7 +33,7 @@ pub(crate) use graph::Workspace;
 /// Single source of truth for internal partition graph working-memory admission.
 ///
 /// Checked once at each lifecycle boundary using three coarse phase bounds
-/// (`warm_search`, `cold_restore`, `build_or_update`) plus a CSR-free
+/// (`warm_search`, `cold_restore_for_live`, `build_or_update`) plus a CSR-free
 /// `validate_only` bound for offline `Index::verify`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct GraphMemoryModel {
@@ -96,15 +96,6 @@ impl GraphMemoryModel {
             .ok_or_else(limit)
     }
 
-    /// Preflight admission required before scanning a cold partition's projections.
-    #[cfg(test)]
-    pub(crate) fn cold_preflight(self, tree_bytes: usize) -> Result<usize> {
-        self.projections_bytes()?
-            .checked_add(tree_bytes)
-            .and_then(|v| v.checked_add(4096))
-            .ok_or_else(limit)
-    }
-
     /// Working bytes required to restore an encoded graph into resident CSR
     /// slices (without query scratch), shared by cold search restores and
     /// maintenance transitions.
@@ -122,15 +113,15 @@ impl GraphMemoryModel {
             .ok_or_else(limit)
     }
 
-    /// Total working bytes required to cold-restore a graph of `self.nodes`
-    /// base nodes over a live snapshot of `live_children` entries from
+    /// Working bytes required to cold-restore a graph of `self.nodes` base
+    /// nodes over a live snapshot of `live_children` entries from
     /// `encoded_bytes` and subsequently query it.
     pub(crate) fn cold_restore_for_live(
         self,
         live_children: usize,
         encoded_bytes: usize,
         tree_bytes: usize,
-    ) -> Result<usize> {
+    ) -> Result<ColdRestoreBytes> {
         let projections =
             InternalBody::checked_bytes(live_children, self.dimension).ok_or_else(limit)?;
         let csr = codec::csr_resident_bound(self.nodes, self.m)?;
@@ -159,15 +150,10 @@ impl GraphMemoryModel {
             .warm_search(resident_body, tree_bytes)?
             .checked_add(added_out_bytes)
             .ok_or_else(limit)?;
-        Ok(restore_phase.max(query_phase))
-    }
-
-    /// Total working bytes required to cold-restore a graph from `encoded_bytes`
-    /// and subsequently query it, taking the peak across the restore and query
-    /// phases without double-counting sequential buffers.
-    #[cfg(test)]
-    pub(crate) fn cold_restore(self, encoded_bytes: usize, tree_bytes: usize) -> Result<usize> {
-        self.cold_restore_for_live(self.nodes, encoded_bytes, tree_bytes)
+        Ok(ColdRestoreBytes {
+            restore_phase,
+            peak: restore_phase.max(query_phase),
+        })
     }
 
     /// Total working bytes required for offline pure-Rust graph validation
@@ -228,6 +214,15 @@ impl GraphMemoryModel {
         )?;
         Ok(build.max(encode))
     }
+}
+
+/// Working-memory bounds of one cold graph restore.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ColdRestoreBytes {
+    /// Peak while decoding the payload and aligning it to the live projections.
+    pub(crate) restore_phase: usize,
+    /// Peak across the restore phase and the first query over the restored body.
+    pub(crate) peak: usize,
 }
 
 /// Scoring and traversal policy for local graph search.
@@ -422,45 +417,6 @@ pub(crate) struct Parameters {
     pub(crate) seed: [u8; 32],
 }
 
-/// Validates an [`InternalBody`] against `kernel` and `capacity`.
-///
-/// Enforces `1 <= capacity <= MAX_ENGINE_NODES`, `body.len() <= capacity`,
-/// exact dimension, strictly ascending keys, and (when `validate_coords` is
-/// true) finite centroid coordinates.
-#[cfg(test)]
-pub(crate) fn validate_body(
-    kernel: MetricKernel,
-    body: &InternalBody,
-    capacity: usize,
-    validate_coords: bool,
-    check: &dyn Fn() -> Result<()>,
-) -> Result<()> {
-    if capacity == 0
-        || capacity > graph::MAX_ENGINE_NODES
-        || body.len() > capacity
-        || body.dimension() != kernel.dimension()
-    {
-        return Err(Error::invalid_argument());
-    }
-    check()?;
-    let mut previous = None;
-    for (index, &key) in body.keys().iter().enumerate() {
-        if index % 64 == 0 {
-            check()?;
-        }
-        if previous.is_some_and(|prev| prev >= key) {
-            return Err(Error::invalid_argument());
-        }
-        if validate_coords {
-            kernel.validate_routing(body.centroid(index))?;
-        } else {
-            debug_assert!(body.centroid(index).iter().all(|v| v.is_finite()));
-        }
-        previous = Some(key);
-    }
-    Ok(())
-}
-
 /// Builds flat-CSR topology over contiguous SoA projections using inlined `f64`
 /// scoring, returning `(graph, peak_working_bytes)`.
 pub(crate) fn build_graph(
@@ -498,140 +454,6 @@ pub(crate) fn build_graph(
     )?;
     drop(geometry);
     Ok((graph, peak_bytes))
-}
-
-/// Evaluates all `n` centroids sequentially using a compile-time specialized
-/// [`graph::DistanceEval`] and appends mapped results directly into `out`
-/// without sorting.
-#[cfg(test)]
-fn score_exhaustive_loop<D: graph::DistanceEval, T>(
-    n: usize,
-    distance: &D,
-    out: &mut Vec<T>,
-    check: &dyn Fn() -> Result<()>,
-    mut map: impl FnMut(u32, f64) -> T,
-) -> Result<Stats> {
-    check()?;
-    out.clear();
-    out.try_reserve_exact(n).map_err(|_| limit())?;
-    for index in 0..n {
-        if index % 64 == 0 {
-            check()?;
-        }
-        let d = distance.distance(n as u32, index as u32);
-        out.push(map(index as u32, d));
-    }
-    check()?;
-    Ok(Stats {
-        distances: n,
-        visits: 0,
-    })
-}
-
-/// Runs either a graph walk (`Some((graph, beam, ef, scratch))`) or an
-/// exhaustive scan (`None`) over `body` with a single compile-time
-/// `(IS_L2, HAS_DISPERSION)` dispatch, writing mapped results into `out`
-/// without sorting.
-#[cfg(test)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared compile-time specialized SoA dispatch for graph and exhaustive search"
-)]
-fn run_soa_search<T>(
-    body: &InternalBody,
-    kernel: MetricKernel,
-    has_dispersion: bool,
-    query: &[f32],
-    mode: SearchMode,
-    graph_args: Option<(&Graph, usize, usize, &mut Workspace)>,
-    out: &mut Vec<T>,
-    check: &dyn Fn() -> Result<()>,
-    map: impl Fn(u32, f64) -> T + Copy,
-) -> Result<Stats> {
-    fn execute<D: graph::DistanceEval, T>(
-        n: usize,
-        distance: &D,
-        graph_args: Option<(&Graph, usize, usize, &mut Workspace)>,
-        out: &mut Vec<T>,
-        check: &dyn Fn() -> Result<()>,
-        map: impl Fn(u32, f64) -> T + Copy,
-    ) -> Result<Stats> {
-        match graph_args {
-            Some((graph, beam, ef, scratch)) => {
-                graph.search_into(ef, beam, distance, check, scratch, out, map)
-            }
-            None => score_exhaustive_loop(n, distance, out, check, map),
-        }
-    }
-
-    let n = body.len();
-    let is_l2 = uses_l2_kernel(kernel, mode);
-    let use_dispersion = mode == SearchMode::Query && has_dispersion;
-    debug_assert!(!use_dispersion || !is_l2);
-    match (is_l2, use_dispersion) {
-        (true, _) => {
-            let distance = SoaDistance::<true, false> { body, query };
-            execute(n, &distance, graph_args, out, check, map)
-        }
-        (false, false) => {
-            let distance = SoaDistance::<false, false> { body, query };
-            execute(n, &distance, graph_args, out, check, map)
-        }
-        (false, true) => {
-            let distance = SoaDistance::<false, true> { body, query };
-            execute(n, &distance, graph_args, out, check, map)
-        }
-    }
-}
-
-/// Specialized zero-branch graph or exhaustive search directly over contiguous
-/// SoA projections for unit tests.
-#[cfg(test)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "specialized SoA graph search avoiding enum dispatch and intermediate allocations"
-)]
-pub(super) fn search_soa_into(
-    body: &InternalBody,
-    kernel: MetricKernel,
-    has_dispersion: bool,
-    graph: &Graph,
-    query: &[f32],
-    beam: usize,
-    ef: usize,
-    mode: SearchMode,
-    scratch: Option<&mut Workspace>,
-    out: &mut Vec<(PartitionKey, f64)>,
-    check: &dyn Fn() -> Result<()>,
-) -> Result<Stats> {
-    if beam == 0 || ef == 0 || graph.node_count() != body.len() || query.len() != kernel.dimension()
-    {
-        return Err(Error::invalid_argument());
-    }
-    debug_assert!(query.iter().all(|v| v.is_finite()));
-    let beam = beam.min(body.len());
-    let graph_args = if beam < body.len() {
-        Some((
-            graph,
-            beam,
-            ef,
-            scratch.ok_or_else(Error::invalid_argument)?,
-        ))
-    } else {
-        None
-    };
-    let keys = body.keys();
-    run_soa_search(
-        body,
-        kernel,
-        has_dispersion,
-        query,
-        mode,
-        graph_args,
-        out,
-        check,
-        |node, distance| (keys[node as usize], distance),
-    )
 }
 
 /// Domain-separated seed framing uses the canonical Tree Key bytes and parent ID.

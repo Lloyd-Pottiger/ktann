@@ -561,50 +561,9 @@ impl Graph {
             + self.upper_edges.len() * size_of::<u16>()
     }
 
-    /// Returns whether every node in `0..self.n` is reachable from `self.entry`
-    /// via directed layer-0 edges.
-    pub(crate) fn is_fully_reachable(&self, check: &dyn Fn() -> Result<()>) -> Result<bool> {
-        if self.n <= 1 {
-            return Ok(true);
-        }
-        let mut visited = filled_vec(self.n.div_ceil(64), 0_u64)?;
-        let mut stack = reserved_vec::<u16>(self.n)?;
-        let entry_idx = usize::from(self.entry);
-        visited[entry_idx / 64] |= 1_u64 << (entry_idx % 64);
-        stack.push(self.entry);
-        let mut reached = 0_usize;
-        while let Some(node) = stack.pop() {
-            if reached.is_multiple_of(64) {
-                check()?;
-            }
-            reached += 1;
-            for &nb in self.neighbors_l0(usize::from(node)) {
-                let idx = usize::from(nb);
-                let mask = 1_u64 << (idx % 64);
-                if visited[idx / 64] & mask == 0 {
-                    visited[idx / 64] |= mask;
-                    stack.push(nb);
-                }
-            }
-        }
-        Ok(reached == self.n)
-    }
-
     /// Serializes into the canonical compact little-endian wire format.
     pub(crate) fn encode(&self, check: &dyn Fn() -> Result<()>) -> Result<Vec<u8>> {
         encode_graph(self, check)
-    }
-
-    /// Validates (including full layer-0 reachability) and decodes a canonical
-    /// compact little-endian stream into exact flat-CSR slices.
-    #[cfg(test)]
-    pub(crate) fn decode_verified(
-        bytes: &[u8],
-        n: usize,
-        m: usize,
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<Self> {
-        decode_graph(bytes, n, m, true, check)
     }
 
     /// Validates all structural CSR invariants fail-closed and decodes a compact
@@ -616,7 +575,7 @@ impl Graph {
         m: usize,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Self> {
-        decode_graph(bytes, n, m, false, check)
+        decode_graph(bytes, n, m, check)
     }
 
     /// Builds a deterministic flat-CSR HNSW graph in ordinal order `0..base_keys.len()`,
@@ -671,32 +630,11 @@ impl Graph {
         mg.freeze(base_keys, peak, check)
     }
 
-    /// Searches for `beam` nearest nodes over a clean (zero-tombstone) graph.
-    #[cfg(test)]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "generic zero-copy HNSW search writing mapped results into caller buffer"
-    )]
-    pub(crate) fn search_into<D: DistanceEval, O>(
-        &self,
-        ef: usize,
-        beam: usize,
-        distance: &D,
-        check: &dyn Fn() -> Result<()>,
-        scratch: &mut Workspace,
-        out: &mut Vec<O>,
-        map: impl FnMut(u32, f64) -> O,
-    ) -> Result<Stats> {
-        self.search_into_live(
-            ef, beam, self.n, &AllLive, distance, check, scratch, out, map,
-        )
-    }
-
     /// Searches for up to `beam.min(live_base_count)` nearest live base nodes
     /// using caller-owned `scratch`, writing mapped results directly into `out`.
     ///
-    /// Guarantees 100% cache-warmth determinism: tombstoned nodes are never
-    /// scored; encountering a tombstoned layer-0 neighbor `v` marks `v` visited
+    /// Results are a deterministic function of the live set, independent of
+    /// how it was materialized: tombstoned nodes are never scored; encountering a tombstoned layer-0 neighbor `v` marks `v` visited
     /// once and performs deterministic 1-hop bridging through `neighbors_l0(v)`
     /// in strictly ascending CSR order; a tombstoned `self.entry` selects the
     /// first live node via deterministic ascending-neighbor BFS on layer 0.
@@ -1565,7 +1503,7 @@ mod unit_tests {
     #[test]
     fn targeted_repair_reachability_links_only_unreachable_components() {
         // Construct an 8-node graph with m=2 (l0 cap=4):
-        // Component A: nodes 0..=4 form a complete K_5 (every node at full degree 4!).
+        // Component A: nodes 0..=4 form a complete K_5 (every node at full degree 4).
         // Component B: nodes 5..=7 form a 3-cycle 5 -> 6 -> 7 -> 5 (unreachable from entry 0).
         let n = 8_usize;
         let m = 2_usize;
@@ -1591,7 +1529,8 @@ mod unit_tests {
             .map(|k| PartitionKey::new(k).unwrap())
             .collect();
         let (graph, _) = mg.freeze(base_keys, 0, &|| Ok(())).unwrap();
-        assert!(graph.is_fully_reachable(&|| Ok(())).unwrap());
+        let encoded = graph.encode(&|| Ok(())).unwrap();
+        super::super::codec::validate_encoded(&encoded, n, m, &|| Ok(())).unwrap();
 
         let mut modified_nodes = 0_usize;
         for (u, orig) in before.iter().enumerate() {

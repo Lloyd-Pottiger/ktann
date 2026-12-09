@@ -1,19 +1,22 @@
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 use super::super::numeric::{VectorKernel, compare_finite};
+use super::body::InternalGraphBody;
 use super::*;
 use crate::api::{DataType, Metric, Value};
-use crate::storage::values::ChildEntry;
+use crate::storage::values::{ChildEntry, PartitionHeader, PartitionTransition};
 use sha2::{Digest, Sha256};
 
 /// Holds owned SoA test projections beside CSR topology for score and encoded
-/// round-trip comparisons. Production only exposes encoded builds
-/// and complete snapshot-bound bodies.
+/// round-trip comparisons, routing queries through the production
+/// [`InternalGraphBody`] search entry point.
 #[derive(Debug)]
 pub(crate) struct TestGraph {
     body: InternalBody,
     kernel: MetricKernel,
-    graph: Graph,
+    graph: Arc<Graph>,
+    routed: InternalGraphBody,
     peak_bytes: usize,
 }
 
@@ -36,12 +39,38 @@ impl TestGraph {
             working_bytes,
             check,
         )?;
-        Ok(Self {
+        Ok(Self::new(body, kernel, graph, peak_bytes))
+    }
+
+    fn new(body: InternalBody, kernel: MetricKernel, graph: Graph, peak_bytes: usize) -> Self {
+        let n = body.len() as u32;
+        let header = PartitionHeader::new_internal(
+            2,
+            n,
+            1,
+            None,
+            PartitionTransition::Ready,
+            u64::from(n),
+            1,
+            u64::from(n),
+            body.child_digest(),
+        )
+        .unwrap();
+        let graph = Arc::new(graph);
+        let routed = InternalGraphBody::prepared_from_body(
+            Arc::new(body.clone()),
+            kernel,
+            Arc::clone(&graph),
+            header,
+        )
+        .unwrap();
+        Self {
             body,
             kernel,
             graph,
+            routed,
             peak_bytes,
-        })
+        }
     }
 
     pub(crate) fn search(
@@ -52,17 +81,35 @@ impl TestGraph {
         scratch: &mut Workspace,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<(Vec<Candidate>, Stats)> {
-        search_graph(
-            &self.body,
-            self.kernel,
-            &self.graph,
-            query,
-            beam,
-            ef,
-            scratch,
-            check,
-            SearchMode::Query,
-        )
+        self.search_mode(query, beam, ef, SearchMode::Query, scratch, check)
+    }
+
+    /// Runs production [`InternalGraphBody::search_into`] and maps keys back
+    /// to sorted node ordinals.
+    fn search_mode(
+        &self,
+        query: &[f32],
+        beam: usize,
+        ef: usize,
+        mode: SearchMode,
+        scratch: &mut Workspace,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<(Vec<Candidate>, Stats)> {
+        let mut out = Vec::new();
+        let stats =
+            self.routed
+                .search_into(query, beam, ef, mode, Some(scratch), &mut out, check)?;
+        let mut hits: Vec<Candidate> = out
+            .into_iter()
+            .map(|(key, distance)| Candidate {
+                node: self.body.keys().binary_search(&key).unwrap() as u32,
+                distance,
+            })
+            .collect();
+        hits.sort_unstable_by(|a, b| {
+            compare_finite(a.distance, b.distance).then_with(|| a.node.cmp(&b.node))
+        });
+        Ok((hits, stats))
     }
 
     fn exact(&self, query: &[f32], beam: usize) -> Vec<Candidate> {
@@ -77,50 +124,6 @@ pub(crate) struct Candidate {
     pub(crate) node: u32,
     /// Unmodified finite routing distance; smaller is nearer.
     pub(crate) distance: f64,
-}
-
-/// Runs production [`search_soa_into`] and maps keys back to sorted node ordinals.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "test adapter mirrors the production SoA search arguments"
-)]
-fn search_graph(
-    body: &InternalBody,
-    kernel: MetricKernel,
-    graph: &Graph,
-    query: &[f32],
-    beam: usize,
-    ef: usize,
-    scratch: &mut Workspace,
-    check: &dyn Fn() -> Result<()>,
-    mode: SearchMode,
-) -> Result<(Vec<Candidate>, Stats)> {
-    let has_dispersion = kernel.metric() == Metric::Cosine && body.has_dispersions();
-    let mut out = Vec::new();
-    let stats = search_soa_into(
-        body,
-        kernel,
-        has_dispersion,
-        graph,
-        query,
-        beam,
-        ef,
-        mode,
-        Some(scratch),
-        &mut out,
-        check,
-    )?;
-    let mut hits: Vec<Candidate> = out
-        .into_iter()
-        .map(|(key, distance)| Candidate {
-            node: body.keys().binary_search(&key).unwrap() as u32,
-            distance,
-        })
-        .collect();
-    hits.sort_unstable_by(|a, b| {
-        compare_finite(a.distance, b.distance).then_with(|| a.node.cmp(&b.node))
-    });
-    Ok((hits, stats))
 }
 
 /// Exact local top-k baseline over an [`InternalBody`], independent of graph
@@ -267,7 +270,7 @@ fn fixture(count: usize, dimension: usize, seed: u64) -> Vec<Vec<f32>> {
 /// Validate built topology through the same encoding boundary used by serving.
 fn validated_encoding(graph: &TestGraph, m: usize) -> Vec<u8> {
     let bytes = graph.graph.encode(&|| Ok(())).unwrap();
-    Graph::decode_verified(&bytes, graph.body.len(), m, &|| Ok(())).unwrap();
+    codec::validate_encoded(&bytes, graph.body.len(), m, &|| Ok(())).unwrap();
     bytes
 }
 
@@ -334,15 +337,6 @@ fn rejects_invalid_inputs_and_admits_checked_resource_bounds() {
 
     let rows = children(vec![vec![0.0; 2]; 2]);
     let body = body_from_entries(&kernel, &rows);
-    for capacity in [0, 1, graph::MAX_ENGINE_NODES + 1] {
-        assert_eq!(
-            validate_body(mk, &body, capacity, true, &|| Ok(()))
-                .unwrap_err()
-                .kind(),
-            ErrorKind::InvalidArgument
-        );
-    }
-    validate_body(mk, &body, 2, true, &|| Ok(())).unwrap();
     for (m, ef) in [(0, 10), (1, 10), (10, 9), (usize::MAX, usize::MAX)] {
         let invalid = Parameters {
             m,
@@ -784,18 +778,9 @@ fn dispersion_changes_query_navigation_but_not_write_routing() {
         let exact = graph.exact(&query, 1);
         assert_eq!(hits, exact);
         assert_eq!(hits[0].node, u32::from(metric == Metric::Cosine));
-        let (writes, _) = search_graph(
-            &graph.body,
-            graph.kernel,
-            &graph.graph,
-            &query,
-            1,
-            2,
-            &mut scratch,
-            &|| Ok(()),
-            SearchMode::Write,
-        )
-        .unwrap();
+        let (writes, _) = graph
+            .search_mode(&query, 1, 2, SearchMode::Write, &mut scratch, &|| Ok(()))
+            .unwrap();
         assert_eq!(writes[0].node, 0);
         assert_eq!(
             writes[0].distance.to_bits(),
@@ -966,18 +951,16 @@ fn multi_shell_inner_product_hnsw_avoids_repair_collapse_and_preserves_query_and
             exact_l2.sort_by(|a, b| compare_finite(a.0, b.0).then(a.1.cmp(&b.1)));
             exact_l2.truncate(write_beam);
 
-            let (hits, _) = search_graph(
-                &graph.body,
-                graph.kernel,
-                &graph.graph,
-                &write_vec,
-                write_beam,
-                write_ef,
-                &mut scratch,
-                &|| Ok(()),
-                SearchMode::Write,
-            )
-            .unwrap();
+            let (hits, _) = graph
+                .search_mode(
+                    &write_vec,
+                    write_beam,
+                    write_ef,
+                    SearchMode::Write,
+                    &mut scratch,
+                    &|| Ok(()),
+                )
+                .unwrap();
             assert_eq!(hits.len(), write_beam);
             for hit in &hits {
                 assert_eq!(
@@ -1022,10 +1005,12 @@ fn graph_memory_model_separates_warm_and_cold_budgets_without_double_counting() 
     let tree_bytes = 32;
     let model = GraphMemoryModel::new(n, d, m).unwrap();
     let projections = model.projections_bytes().unwrap();
-    let cold = model.cold_restore(encoded_bytes, tree_bytes).unwrap();
+    let cold = model
+        .cold_restore_for_live(n, encoded_bytes, tree_bytes)
+        .unwrap();
     let resident_body = projections + codec::csr_resident_bound(n, m).unwrap();
     let warm = model.warm_search(resident_body, tree_bytes).unwrap();
-    let preflight = model.cold_preflight(tree_bytes).unwrap();
+    let preflight = projections + tree_bytes;
     let validate_only = model.validate_only(projections, encoded_bytes).unwrap();
     let build_l2 = model.build_or_update(projections, Metric::L2).unwrap();
     let build_ip = model
@@ -1033,6 +1018,8 @@ fn graph_memory_model_separates_warm_and_cold_budgets_without_double_counting() 
         .unwrap();
 
     // Warm query admission never charges cold decode buffers or encoded chunk payloads.
+    assert!(cold.restore_phase <= cold.peak);
+    let cold = cold.peak;
     assert!(warm <= cold, "warm ({warm}) must not exceed cold ({cold})");
     assert!(cold >= preflight);
     assert!(validate_only < build_l2);
@@ -1073,8 +1060,6 @@ fn compact_codec_rejects_malformed_noncanonical_and_disconnected_streams() {
     let encoded = built.graph.encode(&|| Ok(())).unwrap();
     assert_eq!(encoded.len(), built.graph.encoded_len());
     codec::validate_encoded(&encoded, rows.len(), p.m, &|| Ok(())).unwrap();
-    let decoded = Graph::decode_verified(&encoded, rows.len(), p.m, &|| Ok(())).unwrap();
-    assert_eq!(decoded.encode(&|| Ok(())).unwrap(), encoded);
     let fast_decoded = Graph::decode_for_search(&encoded, rows.len(), p.m, &|| Ok(())).unwrap();
     assert_eq!(fast_decoded.encode(&|| Ok(())).unwrap(), encoded);
 
@@ -1085,13 +1070,6 @@ fn compact_codec_rejects_malformed_noncanonical_and_disconnected_streams() {
                 .kind(),
             ErrorKind::Corruption,
             "validate_encoded must reject {label}"
-        );
-        assert_eq!(
-            Graph::decode_verified(bytes, expected_n, expected_m, &|| Ok(()))
-                .unwrap_err()
-                .kind(),
-            ErrorKind::Corruption,
-            "decode_verified must reject {label}"
         );
         assert_eq!(
             Graph::decode_for_search(bytes, expected_n, expected_m, &|| Ok(()))
@@ -1235,7 +1213,7 @@ fn compact_codec_rejects_malformed_noncanonical_and_disconnected_streams() {
     assert_corrupt(&duplicate, rows.len(), p.m, "duplicate neighbor");
 
     // Synthetically valid but disconnected 3-node graph (node 2 unreachable from entry 0):
-    // full validation / decode_verified / is_fully_reachable reject it, while cold
+    // full validation rejects it, while cold
     // decode_for_search defers full DFS to `Index::verify` (ADR 0019) and fails
     // closed during search if fewer than `beam` nodes are reachable.
     let mut disconnected = Vec::new();
@@ -1252,32 +1230,24 @@ fn compact_codec_rejects_malformed_noncanonical_and_disconnected_streams() {
         ErrorKind::Corruption,
         "validate_encoded must reject disconnected base layer"
     );
-    assert_eq!(
-        Graph::decode_verified(&disconnected, 3, 2, &|| Ok(()))
-            .unwrap_err()
-            .kind(),
-        ErrorKind::Corruption,
-        "decode_verified must reject disconnected base layer"
-    );
     let fast_disconnected = Graph::decode_for_search(&disconnected, 3, 2, &|| Ok(())).unwrap();
-    assert!(!fast_disconnected.is_fully_reachable(&|| Ok(())).unwrap());
-    let small_rows = children(fixture(3, 4, 19));
-    let small_body = body_from_entries(&kernel, &small_rows);
+    let small_rows: Vec<_> = [10, 20, 30]
+        .into_iter()
+        .zip(fixture(3, 4, 19))
+        .map(|(child, row)| (key(child), ChildEntry::new(row)))
+        .collect();
+    let small = TestGraph::new(
+        body_from_entries(&kernel, &small_rows),
+        kernel.metric_kernel(),
+        fast_disconnected,
+        0,
+    );
     let mut small_ws = Workspace::new(3, 2).unwrap();
     assert_eq!(
-        search_graph(
-            &small_body,
-            kernel.metric_kernel(),
-            &fast_disconnected,
-            &[0.1; 4],
-            2,
-            2,
-            &mut small_ws,
-            &|| Ok(()),
-            SearchMode::Query
-        )
-        .unwrap_err()
-        .kind(),
+        small
+            .search(&[0.1; 4], 2, 2, &mut small_ws, &|| Ok(()))
+            .unwrap_err()
+            .kind(),
         ErrorKind::Corruption,
         "search must fail closed when disconnected graph yields fewer than beam nodes"
     );

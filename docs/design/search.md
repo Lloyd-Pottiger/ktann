@@ -345,7 +345,7 @@ required) and `Header::cache_epoch` govern cache reuse and loading:
 `RuntimeConfig::routing_working_bytes` (default `256 MiB`) bounds one query's
 retained routing state and graph work independently of cache capacity, admitted
 before each parent expansion via unified `GraphMemoryModel` (`warm_search`,
-`cold_preflight`, `cold_restore`, `restore_bytes`, `build`, `validate_only`)
+`cold_restore_for_live`, `restore_bytes`, `build_or_update`, `validate_only`)
 alongside frontier and fallback-parent state; the candidate pool's worst case
 (rerank capacity × maximum Record ID size) is reserved and charged once at
 traversal start. Exceeding it returns `LimitExceeded`. Each parent handle is

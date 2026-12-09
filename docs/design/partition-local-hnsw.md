@@ -255,7 +255,7 @@ within backend transaction limits with zero multi-partition amplification.
 
 Unified [`GraphMemoryModel`](../../src/search/local_hnsw.rs) is the single
 source of truth for internal graph working-memory admission across
-`warm_search`, `cold_preflight`, `restore_bytes`, `cold_restore`, `build`,
+`warm_search`, `restore_bytes`, `cold_restore_for_live`, `build_or_update`,
 `encode_bytes`, `build_and_encode`, and CSR-free `validate_only`, checked
 against `routing_working_bytes` (or `VerifyOptions` memory limit).
 [`GraphMaintenance`](../../src/runtime/graph_maintenance.rs) bounds concurrent

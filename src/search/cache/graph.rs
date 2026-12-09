@@ -2,7 +2,7 @@
 //! and shared SoA projections.
 //!
 //! Coordinates [`PartitionCache`] probes (`lookup_latest_internal_batch`),
-//! skipping `GraphDescriptor` and `GraphChunk` KV reads on exact warm hits AND
+//! skipping `GraphDescriptor` and `GraphChunk` KV reads on exact warm hits and
 //! on `ChildDelta` catch-up at unchanged `graph_epoch` (attaching an updated
 //! small overlay over shared `Arc<InternalBody>` + `Arc<Graph>`). When
 //! `header.graph_epoch() > cached.graph_epoch()`, compacts projections from the
@@ -14,15 +14,16 @@ use std::collections::VecDeque;
 
 use super::*;
 use crate::search::local_hnsw::{
-    GraphMemoryModel, Parameters, Stats, Workspace,
+    ColdRestoreBytes, GraphMemoryModel, Parameters, SearchMode, Stats, Workspace,
     body::InternalGraphBody,
     persistence::{
-        ChunkAssembler, GraphSource, VerifiedGraphPayload, validate_descriptor_envelope,
+        ChunkAssembler, GraphEnvelope, GraphSource, VerifiedGraphPayload,
+        validate_descriptor_envelope,
     },
 };
 use crate::search::numeric::MetricKernel;
 use crate::storage::keys::{LogicalKey, parse_raw_graph_chunk_key};
-use crate::storage::values::{GraphChunk, GraphDescriptor, PersistentValue};
+use crate::storage::values::{GraphChunk, PersistentValue};
 
 /// Query-owned reusable `ef`-sized HNSW scratch and mapped candidate buffer
 /// shared across internal graph visits without locks.
@@ -124,7 +125,6 @@ pub(crate) struct GraphLoad {
     parameters: Parameters,
     kernel: MetricKernel,
     children: Arc<InternalBody>,
-    descriptor: GraphDescriptor,
     encoded: VerifiedGraphPayload,
     working_bytes: usize,
     restore_phase_bytes: usize,
@@ -162,14 +162,17 @@ impl RoutingGraph {
         self.working_bytes.checked_sub(body_bytes).ok_or_else(limit)
     }
 
-    /// Pure-Rust CSR query work; reuses `workspace`, short-circuits `beam >= live_len`
-    /// or `Δ_hard` Exact fallback without allocating HNSW scratch, and writes
-    /// into `workspace.candidates()`.
+    /// Routes `query` over this parent's live children in `mode`, reusing
+    /// `workspace` and writing into `workspace.candidates()`.
+    ///
+    /// The `beam >= live_len` and `Δ_hard` Exact fallbacks allocate no HNSW
+    /// scratch.
     pub(crate) fn search_with_workspace(
         &self,
         query: &[f32],
         beam: usize,
         ef: usize,
+        mode: SearchMode,
         workspace: &mut QueryWorkspace,
         check: &(dyn Fn() -> Result<()> + Sync),
     ) -> Result<Stats> {
@@ -182,8 +185,10 @@ impl RoutingGraph {
         }
         let graph_n = graph.graph().node_count();
         #[cfg(feature = "benchmark")]
-        ::metrics::histogram!("ktann.routing.search_effective_ef")
-            .record(ef.max(beam).min(live_n) as f64);
+        if mode == SearchMode::Query {
+            ::metrics::histogram!("ktann.routing.search_effective_ef")
+                .record(ef.max(beam).min(live_n) as f64);
+        }
         let available = self.available_workspace_bytes()?;
         if beam >= live_n || graph.is_delta_hard_exact() {
             let needed = workspace.prepare_candidates(live_n, available)?;
@@ -194,45 +199,11 @@ impl RoutingGraph {
             {
                 workspace.inner = None;
             }
-            return graph.search_into(query, beam, ef, None, &mut workspace.candidates, check);
-        }
-        let effective_ef = ef.max(beam).min(graph_n).max(1);
-        let output_cap = beam.min(live_n).saturating_add(graph.added_live_count());
-        let (scratch, candidates) =
-            workspace.prepare_hnsw(graph_n, effective_ef, output_cap, available)?;
-        graph.search_into(query, beam, ef, Some(scratch), candidates, check)
-    }
-
-    /// Foreground write routing reusing caller-owned [`QueryWorkspace`].
-    pub(crate) fn write_search_with_workspace(
-        &self,
-        query: &[f32],
-        beam: usize,
-        ef: usize,
-        workspace: &mut QueryWorkspace,
-        check: &(dyn Fn() -> Result<()> + Sync),
-    ) -> Result<Stats> {
-        let graph = self.partition();
-        let live_n = graph.live_len();
-        if live_n == 0 {
-            workspace.candidates.clear();
-            return Ok(Stats::default());
-        }
-        let graph_n = graph.graph().node_count();
-        let available = self.available_workspace_bytes()?;
-        if beam >= live_n || graph.is_delta_hard_exact() {
-            let needed = workspace.prepare_candidates(live_n, available)?;
-            if workspace
-                .inner_bytes()
-                .saturating_add(workspace.candidates_bytes().max(needed))
-                > available
-            {
-                workspace.inner = None;
-            }
-            return graph.write_search_into(
+            return graph.search_into(
                 query,
                 beam,
                 ef,
+                mode,
                 None,
                 &mut workspace.candidates,
                 check,
@@ -242,7 +213,7 @@ impl RoutingGraph {
         let output_cap = beam.min(live_n).saturating_add(graph.added_live_count());
         let (scratch, candidates) =
             workspace.prepare_hnsw(graph_n, effective_ef, output_cap, available)?;
-        graph.write_search_into(query, beam, ef, Some(scratch), candidates, check)
+        graph.search_into(query, beam, ef, mode, Some(scratch), candidates, check)
     }
 }
 
@@ -264,7 +235,7 @@ impl GraphLoad {
         let this = *self;
         let started = std::time::Instant::now();
         #[cfg(feature = "benchmark")]
-        let encoded_bytes = this.descriptor.bytes;
+        let encoded_bytes = this.encoded.as_bytes().len() as u64;
         let source = GraphSource {
             index: this.key.index,
             tree: &this.key.tree_key,
@@ -276,7 +247,6 @@ impl GraphLoad {
             this.children,
             this.kernel,
             source,
-            this.descriptor,
             &this.encoded,
             check,
         )?;
@@ -318,6 +288,7 @@ struct GraphScanState {
     chunk_range: LogicalRange,
     chunk_cursor: Option<LogicalScanCursor>,
     chunk_done: bool,
+    chunks: ChunkAssembler,
 }
 
 impl GraphScanState {
@@ -327,6 +298,7 @@ impl GraphScanState {
         parent: PartitionKey,
         header: PartitionHeader,
         cached_children: Option<Arc<InternalBody>>,
+        envelope: GraphEnvelope,
     ) -> Result<Self> {
         let expected_children = header.entry_count() as usize;
         let children = match cached_children {
@@ -348,17 +320,21 @@ impl GraphScanState {
             chunk_range: LogicalRange::graph_chunks(manifest, tree, parent)?,
             chunk_cursor: None,
             chunk_done: false,
+            chunks: ChunkAssembler::new(envelope)?,
         })
     }
 
-    fn finish_children(self) -> Result<Arc<InternalBody>> {
-        match self.children {
-            ChildScan::Cached(body) => Ok(body),
-            ChildScan::Scanning(scan) => Ok(Arc::new(
+    /// Completes the scan, returning the validated child projections and the
+    /// checksum-verified topology payload.
+    fn finish(self) -> Result<(Arc<InternalBody>, VerifiedGraphPayload)> {
+        let children = match self.children {
+            ChildScan::Cached(body) => body,
+            ChildScan::Scanning(scan) => Arc::new(
                 scan.3
                     .finish(self.expected_children, self.expected_digest)?,
-            )),
-        }
+            ),
+        };
+        Ok((children, self.chunks.finish()?))
     }
 }
 
@@ -370,7 +346,6 @@ async fn scan_graph_states_lockstep<T: LogicalReader, C: Fn() -> Result<()> + ?S
     states: &mut [GraphScanState],
     limits: ScanLimits,
     check: &C,
-    mut on_chunk: impl FnMut(usize, u32, GraphChunk) -> Result<()>,
 ) -> Result<()> {
     let codec = ValueCodec::for_index(manifest);
     let mut active = Vec::with_capacity(states.len() * 2);
@@ -408,7 +383,9 @@ async fn scan_graph_states_lockstep<T: LogicalReader, C: Fn() -> Result<()> + ?S
                 let prefix = state.chunk_range.prefix();
                 for (raw_key, raw_value) in items {
                     let ordinal = parse_raw_graph_chunk_key(prefix, &raw_key)?;
-                    on_chunk(idx, ordinal, GraphChunk::decode_raw(raw_value)?)?;
+                    state
+                        .chunks
+                        .push_bytes(ordinal, GraphChunk::decode_raw(raw_value)?.bytes())?;
                 }
                 state.chunk_done = next.is_none();
                 state.chunk_cursor = next;
@@ -428,43 +405,25 @@ async fn scan_graph_states_lockstep<T: LogicalReader, C: Fn() -> Result<()> + ?S
 }
 
 /// Scans `1..` validated cold graph specs in lockstep and assembles unpublished
-/// [`GraphLoad`]s paired with `(cold_restore_bytes, buffered_bytes)`.
+/// [`GraphLoad`]s paired with `(peak cold-restore bytes, buffered bytes)`.
 async fn scan_cold_specs<T: LogicalReader>(
     txn: &mut T,
     manifest: &IndexManifest,
     ctx: GraphContext,
-    mut specs: Vec<ColdGraphSpec<'_>>,
+    specs: Vec<ColdGraphSpec<'_>>,
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<Vec<(Box<GraphLoad>, usize, usize)>> {
     let mut states = Vec::with_capacity(specs.len());
-    let mut assemblers = Vec::with_capacity(specs.len());
-    for spec in &mut specs {
+    let mut pending = Vec::with_capacity(specs.len());
+    for spec in specs {
         states.push(GraphScanState::new(
             manifest,
             spec.tree_key,
             spec.partition,
             spec.header,
-            spec.cached_projections.take(),
+            spec.cached_projections,
+            spec.envelope,
         )?);
-        assemblers.push(ChunkAssembler::new(
-            &spec.descriptor,
-            spec.descriptor.bytes as usize,
-        )?);
-    }
-    scan_graph_states_lockstep(
-        txn,
-        manifest,
-        &mut states,
-        BODY_SCAN_LIMITS,
-        check,
-        |i, ordinal, chunk| assemblers[i].push_bytes(ordinal, chunk.bytes()),
-    )
-    .await?;
-    let mut out = Vec::with_capacity(specs.len());
-    for ((spec, state), assembler) in specs.into_iter().zip(states).zip(assemblers) {
-        let children = state.finish_children()?;
-        let encoded = assembler.finish()?;
-        check()?;
         let key = CacheKeyRef::new(
             ctx.index,
             spec.tree_key,
@@ -472,18 +431,24 @@ async fn scan_cold_specs<T: LogicalReader>(
             PartitionKind::Internal,
         )
         .to_owned();
+        pending.push((key, spec.header, spec.restore, spec.buffered_bytes));
+    }
+    scan_graph_states_lockstep(txn, manifest, &mut states, BODY_SCAN_LIMITS, check).await?;
+    let mut out = Vec::with_capacity(states.len());
+    for (state, (key, header, restore, buffered_bytes)) in states.into_iter().zip(pending) {
+        let (children, encoded) = state.finish()?;
+        check()?;
         let load = Box::new(GraphLoad {
             key,
-            header: spec.header,
+            header,
             parameters: ctx.parameters,
             kernel: ctx.kernel,
             children,
-            descriptor: spec.descriptor,
             encoded,
             working_bytes: 0,
-            restore_phase_bytes: spec.restore_phase_bytes,
+            restore_phase_bytes: restore.restore_phase,
         });
-        out.push((load, spec.cold_restore_bytes, spec.buffered_bytes));
+        out.push((load, restore.peak, buffered_bytes));
     }
     Ok(out)
 }
@@ -499,9 +464,8 @@ struct ColdGraphSpec<'a> {
     partition: PartitionKey,
     header: PartitionHeader,
     cached_projections: Option<Arc<InternalBody>>,
-    descriptor: GraphDescriptor,
-    restore_phase_bytes: usize,
-    cold_restore_bytes: usize,
+    envelope: GraphEnvelope,
+    restore: ColdRestoreBytes,
     buffered_bytes: usize,
 }
 
@@ -642,39 +606,27 @@ impl GraphContext {
             header,
             parameters: self.parameters,
         };
-        let encoded_len = validate_descriptor_envelope(source, &descriptor)?;
+        let envelope = validate_descriptor_envelope(source, descriptor)?;
+        let encoded_len = envelope.encoded_len();
         let model = GraphMemoryModel::new(
-            descriptor.nodes as usize,
+            envelope.node_count(),
             self.kernel.dimension(),
             self.parameters.m,
         )?;
-        let projections =
-            InternalBody::checked_bytes(live_n, self.kernel.dimension()).ok_or_else(limit)?;
-        let alignment_bytes = (descriptor.nodes as usize)
-            .checked_mul(size_of::<u16>())
-            .and_then(|v| v.checked_add(live_n.div_ceil(64) * size_of::<u64>()))
-            .and_then(|v| v.checked_add(live_n.checked_mul(size_of::<u32>())?))
-            .ok_or_else(limit)?;
-        let restore_phase_bytes = checked_sum(&[
-            model.restore_bytes(projections, encoded_len)?,
-            alignment_bytes,
-            tree_bytes,
-            3072,
-        ])?;
-        let cold_restore_bytes = model.cold_restore_for_live(live_n, encoded_len, tree_bytes)?;
-        debug_assert!(restore_phase_bytes <= cold_restore_bytes);
-        if cold_restore_bytes > available {
+        let restore = model.cold_restore_for_live(live_n, encoded_len, tree_bytes)?;
+        if restore.peak > available {
             return Err(limit());
         }
+        let projections =
+            InternalBody::checked_bytes(live_n, self.kernel.dimension()).ok_or_else(limit)?;
         let buffered_bytes = checked_sum(&[projections, encoded_len, tree_bytes, 1024])?;
         Ok(ColdGraphSpec {
             tree_key: req.tree_key,
             partition: req.partition,
             header,
             cached_projections,
-            descriptor,
-            restore_phase_bytes,
-            cold_restore_bytes,
+            envelope,
+            restore,
             buffered_bytes,
         })
     }
@@ -754,84 +706,55 @@ impl<'a> GraphBatch<'a> {
         });
 
         let mut probed = Vec::with_capacity(requests.len());
-        let mut catchup_positions = Vec::new();
-        let mut catchup_reqs = Vec::new();
+        let mut stale_positions = Vec::new();
+        let mut stale = Vec::new();
         for (pos, (req, hit)) in requests.iter().zip(hits).enumerate() {
-            let res = ctx.classify_cached(hit, req, base_avail)?;
-            if let ProbeResolution::NeedCatchup(ref cached) = res {
-                catchup_positions.push(pos);
-                catchup_reqs.push(DeltaCatchupReq {
-                    tree_key: req.tree_key,
-                    partition: req.partition,
-                    cached_epoch: cached.epoch(),
-                    snap_epoch: req.header.cache_epoch(),
-                });
+            match ctx.classify_cached(hit, req, base_avail)? {
+                ProbeResolution::NeedCatchup(cached) => {
+                    stale_positions.push(pos);
+                    stale.push(CatchUp {
+                        tree_key: req.tree_key,
+                        partition: req.partition,
+                        header: *req.header,
+                        cached,
+                    });
+                    probed.push(ProbeResolution::Cold(None));
+                }
+                res => probed.push(res),
             }
-            probed.push(res);
         }
 
-        if !catchup_reqs.is_empty() {
-            let deltas = fetch_child_deltas_batch(txn, manifest, &catchup_reqs, check).await?;
+        if !stale.is_empty() {
+            let updated = catch_up_bodies(txn, manifest, &stale, check).await?;
             let mut warm_installs: Vec<(CacheKey, Arc<CachedBody>)> = Vec::new();
-            for (pos, delta) in catchup_positions.into_iter().zip(deltas) {
-                let req = &requests[pos];
-                let header = *req.header;
-                let tree_bytes = req.tree_key.as_bytes().len();
-                let prev = std::mem::replace(&mut probed[pos], ProbeResolution::Cold(None));
-                let ProbeResolution::NeedCatchup(cached) = prev else {
-                    return Err(backend());
-                };
-                match cached.entries() {
-                    BodyEntries::InternalGraph(graph)
-                        if graph.graph_epoch() == header.graph_epoch() =>
-                    {
-                        // Same `graph_epoch`: attach updated small overlay over
-                        // shared `Arc<Base>` + `Arc<Graph>` with zero GraphChunk
-                        // reads and zero full-body copy!
-                        let updated_graph =
-                            graph.apply_delta(&delta.net_removed, &delta.fetched_added, header)?;
-                        let updated_body =
-                            Arc::new(CachedBody::from_internal_graph_body(updated_graph));
-                        let BodyEntries::InternalGraph(ref g) = updated_body.entries else {
-                            unreachable!("just constructed InternalGraph")
-                        };
-                        let warm_bytes = ctx.warm_search_bytes(&updated_body, g, tree_bytes)?;
+            for ((pos, item), body) in stale_positions.into_iter().zip(&stale).zip(updated) {
+                let tree_bytes = item.tree_key.as_bytes().len();
+                probed[pos] = match &body.entries {
+                    // Same `graph_epoch`: the advanced overlay shares the cached
+                    // `Arc<InternalBody>` and `Arc<Graph>`, so no GraphChunk is read.
+                    BodyEntries::InternalGraph(graph) => {
+                        let warm_bytes = ctx.warm_search_bytes(&body, graph, tree_bytes)?;
                         if warm_bytes > base_avail {
                             return Err(limit());
                         }
                         warm_installs.push((
                             CacheKey::new(
                                 ctx.index,
-                                req.tree_key.clone(),
-                                req.partition,
+                                item.tree_key.clone(),
+                                item.partition,
                                 PartitionKind::Internal,
                             ),
-                            Arc::clone(&updated_body),
+                            Arc::clone(&body),
                         ));
-                        probed[pos] = ProbeResolution::Warm(updated_body, warm_bytes);
+                        ProbeResolution::Warm(body, warm_bytes)
                     }
+                    // Newer `graph_epoch` or a plain `Internal` body: reuse the
+                    // advanced projections and fetch only the new graph records.
                     _ => {
-                        // Newer `graph_epoch` (or plain `Internal` cached):
-                        // compact `InternalBody` from cached + deltas (zero full
-                        // `ChildEntry` scan!) and fetch only the new graph records.
-                        let compacted = match cached.entries() {
-                            BodyEntries::InternalGraph(graph) => graph.compact_with_delta(
-                                &delta.net_removed,
-                                &delta.fetched_added,
-                                header,
-                            )?,
-                            BodyEntries::Internal { body, .. } => body.apply_delta(
-                                &delta.net_removed,
-                                &delta.fetched_added,
-                                header.entry_count() as usize,
-                                header.child_digest(),
-                            )?,
-                            BodyEntries::Leaf { .. } => return Err(corrupt()),
-                        };
-                        ctx.cold_preflight(header, tree_bytes, base_avail)?;
-                        probed[pos] = ProbeResolution::Cold(Some(compacted));
+                        ctx.cold_preflight(item.header, tree_bytes, base_avail)?;
+                        ProbeResolution::Cold(Some(body.compact_internal_body()?))
                     }
-                }
+                };
             }
             if !warm_installs.is_empty() {
                 check()?;
@@ -929,12 +852,12 @@ impl<'a> GraphBatch<'a> {
     /// Counts additional consecutive cold slots (`0..`) after `first` that fit
     /// scan and worst-case staggered restore/query peaks within `working_limit`.
     fn cold_run_extra(&self, first: &ColdGraphSpec<'_>, mem: BatchMemory) -> Result<usize> {
-        if checked_sum(&[mem.retained_now, first.cold_restore_bytes])? > mem.working_limit {
+        if checked_sum(&[mem.retained_now, first.restore.peak])? > mem.working_limit {
             return Err(limit());
         }
         let mut legs = 1 + usize::from(first.cached_projections.is_none());
         let mut trailing_buf = 0_usize;
-        let mut max_restore = first.cold_restore_bytes;
+        let mut max_restore = first.restore.peak;
         let mut extra = 0_usize;
         while extra + 1 < mem.max_run {
             let Some(GraphSlot::Cold(spec)) = self.slots.get(extra) else {
@@ -947,7 +870,7 @@ impl<'a> GraphBatch<'a> {
             let Ok(next_buf) = checked_sum(&[first.buffered_bytes, next_trailing]) else {
                 break;
             };
-            let next_restore = max_restore.max(spec.cold_restore_bytes);
+            let next_restore = max_restore.max(spec.restore.peak);
             let scan_ok = checked_sum(&[mem.retained_now, mem.workspace_bytes, next_buf])
                 .is_ok_and(|p| p <= mem.working_limit);
             let restore_ok = (extra + 1)

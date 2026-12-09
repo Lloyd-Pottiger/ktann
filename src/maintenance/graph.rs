@@ -16,14 +16,14 @@
 //!
 //! Commits require only monotonic `header.graph_epoch < build_epoch` (not
 //! `cache_epoch == build_epoch`), never bump `header.cache_epoch`, never write
-//! a `ChildDelta`, and reuse already-built `GraphRecords` in RAM across
-//! `RetryableAbort` retries with zero CPU redo.
+//! a `ChildDelta`, and reuse the already-built `GraphRecords` across
+//! `RetryableAbort` retries without rebuilding.
 
 use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
 
-use crate::api::{Error, ErrorKind, PartitionKey, Result};
+use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result};
 use crate::observe::labels::Operation;
 use crate::runtime::graph_maintenance::GraphMaintenance;
 use crate::runtime::{RetryPolicy, reads, writes};
@@ -33,6 +33,7 @@ use crate::search::local_hnsw::{
     persistence::{self, GraphSource},
 };
 use crate::search::numeric::MetricKernel;
+use crate::storage::MutationBuilder;
 use crate::storage::backend::{Backend, ScanLimits, WriteTxn};
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::maintenance_hints;
@@ -64,6 +65,27 @@ pub enum Advance {
     /// Dropped a stale persisted graph after the partition fell below
     /// `GRAPH_MIN_NODES`.
     Dropped,
+}
+
+/// Partition state under which a graph build is published.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BuildTarget {
+    /// A `Ready` partition needing a first graph, drift rebuild, or refresh.
+    Ready,
+    /// A `ReceivingSplit` target without a graph, built before `finalize_split`
+    /// promotes it; the commit also accepts the promoted `Ready` state.
+    ReceivingSplit,
+}
+
+impl BuildTarget {
+    /// Returns whether a graph built for this target may commit on `transition`.
+    const fn admits(self, transition: PartitionTransition) -> bool {
+        match transition {
+            PartitionTransition::Ready => true,
+            PartitionTransition::ReceivingSplit { .. } => matches!(self, Self::ReceivingSplit),
+            _ => false,
+        }
+    }
 }
 
 /// Performs one decoupled graph build, drift rebuild, or stale-graph drop for
@@ -121,7 +143,13 @@ pub(crate) async fn advance_observed<B: Backend>(
         return drop_stale_graph(backend, manifest, tree_key, partition, ctx).await;
     }
     build_and_publish(
-        backend, manifest, tree_key, partition, false, ctx, authority,
+        backend,
+        manifest,
+        tree_key,
+        partition,
+        BuildTarget::Ready,
+        ctx,
+        authority,
     )
     .await
 }
@@ -158,20 +186,32 @@ pub(crate) async fn build_target_before_finalize<B: Backend>(
     {
         return Ok(Advance::Idle);
     }
-    build_and_publish(backend, manifest, tree_key, target, true, ctx, authority)
-        .await
-        .map(|(step, _)| step)
+    build_and_publish(
+        backend,
+        manifest,
+        tree_key,
+        target,
+        BuildTarget::ReceivingSplit,
+        ctx,
+        authority,
+    )
+    .await
+    .map(|(step, _)| step)
 }
 
 /// Reads the snapshot internal body (reusing warm cache or `ChildDelta`
 /// catch-up), builds the HNSW graph off-transaction, and commits it under
 /// livelock-free monotonic `graph_epoch < build_epoch` fencing.
+///
+/// Callers have already checked that the Manifest enables local graphs, the
+/// partition is internal, its state matches `target`, and it holds at least
+/// `GRAPH_MIN_NODES` children.
 async fn build_and_publish<B: Backend>(
     backend: &B,
     manifest: &IndexManifest,
     tree_key: &TreeKey,
     partition: PartitionKey,
-    allow_receiving_split: bool,
+    target: BuildTarget,
     ctx: StepContext<'_, B>,
     authority: reads::PartitionRead<'_, B::ReadTxn<'_>>,
 ) -> Result<(Advance, bool)> {
@@ -179,34 +219,17 @@ async fn build_and_publish<B: Backend>(
         return Ok((Advance::Idle, false));
     };
     let build_header = authority.header;
-    let state = build_header.transition();
-    if build_header.level() <= 1 {
-        return Ok((Advance::Idle, false));
-    }
-    let state_eligible = match state {
-        PartitionTransition::Ready => true,
-        PartitionTransition::ReceivingSplit { .. } => allow_receiving_split,
-        _ => false,
-    };
-    if !state_eligible {
-        return Ok((Advance::Idle, false));
-    }
-    let count = build_header.entry_count();
     let max_build_nodes = manifest
         .config()
         .max_internal_partition_entries()
         .min(MAX_GRAPH_NODES);
-    if count < GRAPH_MIN_NODES || count > max_build_nodes {
-        return Ok((Advance::Idle, false));
-    }
-    let needs_build = match state {
-        PartitionTransition::ReceivingSplit { .. } => build_header.graph_epoch() == 0,
-        PartitionTransition::Ready => {
+    let needs_build = match target {
+        BuildTarget::Ready => {
             maintenance_hints::needs_graph_maintenance(manifest.config(), build_header)
         }
-        _ => false,
+        BuildTarget::ReceivingSplit => true,
     };
-    if !needs_build {
+    if !needs_build || build_header.entry_count() > max_build_nodes {
         return Ok((Advance::Idle, false));
     }
     let build_epoch = build_header.cache_epoch();
@@ -243,48 +266,30 @@ async fn build_and_publish<B: Backend>(
 
     let kernel = MetricKernel::new(manifest.config().dimension(), manifest.config().metric())?;
     let parameters = graph_config.parameters();
-    let (prepared, _dedup_guard) = match ctx.graph {
-        Some(graph_maint) => {
-            let body_for_build = Arc::clone(&body);
-            let tree_for_build = tree_key.clone();
-            graph_maint
-                .prepare(move |working_bytes, check| {
-                    let source = GraphSource {
-                        index,
-                        tree: &tree_for_build,
-                        parent: partition,
-                        header: build_header,
-                        parameters,
-                    };
-                    let built = persistence::build_records(
-                        &body_for_build,
-                        kernel,
-                        source,
-                        working_bytes,
-                        check,
-                    )?;
-                    Ok((built, dedup_guard))
-                })
-                .await?
-        }
-        None => {
+    // Owns its inputs so it can run detached on the maintenance compute pool;
+    // the dedup guard travels with it and is held until the build exits.
+    let build = {
+        let body = Arc::clone(&body);
+        let tree = tree_key.clone();
+        move |working_bytes: usize, check: &dyn Fn() -> Result<()>| {
             let source = GraphSource {
                 index,
-                tree: tree_key,
+                tree: &tree,
                 parent: partition,
                 header: build_header,
                 parameters,
             };
-            let built =
-                persistence::build_records(&body, kernel, source, ctx.working_bytes, &|| {
-                    check_cancel(ctx.cancel)
-                })?;
-            (built, dedup_guard)
+            let built = persistence::build_records(&body, kernel, source, working_bytes, check)?;
+            Ok((built, dedup_guard))
         }
     };
+    let (prepared, _dedup_guard) = match ctx.graph {
+        Some(graph_maint) => graph_maint.prepare(build).await?,
+        None => build(ctx.working_bytes, &|| check_cancel(ctx.cancel))?,
+    };
 
-    // Commit reuses `prepared.records` in RAM across `RetryableAbort` retries
-    // with zero CPU redo and requires only monotonic `graph_epoch < build_epoch`.
+    // Every `RetryableAbort` retry commits the same prepared records; fencing
+    // requires only monotonic `graph_epoch < build_epoch`.
     let records = &prepared.records;
     let outcome = writes::run_write_step(
         backend,
@@ -302,7 +307,7 @@ async fn build_and_publish<B: Backend>(
                     build_header,
                     build_epoch,
                     build_edits,
-                    allow_receiving_split,
+                    target,
                     records,
                 )
                 .await
@@ -316,13 +321,8 @@ async fn build_and_publish<B: Backend>(
         && partition_cache.capacity_bytes() > 0
     {
         let installed_header = build_header.with_graph_published(build_epoch, build_edits)?;
-        let prepared_body = InternalGraphBody::prepared_from_body(
-            body,
-            kernel,
-            prepared.graph,
-            prepared.records.descriptor,
-            installed_header,
-        )?;
+        let prepared_body =
+            InternalGraphBody::prepared_from_body(body, kernel, prepared.graph, installed_header)?;
         cache::graph::install_prepared(
             partition_cache,
             manifest,
@@ -349,7 +349,7 @@ async fn commit_built_graph<T: WriteTxn>(
     build_header: PartitionHeader,
     build_epoch: u64,
     build_edits: u64,
-    allow_receiving_split: bool,
+    target: BuildTarget,
     records: &persistence::GraphRecords,
 ) -> Result<writes::StepControl<(Advance, bool)>> {
     let index = manifest.logical_index_id();
@@ -378,12 +378,7 @@ async fn commit_built_graph<T: WriteTxn>(
         }
         return Err(Error::new(ErrorKind::Corruption));
     }
-    let state_ok = match header.transition() {
-        PartitionTransition::Ready => true,
-        PartitionTransition::ReceivingSplit { .. } => allow_receiving_split,
-        _ => false,
-    };
-    if !state_ok || header.entry_count() < GRAPH_MIN_NODES {
+    if !target.admits(header.transition()) || header.entry_count() < GRAPH_MIN_NODES {
         return Ok(writes::StepControl::Noop((Advance::Idle, false)));
     }
     if header.graph_epoch() >= build_epoch {
@@ -422,14 +417,13 @@ async fn commit_built_graph<T: WriteTxn>(
             PersistentValue::GraphChunk(chunk),
         )?;
     }
-    for stale_chunk in new_chunks..old_chunks {
-        mutations.delete(LogicalKey::GraphChunk {
-            index,
-            tree_key: tree_key.clone(),
-            partition,
-            chunk: stale_chunk,
-        })?;
-    }
+    delete_graph_chunks(
+        &mut mutations,
+        index,
+        tree_key,
+        partition,
+        new_chunks..old_chunks,
+    )?;
     mutations.put(
         LogicalKey::Header {
             index,
@@ -516,14 +510,7 @@ async fn drop_stale_graph<B: Backend>(
                     tree_key: tree_key.clone(),
                     partition,
                 })?;
-                for chunk in 0..desc.chunks() {
-                    mutations.delete(LogicalKey::GraphChunk {
-                        index,
-                        tree_key: tree_key.clone(),
-                        partition,
-                        chunk,
-                    })?;
-                }
+                delete_graph_chunks(&mut mutations, index, tree_key, partition, 0..desc.chunks())?;
                 mutations.put(
                     LogicalKey::Header {
                         index,
@@ -550,6 +537,25 @@ async fn drop_stale_graph<B: Backend>(
         },
     )
     .await
+}
+
+/// Stages deletion of the `GraphChunk` ordinals in `chunks`.
+fn delete_graph_chunks(
+    mutations: &mut MutationBuilder<'_>,
+    index: LogicalIndexId,
+    tree_key: &TreeKey,
+    partition: PartitionKey,
+    chunks: std::ops::Range<u32>,
+) -> Result<()> {
+    for chunk in chunks {
+        mutations.delete(LogicalKey::GraphChunk {
+            index,
+            tree_key: tree_key.clone(),
+            partition,
+            chunk,
+        })?;
+    }
+    Ok(())
 }
 
 fn check_cancel(cancel: Option<&CancellationToken>) -> Result<()> {

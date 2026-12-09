@@ -4,10 +4,12 @@ use super::*;
 use crate::api::LogicalIndexId;
 use crate::search::local_hnsw::body::InternalGraphBody;
 use crate::search::local_hnsw::persistence::{
-    ChunkAssembler, GraphRecords, GraphSource, base_keys_digest, descriptor_binding, persist_graph,
-    restore_graph_from_bytes, validate_descriptor_envelope, validate_encoded_payload,
+    ChunkAssembler, GraphRecords, GraphSource, VerifiedGraphPayload, base_keys_digest,
+    descriptor_binding, persist_graph, restore_graph_from_bytes, validate_descriptor_envelope,
+    validate_encoded_payload,
 };
 use crate::storage::keys::LogicalKey;
+use crate::storage::values::GraphDescriptor;
 use crate::storage::values::{
     GRAPH_CHUNK_BYTES, GraphChunk, MAX_GRAPH_VALUE_BYTES, PartitionHeader, PartitionTransition,
     PersistentValue, ValueCodec,
@@ -46,28 +48,32 @@ impl TestGraph {
         body: InternalBody,
         kernel: MetricKernel,
         source: GraphSource<'_>,
-        descriptor: &crate::storage::values::GraphDescriptor,
+        descriptor: &GraphDescriptor,
         chunks: impl IntoIterator<Item = (u32, GraphChunk)>,
         working_bytes: usize,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Self> {
-        let length = validate_descriptor_envelope(source, descriptor)?;
-        let mut assembler = ChunkAssembler::new(descriptor, length)?;
-        for (ordinal, chunk) in chunks {
-            assembler.push(ordinal, &chunk)?;
-        }
-        let verified = assembler.finish()?;
-        let base_keys =
-            validate_encoded_payload(source, kernel, descriptor, &verified, working_bytes, check)?;
-        let graph = restore_graph_from_bytes(source, kernel, descriptor, &verified, check)?;
+        let verified = assemble(source, descriptor, chunks)?;
+        let base_keys = validate_encoded_payload(source, kernel, &verified, working_bytes, check)?;
+        let graph = restore_graph_from_bytes(source, kernel, &verified, check)?;
         assert_eq!(graph.base_keys(), base_keys.as_ref());
-        Ok(Self {
-            body,
-            kernel,
-            graph,
-            peak_bytes: 0,
-        })
+        Ok(Self::new(body, kernel, graph, 0))
     }
+}
+
+/// Validates `descriptor` against `source` and assembles `chunks` into a
+/// checksum-verified payload.
+fn assemble(
+    source: GraphSource<'_>,
+    descriptor: &GraphDescriptor,
+    chunks: impl IntoIterator<Item = (u32, GraphChunk)>,
+) -> Result<VerifiedGraphPayload> {
+    let mut assembler =
+        ChunkAssembler::new(validate_descriptor_envelope(source, descriptor.clone())?)?;
+    for (ordinal, chunk) in chunks {
+        assembler.push_bytes(ordinal, chunk.bytes())?;
+    }
+    assembler.finish()
 }
 
 fn index() -> LogicalIndexId {
@@ -389,40 +395,6 @@ fn numbered_chunks_are_bounded_complete_and_integrity_checked() {
     .unwrap();
     assert_eq!(records(&restored).descriptor, encoded.descriptor);
 
-    // Streaming ChunkAssembler verified-payload restore matches the encoded
-    // topology and fails closed on descriptor checksum mismatch.
-    {
-        let desc = &encoded.descriptor;
-        let length = usize::try_from(desc.bytes).unwrap();
-        let tree = tree();
-        let src = source(&tree, hdr);
-        let mut assembler = ChunkAssembler::new(desc, length).unwrap();
-        for (ordinal, chunk) in &chunks {
-            assembler.push(*ordinal, chunk).unwrap();
-        }
-        let verified = assembler.finish().unwrap();
-        let from_verified = InternalGraphBody::restore_from_bytes(
-            Arc::new(graph.body.clone()),
-            graph.kernel,
-            src,
-            desc.clone(),
-            &verified,
-            &|| Ok(()),
-        )
-        .unwrap();
-        assert_eq!(
-            from_verified.graph().encode(&|| Ok(())).unwrap(),
-            verified.as_bytes()
-        );
-        let mut other_desc = desc.clone();
-        other_desc.checksum[0] ^= 1;
-        assert_eq!(
-            restore_graph_from_bytes(src, graph.kernel, &other_desc, &verified, &|| Ok(()))
-                .unwrap_err()
-                .kind(),
-            ErrorKind::Corruption
-        );
-    }
     assert_eq!(
         graph
             .persist(index(), &tree(), hdr, parameters(), 0, &|| Ok(()))
@@ -697,45 +669,23 @@ fn pure_rust_validate_encoded_checks_integrity_without_native_restore_budget() {
     let restore_exact = model.restore_bytes(0, length).unwrap();
     assert!(validate_exact < restore_exact);
 
-    let assemble = |desc: &crate::storage::values::GraphDescriptor,
-                    chunks: Vec<(u32, GraphChunk)>| {
-        let len = usize::try_from(desc.bytes).unwrap();
-        let mut a = ChunkAssembler::new(desc, len)?;
-        for (ord, chunk) in chunks {
-            a.push(ord, &chunk)?;
-        }
-        a.finish()
-    };
-    let verified = assemble(&encoded.descriptor, encoded.chunks().collect()).unwrap();
+    let verified = assemble(src, &encoded.descriptor, encoded.chunks()).unwrap();
 
-    let base_keys = validate_encoded_payload(
-        src,
-        graph.kernel,
-        &encoded.descriptor,
-        &verified,
-        validate_exact,
-        &|| Ok(()),
-    )
-    .unwrap();
+    let base_keys =
+        validate_encoded_payload(src, graph.kernel, &verified, validate_exact, &|| Ok(())).unwrap();
     assert_eq!(base_keys.as_ref(), graph.body.keys());
     assert_eq!(
-        validate_encoded_payload(
-            src,
-            graph.kernel,
-            &encoded.descriptor,
-            &verified,
-            validate_exact - 1,
-            &|| Ok(()),
-        )
-        .unwrap_err()
-        .kind(),
+        validate_encoded_payload(src, graph.kernel, &verified, validate_exact - 1, &|| Ok(()),)
+            .unwrap_err()
+            .kind(),
         ErrorKind::LimitExceeded
     );
 
     let mut bad_desc = encoded.descriptor.clone();
     bad_desc.binding[0] ^= 1;
+    let bad_binding = assemble(src, &bad_desc, encoded.chunks()).unwrap();
     assert_eq!(
-        validate_encoded_payload(src, graph.kernel, &bad_desc, &verified, MEMORY, &|| Ok(()),)
+        validate_encoded_payload(src, graph.kernel, &bad_binding, MEMORY, &|| Ok(()))
             .unwrap_err()
             .kind(),
         ErrorKind::Corruption
@@ -745,20 +695,15 @@ fn pure_rust_validate_encoded_checks_integrity_without_native_restore_budget() {
     bytes[0] ^= 1;
     bad_chunks[0].1 = GraphChunk::new(bytes.into()).unwrap();
     assert_eq!(
-        assemble(&encoded.descriptor, bad_chunks)
+        assemble(src, &encoded.descriptor, bad_chunks)
             .unwrap_err()
             .kind(),
         ErrorKind::Corruption
     );
     assert_eq!(
-        validate_encoded_payload(
-            src,
-            graph.kernel,
-            &encoded.descriptor,
-            &verified,
-            MEMORY,
-            &|| Err(Error::new(ErrorKind::Cancelled)),
-        )
+        validate_encoded_payload(src, graph.kernel, &verified, MEMORY, &|| Err(Error::new(
+            ErrorKind::Cancelled
+        )),)
         .unwrap_err()
         .kind(),
         ErrorKind::Cancelled
@@ -782,18 +727,12 @@ fn warm_overlay_and_cold_restore_are_bit_identical_under_tombstone_bridging_and_
         Arc::clone(&base_body),
         mk,
         Arc::clone(&built.graph),
-        built.records.descriptor.clone(),
         base_hdr,
     )
     .unwrap();
 
     // Assemble encoded bytes for cold restore path.
-    let len = usize::try_from(built.records.descriptor.bytes).unwrap();
-    let mut assembler = ChunkAssembler::new(&built.records.descriptor, len).unwrap();
-    for (ord, chunk) in built.records.chunks() {
-        assembler.push(ord, &chunk).unwrap();
-    }
-    let verified = assembler.finish().unwrap();
+    let verified = assemble(base_src, &built.records.descriptor, built.records.chunks()).unwrap();
 
     // Case 1: Moderate drift below Δ_hard, INCLUDING tombstoned entry_point,
     // additional deletions, AND newly added children.
@@ -850,7 +789,6 @@ fn warm_overlay_and_cold_restore_are_bit_identical_under_tombstone_bridging_and_
         Arc::clone(&live_body),
         mk,
         source(&tree, drifted_hdr),
-        built.records.descriptor.clone(),
         &verified,
         &|| Ok(()),
     )
@@ -864,14 +802,26 @@ fn warm_overlay_and_cold_restore_are_bit_identical_under_tombstone_bridging_and_
             let mut warm_out = Vec::new();
             let mut cold_out = Vec::new();
             let warm_stats = warm_drifted
-                .search_into(&query, beam, 32, Some(&mut warm_ws), &mut warm_out, &|| {
-                    Ok(())
-                })
+                .search_into(
+                    &query,
+                    beam,
+                    32,
+                    SearchMode::Query,
+                    Some(&mut warm_ws),
+                    &mut warm_out,
+                    &|| Ok(()),
+                )
                 .unwrap();
             let cold_stats = cold_drifted
-                .search_into(&query, beam, 32, Some(&mut cold_ws), &mut cold_out, &|| {
-                    Ok(())
-                })
+                .search_into(
+                    &query,
+                    beam,
+                    32,
+                    SearchMode::Query,
+                    Some(&mut cold_ws),
+                    &mut cold_out,
+                    &|| Ok(()),
+                )
                 .unwrap();
             assert_eq!(
                 warm_out, cold_out,
@@ -924,7 +874,6 @@ fn warm_overlay_and_cold_restore_are_bit_identical_under_tombstone_bridging_and_
         Arc::clone(&hard_live_body),
         mk,
         source(&tree, hard_hdr),
-        built.records.descriptor.clone(),
         &verified,
         &|| Ok(()),
     )
@@ -939,6 +888,7 @@ fn warm_overlay_and_cold_restore_are_bit_identical_under_tombstone_bridging_and_
                 &query,
                 10,
                 32,
+                SearchMode::Query,
                 Some(&mut warm_ws),
                 &mut warm_out,
                 &|| Ok(()),
@@ -949,6 +899,7 @@ fn warm_overlay_and_cold_restore_are_bit_identical_under_tombstone_bridging_and_
                 &query,
                 10,
                 32,
+                SearchMode::Query,
                 Some(&mut cold_ws),
                 &mut cold_out,
                 &|| Ok(()),
@@ -991,17 +942,16 @@ fn drifted_graph_beam_exceeding_base_nodes_with_zero_deletions_is_bit_identical(
         &|| Ok(()),
     )
     .unwrap();
-    let len = usize::try_from(built.records.descriptor.bytes).unwrap();
-    let mut assembler = ChunkAssembler::new(&built.records.descriptor, len).unwrap();
-    for (ord, chunk) in built.records.chunks() {
-        assembler.push(ord, &chunk).unwrap();
-    }
-    let verified = assembler.finish().unwrap();
+    let verified = assemble(
+        source(&tree, base_hdr),
+        &built.records.descriptor,
+        built.records.chunks(),
+    )
+    .unwrap();
     let warm_base = InternalGraphBody::prepared_from_body(
         Arc::clone(&base_body),
         mk,
         Arc::clone(&built.graph),
-        built.records.descriptor.clone(),
         base_hdr,
     )
     .unwrap();
@@ -1043,7 +993,6 @@ fn drifted_graph_beam_exceeding_base_nodes_with_zero_deletions_is_bit_identical(
         Arc::clone(&live_body),
         mk,
         source(&tree, drifted_hdr),
-        built.records.descriptor.clone(),
         &verified,
         &|| Ok(()),
     )
@@ -1056,10 +1005,12 @@ fn drifted_graph_beam_exceeding_base_nodes_with_zero_deletions_is_bit_identical(
     let model = GraphMemoryModel::new(64, dim, parameters().m).unwrap();
     let base_cold_bytes = model
         .cold_restore_for_live(64, built.records.descriptor.bytes as usize, 0)
-        .unwrap();
+        .unwrap()
+        .peak;
     let drifted_cold_bytes = model
         .cold_restore_for_live(live_rows.len(), built.records.descriptor.bytes as usize, 0)
-        .unwrap();
+        .unwrap()
+        .peak;
     let expected_extra = 100 * std::mem::size_of::<(PartitionKey, f64)>();
     assert!(
         drifted_cold_bytes >= base_cold_bytes + expected_extra,
@@ -1076,6 +1027,7 @@ fn drifted_graph_beam_exceeding_base_nodes_with_zero_deletions_is_bit_identical(
                 &query,
                 80,
                 64,
+                SearchMode::Query,
                 Some(&mut warm_ws),
                 &mut warm_out,
                 &|| Ok(()),
@@ -1086,6 +1038,7 @@ fn drifted_graph_beam_exceeding_base_nodes_with_zero_deletions_is_bit_identical(
                 &query,
                 80,
                 64,
+                SearchMode::Query,
                 Some(&mut cold_ws),
                 &mut cold_out,
                 &|| Ok(()),
@@ -1097,13 +1050,25 @@ fn drifted_graph_beam_exceeding_base_nodes_with_zero_deletions_is_bit_identical(
 
         let mut warm_write = Vec::new();
         let mut cold_write = Vec::new();
-        warm.write_search_into(&query, 80, 64, Some(&mut warm_ws), &mut warm_write, &|| {
-            Ok(())
-        })
+        warm.search_into(
+            &query,
+            80,
+            64,
+            SearchMode::Write,
+            Some(&mut warm_ws),
+            &mut warm_write,
+            &|| Ok(()),
+        )
         .unwrap();
-        cold.write_search_into(&query, 80, 64, Some(&mut cold_ws), &mut cold_write, &|| {
-            Ok(())
-        })
+        cold.search_into(
+            &query,
+            80,
+            64,
+            SearchMode::Write,
+            Some(&mut cold_ws),
+            &mut cold_write,
+            &|| Ok(()),
+        )
         .unwrap();
         assert_eq!(warm_write.len(), 80);
         assert_eq!(warm_write, cold_write);

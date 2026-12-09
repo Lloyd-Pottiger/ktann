@@ -49,7 +49,8 @@ impl RoutingGraph {
         check: &(dyn Fn() -> Result<()> + Sync),
     ) -> Result<(Vec<(PartitionKey, f64)>, Stats)> {
         let mut workspace = QueryWorkspace::default();
-        let stats = self.search_with_workspace(query, beam, ef, &mut workspace, check)?;
+        let stats =
+            self.search_with_workspace(query, beam, ef, SearchMode::Query, &mut workspace, check)?;
         Ok((workspace.candidates, stats))
     }
 }
@@ -899,7 +900,9 @@ async fn query_workspace_reuses_and_grows_across_graphs_and_skips_exhaustive() {
 
     // `beam >= n` must short-circuit without allocating a Workspace.
     let stats = medium_graph
-        .search_with_workspace(&query, 128, 12, &mut workspace, &|| Ok(()))
+        .search_with_workspace(&query, 128, 12, SearchMode::Query, &mut workspace, &|| {
+            Ok(())
+        })
         .unwrap();
     let mut exhaustive = workspace.candidates().to_vec();
     exhaustive.sort_unstable_by(|a, b| {
@@ -926,7 +929,7 @@ async fn query_workspace_reuses_and_grows_across_graphs_and_skips_exhaustive() {
 
     // First non-exhaustive visit allocates one workspace.
     medium_graph
-        .search_with_workspace(&query, 7, 12, &mut workspace, &|| Ok(()))
+        .search_with_workspace(&query, 7, 12, SearchMode::Query, &mut workspace, &|| Ok(()))
         .unwrap();
     let cap_n = workspace
         .inner
@@ -940,7 +943,7 @@ async fn query_workspace_reuses_and_grows_across_graphs_and_skips_exhaustive() {
     );
 
     small_graph
-        .search_with_workspace(&query, 5, 10, &mut workspace, &|| Ok(()))
+        .search_with_workspace(&query, 5, 10, SearchMode::Query, &mut workspace, &|| Ok(()))
         .unwrap();
     assert_eq!(
         workspace.candidates(),
@@ -961,17 +964,31 @@ async fn query_workspace_reuses_and_grows_across_graphs_and_skips_exhaustive() {
         .await;
     let mut inplace_ws = QueryWorkspace::default();
     mid70
-        .search_with_workspace(&query, 7, 12, &mut inplace_ws, &|| Ok(()))
+        .search_with_workspace(
+            &query,
+            7,
+            12,
+            SearchMode::Query,
+            &mut inplace_ws,
+            &|| Ok(()),
+        )
         .unwrap();
     assert_eq!(inplace_ws.inner.as_ref().unwrap().max_nodes(), 70);
     medium_graph
-        .search_with_workspace(&query, 7, 12, &mut inplace_ws, &|| Ok(()))
+        .search_with_workspace(
+            &query,
+            7,
+            12,
+            SearchMode::Query,
+            &mut inplace_ws,
+            &|| Ok(()),
+        )
         .unwrap();
     assert_eq!(inplace_ws.inner.as_ref().unwrap().max_nodes(), 128);
 
     // A larger graph grows cleanly in place and matches fresh-workspace search.
     large_graph
-        .search_with_workspace(&query, 7, 12, &mut workspace, &|| Ok(()))
+        .search_with_workspace(&query, 7, 12, SearchMode::Query, &mut workspace, &|| Ok(()))
         .unwrap();
     assert_eq!(
         workspace.candidates(),
@@ -994,7 +1011,14 @@ async fn oversized_query_workspace_shrinks_cleanly_under_tight_admit_ceiling() {
 
     let mut workspace = QueryWorkspace::default();
     large_graph
-        .search_with_workspace(&query, beam, 256, &mut workspace, &|| Ok(()))
+        .search_with_workspace(
+            &query,
+            beam,
+            256,
+            SearchMode::Query,
+            &mut workspace,
+            &|| Ok(()),
+        )
         .unwrap();
     let large_ws_bytes = workspace.allocated_bytes();
     let small_ws_bound = crate::search::local_hnsw::graph::workspace_bound(64).unwrap();
@@ -1015,7 +1039,9 @@ async fn oversized_query_workspace_shrinks_cleanly_under_tight_admit_ceiling() {
     };
 
     tight_small
-        .search_with_workspace(&query, beam, ef, &mut workspace, &|| Ok(()))
+        .search_with_workspace(&query, beam, ef, SearchMode::Query, &mut workspace, &|| {
+            Ok(())
+        })
         .unwrap();
     assert_eq!(
         workspace.candidates(),
@@ -1029,7 +1055,14 @@ async fn oversized_query_workspace_shrinks_cleanly_under_tight_admit_ceiling() {
     // must also shrink cleanly under a tight ceiling without breaking search.
     let mut wide_cand_ws = QueryWorkspace::default();
     large_graph
-        .search_with_workspace(&query, 1024, 12, &mut wide_cand_ws, &|| Ok(()))
+        .search_with_workspace(
+            &query,
+            1024,
+            12,
+            SearchMode::Query,
+            &mut wide_cand_ws,
+            &|| Ok(()),
+        )
         .unwrap();
     let wide_cand_bytes = wide_cand_ws.allocated_bytes();
     assert!(wide_cand_bytes >= 1024 * size_of::<(PartitionKey, f64)>());
@@ -1038,7 +1071,14 @@ async fn oversized_query_workspace_shrinks_cleanly_under_tight_admit_ceiling() {
         working_bytes: body_bytes + fresh_small_ws_bytes + cand_bytes,
     };
     tight_for_cand
-        .search_with_workspace(&query, beam, ef, &mut wide_cand_ws, &|| Ok(()))
+        .search_with_workspace(
+            &query,
+            beam,
+            ef,
+            SearchMode::Query,
+            &mut wide_cand_ws,
+            &|| Ok(()),
+        )
         .unwrap();
     assert!(wide_cand_ws.allocated_bytes() <= fresh_small_ws_bytes + cand_bytes);
 
@@ -1049,14 +1089,23 @@ async fn oversized_query_workspace_shrinks_cleanly_under_tight_admit_ceiling() {
     };
     assert_eq!(
         too_tight
-            .search_with_workspace(&query, beam, ef, &mut workspace, &|| Ok(()))
+            .search_with_workspace(&query, beam, ef, SearchMode::Query, &mut workspace, &|| Ok(
+                ()
+            ))
             .unwrap_err()
             .kind(),
         ErrorKind::LimitExceeded
     );
     assert_eq!(
         too_tight
-            .search_with_workspace(&query, beam, ef, &mut QueryWorkspace::default(), &|| Ok(()))
+            .search_with_workspace(
+                &query,
+                beam,
+                ef,
+                SearchMode::Query,
+                &mut QueryWorkspace::default(),
+                &|| Ok(())
+            )
             .unwrap_err()
             .kind(),
         ErrorKind::LimitExceeded
@@ -1075,7 +1124,7 @@ async fn cold_restore_drops_workspace_only_when_it_exceeds_restore_headroom() {
     large
         .load(&warm_cache)
         .await
-        .search_with_workspace(&query, 7, 256, &mut large_ws, &|| Ok(()))
+        .search_with_workspace(&query, 7, 256, SearchMode::Query, &mut large_ws, &|| Ok(()))
         .unwrap();
     let large_ws_bytes = large_ws.allocated_bytes();
 
@@ -1168,7 +1217,7 @@ async fn graph_batch_coalesces_cold_runs_and_falls_back_on_tight_headroom() {
         .slots
         .iter()
         .map(|slot| match slot {
-            GraphSlot::Cold(spec) => spec.cold_restore_bytes,
+            GraphSlot::Cold(spec) => spec.restore.peak,
             GraphSlot::Warm(..) => panic!("expected Cold slot"),
         })
         .max()
