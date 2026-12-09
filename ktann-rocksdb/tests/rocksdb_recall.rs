@@ -34,14 +34,14 @@ async fn rocksdb_recall_matches_the_corpus_contract() {
 
     let namespace = BackendNamespace::new("ktann-issue-100-recall").expect("namespace");
     let database = Arc::new(open_database(&database_path));
-    let backend = RocksDbBackend::new(Arc::clone(&database), namespace.clone());
+    let backend = RocksDbBackend::new(Arc::clone(&database), namespace.clone()).expect("backend");
     adapter_recall::run(backend, base.clone(), queries.clone()).await;
 
     // The runtime drained and released the database; an orderly close and a
     // fresh handle on the same path preserve both indexes and their recall.
     drop(database);
     let database = Arc::new(open_database(&database_path));
-    let backend = RocksDbBackend::new(Arc::clone(&database), namespace);
+    let backend = RocksDbBackend::new(Arc::clone(&database), namespace).expect("backend");
     let runtime = Runtime::new(backend, RuntimeConfig::default()).expect("runtime");
     let index = runtime.open_index("split").await.expect("open split index");
     let value = adapter_recall::recall(&index, &base, &queries, None).await;
@@ -66,7 +66,7 @@ async fn rocksdb_fenced_bulk_load_survives_reopen() {
     let database = Arc::new(open_database(&directory.path().join("database")));
     let namespace = BackendNamespace::new("ktann-bulk-load-verify").unwrap();
     bulk_load_adapter::exercise(
-        || RocksDbBackend::new(Arc::clone(&database), namespace.clone()),
+        || RocksDbBackend::new(Arc::clone(&database), namespace.clone()).expect("backend"),
         directory.path(),
     )
     .await;

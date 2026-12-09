@@ -51,7 +51,8 @@ async fn rocksdb_adapter_emits_bounded_backend_metrics() {
     let backend = RocksDbBackend::new(
         database,
         BackendNamespace::new("ktann-observability").expect("namespace"),
-    );
+    )
+    .expect("backend");
 
     let mut write = backend.begin_write().await.expect("begin write");
     write

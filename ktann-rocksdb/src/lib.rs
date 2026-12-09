@@ -6,9 +6,10 @@
 //!
 //! # Ownership and lifecycle
 //!
-//! The caller opens and configures `rocksdb::OptimisticTransactionDB`, then
-//! passes it (or an `Arc<OptimisticTransactionDB>`) to [`RocksDbBackend::new`]
-//! with a [`BackendNamespace`]. [`RocksDbReadTxn`] owns its immutable native
+//! The caller opens and configures `rocksdb::OptimisticTransactionDB` with an
+//! explicit default column family (see [`RocksDbBackend::new`]), then passes it
+//! (or an `Arc<OptimisticTransactionDB>`) to [`RocksDbBackend::new`] with a
+//! [`BackendNamespace`]. [`RocksDbReadTxn`] owns its immutable native
 //! snapshot directly without pinning a worker thread across `.await`, while
 //! [`RocksDbWriteTxn`] runs on a lazily spawned reusable native actor bound by
 //! [`RocksDbConfig::blocking_resource_limit`]. Call `Runtime::shutdown` (or
@@ -22,13 +23,17 @@
 //! use ktann::api::{IndexConfig, Metric, Record, RuntimeConfig, SearchRequest};
 //! use ktann::runtime::Runtime;
 //! use ktann_rocksdb::{BackendNamespace, RocksDbBackend};
-//! use rocksdb::OptimisticTransactionDB;
+//! use rocksdb::{ColumnFamilyDescriptor, DEFAULT_COLUMN_FAMILY_NAME, OptimisticTransactionDB, Options};
 //!
 //! # #[tokio::main]
 //! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let dir = tempfile::tempdir()?;
-//! let db = OptimisticTransactionDB::open_default(dir.path())?;
-//! let backend = RocksDbBackend::new(db, BackendNamespace::new("app")?);
+//! let mut options = Options::default();
+//! options.create_if_missing(true);
+//! // Column-family settings (block cache, memtable) come from the descriptor.
+//! let default_cf = ColumnFamilyDescriptor::new(DEFAULT_COLUMN_FAMILY_NAME, options.clone());
+//! let db = OptimisticTransactionDB::open_cf_descriptors(&options, dir.path(), [default_cf])?;
+//! let backend = RocksDbBackend::new(db, BackendNamespace::new("app")?)?;
 //! let runtime = Runtime::new(backend, RuntimeConfig::default())?;
 //!
 //! let index = runtime

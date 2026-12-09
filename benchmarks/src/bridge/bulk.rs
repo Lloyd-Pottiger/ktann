@@ -169,9 +169,15 @@ mod tests {
         let mut options = rocksdb::Options::default();
         options.create_if_missing(true);
         let database = Arc::new(
-            rocksdb::OptimisticTransactionDB::open(&options, directory.path().join("db")).unwrap(),
+            rocksdb::OptimisticTransactionDB::open_cf(
+                &options,
+                directory.path().join("db"),
+                [rocksdb::DEFAULT_COLUMN_FAMILY_NAME],
+            )
+            .unwrap(),
         );
-        let backend = RocksDbBackend::new(database, BackendNamespace::new("resume").unwrap());
+        let backend =
+            RocksDbBackend::new(database, BackendNamespace::new("resume").unwrap()).unwrap();
         let runtime = Runtime::new(
             backend,
             RuntimeConfig::default().with_maintenance(0, 1).unwrap(),

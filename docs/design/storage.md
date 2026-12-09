@@ -80,9 +80,11 @@ transactions to `TransactionTooLarge`. See the
 
 RocksDB (`ktann-rocksdb`) wraps `OptimisticTransactionDB` with a shared
 `BlockingPool` (`RocksDbConfig::blocking_resource_limit`), WAL enabled,
-`sync=true`, and no transactional range clear. `ReadTxn` owns an immutable
-native snapshot directly and acquires a `ReadPermit` only for each short
-`block_in_place` read call; `WriteTxn` holds one permit through native cleanup
+`sync=true`, and no transactional range clear. The caller-opened database must
+expose the default column family handle; construction rejects it otherwise
+(`InvalidArgument`). `ReadTxn` owns an immutable native snapshot directly,
+serves `batch_get` through RocksDB's batched `MultiGet` on that handle, and
+acquires a `ReadPermit` only for each short `block_in_place` read call; `WriteTxn` holds one permit through native cleanup
 on a lazily spawned reusable `write_actor` thread so async drops remain
 nonblocking and `Runtime::shutdown` awaits `BlockingPool::wait_for_idle`. See the
 [RocksDB adapter guide](../../ktann-rocksdb/README.md).

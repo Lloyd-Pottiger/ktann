@@ -136,11 +136,25 @@ impl RocksDbBackend {
     /// match lexicographic byte ordering. Custom comparators with different
     /// semantics are unsupported because physical namespace isolation and
     /// ordered logical range scans depend on raw byte order.
-    #[must_use]
+    ///
+    /// The database must be opened with an explicit default column family,
+    /// such as `OptimisticTransactionDB::open_cf_descriptors` with a
+    /// [`rocksdb::ColumnFamilyDescriptor`] named
+    /// [`rocksdb::DEFAULT_COLUMN_FAMILY_NAME`]. Snapshot batch reads use
+    /// RocksDB's batched `MultiGet` on that handle, which
+    /// `OptimisticTransactionDB::open` and `open_default` do not expose.
+    /// RocksDB configures the column family from the descriptor's options, not
+    /// the database options, so table, memtable, and prefix-extractor settings
+    /// belong in the descriptor.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidArgument` when the database has no default column
+    /// family handle.
     pub fn new(
         database: impl Into<Arc<OptimisticTransactionDB>>,
         namespace: BackendNamespace,
-    ) -> Self {
+    ) -> Result<Self> {
         Self::with_config(database, namespace, RocksDbConfig::default())
     }
 
@@ -151,21 +165,27 @@ impl RocksDbBackend {
     /// native cleanup on one pooled native thread. Read transactions own their
     /// snapshot directly and acquire a blocking permit only across each short
     /// native read call.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidArgument` when the database has no default column
+    /// family handle; see [`RocksDbBackend::new`].
     pub fn with_config(
         database: impl Into<Arc<OptimisticTransactionDB>>,
         namespace: BackendNamespace,
         config: RocksDbConfig,
-    ) -> Self {
+    ) -> Result<Self> {
+        let database = database.into();
+        default_column_family(&database)?;
         let prefix = PhysicalPrefix::new(&namespace);
         let blocking = BlockingPool::new(config.blocking_resource_limit());
-        Self {
-            database: database.into(),
+        Ok(Self {
+            database,
             namespace,
             prefix,
             config,
             blocking,
-        }
+        })
     }
 
     /// Returns this adapter's Backend Namespace.
@@ -207,6 +227,7 @@ impl fmt::Debug for RocksDbBackend {
 /// permit only for the duration of the RocksDB call.
 pub struct RocksDbReadTxn<'backend> {
     database: &'backend OptimisticTransactionDB,
+    default_cf: &'backend ColumnFamily,
     snapshot: SnapshotWithThreadMode<'backend, OptimisticTransactionDB>,
     prefix: &'backend PhysicalPrefix,
     blocking: &'backend BlockingPool,
@@ -350,6 +371,7 @@ impl Backend for RocksDbBackend {
         // so avoid `block_in_place` worker-core handoffs on read open.
         Ok(RocksDbReadTxn {
             database: &self.database,
+            default_cf: default_column_family(&self.database)?,
             snapshot: self.database.snapshot(),
             prefix: &self.prefix,
             blocking: &self.blocking,
@@ -386,11 +408,12 @@ impl ReadOps for RocksDbReadTxn<'_> {
         }
         let permit = self.blocking.acquire().await?;
         permit.run(|| {
-            let batched_cf = self
-                .database
-                .cf_handle(DEFAULT_COLUMN_FAMILY_NAME)
-                .map(|cf| (self.database, cf));
-            batch_get(&self.snapshot, batched_cf, self.prefix, keys)
+            batch_get(
+                &self.snapshot,
+                Some((self.database, self.default_cf)),
+                self.prefix,
+                keys,
+            )
         })
     }
 
@@ -777,6 +800,17 @@ fn apply(
     .map_err(map_operation_error)
 }
 
+/// Returns the default column family handle that snapshot batch reads use.
+///
+/// [`RocksDbBackend`] construction rejects databases without it, and nothing
+/// can drop it afterward: dropping a column family needs exclusive access to
+/// the database, which the adapter shares through its `Arc`.
+fn default_column_family(database: &OptimisticTransactionDB) -> Result<&ColumnFamily> {
+    database
+        .cf_handle(DEFAULT_COLUMN_FAMILY_NAME)
+        .ok_or_else(|| Error::new(ErrorKind::InvalidArgument))
+}
+
 fn get<D: DBAccess>(snapshot: &SnapshotWithThreadMode<'_, D>, key: &[u8]) -> Result<Option<Bytes>> {
     snapshot
         .get_pinned(key)
@@ -811,9 +845,10 @@ fn scatter_batch_values<V>(
 /// slab, deduplicating repeated keys, and mapping results back to the caller's
 /// original order.
 ///
-/// When `batched_cf` is available (read snapshots on databases opened with an
-/// explicit default column family handle), dispatches to RocksDB's
+/// Read snapshots pass `batched_cf` to use RocksDB's
 /// `batched_multi_get_cf_opt(sorted_input = true)` with pinned value slices.
+/// Write transactions pass `None`: their snapshot's `multi_get` goes through
+/// the transaction, which is required to observe its own uncommitted writes.
 fn batch_get<D: DBAccess>(
     snapshot: &SnapshotWithThreadMode<'_, D>,
     batched_cf: Option<(&OptimisticTransactionDB, &ColumnFamily)>,
@@ -1262,9 +1297,13 @@ mod tests {
     #[tokio::test]
     async fn batch_scan_honors_mid_batch_cancellation() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let db = OptimisticTransactionDB::open_default(dir.path()).expect("open rocksdb");
+        let mut options = rocksdb::Options::default();
+        options.create_if_missing(true);
+        let db =
+            OptimisticTransactionDB::open_cf(&options, dir.path(), [DEFAULT_COLUMN_FAMILY_NAME])
+                .expect("open rocksdb");
         let namespace = BackendNamespace::new("batch-cancel-test").expect("namespace");
-        let backend = RocksDbBackend::new(db, namespace);
+        let backend = RocksDbBackend::new(db, namespace).expect("backend");
 
         let mut writer = backend.begin_write().await.expect("begin write");
         for prefix in ["a", "b"] {

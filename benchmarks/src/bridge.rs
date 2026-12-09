@@ -116,14 +116,23 @@ pub fn run() -> Result<(), String> {
                 .with_partition_cache_bytes(cache_bytes - row_bytes)
                 .map_err(|e| e.to_string())?;
             eprintln!("rocksdb_row_cache_capacity_bytes={row_bytes}");
+            let default_cf = rocksdb::ColumnFamilyDescriptor::new(
+                rocksdb::DEFAULT_COLUMN_FAMILY_NAME,
+                config.clone(),
+            );
             let db = Arc::new(
-                rocksdb::OptimisticTransactionDB::open(&config, &options.database)
-                    .map_err(|e| e.to_string())?,
+                rocksdb::OptimisticTransactionDB::open_cf_descriptors(
+                    &config,
+                    &options.database,
+                    [default_cf],
+                )
+                .map_err(|e| e.to_string())?,
             );
             let backend = RocksDbBackend::new(
                 db,
                 BackendNamespace::new("ktann-vdbbench").map_err(|e| e.to_string())?,
-            );
+            )
+            .map_err(|e| e.to_string())?;
             serve(
                 backend,
                 "rust-rocksdb=0.24.0; rocksdb=10.4.2".into(),

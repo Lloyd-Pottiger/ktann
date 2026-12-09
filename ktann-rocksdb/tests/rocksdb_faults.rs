@@ -52,7 +52,7 @@ async fn corrupted_sstable_surfaces_corruption_on_point_read_and_scan() {
     let directory = tempfile::tempdir().expect("temporary database directory");
     let database = Arc::new(open_database(directory.path()));
     let namespace = BackendNamespace::new("ktann-issue-34-corruption").expect("namespace");
-    let backend = RocksDbBackend::new(Arc::clone(&database), namespace);
+    let backend = RocksDbBackend::new(Arc::clone(&database), namespace).expect("backend");
 
     let mut txn = backend.begin_write().await.expect("begin seed");
     txn.put(key(b"corrupt/a"), Bytes::from(vec![0x42; 4_096]))
