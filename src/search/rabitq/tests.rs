@@ -4,6 +4,7 @@ use crate::api::{ErrorKind, MAX_DIMENSION, Metric};
 
 use bytes::Bytes;
 
+use super::dot::DotKernel;
 use super::{RaBitQQuery, ValidatedRaBitQ, score_rough, score_rough_batch4};
 
 #[test]
@@ -375,7 +376,70 @@ fn integer_screening_covers_full_accumulators_and_quantization_ties() {
     }
 }
 
+/// Every supported kernel matches the portable dot at the accumulator extremes,
+/// with and without a partial SIMD tail.
+#[test]
+fn dot_kernels_agree_at_maximum_partial_sums() {
+    for dimension in [MAX_DIMENSION - 1, MAX_DIMENSION] {
+        let alternating: Vec<i8> = (0..dimension)
+            .map(|i| if i % 2 == 0 { 127 } else { -127 })
+            .collect();
+        for query in [vec![127; dimension], vec![-127; dimension], alternating] {
+            for code in [127, -127] {
+                let codes = vec![code; dimension];
+                assert_kernels_agree(&query, [&codes, &query, &codes, &query]);
+            }
+        }
+    }
+}
+
+/// Asserts that every supported kernel returns the portable one- and four-code
+/// dots for one query, and that query preparation selects a supported kernel.
+fn assert_kernels_agree(query: &[i8], codes: [&[i8]; 4]) {
+    let query_sum = query.iter().map(|&q| i32::from(q)).sum();
+    let expected = DotKernel::PORTABLE.dot(query, query_sum, codes);
+    let supported = DotKernel::supported();
+    assert!(supported.contains(&DotKernel::detect()));
+    for kernel in supported {
+        assert_eq!(kernel.dot(query, query_sum, codes), expected, "{kernel:?}");
+        for (code, expected) in codes.into_iter().zip(expected) {
+            assert_eq!(
+                kernel.dot(query, query_sum, [code]),
+                [expected],
+                "{kernel:?}"
+            );
+        }
+    }
+}
+
 proptest! {
+    #[test]
+    fn dot_kernels_agree_on_generated_codes(
+        rows in (1_usize..=300).prop_flat_map(|dimension| {
+            prop::collection::vec(prop::collection::vec(-127_i8..=127, dimension), 5)
+        }),
+    ) {
+        assert_kernels_agree(&rows[0], [&rows[1], &rows[2], &rows[3], &rows[4]]);
+    }
+
+    /// Prepared queries score identically under every supported kernel.
+    #[test]
+    fn rough_scores_agree_across_dot_kernels(
+        entries in prop::collection::vec((-1e3_f32..1e3, -127_i8..=127), 1..200),
+    ) {
+        let (components, codes): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
+        let query = RaBitQQuery::new(&components, Metric::L2).expect("generated query is valid");
+        let expected = score_rough(0.5, 2.0, &codes, &query.with_kernel(DotKernel::PORTABLE));
+        for kernel in DotKernel::supported() {
+            let query = RaBitQQuery::new(&components, Metric::L2)
+                .expect("generated query is valid")
+                .with_kernel(kernel);
+            prop_assert_eq!(score_rough(0.5, 2.0, &codes, &query).to_bits(), expected.to_bits());
+            let batch = score_rough_batch4(Metric::L2, [0.5; 4], [2.0; 4], [&codes; 4], &query);
+            prop_assert!(batch.iter().all(|score| score.to_bits() == expected.to_bits()));
+        }
+    }
+
     #[test]
     fn payloads_are_deterministic_and_match_reference_rough_scores(
         pairs in prop::collection::vec((-10_000_i16..=10_000, -10_000_i16..=10_000), 1..65)
