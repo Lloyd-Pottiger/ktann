@@ -434,6 +434,9 @@ async fn open_coalesced_search<'b, 'm, 'f, B: Backend>(
     Ok((
         txn,
         enumeration,
-        Some(PartitionHeader::decode_raw(header_bytes)?),
+        Some(PartitionHeader::decode_raw_for_partition(
+            crate::api::PartitionKey::ROOT,
+            header_bytes,
+        )?),
     ))
 }

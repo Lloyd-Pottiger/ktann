@@ -528,7 +528,9 @@ async fn public_shared_beam_preserves_concentrated_parent_candidates() {
             }
             (
                 LogicalKey::ChildEntry {
-                    partition: parent, ..
+                    partition: parent,
+                    child: child_pk,
+                    ..
                 },
                 PersistentValue::ChildEntry(child),
             ) => {
@@ -538,7 +540,7 @@ async fn public_shared_beam_preserves_concentrated_parent_candidates() {
                 children
                     .entry(*parent)
                     .or_default()
-                    .push((child.child(), score));
+                    .push((*child_pk, score));
             }
             (LogicalKey::LeafEntry { partition, id, .. }, PersistentValue::LeafEntry(_)) => {
                 leaves
@@ -642,8 +644,8 @@ async fn warm_public_routing_reuses_bodies_without_changing_logical_work() {
         match mode.0 {
             RoutingMode::PartitionLocalHnsw => {
                 assert!(
-                    warm_reads.batch_get > 0 && warm_reads.get == cold_reads.get,
-                    "cold graph loads read the GraphDescriptor inside their body scan, so warm hits keep Header/Manifest authority and skip only scans"
+                    warm_reads.batch_get > 0 && warm_reads.get < cold_reads.get,
+                    "warm graph hits keep Header/Manifest authority while skipping GraphDescriptor reads"
                 );
                 assert_eq!(warm_reads.scan + warm_reads.batch_scan, 0);
             }
@@ -704,7 +706,8 @@ async fn verify_detects_unvisited_multi_parent_dag_edge() {
         )
         .await
         .unwrap();
-    let mut level2_children: BTreeMap<PartitionKey, Vec<ChildEntry>> = BTreeMap::new();
+    let mut level2_children: BTreeMap<PartitionKey, Vec<(PartitionKey, ChildEntry)>> =
+        BTreeMap::new();
     let mut levels: BTreeMap<PartitionKey, u32> = BTreeMap::new();
     for item in page.items() {
         let key = keys::decode_key(&[], item.key()).unwrap();
@@ -716,11 +719,16 @@ async fn verify_detects_unvisited_multi_parent_dag_edge() {
                     levels.insert(partition, header.level());
                 }
             }
-            LogicalKey::ChildEntry { partition, .. } => {
+            LogicalKey::ChildEntry {
+                partition, child, ..
+            } => {
                 if let PersistentValue::ChildEntry(entry) =
                     codec.decode(&key, item.value().clone()).unwrap()
                 {
-                    level2_children.entry(partition).or_default().push(entry);
+                    level2_children
+                        .entry(partition)
+                        .or_default()
+                        .push((child, entry));
                 }
             }
             _ => {}
@@ -734,8 +742,7 @@ async fn verify_detects_unvisited_multi_parent_dag_edge() {
         .collect();
     assert!(parents.len() >= 2, "fixture must have >= 2 level-2 parents");
     let dst_parent = parents[0];
-    let borrowed_child = level2_children[&parents[1]][0].clone();
-    let borrowed_pk = borrowed_child.child();
+    let (borrowed_pk, borrowed_child) = level2_children[&parents[1]][0].clone();
     // Inject a second incoming ChildEntry for `borrowed_child` under `dst_parent`.
     let dup_key = Bytes::from(keys::child_entry_key(
         index.logical_index_id(),

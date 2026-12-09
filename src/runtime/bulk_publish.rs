@@ -571,8 +571,6 @@ async fn scan_validation_slice<B: Backend>(
                             | LogicalKey::TreeManifest { .. }
                             | LogicalKey::Header { .. }
                             | LogicalKey::Synopsis { .. }
-                            | LogicalKey::State { .. }
-                            | LogicalKey::Centroid { .. }
                             | LogicalKey::LeafEntry { .. }
                             | LogicalKey::ChildEntry { .. }
                             | LogicalKey::GraphDescriptor { .. }

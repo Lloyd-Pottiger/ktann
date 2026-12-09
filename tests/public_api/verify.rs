@@ -21,7 +21,7 @@ use ktann::api::{
 use ktann::maintenance::merge;
 use ktann::maintenance::split::{self, Advance};
 use ktann::runtime::{RetryPolicy, Runtime};
-use ktann::storage::backend::{Backend, WriteTxn};
+use ktann::storage::backend::{Backend, ReadOps, ScanLimits, WriteTxn};
 use ktann::storage::keys::{self, LogicalKey, TreeKey};
 use ktann::storage::values::{
     ChildEntry, DrainHeader, IndexIdAllocator, IndexManifest, LeafEntry, OpaquePayload,
@@ -222,11 +222,11 @@ async fn healthy_index_verifies_complete_and_writes_nothing() {
     assert_eq!(report.objects.vector_records, 6);
     assert_eq!(report.objects.record_locations, 6);
     assert_eq!(report.objects.entries, 6);
-    // Three root leaves, each with a Header, a Synopsis, and a State.
-    assert_eq!(report.objects.partitions, 9);
+    // Three root leaves, each with a Header and a Synopsis (transition state is inline).
+    assert_eq!(report.objects.partitions, 6);
     // The allocator, the Manifest, six Record/Location pairs, three Tree
-    // Manifests, nine partition bodies, and six Leaf Entries.
-    assert_eq!(report.objects.total, 32);
+    // Manifests, six partition bodies, and six Leaf Entries.
+    assert_eq!(report.objects.total, 29);
     assert_eq!(report.topology.trees, 3);
     assert_eq!(report.topology.partitions, 3);
     assert_eq!(report.topology.max_level, Some(1));
@@ -267,13 +267,20 @@ async fn inflight_split_states_verify_clean() {
     let manifest = crate::support::read_manifest(&backend, index.logical_index_id()).await;
     let retry = RetryPolicy::for_fixup(&RuntimeConfig::default());
 
-    // Verify the over-full Ready leaf, then every committed intermediate
-    // split state — reserved-unexposed targets, exposed targets receiving,
-    // draining — and the converged post-split tree. Every legal state is
-    // complete and issue-free.
-    let mut clock = 1_000_u64;
+    // Verify the over-full Ready leaf, then explicitly expose targets so every
+    // committed intermediate split state — ReceivingSplit, DrainingSplit — and
+    // the converged post-split tree are verified clean.
     let mut observed_actionable = false;
     let mut observed_transition = false;
+    let initial = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("initial verify");
+    assert!(initial.complete && initial.issues.is_empty());
+    observed_actionable |= initial.topology.actionable_partitions > 0;
+    split::expose_targets(&backend, &manifest, &tree_key(1), pk(1), &retry)
+        .await
+        .expect("expose targets");
     for step in 0..16_u32 {
         let report = index
             .verify(VerifyOptions::default())
@@ -285,13 +292,11 @@ async fn inflight_split_states_verify_clean() {
             report.issues
         );
         observed_actionable |= report.topology.actionable_partitions > 0;
-        observed_transition |= report.topology.partition_states.splitting > 0
-            || report.topology.partition_states.receiving_split > 0
+        observed_transition |= report.topology.partition_states.receiving_split > 0
             || report.topology.partition_states.draining_split > 0;
-        let outcome = split::advance(&backend, &manifest, &tree_key(1), pk(1), clock, &retry)
+        let outcome = split::advance(&backend, &manifest, &tree_key(1), pk(1), &retry)
             .await
             .expect("advance");
-        clock += 100;
         if matches!(outcome, Advance::Idle | Advance::Completed { .. }) {
             break;
         }
@@ -314,7 +319,6 @@ async fn inflight_split_states_verify_clean() {
         .expect("verify");
     assert!(report.complete && report.issues.is_empty());
     assert_eq!(report.topology.actionable_partitions, 0);
-    assert_eq!(report.topology.partition_states.splitting, 0);
     assert_eq!(report.topology.partition_states.receiving_split, 0);
     assert_eq!(report.topology.partition_states.draining_split, 0);
 
@@ -339,10 +343,9 @@ async fn inflight_split_states_verify_clean() {
             "non-root step {step} issues: {:?}",
             report.issues
         );
-        let outcome = split::advance(&backend, &manifest, &tree_key(1), over_full, clock, &retry)
+        let outcome = split::advance(&backend, &manifest, &tree_key(1), over_full, &retry)
             .await
             .expect("advance");
-        clock += 100;
         if matches!(outcome, Advance::Idle | Advance::Completed { .. }) {
             break;
         }
@@ -539,7 +542,7 @@ async fn wrong_header_count_is_count_mismatch() {
             partition: pk(1),
         },
         PersistentValue::PartitionHeader(
-            PartitionHeader::new(1, 3, 9, PartitionState::Ready).expect("header"),
+            PartitionHeader::new(1, 3, 9, None, PartitionTransition::Ready).expect("header"),
         ),
     )
     .await;
@@ -553,11 +556,20 @@ async fn wrong_header_count_is_count_mismatch() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn missing_partition_state_is_reachability() {
-    let (backend, runtime, index, _manifest) = two_record_setup().await;
-    raw_delete(
+async fn invalid_parent_hint_and_stray_ready_centroid_are_verified() {
+    let (backend, runtime, index, manifest) = two_record_setup().await;
+    // Stray LogicalKey::Centroid on a Ready partition surfaces Reachability.
+    typed_put(
         &backend,
-        keys::state_key(index.logical_index_id(), &tree_key(1), pk(1)),
+        &manifest,
+        LogicalKey::Centroid {
+            index: index.logical_index_id(),
+            tree_key: tree_key(1),
+            partition: pk(1),
+        },
+        PersistentValue::PartitionCentroid(ktann::storage::values::PartitionCentroid::new(vec![
+            0.0,
+        ])),
     )
     .await;
     let report = index
@@ -566,40 +578,69 @@ async fn missing_partition_state_is_reachability() {
         .expect("verify");
     assert_eq!(kinds(&report), vec![VerifyIssueKind::Reachability]);
     assert_eq!(report.issues[0].partition_key, pk(1));
-    runtime.shutdown().await.expect("shutdown");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ready_header_with_draining_state_is_reachability() {
-    let (backend, runtime, index, manifest) = two_record_setup().await;
-    // Steady-state routing skips `LogicalKey::State` reads on `Ready` Headers
-    // under ADR 0019; offline `Index::verify` must still audit the pair and
-    // flag a `Ready` Header paired with a `DrainingSplit` State.
-    typed_put(
+    raw_delete(
         &backend,
-        &manifest,
-        LogicalKey::State {
-            index: index.logical_index_id(),
-            tree_key: tree_key(1),
-            partition: pk(1),
-        },
-        PersistentValue::PartitionState(PartitionTransition::DrainingSplit {
-            left: pk(2),
-            right: pk(3),
-            started_at_unix_millis: 0,
-        }),
+        keys::centroid_key(index.logical_index_id(), &tree_key(1), pk(1)),
     )
     .await;
+
+    // Non-zero parent_hint on root fails closed on decode as InvalidEncoding.
+    let bad_root = ktann::storage::values::ValueCodec::for_index(&manifest)
+        .encode(&PersistentValue::PartitionHeader(
+            PartitionHeader::new(1, 2, 1, Some(pk(2)), PartitionTransition::Ready).expect("header"),
+        ))
+        .expect("encode bad root header");
+    let mut raw = backend.begin_write().await.expect("begin write");
+    raw.put(
+        Bytes::from(keys::header_key(
+            index.logical_index_id(),
+            &tree_key(1),
+            pk(1),
+        )),
+        Bytes::from(bad_root),
+    )
+    .await
+    .expect("put bad root header");
+    raw.commit().await.expect("commit");
     let report = index
         .verify(VerifyOptions::default())
         .await
         .expect("verify");
-    assert!(report.complete);
     assert!(
-        report.issues.iter().any(
-            |issue| issue.kind == VerifyIssueKind::Reachability && issue.partition_key == pk(1)
-        ),
-        "expected Reachability issue on pk(1), got {:?}",
+        report.issues.iter().any(|issue| {
+            issue.kind == VerifyIssueKind::InvalidEncoding && issue.partition_key == pk(1)
+        }),
+        "expected InvalidEncoding on root with non-zero parent_hint, got {:?}",
+        report.issues
+    );
+
+    // Root in Merging (even with legal parent_hint = None) fails closed as InvalidEncoding.
+    let merging_root = ktann::storage::values::ValueCodec::for_index(&manifest)
+        .encode(&PersistentValue::PartitionHeader(
+            PartitionHeader::new(1, 2, 1, None, PartitionTransition::Merging).expect("header"),
+        ))
+        .expect("encode merging root header");
+    let mut raw = backend.begin_write().await.expect("begin write");
+    raw.put(
+        Bytes::from(keys::header_key(
+            index.logical_index_id(),
+            &tree_key(1),
+            pk(1),
+        )),
+        Bytes::from(merging_root),
+    )
+    .await
+    .expect("put merging root header");
+    raw.commit().await.expect("commit");
+    let report = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify");
+    assert!(
+        report.issues.iter().any(|issue| {
+            issue.kind == VerifyIssueKind::InvalidEncoding && issue.partition_key == pk(1)
+        }),
+        "expected InvalidEncoding on ROOT in Merging, got {:?}",
         report.issues
     );
     runtime.shutdown().await.expect("shutdown");
@@ -615,12 +656,10 @@ async fn duplicate_incoming_child_reference_is_membership() {
     .await;
     let manifest = crate::support::read_manifest(&backend, index.logical_index_id()).await;
     let retry = RetryPolicy::for_fixup(&RuntimeConfig::default());
-    let mut clock = 1_000_u64;
     for _ in 0..16 {
-        let outcome = split::advance(&backend, &manifest, &tree_key(1), pk(1), clock, &retry)
+        let outcome = split::advance(&backend, &manifest, &tree_key(1), pk(1), &retry)
             .await
             .expect("advance root split");
-        clock += 100;
         if matches!(outcome, Advance::Idle | Advance::Completed { .. }) {
             break;
         }
@@ -632,20 +671,58 @@ async fn duplicate_incoming_child_reference_is_membership() {
     // doubly owned child (ADR 0019).
     let id = index.logical_index_id();
     let tk = tree_key(1);
-    let ready = PersistentValue::PartitionState(PartitionTransition::Ready {
-        started_at_unix_millis: 0,
-    });
-    let hdr = |level, count| {
+    let hdr = |partition: PartitionKey, level, count, children: &[(PartitionKey, f32)]| {
+        let mut digest = 0_u128;
+        for &(child, c) in children {
+            digest = digest.wrapping_add(ktann::storage::values::child_entry_digest_u128(
+                child,
+                &[c],
+                0.0,
+            ));
+        }
+        let parent_hint = (partition != pk(1)).then_some(pk(1));
         PersistentValue::PartitionHeader(
-            PartitionHeader::new(level, count, 1, PartitionState::Ready).expect("header"),
+            PartitionHeader::new_internal(
+                level,
+                count,
+                1,
+                parent_hint,
+                PartitionTransition::Ready,
+                u64::from(count),
+                0,
+                0,
+                digest.to_be_bytes(),
+            )
+            .expect("header"),
         )
     };
-    let edge =
-        |child, centroid| PersistentValue::ChildEntry(ChildEntry::new(child, vec![centroid]));
-    // Remove root's direct edges to leaves pk(2) and pk(3), then wire:
+    let edge = |centroid| PersistentValue::ChildEntry(ChildEntry::new(vec![centroid]));
+    // Remove root's direct edges to leaves pk(2) and pk(3) and any prior
+    // ChildDeltas from the real root split so epoch 1 is clean, then wire:
     // pk(1) (L3) -> pk(4) (L2, owns pk(2)) and pk(5) (L2, owns pk(2) and pk(3)).
     raw_delete(&backend, keys::child_entry_key(id, &tk, pk(1), pk(2))).await;
     raw_delete(&backend, keys::child_entry_key(id, &tk, pk(1), pk(3))).await;
+    let index_page = backend
+        .begin_read()
+        .await
+        .expect("read")
+        .scan(
+            &keys::index_range(id),
+            ScanLimits {
+                item_limit: 4096,
+                byte_limit: 4 << 20,
+            },
+        )
+        .await
+        .expect("scan index");
+    for item in index_page.items() {
+        if matches!(
+            keys::decode_key(&[DataType::I64], item.key()),
+            Ok(LogicalKey::ChildDelta { partition, .. }) if partition == pk(1)
+        ) {
+            raw_delete(&backend, item.key().to_vec()).await;
+        }
+    }
     for (k, v) in [
         (
             LogicalKey::TreeManifest {
@@ -660,7 +737,7 @@ async fn duplicate_incoming_child_reference_is_membership() {
                 tree_key: tk.clone(),
                 partition: pk(1),
             },
-            hdr(3, 2),
+            hdr(pk(1), 3, 2, &[(pk(4), 0.0), (pk(5), 10.0)]),
         ),
         (
             LogicalKey::Header {
@@ -668,15 +745,7 @@ async fn duplicate_incoming_child_reference_is_membership() {
                 tree_key: tk.clone(),
                 partition: pk(4),
             },
-            hdr(2, 1),
-        ),
-        (
-            LogicalKey::State {
-                index: id,
-                tree_key: tk.clone(),
-                partition: pk(4),
-            },
-            ready.clone(),
+            hdr(pk(4), 2, 1, &[(pk(2), 0.0)]),
         ),
         (
             LogicalKey::Header {
@@ -684,15 +753,7 @@ async fn duplicate_incoming_child_reference_is_membership() {
                 tree_key: tk.clone(),
                 partition: pk(5),
             },
-            hdr(2, 2),
-        ),
-        (
-            LogicalKey::State {
-                index: id,
-                tree_key: tk.clone(),
-                partition: pk(5),
-            },
-            ready,
+            hdr(pk(5), 2, 2, &[(pk(2), 0.0), (pk(3), 10.0)]),
         ),
         (
             LogicalKey::ChildEntry {
@@ -701,7 +762,7 @@ async fn duplicate_incoming_child_reference_is_membership() {
                 partition: pk(1),
                 child: pk(4),
             },
-            edge(pk(4), 0.0),
+            edge(0.0),
         ),
         (
             LogicalKey::ChildEntry {
@@ -710,7 +771,7 @@ async fn duplicate_incoming_child_reference_is_membership() {
                 partition: pk(1),
                 child: pk(5),
             },
-            edge(pk(5), 10.0),
+            edge(10.0),
         ),
         (
             LogicalKey::ChildEntry {
@@ -719,7 +780,7 @@ async fn duplicate_incoming_child_reference_is_membership() {
                 partition: pk(4),
                 child: pk(2),
             },
-            edge(pk(2), 0.0),
+            edge(0.0),
         ),
         (
             LogicalKey::ChildEntry {
@@ -728,7 +789,7 @@ async fn duplicate_incoming_child_reference_is_membership() {
                 partition: pk(5),
                 child: pk(2),
             },
-            edge(pk(2), 0.0),
+            edge(0.0),
         ),
         (
             LogicalKey::ChildEntry {
@@ -737,7 +798,7 @@ async fn duplicate_incoming_child_reference_is_membership() {
                 partition: pk(5),
                 child: pk(3),
             },
-            edge(pk(3), 10.0),
+            edge(10.0),
         ),
     ] {
         typed_put(&backend, &manifest, k, v).await;
@@ -797,7 +858,6 @@ async fn edited_leaf_projection_is_record_projection_mismatch() {
             id: rid(0),
         },
         PersistentValue::LeafEntry(LeafEntry::new(
-            rid(0),
             vec![Value::I64(1)],
             original.rabitq().clone(),
         )),
@@ -839,23 +899,13 @@ async fn allocator_below_index_is_count_mismatch() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn object_and_memory_limits_truncate() {
-    // The two-record index owns exactly twelve logical objects: the
+    // The two-record index owns exactly eleven logical objects: the
     // allocator, the Manifest, two Record/Location pairs, one Tree Manifest,
-    // three partition bodies, and two Leaf Entries.
+    // two partition bodies (Header and Synopsis), and two Leaf Entries.
     let (_backend, runtime, index, _manifest) = two_record_setup().await;
 
     // The exact object boundary still completes; one less truncates.
     let exact = index
-        .verify(
-            VerifyOptions::default()
-                .with_object_limit(12)
-                .expect("valid limit"),
-        )
-        .await
-        .expect("verify");
-    assert!(exact.complete);
-    assert_eq!(exact.objects.total, 12);
-    let truncated = index
         .verify(
             VerifyOptions::default()
                 .with_object_limit(11)
@@ -863,8 +913,18 @@ async fn object_and_memory_limits_truncate() {
         )
         .await
         .expect("verify");
+    assert!(exact.complete);
+    assert_eq!(exact.objects.total, 11);
+    let truncated = index
+        .verify(
+            VerifyOptions::default()
+                .with_object_limit(10)
+                .expect("valid limit"),
+        )
+        .await
+        .expect("verify");
     assert!(!truncated.complete);
-    assert_eq!(truncated.objects.total, 11);
+    assert_eq!(truncated.objects.total, 10);
 
     // A tiny memory limit cannot hold the first scan page.
     let truncated = index
@@ -1053,7 +1113,7 @@ async fn receiving_split_sidecar_invariants_are_verified() {
             tree_key: tree_key(1),
             partition: pk(1),
         },
-        PersistentValue::DrainHeader(DrainHeader::empty()),
+        PersistentValue::DrainHeader(DrainHeader::empty(pk(99))),
     )
     .await;
     let report = index
@@ -1093,10 +1153,7 @@ async fn receiving_split_sidecar_invariants_are_verified() {
     )
     .await;
     let manifest = crate::support::read_manifest(&backend, index.logical_index_id()).await;
-    split::begin_split(&backend, &manifest, &tree_key(1), pk(1), 1_000, &retry)
-        .await
-        .expect("begin");
-    split::expose_targets(&backend, &manifest, &tree_key(1), pk(1), 1_100, &retry)
+    split::expose_targets(&backend, &manifest, &tree_key(1), pk(1), &retry)
         .await
         .expect("expose");
     split::drain_batch(&backend, &manifest, &tree_key(1), pk(1), &retry)
@@ -1142,6 +1199,7 @@ async fn receiving_split_sidecar_invariants_are_verified() {
             partition: target,
         },
         PersistentValue::DrainHeader(DrainHeader::new(
+            orig_drain.source(),
             orig_drain.entry_count() + 1,
             orig_drain.cache_epoch(),
         )),
@@ -1153,7 +1211,29 @@ async fn receiving_split_sidecar_invariants_are_verified() {
         .expect("verify");
     assert_eq!(kinds(&mismatch), vec![VerifyIssueKind::CountMismatch]);
 
-    // Restore DrainHeader, then delete DrainSynopsis -> Reachability.
+    // Mismatched DrainHeader.source surfaces Reachability.
+    typed_put(
+        &backend,
+        &manifest,
+        LogicalKey::DrainHeader {
+            index: index.logical_index_id(),
+            tree_key: tree_key(1),
+            partition: target,
+        },
+        PersistentValue::DrainHeader(DrainHeader::new(
+            pk(999),
+            orig_drain.entry_count(),
+            orig_drain.cache_epoch(),
+        )),
+    )
+    .await;
+    let bad_source = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify");
+    assert_eq!(kinds(&bad_source), vec![VerifyIssueKind::Reachability]);
+
+    // Restore DrainHeader, then delete transient Centroid -> Reachability.
     typed_put(
         &backend,
         &manifest,
@@ -1165,6 +1245,48 @@ async fn receiving_split_sidecar_invariants_are_verified() {
         PersistentValue::DrainHeader(orig_drain),
     )
     .await;
+    let orig_centroid = {
+        let raw = backend.begin_read().await.expect("read");
+        let mut txn = ReadLogicalTxn::for_index(raw, &manifest);
+        match txn
+            .get(LogicalKey::Centroid {
+                index: index.logical_index_id(),
+                tree_key: tree_key(1),
+                partition: target,
+            })
+            .await
+            .expect("get centroid")
+        {
+            Some(PersistentValue::PartitionCentroid(c)) => c,
+            other => panic!("expected transient centroid on ReceivingSplit, got {other:?}"),
+        }
+    };
+    raw_delete(
+        &backend,
+        keys::centroid_key(index.logical_index_id(), &tree_key(1), target),
+    )
+    .await;
+    let missing_centroid = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify");
+    assert_eq!(
+        kinds(&missing_centroid),
+        vec![VerifyIssueKind::Reachability]
+    );
+    typed_put(
+        &backend,
+        &manifest,
+        LogicalKey::Centroid {
+            index: index.logical_index_id(),
+            tree_key: tree_key(1),
+            partition: target,
+        },
+        PersistentValue::PartitionCentroid(orig_centroid),
+    )
+    .await;
+
+    // Delete DrainSynopsis -> Reachability.
     raw_delete(
         &backend,
         keys::drain_synopsis_key(index.logical_index_id(), &tree_key(1), target),
@@ -1284,12 +1406,10 @@ async fn empty_and_tree_key_only_schemas_omit_synopses_and_reject_stray_synopsis
         let manifest = crate::support::read_manifest(&backend, index.logical_index_id()).await;
         assert!(!manifest.has_synopsis(), "{name}");
         let retry = RetryPolicy::for_fixup(&RuntimeConfig::default());
-        let mut clock = 1_000_u64;
         for _ in 0..16 {
-            let outcome = split::advance(&backend, &manifest, &tk, pk(1), clock, &retry)
+            let outcome = split::advance(&backend, &manifest, &tk, pk(1), &retry)
                 .await
                 .expect("advance split");
-            clock += 100;
             if matches!(outcome, Advance::Idle | Advance::Completed { .. }) {
                 break;
             }
@@ -1332,10 +1452,9 @@ async fn empty_and_tree_key_only_schemas_omit_synopses_and_reject_stray_synopsis
 
         let mut merged = false;
         for _ in 0..16 {
-            let outcome = merge::advance(&backend, &manifest, &tk, pk(2), clock, &retry)
+            let outcome = merge::advance(&backend, &manifest, &tk, pk(2), &retry)
                 .await
                 .expect("advance merge");
-            clock += 100;
             if outcome == merge::Advance::Completed {
                 merged = true;
                 break;
@@ -1599,7 +1718,6 @@ async fn mismatched_record_tree_key_field_is_record_projection_mismatch() {
             id: rid(0),
         },
         PersistentValue::VectorRecord(ktann::storage::values::VectorRecord::new(
-            rid(0),
             vec![0.0_f32],
             vec![Value::I64(99), Value::I64(0)],
         )),

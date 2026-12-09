@@ -34,10 +34,6 @@ type Corpus = Vec<(Bytes, Arc<[f32]>)>;
 async fn settle<B: Backend>(index: &Index<B>, metrics: &MetricCapture) {
     let deadline = Instant::now() + Duration::from_secs(600);
     let mut quiet = 0;
-    // A unit vector is also valid for cosine; the probe only rediscovers work.
-    let mut probe = vec![0.0; index.config().dimension()];
-    probe[0] = 1.0;
-    let probe: Arc<[f32]> = probe.into();
     loop {
         if Instant::now() >= deadline {
             let settlement = ktann::benchmark::partition_settlement(index).await.unwrap();
@@ -52,22 +48,11 @@ async fn settle<B: Backend>(index: &Index<B>, metrics: &MetricCapture) {
             );
             panic!("maintenance did not settle");
         }
-        // Running workers retain and yield their work. Rediscover only when
-        // the queue is idle, so the observer does not continuously scan and
-        // decode the entire corpus while measuring maintenance cost.
         if metrics.fixup_backlog() != 0 {
             quiet = 0;
             tokio::time::sleep(Duration::from_millis(25)).await;
             continue;
         }
-        index
-            .search(
-                SearchRequest::new(probe.as_ref(), 1)
-                    .unwrap()
-                    .with_options(SearchOptions::default().with_leaf_beam_size(16384).unwrap()),
-            )
-            .await
-            .unwrap();
         let settlement = ktann::benchmark::partition_settlement(index).await.unwrap();
         quiet = if settlement.is_settled() && metrics.fixup_backlog() == 0 {
             quiet + 1

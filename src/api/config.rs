@@ -31,6 +31,8 @@ const DEFAULT_ATTEMPTS: u32 = 8;
 const DEFAULT_WRITE_BEAM_SIZE: u32 = 4;
 const MAX_WRITE_BEAM_SIZE: u32 = 16_384;
 const DEFAULT_BACKGROUND_HINT_SWEEP: Duration = Duration::from_secs(30);
+const DEFAULT_RECOVERY_PROBE_INTERVAL: Duration = Duration::from_millis(500);
+const MAX_INTERNAL_RECOVERY_PROBE_CAP: Duration = Duration::from_secs(30);
 
 /// Immutable construction parameters for partition-local HNSW graphs.
 /// Defaults are M=16, ef_construction=200, and little-endian seed 7.
@@ -192,14 +194,6 @@ impl IndexConfig {
         self.min_internal_partition_entries = minimum;
         self.max_internal_partition_entries = maximum;
         Ok(self)
-    }
-
-    /// Hard transient child-count ceiling for graph-enabled internal partitions
-    /// (`max_internal_partition_entries + 2`), leaving headroom for one atomic
-    /// two-target child split exposure before the parent splits.
-    #[must_use]
-    pub(crate) const fn graph_internal_ceiling(&self) -> u32 {
-        self.max_internal_partition_entries.saturating_add(2)
     }
 
     /// Validates every immutable and cross-field invariant.
@@ -444,7 +438,7 @@ pub struct RuntimeConfig {
     default_search_budgets: SearchBudgets,
     default_leaf_beam_size: u32,
     write_beam_size: u32,
-    stalled_timeout: Option<Duration>,
+    recovery_probe_interval: Duration,
     retry_initial_backoff: Duration,
     retry_max_backoff: Duration,
     background_hint_sweep: Option<Duration>,
@@ -469,7 +463,7 @@ impl PartialEq for RuntimeConfig {
             && self.default_search_budgets == other.default_search_budgets
             && self.default_leaf_beam_size == other.default_leaf_beam_size
             && self.write_beam_size == other.write_beam_size
-            && self.stalled_timeout == other.stalled_timeout
+            && self.recovery_probe_interval == other.recovery_probe_interval
             && self.retry_initial_backoff == other.retry_initial_backoff
             && self.retry_max_backoff == other.retry_max_backoff
             && self.background_hint_sweep == other.background_hint_sweep
@@ -491,7 +485,7 @@ impl Default for RuntimeConfig {
             default_search_budgets: SearchBudgets::default(),
             default_leaf_beam_size: DEFAULT_LEAF_BEAM_SIZE,
             write_beam_size: DEFAULT_WRITE_BEAM_SIZE,
-            stalled_timeout: None,
+            recovery_probe_interval: DEFAULT_RECOVERY_PROBE_INTERVAL,
             retry_initial_backoff: Duration::from_millis(1),
             retry_max_backoff: Duration::from_millis(100),
             background_hint_sweep: Some(DEFAULT_BACKGROUND_HINT_SWEEP),
@@ -535,13 +529,17 @@ impl RuntimeConfig {
         self.routing_working_bytes
     }
 
-    /// Sets the positive minimum state age for rediscovered maintenance to resume.
-    pub fn with_stalled_timeout(mut self, timeout: Duration) -> Result<Self> {
-        if timeout.is_zero() {
-            return Err(Error::invalid_argument());
-        }
-        self.stalled_timeout = Some(timeout);
-        Ok(self)
+    /// Sets the base leaf-level recovery probe interval for externally
+    /// rediscovered in-flight maintenance (default `500 ms`; internal levels
+    /// scale `4x`, capped at `30 s`).
+    ///
+    /// [`Duration::ZERO`] disables external rediscovery deferral so
+    /// rediscovered `DrainingSplit` and `Merging` partitions are taken over
+    /// immediately.
+    #[must_use]
+    pub const fn with_recovery_probe_interval(mut self, interval: Duration) -> Self {
+        self.recovery_probe_interval = interval;
+        self
     }
 
     /// Sets equal bounds for running and waiting foreground operations.
@@ -704,15 +702,30 @@ impl RuntimeConfig {
         self.write_beam_size
     }
 
-    /// Returns the minimum state age before a worker assists rediscovered work.
-    ///
-    /// The default is `max(1 ms, 1 s * level_maximum / 128)`.
+    /// Returns the base leaf-level recovery probe interval (`Duration::ZERO`
+    /// disables external rediscovery deferral).
     #[must_use]
-    pub fn stalled_timeout(&self, index: &IndexConfig, level: u32) -> Duration {
-        self.stalled_timeout.unwrap_or_else(|| {
-            (Duration::from_secs(u64::from(index.max_partition_entries(level))) / 128)
-                .max(Duration::from_millis(1))
-        })
+    pub const fn recovery_probe_base_interval(&self) -> Duration {
+        self.recovery_probe_interval
+    }
+
+    /// Returns the clock-free recovery probe interval for partitions at
+    /// `level` (`Duration::ZERO` disables external rediscovery deferral).
+    ///
+    /// Level-1 (leaf) partitions use the configured base interval (default
+    /// `500 ms`); internal partitions (`level > 1`) scale `4x` (default `2 s`),
+    /// capped at `30 s` when the configured base interval is below `30 s`.
+    #[must_use]
+    pub fn recovery_probe_interval(&self, level: u32) -> Duration {
+        if self.recovery_probe_interval.is_zero() || level <= 1 {
+            return self.recovery_probe_interval;
+        }
+        let scaled = self.recovery_probe_interval.saturating_mul(4);
+        if self.recovery_probe_interval < MAX_INTERNAL_RECOVERY_PROBE_CAP {
+            scaled.min(MAX_INTERNAL_RECOVERY_PROBE_CAP)
+        } else {
+            self.recovery_probe_interval
+        }
     }
 
     /// Returns the first retry backoff interval.

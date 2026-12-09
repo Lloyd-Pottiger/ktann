@@ -254,10 +254,10 @@ async fn telemetry_redaction_and_metric_contract_cover_all_paths() {
         index.batch_mutate(batch_one).await.expect("batch 1").len(),
         4
     );
-    let batch_two: Vec<_> = (7..10).map(|n| Mutation::Insert(record(n, 7))).collect();
+    let batch_two: Vec<_> = (7..21).map(|n| Mutation::Insert(record(n, 7))).collect();
     assert_eq!(
         index.batch_mutate(batch_two).await.expect("batch 2").len(),
-        3
+        14
     );
     assert!(
         index
@@ -301,8 +301,10 @@ async fn telemetry_redaction_and_metric_contract_cover_all_paths() {
         .expect("batch get");
     assert_eq!(batch.len(), 2);
 
-    // Wait for demand-driven maintenance to split and settle all 9 live records.
-    audit::settle(&index, &backend, 9).await;
+    // Wait for demand-driven maintenance to split (both atomic leaf splits and
+    // multi-step internal split once leaf count exceeds internal max=4) and
+    // settle all 20 live records.
+    audit::settle(&index, &backend, 20).await;
 
     // Two filtered searches exercise Bloom pruning + cache miss/hit; the tight
     // budget search deterministically exhausts `visited_partitions`.
@@ -466,7 +468,7 @@ async fn telemetry_redaction_and_metric_contract_cover_all_paths() {
             &[("operation", "batch_mutate"), ("outcome", "committed")]
         ) > 0
     );
-    for result in ["began", "drained", "completed"] {
+    for result in ["exposed", "drained", "completed"] {
         assert!(
             bumped(
                 "ktann.fixup.steps",
@@ -673,7 +675,6 @@ async fn telemetry_redaction_and_metric_contract_cover_all_paths() {
         &[("level", "leaf"), ("result", "installed")],
     );
     has_series(&series, "ktann.fixup.drain.entries", &[("kind", "split")]);
-    has_series(&series, "ktann.fixup.state_age", &[("kind", "split")]);
     assert!(series.iter().any(|(name, _)| name == "ktann.fixup.backlog"));
     has_series(
         &series,

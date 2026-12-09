@@ -3,15 +3,14 @@
 //! Routing descends one tree of a Logical Index from its stable root
 //! Partition Key 1 to the Leaf Partition nearest to a preprocessed routing
 //! vector. The expose-then-drain split protocol (ADR 0014) keeps every
-//! committed state routable: a `Splitting` source still holds its complete
-//! entry set, each `ReceivingSplit` target participates through its own
-//! incoming reference, and a `DrainingSplit` source is covered by the exact
-//! union of its body and its two persisted targets. The write path routes a
-//! whole batch at once: one grouped descent per Tree Key shares the root Header
-//! read (skipping `TreeManifest` on steady-state trees) and every visited
-//! internal partition's reads across all of the batch's records, and one level's
-//! Child Entry bodies are scanned in batched lockstep rounds rather than one
-//! serialized page stream per body.
+//! committed state routable: each `ReceivingSplit` target participates through
+//! its own incoming reference, and a `DrainingSplit` source is covered by the
+//! exact union of its body and its two persisted targets. The write path routes
+//! a whole batch at once: one grouped descent per Tree Key shares the root
+//! Header read (skipping `TreeManifest` on steady-state trees) and every
+//! visited internal partition's reads across all of the batch's records, and
+//! one level's Child Entry bodies are scanned in batched lockstep rounds rather
+//! than one serialized page stream per body.
 //!
 //! # Contract
 //!
@@ -21,21 +20,20 @@
 //!   unique directory insertion, and the loser retries and observes the
 //!   winner's tree. Reads never create a tree and route an absent tree to
 //!   `None`.
-//! - **Observed parents, no reverse pointers.** The descent carries the
-//!   parent it observed for the routed leaf. Partitions persist no reverse
-//!   parent pointer (ADR 0007), so the write route validates the carried
+//! - **Observed parents, advisory parent hint.** The descent carries the
+//!   parent it observed for the routed leaf. Partitions persist no authoritative
+//!   reverse parent pointer (ADR 0007), so the write route validates the carried
 //!   observation by update-protecting the leaf Header and the incoming Child
 //!   Entry before the mutation applies. A concurrent topology change to
 //!   either key aborts the commit; the retried attempt reroutes from a fresh
 //!   snapshot, which is deterministic because descent is a pure function of
 //!   the snapshot and the canonical tie-breakers.
-//! - **Split states.** A write-accepting leaf is `Ready`, `Splitting`, or
-//!   `ReceivingSplit`. A `DrainingSplit` leaf accepts no writes: the route
-//!   redirects to the nearer of the two persisted target centroids with the
-//!   Partition Key tie-break, and the source's `DrainingSplit` state slot
-//!   naming the target is update-protected instead of any parent edge —
-//!   adjacent-level maintenance may hold the two edges in different parents,
-//!   and a root split's targets have no parent edge until completion.
+//! - **Split states.** A write-accepting leaf is `Ready` or `ReceivingSplit`.
+//!   A `DrainingSplit` leaf accepts no writes: the route redirects to the
+//!   nearer of the two persisted transient target centroids with the Partition
+//!   Key tie-break, and validates ONLY the target's update-protected Header
+//!   (`ReceivingSplit { source }`), never locking the draining source Header
+//!   (preserving ADR 0014 conflict isolation against `relocate_split_raw_leaf_entries`).
 //!   A `DrainingSplit` internal partition is descended through the union of
 //!   its own remaining Child Entries and both targets', whose exact ownership
 //!   is disjoint and complete. An internal `ReceivingSplit` partition is
@@ -62,14 +60,12 @@
 //!   reroute hop runs bounded `O(log N)` top-`K` descent reading `Header`s only
 //!   for the top-`K` peers, falling back to a bounded stop-on-first-`Ready`
 //!   peer scan only when every top-`K` candidate is non-`Ready` (ADR 0008).
-//! - **Fail closed.** A missing Header or centroid, a missing or disagreeing
-//!   State on a non-`Ready` partition, a wrong-kind value, a level mismatch, an
-//!   incomplete split family, or a malformed centroid is Corruption; malformed
-//!   caller vectors are InvalidArgument. Under ADR 0019, steady-state `Ready`
-//!   partitions trust their Header without reading `LogicalKey::State`, and
-//!   HNSW-routed internal bodies validate unique parent ownership only for
-//!   selected children; `Ready` Header/State consistency and tree-wide unique
-//!   parent/child ownership are audited offline by `Index::verify`.
+//! - **Fail closed.** A missing Header or transient centroid, a wrong-kind
+//!   value, a level mismatch, an incomplete split family, or a malformed
+//!   centroid is Corruption; malformed caller vectors are InvalidArgument.
+//!   Under ADR 0019, HNSW-routed internal bodies validate unique parent
+//!   ownership only for selected children; tree-wide unique parent/child
+//!   ownership is audited offline by `Index::verify`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -87,7 +83,7 @@ use crate::storage::backend::{ScanLimits, WriteTxn};
 use crate::storage::keys::{LogicalKey, MAX_TREE_KEY_BYTES, TreeKey};
 use crate::storage::values::{
     IndexManifest, PartitionCentroid, PartitionHeader, PartitionState, PartitionTransition,
-    PersistentValue, expect_centroid, expect_header, expect_state,
+    PersistentValue, expect_centroid, expect_header,
 };
 use crate::storage::{LogicalReader, WriteLogicalTxn, topology, tree_manifest};
 
@@ -133,16 +129,17 @@ pub struct Route {
 enum Incoming {
     /// The leaf's Child Entry at the observed parent.
     ParentEdge,
-    /// The draining source's persisted `DrainingSplit` state slot naming this
-    /// leaf as a target.
+    /// The draining source named in the target's inline `ReceivingSplit { source }`
+    /// Header transition.
     ///
     /// A drain redirect must not pin the target's Child Entry at a specific
-    /// parent: adjacent-level maintenance may have moved the source edge and
-    /// the target edge to different parents (ADR 0014). While the source
-    /// drains, its state is the authoritative family reference, and
-    /// completion deletes or converts it — aborting the write and forcing a
-    /// fresh reroute. This also covers a root split, whose targets have no
-    /// parent edge at all until root completion.
+    /// parent (adjacent-level maintenance may have moved source and target
+    /// edges to different parents, and root-split targets have no parent edge
+    /// until completion, ADR 0014), AND must not lock `Header(source)` (which
+    /// would conflict with `relocate_split_raw_leaf_entries`). Locking ONLY
+    /// `Header(target)` and validating `ReceivingSplit { source }` preserves
+    /// full serializability because `finalize_split` cannot retire `source` or
+    /// promote `target` out of `ReceivingSplit` without writing `Header(target)`.
     SourceSlot(PartitionKey),
 }
 
@@ -205,16 +202,13 @@ pub async fn route_leaf<T: ReadOps>(
 /// same-level target exists — the single-vector shape has no retry layer,
 /// unlike the grouped write path.
 ///
-/// `started_at_unix_millis` seeds the persisted state-start time when this
-/// route creates the tree; it is unused when the tree already exists.
 #[cfg(any(test, feature = "test-support"))]
 pub async fn route_leaf_for_write<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_key: &TreeKey,
     vector: &[f32],
-    started_at_unix_millis: u64,
 ) -> Result<Route> {
-    route_leaf_for_write_with_beam(txn, tree_key, vector, started_at_unix_millis, 1).await
+    route_leaf_for_write_with_beam(txn, tree_key, vector, 1).await
 }
 
 /// Routes one caller vector with an explicit write beam.
@@ -228,7 +222,6 @@ pub async fn route_leaf_for_write_with_beam<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_key: &TreeKey,
     vector: &[f32],
-    started_at_unix_millis: u64,
     write_beam_size: u32,
 ) -> Result<Route> {
     if write_beam_size == 0 {
@@ -237,7 +230,7 @@ pub async fn route_leaf_for_write_with_beam<T: WriteTxn>(
     let manifest = txn.require_manifest()?;
     let kernel = manifest.vector_kernel()?;
     let routing = kernel.preprocess(vector)?;
-    let root = ensure_tree(txn, tree_key, started_at_unix_millis).await?;
+    let root = ensure_tree(txn, tree_key).await?;
     let route = descend_one(
         txn,
         manifest,
@@ -275,16 +268,11 @@ pub(crate) enum GroupedDescent {
 /// This is the foreground pre-mutation phase: internal bodies must still be
 /// committed snapshot data. Only lazy creation of a new leaf root may have
 /// staged writes. Never use this entry point after staging internal changes.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "snapshot routing inputs and operation control"
-)]
 pub(crate) async fn descend_leaves_for_write_preprocessed<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_key: &TreeKey,
     kernel: &VectorKernel,
     routings: &[&[f32]],
-    started_at_unix_millis: u64,
     write_beam_size: u32,
     cache: &PartitionCache,
     control: Option<&RoutingExecution<'_>>,
@@ -302,7 +290,7 @@ pub(crate) async fn descend_leaves_for_write_preprocessed<T: WriteTxn>(
     if routings.is_empty() {
         return Ok(GroupedDescent::Routed(Vec::new()));
     }
-    let root = ensure_tree(txn, tree_key, started_at_unix_millis).await?;
+    let root = ensure_tree(txn, tree_key).await?;
     descend_grouped_with_beam(
         txn,
         manifest,
@@ -328,7 +316,6 @@ pub(crate) async fn descend_leaves_for_write_preprocessed<T: WriteTxn>(
 async fn ensure_tree<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_key: &TreeKey,
-    started_at_unix_millis: u64,
 ) -> Result<PartitionKey> {
     let index = txn.require_manifest()?.logical_index_id();
     let root = topology::root_partition();
@@ -343,7 +330,7 @@ async fn ensure_tree<T: WriteTxn>(
     if root_header.is_some() {
         return Ok(root);
     }
-    match tree_manifest::create_tree(txn, tree_key, started_at_unix_millis).await? {
+    match tree_manifest::create_tree(txn, tree_key).await? {
         tree_manifest::TreeCreation::Created => Ok(root),
         // `Header(ROOT)` was absent in the same snapshot, so a pre-existing
         // `TreeManifest` contradicts the atomic tree-creation invariant.
@@ -376,7 +363,7 @@ fn check_root_state(
     if partition == root
         && matches!(
             state,
-            PartitionTransition::ReceivingSplit { .. } | PartitionTransition::Merging { .. }
+            PartitionTransition::ReceivingSplit { .. } | PartitionTransition::Merging
         )
     {
         return Err(Error::new(ErrorKind::Corruption));
@@ -506,25 +493,20 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
         // isolation); only the final chosen target `Header`s are locked later
         // in the caller's combined `warm_for_update` batch.
         let partitions: Vec<PartitionKey> = wave.keys().copied().collect();
-        let mut authorities: HashMap<PartitionKey, (PartitionHeader, PartitionTransition)> =
-            read_routing_authority_batch(
-                reader,
-                manifest.logical_index_id(),
-                tree_key,
-                &partitions,
-            )
-            .await?
-            .into_iter()
-            .zip(&partitions)
-            .map(|(authority, partition)| (*partition, authority))
-            .collect();
+        let mut headers: HashMap<PartitionKey, PartitionHeader> =
+            read_routing_header_batch(reader, manifest.logical_index_id(), tree_key, &partitions)
+                .await?
+                .into_iter()
+                .zip(&partitions)
+                .map(|(header, partition)| (*partition, header))
+                .collect();
         while let Some((partition, members)) = wave.pop_first() {
             // A partition re-added by a sideways or merge hop during this wave
             // was not in its batch and is read on demand.
-            let (header, state) = match authorities.remove(&partition) {
-                Some(authority) => authority,
+            let header = match headers.remove(&partition) {
+                Some(header) => header,
                 None => {
-                    read_routing_authority(reader, manifest.logical_index_id(), tree_key, partition)
+                    read_routing_header(reader, manifest.logical_index_id(), tree_key, partition)
                         .await?
                 }
             };
@@ -535,7 +517,7 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
                 root,
                 partition,
                 expected_level,
-                (header, state),
+                header,
             )
             .await?
             {
@@ -640,12 +622,7 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
                             );
                         } else {
                             debug_assert_eq!(expected_level, Some(level));
-                            authorities.entry(target.partition).or_insert((
-                                target.header,
-                                PartitionTransition::Ready {
-                                    started_at_unix_millis: 0,
-                                },
-                            ));
+                            headers.entry(target.partition).or_insert(target.header);
                             wave.entry(target.partition)
                                 .or_default()
                                 .push(PendingBeamMember {
@@ -802,15 +779,15 @@ impl Eq for WriteChildCandidate {}
 /// One resolved descent hop: the split-aware state machine's whole per-hop
 /// decision for one visited partition in the shared descent.
 enum Hop {
-    /// A write-accepting leaf — `Ready`, `Splitting`, or `ReceivingSplit` —
-    /// ends the descent here.
+    /// A write-accepting leaf — `Ready` or `ReceivingSplit` — ends the descent
+    /// here.
     Leaf(PartitionHeader),
     /// A draining leaf accepts no writes: each vector redirects to its nearer
-    /// persisted target, sharing the source's observed parent or root target
-    /// slot. Both targets' authority values were read in one batch.
+    /// persisted target, validated via the target's `ReceivingSplit { source }`
+    /// Header transition. Both targets' Headers and transient Centroids were
+    /// read in one batch.
     DrainRedirect {
-        /// The draining source whose state slot is the redirect's incoming
-        /// reference.
+        /// The draining source named in both targets' `ReceivingSplit { source }`.
         source: PartitionKey,
         /// The left target's validated authority values.
         left: DrainTarget,
@@ -818,8 +795,8 @@ enum Hop {
         right: DrainTarget,
     },
     /// Descend one level across the exact Child Entry union of these
-    /// candidate bodies: the partition itself for stable or splitting
-    /// descent, or its whole draining split family, source first.
+    /// candidate bodies: the partition itself for stable descent, or its whole
+    /// draining split family, source first.
     Children {
         /// The bodies whose Child Entry union covers this hop.
         bodies: Vec<(PartitionKey, PartitionHeader)>,
@@ -842,10 +819,10 @@ struct DrainTarget {
     centroid: PartitionCentroid,
 }
 
-/// Resolves one split-aware hop from an authority pair already read by the
-/// caller. This state-machine body serves both the single-vector read descent
-/// and the grouped write descent; batching changes only how the snapshot pair
-/// arrives.
+/// Resolves one split-aware hop from an authoritative Header already read by
+/// the caller. This state-machine body serves both the single-vector read
+/// descent and the grouped write descent; batching changes only how the
+/// snapshot Header arrives.
 /// Split-family resolution stays within one level: a `ReceivingSplit`
 /// internal partition hops sideways to its source's family at most once,
 /// because targets cannot themselves split until their source drains.
@@ -856,26 +833,21 @@ async fn resolve_hop<R: LogicalReader>(
     root: PartitionKey,
     partition: PartitionKey,
     expected_level: Option<u32>,
-    authority: (PartitionHeader, PartitionTransition),
+    header: PartitionHeader,
 ) -> Result<Hop> {
-    let (header, state) = authority;
+    let state = header.transition();
     check_level(&header, expected_level)?;
     check_root_state(root, partition, state)?;
-    // A write-accepting leaf — Ready, Splitting, or ReceivingSplit — is the
-    // descent's end.
+    // A write-accepting leaf — Ready or ReceivingSplit — is the descent's end.
     if header.level() == 1 && header.state().accepts_writes() {
         return Ok(Hop::Leaf(header));
     }
     match state {
-        PartitionTransition::Ready { .. } | PartitionTransition::Splitting { .. } => {
-            // A Splitting source still holds its complete child set; its
-            // empty targets are correctly skipped until draining starts.
-            Ok(Hop::Children {
-                bodies: vec![(partition, header)],
-                next_level: header.level() - 1,
-            })
-        }
-        PartitionTransition::ReceivingSplit { source, .. } => Ok(Hop::Children {
+        PartitionTransition::Ready => Ok(Hop::Children {
+            bodies: vec![(partition, header)],
+            next_level: header.level() - 1,
+        }),
+        PartitionTransition::ReceivingSplit { source } => Ok(Hop::Children {
             bodies: resolve_receiving_split_family(
                 reader,
                 manifest,
@@ -886,7 +858,7 @@ async fn resolve_hop<R: LogicalReader>(
             .await?,
             next_level: header.level() - 1,
         }),
-        PartitionTransition::DrainingSplit { left, right, .. } => {
+        PartitionTransition::DrainingSplit { left, right } => {
             if header.level() == 1 {
                 return drain_redirect(reader, manifest, tree_key, partition, left, right).await;
             }
@@ -906,7 +878,7 @@ async fn resolve_hop<R: LogicalReader>(
                 next_level: header.level() - 1,
             })
         }
-        PartitionTransition::Merging { .. } => {
+        PartitionTransition::Merging => {
             // A Merging partition accepts no write descent: its entries are
             // leaving for reselected Ready targets via bounded O(log N)
             // top-K descent (ADR 0008).
@@ -963,7 +935,12 @@ async fn drain_redirect<R: LogicalReader>(
         let centroid =
             expect_centroid(centroid)?.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
         let header = expect_header(header)?.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-        if header.level() != 1 || header.state() != PartitionState::ReceivingSplit {
+        if header.level() != 1
+            || !matches!(
+                header.transition(),
+                PartitionTransition::ReceivingSplit { source: actual } if actual == source
+            )
+        {
             return Err(Error::new(ErrorKind::Corruption));
         }
         Ok(DrainTarget {
@@ -1050,7 +1027,12 @@ async fn split_family_bodies<R: LogicalReader>(
             return Err(Error::new(ErrorKind::Backend));
         };
         let header = expect_header(value)?.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-        if header.level() != level || header.state() != PartitionState::ReceivingSplit {
+        if header.level() != level
+            || !matches!(
+                header.transition(),
+                PartitionTransition::ReceivingSplit { source: actual } if actual == source
+            )
+        {
             return Err(Error::new(ErrorKind::Corruption));
         }
         bodies.push((target, header));
@@ -1070,7 +1052,7 @@ fn beats(distance: f64, child: PartitionKey, best: (f64, PartitionKey)) -> bool 
 /// The canonical two-target split decision shared by drain placement and
 /// descent redirect: the nearer routing distance wins and ties resolve to the
 /// smaller Partition Key, which is stable across workers because
-/// `begin_split` reserves the left target first.
+/// `expose_split` assigns the smaller reserved key to the left target.
 pub(crate) fn nearer_of_two(
     left: PartitionKey,
     left_distance: f64,
@@ -1112,9 +1094,9 @@ async fn score_wave_bodies<R: LogicalReader>(
 ) -> Result<()> {
     let graph_route = cache.zip(control).filter(|_| {
         manifest.config().local_graph().is_some()
-            && bodies
-                .iter()
-                .any(|(_, header)| header.entry_count() >= WRITE_HNSW_MIN_NODES)
+            && bodies.iter().any(|(_, header)| {
+                header.graph_epoch() > 0 && header.entry_count() >= WRITE_HNSW_MIN_NODES
+            })
     });
     // Keep the ordinary exact arm allocation-free beyond its existing wave
     // state. Mixed waves batch all exact-scored bodies (including empty
@@ -1162,7 +1144,7 @@ async fn score_wave_bodies<R: LogicalReader>(
         let mut exact_body = Vec::new();
         let mut graph_indices = Vec::new();
         for (index, &(partition, header)) in bodies.iter().enumerate() {
-            if header.entry_count() >= WRITE_HNSW_MIN_NODES {
+            if header.graph_epoch() > 0 && header.entry_count() >= WRITE_HNSW_MIN_NODES {
                 graph_indices.push(index);
             } else {
                 exact_idx.push(index);
@@ -1180,13 +1162,15 @@ async fn score_wave_bodies<R: LogicalReader>(
         };
         let requests: Vec<_> = graph_indices.iter().map(|&i| body_req(i)).collect();
         let mut graph_batch = GraphBatch::prepare(
+            reader,
             cache,
             manifest,
             &requests,
             control.working_byte_limit(),
             bookkeeping,
             &check,
-        )?;
+        )
+        .await?;
         for &index in &graph_indices {
             let body = bodies[index].0;
             let members = &body_members[index];
@@ -1304,8 +1288,8 @@ pub(crate) async fn select_merge_targets<R: LogicalReader>(
     }
     let index = manifest.logical_index_id();
     let root = topology::root_partition();
-    let (root_header, root_state) = read_routing_authority(reader, index, tree_key, root).await?;
-    check_root_state(root, root, root_state)?;
+    let root_header = read_routing_header(reader, index, tree_key, root).await?;
+    check_root_state(root, root, root_header.transition())?;
     if root_header.level() <= target_level {
         return Err(Error::new(ErrorKind::Corruption));
     }
@@ -1315,40 +1299,40 @@ pub(crate) async fn select_merge_targets<R: LogicalReader>(
         BTreeMap::from([(root, (0..routings.len()).collect())]);
     let mut incoming_owners = HashMap::from([(root, root)]);
     let mut write_workspace = QueryWorkspace::default();
-    let mut root_authority = Some((root_header, root_state));
+    let mut cached_root = Some(root_header);
 
     while current_level > target_level {
         let next_level = current_level - 1;
         let partitions: Vec<PartitionKey> = wave.keys().copied().collect();
-        let mut authorities: HashMap<PartitionKey, (PartitionHeader, PartitionTransition)> =
-            if let Some(auth) = root_authority.take()
-                && partitions.as_slice() == [root]
-            {
-                HashMap::from([(root, auth)])
-            } else {
-                read_routing_authority_batch(reader, index, tree_key, &partitions)
-                    .await?
-                    .into_iter()
-                    .zip(&partitions)
-                    .map(|(authority, &partition)| (partition, authority))
-                    .collect()
-            };
+        let mut headers: HashMap<PartitionKey, PartitionHeader> = if let Some(header) =
+            cached_root.take()
+            && partitions.as_slice() == [root]
+        {
+            HashMap::from([(root, header)])
+        } else {
+            read_routing_header_batch(reader, index, tree_key, &partitions)
+                .await?
+                .into_iter()
+                .zip(&partitions)
+                .map(|(header, &partition)| (partition, header))
+                .collect()
+        };
 
         let mut bodies = WaveBodies::default();
         for (partition, members) in wave {
-            let (header, state) = match authorities.remove(&partition) {
-                Some(authority) => authority,
-                None => read_routing_authority(reader, index, tree_key, partition).await?,
+            let header = match headers.remove(&partition) {
+                Some(header) => header,
+                None => read_routing_header(reader, index, tree_key, partition).await?,
             };
             check_level(&header, Some(current_level))?;
-            check_root_state(root, partition, state)?;
-            let hop_bodies = match state {
+            check_root_state(root, partition, header.transition())?;
+            let hop_bodies = match header.transition() {
                 // Intermediate `Merging` parents still hold valid remaining
                 // children; descend normally without recursing.
-                PartitionTransition::Ready { .. }
-                | PartitionTransition::Splitting { .. }
-                | PartitionTransition::Merging { .. } => vec![(partition, header)],
-                PartitionTransition::DrainingSplit { left, right, .. } => {
+                PartitionTransition::Ready | PartitionTransition::Merging => {
+                    vec![(partition, header)]
+                }
+                PartitionTransition::DrainingSplit { left, right } => {
                     split_family_bodies(
                         reader,
                         manifest,
@@ -1360,7 +1344,7 @@ pub(crate) async fn select_merge_targets<R: LogicalReader>(
                     )
                     .await?
                 }
-                PartitionTransition::ReceivingSplit { source, .. } => {
+                PartitionTransition::ReceivingSplit { source } => {
                     resolve_receiving_split_family(
                         reader,
                         manifest,
@@ -1645,10 +1629,10 @@ async fn resolve_receiving_split_family<R: LogicalReader>(
     source: PartitionKey,
     level: u32,
 ) -> Result<Vec<(PartitionKey, PartitionHeader)>> {
-    let (source_header, source_state) =
-        read_routing_authority(reader, manifest.logical_index_id(), tree_key, source).await?;
-    match source_state {
-        PartitionTransition::DrainingSplit { left, right, .. } => {
+    let source_header =
+        read_routing_header(reader, manifest.logical_index_id(), tree_key, source).await?;
+    match source_header.transition() {
+        PartitionTransition::DrainingSplit { left, right } => {
             split_family_bodies(
                 reader,
                 manifest,
@@ -1675,28 +1659,21 @@ fn push_route_validation_keys(
         tree_key: tree_key.clone(),
         partition: route.leaf(),
     });
-    match route.incoming {
-        Incoming::ParentEdge => {
-            if let Some(parent) = route.parent {
-                out.push(LogicalKey::ChildEntry {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition: parent,
-                    child: route.leaf(),
-                });
-            }
-        }
-        Incoming::SourceSlot(source) => out.push(LogicalKey::State {
+    if matches!(route.incoming, Incoming::ParentEdge)
+        && let Some(parent) = route.parent
+    {
+        out.push(LogicalKey::ChildEntry {
             index,
             tree_key: tree_key.clone(),
-            partition: source,
-        }),
+            partition: parent,
+            child: route.leaf(),
+        });
     }
 }
 
 /// Appends every distinct route's update-protected validation keys (`Header`
-/// plus incoming `ChildEntry` or `DrainingSplit` `State`) into `out` so the
-/// caller can combine route validation and membership prefetch into one
+/// plus incoming `ChildEntry` for directly routed non-root leaves) into `out`
+/// so the caller can combine route validation and membership prefetch into one
 /// `warm_for_update` round trip.
 pub(crate) fn collect_write_validation_keys(
     manifest: &IndexManifest,
@@ -1720,15 +1697,15 @@ pub(crate) fn collect_write_validation_keys(
 ///
 /// The update-protected reads establish exactly the conflicts that keep the
 /// observed membership legal: each leaf Header, whose count and epoch the
-/// mutation changes and whose state must still accept writes (`Ready`,
-/// `Splitting`, or `ReceivingSplit`), and the leaf's incoming reference. A
-/// directly routed leaf protects its Child Entry at the observed parent (ADR
-/// 0007). A drain-redirected leaf instead protects the source's
-/// `DrainingSplit` state slot naming it: adjacent-level maintenance may have
-/// moved the source edge and the target edge to different parents, so no
-/// single parent edge is authoritative for the redirect (ADR 0014). Either
-/// way, a concurrent topology change aborts the commit and the retried
-/// attempt reroutes from a fresh snapshot.
+/// mutation changes and whose state must still accept writes (`Ready` or
+/// `ReceivingSplit`), and the leaf's incoming reference. A directly routed
+/// leaf protects its Child Entry at the observed parent (ADR 0007). A
+/// drain-redirected leaf validates ONLY its own update-protected Header's
+/// inline `ReceivingSplit { source }` transition — never locking
+/// `Header(source)` — eliminating conflicts with concurrent
+/// `relocate_split_raw_leaf_entries` batches while still aborting against
+/// `finalize_split`, which writes `Header(target)` before retiring `source`
+/// (ADR 0014).
 pub(crate) async fn validate_routes_for_write<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     manifest: &IndexManifest,
@@ -1751,10 +1728,11 @@ pub(crate) async fn validate_routes_for_write<T: WriteTxn>(
             // The typed batch read returns exactly one value per input key.
             return Err(Error::new(ErrorKind::Backend));
         };
-        match header_value {
-            Some(PersistentValue::PartitionHeader(header))
-                if header.level() == 1 && header.state().accepts_writes() => {}
-            _ => return Err(Error::new(ErrorKind::Corruption)),
+        let Some(PersistentValue::PartitionHeader(header)) = header_value else {
+            return Err(Error::new(ErrorKind::Corruption));
+        };
+        if header.level() != 1 || !header.state().accepts_writes() {
+            return Err(Error::new(ErrorKind::Corruption));
         }
         match route.incoming {
             Incoming::ParentEdge => {
@@ -1764,25 +1742,17 @@ pub(crate) async fn validate_routes_for_write<T: WriteTxn>(
                         // The typed batch read returns one value per input key.
                         return Err(Error::new(ErrorKind::Backend));
                     };
-                    match edge_value {
-                        Some(PersistentValue::ChildEntry(entry))
-                            if entry.child() == route.leaf() => {}
-                        _ => return Err(Error::new(ErrorKind::Corruption)),
+                    if !matches!(edge_value, Some(PersistentValue::ChildEntry(_))) {
+                        return Err(Error::new(ErrorKind::Corruption));
                     }
                 }
             }
-            Incoming::SourceSlot(_) => {
-                let Some(state_value) = values.next() else {
-                    // The typed batch read returns one value per input key.
-                    return Err(Error::new(ErrorKind::Backend));
-                };
-                match state_value {
-                    Some(PersistentValue::PartitionState(PartitionTransition::DrainingSplit {
-                        left,
-                        right,
-                        ..
-                    })) if route.leaf() == left || route.leaf() == right => {}
-                    _ => return Err(Error::new(ErrorKind::Corruption)),
+            Incoming::SourceSlot(source) => {
+                if !matches!(
+                    header.transition(),
+                    PartitionTransition::ReceivingSplit { source: actual } if actual == source
+                ) {
+                    return Err(Error::new(ErrorKind::Corruption));
                 }
             }
         }
@@ -1790,49 +1760,14 @@ pub(crate) async fn validate_routes_for_write<T: WriteTxn>(
     Ok(())
 }
 
-/// Decodes one `LogicalKey::State` value and fails closed if missing or
-/// disagreeing with `expected`.
-fn decode_matching_state(
-    value: Option<PersistentValue>,
-    expected: PartitionState,
-) -> Result<PartitionTransition> {
-    let state = expect_state(value)?.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-    if state.state() != expected {
-        return Err(Error::new(ErrorKind::Corruption));
-    }
-    Ok(state)
-}
-
-/// Reads and validates one non-`Ready` partition's `LogicalKey::State`.
-async fn read_matching_state<R: LogicalReader>(
+/// Reads one visited partition's authoritative Header.
+async fn read_routing_header<R: LogicalReader>(
     reader: &mut R,
     index: LogicalIndexId,
     tree_key: &TreeKey,
     partition: PartitionKey,
-    expected: PartitionState,
-) -> Result<PartitionTransition> {
-    let value = reader
-        .get(LogicalKey::State {
-            index,
-            tree_key: tree_key.clone(),
-            partition,
-        })
-        .await?;
-    decode_matching_state(value, expected)
-}
-
-/// Reads one visited partition's routing authority on demand, skipping
-/// `LogicalKey::State` when the Header reports steady-state `Ready` (ADR 0019).
-///
-/// Any non-`Ready` Header fetches `LogicalKey::State` and validates
-/// `state.state() == header.state()` fail-closed as `Corruption`.
-async fn read_routing_authority<R: LogicalReader>(
-    reader: &mut R,
-    index: LogicalIndexId,
-    tree_key: &TreeKey,
-    partition: PartitionKey,
-) -> Result<(PartitionHeader, PartitionTransition)> {
-    let header = expect_header(
+) -> Result<PartitionHeader> {
+    expect_header(
         reader
             .get(LogicalKey::Header {
                 index,
@@ -1841,38 +1776,21 @@ async fn read_routing_authority<R: LogicalReader>(
             })
             .await?,
     )?
-    .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-    if header.state() == PartitionState::Ready {
-        return Ok((
-            header,
-            PartitionTransition::Ready {
-                started_at_unix_millis: 0,
-            },
-        ));
-    }
-    let state = read_matching_state(reader, index, tree_key, partition, header.state()).await?;
-    Ok((header, state))
+    .ok_or_else(|| Error::new(ErrorKind::Corruption))
 }
 
-/// Reads routing authorities for one distinct partition wave, skipping
-/// `LogicalKey::State` for steady-state `Ready` partitions (ADR 0019).
-///
-/// Reads only `LogicalKey::Header` for every partition in the wave first
-/// (`get` for a single partition, `batch_get` for multi-partition waves),
-/// then reads `LogicalKey::State` only for partitions whose Header is
-/// non-`Ready` and validates `state.state() == header.state()` fail-closed
-/// as `Corruption`.
-async fn read_routing_authority_batch<R: LogicalReader>(
+/// Reads authoritative Headers for one distinct partition wave in one batch.
+async fn read_routing_header_batch<R: LogicalReader>(
     reader: &mut R,
     index: LogicalIndexId,
     tree_key: &TreeKey,
     partitions: &[PartitionKey],
-) -> Result<Vec<(PartitionHeader, PartitionTransition)>> {
+) -> Result<Vec<PartitionHeader>> {
     match partitions {
         [] => return Ok(Vec::new()),
         &[partition] => {
             return Ok(vec![
-                read_routing_authority(reader, index, tree_key, partition).await?,
+                read_routing_header(reader, index, tree_key, partition).await?,
             ]);
         }
         _ => {}
@@ -1889,45 +1807,10 @@ async fn read_routing_authority_batch<R: LogicalReader>(
     if header_values.len() != partitions.len() {
         return Err(Error::new(ErrorKind::Backend));
     }
-    let mut authorities = Vec::with_capacity(partitions.len());
-    let mut non_ready = Vec::new();
-    for (slot, (&partition, value)) in partitions.iter().zip(header_values).enumerate() {
-        let header = expect_header(value)?.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-        if header.state() != PartitionState::Ready {
-            non_ready.push((slot, partition, header.state()));
-        }
-        authorities.push((
-            header,
-            PartitionTransition::Ready {
-                started_at_unix_millis: 0,
-            },
-        ));
-    }
-    match non_ready.as_slice() {
-        [] => {}
-        &[(slot, partition, expected_state)] => {
-            authorities[slot].1 =
-                read_matching_state(reader, index, tree_key, partition, expected_state).await?;
-        }
-        _ => {
-            let state_keys: Vec<LogicalKey> = non_ready
-                .iter()
-                .map(|&(_, partition, _)| LogicalKey::State {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition,
-                })
-                .collect();
-            let state_values = reader.batch_get(state_keys).await?;
-            if state_values.len() != non_ready.len() {
-                return Err(Error::new(ErrorKind::Backend));
-            }
-            for ((slot, _, expected_state), value) in non_ready.into_iter().zip(state_values) {
-                authorities[slot].1 = decode_matching_state(value, expected_state)?;
-            }
-        }
-    }
-    Ok(authorities)
+    header_values
+        .into_iter()
+        .map(|value| expect_header(value)?.ok_or_else(|| Error::new(ErrorKind::Corruption)))
+        .collect()
 }
 
 #[cfg(test)]
@@ -1950,8 +1833,8 @@ mod tests {
     use crate::storage::keys::{self, MAX_TREE_KEY_BYTES, TreeKey};
     use crate::storage::test_support::{MockReadTxn, pk};
     use crate::storage::values::{
-        ChildEntry, IndexLifecycle, IndexManifest, PartitionHeader, PartitionState,
-        PersistentValue, ValueCodec,
+        ChildEntry, IndexLifecycle, IndexManifest, PartitionCentroid, PartitionHeader,
+        PartitionTransition, PersistentValue, ValueCodec,
     };
 
     use super::{
@@ -1978,17 +1861,25 @@ mod tests {
             IndexManifest::new(IndexLifecycle::Active, index, config, [7; 32]).expect("manifest");
         let tree = TreeKey::encode(&[], &[]).expect("empty tree key");
         let cache = PartitionCache::new(1 << 20);
-        let entries: Vec<ChildEntry> = (0..130_u64)
-            .map(|i| ChildEntry::new(pk(i + 2), vec![i as f32]))
+        let entries: Vec<(crate::api::PartitionKey, ChildEntry)> = (0..130_u64)
+            .map(|i| (pk(i + 2), ChildEntry::new(vec![i as f32])))
             .collect();
-        let header = PartitionHeader::new(2, entries.len() as u32, 5, PartitionState::Ready)
-            .expect("header");
+        let body = InternalBody::try_from_child_entries(&entries, 1, &|| Ok(())).unwrap();
+        let header = PartitionHeader::new_internal(
+            2,
+            entries.len() as u32,
+            5,
+            None,
+            PartitionTransition::Ready,
+            entries.len() as u64,
+            0,
+            0,
+            body.child_digest(),
+        )
+        .expect("header");
         cache.install(
             CacheKey::new(index, tree.clone(), pk(1), PartitionKind::Internal),
-            Arc::new(CachedBody::from_internal_body(
-                5,
-                InternalBody::try_from_child_entries(&entries, 1, &|| Ok(())).unwrap(),
-            )),
+            Arc::new(CachedBody::from_internal_body(5, 2, body)),
         );
 
         let mut reader = ReadLogicalTxn::for_index(MockReadTxn::new(BTreeMap::new()), &manifest);
@@ -2020,11 +1911,13 @@ mod tests {
         assert_eq!(visited, 64);
 
         // Even an empty cached body checks cancellation once.
-        let empty_header = PartitionHeader::new(2, 0, 1, PartitionState::Ready).expect("header");
+        let empty_header =
+            PartitionHeader::new(2, 0, 1, Some(pk(1)), PartitionTransition::Ready).expect("header");
         cache.install(
             CacheKey::new(index, tree.clone(), pk(99), PartitionKind::Internal),
             Arc::new(CachedBody::from_internal_body(
                 1,
+                2,
                 InternalBody::try_from_child_entries(&Vec::new(), 1, &|| Ok(())).unwrap(),
             )),
         );
@@ -2067,42 +1960,65 @@ mod tests {
         };
 
         // Level-3 root -> two 1024-node level-2 parents pk(2) and pk(3).
+        let root_children = [
+            (pk(2), ChildEntry::new(vec![0.0])),
+            (pk(3), ChildEntry::new(vec![1.0])),
+        ];
+        let root_body =
+            InternalBody::try_from_child_entries(&root_children, 1, &|| Ok(())).expect("root body");
         put(
             keys::header_key(index, &tree, pk(1)),
             PersistentValue::PartitionHeader(
-                PartitionHeader::new(3, 2, 1, PartitionState::Ready).expect("root header"),
+                PartitionHeader::new_internal(
+                    3,
+                    2,
+                    1,
+                    None,
+                    PartitionTransition::Ready,
+                    2,
+                    0,
+                    0,
+                    root_body.child_digest(),
+                )
+                .expect("root header"),
             ),
         );
-        put(
-            keys::child_entry_key(index, &tree, pk(1), pk(2)),
-            PersistentValue::ChildEntry(ChildEntry::new(pk(2), vec![0.0])),
-        );
-        put(
-            keys::child_entry_key(index, &tree, pk(1), pk(3)),
-            PersistentValue::ChildEntry(ChildEntry::new(pk(3), vec![1.0])),
-        );
+        for (child, entry) in root_children {
+            put(
+                keys::child_entry_key(index, &tree, pk(1), child),
+                PersistentValue::ChildEntry(entry),
+            );
+        }
 
         // Both level-2 parents own disjoint near leaves plus one shared
         // duplicate far-away child pk(99_999) at centroid 10_000.0.
         let shared_child = pk(99_999);
         let leaf_a = pk(1_000);
-        let leaf_header = PersistentValue::PartitionHeader(
-            PartitionHeader::new(1, 0, 1, PartitionState::Ready).expect("leaf header"),
-        );
         for (parent, base, near_centroid) in [(pk(2), 1_000_u64, 0.0_f32), (pk(3), 3_000, 10.0)] {
-            let header = PartitionHeader::new(2, n, 1, PartitionState::Ready).expect("header");
             let mut children = Vec::with_capacity(n as usize);
-            children.push(ChildEntry::new(pk(base), vec![near_centroid]));
+            children.push((pk(base), ChildEntry::new(vec![near_centroid])));
             for offset in 1..u64::from(n - 1) {
-                children.push(ChildEntry::new(
+                children.push((
                     pk(base + offset),
-                    vec![100.0 + offset as f32],
+                    ChildEntry::new(vec![100.0 + offset as f32]),
                 ));
             }
-            children.push(ChildEntry::new(shared_child, vec![10_000.0]));
+            children.push((shared_child, ChildEntry::new(vec![10_000.0])));
 
             let body =
                 InternalBody::try_from_child_entries(&children, 1, &|| Ok(())).expect("body");
+            let header = PartitionHeader::new_internal(
+                2,
+                n,
+                1,
+                Some(pk(1)),
+                PartitionTransition::Ready,
+                u64::from(n),
+                1,
+                u64::from(n),
+                body.child_digest(),
+            )
+            .expect("header");
             let records = build_records(
                 &body,
                 metric_kernel,
@@ -2123,8 +2039,11 @@ mod tests {
                 keys::header_key(index, &tree, parent),
                 PersistentValue::PartitionHeader(header),
             );
-            for entry in children {
-                let child = entry.child();
+            let leaf_header = PersistentValue::PartitionHeader(
+                PartitionHeader::new(1, 0, 1, Some(parent), PartitionTransition::Ready)
+                    .expect("leaf header"),
+            );
+            for (child, entry) in children {
                 put(
                     keys::child_entry_key(index, &tree, parent, child),
                     PersistentValue::ChildEntry(entry),
@@ -2243,7 +2162,7 @@ mod tests {
         let mut data = BTreeMap::new();
         let mut children = Vec::new();
         let source = pk(10);
-        let root_header = PartitionHeader::new(2, 64, 4, PartitionState::Ready).unwrap();
+        let root_header = PartitionHeader::new(2, 64, 4, None, PartitionTransition::Ready).unwrap();
         data.insert(
             keys::header_key(index, &tree, pk(1)),
             codec
@@ -2252,34 +2171,51 @@ mod tests {
         );
         for i in 0..64_u64 {
             let leaf = pk(10 + i);
-            let entry = ChildEntry::new(leaf, vec![i as f32]);
-            children.push(entry.clone());
+            let entry = ChildEntry::new(vec![i as f32]);
+            children.push((leaf, entry.clone()));
             data.insert(
                 keys::child_entry_key(index, &tree, pk(1), leaf),
                 codec.encode(&PersistentValue::ChildEntry(entry)).unwrap(),
             );
-            let state = if leaf == source {
-                PartitionState::Merging
+            let transition = if leaf == source {
+                PartitionTransition::Merging
             } else {
-                PartitionState::Ready
+                PartitionTransition::Ready
             };
             data.insert(
                 keys::header_key(index, &tree, leaf),
                 codec
                     .encode(&PersistentValue::PartitionHeader(
-                        PartitionHeader::new(1, 2, 1, state).unwrap(),
+                        PartitionHeader::new(1, 2, 1, Some(pk(1)), transition).unwrap(),
                     ))
                     .unwrap(),
             );
         }
 
+        let root_body = InternalBody::try_from_child_entries(&children, 1, &|| Ok(())).unwrap();
+        data.insert(
+            keys::header_key(index, &tree, pk(1)),
+            codec
+                .encode(&PersistentValue::PartitionHeader(
+                    PartitionHeader::new_internal(
+                        2,
+                        children.len() as u32,
+                        4,
+                        None,
+                        PartitionTransition::Ready,
+                        children.len() as u64,
+                        0,
+                        0,
+                        root_body.child_digest(),
+                    )
+                    .unwrap(),
+                ))
+                .unwrap(),
+        );
         let cache = PartitionCache::new(1 << 20);
         cache.install(
             CacheKey::new(index, tree.clone(), pk(1), PartitionKind::Internal),
-            Arc::new(CachedBody::from_internal_body(
-                4,
-                InternalBody::try_from_child_entries(&children, 1, &|| Ok(())).unwrap(),
-            )),
+            Arc::new(CachedBody::from_internal_body(4, 2, root_body)),
         );
 
         // Case 1: Normal top-K selection reads only root Header + <= 16 leaf Headers (not 64!).
@@ -2324,7 +2260,8 @@ mod tests {
                 keys::header_key(index, &tree, leaf),
                 codec
                     .encode(&PersistentValue::PartitionHeader(
-                        PartitionHeader::new(1, 2, 1, PartitionState::Merging).unwrap(),
+                        PartitionHeader::new(1, 2, 1, Some(pk(1)), PartitionTransition::Merging)
+                            .unwrap(),
                     ))
                     .unwrap(),
             );
@@ -2358,7 +2295,8 @@ mod tests {
                 keys::header_key(index, &tree, leaf),
                 codec
                     .encode(&PersistentValue::PartitionHeader(
-                        PartitionHeader::new(1, 2, 1, PartitionState::Merging).unwrap(),
+                        PartitionHeader::new(1, 2, 1, Some(pk(1)), PartitionTransition::Merging)
+                            .unwrap(),
                     ))
                     .unwrap(),
             );
@@ -2479,30 +2417,43 @@ mod tests {
         let kernel = manifest.vector_kernel().unwrap();
         let tree = TreeKey::encode(&[], &[]).unwrap();
         let codec = ValueCodec::for_index(&manifest);
+        let root_children = [
+            (pk(2), ChildEntry::new(vec![0.0_f32])),
+            (pk(3), ChildEntry::new(vec![10.0_f32])),
+        ];
+        let root_body =
+            InternalBody::try_from_child_entries(&root_children, 1, &|| Ok(())).unwrap();
         let mut data = BTreeMap::new();
         data.insert(
             keys::header_key(index, &tree, pk(1)),
             codec
                 .encode(&PersistentValue::PartitionHeader(
-                    PartitionHeader::new(2, 2, 1, PartitionState::Ready).unwrap(),
+                    PartitionHeader::new_internal(
+                        2,
+                        2,
+                        1,
+                        None,
+                        PartitionTransition::Ready,
+                        2,
+                        0,
+                        0,
+                        root_body.child_digest(),
+                    )
+                    .unwrap(),
                 ))
                 .unwrap(),
         );
-        for (leaf, centroid) in [(pk(2), 0.0_f32), (pk(3), 10.0_f32)] {
+        for (leaf, child) in root_children {
             data.insert(
                 keys::child_entry_key(index, &tree, pk(1), leaf),
-                codec
-                    .encode(&PersistentValue::ChildEntry(ChildEntry::new(
-                        leaf,
-                        vec![centroid],
-                    )))
-                    .unwrap(),
+                codec.encode(&PersistentValue::ChildEntry(child)).unwrap(),
             );
             data.insert(
                 keys::header_key(index, &tree, leaf),
                 codec
                     .encode(&PersistentValue::PartitionHeader(
-                        PartitionHeader::new(1, 1, 1, PartitionState::Ready).unwrap(),
+                        PartitionHeader::new(1, 1, 1, Some(pk(1)), PartitionTransition::Ready)
+                            .unwrap(),
                     ))
                     .unwrap(),
             );
@@ -2542,7 +2493,6 @@ mod tests {
                 &tree,
                 kernel,
                 &[&query],
-                100,
                 beam,
                 &cache,
                 None,
@@ -2562,5 +2512,102 @@ mod tests {
             );
             txn.rollback().await;
         }
+
+        // DrainingSplit redirect validation locks ONLY `Header(target)` and
+        // NEVER locks `Header(source)`, preserving conflict isolation against
+        // concurrent `relocate_split_raw_leaf_entries` batches (ADR 0014).
+        let mut draining_data = BTreeMap::new();
+        draining_data.insert(
+            keys::header_key(index, &tree, pk(1)),
+            codec
+                .encode(&PersistentValue::PartitionHeader(
+                    PartitionHeader::new(
+                        1,
+                        4,
+                        2,
+                        None,
+                        PartitionTransition::DrainingSplit {
+                            left: pk(2),
+                            right: pk(3),
+                        },
+                    )
+                    .unwrap(),
+                ))
+                .unwrap(),
+        );
+        for (target, centroid) in [(pk(2), 0.0_f32), (pk(3), 10.0_f32)] {
+            draining_data.insert(
+                keys::header_key(index, &tree, target),
+                codec
+                    .encode(&PersistentValue::PartitionHeader(
+                        PartitionHeader::new(
+                            1,
+                            0,
+                            1,
+                            Some(pk(1)),
+                            PartitionTransition::ReceivingSplit { source: pk(1) },
+                        )
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            );
+            draining_data.insert(
+                keys::centroid_key(index, &tree, target),
+                codec
+                    .encode(&PersistentValue::PartitionCentroid(PartitionCentroid::new(
+                        vec![centroid].into_boxed_slice(),
+                    )))
+                    .unwrap(),
+            );
+        }
+        let plain = Arc::new(Mutex::new(Vec::new()));
+        let locked = Arc::new(Mutex::new(Vec::new()));
+        let mut txn = WriteLogicalTxn::for_index(
+            TrackingWriteTxn {
+                inner: MockReadTxn::new(draining_data),
+                plain_reads: Arc::clone(&plain),
+                locked_reads: Arc::clone(&locked),
+            },
+            &manifest,
+            limits,
+            budget,
+        );
+        let GroupedDescent::Routed(routes) = super::descend_leaves_for_write_preprocessed(
+            &mut txn,
+            &tree,
+            kernel,
+            &[&query],
+            1,
+            &cache,
+            None,
+        )
+        .await
+        .unwrap() else {
+            panic!("routed");
+        };
+        assert_eq!(routes[0].leaf(), pk(2));
+        let mut validation_keys = Vec::new();
+        super::collect_write_validation_keys(&manifest, &tree, &routes, &mut validation_keys);
+        assert_eq!(
+            validation_keys,
+            vec![crate::storage::keys::LogicalKey::Header {
+                index,
+                tree_key: tree.clone(),
+                partition: pk(2),
+            }]
+        );
+        super::validate_routes_for_write(&mut txn, &manifest, &tree, &routes)
+            .await
+            .expect("target ReceivingSplit header validates without locking source");
+        let locked_bytes = locked.lock().unwrap().clone();
+        assert_eq!(
+            locked_bytes.as_slice(),
+            &[Bytes::from(keys::header_key(index, &tree, pk(2)))]
+        );
+        assert!(
+            !locked_bytes.contains(&Bytes::from(keys::header_key(index, &tree, pk(1)))),
+            "DrainingSplit redirect must never lock Header(source)"
+        );
+        txn.rollback().await;
     }
 }

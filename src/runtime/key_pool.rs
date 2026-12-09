@@ -365,7 +365,7 @@ mod tests {
             let mut txn = writes::open_validated_write(&backend, &manifest)
                 .await
                 .expect("open write");
-            tree_manifest::create_tree(&mut txn, &tree_key(bucket), 1)
+            tree_manifest::create_tree(&mut txn, &tree_key(bucket))
                 .await
                 .expect("create tree");
             txn.commit().await.expect("commit tree");

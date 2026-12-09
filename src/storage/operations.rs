@@ -186,6 +186,25 @@ impl LogicalRange {
         )
     }
 
+    /// Selects persistent Structure Maintenance hints in hash-sharding buckets
+    /// `[start_bucket, end_bucket)` (or `[start_bucket, 0xFFFF]` inclusive when
+    /// `end_bucket` is `None`).
+    #[must_use]
+    pub(crate) fn maintenance_hints_bucket_range(
+        manifest: &IndexManifest,
+        start_bucket: u16,
+        end_bucket: Option<u16>,
+    ) -> Self {
+        Self::bind(
+            manifest,
+            keys::maintenance_hint_bucket_range(
+                manifest.logical_index_id(),
+                start_bucket,
+                end_bucket,
+            ),
+        )
+    }
+
     /// Selects Tree Manifests within one planned raw directory range.
     ///
     /// The Tree Key planner owns the bytes of `raw`; this constructor only
@@ -243,27 +262,6 @@ impl LogicalRange {
         )
     }
 
-    /// Selects one internal partition's complete local graph body span:
-    /// Child Entries (when `include_children`), `GraphDescriptor`, and every
-    /// `GraphChunk`, in key order.
-    pub(crate) fn graph_body(
-        manifest: &IndexManifest,
-        tree_key: &TreeKey,
-        partition: crate::api::PartitionKey,
-        include_children: bool,
-    ) -> Result<Self> {
-        Self::bind_partition(
-            manifest,
-            tree_key,
-            keys::graph_body_range(
-                manifest.logical_index_id(),
-                tree_key,
-                partition,
-                include_children,
-            ),
-        )
-    }
-
     /// Scans the complete numbered chunk range of one partition-local graph.
     pub fn graph_chunks(
         manifest: &IndexManifest,
@@ -275,6 +273,39 @@ impl LogicalRange {
             tree_key,
             keys::graph_chunk_range(manifest.logical_index_id(), tree_key, partition),
         )
+    }
+
+    /// Selects every persisted `ChildDelta` owned by one internal partition.
+    pub fn child_deltas(
+        manifest: &IndexManifest,
+        tree_key: &TreeKey,
+        partition: crate::api::PartitionKey,
+    ) -> Result<Self> {
+        Self::bind_partition(
+            manifest,
+            tree_key,
+            keys::child_delta_range(manifest.logical_index_id(), tree_key, partition),
+        )
+    }
+
+    /// Selects the exact inclusive `ChildDelta` epoch window `from_epoch..=to_epoch`
+    /// owned by one internal partition.
+    pub(crate) fn child_deltas_window(
+        manifest: &IndexManifest,
+        tree_key: &TreeKey,
+        partition: crate::api::PartitionKey,
+        from_epoch: u64,
+        to_epoch: u64,
+    ) -> Result<Self> {
+        let raw = keys::child_delta_epoch_range(
+            manifest.logical_index_id(),
+            tree_key,
+            partition,
+            from_epoch,
+            to_epoch,
+        )
+        .ok_or_else(Error::invalid_argument)?;
+        Self::bind_partition(manifest, tree_key, raw)
     }
 
     /// Binds one raw range to the Manifest's Logical Index ID and Tree Key
@@ -302,6 +333,12 @@ impl LogicalRange {
     #[must_use]
     pub(crate) fn prefix(&self) -> &[u8] {
         self.raw.start()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn raw(&self) -> &KeyRange {
+        &self.raw
     }
 }
 
@@ -1314,6 +1351,10 @@ impl fmt::Debug for MutationBuilder<'_> {
     }
 }
 
+/// Conservative affected-data byte ceiling per write transaction (`8 MiB`),
+/// leaving headroom below FoundationDB's `10 MB` hard affected-data limit.
+pub(crate) const MAX_TXN_AFFECTED_BYTES: usize = 8 * 1024 * 1024;
+
 pub(crate) fn mutation_affected_bytes(
     key_len: usize,
     value_len: usize,
@@ -1323,6 +1364,26 @@ pub(crate) fn mutation_affected_bytes(
         .checked_add(key_overhead)
         .and_then(|n| n.checked_mul(3))
         .and_then(|n| n.checked_add(value_len))
+        .and_then(|n| n.checked_add(64))
+        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))
+}
+
+/// Conservative affected-data bytes for one transactional range clear.
+pub(crate) fn clear_range_affected_bytes(
+    start_len: usize,
+    end_len: usize,
+    key_overhead: usize,
+) -> Result<usize> {
+    let endpoints = start_len
+        .checked_add(end_len)
+        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+    endpoints
+        .checked_add(
+            key_overhead
+                .checked_mul(2)
+                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?,
+        )
+        .and_then(|n| n.checked_mul(3))
         .and_then(|n| n.checked_add(64))
         .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))
 }
@@ -1501,6 +1562,64 @@ impl<'manifest, T> WriteLogicalTxn<'manifest, T> {
         };
         MutationBuilder::new(self.binding, self.hard_limits, remaining)
     }
+
+    /// Checks whether applying `builder` plus an optional trailing `clear_range`
+    /// fits within this transaction's remaining mutation count, physical mutation
+    /// bytes (including adapter per-key overhead), and conservative affected-data
+    /// ceiling without mutating transaction state.
+    pub(crate) fn can_apply_with_clear(
+        &self,
+        builder: &MutationBuilder<'_>,
+        clear_range: Option<&LogicalRange>,
+    ) -> bool {
+        let overhead = self.budget.mutation_key_overhead_bytes;
+        let check = || -> Option<bool> {
+            let clear_count = usize::from(clear_range.is_some());
+            let total_mutations = self
+                .size
+                .mutations
+                .checked_add(builder.size.mutations)?
+                .checked_add(clear_count)?;
+            if total_mutations > self.budget.max_mutations {
+                return Some(false);
+            }
+            // Account for adapter physical key overhead on previously applied
+            // point mutations, this builder's point mutations, and both
+            // endpoints of any trailing range clear.
+            let prev_physical = self
+                .size
+                .bytes
+                .checked_add(self.size.mutations.checked_mul(overhead)?)?;
+            let builder_physical = builder
+                .size
+                .bytes
+                .checked_add(builder.size.mutations.checked_mul(overhead)?)?;
+            let (clear_physical, clear_affected) = match clear_range {
+                Some(range) => {
+                    let start_len = range.raw.start().len();
+                    let end_len = range.raw.end().len();
+                    let physical = start_len
+                        .checked_add(end_len)?
+                        .checked_add(overhead.checked_mul(2)?)?;
+                    let affected = clear_range_affected_bytes(start_len, end_len, overhead).ok()?;
+                    (physical, affected)
+                }
+                None => (0, 0),
+            };
+            let total_physical = prev_physical
+                .checked_add(builder_physical)?
+                .checked_add(clear_physical)?;
+            if total_physical > self.budget.max_mutation_bytes {
+                return Some(false);
+            }
+            let total_affected = self
+                .affected_bytes
+                .checked_add(builder.affected_bytes().ok()?)?
+                .checked_add(clear_affected)?;
+            Some(total_affected <= MAX_TXN_AFFECTED_BYTES)
+        };
+        check().unwrap_or(false)
+    }
 }
 
 impl<T> fmt::Debug for WriteLogicalTxn<'_, T> {
@@ -1575,8 +1694,8 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         };
         let codec = self.binding.codec();
         match &key {
-            LogicalKey::Record { id, .. } => codec.validate_vector_record(id, &raw)?,
-            LogicalKey::LeafEntry { id, .. } => codec.validate_leaf_entry(id, &raw)?,
+            LogicalKey::Record { .. } => codec.validate_vector_record(&raw)?,
+            LogicalKey::LeafEntry { .. } => codec.validate_leaf_entry(&raw)?,
             _ => {
                 let _ = codec.decode(&key, raw)?;
             }
@@ -1920,16 +2039,11 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
             .checked_add(range.raw.end().len())
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
         let next = self.size.with_charge(1, bytes, self.budget)?;
-        let range_affected = bytes
-            .checked_add(
-                self.budget
-                    .mutation_key_overhead_bytes
-                    .checked_mul(2)
-                    .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?,
-            )
-            .and_then(|n| n.checked_mul(3))
-            .and_then(|n| n.checked_add(64))
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+        let range_affected = clear_range_affected_bytes(
+            range.raw.start().len(),
+            range.raw.end().len(),
+            self.budget.mutation_key_overhead_bytes,
+        )?;
         let next_affected = self.add_affected(range_affected)?;
         self.raw.clear_range(&range.raw).await?;
         self.affected_bytes = next_affected;
@@ -2251,7 +2365,7 @@ mod tests {
 
         let before = Bytes::from(keys::header_key(id(1), &tree_key, pk(1)));
         let inside_a = Bytes::from(keys::header_key(id(1), &tree_key, pk(2)));
-        let inside_b = Bytes::from(keys::state_key(id(1), &tree_key, pk(2)));
+        let inside_b = Bytes::from(keys::synopsis_key(id(1), &tree_key, pk(2)));
         let after = Bytes::from(keys::header_key(id(1), &tree_key, pk(3)));
         for key in [&before, &inside_a, &inside_b, &after] {
             txn.read_cache.insert(
@@ -2276,7 +2390,7 @@ mod tests {
     async fn apply_final_applies_mutations_without_populating_read_cache() {
         use crate::api::{IndexConfig, Metric};
         use crate::storage::test_support::{empty_tree_key, id, pk};
-        use crate::storage::values::{PartitionHeader, PartitionState};
+        use crate::storage::values::{PartitionHeader, PartitionTransition};
 
         let config = IndexConfig::new(2, Metric::L2).expect("config");
         let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [3; 32]).unwrap();
@@ -2313,7 +2427,7 @@ mod tests {
             ErrorKind::InvalidArgument
         );
 
-        let header = PartitionHeader::new(1, 3, 2, PartitionState::Ready).unwrap();
+        let header = PartitionHeader::new(1, 3, 2, None, PartitionTransition::Ready).unwrap();
         let key = LogicalKey::Header {
             index: id(1),
             tree_key: tree_key.clone(),
@@ -2369,7 +2483,7 @@ mod tests {
         let code = crate::search::rabitq::ValidatedRaBitQ::quantize(&[1.0_f32, 0.5_f32])
             .unwrap()
             .into_bytes();
-        let entry = LeafEntry::new(Bytes::from_static(b"rec-1"), Vec::<Value>::new(), code);
+        let entry = LeafEntry::new(Vec::<Value>::new(), code);
         let raw_entry = Bytes::from(
             ValueCodec::for_index(&manifest)
                 .encode(&PersistentValue::LeafEntry(entry.clone()))
@@ -2465,11 +2579,11 @@ mod tests {
         let codec = ValueCodec::for_index(&manifest);
         let tree_key = empty_tree_key();
         let rec_id = Bytes::from_static(b"rec-1");
-        let rec = VectorRecord::new(rec_id.clone(), [1.0_f32, -2.0_f32], Vec::<Value>::new());
+        let rec = VectorRecord::new([1.0_f32, -2.0_f32], Vec::<Value>::new());
         let code = crate::search::rabitq::ValidatedRaBitQ::quantize(&[1.0_f32, -2.0_f32])
             .unwrap()
             .into_bytes();
-        let leaf = LeafEntry::new(rec_id.clone(), Vec::<Value>::new(), code);
+        let leaf = LeafEntry::new(Vec::<Value>::new(), code);
 
         let rec_key = LogicalKey::Record {
             index: id(1),

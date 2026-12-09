@@ -36,15 +36,17 @@
 //!   adjacent by Record ID.
 //! - `0x03` `TreeManifest`: ends with the canonical Tree Key.
 //! - `0x04` `Partition`: canonical Tree Key, big-endian Partition Key, subkind
-//!   byte (`Header`, `Synopsis`, `State`, `Centroid`, `LeafEntry`, `ChildEntry`,
-//!   `GraphDescriptor`, `GraphChunk`, `DrainHeader`, `DrainSynopsis`), and —
-//!   only for `LeafEntry`, `ChildEntry`, and `GraphChunk` — a terminal Record ID,
-//!   child Partition Key, or chunk ordinal.
+//!   byte (`Header`, `Synopsis`, `Centroid`, `LeafEntry`, `ChildEntry`,
+//!   `GraphDescriptor`, `GraphChunk`, `DrainHeader`, `DrainSynopsis`,
+//!   `ChildDelta`), and — only for `LeafEntry`, `ChildEntry`, `GraphChunk`, and
+//!   `ChildDelta` — a terminal Record ID, child Partition Key, chunk ordinal,
+//!   or cache epoch.
 //! - `0x05` `BuildState`: unified Bulk Build request identity, phase, writer
 //!   fence, failure state, and sealed validation inventory.
 //! - `0x06` `BuildUnit`: `[stage: u8][unit: u32 BE]` per-unit lease and digests.
-//! - `0x07` `MaintenanceHint`: canonical Tree Key and big-endian Partition Key
-//!   identifying a partition with pending Structure Maintenance work.
+//! - `0x07` `MaintenanceHint`: `[bucket: u16 BE][tree_key][partition: u64 BE]`
+//!   identifying a partition with pending Structure Maintenance work, where
+//!   `bucket = xxh3_64(tree_key || partition_be) as u16`.
 //!
 //! # Fail closed
 //!
@@ -63,6 +65,7 @@ use std::fmt;
 use std::ops::Bound;
 
 use bytes::{BufMut, Bytes, BytesMut};
+use xxhash_rust::xxh3::Xxh3;
 
 use crate::api::{DataType, Error, ErrorKind, IndexName, LogicalIndexId, PartitionKey, Result};
 
@@ -106,7 +109,6 @@ const RECORD_PAYLOAD: u8 = 0x02;
 
 const SUB_HEADER: u8 = 0x00;
 const SUB_SYNOPSIS: u8 = 0x01;
-const SUB_STATE: u8 = 0x02;
 const SUB_CENTROID: u8 = 0x03;
 const SUB_LEAF_ENTRY: u8 = 0x04;
 const SUB_CHILD_ENTRY: u8 = 0x05;
@@ -114,6 +116,7 @@ const SUB_GRAPH_DESCRIPTOR: u8 = 0x06;
 const SUB_GRAPH_CHUNK: u8 = 0x07;
 const SUB_DRAIN_HEADER: u8 = 0x08;
 const SUB_DRAIN_SYNOPSIS: u8 = 0x09;
+const SUB_CHILD_DELTA: u8 = 0x0A;
 
 /// A storage-corruption error for a malformed or noncanonical decoded key.
 fn corrupt() -> Error {
@@ -210,16 +213,7 @@ pub enum LogicalKey {
         /// The Partition Key.
         partition: PartitionKey,
     },
-    /// A partition State.
-    State {
-        /// The owning Logical Index ID.
-        index: LogicalIndexId,
-        /// The canonical Tree Key.
-        tree_key: TreeKey,
-        /// The Partition Key.
-        partition: PartitionKey,
-    },
-    /// A partition's immutable centroid.
+    /// A transient centroid persisted only while a split target is `ReceivingSplit`.
     Centroid {
         /// The owning Logical Index ID.
         index: LogicalIndexId,
@@ -270,6 +264,17 @@ pub enum LogicalKey {
         /// The child Partition Key.
         child: PartitionKey,
     },
+    /// One key-only internal partition membership delta at a committed epoch.
+    ChildDelta {
+        /// The owning Logical Index ID.
+        index: LogicalIndexId,
+        /// The canonical Tree Key.
+        tree_key: TreeKey,
+        /// The owning internal Partition Key.
+        partition: PartitionKey,
+        /// The committed internal `cache_epoch` (`>= 1`).
+        epoch: u64,
+    },
     /// A lightweight persistent Structure Maintenance hint for one partition.
     MaintenanceHint {
         /// The owning Logical Index ID.
@@ -297,12 +302,12 @@ impl LogicalKey {
             | Self::Synopsis { index, .. }
             | Self::DrainHeader { index, .. }
             | Self::DrainSynopsis { index, .. }
-            | Self::State { index, .. }
             | Self::Centroid { index, .. }
             | Self::LeafEntry { index, .. }
             | Self::GraphDescriptor { index, .. }
             | Self::GraphChunk { index, .. }
             | Self::ChildEntry { index, .. }
+            | Self::ChildDelta { index, .. }
             | Self::MaintenanceHint { index, .. } => Some(*index),
         }
     }
@@ -315,12 +320,12 @@ impl LogicalKey {
             | Self::Synopsis { tree_key, .. }
             | Self::DrainHeader { tree_key, .. }
             | Self::DrainSynopsis { tree_key, .. }
-            | Self::State { tree_key, .. }
             | Self::Centroid { tree_key, .. }
             | Self::LeafEntry { tree_key, .. }
             | Self::GraphDescriptor { tree_key, .. }
             | Self::GraphChunk { tree_key, .. }
             | Self::ChildEntry { tree_key, .. }
+            | Self::ChildDelta { tree_key, .. }
             | Self::MaintenanceHint { tree_key, .. } => Some(tree_key),
             Self::IndexIdAllocator
             | Self::IndexNameDirectory(_)
@@ -404,14 +409,6 @@ impl fmt::Debug for LogicalKey {
                 .field("tree_key", &"[REDACTED]")
                 .field("partition", partition)
                 .finish(),
-            Self::State {
-                index, partition, ..
-            } => formatter
-                .debug_struct("State")
-                .field("index", index)
-                .field("tree_key", &"[REDACTED]")
-                .field("partition", partition)
-                .finish(),
             Self::Centroid {
                 index, partition, ..
             } => formatter
@@ -457,6 +454,18 @@ impl fmt::Debug for LogicalKey {
                 .field("tree_key", &"[REDACTED]")
                 .field("partition", partition)
                 .field("child", &"[REDACTED]")
+                .finish(),
+            Self::ChildDelta {
+                index,
+                partition,
+                epoch,
+                ..
+            } => formatter
+                .debug_struct("ChildDelta")
+                .field("index", index)
+                .field("tree_key", &"[REDACTED]")
+                .field("partition", partition)
+                .field("epoch", epoch)
                 .finish(),
             Self::MaintenanceHint {
                 index, partition, ..
@@ -916,47 +925,43 @@ pub(crate) fn encode_partition_meta_keys_slab(
     Ok(encoded)
 }
 
-/// One raw key inside [`graph_body_range`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum GraphBodyKey {
-    /// A Child Entry and its child Partition Key.
-    Child(PartitionKey),
-    /// The partition's `GraphDescriptor`.
-    Descriptor,
-    /// A `GraphChunk` and its big-endian `u32` ordinal.
-    Chunk(u32),
+/// Validates one raw `GraphChunk` key against its range prefix and returns the
+/// big-endian `u32` chunk ordinal without allocating a [`LogicalKey`].
+pub(crate) fn parse_raw_graph_chunk_key(prefix: &[u8], raw_key: &[u8]) -> Result<u32> {
+    let suffix = raw_key.strip_prefix(prefix).ok_or_else(corrupt)?;
+    let bytes: [u8; 4] = suffix.try_into().map_err(|_| corrupt())?;
+    Ok(u32::from_be_bytes(bytes))
 }
 
-/// Validates one raw key of a [`graph_body_range`] scan against the owning
-/// partition's key prefix without allocating a [`LogicalKey`].
-pub(crate) fn parse_raw_graph_body_key(
-    partition_prefix: &[u8],
-    raw_key: &[u8],
-) -> Result<GraphBodyKey> {
-    let suffix = raw_key.strip_prefix(partition_prefix).ok_or_else(corrupt)?;
-    match suffix.split_first() {
-        Some((&SUB_CHILD_ENTRY, rest)) => {
-            let bytes: [u8; 8] = rest.try_into().map_err(|_| corrupt())?;
-            PartitionKey::new(u64::from_be_bytes(bytes))
-                .map(GraphBodyKey::Child)
-                .map_err(|_| corrupt())
-        }
-        Some((&SUB_GRAPH_DESCRIPTOR, [])) => Ok(GraphBodyKey::Descriptor),
-        Some((&SUB_GRAPH_CHUNK, rest)) => {
-            let bytes: [u8; 4] = rest.try_into().map_err(|_| corrupt())?;
-            Ok(GraphBodyKey::Chunk(u32::from_be_bytes(bytes)))
-        }
-        _ => Err(corrupt()),
+/// Validates one raw `ChildDelta` key against its `SUB_CHILD_DELTA` prefix and
+/// returns the nonzero big-endian `u64` epoch without allocating a [`LogicalKey`].
+pub(crate) fn parse_raw_child_delta_key(prefix: &[u8], raw_key: &[u8]) -> Result<u64> {
+    child_delta_epoch(raw_key.strip_prefix(prefix).ok_or_else(corrupt)?)
+}
+
+/// Decodes a `ChildDelta` key terminal: exactly one nonzero big-endian `u64` epoch.
+fn child_delta_epoch(terminal: &[u8]) -> Result<u64> {
+    let bytes: [u8; 8] = terminal.try_into().map_err(|_| corrupt())?;
+    match u64::from_be_bytes(bytes) {
+        0 => Err(corrupt()),
+        epoch => Ok(epoch),
     }
 }
 
-/// The partition State key.
+/// Returns the exact `SUB_CHILD_DELTA` prefix bytes for raw `ChildDelta` scans.
 #[must_use]
-pub fn state_key(index: LogicalIndexId, tree_key: &TreeKey, partition: PartitionKey) -> Vec<u8> {
-    partition_subkind_key(index, tree_key, partition, SUB_STATE)
+pub(crate) fn child_delta_prefix(
+    index: LogicalIndexId,
+    tree_key: &TreeKey,
+    partition: PartitionKey,
+) -> Vec<u8> {
+    // Reserve the epoch terminal so `child_delta_key` extends without reallocating.
+    let mut bytes = partition_prefix_with_extra(index, tree_key, partition, 1 + 8);
+    bytes.push(SUB_CHILD_DELTA);
+    bytes
 }
 
-/// The partition's immutable centroid key.
+/// The transient centroid key persisted only while a split target is `ReceivingSplit`.
 #[must_use]
 pub fn centroid_key(index: LogicalIndexId, tree_key: &TreeKey, partition: PartitionKey) -> Vec<u8> {
     partition_subkind_key(index, tree_key, partition, SUB_CENTROID)
@@ -1030,6 +1035,62 @@ pub fn child_entry_key(
     bytes
 }
 
+/// One internal partition's key-only membership delta key at `epoch` (`>= 1`).
+#[must_use]
+pub fn child_delta_key(
+    index: LogicalIndexId,
+    tree_key: &TreeKey,
+    partition: PartitionKey,
+    epoch: u64,
+) -> Vec<u8> {
+    let mut bytes = child_delta_prefix(index, tree_key, partition);
+    bytes.extend_from_slice(&epoch.to_be_bytes());
+    bytes
+}
+
+/// Range containing every persisted `ChildDelta` key for one internal partition.
+#[must_use]
+pub fn child_delta_range(
+    index: LogicalIndexId,
+    tree_key: &TreeKey,
+    partition: PartitionKey,
+) -> KeyRange {
+    partition_subkind_range(index, tree_key, partition, SUB_CHILD_DELTA)
+}
+
+/// Half-open byte range covering inclusive `ChildDelta` epochs
+/// `from_epoch..=to_epoch` for one internal partition.
+///
+/// Returns `None` when `from_epoch == 0` or `from_epoch > to_epoch`.
+#[must_use]
+pub(crate) fn child_delta_epoch_range(
+    index: LogicalIndexId,
+    tree_key: &TreeKey,
+    partition: PartitionKey,
+    from_epoch: u64,
+    to_epoch: u64,
+) -> Option<KeyRange> {
+    if from_epoch == 0 || from_epoch > to_epoch {
+        return None;
+    }
+    let start = child_delta_key(index, tree_key, partition, from_epoch);
+    let end = match to_epoch.checked_add(1) {
+        Some(next) => child_delta_key(index, tree_key, partition, next),
+        None => child_delta_range(index, tree_key, partition).end,
+    };
+    Some(KeyRange::new(start, end))
+}
+
+/// Computes the deterministic `u16` hash-sharding bucket for a
+/// [`LogicalKey::MaintenanceHint`] (`xxh3_64(tree_key || partition_be) as u16`).
+#[must_use]
+pub fn maintenance_hint_bucket(tree_key: &TreeKey, partition: PartitionKey) -> u16 {
+    let mut hasher = Xxh3::new();
+    hasher.update(tree_key.as_bytes());
+    hasher.update(&partition.get().to_be_bytes());
+    hasher.digest() as u16
+}
+
 /// The persistent Structure Maintenance hint key for `partition` in `tree_key`.
 #[must_use]
 pub fn maintenance_hint_key(
@@ -1038,8 +1099,11 @@ pub fn maintenance_hint_key(
     partition: PartitionKey,
 ) -> Vec<u8> {
     let tree_key_bytes = tree_key.as_bytes();
-    let mut bytes = index_prefix_with_extra(index, 1 + tree_key_bytes.len() + PARTITION_KEY_BYTES);
+    let bucket = maintenance_hint_bucket(tree_key, partition);
+    let mut bytes =
+        index_prefix_with_extra(index, 1 + 2 + tree_key_bytes.len() + PARTITION_KEY_BYTES);
     bytes.push(KIND_MAINTENANCE_HINT);
+    bytes.extend_from_slice(&bucket.to_be_bytes());
     bytes.extend_from_slice(tree_key_bytes);
     bytes.extend_from_slice(&partition.get().to_be_bytes());
     bytes
@@ -1047,8 +1111,8 @@ pub fn maintenance_hint_key(
 
 /// Returns one persistent Structure Maintenance hint key's exact encoded length.
 pub(crate) fn maintenance_hint_key_len(tree_key: &TreeKey) -> usize {
-    // Index prefix, maintenance-hint kind, canonical Tree Key, and Partition Key.
-    1 + LOGICAL_INDEX_ID_BYTES + 1 + tree_key.as_bytes().len() + PARTITION_KEY_BYTES
+    // Index prefix, maintenance-hint kind, u16 hash bucket, canonical Tree Key, and Partition Key.
+    1 + LOGICAL_INDEX_ID_BYTES + 1 + 2 + tree_key.as_bytes().len() + PARTITION_KEY_BYTES
 }
 
 /// Encodes one typed Logical Key to canonical bytes.
@@ -1084,11 +1148,6 @@ pub(crate) fn encode_key(key: &LogicalKey) -> Result<Vec<u8>> {
             tree_key,
             partition,
         } => Ok(drain_synopsis_key(*index, tree_key, *partition)),
-        LogicalKey::State {
-            index,
-            tree_key,
-            partition,
-        } => Ok(state_key(*index, tree_key, *partition)),
         LogicalKey::Centroid {
             index,
             tree_key,
@@ -1117,6 +1176,17 @@ pub(crate) fn encode_key(key: &LogicalKey) -> Result<Vec<u8>> {
             partition,
             child,
         } => Ok(child_entry_key(*index, tree_key, *partition, *child)),
+        LogicalKey::ChildDelta {
+            index,
+            tree_key,
+            partition,
+            epoch,
+        } => {
+            if *epoch == 0 {
+                return Err(Error::invalid_argument());
+            }
+            Ok(child_delta_key(*index, tree_key, *partition, *epoch))
+        }
         LogicalKey::MaintenanceHint {
             index,
             tree_key,
@@ -1250,11 +1320,6 @@ fn decode_partition_key(
             tree_key,
             partition,
         }),
-        SUB_STATE if terminal.is_empty() => Ok(LogicalKey::State {
-            index,
-            tree_key,
-            partition,
-        }),
         SUB_GRAPH_DESCRIPTOR if terminal.is_empty() => Ok(LogicalKey::GraphDescriptor {
             index,
             tree_key,
@@ -1290,19 +1355,28 @@ fn decode_partition_key(
                 child,
             })
         }
+        SUB_CHILD_DELTA => Ok(LogicalKey::ChildDelta {
+            index,
+            tree_key,
+            partition,
+            epoch: child_delta_epoch(terminal)?,
+        }),
         _ => Err(corrupt()),
     }
 }
 
 /// Decodes the remainder of a persistent Structure Maintenance hint key starting
-/// at `offset` in `key`.
+/// at `offset` in `key`, failing closed when the embedded hash bucket disagrees
+/// with `(tree_key, partition)`.
 fn decode_maintenance_hint_key(
     types: &[DataType],
     index: LogicalIndexId,
     key: &Bytes,
     offset: usize,
 ) -> Result<LogicalKey> {
-    let rest = key.slice(offset..);
+    let bucket_bytes = take_array::<2>(key.get(offset..).ok_or_else(corrupt)?)?;
+    let bucket = u16::from_be_bytes(bucket_bytes);
+    let rest = key.slice(offset + 2..);
     let (tree_key, tree_key_len) = TreeKey::from_prefix(types, &rest)?;
     let after = &rest[tree_key_len..];
     if after.len() != PARTITION_KEY_BYTES {
@@ -1310,6 +1384,9 @@ fn decode_maintenance_hint_key(
     }
     let partition =
         PartitionKey::new(u64::from_be_bytes(take_array::<8>(after)?)).map_err(|_| corrupt())?;
+    if bucket != maintenance_hint_bucket(&tree_key, partition) {
+        return Err(corrupt());
+    }
     Ok(LogicalKey::MaintenanceHint {
         index,
         tree_key,
@@ -1350,9 +1427,39 @@ pub fn tree_manifest_range(index: LogicalIndexId) -> KeyRange {
 /// The contiguous range of every persistent Structure Maintenance hint in one index.
 #[must_use]
 pub fn maintenance_hint_range(index: LogicalIndexId) -> KeyRange {
-    let mut start = index_prefix_with_extra(index, 1);
-    start.push(KIND_MAINTENANCE_HINT);
-    KeyRange::for_prefix(start)
+    KeyRange::for_prefix(hint_bucket_prefix(index, None))
+}
+
+/// The half-open byte range covering `MaintenanceHint` hash buckets
+/// `[start_bucket, end_bucket)` (or `[start_bucket, 0xFFFF]` inclusive when
+/// `end_bucket` is `None`).
+///
+/// Starting at bucket `0` aligns the lower bound to the exact hint family
+/// prefix so any corrupt truncated hint key sorts inside bucket `0` and fails
+/// closed during ring scans.
+#[must_use]
+pub fn maintenance_hint_bucket_range(
+    index: LogicalIndexId,
+    start_bucket: u16,
+    end_bucket: Option<u16>,
+) -> KeyRange {
+    let start = hint_bucket_prefix(index, (start_bucket != 0).then_some(start_bucket));
+    let end = match end_bucket {
+        Some(end_bucket) => hint_bucket_prefix(index, Some(end_bucket)),
+        None => successor_in_place(hint_bucket_prefix(index, None)),
+    };
+    KeyRange::new(start, end)
+}
+
+/// The `MaintenanceHint` family prefix, optionally extended by one big-endian
+/// hash bucket.
+fn hint_bucket_prefix(index: LogicalIndexId, bucket: Option<u16>) -> Vec<u8> {
+    let mut prefix = index_prefix_with_extra(index, 1 + 2);
+    prefix.push(KIND_MAINTENANCE_HINT);
+    if let Some(bucket) = bucket {
+        prefix.extend_from_slice(&bucket.to_be_bytes());
+    }
+    prefix
 }
 
 /// The contiguous range of every key owned by one partition.
@@ -1382,27 +1489,6 @@ pub(crate) fn leaf_entry_range(
     partition: PartitionKey,
 ) -> KeyRange {
     partition_subkind_range(index, tree_key, partition, SUB_LEAF_ENTRY)
-}
-
-/// The contiguous `[ChildEntry.., GraphDescriptor, GraphChunk..]` span of one
-/// internal partition, starting at the `GraphDescriptor` when
-/// `include_children` is false. Adjacent subkinds let one range leg read a
-/// complete local graph body.
-pub(crate) fn graph_body_range(
-    index: LogicalIndexId,
-    tree_key: &TreeKey,
-    partition: PartitionKey,
-    include_children: bool,
-) -> KeyRange {
-    let first = if include_children {
-        SUB_CHILD_ENTRY
-    } else {
-        SUB_GRAPH_DESCRIPTOR
-    };
-    KeyRange::new(
-        partition_subkind_key(index, tree_key, partition, first),
-        partition_subkind_key(index, tree_key, partition, SUB_GRAPH_CHUNK + 1),
-    )
 }
 
 /// The contiguous range of every Child Entry in one partition.

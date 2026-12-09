@@ -46,7 +46,7 @@ async fn memory_graph_updates_and_commit_recovery() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn graph_topology_commit_faults() {
+async fn graph_maintenance_commit_faults() {
     for fault in [
         CommitFault::Abort,
         CommitFault::UnknownApplied,

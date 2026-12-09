@@ -363,7 +363,6 @@ pub(super) async fn verified_topology<B: Backend>(
         max_entries_by_level: report.topology.max_entries_by_level,
         partition_states: PartitionStateCounts {
             ready: report.topology.partition_states.ready,
-            splitting: report.topology.partition_states.splitting,
             receiving_split: report.topology.partition_states.receiving_split,
             draining_split: report.topology.partition_states.draining_split,
             merging: report.topology.partition_states.merging,

@@ -26,7 +26,7 @@ blocking multi-worker collaboration on large (`10M–10B`) builds.
 4. **Verify exact conservation via 512-bit `LtHash` digests and publish
    atomically.** Internal homomorphic multiset digests prove global ID
    uniqueness, `RecordLocation == LeafEntry` membership, and
-   `Centroid == ChildEntry` closure before sealing `Loaded`. Activation flips
+   `Partition == ChildEntry` tree closure before sealing `Loaded`. Activation flips
    `Building -> Active` atomically (with opt-in pre-activation frozen backend
    validation verified against cryptographic SHA-512 `LtHash::from_kv`).
 

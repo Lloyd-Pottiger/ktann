@@ -8,8 +8,8 @@
 //! was prevented by a depleted budget (ADR 0011).
 //!
 //! Current Child Entries reach non-root partitions in every committed state.
-//! A Splitting root exposes only its body; DrainingSplit also injects both
-//! persisted targets at the root level. ReceivingSplit or Merging roots,
+//! A DrainingSplit root also injects both persisted targets at the root level
+//! directly from its inline Header transition. ReceivingSplit or Merging roots,
 //! missing authority, inconsistent levels or counts, duplicate frontier
 //! references, and duplicate candidate Record IDs are Corruption.
 //!
@@ -30,7 +30,6 @@ use crate::storage::backend::ReadOps;
 use crate::storage::keys::TreeKey;
 use crate::storage::values::{
     DrainHeader, IndexManifest, PartitionHeader, PartitionState, PartitionSynopsis,
-    requires_persisted_graph,
 };
 use crate::storage::{PartitionMetaKey, PartitionMetaKind, ReadLogicalTxn};
 
@@ -225,14 +224,14 @@ async fn fetch_metadata_wave<T: ReadOps>(
 
     let mut raw_values = txn.batch_get_raw(&primary_keys).await?.into_iter();
     let mut headers: Vec<Result<PartitionHeader>> = Vec::with_capacity(entries.len());
-    for (slot_idx, sidecar) in sidecars.iter_mut().enumerate() {
+    for (slot_idx, (entry, sidecar)) in entries.iter().zip(sidecars.iter_mut()).enumerate() {
         headers.push(match prefetched_slot.take_if(|(idx, _)| *idx == slot_idx) {
             Some((_, header)) => Ok(header),
             None => raw_values
                 .next()
                 .flatten()
                 .ok_or_else(|| Error::new(ErrorKind::Corruption))
-                .and_then(PartitionHeader::decode_raw),
+                .and_then(|raw| PartitionHeader::decode_raw_for_partition(entry.partition, raw)),
         });
         if matches!(sidecar, SidecarState::PrimarySynopsisRequested) {
             *sidecar = SidecarState::PrimarySynopsis(raw_values.next().flatten());
@@ -579,9 +578,8 @@ impl Traversal<'_> {
 
     /// Charges one funded visit, then validates and prunes it via
     /// [`partition::prepare`].
-    async fn prepare_visit<'a, T: ReadOps>(
+    fn prepare_visit<'a>(
         &mut self,
-        txn: &mut ReadLogicalTxn<'_, T>,
         context: &VisitContext<'a>,
         entry: FrontierEntry,
         prefetched: PrefetchedMetadata,
@@ -592,14 +590,12 @@ impl Traversal<'_> {
             .checked_add(1)
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
         partition::prepare(
-            txn,
             context,
             &mut self.frontier,
             entry,
             prefetched,
             synopses_to_install,
         )
-        .await
     }
 
     /// Advances funded work until the forest drains or the partition budget stops it.
@@ -819,7 +815,10 @@ impl Traversal<'_> {
         let index = context.manifest.logical_index_id();
         let use_hnsw = context.request.routing_mode == RoutingMode::PartitionLocalHnsw;
         let is_graph_routed = |visit: &PreparedVisit<'_>| {
-            use_hnsw && requires_persisted_graph(visit.header.level(), visit.header.entry_count())
+            use_hnsw
+                && visit.header.level() > 1
+                && visit.header.graph_epoch() > 0
+                && visit.header.entry_count() > 0
         };
         let lookup_keys: Vec<_> = prepared
             .iter()
@@ -864,14 +863,18 @@ impl Traversal<'_> {
                             })
                             .collect();
                         let base_retained = self.frontier.total_retained_bytes(context, 0, 0)?;
-                        graph_batch.insert(GraphBatch::prepare(
-                            context.cache,
-                            context.manifest,
-                            &graph_reqs,
-                            context.execution.working_byte_limit(),
-                            base_retained,
-                            &check,
-                        )?)
+                        graph_batch.insert(
+                            GraphBatch::prepare(
+                                txn,
+                                context.cache,
+                                context.manifest,
+                                &graph_reqs,
+                                context.execution.working_byte_limit(),
+                                base_retained,
+                                &check,
+                            )
+                            .await?,
+                        )
                     }
                 };
                 let remaining = self.remaining_partition_budget(context);
@@ -960,9 +963,8 @@ impl Traversal<'_> {
                         .await?;
                 }
                 let prefetched = meta?;
-                if let Some(visit) = self
-                    .prepare_visit(txn, context, entry, prefetched, &mut synopses_to_install)
-                    .await?
+                if let Some(visit) =
+                    self.prepare_visit(context, entry, prefetched, &mut synopses_to_install)?
                 {
                     if allow_early_stop && entry.is_leaf() {
                         self.sub_batch_counts.increment(entry.tree);
@@ -1037,9 +1039,8 @@ impl Traversal<'_> {
                     self.prefetched_roots.push_back((trailing.tree, meta));
                 }
             }
-            if let Some(visit) = self
-                .prepare_visit(txn, context, entry, prefetched, &mut synopses_to_install)
-                .await?
+            if let Some(visit) =
+                self.prepare_visit(context, entry, prefetched, &mut synopses_to_install)?
             {
                 prepared.push(visit);
             }

@@ -5,7 +5,7 @@
 //! transaction pins the snapshot: the persisted Active Manifest validates
 //! first, and every later check — canonical encodings, tree reachability and
 //! unique incoming references, complete graphs and centroid projections,
-//! exact Header counts and legal State
+//! exact Header counts and legal inline transition
 //! references, Record–Location–Leaf membership, Leaf Entry projection
 //! agreement, conservative Synopses, and allocator high-water marks — reads
 //! that single snapshot. Transaction expiry, deadline, and cancellation
@@ -15,8 +15,8 @@
 //!
 //! One ordered scan of the index-owned key space is an ordered merge:
 //! Record Groups sort before Tree Manifests and partition bodies, and one
-//! partition's bodies sort Header, Synopsis, State, Centroid, then Leaf and
-//! Child Entries. The cross-range join state is the per-record facts map
+//! partition's bodies sort Header, Synopsis, Centroid (transient
+//! `ReceivingSplit` only), then Leaf and Child Entries. The cross-range join state is the per-record facts map
 //! plus the current tree's topology accumulator; every buffer, set, and
 //! transient sort state charges the resident-memory limit. Reaching the
 //! issue, object, or memory limit stops the audit and returns the collected
@@ -29,10 +29,11 @@
 //! - [`VerifyIssueKind::InvalidEncoding`]: a key or value fails canonical
 //!   decoding, or a complete graph fails source/topology validation.
 //! - [`VerifyIssueKind::Reachability`]: a required object is missing (a
-//!   partition Header or State, a leaf's Synopsis, a tree root, an edge
-//!   target, the allocator) or an unowned object exists (a partition without
-//!   a Tree Manifest, an unreachable partition, an internal partition's
-//!   Synopsis, an illegal State reference).
+//!   partition Header, a leaf's Synopsis, a `ReceivingSplit` target's
+//!   transient Centroid or DrainHeader, a tree root, an edge target, the
+//!   allocator) or an unowned object exists (a partition without a Tree
+//!   Manifest, an unreachable partition, an internal partition's Synopsis, a
+//!   stray Centroid outside `ReceivingSplit`, an illegal transition reference).
 //! - [`VerifyIssueKind::Membership`]: a Child Entry edge or Record Group
 //!   membership is invalid or duplicated.
 //! - [`VerifyIssueKind::CountMismatch`]: a stored exact count or high-water
@@ -236,7 +237,6 @@ impl<'m> Context<'m> {
                 let states = &mut self.topology.partition_states;
                 let count = match header.state() {
                     PartitionState::Ready => &mut states.ready,
-                    PartitionState::Splitting => &mut states.splitting,
                     PartitionState::ReceivingSplit => &mut states.receiving_split,
                     PartitionState::DrainingSplit => &mut states.draining_split,
                     PartitionState::Merging => &mut states.merging,
@@ -245,7 +245,6 @@ impl<'m> Context<'m> {
             }
             PersistentValue::DrainHeader(_)
             | PersistentValue::PartitionSynopsis(_)
-            | PersistentValue::PartitionState(_)
             | PersistentValue::PartitionCentroid(_) => {
                 self.counts.partitions = self.counts.partitions.saturating_add(1);
             }
@@ -424,10 +423,10 @@ async fn process_item<B: Backend>(
             | LogicalKey::Synopsis { .. }
             | LogicalKey::DrainHeader { .. }
             | LogicalKey::DrainSynopsis { .. }
-            | LogicalKey::State { .. }
             | LogicalKey::Centroid { .. }
             | LogicalKey::LeafEntry { .. }
             | LogicalKey::ChildEntry { .. }
+            | LogicalKey::ChildDelta { .. }
     ) {
         records.finalize_groups(cx);
     }
@@ -488,24 +487,14 @@ async fn process_item<B: Backend>(
             topology.absorb_drain_synopsis(cx, tree_key, *partition, drain_synopsis);
         }
         (
-            LogicalKey::State {
-                tree_key,
-                partition,
-                ..
-            },
-            PersistentValue::PartitionState(transition),
-        ) => {
-            topology.absorb_state(cx, tree_key, *partition, transition);
-        }
-        (
             LogicalKey::Centroid {
                 tree_key,
                 partition,
                 ..
             },
-            PersistentValue::PartitionCentroid(_),
+            PersistentValue::PartitionCentroid(centroid),
         ) => {
-            topology.absorb_centroid(cx, tree_key, *partition);
+            topology.absorb_centroid(cx, tree_key, *partition, &centroid);
         }
         (
             LogicalKey::LeafEntry {
@@ -535,9 +524,20 @@ async fn process_item<B: Backend>(
                 child,
                 ..
             },
-            PersistentValue::ChildEntry(_),
+            PersistentValue::ChildEntry(entry),
         ) => {
-            topology.absorb_child_entry(cx, tree_key, *partition, *child);
+            topology.absorb_child_entry(cx, tree_key, *partition, *child, &entry, item.value());
+        }
+        (
+            LogicalKey::ChildDelta {
+                tree_key,
+                partition,
+                epoch,
+                ..
+            },
+            PersistentValue::ChildDelta(_),
+        ) => {
+            topology.absorb_child_delta(cx, tree_key, *partition, *epoch);
         }
         // Graph integrity was checked by the graph ledger.
         (LogicalKey::GraphDescriptor { .. }, PersistentValue::GraphDescriptor(_))
@@ -578,12 +578,12 @@ fn partition_key(key: &LogicalKey) -> Option<PartitionKey> {
         | LogicalKey::Synopsis { partition, .. }
         | LogicalKey::DrainHeader { partition, .. }
         | LogicalKey::DrainSynopsis { partition, .. }
-        | LogicalKey::State { partition, .. }
         | LogicalKey::Centroid { partition, .. }
         | LogicalKey::LeafEntry { partition, .. }
         | LogicalKey::ChildEntry { partition, .. }
         | LogicalKey::GraphDescriptor { partition, .. }
-        | LogicalKey::GraphChunk { partition, .. } => Some(*partition),
+        | LogicalKey::GraphChunk { partition, .. }
+        | LogicalKey::ChildDelta { partition, .. } => Some(*partition),
         _ => None,
     }
 }

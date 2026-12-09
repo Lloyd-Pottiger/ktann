@@ -7,8 +7,8 @@ use ktann::storage::backend::{Backend, ScanLimits, WriteTxn};
 use ktann::storage::keys::{self, LogicalKey, TreeKey};
 use ktann::storage::tree_manifest::{self, PartitionKeyReservation, TreeCreation};
 use ktann::storage::values::{
-    IndexLifecycle, IndexManifest, PartitionHeader, PartitionState, PartitionSynopsis,
-    PartitionTransition, PersistentValue, TreeManifest,
+    IndexLifecycle, IndexManifest, PartitionHeader, PartitionSynopsis, PartitionTransition,
+    PersistentValue, TreeManifest,
 };
 
 use crate::support::MemoryBackend;
@@ -18,10 +18,9 @@ async fn create_tree_on(
     backend: &MemoryBackend,
     manifest: &IndexManifest,
     key: &TreeKey,
-    started_at_unix_millis: u64,
 ) -> TreeCreation {
     let mut txn = write_txn(backend, manifest).await;
-    let outcome = tree_manifest::create_tree(&mut txn, key, started_at_unix_millis)
+    let outcome = tree_manifest::create_tree(&mut txn, key)
         .await
         .expect("create");
     txn.commit().await.expect("commit");
@@ -60,7 +59,7 @@ async fn creation_installs_the_manifest_and_the_initial_leaf_root() {
 
     let mut txn = write_txn(&backend, &manifest).await;
     assert_eq!(
-        tree_manifest::create_tree(&mut txn, &key, 123)
+        tree_manifest::create_tree(&mut txn, &key)
             .await
             .expect("create"),
         TreeCreation::Created
@@ -88,7 +87,7 @@ async fn creation_installs_the_manifest_and_the_initial_leaf_root() {
     assert_eq!(
         header,
         PersistentValue::PartitionHeader(
-            PartitionHeader::new(1, 0, 0, PartitionState::Ready).expect("header")
+            PartitionHeader::new(1, 0, 0, None, PartitionTransition::Ready).expect("header")
         )
     );
     assert_eq!(
@@ -105,24 +104,8 @@ async fn creation_installs_the_manifest_and_the_initial_leaf_root() {
         None,
         "Tree-Key-only schema must not persist a Synopsis row"
     );
-    assert_eq!(
-        read_value(
-            &backend,
-            &manifest,
-            LogicalKey::State {
-                index: id(7),
-                tree_key: key.clone(),
-                partition: pk(1),
-            },
-        )
-        .await
-        .expect("root state"),
-        PersistentValue::PartitionState(PartitionTransition::Ready {
-            started_at_unix_millis: 123,
-        })
-    );
 
-    // The directory holds exactly one entry and the root prefix holds only Header and State.
+    // The directory holds exactly one entry and the root prefix holds only Header.
     let mut txn = read_txn(&backend, &manifest).await;
     let directory = txn
         .scan(
@@ -147,9 +130,9 @@ async fn creation_installs_the_manifest_and_the_initial_leaf_root() {
         )
         .await
         .expect("scan root");
-    assert_eq!(root.items().len(), 2);
+    assert_eq!(root.items().len(), 1);
 
-    // Schema with a non-Tree-Key field persists Header, Synopsis, and State (3 keys).
+    // Schema with a non-Tree-Key field persists Header and Synopsis (2 keys).
     let with_non_tk = IndexManifest::new(
         IndexLifecycle::Active,
         id(8),
@@ -167,7 +150,7 @@ async fn creation_installs_the_manifest_and_the_initial_leaf_root() {
     .expect("valid manifest");
     let mut txn = write_txn(&backend, &with_non_tk).await;
     assert_eq!(
-        tree_manifest::create_tree(&mut txn, &key, 456)
+        tree_manifest::create_tree(&mut txn, &key)
             .await
             .expect("create"),
         TreeCreation::Created
@@ -199,7 +182,7 @@ async fn creation_installs_the_manifest_and_the_initial_leaf_root() {
         )
         .await
         .expect("scan root");
-    assert_eq!(root.items().len(), 3);
+    assert_eq!(root.items().len(), 2);
 }
 
 #[tokio::test]
@@ -209,11 +192,11 @@ async fn duplicate_creation_is_idempotent_and_changes_nothing() {
     let key = tree_key(1);
 
     assert_eq!(
-        create_tree_on(&backend, &manifest, &key, 1).await,
+        create_tree_on(&backend, &manifest, &key).await,
         TreeCreation::Created
     );
     assert_eq!(
-        create_tree_on(&backend, &manifest, &key, 2).await,
+        create_tree_on(&backend, &manifest, &key).await,
         TreeCreation::AlreadyExists
     );
 
@@ -221,17 +204,17 @@ async fn duplicate_creation_is_idempotent_and_changes_nothing() {
         read_value(
             &backend,
             &manifest,
-            LogicalKey::State {
+            LogicalKey::Header {
                 index: id(7),
                 tree_key: key,
                 partition: pk(1),
             },
         )
         .await
-        .expect("root state"),
-        PersistentValue::PartitionState(PartitionTransition::Ready {
-            started_at_unix_millis: 1,
-        })
+        .expect("root header"),
+        PersistentValue::PartitionHeader(
+            PartitionHeader::new(1, 0, 0, None, PartitionTransition::Ready).expect("header")
+        )
     );
 }
 
@@ -241,7 +224,7 @@ async fn reservations_are_monotonic_disjoint_and_persistent() {
     let manifest = manifest();
     let key = tree_key(1);
 
-    create_tree_on(&backend, &manifest, &key, 0).await;
+    create_tree_on(&backend, &manifest, &key).await;
 
     let first = reserve_on(&backend, &manifest, &key, 2).await;
     assert_eq!(first.next(), pk(2));
@@ -268,7 +251,7 @@ async fn near_exhaustion_reserves_the_final_suffix_then_reports_exhaustion() {
 
     {
         let mut txn = write_txn(&backend, &manifest).await;
-        tree_manifest::create_tree(&mut txn, &key, 0)
+        tree_manifest::create_tree(&mut txn, &key)
             .await
             .expect("create");
         txn.put(
@@ -315,7 +298,7 @@ async fn reservation_rejects_missing_trees_and_zero_counts() {
 
     {
         let mut txn = write_txn(&backend, &manifest).await;
-        tree_manifest::create_tree(&mut txn, &key, 0)
+        tree_manifest::create_tree(&mut txn, &key)
             .await
             .expect("create");
         txn.commit().await.expect("commit");
@@ -350,7 +333,7 @@ async fn concurrent_creation_installs_exactly_one_tree() {
             tokio::spawn(async move {
                 loop {
                     let mut txn = write_txn(&backend, &manifest).await;
-                    let outcome = tree_manifest::create_tree(&mut txn, &key, 0)
+                    let outcome = tree_manifest::create_tree(&mut txn, &key)
                         .await
                         .expect("create");
                     match txn.commit().await {
@@ -389,7 +372,7 @@ async fn concurrent_reservations_partition_the_keyspace() {
 
     {
         let mut txn = write_txn(&backend, &manifest).await;
-        tree_manifest::create_tree(&mut txn, &key, 0)
+        tree_manifest::create_tree(&mut txn, &key)
             .await
             .expect("create");
         txn.commit().await.expect("commit");
@@ -452,7 +435,7 @@ async fn corruption_fails_closed_on_directory_reads() {
 
     {
         let mut txn = write_txn(&backend, &manifest).await;
-        tree_manifest::create_tree(&mut txn, &key, 0)
+        tree_manifest::create_tree(&mut txn, &key)
             .await
             .expect("create");
         txn.commit().await.expect("commit");
@@ -484,7 +467,7 @@ async fn a_wrong_value_kind_at_the_directory_key_is_corruption() {
     let key = tree_key(1);
 
     let mut txn = write_txn(&backend, &manifest).await;
-    tree_manifest::create_tree(&mut txn, &key, 0)
+    tree_manifest::create_tree(&mut txn, &key)
         .await
         .expect("create");
     txn.commit().await.expect("commit");
@@ -493,7 +476,7 @@ async fn a_wrong_value_kind_at_the_directory_key_is_corruption() {
     // test injects one through the raw backend seam with a canonical encoding.
     let encoded = ktann::storage::values::ValueCodec::for_index(&manifest)
         .encode(&PersistentValue::PartitionHeader(
-            PartitionHeader::new(1, 0, 0, PartitionState::Ready).expect("header"),
+            PartitionHeader::new(1, 0, 0, None, PartitionTransition::Ready).expect("header"),
         ))
         .expect("encode header");
     let mut raw = backend.begin_write().await.expect("begin write");

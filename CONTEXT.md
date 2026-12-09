@@ -93,11 +93,11 @@ A lowest-level partition containing derived index entries for a bounded region o
 _Avoid_: Shard, bucket
 
 **Leaf Entry**:
-A searchable derived projection of one Vector Record within a Leaf Partition, storing the record ID, non-Tree-Key filter fields, and an absolute RaBitQ code.
+A searchable derived projection of one Vector Record within a Leaf Partition, keyed by Record ID and storing non-Tree-Key filter fields and an absolute RaBitQ code.
 _Avoid_: Vector Record, search result
 
 **Local Graph Index**:
-A Logical Index with per-partition local HNSW routing graphs maintained atomically alongside internal Child Entry membership changes.
+A Logical Index with per-partition local HNSW routing graphs maintained asynchronously from committed internal Child Entry membership.
 _Avoid_: Global HNSW graph, staging graph
 
 **Child Entry**:
@@ -125,8 +125,8 @@ A conservative leaf-level summary over synopsis-tracked non-Tree-Key fields that
 _Avoid_: Exact filter, statistics hint
 
 **Partition Header**:
-Small mutable operational metadata recording a partition's level, exact entry count, monotonic cache epoch, and state discriminator.
-_Avoid_: Weak count hint, topology state
+Small mutable operational metadata recording a partition's level, exact entry count, monotonic cache epoch, advisory parent hint, inline transition state, and internal child-membership and graph-freshness metadata.
+_Avoid_: Weak count hint, separate state key
 
 **Partition Cache**:
 A runtime-owned, byte-bounded cache of snapshot-epoch-validated decoded partition bodies, persisted synopses, and validated `Ready`-leaf record vectors.
@@ -137,7 +137,7 @@ A background worker that advances Structure Maintenance.
 _Avoid_: Maintenance owner, leader
 
 **Maintenance Hint**:
-An advisory index-scoped key maintained atomically with actionable Header or State transitions so Fixup Workers recover pending maintenance without search-time writes.
+An advisory index-scoped key maintained atomically with actionable Header transitions so Fixup Workers recover pending maintenance without search-time writes.
 _Avoid_: Durable job queue, lease
 
 **Demand-Driven Maintenance**:
@@ -179,11 +179,11 @@ _Avoid_: Input Snapshot, serving directory
 - A **Logical Index** has one **Index Manifest** until drop completes; **Persistent Format** version is bound in the manifest and never migrated in place.
 - A **Sharded Forest** contains zero or more disjoint trees identified by distinct **Tree Keys**; each existing **Tree Key** has one **Tree Manifest**.
 - A **Vector Record** belongs to one tree selected by its **Tree Key**, has zero or one **Opaque Payload**, and in every committed Active state has one **Record Location** and one corresponding **Leaf Entry** (**Foreground Mutations** update all of them atomically).
-- Every **Leaf Partition** is at level 1 and holds **Leaf Entries**; partitions above level 1 hold **Child Entries**. Every non-root partition has one incoming **Child Entry** in one parent partition (except an unexposed root **Split Target** held exclusively by the root state).
+- Every **Leaf Partition** is at level 1 and holds **Leaf Entries**; partitions above level 1 hold **Child Entries**. Every non-root partition has one incoming **Child Entry** in one parent partition (except a root **Split Target** held exclusively by the root's `DrainingSplit` state until completion).
 - A **Partition Header** tracks an exact entry count; reaching zero is sufficient for structural removal without rescanning entries.
 - **Structure Maintenance** keeps every committed Active topology state searchable without a durable work queue, global owner, or lease; search is strictly read-only, and missed work recovers via **Maintenance Hints**.
 - A **Filter Predicate** enforces exact SQL three-valued eligibility on every returned hit; **Partition Synopses** only prune work conservatively and never replace exact filtering.
-- A **Local Graph Index** binds one snapshot-validated local HNSW graph to each sufficiently large internal partition while preserving the tree as the authoritative storage and maintenance structure.
+- A **Local Graph Index** binds an asynchronously maintained, snapshot-validated local HNSW graph to each sufficiently large internal partition while preserving the tree as the authoritative storage and maintenance structure.
 - A **Search Outcome** is governed by one **Search Budget** across **Tree Fan-out**, traversal, and exact reranking over one consistent backend snapshot; results depend only on the snapshot and budgets, not on **Partition Cache** warmth.
 - **Bulk Build** reserves a hidden `Building` **Logical Index** with a **Build State**, executes across **Coarse Shards** (and optional **Build Units** and **Build Workspace**), verifies exact membership and tree-closure digests, and atomically transitions the index to Active.
 - **Index Verification** runs read-only within one snapshot alongside foreground work and never mutates or repairs persistent state.

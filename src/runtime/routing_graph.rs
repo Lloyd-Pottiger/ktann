@@ -18,6 +18,7 @@ use super::{
 use crate::api::{Error, ErrorKind, OperationOptions, PartitionKey, Result};
 use crate::search::cache::PartitionCache;
 use crate::search::cache::graph::{GraphRead, QueryWorkspace, RoutingGraph};
+use crate::search::local_hnsw::SearchMode;
 use crate::storage::backend::Backend;
 
 /// Bounds inline float-comparison work on an async worker thread for warm
@@ -222,7 +223,7 @@ impl RoutingExecution<'_> {
                 query,
                 |graph| {
                     should_run_hnsw_inline(
-                        graph.children().len(),
+                        graph.live_len(),
                         graph.connectivity(),
                         query_dim,
                         beam,
@@ -265,7 +266,7 @@ impl RoutingExecution<'_> {
         workspace: QueryWorkspace,
         mut on_hit: impl FnMut(usize, PartitionKey, f64),
     ) -> Result<QueryWorkspace> {
-        let (_graph, workspace, offloaded_hits) = self
+        let (workspace, offloaded_hits) = self
             .execute_prefetched_graph(
                 cache,
                 read,
@@ -273,7 +274,7 @@ impl RoutingExecution<'_> {
                 (),
                 |graph| {
                     should_run_hnsw_inline(
-                        graph.children().len(),
+                        graph.live_len(),
                         graph.connectivity(),
                         dimension,
                         beam,
@@ -283,10 +284,11 @@ impl RoutingExecution<'_> {
                 },
                 |(), graph, mut workspace, check| {
                     for &member in members {
-                        graph.write_search_with_workspace(
+                        graph.search_with_workspace(
                             routings[member],
                             beam,
                             WRITE_HNSW_EF,
+                            SearchMode::Write,
                             &mut workspace,
                             check,
                         )?;
@@ -294,7 +296,7 @@ impl RoutingExecution<'_> {
                             on_hit(member, child, distance);
                         }
                     }
-                    Ok((graph, workspace, None))
+                    Ok((workspace, None))
                 },
                 |()| {
                     let limit = || Error::new(ErrorKind::LimitExceeded);
@@ -323,10 +325,11 @@ impl RoutingExecution<'_> {
                                 .iter()
                                 .zip(packed_queries.chunks_exact(dimension))
                             {
-                                let _stats = graph.write_search_with_workspace(
+                                let _stats = graph.search_with_workspace(
                                     query,
                                     beam,
                                     WRITE_HNSW_EF,
+                                    SearchMode::Write,
                                     &mut scratch,
                                     check,
                                 )?;
@@ -334,7 +337,7 @@ impl RoutingExecution<'_> {
                                 hit_counts.push((member, hits.len()));
                                 flat_hits.extend_from_slice(hits);
                             }
-                            Ok((graph, scratch, Some((hit_counts, flat_hits))))
+                            Ok((scratch, Some((hit_counts, flat_hits))))
                         },
                     )
                 },
@@ -387,7 +390,14 @@ fn execute_graph_routing(
 ) -> Result<QueryWorkspace> {
     #[cfg(feature = "benchmark")]
     let started = std::time::Instant::now();
-    let stats = graph.search_with_workspace(query, beam, ef_search, &mut workspace, check)?;
+    let stats = graph.search_with_workspace(
+        query,
+        beam,
+        ef_search,
+        SearchMode::Query,
+        &mut workspace,
+        check,
+    )?;
     #[cfg(feature = "benchmark")]
     {
         ::metrics::counter!("ktann.routing.distances").increment(stats.distances as u64);

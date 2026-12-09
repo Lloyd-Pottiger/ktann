@@ -49,7 +49,7 @@ use crate::api::{
 };
 use crate::observe::labels::{MutationStage, Operation};
 use crate::observe::metrics;
-use crate::runtime::lifecycle::{RetryPolicy, now_unix_millis};
+use crate::runtime::lifecycle::RetryPolicy;
 use crate::runtime::{OperationContext, writes};
 use crate::search::numeric::VectorKernel;
 use crate::search::rabitq::ValidatedRaBitQ;
@@ -143,7 +143,6 @@ async fn apply_all<T: WriteTxn>(
 ) -> Result<writes::StepControl<MutationReport>> {
     debug_assert_eq!(mutations.len(), prepared.len());
     let manifest = txn.require_manifest()?;
-    let started_at = now_unix_millis();
 
     // RTT 1 (Upsert/Delete/mixed batches): hoist `[Record(id), Location(id)]`
     // `for_update` into the earliest round trip (and piggyback Insert
@@ -155,26 +154,17 @@ async fn apply_all<T: WriteTxn>(
     // Grouped tree descent per distinct Tree Key (without issuing a separate
     // per-tree validation RTT yet).
     let routing_timer = metrics::mutation_stage_started(MutationStage::Routing);
-    let (routed_groups, targets) = match route_all(
-        txn,
-        kernel,
-        prepared,
-        started_at,
-        write_beam_size,
-        cache,
-        control,
-    )
-    .await?
-    {
-        RouteAll::Routed { groups, targets } => (groups, targets),
-        // Routing queued no writes (except possibly lazy tree creation which
-        // rolls back with the attempt); retry under the shared bounded policy.
-        RouteAll::NoReadyMergeTarget => return Ok(writes::StepControl::Retry),
-    };
+    let (routed_groups, targets) =
+        match route_all(txn, kernel, prepared, write_beam_size, cache, control).await? {
+            RouteAll::Routed { groups, targets } => (groups, targets),
+            // Routing queued no writes (except possibly lazy tree creation which
+            // rolls back with the attempt); retry under the shared bounded policy.
+            RouteAll::NoReadyMergeTarget => return Ok(writes::StepControl::Retry),
+        };
     drop(routing_timer);
 
     // Combined single `warm_for_update` RTT merging ALL route validation keys
-    // (`Header(target)`, `ChildEntry(parent, target)` / `State(source)`) and
+    // (`Header(target)` plus optional `ChildEntry(parent, target)`) and
     // ALL remaining membership read keys (`Record(id)` on Insert-only batches,
     // target `Synopsis`, source `LeafEntry`, cross-leaf / delete source
     // `Header`). Keys already locked earlier (e.g. hoisted `Record(id)` /
@@ -292,21 +282,17 @@ async fn hoist_record_locations<T: WriteTxn>(
                     .next()
                     .ok_or_else(|| Error::new(ErrorKind::Backend))?;
             }
-            Mutation::Upsert(record) => {
+            Mutation::Upsert(_) => {
                 let raw_record = raw_iter
                     .next()
                     .ok_or_else(|| Error::new(ErrorKind::Backend))?;
                 let raw_location = raw_iter
                     .next()
                     .ok_or_else(|| Error::new(ErrorKind::Backend))?;
-                expected[position] = membership::classify_raw_location_pair(
-                    codec,
-                    record.id(),
-                    raw_record,
-                    raw_location,
-                );
+                expected[position] =
+                    membership::classify_raw_location_pair(codec, raw_record, raw_location);
             }
-            Mutation::Delete(id) => {
+            Mutation::Delete(_) => {
                 let raw_record = raw_iter
                     .next()
                     .ok_or_else(|| Error::new(ErrorKind::Backend))?;
@@ -317,7 +303,7 @@ async fn hoist_record_locations<T: WriteTxn>(
                 // corrupt pairs defer to `delete_record_in_batch` so the
                 // checked delete path preserves `NotFound` vs `Corruption`.
                 if let Ok(Some(location)) =
-                    membership::classify_raw_location_pair(codec, id, raw_record, raw_location)
+                    membership::classify_raw_location_pair(codec, raw_record, raw_location)
                 {
                     expected[position] = Ok(Some(location));
                 }
@@ -358,7 +344,6 @@ async fn route_all<'a, T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     kernel: &VectorKernel,
     prepared: &'a [Option<PreparedRecord>],
-    started_at: u64,
     write_beam_size: u32,
     cache: &crate::search::cache::PartitionCache,
     control: Option<&crate::runtime::routing_graph::RoutingExecution<'_>>,
@@ -392,7 +377,6 @@ async fn route_all<'a, T: WriteTxn>(
             group.tree_key,
             kernel,
             &routings,
-            started_at,
             write_beam_size,
             cache,
             control,
@@ -603,13 +587,12 @@ impl PreparedRecord {
         let routing = kernel.preprocess(record.vector())?;
         let rabitq = ValidatedRaBitQ::quantize(&routing)?;
         let codec = ValueCodec::for_index(manifest);
-        let encoded_record =
-            codec.encode_vector_record_parts(record.id(), record.vector(), record.fields())?;
+        let encoded_record = codec.encode_vector_record_parts(record.vector(), record.fields())?;
         let encoded_payload = record
             .payload()
             .map(|payload| codec.encode_opaque_payload_bytes(payload))
             .transpose()?;
-        let encoded_entry = codec.encode_leaf_entry_parts(record.id(), &leaf_fields, &rabitq)?;
+        let encoded_entry = codec.encode_leaf_entry_parts(&leaf_fields, &rabitq)?;
         let synopsis_fields = if manifest.has_synopsis() {
             leaf_fields
         } else {

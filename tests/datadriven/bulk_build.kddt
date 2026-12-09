@@ -71,7 +71,7 @@ r000022: 2.0041
 r000042: 2.0330
 usage: scanned_tree_keys=1 visited_partitions=11 visited_leaf_entries=23
 
-# Online mutations work seamlessly on a Bulk-Built index and survive restart.
+# Online mutations work on a Bulk-Built index and survive restart.
 insert tree=1
 online1: [0,0,0,0] f1=99.5 payload=live
 ----

@@ -326,7 +326,7 @@ impl<B: Backend> Index<B> {
     ///
     /// The audit validates the persisted Active Manifest and then checks one
     /// consistent backend snapshot: canonical encodings, tree reachability
-    /// and unique incoming references, exact Header counts and legal State
+    /// and unique incoming references, exact Header counts and legal transition
     /// references, Record–Location–Leaf membership, Leaf Entry projection
     /// agreement, conservative Synopses, partition-local graphs, and allocator
     /// high-water marks. It never mutates or repairs persistent data, and

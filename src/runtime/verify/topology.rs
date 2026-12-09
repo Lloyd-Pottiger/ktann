@@ -1,37 +1,44 @@
-//! Tree Manifest, topology, exact-count, State-reference, and Synopsis
-//! checks.
+//! Tree Manifest, topology, exact-count, transition-reference, transient
+//! Centroid, and Synopsis checks.
 //!
 //! Partition bodies sort by Tree Key, Partition Key, then subkind — Header,
-//! Synopsis, State, Centroid, Leaf Entries, Child Entries — so the ordered
-//! scan accumulates at most one partition and one tree at a time. Closing a
-//! partition checks its Header/State pair, exact entry count, and — for a
-//! leaf — the conservative Synopsis recomputed streaming from its Leaf
-//! Entries. Closing a tree checks the allocator high-water mark, the unique
-//! incoming Child Entry of every non-root partition (a root being split owns
-//! its two targets without edges), legal State references, and root-down
-//! reachability.
+//! Synopsis, Centroid (transient `ReceivingSplit` only), Leaf Entries, Child
+//! Entries — so the ordered scan accumulates at most one partition and one
+//! tree at a time. Closing a partition checks its authoritative Header,
+//! transient `Centroid` presence (`iff state == ReceivingSplit`), `DrainHeader`
+//! binding, exact entry count, and — for a leaf — the conservative Synopsis
+//! recomputed streaming from its Leaf Entries. Closing a tree checks the
+//! allocator high-water mark, the unique incoming Child Entry of every
+//! non-root partition (a root being split owns its two targets without edges),
+//! transient `Centroid` agreement with parent `ChildEntry.model()`, legal
+//! transition references, and root-down reachability.
 //!
 //! The invariants mirror the writer contract: only leaves carry a Synopsis
-//! (an internal root's obsolete Synopsis is deleted at promotion), a
-//! `Splitting` target may legitimately be unexposed, and a `DrainingSplit`
-//! target is published and must exist.
+//! (an internal root's obsolete Synopsis is deleted at promotion), only
+//! `ReceivingSplit` targets carry `LogicalKey::Centroid`, and every
+//! `DrainingSplit` target is published and must exist.
 
 use std::cmp::Ordering;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
+use xxhash_rust::xxh3::Xxh3;
 
 use crate::api::{PartitionKey, VerifyIssueKind, typed_order};
 use crate::storage::keys::TreeKey;
 use crate::storage::topology::root_partition;
 use crate::storage::values::{
-    DrainHeader, FieldSynopsis, IndexManifest, LeafEntry, PartitionHeader, PartitionSynopsis,
-    PartitionTransition, TreeManifest,
+    CHILD_DELTA_WINDOW, ChildEntry, DrainHeader, FieldSynopsis, IndexManifest, LeafEntry,
+    PartitionCentroid, PartitionHeader, PartitionState, PartitionSynopsis, PartitionTransition,
+    TreeManifest, child_entry_digest_from_raw,
 };
 
 use super::Context;
 use super::records::RecordLedger;
+
+/// Domain seed for transient `ReceivingSplit` centroid consistency fingerprints.
+const CENTROID_FINGERPRINT_SEED: u64 = 0x4b54_414e_4e01_6704;
 
 /// One decoded Leaf Entry with its key context.
 pub(super) struct LeafEntryItem<'a> {
@@ -47,7 +54,8 @@ pub(super) struct LeafEntryItem<'a> {
 struct PartitionFacts {
     partition: PartitionKey,
     header: Option<PartitionHeader>,
-    transition: Option<PartitionTransition>,
+    /// Transient `LogicalKey::Centroid` fingerprint, valid iff `ReceivingSplit`.
+    centroid_fingerprint: Option<[u8; 16]>,
     /// The stored Synopsis, retained for the leaf conservatism check.
     synopsis: Option<PartitionSynopsis>,
     /// The split-drain sidecar Header, valid iff level-1 `ReceivingSplit`.
@@ -58,6 +66,13 @@ struct PartitionFacts {
     recomputed: PartitionSynopsis,
     leaf_entries: u64,
     child_entries: u64,
+    /// Commutative homomorphic wrapping sum over scanned `ChildEntry` payloads.
+    child_digest_sum: u128,
+    /// Streaming `ChildDelta` epoch-window tracker (zero heap allocation).
+    child_delta_count: u64,
+    child_delta_first: Option<u64>,
+    child_delta_last: Option<u64>,
+    child_delta_noncontiguous: bool,
     /// The bytes this accumulator charges the memory limit.
     charged: u64,
 }
@@ -67,13 +82,18 @@ impl PartitionFacts {
         Self {
             partition,
             header: None,
-            transition: None,
+            centroid_fingerprint: None,
             synopsis: None,
             drain_header: None,
             drain_synopsis: None,
             recomputed: PartitionSynopsis::empty(manifest),
             leaf_entries: 0,
             child_entries: 0,
+            child_digest_sum: 0,
+            child_delta_count: 0,
+            child_delta_first: None,
+            child_delta_last: None,
+            child_delta_noncontiguous: false,
             charged: (size_of::<PartitionFacts>() as u64).saturating_add(synopsis_estimate),
         }
     }
@@ -85,8 +105,10 @@ impl PartitionFacts {
 struct PartitionSummary {
     /// The level from the Header; `None` when the Header is missing.
     level: Option<u32>,
-    /// The persisted State; `None` when the State is missing.
+    /// The persisted inline transition; `None` when the Header is missing.
     transition: Option<PartitionTransition>,
+    /// The transient `LogicalKey::Centroid` fingerprint when present.
+    centroid_fingerprint: Option<[u8; 16]>,
 }
 
 /// The accumulated topology of the tree currently being scanned.
@@ -95,8 +117,8 @@ struct TreeWalk {
     manifest: Option<TreeManifest>,
     /// One summary per partition holding any body, in Partition Key order.
     partitions: BTreeMap<PartitionKey, PartitionSummary>,
-    /// The recorded Child Entry edges as `(parent, child)`.
-    edges: Vec<(PartitionKey, PartitionKey)>,
+    /// The recorded Child Entry edges as `(parent, child, centroid_fingerprint)`.
+    edges: Vec<(PartitionKey, PartitionKey, [u8; 16])>,
     current: Option<PartitionFacts>,
     /// The resident estimate of one in-memory Partition Synopsis.
     synopsis_estimate: u64,
@@ -206,29 +228,20 @@ impl TopologyLedger {
         }
     }
 
-    /// Notes one decoded partition State.
-    pub(super) fn absorb_state(
-        &mut self,
-        cx: &mut Context<'_>,
-        tree_key: &TreeKey,
-        partition: PartitionKey,
-        transition: PartitionTransition,
-    ) {
-        self.open_partition(cx, tree_key, partition);
-        if let Some(facts) = self.current_facts() {
-            facts.transition = Some(transition);
-        }
-    }
-
-    /// Notes one decoded partition centroid; the audit checks no centroid
-    /// invariant, but the body still registers its partition's existence.
+    /// Notes one decoded transient partition centroid and records its canonical
+    /// fingerprint so `close_partition` and `check_tree` can enforce
+    /// `ReceivingSplit`-only existence and parent `ChildEntry` agreement.
     pub(super) fn absorb_centroid(
         &mut self,
         cx: &mut Context<'_>,
         tree_key: &TreeKey,
         partition: PartitionKey,
+        centroid: &PartitionCentroid,
     ) {
         self.open_partition(cx, tree_key, partition);
+        if let Some(facts) = self.current_facts() {
+            facts.centroid_fingerprint = Some(centroid_fingerprint(centroid));
+        }
     }
 
     /// Notes one decoded Leaf Entry: counts it, expands the recomputed
@@ -272,13 +285,16 @@ impl TopologyLedger {
         records.join_leaf_entry(cx, tree_key, partition, id, item.raw_value);
     }
 
-    /// Notes one decoded Child Entry: counts it and records its edge.
+    /// Notes one decoded Child Entry: counts it, folds its homomorphic digest,
+    /// and records its edge and centroid fingerprint.
     pub(super) fn absorb_child_entry(
         &mut self,
         cx: &mut Context<'_>,
         tree_key: &TreeKey,
         partition: PartitionKey,
         child: PartitionKey,
+        entry: &ChildEntry,
+        raw_value: &[u8],
     ) {
         self.open_partition(cx, tree_key, partition);
         if cx.truncated() {
@@ -291,6 +307,9 @@ impl TopologyLedger {
             return;
         };
         facts.child_entries = facts.child_entries.saturating_add(1);
+        facts.child_digest_sum = facts
+            .child_digest_sum
+            .wrapping_add(child_entry_digest_from_raw(child, raw_value));
         if facts.header.is_some_and(|header| header.level() == 1) || child == partition {
             // A leaf holds a Child Entry, or a partition parents itself.
             cx.issue(
@@ -305,8 +324,35 @@ impl TopologyLedger {
         if cx.truncated() {
             return;
         }
-        walk.edges.push((partition, child));
+        walk.edges
+            .push((partition, child, centroid_fingerprint(entry.model())));
         walk.charged = walk.charged.saturating_add(edge_bytes());
+    }
+
+    /// Notes one decoded `ChildDelta` epoch under `partition`.
+    pub(super) fn absorb_child_delta(
+        &mut self,
+        cx: &mut Context<'_>,
+        tree_key: &TreeKey,
+        partition: PartitionKey,
+        epoch: u64,
+    ) {
+        self.open_partition(cx, tree_key, partition);
+        if cx.truncated() {
+            return;
+        }
+        if let Some(facts) = self.current_facts() {
+            if let Some(prev) = facts.child_delta_last
+                && prev.checked_add(1) != Some(epoch)
+            {
+                facts.child_delta_noncontiguous = true;
+            }
+            if facts.child_delta_first.is_none() {
+                facts.child_delta_first = Some(epoch);
+            }
+            facts.child_delta_last = Some(epoch);
+            facts.child_delta_count = facts.child_delta_count.saturating_add(1);
+        }
     }
 
     /// Closes the open tree and reports every unclaimed Tree Manifest: its
@@ -404,21 +450,16 @@ impl TreeWalk {
         self.current = Some(facts);
     }
 
-    /// Closes the open partition: checks its Header/State pair, exact entry
-    /// count, and Synopsis rules, then retains its summary for the
-    /// tree-level checks.
+    /// Closes the open partition: checks its authoritative Header, transient
+    /// `Centroid` rule (`iff ReceivingSplit`), exact entry count, and Synopsis
+    /// rules, then retains its summary for the tree-level checks.
     fn close_partition(&mut self, cx: &mut Context<'_>) {
         let Some(facts) = self.current.take() else {
             return;
         };
         let partition = facts.partition;
-        // A partition requires its Header and State, and the pair must agree
-        // on the State discriminator.
-        let pair_consistent = matches!(
-            (facts.header, facts.transition),
-            (Some(header), Some(transition)) if transition.state() == header.state()
-        );
-        if !pair_consistent {
+        // Every partition with any body keys must carry its authoritative Header.
+        if facts.header.is_none() {
             cx.issue(
                 VerifyIssueKind::Reachability,
                 Some(&self.tree_key),
@@ -428,6 +469,25 @@ impl TreeWalk {
         }
         if let Some(header) = facts.header {
             cx.note_actionable_partition(partition, header);
+            if header.validate_for_partition(partition).is_err() {
+                cx.issue(
+                    VerifyIssueKind::InvalidEncoding,
+                    Some(&self.tree_key),
+                    Some(partition),
+                    None,
+                );
+            }
+            // Transient `LogicalKey::Centroid` exists if and only if the
+            // partition is `ReceivingSplit`.
+            let expects_centroid = header.state() == PartitionState::ReceivingSplit;
+            if facts.centroid_fingerprint.is_some() != expects_centroid {
+                cx.issue(
+                    VerifyIssueKind::Reachability,
+                    Some(&self.tree_key),
+                    Some(partition),
+                    None,
+                );
+            }
             let has_synopsis = cx.manifest.has_synopsis();
             let expects_drain_sidecar = header.has_drain_sidecar();
             let expects_drain_synopsis = expects_drain_sidecar && has_synopsis;
@@ -456,15 +516,30 @@ impl TreeWalk {
                             header.entry_count(),
                             drain_header.entry_count(),
                         );
-                        match header.with_drain(drain_header) {
-                            Ok(effective)
-                                if facts.leaf_entries == u64::from(effective.entry_count()) => {}
-                            _ => cx.issue(
-                                VerifyIssueKind::CountMismatch,
+                        let source_matches = matches!(
+                            header.transition(),
+                            PartitionTransition::ReceivingSplit { source }
+                                if drain_header.source() == source
+                        );
+                        if !source_matches {
+                            cx.issue(
+                                VerifyIssueKind::Reachability,
                                 Some(&self.tree_key),
                                 Some(partition),
                                 None,
-                            ),
+                            );
+                        } else {
+                            match header.with_drain(drain_header) {
+                                Ok(effective)
+                                    if facts.leaf_entries == u64::from(effective.entry_count()) => {
+                                }
+                                _ => cx.issue(
+                                    VerifyIssueKind::CountMismatch,
+                                    Some(&self.tree_key),
+                                    Some(partition),
+                                    None,
+                                ),
+                            }
                         }
                     }
                 } else if facts.leaf_entries != u64::from(header.entry_count()) {
@@ -526,11 +601,51 @@ impl TreeWalk {
                         None,
                     );
                 }
+                if facts.child_delta_count > 0 {
+                    // Leaves never carry `ChildDelta` keys.
+                    cx.issue(
+                        VerifyIssueKind::Membership,
+                        Some(&self.tree_key),
+                        Some(partition),
+                        None,
+                    );
+                }
             } else {
                 let expected = u64::from(header.entry_count());
                 if facts.child_entries != expected {
                     cx.issue(
                         VerifyIssueKind::CountMismatch,
+                        Some(&self.tree_key),
+                        Some(partition),
+                        None,
+                    );
+                }
+                if facts.child_digest_sum.to_be_bytes() != header.child_digest() {
+                    cx.issue(
+                        VerifyIssueKind::Membership,
+                        Some(&self.tree_key),
+                        Some(partition),
+                        None,
+                    );
+                }
+                let ce = header.cache_epoch();
+                let deltas_valid = if ce == 0 {
+                    facts.child_delta_count == 0
+                } else if facts.child_delta_count == 0 {
+                    // Bulk-built internal partitions start at `cache_epoch = 1`
+                    // with zero `ChildDelta`s; every subsequent epoch writes one.
+                    ce == 1
+                } else {
+                    let min_epoch = ce.saturating_sub(CHILD_DELTA_WINDOW).saturating_add(1);
+                    !facts.child_delta_noncontiguous
+                        && facts
+                            .child_delta_first
+                            .is_some_and(|first| first >= min_epoch)
+                        && facts.child_delta_last == Some(ce)
+                };
+                if !deltas_valid {
+                    cx.issue(
+                        VerifyIssueKind::Membership,
                         Some(&self.tree_key),
                         Some(partition),
                         None,
@@ -558,7 +673,8 @@ impl TreeWalk {
             partition,
             PartitionSummary {
                 level: facts.header.map(|header| header.level()),
-                transition: facts.transition,
+                transition: facts.header.map(|header| header.transition()),
+                centroid_fingerprint: facts.centroid_fingerprint,
             },
         );
     }
@@ -579,7 +695,7 @@ impl TreeWalk {
     }
 
     /// Runs the tree-level checks: allocator high-water mark, root
-    /// existence, unique incoming references, legal State references, and
+    /// existence, unique incoming references, legal transition references, and
     /// root-down reachability.
     fn check_tree(&self, cx: &mut Context<'_>) {
         let tree_key = &self.tree_key;
@@ -623,10 +739,12 @@ impl TreeWalk {
         }
 
         // Every edge: the target must exist, the parent must sit exactly one
-        // level above, and no child may have two incoming references.
+        // level above, no child may have two incoming references, and any
+        // transient `ReceivingSplit` Centroid on the child must match the
+        // parent's `ChildEntry.model()`.
         let mut children: BTreeMap<PartitionKey, Vec<PartitionKey>> = BTreeMap::new();
         let mut incoming: BTreeMap<PartitionKey, PartitionKey> = BTreeMap::new();
-        for (parent, child) in &self.edges {
+        for (parent, child, expected_centroid) in &self.edges {
             if cx.truncated() {
                 return;
             }
@@ -641,16 +759,28 @@ impl TreeWalk {
             }
             if let (Some(parent_summary), Some(child_summary)) =
                 (self.partitions.get(parent), self.partitions.get(child))
-                && let (Some(parent_level), Some(child_level)) =
-                    (parent_summary.level, child_summary.level)
-                && parent_level != child_level.saturating_add(1)
             {
-                cx.issue(
-                    VerifyIssueKind::Membership,
-                    Some(tree_key),
-                    Some(*parent),
-                    None,
-                );
+                if let (Some(parent_level), Some(child_level)) =
+                    (parent_summary.level, child_summary.level)
+                    && parent_level != child_level.saturating_add(1)
+                {
+                    cx.issue(
+                        VerifyIssueKind::Membership,
+                        Some(tree_key),
+                        Some(*parent),
+                        None,
+                    );
+                }
+                if let Some(actual_centroid) = child_summary.centroid_fingerprint
+                    && actual_centroid != *expected_centroid
+                {
+                    cx.issue(
+                        VerifyIssueKind::Membership,
+                        Some(tree_key),
+                        Some(*parent),
+                        None,
+                    );
+                }
             }
             match incoming.entry(*child) {
                 Entry::Occupied(_) => {
@@ -669,7 +799,7 @@ impl TreeWalk {
 
         // Unique incoming reference: every non-root partition has exactly
         // one, except the two targets of a root split in flight, which the
-        // root's State owns without edges.
+        // root Header's inline transition owns without edges.
         let root_targets = self
             .partitions
             .get(&root)
@@ -692,13 +822,13 @@ impl TreeWalk {
             }
         }
 
-        // Legal State references.
+        // Legal inline transition references.
         for (partition, summary) in &self.partitions {
             if cx.truncated() {
                 return;
             }
             match summary.transition {
-                Some(PartitionTransition::ReceivingSplit { source, .. }) => {
+                Some(PartitionTransition::ReceivingSplit { source }) => {
                     let names_back = self
                         .partitions
                         .get(&source)
@@ -714,12 +844,7 @@ impl TreeWalk {
                         );
                     }
                 }
-                Some(PartitionTransition::Splitting { left, right, .. })
-                | Some(PartitionTransition::DrainingSplit { left, right, .. }) => {
-                    let draining = matches!(
-                        summary.transition,
-                        Some(PartitionTransition::DrainingSplit { .. })
-                    );
+                Some(PartitionTransition::DrainingSplit { left, right }) => {
                     for target in [left, right] {
                         if cx.truncated() {
                             return;
@@ -745,7 +870,7 @@ impl TreeWalk {
                             Some(target_summary) => {
                                 let names_back = matches!(
                                     target_summary.transition,
-                                    Some(PartitionTransition::ReceivingSplit { source, .. })
+                                    Some(PartitionTransition::ReceivingSplit { source })
                                         if source == *partition
                                 );
                                 if !names_back {
@@ -768,9 +893,7 @@ impl TreeWalk {
                                     );
                                 }
                             }
-                            // A Splitting target may be reserved but not yet
-                            // exposed; a DrainingSplit target is published.
-                            None if draining => {
+                            None => {
                                 cx.issue(
                                     VerifyIssueKind::Reachability,
                                     Some(tree_key),
@@ -778,7 +901,6 @@ impl TreeWalk {
                                     None,
                                 );
                             }
-                            None => {}
                         }
                     }
                 }
@@ -830,10 +952,25 @@ impl TreeWalk {
 /// The split targets named by one transition, when it is a split in flight.
 fn split_targets(transition: PartitionTransition) -> Option<(PartitionKey, PartitionKey)> {
     match transition {
-        PartitionTransition::Splitting { left, right, .. }
-        | PartitionTransition::DrainingSplit { left, right, .. } => Some((left, right)),
+        PartitionTransition::DrainingSplit { left, right } => Some((left, right)),
         _ => None,
     }
+}
+
+/// Canonical `f32` coordinates (normalizing `-0.0` to `+0.0`) paired with the
+/// exact dispersion bits for transient `ReceivingSplit` centroid verification.
+fn centroid_fingerprint(model: &PartitionCentroid) -> [u8; 16] {
+    let mut hash = Xxh3::with_seed(CENTROID_FINGERPRINT_SEED);
+    hash.update(&model.dispersion().to_bits().to_le_bytes());
+    for &component in model.components() {
+        let bits = if component == 0.0 {
+            0.0_f32.to_bits()
+        } else {
+            component.to_bits()
+        };
+        hash.update(&bits.to_le_bytes());
+    }
+    hash.digest128().to_le_bytes()
 }
 
 /// Whether the stored leaf Synopsis covers the synopsis rebuilt from the
@@ -915,5 +1052,5 @@ fn summary_bytes() -> u64 {
 
 /// The resident estimate of one recorded Child Entry edge.
 fn edge_bytes() -> u64 {
-    size_of::<(PartitionKey, PartitionKey)>() as u64
+    size_of::<(PartitionKey, PartitionKey, [u8; 16])>() as u64
 }

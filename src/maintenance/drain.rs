@@ -34,10 +34,10 @@ const DRAIN_SCAN_BYTES: usize = 1_048_576;
 /// Applies the threshold and source-size bounds to a budget-safe leaf batch.
 ///
 /// Capping at `2 * max_leaf_partition_entries` allows an ordinary newly-split
-/// leaf (e.g. `max + 1` = 129 entries, or one that absorbed extra writes while
-/// `Splitting`) to drain in a single transaction instead of stranding a 1-entry
-/// tail batch, while keeping conflict blast radius bounded and respecting the
-/// Backend admission budget as the hard upper bound.
+/// leaf (e.g. `max + 1` = 129 entries, or one that absorbed extra writes before
+/// atomic exposure) to drain in a single transaction instead of stranding a
+/// 1-entry tail batch, while keeping conflict blast radius bounded and
+/// respecting the Backend admission budget as the hard upper bound.
 fn leaf_drain_batch_limit(
     max_leaf_partition_entries: u32,
     source_entries: u32,
@@ -75,7 +75,7 @@ pub(super) fn parse_raw_leaf_id(
     if id.is_empty() || id.len() > keys::MAX_RECORD_ID_BYTES {
         return Err(Error::new(ErrorKind::Corruption));
     }
-    codec.validate_leaf_entry(&id, raw_value)?;
+    codec.validate_leaf_entry(raw_value)?;
     Ok(id)
 }
 
@@ -96,20 +96,20 @@ pub(super) fn parse_raw_child_entry(
         .map_err(|_| Error::new(ErrorKind::Corruption))?;
     let child = PartitionKey::new(u64::from_be_bytes(bytes))
         .map_err(|_| Error::new(ErrorKind::Corruption))?;
-    let _ = codec.decode_child_entry_into(child, raw_value, flat_centroids)?;
+    let _ = codec.decode_child_entry_into(raw_value, flat_centroids)?;
     Ok(child)
 }
 
 /// Loads raw `VectorRecord`s for `ids` in one read snapshot, decoding and
 /// FWHT-preprocessing each vector through reusable scratch buffers and
 /// invoking `on_vector(slot, routing_slice)` in input order.
-pub(super) async fn for_each_leaf_routing_vector<T: ReadOps>(
+pub(super) async fn for_each_leaf_routing_vector<'a, T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     manifest: &IndexManifest,
-    ids: &[Bytes],
+    ids: impl ExactSizeIterator<Item = &'a Bytes> + Clone,
     mut on_vector: impl FnMut(usize, &[f32]) -> Result<()>,
 ) -> Result<()> {
-    if ids.is_empty() {
+    if ids.len() == 0 {
         return Ok(());
     }
     let dim = manifest.config().dimension();
@@ -117,10 +117,10 @@ pub(super) async fn for_each_leaf_routing_vector<T: ReadOps>(
     let mut routing_scratch = vec![0.0_f32; dim];
     let codec = ValueCodec::for_index(manifest);
     let kernel = manifest.vector_kernel()?;
-    let raw_records = txn.batch_get_raw_records(ids.iter()).await?;
-    for (slot, (id, maybe_raw)) in ids.iter().zip(raw_records).enumerate() {
+    let raw_records = txn.batch_get_raw_records(ids).await?;
+    for (slot, maybe_raw) in raw_records.into_iter().enumerate() {
         let raw = maybe_raw.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-        codec.decode_vector_record_with(id, &raw, |raw_vec| {
+        codec.decode_vector_record_with(&raw, |raw_vec| {
             decode_canonical_le_f32s_into(raw_vec, &mut raw_scratch)?;
             kernel
                 .preprocess_into(&raw_scratch, &mut routing_scratch)
@@ -145,7 +145,7 @@ pub(super) async fn load_leaf_routing_vectors<T: ReadOps>(
         .checked_mul(dim)
         .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
     let mut flat = vec![0.0_f32; total];
-    for_each_leaf_routing_vector(txn, manifest, ids, |slot, routing| {
+    for_each_leaf_routing_vector(txn, manifest, ids.iter(), |slot, routing| {
         flat[slot * dim..(slot + 1) * dim].copy_from_slice(routing);
         Ok(())
     })
@@ -156,7 +156,7 @@ pub(super) async fn load_leaf_routing_vectors<T: ReadOps>(
 /// Fixes one drain batch from the read snapshot: the source's current
 /// smallest entries, or `None` when the exact count is already zero.
 ///
-/// The caller supplies the Header from a validated authority pair. An exact
+/// The caller supplies the validated single-key Header. An exact
 /// count that disagrees with the scanned entry set is Corruption. Leaf batches
 /// extract Record IDs directly from raw scanned keys without decoding
 /// `LeafEntry` payloads.

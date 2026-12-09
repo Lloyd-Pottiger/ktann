@@ -25,8 +25,8 @@ use crate::storage::backend::HardLimits;
 use crate::storage::keys::{self, LogicalKey, MAX_TREE_KEY_BYTES, TreeKey};
 use crate::storage::values::{
     ChildEntry, IndexManifest, LeafEntry, MAX_VALUE_BYTES, PartitionCentroid, PartitionHeader,
-    PartitionState, PartitionSynopsis, PartitionTransition, PersistentValue, RecordLocation,
-    TreeManifest, ValueCodec, source,
+    PartitionSynopsis, PartitionTransition, PersistentValue, RecordLocation, TreeManifest,
+    ValueCodec, source,
 };
 
 use super::clustering::{self, DistScalar, dispatch_clustering_metric, max_abs_finite};
@@ -1899,12 +1899,14 @@ pub(crate) struct LeafPlan {
 /// Encoded RecordLocation KV batch together with its KV and membership `LtHash` digests.
 pub(crate) type EncodedLocationBatch = (Vec<(Bytes, Bytes)>, LtHash, LtHash);
 
-pub(crate) type InternalNodePlan = (
-    PartitionKey,
-    u32,
-    PartitionCentroid,
-    Vec<(PartitionKey, PartitionCentroid)>,
-);
+/// One planned internal partition node with its exact advisory `parent_hint`.
+pub(crate) struct InternalNodePlan {
+    pub partition: PartitionKey,
+    pub level: u32,
+    pub parent_hint: Option<PartitionKey>,
+    pub centroid: PartitionCentroid,
+    pub children: Vec<(PartitionKey, PartitionCentroid)>,
+}
 
 type EncodedNodeBatch = (Vec<(Bytes, Bytes)>, LtHash, LtHash, LtHash);
 
@@ -1977,16 +1979,17 @@ pub(crate) struct EncodedLeafShard {
 
 /// Encodes all Leaf Partitions of one Coarse Shard into canonical KV bytes, expanding
 /// `PartitionSynopsis` inline and computing homomorphic membership, centroid, and optional
-/// KV digests.
+/// KV digests. Steady-state Bulk Build leaves do not persist `LogicalKey::Centroid`.
 pub(crate) fn encode_leaf_shard(
     manifest: &IndexManifest,
     shard: &ShardState,
     assigned: &[AssignedLeafKey],
+    parent_hints: &[Option<PartitionKey>],
     hard_limits: HardLimits,
     compute_kv_lthash: bool,
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<EncodedLeafShard> {
-    if shard.leaves.len() != assigned.len() {
+    if shard.leaves.len() != assigned.len() || assigned.len() != parent_hints.len() {
         return Err(corrupt());
     }
     let has_leaf_fields = !manifest.leaf_field_schemas().is_empty();
@@ -1998,7 +2001,7 @@ pub(crate) fn encode_leaf_shard(
     let mut membership_lthash = LtHash::ZERO;
     let mut edge_def_lthash = LtHash::ZERO;
 
-    for (leaf, &ak) in shard.leaves.iter().zip(assigned) {
+    for ((leaf, &ak), &parent_hint) in shard.leaves.iter().zip(assigned).zip(parent_hints) {
         check()?;
         let (pk, tk) = (ak.partition_key, &leaf.tree_key);
         let count =
@@ -2030,11 +2033,7 @@ pub(crate) fn encode_leaf_shard(
                     partition: pk,
                     id: row.id.clone(),
                 },
-                PersistentValue::LeafEntry(LeafEntry::new_validated(
-                    row.id.clone(),
-                    leaf_fields,
-                    rabitq,
-                )),
+                PersistentValue::LeafEntry(LeafEntry::new_validated(leaf_fields, rabitq)),
             )?;
             let fields_bytes = LeafEntry::encoded_fields_slice(&kv.1, rabitq_len)?;
             membership_lthash.add_assign(LtHash::from_membership(
@@ -2058,7 +2057,8 @@ pub(crate) fn encode_leaf_shard(
                 1,
                 count,
                 1,
-                PartitionState::Ready,
+                parent_hint,
+                PartitionTransition::Ready,
             )?),
         )?;
         if let Some(synopsis) = synopsis {
@@ -2073,36 +2073,17 @@ pub(crate) fn encode_leaf_shard(
                 PersistentValue::PartitionSynopsis(synopsis),
             )?;
         }
-        acc.push_encoded(
-            codec,
-            hard_limits,
-            LogicalKey::State {
-                index: index_id,
-                tree_key: tk.clone(),
-                partition: pk,
-            },
-            PersistentValue::PartitionState(PartitionTransition::Ready {
-                started_at_unix_millis: 0,
-            }),
-        )?;
 
         if !ak.is_single_leaf_root {
-            let centroid_kv = encode_kv(
-                codec,
-                hard_limits,
-                LogicalKey::Centroid {
-                    index: index_id,
-                    tree_key: tk.clone(),
-                    partition: pk,
-                },
-                PersistentValue::PartitionCentroid(leaf.centroid.clone()),
-            )?;
+            // Preserve exact 512-bit tree-closure (`edge_def_lthash == edge_ref_lthash`)
+            // without persisting steady-state `LogicalKey::Centroid`.
+            let encoded_centroid =
+                codec.encode(&PersistentValue::PartitionCentroid(leaf.centroid.clone()))?;
             edge_def_lthash.add_assign(LtHash::from_edge(
                 tk.as_bytes(),
                 pk,
-                PartitionCentroid::encoded_payload_slice(&centroid_kv.1)?,
+                PartitionCentroid::encoded_payload_slice(&encoded_centroid)?,
             ));
-            acc.push(centroid_kv);
         }
 
         for kv in leaf_entry_kvs {
@@ -2111,8 +2092,8 @@ pub(crate) fn encode_leaf_shard(
     }
 
     // Leaves are emitted in ascending `(tree_key, partition_key)` order, subkinds follow
-    // `Header(0) < Synopsis(1) < State(2) < Centroid(3) < LeafEntry(4)`, and `leaf.members`
-    // is strictly sorted by `Record ID`.
+    // `Header(0) < Synopsis(1) < LeafEntry(4)`, and `leaf.members` is strictly sorted by
+    // `Record ID`.
     debug_assert!(acc.kvs.windows(2).all(|w| w[0].0 < w[1].0));
     Ok(EncodedLeafShard {
         records,
@@ -2221,10 +2202,15 @@ pub(crate) struct EncodedUpperTree {
     pub edge_ref_lthash: LtHash,
 }
 
-/// Planned upper-tree `TreeManifest` KV and bottom-up internal partitions sorted by `PartitionKey`.
+/// Planned upper-tree `TreeManifest` KV, bottom-up internal partitions sorted
+/// by `PartitionKey`, and optional per-leaf parent map for 3+-level trees.
 pub(crate) struct UpperTreePlan {
     pub tree_manifest_kv: (Bytes, Bytes),
     pub internal_nodes: Vec<InternalNodePlan>,
+    /// For 3+-level trees (`total_leaves > max_internal`), exact parent
+    /// `PartitionKey` raw value for each leaf `2..=1+total_leaves` indexed by
+    /// `(leaf_pk.get() - 2) as usize`. Empty for 1-level and 2-level trees.
+    pub leaf_parents: Vec<u64>,
 }
 
 /// Plans internal levels (`level >= 2`) and encodes `TreeManifest` for one tree with
@@ -2261,6 +2247,7 @@ pub(crate) fn plan_upper_tree_with_parallelism(
         return Ok(UpperTreePlan {
             tree_manifest_kv: encode_tree_manifest(1)?,
             internal_nodes: Vec::new(),
+            leaf_parents: Vec::new(),
         });
     }
 
@@ -2277,7 +2264,13 @@ pub(crate) fn plan_upper_tree_with_parallelism(
         check()?;
         if children.len() <= max_internal {
             let centroid = kernel.centroid_mean(children.iter().map(|(_, c)| c.components()), 2)?;
-            internal_nodes.push((PartitionKey::new(1)?, level, centroid, children));
+            internal_nodes.push(InternalNodePlan {
+                partition: PartitionKey::ROOT,
+                level,
+                parent_hint: None,
+                centroid,
+                children,
+            });
             break;
         }
         let mut tagged: Vec<(usize, (PartitionKey, PartitionCentroid))> =
@@ -2304,7 +2297,13 @@ pub(crate) fn plan_upper_tree_with_parallelism(
                 .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
             let pk = PartitionKey::new(high_water)?;
             next_level_children.push((pk, centroid.clone()));
-            internal_nodes.push((pk, level, centroid, owned));
+            internal_nodes.push(InternalNodePlan {
+                partition: pk,
+                level,
+                parent_hint: None,
+                centroid,
+                children: owned,
+            });
         }
         next_level_children.sort_unstable_by_key(|(pk, _)| *pk);
         children = next_level_children;
@@ -2312,10 +2311,42 @@ pub(crate) fn plan_upper_tree_with_parallelism(
             .checked_add(1)
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
     }
-    internal_nodes.sort_unstable_by_key(|(pk, ..)| *pk);
+
+    // Populate exact `parent_hint` for every non-root internal node and, on
+    // 3+-level trees (`total_leaves > max_internal`), for every leaf.
+    let mut leaf_parents = if total_leaves as usize > max_internal {
+        vec![0_u64; total_leaves as usize]
+    } else {
+        Vec::new()
+    };
+    let mut internal_parents: HashMap<PartitionKey, PartitionKey> =
+        HashMap::with_capacity(internal_nodes.len());
+    for node in &internal_nodes {
+        if node.level == 2 {
+            if !leaf_parents.is_empty() {
+                for &(leaf_pk, _) in &node.children {
+                    let slot = usize::try_from(leaf_pk.get().checked_sub(2).ok_or_else(corrupt)?)
+                        .map_err(|_| corrupt())?;
+                    *leaf_parents.get_mut(slot).ok_or_else(corrupt)? = node.partition.get();
+                }
+            }
+        } else {
+            for &(child_pk, _) in &node.children {
+                internal_parents.insert(child_pk, node.partition);
+            }
+        }
+    }
+    for node in &mut internal_nodes {
+        if node.partition != PartitionKey::ROOT {
+            node.parent_hint = Some(*internal_parents.get(&node.partition).ok_or_else(corrupt)?);
+        }
+    }
+
+    internal_nodes.sort_unstable_by_key(|node| node.partition);
     Ok(UpperTreePlan {
         tree_manifest_kv: encode_tree_manifest(high_water)?,
         internal_nodes,
+        leaf_parents,
     })
 }
 
@@ -2355,61 +2386,71 @@ pub(crate) fn encode_upper_tree_nodes(
             let mut def_lt = LtHash::ZERO;
             let mut ref_lt = LtHash::ZERO;
 
-            for (pk, node_level, centroid, node_children) in chunk {
+            for node in chunk {
                 check()?;
-                let count = u32::try_from(node_children.len())
+                let pk = node.partition;
+                let node_level = node.level;
+                let count = u32::try_from(node.children.len())
                     .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-                let header = PartitionHeader::new(*node_level, count, 1, PartitionState::Ready)?;
+                let mut digest_sum = 0_u128;
+                for (child_pk, child_centroid) in &node.children {
+                    digest_sum =
+                        digest_sum.wrapping_add(crate::storage::values::child_entry_digest_u128(
+                            *child_pk,
+                            child_centroid.components(),
+                            child_centroid.dispersion(),
+                        ));
+                }
+                let child_digest = digest_sum.to_be_bytes();
+                let has_graph = manifest.config().local_graph().is_some()
+                    && crate::storage::values::eligible_for_persisted_graph(node_level, count);
+                let (graph_epoch, graph_edits) = if has_graph {
+                    (1_u64, u64::from(count))
+                } else {
+                    (0_u64, 0_u64)
+                };
+                let header = PartitionHeader::new_internal(
+                    node_level,
+                    count,
+                    1,
+                    node.parent_hint,
+                    PartitionTransition::Ready,
+                    u64::from(count),
+                    graph_epoch,
+                    graph_edits,
+                    child_digest,
+                )?;
                 acc.push_encoded(
                     codec,
                     hard_limits,
                     LogicalKey::Header {
                         index: index_id,
                         tree_key: tree_key.clone(),
-                        partition: *pk,
+                        partition: pk,
                     },
                     PersistentValue::PartitionHeader(header),
                 )?;
-                acc.push_encoded(
-                    codec,
-                    hard_limits,
-                    LogicalKey::State {
-                        index: index_id,
-                        tree_key: tree_key.clone(),
-                        partition: *pk,
-                    },
-                    PersistentValue::PartitionState(PartitionTransition::Ready {
-                        started_at_unix_millis: 0,
-                    }),
-                )?;
-                if pk.get() != 1 {
-                    let c_kv = encode_kv(
-                        codec,
-                        hard_limits,
-                        LogicalKey::Centroid {
-                            index: index_id,
-                            tree_key: tree_key.clone(),
-                            partition: *pk,
-                        },
-                        PersistentValue::PartitionCentroid(centroid.clone()),
-                    )?;
+                if pk != PartitionKey::ROOT {
+                    // Preserve exact 512-bit tree-closure (`edge_def_lthash == edge_ref_lthash`)
+                    // without persisting steady-state `LogicalKey::Centroid`.
+                    let encoded_centroid =
+                        codec.encode(&PersistentValue::PartitionCentroid(node.centroid.clone()))?;
                     def_lt.add_assign(LtHash::from_edge(
                         tree_key.as_bytes(),
-                        *pk,
-                        PartitionCentroid::encoded_payload_slice(&c_kv.1)?,
+                        pk,
+                        PartitionCentroid::encoded_payload_slice(&encoded_centroid)?,
                     ));
-                    acc.push(c_kv);
                 }
 
-                for (child_pk, child_centroid) in node_children {
-                    let ce = ChildEntry::from_centroid(*child_pk, child_centroid.clone());
+                for (child_pk, child_centroid) in &node.children {
+                    let ce = ChildEntry::from_centroid(child_centroid.clone());
                     let ce_kv = encode_kv(
                         codec,
                         hard_limits,
                         LogicalKey::ChildEntry {
                             index: index_id,
                             tree_key: tree_key.clone(),
-                            partition: *pk,
+                            partition: pk,
                             child: *child_pk,
                         },
                         PersistentValue::ChildEntry(ce),
@@ -2425,14 +2466,9 @@ pub(crate) fn encode_upper_tree_nodes(
                     acc.push(ce_kv);
                 }
 
-                if manifest.config().local_graph().is_some()
-                    && crate::storage::values::requires_persisted_graph(
-                        header.level(),
-                        header.entry_count(),
-                    )
-                {
+                if has_graph {
                     let body = crate::search::cache::InternalBody::try_from_centroids(
-                        node_children,
+                        &node.children,
                         manifest.config().dimension(),
                         check,
                     )?;
@@ -2440,7 +2476,7 @@ pub(crate) fn encode_upper_tree_nodes(
                         manifest,
                         kernel,
                         tree_key,
-                        *pk,
+                        pk,
                         header,
                         &body,
                         graph_budget,
@@ -2466,7 +2502,7 @@ pub(crate) fn encode_upper_tree_nodes(
     }
     // `internal_nodes` is strictly ascending by `PartitionKey`, `parallel_chunks` preserves
     // chunk order, and within each node subkinds follow
-    // `Header(0) < State(2) < Centroid(3) < ChildEntry(5, child ASC) < GraphDescriptor(6) < GraphChunk(7, chunk ASC)`.
+    // `Header(0) < ChildEntry(5, child ASC) < GraphDescriptor(6) < GraphChunk(7, chunk ASC)`.
     debug_assert!(kvs.windows(2).all(|w| w[0].0 < w[1].0));
 
     Ok(EncodedUpperTree {
@@ -3441,11 +3477,23 @@ mod tests {
             max_key_bytes: 10_000,
             max_value_bytes: 100_000,
         };
+        let parent_hints: Vec<Option<PartitionKey>> = assigned[0]
+            .iter()
+            .map(|ak| (!ak.is_single_leaf_root).then_some(PartitionKey::ROOT))
+            .collect();
         assert_eq!(
-            encode_leaf_shard(&manifest, &bad, &assigned[0], limits, true, &|| Ok(()))
-                .err()
-                .unwrap()
-                .kind(),
+            encode_leaf_shard(
+                &manifest,
+                &bad,
+                &assigned[0],
+                &parent_hints,
+                limits,
+                true,
+                &|| Ok(())
+            )
+            .err()
+            .unwrap()
+            .kind(),
             ErrorKind::Corruption
         );
 

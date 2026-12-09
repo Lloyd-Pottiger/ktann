@@ -8,7 +8,7 @@
 //! checksummed files under `ScratchQuota` and coordinates collaborative `BuildUnit` leases
 //! with deterministic single-owner post-barrier reclamation in [`BuildMode::Collaborative`].
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -59,7 +59,7 @@ const STAGE_EMIT_LEAVES: u8 = 32;
 /// Open indexed scratch files kept per [`DiskStore`], bounding descriptors held by one attempt.
 const INDEXED_FILES_CAPACITY: usize = 64;
 
-type UpperTreeBucket = (TreeKey, u64, Vec<(PartitionKey, PartitionCentroid)>);
+type UpperTreeBucket = (u32, TreeKey, u64, Vec<(PartitionKey, PartitionCentroid)>);
 type RecordLocationEntry = (Bytes, TreeKey, PartitionKey);
 
 fn get_or_init_slot<T>(
@@ -404,7 +404,7 @@ impl ChunkCommitPipeline {
 enum ReclaimStage {
     ScatterVecs(u32),
     EmitRecords(u32, Arc<LeafPlan>),
-    FinalShards,
+    FinalShards(Arc<LeafPlan>, u64),
 }
 
 /// Resident per-slot intermediate storage for zero-disk single-worker builds.
@@ -414,6 +414,8 @@ struct MemoryStore {
     shards: Vec<Mutex<Option<ShardState>>>,
     /// Per Coarse Shard, its [`shard_locations_by_bucket`] lists (empty for leafless shards).
     shard_locations: Vec<Mutex<Vec<Vec<ShardLocation>>>>,
+    /// Exact leaf `parent_hint` arrays for 3+-level trees (`total_leaves > max_internal`).
+    leaf_parents: Mutex<HashMap<u32, Arc<Vec<u64>>>>,
 }
 
 impl MemoryStore {
@@ -423,6 +425,7 @@ impl MemoryStore {
             scatter_shards: slots(scatter_units as usize),
             shards: slots(coarse_shards as usize),
             shard_locations: slots(coarse_shards as usize),
+            leaf_parents: Mutex::new(HashMap::new()),
         }
     }
 
@@ -433,7 +436,10 @@ impl MemoryStore {
                 clear_slots(&self.scatter_ids);
                 clear_slots(&self.shard_locations);
             }
-            ReclaimStage::FinalShards => clear_slots(&self.shards),
+            ReclaimStage::FinalShards(_, _) => {
+                clear_slots(&self.shards);
+                lock_mutex(&self.leaf_parents).clear();
+            }
         }
     }
 }
@@ -486,11 +492,16 @@ impl DiskStore {
                     }
                 }
             }
-            ReclaimStage::FinalShards => {
+            ReclaimStage::FinalShards(leaf_plan, max_internal) => {
                 for s in 0..plan.total_shards {
                     paths.push(self.key_path("shard", s));
                     if !mode.is_collaborative() {
                         paths.push(self.key_path("centers", s));
+                    }
+                }
+                for (tree_id, tree) in leaf_plan.trees.iter().enumerate() {
+                    if tree.total_leaves > *max_internal {
+                        paths.push(self.key_path("lpar", tree_id as u32));
                     }
                 }
             }
@@ -513,6 +524,60 @@ enum StageStore {
 }
 
 impl StageStore {
+    fn put_leaf_parents(
+        &self,
+        tree_id: u32,
+        parents: Vec<u64>,
+        check: &(dyn Fn() -> Result<()> + Sync),
+    ) -> Result<()> {
+        if parents.is_empty() {
+            return Ok(());
+        }
+        match self {
+            Self::Memory(m) => {
+                lock_mutex(&m.leaf_parents).insert(tree_id, Arc::new(parents));
+                Ok(())
+            }
+            Self::Disk(d) => {
+                let mut raw = Vec::with_capacity(parents.len().saturating_mul(8));
+                for p in parents {
+                    raw.extend_from_slice(&p.to_le_bytes());
+                }
+                write_checksummed_bytes(&d.key_path("lpar", tree_id), &raw, true, &d.quota, check)?;
+                Ok(())
+            }
+        }
+    }
+
+    fn read_leaf_parents(&self, tree_id: u32, expected_leaves: u64) -> Result<Arc<Vec<u64>>> {
+        let expected_len = usize::try_from(expected_leaves).map_err(|_| corrupt())?;
+        match self {
+            Self::Memory(m) => {
+                let guard = lock_mutex(&m.leaf_parents);
+                let parents = guard.get(&tree_id).ok_or_else(corrupt)?;
+                if parents.len() != expected_len {
+                    return Err(corrupt());
+                }
+                Ok(Arc::clone(parents))
+            }
+            Self::Disk(d) => {
+                let raw = read_checksummed_bytes(&d.key_path("lpar", tree_id))?;
+                if raw.len() != expected_len.saturating_mul(8) {
+                    return Err(corrupt());
+                }
+                let mut out = Vec::with_capacity(expected_len);
+                let (chunks, remainder) = raw.as_chunks::<8>();
+                if !remainder.is_empty() {
+                    return Err(corrupt());
+                }
+                for &chunk in chunks {
+                    out.push(u64::from_le_bytes(chunk));
+                }
+                Ok(Arc::new(out))
+            }
+        }
+    }
+
     fn put_scatter_run(
         &self,
         run: u32,
@@ -1346,7 +1411,7 @@ impl<B: Backend> PipelineContext<B> {
         while !bucket_trees.is_empty() {
             let mut wave_leaves = 0_u64;
             let mut take_trees = 0_usize;
-            for (_, total_l, _) in &bucket_trees {
+            for (_, _, total_l, _) in &bucket_trees {
                 if take_trees > 0 && (take_trees >= 512 || wave_leaves + total_l > 4_096) {
                     break;
                 }
@@ -1374,11 +1439,17 @@ impl<B: Backend> PipelineContext<B> {
         let mut by_key: BTreeMap<Bytes, UpperTreeBucket> = leaf_plan
             .trees
             .iter()
-            .filter(|t| t.tree_bucket == tb)
-            .map(|t| {
+            .enumerate()
+            .filter(|(_, t)| t.tree_bucket == tb)
+            .map(|(tree_id, t)| {
                 (
                     Bytes::copy_from_slice(t.tree_key.as_bytes()),
-                    (t.tree_key.clone(), t.total_leaves, Vec::new()),
+                    (
+                        tree_id as u32,
+                        t.tree_key.clone(),
+                        t.total_leaves,
+                        Vec::new(),
+                    ),
                 )
             })
             .collect();
@@ -1404,14 +1475,14 @@ impl<B: Backend> PipelineContext<B> {
                     by_key
                         .get_mut(tk.as_bytes())
                         .ok_or_else(corrupt)?
-                        .2
+                        .3
                         .push((ak.partition_key, centroid));
                 }
             }
         }
         if by_key
             .values()
-            .any(|(_, total_l, ch)| *total_l > 1 && ch.len() as u64 != *total_l)
+            .any(|(_, _, total_l, ch)| *total_l > 1 && ch.len() as u64 != *total_l)
         {
             return Err(corrupt());
         }
@@ -1472,10 +1543,15 @@ impl<B: Backend> PipelineContext<B> {
                 }
             };
 
-            let stream_large = wave.len() == 1 && wave[0].1 > 8_192;
+            let stream_large = wave.len() == 1 && wave[0].2 > 8_192;
             let mut kvs = Vec::new();
-            for (tk, total_l, children) in wave {
+            for (tree_id, tk, total_l, children) in wave {
                 let planned = plan_tree(&tk, total_l, children)?;
+                if !planned.leaf_parents.is_empty() {
+                    ctx_w
+                        .store
+                        .put_leaf_parents(tree_id, planned.leaf_parents, &check)?;
+                }
                 record_manifest(&planned.tree_manifest_kv, &mut out);
                 kvs.push(planned.tree_manifest_kv);
                 if stream_large && !planned.internal_nodes.is_empty() {
@@ -1525,10 +1601,62 @@ impl<B: Backend> PipelineContext<B> {
                                 if shard_state.leaves.is_empty() {
                                     return Ok(UnitOutput::default());
                                 }
+                                let max_internal = u64::from(
+                                    ctx_enc
+                                        .env
+                                        .manifest
+                                        .config()
+                                        .max_internal_partition_entries(),
+                                );
+                                let mut deep_parents: HashMap<u32, Arc<Vec<u64>>> = HashMap::new();
+                                let mut parent_hints = Vec::with_capacity(assigned.len());
+                                for ak in assigned {
+                                    if ak.is_single_leaf_root {
+                                        parent_hints.push(None);
+                                    } else {
+                                        let total_leaves = lp_u
+                                            .trees
+                                            .get(ak.tree_id as usize)
+                                            .ok_or_else(corrupt)?
+                                            .total_leaves;
+                                        if total_leaves <= max_internal {
+                                            parent_hints.push(Some(PartitionKey::ROOT));
+                                        } else {
+                                            let parents = match deep_parents.entry(ak.tree_id) {
+                                                std::collections::hash_map::Entry::Occupied(
+                                                    entry,
+                                                ) => entry.into_mut(),
+                                                std::collections::hash_map::Entry::Vacant(
+                                                    entry,
+                                                ) => {
+                                                    let loaded = ctx_enc.store.read_leaf_parents(
+                                                        ak.tree_id,
+                                                        total_leaves,
+                                                    )?;
+                                                    entry.insert(loaded)
+                                                }
+                                            };
+                                            let slot = usize::try_from(
+                                                ak.partition_key
+                                                    .get()
+                                                    .checked_sub(2)
+                                                    .ok_or_else(corrupt)?,
+                                            )
+                                            .map_err(|_| corrupt())?;
+                                            let raw_parent =
+                                                *parents.get(slot).ok_or_else(corrupt)?;
+                                            parent_hints.push(Some(
+                                                PartitionKey::new(raw_parent)
+                                                    .map_err(|_| corrupt())?,
+                                            ));
+                                        }
+                                    }
+                                }
                                 let enc = encode_leaf_shard(
                                     &ctx_enc.env.manifest,
                                     &shard_state,
                                     assigned,
+                                    &parent_hints,
                                     ctx_enc.hard_limits,
                                     ctx_enc.compute_kv_lthash,
                                     &check,
@@ -1550,8 +1678,12 @@ impl<B: Backend> PipelineContext<B> {
             )
             .await?;
 
-        self.reclaim(ReclaimStage::FinalShards, done.owns_reclaim)
-            .await?;
+        let max_internal = u64::from(self.env.manifest.config().max_internal_partition_entries());
+        self.reclaim(
+            ReclaimStage::FinalShards(Arc::clone(leaf_plan), max_internal),
+            done.owns_reclaim,
+        )
+        .await?;
         Ok(done.outputs)
     }
 }

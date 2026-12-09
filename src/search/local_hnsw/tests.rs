@@ -1,20 +1,22 @@
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 use super::super::numeric::{VectorKernel, compare_finite};
+use super::body::InternalGraphBody;
 use super::*;
 use crate::api::{DataType, Metric, Value};
-use crate::storage::values::ChildEntry;
+use crate::storage::values::{ChildEntry, PartitionHeader, PartitionTransition};
 use sha2::{Digest, Sha256};
 
 /// Holds owned SoA test projections beside CSR topology for score and encoded
-/// round-trip comparisons. Production only exposes encoded builds
-/// and complete snapshot-bound bodies.
+/// round-trip comparisons, routing queries through the production
+/// [`InternalGraphBody`] search entry point.
 #[derive(Debug)]
 pub(crate) struct TestGraph {
     body: InternalBody,
     kernel: MetricKernel,
-    graph: Graph,
-    identity: [u8; 16],
+    graph: Arc<Graph>,
+    routed: InternalGraphBody,
     peak_bytes: usize,
 }
 
@@ -28,7 +30,7 @@ impl TestGraph {
         working_bytes: usize,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Self> {
-        let (graph, identity, peak_bytes) = build_graph(
+        let (graph, peak_bytes) = build_graph(
             &body,
             kernel,
             parameters,
@@ -37,13 +39,38 @@ impl TestGraph {
             working_bytes,
             check,
         )?;
-        Ok(Self {
+        Ok(Self::new(body, kernel, graph, peak_bytes))
+    }
+
+    fn new(body: InternalBody, kernel: MetricKernel, graph: Graph, peak_bytes: usize) -> Self {
+        let n = body.len() as u32;
+        let header = PartitionHeader::new_internal(
+            2,
+            n,
+            1,
+            None,
+            PartitionTransition::Ready,
+            u64::from(n),
+            1,
+            u64::from(n),
+            body.child_digest(),
+        )
+        .unwrap();
+        let graph = Arc::new(graph);
+        let routed = InternalGraphBody::prepared_from_body(
+            Arc::new(body.clone()),
+            kernel,
+            Arc::clone(&graph),
+            header,
+        )
+        .unwrap();
+        Self {
             body,
             kernel,
             graph,
-            identity,
+            routed,
             peak_bytes,
-        })
+        }
     }
 
     pub(crate) fn search(
@@ -54,17 +81,35 @@ impl TestGraph {
         scratch: &mut Workspace,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<(Vec<Candidate>, Stats)> {
-        search_graph(
-            &self.body,
-            self.kernel,
-            &self.graph,
-            query,
-            beam,
-            ef,
-            scratch,
-            check,
-            SearchMode::Query,
-        )
+        self.search_mode(query, beam, ef, SearchMode::Query, scratch, check)
+    }
+
+    /// Runs production [`InternalGraphBody::search_into`] and maps keys back
+    /// to sorted node ordinals.
+    fn search_mode(
+        &self,
+        query: &[f32],
+        beam: usize,
+        ef: usize,
+        mode: SearchMode,
+        scratch: &mut Workspace,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<(Vec<Candidate>, Stats)> {
+        let mut out = Vec::new();
+        let stats =
+            self.routed
+                .search_into(query, beam, ef, mode, Some(scratch), &mut out, check)?;
+        let mut hits: Vec<Candidate> = out
+            .into_iter()
+            .map(|(key, distance)| Candidate {
+                node: self.body.keys().binary_search(&key).unwrap() as u32,
+                distance,
+            })
+            .collect();
+        hits.sort_unstable_by(|a, b| {
+            compare_finite(a.distance, b.distance).then_with(|| a.node.cmp(&b.node))
+        });
+        Ok((hits, stats))
     }
 
     fn exact(&self, query: &[f32], beam: usize) -> Vec<Candidate> {
@@ -79,50 +124,6 @@ pub(crate) struct Candidate {
     pub(crate) node: u32,
     /// Unmodified finite routing distance; smaller is nearer.
     pub(crate) distance: f64,
-}
-
-/// Runs production [`search_soa_into`] and maps keys back to sorted node ordinals.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "test adapter mirrors the production SoA search arguments"
-)]
-fn search_graph(
-    body: &InternalBody,
-    kernel: MetricKernel,
-    graph: &Graph,
-    query: &[f32],
-    beam: usize,
-    ef: usize,
-    scratch: &mut Workspace,
-    check: &dyn Fn() -> Result<()>,
-    mode: SearchMode,
-) -> Result<(Vec<Candidate>, Stats)> {
-    let has_dispersion = kernel.metric() == Metric::Cosine && body.has_dispersions();
-    let mut out = Vec::new();
-    let stats = search_soa_into(
-        body,
-        kernel,
-        has_dispersion,
-        graph,
-        query,
-        beam,
-        ef,
-        mode,
-        Some(scratch),
-        &mut out,
-        check,
-    )?;
-    let mut hits: Vec<Candidate> = out
-        .into_iter()
-        .map(|(key, distance)| Candidate {
-            node: body.keys().binary_search(&key).unwrap() as u32,
-            distance,
-        })
-        .collect();
-    hits.sort_unstable_by(|a, b| {
-        compare_finite(a.distance, b.distance).then_with(|| a.node.cmp(&b.node))
-    });
-    Ok((hits, stats))
 }
 
 /// Exact local top-k baseline over an [`InternalBody`], independent of graph
@@ -175,18 +176,25 @@ fn params() -> Parameters {
     }
 }
 
-fn children(rows: Vec<Vec<f32>>) -> Vec<ChildEntry> {
+fn children(rows: Vec<Vec<f32>>) -> Vec<(PartitionKey, ChildEntry)> {
     rows.into_iter()
         .enumerate()
-        .map(|(i, row)| ChildEntry::new(key(i as u64 * 3 + 10), row))
+        .map(|(i, row)| (key(i as u64 * 3 + 10), ChildEntry::new(row)))
         .collect()
 }
 
-fn body_from_entries(kernel: &VectorKernel, children: &[ChildEntry]) -> InternalBody {
+fn body_from_entries(
+    kernel: &VectorKernel,
+    children: &[(PartitionKey, ChildEntry)],
+) -> InternalBody {
     InternalBody::try_from_child_entries(children, kernel.dimension(), &|| Ok(())).unwrap()
 }
 
-fn build(kernel: &VectorKernel, children: &[ChildEntry], parameters: Parameters) -> TestGraph {
+fn build(
+    kernel: &VectorKernel,
+    children: &[(PartitionKey, ChildEntry)],
+    parameters: Parameters,
+) -> TestGraph {
     let body = body_from_entries(kernel, children);
     TestGraph::build(
         body,
@@ -201,11 +209,16 @@ fn build(kernel: &VectorKernel, children: &[ChildEntry], parameters: Parameters)
 }
 
 // Independent scalar oracle: no graph distance callback or production selector.
-fn oracle(metric: Metric, rows: &[ChildEntry], query: &[f32], beam: usize) -> Vec<Candidate> {
+fn oracle(
+    metric: Metric,
+    rows: &[(PartitionKey, ChildEntry)],
+    query: &[f32],
+    beam: usize,
+) -> Vec<Candidate> {
     let mut hits: Vec<_> = rows
         .iter()
         .enumerate()
-        .map(|(node, child)| {
+        .map(|(node, (_, child))| {
             let distance = match metric {
                 Metric::L2 => query
                     .iter()
@@ -257,7 +270,7 @@ fn fixture(count: usize, dimension: usize, seed: u64) -> Vec<Vec<f32>> {
 /// Validate built topology through the same encoding boundary used by serving.
 fn validated_encoding(graph: &TestGraph, m: usize) -> Vec<u8> {
     let bytes = graph.graph.encode(&|| Ok(())).unwrap();
-    Graph::decode_verified(&bytes, graph.body.len(), m, &|| Ok(())).unwrap();
+    codec::validate_encoded(&bytes, graph.body.len(), m, &|| Ok(())).unwrap();
     bytes
 }
 
@@ -270,12 +283,12 @@ fn rejects_invalid_inputs_and_admits_checked_resource_bounds() {
         children(vec![vec![f32::NAN, 0.0]]),
         children(vec![vec![f32::INFINITY, 0.0]]),
         vec![
-            ChildEntry::new(key(3), [0.0, 0.0]),
-            ChildEntry::new(key(3), [1.0, 1.0]),
+            (key(3), ChildEntry::new([0.0, 0.0])),
+            (key(3), ChildEntry::new([1.0, 1.0])),
         ],
         vec![
-            ChildEntry::new(key(5), [0.0, 0.0]),
-            ChildEntry::new(key(3), [1.0, 1.0]),
+            (key(5), ChildEntry::new([0.0, 0.0])),
+            (key(3), ChildEntry::new([1.0, 1.0])),
         ],
     ] {
         assert_eq!(
@@ -324,15 +337,6 @@ fn rejects_invalid_inputs_and_admits_checked_resource_bounds() {
 
     let rows = children(vec![vec![0.0; 2]; 2]);
     let body = body_from_entries(&kernel, &rows);
-    for capacity in [0, 1, graph::MAX_ENGINE_NODES + 1] {
-        assert_eq!(
-            validate_body(mk, &body, capacity, true, &|| Ok(()))
-                .unwrap_err()
-                .kind(),
-            ErrorKind::InvalidArgument
-        );
-    }
-    validate_body(mk, &body, 2, true, &|| Ok(())).unwrap();
     for (m, ef) in [(0, 10), (1, 10), (10, 9), (usize::MAX, usize::MAX)] {
         let invalid = Parameters {
             m,
@@ -430,12 +434,12 @@ fn singleton_small_and_exhaustive_queries_match_independent_oracle() {
                     hit.distance.to_bits(),
                     kernel
                         .metric_kernel()
-                        .routing_distance_validated(&query, rows[hit.node as usize].centroid())
+                        .routing_distance_validated(&query, rows[hit.node as usize].1.centroid())
                         .to_bits()
                 );
                 assert_eq!(
                     graph.body.keys()[hit.node as usize],
-                    rows[hit.node as usize].child()
+                    rows[hit.node as usize].0
                 );
             }
         }
@@ -473,7 +477,7 @@ fn numeric_range_zero_centroids_and_distance_ties_keep_kernel_semantics() {
                     hit.distance.to_bits(),
                     kernel
                         .metric_kernel()
-                        .routing_distance_validated(&query, rows[hit.node as usize].centroid())
+                        .routing_distance_validated(&query, rows[hit.node as usize].1.centroid())
                         .to_bits()
                 );
                 let oracle_hit = f64_oracle.iter().find(|h| h.node == hit.node).unwrap();
@@ -634,7 +638,10 @@ fn independent_queries_have_good_coverage_for_all_metrics_and_seeds() {
                         hit.distance.to_bits(),
                         kernel
                             .metric_kernel()
-                            .routing_distance_validated(&query, rows[hit.node as usize].centroid())
+                            .routing_distance_validated(
+                                &query,
+                                rows[hit.node as usize].1.centroid(),
+                            )
                             .to_bits()
                     );
                     correct += usize::from(truth.iter().any(|expected| hit.node == expected.node));
@@ -752,11 +759,13 @@ mod persistence_tests;
 fn dispersion_changes_query_navigation_but_not_write_routing() {
     use crate::storage::values::PartitionCentroid;
     let rows = vec![
-        ChildEntry::from_centroid(
+        (
             key(2),
-            PartitionCentroid::with_dispersion(vec![1.0, 0.0], 1.0).unwrap(),
+            ChildEntry::from_centroid(
+                PartitionCentroid::with_dispersion(vec![1.0, 0.0], 1.0).unwrap(),
+            ),
         ),
-        ChildEntry::new(key(3), vec![0.95, 0.3122499]),
+        (key(3), ChildEntry::new(vec![0.95, 0.3122499])),
     ];
     for metric in [Metric::Cosine, Metric::L2, Metric::InnerProduct] {
         let kernel = VectorKernel::new(2, metric, [0; 32]).unwrap();
@@ -769,23 +778,14 @@ fn dispersion_changes_query_navigation_but_not_write_routing() {
         let exact = graph.exact(&query, 1);
         assert_eq!(hits, exact);
         assert_eq!(hits[0].node, u32::from(metric == Metric::Cosine));
-        let (writes, _) = search_graph(
-            &graph.body,
-            graph.kernel,
-            &graph.graph,
-            &query,
-            1,
-            2,
-            &mut scratch,
-            &|| Ok(()),
-            SearchMode::Write,
-        )
-        .unwrap();
+        let (writes, _) = graph
+            .search_mode(&query, 1, 2, SearchMode::Write, &mut scratch, &|| Ok(()))
+            .unwrap();
         assert_eq!(writes[0].node, 0);
         assert_eq!(
             writes[0].distance.to_bits(),
             kernel
-                .placement_distance_validated(&query, rows[0].centroid())
+                .placement_distance_validated(&query, rows[0].1.centroid())
                 .to_bits()
         );
     }
@@ -799,7 +799,7 @@ fn base_layer_topology_stats(encoded: &[u8], n: usize, m: usize) -> (usize, f64,
         n
     );
     assert_eq!(usize::from(encoded[2]), m);
-    let mut pos = codec::COMPACT_HEADER_BYTES;
+    let mut pos = codec::COMPACT_HEADER_BYTES + n * 8;
     let levels = &encoded[pos..pos + n];
     pos += n;
     let mut min_degree = usize::MAX;
@@ -909,7 +909,7 @@ fn multi_shell_inner_product_hnsw_avoids_repair_collapse_and_preserves_query_and
                 hit.distance.to_bits(),
                 kernel
                     .metric_kernel()
-                    .routing_distance_validated(&query, rows[hit.node as usize].centroid())
+                    .routing_distance_validated(&query, rows[hit.node as usize].1.centroid())
                     .to_bits()
             );
             query_hits += usize::from(exact.iter().any(|e| e.node == hit.node));
@@ -941,7 +941,7 @@ fn multi_shell_inner_product_hnsw_avoids_repair_collapse_and_preserves_query_and
             let mut exact_l2: Vec<(f64, u32)> = rows
                 .iter()
                 .enumerate()
-                .map(|(idx, child)| {
+                .map(|(idx, (_, child))| {
                     (
                         kernel.placement_distance_validated(&write_vec, child.centroid()),
                         idx as u32,
@@ -951,18 +951,16 @@ fn multi_shell_inner_product_hnsw_avoids_repair_collapse_and_preserves_query_and
             exact_l2.sort_by(|a, b| compare_finite(a.0, b.0).then(a.1.cmp(&b.1)));
             exact_l2.truncate(write_beam);
 
-            let (hits, _) = search_graph(
-                &graph.body,
-                graph.kernel,
-                &graph.graph,
-                &write_vec,
-                write_beam,
-                write_ef,
-                &mut scratch,
-                &|| Ok(()),
-                SearchMode::Write,
-            )
-            .unwrap();
+            let (hits, _) = graph
+                .search_mode(
+                    &write_vec,
+                    write_beam,
+                    write_ef,
+                    SearchMode::Write,
+                    &mut scratch,
+                    &|| Ok(()),
+                )
+                .unwrap();
             assert_eq!(hits.len(), write_beam);
             for hit in &hits {
                 assert_eq!(
@@ -970,7 +968,7 @@ fn multi_shell_inner_product_hnsw_avoids_repair_collapse_and_preserves_query_and
                     kernel
                         .placement_distance_validated(
                             &write_vec,
-                            rows[hit.node as usize].centroid(),
+                            rows[hit.node as usize].1.centroid(),
                         )
                         .to_bits()
                 );
@@ -1007,10 +1005,12 @@ fn graph_memory_model_separates_warm_and_cold_budgets_without_double_counting() 
     let tree_bytes = 32;
     let model = GraphMemoryModel::new(n, d, m).unwrap();
     let projections = model.projections_bytes().unwrap();
-    let cold = model.cold_restore(encoded_bytes, tree_bytes).unwrap();
+    let cold = model
+        .cold_restore_for_live(n, encoded_bytes, tree_bytes)
+        .unwrap();
     let resident_body = projections + codec::csr_resident_bound(n, m).unwrap();
     let warm = model.warm_search(resident_body, tree_bytes).unwrap();
-    let preflight = model.cold_preflight(tree_bytes).unwrap();
+    let preflight = projections + tree_bytes;
     let validate_only = model.validate_only(projections, encoded_bytes).unwrap();
     let build_l2 = model.build_or_update(projections, Metric::L2).unwrap();
     let build_ip = model
@@ -1018,6 +1018,8 @@ fn graph_memory_model_separates_warm_and_cold_budgets_without_double_counting() 
         .unwrap();
 
     // Warm query admission never charges cold decode buffers or encoded chunk payloads.
+    assert!(cold.restore_phase <= cold.peak);
+    let cold = cold.peak;
     assert!(warm <= cold, "warm ({warm}) must not exceed cold ({cold})");
     assert!(cold >= preflight);
     assert!(validate_only < build_l2);
@@ -1058,8 +1060,6 @@ fn compact_codec_rejects_malformed_noncanonical_and_disconnected_streams() {
     let encoded = built.graph.encode(&|| Ok(())).unwrap();
     assert_eq!(encoded.len(), built.graph.encoded_len());
     codec::validate_encoded(&encoded, rows.len(), p.m, &|| Ok(())).unwrap();
-    let decoded = Graph::decode_verified(&encoded, rows.len(), p.m, &|| Ok(())).unwrap();
-    assert_eq!(decoded.encode(&|| Ok(())).unwrap(), encoded);
     let fast_decoded = Graph::decode_for_search(&encoded, rows.len(), p.m, &|| Ok(())).unwrap();
     assert_eq!(fast_decoded.encode(&|| Ok(())).unwrap(), encoded);
 
@@ -1070,13 +1070,6 @@ fn compact_codec_rejects_malformed_noncanonical_and_disconnected_streams() {
                 .kind(),
             ErrorKind::Corruption,
             "validate_encoded must reject {label}"
-        );
-        assert_eq!(
-            Graph::decode_verified(bytes, expected_n, expected_m, &|| Ok(()))
-                .unwrap_err()
-                .kind(),
-            ErrorKind::Corruption,
-            "decode_verified must reject {label}"
         );
         assert_eq!(
             Graph::decode_for_search(bytes, expected_n, expected_m, &|| Ok(()))
@@ -1164,14 +1157,29 @@ fn compact_codec_rejects_malformed_noncanonical_and_disconnected_streams() {
         assert_corrupt(&bad_counts, rows.len(), p.m, label);
     }
 
-    // Node level > max_level.
+    // Embedded base_keys mutations: zero key and non-ascending keys fail closed.
+    let mut zero_base_key = encoded.clone();
+    zero_base_key[codec::COMPACT_HEADER_BYTES..codec::COMPACT_HEADER_BYTES + 8]
+        .copy_from_slice(&0_u64.to_le_bytes());
+    assert_corrupt(&zero_base_key, rows.len(), p.m, "zero base_key");
+    let mut unsorted_base_key = encoded.clone();
+    let k0 = &encoded[codec::COMPACT_HEADER_BYTES..codec::COMPACT_HEADER_BYTES + 8];
+    let k1 = &encoded[codec::COMPACT_HEADER_BYTES + 8..codec::COMPACT_HEADER_BYTES + 16];
+    unsorted_base_key[codec::COMPACT_HEADER_BYTES..codec::COMPACT_HEADER_BYTES + 8]
+        .copy_from_slice(k1);
+    unsorted_base_key[codec::COMPACT_HEADER_BYTES + 8..codec::COMPACT_HEADER_BYTES + 16]
+        .copy_from_slice(k0);
+    assert_corrupt(&unsorted_base_key, rows.len(), p.m, "unsorted base_keys");
+
+    // Node level > max_level (levels follow header + n * 8 base_keys).
+    let levels_start = codec::COMPACT_HEADER_BYTES + rows.len() * 8;
     let mut bad_level = encoded.clone();
     let max_level = encoded[3];
-    bad_level[codec::COMPACT_HEADER_BYTES] = max_level.saturating_add(1);
+    bad_level[levels_start] = max_level.saturating_add(1);
     assert_corrupt(&bad_level, rows.len(), p.m, "node level above max_level");
 
-    // Layer-0 adjacency mutations on node 0 (first list right after header + levels).
-    let l0_start = codec::COMPACT_HEADER_BYTES + rows.len();
+    // Layer-0 adjacency mutations on node 0 (first list right after header + base_keys + levels).
+    let l0_start = levels_start + rows.len();
     let deg0 = usize::from(encoded[l0_start]);
     assert!(deg0 >= 2, "node 0 must have >= 2 layer-0 neighbors");
 
@@ -1205,11 +1213,14 @@ fn compact_codec_rejects_malformed_noncanonical_and_disconnected_streams() {
     assert_corrupt(&duplicate, rows.len(), p.m, "duplicate neighbor");
 
     // Synthetically valid but disconnected 3-node graph (node 2 unreachable from entry 0):
-    // full validation / decode_verified / is_fully_reachable reject it, while cold
+    // full validation rejects it, while cold
     // decode_for_search defers full DFS to `Index::verify` (ADR 0019) and fails
     // closed during search if fewer than `beam` nodes are reachable.
     let mut disconnected = Vec::new();
     write_header(&mut disconnected, 3, 2, 0, 0, 0, 0);
+    for pk in [10_u64, 20, 30] {
+        disconnected.extend_from_slice(&pk.to_le_bytes());
+    }
     disconnected.extend_from_slice(&[0, 0, 0]); // levels
     disconnected.extend_from_slice(&[0, 0, 0]); // l0 deg=0 for all 3 nodes
     assert_eq!(
@@ -1219,32 +1230,24 @@ fn compact_codec_rejects_malformed_noncanonical_and_disconnected_streams() {
         ErrorKind::Corruption,
         "validate_encoded must reject disconnected base layer"
     );
-    assert_eq!(
-        Graph::decode_verified(&disconnected, 3, 2, &|| Ok(()))
-            .unwrap_err()
-            .kind(),
-        ErrorKind::Corruption,
-        "decode_verified must reject disconnected base layer"
-    );
     let fast_disconnected = Graph::decode_for_search(&disconnected, 3, 2, &|| Ok(())).unwrap();
-    assert!(!fast_disconnected.is_fully_reachable(&|| Ok(())).unwrap());
-    let small_rows = children(fixture(3, 4, 19));
-    let small_body = body_from_entries(&kernel, &small_rows);
+    let small_rows: Vec<_> = [10, 20, 30]
+        .into_iter()
+        .zip(fixture(3, 4, 19))
+        .map(|(child, row)| (key(child), ChildEntry::new(row)))
+        .collect();
+    let small = TestGraph::new(
+        body_from_entries(&kernel, &small_rows),
+        kernel.metric_kernel(),
+        fast_disconnected,
+        0,
+    );
     let mut small_ws = Workspace::new(3, 2).unwrap();
     assert_eq!(
-        search_graph(
-            &small_body,
-            kernel.metric_kernel(),
-            &fast_disconnected,
-            &[0.1; 4],
-            2,
-            2,
-            &mut small_ws,
-            &|| Ok(()),
-            SearchMode::Query
-        )
-        .unwrap_err()
-        .kind(),
+        small
+            .search(&[0.1; 4], 2, 2, &mut small_ws, &|| Ok(()))
+            .unwrap_err()
+            .kind(),
         ErrorKind::Corruption,
         "search must fail closed when disconnected graph yields fewer than beam nodes"
     );
@@ -1324,92 +1327,96 @@ fn csr_graph_borrowed_retain_entry_delete_and_ef_workspace_preserve_invariants()
     };
     let built = build(&kernel, &rows, p);
     let original_encoded = built.graph.encode(&|| Ok(())).unwrap();
+    let decoded_keys = codec::validate_encoded(&original_encoded, rows.len(), p.m, &|| Ok(()))
+        .expect("encoded graph validates");
+    assert_eq!(decoded_keys.as_ref(), built.body.keys());
 
-    // Deleting the entry point via borrowed `retain(&self)` promotes a valid
-    // surviving node, leaves the source graph intact, and keeps full reachability.
+    // Tombstoning the entry point and several neighbors exercises deterministic
+    // ascending-CSR BFS entry promotion and 1-hop tombstone bridging while NEVER
+    // calling the distance evaluator on tombstoned nodes.
     let entry = usize::from(built.graph.entry());
-    let kept: Vec<ChildEntry> = rows
-        .iter()
-        .enumerate()
-        .filter(|(idx, _)| *idx != entry)
-        .map(|(_, row)| row.clone())
-        .collect();
-    let kept_body = body_from_entries(&kernel, &kept);
-    let kept_map: Vec<u32> = (0..rows.len())
-        .filter(|&idx| idx != entry)
-        .map(|idx| idx as u32)
-        .collect();
-    let geometry = BuildGeometry::prepare(mk, &kept_body, &|| Ok(())).unwrap();
-    let dist = BuildDistance {
-        body: &kept_body,
-        kernel: mk,
-        geometry: &geometry,
-    };
-    let retain_exact = graph::build_bound(built.graph.node_count(), p.m).unwrap();
-    let (retained, retain_peak) = built
-        .graph
-        .start_retain(&kept_map, p.ef_construction, &|| Ok(()))
-        .and_then(|pending| pending.finish(p.ef_construction, &dist, &|| Ok(())))
-        .unwrap();
-    assert!(
-        retain_peak <= retain_exact,
-        "retain peak ({retain_peak}) must not exceed admitted build_bound ({retain_exact})"
-    );
-    assert_eq!(
-        built.graph.encode(&|| Ok(())).unwrap(),
-        original_encoded,
-        "borrowed retain must leave source graph untouched"
-    );
-    let encoded = retained.encode(&|| Ok(())).unwrap();
-    codec::validate_encoded(&encoded, kept.len(), p.m, &|| Ok(())).unwrap();
-    assert_eq!(
-        built
-            .graph
-            .start_retain(&kept_map, p.ef_construction, &|| Ok(()))
-            .and_then(
-                |pending| pending.finish(p.ef_construction, &dist, &|| Err(Error::new(
-                    ErrorKind::Cancelled
-                )))
-            )
-            .unwrap_err()
-            .kind(),
-        ErrorKind::Cancelled
-    );
+    let mut live_flags = vec![true; rows.len()];
+    live_flags[entry] = false;
+    for idx in (0..rows.len()).step_by(5) {
+        live_flags[idx] = false;
+    }
+
+    struct FlagLive<'a>(&'a [bool]);
+    impl graph::LiveSet for FlagLive<'_> {
+        const HAS_TOMBSTONES: bool = true;
+
+        fn is_live(&self, node: u16) -> bool {
+            self.0[usize::from(node)]
+        }
+    }
+
+    struct GuardedDist<'a> {
+        body: &'a InternalBody,
+        kernel: MetricKernel,
+        query: &'a [f32],
+        live: &'a [bool],
+    }
+
+    impl graph::DistanceEval for GuardedDist<'_> {
+        fn distance(&self, _a: u32, b: u32) -> f64 {
+            let node = b as usize;
+            assert!(
+                self.live[node],
+                "tombstoned base node {node} must NEVER be scored"
+            );
+            self.kernel
+                .routing_distance_validated(self.query, self.body.centroid(node))
+        }
+    }
+
+    let live_count = live_flags.iter().filter(|&&f| f).count();
     let mut ws = Workspace::new(rows.len(), 16).unwrap();
     assert!(
         ws.allocated_bytes() < graph::workspace_bound(rows.len()).unwrap(),
         "Workspace::new must allocate ef-sized queues rather than n-sized buffers"
     );
     let query = [0.25_f32, -0.5, 0.75, 0.1];
-    // Mismatched graph/body node count fails closed before indexing into centroids.
-    assert_eq!(
-        search_graph(
-            &built.body,
-            mk,
-            &retained,
-            &query,
-            8,
+    let dist = GuardedDist {
+        body: &built.body,
+        kernel: mk,
+        query: &query,
+        live: &live_flags,
+    };
+    let mut hits = Vec::new();
+    let stats = built
+        .graph
+        .search_into_live(
             32,
-            &mut ws,
+            8,
+            live_count,
+            &FlagLive(&live_flags),
+            &dist,
             &|| Ok(()),
-            SearchMode::Query
+            &mut ws,
+            &mut hits,
+            |node, distance| (node, distance),
         )
-        .unwrap_err()
-        .kind(),
-        ErrorKind::InvalidArgument
-    );
-    let exact = exact_search(&kept_body, mk, &query, 8);
-    let (hits, _) = search_graph(
-        &kept_body,
-        mk,
-        &retained,
-        &query,
-        8,
-        kept.len(),
-        &mut ws,
-        &|| Ok(()),
-        SearchMode::Query,
-    )
-    .unwrap();
-    assert_eq!(hits, exact);
+        .unwrap();
+    assert_eq!(hits.len(), 8);
+    assert!(stats.distances > 0);
+    for &(node, _) in &hits {
+        assert!(live_flags[node as usize]);
+    }
+    // Determinism across repeated runs on the same workspace.
+    let mut hits_repeat = Vec::new();
+    built
+        .graph
+        .search_into_live(
+            32,
+            8,
+            live_count,
+            &FlagLive(&live_flags),
+            &dist,
+            &|| Ok(()),
+            &mut ws,
+            &mut hits_repeat,
+            |node, distance| (node, distance),
+        )
+        .unwrap();
+    assert_eq!(hits, hits_repeat);
 }

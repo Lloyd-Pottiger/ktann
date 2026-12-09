@@ -21,7 +21,7 @@ use crate::search::numeric::VectorKernel;
 use crate::storage::backend::HardLimits;
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
-    IndexManifest, PartitionHeader, PersistentValue, ValueCodec, requires_persisted_graph,
+    IndexManifest, PartitionHeader, PersistentValue, ValueCodec, eligible_for_persisted_graph,
 };
 
 use super::lock_mutex;
@@ -143,7 +143,7 @@ pub(crate) fn build_internal_graph(
     if children.len() != header.entry_count() as usize {
         return Err(Error::new(ErrorKind::Corruption));
     }
-    if !requires_persisted_graph(header.level(), header.entry_count()) {
+    if !eligible_for_persisted_graph(header.level(), header.entry_count()) {
         return Ok(());
     }
     if children.len() > index.config().max_internal_partition_entries() as usize

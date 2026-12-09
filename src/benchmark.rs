@@ -17,7 +17,9 @@ use crate::runtime::search::{SearchObserver, search_with_observer};
 use crate::search::candidates::LeafCandidate;
 use crate::storage::backend::{Backend, ReadOps, ScanLimits};
 use crate::storage::keys::{self, KeyRange, LogicalKey, TreeKey};
-use crate::storage::values::{PartitionState, PartitionTransition, PersistentValue, ValueCodec};
+use crate::storage::values::{
+    ChildEntry, PartitionState, PartitionTransition, PersistentValue, ValueCodec,
+};
 use crate::storage::{LogicalRange, ReadLogicalTxn};
 
 /// Bounded point-read chunk size for untimed diagnostic lookups.
@@ -363,8 +365,9 @@ async fn leaf_layout_fingerprint_from_backend<B: Backend>(
         return Err(Error::new(ErrorKind::LimitExceeded));
     }
 
-    let mut hash = Sha256::new();
-    hash.update(b"ktann-benchmark-leaf-layout-v1");
+    let dimension = manifest.config().dimension();
+    let mut all_leaves: Vec<(PartitionKey, u32)> = Vec::new();
+    let mut level2_parents: Vec<PartitionKey> = Vec::new();
     let mut start = 1_u64;
     while start <= high_water {
         let end = start
@@ -384,7 +387,6 @@ async fn leaf_layout_fingerprint_from_backend<B: Backend>(
             return Err(Error::new(ErrorKind::Backend));
         }
 
-        let mut leaves: Vec<(PartitionKey, u32)> = Vec::new();
         for (partition, raw) in partitions.into_iter().zip(header_values) {
             let Some(raw) = raw else {
                 continue;
@@ -401,54 +403,86 @@ async fn leaf_layout_fingerprint_from_backend<B: Backend>(
                 return Err(corrupt());
             };
             if header.level() == 1 {
-                leaves.push((partition, header.entry_count()));
-            }
-        }
-
-        if !leaves.is_empty() {
-            let centroid_keys: Vec<Bytes> = leaves
-                .iter()
-                .map(|(partition, _)| keys::centroid_key(index, &tree_key, *partition).into())
-                .collect();
-            let centroid_values = txn.batch_get(centroid_keys).await?;
-            if centroid_values.len() != leaves.len() {
-                return Err(Error::new(ErrorKind::Backend));
-            }
-            for ((partition, entry_count), centroid) in leaves.into_iter().zip(centroid_values) {
-                let centroid = centroid.ok_or_else(corrupt)?;
-                hash.update(partition.get().to_le_bytes());
-                hash.update(entry_count.to_le_bytes());
-                hash.update((centroid.len() as u64).to_le_bytes());
-                hash.update(centroid);
-                let mut range = keys::leaf_entry_range(index, &tree_key, partition);
-                loop {
-                    let page = txn
-                        .scan(
-                            &range,
-                            ScanLimits {
-                                item_limit: 256,
-                                byte_limit: 1 << 20,
-                            },
-                        )
-                        .await?;
-                    for item in page.items() {
-                        let LogicalKey::LeafEntry { id, .. } = keys::decode_key(&[], item.key())?
-                        else {
-                            return Err(corrupt());
-                        };
-                        hash.update((id.len() as u64).to_le_bytes());
-                        hash.update(id);
-                        hash.update((item.value().len() as u64).to_le_bytes());
-                        hash.update(item.value());
-                    }
-                    let Some(next) = page.next_start() else {
-                        break;
-                    };
-                    range = KeyRange::new(next.to_vec(), range.end().to_vec());
-                }
+                all_leaves.push((partition, header.entry_count()));
+            } else if header.level() == 2 {
+                level2_parents.push(partition);
             }
         }
         start = end.saturating_add(1);
+    }
+
+    // Collect every leaf's routing centroid from its parent's `ChildEntry`
+    // (a `Ready` leaf's routing centroid lives only in that `ChildEntry`).
+    let mut leaf_centroids: BTreeMap<PartitionKey, Vec<u8>> = BTreeMap::new();
+    for parent in level2_parents {
+        let mut range = keys::child_entry_range(index, &tree_key, parent);
+        loop {
+            let page = txn
+                .scan(
+                    &range,
+                    ScanLimits {
+                        item_limit: 256,
+                        byte_limit: 1 << 20,
+                    },
+                )
+                .await?;
+            for item in page.items() {
+                let LogicalKey::ChildEntry { child, .. } = keys::decode_key(&[], item.key())?
+                else {
+                    return Err(corrupt());
+                };
+                let centroid = ChildEntry::encoded_centroid_slice(item.value(), dimension)?;
+                leaf_centroids.insert(child, centroid.to_vec());
+            }
+            let Some(next) = page.next_start() else {
+                break;
+            };
+            range = KeyRange::new(next.to_vec(), range.end().to_vec());
+        }
+    }
+
+    let mut hash = Sha256::new();
+    hash.update(b"ktann-benchmark-leaf-layout-v1");
+    for (partition, entry_count) in all_leaves {
+        let centroid = if partition == PartitionKey::ROOT {
+            leaf_centroids
+                .get(&partition)
+                .map_or(&[][..], Vec::as_slice)
+        } else {
+            leaf_centroids
+                .get(&partition)
+                .map(Vec::as_slice)
+                .ok_or_else(corrupt)?
+        };
+        hash.update(partition.get().to_le_bytes());
+        hash.update(entry_count.to_le_bytes());
+        hash.update((centroid.len() as u64).to_le_bytes());
+        hash.update(centroid);
+        let mut range = keys::leaf_entry_range(index, &tree_key, partition);
+        loop {
+            let page = txn
+                .scan(
+                    &range,
+                    ScanLimits {
+                        item_limit: 256,
+                        byte_limit: 1 << 20,
+                    },
+                )
+                .await?;
+            for item in page.items() {
+                let LogicalKey::LeafEntry { id, .. } = keys::decode_key(&[], item.key())? else {
+                    return Err(corrupt());
+                };
+                hash.update((id.len() as u64).to_le_bytes());
+                hash.update(id);
+                hash.update((item.value().len() as u64).to_le_bytes());
+                hash.update(item.value());
+            }
+            let Some(next) = page.next_start() else {
+                break;
+            };
+            range = KeyRange::new(next.to_vec(), range.end().to_vec());
+        }
     }
     Ok(hash.finalize().into())
 }
@@ -513,37 +547,10 @@ async fn partition_settlement_from_backend<B: Backend>(
             {
                 unfinished += 1;
             }
-            if matches!(
-                header.state(),
-                PartitionState::Splitting | PartitionState::DrainingSplit
-            ) {
-                let Some(PersistentValue::PartitionState(transition)) = txn
-                    .get(LogicalKey::State {
-                        index,
-                        tree_key: tree_key.clone(),
-                        partition,
-                    })
-                    .await?
-                else {
-                    return Err(corrupt());
-                };
-                if let PartitionTransition::Splitting { left, right, .. }
-                | PartitionTransition::DrainingSplit { left, right, .. } = transition
-                {
-                    for target in [left, right] {
-                        if !seen.contains(&target)
-                            && txn
-                                .get(LogicalKey::Header {
-                                    index,
-                                    tree_key: tree_key.clone(),
-                                    partition: target,
-                                })
-                                .await?
-                                .is_some()
-                        {
-                            seen.insert(target);
-                            stack.push(target);
-                        }
+            if let PartitionTransition::DrainingSplit { left, right } = header.transition() {
+                for target in [left, right] {
+                    if seen.insert(target) {
+                        stack.push(target);
                     }
                 }
             }
@@ -554,12 +561,11 @@ async fn partition_settlement_from_backend<B: Backend>(
                     let page = txn.scan(&child_range, child_cursor.as_ref(), SCAN).await?;
                     let (items, next) = page.into_parts();
                     for item in items {
-                        let PersistentValue::ChildEntry(entry) = item.value() else {
+                        let LogicalKey::ChildEntry { child, .. } = item.key() else {
                             return Err(corrupt());
                         };
-                        let child = entry.child();
-                        if seen.insert(child) {
-                            stack.push(child);
+                        if seen.insert(*child) {
+                            stack.push(*child);
                         }
                     }
                     child_cursor = next;

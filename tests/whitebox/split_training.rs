@@ -9,7 +9,7 @@ use ktann::storage::ReadLogicalTxn;
 use ktann::storage::backend::{Backend, WriteTxn};
 use ktann::storage::keys::{self, LogicalKey, TreeKey};
 use ktann::storage::values::{
-    ChildEntry, IndexLifecycle, IndexManifest, LeafEntry, PartitionHeader, PartitionState,
+    ChildEntry, IndexLifecycle, IndexManifest, LeafEntry, PartitionHeader, PartitionTransition,
     PersistentValue, VectorRecord,
 };
 
@@ -17,6 +17,7 @@ use crate::support::MemoryBackend;
 use crate::support::builders::{
     create_committed_tree, id, manifest, pk, read_txn, tree_key, write_txn,
 };
+use crate::support::topology_probe::populate_internal_digests;
 
 fn config(metric: Metric) -> IndexConfig {
     IndexConfig::new(1, metric)
@@ -59,17 +60,13 @@ fn record(record_id: &Bytes, vector: f32) -> (LogicalKey, PersistentValue) {
         index: id(7),
         id: record_id.clone(),
     };
-    let value = PersistentValue::VectorRecord(VectorRecord::new(
-        record_id.clone(),
-        vec![vector],
-        vec![Value::I64(0)],
-    ));
+    let value = PersistentValue::VectorRecord(VectorRecord::new(vec![vector], vec![Value::I64(0)]));
     (key, value)
 }
 
 /// A dimension-1 Leaf Entry in `partition`; the all-zero code is the canonical
 /// encoding of the zero vector, matching the established membership fixture.
-/// Training reads only the Record ID projection, not the code.
+/// Training reads only the Record ID from the key, not the code.
 fn leaf_entry(
     tree_key: &TreeKey,
     partition: PartitionKey,
@@ -81,11 +78,7 @@ fn leaf_entry(
         partition,
         id: record_id.clone(),
     };
-    let value = PersistentValue::LeafEntry(LeafEntry::new(
-        record_id.clone(),
-        Vec::new(),
-        Bytes::from_static(&[0; 9]),
-    ));
+    let value = PersistentValue::LeafEntry(LeafEntry::new(Vec::new(), Bytes::from_static(&[0; 9])));
     (key, value)
 }
 
@@ -185,7 +178,7 @@ async fn internal_training_reads_child_centroids_without_vector_records() {
             partition: pk(1),
         },
         PersistentValue::PartitionHeader(
-            PartitionHeader::new(2, 3, 0, PartitionState::Splitting).expect("header"),
+            PartitionHeader::new(2, 3, 0, None, PartitionTransition::Ready).expect("header"),
         ),
     )];
     // No Vector Records exist at all: internal training must read only the
@@ -198,9 +191,10 @@ async fn internal_training_reads_child_centroids_without_vector_records() {
                 partition: pk(1),
                 child,
             },
-            PersistentValue::ChildEntry(ChildEntry::new(child, vec![centroid])),
+            PersistentValue::ChildEntry(ChildEntry::new(vec![centroid])),
         ));
     }
+    populate_internal_digests(&mut values);
     write_values(&backend, &manifest, values).await;
 
     // Source mean 4.0 seeds 10.0, whose farthest partner is 0.0; the balanced
@@ -254,41 +248,37 @@ async fn a_missing_source_header_is_corruption() {
 }
 
 #[tokio::test]
-async fn an_empty_leaf_source_trains_zero_centroids() {
-    // Foreground deletes may legally empty a Splitting source before exposure
-    // (ADR 0014); training must still emit a deterministic pair so the split
-    // can advance.
-    let backend = MemoryBackend::new();
+async fn undersized_leaf_or_internal_source_fails_closed_as_corruption() {
+    // Under atomic 2-state splits (`Ready -> DrainingSplit`), training only
+    // runs on an actionable `Ready` partition with `entry_count > max >= 2`.
+    // Fewer than 2 entries is impossible and fails closed as Corruption.
     let manifest = manifest();
     let key = tree_key(1);
+
+    // 0-entry leaf.
+    let backend = MemoryBackend::new();
     create_committed_tree(&backend, &manifest, &key).await;
+    assert_eq!(
+        train(&backend, &manifest, &key, pk(1))
+            .await
+            .expect_err("empty leaf source must fail closed")
+            .kind(),
+        ErrorKind::Corruption
+    );
 
-    let trained = train(&backend, &manifest, &key, pk(1))
-        .await
-        .expect("empty leaf source trains");
-    assert_eq!(trained.left().components(), &[0.0]);
-    assert_eq!(trained.right().components(), &[0.0]);
-}
-
-#[tokio::test]
-async fn a_lone_leaf_entry_replicates_as_both_centroids() {
+    // 1-entry leaf.
     let backend = MemoryBackend::new();
-    let manifest = manifest();
-    let key = tree_key(1);
     seed_leaf_source(&backend, &manifest, &key, &[(rid(0), 3.0)]).await;
+    assert_eq!(
+        train(&backend, &manifest, &key, pk(1))
+            .await
+            .expect_err("single-entry leaf source must fail closed")
+            .kind(),
+        ErrorKind::Corruption
+    );
 
-    let trained = train(&backend, &manifest, &key, pk(1))
-        .await
-        .expect("single-entry source trains");
-    assert_eq!(trained.left().components(), &[3.0]);
-    assert_eq!(trained.right().components(), &[3.0]);
-}
-
-#[tokio::test]
-async fn a_lone_child_centroid_replicates_for_internal_training() {
+    // 1-child internal.
     let backend = MemoryBackend::new();
-    let manifest = manifest();
-    let key = tree_key(1);
     create_committed_tree(&backend, &manifest, &key).await;
     write_values(
         &backend,
@@ -301,7 +291,8 @@ async fn a_lone_child_centroid_replicates_for_internal_training() {
                     partition: pk(1),
                 },
                 PersistentValue::PartitionHeader(
-                    PartitionHeader::new(2, 1, 0, PartitionState::Splitting).expect("header"),
+                    PartitionHeader::new(2, 1, 0, None, PartitionTransition::Ready)
+                        .expect("header"),
                 ),
             ),
             (
@@ -311,17 +302,18 @@ async fn a_lone_child_centroid_replicates_for_internal_training() {
                     partition: pk(1),
                     child: pk(2),
                 },
-                PersistentValue::ChildEntry(ChildEntry::new(pk(2), vec![7.0])),
+                PersistentValue::ChildEntry(ChildEntry::new(vec![7.0])),
             ),
         ],
     )
     .await;
-
-    let trained = train(&backend, &manifest, &key, pk(1))
-        .await
-        .expect("single-child source trains");
-    assert_eq!(trained.left().components(), &[7.0]);
-    assert_eq!(trained.right().components(), &[7.0]);
+    assert_eq!(
+        train(&backend, &manifest, &key, pk(1))
+            .await
+            .expect_err("single-child internal source must fail closed")
+            .kind(),
+        ErrorKind::Corruption
+    );
 }
 
 #[tokio::test]

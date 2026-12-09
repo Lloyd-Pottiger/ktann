@@ -48,8 +48,6 @@ pub(crate) mod graph_maintenance;
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use graph_maintenance::GraphMaintenance;
-#[cfg(not(feature = "test-support"))]
-pub(crate) use graph_maintenance::GraphMaintenance;
 pub(crate) mod routing_graph;
 
 pub(crate) mod bulk_publish;

@@ -45,9 +45,10 @@ Foreground admission and CPU/IO scheduling follow one bounded pipeline:
   blocking-CPU boundary, retaining `OwnedAdmission` until actual task exit.
 - **Working memory & maintenance admission**: Filtered `EffectiveLeaves`
   traversal and graph routing enforce `RuntimeConfig::routing_working_bytes` via
-  `GraphMemoryModel` ([Search](search.md#graph-index-bodies)). `GraphMaintenance`
-  bounds private graph preparations by maintenance-worker count and holds body
-  ownership through detached CPU exit.
+  `GraphMemoryModel` ([Search](search.md#graph-index-bodies-and-childdelta-catch-up)).
+  `GraphMaintenance` bounds concurrent private graph builds by maintenance-worker
+  count, deduplicates local per-partition rebuilds, and holds admission through
+  detached CPU exit.
 
 ## 2. Shutdown
 
@@ -78,23 +79,26 @@ targets are not. Queue full, duplicate admission, or worker loss is observable
 without affecting correctness.
 
 Every actionable partition carries an advisory zero-value `MaintenanceHint` key
-(`0x07`) maintained atomically with Header/State transitions. When
+(`0x07`, hash-sharded by a `u16` `xxh3_64(tree_key || pk_be)` bucket prefix)
+maintained atomically with `PartitionHeader` transitions. When
 `maintenance_workers > 0`, opening or idempotently reopening an `Active` index
-triggers a bounded, cursor-resuming scan of its hint prefix to seed pending
-work without search or write traffic; freshly created empty indexes and freshly
-published Bulk Build indexes register with `scan_now = false` to skip the
-guaranteed-empty startup scan. Tracked indexes scan round-robin, scanned hint
-pages shuffle before admission to spread multi-writer load, and at most one
-idle worker owns the wakeup timer at a time (eliminating W-worker thundering
-herds). Queue saturation touches or re-inserts the index for immediate rescan
-once capacity frees up. Per-`TreeKey` blocked-partition tracking re-offers
-waiting partitions directly on same-tree topology completion (falling back to
-index-wide rescan only on bounded overflow) so completions in healthy trees do
-not trigger hint scans. Transient recovery errors advance full-jittered backoff
-once per failure wave up to a separate `30 s` cap, emitting a structured
-warning and `ktann.fixup.recovery.saturated` metric on saturation while
-continuing low-frequency capped retries as long as hints persist. An optional
-shared low-frequency jittered background hint sweep
+triggers a bounded, cursor-resuming 2-phase wraparound ring scan starting from
+a random `start_bucket: u16` (`[start_bucket..]` then `[0x0000..start_bucket)`)
+to spread multi-writer hint discovery across the full `65,536`-bucket ring
+without hot-spotting the lowest Tree Key. Freshly created empty indexes and
+freshly published Bulk Build indexes register with `scan_now = false` to skip
+the guaranteed-empty startup scan. Tracked indexes scan round-robin, scanned
+hint pages shuffle before admission, and at most one idle worker owns the
+wakeup timer at a time (eliminating W-worker thundering herds). Queue
+saturation touches or re-inserts the index for immediate rescan once capacity
+frees up. Per-`TreeKey` blocked-partition tracking re-offers waiting partitions
+directly on same-tree topology completion (falling back to index-wide rescan
+only on bounded overflow) so completions in healthy trees do not trigger hint
+scans. Transient recovery errors advance full-jittered backoff once per failure
+wave up to a separate `30 s` cap, emitting a structured warning and
+`ktann.fixup.recovery.saturated` metric on saturation while continuing
+low-frequency capped retries as long as hints persist. An optional shared
+low-frequency jittered background hint sweep
 (`RuntimeConfig::with_background_hint_sweep`, default `Some(30 s)` with
 `[interval / 2, interval]` jitter; `None` disables periodic sweeps so settled
 workers sleep indefinitely) recovers orphaned hints left by crashed peer
@@ -103,30 +107,52 @@ cancellation-aware, update-protected write attempt (dropping on conflict) after
 confirming absence or non-actionability, retaining hints for deferred or
 stalled intermediate states.
 
-A fixup reads one Header/State pair, dispatches to the split or merge driver,
-and runs a bounded number of steps with jittered backoff, returning unfinished
-progress to the queue tail. Completing a split or merge replaces the source's
-queue slot with best-effort offers for actionable newly `Ready` targets and the
-updated parent in one transition before publishing `FixupBacklog` via lock-free
-gauge deltas. Zero `maintenance_workers` (including `RuntimeConfig::read_only()`
-and `with_maintenance(0, 0)`) disables scheduling, hint scanning, and
-maintenance-state allocation; topology still remains searchable.
+A fixup reads one single-key `PartitionHeader`, dispatches to the split, merge,
+or decoupled async graph driver, and runs a bounded number of steps with
+jittered backoff, returning unfinished progress to the queue tail. Completing a
+split or merge replaces the source's queue slot with best-effort offers for
+actionable newly `Ready` targets and the updated parent (only on an actionable
+boundary crossing) in one transition before publishing `FixupBacklog` via
+lock-free gauge deltas. Zero `maintenance_workers` (including
+`RuntimeConfig::read_only()` and `with_maintenance(0, 0)`) disables scheduling,
+hint scanning, and maintenance-state allocation; topology still remains
+searchable.
 
-### 3.2 Recovery age and timestamps
+### 3.2 Clock-free progress-probe recovery
 
-Runtime supplies unsigned 64-bit Unix-epoch millisecond timestamps (`0` denotes
-unavailable wall time). `ktann.fixup.state_age` records `(now - started)` in
-seconds when both timestamps are nonzero and `now >= started`.
+Persistent headers carry no wall-clock timestamps and recovery never depends on
+synchronized clocks across hosts. Instead, `FixupQueue` maintains one bounded
+per-partition tracking map (capped at `fixup_queue_capacity`) whose entries are
+either locally owned or an observed `(state, entry_count,
+built_target_graphs: u8)` snapshot of an externally rediscovered
+`DrainingSplit` or `Merging` partition (discovered via hint scan and not
+locally owned). When the map is full, a new entry evicts the least recently
+touched entry of the first non-empty class: stale observations (`now >=
+ready_at + interval`), then fresh observations, then locally owned entries. A
+new locally owned entry is always recorded, so remote observations never cost
+local ownership; a new observation never evicts a fresh one and is otherwise
+dropped, so fresh observations deterministically reach takeover:
 
-`stalled_timeout` is the minimum age of a persisted `Splitting`,
-`DrainingSplit`, or `Merging` state before an independently rediscovered Fixup
-may assist it (`max(1 ms, 1 s * level_maximum / 128)` by default, selecting leaf
-or internal maximum by level). Progressing workers continue without delay,
-unavailable timestamps permit recovery, and known future/young timestamps defer
-recovery by scheduling one delayed hint-recovery wake (`retry_at`) owned by a
-single idle worker for the remaining deferral interval (with
-`with_background_hint_sweep(None)`, settled workers sleep indefinitely with
-zero polling).
+- **First external sight**: record `(state, entry_count, built_target_graphs)`
+  and defer with zero write locks for a jittered `[interval, 1.25 * interval]`
+  probe wait (`RuntimeConfig::with_recovery_probe_interval`, default `500 ms`
+  for level 1, scaled `4x` = `2 s` for internal levels `> 1`, capped at `30 s`).
+  For internal `DrainingSplit` with `entry_count == 0` on Local Graph Indexes,
+  `built_target_graphs` counts how many of `{left, right}` already published
+  `graph_epoch > 0` so active pre-`Ready` target graph builds are not interrupted.
+- **Re-probe after interval (read-only snapshot)**: if the partition settled or
+  disappeared, retire with zero conflicts; if `entry_count` decreased, `state`
+  changed, or `built_target_graphs` increased, an active remote writer is making
+  progress — update the snapshot and re-defer; if unchanged after the full
+  interval, the remote writer stalled or crashed — replace the observation
+  with local ownership and take over immediately.
+- **No self-deferral & zero-interval override**: same-process local offers,
+  continuing loops, and transient-error retries after a local write attempt
+  retain bounded local-ownership tracking and never self-defer. Setting
+  `with_recovery_probe_interval(Duration::ZERO)` disables deferral so
+  rediscovered partitions are taken over immediately. With
+  `with_background_hint_sweep(None)`, deferred waits schedule one single-owner
+  wakeup timer and settled workers sleep indefinitely with zero polling.
 
 ## 4. Online loading and Bulk Build
 
@@ -157,7 +183,7 @@ Prebuilt `ktann.*` metric families cover:
 - **Search & routing**: `ktann.search.{leaf_entries, budget.usage, budget.exhausted, stage.duration}`,
   `ktann.routing.{graph_loads, restore_seconds}`;
 - **Cache, maintenance, Bloom & verify**: `ktann.cache.{lookup, install, bytes}`,
-  `ktann.fixup.{admission, backlog, execution, steps, drain.entries, state_age, recovery.saturated}`,
+  `ktann.fixup.{admission, backlog, execution, steps, drain.entries, recovery.saturated}`,
   `ktann.bloom.fill_ratio`, `ktann.verify.{reports, issues}`;
 - **Adapters**: `ktann.backend.commit` and RocksDB `ktann.backend.blocking.{wait, held}`.
 
@@ -168,18 +194,22 @@ Metric names and span nesting are internal observability details, not public API
 `Index::verify` runs one bounded, strictly read-only audit over one `ReadTxn`
 snapshot (`src/runtime/verify/`). Following the ordered index keyspace, one
 streaming merge pass processes `RecordGroup` -> `TreeManifest` -> `Partition`
-subkeys (`Header`, `Synopsis`, `State`, `Centroid`, `LeafEntry`, `ChildEntry`,
-`GraphDescriptor`, `GraphChunk`, `DrainHeader`, `DrainSynopsis`) while charging
-every visited object, issue, and resident buffer/map byte against `VerifyOptions`
-limits ([Public API](api.md#73-verification)):
+subkeys (`Header`, `Synopsis`, `Centroid`, `LeafEntry`, `ChildEntry`,
+`GraphDescriptor`, `GraphChunk`, `DrainHeader`, `DrainSynopsis`, `ChildDelta`)
+while charging every visited object, issue, and resident buffer/map byte against
+`VerifyOptions` limits ([Public API](api.md#73-verification)):
 
-- canonical decodability of all keys and values;
+- canonical decodability of all keys and values (including `MaintenanceHint`
+  bucket hash consistency and `parent_hint == 0` iff root);
 - `TreeManifest`/root reachability (including zero-Tree-Key `TreeManifest`
   presence and allocator high-water mark skipped on search startup per
   [ADR 0019](../adr/0019-fail-closed-and-verify-offline.md)) and unique
   incoming child edges;
-- exact `Header` counts, `Ready` Header/State consistency, and legal state
-  references (including level-1 `ReceivingSplit` `DrainHeader`/`DrainSynopsis`);
+- exact `Header` counts, legal inline transition state references, transient
+  `LogicalKey::Centroid` presence **iff** `state == ReceivingSplit` (matching
+  non-root parent `ChildEntry` centroid/dispersion), and level-1
+  `ReceivingSplit` `DrainHeader { source }` / `DrainSynopsis` presence and
+  source-partition agreement;
 - exact 1-to-1 `VectorRecord`–`RecordLocation`–`LeafEntry` membership, `LeafEntry`
   non-Tree-Key fields + RaBitQ agreement, and `LogicalKey::LeafEntry` Tree Key
   agreement against `VectorRecord`;
@@ -189,11 +219,17 @@ limits ([Public API](api.md#73-verification)):
 - absent leftover `BuildState` keys on `Active` indexes (tolerating deferred
   `BuildUnit` keys until cleanup), valid canonical `MaintenanceHint` framing and
   `b""` values (tolerating stale advisory hints);
+- internal `Header::child_digest` exact agreement with folded `ChildEntry`
+  digests, contiguous bounded `ChildDelta` epoch windows (`<= CHILD_DELTA_WINDOW`),
+  and absence of `ChildDelta` keys on leaf partitions;
 - for graph-enabled indexes, valid complete CSR graphs on every internal
-  partition with `>= GRAPH_MIN_NODES` (64) Child Entries via `validate_encoded`
-  (checking full centroid `identity()` hashing and directed layer-0 reachability
-  DFS deferred from cold search load), no stray graph keys on `< 64`-entry or
-  graphless partitions, and non-root `Centroid` == `ChildEntry` agreement.
+  partition with `Header::graph_epoch > 0` via streaming `ChunkAssembler` +
+  `validate_encoded_payload` (checking offline `base_keys` binding, XXH3-128
+  checksum, and full layer-0 reachability DFS deferred from cold search load),
+  exact conservation `base_keys + Σ added - Σ removed == live_keys` whenever
+  `graph_epoch == cache_epoch` or the `ChildDelta` window covers
+  `(graph_epoch + 1)..=cache_epoch`, and zero graph keys when `graph_epoch == 0`
+  or on non-graph/leaf partitions.
 
 `VerifyReport` includes `complete`, coarse issue kinds (`InvalidEncoding`,
 `Reachability`, `Membership`, `CountMismatch`, `RecordProjectionMismatch`,

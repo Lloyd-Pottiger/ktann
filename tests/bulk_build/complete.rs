@@ -315,7 +315,6 @@ async fn sealed_backend_damage_is_terminal_and_cannot_publish() {
         } else {
             let payload = ValueCodec::for_index(job.index_manifest())
                 .encode(&PersistentValue::VectorRecord(VectorRecord::new(
-                    target_id,
                     record(999).vector().to_vec(),
                     record(999).fields().to_vec(),
                 )))

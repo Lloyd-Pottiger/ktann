@@ -11,8 +11,8 @@ use ktann::storage::backend::{
 use ktann::storage::keys::{self, LogicalKey, TreeKey};
 use ktann::storage::values::{
     IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry, LeafEntry, PartitionCentroid,
-    PartitionHeader, PartitionState, PartitionSynopsis, PartitionTransition, PersistentValue,
-    TreeManifest, ValueCodec, ValueKind, VectorRecord,
+    PartitionHeader, PartitionSynopsis, PartitionTransition, PersistentValue, TreeManifest,
+    ValueCodec, ValueKind, VectorRecord,
 };
 use ktann::storage::{
     LogicalRange, MutationBuilder, ReadLogicalTxn, TransactionSize, WriteLogicalTxn,
@@ -59,12 +59,8 @@ fn record_key(record_id: &'static [u8]) -> LogicalKey {
     }
 }
 
-fn record(record_id: &'static [u8]) -> PersistentValue {
-    PersistentValue::VectorRecord(VectorRecord::new(
-        Bytes::from_static(record_id),
-        vec![1.0_f32],
-        Vec::<Value>::new(),
-    ))
+fn record() -> PersistentValue {
+    PersistentValue::VectorRecord(VectorRecord::new(vec![1.0_f32], Vec::<Value>::new()))
 }
 
 #[tokio::test]
@@ -205,7 +201,6 @@ async fn partition_scans_decode_mixed_families_and_page_without_read_ahead() {
             .put(
                 record_key(record_id),
                 PersistentValue::VectorRecord(VectorRecord::new(
-                    Bytes::copy_from_slice(record_id),
                     vec![1.0_f32],
                     vec![Value::I64(1)],
                 )),
@@ -220,7 +215,6 @@ async fn partition_scans_decode_mixed_families_and_page_without_read_ahead() {
                     id: Bytes::copy_from_slice(record_id),
                 },
                 PersistentValue::LeafEntry(LeafEntry::new(
-                    Bytes::copy_from_slice(record_id),
                     vec![Value::I64(1)],
                     Bytes::from_static(&[0; 9]),
                 )),
@@ -239,18 +233,6 @@ async fn partition_scans_decode_mixed_families_and_page_without_read_ahead() {
         .expect("queue centroid");
     mutations
         .put(
-            LogicalKey::State {
-                index: id(7),
-                tree_key: tree_key.clone(),
-                partition,
-            },
-            PersistentValue::PartitionState(PartitionTransition::Ready {
-                started_at_unix_millis: 1,
-            }),
-        )
-        .expect("queue state");
-    mutations
-        .put(
             LogicalKey::Synopsis {
                 index: id(7),
                 tree_key: tree_key.clone(),
@@ -267,7 +249,8 @@ async fn partition_scans_decode_mixed_families_and_page_without_read_ahead() {
                 partition,
             },
             PersistentValue::PartitionHeader(
-                PartitionHeader::new(1, 2, 9, PartitionState::Ready).expect("valid header"),
+                PartitionHeader::new(1, 2, 9, None, PartitionTransition::Ready)
+                    .expect("valid header"),
             ),
         )
         .expect("queue header");
@@ -313,7 +296,6 @@ async fn partition_scans_decode_mixed_families_and_page_without_read_ahead() {
         vec![
             ValueKind::PartitionHeader,
             ValueKind::PartitionSynopsis,
-            ValueKind::PartitionState,
             ValueKind::PartitionCentroid,
             ValueKind::LeafEntry,
             ValueKind::LeafEntry,
@@ -360,7 +342,6 @@ async fn batched_typed_scans_paginate_each_leg_independently() {
                         id: Bytes::copy_from_slice(record_id.as_bytes()),
                     },
                     PersistentValue::LeafEntry(LeafEntry::new(
-                        Bytes::copy_from_slice(record_id.as_bytes()),
                         Vec::<Value>::new(),
                         Bytes::from_static(&[0; 9]),
                     )),
@@ -441,33 +422,34 @@ async fn batched_typed_scans_paginate_each_leg_independently() {
     assert_eq!(error.kind(), ErrorKind::InvalidArgument);
 }
 
-/// Seeds a committed Vector Record whose encoded Record ID ("actual") disagrees
-/// with the Record ID in its key ("requested"), for fail-closed decode tests.
-async fn seed_mismatched_record(backend: &MemoryBackend, manifest: &IndexManifest) {
-    let mismatched = ValueCodec::for_index(manifest)
-        .encode(&record(b"actual"))
-        .expect("encode mismatched record");
+/// Seeds a committed Vector Record with trailing noncanonical bytes under
+/// key "requested", for fail-closed decode tests.
+async fn seed_corrupt_record(backend: &MemoryBackend, manifest: &IndexManifest) {
+    let mut corrupt = ValueCodec::for_index(manifest)
+        .encode(&record())
+        .expect("encode record");
+    corrupt.push(0xFF);
     let raw_key =
         keys::record_key(id(7), &Bytes::from_static(b"requested")).expect("encode record key");
     let mut raw = backend.begin_write().await.expect("begin write");
-    raw.put(Bytes::from(raw_key), Bytes::from(mismatched))
+    raw.put(Bytes::from(raw_key), Bytes::from(corrupt))
         .await
         .expect("seed corruption");
     raw.commit().await.expect("commit corruption");
 }
 
 #[tokio::test]
-async fn reads_and_scans_fail_closed_on_key_value_identity_mismatch() {
+async fn reads_and_scans_fail_closed_on_corrupt_record_bytes() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
-    seed_mismatched_record(&backend, &manifest).await;
+    seed_corrupt_record(&backend, &manifest).await;
 
     let raw = backend.begin_read().await.expect("begin read");
     let mut txn = ReadLogicalTxn::for_index(raw, &manifest);
     let error = txn
         .get(record_key(b"requested"))
         .await
-        .expect_err("identity mismatch must fail closed");
+        .expect_err("corrupt record bytes must fail closed");
     assert_eq!(error.kind(), ErrorKind::Corruption);
 
     let range = LogicalRange::index(&manifest);
@@ -481,7 +463,7 @@ async fn reads_and_scans_fail_closed_on_key_value_identity_mismatch() {
             },
         )
         .await
-        .expect_err("scan identity mismatch must fail closed");
+        .expect_err("scan corrupt record bytes must fail closed");
     assert_eq!(error.kind(), ErrorKind::Corruption);
 }
 
@@ -514,7 +496,7 @@ fn mutation_builder_enforces_count_and_byte_limits_without_partial_change() {
     };
     let mut sizing = MutationBuilder::for_index(&manifest, hard_limits, generous_budget);
     sizing
-        .put(record_key(b"sized"), record(b"sized"))
+        .put(record_key(b"sized"), record())
         .expect("sizing mutation");
     let exact_bytes = sizing.size().bytes();
 
@@ -525,7 +507,7 @@ fn mutation_builder_enforces_count_and_byte_limits_without_partial_change() {
     };
     let mut limited = MutationBuilder::for_index(&manifest, hard_limits, byte_budget);
     let error = limited
-        .put(record_key(b"sized"), record(b"sized"))
+        .put(record_key(b"sized"), record())
         .expect_err("mutation exceeds byte budget");
     assert_eq!(error.kind(), ErrorKind::LimitExceeded);
     assert_eq!(limited.size(), TransactionSize::default());
@@ -562,7 +544,8 @@ fn mutation_builder_rejects_wrong_value_family_and_hard_limits() {
         .put(
             record_key(b"a"),
             PersistentValue::PartitionHeader(
-                PartitionHeader::new(1, 0, 0, PartitionState::Ready).expect("valid header"),
+                PartitionHeader::new(1, 0, 0, None, PartitionTransition::Ready)
+                    .expect("valid header"),
             ),
         )
         .expect_err("wrong value family");
@@ -669,12 +652,8 @@ async fn applying_a_builder_charges_its_exact_final_size() {
         backend.admission_budget(),
     );
     let mut mutations = txn.mutations();
-    mutations
-        .put(record_key(b"z"), record(b"z"))
-        .expect("queue z");
-    mutations
-        .put(record_key(b"a"), record(b"a"))
-        .expect("queue a");
+    mutations.put(record_key(b"z"), record()).expect("queue z");
+    mutations.put(record_key(b"a"), record()).expect("queue a");
     mutations
         .delete(record_key(b"z"))
         .expect("replace z put with delete");
@@ -726,7 +705,7 @@ fn manifest_write_with_different_immutable_config_is_rejected_when_bound() {
 async fn duplicate_insert_fails_closed_on_corrupt_existing_value() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
-    seed_mismatched_record(&backend, &manifest).await;
+    seed_corrupt_record(&backend, &manifest).await;
 
     let raw = backend.begin_write().await.expect("begin write");
     let mut txn = WriteLogicalTxn::for_index(
@@ -738,7 +717,7 @@ async fn duplicate_insert_fails_closed_on_corrupt_existing_value() {
     // A duplicate insert at the corrupted key must fail closed rather than
     // report AlreadyExists on undecodable bytes.
     let error = txn
-        .insert(record_key(b"requested"), record(b"requested"))
+        .insert(record_key(b"requested"), record())
         .await
         .expect_err("corrupt existing value must fail closed");
     assert_eq!(error.kind(), ErrorKind::Corruption);
@@ -936,7 +915,7 @@ async fn seed_record(backend: &MemoryBackend, record_id: &'static [u8]) {
     let budget = backend.admission_budget();
     let raw = backend.begin_write().await.expect("begin seed");
     let mut txn = WriteLogicalTxn::for_index(raw, &manifest, limits, budget);
-    txn.put(record_key(record_id), record(record_id))
+    txn.put(record_key(record_id), record())
         .await
         .expect("seed record");
     txn.commit().await.expect("commit seed");
@@ -974,13 +953,7 @@ async fn batch_reads_deduplicate_misses_and_preserve_positions() {
         record_key(b"absent"),
         record_key(b"present"),
     ];
-    let expected = vec![
-        Some(record(b"present")),
-        None,
-        Some(record(b"present")),
-        None,
-        Some(record(b"present")),
-    ];
+    let expected = vec![Some(record()), None, Some(record()), None, Some(record())];
     assert_eq!(
         txn.batch_get(keys.clone()).await.expect("two native keys"),
         expected
@@ -1062,13 +1035,13 @@ async fn cached_update_protected_reads_still_conflict() {
         .await
         .expect("cached update read");
     assert_eq!(backend.operation_counts().get_for_update, 1);
-    txn.put(record_key(b"other"), record(b"other"))
+    txn.put(record_key(b"other"), record())
         .await
         .expect("write something");
 
     let mut concurrent = index_write_txn(&backend, &manifest).await;
     concurrent
-        .put(record_key(b"cached"), record(b"cached"))
+        .put(record_key(b"cached"), record())
         .await
         .expect("concurrent put");
     concurrent.commit().await.expect("concurrent commit");
@@ -1087,11 +1060,11 @@ async fn writes_refresh_cached_reads() {
     assert!(txn.get(record_key(b"cached")).await.expect("get").is_some());
     // A write refreshes the cache entry, so the next read observes this
     // transaction's own write without another backend read.
-    txn.put(record_key(b"cached"), record(b"cached"))
+    txn.put(record_key(b"cached"), record())
         .await
         .expect("overwrite");
     let after_write = txn.get(record_key(b"cached")).await.expect("re-read");
-    assert_eq!(after_write, Some(record(b"cached")));
+    assert_eq!(after_write, Some(record()));
     assert_eq!(backend.operation_counts().get, 1);
 
     txn.delete(record_key(b"cached")).await.expect("delete");

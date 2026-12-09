@@ -22,28 +22,9 @@ tree 0: root pk=1
   pk=1 level=1 state=Ready count=12
 
 # The root leaf holds 12 entries, well over max-entries=4.
-split-step tree=1
-----
-pk=1: began left=2 right=3
-
-format-tree
-----
-tree 0: root pk=1
-  pk=1 level=1 state=Splitting count=12 left=2 right=3
-
-verify
-----
-verify: complete=true issues=0 records=12 trees=1 partitions=1 max_level=1
-
-# A Splitting source still serves every record.
-search k=3 vector=[0,0]
-----
-r000002: 1.6886
-r000003: 1.7065
-r000009: 1.7424
-usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=12
-
-split-step tree=1
+# Explicit `expose` exercises the multi-step Ready -> DrainingSplit fallback
+# path with both ReceivingSplit targets created in one transaction.
+split-step tree=1 expose
 ----
 pk=1: exposed left=2 right=3
 
@@ -57,6 +38,14 @@ tree 0: root pk=1
 verify
 ----
 verify: complete=true issues=0 records=12 trees=1 partitions=3 max_level=1
+
+# A newly exposed DrainingSplit source still serves every record.
+search k=3 vector=[0,0]
+----
+r000002: 1.6886
+r000003: 1.7065
+r000009: 1.7424
+usage: scanned_tree_keys=1 visited_partitions=3 visited_leaf_entries=12
 
 # Mid-drain: entries live in the source and both targets at once.
 split-step tree=1
@@ -106,11 +95,7 @@ load dataset=clustered:12:2 tree=1 batch=1 seed=5
 ----
 loaded 12 records (dataset=clustered:12:2, seed=5)
 
-split-step tree=1
-----
-pk=1: began left=2 right=3
-
-split-step tree=1
+split-step tree=1 expose
 ----
 pk=1: exposed left=2 right=3
 
@@ -177,18 +162,7 @@ verify
 ----
 verify: complete=true issues=0 records=13 trees=1 partitions=3 max_level=2
 
-split-step tree=1
-----
-pk=3: began left=4 right=5
-
-format-tree
-----
-tree 0: root pk=1
-  pk=1 level=2 state=Ready count=2
-    pk=2 level=1 state=Ready count=4
-    pk=3 level=1 state=Splitting count=9 left=4 right=5
-
-split-step tree=1
+split-step tree=1 expose
 ----
 pk=3: exposed left=4 right=5
 
@@ -247,15 +221,7 @@ load dataset=clustered:12:2 tree=1 batch=1 seed=5
 ----
 loaded 12 records (dataset=clustered:12:2, seed=5)
 
-split-step tree=1
-----
-pk=1: began left=2 right=3
-
-restart
-----
-restarted
-
-split-step tree=1
+split-step tree=1 expose
 ----
 pk=1: exposed left=2 right=3
 
@@ -266,6 +232,10 @@ restarted
 split-step tree=1
 ----
 pk=1: drained moved=8 remaining=4
+
+restart
+----
+restarted
 
 format-tree
 ----
@@ -340,3 +310,53 @@ tree 0: root pk=1
 verify
 ----
 verify: complete=true issues=0 records=8 trees=1 partitions=3 max_level=2
+
+# --- Scenario F: 1-transaction atomic leaf splits (root and non-root) ---
+# Quiet Ready leaves complete in a single `split-step` without entering
+# DrainingSplit or ReceivingSplit, producing identical balanced children.
+new-index dimension=2 metric=L2 fields=bucket:i64 tree-key-fields=0 min-entries=2 max-entries=4
+----
+created index "index"
+
+load dataset=clustered:12:2 tree=1 batch=1 seed=5
+----
+loaded 12 records (dataset=clustered:12:2, seed=5)
+
+split-step tree=1
+----
+pk=1: completed
+
+format-tree
+----
+tree 0: root pk=1
+  pk=1 level=2 state=Ready count=2
+    pk=2 level=1 state=Ready count=4
+    pk=3 level=1 state=Ready count=8
+
+verify hints
+----
+verify: complete=true issues=0 records=12 trees=1 partitions=3 max_level=2 hints=1
+
+# Non-root oversized leaf pk=3 also completes atomically in one step.
+split-step tree=1
+----
+pk=3: completed
+
+format-tree
+----
+tree 0: root pk=1
+  pk=1 level=2 state=Ready count=3
+    pk=2 level=1 state=Ready count=4
+    pk=4 level=1 state=Ready count=5
+    pk=5 level=1 state=Ready count=3
+
+verify hints
+----
+verify: complete=true issues=0 records=12 trees=1 partitions=4 max_level=2 hints=1
+
+search k=3 vector=[0,0]
+----
+r000002: 1.6886
+r000003: 1.7065
+r000009: 1.7424
+usage: scanned_tree_keys=1 visited_partitions=4 visited_leaf_entries=12

@@ -13,10 +13,10 @@ use super::manifest::IndexManifest;
 use super::wire::{Decoder, Encoder};
 use super::{MAX_PAYLOAD_BYTES, corrupt};
 
-/// A persistent Vector Record body, excluding its separately stored payload.
+/// A persistent Vector Record body, excluding its key-carried Record ID and
+/// separately stored payload.
 #[derive(Clone, PartialEq)]
 pub struct VectorRecord {
-    record_id: Bytes,
     vector: Box<[f32]>,
     fields: Box<[Value]>,
 }
@@ -24,22 +24,11 @@ pub struct VectorRecord {
 impl VectorRecord {
     /// Creates a Vector Record body.
     #[must_use]
-    pub fn new(
-        record_id: Bytes,
-        vector: impl Into<Box<[f32]>>,
-        fields: impl Into<Box<[Value]>>,
-    ) -> Self {
+    pub fn new(vector: impl Into<Box<[f32]>>, fields: impl Into<Box<[Value]>>) -> Self {
         Self {
-            record_id,
             vector: vector.into(),
             fields: fields.into(),
         }
-    }
-
-    /// Returns the Record ID duplicated from the logical key.
-    #[must_use]
-    pub const fn record_id(&self) -> &Bytes {
-        &self.record_id
     }
 
     /// Returns the original vector.
@@ -56,8 +45,8 @@ impl VectorRecord {
 
     /// Consumes the record body and returns its owned parts.
     #[must_use]
-    pub fn into_parts(self) -> (Bytes, Box<[f32]>, Box<[Value]>) {
-        (self.record_id, self.vector, self.fields)
+    pub fn into_parts(self) -> (Box<[f32]>, Box<[Value]>) {
+        (self.vector, self.fields)
     }
 }
 
@@ -162,23 +151,15 @@ pub(super) fn encode_vector_record(
     manifest: &IndexManifest,
     record: &VectorRecord,
 ) -> Result<()> {
-    encode_vector_record_parts(
-        encoder,
-        manifest,
-        &record.record_id,
-        record.vector(),
-        record.fields(),
-    )
+    encode_vector_record_parts(encoder, manifest, record.vector(), record.fields())
 }
 
 pub(super) fn encode_vector_record_parts(
     encoder: &mut Encoder,
     manifest: &IndexManifest,
-    record_id: &[u8],
     vector: &[f32],
     fields: &[Value],
 ) -> Result<()> {
-    encode_record_id(encoder, record_id)?;
     encode_vector(encoder, manifest.config().dimension(), vector)?;
     encode_fields(encoder, manifest.config().fields(), fields)
 }
@@ -187,10 +168,9 @@ pub(super) fn decode_vector_record(
     decoder: &mut Decoder,
     manifest: &IndexManifest,
 ) -> Result<VectorRecord> {
-    let record_id = decode_record_id(decoder)?;
     let vector = decode_vector(decoder, manifest.config().dimension())?;
     let fields = decode_fields(decoder, manifest.config().fields())?;
-    Ok(VectorRecord::new(record_id, vector, fields))
+    Ok(VectorRecord::new(vector, fields))
 }
 
 pub(super) fn encode_opaque_payload(encoder: &mut Encoder, payload: &OpaquePayload) -> Result<()> {

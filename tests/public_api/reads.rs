@@ -93,11 +93,7 @@ async fn seed_record(
             index: manifest.logical_index_id(),
             id: id.clone(),
         },
-        PersistentValue::VectorRecord(VectorRecord::new(
-            id.clone(),
-            vector,
-            vec![Value::I64(bucket)],
-        )),
+        PersistentValue::VectorRecord(VectorRecord::new(vector, vec![Value::I64(bucket)])),
     )
     .await
     .expect("put record");
@@ -359,11 +355,7 @@ async fn reads_use_one_consistent_backend_snapshot() {
             index: manifest.logical_index_id(),
             id: id.clone(),
         },
-        PersistentValue::VectorRecord(VectorRecord::new(
-            id.clone(),
-            vec![7.0_f32, 8.0],
-            vec![Value::I64(7)],
-        )),
+        PersistentValue::VectorRecord(VectorRecord::new(vec![7.0_f32, 8.0], vec![Value::I64(7)])),
     )
     .await
     .expect("put pending record");
@@ -638,7 +630,7 @@ async fn partial_record_groups_are_corruption() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn record_key_value_identity_mismatch_is_corruption() {
+async fn malformed_record_value_trailing_bytes_is_corruption() {
     let shared = backend(TestConfig::default());
     let manifest = seed_named_index(
         &shared,
@@ -651,14 +643,14 @@ async fn record_key_value_identity_mismatch_is_corruption() {
     let runtime = make_runtime(shared.clone());
     let index = runtime.open_index("docs").await.expect("open index");
 
-    // The value encodes one Record ID but the key addresses another.
-    let value = ValueCodec::for_index(&manifest)
+    // Trailing bytes on a VectorRecord value fail closed as Corruption.
+    let mut value = ValueCodec::for_index(&manifest)
         .encode(&PersistentValue::VectorRecord(VectorRecord::new(
-            Bytes::from_static(b"other"),
             vec![1.0_f32, 2.0],
             vec![Value::I64(1)],
         )))
         .expect("encode record");
+    value.push(0xFF);
     put_raw(
         &shared,
         keys::record_key(manifest.logical_index_id(), &Bytes::from_static(b"shown"))
@@ -670,7 +662,7 @@ async fn record_key_value_identity_mismatch_is_corruption() {
     let error = index
         .get(Bytes::from_static(b"shown"), GetOptions::default())
         .await
-        .expect_err("key/value identity mismatch is corruption");
+        .expect_err("trailing record bytes are corruption");
     assert_eq!(error.kind(), ErrorKind::Corruption);
 
     runtime.shutdown().await.expect("shutdown");

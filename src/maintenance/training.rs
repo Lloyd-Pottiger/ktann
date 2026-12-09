@@ -27,27 +27,25 @@
 //!   with no sampling, memory, or CPU bound (ADR 0014); only each scan page
 //!   and record-load batch is bounded, so resource use stays proportional to
 //!   the source's actual size.
-//! - **Undersized sources still train.** A Splitting source accepts
-//!   foreground writes (ADR 0014), so deletes or child merges can legally
-//!   shrink it below the two entries balanced seeding needs before exposure.
-//!   Training then emits degenerate centroids — a single entry replicated, or
-//!   two zero vectors when empty — so the split can always advance. Target
-//!   centroids are routing models, not authority, so degenerate centroids
-//!   weaken only routing quality while exact movement preserves membership.
+//! - **At least two entries.** Splits train directly from an over-maximum
+//!   `Ready` partition (`entry_count > max >= 2`, ADR 0014), so every legal
+//!   split source contains at least two entries. Fewer than two loaded entries
+//!   fails closed as `Corruption`.
 //! - **Fail closed.** A missing source Header, a Leaf Entry whose Vector
-//!   Record is absent or no longer preprocesses cleanly, and a malformed
-//!   training entry are Corruption. Training changes no persistent state, so
-//!   the searchable source stays intact for later diagnosis or retry. State
-//!   validation — that the source is actually Splitting — is the caller's
-//!   contract, not training's.
+//!   Record is absent or no longer preprocesses cleanly, fewer than two loaded
+//!   entries, and a malformed training entry are Corruption. Training changes
+//!   no persistent state, so the searchable source stays intact for later
+//!   diagnosis or retry. State validation — that the source is actually
+//!   split-eligible — is the caller's contract, not training's.
 
 use std::fmt;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use tokio_util::sync::CancellationToken;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
-use crate::search::cache::{CacheKeyRef, CachedBody, PartitionCache, PartitionKind};
+use crate::search::cache::PartitionCache;
 use crate::search::numeric::{
     VectorKernel, add_to_centroid_sum, compare_finite, finish_centroid_mean_raw,
 };
@@ -154,51 +152,130 @@ pub async fn train_split_centroids<T: ReadOps>(
     train_split_centroids_observed(txn, tree_key, source, header, None, None).await
 }
 
-/// Trains the two split target centroids for `source` reusing the already
-/// validated source `header` from the caller's read snapshot, optional
-/// epoch-validated [`PartitionCache`], and optional maintenance cancellation.
 /// Row-major training vector matrix (`n * dim`), borrowing warm cached
 /// internal bodies directly into `spawn_blocking` so large internal splits
 /// never copy tens of megabytes on the Tokio async executor thread.
 enum TrainingVectors {
     Owned(Vec<f32>),
-    Cached(Arc<CachedBody>),
+    Cached(Arc<crate::search::cache::InternalBody>),
 }
 
 impl TrainingVectors {
     fn len(&self) -> Result<usize> {
         match self {
             Self::Owned(flat) => Ok(flat.len()),
-            Self::Cached(cached) => Ok(cached
-                .internal_body()
-                .ok_or_else(|| Error::new(ErrorKind::Corruption))?
-                .centroids()
-                .len()),
+            Self::Cached(body) => Ok(body.centroids().len()),
         }
     }
 
     fn as_slice(&self) -> Result<&[f32]> {
         match self {
             Self::Owned(flat) => Ok(flat.as_slice()),
-            Self::Cached(cached) => Ok(cached
-                .internal_body()
-                .ok_or_else(|| Error::new(ErrorKind::Corruption))?
-                .centroids()),
+            Self::Cached(body) => Ok(body.centroids()),
         }
     }
 
     fn into_owned_vec(self) -> Result<Vec<f32>> {
         match self {
             Self::Owned(flat) => Ok(flat),
-            Self::Cached(cached) => Ok(cached
-                .internal_body()
-                .ok_or_else(|| Error::new(ErrorKind::Corruption))?
-                .centroids()
-                .to_vec()),
+            Self::Cached(body) => Ok(body.centroids().to_vec()),
         }
     }
 }
 
+/// A level-1 leaf split trained from one consistent read snapshot: the target
+/// centroids plus the snapshot entries and their exact balanced assignment for
+/// a 1-transaction atomic split.
+pub(crate) struct TrainedLeafSplit {
+    pub centroids: SplitCentroids,
+    /// `Header(source).cache_epoch()` of the planning snapshot.
+    pub snapshot_epoch: u64,
+    /// Snapshot `(record_id, validated_raw_leaf_entry)` pairs in ascending
+    /// Record ID order.
+    pub entries: Vec<(Bytes, Bytes)>,
+    /// Per-entry routing bit aligned with `entries` (`true` routes left).
+    pub assign_left: Vec<bool>,
+}
+
+/// Loads a level-1 `Ready` leaf from the caller's read snapshot, trains
+/// `(left, right)` centroids bit-identical to [`train_split_centroids_observed`],
+/// and assigns every entry with the exact [`super::split::SplitBalance`] policy.
+///
+/// Drops the read transaction before running Lloyd rounds and offloads large
+/// vector matrices to `tokio::task::spawn_blocking`.
+pub(crate) async fn train_leaf_split_snapshot<T: ReadOps>(
+    mut txn: ReadLogicalTxn<'_, T>,
+    tree_key: &TreeKey,
+    source: PartitionKey,
+    header: PartitionHeader,
+    cancel: Option<&CancellationToken>,
+) -> Result<TrainedLeafSplit> {
+    check_cancel(cancel)?;
+    let manifest = txn.require_manifest()?;
+    let kernel_arc = manifest.vector_kernel_arc()?;
+    let min_leaf = manifest.config().min_leaf_partition_entries();
+    let (entries, flat) =
+        load_leaf_source(&mut txn, manifest, tree_key, source, header, cancel).await?;
+    drop(txn);
+
+    check_cancel(cancel)?;
+    let (trained, assign_left) = if flat.len() >= OFFLOAD_TRAINING_FLOATS {
+        let cancel_token = cancel.cloned();
+        tokio::task::spawn_blocking(move || {
+            train_and_partition_leaf(&kernel_arc, &flat, min_leaf, cancel_token.as_ref())
+        })
+        .await
+        .map_err(|source| Error::with_source(ErrorKind::Backend, source))??
+    } else {
+        train_and_partition_leaf(&kernel_arc, &flat, min_leaf, cancel)?
+    };
+    Ok(TrainedLeafSplit {
+        centroids: SplitCentroids {
+            left: trained.left,
+            right: trained.right,
+        },
+        snapshot_epoch: header.cache_epoch(),
+        entries,
+        assign_left,
+    })
+}
+
+/// Runs bit-identical leaf centroid training, then assigns every preprocessed
+/// routing vector in `flat` with the exact `SplitBalance` policy against the
+/// trained centroids.
+fn train_and_partition_leaf(
+    kernel: &VectorKernel,
+    flat: &[f32],
+    min_leaf: u32,
+    cancel: Option<&CancellationToken>,
+) -> Result<(TrainedSplit, Vec<bool>)> {
+    let trained = if kernel.is_cosine() {
+        let mut normalized = flat.to_vec();
+        normalize_cosine_flat(kernel, &mut normalized, cancel)?;
+        train_flat_sorted_prepared(kernel, 1, &normalized, cancel)?
+    } else {
+        validate_flat_vectors(flat, kernel.dimension(), cancel)?;
+        train_flat_sorted_prepared(kernel, 1, flat, cancel)?
+    };
+    check_cancel(cancel)?;
+    let total = u32::try_from(flat.len() / kernel.dimension())
+        .map_err(|_| Error::new(ErrorKind::Corruption))?;
+    let mut balance = super::split::SplitBalance::new(total, 0, 0, min_leaf);
+    let assign_left = flat
+        .chunks_exact(kernel.dimension())
+        .map(|routing| {
+            balance.choose_left(
+                kernel.placement_distance_validated(trained.left.components(), routing),
+                kernel.placement_distance_validated(trained.right.components(), routing),
+            )
+        })
+        .collect::<Result<Vec<bool>>>()?;
+    Ok((trained, assign_left))
+}
+
+/// Trains the two split target centroids for `source` reusing the already
+/// validated source `header` from the caller's read snapshot, optional
+/// epoch-validated [`PartitionCache`], and optional maintenance cancellation.
 pub(crate) async fn train_split_centroids_observed<T: ReadOps>(
     mut txn: ReadLogicalTxn<'_, T>,
     tree_key: &TreeKey,
@@ -212,7 +289,9 @@ pub(crate) async fn train_split_centroids_observed<T: ReadOps>(
     let kernel_arc = manifest.vector_kernel_arc()?;
     let vectors = if header.level() == 1 {
         TrainingVectors::Owned(
-            load_leaf_source(&mut txn, manifest, tree_key, source, cancel).await?,
+            load_leaf_source(&mut txn, manifest, tree_key, source, header, cancel)
+                .await?
+                .1,
         )
     } else {
         load_internal_source(&mut txn, manifest, tree_key, source, header, cache, cancel).await?
@@ -247,26 +326,28 @@ fn check_cancel(cancel: Option<&CancellationToken>) -> Result<()> {
     }
 }
 
-/// Loads one leaf source's training vectors in canonical ascending Record ID
-/// order into one contiguous row-major `Vec<f32>` (`n * dim`).
+/// Loads one leaf source's validated raw `(record_id, LeafEntry)` pairs in
+/// canonical ascending Record ID order together with their preprocessed
+/// routing vectors as one row-major `Vec<f32>` (`n * dim`).
 ///
-/// Extracts Record IDs directly from raw scanned `LeafEntry` keys while
-/// validating each raw `LeafEntry` value zero-alloc against the bound
-/// Manifest, then fetches raw `VectorRecord`s via `batch_get_raw_records` and
-/// preprocesses each vector through a single reusable `f32` scratch buffer.
-/// An absent Vector Record, malformed `LeafEntry`, or record that no longer
-/// passes the ingest-time preprocessing contract is Corruption (ADR 0015).
+/// Record IDs come directly from raw scanned `LeafEntry` keys while each raw
+/// value is validated zero-alloc against the bound Manifest; raw
+/// `VectorRecord`s load in bounded point-read batches; `header` only sizes the
+/// buffers. An absent Vector Record, a malformed `LeafEntry`, or a record that
+/// no longer passes the ingest-time preprocessing contract is Corruption
+/// (ADR 0015).
 async fn load_leaf_source<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     manifest: &IndexManifest,
     tree_key: &TreeKey,
     source: PartitionKey,
+    header: PartitionHeader,
     cancel: Option<&CancellationToken>,
-) -> Result<Vec<f32>> {
+) -> Result<(Vec<(Bytes, Bytes)>, Vec<f32>)> {
     let range = LogicalRange::leaf_entries(manifest, tree_key, source)?;
     let prefix = range.prefix();
     let codec = ValueCodec::for_index(manifest);
-    let mut record_ids = Vec::new();
+    let mut entries = Vec::with_capacity(header.entry_count() as usize);
     let mut cursor = None;
     loop {
         check_cancel(cancel)?;
@@ -274,9 +355,8 @@ async fn load_leaf_source<T: ReadOps>(
             .scan_raw_validated(&range, cursor.as_ref(), ENTRY_SCAN_LIMITS)
             .await?;
         for (raw_key, raw_value) in items {
-            record_ids.push(drain::parse_raw_leaf_id(
-                prefix, raw_key, &raw_value, codec,
-            )?);
+            let record_id = drain::parse_raw_leaf_id(prefix, raw_key, &raw_value, codec)?;
+            entries.push((record_id, raw_value));
         }
         cursor = next_cursor;
         if cursor.is_none() {
@@ -284,39 +364,37 @@ async fn load_leaf_source<T: ReadOps>(
         }
     }
     debug_assert!(
-        record_ids.windows(2).all(|pair| pair[0] < pair[1]),
+        entries.windows(2).all(|pair| pair[0].0 < pair[1].0),
         "raw leaf scan must yield strictly ascending Record IDs"
     );
 
     let dim = manifest.config().dimension();
-    let total = record_ids
+    let total = entries
         .len()
         .checked_mul(dim)
         .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
     let mut flat = vec![0.0_f32; total];
-    if record_ids.is_empty() {
-        return Ok(flat);
-    }
-
-    for (batch_idx, batch) in record_ids.chunks(RECORD_LOAD_BATCH).enumerate() {
+    for (batch, rows) in entries
+        .chunks(RECORD_LOAD_BATCH)
+        .zip(flat.chunks_mut(RECORD_LOAD_BATCH * dim))
+    {
         check_cancel(cancel)?;
-        let base = batch_idx * RECORD_LOAD_BATCH;
-        drain::for_each_leaf_routing_vector(txn, manifest, batch, |offset, routing| {
-            flat[(base + offset) * dim..(base + offset + 1) * dim].copy_from_slice(routing);
+        let ids = batch.iter().map(|(id, _)| id);
+        drain::for_each_leaf_routing_vector(txn, manifest, ids, |offset, routing| {
+            rows[offset * dim..(offset + 1) * dim].copy_from_slice(routing);
             Ok(())
         })
         .await?;
     }
-    Ok(flat)
+    Ok((entries, flat))
 }
 
 /// Loads one internal source's training centroids in canonical ascending child
-/// `PartitionKey` order.
+/// `PartitionKey` order through the shared count- and digest-validated
+/// [`crate::search::cache::load_internal_body`] path.
 ///
-/// Reuses an epoch-validated `PartitionCache` [`InternalBody`] (including
-/// `InternalGraphBody`) when warm — zero KV scans and zero async-thread copies
-/// — and falls back to raw `ChildEntry` scans decoding directly into a flat
-/// buffer on cache misses.
+/// Warm cached bodies (including `InternalGraphBody`) are borrowed without a
+/// KV scan or async-thread copy; caught-up and scanned bodies populate `cache`.
 async fn load_internal_source<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     manifest: &IndexManifest,
@@ -326,54 +404,18 @@ async fn load_internal_source<T: ReadOps>(
     cache: Option<&PartitionCache>,
     cancel: Option<&CancellationToken>,
 ) -> Result<TrainingVectors> {
-    let dim = manifest.config().dimension();
-    if let Some(cache) = cache.filter(|cache| cache.capacity_bytes() > 0) {
-        let key = CacheKeyRef::new(
-            manifest.logical_index_id(),
-            tree_key,
-            source,
-            PartitionKind::Internal,
-        );
-        if let Some(cached) = cache.lookup_ref(key, header.cache_epoch()) {
-            let body = cached
-                .internal_body()
-                .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-            if body.len() != header.entry_count() as usize || body.dimension() != dim {
-                return Err(Error::new(ErrorKind::Corruption));
-            }
-            return Ok(TrainingVectors::Cached(cached));
-        }
-    }
-
-    let range = LogicalRange::child_entries(manifest, tree_key, source)?;
-    let prefix = range.prefix();
-    let codec = ValueCodec::for_index(manifest);
-    let mut flat = Vec::with_capacity(
-        (header.entry_count() as usize)
-            .checked_mul(dim)
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?,
-    );
-    let mut prev_child: Option<PartitionKey> = None;
-    let mut cursor = None;
-    loop {
-        check_cancel(cancel)?;
-        let (items, next_cursor) = txn
-            .scan_raw_validated(&range, cursor.as_ref(), ENTRY_SCAN_LIMITS)
-            .await?;
-        for (raw_key, raw_value) in items {
-            let child =
-                drain::parse_raw_child_entry(prefix, &raw_key, &raw_value, codec, &mut flat)?;
-            if prev_child.is_some_and(|prev| prev >= child) {
-                return Err(Error::new(ErrorKind::Corruption));
-            }
-            prev_child = Some(child);
-        }
-        cursor = next_cursor;
-        if cursor.is_none() {
-            break;
-        }
-    }
-    Ok(TrainingVectors::Owned(flat))
+    let body = crate::search::cache::load_internal_body(
+        txn,
+        manifest,
+        tree_key,
+        source,
+        header,
+        cache,
+        ENTRY_SCAN_LIMITS,
+        &|| check_cancel(cancel),
+    )
+    .await?;
+    Ok(TrainingVectors::Cached(body))
 }
 
 /// The in-memory outcome of [`train_flat_sorted`]: the two target centroids
@@ -385,6 +427,46 @@ struct TrainedSplit {
     /// The rounds actually run; consumed by the in-module training tests.
     #[cfg(test)]
     rounds: usize,
+}
+
+fn normalize_cosine_flat(
+    kernel: &VectorKernel,
+    flat: &mut [f32],
+    cancel: Option<&CancellationToken>,
+) -> Result<()> {
+    let dim = kernel.dimension();
+    if !flat.len().is_multiple_of(dim) {
+        return Err(Error::new(ErrorKind::Corruption));
+    }
+    for (idx, vector) in flat.chunks_exact_mut(dim).enumerate() {
+        if idx & 255 == 0 {
+            check_cancel(cancel)?;
+        }
+        if vector.iter().any(|c| !c.is_finite()) {
+            return Err(Error::new(ErrorKind::Corruption));
+        }
+        kernel.normalize_centroid_in_place(vector)?;
+    }
+    Ok(())
+}
+
+fn validate_flat_vectors(
+    flat: &[f32],
+    dim: usize,
+    cancel: Option<&CancellationToken>,
+) -> Result<()> {
+    if !flat.len().is_multiple_of(dim) {
+        return Err(Error::new(ErrorKind::Corruption));
+    }
+    for (idx, vector) in flat.chunks_exact(dim).enumerate() {
+        if idx & 255 == 0 {
+            check_cancel(cancel)?;
+        }
+        if vector.iter().any(|c| !c.is_finite()) {
+            return Err(Error::new(ErrorKind::Corruption));
+        }
+    }
+    Ok(())
 }
 
 /// Runs the deterministic balanced K-means protocol over a flat row-major
@@ -403,59 +485,27 @@ fn train_flat_sorted(
 ) -> Result<TrainedSplit> {
     check_cancel(cancel)?;
     let dim = kernel.dimension();
-    let owned_normalized;
-    let flat: &[f32] = if kernel.is_cosine() {
+    if kernel.is_cosine() {
         let mut owned = vectors.into_owned_vec()?;
-        if !owned.len().is_multiple_of(dim) {
-            return Err(Error::new(ErrorKind::Corruption));
-        }
-        for (idx, vector) in owned.chunks_exact_mut(dim).enumerate() {
-            if idx & 255 == 0 {
-                check_cancel(cancel)?;
-            }
-            if vector.iter().any(|c| !c.is_finite()) {
-                return Err(Error::new(ErrorKind::Corruption));
-            }
-            kernel.normalize_centroid_in_place(vector)?;
-        }
-        owned_normalized = owned;
-        &owned_normalized
+        normalize_cosine_flat(kernel, &mut owned, cancel)?;
+        train_flat_sorted_prepared(kernel, level, &owned, cancel)
     } else {
         let borrowed = vectors.as_slice()?;
-        if !borrowed.len().is_multiple_of(dim) {
-            return Err(Error::new(ErrorKind::Corruption));
-        }
-        for (idx, vector) in borrowed.chunks_exact(dim).enumerate() {
-            if idx & 255 == 0 {
-                check_cancel(cancel)?;
-            }
-            if vector.iter().any(|c| !c.is_finite()) {
-                return Err(Error::new(ErrorKind::Corruption));
-            }
-        }
-        borrowed
-    };
+        validate_flat_vectors(borrowed, dim, cancel)?;
+        train_flat_sorted_prepared(kernel, level, borrowed, cancel)
+    }
+}
+
+fn train_flat_sorted_prepared(
+    kernel: &VectorKernel,
+    level: u32,
+    flat: &[f32],
+    cancel: Option<&CancellationToken>,
+) -> Result<TrainedSplit> {
+    let dim = kernel.dimension();
     let count = flat.len() / dim;
-    match count {
-        0 => {
-            let zero: Box<[f32]> = vec![0.0; dim].into();
-            return Ok(TrainedSplit {
-                left: PartitionCentroid::new(zero.clone()),
-                right: PartitionCentroid::new(zero),
-                #[cfg(test)]
-                rounds: 0,
-            });
-        }
-        1 => {
-            let vector: Box<[f32]> = Box::from(flat);
-            return Ok(TrainedSplit {
-                left: PartitionCentroid::new(vector.clone()),
-                right: PartitionCentroid::new(vector),
-                #[cfg(test)]
-                rounds: 0,
-            });
-        }
-        _ => {}
+    if count < 2 {
+        return Err(Error::new(ErrorKind::Corruption));
     }
 
     check_cancel(cancel)?;
@@ -601,10 +651,12 @@ mod tests {
 
     use super::*;
     use crate::api::{IndexConfig, Metric};
-    use crate::search::cache::{CacheKey, CachedBody, InternalBody};
+    use crate::search::cache::{CacheKey, CachedBody, InternalBody, PartitionKind};
     use crate::storage::keys;
     use crate::storage::test_support::{MockReadTxn, empty_tree_key, id, pk};
-    use crate::storage::values::{ChildEntry, IndexLifecycle, PartitionState, PersistentValue};
+    use crate::storage::values::{
+        ChildEntry, IndexLifecycle, PartitionTransition, PersistentValue,
+    };
 
     const SEED: [u8; 32] = [7; 32];
 
@@ -826,19 +878,15 @@ mod tests {
     }
 
     #[test]
-    fn an_undersized_source_trains_degenerate_centroids() {
+    fn undersized_source_fails_closed_as_corruption() {
         let kernel = kernel(1, Metric::L2);
-        // Foreground writes can legally shrink a Splitting source below two
-        // entries before exposure (ADR 0014); the split must still advance.
-        let trained = train(&kernel, 1, Vec::<(Bytes, Box<[f32]>)>::new()).expect("trained");
-        assert_eq!(trained.left.components(), &[0.0]);
-        assert_eq!(trained.right.components(), &[0.0]);
-        assert_eq!(trained.rounds, 0);
-
-        let trained = train(&kernel, 1, entries(&[&[3.0]])).expect("trained");
-        assert_eq!(trained.left.components(), &[3.0]);
-        assert_eq!(trained.right.components(), &[3.0]);
-        assert_eq!(trained.rounds, 0);
+        // Atomic Ready -> DrainingSplit exposure only trains partitions with
+        // entry_count > max >= 2; fewer than two entries fails closed.
+        assert_kind(
+            train(&kernel, 1, Vec::<(Bytes, Box<[f32]>)>::new()),
+            ErrorKind::Corruption,
+        );
+        assert_kind(train(&kernel, 1, entries(&[&[3.0]])), ErrorKind::Corruption);
     }
 
     #[test]
@@ -923,24 +971,8 @@ mod tests {
                 kernel.normalize_centroid_in_place(vector)?;
             }
         }
-        match entries.len() {
-            0 => {
-                let zero: Box<[f32]> = vec![0.0; kernel.dimension()].into();
-                return Ok(TrainedSplit {
-                    left: PartitionCentroid::new(zero.clone()),
-                    right: PartitionCentroid::new(zero),
-                    rounds: 0,
-                });
-            }
-            1 => {
-                let vector = &entries[0].1;
-                return Ok(TrainedSplit {
-                    left: PartitionCentroid::new(vector.clone()),
-                    right: PartitionCentroid::new(vector.clone()),
-                    rounds: 0,
-                });
-            }
-            _ => {}
+        if entries.len() < 2 {
+            return Err(Error::new(ErrorKind::Corruption));
         }
         entries.sort_by(|left, right| left.0.cmp(&right.0));
 
@@ -1098,18 +1130,28 @@ mod tests {
             IndexManifest::new(IndexLifecycle::Active, index, config, SEED).expect("manifest");
         let tree = empty_tree_key();
         let entries = vec![
-            ChildEntry::new(pk(10), vec![0.0, 0.0]),
-            ChildEntry::new(pk(11), vec![1.0, 0.0]),
-            ChildEntry::new(pk(12), vec![10.0, 0.0]),
-            ChildEntry::new(pk(13), vec![11.0, 0.0]),
+            (pk(10), ChildEntry::new(vec![0.0, 0.0])),
+            (pk(11), ChildEntry::new(vec![1.0, 0.0])),
+            (pk(12), ChildEntry::new(vec![10.0, 0.0])),
+            (pk(13), ChildEntry::new(vec![11.0, 0.0])),
         ];
-        let header =
-            PartitionHeader::new(2, entries.len() as u32, 7, PartitionState::Splitting).unwrap();
         let body = InternalBody::try_from_child_entries(&entries, 2, &|| Ok(())).unwrap();
+        let header = PartitionHeader::new_internal(
+            2,
+            entries.len() as u32,
+            7,
+            None,
+            PartitionTransition::Ready,
+            entries.len() as u64,
+            0,
+            0,
+            body.child_digest(),
+        )
+        .unwrap();
         let cache = PartitionCache::new(1 << 20);
         cache.install(
             CacheKey::new(index, tree.clone(), pk(1), PartitionKind::Internal),
-            std::sync::Arc::new(CachedBody::from_internal_body(7, body)),
+            std::sync::Arc::new(CachedBody::from_internal_body(7, 2, body)),
         );
 
         // Warm epoch hit must succeed with zero scans (MockReadTxn::with_failing_scans).
@@ -1130,17 +1172,27 @@ mod tests {
         let codec = ValueCodec::for_index(&manifest);
         let rows: Vec<(Vec<u8>, Vec<u8>)> = entries
             .iter()
-            .map(|entry| {
+            .map(|(child, entry)| {
                 (
-                    keys::child_entry_key(index, &tree, pk(1), entry.child()),
+                    keys::child_entry_key(index, &tree, pk(1), *child),
                     codec
                         .encode(&PersistentValue::ChildEntry(entry.clone()))
                         .unwrap(),
                 )
             })
             .collect();
-        let stale_header =
-            PartitionHeader::new(2, entries.len() as u32, 8, PartitionState::Splitting).unwrap();
+        let stale_header = PartitionHeader::new_internal(
+            2,
+            entries.len() as u32,
+            7 + crate::storage::values::CHILD_DELTA_WINDOW + 1,
+            None,
+            PartitionTransition::Ready,
+            entries.len() as u64,
+            0,
+            0,
+            header.child_digest(),
+        )
+        .unwrap();
         let read = ReadLogicalTxn::for_index(MockReadTxn::new(rows), &manifest);
         let scanned =
             train_split_centroids_observed(read, &tree, pk(1), stale_header, Some(&cache), None)
@@ -1166,15 +1218,26 @@ mod tests {
             vec[i % dim] = 1.0;
             vec[(i * 7 + 3) % dim] += if i % 2 == 0 { 0.5 } else { -0.5 };
             let child = pk((i + 10) as u64);
-            entries.push(ChildEntry::new(child, vec.clone()));
+            entries.push((child, ChildEntry::new(vec.clone())));
             ref_entries.push((child, vec.into_boxed_slice()));
         }
-        let header = PartitionHeader::new(2, count as u32, 3, PartitionState::Splitting).unwrap();
         let body = InternalBody::try_from_child_entries(&entries, dim, &|| Ok(())).unwrap();
+        let header = PartitionHeader::new_internal(
+            2,
+            count as u32,
+            3,
+            None,
+            PartitionTransition::Ready,
+            count as u64,
+            0,
+            0,
+            body.child_digest(),
+        )
+        .unwrap();
         let cache = PartitionCache::new(4 * 1024 * 1024);
         cache.install(
             CacheKey::new(index, tree.clone(), pk(1), PartitionKind::Internal),
-            std::sync::Arc::new(CachedBody::from_internal_body(3, body)),
+            std::sync::Arc::new(CachedBody::from_internal_body(3, 2, body)),
         );
 
         let expected = reference_train(manifest.vector_kernel().unwrap(), 2, ref_entries)
@@ -1231,5 +1294,92 @@ mod tests {
                 .await
                 .expect_err("cancelled");
         assert_eq!(err.kind(), ErrorKind::Cancelled);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn leaf_split_snapshot_matches_train_split_centroids_across_metrics() {
+        use crate::search::rabitq::ValidatedRaBitQ;
+        use crate::storage::values::{LeafEntry, VectorRecord};
+
+        for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
+            let dim = 4_usize;
+            let config = IndexConfig::new(dim, metric)
+                .expect("config")
+                .with_leaf_partition_entries(2, 4)
+                .expect("leaf bounds");
+            let manifest =
+                IndexManifest::new(IndexLifecycle::Active, id(5), config, SEED).expect("manifest");
+            let codec = ValueCodec::for_index(&manifest);
+            let tree = empty_tree_key();
+            let header =
+                PartitionHeader::new(1, 6, 9, None, PartitionTransition::Ready).expect("header");
+
+            let raw_vectors: [[f32; 4]; 6] = [
+                [1.0, 0.2, 0.0, 0.1],
+                [0.9, 0.3, 0.1, 0.0],
+                [1.1, 0.1, 0.0, 0.2],
+                [-1.0, 0.1, 0.9, 0.0],
+                [-0.8, 0.2, 1.0, 0.1],
+                [-1.1, 0.0, 0.8, 0.2],
+            ];
+            let mut rows = Vec::new();
+            rows.push((
+                keys::header_key(id(5), &tree, pk(1)),
+                codec
+                    .encode(&PersistentValue::PartitionHeader(header))
+                    .unwrap(),
+            ));
+            for (idx, vector) in raw_vectors.iter().enumerate() {
+                let rec_id = Bytes::from(format!("id-{idx}"));
+                let code = ValidatedRaBitQ::quantize(vector).unwrap().into_bytes();
+                let leaf_entry = LeafEntry::new(Vec::new(), code);
+                rows.push((
+                    keys::leaf_entry_key(id(5), &tree, pk(1), &rec_id).unwrap(),
+                    codec
+                        .encode(&PersistentValue::LeafEntry(leaf_entry))
+                        .unwrap(),
+                ));
+                let record = VectorRecord::new(vector.to_vec(), Vec::new());
+                rows.push((
+                    keys::record_key(id(5), &rec_id).unwrap(),
+                    codec
+                        .encode(&PersistentValue::VectorRecord(record))
+                        .unwrap(),
+                ));
+            }
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+
+            let ref_read = ReadLogicalTxn::for_index(MockReadTxn::new(rows.clone()), &manifest);
+            let baseline = train_split_centroids(ref_read, &tree, pk(1))
+                .await
+                .expect("baseline train");
+
+            let atomic_read = ReadLogicalTxn::for_index(MockReadTxn::new(rows), &manifest);
+            let planned = train_leaf_split_snapshot(atomic_read, &tree, pk(1), header, None)
+                .await
+                .expect("leaf split snapshot plan");
+
+            assert_eq!(
+                planned.centroids.left().components(),
+                baseline.left().components()
+            );
+            assert_eq!(
+                planned.centroids.right().components(),
+                baseline.right().components()
+            );
+            assert_eq!(
+                planned.centroids.left().dispersion().to_bits(),
+                baseline.left().dispersion().to_bits()
+            );
+            assert_eq!(
+                planned.centroids.right().dispersion().to_bits(),
+                baseline.right().dispersion().to_bits()
+            );
+            assert_eq!(planned.snapshot_epoch, 9);
+            assert_eq!(planned.entries.len(), 6);
+            assert_eq!(planned.assign_left.len(), 6);
+            let left_count = planned.assign_left.iter().filter(|&&left| left).count();
+            assert!((2..=4).contains(&left_count));
+        }
     }
 }

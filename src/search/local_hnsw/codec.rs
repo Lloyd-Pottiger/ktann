@@ -5,6 +5,8 @@
 //! - Header (`COMPACT_HEADER_BYTES = 16` bytes):
 //!   `[nodes: u16][m: u8][max_level: u8][entry: u16][reserved: u16 = 0][total_l0_edges: u32][total_upper_edges: u32]`
 //!   where `1 <= nodes <= MAX_ENGINE_NODES` (`64..=MAX_GRAPH_NODES` for persisted graphs).
+//! - Base keys table: `nodes * 8` bytes (`[u64 LE; nodes]`, strictly ascending
+//!   nonzero `PartitionKey`s bound to this graph snapshot).
 //! - Levels table: `nodes` bytes (`levels[u] <= max_level <= max_level_for_m(m)`).
 //! - Adjacency lists for each node `u` in `0..nodes` and each `layer` in
 //!   `0..=levels[u]`:
@@ -16,12 +18,12 @@
 //!
 //! Header edge counts let [`decode_graph`] validate and populate exact flat-CSR
 //! slices in a single pass over the adjacency payload, while [`validate_encoded`]
-//! runs all structural checks and base-layer reachability in pure safe Rust
-//! without allocating a graph instance.
+//! runs all structural checks, base-key parsing, and base-layer reachability in
+//! pure safe Rust without allocating a graph instance.
 
 use std::mem::size_of;
 
-use crate::api::{Error, ErrorKind, Result};
+use crate::api::{Error, ErrorKind, PartitionKey, Result};
 
 use super::graph::{Graph, MAX_CONNECTIVITY, MAX_ENGINE_NODES, MIN_CONNECTIVITY, max_level_for_m};
 
@@ -41,6 +43,7 @@ struct ParsedHeader<'a> {
     total_upper_edges: usize,
     remaining_l0: usize,
     remaining_upper: usize,
+    base_keys_bytes: &'a [u8],
     levels: &'a [u8],
     rest: &'a [u8],
 }
@@ -120,9 +123,10 @@ pub(crate) fn encoded_bound(n: usize, m: usize) -> Result<usize> {
         .and_then(|upper| upper.checked_add(l0_cap))
         .and_then(|edges| edges.checked_mul(size_of::<u16>()))
         .ok_or_else(limit)?;
-    // Per node: 1 level byte + (max_level + 1) degree bytes + active u16 edges.
-    let per_node = 1_usize
-        .checked_add(max_level + 1)
+    // Per node: 8 base-key bytes + 1 level byte + (max_level + 1) degree bytes + active u16 edges.
+    let per_node = size_of::<u64>()
+        .checked_add(1)
+        .and_then(|meta| meta.checked_add(max_level + 1))
         .and_then(|meta| meta.checked_add(edge_bytes))
         .ok_or_else(limit)?;
     n.checked_mul(per_node)
@@ -131,27 +135,30 @@ pub(crate) fn encoded_bound(n: usize, m: usize) -> Result<usize> {
 }
 
 /// Scratch bytes required by pure-slice structural and reachability validation
-/// (excluding the borrowed encoded buffer itself).
+/// (excluding the borrowed encoded buffer itself), including returned `base_keys`.
 pub(crate) fn validate_scratch_bytes(n: usize) -> Result<usize> {
+    let base_keys = n.checked_mul(size_of::<PartitionKey>()).ok_or_else(limit)?;
     let offsets = n.checked_mul(size_of::<usize>()).ok_or_else(limit)?;
     let stack = n.checked_mul(size_of::<u16>()).ok_or_else(limit)?;
     let visited = n
         .div_ceil(64)
         .checked_mul(size_of::<u64>())
         .ok_or_else(limit)?;
-    offsets
-        .checked_add(stack)
+    base_keys
+        .checked_add(offsets)
+        .and_then(|v| v.checked_add(stack))
         .and_then(|v| v.checked_add(visited))
         .and_then(|v| v.checked_add(1024))
         .ok_or_else(limit)
 }
 
 /// Conservative upper bound on resident flat-CSR bytes for a valid `(n, m)`
-/// graph, including all boxed slices and `Graph` struct metadata.
+/// graph, including `base_keys`, boxed adjacency slices, and `Graph` metadata.
 pub(crate) fn csr_resident_bound(n: usize, m: usize) -> Result<usize> {
     validate_shape(n, m)?;
     let max_level = max_level_for_m(m) as usize;
     let max_neighbors = n - 1;
+    let base_keys = n.checked_mul(size_of::<PartitionKey>()).ok_or_else(limit)?;
     let l0_edges = n
         .checked_mul((2 * m).min(max_neighbors))
         .and_then(|e| e.checked_mul(size_of::<u16>()))
@@ -168,7 +175,8 @@ pub(crate) fn csr_resident_bound(n: usize, m: usize) -> Result<usize> {
         .and_then(|c| c.checked_mul(size_of::<u32>()))
         .ok_or_else(limit)?;
     size_of::<Graph>()
-        .checked_add(n)
+        .checked_add(base_keys)
+        .and_then(|v| v.checked_add(n))
         .and_then(|v| v.checked_add(l0_offsets))
         .and_then(|v| v.checked_add(l0_edges))
         .and_then(|v| v.checked_add(upper_base))
@@ -211,8 +219,25 @@ fn parse_header_and_levels<'a>(
         return Err(corrupt());
     }
 
+    // Validate strictly ascending nonzero `base_keys` zero-copy directly from the slice.
+    let base_keys_len = n.checked_mul(size_of::<u64>()).ok_or_else(corrupt)?;
+    let (base_keys_bytes, after_keys) = after_hdr
+        .split_at_checked(base_keys_len)
+        .ok_or_else(corrupt)?;
+    let mut prev_key = 0_u64;
+    for (idx, &raw) in base_keys_bytes.as_chunks::<8>().0.iter().enumerate() {
+        if idx % 256 == 0 {
+            check()?;
+        }
+        let key = u64::from_le_bytes(raw);
+        if key <= prev_key {
+            return Err(corrupt());
+        }
+        prev_key = key;
+    }
+
     // Borrow the levels table zero-copy directly from the encoded slice.
-    let (levels, rest) = after_hdr.split_at_checked(n).ok_or_else(corrupt)?;
+    let (levels, rest) = after_keys.split_at_checked(n).ok_or_else(corrupt)?;
     let mut observed_max = 0_u8;
     let mut total_upper_lists = 0_usize;
     for (idx, &level) in levels.iter().enumerate() {
@@ -243,6 +268,7 @@ fn parse_header_and_levels<'a>(
         .and_then(|edges| edges.checked_mul(size_of::<u16>()))
         .and_then(|edge_bytes| edge_bytes.checked_add(total_upper_lists))
         .and_then(|v| v.checked_add(n.checked_mul(2)?))
+        .and_then(|v| v.checked_add(base_keys_len))
         .and_then(|v| v.checked_add(COMPACT_HEADER_BYTES))
         .ok_or_else(corrupt)?;
     if total_l0_edges > max_l0_edges
@@ -262,27 +288,40 @@ fn parse_header_and_levels<'a>(
         total_upper_edges,
         remaining_l0: total_l0_edges,
         remaining_upper: total_upper_edges,
+        base_keys_bytes,
         levels,
         rest,
     })
 }
 
+/// Materializes already-validated strictly ascending nonzero `base_keys` bytes.
+fn materialize_base_keys(base_keys_bytes: &[u8], n: usize) -> Result<Box<[PartitionKey]>> {
+    let mut keys = reserved_vec::<PartitionKey>(n)?;
+    for &raw in base_keys_bytes.as_chunks::<8>().0 {
+        let key = PartitionKey::new(u64::from_le_bytes(raw)).map_err(|_| corrupt())?;
+        keys.push(key);
+    }
+    Ok(keys.into_boxed_slice())
+}
+
 /// Validates an encoded compact flat-CSR topology stream in pure safe Rust
-/// without allocating a graph instance.
+/// without allocating a graph instance, returning its validated strictly
+/// ascending `base_keys`.
 ///
 /// Rejects empty (`n == 0`), truncated/trailing streams, header mismatches,
-/// non-zero reserved bytes, mismatched header edge counts, out-of-range
-/// levels/entries, degree overflows, out-of-bounds or self edges, missing
-/// target layers, duplicate or unsorted edges, non-maximal entry points, and
-/// unreachable layer-0 nodes. Callers admit working memory via
-/// [`super::GraphMemoryModel::validate_only`].
+/// non-zero reserved bytes, non-ascending or zero `base_keys`, mismatched
+/// header edge counts, out-of-range levels/entries, degree overflows,
+/// out-of-bounds or self edges, missing target layers, duplicate or unsorted
+/// edges, non-maximal entry points, and unreachable layer-0 nodes. Callers
+/// admit working memory via [`super::GraphMemoryModel::validate_only`].
 pub(crate) fn validate_encoded(
     bytes: &[u8],
     n: usize,
     m: usize,
     check: &dyn Fn() -> Result<()>,
-) -> Result<()> {
+) -> Result<Box<[PartitionKey]>> {
     let mut header = parse_header_and_levels(bytes, n, m, check)?;
+    let base_keys_bytes = header.base_keys_bytes;
     let mut l0_byte_offsets = reserved_vec::<usize>(n)?;
     let entry = header.entry;
 
@@ -331,7 +370,7 @@ pub(crate) fn validate_encoded(
         return Err(corrupt());
     }
     check()?;
-    Ok(())
+    materialize_base_keys(base_keys_bytes, n)
 }
 
 /// Encodes an already-canonical flat-CSR [`Graph`] into its exact compact
@@ -353,6 +392,12 @@ pub(super) fn encode_graph(graph: &Graph, check: &dyn Fn() -> Result<()>) -> Res
     out.extend_from_slice(&0_u16.to_le_bytes());
     out.extend_from_slice(&l0_edges.to_le_bytes());
     out.extend_from_slice(&upper_edges.to_le_bytes());
+    for (idx, &key) in graph.base_keys().iter().enumerate() {
+        if idx % 256 == 0 {
+            check()?;
+        }
+        out.extend_from_slice(&key.get().to_le_bytes());
+    }
     out.extend_from_slice(graph.levels());
     for (node, &node_level) in graph.levels().iter().enumerate() {
         if node % 64 == 0 {
@@ -374,20 +419,19 @@ pub(super) fn encode_graph(graph: &Graph, check: &dyn Fn() -> Result<()>) -> Res
 /// Validates and decodes a compact little-endian stream directly into exact
 /// flat-CSR arrays in a single pass over the adjacency payload.
 ///
-/// Always enforces every structural CSR invariant and exact header edge counts
-/// fail-closed so decoded graphs are panic-free. Directed layer-0 reachability
-/// DFS runs when `verify_reachability` is `true` (`Index::verify` and
-/// maintenance updates); cold search restores defer reachability auditing to
-/// `Index::verify` (ADR 0019).
+/// Always enforces every structural CSR invariant, strictly ascending nonzero
+/// `base_keys`, and exact header edge counts fail-closed so decoded graphs are
+/// panic-free. Directed layer-0 reachability is audited by `Index::verify`
+/// through [`validate_encoded`] rather than on cold search restores (ADR 0019).
 pub(super) fn decode_graph(
     bytes: &[u8],
     n: usize,
     m: usize,
-    verify_reachability: bool,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Graph> {
     let mut header = parse_header_and_levels(bytes, n, m, check)?;
     let (max_level, entry) = (header.max_level, header.entry);
+    let base_keys = materialize_base_keys(header.base_keys_bytes, n)?;
     let mut levels = reserved_vec::<u8>(n)?;
     levels.extend_from_slice(header.levels);
 
@@ -429,22 +473,19 @@ pub(super) fn decode_graph(
     }
     check()?;
 
-    let graph = Graph::from_csr_parts(
+    Ok(Graph::from_csr_parts(
         n,
         m,
         max_level,
         entry,
+        base_keys,
         levels.into_boxed_slice(),
         l0_offsets.into_boxed_slice(),
         l0_edges.into_boxed_slice(),
         upper_node_base.into_boxed_slice(),
         upper_offsets.into_boxed_slice(),
         upper_edges.into_boxed_slice(),
-    );
-    if verify_reachability && !graph.is_fully_reachable(check)? {
-        return Err(corrupt());
-    }
-    Ok(graph)
+    ))
 }
 
 fn corrupt() -> Error {

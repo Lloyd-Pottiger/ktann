@@ -7,7 +7,7 @@ use ktann::storage::keys::{LogicalKey, TreeKey};
 use ktann::storage::membership::{self, DeleteOutcome};
 use ktann::storage::values::{
     ChildEntry, IndexLifecycle, IndexManifest, LeafEntry, OpaquePayload, PartitionHeader,
-    PartitionState, PartitionSynopsis, PersistentValue, RecordLocation, VectorRecord,
+    PartitionSynopsis, PartitionTransition, PersistentValue, RecordLocation, VectorRecord,
 };
 use ktann::storage::{RecordGroupRead, WriteLogicalTxn};
 
@@ -35,23 +35,15 @@ fn rid(value: u8) -> Bytes {
     Bytes::copy_from_slice(&[b'r', value])
 }
 
-fn record(rid: &[u8], field: i64) -> VectorRecord {
-    VectorRecord::new(
-        Bytes::copy_from_slice(rid),
-        vec![1.0_f32],
-        vec![Value::I64(1), Value::I64(field)],
-    )
+fn record(field: i64) -> VectorRecord {
+    VectorRecord::new(vec![1.0_f32], vec![Value::I64(1), Value::I64(field)])
 }
 
 /// A legal dimension-1 Leaf Entry; the all-zero code is the canonical
 /// encoding of the zero vector (`8 + 1 = 9` bytes). Leaf Entries omit
 /// Tree Key fields (`k`) and store only non-Tree-Key fields (`a`).
-fn entry(rid: &[u8], field: i64) -> LeafEntry {
-    LeafEntry::new(
-        Bytes::copy_from_slice(rid),
-        vec![Value::I64(field)],
-        Bytes::from_static(&[0; 9]),
-    )
+fn entry(field: i64) -> LeafEntry {
+    LeafEntry::new(vec![Value::I64(field)], Bytes::from_static(&[0; 9]))
 }
 
 fn location(tree_key: &TreeKey, leaf: u64) -> RecordLocation {
@@ -73,18 +65,20 @@ async fn seed_grown_root(backend: &MemoryBackend, manifest: &IndexManifest, key:
         tree_key: key.clone(),
         partition,
     };
-    let header = |level| {
+    let header = |partition, level| {
+        let parent_hint = (partition != pk(1)).then_some(pk(1));
         PersistentValue::PartitionHeader(
-            PartitionHeader::new(level, 0, 0, PartitionState::Ready).expect("header"),
+            PartitionHeader::new(level, 0, 0, parent_hint, PartitionTransition::Ready)
+                .expect("header"),
         )
     };
-    txn.put(header_key(pk(1)), header(2))
+    txn.put(header_key(pk(1)), header(pk(1), 2))
         .await
         .expect("root header");
-    txn.put(header_key(pk(2)), header(1))
+    txn.put(header_key(pk(2)), header(pk(2), 1))
         .await
         .expect("left header");
-    txn.put(header_key(pk(3)), header(1))
+    txn.put(header_key(pk(3)), header(pk(3), 1))
         .await
         .expect("right header");
     for (partition, centroid) in [(pk(2), 0.0_f32), (pk(3), 10.0_f32)] {
@@ -95,7 +89,7 @@ async fn seed_grown_root(backend: &MemoryBackend, manifest: &IndexManifest, key:
                 partition: pk(1),
                 child: partition,
             },
-            PersistentValue::ChildEntry(ChildEntry::new(partition, vec![centroid])),
+            PersistentValue::ChildEntry(ChildEntry::new(vec![centroid])),
         )
         .await
         .expect("child edge");
@@ -116,6 +110,7 @@ async fn seed_grown_root(backend: &MemoryBackend, manifest: &IndexManifest, key:
 async fn insert_committed(
     backend: &MemoryBackend,
     manifest: &IndexManifest,
+    id: &Bytes,
     record: &VectorRecord,
     payload: Option<&OpaquePayload>,
     target: &RecordLocation,
@@ -123,7 +118,7 @@ async fn insert_committed(
 ) {
     let mut txn = write_txn(backend, manifest).await;
     let mut deferred = txn.mutations();
-    membership::insert_record(&mut txn, &mut deferred, record, payload, target, entry)
+    membership::insert_record(&mut txn, &mut deferred, id, record, payload, target, entry)
         .await
         .expect("insert");
     txn.apply(deferred).await.expect("apply deferred");
@@ -170,10 +165,11 @@ async fn same_leaf_replace_rewrites_entry_payload_and_epoch() {
     insert_committed(
         &backend,
         &manifest,
-        &record(&rid(1), 5),
+        &rid(1),
+        &record(5),
         Some(&payload(b"p1")),
         &target,
-        &entry(&rid(1), 5),
+        &entry(5),
     )
     .await;
 
@@ -184,11 +180,12 @@ async fn same_leaf_replace_rewrites_entry_payload_and_epoch() {
         membership::replace_record(
             &mut txn,
             &mut deferred,
-            &record(&rid(1), 7),
+            &rid(1),
+            &record(7),
             Some(&payload(b"p2")),
             &target,
             &target,
-            &entry(&rid(1), 7),
+            &entry(7),
         )
         .await
         .expect("replace");
@@ -199,16 +196,16 @@ async fn same_leaf_replace_rewrites_entry_payload_and_epoch() {
     let group = read_group(&backend, &manifest, rid(1), true)
         .await
         .expect("record exists");
-    assert_eq!(group.record(), &record(&rid(1), 7));
+    assert_eq!(group.record(), &record(7));
     assert_eq!(group.location(), &target);
     assert_eq!(group.payload(), Some(&payload(b"p2")));
     assert_eq!(
         read_entry_at(&backend, &manifest, &target, &rid(1)).await,
-        Some(entry(&rid(1), 7))
+        Some(entry(7))
     );
     assert_eq!(
         header_of(&backend, &manifest, &key, pk(1)).await.unwrap(),
-        PartitionHeader::new(1, 1, 2, PartitionState::Ready).expect("header")
+        PartitionHeader::new(1, 1, 2, None, PartitionTransition::Ready).expect("header")
     );
 
     // A payload-less replacement deletes the old payload.
@@ -218,11 +215,12 @@ async fn same_leaf_replace_rewrites_entry_payload_and_epoch() {
         membership::replace_record(
             &mut txn,
             &mut deferred,
-            &record(&rid(1), 9),
+            &rid(1),
+            &record(9),
             None,
             &target,
             &target,
-            &entry(&rid(1), 9),
+            &entry(9),
         )
         .await
         .expect("replace");
@@ -233,11 +231,11 @@ async fn same_leaf_replace_rewrites_entry_payload_and_epoch() {
     let group = read_group(&backend, &manifest, rid(1), true)
         .await
         .expect("record exists");
-    assert_eq!(group.record(), &record(&rid(1), 9));
+    assert_eq!(group.record(), &record(9));
     assert_eq!(group.payload(), None);
     assert_eq!(
         header_of(&backend, &manifest, &key, pk(1)).await.unwrap(),
-        PartitionHeader::new(1, 1, 3, PartitionState::Ready).expect("header")
+        PartitionHeader::new(1, 1, 3, None, PartitionTransition::Ready).expect("header")
     );
 }
 
@@ -252,10 +250,11 @@ async fn cross_leaf_and_cross_tree_moves_retarget_membership_and_counts() {
     insert_committed(
         &backend,
         &manifest,
-        &record(&rid(1), 5),
+        &rid(1),
+        &record(5),
         None,
         &source,
-        &entry(&rid(1), 5),
+        &entry(5),
     )
     .await;
     let source_synopsis_before = synopsis_of(&backend, &manifest, &key, pk(2)).await.unwrap();
@@ -266,11 +265,12 @@ async fn cross_leaf_and_cross_tree_moves_retarget_membership_and_counts() {
     membership::replace_record(
         &mut txn,
         &mut deferred,
-        &record(&rid(1), 5),
+        &rid(1),
+        &record(5),
         None,
         &source,
         &target,
-        &entry(&rid(1), 5),
+        &entry(5),
     )
     .await
     .expect("move");
@@ -279,16 +279,16 @@ async fn cross_leaf_and_cross_tree_moves_retarget_membership_and_counts() {
 
     assert_eq!(
         header_of(&backend, &manifest, &key, pk(2)).await.unwrap(),
-        PartitionHeader::new(1, 0, 2, PartitionState::Ready).expect("header")
+        PartitionHeader::new(1, 0, 2, Some(pk(1)), PartitionTransition::Ready).expect("header")
     );
     assert_eq!(
         header_of(&backend, &manifest, &key, pk(3)).await.unwrap(),
-        PartitionHeader::new(1, 1, 1, PartitionState::Ready).expect("header")
+        PartitionHeader::new(1, 1, 1, Some(pk(1)), PartitionTransition::Ready).expect("header")
     );
     // The internal root is not part of the membership mutation.
     assert_eq!(
         header_of(&backend, &manifest, &key, pk(1)).await.unwrap(),
-        PartitionHeader::new(2, 0, 0, PartitionState::Ready).expect("header")
+        PartitionHeader::new(2, 0, 0, None, PartitionTransition::Ready).expect("header")
     );
 
     let group = read_group(&backend, &manifest, rid(1), false)
@@ -301,7 +301,7 @@ async fn cross_leaf_and_cross_tree_moves_retarget_membership_and_counts() {
     );
     assert_eq!(
         read_entry_at(&backend, &manifest, &target, &rid(1)).await,
-        Some(entry(&rid(1), 5))
+        Some(entry(5))
     );
 
     // Synopses are monotone: the source keeps its historical state
@@ -322,15 +322,16 @@ async fn cross_leaf_and_cross_tree_moves_retarget_membership_and_counts() {
     insert_committed(
         &backend,
         &manifest,
-        &record(&rid(2), 3),
+        &rid(2),
+        &record(3),
         None,
         &source,
-        &entry(&rid(2), 3),
+        &entry(3),
     )
     .await;
     assert_eq!(
         header_of(&backend, &manifest, &key, pk(2)).await.unwrap(),
-        PartitionHeader::new(1, 1, 3, PartitionState::Ready).expect("header")
+        PartitionHeader::new(1, 1, 3, Some(pk(1)), PartitionTransition::Ready).expect("header")
     );
 
     let mut txn = write_txn(&backend, &manifest).await;
@@ -338,11 +339,12 @@ async fn cross_leaf_and_cross_tree_moves_retarget_membership_and_counts() {
     membership::replace_record(
         &mut txn,
         &mut deferred,
-        &record(&rid(2), 3),
+        &rid(2),
+        &record(3),
         None,
         &source,
         &other_target,
-        &entry(&rid(2), 3),
+        &entry(3),
     )
     .await
     .expect("cross-tree move");
@@ -351,11 +353,11 @@ async fn cross_leaf_and_cross_tree_moves_retarget_membership_and_counts() {
 
     assert_eq!(
         header_of(&backend, &manifest, &key, pk(2)).await.unwrap(),
-        PartitionHeader::new(1, 0, 4, PartitionState::Ready).expect("header")
+        PartitionHeader::new(1, 0, 4, Some(pk(1)), PartitionTransition::Ready).expect("header")
     );
     assert_eq!(
         header_of(&backend, &manifest, &other, pk(1)).await.unwrap(),
-        PartitionHeader::new(1, 1, 1, PartitionState::Ready).expect("header")
+        PartitionHeader::new(1, 1, 1, None, PartitionTransition::Ready).expect("header")
     );
     let group = read_group(&backend, &manifest, rid(2), false)
         .await
@@ -367,7 +369,7 @@ async fn cross_leaf_and_cross_tree_moves_retarget_membership_and_counts() {
     );
     assert_eq!(
         read_entry_at(&backend, &manifest, &other_target, &rid(2)).await,
-        Some(entry(&rid(2), 3))
+        Some(entry(3))
     );
     assert_eq!(
         synopsis_of(&backend, &manifest, &other, pk(1))
@@ -385,7 +387,7 @@ async fn cross_leaf_and_cross_tree_moves_retarget_membership_and_counts() {
     assert_eq!(group.location(), &target);
     assert_eq!(
         read_entry_at(&backend, &manifest, &target, &rid(1)).await,
-        Some(entry(&rid(1), 5))
+        Some(entry(5))
     );
 }
 
@@ -399,10 +401,11 @@ async fn delete_uses_the_stored_location_not_routing() {
     insert_committed(
         &backend,
         &manifest,
-        &record(&rid(1), 5),
+        &rid(1),
+        &record(5),
         None,
         &stored,
-        &entry(&rid(1), 5),
+        &entry(5),
     )
     .await;
 
@@ -421,16 +424,16 @@ async fn delete_uses_the_stored_location_not_routing() {
 
     assert_eq!(
         header_of(&backend, &manifest, &key, pk(2)).await.unwrap(),
-        PartitionHeader::new(1, 0, 2, PartitionState::Ready).expect("header")
+        PartitionHeader::new(1, 0, 2, Some(pk(1)), PartitionTransition::Ready).expect("header")
     );
     // No other partition is touched.
     assert_eq!(
         header_of(&backend, &manifest, &key, pk(3)).await.unwrap(),
-        PartitionHeader::new(1, 0, 0, PartitionState::Ready).expect("header")
+        PartitionHeader::new(1, 0, 0, Some(pk(1)), PartitionTransition::Ready).expect("header")
     );
     assert_eq!(
         header_of(&backend, &manifest, &key, pk(1)).await.unwrap(),
-        PartitionHeader::new(2, 0, 0, PartitionState::Ready).expect("header")
+        PartitionHeader::new(2, 0, 0, None, PartitionTransition::Ready).expect("header")
     );
 }
 
@@ -446,10 +449,11 @@ async fn rollback_discards_the_whole_mutation() {
     membership::insert_record(
         &mut txn,
         &mut deferred,
-        &record(&rid(1), 5),
+        &rid(1),
+        &record(5),
         Some(&payload(b"p1")),
         &location(&key, 1),
-        &entry(&rid(1), 5),
+        &entry(5),
     )
     .await
     .expect("insert");
@@ -458,7 +462,7 @@ async fn rollback_discards_the_whole_mutation() {
     assert_eq!(read_group(&backend, &manifest, rid(1), true).await, None);
     assert_eq!(
         header_of(&backend, &manifest, &key, pk(1)).await.unwrap(),
-        PartitionHeader::new(1, 0, 0, PartitionState::Ready).expect("header")
+        PartitionHeader::new(1, 0, 0, None, PartitionTransition::Ready).expect("header")
     );
 }
 
@@ -476,10 +480,11 @@ async fn concurrent_leaf_mutations_conflict_and_retry_cleanly() {
     membership::insert_record(
         &mut first,
         &mut first_deferred,
-        &record(&rid(1), 1),
+        &rid(1),
+        &record(1),
         None,
         &target,
-        &entry(&rid(1), 1),
+        &entry(1),
     )
     .await
     .expect("first insert");
@@ -488,10 +493,11 @@ async fn concurrent_leaf_mutations_conflict_and_retry_cleanly() {
     membership::insert_record(
         &mut second,
         &mut second_deferred,
-        &record(&rid(2), 2),
+        &rid(2),
+        &record(2),
         None,
         &target,
-        &entry(&rid(2), 2),
+        &entry(2),
     )
     .await
     .expect("second insert");
@@ -511,7 +517,7 @@ async fn concurrent_leaf_mutations_conflict_and_retry_cleanly() {
     assert_eq!(read_group(&backend, &manifest, rid(2), false).await, None);
     assert_eq!(
         header_of(&backend, &manifest, &key, pk(1)).await.unwrap(),
-        PartitionHeader::new(1, 1, 1, PartitionState::Ready).expect("header")
+        PartitionHeader::new(1, 1, 1, None, PartitionTransition::Ready).expect("header")
     );
 
     // The retried attempt observes the winner and commits cleanly.
@@ -520,10 +526,11 @@ async fn concurrent_leaf_mutations_conflict_and_retry_cleanly() {
     membership::insert_record(
         &mut retry,
         &mut deferred,
-        &record(&rid(2), 2),
+        &rid(2),
+        &record(2),
         None,
         &target,
-        &entry(&rid(2), 2),
+        &entry(2),
     )
     .await
     .expect("retried insert");
@@ -531,7 +538,7 @@ async fn concurrent_leaf_mutations_conflict_and_retry_cleanly() {
     retry.commit().await.expect("retry commits");
     assert_eq!(
         header_of(&backend, &manifest, &key, pk(1)).await.unwrap(),
-        PartitionHeader::new(1, 2, 2, PartitionState::Ready).expect("header")
+        PartitionHeader::new(1, 2, 2, None, PartitionTransition::Ready).expect("header")
     );
 }
 
@@ -543,19 +550,20 @@ async fn invalid_caller_input_is_rejected_before_any_write() {
     create_committed_tree(&backend, &manifest, &key).await;
     let target = location(&key, 1);
 
-    // Record and Leaf Entry identities must agree.
+    // Empty Record ID is rejected before any write.
     let mut txn = write_txn(&backend, &manifest).await;
     let mut deferred = txn.mutations();
     let error = membership::insert_record(
         &mut txn,
         &mut deferred,
-        &record(&rid(1), 5),
+        &Bytes::new(),
+        &record(5),
         None,
         &target,
-        &entry(&rid(9), 5),
+        &entry(5),
     )
     .await
-    .expect_err("mismatched identity");
+    .expect_err("empty record id");
     assert_eq!(error.kind(), ErrorKind::InvalidArgument);
     assert_eq!(deferred.size().mutations(), 0);
     assert_eq!(txn.size().mutations(), 0);
@@ -569,10 +577,11 @@ async fn invalid_caller_input_is_rejected_before_any_write() {
     let error = membership::insert_record(
         &mut txn,
         &mut deferred,
-        &record(&rid(1), 5),
+        &rid(1),
+        &record(5),
         None,
         &target,
-        &entry(&rid(1), 5),
+        &entry(5),
     )
     .await
     .expect_err("unbound transaction");
@@ -594,10 +603,11 @@ async fn replace_fails_closed_on_absent_or_stale_membership() {
     insert_committed(
         &backend,
         &manifest,
-        &record(&rid(1), 5),
+        &rid(1),
+        &record(5),
         None,
         &source,
-        &entry(&rid(1), 5),
+        &entry(5),
     )
     .await;
 
@@ -607,11 +617,12 @@ async fn replace_fails_closed_on_absent_or_stale_membership() {
     let error = membership::replace_record(
         &mut txn,
         &mut deferred,
-        &record(&rid(9), 5),
+        &rid(9),
+        &record(5),
         None,
         &source,
         &source,
-        &entry(&rid(9), 5),
+        &entry(5),
     )
     .await
     .expect_err("absent record");
@@ -624,11 +635,12 @@ async fn replace_fails_closed_on_absent_or_stale_membership() {
     let error = membership::replace_record(
         &mut txn,
         &mut deferred,
-        &record(&rid(1), 6),
+        &rid(1),
+        &record(6),
         None,
         &location(&key, 3),
         &location(&key, 3),
-        &entry(&rid(1), 6),
+        &entry(6),
     )
     .await
     .expect_err("stale location");
@@ -638,7 +650,7 @@ async fn replace_fails_closed_on_absent_or_stale_membership() {
     let group = read_group(&backend, &manifest, rid(1), false)
         .await
         .expect("record exists");
-    assert_eq!(group.record(), &record(&rid(1), 5));
+    assert_eq!(group.record(), &record(5));
     assert_eq!(group.location(), &source);
 }
 
@@ -649,16 +661,17 @@ async fn a_target_that_no_longer_accepts_writes_is_corruption() {
     let key = tree_key(1);
     create_committed_tree(&backend, &manifest, &key).await;
 
-    // A Merging leaf is stale topology for a foreground write target.
+    // A Merging non-root leaf is stale topology for a foreground write target.
     let mut txn = write_txn(&backend, &manifest).await;
     txn.put(
         LogicalKey::Header {
             index: id(7),
             tree_key: key.clone(),
-            partition: pk(1),
+            partition: pk(2),
         },
         PersistentValue::PartitionHeader(
-            PartitionHeader::new(1, 0, 0, PartitionState::Merging).expect("header"),
+            PartitionHeader::new(1, 0, 0, Some(pk(1)), PartitionTransition::Merging)
+                .expect("header"),
         ),
     )
     .await
@@ -670,10 +683,11 @@ async fn a_target_that_no_longer_accepts_writes_is_corruption() {
     let error = membership::insert_record(
         &mut txn,
         &mut deferred,
-        &record(&rid(1), 5),
+        &rid(1),
+        &record(5),
         None,
-        &location(&key, 1),
-        &entry(&rid(1), 5),
+        &location(&key, 2),
+        &entry(5),
     )
     .await
     .expect_err("merging target");

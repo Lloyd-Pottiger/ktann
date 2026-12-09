@@ -46,7 +46,6 @@ pub(crate) mod names {
     pub(crate) const FIXUP_EXECUTION: &str = "ktann.fixup.execution";
     pub(crate) const FIXUP_STEPS: &str = "ktann.fixup.steps";
     pub(crate) const FIXUP_DRAIN_ENTRIES: &str = "ktann.fixup.drain.entries";
-    pub(crate) const FIXUP_STATE_AGE: &str = "ktann.fixup.state_age";
     pub(crate) const FIXUP_RECOVERY_SATURATED: &str = "ktann.fixup.recovery.saturated";
     pub(crate) const BLOOM_FILL_RATIO: &str = "ktann.bloom.fill_ratio";
     pub(crate) const VERIFY_REPORTS: &str = "ktann.verify.reports";
@@ -373,15 +372,6 @@ mod keys {
         )
     });
 
-    pub(super) static FIXUP_STATE_AGE: LazyLock<Box<[Key]>> = LazyLock::new(|| {
-        keys_1d(
-            names::FIXUP_STATE_AGE,
-            FixupKind::ALL,
-            key::KIND,
-            FixupKind::as_str,
-        )
-    });
-
     pub(super) static FIXUP_RECOVERY_SATURATED: LazyLock<Box<[Key]>> = LazyLock::new(|| {
         keys_1d(
             names::FIXUP_RECOVERY_SATURATED,
@@ -653,20 +643,6 @@ pub(crate) fn fixup_drain_step(kind: FixupKind, entries: usize) {
     record_histogram(&keys::FIXUP_DRAIN_ENTRIES[kind.index()], f64::from(entries));
 }
 
-/// Records a partition state's diagnostic age in seconds when both Unix-epoch
-/// millisecond timestamps are known and the state started at or before `now`.
-pub(crate) fn fixup_state_age(kind: FixupKind, now_unix_millis: u64, started_at_unix_millis: u64) {
-    if now_unix_millis == 0 || started_at_unix_millis == 0 {
-        return;
-    }
-    if let Some(age) = now_unix_millis.checked_sub(started_at_unix_millis) {
-        record_histogram(
-            &keys::FIXUP_STATE_AGE[kind.index()],
-            Duration::from_millis(age).as_secs_f64(),
-        );
-    }
-}
-
 /// Records the set-bit ratio of one Bloom filter after a membership
 /// expansion.
 pub(crate) fn bloom_fill_ratio(ratio: f64) {
@@ -876,11 +852,6 @@ mod tests {
                 names::FIXUP_DRAIN_ENTRIES,
                 &[(key::KIND, kind.as_str())],
             );
-            assert_key_matches(
-                &keys::FIXUP_STATE_AGE[kind_idx],
-                names::FIXUP_STATE_AGE,
-                &[(key::KIND, kind.as_str())],
-            );
             for &result in FixupStepResult::ALL {
                 assert_key_matches(
                     keys::FIXUP_STEPS.get(kind_idx, result.index()),
@@ -912,36 +883,6 @@ mod tests {
                 names::VERIFY_ISSUES,
                 &[(key::KIND, verify_issue(kind))],
             );
-        }
-    }
-
-    #[test]
-    fn fixup_state_age_records_known_nonnegative_ages() {
-        for (now, started, seconds) in [
-            (7_000, 1_000, Some(6.0)),
-            (1_000, 1_000, Some(0.0)),
-            (1_001, 1_000, Some(0.001)),
-            (0, 1_000, None),
-            (1_000, 0, None),
-            (0, 0, None),
-            (999, 1_000, None),
-        ] {
-            let (recorder, snapshotter) = recorder();
-            metrics::with_local_recorder(&recorder, || {
-                fixup_state_age(FixupKind::Split, now, started);
-            });
-            let values = snapshotter.snapshot().into_vec();
-            if let Some(seconds) = seconds {
-                assert_eq!(values.len(), 1);
-                let (key, _, _, value) = &values[0];
-                assert_eq!(key.key().name(), names::FIXUP_STATE_AGE);
-                assert_eq!(*value, DebugValue::Histogram(vec![seconds.into()]));
-            } else {
-                assert!(
-                    values.is_empty(),
-                    "invalid age sample: now={now}, started={started}"
-                );
-            }
         }
     }
 
@@ -1015,7 +956,6 @@ mod tests {
             fixup_backlog_delta(-1);
             fixup_recovery_saturated(ErrorKind::Backend);
             fixup_execution(FixupExecution::Settled);
-            fixup_state_age(FixupKind::Split, 7_000, 1_000);
             bloom_fill_ratio(0.25);
             verify_report(&VerifyReport {
                 complete: false,
@@ -1067,7 +1007,6 @@ mod tests {
             names::FIXUP_ADMISSION,
             names::FIXUP_BACKLOG,
             names::FIXUP_EXECUTION,
-            names::FIXUP_STATE_AGE,
             names::FIXUP_RECOVERY_SATURATED,
             names::BLOOM_FILL_RATIO,
             names::VERIFY_REPORTS,
