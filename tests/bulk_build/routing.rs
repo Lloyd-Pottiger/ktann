@@ -644,8 +644,8 @@ async fn warm_public_routing_reuses_bodies_without_changing_logical_work() {
         match mode.0 {
             RoutingMode::PartitionLocalHnsw => {
                 assert!(
-                    warm_reads.batch_get > 0 && warm_reads.get == cold_reads.get,
-                    "cold graph loads read the GraphDescriptor inside their body scan, so warm hits keep Header/Manifest authority and skip only scans"
+                    warm_reads.batch_get > 0 && warm_reads.get < cold_reads.get,
+                    "warm graph hits keep Header/Manifest authority while skipping GraphDescriptor reads"
                 );
                 assert_eq!(warm_reads.scan + warm_reads.batch_scan, 0);
             }
