@@ -267,7 +267,7 @@ async fn every_graph_partition_is_audited_even_after_warming_search() {
     // ADR 0019) must still be caught by `Index::verify`.
     let (disconnected_parent, orig_desc_item) = &descriptors[0];
     let orig_desc_bytes = orig_desc_item.value();
-    assert_eq!(orig_desc_bytes.len(), 1 + 4 + 8 + 8 + 16 + 16);
+    assert_eq!(orig_desc_bytes.len(), 1 + 4 + 8 + 16 + 16);
     let nodes = u32::from_be_bytes(orig_desc_bytes[1..5].try_into().unwrap());
     let parent_chunks: Vec<_> = chunks
         .iter()
@@ -296,11 +296,11 @@ async fn every_graph_partition_is_audited_even_after_warming_search() {
     disconnected_bytes.resize(16 + n * 10, 0); // all levels 0, all layer-0 degrees 0
     let mut payload_hash = xxhash_rust::xxh3::Xxh3::with_seed(0x4b54_414e_4e01_6703);
     payload_hash.update(&disconnected_bytes);
-    // Patch only `bytes` (13..21) and `checksum` (37..53), preserving `nodes`,
-    // `epoch`, and `binding` intact.
+    // Patch only `bytes` (5..13) and `checksum` (29..45), preserving `nodes`
+    // and `binding` intact.
     let mut encoded_disc_desc = orig_desc_bytes.to_vec();
-    encoded_disc_desc[13..21].copy_from_slice(&(disconnected_bytes.len() as u64).to_be_bytes());
-    encoded_disc_desc[37..53].copy_from_slice(&payload_hash.digest128().to_le_bytes());
+    encoded_disc_desc[5..13].copy_from_slice(&(disconnected_bytes.len() as u64).to_be_bytes());
+    encoded_disc_desc[29..45].copy_from_slice(&payload_hash.digest128().to_le_bytes());
     let orig_desc_key = keys::decode_key(&[], orig_desc_item.key()).unwrap();
     codec
         .decode(&orig_desc_key, Bytes::from(encoded_disc_desc.clone()))
