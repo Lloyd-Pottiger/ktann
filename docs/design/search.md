@@ -176,8 +176,8 @@ End-to-end search critical path (`src/runtime/search.rs` -> `src/search/plan.rs`
    `(ranking, RecordId)` (deferring L2 square root to final winners) and build
    `SearchOutcome`.
 
-Search is **strictly 100% read-only** — zero storage writes and zero `FixupQueue`
-offers or locks. Transient `RetryableAbort` restarts the attempt against a fresh
+Search is **strictly read-only**: it performs no storage writes and makes no
+`FixupQueue` offers or locks. Transient `RetryableAbort` restarts the attempt against a fresh
 snapshot (reusing `PreparedSearch` and warm `PartitionCache` entries) under the
 configured retry policy; non-retryable errors such as FoundationDB `1007
 transaction_too_old` propagate immediately as `ErrorKind::Backend`.
@@ -285,7 +285,7 @@ digests:
 | `PartitionKind` | `level` label | Cached payload | Epoch validation / scope |
 | --- | --- | --- | --- |
 | `Leaf` | `"leaf"` | Columnar SoA `LeafBody` (packed IDs, flat `i8` RaBitQ, `scales`, L2-only `recon_norm_sq`, columnar `LeafColumns`) | Validated against snapshot `Header::cache_epoch`; body counts verified before install |
-| `Internal` / `InternalGraph` | `"internal"` | Shared `Arc<InternalBody>` (child keys, centroids, optional dispersions) or `InternalGraphBody` (`Arc<InternalBody>` anchor + `Arc<Graph>` with embedded `base_keys` + lightweight catch-up overlay) | Validated against snapshot `(Header::cache_epoch, Header::graph_epoch, Header::child_digest)`; supports O(delta) `ChildDelta` catch-up via `lookup_latest_internal` and sharing across `Internal -> InternalGraph` upgrades and maintenance ([ADR 0023](../adr/0023-committed-internal-routing-cache.md), [ADR 0029](../adr/0029-atomic-local-graph-updates.md)) |
+| `Internal` / `InternalGraph` | `"internal"` | Shared `Arc<InternalBody>` (child keys, centroids, optional dispersions) or `InternalGraphBody` (`Arc<InternalBody>` anchor + `Arc<Graph>` with embedded `base_keys` + lightweight catch-up overlay) | Validated against snapshot `(Header::cache_epoch, Header::graph_epoch, Header::child_digest)`; supports O(delta) `ChildDelta` catch-up via `lookup_latest_internal` and sharing across `Internal -> InternalGraph` upgrades and maintenance ([ADR 0023](../adr/0023-committed-internal-routing-cache.md), [ADR 0029](../adr/0029-asynchronous-local-graph-maintenance.md)) |
 | `Synopsis` | `"synopsis"` | Decoded `PartitionSynopsis` | Non-draining leaves (`state != ReceivingSplit`) keyed by `Header::cache_epoch`; never synthesized from `LeafBody` |
 | `Record` | `"record"` | Validated `Arc<[f32]>` canonical vector (`dim` floats; no payload/fields) | `Ready` leaves only, keyed by `(index_id, tree_key, pk, record_id)` + `Header::cache_epoch` |
 
@@ -335,7 +335,7 @@ required) and `Header::cache_epoch` govern cache reuse and loading:
   `anchor_extra_ordinals`). Full layer-0 reachability DFS remains deferred to
   `Index::verify`. When `header.graph_epoch == 0`, routing falls back to exact
   scan over `InternalBody`.
-- **100% cache-warmth determinism**: Both warm (`Base + Overlay`) and cold
+- **Cache-warmth determinism**: Both warm (`Base + Overlay`) and cold
   (`base_to_anchor`) `InternalGraphBody` views execute bit-identical
   tombstone-bridged HNSW search (never scoring tombstoned base nodes),
   deterministic `added` child scoring, and snapshot-determined

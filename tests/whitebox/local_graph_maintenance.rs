@@ -1,5 +1,5 @@
 //! Decoupled async Local HNSW maintenance, `ChildDelta` catch-up, pre-`Ready`
-//! target graph builds, livelock-free `graph_epoch` publication, and 100%
+//! target graph builds, livelock-free `graph_epoch` publication, and
 //! cache-warmth determinism tests.
 
 use std::num::NonZeroU32;
@@ -10,7 +10,7 @@ use ktann::api::{
     PartitionKey, Predicate, Record, RoutingMode, RuntimeConfig, SearchOptions, SearchRequest,
     SynopsisConfig, Value, VerifyOptions,
 };
-use ktann::maintenance::{fixup, graph, split};
+use ktann::maintenance::{fixup, split};
 use ktann::runtime::{GraphMaintenance, RetryPolicy, Runtime};
 use ktann::storage::backend::{Backend as _, ReadOps as _, ScanLimits, WriteTxn as _};
 use ktann::storage::keys::{
@@ -420,7 +420,6 @@ async fn online_maintenance_creates_and_drops_graph_async_across_min_nodes_thres
     let tree = TreeKey::encode(&[], &[]).unwrap();
     let executor =
         GraphMaintenance::new(&runtime_config, tokio_util::sync::CancellationToken::new());
-    let retry = RetryPolicy::for_fixup(&runtime_config);
 
     // Split root leaf -> level 2 (2 children), then split leaves until 63 children.
     complete_split(&backend, &manifest, &tree, pk(1), 2, &executor).await;
@@ -467,15 +466,14 @@ async fn online_maintenance_creates_and_drops_graph_async_across_min_nodes_thres
     let report = index.verify(VerifyOptions::default()).await.unwrap();
     assert!(report.complete && report.issues.is_empty(), "{report:?}");
 
-    // Now async graph maintenance builds the graph WITHOUT bumping cache_epoch!
-    let step = graph::advance(&backend, &manifest, &tree, pk(1), &retry, &executor)
-        .await
-        .unwrap();
+    // Now async graph maintenance builds the graph without bumping cache_epoch.
+    advance(&backend, &manifest, &tree, pk(1), &executor).await;
     assert_eq!(
-        step,
-        graph::Advance::Built {
-            graph_epoch: root_before_build.cache_epoch()
-        }
+        header_of(&backend, &manifest, &tree, pk(1))
+            .await
+            .unwrap()
+            .graph_epoch(),
+        root_before_build.cache_epoch()
     );
     let root_after_build = header_of(&backend, &manifest, &tree, pk(1)).await.unwrap();
     assert_eq!(
@@ -494,7 +492,7 @@ async fn online_maintenance_creates_and_drops_graph_async_across_min_nodes_thres
     assert!(report.complete && report.issues.is_empty(), "{report:?}");
 
     // Empty one leaf and merge it away, crossing 64 -> 63 (< GRAPH_MIN_NODES).
-    // Merge does NOT synchronously drop the graph; async `graph::advance` drops it!
+    // Merge does not synchronously drop the graph; asynchronous graph maintenance drops it.
     let target_leaf = scan_child_entries(&backend, &manifest, &tree, pk(1))
         .await
         .first()
@@ -552,10 +550,7 @@ async fn online_maintenance_creates_and_drops_graph_async_across_min_nodes_thres
     }
 
     // Async drop clears GraphDescriptor + GraphChunks without bumping cache_epoch.
-    let drop_step = graph::advance(&backend, &manifest, &tree, pk(1), &retry, &executor)
-        .await
-        .unwrap();
-    assert_eq!(drop_step, graph::Advance::Dropped);
+    advance(&backend, &manifest, &tree, pk(1), &executor).await;
     let root_dropped = header_of(&backend, &manifest, &tree, pk(1)).await.unwrap();
     assert_eq!(root_dropped.cache_epoch(), root_shrunk.cache_epoch());
     assert_eq!(root_dropped.graph_epoch(), 0);
@@ -590,7 +585,7 @@ async fn pre_ready_target_builds_crash_resume_and_livelock_free_graph_commit() {
         .unwrap();
 
     // Seed 286 records so splitting leaves produces 141 leaves (> max_internal = 140),
-    // ensuring both split targets of level-2 root pk(1) get >= 64 children (`>= GRAPH_MIN_NODES`)!
+    // ensuring both split targets of level-2 root pk(1) get >= 64 children (`>= GRAPH_MIN_NODES`).
     let total_records = 286_u64;
     for id in 0..total_records {
         index
@@ -630,7 +625,7 @@ async fn pre_ready_target_builds_crash_resume_and_livelock_free_graph_commit() {
 
     // Atomically expose + drain level-2 root pk(1) via low-level
     // `split::drain_batch` until `source.entry_count == 0`, stopping BEFORE
-    // pre-Ready builds / finalize!
+    // pre-Ready builds / finalize.
     advance(&backend, &manifest, &tree, pk(1), &executor).await;
     let PartitionTransition::DrainingSplit { left, right } =
         state_of(&backend, &manifest, &tree, pk(1)).await.unwrap()
@@ -658,10 +653,10 @@ async fn pre_ready_target_builds_crash_resume_and_livelock_free_graph_commit() {
 
     // Inject a CommitFault::Abort on the second target's graph commit so the first
     // target (`left`) commits its pre-Ready graph and the attempt aborts BEFORE
-    // `finalize_split` (simulating a crash between target builds and finalization!).
+    // `finalize_split` (simulating a crash between target builds and finalization).
     // `advance` retries cleanly under `RetryPolicy` (reusing prebuilt `GraphRecords`
-    // in RAM on `RetryableAbort`!) and completes with BOTH targets promoted to `Ready`
-    // with graphs ALREADY live!
+    // in RAM on `RetryableAbort`) and completes with both targets promoted to `Ready`
+    // with graphs already live.
     backend.push_fault(CommitFault::Abort).unwrap();
     advance(&backend, &manifest, &tree, pk(1), &executor).await;
 
@@ -744,18 +739,17 @@ async fn pre_ready_target_builds_crash_resume_and_livelock_free_graph_commit() {
     assert!(drifted_left.cache_epoch() > before_left.cache_epoch());
     assert_eq!(drifted_left.graph_epoch(), before_left.graph_epoch());
 
-    // Arm a `CommitFault::Abort` on the graph commit txn and run `graph::advance`:
-    // retry reuses `GraphRecords` in RAM and publishes `graph_epoch == drifted_left.cache_epoch()`
-    // WITHOUT bumping `cache_epoch`!
+    // Arm a `CommitFault::Abort` on the graph commit txn and advance graph
+    // maintenance: the retry reuses `GraphRecords` in RAM and publishes
+    // `graph_epoch == drifted_left.cache_epoch()` without bumping `cache_epoch`.
     backend.push_fault(CommitFault::Abort).unwrap();
-    let rebuilt = graph::advance(&backend, &manifest, &tree, target_parent, &retry, &executor)
-        .await
-        .unwrap();
+    advance(&backend, &manifest, &tree, target_parent, &executor).await;
     assert_eq!(
-        rebuilt,
-        graph::Advance::Built {
-            graph_epoch: drifted_left.cache_epoch()
-        }
+        header_of(&backend, &manifest, &tree, target_parent)
+            .await
+            .unwrap()
+            .graph_epoch(),
+        drifted_left.cache_epoch()
     );
     let after_left = header_of(&backend, &manifest, &tree, target_parent)
         .await
@@ -820,7 +814,6 @@ async fn child_delta_rolling_window_eviction_corruption_and_graph_epoch_upgrade(
     let tree = TreeKey::encode(&[], &[]).unwrap();
     let executor =
         GraphMaintenance::new(&runtime_config, tokio_util::sync::CancellationToken::new());
-    let retry = RetryPolicy::for_fixup(&runtime_config);
 
     complete_split(&backend, &manifest, &tree, pk(1), 2, &executor).await;
     let initial_internal_epoch = header_of(&backend, &manifest, &tree, pk(1))
@@ -841,9 +834,7 @@ async fn child_delta_rolling_window_eviction_corruption_and_graph_epoch_upgrade(
         let (_, leaf) = leaves.into_iter().max().unwrap();
         complete_split(&backend, &manifest, &tree, leaf, 0, &executor).await;
     }
-    graph::advance(&backend, &manifest, &tree, pk(1), &retry, &executor)
-        .await
-        .unwrap();
+    advance(&backend, &manifest, &tree, pk(1), &executor).await;
 
     // Warm the reader's cache at the current (cache_epoch, graph_epoch).
     let hnsw_opts = SearchOptions::default()
@@ -862,8 +853,8 @@ async fn child_delta_rolling_window_eviction_corruption_and_graph_epoch_upgrade(
         .unwrap();
 
     // 1. Perform 10 leaf splits (adding + deleting children, creating 20 ChildDeltas),
-    //    then search through warm handle -> MUST catch up via ChildDelta with ZERO
-    //    GraphDescriptor reads and ZERO full ChildEntry scans!
+    //    then search through warm handle -> must catch up via ChildDelta with zero
+    //    GraphDescriptor reads and zero full ChildEntry scans.
     let split_one_leaf = |base_id: u64| {
         let index = index.clone();
         let backend = backend.clone();
@@ -977,7 +968,7 @@ async fn child_delta_rolling_window_eviction_corruption_and_graph_epoch_upgrade(
     cold_runtime.shutdown().await.unwrap();
 
     // 2. Drive enough internal membership commits to cross `CHILD_DELTA_WINDOW = 256`
-    //    past `initial_internal_epoch` so old `ChildDelta` keys are evicted atomically!
+    //    past `initial_internal_epoch` so old `ChildDelta` keys are evicted atomically.
     while header_of(&backend, &manifest, &tree, pk(1))
         .await
         .unwrap()
@@ -1008,7 +999,7 @@ async fn child_delta_rolling_window_eviction_corruption_and_graph_epoch_upgrade(
 
     // 3. Warm `graph_epoch` upgrade via ChildDelta: warm reader at epoch E, then
     //    do 1 leaf split (epoch E+2) + async graph rebuild (`graph_epoch = E+2`),
-    //    then warm search upgrades graph WITHOUT scanning all ChildEntries!
+    //    then warm search upgrades graph without scanning all ChildEntries.
     let _ = index
         .search(
             SearchRequest::new(vec![10.0, 2.0], 5)
@@ -1020,15 +1011,14 @@ async fn child_delta_rolling_window_eviction_corruption_and_graph_epoch_upgrade(
     split_one_leaf(next_id).await;
     next_id += 3;
     let upgraded_hdr_before = header_of(&backend, &manifest, &tree, pk(1)).await.unwrap();
-    // Force rebuild (we're way past soft drift after >128 leaf splits!).
-    let rebuilt = graph::advance(&backend, &manifest, &tree, pk(1), &retry, &executor)
-        .await
-        .unwrap();
+    // Force rebuild (we're way past soft drift after >128 leaf splits).
+    advance(&backend, &manifest, &tree, pk(1), &executor).await;
     assert_eq!(
-        rebuilt,
-        graph::Advance::Built {
-            graph_epoch: upgraded_hdr_before.cache_epoch()
-        }
+        header_of(&backend, &manifest, &tree, pk(1))
+            .await
+            .unwrap()
+            .graph_epoch(),
+        upgraded_hdr_before.cache_epoch()
     );
     let after_upgrade = index
         .search(
@@ -1042,7 +1032,7 @@ async fn child_delta_rolling_window_eviction_corruption_and_graph_epoch_upgrade(
 
     // 4. Corruption checks (fail-closed):
     //    (a) Deleting one `ChildDelta` in the catch-up range causes `Corruption`
-    //        on warm catch-up AND is caught by `Index::verify`!
+    //        on warm catch-up and is caught by `Index::verify`.
     split_one_leaf(next_id).await;
     let latest_hdr = header_of(&backend, &manifest, &tree, pk(1)).await.unwrap();
     let missing_delta_key = Bytes::from(child_delta_key(
@@ -1076,7 +1066,7 @@ async fn child_delta_rolling_window_eviction_corruption_and_graph_epoch_upgrade(
     );
 
     // Restore delta, then corrupt `Header.child_digest` -> fails closed on BOTH
-    // cold search AND warm catch-up AND `Index::verify`!
+    // cold search and warm catch-up and `Index::verify`.
     let mut raw = backend.begin_write().await.unwrap();
     raw.put(missing_delta_key, saved_delta).await.unwrap();
     raw.commit().await.unwrap();
@@ -1224,7 +1214,6 @@ async fn warm_catchup_and_cold_load_are_bit_identical_across_bridging_delta_hard
     let tree = TreeKey::encode(&[], &[]).unwrap();
     let executor =
         GraphMaintenance::new(&runtime_config, tokio_util::sync::CancellationToken::new());
-    let retry = RetryPolicy::for_fixup(&runtime_config);
 
     complete_split(&backend, &manifest, &tree, pk(1), 2, &executor).await;
     while header_of(&backend, &manifest, &tree, pk(1))
@@ -1241,11 +1230,9 @@ async fn warm_catchup_and_cold_load_are_bit_identical_across_bridging_delta_hard
         let (_, leaf) = leaves.into_iter().max().unwrap();
         complete_split(&backend, &manifest, &tree, leaf, 0, &executor).await;
     }
-    graph::advance(&backend, &manifest, &tree, pk(1), &retry, &executor)
-        .await
-        .unwrap();
+    advance(&backend, &manifest, &tree, pk(1), &executor).await;
 
-    // Prime warm_runtime's PartitionCache with the base graph!
+    // Prime warm_runtime's PartitionCache with the base graph.
     let base_opts = SearchOptions::default()
         .with_routing_mode(RoutingMode::PartitionLocalHnsw)
         .with_ef_search(24)
@@ -1263,8 +1250,8 @@ async fn warm_catchup_and_cold_load_are_bit_identical_across_bridging_delta_hard
 
     // Mutate children of root pk(1) WITHOUT rebuilding the graph:
     //   - Delete records from several leaves (including deleting leaves via merge)
-    //     to create tombstones inside `graph.base_keys`!
-    //   - Split other leaves to create new added children!
+    //     to create tombstones inside `graph.base_keys`.
+    //   - Split other leaves to create new added children.
     let base_children = scan_child_entries(&backend, &manifest, &tree, pk(1)).await;
     // Empty and merge 8 base leaves across the key range so multiple graph nodes
     // (including likely entry/hub nodes) become tombstoned.
@@ -1422,7 +1409,7 @@ async fn warm_catchup_and_cold_load_are_bit_identical_across_bridging_delta_hard
             }
         }
     }
-    // Both warm and cold MUST take Exact fallback under Δ_hard and return bit-identical results!
+    // Both warm and cold must take Exact fallback under Δ_hard and return bit-identical results.
     for q in [[10.0, 2.0], [150.0, 8.0]] {
         assert_bit_identical(q, None, 8, 24).await;
         assert_bit_identical(q, Some(sparse_filter.clone()), 12, 16).await;
@@ -1495,9 +1482,7 @@ async fn atomic_leaf_split_updates_local_graph_parent_with_single_delta_and_trig
         let (_, leaf) = leaves.into_iter().max().unwrap();
         complete_split(&backend, &manifest, &tree, leaf, 0, &executor).await;
     }
-    graph::advance(&backend, &manifest, &tree, pk(1), &retry, &executor)
-        .await
-        .unwrap();
+    advance(&backend, &manifest, &tree, pk(1), &executor).await;
 
     // Warm the PartitionCache at the freshly built graph epoch.
     let hnsw_opts = SearchOptions::default()
@@ -1664,14 +1649,13 @@ async fn atomic_leaf_split_updates_local_graph_parent_with_single_delta_and_trig
     );
     drop(raw);
 
-    let rebuilt = graph::advance(&backend, &manifest, &tree, pk(1), &retry, &executor)
-        .await
-        .unwrap();
+    advance(&backend, &manifest, &tree, pk(1), &executor).await;
     assert_eq!(
-        rebuilt,
-        graph::Advance::Built {
-            graph_epoch: drifted.cache_epoch()
-        }
+        header_of(&backend, &manifest, &tree, pk(1))
+            .await
+            .unwrap()
+            .graph_epoch(),
+        drifted.cache_epoch()
     );
     let mut raw = backend.begin_read().await.unwrap();
     assert!(

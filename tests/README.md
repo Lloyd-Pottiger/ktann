@@ -14,7 +14,7 @@ coverage even when their setup looks similar.
 | `tests/bulk_build/` | `InputSnapshot` artifacts (`artifacts`) and sharded Bulk Build serving (`parity`, `complete`, `graphs`, `load`, `mips`, `routing`, `routing_verify`) |
 | `tests/runtime_ops/` | Concurrency, demand-driven maintenance scheduling & `MaintenanceHint` recovery |
 | `tests/observability.rs` | Privacy-safe metrics/tracing redaction and metric contracts (isolated process for global recorder) |
-| `tests/whitebox/` | `MemoryBackend`-backed internal contracts: storage operations, manifests, membership, split/merge state machines, graph/split interleaving |
+| `tests/whitebox/` | `MemoryBackend`-backed internal contracts: storage operations, manifests, membership, split/merge state machines, local graph maintenance |
 | `tests/model_history.rs` | Seeded crash/recovery and interleaved mutation/maintenance history replay (pinned by nightly CI) |
 | `tests/adapter_contract.rs` | Shared adapter graph-update contract and real-dataset ground-truth cross-check |
 | `tests/e2e/` | Parallel data-driven corpus (`tests/datadriven/*.kddt`); `KTANN_REWRITE=1 cargo test --test e2e` |

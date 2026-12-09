@@ -204,7 +204,6 @@ pub(super) fn persist_graph(
     let checksum = payload_checksum(&payload, check)?;
     let descriptor = GraphDescriptor {
         nodes: body.len() as u32,
-        epoch: graph_epoch,
         bytes: payload.len() as u64,
         binding: descriptor_binding(source, kernel, graph_epoch, bk_digest),
         checksum,
@@ -236,8 +235,8 @@ impl GraphEnvelope {
 }
 
 /// Validates a decoded `descriptor` against its snapshot `source`: internal
-/// level, `descriptor.epoch == header.graph_epoch()`, and an encoded length
-/// within the Manifest connectivity bound.
+/// level, a published `graph_epoch`, and an encoded length within the
+/// Manifest connectivity bound.
 ///
 /// Node-count and minimum-length bounds are enforced by the canonical
 /// `GraphDescriptor` codec.
@@ -248,7 +247,6 @@ pub(crate) fn validate_descriptor_envelope(
     if source.header.level() <= 1
         || source.header.graph_epoch() == 0
         || source.parameters.ef_construction < source.parameters.m
-        || descriptor.epoch != source.header.graph_epoch()
     {
         return Err(corrupt());
     }
@@ -397,8 +395,8 @@ pub(crate) fn restore_graph_from_bytes(
     Ok(graph)
 }
 
-/// Fails closed unless `descriptor.binding` matches `source`, `kernel`, and
-/// the decoded `base_keys`.
+/// Fails closed unless `descriptor.binding` matches `source` (including its
+/// Header's `graph_epoch`), `kernel`, and the decoded `base_keys`.
 fn verify_binding(
     source: GraphSource<'_>,
     kernel: MetricKernel,
@@ -406,9 +404,9 @@ fn verify_binding(
     base_keys: &[PartitionKey],
     check: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
-    debug_assert_eq!(descriptor.epoch, source.header.graph_epoch());
     let bk_digest = base_keys_digest(base_keys, check)?;
-    if descriptor.binding != descriptor_binding(source, kernel, descriptor.epoch, bk_digest) {
+    let expected = descriptor_binding(source, kernel, source.header.graph_epoch(), bk_digest);
+    if descriptor.binding != expected {
         return Err(corrupt());
     }
     Ok(())

@@ -1563,7 +1563,7 @@ async fn zero_tree_key_startup_batches_reads_and_fails_closed_when_dropped() {
             .expect("insert");
     }
 
-    // Graphless index works seamlessly with SearchOptions::default() (auto Exact).
+    // A graphless index serves SearchOptions::default() (auto Exact).
     let warm = index
         .search(SearchRequest::new([1.0_f32, 0.0], 2).unwrap())
         .await
@@ -1818,7 +1818,7 @@ async fn warm_record_cache_skips_kv_record_reads_and_invalidates_on_mutations() 
     assert_eq!(cold_ops.scan, 1);
     assert_eq!(cold_ops.get, 0);
 
-    // Warm search: ZERO LeafEntry scan AND ZERO LogicalKey::Record batch_get!
+    // Warm search: zero LeafEntry scans and zero LogicalKey::Record batch_gets.
     // Only the single startup Manifest + Header batch_get remains.
     backend.reset_operation_counts();
     let warm = index.search(query()).await.expect("warm search");

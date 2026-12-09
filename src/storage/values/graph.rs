@@ -47,14 +47,15 @@ pub const fn graph_drift_soft(entry_count: u32) -> u64 {
 /// Integrity envelope for one internal partition's immutable topology.
 ///
 /// The Header's `graph_epoch` is the persisted-graph existence and version
-/// authority. Entry, `base_keys`, levels, and adjacency exist only in the
+/// authority; the descriptor is written atomically with it and does not
+/// repeat it, but `binding` covers it so a stale descriptor fails closed.
+/// Entry, `base_keys`, levels, and adjacency exist only in the
 /// compact little-endian chunked topology payload; centroid projections remain
 /// exclusively in Child Entries. Both `binding` and `checksum` use
 /// domain-separated 128-bit XXH3 digests.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GraphDescriptor {
     pub(crate) nodes: u32,
-    pub(crate) epoch: u64,
     pub(crate) bytes: u64,
     pub(crate) binding: [u8; 16],
     pub(crate) checksum: [u8; 16],
@@ -70,8 +71,7 @@ impl GraphDescriptor {
         let min_bytes = (COMPACT_HEADER_BYTES as u64)
             .checked_add(u64::from(self.nodes) * 8)
             .ok_or_else(corrupt)?;
-        if self.epoch == 0
-            || self.nodes < GRAPH_MIN_NODES
+        if self.nodes < GRAPH_MIN_NODES
             || self.nodes > MAX_GRAPH_NODES
             || self.bytes < min_bytes
             || self.bytes
@@ -123,7 +123,6 @@ impl GraphChunk {
 pub(super) fn encode_descriptor(encoder: &mut Encoder, value: &GraphDescriptor) -> Result<()> {
     value.validate().map_err(|_| Error::invalid_argument())?;
     encoder.u32(value.nodes);
-    encoder.u64(value.epoch);
     encoder.u64(value.bytes);
     encoder.bytes(&value.binding);
     encoder.bytes(&value.checksum);
@@ -133,7 +132,6 @@ pub(super) fn encode_descriptor(encoder: &mut Encoder, value: &GraphDescriptor) 
 pub(super) fn decode_descriptor(decoder: &mut Decoder) -> Result<GraphDescriptor> {
     let value = GraphDescriptor {
         nodes: decoder.u32()?,
-        epoch: decoder.u64()?,
         bytes: decoder.u64()?,
         binding: decoder.array()?,
         checksum: decoder.array()?,
@@ -167,19 +165,11 @@ mod tests {
         let min_bytes = COMPACT_HEADER_BYTES as u64 + u64::from(GRAPH_MIN_NODES) * 8;
         let mut descriptor = GraphDescriptor {
             nodes: GRAPH_MIN_NODES,
-            epoch: 1,
             bytes: min_bytes,
             binding: [0; 16],
             checksum: [0; 16],
         };
         descriptor.validate().unwrap();
-
-        descriptor.epoch = 0;
-        assert_eq!(
-            descriptor.validate().unwrap_err().kind(),
-            crate::api::ErrorKind::Corruption
-        );
-        descriptor.epoch = 1;
 
         descriptor.bytes = min_bytes - 1;
         assert_eq!(

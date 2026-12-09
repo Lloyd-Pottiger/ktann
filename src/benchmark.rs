@@ -412,7 +412,7 @@ async fn leaf_layout_fingerprint_from_backend<B: Backend>(
     }
 
     // Collect every leaf's routing centroid from its parent's `ChildEntry`
-    // (steady-state leaves no longer persist `LogicalKey::Centroid`).
+    // (a `Ready` leaf's routing centroid lives only in that `ChildEntry`).
     let mut leaf_centroids: BTreeMap<PartitionKey, Vec<u8>> = BTreeMap::new();
     for parent in level2_parents {
         let mut range = keys::child_entry_range(index, &tree_key, parent);

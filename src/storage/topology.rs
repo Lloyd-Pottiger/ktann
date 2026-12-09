@@ -41,7 +41,7 @@ pub use relocation::{
 };
 pub(crate) use relocation::{leaf_relocation_batch_limit, relocate_child_entries_with_followups};
 pub(crate) use transitions::{
-    AtomicLeafSplitPlan, ExposeOutcome, FinalizeMergeOutcome, FinalizeOutcome,
+    AtomicLeafSplitPlan, ExposeOutcome, FinalizeMergeOutcome, FinalizeOutcome, SplitStart,
     finalize_merge_outcome, finalize_split_outcome, split_or_expose,
 };
 pub use transitions::{

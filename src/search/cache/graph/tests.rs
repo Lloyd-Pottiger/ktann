@@ -863,7 +863,9 @@ async fn projection_cache_upgrades_to_graph_and_ignores_same_epoch_projection_fi
     let upgraded = fixture.load(&cache).await;
     assert_eq!(upgraded.partition().compact_internal_body().unwrap(), body);
     let complete = cache
-        .lookup_ref(key.as_ref(), fixture.header.cache_epoch())
+        .lookup_batch(&[(key.as_ref(), fixture.header.cache_epoch())])
+        .pop()
+        .flatten()
         .unwrap();
     assert!(matches!(&complete.entries, BodyEntries::InternalGraph(_)));
 
@@ -871,7 +873,9 @@ async fn projection_cache_upgrades_to_graph_and_ignores_same_epoch_projection_fi
     // Its later same-epoch fill must retain the complete graph and projections.
     cache.install(key.clone(), projections);
     let retained = cache
-        .lookup_ref(key.as_ref(), fixture.header.cache_epoch())
+        .lookup_batch(&[(key.as_ref(), fixture.header.cache_epoch())])
+        .pop()
+        .flatten()
         .unwrap();
     assert!(Arc::ptr_eq(&complete, &retained));
     let loaded = fixture.read(&cache, W, 0).await.unwrap();
@@ -882,7 +886,11 @@ async fn projection_cache_upgrades_to_graph_and_ignores_same_epoch_projection_fi
         key.clone(),
         Arc::new(CachedBody::from_internal_body(next_epoch, 2, body.clone())),
     );
-    let newer = cache.lookup_ref(key.as_ref(), next_epoch).unwrap();
+    let newer = cache
+        .lookup_batch(&[(key.as_ref(), next_epoch)])
+        .pop()
+        .flatten()
+        .unwrap();
     assert!(matches!(&newer.entries, BodyEntries::Internal { .. }));
 }
 

@@ -25,8 +25,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result};
 use crate::observe::labels::Operation;
-use crate::runtime::graph_maintenance::GraphMaintenance;
-use crate::runtime::{RetryPolicy, reads, writes};
+use crate::runtime::{reads, writes};
 use crate::search::cache;
 use crate::search::local_hnsw::{
     body::InternalGraphBody,
@@ -86,34 +85,6 @@ impl BuildTarget {
             _ => false,
         }
     }
-}
-
-/// Performs one decoupled graph build, drift rebuild, or stale-graph drop for
-/// one partition.
-pub async fn advance<B: Backend>(
-    backend: &B,
-    manifest: &IndexManifest,
-    tree_key: &TreeKey,
-    partition: PartitionKey,
-    retry: &RetryPolicy,
-    graph: &GraphMaintenance,
-) -> Result<Advance> {
-    let Some(authority) =
-        reads::open_authority_read(backend, manifest, tree_key, partition).await?
-    else {
-        return Ok(Advance::Idle);
-    };
-    let ctx = StepContext {
-        retry,
-        runtime: None,
-        graph: Some(graph),
-        cache: Some(graph.cache()),
-        cancel: Some(graph.cancellation()),
-        working_bytes: graph.working_bytes(),
-    };
-    advance_observed(backend, manifest, tree_key, partition, ctx, authority)
-        .await
-        .map(|(step, _)| step)
 }
 
 /// Runs one asynchronous graph step from an already-validated authority snapshot.
@@ -390,7 +361,7 @@ async fn commit_built_graph<T: WriteTxn>(
 
     let old_chunks = match (header.graph_epoch(), expect_graph_descriptor(desc_val)?) {
         (0, None) => 0_u32,
-        (epoch, Some(desc)) if epoch > 0 && desc.epoch == epoch => desc.chunks(),
+        (epoch, Some(desc)) if epoch > 0 => desc.chunks(),
         _ => return Err(Error::new(ErrorKind::Corruption)),
     };
 
@@ -499,9 +470,6 @@ async fn drop_stale_graph<B: Backend>(
                 let Some(desc) = expect_graph_descriptor(desc_val)? else {
                     return Err(Error::new(ErrorKind::Corruption));
                 };
-                if desc.epoch != header.graph_epoch() {
-                    return Err(Error::new(ErrorKind::Corruption));
-                }
 
                 let updated_header = header.with_graph_dropped()?;
                 let mut mutations = txn.mutations();

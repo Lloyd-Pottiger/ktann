@@ -54,10 +54,10 @@ pub enum SplitExposure {
     ParentNotAccepting,
 }
 
-/// Internal [`split_or_expose`] result retaining the committed Headers needed
-/// for boundary-crossing follow-up admission.
+/// Internal [`split_or_expose`] result: either a complete 1-transaction leaf
+/// split or the outcome of the exposure path.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ExposeOutcome {
+pub(crate) enum SplitStart {
     /// This transaction committed a complete 1-transaction leaf split: both
     /// targets are `Ready`, the parent (or in-place promoted root) switched
     /// with one `ChildDelta`, and a non-root source was retired. Produced
@@ -73,6 +73,14 @@ pub(crate) enum ExposeOutcome {
         /// `(ROOT, old_leaf_root_header, promoted_root_header)`.
         updated_parent: (PartitionKey, PartitionHeader, PartitionHeader),
     },
+    /// The atomic split did not apply; the exposure path's outcome.
+    Exposure(ExposeOutcome),
+}
+
+/// Internal exposure-path result retaining the committed parent Headers
+/// needed for boundary-crossing follow-up admission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ExposeOutcome {
     /// This transaction created `[left, right]` as `ReceivingSplit` targets and
     /// advanced `source` to `DrainingSplit`.
     Exposed {
@@ -95,22 +103,14 @@ pub(crate) enum ExposeOutcome {
 }
 
 impl ExposeOutcome {
-    /// Projects a plan-less exposure into the public [`SplitExposure`] contract.
-    ///
-    /// # Panics
-    ///
-    /// Never in practice: [`ExposeOutcome::CompletedAtomic`] requires an
-    /// [`AtomicLeafSplitPlan`], which the public exposure entry points never pass.
-    fn into_public(self) -> SplitExposure {
+    /// Projects into the public [`SplitExposure`] contract.
+    const fn into_public(self) -> SplitExposure {
         match self {
             Self::Exposed { left, right, .. } => SplitExposure::Exposed { left, right },
             Self::AlreadyExposed { left, right } => SplitExposure::AlreadyExposed { left, right },
             Self::NotEligible => SplitExposure::NotEligible,
             Self::SourceAdvanced => SplitExposure::SourceAdvanced,
             Self::ParentNotAccepting => SplitExposure::ParentNotAccepting,
-            Self::CompletedAtomic { .. } => {
-                unreachable!("public split exposure never supplies an atomic plan")
-            }
         }
     }
 }
@@ -188,7 +188,11 @@ pub async fn expose_split<T: WriteTxn>(
     source: PartitionKey,
     centroids: [&PartitionCentroid; 2],
 ) -> Result<SplitExposure> {
-    split_or_expose(txn, tree_key, source, None, centroids, None)
+    let split = match lock_split_source(txn, tree_key, source, None, centroids).await? {
+        Ok(split) => split,
+        Err(outcome) => return Ok(outcome.into_public()),
+    };
+    apply_expose_split_locked(txn, tree_key, &split)
         .await
         .map(ExposeOutcome::into_public)
 }
@@ -203,16 +207,21 @@ pub async fn expose_split_with_reserved_keys<T: WriteTxn>(
     targets: [(PartitionKey, &PartitionCentroid); 2],
 ) -> Result<SplitExposure> {
     let [(left, left_centroid), (right, right_centroid)] = targets;
-    split_or_expose(
+    let split = match lock_split_source(
         txn,
         tree_key,
         source,
         Some((left, right)),
         [left_centroid, right_centroid],
-        None,
     )
-    .await
-    .map(ExposeOutcome::into_public)
+    .await?
+    {
+        Ok(split) => split,
+        Err(outcome) => return Ok(outcome.into_public()),
+    };
+    apply_expose_split_locked(txn, tree_key, &split)
+        .await
+        .map(ExposeOutcome::into_public)
 }
 
 /// Pre-planned read-snapshot inputs for attempting a 1-transaction atomic leaf
@@ -260,61 +269,17 @@ pub(crate) async fn split_or_expose<T: WriteTxn>(
     reserved: Option<(PartitionKey, PartitionKey)>,
     centroids: [&PartitionCentroid; 2],
     atomic_plan: Option<&AtomicLeafSplitPlan<'_>>,
-) -> Result<ExposeOutcome> {
-    validate_reserved_targets(source, reserved)?;
-    let manifest = txn.require_manifest()?;
-    let index = manifest.logical_index_id();
-
-    // Update-protect `Header(source)` so concurrent splits or foreground writes
-    // serialize cleanly; its absence means a completed split/merge retired it.
-    let Some(source_header) = header_for_update(txn, index, tree_key, source).await? else {
-        return Ok(ExposeOutcome::SourceAdvanced);
+) -> Result<SplitStart> {
+    let split = match lock_split_source(txn, tree_key, source, reserved, centroids).await? {
+        Ok(split) => split,
+        Err(outcome) => return Ok(SplitStart::Exposure(outcome)),
     };
-    match source_header.transition() {
-        PartitionTransition::Ready => {}
-        PartitionTransition::DrainingSplit { left, right } => {
-            return Ok(ExposeOutcome::AlreadyExposed { left, right });
-        }
-        PartitionTransition::ReceivingSplit { .. } | PartitionTransition::Merging => {
-            return Ok(ExposeOutcome::SourceAdvanced);
-        }
-    }
-    if source_header.entry_count()
-        <= manifest
-            .config()
-            .max_partition_entries(source_header.level())
-    {
-        return Ok(ExposeOutcome::NotEligible);
-    }
-
-    // For a non-root source, resolve and update-protect the parent via the O(1)
-    // advisory `parent_hint` (falling back to root-down walk on hint miss)
-    // before reserving inline keys or writing anything.
-    let parent = if source == root_partition() {
-        None
-    } else {
-        let (parent, parent_header, edge) =
-            resolve_and_lock_parent(txn, tree_key, source, source_header).await?;
-        if !parent_accepts_split_exposure(parent_header) {
-            return Ok(ExposeOutcome::ParentNotAccepting);
-        }
-        Some((parent, parent_header, edge))
-    };
-    let split = SplitTargets {
-        source,
-        source_header,
-        targets: resolve_split_targets(txn, tree_key, reserved).await?,
-        centroids,
-    };
-
     if let Some(plan) = atomic_plan
-        && source_header.level() == 1
-        && source_header.cache_epoch() == plan.snapshot_epoch
+        && split.source_header.level() == 1
+        && split.source_header.cache_epoch() == plan.snapshot_epoch
     {
-        let parent = parent
-            .as_ref()
-            .map(|(pk, header, edge)| (*pk, *header, edge));
-        match stage_atomic_leaf_split(txn, manifest, tree_key, &split, parent, plan) {
+        let manifest = txn.require_manifest()?;
+        match stage_atomic_leaf_split(txn, manifest, tree_key, &split, plan) {
             Ok((mutations, clear, outcome))
                 if txn.can_apply_with_clear(&mutations, clear.as_ref()) =>
             {
@@ -332,16 +297,79 @@ pub(crate) async fn split_or_expose<T: WriteTxn>(
             Err(error) => return Err(error),
         }
     }
-
-    let parent = parent.map(|(pk, header, _)| (pk, header));
-    apply_expose_split_locked(txn, manifest, tree_key, &split, parent).await
+    apply_expose_split_locked(txn, tree_key, &split)
+        .await
+        .map(SplitStart::Exposure)
 }
 
-/// One split's revalidated source and its two never-reused target keys
-/// (ADR 0013) with their trained centroids, shared by both split commits.
+/// Revalidates and update-protects one split's `source` (and, for a non-root
+/// source, its parent) and resolves both target keys, writing nothing.
+///
+/// Returns `Err(outcome)` when the source cannot start a split now.
+async fn lock_split_source<'c, T: WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    tree_key: &TreeKey,
+    source: PartitionKey,
+    reserved: Option<(PartitionKey, PartitionKey)>,
+    centroids: [&'c PartitionCentroid; 2],
+) -> Result<std::result::Result<SplitTargets<'c>, ExposeOutcome>> {
+    validate_reserved_targets(source, reserved)?;
+    let manifest = txn.require_manifest()?;
+    let index = manifest.logical_index_id();
+
+    // Update-protect `Header(source)` so concurrent splits or foreground writes
+    // serialize cleanly; its absence means a completed split/merge retired it.
+    let Some(source_header) = header_for_update(txn, index, tree_key, source).await? else {
+        return Ok(Err(ExposeOutcome::SourceAdvanced));
+    };
+    match source_header.transition() {
+        PartitionTransition::Ready => {}
+        PartitionTransition::DrainingSplit { left, right } => {
+            return Ok(Err(ExposeOutcome::AlreadyExposed { left, right }));
+        }
+        PartitionTransition::ReceivingSplit { .. } | PartitionTransition::Merging => {
+            return Ok(Err(ExposeOutcome::SourceAdvanced));
+        }
+    }
+    if source_header.entry_count()
+        <= manifest
+            .config()
+            .max_partition_entries(source_header.level())
+    {
+        return Ok(Err(ExposeOutcome::NotEligible));
+    }
+
+    // For a non-root source, resolve and update-protect the parent via the O(1)
+    // advisory `parent_hint` (falling back to root-down walk on hint miss)
+    // before reserving inline keys or writing anything.
+    let parent = if source == root_partition() {
+        None
+    } else {
+        let (parent, parent_header, edge) =
+            resolve_and_lock_parent(txn, tree_key, source, source_header).await?;
+        if !parent_accepts_split_exposure(parent_header) {
+            return Ok(Err(ExposeOutcome::ParentNotAccepting));
+        }
+        Some((parent, parent_header, edge))
+    };
+    Ok(Ok(SplitTargets {
+        source,
+        source_header,
+        parent,
+        targets: resolve_split_targets(txn, tree_key, reserved).await?,
+        centroids,
+    }))
+}
+
+/// One split's revalidated source, its locked parent, and its two never-reused
+/// target keys (ADR 0013) with their trained centroids, shared by both split
+/// commits.
 struct SplitTargets<'a> {
     source: PartitionKey,
     source_header: PartitionHeader,
+    /// `(parent, parent_header, ChildEntry(parent, source))` for a non-root
+    /// source; `None` for the root.
+    parent: Option<(PartitionKey, PartitionHeader, ChildEntry)>,
     targets: (PartitionKey, PartitionKey),
     centroids: [&'a PartitionCentroid; 2],
 }
@@ -479,13 +507,8 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
     manifest: &'manifest IndexManifest,
     tree_key: &TreeKey,
     split: &SplitTargets<'_>,
-    parent: Option<(PartitionKey, PartitionHeader, &ChildEntry)>,
     plan: &AtomicLeafSplitPlan<'_>,
-) -> Result<(
-    MutationBuilder<'manifest>,
-    Option<LogicalRange>,
-    ExposeOutcome,
-)> {
+) -> Result<(MutationBuilder<'manifest>, Option<LogicalRange>, SplitStart)> {
     let index = manifest.logical_index_id();
     let SplitTargets {
         source,
@@ -493,6 +516,10 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
         targets: (left, right),
         ..
     } = *split;
+    let parent = split
+        .parent
+        .as_ref()
+        .map(|(pk, header, edge)| (*pk, *header, edge));
     let entry_count = source_header.entry_count();
     if plan.entries.len() != plan.assign_left.len()
         || plan.entries.len() as u64 != u64::from(entry_count)
@@ -637,7 +664,7 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
         }
     };
 
-    let outcome = ExposeOutcome::CompletedAtomic {
+    let outcome = SplitStart::CompletedAtomic {
         left,
         right,
         parent: parent.map(|(pk, _, _)| pk),
@@ -655,12 +682,12 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
 /// so no target key can already exist and none is read.
 async fn apply_expose_split_locked<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
-    manifest: &IndexManifest,
     tree_key: &TreeKey,
     split: &SplitTargets<'_>,
-    parent: Option<(PartitionKey, PartitionHeader)>,
 ) -> Result<ExposeOutcome> {
+    let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
+    let parent = split.parent.as_ref().map(|(pk, header, _)| (*pk, *header));
     let SplitTargets {
         source,
         source_header,
@@ -1295,9 +1322,6 @@ async fn stage_delete_internal_aux_keys<T: WriteTxn>(
         };
         let descriptor = expect_graph_descriptor(txn.get_for_update(desc_key.clone()).await?)?
             .ok_or_else(corrupt)?;
-        if descriptor.epoch != header.graph_epoch() {
-            return Err(corrupt());
-        }
         mutations.delete(desc_key)?;
         for chunk in 0..descriptor.chunks() {
             mutations.delete(LogicalKey::GraphChunk {
@@ -1436,7 +1460,7 @@ mod tests {
     };
 
     use super::{
-        AtomicLeafSplitPlan, ExposeOutcome, SourceRemoval, SplitExposure,
+        AtomicLeafSplitPlan, SourceRemoval, SplitExposure, SplitStart,
         expose_split_with_reserved_keys, split_or_expose,
     };
 
@@ -1810,7 +1834,7 @@ mod tests {
             )
             .await
             .unwrap();
-            let ExposeOutcome::CompletedAtomic {
+            let SplitStart::CompletedAtomic {
                 left,
                 right,
                 parent,

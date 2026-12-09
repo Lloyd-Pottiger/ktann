@@ -359,15 +359,25 @@ struct TrackedPartition {
     touched: u64,
 }
 
+/// Eviction preference of a [`TrackedPartition`] when the map is full,
+/// lowest first; ties evict the least recently touched entry.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum EvictionRank {
+    /// An observation past [`ObservedProgress::stale_at`].
+    StaleObserved,
+    /// An observation that has not yet reached takeover.
+    FreshObserved,
+    Owned,
+}
+
 impl TrackedPartition {
-    /// Whether this entry may make room for another: owned entries always
-    /// (least recently used first), observations only once stale so that more
-    /// than `capacity` simultaneously stalled remote partitions cannot thrash
-    /// fresh observations before they reach takeover.
-    fn evictable(&self, now: Instant) -> bool {
+    fn eviction_rank(&self, now: Instant) -> EvictionRank {
         match self.tracking {
-            PartitionTracking::Owned => true,
-            PartitionTracking::Observed(observed) => now >= observed.stale_at(),
+            PartitionTracking::Observed(observed) if now >= observed.stale_at() => {
+                EvictionRank::StaleObserved
+            }
+            PartitionTracking::Observed(_) => EvictionRank::FreshObserved,
+            PartitionTracking::Owned => EvictionRank::Owned,
         }
     }
 }
@@ -514,7 +524,7 @@ pub(crate) struct FixupQueue {
     topology_epoch: u64,
     /// Bounded map (`<= capacity`) of locally owned partitions and clock-free
     /// progress observations of externally rediscovered in-flight
-    /// `DrainingSplit` / `Merging` partitions; see [`TrackedPartition::evictable`].
+    /// `DrainingSplit` / `Merging` partitions; see [`FixupQueue::track`].
     tracking: HashMap<FixupKey, TrackedPartition>,
 }
 
@@ -540,8 +550,13 @@ impl FixupQueue {
     }
 
     /// Records or refreshes `key`'s tracking. A new key at capacity replaces
-    /// the least recently touched evictable entry, or is dropped when none is
-    /// evictable; dropping only costs one extra probe interval later.
+    /// the lowest-ranked entry ([`EvictionRank`]).
+    ///
+    /// A new owned entry is always recorded, so local ownership is never lost
+    /// to remote observations. A new observation never evicts a fresh one, so
+    /// more than `capacity` simultaneously stalled remote partitions cannot
+    /// thrash observations before they reach takeover; it is dropped instead,
+    /// which only costs one extra probe interval later.
     fn track(&mut self, key: FixupKey, tracking: PartitionTracking, now: Instant) {
         self.touch_seq = self.touch_seq.saturating_add(1);
         let entry = TrackedPartition {
@@ -556,9 +571,12 @@ impl FixupQueue {
             let Some(victim) = self
                 .tracking
                 .iter()
-                .filter(|(_, entry)| entry.evictable(now))
-                .min_by_key(|(_, entry)| entry.touched)
-                .map(|(key, _)| key.clone())
+                .map(|(key, entry)| (key, entry.eviction_rank(now), entry.touched))
+                .filter(|&(_, rank, _)| {
+                    tracking == PartitionTracking::Owned || rank != EvictionRank::FreshObserved
+                })
+                .min_by_key(|&(_, rank, touched)| (rank, touched))
+                .map(|(key, _, _)| key.clone())
             else {
                 return;
             };
@@ -2706,6 +2724,33 @@ mod tests {
         );
         assert!(observed(&queue, &k12).is_some());
         assert!(observed(&queue, &k13).is_some());
+    }
+
+    #[test]
+    fn new_owned_tracking_evicts_observations_before_owned_entries() {
+        let m = manifest(1);
+        let mut queue = FixupQueue::new(2, None);
+        let interval = Duration::from_millis(500);
+        let now = Instant::now();
+        let (k1, k2, k3, k4) = (key(&m, 1, 1), key(&m, 1, 2), key(&m, 1, 3), key(&m, 1, 4));
+        for k in [&k1, &k2] {
+            let _ = queue.probe_remote_progress(k, PartitionState::Merging, 5, 0, interval, now);
+        }
+
+        // A map full of fresh observations still records new local ownership,
+        // evicting the oldest observation.
+        queue.mark_locally_owned(k3.clone(), now);
+        assert!(queue.is_locally_owned(&k3));
+        assert!(observed(&queue, &k1).is_none());
+        assert!(observed(&queue, &k2).is_some());
+
+        // Owned entries are evicted only once no observation remains.
+        queue.mark_locally_owned(k4.clone(), now);
+        assert!(observed(&queue, &k2).is_none());
+        queue.mark_locally_owned(k1.clone(), now);
+        assert!(!queue.is_locally_owned(&k3));
+        assert!(queue.is_locally_owned(&k4) && queue.is_locally_owned(&k1));
+        assert_eq!(queue.tracking.len(), 2);
     }
 
     #[test]

@@ -292,10 +292,9 @@ repair.
 
 All indexes — both Local Graph Indexes and non-graph indexes — run the exact
 same unified `split` and `merge` topology engine
-([ADR 0029](../adr/0029-atomic-local-graph-updates.md)). Topology transactions
-never synchronously build, patch, or rewrite persisted HNSW graphs, never enforce
-a graph headroom ceiling or single-receiver drain cap, and never block child
-splits into a `ReceivingSplit` internal parent.
+([ADR 0029](../adr/0029-asynchronous-local-graph-maintenance.md)). Topology transactions
+never synchronously build, patch, or rewrite persisted HNSW graphs, and a
+`ReceivingSplit` internal parent accepts child splits.
 
 Instead, [`maintenance::graph`](../../src/maintenance/graph.rs) executes local
 graph builds, soft-drift rebuilds, and below-`64` drops asynchronously as

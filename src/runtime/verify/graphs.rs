@@ -198,7 +198,7 @@ impl GraphLedger {
     }
 
     /// Validates the persisted graph stream without allocating a CSR graph
-    /// instance, checking descriptor epoch, offline `base_keys` binding,
+    /// instance, checking the offline binding (Header `graph_epoch` and `base_keys`),
     /// payload checksum, compact layout, adjacency, layer-0 reachability DFS,
     /// and exact `ChildDelta` conservation against live `ChildEntry` keys.
     async fn close_body<B: Backend>(

@@ -42,12 +42,6 @@ impl ChildEntry {
         &self.model
     }
 
-    /// Consumes this Child Entry and returns its immutable routing model.
-    #[must_use]
-    pub fn into_model(self) -> PartitionCentroid {
-        self.model
-    }
-
     /// Returns the child centroid projection.
     #[must_use]
     pub fn centroid(&self) -> &[f32] {

@@ -1487,16 +1487,15 @@ fn graph_envelope_golden_bounds_and_malformed_values() {
         partition: pk(2),
         chunk: 0,
     };
-    // Canonical GraphDescriptor: 1B tag (0x12) + 4B nodes + 8B epoch + 8B bytes +
-    // 16B XXH3-128 binding + 16B XXH3-128 checksum (53 bytes total).
+    // Canonical GraphDescriptor: 1B tag (0x12) + 4B nodes + 8B bytes +
+    // 16B XXH3-128 binding + 16B XXH3-128 checksum (45 bytes total).
     let min_bytes = 16_u64 + u64::from(GRAPH_MIN_NODES) * 8;
     let mut golden = vec![0x12];
     golden.extend_from_slice(&GRAPH_MIN_NODES.to_be_bytes());
-    golden.extend_from_slice(&42_u64.to_be_bytes());
     golden.extend_from_slice(&min_bytes.to_be_bytes());
     golden.extend_from_slice(&[7; 16]);
     golden.extend_from_slice(&[8; 16]);
-    assert_eq!(golden.len(), 53);
+    assert_eq!(golden.len(), 45);
     let descriptor = codec
         .decode(&descriptor_key, Bytes::from(golden.clone()))
         .unwrap();
@@ -1504,16 +1503,15 @@ fn graph_envelope_golden_bounds_and_malformed_values() {
     for length in 0..golden.len() {
         assert_corrupt(codec.decode(&descriptor_key, Bytes::copy_from_slice(&golden[..length])));
     }
-    // Reject wrong value tag, nodes < GRAPH_MIN_NODES (0, 63), epoch == 0,
+    // Reject wrong value tag, nodes < GRAPH_MIN_NODES (0, 63),
     // nodes > MAX_GRAPH_NODES, and bytes < COMPACT_HEADER_BYTES + nodes * 8 or > encoded_bound.
     for (offset, value) in [
         (0, 0x13),
         (4, 0),
         (4, (GRAPH_MIN_NODES - 1) as u8),
-        (12, 0),
-        (20, (min_bytes as u8).wrapping_sub(1)),
+        (12, (min_bytes as u8).wrapping_sub(1)),
         (1, 255),
-        (13, 255),
+        (5, 255),
     ] {
         let mut bad = golden.clone();
         bad[offset] = value;

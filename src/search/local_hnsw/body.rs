@@ -335,7 +335,7 @@ impl InternalGraphBody {
         self.cache_epoch
     }
 
-    /// Returns the `Header.graph_epoch` (`GraphDescriptor.epoch`) of the bound graph.
+    /// Returns the `Header.graph_epoch` of the bound graph.
     #[must_use]
     pub(crate) const fn graph_epoch(&self) -> u64 {
         self.graph_epoch

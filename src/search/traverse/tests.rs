@@ -2670,7 +2670,13 @@ fn multi_parent_cold_graph_wave_batches_descriptors_scans_and_respects_bounds() 
         assert_corruption(run_wave(&bad_items, &corrupt_cache, 32 << 20).0);
         for parent_pk in 2..=5_u64 {
             let key = CacheKey::new(id(1), tree.clone(), pk(parent_pk), PartitionKind::Internal);
-            assert!(corrupt_cache.lookup_ref(key.as_ref(), 0).is_none());
+            assert!(
+                corrupt_cache
+                    .lookup_batch(&[(key.as_ref(), 0)])
+                    .pop()
+                    .flatten()
+                    .is_none()
+            );
         }
     }
 }

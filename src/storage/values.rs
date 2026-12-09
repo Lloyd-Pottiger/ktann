@@ -58,7 +58,7 @@
 //!                       bytes32 owner, u64 expires_ms [, u64 records,
 //!                       u64 kv_count, u64 aux_count, bytes64 kv_lthash,
 //!                       bytes64 aux_lthash, bytes64 aux2_lthash]
-//! 12 GraphDescriptor    u32 nodes, u64 epoch, u64 bytes,
+//! 12 GraphDescriptor    u32 nodes, u64 bytes,
 //!                       bytes16 binding, bytes16 checksum
 //! 13 GraphChunk         sized<u8>
 //! 14 DrainHeader        u64 source, u32 count, u64 epoch

@@ -25,14 +25,6 @@ pub(crate) mod drain;
 pub mod fixup;
 #[cfg(not(feature = "test-support"))]
 pub(crate) mod fixup;
-#[cfg(feature = "test-support")]
-#[doc(hidden)]
-pub mod graph;
-#[cfg(not(feature = "test-support"))]
-#[expect(
-    dead_code,
-    reason = "graph::advance is exposed for integration tests under feature = \"test-support\""
-)]
 pub(crate) mod graph;
 #[cfg(feature = "test-support")]
 #[doc(hidden)]

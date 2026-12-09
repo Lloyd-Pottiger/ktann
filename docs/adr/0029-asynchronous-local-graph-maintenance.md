@@ -7,7 +7,7 @@ blocking, and separate graph-aware topology state machines.
 
 Instead, KTANN decouples partition-local HNSW maintenance from tree topology
 transitions while keeping every committed state searchable and every search
-result 100% independent of `PartitionCache` warmth:
+result independent of `PartitionCache` warmth:
 
 - **Unified topology engine**: Internal and leaf splits/merges always run the
   same single `split` / `merge` state machine and update only Child Entries,
@@ -25,7 +25,7 @@ result 100% independent of `PartitionCache` warmth:
   (`child_edits - graph_edits >= graph_drift_soft`), or drop stale `< 64`-entry
   graphs asynchronously under livelock-free monotonic `graph_epoch < build_epoch`
   fencing without bumping `cache_epoch` or writing a `ChildDelta`.
-- **Chunked `base_keys` and 100% cache-warmth deterministic bridging**: Each
+- **Chunked `base_keys` and cache-warmth deterministic bridging**: Each
   persisted graph embeds its sorted `base_keys` inside its chunked payload and
   binds them offline via `GraphDescriptor::binding`, so graphs remain
   self-verifying even after base children are deleted. Both warm remote readers

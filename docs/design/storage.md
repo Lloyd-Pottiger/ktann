@@ -138,7 +138,7 @@ without a second escaping pass.
 | `0x01 / 0x04` `Partition` | `0x03` `Centroid` | `[tree_key][pk: u64 BE][0x03]` | Transient `PartitionCentroid` (exists **iff** `state == ReceivingSplit`) |
 | `0x01 / 0x04` `Partition` | `0x04` `LeafEntry` | `[tree_key][pk: u64 BE][0x04][escaped_id]` | Searchable leaf entry (non-Tree-Key fields + RaBitQ code; ID in key) |
 | `0x01 / 0x04` `Partition` | `0x05` `ChildEntry` | `[tree_key][pk: u64 BE][0x05][child_pk: u64 BE]` | Child centroid & dispersion (`child_pk` in key) |
-| `0x01 / 0x04` `Partition` | `0x06` `GraphDescriptor` | `[tree_key][pk: u64 BE][0x06]` | Local HNSW node count, `graph_epoch`, length, offline binding & checksum |
+| `0x01 / 0x04` `Partition` | `0x06` `GraphDescriptor` | `[tree_key][pk: u64 BE][0x06]` | Local HNSW node count, length, offline binding & checksum |
 | `0x01 / 0x04` `Partition` | `0x07` `GraphChunk` | `[tree_key][pk: u64 BE][0x07][ordinal: u32 BE]` | Contiguous flat-CSR graph payload chunk (includes `base_keys`) |
 | `0x01 / 0x04` `Partition` | `0x08` `DrainHeader` | `[tree_key][pk: u64 BE][0x08]` | Level-1 `ReceivingSplit` drain `source`, count, and epoch sidecar |
 | `0x01 / 0x04` `Partition` | `0x09` `DrainSynopsis` | `[tree_key][pk: u64 BE][0x09]` | Level-1 `ReceivingSplit` drain synopsis sidecar |
@@ -191,7 +191,7 @@ encodings return `Corruption`.
 | `0x0d` | `BuildState` | Immutable `BuildDescriptor` + phase, epoch, `writer_token`, failure, counts, optional `expected_kv_lthash`, split keys |
 | `0x0f` | `BuildWorkspace` | `sized32` root path, 32B token, `u8` collaborative flag (`0x0e` unused) |
 | `0x10` | `BuildUnit` | `0=Leased` (`~50 B`) or `1=Complete` with counts & 3x 64B `LtHash` (`~266 B`) (`0x11` unused) |
-| `0x12` | `GraphDescriptor` | `u32` nodes (`64..=16_386`), `u64` `graph_epoch` (`> 0`), `u64` payload bytes, 16B offline binding, 16B checksum |
+| `0x12` | `GraphDescriptor` | `u32` nodes (`64..=16_386`), `u64` payload bytes, 16B offline binding (covers the Header `graph_epoch`), 16B checksum |
 | `0x13` | `GraphChunk` | `sized32` chunk bytes (complete KV value `<= 100,000` bytes; embeds `base_keys`) |
 | `0x14` | `DrainHeader` | `u64 BE` `source`, `u32 BE` entry count, `u64 BE` `cache_epoch` (21B total) |
 | `0x15` | `ChildDelta` | `sized32<u64 BE>` `added`, `sized32<u64 BE>` `removed` (strictly ascending, disjoint, non-empty) |

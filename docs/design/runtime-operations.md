@@ -126,10 +126,12 @@ per-partition tracking map (capped at `fixup_queue_capacity`) whose entries are
 either locally owned or an observed `(state, entry_count,
 built_target_graphs: u8)` snapshot of an externally rediscovered
 `DrainingSplit` or `Merging` partition (discovered via hint scan and not
-locally owned). When the map is full, a new entry replaces the least recently
-touched evictable entry — any locally owned entry, or an observation once
-`now >= ready_at + interval` — and is otherwise dropped, so fresh observations
-deterministically reach takeover:
+locally owned). When the map is full, a new entry evicts the least recently
+touched entry of the first non-empty class: stale observations (`now >=
+ready_at + interval`), then fresh observations, then locally owned entries. A
+new locally owned entry is always recorded, so remote observations never cost
+local ownership; a new observation never evicts a fresh one and is otherwise
+dropped, so fresh observations deterministically reach takeover:
 
 - **First external sight**: record `(state, entry_count, built_target_graphs)`
   and defer with zero write locks for a jittered `[interval, 1.25 * interval]`

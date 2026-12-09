@@ -123,7 +123,7 @@ the canonical portable little-endian wire layout (header + embedded `base_keys`
 
 ### Deterministic 1-hop tombstone bridging and hard-drift fallback
 
-To guarantee 100% cache-warmth determinism ([ADR 0010](../adr/0010-snapshot-validated-partition-cache.md),
+To guarantee cache-warmth determinism ([ADR 0010](../adr/0010-snapshot-validated-partition-cache.md),
 [ADR 0011](../adr/0011-bounded-deterministic-approximate-search.md)), both warm
 remote readers (`BaseInternalBody + Overlay` caught up via `ChildDelta`) and
 cold readers (`base_to_body` alignment against a freshly scanned `InternalBody`)
@@ -154,9 +154,10 @@ execute the exact same snapshot-determined algorithm over live children:
 
 `GraphDescriptor` and `GraphChunk` records live under the owning
 `(LogicalIndexId, TreeKey, PartitionKey)` prefix ([Storage](storage.md#5-logical-keyspace)).
-The descriptor records node count (`64..=16_386`), persisted `Header::graph_epoch`
-(`> 0`), payload length, and 16-byte domain-separated XXH3-128 `binding` and
-`checksum` digests. Chunks encode the 16-byte compact header, `base_keys: [u64 LE; nodes]`
+The descriptor records node count (`64..=16_386`), payload length, and 16-byte
+domain-separated XXH3-128 `binding` and `checksum` digests; it is written
+atomically with the owning Header and does not repeat `Header::graph_epoch`,
+which `binding` covers instead. Chunks encode the 16-byte compact header, `base_keys: [u64 LE; nodes]`
 (stored inside the chunked payload rather than `GraphDescriptor` so `16,386 * 8 = 131 KB`
 never exceeds the 100 KB single-value limit), levels, and active edges only
 (Child Entries supply centroids). Each complete KV value is at most `100,000`
@@ -196,7 +197,7 @@ Warm/cold inline vs blocking-pool execution uses `should_run_hnsw_inline`
 ## Decoupled asynchronous graph maintenance
 
 [`maintenance::graph`](../../src/maintenance/graph.rs) owns all online local
-graph builds, drift rebuilds, and stale-graph drops ([ADR 0029](../adr/0029-atomic-local-graph-updates.md)):
+graph builds, drift rebuilds, and stale-graph drops ([ADR 0029](../adr/0029-asynchronous-local-graph-maintenance.md)):
 
 - **Actionability & `MaintenanceHint`**: An internal `Ready` partition on a
   Local Graph Index is graph-actionable when:
@@ -241,9 +242,8 @@ owns internal Header and `ChildDelta` codecs.
 
 ## Resource admission and failures
 
-Because online topology transitions never synchronously publish graphs, they
-incur zero graph headroom ceilings, zero single-receiver drain caps, and zero
-multi-partition graph body locks. Internal capacity stays bounded at
+Online topology transitions never synchronously publish graphs, so their
+admission depends only on topology keys, never on graph bodies. Internal capacity stays bounded at
 `<= 16,384` (`MAX_GRAPH_NODES = 16,386`) and internal minimum at `<= 128`.
 
 The [compact encoding bound](../../src/search/local_hnsw/codec.rs) is

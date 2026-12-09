@@ -250,7 +250,7 @@ fn source_binding_covers_identity_header_configuration_and_base_keys() {
         },
     ];
     for h in [
-        // Wrong graph_epoch (43 != descriptor.epoch 42)
+        // Wrong graph_epoch (43 != the epoch bound into the descriptor, 42)
         header_for(&graph.body, 43, PartitionTransition::Ready),
         // Leaf level (level == 1)
         PartitionHeader::new(1, 64, 42, None, PartitionTransition::Ready).unwrap(),

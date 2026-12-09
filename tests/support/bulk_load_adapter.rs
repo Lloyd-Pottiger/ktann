@@ -308,7 +308,7 @@ async fn exercise_decoupled_graph_updates<B: Backend>(
     use ktann::api::{
         IndexConfig, PartitionKey, RoutingMode, SearchOptions, SearchRequest, VerifyOptions,
     };
-    use ktann::maintenance::{fixup, graph};
+    use ktann::maintenance::fixup;
     use ktann::runtime::{GraphMaintenance, RetryPolicy};
     use ktann::storage::ReadLogicalTxn;
     use ktann::storage::keys::{LogicalKey, TreeKey};
@@ -491,20 +491,7 @@ async fn exercise_decoupled_graph_updates<B: Backend>(
         .unwrap();
 
     // Asynchronous graph rebuild updates `graph_epoch` without bumping `cache_epoch`.
-    for round in 0..8_usize {
-        fault("graph-rebuild", round);
-        match graph::advance(backend, &manifest, &tree, root, &retry, &graph_maint).await {
-            Ok(_) => break,
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    ErrorKind::RetryableAbort
-                        | ErrorKind::CommitOutcomeUnknown
-                        | ErrorKind::ContentionExhausted
-                ) => {}
-            Err(err) => panic!("async graph rebuild failed: {err:?}"),
-        }
-    }
+    advance_under_fault(root, "graph-rebuild", 0).await;
     let root_rebuilt = header_of(root).await.expect("rebuilt root header");
     assert_eq!(
         root_rebuilt.cache_epoch(),

@@ -287,8 +287,10 @@ async fn start_split<B: Backend>(
                 {
                     // The parent rejected the new children: roll back and
                     // rediscover from a fresh snapshot under the shared policy.
-                    topology::ExposeOutcome::ParentNotAccepting => writes::StepControl::Retry,
-                    topology::ExposeOutcome::CompletedAtomic {
+                    topology::SplitStart::Exposure(topology::ExposeOutcome::ParentNotAccepting) => {
+                        writes::StepControl::Retry
+                    }
+                    topology::SplitStart::CompletedAtomic {
                         left,
                         right,
                         parent,
@@ -307,11 +309,11 @@ async fn start_split<B: Backend>(
                             Some((targets, updated_parent)),
                         ),
                     )),
-                    topology::ExposeOutcome::Exposed {
+                    topology::SplitStart::Exposure(topology::ExposeOutcome::Exposed {
                         left,
                         right,
                         updated_parent,
-                    } => {
+                    }) => {
                         let parent_followup = updated_parent.and_then(|(parent, before, after)| {
                             super::fixup::parent_crossed_actionable(
                                 manifest.config(),
@@ -326,13 +328,14 @@ async fn start_split<B: Backend>(
                             [None, None, parent_followup],
                         ))
                     }
-                    topology::ExposeOutcome::AlreadyExposed { left, right } => {
-                        writes::StepControl::Noop((Advance::Exposed { left, right }, [None; 3]))
-                    }
-                    topology::ExposeOutcome::NotEligible
-                    | topology::ExposeOutcome::SourceAdvanced => {
-                        writes::StepControl::Noop((Advance::Idle, [None; 3]))
-                    }
+                    topology::SplitStart::Exposure(topology::ExposeOutcome::AlreadyExposed {
+                        left,
+                        right,
+                    }) => writes::StepControl::Noop((Advance::Exposed { left, right }, [None; 3])),
+                    topology::SplitStart::Exposure(
+                        topology::ExposeOutcome::NotEligible
+                        | topology::ExposeOutcome::SourceAdvanced,
+                    ) => writes::StepControl::Noop((Advance::Idle, [None; 3])),
                 };
                 Ok(step)
             })
