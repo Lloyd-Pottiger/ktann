@@ -5,6 +5,11 @@
 //! do not need to know the wire layout or query quantization details.
 
 mod codec;
+#[cfg_attr(
+    target_arch = "x86_64",
+    expect(unsafe_code, reason = "runtime-dispatched x86 SIMD dot kernels")
+)]
+mod dot;
 mod score;
 
 #[cfg(test)]

@@ -2,10 +2,12 @@
 //!
 //! Quantizes rotated queries once per search into signed `i8` components in
 //! `[-127, 127]` (`RaBitQQuery`) and evaluates exact, overflow-free `i32` dots
-//! (`dot_i8_i8` and 4-way `dot_i8_i8_4`) in pure safe Rust over contiguous
-//! stored `i8` codes up to `MAX_DIMENSION = 16,384`.
+//! over contiguous stored `i8` codes up to `MAX_DIMENSION = 16,384` with the
+//! fastest [`DotKernel`] the CPU supports.
 
 use std::fmt;
+
+use super::dot::DotKernel;
 
 #[cfg(test)]
 use crate::api::{Error, Result};
@@ -15,6 +17,8 @@ use crate::api::{MAX_DIMENSION, Metric};
 // dimension limit for signed `i8` query and stored codes in [-127, 127]:
 // `127 * 127 * 16_384 = 264_257_536 <= i32::MAX` (2_147_483_647).
 const _: () = assert!(127 * 127 * MAX_DIMENSION <= i32::MAX as usize);
+// The AVX-512 VNNI kernel accumulates codes biased into `[1, 255]`.
+const _: () = assert!(255 * 127 * MAX_DIMENSION <= i32::MAX as usize);
 
 /// Symmetric signed `i8` quantization bound matching stored RaBitQ codes.
 const QUERY_QUANT_MAX: f64 = 127.0;
@@ -24,7 +28,10 @@ pub(crate) struct RaBitQQuery {
     metric: Metric,
     norm_squared: f64,
     components: Vec<i8>,
+    /// Exact `sum(components)`, consumed by biased dot kernels.
+    component_sum: i32,
     scale: f64,
+    kernel: DotKernel,
 }
 
 impl RaBitQQuery {
@@ -77,18 +84,35 @@ impl RaBitQQuery {
             max_component / QUERY_QUANT_MAX
         };
         let mut quantized_components = Vec::with_capacity(components.len());
+        let mut component_sum = 0_i32;
         for &component in components {
             let quantized = (f64::from(component) / scale)
                 .round()
                 .clamp(-QUERY_QUANT_MAX, QUERY_QUANT_MAX) as i8;
             quantized_components.push(quantized);
+            component_sum += i32::from(quantized);
         }
         Self {
             metric,
             norm_squared,
             components: quantized_components,
+            component_sum,
             scale,
+            kernel: DotKernel::detect(),
         }
+    }
+
+    /// Replaces the detected dot kernel, for cross-kernel parity tests.
+    #[cfg(test)]
+    pub(super) fn with_kernel(mut self, kernel: DotKernel) -> Self {
+        self.kernel = kernel;
+        self
+    }
+
+    /// Exact integer dots of the quantized query with `N` codes.
+    #[inline(always)]
+    fn dot<const N: usize>(&self, codes: [&[i8]; N]) -> [i32; N] {
+        self.kernel.dot(&self.components, self.component_sum, codes)
     }
 }
 
@@ -107,7 +131,7 @@ impl fmt::Debug for RaBitQQuery {
 #[inline]
 pub(crate) fn score_rough(scale: f32, recon_norm_sq: f64, code: &[i8], query: &RaBitQQuery) -> f64 {
     debug_assert_eq!(code.len(), query.components.len());
-    let sum = dot_i8_i8(&query.components, code);
+    let [sum] = query.dot([code]);
     let dot = f64::from(sum) * query.scale * f64::from(scale);
     rough_distance(query.metric, query.norm_squared, recon_norm_sq, dot)
 }
@@ -133,57 +157,13 @@ pub(crate) fn score_rough_batch4(
             .iter()
             .all(|code| code.len() == query.components.len())
     );
-    let sums = dot_i8_i8_4(&query.components, codes);
+    let sums = query.dot(codes);
     let query_scale = query.scale;
     let norm_sq = query.norm_squared;
     std::array::from_fn(|lane| {
         let dot = f64::from(sums[lane]) * query_scale * f64::from(scales[lane]);
         rough_distance(metric, norm_sq, recon_norm_sq[lane], dot)
     })
-}
-
-/// Exact `i8 × i8 -> i32` dot product structured as a single contiguous
-/// reduction loop so LLVM auto-vectorizes directly to unrolled NEON `sdot.4s`
-/// (with `sdot.2s` tail) / x86 SIMD dot instructions with zero inner-loop
-/// horizontal reductions or register spills.
-#[inline]
-fn dot_i8_i8(query: &[i8], code: &[i8]) -> i32 {
-    query
-        .iter()
-        .zip(code)
-        .map(|(&q, &c)| i32::from(q) * i32::from(c))
-        .sum()
-}
-
-/// Exact 4-way `i8 × i8 -> i32` dot product sharing query loads across four
-/// independent scalar reductions so LLVM auto-vectorizes to 4-way interleaved
-/// NEON `sdot.4s` (64 dimensions × 4 vectors per loop iteration) with zero
-/// inner-loop horizontal reductions or stack spills.
-#[inline]
-fn dot_i8_i8_4(query: &[i8], codes: [&[i8]; 4]) -> [i32; 4] {
-    let len = query
-        .len()
-        .min(codes[0].len())
-        .min(codes[1].len())
-        .min(codes[2].len())
-        .min(codes[3].len());
-    let query = &query[..len];
-    let c0 = &codes[0][..len];
-    let c1 = &codes[1][..len];
-    let c2 = &codes[2][..len];
-    let c3 = &codes[3][..len];
-    let mut s0 = 0_i32;
-    let mut s1 = 0_i32;
-    let mut s2 = 0_i32;
-    let mut s3 = 0_i32;
-    for i in 0..len {
-        let qv = i32::from(query[i]);
-        s0 += qv * i32::from(c0[i]);
-        s1 += qv * i32::from(c1[i]);
-        s2 += qv * i32::from(c2[i]);
-        s3 += qv * i32::from(c3[i]);
-    }
-    [s0, s1, s2, s3]
 }
 
 /// Metric-specific rough score shared by single-code and 4-way batch scoring.

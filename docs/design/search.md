@@ -92,8 +92,11 @@ The rotated query is quantized once per search into signed `i8` components
 (`RaBitQQuery`): `s = max(abs(q_i)) / 127` (or `1.0` for a zero query) and
 `a_i = clamp(round(q_i / s), -127, 127)`. Both query and stored codes lie in
 `[-127, 127]`, so `S = sum(a_i * c_i)` is exact and overflow-free in `i32` up to
-`MAX_DIMENSION = 16,384`. Pure safe Rust `dot_i8_i8` and 4-way `dot_i8_i8_4`
-auto-vectorize cleanly (e.g., ARM64 NEON `sdot.4s`) without `unsafe`. With
+`MAX_DIMENSION = 16,384`. Query preparation selects one exact dot kernel by
+runtime CPU detection: on `x86_64`, AVX-512 VNNI (`vpdpbusd` over codes biased
+to `c + 128`, minus `128 * sum(a_i)`) or AVX2 (`vpmaddwd`); otherwise portable
+safe Rust that auto-vectorizes (e.g., ARM64 NEON `sdot`). All kernels return the
+same exact `S`, so scores are bit-identical across hosts. With
 `D = f64(S) * query_scale * f64(code_scale)`:
 
 | Metric | Rough distance |
