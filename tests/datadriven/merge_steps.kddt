@@ -235,14 +235,14 @@ r000002: true
 r000004: true
 r000005: true
 
-# Begin merge while pk=3 is Ready, then start splitting pk=3 so no Ready target remains.
+# Begin merge while pk=3 is Ready, then expose pk=3 as DrainingSplit so no Ready target remains.
 merge-step tree=1 partition=2
 ----
 pk=2: began
 
-split-step tree=1 partition=3
+split-step tree=1 partition=3 expose
 ----
-pk=3: began left=4 right=5
+pk=3: exposed left=4 right=5
 
 merge-step tree=1 partition=2
 ----
@@ -254,19 +254,21 @@ search k=3 vector=[0,0]
 r000003: 1.7065
 r000009: 1.7424
 r000000: 1.7913
-usage: scanned_tree_keys=1 visited_partitions=3 visited_leaf_entries=9
+usage: scanned_tree_keys=1 visited_partitions=5 visited_leaf_entries=9
 
 format-tree
 ----
 tree 0: root pk=1
-  pk=1 level=2 state=Ready count=2
+  pk=1 level=2 state=Ready count=4
     pk=2 level=1 state=Merging count=1
-    pk=3 level=1 state=Splitting count=8 left=4 right=5
+    pk=3 level=1 state=DrainingSplit count=8 left=4 right=5
+      pk=4 level=1 state=ReceivingSplit count=0
+      pk=5 level=1 state=ReceivingSplit count=0
 
 # Once pk=3 finishes splitting, its promoted targets are Ready and pk=2 completes.
 split tree=1 partition=3
 ----
-pk=3: split into left=4 right=5
+pk=3: split resumed
 
 merge-step tree=1 partition=2
 ----

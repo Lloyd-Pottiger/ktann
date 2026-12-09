@@ -125,20 +125,9 @@ pub async fn state_of(
     key: &TreeKey,
     partition: PartitionKey,
 ) -> Option<PartitionTransition> {
-    match read_txn(backend, manifest)
+    header_of(backend, manifest, key, partition)
         .await
-        .get(LogicalKey::State {
-            index: manifest.logical_index_id(),
-            tree_key: key.clone(),
-            partition,
-        })
-        .await
-        .expect("read state")
-    {
-        Some(PersistentValue::PartitionState(state)) => Some(state),
-        None => None,
-        other => panic!("wrong state kind: {other:?}"),
-    }
+        .map(|header| header.transition())
 }
 
 pub async fn centroid_of(
@@ -302,7 +291,7 @@ pub async fn scan_child_entries(
     manifest: &IndexManifest,
     key: &TreeKey,
     partition: PartitionKey,
-) -> Vec<ChildEntry> {
+) -> Vec<(PartitionKey, ChildEntry)> {
     let range = LogicalRange::child_entries(manifest, key, partition).expect("range");
     let mut txn = read_txn(backend, manifest).await;
     let mut entries = Vec::new();
@@ -320,9 +309,11 @@ pub async fn scan_child_entries(
             .await
             .expect("scan children");
         for item in page.items() {
-            match item.value() {
-                PersistentValue::ChildEntry(entry) => entries.push(entry.clone()),
-                other => panic!("wrong child kind: {other:?}"),
+            match (item.key(), item.value()) {
+                (LogicalKey::ChildEntry { child, .. }, PersistentValue::ChildEntry(entry)) => {
+                    entries.push((*child, entry.clone()));
+                }
+                (_, other) => panic!("wrong child kind: {other:?}"),
             }
         }
         cursor = page.into_next_cursor();
@@ -337,7 +328,7 @@ pub async fn scan_leaf_entries(
     manifest: &IndexManifest,
     key: &TreeKey,
     partition: PartitionKey,
-) -> Vec<LeafEntry> {
+) -> Vec<(Bytes, LeafEntry)> {
     let range = LogicalRange::leaf_entries(manifest, key, partition).expect("range");
     let mut txn = read_txn(backend, manifest).await;
     let mut entries = Vec::new();
@@ -355,9 +346,11 @@ pub async fn scan_leaf_entries(
             .await
             .expect("scan leaves");
         for item in page.items() {
-            match item.value() {
-                PersistentValue::LeafEntry(entry) => entries.push(entry.clone()),
-                other => panic!("wrong leaf kind: {other:?}"),
+            match (item.key(), item.value()) {
+                (LogicalKey::LeafEntry { id, .. }, PersistentValue::LeafEntry(entry)) => {
+                    entries.push((id.clone(), entry.clone()));
+                }
+                (_, other) => panic!("wrong leaf kind: {other:?}"),
             }
         }
         cursor = page.into_next_cursor();
@@ -377,15 +370,15 @@ pub async fn leaf_member_ids(
     scan_leaf_entries(backend, manifest, key, partition)
         .await
         .into_iter()
-        .map(|entry| entry.into_parts().0)
+        .map(|(id, _)| id)
         .collect()
 }
 
 /// The set of leaves a traversal can reach, with exact-count validation.
 ///
-/// Descent follows Child Entries from the root; while the root is `Splitting`
-/// or `DrainingSplit` its targets are reachable only through the root's
-/// persisted state, so they join the frontier there (ADR 0006). A `Merging`
+/// Descent follows Child Entries from the root; while the root is
+/// `DrainingSplit` its targets are reachable only through the root's inline
+/// header transition, so they join the frontier there (ADR 0006). A `Merging`
 /// partition keeps its incoming edge until completion, so it is covered
 /// unchanged. Every internal body's scanned Child Entry count must equal its
 /// exact Header count, and no partition may be discovered twice.
@@ -405,28 +398,11 @@ pub async fn reachable_leaves(
         let header = header_of(backend, manifest, key, partition)
             .await
             .unwrap_or_else(|| panic!("partition {partition:?} must have a Header"));
-        // A partition's Header and State discriminators always agree.
-        let state = state_of(backend, manifest, key, partition)
-            .await
-            .unwrap_or_else(|| panic!("partition {partition:?} must have a State"));
-        assert_eq!(header.state(), state.state(), "header/state agreement");
-        if partition == pk(1) {
-            match state {
-                // While Splitting, root targets may not be exposed yet;
-                // while Draining, they must exist.
-                PartitionTransition::Splitting { left, right, .. } => {
-                    for target in [left, right] {
-                        if header_of(backend, manifest, key, target).await.is_some() {
-                            frontier.push(target);
-                        }
-                    }
-                }
-                PartitionTransition::DrainingSplit { left, right, .. } => {
-                    frontier.push(left);
-                    frontier.push(right);
-                }
-                _ => {}
-            }
+        if partition == pk(1)
+            && let PartitionTransition::DrainingSplit { left, right } = header.transition()
+        {
+            frontier.push(left);
+            frontier.push(right);
         }
         if header.level() == 1 {
             let entries = scan_leaf_entries(backend, manifest, key, partition).await;
@@ -436,13 +412,7 @@ pub async fn reachable_leaves(
                     .unwrap_or_else(|| {
                         panic!("ReceivingSplit leaf {partition:?} must have a DrainHeader")
                     });
-                PartitionHeader::new(
-                    header.level(),
-                    header.entry_count() + drain.entry_count(),
-                    header.cache_epoch() + drain.cache_epoch(),
-                    header.state(),
-                )
-                .expect("effective header")
+                header.with_drain(drain).expect("effective header")
             } else {
                 assert!(
                     drain_header_of(backend, manifest, key, partition)
@@ -465,8 +435,8 @@ pub async fn reachable_leaves(
                 children.len(),
                 "exact child entry count"
             );
-            for entry in children {
-                frontier.push(entry.child());
+            for (child, _) in children {
+                frontier.push(child);
             }
         }
     }
@@ -493,10 +463,9 @@ pub async fn assert_exact_membership(
             leaves.contains_key(&location.leaf()),
             "location leaf must be reachable"
         );
-        let entry = leaf_entry_of(backend, manifest, key, location.leaf(), id)
+        let _entry = leaf_entry_of(backend, manifest, key, location.leaf(), id)
             .await
             .unwrap_or_else(|| panic!("leaf entry must exist"));
-        assert_eq!(entry.record_id(), id);
     }
     let total: u32 = leaves.values().map(|header| header.entry_count()).sum();
     assert_eq!(total as usize, records.len(), "total membership");
@@ -546,17 +515,10 @@ pub async fn drive_split_to_completion(
     partition: PartitionKey,
 ) -> Vec<split::Advance> {
     let mut outcomes = Vec::new();
-    for step in 0..1_000_u32 {
-        let outcome = split::advance(
-            backend,
-            manifest,
-            key,
-            partition,
-            10_000 + u64::from(step),
-            &retry(),
-        )
-        .await
-        .expect("advance");
+    for _ in 0..1_000_u32 {
+        let outcome = split::advance(backend, manifest, key, partition, &retry())
+            .await
+            .expect("advance");
         match outcome {
             split::Advance::Idle | split::Advance::Completed { .. } => {
                 outcomes.push(outcome);
@@ -577,17 +539,10 @@ pub async fn drive_merge_to_completion(
     partition: PartitionKey,
 ) -> Vec<merge::Advance> {
     let mut outcomes = Vec::new();
-    for step in 0..1_000_u32 {
-        let outcome = merge::advance(
-            backend,
-            manifest,
-            key,
-            partition,
-            10_000 + u64::from(step),
-            &retry(),
-        )
-        .await
-        .expect("advance");
+    for _ in 0..1_000_u32 {
+        let outcome = merge::advance(backend, manifest, key, partition, &retry())
+            .await
+            .expect("advance");
         match outcome {
             merge::Advance::Idle | merge::Advance::Completed | merge::Advance::Stalled => {
                 outcomes.push(outcome);
@@ -624,17 +579,15 @@ pub async fn all_partitions(
         let Some(header) = header_of(backend, manifest, key, partition).await else {
             continue;
         };
-        if let Some(state) = state_of(backend, manifest, key, partition).await
-            && partition == pk(1)
-            && let PartitionTransition::Splitting { left, right, .. }
-            | PartitionTransition::DrainingSplit { left, right, .. } = state
+        if partition == pk(1)
+            && let PartitionTransition::DrainingSplit { left, right } = header.transition()
         {
             frontier.push(left);
             frontier.push(right);
         }
         if header.level() > 1 {
-            for entry in scan_child_entries(backend, manifest, key, partition).await {
-                frontier.push(entry.child());
+            for (child, _) in scan_child_entries(backend, manifest, key, partition).await {
+                frontier.push(child);
             }
         }
     }
@@ -661,12 +614,7 @@ pub fn collect_candidates(
 
     let mut in_flight_splits: Vec<_> = listing
         .iter()
-        .filter(|(_, _, header)| {
-            matches!(
-                header.state(),
-                PartitionState::Splitting | PartitionState::DrainingSplit
-            )
-        })
+        .filter(|(_, _, header)| header.state() == PartitionState::DrainingSplit)
         .collect();
     in_flight_splits.sort_by_key(|(tree_key, partition, _)| (tree_key.clone(), *partition));
     candidates.extend(
@@ -751,21 +699,25 @@ pub async fn stage_drained_branch<T: WriteTxn>(
             partition: pk(1),
         },
         PersistentValue::PartitionHeader(
-            PartitionHeader::new_internal(2, 2, 0, PartitionState::Ready, 2, 0, 0, root_digest)
-                .unwrap(),
+            PartitionHeader::new_internal(
+                2,
+                2,
+                0,
+                None,
+                PartitionTransition::Ready,
+                2,
+                0,
+                0,
+                root_digest,
+            )
+            .unwrap(),
         ),
     )
     .await
     .unwrap();
-    for (partition, epoch, state) in [
+    for (partition, epoch, transition) in [
         (pk(2), 3, source_state),
-        (
-            pk(3),
-            0,
-            PartitionTransition::Ready {
-                started_at_unix_millis: 100,
-            },
-        ),
+        (pk(3), 0, PartitionTransition::Ready),
     ] {
         txn.put(
             LogicalKey::Header {
@@ -774,18 +726,8 @@ pub async fn stage_drained_branch<T: WriteTxn>(
                 partition,
             },
             PersistentValue::PartitionHeader(
-                PartitionHeader::new(1, 0, epoch, state.state()).unwrap(),
+                PartitionHeader::new(1, 0, epoch, Some(pk(1)), transition).unwrap(),
             ),
-        )
-        .await
-        .unwrap();
-        txn.put(
-            LogicalKey::State {
-                index,
-                tree_key: key.clone(),
-                partition,
-            },
-            PersistentValue::PartitionState(state),
         )
         .await
         .unwrap();
@@ -798,7 +740,7 @@ pub async fn stage_drained_branch<T: WriteTxn>(
                 partition: pk(1),
                 child,
             },
-            PersistentValue::ChildEntry(ChildEntry::new(child, vec![centroid])),
+            PersistentValue::ChildEntry(ChildEntry::new(vec![centroid])),
         )
         .await
         .unwrap();
@@ -828,12 +770,30 @@ impl<'a> TreeKeys<'a> {
         }
     }
 
-    pub fn state_key(&self, partition: PartitionKey) -> LogicalKey {
-        LogicalKey::State {
-            index: self.index,
-            tree_key: self.key.clone(),
-            partition,
-        }
+    pub fn header(
+        &self,
+        partition: PartitionKey,
+        level: u32,
+        count: u32,
+        epoch: u64,
+        transition: PartitionTransition,
+    ) -> (LogicalKey, PersistentValue) {
+        let parent_hint = (partition != pk(1)).then_some(pk(1));
+        (
+            self.header_key(partition),
+            PersistentValue::PartitionHeader(
+                PartitionHeader::new(level, count, epoch, parent_hint, transition).expect("header"),
+            ),
+        )
+    }
+
+    pub fn ready_header(
+        &self,
+        partition: PartitionKey,
+        level: u32,
+        count: u32,
+    ) -> (LogicalKey, PersistentValue) {
+        self.header(partition, level, count, 0, PartitionTransition::Ready)
     }
 
     pub fn edge_key(&self, parent: PartitionKey, child: PartitionKey) -> LogicalKey {
@@ -845,51 +805,6 @@ impl<'a> TreeKeys<'a> {
         }
     }
 
-    pub fn header(
-        &self,
-        partition: PartitionKey,
-        level: u32,
-        count: u32,
-        epoch: u64,
-        state: PartitionState,
-    ) -> (LogicalKey, PersistentValue) {
-        (
-            self.header_key(partition),
-            PersistentValue::PartitionHeader(
-                PartitionHeader::new(level, count, epoch, state).expect("header"),
-            ),
-        )
-    }
-
-    pub fn ready_header(
-        &self,
-        partition: PartitionKey,
-        level: u32,
-        count: u32,
-    ) -> (LogicalKey, PersistentValue) {
-        self.header(partition, level, count, 0, PartitionState::Ready)
-    }
-
-    pub fn state(
-        &self,
-        partition: PartitionKey,
-        transition: PartitionTransition,
-    ) -> (LogicalKey, PersistentValue) {
-        (
-            self.state_key(partition),
-            PersistentValue::PartitionState(transition),
-        )
-    }
-
-    pub fn ready_state(&self, partition: PartitionKey) -> (LogicalKey, PersistentValue) {
-        self.state(
-            partition,
-            PartitionTransition::Ready {
-                started_at_unix_millis: 100,
-            },
-        )
-    }
-
     pub fn edge(
         &self,
         parent: PartitionKey,
@@ -898,7 +813,7 @@ impl<'a> TreeKeys<'a> {
     ) -> (LogicalKey, PersistentValue) {
         (
             self.edge_key(parent, child),
-            PersistentValue::ChildEntry(ChildEntry::new(child, vec![centroid])),
+            PersistentValue::ChildEntry(ChildEntry::new(vec![centroid])),
         )
     }
 
@@ -928,7 +843,7 @@ pub fn populate_internal_digests(entries: &mut [(LogicalKey, PersistentValue)]) 
                 index,
                 tree_key,
                 partition,
-                ..
+                child,
             },
             PersistentValue::ChildEntry(entry),
         ) = (key, value)
@@ -937,7 +852,7 @@ pub fn populate_internal_digests(entries: &mut [(LogicalKey, PersistentValue)]) 
                 .entry((*index, tree_key.clone(), *partition))
                 .or_insert(0);
             *sum = sum.wrapping_add(child_entry_digest_u128(
-                entry.child(),
+                *child,
                 entry.centroid(),
                 entry.model().dispersion(),
             ));
@@ -960,7 +875,8 @@ pub fn populate_internal_digests(entries: &mut [(LogicalKey, PersistentValue)]) 
                 hdr.level(),
                 hdr.entry_count(),
                 hdr.cache_epoch(),
-                hdr.state(),
+                hdr.parent_hint(),
+                hdr.transition(),
                 hdr.child_edits().max(u64::from(hdr.entry_count())),
                 hdr.graph_epoch(),
                 hdr.graph_edits(),
@@ -993,9 +909,9 @@ pub async fn sync_internal_digests(
             continue;
         }
         let mut sum = 0_u128;
-        for entry in scan_child_entries(backend, manifest, tree_key, partition).await {
+        for (child, entry) in scan_child_entries(backend, manifest, tree_key, partition).await {
             sum = sum.wrapping_add(child_entry_digest_u128(
-                entry.child(),
+                child,
                 entry.centroid(),
                 entry.model().dispersion(),
             ));
@@ -1004,7 +920,8 @@ pub async fn sync_internal_digests(
             hdr.level(),
             hdr.entry_count(),
             hdr.cache_epoch(),
-            hdr.state(),
+            hdr.parent_hint(),
+            hdr.transition(),
             hdr.child_edits().max(u64::from(hdr.entry_count())),
             hdr.graph_epoch(),
             hdr.graph_edits(),

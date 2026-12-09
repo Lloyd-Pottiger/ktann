@@ -10,8 +10,8 @@ use metrics_util::debugging::DebuggingRecorder;
 
 use crate::api::{
     CompareOp, DEFAULT_EF_SEARCH, DataType, ErrorKind, FieldId, FieldSchema, IndexConfig,
-    LocalGraphConfig, LogicalIndexId, Metric, Predicate, Result, SearchBudgets, SynopsisConfig,
-    Value,
+    LocalGraphConfig, LogicalIndexId, Metric, PartitionKey, Predicate, Result, SearchBudgets,
+    SynopsisConfig, Value,
 };
 use crate::observe::test_support::{counter_sum, snapshot_counters};
 use crate::search::cache::{
@@ -261,6 +261,27 @@ impl Fixture {
         key
     }
 
+    /// Writes only the Partition Header with an explicit transition (without auto-populating
+    /// drain sidecars).
+    fn header_transition(
+        &mut self,
+        tree: &TreeKey,
+        partition: u64,
+        level: u32,
+        count: u32,
+        epoch: u64,
+        transition: PartitionTransition,
+    ) {
+        let parent_hint = (partition != 1).then_some(pk(1));
+        self.upsert(
+            keys::header_key(self.index(), tree, pk(partition)),
+            PersistentValue::PartitionHeader(
+                PartitionHeader::new(level, count, epoch, parent_hint, transition)
+                    .expect("valid header"),
+            ),
+        );
+    }
+
     /// Writes only the Partition Header (without auto-populating drain sidecars).
     fn header_only(
         &mut self,
@@ -271,12 +292,18 @@ impl Fixture {
         epoch: u64,
         state: PartitionState,
     ) {
-        self.upsert(
-            keys::header_key(self.index(), tree, pk(partition)),
-            PersistentValue::PartitionHeader(
-                PartitionHeader::new(level, count, epoch, state).expect("valid header"),
-            ),
-        );
+        let transition = match state {
+            PartitionState::Ready => PartitionTransition::Ready,
+            PartitionState::ReceivingSplit => {
+                PartitionTransition::ReceivingSplit { source: pk(999) }
+            }
+            PartitionState::DrainingSplit => PartitionTransition::DrainingSplit {
+                left: pk(2),
+                right: pk(3),
+            },
+            PartitionState::Merging => PartitionTransition::Merging,
+        };
+        self.header_transition(tree, partition, level, count, epoch, transition);
     }
 
     /// Writes a Partition Header at epoch 0, adding empty drain sidecars for level-1
@@ -293,7 +320,7 @@ impl Fixture {
         if level == 1 && state == PartitionState::ReceivingSplit {
             self.push(
                 keys::drain_header_key(self.index(), tree, pk(partition)),
-                PersistentValue::DrainHeader(DrainHeader::empty()),
+                PersistentValue::DrainHeader(DrainHeader::empty(pk(999))),
             );
             if self.manifest.has_synopsis() {
                 self.push(
@@ -302,13 +329,6 @@ impl Fixture {
                 );
             }
         }
-    }
-
-    fn state(&mut self, tree: &TreeKey, partition: u64, transition: PartitionTransition) {
-        self.push(
-            keys::state_key(self.index(), tree, pk(partition)),
-            PersistentValue::PartitionState(transition),
-        );
     }
 
     fn synopsis(&mut self, tree: &TreeKey, partition: u64, xs: &[i64]) {
@@ -328,7 +348,7 @@ impl Fixture {
         vector: [f32; DIMENSION],
     ) {
         let record_id = Bytes::copy_from_slice(record_id.as_bytes());
-        let entry = LeafEntry::new(record_id.clone(), vec![Value::I64(x)], quantize(vector));
+        let entry = LeafEntry::new(vec![Value::I64(x)], quantize(vector));
         self.upsert(
             keys::leaf_entry_key(self.index(), tree, pk(partition), &record_id)
                 .expect("leaf entry key"),
@@ -339,7 +359,7 @@ impl Fixture {
     fn child(&mut self, tree: &TreeKey, parent: u64, child: u64, centroid: [f32; DIMENSION]) {
         self.push(
             keys::child_entry_key(self.index(), tree, pk(parent), pk(child)),
-            PersistentValue::ChildEntry(ChildEntry::new(pk(child), centroid)),
+            PersistentValue::ChildEntry(ChildEntry::new(centroid)),
         );
         // Keep synthetic internal Header's homomorphic `child_digest` consistent
         // with every inserted ChildEntry.
@@ -366,7 +386,8 @@ impl Fixture {
                     header.level(),
                     header.entry_count(),
                     header.cache_epoch(),
-                    header.state(),
+                    header.parent_hint(),
+                    header.transition(),
                     header.child_edits(),
                     header.graph_epoch(),
                     header.graph_edits(),
@@ -420,20 +441,15 @@ impl Fixture {
         root_entry: Option<(&str, i64, f32)>,
         targets: [(&str, i64, f32); 2],
     ) {
-        self.header(
+        self.header_transition(
             tree,
             1,
             1,
             u32::from(root_entry.is_some()),
-            PartitionState::DrainingSplit,
-        );
-        self.state(
-            tree,
-            1,
+            0,
             PartitionTransition::DrainingSplit {
                 left: pk(2),
                 right: pk(3),
-                started_at_unix_millis: 0,
             },
         );
         match root_entry {
@@ -445,15 +461,24 @@ impl Fixture {
         }
         for (offset, (rid, val, dist)) in targets.into_iter().enumerate() {
             let leaf = 2 + offset as u64;
-            self.header(tree, leaf, 1, 1, PartitionState::ReceivingSplit);
-            self.state(
+            self.header_transition(
                 tree,
                 leaf,
-                PartitionTransition::ReceivingSplit {
-                    source: pk(1),
-                    started_at_unix_millis: 0,
-                },
+                1,
+                1,
+                0,
+                PartitionTransition::ReceivingSplit { source: pk(1) },
             );
+            self.push(
+                keys::drain_header_key(self.index(), tree, pk(leaf)),
+                PersistentValue::DrainHeader(DrainHeader::empty(pk(1))),
+            );
+            if self.manifest.has_synopsis() {
+                self.push(
+                    keys::drain_synopsis_key(self.index(), tree, pk(leaf)),
+                    PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(&self.manifest)),
+                );
+            }
             self.synopsis(tree, leaf, &[val]);
             self.entry(tree, leaf, rid, val, [dist, 0.0]);
         }
@@ -465,17 +490,19 @@ impl Fixture {
         tree: &TreeKey,
         parent: u64,
         level: u32,
-        children: &[ChildEntry],
+        children: &[(PartitionKey, ChildEntry)],
     ) {
         let index = self.index();
         let body = InternalBody::try_from_child_entries(children, DIMENSION, &|| Ok(()))
             .expect("valid internal body");
         let count = u32::try_from(children.len()).expect("child count fits u32");
+        let parent_hint = (parent != 1).then_some(pk(1));
         let header = PartitionHeader::new_internal(
             level,
             count,
             1,
-            PartitionState::Ready,
+            parent_hint,
+            PartitionTransition::Ready,
             u64::from(count),
             1,
             u64::from(count),
@@ -525,12 +552,12 @@ impl Fixture {
         tree: &TreeKey,
         parent: u64,
         mut leaf_fn: impl FnMut(u64) -> (u64, f32, i64, bool, String),
-    ) -> Vec<ChildEntry> {
+    ) -> Vec<(PartitionKey, ChildEntry)> {
         self.header(tree, parent, 2, GRAPH_MIN_NODES, PartitionState::Ready);
         let mut children = Vec::with_capacity(GRAPH_MIN_NODES as usize);
         for offset in 0..u64::from(GRAPH_MIN_NODES) {
             let (leaf, dist, val, with_syn, name) = leaf_fn(offset);
-            children.push(ChildEntry::new(pk(leaf), vec![dist, 0.0]));
+            children.push((pk(leaf), ChildEntry::new(vec![dist, 0.0])));
             if with_syn {
                 self.child_leaf_syn(tree, parent, leaf, &name, val, dist);
             } else {
@@ -767,7 +794,7 @@ impl<'a> Query<'a> {
 fn four_parent_hnsw_fixture(
     leaf_val: i64,
     with_syn: bool,
-) -> (Fixture, TreeKey, Vec<Vec<ChildEntry>>) {
+) -> (Fixture, TreeKey, Vec<Vec<(PartitionKey, ChildEntry)>>) {
     let mut f = Fixture::local_graph();
     let tree = f.tree(1);
     f.header(&tree, 1, 3, 4, PartitionState::Ready);
@@ -833,12 +860,12 @@ impl MixedDepthGraph {
         {
             f.header(tree, parent, level, GRAPH_MIN_NODES, PartitionState::Ready);
             let mut children = Vec::with_capacity(GRAPH_MIN_NODES as usize);
-            children.push(ChildEntry::new(pk(child), vec![dist, 0.0]));
+            children.push((pk(child), ChildEntry::new(vec![dist, 0.0])));
             f.child(tree, parent, child, [dist, 0.0]);
             for extra in 1..u64::from(GRAPH_MIN_NODES) {
                 let sib_pk = 100 + extra;
                 let sib_dist = 1_000.0 + extra as f32;
-                children.push(ChildEntry::new(pk(sib_pk), vec![sib_dist, 0.0]));
+                children.push((pk(sib_pk), ChildEntry::new(vec![sib_dist, 0.0])));
                 f.child(tree, parent, sib_pk, [sib_dist, 0.0]);
             }
             f.persist_local_graph(tree, parent, level, &children);
@@ -1141,9 +1168,18 @@ async fn prefetched_root_header_and_empty_internal_skip_redundant_kv_reads() {
         (pk(2), [1.0_f32, 0.0].as_slice(), 0.0_f64),
         (pk(3), [2.0_f32, 0.0].as_slice(), 0.0_f64),
     ]);
-    let root_header =
-        PartitionHeader::new_internal(2, 2, 0, PartitionState::Ready, 2, 0, 0, root_digest)
-            .expect("header");
+    let root_header = PartitionHeader::new_internal(
+        2,
+        2,
+        0,
+        None,
+        PartitionTransition::Ready,
+        2,
+        0,
+        0,
+        root_digest,
+    )
+    .expect("header");
     f.child_leaf(&tree, 1, 2, "a", 1, 1.0);
     f.child_leaf(&tree, 1, 3, "b", 1, 2.0);
     let (out, raw) = f
@@ -1207,7 +1243,10 @@ async fn multi_tree_root_batching_coalesces_scans_and_respects_draining_budget()
         candidate_ids(&out),
         vec![b"a1".as_slice(), b"a2", b"a3", b"b1", b"b2", b"b3"]
     );
-    assert_eq!(raw.gets, 2, "only DrainingSplit States use single gets");
+    assert_eq!(
+        raw.gets, 0,
+        "inline DrainingSplit transition needs zero extra single gets"
+    );
     assert!(!raw.batch_sizes.is_empty());
 }
 
@@ -1218,33 +1257,40 @@ async fn receiving_split_drain_sidecars_batch_skip_drain_synopsis_and_use_two_rt
     let mut beam = Fixture::graphless();
     let tree = beam.tree(1);
     beam.header(&tree, 1, 2, 4, PartitionState::Ready);
-    for (leaf, state, dist) in [
-        (2_u64, PartitionState::ReceivingSplit, 1.0),
-        (3, PartitionState::Ready, 2.0),
-        (4, PartitionState::ReceivingSplit, 3.0),
-        (5, PartitionState::DrainingSplit, 4.0),
+    for (leaf, transition, dist) in [
+        (
+            2_u64,
+            PartitionTransition::ReceivingSplit { source: pk(5) },
+            1.0,
+        ),
+        (3, PartitionTransition::Ready, 2.0),
+        (
+            4,
+            PartitionTransition::ReceivingSplit { source: pk(5) },
+            3.0,
+        ),
+        (
+            5,
+            PartitionTransition::DrainingSplit {
+                left: pk(2),
+                right: pk(4),
+            },
+            4.0,
+        ),
     ] {
         beam.child(&tree, 1, leaf, [dist, 0.0]);
-        beam.header(&tree, leaf, 1, 1, state);
-        match state {
-            PartitionState::ReceivingSplit => beam.state(
-                &tree,
-                leaf,
-                PartitionTransition::ReceivingSplit {
-                    source: pk(5),
-                    started_at_unix_millis: 0,
-                },
-            ),
-            PartitionState::DrainingSplit => beam.state(
-                &tree,
-                leaf,
-                PartitionTransition::DrainingSplit {
-                    left: pk(2),
-                    right: pk(4),
-                    started_at_unix_millis: 0,
-                },
-            ),
-            _ => {}
+        beam.header_transition(&tree, leaf, 1, 1, 0, transition);
+        if matches!(transition, PartitionTransition::ReceivingSplit { .. }) {
+            beam.push(
+                keys::drain_header_key(beam.index(), &tree, pk(leaf)),
+                PersistentValue::DrainHeader(DrainHeader::empty(pk(5))),
+            );
+            if beam.manifest.has_synopsis() {
+                beam.push(
+                    keys::drain_synopsis_key(beam.index(), &tree, pk(leaf)),
+                    PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(&beam.manifest)),
+                );
+            }
         }
         beam.synopsis(&tree, leaf, &[100]);
         beam.entry(&tree, leaf, &format!("r{leaf}"), 100, [dist, 0.0]);
@@ -1274,11 +1320,11 @@ async fn receiving_split_drain_sidecars_batch_skip_drain_synopsis_and_use_two_rt
     let tree = sidecar.tree(1);
     sidecar.header(&tree, 1, 2, 2, PartitionState::Ready);
     // Leaf 2: 0 primary + 1 drained match, primary Synopsis says x=10, NO DrainSynopsis key.
-    sidecar.receiving_leaf_no_drain_syn(&tree, 2, 5, DrainHeader::new(1, 2), 1.0);
+    sidecar.receiving_leaf_no_drain_syn(&tree, 2, 5, DrainHeader::new(pk(999), 1, 2), 1.0);
     sidecar.synopsis(&tree, 2, &[10]);
     sidecar.entry(&tree, 2, "drained_match", 100, [1.0, 0.0]);
     // Leaf 3: 0 primary + 0 drained -> must skip body scan.
-    sidecar.receiving_leaf_no_drain_syn(&tree, 3, 1, DrainHeader::empty(), 2.0);
+    sidecar.receiving_leaf_no_drain_syn(&tree, 3, 1, DrainHeader::empty(pk(999)), 2.0);
     sidecar.synopsis(&tree, 3, &[100]);
 
     let cache = PartitionCache::new(DEFAULT_CACHE_BYTES);
@@ -1309,7 +1355,7 @@ async fn receiving_split_drain_sidecars_batch_skip_drain_synopsis_and_use_two_rt
     let mut single = Fixture::graphless();
     let single_tree = single.tree(1);
     single.header(&single_tree, 1, 2, 1, PartitionState::Ready);
-    single.receiving_leaf_no_drain_syn(&single_tree, 2, 5, DrainHeader::new(1, 2), 1.0);
+    single.receiving_leaf_no_drain_syn(&single_tree, 2, 5, DrainHeader::new(pk(999), 1, 2), 1.0);
     single.entry(&single_tree, 2, "single_match", 100, [1.0, 0.0]);
 
     let warm_cache = PartitionCache::new(DEFAULT_CACHE_BYTES);
@@ -1509,27 +1555,37 @@ async fn corrupt_topology_headers_states_synopses_and_entries_fail_closed() {
         f.assert_corrupt(&[tree]).await;
     }
 
-    // Illegal root states (ReceivingSplit / Merging) and missing/mismatched DrainingSplit State.
+    // Illegal root states (ReceivingSplit / Merging) and illegal parent_hint invariants.
     for state in [PartitionState::ReceivingSplit, PartitionState::Merging] {
         let mut f = Fixture::graphless();
         let tree = f.tree(1);
         f.header(&tree, 1, 1, 0, state);
         f.assert_corrupt(&[tree]).await;
     }
+    // Root with non-zero parent_hint or non-root with zero parent_hint fails closed.
     {
         let mut f = Fixture::graphless();
         let tree = f.tree(1);
-        f.header(&tree, 1, 1, 0, PartitionState::DrainingSplit);
-        let trees = [tree.clone()];
-        f.assert_corrupt(&trees).await;
-        f.state(
-            &tree,
-            1,
-            PartitionTransition::Ready {
-                started_at_unix_millis: 0,
-            },
+        f.upsert(
+            keys::header_key(f.index(), &tree, pk(1)),
+            PersistentValue::PartitionHeader(
+                PartitionHeader::new(1, 0, 0, Some(pk(2)), PartitionTransition::Ready).unwrap(),
+            ),
         );
-        f.assert_corrupt(&trees).await;
+        f.assert_corrupt(&[tree]).await;
+    }
+    {
+        let mut f = Fixture::graphless();
+        let tree = f.tree(1);
+        f.header(&tree, 1, 2, 1, PartitionState::Ready);
+        f.child(&tree, 1, 2, [0.0, 0.0]);
+        f.upsert(
+            keys::header_key(f.index(), &tree, pk(2)),
+            PersistentValue::PartitionHeader(
+                PartitionHeader::new(1, 0, 0, None, PartitionTransition::Ready).unwrap(),
+            ),
+        );
+        f.assert_corrupt(&[tree]).await;
     }
 
     // Missing Synopsis under an active predicate.
@@ -1550,11 +1606,7 @@ async fn corrupt_topology_headers_states_synopses_and_entries_fail_closed() {
         f.synopsis(&tree, 1, &[0, 1]);
         let mut value = encode(
             &f.manifest,
-            &PersistentValue::LeafEntry(LeafEntry::new(
-                Bytes::from_static(b"x"),
-                vec![Value::I64(0)],
-                quantize([1.0, 0.0]),
-            )),
+            &PersistentValue::LeafEntry(LeafEntry::new(vec![Value::I64(0)], quantize([1.0, 0.0]))),
         );
         value.pop();
         f.raw_entry(&tree, 1, "x", value);
@@ -1568,7 +1620,7 @@ async fn corrupt_topology_headers_states_synopses_and_entries_fail_closed() {
         cf.header(&tree, 1, 2, 1, PartitionState::Ready);
         let mut value = encode(
             &cf.manifest,
-            &PersistentValue::ChildEntry(ChildEntry::new(pk(2), vec![0.0, 0.0])),
+            &PersistentValue::ChildEntry(ChildEntry::new(vec![0.0, 0.0])),
         );
         value.pop();
         cf.raw_child(&tree, 1, 2, value);
@@ -1917,7 +1969,6 @@ fn synopsis_none_only_predicate_skips_synopsis_reads_and_scans_64_row_chunks() {
         f.push(
             keys::leaf_entry_key(id(1), tree, pk(part), &rid).unwrap(),
             PersistentValue::LeafEntry(LeafEntry::new(
-                rid,
                 vec![Value::I64(10), unindexed],
                 quantize([dist, 0.0]),
             )),
@@ -2367,7 +2418,7 @@ async fn lazy_hnsw_three_level_root_fallback_avoids_starvation() {
 
     let mut root_children = Vec::with_capacity(GRAPH_MIN_NODES as usize);
     // pk=10 (dist=1.0): 40 non-matching leaves (< GRAPH_MIN_NODES, so only Root has fallback).
-    root_children.push(ChildEntry::new(pk(10), vec![1.0, 0.0]));
+    root_children.push((pk(10), ChildEntry::new(vec![1.0, 0.0])));
     f.child(&tree, 1, 10, [1.0, 0.0]);
     f.header(&tree, 10, 2, 40, PartitionState::Ready);
     for i in 0..40_u64 {
@@ -2381,7 +2432,7 @@ async fn lazy_hnsw_three_level_root_fallback_avoids_starvation() {
         );
     }
     // pk=11 (centroid 20.0 > next leaf 17.0, so drained_cap promotes it): matching leaf at 10.0.
-    root_children.push(ChildEntry::new(pk(11), vec![20.0, 0.0]));
+    root_children.push((pk(11), ChildEntry::new(vec![20.0, 0.0])));
     f.child(&tree, 1, 11, [20.0, 0.0]);
     f.header(&tree, 11, 2, 1, PartitionState::Ready);
     f.child_leaf_syn(&tree, 11, 2_000, "target", 100, 10.0);
@@ -2389,7 +2440,7 @@ async fn lazy_hnsw_three_level_root_fallback_avoids_starvation() {
     for extra in 2..u64::from(GRAPH_MIN_NODES) {
         let parent_pk = 10 + extra;
         let dist = 100.0 + extra as f32;
-        root_children.push(ChildEntry::new(pk(parent_pk), vec![dist, 0.0]));
+        root_children.push((pk(parent_pk), ChildEntry::new(vec![dist, 0.0])));
         f.child(&tree, 1, parent_pk, [dist, 0.0]);
         f.header(&tree, parent_pk, 2, 1, PartitionState::Ready);
         f.child_leaf_syn(

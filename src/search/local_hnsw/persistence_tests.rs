@@ -9,7 +9,7 @@ use crate::search::local_hnsw::persistence::{
 };
 use crate::storage::keys::LogicalKey;
 use crate::storage::values::{
-    GRAPH_CHUNK_BYTES, GraphChunk, MAX_GRAPH_VALUE_BYTES, PartitionHeader, PartitionState,
+    GRAPH_CHUNK_BYTES, GraphChunk, MAX_GRAPH_VALUE_BYTES, PartitionHeader, PartitionTransition,
     PersistentValue, ValueCodec,
 };
 use bytes::Bytes;
@@ -74,13 +74,14 @@ fn index() -> LogicalIndexId {
     LogicalIndexId::new(7).unwrap()
 }
 
-fn header_for(body: &InternalBody, epoch: u64, state: PartitionState) -> PartitionHeader {
+fn header_for(body: &InternalBody, epoch: u64, transition: PartitionTransition) -> PartitionHeader {
     let n = body.len() as u32;
     PartitionHeader::new_internal(
         2,
         n,
         epoch,
-        state,
+        None,
+        transition,
         u64::from(n),
         epoch,
         u64::from(n),
@@ -94,7 +95,8 @@ fn header(n: usize) -> PartitionHeader {
         2,
         n as u32,
         42,
-        PartitionState::Ready,
+        None,
+        PartitionTransition::Ready,
         n as u64,
         42,
         n as u64,
@@ -122,7 +124,7 @@ fn source(tree: &TreeKey, hdr: PartitionHeader) -> GraphSource<'_> {
 }
 
 fn records(graph: &TestGraph) -> GraphRecords {
-    let hdr = header_for(&graph.body, 42, PartitionState::Ready);
+    let hdr = header_for(&graph.body, 42, PartitionTransition::Ready);
     graph
         .persist(index(), &tree(), hdr, parameters(), MEMORY, &|| Ok(()))
         .unwrap()
@@ -135,19 +137,22 @@ fn topology_states_preserve_offline_graph_binding() {
     let graph = build(&kernel, &rows, parameters());
     let encoded = records(&graph);
     let tree = tree();
-    for state in [
-        PartitionState::Ready,
-        PartitionState::Splitting,
-        PartitionState::ReceivingSplit,
-        PartitionState::DrainingSplit,
-        PartitionState::Merging,
+    for transition in [
+        PartitionTransition::Ready,
+        PartitionTransition::ReceivingSplit { source: key(99) },
+        PartitionTransition::DrainingSplit {
+            left: key(100),
+            right: key(101),
+        },
+        PartitionTransition::Merging,
     ] {
         // State changes and post-build membership drift do not break offline binding.
         let hdr = PartitionHeader::new_internal(
             2,
             (rows.len() - 5) as u32,
             50,
-            state,
+            None,
+            transition,
             rows.len() as u64 + 5,
             42,
             rows.len() as u64,
@@ -176,7 +181,7 @@ fn snapshot_roundtrip_preserves_topology_scores_and_queries() {
             let rows = children(fixture(n, 4, 33));
             let graph = build(&kernel, &rows, parameters());
             let encoded = records(&graph);
-            let hdr = header_for(&graph.body, 42, PartitionState::Ready);
+            let hdr = header_for(&graph.body, 42, PartitionTransition::Ready);
             let restored = TestGraph::restore(
                 graph.body.clone(),
                 graph.kernel,
@@ -221,7 +226,7 @@ fn source_binding_covers_identity_header_configuration_and_base_keys() {
     let graph = build(&kernel, &rows, parameters());
     let encoded = records(&graph);
     let tree = tree();
-    let hdr = header_for(&graph.body, 42, PartitionState::Ready);
+    let hdr = header_for(&graph.body, 42, PartitionTransition::Ready);
     let expected = source(&tree, hdr);
     let other_tree = TreeKey::encode(&[DataType::I64], &[Value::I64(1)]).unwrap();
     let mut cases = vec![
@@ -240,15 +245,16 @@ fn source_binding_covers_identity_header_configuration_and_base_keys() {
     ];
     for h in [
         // Wrong graph_epoch (43 != descriptor.epoch 42)
-        header_for(&graph.body, 43, PartitionState::Ready),
+        header_for(&graph.body, 43, PartitionTransition::Ready),
         // Leaf level (level == 1)
-        PartitionHeader::new(1, 64, 42, PartitionState::Ready).unwrap(),
+        PartitionHeader::new(1, 64, 42, None, PartitionTransition::Ready).unwrap(),
         // graph_epoch == 0
         PartitionHeader::new_internal(
             2,
             64,
             42,
-            PartitionState::Ready,
+            None,
+            PartitionTransition::Ready,
             64,
             0,
             0,
@@ -319,7 +325,7 @@ fn numbered_chunks_are_bounded_complete_and_integrity_checked() {
     let rows = children(fixture(6000, 4, 33));
     let graph = build(&kernel, &rows, parameters());
     let encoded = records(&graph);
-    let hdr = header_for(&graph.body, 42, PartitionState::Ready);
+    let hdr = header_for(&graph.body, 42, PartitionTransition::Ready);
     let chunks: Vec<_> = encoded.chunks().collect();
     assert!(chunks.len() > 1);
     let codec = ValueCodec::bootstrap();
@@ -466,7 +472,7 @@ async fn typed_snapshot_scan_restores_a_usable_body() {
     let kernel = VectorKernel::new(4, Metric::L2, [0; 32]).unwrap();
     let graph = build(&kernel, &rows, parameters());
     let encoded = records(&graph);
-    let hdr = header_for(&graph.body, 42, PartitionState::Ready);
+    let hdr = header_for(&graph.body, 42, PartitionTransition::Ready);
     let manifest = IndexManifest::new(
         IndexLifecycle::Active,
         index(),
@@ -511,15 +517,15 @@ async fn typed_snapshot_scan_restores_a_usable_body() {
             PersistentValue::GraphChunk(chunk),
         );
     }
-    for child in &rows {
+    for (child, entry) in &rows {
         push(
             LogicalKey::ChildEntry {
                 index: index(),
                 tree_key: tree(),
                 partition: key(1),
-                child: child.child(),
+                child: *child,
             },
-            PersistentValue::ChildEntry(child.clone()),
+            PersistentValue::ChildEntry(entry.clone()),
         );
     }
     let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(data), &manifest);
@@ -553,7 +559,9 @@ async fn typed_snapshot_scan_restores_a_usable_body() {
                 .unwrap();
             for item in page.items() {
                 match (item.key(), item.value()) {
-                    (_, PersistentValue::ChildEntry(child)) => children.push(child.clone()),
+                    (LogicalKey::ChildEntry { child, .. }, PersistentValue::ChildEntry(entry)) => {
+                        children.push((*child, entry.clone()))
+                    }
                     (LogicalKey::GraphChunk { chunk, .. }, PersistentValue::GraphChunk(value)) => {
                         chunks.push((*chunk, value.clone()))
                     }
@@ -638,7 +646,7 @@ fn below_graph_min_nodes_is_rejected_by_persistence_and_validation() {
     let count = crate::storage::values::GRAPH_MIN_NODES as usize - 1;
     let rows = children(fixture(count, 4, 33));
     let graph = build(&kernel, &rows, parameters());
-    let hdr = header_for(&graph.body, 42, PartitionState::Ready);
+    let hdr = header_for(&graph.body, 42, PartitionTransition::Ready);
     assert_eq!(
         graph
             .persist(index(), &tree(), hdr, parameters(), MEMORY, &|| Ok(()))
@@ -680,7 +688,7 @@ fn pure_rust_validate_encoded_checks_integrity_without_native_restore_budget() {
     let graph = build(&kernel, &rows, parameters());
     let encoded = records(&graph);
     let tree = tree();
-    let hdr = header_for(&graph.body, 42, PartitionState::Ready);
+    let hdr = header_for(&graph.body, 42, PartitionTransition::Ready);
     let src = source(&tree, hdr);
     let length = usize::try_from(encoded.descriptor.bytes).unwrap();
 
@@ -765,7 +773,7 @@ fn warm_overlay_and_cold_restore_are_bit_identical_under_tombstone_bridging_and_
     let base_rows = children(fixture(96, dim, 51));
     let base_body = Arc::new(body_from_entries(&kernel, &base_rows));
     let tree = tree();
-    let base_hdr = header_for(&base_body, 10, PartitionState::Ready);
+    let base_hdr = header_for(&base_body, 10, PartitionTransition::Ready);
     let base_src = source(&tree, base_hdr);
     let built =
         super::super::persistence::build_records(&base_body, mk, base_src, MEMORY, &|| Ok(()))
@@ -790,37 +798,38 @@ fn warm_overlay_and_cold_restore_are_bit_identical_under_tombstone_bridging_and_
     // Case 1: Moderate drift below Δ_hard, INCLUDING tombstoned entry_point,
     // additional deletions, AND newly added children.
     let entry_idx = usize::from(built.graph.entry());
-    let mut removed = vec![base_rows[entry_idx].child()];
+    let mut removed = vec![base_rows[entry_idx].0];
     for i in (0..base_rows.len()).step_by(11) {
         if i != entry_idx {
-            removed.push(base_rows[i].child());
+            removed.push(base_rows[i].0);
         }
     }
     removed.sort_unstable();
-    let added: Vec<ChildEntry> = (0..12_u64)
+    let added: Vec<(PartitionKey, ChildEntry)> = (0..12_u64)
         .map(|i| {
-            ChildEntry::new(
+            (
                 key(10_000 + i * 7),
-                vec![(i as f32) * 0.3, -0.4, 0.25, (i as f32) * -0.1],
+                ChildEntry::new(vec![(i as f32) * 0.3, -0.4, 0.25, (i as f32) * -0.1]),
             )
         })
         .collect();
     let added_body = body_from_entries(&kernel, &added);
 
-    let mut live_rows: Vec<ChildEntry> = base_rows
+    let mut live_rows: Vec<(PartitionKey, ChildEntry)> = base_rows
         .iter()
-        .filter(|e| removed.binary_search(&e.child()).is_err())
+        .filter(|(c, _)| removed.binary_search(c).is_err())
         .cloned()
         .collect();
     live_rows.extend(added.clone());
-    live_rows.sort_by_key(ChildEntry::child);
+    live_rows.sort_by_key(|(c, _)| *c);
     let live_body = Arc::new(body_from_entries(&kernel, &live_rows));
 
     let drifted_hdr = PartitionHeader::new_internal(
         2,
         live_rows.len() as u32,
         15,
-        PartitionState::Ready,
+        None,
+        PartitionTransition::Ready,
         base_rows.len() as u64 + removed.len() as u64 + added.len() as u64,
         10,
         base_rows.len() as u64,
@@ -883,19 +892,25 @@ fn warm_overlay_and_cold_restore_are_bit_identical_under_tombstone_bridging_and_
 
     // Case 2: Drift crossing Δ_hard = max(256, n_base / 8) -> both warm and cold
     // take Exact fallback and produce bit-identical exact top-beam results.
-    let hard_added: Vec<ChildEntry> = (0..260_u64)
-        .map(|i| ChildEntry::new(key(20_000 + i), vec![(i as f32) * 0.05, 0.1, -0.2, 0.3]))
+    let hard_added: Vec<(PartitionKey, ChildEntry)> = (0..260_u64)
+        .map(|i| {
+            (
+                key(20_000 + i),
+                ChildEntry::new(vec![(i as f32) * 0.05, 0.1, -0.2, 0.3]),
+            )
+        })
         .collect();
     let hard_added_body = body_from_entries(&kernel, &hard_added);
     let mut hard_live_rows = base_rows.clone();
     hard_live_rows.extend(hard_added);
-    hard_live_rows.sort_by_key(ChildEntry::child);
+    hard_live_rows.sort_by_key(|(c, _)| *c);
     let hard_live_body = Arc::new(body_from_entries(&kernel, &hard_live_rows));
     let hard_hdr = PartitionHeader::new_internal(
         2,
         hard_live_rows.len() as u32,
         20,
-        PartitionState::Ready,
+        None,
+        PartitionTransition::Ready,
         base_rows.len() as u64 + 260,
         10,
         base_rows.len() as u64,
@@ -960,7 +975,8 @@ fn drifted_graph_beam_exceeding_base_nodes_with_zero_deletions_is_bit_identical(
         2,
         base_rows.len() as u32,
         10,
-        PartitionState::Ready,
+        None,
+        PartitionTransition::Ready,
         base_rows.len() as u64,
         10,
         base_rows.len() as u64,
@@ -994,19 +1010,25 @@ fn drifted_graph_beam_exceeding_base_nodes_with_zero_deletions_is_bit_identical(
     // Querying with beam = 80 (> n_base = 64, < live_n = 164) must succeed on both
     // warm (AllLive identity base + overlay) and cold (AllLive mapped base) paths
     // with bit-identical results.
-    let added: Vec<ChildEntry> = (0..100_u64)
-        .map(|i| ChildEntry::new(key(5_000 + i), vec![(i as f32) * 0.1, -0.2, 0.3, -0.4]))
+    let added: Vec<(PartitionKey, ChildEntry)> = (0..100_u64)
+        .map(|i| {
+            (
+                key(5_000 + i),
+                ChildEntry::new(vec![(i as f32) * 0.1, -0.2, 0.3, -0.4]),
+            )
+        })
         .collect();
     let added_body = body_from_entries(&kernel, &added);
     let mut live_rows = base_rows;
     live_rows.extend(added);
-    live_rows.sort_by_key(ChildEntry::child);
+    live_rows.sort_by_key(|(c, _)| *c);
     let live_body = Arc::new(body_from_entries(&kernel, &live_rows));
     let drifted_hdr = PartitionHeader::new_internal(
         2,
         live_rows.len() as u32,
         11,
-        PartitionState::Ready,
+        None,
+        PartitionTransition::Ready,
         live_rows.len() as u64,
         10,
         64,

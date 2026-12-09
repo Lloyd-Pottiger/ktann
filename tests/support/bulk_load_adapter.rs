@@ -378,41 +378,38 @@ async fn exercise_decoupled_graph_updates<B: Backend>(
     let graph_maint =
         GraphMaintenance::new(&runtime_config, tokio_util::sync::CancellationToken::new());
 
-    let advance_under_fault =
-        |pk: PartitionKey, phase: &'static str, attempt: usize, clock: u64| {
-            let manifest = manifest.clone();
-            let tree = tree.clone();
-            let graph_maint = &graph_maint;
-            async move {
-                for round in 0..16_usize {
-                    fault(phase, attempt.saturating_add(round));
-                    let res = fixup::advance_partition(
-                        backend,
-                        &manifest,
-                        &tree,
-                        pk,
-                        clock + round as u64,
-                        &retry,
-                        Some(graph_maint),
-                    )
-                    .await;
-                    match res {
-                        Ok(()) => return,
-                        Err(err)
-                            if matches!(
-                                err.kind(),
-                                ErrorKind::RetryableAbort
-                                    | ErrorKind::CommitOutcomeUnknown
-                                    | ErrorKind::ContentionExhausted
-                            ) => {}
-                        Err(err) => panic!("{phase} unexpected error: {err:?}"),
-                    }
+    let advance_under_fault = |pk: PartitionKey, phase: &'static str, attempt: usize| {
+        let manifest = manifest.clone();
+        let tree = tree.clone();
+        let graph_maint = &graph_maint;
+        async move {
+            for round in 0..16_usize {
+                fault(phase, attempt.saturating_add(round));
+                let res = fixup::advance_partition(
+                    backend,
+                    &manifest,
+                    &tree,
+                    pk,
+                    &retry,
+                    Some(graph_maint),
+                )
+                .await;
+                match res {
+                    Ok(()) => return,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            ErrorKind::RetryableAbort
+                                | ErrorKind::CommitOutcomeUnknown
+                                | ErrorKind::ContentionExhausted
+                        ) => {}
+                    Err(err) => panic!("{phase} unexpected error: {err:?}"),
                 }
-                panic!("{phase} did not converge under fault");
             }
-        };
+            panic!("{phase} did not converge under fault");
+        }
+    };
 
-    let mut clock = 10_000_u64;
     let mut splits_done = 0_usize;
     let mut fault_attempt = 0_usize;
     loop {
@@ -462,8 +459,7 @@ async fn exercise_decoupled_graph_updates<B: Backend>(
             {
                 break;
             }
-            clock += 10;
-            advance_under_fault(leaf, "leaf-split", fault_attempt, clock).await;
+            advance_under_fault(leaf, "leaf-split", fault_attempt).await;
             fault_attempt += 1;
         }
         splits_done += 1;

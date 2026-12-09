@@ -158,11 +158,14 @@ shard boundaries regardless of local `memory_bytes`.
    - *Trees (`31`)*: partitions multi-leaf trees across up to `64` buckets,
      groups upper internal levels bottom-up in parallel, builds partition-local
      HNSW graphs under `graph_memory_bytes` from in-memory child slices, and
-     emits `TreeManifest` and internal partition keys.
+     emits `TreeManifest` and internal partition keys (`Header` with exact
+     `parent_hint`, `ChildEntry`, and graph records; no `State` or steady-state
+     `Centroid` keys).
    - *Leaves (`32`)*: computes contiguous `i8` `RaBitQ` codes inline (and
-     non-Tree-Key `PartitionSynopsis` when tracked), emits leaf `Header`,
-     optional `Synopsis`, `State`, `Centroid`, and `LeafEntry` keys in ascending
-     `(tree_key, partition_key)` order, and reclaims final shard state.
+     non-Tree-Key `PartitionSynopsis` when tracked), emits leaf `Header` (with
+     exact `parent_hint`), optional `Synopsis`, and `LeafEntry` keys in
+     ascending `(tree_key, partition_key)` order, and reclaims final shard
+     state.
 
 ### 3.3 Transaction sizing and fenced pipelining
 
@@ -185,7 +188,7 @@ Before sealing `Loaded`, Bulk Build verifies exact record inventory and two
    $\text{count}_{\text{scatter}} = \text{count}_{\text{records}} = \text{count}_{\text{location}} = \text{descriptor.items}$.
 2. **Exact Leaf Membership (`RecordLocation == LeafEntry`)**:
    $\sum_{\text{leaves}} \text{LtHash}_{\text{fast}}(tk, pk, id, \text{fields}) = \sum_{\text{locations}} \text{LtHash}_{\text{fast}}(tk, pk, id, \text{fields})$.
-3. **Exact Tree Closure (`Centroid == ChildEntry`)**:
+3. **Exact Tree Closure (`Partition == ChildEntry`)**:
    $\sum_{\text{non-root}} \text{LtHash}_{\text{fast}}(tk, pk, \text{centroid}) = \sum_{\text{parents}} \text{LtHash}_{\text{fast}}(tk, child\_pk, \text{centroid})$.
 
 Sealing `Loaded` records `total_entries`, compact validation split keys
@@ -207,7 +210,7 @@ Publication supports two paths:
    - Transitions `BuildState` to `Validating` and zeroes `writer_token`.
    - Collaboratively scans all `STAGE_VALIDATE (40)` slices across
      `serving_data_range(id)` using short-lived snapshots rotated every `4 MiB`
-     or `2 s`, validates all 12 legal serving `LogicalKey` variants, and
+     or `2 s`, validates all 10 legal serving `LogicalKey` variants, and
      accumulates exact counts and SHA-512 `LtHash::from_kv` (missing, extra,
      malformed, or altered bytes fail closed as `Corruption`).
    - Once slices match `total_entries` and `expected_kv_lthash`, atomically

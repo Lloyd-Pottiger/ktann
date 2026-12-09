@@ -79,7 +79,11 @@ fn fixture() -> (IndexManifest, TreeKey, Vec<(LogicalKey, PersistentValue)>) {
         LogicalKey::Manifest(index),
         PersistentValue::IndexManifest(Box::new(manifest.clone())),
     )];
-    for (key, level, count) in [(1, 3, 2), (2, 2, 1), (3, 2, 1)] {
+    for (key, level, count, parent_hint) in [
+        (1, 3, 2, None),
+        (2, 2, 1, Some(pk(1))),
+        (3, 2, 1, Some(pk(1))),
+    ] {
         rows.push((
             LogicalKey::Header {
                 index,
@@ -87,7 +91,8 @@ fn fixture() -> (IndexManifest, TreeKey, Vec<(LogicalKey, PersistentValue)>) {
                 partition: pk(key),
             },
             PersistentValue::PartitionHeader(
-                PartitionHeader::new(level, count, 7, PartitionState::Ready).unwrap(),
+                PartitionHeader::new(level, count, 7, parent_hint, PartitionTransition::Ready)
+                    .unwrap(),
             ),
         ));
     }
@@ -99,7 +104,7 @@ fn fixture() -> (IndexManifest, TreeKey, Vec<(LogicalKey, PersistentValue)>) {
                 partition: pk(parent),
                 child: pk(child),
             },
-            PersistentValue::ChildEntry(ChildEntry::new(pk(child), vec![1.0, 0.0])),
+            PersistentValue::ChildEntry(ChildEntry::new(vec![1.0, 0.0])),
         ));
     }
     (manifest, tree, rows)
@@ -128,7 +133,7 @@ async fn begin_merge_peer_check_short_circuits_on_own_parent_and_falls_back_when
             partition: pk(2),
             child: pk(6),
         },
-        PersistentValue::ChildEntry(ChildEntry::new(pk(6), vec![0.0, 1.0])),
+        PersistentValue::ChildEntry(ChildEntry::new(vec![0.0, 1.0])),
     ));
     rows.push((
         LogicalKey::ChildEntry {
@@ -137,13 +142,13 @@ async fn begin_merge_peer_check_short_circuits_on_own_parent_and_falls_back_when
             partition: pk(3),
             child: pk(7),
         },
-        PersistentValue::ChildEntry(ChildEntry::new(pk(7), vec![0.5, 0.5])),
+        PersistentValue::ChildEntry(ChildEntry::new(vec![0.5, 0.5])),
     ));
-    for (leaf, state) in [
-        (4, PartitionState::Ready),
-        (5, PartitionState::Ready),
-        (6, PartitionState::Ready),
-        (7, PartitionState::Ready),
+    for (leaf, parent_hint, transition) in [
+        (4, pk(2), PartitionTransition::Ready),
+        (5, pk(3), PartitionTransition::Ready),
+        (6, pk(2), PartitionTransition::Ready),
+        (7, pk(3), PartitionTransition::Ready),
     ] {
         rows.push((
             LogicalKey::Header {
@@ -151,7 +156,9 @@ async fn begin_merge_peer_check_short_circuits_on_own_parent_and_falls_back_when
                 tree_key: tree.clone(),
                 partition: pk(leaf),
             },
-            PersistentValue::PartitionHeader(PartitionHeader::new(1, 1, 1, state).unwrap()),
+            PersistentValue::PartitionHeader(
+                PartitionHeader::new(1, 1, 1, Some(parent_hint), transition).unwrap(),
+            ),
         ));
     }
 
@@ -176,11 +183,14 @@ async fn begin_merge_peer_check_short_circuits_on_own_parent_and_falls_back_when
         (write, protected)
     };
 
-    // Fast path: pk(4)'s own parent pk(2) has Ready sibling pk(6) -> returns
-    // true without ever scanning sibling parent pk(3)'s ChildEntries!
+    let leaf4_header =
+        PartitionHeader::new(1, 1, 1, Some(pk(2)), PartitionTransition::Ready).unwrap();
+
+    // Fast path: pk(4)'s advisory parent_hint (pk(2)) hits in O(1) and has Ready
+    // sibling pk(6) -> returns true without ever scanning root or sibling parent pk(3)!
     let (mut write, protected) = make_write(&rows);
     assert!(
-        lock_incoming_edge_and_has_ready_peer(&mut write, &tree, pk(4), 1)
+        lock_incoming_edge_and_has_ready_peer(&mut write, &tree, pk(4), leaf4_header)
             .await
             .unwrap()
     );
@@ -191,10 +201,14 @@ async fn begin_merge_peer_check_short_circuits_on_own_parent_and_falls_back_when
         pk(2),
         pk(4),
     ))));
+    let root_prefix = keys::child_entry_range(index, &tree, pk(1))
+        .start()
+        .to_vec();
     let sibling_parent_prefix = keys::child_entry_range(index, &tree, pk(3))
         .start()
         .to_vec();
     let read_mock = write.into_raw().read;
+    assert_eq!(read_mock.scan_count_with_prefix(&root_prefix), 0);
     assert_eq!(read_mock.scan_count_with_prefix(&sibling_parent_prefix), 0);
 
     // Fallback path: mark pk(6) Merging so pk(2) has 0 Ready siblings -> falls
@@ -205,11 +219,11 @@ async fn begin_merge_peer_check_short_circuits_on_own_parent_and_falls_back_when
         .find(|(key, _)| matches!(key, LogicalKey::Header { partition, .. } if *partition == pk(6)))
         .unwrap();
     *value = PersistentValue::PartitionHeader(
-        PartitionHeader::new(1, 1, 1, PartitionState::Merging).unwrap(),
+        PartitionHeader::new(1, 1, 1, Some(pk(2)), PartitionTransition::Merging).unwrap(),
     );
     let (mut write, _) = make_write(&fallback_rows);
     assert!(
-        lock_incoming_edge_and_has_ready_peer(&mut write, &tree, pk(4), 1)
+        lock_incoming_edge_and_has_ready_peer(&mut write, &tree, pk(4), leaf4_header)
             .await
             .unwrap()
     );
@@ -218,7 +232,7 @@ async fn begin_merge_peer_check_short_circuits_on_own_parent_and_falls_back_when
 
     // Exhausted path: mark all peers (pk(5), pk(6), pk(7)) non-Ready -> false.
     let mut no_ready_rows = fallback_rows;
-    for peer in [pk(5), pk(7)] {
+    for (peer, parent_hint) in [(pk(5), pk(3)), (pk(7), pk(3))] {
         let (_, value) = no_ready_rows
             .iter_mut()
             .find(
@@ -226,15 +240,74 @@ async fn begin_merge_peer_check_short_circuits_on_own_parent_and_falls_back_when
             )
             .unwrap();
         *value = PersistentValue::PartitionHeader(
-            PartitionHeader::new(1, 1, 1, PartitionState::Merging).unwrap(),
+            PartitionHeader::new(1, 1, 1, Some(parent_hint), PartitionTransition::Merging).unwrap(),
         );
     }
     let (mut write, _) = make_write(&no_ready_rows);
     assert!(
-        !lock_incoming_edge_and_has_ready_peer(&mut write, &tree, pk(4), 1)
+        !lock_incoming_edge_and_has_ready_peer(&mut write, &tree, pk(4), leaf4_header)
             .await
             .unwrap()
     );
+}
+
+#[tokio::test]
+async fn resolve_and_lock_parent_fast_paths_fresh_hint_and_falls_back_on_stale_hint() {
+    let (manifest, tree, rows) = fixture();
+    let make_write = || {
+        let protected = Arc::new(Mutex::new(Vec::new()));
+        let write = WriteLogicalTxn::for_index(
+            ProofTxn {
+                read: raw(&manifest, &rows).with_key_recording(),
+                protected: protected.clone(),
+            },
+            &manifest,
+            HardLimits {
+                max_key_bytes: 10_000,
+                max_value_bytes: 1 << 20,
+            },
+            AdmissionBudget {
+                max_mutations: 1_000,
+                max_mutation_bytes: 1 << 20,
+                mutation_key_overhead_bytes: 0,
+            },
+        );
+        (write, protected)
+    };
+
+    // Fresh hint: pk(4) points directly to pk(2) -> O(1) batch_get_for_update, zero scans!
+    let fresh_header =
+        PartitionHeader::new(1, 1, 1, Some(pk(2)), PartitionTransition::Ready).unwrap();
+    let (mut write, protected) = make_write();
+    let (parent, parent_hdr, _) = resolve_and_lock_parent(&mut write, &tree, pk(4), fresh_header)
+        .await
+        .unwrap();
+    assert_eq!(parent, pk(2));
+    assert_eq!(parent_hdr.level(), 2);
+    assert_eq!(protected.lock().unwrap().len(), 2);
+    assert_eq!(write.into_raw().read.scans, 0);
+
+    // Stale hint pointing to retired/absent parent pk(99) -> falls back to root walk and finds pk(2).
+    let retired_hint =
+        PartitionHeader::new(1, 1, 1, Some(pk(99)), PartitionTransition::Ready).unwrap();
+    let (mut write, _) = make_write();
+    let (parent, parent_hdr, _) = resolve_and_lock_parent(&mut write, &tree, pk(4), retired_hint)
+        .await
+        .unwrap();
+    assert_eq!(parent, pk(2));
+    assert_eq!(parent_hdr.level(), 2);
+    assert!(write.into_raw().read.scans > 0);
+
+    // Stale hint pointing to promoted root pk(1) (level 3 != 2, ChildEntry moved out) -> falls back cleanly.
+    let promoted_root_hint =
+        PartitionHeader::new(1, 1, 1, Some(pk(1)), PartitionTransition::Ready).unwrap();
+    let (mut write, _) = make_write();
+    let (parent, parent_hdr, _) =
+        resolve_and_lock_parent(&mut write, &tree, pk(4), promoted_root_hint)
+            .await
+            .unwrap();
+    assert_eq!(parent, pk(2));
+    assert_eq!(parent_hdr.level(), 2);
 }
 
 #[tokio::test]
@@ -256,9 +329,7 @@ async fn discovery_visits_every_edge_once_across_uneven_pages_and_waves() {
             items.push((
                 keys::child_entry_key(manifest.logical_index_id(), &tree_key, body, child),
                 ValueCodec::for_index(&manifest)
-                    .encode(&PersistentValue::ChildEntry(ChildEntry::new(
-                        child, centroid,
-                    )))
+                    .encode(&PersistentValue::ChildEntry(ChildEntry::new(centroid)))
                     .expect("encode child"),
             ));
             expected.insert(child, 0_usize);
@@ -295,7 +366,7 @@ async fn find_first_ready_peer_short_circuits_filters_ceiling_and_reports_none()
                 partition: pk(1),
             },
             PersistentValue::PartitionHeader(
-                PartitionHeader::new(3, 2, 1, PartitionState::Ready).unwrap(),
+                PartitionHeader::new(3, 2, 1, None, PartitionTransition::Ready).unwrap(),
             ),
         ),
         (
@@ -305,7 +376,7 @@ async fn find_first_ready_peer_short_circuits_filters_ceiling_and_reports_none()
                 partition: pk(1),
                 child: pk(2),
             },
-            PersistentValue::ChildEntry(ChildEntry::new(pk(2), vec![0.0, 0.0])),
+            PersistentValue::ChildEntry(ChildEntry::new(vec![0.0, 0.0])),
         ),
         (
             LogicalKey::ChildEntry {
@@ -314,7 +385,7 @@ async fn find_first_ready_peer_short_circuits_filters_ceiling_and_reports_none()
                 partition: pk(1),
                 child: pk(3),
             },
-            PersistentValue::ChildEntry(ChildEntry::new(pk(3), vec![10.0, 0.0])),
+            PersistentValue::ChildEntry(ChildEntry::new(vec![10.0, 0.0])),
         ),
         (
             LogicalKey::Header {
@@ -323,7 +394,7 @@ async fn find_first_ready_peer_short_circuits_filters_ceiling_and_reports_none()
                 partition: pk(2),
             },
             PersistentValue::PartitionHeader(
-                PartitionHeader::new(2, 2, 1, PartitionState::Ready).unwrap(),
+                PartitionHeader::new(2, 2, 1, Some(pk(1)), PartitionTransition::Ready).unwrap(),
             ),
         ),
         (
@@ -333,7 +404,7 @@ async fn find_first_ready_peer_short_circuits_filters_ceiling_and_reports_none()
                 partition: pk(3),
             },
             PersistentValue::PartitionHeader(
-                PartitionHeader::new(2, 1, 1, PartitionState::Ready).unwrap(),
+                PartitionHeader::new(2, 1, 1, Some(pk(1)), PartitionTransition::Ready).unwrap(),
             ),
         ),
         (
@@ -343,7 +414,7 @@ async fn find_first_ready_peer_short_circuits_filters_ceiling_and_reports_none()
                 partition: pk(2),
                 child: pk(4),
             },
-            PersistentValue::ChildEntry(ChildEntry::new(pk(4), vec![0.0, 0.0])),
+            PersistentValue::ChildEntry(ChildEntry::new(vec![0.0, 0.0])),
         ),
         (
             LogicalKey::ChildEntry {
@@ -352,7 +423,7 @@ async fn find_first_ready_peer_short_circuits_filters_ceiling_and_reports_none()
                 partition: pk(2),
                 child: pk(6),
             },
-            PersistentValue::ChildEntry(ChildEntry::new(pk(6), vec![1.0, 2.0])),
+            PersistentValue::ChildEntry(ChildEntry::new(vec![1.0, 2.0])),
         ),
         (
             LogicalKey::ChildEntry {
@@ -361,7 +432,7 @@ async fn find_first_ready_peer_short_circuits_filters_ceiling_and_reports_none()
                 partition: pk(3),
                 child: pk(5),
             },
-            PersistentValue::ChildEntry(ChildEntry::new(pk(5), vec![9.0, 4.0])),
+            PersistentValue::ChildEntry(ChildEntry::new(vec![9.0, 4.0])),
         ),
         (
             LogicalKey::Header {
@@ -370,7 +441,7 @@ async fn find_first_ready_peer_short_circuits_filters_ceiling_and_reports_none()
                 partition: pk(4),
             },
             PersistentValue::PartitionHeader(
-                PartitionHeader::new(1, 1, 1, PartitionState::Merging).unwrap(),
+                PartitionHeader::new(1, 1, 1, Some(pk(2)), PartitionTransition::Merging).unwrap(),
             ),
         ),
         (
@@ -380,7 +451,7 @@ async fn find_first_ready_peer_short_circuits_filters_ceiling_and_reports_none()
                 partition: pk(6),
             },
             PersistentValue::PartitionHeader(
-                PartitionHeader::new(1, 10, 1, PartitionState::Ready).unwrap(),
+                PartitionHeader::new(1, 10, 1, Some(pk(2)), PartitionTransition::Ready).unwrap(),
             ),
         ),
         (
@@ -390,7 +461,7 @@ async fn find_first_ready_peer_short_circuits_filters_ceiling_and_reports_none()
                 partition: pk(5),
             },
             PersistentValue::PartitionHeader(
-                PartitionHeader::new(1, 3, 1, PartitionState::Ready).unwrap(),
+                PartitionHeader::new(1, 3, 1, Some(pk(3)), PartitionTransition::Ready).unwrap(),
             ),
         ),
     ];
@@ -447,32 +518,17 @@ async fn discovery_fails_closed_on_invalid_root_state_and_malformed_child_entry_
         tree_key: tree.clone(),
         partition: pk(1),
     };
-    let root_state_key = LogicalKey::State {
-        index,
-        tree_key: tree.clone(),
-        partition: pk(1),
-    };
 
-    // Helper: set root Header state and optional root State transition, then
-    // assert `find_incoming_edge` fails closed with `Corruption`.
     let assert_root_corrupt =
-        |header_state: PartitionState,
-         state_val: Option<PartitionTransition>,
-         extra_headers: Vec<(PartitionKey, PartitionHeader)>| {
+        |transition: PartitionTransition, extra_headers: Vec<(PartitionKey, PartitionHeader)>| {
             let mut rows = base_rows.clone();
-            rows.retain(|(k, _)| *k != root_header_key && *k != root_state_key);
+            rows.retain(|(k, _)| *k != root_header_key);
             rows.push((
                 root_header_key.clone(),
                 PersistentValue::PartitionHeader(
-                    PartitionHeader::new(3, 2, 7, header_state).unwrap(),
+                    PartitionHeader::new(3, 2, 7, None, transition).unwrap(),
                 ),
             ));
-            if let Some(transition) = state_val {
-                rows.push((
-                    root_state_key.clone(),
-                    PersistentValue::PartitionState(transition),
-                ));
-            }
             for (part, hdr) in extra_headers {
                 rows.push((
                     LogicalKey::Header {
@@ -486,7 +542,13 @@ async fn discovery_fails_closed_on_invalid_root_state_and_malformed_child_entry_
             let manifest = manifest.clone();
             let tree = tree.clone();
             async move {
-                let mut read = ReadLogicalTxn::for_index(raw(&manifest, &rows), &manifest);
+                let codec = ValueCodec::for_index(&manifest);
+                // Encode raw bytes directly so intentionally corrupt root states
+                // bypass write-time `encode_for_key` validation and reach read decode.
+                let mock = MockReadTxn::new(rows.iter().map(|(key, value)| {
+                    (keys::encode_key(key).unwrap(), codec.encode(value).unwrap())
+                }));
+                let mut read = ReadLogicalTxn::for_index(mock, &manifest);
                 assert_eq!(
                     level_bodies(&mut read, &manifest, &tree, 2)
                         .await
@@ -497,68 +559,68 @@ async fn discovery_fails_closed_on_invalid_root_state_and_malformed_child_entry_
             }
         };
 
-    // 1. Non-Ready root Header missing its State record -> Corruption.
-    assert_root_corrupt(PartitionState::DrainingSplit, None, vec![]).await;
-
-    // 2. Non-Ready root Header whose State disagrees -> Corruption.
+    // 1. Illegal root state (`ReceivingSplit` or `Merging`) -> Corruption.
+    assert_root_corrupt(PartitionTransition::Merging, vec![]).await;
     assert_root_corrupt(
-        PartitionState::DrainingSplit,
-        Some(PartitionTransition::Splitting {
-            left: pk(10),
-            right: pk(11),
-            started_at_unix_millis: 1,
-        }),
+        PartitionTransition::ReceivingSplit { source: pk(2) },
         vec![],
     )
     .await;
 
-    // 3. Illegal root state (`ReceivingSplit` or `Merging`) -> Corruption.
+    // 2. DrainingSplit root with missing target Header -> Corruption.
     assert_root_corrupt(
-        PartitionState::Merging,
-        Some(PartitionTransition::Merging {
-            started_at_unix_millis: 1,
-        }),
-        vec![],
-    )
-    .await;
-
-    // 4. DrainingSplit root with missing target Header -> Corruption.
-    assert_root_corrupt(
-        PartitionState::DrainingSplit,
-        Some(PartitionTransition::DrainingSplit {
+        PartitionTransition::DrainingSplit {
             left: pk(10),
             right: pk(11),
-            started_at_unix_millis: 1,
-        }),
+        },
         vec![(
             pk(10),
-            PartitionHeader::new(3, 0, 1, PartitionState::ReceivingSplit).unwrap(),
+            PartitionHeader::new(
+                3,
+                0,
+                1,
+                Some(pk(1)),
+                PartitionTransition::ReceivingSplit { source: pk(1) },
+            )
+            .unwrap(),
         )],
     )
     .await;
 
-    // 5. DrainingSplit root with wrong-level target Header -> Corruption.
+    // 3. DrainingSplit root with wrong-level target Header -> Corruption.
     assert_root_corrupt(
-        PartitionState::DrainingSplit,
-        Some(PartitionTransition::DrainingSplit {
+        PartitionTransition::DrainingSplit {
             left: pk(10),
             right: pk(11),
-            started_at_unix_millis: 1,
-        }),
+        },
         vec![
             (
                 pk(10),
-                PartitionHeader::new(3, 0, 1, PartitionState::ReceivingSplit).unwrap(),
+                PartitionHeader::new(
+                    3,
+                    0,
+                    1,
+                    Some(pk(1)),
+                    PartitionTransition::ReceivingSplit { source: pk(1) },
+                )
+                .unwrap(),
             ),
             (
                 pk(11),
-                PartitionHeader::new(2, 0, 1, PartitionState::ReceivingSplit).unwrap(),
+                PartitionHeader::new(
+                    2,
+                    0,
+                    1,
+                    Some(pk(1)),
+                    PartitionTransition::ReceivingSplit { source: pk(1) },
+                )
+                .unwrap(),
             ),
         ],
     )
     .await;
 
-    // 6. Truncated or trailing-byte ChildEntry bytes during raw scan -> Corruption.
+    // 4. Truncated or trailing-byte ChildEntry bytes during raw scan -> Corruption.
     let child_key = LogicalKey::ChildEntry {
         index,
         tree_key: tree.clone(),
@@ -569,7 +631,7 @@ async fn discovery_fails_closed_on_invalid_root_state_and_malformed_child_entry_
     let valid_child_val = codec
         .encode_for_key(
             &child_key,
-            &PersistentValue::ChildEntry(ChildEntry::new(pk(2), vec![1.0, 0.0])),
+            &PersistentValue::ChildEntry(ChildEntry::new(vec![1.0, 0.0])),
         )
         .unwrap();
     let mut truncated = valid_child_val.clone();

@@ -26,11 +26,12 @@ use ktann::api::{
 };
 use ktann::bulk::InputSnapshot;
 use ktann::maintenance::merge::{self, Advance as MergeAdvance};
-use ktann::maintenance::split::{self, Advance as SplitAdvance};
+use ktann::maintenance::split::{self, Advance as SplitAdvance, TargetExposure};
 use ktann::runtime::Runtime;
 use ktann::storage::LogicalRange;
 use ktann::storage::backend::HardLimits;
 use ktann::storage::keys::{LogicalKey, TreeKey};
+use ktann::storage::values::PartitionState;
 
 #[path = "../support/mod.rs"]
 #[allow(dead_code)]
@@ -176,7 +177,6 @@ struct Harness {
     name: String,
     workers: usize,
     model: Model,
-    maintenance_clock: u64,
 }
 
 impl Harness {
@@ -189,7 +189,6 @@ impl Harness {
             name: "index".to_string(),
             workers: 0,
             model: Model::new(),
-            maintenance_clock: 1_000,
         }
     }
 
@@ -944,10 +943,35 @@ impl Harness {
     }
 
     async fn split_step(&mut self, directive: &Directive) -> String {
-        directive.validate_args(&["tree", "partition"], &[], &[]);
+        directive.validate_args(&["tree", "partition"], &["expose"], &[]);
         let Some((tree_key, source)) = self.maintenance_source(directive, Work::Split).await else {
             return "idle: nothing to split\n".to_string();
         };
+        if directive.flag("expose") {
+            let backend = self.backend();
+            let manifest = support::read_manifest(backend, self.index().logical_index_id()).await;
+            return match split::expose_targets(
+                backend,
+                &manifest,
+                &tree_key,
+                source,
+                &topology_probe::retry(),
+            )
+            .await
+            {
+                Ok(TargetExposure::Exposed { left, right }) => {
+                    format!(
+                        "pk={}: exposed left={} right={}\n",
+                        source.get(),
+                        left.get(),
+                        right.get()
+                    )
+                }
+                Ok(TargetExposure::SourceAdvanced) => format!("pk={}: idle\n", source.get()),
+                Ok(other) => panic!("unexpected target exposure {other:?}"),
+                Err(error) => format!("pk={}: error {:?}\n", source.get(), error.kind()),
+            };
+        }
         match self.advance_split_once(&tree_key, source).await {
             Ok(outcome) => format!("pk={}: {}\n", source.get(), describe_split(&outcome)),
             Err(error) => format!("pk={}: error {:?}\n", source.get(), error.kind()),
@@ -1002,6 +1026,11 @@ impl Harness {
         tree_key: &TreeKey,
         source: PartitionKey,
     ) -> ktann::api::Result<String> {
+        let backend = self.backend();
+        let manifest = support::read_manifest(backend, self.index().logical_index_id()).await;
+        let started_ready = topology_probe::header_of(backend, &manifest, tree_key, source)
+            .await
+            .is_some_and(|header| header.state() == PartitionState::Ready);
         let mut targets = None;
         for _ in 0..4_096 {
             match self.advance_split_once(tree_key, source).await? {
@@ -1009,13 +1038,19 @@ impl Harness {
                     assert!(targets.is_none(), "split idled mid-machine");
                     return Ok(format!("pk={}: idle\n", source.get()));
                 }
-                SplitAdvance::Began { left, right } | SplitAdvance::Exposed { left, right } => {
+                SplitAdvance::Exposed { left, right } => {
                     targets = Some((left, right));
                 }
                 SplitAdvance::Drained { .. } => {}
-                SplitAdvance::Completed { .. } => {
+                SplitAdvance::Completed { left, right, .. } => {
                     return Ok(match targets {
                         Some((left, right)) => format!(
+                            "pk={}: split into left={} right={}\n",
+                            source.get(),
+                            left.get(),
+                            right.get()
+                        ),
+                        None if started_ready => format!(
                             "pk={}: split into left={} right={}\n",
                             source.get(),
                             left.get(),
@@ -1038,8 +1073,6 @@ impl Harness {
         tree_key: &TreeKey,
         source: PartitionKey,
     ) -> ktann::api::Result<SplitAdvance> {
-        let started_at = self.maintenance_clock;
-        self.maintenance_clock += 100;
         let backend = self.backend();
         let manifest = support::read_manifest(backend, self.index().logical_index_id()).await;
         split::advance(
@@ -1047,7 +1080,6 @@ impl Harness {
             &manifest,
             tree_key,
             source,
-            started_at,
             &topology_probe::retry(),
         )
         .await
@@ -1058,8 +1090,6 @@ impl Harness {
         tree_key: &TreeKey,
         source: PartitionKey,
     ) -> ktann::api::Result<MergeAdvance> {
-        let started_at = self.maintenance_clock;
-        self.maintenance_clock += 100;
         let backend = self.backend();
         let manifest = support::read_manifest(backend, self.index().logical_index_id()).await;
         merge::advance(
@@ -1067,7 +1097,6 @@ impl Harness {
             &manifest,
             tree_key,
             source,
-            started_at,
             &topology_probe::retry(),
         )
         .await
@@ -1658,9 +1687,6 @@ fn format_distance(distance: f64) -> String {
 fn describe_split(outcome: &SplitAdvance) -> String {
     match outcome {
         SplitAdvance::Idle => "idle".to_string(),
-        SplitAdvance::Began { left, right } => {
-            format!("began left={} right={}", left.get(), right.get())
-        }
         SplitAdvance::Exposed { left, right } => {
             format!("exposed left={} right={}", left.get(), right.get())
         }

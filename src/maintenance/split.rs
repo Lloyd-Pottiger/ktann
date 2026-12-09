@@ -1,12 +1,17 @@
-//! The bounded multi-transaction expose-then-drain split driver (ADR 0014).
+//! Bounded split driver combining 1-transaction atomic leaf splits with the
+//! multi-transaction expose-then-drain split protocol (ADR 0014).
 //!
-//! This module drives one split through its durable state machine —
-//! `Ready → Splitting → DrainingSplit →` completed, with both targets exposed
-//! as `ReceivingSplit` and promoted to `Ready` at completion — composing the
-//! typed topology operations of [`crate::storage::topology`] into
-//! independently retryable short transactions. It owns no queue, worker, or
-//! lease: every step is one bounded transaction that any process may drive,
-//! and every committed intermediate state stays searchable, so a crash
+//! Cold and warm `Ready` leaves (`level == 1`) attempt a 1-transaction atomic
+//! split (`split_leaf_atomic`) that commits both `Ready` targets, relocated
+//! `LeafEntry`s, repointed `RecordLocation`s, exact `PartitionSynopsis`es, and
+//! the single `+2/-1` parent `ChildDelta` (or in-place root promotion) in one
+//! write transaction whenever `Header(source).cache_epoch()` is unchanged since
+//! the planning snapshot and the mutation set fits the transaction budget. Hot
+//! leaves mutated concurrently or leaves exceeding the budget fall back
+//! seamlessly in the exact same write transaction to the durable 2-state
+//! machine (`Ready → DrainingSplit →` completed, with `ReceivingSplit` targets
+//! promoted to `Ready` at completion), which internal splits (`level > 1`)
+//! always use. Every committed intermediate state stays searchable, so a crash
 //! between steps loses nothing that a later access cannot rediscover
 //! (Demand-Driven Maintenance, ADR 0006).
 //!
@@ -17,26 +22,26 @@
 //!   exhaustion returns `ContentionExhausted`. A commit of unknown outcome is
 //!   never retried (ADR 0012): the caller recovers by re-driving the same
 //!   step, which observes the persisted state and proceeds idempotently.
-//! - **Bounded work.** Each step commits at most one transition, one atomic
-//!   target exposure, or one schema- and Backend-budget-bounded drain batch —
-//!   small enough to stay within the adapter's conservative admission budget.
-//!   Draining stores no durable cursor: every batch starts at the source's current smallest
-//!   entry because successful moves delete that prefix.
-//! - **Training without locks.** Target centroids are trained from one
-//!   consistent read snapshot while the source is `Splitting`, outside any
-//!   write transaction, via [`training`]. Published
-//!   centroids are routing models; concurrent source writes never restart
-//!   training, and an already-exposed target always keeps its persisted
-//!   centroid.
+//! - **Bounded work.** Each step commits at most one atomic target exposure
+//!   (reserving target keys beforehand from the Runtime key pool when
+//!   available), one schema- and Backend-budget-bounded drain batch, or one
+//!   completion — small enough to stay within the adapter's conservative
+//!   admission budget. Draining stores no durable cursor: every batch starts
+//!   at the source's current smallest entry because successful moves delete
+//!   that prefix.
+//! - **Training without locks.** Target centroids are trained directly from
+//!   one consistent `Ready` read snapshot outside any write transaction, via
+//!   [`training`]. Published centroids are routing models; concurrent source
+//!   writes never restart training, and an already-exposed target always keeps
+//!   its persisted centroid.
 //! - **Viable target counts.** Draining normally routes by the persisted
 //!   target centroids, but exact remaining and target counts reserve enough
 //!   entries for each target to reach the configured minimum when possible.
-//! - **Rediscovery.** [`advance`] inspects one partition's durable state and
-//!   performs the next bounded step: beginning an over-maximum `Ready`
-//!   partition, exposing a `Splitting` one, draining one batch
-//!   of a `DrainingSplit` one, and completing at exact count zero. Repeating
-//!   `advance` converges a split; abandoning it at any point leaves a
-//!   searchable state.
+//! - **Rediscovery.** [`advance`] inspects one partition's durable Header and
+//!   performs the next bounded step: training and atomically exposing an
+//!   over-maximum `Ready` partition, draining one batch of a `DrainingSplit`
+//!   one, and completing at exact count zero. Repeating `advance` converges a
+//!   split; abandoning it at any point leaves a searchable state.
 //! - **Pre-`Ready` target graphs.** On Local Graph Indexes, when an internal
 //!   `DrainingSplit` source reaches exact count zero, [`advance`] builds and
 //!   commits each eligible `ReceivingSplit` target's local HNSW graph in its
@@ -52,8 +57,8 @@ use crate::runtime::{reads, writes};
 use crate::storage::backend::{Backend, WriteTxn};
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
-    IndexManifest, PartitionTransition, PersistentValue, expect_centroid, expect_drain_header,
-    expect_header,
+    IndexManifest, PartitionSynopsis, PartitionTransition, PersistentValue, ValueCodec,
+    expect_centroid, expect_drain_header, expect_header,
 };
 use crate::storage::{WriteLogicalTxn, topology};
 
@@ -66,7 +71,7 @@ use super::training;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum TargetExposure {
-    /// Both targets are published as `ReceivingSplit` with their persisted
+    /// Both targets are published as `ReceivingSplit` with their transient
     /// centroids (by this or a previous committed attempt) and the source is
     /// `DrainingSplit`.
     Exposed {
@@ -75,8 +80,8 @@ pub enum TargetExposure {
         /// The right target.
         right: PartitionKey,
     },
-    /// The source is no longer `Splitting` or `DrainingSplit`; a competing
-    /// worker's progress made this step obsolete.
+    /// The source is no longer split-eligible (`Ready` at or below maximum,
+    /// `ReceivingSplit`, `Merging`, or already retired).
     SourceAdvanced,
 }
 
@@ -93,10 +98,8 @@ pub enum DrainStep {
         remaining: u32,
     },
     /// The source is no longer `DrainingSplit`; a competing worker completed
-    /// the split.
+    /// the split or it never entered `DrainingSplit`.
     SourceAdvanced,
-    /// The source is not `DrainingSplit` yet (still `Splitting`).
-    NotDraining,
 }
 
 /// What one [`advance`] rediscovery pass did.
@@ -107,13 +110,6 @@ pub enum Advance {
     /// threshold, a `ReceivingSplit` target waiting for its source, or
     /// `Merging` (advanced by [`super::merge`]).
     Idle,
-    /// The partition began a split.
-    Began {
-        /// The reserved left target.
-        left: PartitionKey,
-        /// The reserved right target.
-        right: PartitionKey,
-    },
     /// The partition's targets are exposed and it is now `DrainingSplit`.
     Exposed {
         /// The left target.
@@ -139,86 +135,18 @@ pub enum Advance {
     },
 }
 
-/// Runs [`topology::begin_split`] as one bounded whole-retrying step.
-pub async fn begin_split<B: Backend>(
-    backend: &B,
-    manifest: &IndexManifest,
-    tree_key: &TreeKey,
-    source: PartitionKey,
-    started_at_unix_millis: u64,
-    retry: &RetryPolicy,
-) -> Result<topology::SplitStart> {
-    begin_split_with_context(
-        backend,
-        manifest,
-        tree_key,
-        source,
-        started_at_unix_millis,
-        super::fixup::StepContext::standalone(retry),
-    )
-    .await
-}
-
-/// Starts a split using the Runtime's [`PartitionKeyPool`] when available
-/// (ADR 0013), falling back to inline `TreeManifest` allocation for standalone
-/// whitebox callers without a Runtime.
-async fn begin_split_with_context<B: Backend>(
-    backend: &B,
-    manifest: &IndexManifest,
-    tree_key: &TreeKey,
-    source: PartitionKey,
-    started_at_unix_millis: u64,
-    ctx: super::fixup::StepContext<'_, B>,
-) -> Result<topology::SplitStart> {
-    let reserved = match ctx.runtime {
-        Some(runtime) => Some(runtime.reserve_split_keys(manifest, tree_key).await?),
-        None => None,
-    };
-    writes::run_write_step(
-        backend,
-        writes::WriteControl::Background(ctx.cancel),
-        manifest,
-        ctx.retry,
-        Operation::SplitFixup,
-        |txn| {
-            writes::boxed_step(async move {
-                let outcome = match reserved {
-                    Some(keys) => {
-                        topology::begin_split_with_reserved_keys(
-                            txn,
-                            tree_key,
-                            source,
-                            keys,
-                            started_at_unix_millis,
-                        )
-                        .await?
-                    }
-                    None => {
-                        topology::begin_split(txn, tree_key, source, started_at_unix_millis).await?
-                    }
-                };
-                Ok(writes::StepControl::Commit(outcome))
-            })
-        },
-    )
-    .await
-}
-
-/// Trains and exposes both split targets of one `Splitting` source, advancing
-/// it to `DrainingSplit` in the same transaction.
+/// Trains and atomically exposes both split targets of one over-maximum
+/// `Ready` source, advancing it directly to `DrainingSplit` in one write
+/// transaction.
 ///
-/// Training reads the complete source through one consistent snapshot while
-/// the source is `Splitting`, outside any write transaction, via [`training`].
-/// One bounded transaction then
-/// unique-creates both targets with the trained centroids, installs their
-/// incoming Child Entries, and advances the source (ADR 0014). The first
-/// committed exposure fixes both centroids forever: a competing attempt
-/// conflicts on the update-protected source authority pair and retries onto
-/// the persisted `DrainingSplit` state, so no worker ever overwrites a
-/// published centroid. Centroids are routing models, not authority (exact
-/// movement preserves membership regardless of their freshness), so a pair
-/// trained from one snapshot is never revalidated against later source
-/// writes.
+/// Training reads the complete `Ready` source through one consistent snapshot,
+/// outside any write transaction, via [`training`]. One bounded transaction
+/// then unique-creates both targets with their transient centroids, installs
+/// their incoming Child Entries, and flips the source to `DrainingSplit`
+/// (ADR 0014). The first committed exposure fixes both centroids for the
+/// duration of the split: a competing attempt conflicts on the update-protected
+/// source Header and retries onto the persisted `DrainingSplit` state, so no
+/// worker ever overwrites a published centroid.
 ///
 /// An exposure whose discovered parent cannot accept new children is abandoned
 /// and retried from a fresh snapshot under the caller's single bounded
@@ -228,7 +156,6 @@ pub async fn expose_targets<B: Backend>(
     manifest: &IndexManifest,
     tree_key: &TreeKey,
     source: PartitionKey,
-    started_at_unix_millis: u64,
     retry: &RetryPolicy,
 ) -> Result<TargetExposure> {
     let Some(observed) = reads::open_authority_read(backend, manifest, tree_key, source).await?
@@ -240,34 +167,187 @@ pub async fn expose_targets<B: Backend>(
         manifest,
         tree_key,
         source,
-        started_at_unix_millis,
         super::fixup::StepContext::standalone(retry),
         observed,
     )
     .await
+    .map(|(exposure, _)| exposure)
 }
 
-/// Trains and exposes split targets reusing the caller's already-validated
-/// authority snapshot (`txn` + `header`), collapsing parent rediscovery and
-/// contention retries into one single [`writes::run_write_step`] loop.
+/// Attempts a 1-transaction atomic leaf split (`level == 1`) from the caller's
+/// validated `Ready` snapshot and seamlessly falls back in the exact same write
+/// transaction to `expose_split` when the leaf mutated concurrently or exceeds
+/// the transaction admission budget.
+async fn split_leaf_atomic_observed<B: Backend>(
+    backend: &B,
+    manifest: &IndexManifest,
+    tree_key: &TreeKey,
+    source: PartitionKey,
+    ctx: super::fixup::StepContext<'_, B>,
+    observed: reads::PartitionRead<'_, B::ReadTxn<'_>>,
+) -> Result<(Advance, [Option<PartitionKey>; 3])> {
+    let reserved_from_pool = ctx.runtime.is_some();
+    let source_removal = topology::SourceRemoval::for_capabilities(backend.capabilities());
+    let budget = backend.admission_budget();
+
+    let trained = training::train_leaf_split_snapshot(
+        observed.txn,
+        tree_key,
+        source,
+        observed.header,
+        reserved_from_pool,
+        source_removal,
+        budget,
+        ctx.cancel,
+    )
+    .await?;
+
+    let target_synopses = if manifest.has_synopsis() {
+        if let Some(prepared) = &trained.atomic {
+            let codec = ValueCodec::for_index(manifest);
+            let mut synopses = [
+                PartitionSynopsis::empty(manifest),
+                PartitionSynopsis::empty(manifest),
+            ];
+            let mut fields_buf = Vec::new();
+            for ((_, raw_leaf_entry), &go_left) in
+                prepared.entries.iter().zip(prepared.assign_left.iter())
+            {
+                codec.decode_leaf_fields_into(raw_leaf_entry, &mut fields_buf)?;
+                let slot = usize::from(!go_left);
+                synopses[slot].expand_validated(manifest, &fields_buf);
+            }
+            Some(synopses)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let reserved = match ctx.runtime {
+        Some(runtime) => Some(runtime.reserve_split_keys(manifest, tree_key).await?),
+        None => None,
+    };
+
+    let atomic_plan = trained
+        .atomic
+        .as_ref()
+        .map(|prepared| topology::AtomicLeafSplitPlan {
+            snapshot_epoch: prepared.snapshot_epoch,
+            entries: &prepared.entries,
+            assign_left: &prepared.assign_left,
+            target_counts: prepared.target_counts,
+            target_synopses: target_synopses.as_ref(),
+        });
+
+    let atomic_plan_ref = atomic_plan.as_ref();
+    writes::run_write_step(
+        backend,
+        writes::WriteControl::Background(ctx.cancel),
+        manifest,
+        ctx.retry,
+        Operation::SplitFixup,
+        |txn| {
+            let target_centroids = [trained.centroids.left(), trained.centroids.right()];
+            writes::boxed_step(async move {
+                match topology::split_leaf_atomic_or_expose_outcome(
+                    txn,
+                    tree_key,
+                    source,
+                    reserved,
+                    target_centroids,
+                    atomic_plan_ref,
+                    source_removal,
+                )
+                .await?
+                {
+                    topology::LeafSplitOutcome::ParentNotAccepting => {
+                        Ok(writes::StepControl::Retry)
+                    }
+                    topology::LeafSplitOutcome::CompletedAtomic {
+                        left,
+                        right,
+                        parent,
+                        targets,
+                        updated_parent,
+                    } => Ok(writes::StepControl::Commit((
+                        Advance::Completed {
+                            left,
+                            right,
+                            parent,
+                        },
+                        super::fixup::split_followups(
+                            manifest.config(),
+                            left,
+                            right,
+                            Some((targets, updated_parent)),
+                        ),
+                    ))),
+                    topology::LeafSplitOutcome::ExposedFallback {
+                        left,
+                        right,
+                        updated_parent,
+                    } => {
+                        let parent_followup = updated_parent.and_then(|(parent, before, after)| {
+                            super::fixup::parent_crossed_actionable(
+                                manifest.config(),
+                                parent,
+                                before,
+                                after,
+                            )
+                            .then_some(parent)
+                        });
+                        Ok(writes::StepControl::Commit((
+                            Advance::Exposed { left, right },
+                            [None, None, parent_followup],
+                        )))
+                    }
+                    topology::LeafSplitOutcome::AlreadyExposed { left, right } => Ok(
+                        writes::StepControl::Noop((Advance::Exposed { left, right }, [None; 3])),
+                    ),
+                    topology::LeafSplitOutcome::NotEligible
+                    | topology::LeafSplitOutcome::SourceAdvanced => {
+                        Ok(writes::StepControl::Noop((Advance::Idle, [None; 3])))
+                    }
+                }
+            })
+        },
+    )
+    .await
+}
+
+/// Trains and atomically exposes split targets reusing the caller's
+/// already-validated `Ready` authority snapshot (`txn` + `header`), reserving
+/// target keys from the Runtime pool beforehand when available (ADR 0013) and
+/// returning an optional boundary-crossing parent follow-up.
 async fn expose_observed<B: Backend>(
     backend: &B,
     manifest: &IndexManifest,
     tree_key: &TreeKey,
     source: PartitionKey,
-    started_at_unix_millis: u64,
     ctx: super::fixup::StepContext<'_, B>,
     observed: reads::PartitionRead<'_, B::ReadTxn<'_>>,
-) -> Result<TargetExposure> {
-    let (left, right) = match observed.state {
-        PartitionTransition::Splitting { left, right, .. } => (left, right),
+) -> Result<(TargetExposure, Option<PartitionKey>)> {
+    match observed.header.transition() {
+        PartitionTransition::Ready => {
+            if observed.header.entry_count()
+                <= manifest
+                    .config()
+                    .max_partition_entries(observed.header.level())
+            {
+                return Ok((TargetExposure::SourceAdvanced, None));
+            }
+        }
         // Exposure and the DrainingSplit transition commit atomically, so a
         // DrainingSplit source is already fully exposed.
-        PartitionTransition::DrainingSplit { left, right, .. } => {
-            return Ok(TargetExposure::Exposed { left, right });
+        PartitionTransition::DrainingSplit { left, right } => {
+            return Ok((TargetExposure::Exposed { left, right }, None));
         }
-        _ => return Ok(TargetExposure::SourceAdvanced),
-    };
+        PartitionTransition::ReceivingSplit { .. } | PartitionTransition::Merging => {
+            return Ok((TargetExposure::SourceAdvanced, None));
+        }
+    }
     let centroids = training::train_split_centroids_observed(
         observed.txn,
         tree_key,
@@ -278,6 +358,11 @@ async fn expose_observed<B: Backend>(
     )
     .await?;
 
+    let reserved = match ctx.runtime {
+        Some(runtime) => Some(runtime.reserve_split_keys(manifest, tree_key).await?),
+        None => None,
+    };
+
     writes::run_write_step(
         backend,
         writes::WriteControl::Background(ctx.cancel),
@@ -285,29 +370,47 @@ async fn expose_observed<B: Backend>(
         ctx.retry,
         Operation::SplitFixup,
         |txn| {
-            let targets = [(left, centroids.left()), (right, centroids.right())];
+            let target_centroids = [centroids.left(), centroids.right()];
             writes::boxed_step(async move {
-                match topology::expose_split_targets(
+                match topology::expose_split_outcome(
                     txn,
                     tree_key,
                     source,
-                    targets,
-                    started_at_unix_millis,
+                    reserved,
+                    target_centroids,
                 )
                 .await?
                 {
                     // The parent rejected the new children: roll back and
                     // rediscover from a fresh snapshot under the shared policy.
-                    topology::SplitExposure::ParentNotAccepting => Ok(writes::StepControl::Retry),
-                    topology::SplitExposure::Exposed | topology::SplitExposure::AlreadyExposed => {
-                        Ok(writes::StepControl::Commit(TargetExposure::Exposed {
-                            left,
-                            right,
-                        }))
+                    topology::ExposeOutcome::ParentNotAccepting => Ok(writes::StepControl::Retry),
+                    topology::ExposeOutcome::Exposed {
+                        left,
+                        right,
+                        updated_parent,
+                    } => {
+                        let parent_followup = updated_parent.and_then(|(parent, before, after)| {
+                            super::fixup::parent_crossed_actionable(
+                                manifest.config(),
+                                parent,
+                                before,
+                                after,
+                            )
+                            .then_some(parent)
+                        });
+                        Ok(writes::StepControl::Commit((
+                            TargetExposure::Exposed { left, right },
+                            parent_followup,
+                        )))
                     }
-                    topology::SplitExposure::SourceAdvanced => {
-                        Ok(writes::StepControl::Noop(TargetExposure::SourceAdvanced))
-                    }
+                    topology::ExposeOutcome::AlreadyExposed { left, right } => Ok(
+                        writes::StepControl::Noop((TargetExposure::Exposed { left, right }, None)),
+                    ),
+                    topology::ExposeOutcome::NotEligible
+                    | topology::ExposeOutcome::SourceAdvanced => Ok(writes::StepControl::Noop((
+                        TargetExposure::SourceAdvanced,
+                        None,
+                    ))),
                 }
             })
         },
@@ -337,8 +440,8 @@ pub async fn drain_batch<B: Backend>(
     source: PartitionKey,
     retry: &RetryPolicy,
 ) -> Result<DrainStep> {
-    // The read phase fixes the batch from one consistent snapshot; one
-    // batched read covers both source authority values.
+    // The read phase fixes the batch from one consistent snapshot via the
+    // single-key source Header read.
     let Some(observed) = reads::open_authority_read(backend, manifest, tree_key, source).await?
     else {
         return Ok(DrainStep::SourceAdvanced);
@@ -366,11 +469,9 @@ pub(super) async fn drain_observed<B: Backend>(
     let reads::PartitionRead {
         txn: mut read,
         header: source_header,
-        state,
     } = observed;
-    let (left, right) = match state {
-        PartitionTransition::DrainingSplit { left, right, .. } => (left, right),
-        PartitionTransition::Splitting { .. } => return Ok(DrainStep::NotDraining),
+    let (left, right) = match source_header.transition() {
+        PartitionTransition::DrainingSplit { left, right } => (left, right),
         _ => return Ok(DrainStep::SourceAdvanced),
     };
     let Some(batch) = drain::next_drain_batch(
@@ -524,19 +625,14 @@ async fn drain_attempt<T: WriteTxn>(
     let index = manifest.logical_index_id();
     // Warm every update-protected key this attempt reads in one backend call,
     // avoiding sequential round trips across validation, candidate reads, and
-    // relocation. For leaves, target authority warms `State` + `DrainHeader` +
-    // `DrainSynopsis` without locking target `Header` or `Synopsis`, avoiding
-    // conflicts with concurrent foreground writes.
+    // relocation. For leaves, target authority warms ONLY `DrainHeader` +
+    // optional `DrainSynopsis` without touching target `Header` or `Synopsis`,
+    // eliminating conflicts with concurrent foreground writes.
     let mut warm_keys = Vec::with_capacity(match &plan.batch {
-        SplitDrainBatch::Leaf { ids, .. } => 8 + ids.len() * 2,
-        SplitDrainBatch::Child(children) => 4 + children.len(),
+        SplitDrainBatch::Leaf { ids, .. } => 5 + ids.len() * 2,
+        SplitDrainBatch::Child(children) => 3 + children.len(),
     });
     warm_keys.push(LogicalKey::Header {
-        index,
-        tree_key: tree_key.clone(),
-        partition: source,
-    });
-    warm_keys.push(LogicalKey::State {
         index,
         tree_key: tree_key.clone(),
         partition: source,
@@ -545,11 +641,6 @@ async fn drain_attempt<T: WriteTxn>(
     match &plan.batch {
         SplitDrainBatch::Leaf { ids, .. } => {
             for target in [plan.left, plan.right] {
-                warm_keys.push(LogicalKey::State {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition: target,
-                });
                 warm_keys.push(LogicalKey::DrainHeader {
                     index,
                     tree_key: tree_key.clone(),
@@ -598,17 +689,15 @@ async fn drain_attempt<T: WriteTxn>(
 
     // Revalidate the durable state before touching target metadata; served
     // from the warmed transaction-local cache.
-    let Some((source_header, state)) =
-        topology::authority_for_update(txn, index, tree_key, source).await?
+    let Some(source_header) = topology::header_for_update(txn, index, tree_key, source).await?
     else {
         return Ok(DrainStep::SourceAdvanced);
     };
-    match state {
-        // The DrainingSplit target pair is fixed at the transition, so a
-        // different pair contradicts the persisted protocol.
-        PartitionTransition::DrainingSplit {
-            left: l, right: r, ..
-        } if l == plan.left && r == plan.right => {}
+    match source_header.transition() {
+        // The DrainingSplit target pair is fixed at exposure, so a different
+        // pair contradicts the persisted protocol.
+        PartitionTransition::DrainingSplit { left: l, right: r }
+            if l == plan.left && r == plan.right => {}
         PartitionTransition::DrainingSplit { .. } => {
             return Err(Error::new(ErrorKind::Corruption));
         }
@@ -631,6 +720,9 @@ async fn drain_attempt<T: WriteTxn>(
                 .into_iter();
             let (left_drain, right_drain) =
                 take_required_pair(&mut drain_values, expect_drain_header)?;
+            if left_drain.source() != source || right_drain.source() != source {
+                return Err(Error::new(ErrorKind::Corruption));
+            }
             (
                 fg_counts[0].saturating_add(left_drain.entry_count()),
                 fg_counts[1].saturating_add(right_drain.entry_count()),
@@ -696,7 +788,7 @@ async fn drain_attempt<T: WriteTxn>(
                         plan.right,
                         candidate.right_distance,
                     )?;
-                    moves.push((entry, target));
+                    moves.push((candidate.child, entry, target));
                 }
             }
             topology::relocate_child_entries(
@@ -738,7 +830,6 @@ pub async fn complete_split<B: Backend>(
     manifest: &IndexManifest,
     tree_key: &TreeKey,
     source: PartitionKey,
-    started_at_unix_millis: u64,
     retry: &RetryPolicy,
 ) -> Result<topology::SplitCompletion> {
     complete_split_outcome(
@@ -746,7 +837,6 @@ pub async fn complete_split<B: Backend>(
         manifest,
         tree_key,
         source,
-        started_at_unix_millis,
         super::fixup::StepContext::standalone(retry),
     )
     .await
@@ -758,7 +848,6 @@ async fn complete_split_outcome<B: Backend>(
     manifest: &IndexManifest,
     tree_key: &TreeKey,
     source: PartitionKey,
-    started_at_unix_millis: u64,
     ctx: super::fixup::StepContext<'_, B>,
 ) -> Result<topology::FinalizeOutcome> {
     let removal = topology::SourceRemoval::for_capabilities(backend.capabilities());
@@ -770,14 +859,8 @@ async fn complete_split_outcome<B: Backend>(
         Operation::SplitFixup,
         |txn| {
             writes::boxed_step(async move {
-                let outcome = topology::finalize_split_outcome(
-                    txn,
-                    tree_key,
-                    source,
-                    started_at_unix_millis,
-                    removal,
-                )
-                .await?;
+                let outcome =
+                    topology::finalize_split_outcome(txn, tree_key, source, removal).await?;
                 Ok(writes::StepControl::Commit(outcome))
             })
         },
@@ -791,16 +874,14 @@ async fn complete_split_outcome<B: Backend>(
 /// Any process may call this for any index it has open; the steps are
 /// idempotent and every committed intermediate state is searchable, so a cold
 /// intermediate state resumes exactly where it stopped. One call performs at
-/// most one begin, one atomic expose-and-advance, one drain batch, or one
-/// completion. A partition with no durable authority values has nothing to
-/// maintain: it either never existed or its maintenance already completed, so
-/// the call is an idle no-op.
+/// most one atomic train-and-expose, one drain batch, or one completion. A
+/// partition with no durable Header has nothing to maintain: it either never
+/// existed or its maintenance already completed, so the call is an idle no-op.
 pub async fn advance<B: Backend>(
     backend: &B,
     manifest: &IndexManifest,
     tree_key: &TreeKey,
     partition: PartitionKey,
-    started_at_unix_millis: u64,
     retry: &RetryPolicy,
 ) -> Result<Advance> {
     let observed = reads::open_authority_read(backend, manifest, tree_key, partition).await?;
@@ -809,13 +890,11 @@ pub async fn advance<B: Backend>(
     let Some(authority) = observed else {
         return Ok(Advance::Idle);
     };
-    super::fixup::observe_state_age(authority.state, started_at_unix_millis);
     advance_observed(
         backend,
         manifest,
         tree_key,
         partition,
-        started_at_unix_millis,
         super::fixup::StepContext::standalone(retry),
         authority,
     )
@@ -834,55 +913,31 @@ pub(crate) async fn advance_observed<B: Backend>(
     manifest: &IndexManifest,
     tree_key: &TreeKey,
     partition: PartitionKey,
-    started_at_unix_millis: u64,
     ctx: super::fixup::StepContext<'_, B>,
     authority: reads::PartitionRead<'_, B::ReadTxn<'_>>,
 ) -> Result<(Advance, [Option<PartitionKey>; 3])> {
     let header = authority.header;
-    let state = authority.state;
 
-    match state {
-        PartitionTransition::Ready { .. } => {
-            drop(authority);
+    match header.transition() {
+        PartitionTransition::Ready => {
             if header.entry_count() <= manifest.config().max_partition_entries(header.level()) {
                 return Ok((Advance::Idle, [None; 3]));
             }
-            match begin_split_with_context(
-                backend,
-                manifest,
-                tree_key,
-                partition,
-                started_at_unix_millis,
-                ctx,
-            )
-            .await?
-            {
-                topology::SplitStart::Started { left, right }
-                | topology::SplitStart::AlreadySplitting { left, right } => {
-                    Ok((Advance::Began { left, right }, [None; 3]))
-                }
-                topology::SplitStart::NotEligible => Ok((Advance::Idle, [None; 3])),
+            if header.level() == 1 {
+                return split_leaf_atomic_observed(
+                    backend, manifest, tree_key, partition, ctx, authority,
+                )
+                .await;
+            }
+            match expose_observed(backend, manifest, tree_key, partition, ctx, authority).await? {
+                (TargetExposure::Exposed { left, right }, parent_followup) => Ok((
+                    Advance::Exposed { left, right },
+                    [None, None, parent_followup],
+                )),
+                (TargetExposure::SourceAdvanced, _) => Ok((Advance::Idle, [None; 3])),
             }
         }
-        PartitionTransition::Splitting { .. } => {
-            match expose_observed(
-                backend,
-                manifest,
-                tree_key,
-                partition,
-                started_at_unix_millis,
-                ctx,
-                authority,
-            )
-            .await?
-            {
-                TargetExposure::Exposed { left, right } => {
-                    Ok((Advance::Exposed { left, right }, [None; 3]))
-                }
-                TargetExposure::SourceAdvanced => Ok((Advance::Idle, [None; 3])),
-            }
-        }
-        PartitionTransition::DrainingSplit { left, right, .. } => {
+        PartitionTransition::DrainingSplit { left, right } => {
             match drain_observed(backend, manifest, tree_key, partition, ctx, authority).await? {
                 DrainStep::Drained { moved, remaining } => {
                     if remaining == 0 {
@@ -900,15 +955,8 @@ pub(crate) async fn advance_observed<B: Backend>(
                                 .await?;
                             }
                         }
-                        match complete_split_outcome(
-                            backend,
-                            manifest,
-                            tree_key,
-                            partition,
-                            started_at_unix_millis,
-                            ctx,
-                        )
-                        .await?
+                        match complete_split_outcome(backend, manifest, tree_key, partition, ctx)
+                            .await?
                         {
                             topology::FinalizeOutcome::Finalized {
                                 parent,
@@ -952,10 +1000,9 @@ pub(crate) async fn advance_observed<B: Backend>(
                     },
                     super::fixup::split_followups(manifest.config(), left, right, None),
                 )),
-                DrainStep::NotDraining => Ok((Advance::Idle, [None; 3])),
             }
         }
-        PartitionTransition::ReceivingSplit { .. } | PartitionTransition::Merging { .. } => {
+        PartitionTransition::ReceivingSplit { .. } | PartitionTransition::Merging => {
             Ok((Advance::Idle, [None; 3]))
         }
     }
@@ -979,7 +1026,7 @@ impl SplitBalance {
         }
     }
 
-    fn choose(
+    pub(super) fn choose(
         &mut self,
         left: PartitionKey,
         left_distance: f64,

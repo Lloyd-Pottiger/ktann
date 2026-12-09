@@ -27,8 +27,7 @@ use crate::api::{
 use crate::storage::backend::{Backend, ReadOps};
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
-    IndexLifecycle, IndexManifest, PartitionHeader, PartitionTransition, PersistentValue,
-    ValueCodec,
+    IndexLifecycle, IndexManifest, PartitionHeader, PersistentValue, ValueCodec,
 };
 use crate::storage::{ReadLogicalTxn, RecordGroupRead, topology};
 
@@ -84,7 +83,7 @@ pub(crate) async fn get_record<B: Backend>(
         let mut txn = open_validated_read(backend, handle_manifest).await?;
         let group = txn.read_record_group(id.clone(), include_payload).await?;
         super::check_control(options)?;
-        Ok(group.map(|group| stored_record(include_payload, group)))
+        Ok(group.map(|group| stored_record(id.clone(), include_payload, group)))
     })
     .await
 }
@@ -103,9 +102,10 @@ pub(crate) async fn batch_get_records<B: Backend>(
         let mut txn = open_validated_read(backend, handle_manifest).await?;
         let groups = txn.read_record_groups(ids, include_payload).await?;
         super::check_control(options)?;
-        Ok(groups
-            .into_iter()
-            .map(|group| group.map(|group| stored_record(include_payload, group)))
+        Ok(ids
+            .iter()
+            .zip(groups)
+            .map(|(id, group)| group.map(|group| stored_record(id.clone(), include_payload, group)))
             .collect())
     })
     .await
@@ -153,20 +153,18 @@ pub(crate) async fn open_validated_read<'b, 'm, B: Backend>(
     Ok(ReadLogicalTxn::for_index(raw, handle_manifest))
 }
 
-/// One validated partition authority pair and the snapshot that owns it.
+/// One validated partition authority Header and the snapshot that owns it.
 ///
 /// Maintenance keeps this snapshot through candidate discovery, then drops it
 /// before opening the write transaction that revalidates the proposed movement.
 pub(crate) struct PartitionRead<'m, T> {
     pub(crate) txn: ReadLogicalTxn<'m, T>,
     pub(crate) header: PartitionHeader,
-    pub(crate) state: PartitionTransition,
 }
 
-/// Opens one validated snapshot and reads a partition's Header and State.
+/// Opens one validated snapshot and reads a partition's authoritative Header.
 ///
-/// Both values must agree. An absent pair means the partition was removed or
-/// never existed; a partial pair is Corruption.
+/// An absent Header means the partition was removed or never existed.
 pub(crate) async fn open_authority_read<'b, 'm, B: Backend>(
     backend: &'b B,
     handle_manifest: &'m IndexManifest,
@@ -174,14 +172,14 @@ pub(crate) async fn open_authority_read<'b, 'm, B: Backend>(
     partition: PartitionKey,
 ) -> Result<Option<PartitionRead<'m, B::ReadTxn<'b>>>> {
     let mut txn = open_validated_read(backend, handle_manifest).await?;
-    let pair = topology::read_authority_pair(
+    let header = topology::read_header_opt(
         &mut txn,
         handle_manifest.logical_index_id(),
         tree_key,
         partition,
     )
     .await?;
-    Ok(pair.map(|(header, state)| PartitionRead { txn, header, state }))
+    Ok(header.map(|header| PartitionRead { txn, header }))
 }
 
 /// Classifies the persisted Manifest of the opened handle in one snapshot.
@@ -212,9 +210,9 @@ pub(crate) fn opened_manifest(
 /// projection is closed by the request: `NotLoaded` when the payload was not
 /// requested, `Absent` for a requested but missing payload, and `Present` for
 /// the decoded bytes.
-fn stored_record(include_payload: bool, group: RecordGroupRead) -> StoredRecord {
+fn stored_record(id: Bytes, include_payload: bool, group: RecordGroupRead) -> StoredRecord {
     let (record, _location, payload) = group.into_parts();
-    let (id, vector, fields) = record.into_parts();
+    let (vector, fields) = record.into_parts();
     let payload = match (include_payload, payload) {
         (true, Some(payload)) => PayloadProjection::Present(payload.into_bytes()),
         (true, None) => PayloadProjection::Absent,

@@ -43,6 +43,8 @@ pub(super) fn validate_vector<B: AsRef<[u8]>>(
     decoder.validate_canonical_f32s(dimension)
 }
 
+/// Encodes schema-directed typed fields without a redundant count prefix
+/// (`IndexManifest` provides exact schema length; 0 bytes when `schema` is empty).
 pub(super) fn encode_fields(
     encoder: &mut Encoder,
     schema: &[FieldSchema],
@@ -51,44 +53,20 @@ pub(super) fn encode_fields(
     if fields.len() != schema.len() {
         return Err(Error::invalid_argument());
     }
-    encoder.u16(u16::try_from(fields.len()).map_err(|_| Error::invalid_argument())?);
-    encode_leaf_fields(encoder, schema, fields)
-}
-
-/// Encodes non-Tree-Key leaf fields without a redundant count prefix (0 bytes
-/// when `leaf_schema` is empty).
-pub(super) fn encode_leaf_fields(
-    encoder: &mut Encoder,
-    leaf_schema: &[FieldSchema],
-    fields: &[Value],
-) -> Result<()> {
-    if fields.len() != leaf_schema.len() {
-        return Err(Error::invalid_argument());
-    }
-    for (value, field) in fields.iter().zip(leaf_schema) {
+    for (value, field) in fields.iter().zip(schema) {
         encode_typed_value(encoder, field.data_type(), field.is_nullable(), value)?;
     }
     Ok(())
 }
 
+/// Decodes schema-directed typed fields governed by `schema` without a count
+/// prefix (reads 0 bytes when `schema` is empty).
 pub(super) fn decode_fields(decoder: &mut Decoder, schema: &[FieldSchema]) -> Result<Box<[Value]>> {
-    if usize::from(decoder.u16()?) != schema.len() {
-        return Err(corrupt());
-    }
-    decode_leaf_fields(decoder, schema)
-}
-
-/// Decodes non-Tree-Key leaf fields governed by `leaf_schema` (reads 0 bytes
-/// when `leaf_schema` is empty).
-pub(super) fn decode_leaf_fields(
-    decoder: &mut Decoder,
-    leaf_schema: &[FieldSchema],
-) -> Result<Box<[Value]>> {
-    if leaf_schema.is_empty() {
+    if schema.is_empty() {
         return Ok(Box::default());
     }
-    let mut fields = Vec::with_capacity(leaf_schema.len());
-    for field in leaf_schema {
+    let mut fields = Vec::with_capacity(schema.len());
+    for field in schema {
         fields.push(decode_typed_value(
             decoder,
             field.data_type(),
@@ -244,36 +222,26 @@ pub(super) fn decode_typed_value(
         .map_or(Value::Null, TypedScalarRef::to_value))
 }
 
+/// Validates schema-directed typed fields in place without allocating.
 pub(super) fn validate_fields<B: AsRef<[u8]>>(
     decoder: &mut Decoder<B>,
     schema: &[FieldSchema],
 ) -> Result<()> {
-    if usize::from(decoder.u16()?) != schema.len() {
-        return Err(corrupt());
-    }
-    validate_leaf_fields(decoder, schema)
-}
-
-/// Validates uncounted non-Tree-Key leaf fields in place without allocating.
-pub(super) fn validate_leaf_fields<B: AsRef<[u8]>>(
-    decoder: &mut Decoder<B>,
-    leaf_schema: &[FieldSchema],
-) -> Result<()> {
-    for field in leaf_schema {
+    for field in schema {
         let _ = decode_field_scalar(decoder, field.data_type(), field.is_nullable())?;
     }
     Ok(())
 }
 
-/// Decodes non-Tree-Key leaf fields into `out`, reusing its allocation and
+/// Decodes schema-directed typed fields into `out`, reusing its allocation and
 /// sharing the single canonical [`decode_field_scalar`] wire decoder.
-pub(super) fn decode_leaf_fields_into<B: AsRef<[u8]>>(
+pub(super) fn decode_fields_into<B: AsRef<[u8]>>(
     decoder: &mut Decoder<B>,
-    leaf_schema: &[FieldSchema],
+    schema: &[FieldSchema],
     out: &mut Vec<Value>,
 ) -> Result<()> {
     out.clear();
-    for field in leaf_schema {
+    for field in schema {
         out.push(
             decode_field_scalar(decoder, field.data_type(), field.is_nullable())?
                 .map_or(Value::Null, TypedScalarRef::to_value),

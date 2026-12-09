@@ -65,8 +65,8 @@ mutually compatible.
    Leaf Entry, exact Partition Header counts, affected Partition Synopses, and
    `MaintenanceHint` actionable-boundary transitions.
 3. Every ordinary non-root partition has exactly one incoming Child Entry. The
-   only exception is a root-split target exclusively referenced by the root
-   transition state before exposure.
+   only exception is a root-split target held exclusively by the root's inline
+   `DrainingSplit` transition until root completion.
 4. Moving an entry atomically inserts the target, removes the source, updates
    exact counts and cache epochs, and, for a leaf entry, changes Record Location.
 5. Partition Header count is exact. A zero count is sufficient to complete
@@ -78,8 +78,8 @@ mutually compatible.
 7. A Partition Synopsis is conservative: `NoMatch` proves no entry can satisfy
    the predicate, and `AllMatch` proves every entry does. Non-Tree-Key fields
    maintain their configured synopsis policy (default `MinMax`, `MinMaxBloom`,
-   or opt-out `None`); `LeafEntry` persists only non-Tree-Key fields alongside
-   its Record ID and absolute RaBitQ code.
+   or opt-out `None`); `LeafEntry` is keyed by Record ID and persists only
+   non-Tree-Key fields alongside its absolute RaBitQ code.
 8. One search uses one backend snapshot for Manifest validation, Tree Key
    enumeration, traversal, filtering, Vector Record loading, and exact rerank.
 9. Persistent Logical Index IDs and Partition Keys are never reused. Gaps are
@@ -112,7 +112,7 @@ CI both follow stable. Production code uses no nightly features.
 | [Partition-local HNSW](partition-local-hnsw.md) | local graph model, source binding, deterministic tombstone bridging, and decoupled async graph maintenance |
 | [Search](search.md) | numeric semantics, RaBitQ, traversal, rerank, budgets, cache correctness |
 | [Maintenance](maintenance.md) | foreground routing and mutation protocol, tree shape, split/merge state machines |
-| [Runtime and operations](runtime-operations.md) | admission, workers, recovery age, shutdown, observability, verification and validation |
+| [Runtime and operations](runtime-operations.md) | admission, workers, progress-probe recovery, shutdown, observability, verification and validation |
 
 Backend crates own transaction mechanics, physical prefixes, backend limits,
 error classification, and declared capabilities. They do not specialize index

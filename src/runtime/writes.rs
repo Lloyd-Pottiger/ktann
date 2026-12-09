@@ -790,7 +790,7 @@ mod tests {
                         |txn| {
                             let tk = tree_key.clone();
                             boxed_step(async move {
-                                tree_manifest::create_tree(txn, &tk, 1).await?;
+                                tree_manifest::create_tree(txn, &tk).await?;
                                 Ok(StepControl::Commit(true))
                             })
                         },
@@ -885,7 +885,7 @@ mod tests {
                 let count = Arc::clone(&commit_attempts_c);
                 boxed_step(async move {
                     count.fetch_add(1, Ordering::SeqCst);
-                    tree_manifest::create_tree(txn, &tk, 1).await?;
+                    tree_manifest::create_tree(txn, &tk).await?;
                     Ok(StepControl::Commit(()))
                 })
             },

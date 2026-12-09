@@ -17,8 +17,8 @@ to [Bulk Build](bulk-build.md) and [Runtime and operations](runtime-operations.m
 
 ## Model and configuration
 
-The graph is a derived routing structure. Headers, Child Entries, Partition
-Centroids, and record membership remain authoritative. A persisted graph is
+The graph is a derived routing structure. Single-key Headers, Child Entries,
+and record membership remain authoritative. A persisted graph is
 bound to the exact sorted Child Entry snapshot (`base_keys`) captured at its
 `Header::graph_epoch` (`0 < graph_epoch <= cache_epoch`); edges never cross
 partition boundaries. Leaf partitions and non-graph indexes never persist graph
@@ -219,7 +219,7 @@ graph builds, drift rebuilds, and stale-graph drops ([ADR 0029](../adr/0029-atom
      off-transaction (reusing `PartitionCache` and `ChildDelta` catch-up when
      warm) and build `GraphRecords` on the blocking pool.
   2. In a short single-partition write transaction locking `Manifest`, `Header`,
-     `State`, and `GraphDescriptor`, require only monotonic
+     and `GraphDescriptor`, require only monotonic
      `header.graph_epoch < build_epoch` (never `cache_epoch == build_epoch`!)
      and graph-eligible state/count, write `GraphDescriptor` and `GraphChunk`s,
      delete any trailing excess chunks (`new_chunks..old_chunks`), set
@@ -230,8 +230,8 @@ graph builds, drift rebuilds, and stale-graph drops ([ADR 0029](../adr/0029-atom
      in RAM with zero CPU redo.
   4. On known commit success, install the prepared `InternalGraphBody` into
      `PartitionCache` at the published `(build_epoch, build_edits)` snapshot.
-- **Stale graph drop (`< 64` entries)**: Locks `Manifest`, `Header`, `State`,
-  and `GraphDescriptor`, deletes `GraphDescriptor` and all `0..old_chunks`
+- **Stale graph drop (`< 64` entries)**: Locks `Manifest`, `Header`, and
+  `GraphDescriptor`, deletes `GraphDescriptor` and all `0..old_chunks`
   `GraphChunk`s, sets `graph_epoch = 0` and `graph_edits = 0` without bumping
   `cache_epoch` or writing a `ChildDelta`, and updates `MaintenanceHint`.
 

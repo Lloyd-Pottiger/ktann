@@ -128,7 +128,6 @@ pub async fn begin_merge<B: Backend>(
     manifest: &IndexManifest,
     tree_key: &TreeKey,
     source: PartitionKey,
-    started_at_unix_millis: u64,
     retry: &RetryPolicy,
 ) -> Result<topology::MergeStart> {
     begin_merge_with_context(
@@ -136,7 +135,6 @@ pub async fn begin_merge<B: Backend>(
         manifest,
         tree_key,
         source,
-        started_at_unix_millis,
         super::fixup::StepContext::standalone(retry),
     )
     .await
@@ -147,7 +145,6 @@ async fn begin_merge_with_context<B: Backend>(
     manifest: &IndexManifest,
     tree_key: &TreeKey,
     source: PartitionKey,
-    started_at_unix_millis: u64,
     ctx: super::fixup::StepContext<'_, B>,
 ) -> Result<topology::MergeStart> {
     writes::run_write_step(
@@ -158,8 +155,7 @@ async fn begin_merge_with_context<B: Backend>(
         Operation::MergeFixup,
         |txn| {
             writes::boxed_step(async move {
-                let outcome =
-                    topology::begin_merge(txn, tree_key, source, started_at_unix_millis).await?;
+                let outcome = topology::begin_merge(txn, tree_key, source).await?;
                 Ok(writes::StepControl::Commit(outcome))
             })
         },
@@ -221,9 +217,8 @@ pub(super) async fn drain_observed<'b, B: Backend>(
     let reads::PartitionRead {
         txn: mut read,
         header: source_header,
-        state,
     } = observed;
-    if !matches!(state, PartitionTransition::Merging { .. }) {
+    if !matches!(source_header.transition(), PartitionTransition::Merging) {
         return Ok((DrainStep::NotMerging, Vec::new()));
     }
     let level = source_header.level();
@@ -333,7 +328,7 @@ pub(super) async fn drain_observed<'b, B: Backend>(
                         else {
                             return Ok(ReselectOutcome::SourceAdvanced);
                         };
-                        if !matches!(fresh_read.state, PartitionTransition::Merging { .. }) {
+                        if !matches!(fresh_read.header.transition(), PartitionTransition::Merging) {
                             return Err(Error::new(ErrorKind::Corruption));
                         }
                         let slices: Vec<&[f32]> = plan.flat_routings.chunks_exact(dim).collect();
@@ -432,16 +427,15 @@ async fn complete_merge_outcome<B: Backend>(
 /// idempotent and every committed intermediate state is searchable, so a cold
 /// intermediate state resumes exactly where it stopped. One call performs at
 /// most one begin, one drain batch, or one completion. A partition with no
-/// durable authority values has nothing to maintain: it either never existed
+/// durable Header has nothing to maintain: it either never existed
 /// or its merge already completed, so the call is an idle no-op. A
-/// `Splitting`, `ReceivingSplit`, or `DrainingSplit` partition belongs to the
-/// split state machine ([`crate::maintenance::split::advance`]).
+/// `ReceivingSplit` or `DrainingSplit` partition belongs to the split state
+/// machine ([`crate::maintenance::split::advance`]).
 pub async fn advance<B: Backend>(
     backend: &B,
     manifest: &IndexManifest,
     tree_key: &TreeKey,
     partition: PartitionKey,
-    started_at_unix_millis: u64,
     retry: &RetryPolicy,
 ) -> Result<Advance> {
     let observed = reads::open_authority_read(backend, manifest, tree_key, partition).await?;
@@ -450,13 +444,11 @@ pub async fn advance<B: Backend>(
     let Some(authority) = observed else {
         return Ok(Advance::Idle);
     };
-    super::fixup::observe_state_age(authority.state, started_at_unix_millis);
     advance_observed(
         backend,
         manifest,
         tree_key,
         partition,
-        started_at_unix_millis,
         super::fixup::StepContext::standalone(retry),
         authority,
     )
@@ -474,15 +466,13 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
     manifest: &IndexManifest,
     tree_key: &TreeKey,
     partition: PartitionKey,
-    started_at_unix_millis: u64,
     ctx: super::fixup::StepContext<'_, B>,
     authority: reads::PartitionRead<'_, B::ReadTxn<'b>>,
 ) -> Result<MergeObserved> {
     let header = authority.header;
-    let state = authority.state;
 
-    match state {
-        PartitionTransition::Ready { .. } => {
+    match header.transition() {
+        PartitionTransition::Ready => {
             drop(authority);
             // Roots never merge; skipping them here keeps rediscovery of a
             // small tree's under-full root from committing an empty write
@@ -492,16 +482,7 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
             {
                 return Ok(MergeObserved::simple(Advance::Idle));
             }
-            match begin_merge_with_context(
-                backend,
-                manifest,
-                tree_key,
-                partition,
-                started_at_unix_millis,
-                ctx,
-            )
-            .await?
-            {
+            match begin_merge_with_context(backend, manifest, tree_key, partition, ctx).await? {
                 topology::MergeStart::Started | topology::MergeStart::AlreadyMerging => {
                     Ok(MergeObserved::simple(Advance::Began))
                 }
@@ -513,7 +494,7 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
                 }),
             }
         }
-        PartitionTransition::Merging { .. } => {
+        PartitionTransition::Merging => {
             match drain_observed(backend, manifest, tree_key, partition, ctx, authority).await? {
                 (DrainStep::Drained { moved, remaining }, mut followups) => {
                     if remaining == 0 {
@@ -631,13 +612,8 @@ async fn drain_attempt<T: WriteTxn>(
         MergeBatchKind::Leaf(ids) => ids.len() * 2,
         MergeBatchKind::Child(children) => children.len(),
     };
-    let mut warm_keys = Vec::with_capacity(2 + target_keys + candidate_keys);
+    let mut warm_keys = Vec::with_capacity(1 + target_keys + candidate_keys);
     warm_keys.push(LogicalKey::Header {
-        index,
-        tree_key: tree_key.clone(),
-        partition: source,
-    });
-    warm_keys.push(LogicalKey::State {
         index,
         tree_key: tree_key.clone(),
         partition: source,
@@ -685,15 +661,14 @@ async fn drain_attempt<T: WriteTxn>(
     txn.warm_for_update(warm_keys).await?;
 
     // Revalidate the durable state before moving anything (served from cache).
-    let Some((source_header, state)) =
-        topology::authority_for_update(txn, index, tree_key, source).await?
+    let Some(source_header) = topology::header_for_update(txn, index, tree_key, source).await?
     else {
         return Ok(Attempt::Step(DrainStep::SourceAdvanced, Vec::new()));
     };
-    if !matches!(state, PartitionTransition::Merging { .. }) {
+    if !matches!(source_header.transition(), PartitionTransition::Merging) {
         // Merging never reverts to another persisted state and completion
-        // removes both authority values, so a present non-Merging State
-        // contradicts the persisted protocol.
+        // removes the Header, so a present non-Merging Header contradicts the
+        // persisted protocol.
         return Err(Error::new(ErrorKind::Corruption));
     }
 
@@ -724,10 +699,12 @@ async fn drain_attempt<T: WriteTxn>(
                 topology::read_child_drain_candidates(txn, tree_key, source, children).await?;
             let mut moves = Vec::with_capacity(entries.len());
             let mut used_targets = Vec::with_capacity(entries.len());
-            for (maybe_entry, &target) in entries.into_iter().zip(planned_targets) {
+            for ((&child, maybe_entry), &target) in
+                children.iter().zip(entries).zip(planned_targets)
+            {
                 if let Some(entry) = maybe_entry {
                     used_targets.push(target);
-                    moves.push((entry, target));
+                    moves.push((child, entry, target));
                 }
             }
             if !revalidate_targets(txn, tree_key, level, &used_targets).await? {

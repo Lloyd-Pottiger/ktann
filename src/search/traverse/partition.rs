@@ -8,15 +8,12 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
-use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result};
+use crate::api::{Error, ErrorKind, PartitionKey, Result};
 use crate::search::cache::CachedSynopsisInstall;
 use crate::search::predicate::{CompiledPredicate, SynopsisClassification};
-use crate::storage::ReadLogicalTxn;
-use crate::storage::backend::ReadOps;
-use crate::storage::keys::{LogicalKey, TreeKey};
+use crate::storage::keys::TreeKey;
 use crate::storage::values::{
-    DrainHeader, PartitionHeader, PartitionState, PartitionSynopsis, PartitionTransition,
-    PersistentValue,
+    DrainHeader, PartitionHeader, PartitionSynopsis, PartitionTransition,
 };
 
 use super::VisitContext;
@@ -47,15 +44,13 @@ pub(super) struct PreparedVisit<'a> {
 /// Validates one charged visit's metadata, applies root transitions, folds
 /// `DrainHeader` on level-1 `ReceivingSplit` leaves, and evaluates
 /// conservative `PartitionSynopsis` pruning before any body load.
-pub(super) async fn prepare<'a, T: ReadOps>(
-    txn: &mut ReadLogicalTxn<'_, T>,
+pub(super) fn prepare<'a>(
     context: &VisitContext<'a>,
     frontier: &mut Frontier,
     entry: FrontierEntry,
     prefetched: PrefetchedMetadata,
     synopses_to_install: &mut Vec<CachedSynopsisInstall>,
 ) -> Result<Option<PreparedVisit<'a>>> {
-    let index = context.manifest.logical_index_id();
     let tree_key = &context.request.trees[entry.tree as usize];
     let predicate = context.predicate_for_tree(entry.tree);
     let PrefetchedMetadata {
@@ -75,7 +70,7 @@ pub(super) async fn prepare<'a, T: ReadOps>(
     let level = header.level();
 
     if entry.is_root() {
-        apply_root_state(txn, frontier, index, tree_key, entry, &header).await?;
+        apply_root_state(frontier, entry, &header)?;
     }
 
     // Root split targets have already been injected above. The exact count
@@ -169,43 +164,26 @@ fn classify_and_cache_synopsis(
     Ok(classification)
 }
 
-/// Applies the root-only intermediate topology rules.
+/// Applies the root-only intermediate topology rules directly from the
+/// root `PartitionHeader`'s inline transition.
 ///
-/// A Splitting root's targets are unexposed, so only the root body is
-/// searched. A DrainingSplit root's targets have no incoming Child Entry
-/// yet, so both persisted targets join the root's own level's frontier
-/// explicitly. A root can never be a split target or merge source.
-async fn apply_root_state<T: ReadOps>(
-    txn: &mut ReadLogicalTxn<'_, T>,
+/// A `DrainingSplit` root's targets have no incoming Child Entry yet, so
+/// both persisted targets join the root's own level's frontier explicitly
+/// without an extra KV round trip. A root can never be a split target or
+/// merge source.
+fn apply_root_state(
     frontier: &mut Frontier,
-    index: LogicalIndexId,
-    tree_key: &TreeKey,
     entry: FrontierEntry,
     header: &PartitionHeader,
 ) -> Result<()> {
-    match header.state() {
-        PartitionState::Ready | PartitionState::Splitting => Ok(()),
-        PartitionState::DrainingSplit => {
-            let transition = txn
-                .get(LogicalKey::State {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition: entry.partition,
-                })
-                .await?;
-            let (left, right) = match transition {
-                Some(PersistentValue::PartitionState(PartitionTransition::DrainingSplit {
-                    left,
-                    right,
-                    ..
-                })) => (left, right),
-                _ => return Err(Error::new(ErrorKind::Corruption)),
-            };
+    match header.transition() {
+        PartitionTransition::Ready => Ok(()),
+        PartitionTransition::DrainingSplit { left, right } => {
             frontier.inject(entry.tree, left, header.level())?;
             frontier.inject(entry.tree, right, header.level())?;
             Ok(())
         }
-        PartitionState::ReceivingSplit | PartitionState::Merging => {
+        PartitionTransition::ReceivingSplit { .. } | PartitionTransition::Merging => {
             Err(Error::new(ErrorKind::Corruption))
         }
     }

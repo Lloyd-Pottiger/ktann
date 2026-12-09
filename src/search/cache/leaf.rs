@@ -435,18 +435,18 @@ impl LeafBody {
             .saturating_add(self.columns.heap_bytes())
     }
 
-    /// Builds a `LeafBody` directly from validated `LeafEntry` fixtures in tests.
+    /// Builds a `LeafBody` directly from validated `(record_id, LeafEntry)` fixtures in tests.
     #[cfg(test)]
     pub(crate) fn from_test_entries(
         dimension: usize,
         metric: Metric,
         leaf_schemas: &[FieldSchema],
-        entries: Vec<LeafEntry>,
+        entries: Vec<(Bytes, LeafEntry)>,
     ) -> Self {
         let mut builder =
             LeafBodyBuilder::with_parts(dimension, metric, leaf_schemas, entries.len());
-        for (row, entry) in entries.into_iter().enumerate() {
-            let (record_id, fields, packed) = entry.into_parts();
+        for (row, (record_id, entry)) in entries.into_iter().enumerate() {
+            let (fields, packed) = entry.into_parts();
             assert_eq!(fields.len(), leaf_schemas.len());
             builder
                 .ids
@@ -539,7 +539,7 @@ impl LeafBodyBuilder {
         let row = self.scales.len();
         self.ids.push(id)?;
         let header =
-            codec.decode_leaf_entry_into(id, raw_value, row, &mut self.columns, &mut self.codes)?;
+            codec.decode_leaf_entry_into(raw_value, row, &mut self.columns, &mut self.codes)?;
         self.push_header(header);
         Ok(())
     }

@@ -38,7 +38,7 @@ use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::maintenance_hints;
 use crate::storage::values::{
     GRAPH_MIN_NODES, IndexManifest, MAX_GRAPH_NODES, PartitionHeader, PartitionState,
-    PartitionTransition, PersistentValue, expect_graph_descriptor, expect_header, expect_state,
+    PartitionTransition, PersistentValue, expect_graph_descriptor, expect_header,
 };
 
 use super::fixup::StepContext;
@@ -109,7 +109,7 @@ pub(crate) async fn advance_observed<B: Backend>(
     let header = authority.header;
     if manifest.config().local_graph().is_none()
         || header.level() <= 1
-        || !matches!(authority.state, PartitionTransition::Ready { .. })
+        || !matches!(header.transition(), PartitionTransition::Ready)
     {
         return Ok((Advance::Idle, false));
     }
@@ -149,7 +149,10 @@ pub(crate) async fn build_target_before_finalize<B: Backend>(
         return Ok(Advance::Idle);
     };
     if authority.header.level() <= 1
-        || !matches!(authority.state, PartitionTransition::ReceivingSplit { .. })
+        || !matches!(
+            authority.header.transition(),
+            PartitionTransition::ReceivingSplit { .. }
+        )
         || authority.header.graph_epoch() > 0
         || authority.header.entry_count() < GRAPH_MIN_NODES
     {
@@ -176,12 +179,12 @@ async fn build_and_publish<B: Backend>(
         return Ok((Advance::Idle, false));
     };
     let build_header = authority.header;
-    let state = authority.state;
+    let state = build_header.transition();
     if build_header.level() <= 1 {
         return Ok((Advance::Idle, false));
     }
     let state_eligible = match state {
-        PartitionTransition::Ready { .. } => true,
+        PartitionTransition::Ready => true,
         PartitionTransition::ReceivingSplit { .. } => allow_receiving_split,
         _ => false,
     };
@@ -198,7 +201,7 @@ async fn build_and_publish<B: Backend>(
     }
     let needs_build = match state {
         PartitionTransition::ReceivingSplit { .. } => build_header.graph_epoch() == 0,
-        PartitionTransition::Ready { .. } => {
+        PartitionTransition::Ready => {
             maintenance_hints::needs_graph_maintenance(manifest.config(), build_header)
         }
         _ => false,
@@ -356,11 +359,6 @@ async fn commit_built_graph<T: WriteTxn>(
             tree_key: tree_key.clone(),
             partition,
         },
-        LogicalKey::State {
-            index,
-            tree_key: tree_key.clone(),
-            partition,
-        },
         LogicalKey::GraphDescriptor {
             index,
             tree_key: tree_key.clone(),
@@ -368,27 +366,20 @@ async fn commit_built_graph<T: WriteTxn>(
         },
     ];
     let mut values = txn.batch_get_for_update(keys).await?.into_iter();
-    let (Some(header_val), Some(state_val), Some(desc_val)) =
-        (values.next(), values.next(), values.next())
-    else {
+    let (Some(header_val), Some(desc_val)) = (values.next(), values.next()) else {
         return Err(Error::new(ErrorKind::Backend));
     };
-    let (header, state) = match (expect_header(header_val)?, expect_state(state_val)?) {
-        (Some(header), Some(state)) => (header, state),
-        (None, None) => return Ok(writes::StepControl::Noop((Advance::Idle, false))),
-        _ => return Err(Error::new(ErrorKind::Corruption)),
+    let Some(header) = expect_header(header_val)? else {
+        return Ok(writes::StepControl::Noop((Advance::Idle, false)));
     };
-    if header.state() != state.state() {
-        return Err(Error::new(ErrorKind::Corruption));
-    }
     if header.level() != build_header.level() {
         if partition == PartitionKey::ROOT && header.level() > build_header.level() {
             return Ok(writes::StepControl::Noop((Advance::Idle, false)));
         }
         return Err(Error::new(ErrorKind::Corruption));
     }
-    let state_ok = match state {
-        PartitionTransition::Ready { .. } => true,
+    let state_ok = match header.transition() {
+        PartitionTransition::Ready => true,
         PartitionTransition::ReceivingSplit { .. } => allow_receiving_split,
         _ => false,
     };
@@ -491,11 +482,6 @@ async fn drop_stale_graph<B: Backend>(
                         tree_key: tree_key.clone(),
                         partition,
                     },
-                    LogicalKey::State {
-                        index,
-                        tree_key: tree_key.clone(),
-                        partition,
-                    },
                     LogicalKey::GraphDescriptor {
                         index,
                         tree_key: tree_key.clone(),
@@ -503,19 +489,12 @@ async fn drop_stale_graph<B: Backend>(
                     },
                 ];
                 let mut values = txn.batch_get_for_update(keys).await?.into_iter();
-                let (Some(header_val), Some(state_val), Some(desc_val)) =
-                    (values.next(), values.next(), values.next())
-                else {
+                let (Some(header_val), Some(desc_val)) = (values.next(), values.next()) else {
                     return Err(Error::new(ErrorKind::Backend));
                 };
-                let (header, state) = match (expect_header(header_val)?, expect_state(state_val)?) {
-                    (Some(header), Some(state)) => (header, state),
-                    (None, None) => return Ok(writes::StepControl::Noop((Advance::Idle, false))),
-                    _ => return Err(Error::new(ErrorKind::Corruption)),
+                let Some(header) = expect_header(header_val)? else {
+                    return Ok(writes::StepControl::Noop((Advance::Idle, false)));
                 };
-                if header.state() != state.state() {
-                    return Err(Error::new(ErrorKind::Corruption));
-                }
                 if header.level() <= 1
                     || header.state() != PartitionState::Ready
                     || header.entry_count() >= GRAPH_MIN_NODES

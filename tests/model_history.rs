@@ -506,7 +506,7 @@ struct CaseStats {
 }
 
 /// The sequential driver: current Runtime and Index handles, the exact model,
-/// identity histories, the logical maintenance clock, and the trace ring.
+/// identity histories, and the trace ring.
 struct Driver {
     backend: MemoryBackend,
     config: RuntimeConfig,
@@ -517,7 +517,6 @@ struct Driver {
     current_id: LogicalIndexId,
     seen_index_ids: BTreeSet<LogicalIndexId>,
     tracker: PartitionTracker,
-    clock: u64,
     stats: CaseStats,
     trace: TraceLog,
     graph: bool,
@@ -554,7 +553,6 @@ impl Driver {
             current_id,
             seen_index_ids,
             tracker: PartitionTracker::default(),
-            clock: 1_000,
             stats: CaseStats::default(),
             trace: TraceLog::new(seed, steps, graph),
             graph,
@@ -653,9 +651,7 @@ impl Driver {
                                 && header.entry_count()
                                     < config.min_partition_entries(header.level()))
                     }
-                    PartitionState::Splitting
-                    | PartitionState::DrainingSplit
-                    | PartitionState::Merging => true,
+                    PartitionState::DrainingSplit | PartitionState::Merging => true,
                     PartitionState::ReceivingSplit => false,
                     other => panic!("step {n}: unexpected PartitionState {other:?}"),
                 })
@@ -1070,7 +1066,6 @@ impl Driver {
             return;
         };
         self.stats.advances += 1;
-        self.clock += 100;
         if let Some(fault) = fault {
             self.backend.push_fault(fault).expect("push fault");
         }
@@ -1080,7 +1075,6 @@ impl Driver {
                 &manifest,
                 &tree_key,
                 partition,
-                self.clock,
                 &self.retry,
                 Some(executor),
             )
@@ -1099,8 +1093,11 @@ impl Driver {
                 let after = after
                     .iter()
                     .find(|(tree, pk, _)| tree == &tree_key && *pk == partition);
-                if before.state() == PartitionState::DrainingSplit
-                    && after.is_none_or(|(_, _, h)| h.state() == PartitionState::Ready)
+                if (before.state() == PartitionState::DrainingSplit
+                    && after.is_none_or(|(_, _, h)| h.state() == PartitionState::Ready))
+                    || (before.state() == PartitionState::Ready
+                        && before.level() == 1
+                        && after.is_none_or(|(_, _, h)| h.level() > before.level()))
                 {
                     self.stats.splits += 1;
                 }
@@ -1115,15 +1112,8 @@ impl Driver {
         }
         match work {
             Work::Split => {
-                match split::advance(
-                    &self.backend,
-                    &manifest,
-                    &tree_key,
-                    partition,
-                    self.clock,
-                    &self.retry,
-                )
-                .await
+                match split::advance(&self.backend, &manifest, &tree_key, partition, &self.retry)
+                    .await
                 {
                     Ok(advance) => {
                         if matches!(advance, SplitAdvance::Completed { .. }) {
@@ -1138,15 +1128,8 @@ impl Driver {
                 }
             }
             Work::Merge => {
-                match merge::advance(
-                    &self.backend,
-                    &manifest,
-                    &tree_key,
-                    partition,
-                    self.clock,
-                    &self.retry,
-                )
-                .await
+                match merge::advance(&self.backend, &manifest, &tree_key, partition, &self.retry)
+                    .await
                 {
                     Ok(advance) => {
                         if advance == MergeAdvance::Completed {

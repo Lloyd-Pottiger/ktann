@@ -234,13 +234,13 @@ foreground write routing over graph-enabled indexes.
 ### 4.2 Runtime configuration
 
 `RuntimeConfig` owns process-local foreground admission, cache capacity, worker
-and queue bounds, `stalled_timeout`, optional background hint sweep interval,
-retry/backoff, routing working bytes, default leaf/write beam sizes, and
-default search budgets. All setters enforce bounds on construction, so every
+and queue bounds, `recovery_probe_interval`, optional background hint sweep
+interval, retry/backoff, routing working bytes, default leaf/write beam sizes,
+and default search budgets. All setters enforce bounds on construction, so every
 `RuntimeConfig` value is valid by construction (with infallible
-`with_default_search_budgets`). `RuntimeConfig::read_only()` builds a
-read-only / multi-reader configuration with `0` maintenance workers, `0` Fixup
-queue capacity, and no background hint sweep.
+`with_default_search_budgets` and `with_recovery_probe_interval`).
+`RuntimeConfig::read_only()` builds a read-only / multi-reader configuration with
+`0` maintenance workers, `0` Fixup queue capacity, and no background hint sweep.
 
 `RuntimeConfig::default()` stores `partition_cache_bytes` unset (`None`) and
 resolves the physical-memory default lazily on first call to
@@ -260,6 +260,7 @@ The runtime defaults and caps are:
 | Maintenance workers | `min(available_parallelism, 8)`, min `1` | `0` disables background maintenance (`RuntimeConfig::read_only()`) |
 | Pending/running fixups | `1,024` | at least worker count (`0` permitted when workers is `0`) |
 | Background hint sweep | `Some(30 s)` (`None` in `read_only()`) | `None` disables periodic sweep; `Some(d)` requires `d > 0` |
+| Recovery probe interval | `500 ms` leaf (`4x` = `2 s` internal, capped at `30 s`) | `Duration::ZERO` disables external-rediscovery deferral |
 | Fixup / foreground attempts | `8` each | at least `1` |
 | Partition cache | Lazy 25% of machine total physical memory | `0` disables; must fit `usize` |
 | Routing working bytes | `256 MiB` | positive (`>= 1`) |

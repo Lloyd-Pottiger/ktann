@@ -356,8 +356,6 @@ pub struct Topology {
 pub struct PartitionStateCounts {
     /// Ready partitions.
     pub ready: u64,
-    /// Splitting source partitions.
-    pub splitting: u64,
     /// Receiving split targets.
     pub receiving_split: u64,
     /// Draining split source partitions.
@@ -369,8 +367,7 @@ pub struct PartitionStateCounts {
 impl PartitionStateCounts {
     /// Returns the number of partitions outside the Ready state.
     pub const fn transitional(self) -> u64 {
-        self.splitting
-            .saturating_add(self.receiving_split)
+        self.receiving_split
             .saturating_add(self.draining_split)
             .saturating_add(self.merging)
     }

@@ -22,7 +22,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use ktann::api::{
@@ -114,13 +114,11 @@ async fn seeded_interleaving_converges_with_exact_membership() {
     let tasks = spawn_scripts(&index);
 
     let mutations_done = Arc::new(AtomicBool::new(false));
-    let maintenance_clock = Arc::new(AtomicU64::new(1_000));
     let driver = tokio::spawn(drive_maintenance(
         backend.clone(),
         logical_index_id,
         config,
         Arc::clone(&mutations_done),
-        Arc::clone(&maintenance_clock),
     ));
 
     let model = join_models(tasks).await;
@@ -330,7 +328,6 @@ async fn drive_maintenance(
     index: LogicalIndexId,
     config: RuntimeConfig,
     mutations_done: Arc<AtomicBool>,
-    clock: Arc<AtomicU64>,
 ) -> DriverStats {
     let mut stats = DriverStats::default();
     let mut declined: BTreeSet<(TreeKey, PartitionKey)> = BTreeSet::new();
@@ -357,15 +354,10 @@ async fn drive_maintenance(
             tokio::task::yield_now().await;
             continue;
         };
-        let started_at = clock.fetch_add(100, Ordering::SeqCst);
         stats.advances += 1;
         let progress = match work {
             Work::Split => {
-                match split::advance(
-                    &backend, &manifest, &tree_key, partition, started_at, &retry,
-                )
-                .await
-                {
+                match split::advance(&backend, &manifest, &tree_key, partition, &retry).await {
                     Ok(SplitAdvance::Completed { .. }) => {
                         stats.splits += 1;
                         true
@@ -377,11 +369,7 @@ async fn drive_maintenance(
                 }
             }
             Work::Merge => {
-                match merge::advance(
-                    &backend, &manifest, &tree_key, partition, started_at, &retry,
-                )
-                .await
-                {
+                match merge::advance(&backend, &manifest, &tree_key, partition, &retry).await {
                     Ok(MergeAdvance::Completed) => {
                         stats.merges += 1;
                         true

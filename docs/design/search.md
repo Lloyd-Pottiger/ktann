@@ -209,9 +209,10 @@ together. For filtered leaf visits on schemas with synopsis-tracked fields:
   `MayMatch`, and neither read `DrainSynopsis` nor cache merged synopses.
 
 Zero-synopsis schemas perform zero synopsis reads. During multi-tree fan-out,
-guaranteed-funded roots (`BatchKind::Roots`) batch root Headers in round #1 and
-coalesce `Ready | Splitting` root body scans while preserving deterministic visit
-order.
+guaranteed-funded roots (`BatchKind::Roots`) batch root Headers in round #1,
+inspecting inline `DrainingSplit { left, right }` targets directly from the root
+`Header` with zero follow-up state RTT, and coalesce `Ready` root body scans
+while preserving deterministic visit order.
 
 Cache body misses load via unified `scan_bodies_lockstep`: up to
 `BODY_PREFETCH_BATCH = 256` misses per wave (soft byte cap
@@ -242,12 +243,12 @@ per-leaf quota:
      by `(index_id, tree_key, partition_key, record_id)` validated against
      `ready_epoch`; hits score via `ExactQuery::distance_validated` over cached
      `Arc<[f32]>` with zero KV read.
-  2. Cache misses and non-`Ready` leaves (`Splitting`, `ReceivingSplit`,
-     `DrainingSplit`, `Merging`) batch-read `LogicalKey::Record` from the same
+  2. Cache misses and non-`Ready` leaves (`ReceivingSplit`, `DrainingSplit`,
+     `Merging`) batch-read `LogicalKey::Record` from the same
      snapshot via `batch_get_raw_records` (`record_load_batch`: `32..=1_024`
      records targeting `4 MiB`), running full fail-closed
-     `decode_vector_record_with` (zero-copy Record ID match, trailing fields,
-     fused little-endian `f32` validation + eight-chain `f64` ranking). Missing
+     `decode_vector_record_with` (fused little-endian `f32` validation +
+     eight-chain `f64` ranking, plus trailing field validation). Missing
      or corrupt records fail closed as `Corruption` and are never cached;
      validated `Ready`-leaf misses allocate `Arc<[f32]>` (`dim` floats; no
      payload or filter fields) and batch-install via `install_record_batch`.
@@ -255,12 +256,12 @@ per-leaf quota:
 ### 6.4 Intermediate topology
 
 Intermediate traversal follows persistent reference rules: non-root
-`Splitting`/`DrainingSplit` sources and `ReceivingSplit` targets are visited
-only through current Child Entries; root `Splitting` searches root only; root
-`DrainingSplit` searches root and both targets; `ReceivingSplit` and `Merging`
-search like ordinary same-level partitions. Physical bodies deduplicate by
-`(TreeKey, PartitionKey)` and charge once; two distinct incoming Child Entries
-for one non-root partition are `Corruption`.
+`DrainingSplit` sources and `ReceivingSplit` targets are visited only through
+current Child Entries; root `DrainingSplit` reads its `(left, right)` targets
+inline from `Header(PartitionKey::ROOT)` and searches root plus both targets;
+`ReceivingSplit` and `Merging` search like ordinary same-level partitions.
+Physical bodies deduplicate by `(TreeKey, PartitionKey)` and charge once; two
+distinct incoming Child Entries for one non-root partition are `Corruption`.
 
 ## 7. Search budgets and response
 

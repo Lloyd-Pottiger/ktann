@@ -228,17 +228,6 @@ impl RetryPolicy {
     }
 }
 
-/// Returns the current Unix time in milliseconds, or zero when wall time is
-/// before the epoch or exceeds the `u64` millisecond range. Zero denotes an
-/// unavailable timestamp for recovery age checks and diagnostic metrics.
-pub(crate) fn now_unix_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
-        .unwrap_or(0)
-}
-
 /// Result of [`create_index`] / [`reserve_index`], distinguishing a brand-new
 /// empty index committed by this call from an idempotent reopen or recovery.
 pub(crate) struct CreateOutcome {

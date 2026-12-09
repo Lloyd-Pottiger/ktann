@@ -19,8 +19,8 @@ use ktann::runtime::Runtime;
 use ktann::storage::backend::{Backend, ScanLimits, WriteTxn};
 use ktann::storage::keys::{self, LogicalKey, TreeKey};
 use ktann::storage::values::{
-    DrainHeader, IndexLifecycle, PartitionHeader, PartitionState, PartitionSynopsis,
-    PartitionTransition, PersistentValue, RecordLocation,
+    DrainHeader, IndexLifecycle, PartitionHeader, PartitionSynopsis, PartitionTransition,
+    PersistentValue, RecordLocation,
 };
 use ktann::storage::{LogicalRange, ReadLogicalTxn, WriteLogicalTxn};
 use tokio_util::sync::CancellationToken;
@@ -435,7 +435,8 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
         backend.hard_limits(),
         backend.admission_budget(),
     );
-    let header = |partition, count, state| {
+    let header = |partition, count, transition| {
+        let parent_hint = (partition != pk(1)).then_some(pk(1));
         (
             LogicalKey::Header {
                 index: iid,
@@ -443,18 +444,8 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
                 partition,
             },
             PersistentValue::PartitionHeader(
-                PartitionHeader::new(1, count, 7, state).expect("header"),
+                PartitionHeader::new(1, count, 7, parent_hint, transition).expect("header"),
             ),
-        )
-    };
-    let state = |partition, transition: PartitionTransition| {
-        (
-            LogicalKey::State {
-                index: iid,
-                tree_key: key.clone(),
-                partition,
-            },
-            PersistentValue::PartitionState(transition),
         )
     };
     let synopsis = |partition, row: &Row| {
@@ -472,22 +463,18 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
         )
     };
     let writes = [
-        header(pk(1), 1, PartitionState::DrainingSplit),
-        state(
+        header(
             pk(1),
+            1,
             PartitionTransition::DrainingSplit {
                 left: pk(2),
                 right: pk(3),
-                started_at_unix_millis: 0,
             },
         ),
-        header(pk(2), 1, PartitionState::ReceivingSplit),
-        state(
+        header(
             pk(2),
-            PartitionTransition::ReceivingSplit {
-                source: pk(1),
-                started_at_unix_millis: 0,
-            },
+            1,
+            PartitionTransition::ReceivingSplit { source: pk(1) },
         ),
         synopsis(pk(2), &rows[0]),
         (
@@ -496,7 +483,7 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
                 tree_key: key.clone(),
                 partition: pk(2),
             },
-            PersistentValue::DrainHeader(DrainHeader::empty()),
+            PersistentValue::DrainHeader(DrainHeader::empty(pk(1))),
         ),
         (
             LogicalKey::DrainSynopsis {
@@ -506,13 +493,10 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
             },
             PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(&manifest)),
         ),
-        header(pk(3), 1, PartitionState::ReceivingSplit),
-        state(
+        header(
             pk(3),
-            PartitionTransition::ReceivingSplit {
-                source: pk(1),
-                started_at_unix_millis: 0,
-            },
+            1,
+            PartitionTransition::ReceivingSplit { source: pk(1) },
         ),
         synopsis(pk(3), &rows[2]),
         (
@@ -521,7 +505,7 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
                 tree_key: key.clone(),
                 partition: pk(3),
             },
-            PersistentValue::DrainHeader(DrainHeader::empty()),
+            PersistentValue::DrainHeader(DrainHeader::empty(pk(1))),
         ),
         (
             LogicalKey::DrainSynopsis {
@@ -660,7 +644,7 @@ async fn inconsistent_persistent_state_fails_closed() {
                 partition: pk(1),
             },
             PersistentValue::PartitionHeader(
-                PartitionHeader::new(1, 3, 9, PartitionState::Ready).expect("header"),
+                PartitionHeader::new(1, 3, 9, None, PartitionTransition::Ready).expect("header"),
             ),
         )
         .await
@@ -819,7 +803,8 @@ async fn a_duplicate_record_id_across_partitions_fails_closed() {
         backend.hard_limits(),
         backend.admission_budget(),
     );
-    let header = |partition, count, state| {
+    let header = |partition, count, transition| {
+        let parent_hint = (partition != pk(1)).then_some(pk(1));
         (
             LogicalKey::Header {
                 index: iid,
@@ -827,18 +812,8 @@ async fn a_duplicate_record_id_across_partitions_fails_closed() {
                 partition,
             },
             PersistentValue::PartitionHeader(
-                PartitionHeader::new(1, count, 7, state).expect("header"),
+                PartitionHeader::new(1, count, 7, parent_hint, transition).expect("header"),
             ),
-        )
-    };
-    let state = |partition, transition: PartitionTransition| {
-        (
-            LogicalKey::State {
-                index: iid,
-                tree_key: key.clone(),
-                partition,
-            },
-            PersistentValue::PartitionState(transition),
         )
     };
     let synopsis = |partition, row: &Row| {
@@ -856,22 +831,18 @@ async fn a_duplicate_record_id_across_partitions_fails_closed() {
         )
     };
     let writes = [
-        header(pk(1), 2, PartitionState::DrainingSplit),
-        state(
+        header(
             pk(1),
+            2,
             PartitionTransition::DrainingSplit {
                 left: pk(2),
                 right: pk(3),
-                started_at_unix_millis: 0,
             },
         ),
-        header(pk(2), 1, PartitionState::ReceivingSplit),
-        state(
+        header(
             pk(2),
-            PartitionTransition::ReceivingSplit {
-                source: pk(1),
-                started_at_unix_millis: 0,
-            },
+            1,
+            PartitionTransition::ReceivingSplit { source: pk(1) },
         ),
         synopsis(pk(2), &rows[0]),
         (
@@ -880,7 +851,7 @@ async fn a_duplicate_record_id_across_partitions_fails_closed() {
                 tree_key: key.clone(),
                 partition: pk(2),
             },
-            PersistentValue::DrainHeader(DrainHeader::empty()),
+            PersistentValue::DrainHeader(DrainHeader::empty(pk(1))),
         ),
         (
             LogicalKey::DrainSynopsis {
@@ -890,13 +861,10 @@ async fn a_duplicate_record_id_across_partitions_fails_closed() {
             },
             PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(&manifest)),
         ),
-        header(pk(3), 1, PartitionState::ReceivingSplit),
-        state(
+        header(
             pk(3),
-            PartitionTransition::ReceivingSplit {
-                source: pk(1),
-                started_at_unix_millis: 0,
-            },
+            1,
+            PartitionTransition::ReceivingSplit { source: pk(1) },
         ),
         synopsis(pk(3), &rows[2]),
         (
@@ -905,7 +873,7 @@ async fn a_duplicate_record_id_across_partitions_fails_closed() {
                 tree_key: key.clone(),
                 partition: pk(3),
             },
-            PersistentValue::DrainHeader(DrainHeader::empty()),
+            PersistentValue::DrainHeader(DrainHeader::empty(pk(1))),
         ),
         (
             LogicalKey::DrainSynopsis {
@@ -1265,10 +1233,7 @@ async fn receiving_split_leaf_merges_drain_sidecars_for_search_and_cache() {
     let retry = ktann::runtime::RetryPolicy::for_fixup(&ktann::api::RuntimeConfig::default());
     let key = tree_key(1);
 
-    ktann::maintenance::split::begin_split(&backend, &manifest, &key, pk(1), 1_000, &retry)
-        .await
-        .expect("begin");
-    ktann::maintenance::split::expose_targets(&backend, &manifest, &key, pk(1), 1_100, &retry)
+    ktann::maintenance::split::expose_targets(&backend, &manifest, &key, pk(1), &retry)
         .await
         .expect("expose");
 
@@ -1328,7 +1293,7 @@ async fn receiving_split_leaf_merges_drain_sidecars_for_search_and_cache() {
             .expect("drain remaining"),
         ktann::maintenance::split::DrainStep::Drained { remaining, .. } if remaining > 0
     ) {}
-    ktann::maintenance::split::complete_split(&backend, &manifest, &key, pk(1), 1_300, &retry)
+    ktann::maintenance::split::complete_split(&backend, &manifest, &key, pk(1), &retry)
         .await
         .expect("complete");
     let final_all = index.search(exact()).await.expect("final all");
@@ -2067,24 +2032,20 @@ async fn receiving_split_and_draining_split_leaves_bypass_record_cache() {
                 partition: pk(1),
             },
             PersistentValue::PartitionHeader(
-                PartitionHeader::new(1, 1, 10, PartitionState::DrainingSplit).expect("header"),
+                PartitionHeader::new(
+                    1,
+                    1,
+                    10,
+                    None,
+                    PartitionTransition::DrainingSplit {
+                        left: pk(2),
+                        right: pk(3),
+                    },
+                )
+                .expect("header"),
             ),
         )
         .expect("root header");
-    mutations
-        .put(
-            LogicalKey::State {
-                index: iid,
-                tree_key: key.clone(),
-                partition: pk(1),
-            },
-            PersistentValue::PartitionState(PartitionTransition::DrainingSplit {
-                left: pk(2),
-                right: pk(3),
-                started_at_unix_millis: 1,
-            }),
-        )
-        .expect("root state");
     for (target, val) in [(pk(2), 2_i64), (pk(3), 3_i64)] {
         let mut syn = PartitionSynopsis::empty(&manifest);
         syn.expand(&manifest, &[Value::I64(val)]).expect("expand");
@@ -2096,7 +2057,14 @@ async fn receiving_split_and_draining_split_leaves_bypass_record_cache() {
                     partition: target,
                 },
                 PersistentValue::PartitionHeader(
-                    PartitionHeader::new(1, 0, 1, PartitionState::ReceivingSplit).expect("header"),
+                    PartitionHeader::new(
+                        1,
+                        0,
+                        1,
+                        Some(pk(1)),
+                        PartitionTransition::ReceivingSplit { source: pk(1) },
+                    )
+                    .expect("header"),
                 ),
             )
             .expect("target header");
@@ -2107,7 +2075,7 @@ async fn receiving_split_and_draining_split_leaves_bypass_record_cache() {
                     tree_key: key.clone(),
                     partition: target,
                 },
-                PersistentValue::DrainHeader(DrainHeader::new(1, 1)),
+                PersistentValue::DrainHeader(DrainHeader::new(pk(1), 1, 1)),
             )
             .expect("drain header");
         mutations

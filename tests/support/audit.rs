@@ -140,8 +140,8 @@ async fn enumerate_trees<T: ReadOps>(
     Ok(trees)
 }
 
-/// Reads one partition Header and State, requiring agreement, and returns
-/// both (the transition carries split targets during a split).
+/// Reads one partition Header (including its inline transition), folding
+/// `DrainHeader` for level-1 `ReceivingSplit` leaves.
 async fn read_partition_header<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     manifest: &IndexManifest,
@@ -165,70 +165,36 @@ async fn read_partition_header<T: ReadOps>(
             ));
         }
     };
-    match txn
-        .get(LogicalKey::State {
-            index: manifest.logical_index_id(),
-            tree_key: tree_key.clone(),
-            partition,
-        })
-        .await
-        .map_err(|error| format!("read state: {error:?}"))?
-    {
-        Some(PersistentValue::PartitionState(transition)) => {
-            if transition.state() != header.state() {
-                return Err(format!(
-                    "partition {} header/state disagree: {:?} vs {:?}",
-                    partition.get(),
-                    header.state(),
-                    transition.state()
-                ));
-            }
-            let effective_header =
-                if header.level() == 1 && header.state() == PartitionState::ReceivingSplit {
-                    let drain = match txn
-                        .get(LogicalKey::DrainHeader {
-                            index: manifest.logical_index_id(),
-                            tree_key: tree_key.clone(),
-                            partition,
-                        })
-                        .await
-                        .map_err(|error| format!("read drain header: {error:?}"))?
-                    {
-                        Some(PersistentValue::DrainHeader(drain)) => drain,
-                        other => {
-                            return Err(format!(
-                                "ReceivingSplit leaf {} drain header must exist, got {other:?}",
-                                partition.get()
-                            ));
-                        }
-                    };
-                    PartitionHeader::new(
-                        header.level(),
-                        header
-                            .entry_count()
-                            .checked_add(drain.entry_count())
-                            .ok_or_else(|| "combined entry count overflow".to_owned())?,
-                        header
-                            .cache_epoch()
-                            .checked_add(drain.cache_epoch())
-                            .ok_or_else(|| "combined cache epoch overflow".to_owned())?,
-                        header.state(),
-                    )
-                    .map_err(|error| format!("effective header: {error:?}"))?
-                } else {
-                    header
-                };
-            Ok((effective_header, transition))
-        }
-        other => Err(format!(
-            "partition {} state must exist, got {other:?}",
-            partition.get()
-        )),
-    }
+    let transition = header.transition();
+    let effective_header =
+        if header.level() == 1 && header.state() == PartitionState::ReceivingSplit {
+            let drain = match txn
+                .get(LogicalKey::DrainHeader {
+                    index: manifest.logical_index_id(),
+                    tree_key: tree_key.clone(),
+                    partition,
+                })
+                .await
+                .map_err(|error| format!("read drain header: {error:?}"))?
+            {
+                Some(PersistentValue::DrainHeader(drain)) => drain,
+                other => {
+                    return Err(format!(
+                        "ReceivingSplit leaf {} drain header must exist, got {other:?}",
+                        partition.get()
+                    ));
+                }
+            };
+            header
+                .with_drain(drain)
+                .map_err(|error| format!("effective header: {error:?}"))?
+        } else {
+            header
+        };
+    Ok((effective_header, transition))
 }
 
-/// Probes whether one partition has a persisted Header (used before
-/// following a split target link: an unexposed target has none).
+/// Whether `partition` currently has a persisted Header.
 async fn partition_exists<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     manifest: &IndexManifest,
@@ -248,8 +214,7 @@ async fn partition_exists<T: ReadOps>(
 /// The split targets named by one transition, when it is a split in flight.
 fn split_targets(transition: &PartitionTransition) -> Option<(PartitionKey, PartitionKey)> {
     match transition {
-        PartitionTransition::Splitting { left, right, .. }
-        | PartitionTransition::DrainingSplit { left, right, .. } => Some((*left, *right)),
+        PartitionTransition::DrainingSplit { left, right } => Some((*left, *right)),
         _ => None,
     }
 }
@@ -265,9 +230,11 @@ async fn scan_leaf_ids<T: ReadOps>(
         .map_err(|error| format!("leaf range: {error:?}"))?;
     let mut ids = Vec::new();
     for item in scan_all(txn, &range).await? {
-        match item.value() {
-            PersistentValue::LeafEntry(entry) => ids.push(entry.record_id().clone()),
-            other => {
+        match (item.key(), item.value()) {
+            (LogicalKey::LeafEntry { id, .. }, PersistentValue::LeafEntry(_)) => {
+                ids.push(id.clone());
+            }
+            (_, other) => {
                 return Err(format!(
                     "partition {} holds a non-leaf entry of kind {:?}",
                     partition.get(),
@@ -290,9 +257,11 @@ async fn scan_child_partitions<T: ReadOps>(
         .map_err(|error| format!("child range: {error:?}"))?;
     let mut children = Vec::new();
     for item in scan_all(txn, &range).await? {
-        match item.value() {
-            PersistentValue::ChildEntry(entry) => children.push(entry.child()),
-            other => {
+        match (item.key(), item.value()) {
+            (LogicalKey::ChildEntry { child, .. }, PersistentValue::ChildEntry(_)) => {
+                children.push(*child);
+            }
+            (_, other) => {
                 return Err(format!(
                     "partition {} holds a non-child entry of kind {:?}",
                     partition.get(),
@@ -341,15 +310,11 @@ async fn walk_tree<T: ReadOps>(
             read_partition_header(txn, manifest, tree_key, partition).await?;
         walk.max_level = walk.max_level.max(header.level());
 
-        // Follow split targets once they are exposed (an unexposed target
-        // has no persisted Header yet).
+        // Follow split targets exposed by DrainingSplit.
         if let Some((left, right)) = split_targets(&transition) {
             for target in [left, right] {
                 let target_ref = (tree_key.clone(), target);
-                if !enqueued.contains(&target_ref)
-                    && partition_exists(txn, manifest, tree_key, target).await?
-                {
-                    enqueued.insert(target_ref);
+                if enqueued.insert(target_ref) {
                     stack.push(target);
                 }
             }
@@ -490,7 +455,7 @@ pub async fn run<B: Backend>(
                 other => return Err(format!("record must exist, got {other:?}")),
             }
             match &entries[position] {
-                Some(PersistentValue::LeafEntry(entry)) if entry.record_id() == id => {}
+                Some(PersistentValue::LeafEntry(_)) => {}
                 other => {
                     return Err(format!(
                         "leaf entry for the location must exist, got {other:?}"

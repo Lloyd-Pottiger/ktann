@@ -173,8 +173,6 @@ pub struct VerifyObjectCounts {
 pub struct VerifyPartitionStateCounts {
     /// Ready partitions.
     pub ready: u64,
-    /// Splitting source partitions.
-    pub splitting: u64,
     /// Receiving split targets.
     pub receiving_split: u64,
     /// Draining split source partitions.

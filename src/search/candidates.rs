@@ -429,12 +429,14 @@ mod tests {
         let schemas = [FieldSchema::new("label", DataType::String).unwrap()];
         let entries = (0..20)
             .map(|i| {
-                LeafEntry::new(
+                (
                     Bytes::copy_from_slice(&[n, i]),
-                    vec![Value::String(format!("{n}-{i}"))],
-                    ValidatedRaBitQ::quantize(&[f32::from(i); 4])
-                        .map(ValidatedRaBitQ::into_bytes)
-                        .unwrap(),
+                    LeafEntry::new(
+                        vec![Value::String(format!("{n}-{i}"))],
+                        ValidatedRaBitQ::quantize(&[f32::from(i); 4])
+                            .map(ValidatedRaBitQ::into_bytes)
+                            .unwrap(),
+                    ),
                 )
             })
             .collect();
@@ -518,12 +520,14 @@ mod tests {
             &[],
             (0_u32..512)
                 .map(|id| {
-                    LeafEntry::new(
+                    (
                         Bytes::copy_from_slice(&id.to_be_bytes()),
-                        vec![],
-                        ValidatedRaBitQ::quantize(&[id as f32; 4])
-                            .map(ValidatedRaBitQ::into_bytes)
-                            .unwrap(),
+                        LeafEntry::new(
+                            vec![],
+                            ValidatedRaBitQ::quantize(&[id as f32; 4])
+                                .map(ValidatedRaBitQ::into_bytes)
+                                .unwrap(),
+                        ),
                     )
                 })
                 .collect(),
@@ -556,12 +560,14 @@ mod tests {
                 .into_iter()
                 .enumerate()
                 .map(|(i, value)| {
-                    LeafEntry::new(
+                    (
                         Bytes::from(format!("r{i}")),
-                        Vec::new(),
-                        ValidatedRaBitQ::quantize(&[value; 4])
-                            .map(ValidatedRaBitQ::into_bytes)
-                            .unwrap(),
+                        LeafEntry::new(
+                            Vec::new(),
+                            ValidatedRaBitQ::quantize(&[value; 4])
+                                .map(ValidatedRaBitQ::into_bytes)
+                                .unwrap(),
+                        ),
                     )
                 })
                 .collect(),
@@ -607,12 +613,14 @@ mod tests {
                     4,
                     Metric::L2,
                     &[],
-                    vec![LeafEntry::new(
+                    vec![(
                         Bytes::copy_from_slice(&ids[id]),
-                        vec![],
-                        ValidatedRaBitQ::quantize(&[0.0; 4])
-                            .map(ValidatedRaBitQ::into_bytes)
-                            .unwrap(),
+                        LeafEntry::new(
+                            vec![],
+                            ValidatedRaBitQ::quantize(&[0.0; 4])
+                                .map(ValidatedRaBitQ::into_bytes)
+                                .unwrap(),
+                        ),
                     )],
                 );
                 push_scored(&mut pool, &entries, &[(0, ordinal as f64)]).unwrap();
@@ -667,16 +675,18 @@ mod tests {
                                                 - 1.0
                                         })
                                         .collect();
-                                    LeafEntry::new(
+                                    (
                                         Bytes::from(
                                             ((u64::from(leaf) << 32) | u64::from(ordinal))
                                                 .to_be_bytes()
                                                 .to_vec(),
                                         ),
-                                        Vec::new(),
-                                        ValidatedRaBitQ::quantize(&vector)
-                                            .map(ValidatedRaBitQ::into_bytes)
-                                            .unwrap(),
+                                        LeafEntry::new(
+                                            Vec::new(),
+                                            ValidatedRaBitQ::quantize(&vector)
+                                                .map(ValidatedRaBitQ::into_bytes)
+                                                .unwrap(),
+                                        ),
                                     )
                                 })
                                 .collect(),

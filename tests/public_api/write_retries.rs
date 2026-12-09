@@ -182,7 +182,23 @@ async fn maintenance_retries_manifest_and_open_with_its_own_budget() {
         for aborts in [1, 10] {
             let backend = backend();
             let runtime = runtime(&backend);
-            let index = runtime.create_index("index", config()).await.unwrap();
+            let index = runtime
+                .create_index("index", config().with_leaf_partition_entries(1, 2).unwrap())
+                .await
+                .unwrap();
+            for i in 0..3_u8 {
+                index
+                    .insert(
+                        Record::new(
+                            Bytes::copy_from_slice(&[b'r', i]),
+                            vec![f32::from(i), 0.0],
+                            vec![],
+                        )
+                        .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+            }
             let manifest = crate::support::read_manifest(&backend, index.logical_index_id()).await;
             arm(&backend, stage, aborts, ErrorKind::RetryableAbort);
             let retry = RetryPolicy::for_fixup(
@@ -192,12 +208,11 @@ async fn maintenance_retries_manifest_and_open_with_its_own_budget() {
                     .with_retry_backoff(Duration::from_nanos(1), Duration::from_nanos(1))
                     .unwrap(),
             );
-            let result = ktann::maintenance::split::begin_split(
+            let result = ktann::maintenance::split::advance(
                 &backend,
                 &manifest,
                 &TreeKey::encode(&[], &[]).unwrap(),
                 PartitionKey::new(1).unwrap(),
-                0,
                 &retry,
             )
             .await;

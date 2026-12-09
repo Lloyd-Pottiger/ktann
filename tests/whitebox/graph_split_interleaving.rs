@@ -45,7 +45,6 @@ async fn advance(
         manifest,
         tree,
         partition,
-        1000,
         &RetryPolicy::for_fixup(&RuntimeConfig::default()),
         Some(executor),
     )
@@ -175,19 +174,17 @@ async fn receiving_split_internal_parent_accepts_child_split_without_blocking() 
 
     for _ in 0..3 {
         let mut leaves = Vec::new();
-        for entry in scan_child_entries(&backend, &manifest, &tree, pk(1)).await {
-            let header = header_of(&backend, &manifest, &tree, entry.child())
-                .await
-                .unwrap();
-            leaves.push((header.entry_count(), entry.child()));
+        for (child, _) in scan_child_entries(&backend, &manifest, &tree, pk(1)).await {
+            let header = header_of(&backend, &manifest, &tree, child).await.unwrap();
+            leaves.push((header.entry_count(), child));
         }
         let (_, leaf) = leaves.into_iter().max().unwrap();
         complete_split(&backend, &manifest, &tree, leaf, 0, &executor).await;
     }
 
-    // Begin + expose + drain one batch directly (without finalizing) so `pk(1)`
-    // stays `DrainingSplit` and both targets are `ReceivingSplit` holding leaves.
-    advance(&backend, &manifest, &tree, pk(1), &executor).await;
+    // Atomically expose + drain one batch directly (without finalizing) so
+    // `pk(1)` stays `DrainingSplit` and both targets are `ReceivingSplit`
+    // holding leaves.
     advance(&backend, &manifest, &tree, pk(1), &executor).await;
     let retry = RetryPolicy::for_fixup(&runtime_config);
     assert!(matches!(
@@ -196,7 +193,7 @@ async fn receiving_split_internal_parent_accepts_child_split_without_blocking() 
             .unwrap(),
         split::DrainStep::Drained { moved, .. } if moved > 0
     ));
-    let PartitionTransition::DrainingSplit { left, right, .. } =
+    let PartitionTransition::DrainingSplit { left, right } =
         state_of(&backend, &manifest, &tree, pk(1)).await.unwrap()
     else {
         panic!("internal root must be draining");
@@ -205,14 +202,14 @@ async fn receiving_split_internal_parent_accepts_child_split_without_blocking() 
     for parent in [left, right] {
         let header = header_of(&backend, &manifest, &tree, parent).await.unwrap();
         assert_eq!(header.state(), PartitionState::ReceivingSplit);
-        for entry in scan_child_entries(&backend, &manifest, &tree, parent).await {
-            if header_of(&backend, &manifest, &tree, entry.child())
+        for (child, _) in scan_child_entries(&backend, &manifest, &tree, parent).await {
+            if header_of(&backend, &manifest, &tree, child)
                 .await
                 .unwrap()
                 .entry_count()
                 > 4
             {
-                nested = Some((parent, entry.child()));
+                nested = Some((parent, child));
                 break;
             }
         }
@@ -282,11 +279,9 @@ async fn sibling_and_distinct_parent_splits_and_missing_edge_corruption() {
     complete_split(&backend, &manifest, &tree, pk(1), 2, &executor).await;
     for _ in 0..3 {
         let mut leaves = Vec::new();
-        for entry in scan_child_entries(&backend, &manifest, &tree, pk(1)).await {
-            let header = header_of(&backend, &manifest, &tree, entry.child())
-                .await
-                .unwrap();
-            leaves.push((header.entry_count(), entry.child()));
+        for (child, _) in scan_child_entries(&backend, &manifest, &tree, pk(1)).await {
+            let header = header_of(&backend, &manifest, &tree, child).await.unwrap();
+            leaves.push((header.entry_count(), child));
         }
         let (_, leaf) = leaves.into_iter().max().unwrap();
         complete_split(&backend, &manifest, &tree, leaf, 0, &executor).await;
@@ -295,7 +290,7 @@ async fn sibling_and_distinct_parent_splits_and_missing_edge_corruption() {
     let parents: Vec<_> = scan_child_entries(&backend, &manifest, &tree, pk(1))
         .await
         .into_iter()
-        .map(|entry| entry.child())
+        .map(|(child, _)| child)
         .collect();
     assert_eq!(parents.len(), 2);
     let (parent_a, parent_b) = (parents[0], parents[1]);
@@ -305,14 +300,14 @@ async fn sibling_and_distinct_parent_splits_and_missing_edge_corruption() {
         let manifest = &manifest;
         let tree = &tree;
         async move {
-            for entry in scan_child_entries(backend, manifest, tree, parent).await {
-                if header_of(backend, manifest, tree, entry.child())
+            for (child, _) in scan_child_entries(backend, manifest, tree, parent).await {
+                if header_of(backend, manifest, tree, child)
                     .await
                     .unwrap()
                     .entry_count()
                     > 4
                 {
-                    return entry.child();
+                    return child;
                 }
             }
             panic!("expected an overfull leaf under {parent:?}");
@@ -321,10 +316,7 @@ async fn sibling_and_distinct_parent_splits_and_missing_edge_corruption() {
     let leaf_a = pick_overfull_child(parent_a).await;
     let leaf_b = pick_overfull_child(parent_b).await;
 
-    advance(&backend, &manifest, &tree, leaf_a, &executor).await;
-    advance(&backend, &manifest, &tree, leaf_b, &executor).await;
-
-    // Pre-cancelled advance stops before scanning the source Leaf for training.
+    // Pre-cancelled advance stops before scanning the Ready source Leaf for training.
     let cancellation = tokio_util::sync::CancellationToken::new();
     cancellation.cancel();
     let cancelled = GraphMaintenance::new(&config, cancellation);
@@ -334,7 +326,6 @@ async fn sibling_and_distinct_parent_splits_and_missing_edge_corruption() {
         &manifest,
         &tree,
         leaf_a,
-        1000,
         &RetryPolicy::for_fixup(&config),
         Some(&cancelled),
     )
@@ -343,7 +334,7 @@ async fn sibling_and_distinct_parent_splits_and_missing_edge_corruption() {
     assert_eq!(err.kind(), ErrorKind::Cancelled);
     assert_eq!(backend.operation_counts().scan, scans);
 
-    // A missing incoming edge on `leaf_a` fails closed as Corruption.
+    // A missing incoming edge on `leaf_a` fails closed as Corruption during exposure.
     let edge_a = Bytes::from(child_entry_key(
         manifest.logical_index_id(),
         &tree,
@@ -359,7 +350,6 @@ async fn sibling_and_distinct_parent_splits_and_missing_edge_corruption() {
         &manifest,
         &tree,
         leaf_a,
-        1000,
         &RetryPolicy::for_fixup(&config),
         Some(&executor),
     )
@@ -369,6 +359,12 @@ async fn sibling_and_distinct_parent_splits_and_missing_edge_corruption() {
     let mut raw = backend.begin_write().await.unwrap();
     raw.put(edge_a, saved_edge_a).await.unwrap();
     raw.commit().await.unwrap();
+
+    // Expose both targets sequentially (standalone advance without RuntimeInner
+    // reserves keys from TreeManifest), then drain and finalize concurrently
+    // under distinct parents with zero cross-parent write retries.
+    advance(&backend, &manifest, &tree, leaf_a, &executor).await;
+    advance(&backend, &manifest, &tree, leaf_b, &executor).await;
 
     // Distinct parent completions incur zero cross-parent write retries.
     let retries_before = aborted_commits(&backend);
@@ -435,11 +431,9 @@ async fn online_maintenance_creates_and_drops_graph_async_across_min_nodes_thres
         < GRAPH_MIN_NODES - 1
     {
         let mut leaves = Vec::new();
-        for entry in scan_child_entries(&backend, &manifest, &tree, pk(1)).await {
-            let hdr = header_of(&backend, &manifest, &tree, entry.child())
-                .await
-                .unwrap();
-            leaves.push((hdr.entry_count(), entry.child()));
+        for (child, _) in scan_child_entries(&backend, &manifest, &tree, pk(1)).await {
+            let hdr = header_of(&backend, &manifest, &tree, child).await.unwrap();
+            leaves.push((hdr.entry_count(), child));
         }
         let (_, leaf) = leaves.into_iter().max().unwrap();
         complete_split(&backend, &manifest, &tree, leaf, 0, &executor).await;
@@ -453,11 +447,9 @@ async fn online_maintenance_creates_and_drops_graph_async_across_min_nodes_thres
     // Crossing 63 -> 64 does NOT synchronously build root's graph; root stays
     // `graph_epoch == 0` until async graph maintenance builds it.
     let mut leaves = Vec::new();
-    for entry in scan_child_entries(&backend, &manifest, &tree, pk(1)).await {
-        let hdr = header_of(&backend, &manifest, &tree, entry.child())
-            .await
-            .unwrap();
-        leaves.push((hdr.entry_count(), entry.child()));
+    for (child, _) in scan_child_entries(&backend, &manifest, &tree, pk(1)).await {
+        let hdr = header_of(&backend, &manifest, &tree, child).await.unwrap();
+        leaves.push((hdr.entry_count(), child));
     }
     let (_, leaf_to_split) = leaves.into_iter().max().unwrap();
     complete_split(&backend, &manifest, &tree, leaf_to_split, 0, &executor).await;
@@ -507,7 +499,7 @@ async fn online_maintenance_creates_and_drops_graph_async_across_min_nodes_thres
         .await
         .first()
         .unwrap()
-        .child();
+        .0;
     let mut raw = backend.begin_read().await.unwrap();
     let page = raw
         .scan(
@@ -628,21 +620,19 @@ async fn pre_ready_target_builds_crash_resume_and_livelock_free_graph_commit() {
         < 141
     {
         let mut leaves = Vec::new();
-        for entry in scan_child_entries(&backend, &manifest, &tree, pk(1)).await {
-            let hdr = header_of(&backend, &manifest, &tree, entry.child())
-                .await
-                .unwrap();
-            leaves.push((hdr.entry_count(), entry.child()));
+        for (child, _) in scan_child_entries(&backend, &manifest, &tree, pk(1)).await {
+            let hdr = header_of(&backend, &manifest, &tree, child).await.unwrap();
+            leaves.push((hdr.entry_count(), child));
         }
         let (_, leaf) = leaves.into_iter().max().unwrap();
         complete_split(&backend, &manifest, &tree, leaf, 0, &executor).await;
     }
 
-    // Begin + expose + drain level-2 root pk(1) via low-level `split::drain_batch`
-    // until `source.entry_count == 0`, stopping BEFORE pre-Ready builds / finalize!
+    // Atomically expose + drain level-2 root pk(1) via low-level
+    // `split::drain_batch` until `source.entry_count == 0`, stopping BEFORE
+    // pre-Ready builds / finalize!
     advance(&backend, &manifest, &tree, pk(1), &executor).await;
-    advance(&backend, &manifest, &tree, pk(1), &executor).await;
-    let PartitionTransition::DrainingSplit { left, right, .. } =
+    let PartitionTransition::DrainingSplit { left, right } =
         state_of(&backend, &manifest, &tree, pk(1)).await.unwrap()
     else {
         panic!("root must be DrainingSplit");
@@ -737,12 +727,12 @@ async fn pre_ready_target_builds_crash_resume_and_livelock_free_graph_commit() {
                 .unwrap();
         }
         for parent in [left, right] {
-            for entry in scan_child_entries(&backend, &manifest, &tree, parent).await {
-                if header_of(&backend, &manifest, &tree, entry.child())
+            for (child, _) in scan_child_entries(&backend, &manifest, &tree, parent).await {
+                if header_of(&backend, &manifest, &tree, child)
                     .await
                     .is_some_and(|h| h.entry_count() > 2)
                 {
-                    complete_split(&backend, &manifest, &tree, entry.child(), 0, &executor).await;
+                    complete_split(&backend, &manifest, &tree, child, 0, &executor).await;
                 }
             }
         }
@@ -844,11 +834,9 @@ async fn child_delta_rolling_window_eviction_corruption_and_graph_epoch_upgrade(
         < GRAPH_MIN_NODES
     {
         let mut leaves = Vec::new();
-        for entry in scan_child_entries(&backend, &manifest, &tree, pk(1)).await {
-            let hdr = header_of(&backend, &manifest, &tree, entry.child())
-                .await
-                .unwrap();
-            leaves.push((hdr.entry_count(), entry.child()));
+        for (child, _) in scan_child_entries(&backend, &manifest, &tree, pk(1)).await {
+            let hdr = header_of(&backend, &manifest, &tree, child).await.unwrap();
+            leaves.push((hdr.entry_count(), child));
         }
         let (_, leaf) = leaves.into_iter().max().unwrap();
         complete_split(&backend, &manifest, &tree, leaf, 0, &executor).await;
@@ -897,12 +885,12 @@ async fn child_delta_rolling_window_eviction_corruption_and_graph_epoch_upgrade(
                     .await
                     .unwrap();
             }
-            for entry in scan_child_entries(&backend, &manifest, &tree, pk(1)).await {
-                if header_of(&backend, &manifest, &tree, entry.child())
+            for (child, _) in scan_child_entries(&backend, &manifest, &tree, pk(1)).await {
+                if header_of(&backend, &manifest, &tree, child)
                     .await
                     .is_some_and(|h| h.entry_count() > 2)
                 {
-                    complete_split(&backend, &manifest, &tree, entry.child(), 0, executor).await;
+                    complete_split(&backend, &manifest, &tree, child, 0, executor).await;
                     break;
                 }
             }
@@ -1103,7 +1091,8 @@ async fn child_delta_rolling_window_eviction_corruption_and_graph_epoch_upgrade(
         latest_hdr.level(),
         latest_hdr.entry_count(),
         latest_hdr.cache_epoch(),
-        latest_hdr.state(),
+        latest_hdr.parent_hint(),
+        latest_hdr.transition(),
         latest_hdr.child_edits(),
         latest_hdr.graph_epoch(),
         latest_hdr.graph_edits(),
@@ -1245,11 +1234,9 @@ async fn warm_catchup_and_cold_load_are_bit_identical_across_bridging_delta_hard
         < 72
     {
         let mut leaves = Vec::new();
-        for entry in scan_child_entries(&backend, &manifest, &tree, pk(1)).await {
-            let hdr = header_of(&backend, &manifest, &tree, entry.child())
-                .await
-                .unwrap();
-            leaves.push((hdr.entry_count(), entry.child()));
+        for (child, _) in scan_child_entries(&backend, &manifest, &tree, pk(1)).await {
+            let hdr = header_of(&backend, &manifest, &tree, child).await.unwrap();
+            leaves.push((hdr.entry_count(), child));
         }
         let (_, leaf) = leaves.into_iter().max().unwrap();
         complete_split(&backend, &manifest, &tree, leaf, 0, &executor).await;
@@ -1296,7 +1283,7 @@ async fn warm_catchup_and_cold_load_are_bit_identical_across_bridging_delta_hard
         .iter()
         .step_by(9)
         .take(8)
-        .map(|e| e.child())
+        .map(|(child, _)| *child)
         .collect();
     let mut doomed_ids = Vec::new();
     for item in page.items() {
@@ -1330,12 +1317,12 @@ async fn warm_catchup_and_cold_load_are_bit_identical_across_bridging_delta_hard
                 .await
                 .unwrap();
         }
-        for entry in scan_child_entries(&backend, &manifest, &tree, pk(1)).await {
-            if header_of(&backend, &manifest, &tree, entry.child())
+        for (child, _) in scan_child_entries(&backend, &manifest, &tree, pk(1)).await {
+            if header_of(&backend, &manifest, &tree, child)
                 .await
                 .is_some_and(|h| h.entry_count() > 2)
             {
-                complete_split(&backend, &manifest, &tree, entry.child(), 0, &executor).await;
+                complete_split(&backend, &manifest, &tree, child, 0, &executor).await;
             }
         }
     }
@@ -1426,12 +1413,12 @@ async fn warm_catchup_and_cold_load_are_bit_identical_across_bridging_delta_hard
                 .await
                 .unwrap();
         }
-        for entry in scan_child_entries(&backend, &manifest, &tree, pk(1)).await {
-            if header_of(&backend, &manifest, &tree, entry.child())
+        for (child, _) in scan_child_entries(&backend, &manifest, &tree, pk(1)).await {
+            if header_of(&backend, &manifest, &tree, child)
                 .await
                 .is_some_and(|h| h.entry_count() > 2)
             {
-                complete_split(&backend, &manifest, &tree, entry.child(), 0, &executor).await;
+                complete_split(&backend, &manifest, &tree, child, 0, &executor).await;
             }
         }
     }
@@ -1443,4 +1430,261 @@ async fn warm_catchup_and_cold_load_are_bit_identical_across_bridging_delta_hard
 
     cold_runtime.shutdown().await.unwrap();
     warm_runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn atomic_leaf_split_updates_local_graph_parent_with_single_delta_and_triggers_drift_rebuild()
+{
+    use ktann::storage::keys::maintenance_hint_key;
+
+    let backend = MemoryBackend::default();
+    let runtime_config = RuntimeConfig::default()
+        .with_maintenance(0, 1)
+        .unwrap()
+        .with_partition_cache_bytes(64 << 20)
+        .unwrap();
+    let runtime = Runtime::new(backend.clone(), runtime_config.clone()).unwrap();
+    let index = runtime
+        .create_index(
+            "atomic-leaf-graph-compat",
+            IndexConfig::new(2, Metric::L2)
+                .unwrap()
+                .with_leaf_partition_entries(1, 2)
+                .unwrap()
+                .with_internal_partition_entries(1, 512)
+                .unwrap()
+                .with_local_graph(LocalGraphConfig::new(4, 32, [61; 32]).unwrap()),
+        )
+        .await
+        .unwrap();
+
+    let mut next_id = 0_u64;
+    for _ in 0..140 {
+        index
+            .upsert(
+                Record::new(
+                    Bytes::copy_from_slice(&next_id.to_be_bytes()),
+                    vec![next_id as f32, ((next_id * 7) % 13) as f32],
+                    vec![],
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        next_id += 1;
+    }
+    let manifest = read_manifest(&backend, index.logical_index_id()).await;
+    let tree = TreeKey::encode(&[], &[]).unwrap();
+    let executor =
+        GraphMaintenance::new(&runtime_config, tokio_util::sync::CancellationToken::new());
+    let retry = RetryPolicy::for_fixup(&runtime_config);
+
+    // Grow root pk(1) to GRAPH_MIN_NODES and build its initial Local HNSW graph.
+    complete_split(&backend, &manifest, &tree, pk(1), 2, &executor).await;
+    while header_of(&backend, &manifest, &tree, pk(1))
+        .await
+        .unwrap()
+        .entry_count()
+        < GRAPH_MIN_NODES
+    {
+        let mut leaves = Vec::new();
+        for (child, _) in scan_child_entries(&backend, &manifest, &tree, pk(1)).await {
+            let hdr = header_of(&backend, &manifest, &tree, child).await.unwrap();
+            leaves.push((hdr.entry_count(), child));
+        }
+        let (_, leaf) = leaves.into_iter().max().unwrap();
+        complete_split(&backend, &manifest, &tree, leaf, 0, &executor).await;
+    }
+    graph::advance(&backend, &manifest, &tree, pk(1), &retry, &executor)
+        .await
+        .unwrap();
+
+    // Warm the PartitionCache at the freshly built graph epoch.
+    let hnsw_opts = SearchOptions::default()
+        .with_routing_mode(RoutingMode::PartitionLocalHnsw)
+        .with_ef_search(32)
+        .unwrap()
+        .with_leaf_beam_size(8)
+        .unwrap();
+    let _ = index
+        .search(
+            SearchRequest::new(vec![15.0, 3.0], 5)
+                .unwrap()
+                .with_options(hnsw_opts),
+        )
+        .await
+        .unwrap();
+
+    // Overfill one leaf under pk(1) and split it atomically in 1 step / 1 write txn.
+    for k in 0..3_u64 {
+        let id = next_id;
+        next_id += 1;
+        index
+            .upsert(
+                Record::new(
+                    Bytes::copy_from_slice(&id.to_be_bytes()),
+                    vec![15.0 + k as f32 * 0.01, 3.0],
+                    vec![],
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+    let mut target_leaf = None;
+    for (child, _) in scan_child_entries(&backend, &manifest, &tree, pk(1)).await {
+        if header_of(&backend, &manifest, &tree, child)
+            .await
+            .is_some_and(|h| h.entry_count() > 2)
+        {
+            target_leaf = Some(child);
+            break;
+        }
+    }
+    let target_leaf = target_leaf.expect("overfull leaf under root");
+
+    let parent_before = header_of(&backend, &manifest, &tree, pk(1)).await.unwrap();
+    backend.reset_operation_counts();
+    let step = split::advance(&backend, &manifest, &tree, target_leaf, &retry)
+        .await
+        .unwrap();
+    let split_counts = backend.operation_counts();
+    assert_eq!(split_counts.begin_write, 1);
+    let split::Advance::Completed {
+        left,
+        right,
+        parent: Some(parent_pk),
+    } = step
+    else {
+        panic!("expected 1-txn atomic leaf split, got {step:?}");
+    };
+    assert_eq!(parent_pk, pk(1));
+
+    let parent_after = header_of(&backend, &manifest, &tree, pk(1)).await.unwrap();
+    assert_eq!(parent_after.cache_epoch(), parent_before.cache_epoch() + 1);
+    assert_eq!(parent_after.child_edits(), parent_before.child_edits() + 3);
+    assert_eq!(parent_after.graph_epoch(), parent_before.graph_epoch());
+
+    // Verify the single +2/-1 ChildDelta at parent_after.cache_epoch().
+    let mut raw = backend.begin_read().await.unwrap();
+    let delta_bytes = raw
+        .get(Bytes::from(child_delta_key(
+            index.logical_index_id(),
+            &tree,
+            pk(1),
+            parent_after.cache_epoch(),
+        )))
+        .await
+        .unwrap()
+        .expect("single +2/-1 ChildDelta persisted");
+    drop(raw);
+    let codec = ValueCodec::for_index(&manifest);
+    let PersistentValue::ChildDelta(delta) = codec
+        .decode(
+            &LogicalKey::ChildDelta {
+                index: index.logical_index_id(),
+                tree_key: tree.clone(),
+                partition: pk(1),
+                epoch: parent_after.cache_epoch(),
+            },
+            delta_bytes,
+        )
+        .unwrap()
+    else {
+        panic!("expected ChildDelta");
+    };
+    let mut expected_added = vec![left, right];
+    expected_added.sort_unstable();
+    assert_eq!(delta.added(), expected_added.as_slice());
+    assert_eq!(delta.removed(), &[target_leaf]);
+
+    // Warm PartitionCache catches up across the single +2/-1 ChildDelta with
+    // zero GraphDescriptor reads and zero full ChildEntry scans.
+    backend.reset_operation_counts();
+    let warm_res = index
+        .search(
+            SearchRequest::new(vec![15.0, 3.0], 5)
+                .unwrap()
+                .with_options(hnsw_opts),
+        )
+        .await
+        .unwrap();
+    let warm_counts = backend.operation_counts();
+    assert_eq!(warm_res.hits.len(), 5);
+    assert_eq!(warm_counts.get, 0);
+    assert_eq!(warm_counts.batch_scan, 0);
+    assert!(warm_counts.scan >= 1);
+
+    // Keep splitting leaves atomically until parent crosses graph_drift_soft,
+    // persisting MaintenanceHint(pk(1)) and triggering async graph rebuild.
+    let hint_key = Bytes::from(maintenance_hint_key(index.logical_index_id(), &tree, pk(1)));
+    let mut splits = 0_usize;
+    loop {
+        let cur = header_of(&backend, &manifest, &tree, pk(1)).await.unwrap();
+        if cur.child_edits().saturating_sub(cur.graph_edits())
+            >= graph_drift_soft(cur.entry_count())
+        {
+            break;
+        }
+        assert!(splits < 64, "parent never crossed soft drift");
+        for k in 0..3_u64 {
+            let id = next_id;
+            next_id += 1;
+            index
+                .upsert(
+                    Record::new(
+                        Bytes::copy_from_slice(&id.to_be_bytes()),
+                        vec![20.0 + (splits as f32) * 0.25 + (k as f32) * 0.01, 4.0],
+                        vec![],
+                    )
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+        for (child, _) in scan_child_entries(&backend, &manifest, &tree, pk(1)).await {
+            if header_of(&backend, &manifest, &tree, child)
+                .await
+                .is_some_and(|h| h.entry_count() > 2)
+            {
+                let res = split::advance(&backend, &manifest, &tree, child, &retry)
+                    .await
+                    .unwrap();
+                assert!(matches!(res, split::Advance::Completed { .. }));
+                splits += 1;
+                break;
+            }
+        }
+    }
+    let drifted = header_of(&backend, &manifest, &tree, pk(1)).await.unwrap();
+    let mut raw = backend.begin_read().await.unwrap();
+    assert!(
+        raw.get(hint_key.clone()).await.unwrap().is_some(),
+        "crossing soft drift during atomic leaf split must persist MaintenanceHint(parent)"
+    );
+    drop(raw);
+
+    let rebuilt = graph::advance(&backend, &manifest, &tree, pk(1), &retry, &executor)
+        .await
+        .unwrap();
+    assert_eq!(
+        rebuilt,
+        graph::Advance::Built {
+            graph_epoch: drifted.cache_epoch()
+        }
+    );
+    let mut raw = backend.begin_read().await.unwrap();
+    assert!(
+        raw.get(hint_key).await.unwrap().is_none(),
+        "async graph rebuild must clear parent MaintenanceHint"
+    );
+    drop(raw);
+
+    let report = index.verify(VerifyOptions::default()).await.unwrap();
+    assert!(
+        report.complete && report.issues.is_empty(),
+        "{:?}",
+        report.issues
+    );
+    runtime.shutdown().await.unwrap();
 }

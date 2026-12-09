@@ -3,14 +3,18 @@
 //! Each `(LogicalIndexId, TreeKey, PartitionKey)` occupies at most one
 //! admission slot across pending and running work. Capacity, worker count,
 //! retry backoff, and steps per execution are bounded. Active indexes register
-//! for bounded, cursor-resuming scans of their persistent `MaintenanceHint`
-//! prefix (`0x07`) on open, idempotent reopen, queue saturation, deferred
-//! recovery-age expiry, per-tree topology-blocked completion, capped
-//! transient-error backoff, and optional low-frequency jittered background
-//! sweeps. Only one idle worker owns the wakeup timer at a time (eliminating
-//! W-worker thundering herds), tracked indexes scan round-robin, and scanned
-//! hint pages shuffle before admission to prevent multi-writer stampedes. The
-//! split and merge state machines live in [`crate::maintenance`].
+//! for bounded, 2-phase randomized wraparound ring scans over their `u16`
+//! hash-sharded persistent `MaintenanceHint` prefix (`0x07`) on open,
+//! idempotent reopen, queue saturation, deferred remote-progress probe expiry,
+//! per-tree topology-blocked completion, capped transient-error backoff, and
+//! optional low-frequency jittered background sweeps. External rediscovery of
+//! in-flight `DrainingSplit` or `Merging` partitions uses a clock-free
+//! `(state, entry_count, built_target_graphs)` progress probe before taking
+//! over, eliminating wall-clock skew sensitivity and multi-writer thrashing.
+//! Only one idle worker owns the wakeup timer at a time (eliminating W-worker
+//! thundering herds), tracked indexes scan round-robin, and scanned hint pages
+//! shuffle before admission to prevent multi-writer stampedes. The split and
+//! merge state machines live in [`crate::maintenance`].
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
@@ -20,19 +24,17 @@ use std::time::{Duration, Instant};
 use tracing::{Instrument as _, Span};
 use xxhash_rust::xxh3::xxh3_64;
 
-use crate::api::{ErrorKind, LogicalIndexId, PartitionKey, Result, RuntimeConfig};
+use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result, RuntimeConfig};
 use crate::maintenance::{fixup as maintenance_fixup, graph, merge, split};
 use crate::observe::labels::{FixupAdmission, FixupExecution, FixupKind, FixupStepResult};
 use crate::observe::{metrics, trace};
-use crate::storage::backend::{Backend, ScanLimits};
-use crate::storage::keys::TreeKey;
-use crate::storage::values::IndexManifest;
-use crate::storage::{LogicalScanCursor, maintenance_hints};
+use crate::storage::backend::{Backend, ReadOps, ScanLimits};
+use crate::storage::keys::{LogicalKey, TreeKey};
+use crate::storage::values::{IndexManifest, PartitionState, PartitionTransition, expect_header};
+use crate::storage::{LogicalRange, LogicalScanCursor, ReadLogicalTxn, maintenance_hints};
 
 use super::RuntimeInner;
-use super::lifecycle::{
-    RetryPolicy, backoff_interval, full_jitter, half_jitter, next_jitter_word, now_unix_millis,
-};
+use super::lifecycle::{RetryPolicy, backoff_interval, full_jitter, half_jitter, next_jitter_word};
 use super::{reads, writes};
 
 /// Maximum active Logical Indexes tracked for persistent hint recovery.
@@ -76,11 +78,21 @@ struct SaturatedRecovery {
     attempt: u32,
 }
 
+/// Active 2-phase wraparound ring scan over the `u16` hash-sharded
+/// `MaintenanceHint` buckets: phase 1 scans `[start_bucket..=u16::MAX]`, then
+/// phase 2 wraps through `[0..start_bucket)` whenever `start_bucket > 0`.
+struct RingScanState {
+    start_bucket: u16,
+    wrapped: bool,
+    cursor: Option<LogicalScanCursor>,
+    saw_any_hint: bool,
+}
+
 /// Per-index persistent `MaintenanceHint` recovery scan state.
 struct TrackedIndex {
     manifest: Arc<IndexManifest>,
-    /// Resumable cursor inside `LogicalRange::maintenance_hints(manifest)`.
-    cursor: Option<LogicalScanCursor>,
+    /// Active 2-phase wraparound ring scan state, or `None` between sweeps.
+    ring_scan: Option<RingScanState>,
     scan_need: ScanNeed,
     /// True while one worker is scanning a page for this index.
     scanning: bool,
@@ -109,7 +121,7 @@ impl TrackedIndex {
     ) -> Self {
         Self {
             manifest,
-            cursor: None,
+            ring_scan: None,
             scan_need: if scan_now {
                 ScanNeed::Now
             } else {
@@ -128,7 +140,7 @@ impl TrackedIndex {
 
     fn is_idle(&self) -> bool {
         !self.scanning
-            && self.cursor.is_none()
+            && self.ring_scan.is_none()
             && matches!(self.scan_need, ScanNeed::None)
             && self.blocked_count == 0
             && !self.blocked_overflow
@@ -136,7 +148,7 @@ impl TrackedIndex {
 
     fn is_due(&self, now: Instant) -> bool {
         !self.scanning
-            && (self.cursor.is_some()
+            && (self.ring_scan.is_some()
                 || matches!(self.scan_need, ScanNeed::Now)
                 || matches!(self.scan_need, ScanNeed::At(at) if at <= now))
     }
@@ -257,8 +269,21 @@ const fn is_transient_fixup_error(kind: ErrorKind) -> bool {
 struct ScanJob {
     index: LogicalIndexId,
     manifest: Arc<IndexManifest>,
+    start_bucket: u16,
+    wrapped: bool,
     cursor: Option<LogicalScanCursor>,
+    saw_any_hint: bool,
     item_limit: usize,
+}
+
+impl ScanJob {
+    fn range(&self) -> LogicalRange {
+        if self.wrapped {
+            LogicalRange::maintenance_hints_bucket_range(&self.manifest, 0, Some(self.start_bucket))
+        } else {
+            LogicalRange::maintenance_hints_bucket_range(&self.manifest, self.start_bucket, None)
+        }
+    }
 }
 
 /// Next worker action when the in-memory Fixup queue is empty.
@@ -276,12 +301,44 @@ struct FixupKey {
     partition: PartitionKey,
 }
 
+/// Where an admitted Fixup originated, controlling whether the clock-free
+/// remote-progress probe applies before mutating an in-flight partition.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FixupOrigin {
+    /// Offered locally by this process (foreground mutation, follow-up,
+    /// unblock re-offer, yielded continuation, or transient-error retry of a
+    /// locally owned partition) — never deferred by the remote progress probe.
+    Local,
+    /// Rediscovered externally from persistent `MaintenanceHint` rows.
+    HintScan,
+}
+
 /// One admitted Fixup carrying its offering handle's Manifest identity.
 struct FixupOffer {
     key: FixupKey,
     manifest: Arc<IndexManifest>,
-    /// A yielded worker keeps advancing without waiting for recovery age.
-    continuing: bool,
+    origin: FixupOrigin,
+}
+
+/// Clock-free progress observation for one externally rediscovered in-flight
+/// `DrainingSplit` or `Merging` partition.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ObservedProgress {
+    state: PartitionState,
+    entry_count: u32,
+    built_target_graphs: u8,
+    ready_at: Instant,
+    /// Deadline after which an unrevisited observation (e.g., a partition that
+    /// completed remotely and lost its hint) may be evicted to free capacity.
+    stale_at: Instant,
+}
+
+/// Result of consulting the bounded remote-progress probe before taking over
+/// an externally rediscovered `DrainingSplit` or `Merging` partition.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProbeDecision {
+    Defer(Duration),
+    TakeOver,
 }
 
 /// Cumulative, privacy-safe observations of the process-local Fixup queue.
@@ -347,6 +404,7 @@ impl AdmissionBatch {
 /// Post-execution hint-recovery action derived from one bounded [`drive`] pass.
 enum RecoveryAction {
     None,
+    Yielded,
     Defer(Duration),
     WaitForCompletion,
     TopologyCompleted,
@@ -359,6 +417,7 @@ struct FixupOutcome {
     action: RecoveryAction,
     followups: Vec<PartitionKey>,
     made_progress: bool,
+    attempted_write: bool,
 }
 
 impl FixupOutcome {
@@ -368,6 +427,7 @@ impl FixupOutcome {
             action: RecoveryAction::None,
             followups: Vec::new(),
             made_progress: false,
+            attempted_write: false,
         }
     }
 
@@ -413,6 +473,16 @@ pub(crate) struct FixupQueue {
     /// Global monotonic counter backing per-index `topology_epoch` (including
     /// untracked indexes so racing completions never strand `WaitForCompletion`).
     topology_epoch: u64,
+    /// Bounded map (`<= capacity`) of clock-free progress snapshots for
+    /// externally rediscovered in-flight `DrainingSplit` / `Merging` partitions.
+    /// Protects fresh entries (`now < stale_at`) against thrashing when more
+    /// than `capacity` remote partitions stall simultaneously, evicting only
+    /// stale entries once `now >= stale_at`.
+    observed_progress: HashMap<FixupKey, ObservedProgress>,
+    /// Bounded LRU set (`<= capacity`) of partitions owned by this process
+    /// (locally offered, actively progressed, or taken over) so same-process
+    /// transient-error rescans resume immediately without remote deferral.
+    locally_owned: HashMap<FixupKey, u64>,
 }
 
 impl FixupQueue {
@@ -432,7 +502,130 @@ impl FixupQueue {
             closed: false,
             touch_seq: 0,
             topology_epoch: 0,
+            observed_progress: HashMap::new(),
+            locally_owned: HashMap::new(),
         }
+    }
+
+    fn mark_locally_owned(&mut self, key: FixupKey) {
+        self.observed_progress.remove(&key);
+        self.touch_seq = self.touch_seq.saturating_add(1);
+        let seq = self.touch_seq;
+        if let Some(touched) = self.locally_owned.get_mut(&key) {
+            *touched = seq;
+            return;
+        }
+        if self.locally_owned.len() >= self.capacity
+            && let Some(victim) = self
+                .locally_owned
+                .iter()
+                .min_by_key(|(_, touched)| **touched)
+                .map(|(k, _)| k.clone())
+        {
+            self.locally_owned.remove(&victim);
+        }
+        self.locally_owned.insert(key, seq);
+    }
+
+    fn try_insert_observed_progress(
+        &mut self,
+        key: FixupKey,
+        snapshot: ObservedProgress,
+        now: Instant,
+    ) {
+        if let Some(existing) = self.observed_progress.get_mut(&key) {
+            *existing = snapshot;
+            return;
+        }
+        if self.observed_progress.len() >= self.capacity {
+            let Some(victim) = self
+                .observed_progress
+                .iter()
+                .filter(|(_, entry)| now >= entry.stale_at)
+                .min_by_key(|(_, entry)| entry.stale_at)
+                .map(|(k, _)| k.clone())
+            else {
+                return;
+            };
+            self.observed_progress.remove(&victim);
+        }
+        self.observed_progress.insert(key, snapshot);
+    }
+
+    /// Evaluates the clock-free `(state, entry_count, built_target_graphs)`
+    /// progress probe for an externally rediscovered `DrainingSplit` or
+    /// `Merging` partition.
+    fn probe_remote_progress(
+        &mut self,
+        key: &FixupKey,
+        state: PartitionState,
+        entry_count: u32,
+        built_target_graphs: u8,
+        probe_interval: Duration,
+        now: Instant,
+    ) -> ProbeDecision {
+        debug_assert!(matches!(
+            state,
+            PartitionState::DrainingSplit | PartitionState::Merging
+        ));
+        if probe_interval.is_zero() || self.locally_owned.contains_key(key) {
+            self.mark_locally_owned(key.clone());
+            return ProbeDecision::TakeOver;
+        }
+        let jittered_wait = |interval: Duration| -> Duration {
+            let extra = interval / 4;
+            if extra.is_zero() {
+                interval
+            } else {
+                interval.saturating_add(full_jitter(extra, next_jitter_word()))
+            }
+        };
+        if let Some(prev) = self.observed_progress.get_mut(key) {
+            let progressed = entry_count < prev.entry_count
+                || state != prev.state
+                || built_target_graphs > prev.built_target_graphs;
+            if progressed {
+                let wait = jittered_wait(probe_interval);
+                let ready_at = now + wait;
+                prev.state = state;
+                prev.entry_count = entry_count;
+                prev.built_target_graphs = built_target_graphs;
+                prev.ready_at = ready_at;
+                prev.stale_at = ready_at.checked_add(probe_interval).unwrap_or(ready_at);
+                return ProbeDecision::Defer(wait);
+            }
+            if now < prev.ready_at {
+                return ProbeDecision::Defer(prev.ready_at.saturating_duration_since(now));
+            }
+            // No progress over at least one full probe interval: remote writer
+            // stalled or crashed; evict probe entry, claim local ownership, and
+            // take over immediately.
+            self.mark_locally_owned(key.clone());
+            return ProbeDecision::TakeOver;
+        }
+
+        // First sight on external hint scan: record observation (evicting only
+        // stale entries if full so fresh entries deterministically reach
+        // TakeOver without LRU thrashing) and defer without write locks.
+        let wait = jittered_wait(probe_interval);
+        let ready_at = now + wait;
+        self.try_insert_observed_progress(
+            key.clone(),
+            ObservedProgress {
+                state,
+                entry_count,
+                built_target_graphs,
+                ready_at,
+                stale_at: ready_at.checked_add(probe_interval).unwrap_or(ready_at),
+            },
+            now,
+        );
+        ProbeDecision::Defer(wait)
+    }
+
+    fn clear_partition_tracking(&mut self, key: &FixupKey) {
+        self.observed_progress.remove(key);
+        self.locally_owned.remove(key);
     }
 
     fn topology_epoch_for(&self, index: LogicalIndexId) -> u64 {
@@ -508,13 +701,15 @@ impl FixupQueue {
 
     fn unregister_index(&mut self, index: LogicalIndexId) {
         self.tracked_indexes.remove(&index);
+        self.observed_progress.retain(|key, _| key.index != index);
+        self.locally_owned.retain(|key, _| key.index != index);
         if self.tracked_indexes.is_empty() {
             self.next_sweep_at = None;
         }
     }
 
     /// Returns the number of tracked indexes that currently have a due scan
-    /// (`cursor`, `ScanNeed::Now`, `ScanNeed::At(t <= now)`, or idle when a
+    /// (`ring_scan`, `ScanNeed::Now`, `ScanNeed::At(t <= now)`, or idle when a
     /// periodic background sweep is due). Future timers (`t > now`) are excluded.
     fn due_scan_count(&self, now: Instant) -> u64 {
         let sweep_due =
@@ -525,7 +720,7 @@ impl FixupQueue {
                 entry.is_due(now)
                     || (sweep_due
                         && !entry.scanning
-                        && entry.cursor.is_none()
+                        && entry.ring_scan.is_none()
                         && matches!(entry.scan_need, ScanNeed::None))
             })
             .count() as u64
@@ -547,7 +742,7 @@ impl FixupQueue {
                 self.next_sweep_at = Some(now + half_jitter(interval));
                 for entry in self.tracked_indexes.values_mut() {
                     if !entry.scanning
-                        && entry.cursor.is_none()
+                        && entry.ring_scan.is_none()
                         && matches!(entry.scan_need, ScanNeed::None)
                     {
                         entry.scan_need = ScanNeed::Now;
@@ -564,7 +759,7 @@ impl FixupQueue {
         let mut earliest: Option<Instant> = None;
         for entry in self.tracked_indexes.values() {
             if !entry.scanning
-                && entry.cursor.is_none()
+                && entry.ring_scan.is_none()
                 && let ScanNeed::At(at) = entry.scan_need
                 && at > now
             {
@@ -663,12 +858,15 @@ impl FixupQueue {
             if entry.scanning {
                 continue;
             }
-            if let Some(cursor) = entry.cursor.take() {
+            if let Some(ring) = entry.ring_scan.take() {
                 entry.scanning = true;
                 return Some(ScanJob {
                     index,
                     manifest: Arc::clone(&entry.manifest),
-                    cursor: Some(cursor),
+                    start_bucket: ring.start_bucket,
+                    wrapped: ring.wrapped,
+                    cursor: ring.cursor,
+                    saw_any_hint: ring.saw_any_hint,
                     item_limit,
                 });
             }
@@ -679,10 +877,14 @@ impl FixupQueue {
                     entry.scan_need = ScanNeed::None;
                     entry.error_rescan_pending = false;
                     entry.scanning = true;
+                    let start_bucket = next_jitter_word() as u16;
                     return Some(ScanJob {
                         index,
                         manifest: Arc::clone(&entry.manifest),
+                        start_bucket,
+                        wrapped: false,
                         cursor: None,
+                        saw_any_hint: false,
                         item_limit,
                     });
                 }
@@ -693,13 +895,13 @@ impl FixupQueue {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "applies fixup execution outcome to per-index and per-tree tracking in one queue-lock pass"
+        reason = "applies fixup execution outcome to per-index, per-tree, and ownership tracking in one queue-lock pass"
     )]
     fn apply_outcome(
         &mut self,
         manifest: &Arc<IndexManifest>,
-        tree_key: &TreeKey,
-        partition: PartitionKey,
+        key: &FixupKey,
+        origin: FixupOrigin,
         started_topology_epoch: u64,
         action: RecoveryAction,
         made_progress: bool,
@@ -717,6 +919,21 @@ impl FixupQueue {
                 saturated: None,
                 unregistered: Some(index),
             };
+        }
+
+        match action {
+            RecoveryAction::None | RecoveryAction::TopologyCompleted => {
+                self.clear_partition_tracking(key);
+            }
+            RecoveryAction::Yielded => {
+                self.mark_locally_owned(key.clone());
+            }
+            RecoveryAction::Error(_) => {
+                if origin == FixupOrigin::Local || made_progress {
+                    self.mark_locally_owned(key.clone());
+                }
+            }
+            RecoveryAction::Defer(_) | RecoveryAction::WaitForCompletion => {}
         }
 
         let mut effect = OutcomeEffect::default();
@@ -739,7 +956,7 @@ impl FixupQueue {
                 entry.consecutive_error_rescans = 0;
             }
             match action {
-                RecoveryAction::None => Unblocked::None,
+                RecoveryAction::None | RecoveryAction::Yielded => Unblocked::None,
                 RecoveryAction::Defer(wait) => {
                     entry.schedule_at(now + wait);
                     Unblocked::None
@@ -749,15 +966,15 @@ impl FixupQueue {
                         // A concurrent topology completion raced with this
                         // worker's read snapshot; re-offer immediately rather
                         // than parking behind an already-delivered wakeup.
-                        Unblocked::Partitions(vec![partition])
+                        Unblocked::Partitions(vec![key.partition])
                     } else {
-                        entry.record_blocked(tree_key, partition);
+                        entry.record_blocked(&key.tree_key, key.partition);
                         Unblocked::None
                     }
                 }
                 RecoveryAction::TopologyCompleted => {
                     entry.topology_epoch = next_epoch;
-                    entry.take_unblocked(tree_key)
+                    entry.take_unblocked(&key.tree_key)
                 }
                 RecoveryAction::Error(kind) if is_transient_fixup_error(kind) => {
                     effect.saturated = entry.schedule_transient_error(index, kind, config, now);
@@ -772,7 +989,7 @@ impl FixupQueue {
                 manifest,
                 partitions
                     .into_iter()
-                    .map(|blocked| (tree_key.clone(), blocked)),
+                    .map(|blocked| (key.tree_key.clone(), blocked)),
             );
             batch.merge(reoffered);
         }
@@ -784,8 +1001,26 @@ impl FixupQueue {
     }
 
     /// Admits one offered Fixup under the deduplication and capacity policy.
-    fn offer(&mut self, key: FixupKey, manifest: &Arc<IndexManifest>) -> FixupAdmission {
+    fn offer(
+        &mut self,
+        key: FixupKey,
+        manifest: &Arc<IndexManifest>,
+        origin: FixupOrigin,
+    ) -> FixupAdmission {
         debug_assert!(!self.closed);
+        let effective_origin = match origin {
+            FixupOrigin::Local => {
+                self.mark_locally_owned(key.clone());
+                FixupOrigin::Local
+            }
+            FixupOrigin::HintScan => {
+                if self.locally_owned.contains_key(&key) {
+                    FixupOrigin::Local
+                } else {
+                    FixupOrigin::HintScan
+                }
+            }
+        };
         if self.admitted.contains(&key) {
             self.stats.duplicate = self.stats.duplicate.saturating_add(1);
             return FixupAdmission::Duplicate;
@@ -801,13 +1036,36 @@ impl FixupQueue {
         self.pending.push_back(FixupOffer {
             key,
             manifest: Arc::clone(manifest),
-            continuing: false,
+            origin: effective_origin,
         });
         self.stats.enqueued = self.stats.enqueued.saturating_add(1);
         FixupAdmission::Enqueued
     }
 
     fn offer_batch<I>(&mut self, manifest: &Arc<IndexManifest>, partitions: I) -> AdmissionBatch
+    where
+        I: IntoIterator<Item = (TreeKey, PartitionKey)>,
+    {
+        self.offer_batch_with_origin(manifest, partitions, FixupOrigin::Local)
+    }
+
+    fn offer_scanned_batch<I>(
+        &mut self,
+        manifest: &Arc<IndexManifest>,
+        partitions: I,
+    ) -> AdmissionBatch
+    where
+        I: IntoIterator<Item = (TreeKey, PartitionKey)>,
+    {
+        self.offer_batch_with_origin(manifest, partitions, FixupOrigin::HintScan)
+    }
+
+    fn offer_batch_with_origin<I>(
+        &mut self,
+        manifest: &Arc<IndexManifest>,
+        partitions: I,
+        origin: FixupOrigin,
+    ) -> AdmissionBatch
     where
         I: IntoIterator<Item = (TreeKey, PartitionKey)>,
     {
@@ -824,6 +1082,7 @@ impl FixupQueue {
                     partition,
                 },
                 manifest,
+                origin,
             ));
         }
         batch
@@ -839,10 +1098,11 @@ impl FixupQueue {
 
     fn yield_back(&mut self, offer: &FixupOffer) {
         debug_assert!(self.admitted.contains(&offer.key));
+        self.mark_locally_owned(offer.key.clone());
         self.pending.push_back(FixupOffer {
             key: offer.key.clone(),
             manifest: Arc::clone(&offer.manifest),
-            continuing: true,
+            origin: FixupOrigin::Local,
         });
     }
 
@@ -864,6 +1124,8 @@ impl FixupQueue {
         self.closed = true;
         let drained = self.drain_pending();
         self.tracked_indexes.clear();
+        self.observed_progress.clear();
+        self.locally_owned.clear();
         self.next_sweep_at = None;
         self.active_timer = None;
         drained
@@ -1064,8 +1326,9 @@ impl<B: Backend> RuntimeInner<B> {
         }
     }
 
-    /// Scans one bounded page of persisted `MaintenanceHint`s, shuffles it to
-    /// spread multi-writer load, and enqueues it.
+    /// Scans one bounded page of the active `u16` hash-sharded wraparound ring
+    /// phase, shuffles it to spread multi-writer load, advances the 2-phase
+    /// ring cursor, and enqueues discovered hints.
     async fn run_hint_scan_page(&self, job: ScanJob) {
         let Some(fixups) = &self.fixups else {
             return;
@@ -1085,9 +1348,17 @@ impl<B: Backend> RuntimeInner<B> {
             item_limit: job.item_limit.max(1),
             byte_limit: HINT_SCAN_PAGE_BYTES,
         };
+        let range = job.range();
         let scanned = async {
             let mut txn = reads::open_validated_read(backend.as_ref(), &job.manifest).await?;
-            maintenance_hints::scan_page(&mut txn, &job.manifest, job.cursor.as_ref(), limits).await
+            maintenance_hints::scan_range_page(
+                &mut txn,
+                &job.manifest,
+                &range,
+                job.cursor.as_ref(),
+                limits,
+            )
+            .await
         }
         .await;
 
@@ -1104,21 +1375,38 @@ impl<B: Backend> RuntimeInner<B> {
             let mut unregistered = None;
             let batch = match scanned {
                 Ok((hints, next_cursor)) => {
-                    let empty_full_scan =
-                        job.cursor.is_none() && next_cursor.is_none() && hints.is_empty();
+                    let saw_any_hint = job.saw_any_hint || !hints.is_empty();
                     let batch = if !queue.closed
                         && !self.maintenance_cancel.is_cancelled()
                         && self.is_accepting()
                     {
-                        queue.offer_batch(&job.manifest, hints)
+                        queue.offer_scanned_batch(&job.manifest, hints)
                     } else {
                         AdmissionBatch::default()
                     };
                     if let Some(entry) = queue.tracked_indexes.get_mut(&job.index) {
                         entry.scanning = false;
-                        entry.cursor = next_cursor;
-                        if empty_full_scan {
-                            entry.consecutive_error_rescans = 0;
+                        if let Some(cursor) = next_cursor {
+                            entry.ring_scan = Some(RingScanState {
+                                start_bucket: job.start_bucket,
+                                wrapped: job.wrapped,
+                                cursor: Some(cursor),
+                                saw_any_hint,
+                            });
+                        } else if !job.wrapped && job.start_bucket > 0 {
+                            // Phase 1 `[start_bucket..]` finished; wrap to
+                            // phase 2 `[0..start_bucket)` to complete the ring.
+                            entry.ring_scan = Some(RingScanState {
+                                start_bucket: job.start_bucket,
+                                wrapped: true,
+                                cursor: None,
+                                saw_any_hint,
+                            });
+                        } else {
+                            entry.ring_scan = None;
+                            if !saw_any_hint {
+                                entry.consecutive_error_rescans = 0;
+                            }
                         }
                     }
                     batch
@@ -1137,7 +1425,7 @@ impl<B: Backend> RuntimeInner<B> {
                     let closed = queue.closed;
                     if let Some(entry) = queue.tracked_indexes.get_mut(&job.index) {
                         entry.scanning = false;
-                        entry.cursor = None;
+                        entry.ring_scan = None;
                         if is_transient_fixup_error(error.kind())
                             && !closed
                             && !self.maintenance_cancel.is_cancelled()
@@ -1169,6 +1457,28 @@ impl<B: Backend> RuntimeInner<B> {
             metrics::fixup_backlog_delta(delta);
             self.wake_workers(batch.enqueued.saturating_sub(1));
         }
+    }
+
+    fn probe_remote_progress(
+        &self,
+        key: &FixupKey,
+        state: PartitionState,
+        entry_count: u32,
+        built_target_graphs: u8,
+        probe_interval: Duration,
+        now: Instant,
+    ) -> ProbeDecision {
+        let Some(fixups) = &self.fixups else {
+            return ProbeDecision::TakeOver;
+        };
+        lock_queue(fixups).probe_remote_progress(
+            key,
+            state,
+            entry_count,
+            built_target_graphs,
+            probe_interval,
+            now,
+        )
     }
 }
 
@@ -1274,10 +1584,15 @@ impl<B: Backend> Drop for RunningFixup<'_, B> {
                         .into_iter()
                         .map(|partition| (self.offer.key.tree_key.clone(), partition)),
                 );
+                let effective_origin = if out.attempted_write {
+                    FixupOrigin::Local
+                } else {
+                    self.offer.origin
+                };
                 queue.apply_outcome(
                     &self.offer.manifest,
-                    &self.offer.key.tree_key,
-                    self.offer.key.partition,
+                    &self.offer.key,
+                    effective_origin,
                     self.started_topology_epoch,
                     out.action,
                     out.made_progress,
@@ -1345,6 +1660,43 @@ impl<B: Backend> Drop for WorkerGuard<B> {
     }
 }
 
+/// Counts how many of `[left, right]` already have a built partition-local HNSW
+/// graph (`graph_epoch > 0`) in the active read snapshot, for internal
+/// `DrainingSplit(entry_count == 0)` progress probing on Local Graph Indexes.
+async fn count_built_target_graphs<T: ReadOps>(
+    txn: &mut ReadLogicalTxn<'_, T>,
+    index: LogicalIndexId,
+    tree_key: &TreeKey,
+    left: PartitionKey,
+    right: PartitionKey,
+) -> Result<u8> {
+    let values = txn
+        .batch_get(vec![
+            LogicalKey::Header {
+                index,
+                tree_key: tree_key.clone(),
+                partition: left,
+            },
+            LogicalKey::Header {
+                index,
+                tree_key: tree_key.clone(),
+                partition: right,
+            },
+        ])
+        .await?;
+    if values.len() != 2 {
+        return Err(Error::new(ErrorKind::Backend));
+    }
+    let mut built = 0_u8;
+    for value in values {
+        let header = expect_header(value)?.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+        if header.graph_epoch() > 0 {
+            built += 1;
+        }
+    }
+    Ok(built)
+}
+
 /// Drives one offered partition through its next bounded state-machine steps.
 async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> FixupOutcome {
     let mut out = FixupOutcome::new();
@@ -1353,28 +1705,17 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
     };
     let retry = RetryPolicy::for_fixup(inner.config());
     let attempts = inner.config().fixup_attempts();
-    let mut recovery = (!offer.continuing).then(|| inner.config());
+    let mut probe_external = offer.origin == FixupOrigin::HintScan;
     for _ in 0..attempts {
         if inner.maintenance_cancel.is_cancelled() {
             return out.finish(FixupExecution::Retired, RecoveryAction::None);
         }
         let key = &offer.key;
-        let step = maintenance_fixup::advance(
-            &*backend,
-            &offer.manifest,
-            &key.tree_key,
-            key.partition,
-            maintenance_fixup::StepPolicy {
-                now_unix_millis: now_unix_millis(),
-                recovery: recovery.take(),
-                runtime: Some(inner.as_ref()),
-                retry: &retry,
-                graph: inner.graph_maintenance.as_ref(),
-            },
-        )
-        .await;
-        match step {
-            Ok(maintenance_fixup::Advance::Stale { hint_present }) => {
+        let preflight =
+            maintenance_fixup::preflight(&*backend, &offer.manifest, &key.tree_key, key.partition)
+                .await;
+        let (mut authority, action) = match preflight {
+            Ok(maintenance_fixup::Preflight::Stale { hint_present }) => {
                 if hint_present && !inner.maintenance_cancel.is_cancelled() {
                     clear_stale_hint(
                         &*backend,
@@ -1387,9 +1728,77 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
                 }
                 return out.finish(FixupExecution::Settled, RecoveryAction::None);
             }
-            Ok(maintenance_fixup::Advance::Deferred { wait }) => {
-                return out.finish(FixupExecution::Settled, RecoveryAction::Defer(wait));
+            Ok(maintenance_fixup::Preflight::Ready { authority, action }) => (authority, action),
+            Err(error) => {
+                return out.finish(FixupExecution::Retired, RecoveryAction::Error(error.kind()));
             }
+        };
+
+        if std::mem::replace(&mut probe_external, false)
+            && matches!(
+                authority.header.transition(),
+                PartitionTransition::DrainingSplit { .. } | PartitionTransition::Merging
+            )
+        {
+            let probe_interval = inner
+                .config()
+                .recovery_probe_interval(authority.header.level());
+            if !probe_interval.is_zero() {
+                let built_target_graphs = match authority.header.transition() {
+                    PartitionTransition::DrainingSplit { left, right }
+                        if authority.header.level() > 1
+                            && authority.header.entry_count() == 0
+                            && offer.manifest.config().local_graph().is_some() =>
+                    {
+                        match count_built_target_graphs(
+                            &mut authority.txn,
+                            key.index,
+                            &key.tree_key,
+                            left,
+                            right,
+                        )
+                        .await
+                        {
+                            Ok(count) => count,
+                            Err(error) => {
+                                return out.finish(
+                                    FixupExecution::Retired,
+                                    RecoveryAction::Error(error.kind()),
+                                );
+                            }
+                        }
+                    }
+                    _ => 0,
+                };
+                if let ProbeDecision::Defer(wait) = inner.probe_remote_progress(
+                    key,
+                    authority.header.state(),
+                    authority.header.entry_count(),
+                    built_target_graphs,
+                    probe_interval,
+                    Instant::now(),
+                ) {
+                    return out.finish(FixupExecution::Settled, RecoveryAction::Defer(wait));
+                }
+            }
+        }
+
+        out.attempted_write = true;
+        let step = maintenance_fixup::execute(
+            &*backend,
+            &offer.manifest,
+            &key.tree_key,
+            key.partition,
+            action,
+            authority,
+            maintenance_fixup::StepPolicy {
+                runtime: Some(inner.as_ref()),
+                retry: &retry,
+                graph: inner.graph_maintenance.as_ref(),
+            },
+        )
+        .await;
+        match step {
             Ok(maintenance_fixup::Advance::Graph { step, recheck }) => {
                 observe_graph_step(&step);
                 trace::fixup_kind(&Span::current(), FixupKind::Graph);
@@ -1422,11 +1831,13 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
                         return out
                             .finish(FixupExecution::Settled, RecoveryAction::TopologyCompleted);
                     }
-                    Ok(
-                        split::Advance::Began { .. }
-                        | split::Advance::Exposed { .. }
-                        | split::Advance::Drained { .. },
-                    ) => out.made_progress = true,
+                    Ok(split::Advance::Exposed { .. }) => {
+                        out.followups.extend(followups.into_iter().flatten());
+                        out.made_progress = true;
+                    }
+                    Ok(split::Advance::Drained { .. }) => {
+                        out.made_progress = true;
+                    }
                     Err(error) => {
                         return out
                             .finish(FixupExecution::Retired, RecoveryAction::Error(error.kind()));
@@ -1473,7 +1884,7 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
             }
         }
     }
-    out.finish(FixupExecution::Yielded, RecoveryAction::None)
+    out.finish(FixupExecution::Yielded, RecoveryAction::Yielded)
 }
 
 /// Best-effort, update-protected deletion of a stale `MaintenanceHint`.
@@ -1511,7 +1922,6 @@ async fn clear_stale_hint<B: Backend>(
 fn observe_split_step(step: &Result<split::Advance>) {
     let result = match step {
         Ok(split::Advance::Idle) => FixupStepResult::Idle,
-        Ok(split::Advance::Began { .. }) => FixupStepResult::Began,
         Ok(split::Advance::Exposed { .. }) => FixupStepResult::Exposed,
         Ok(split::Advance::Drained { .. }) => return,
         Ok(split::Advance::Completed { .. }) => FixupStepResult::Completed,
@@ -1575,11 +1985,11 @@ mod tests {
         let manifest = manifest(1);
         let mut queue = FixupQueue::new(4, None);
         assert_eq!(
-            queue.offer(key(&manifest, 1, 1), &manifest),
+            queue.offer(key(&manifest, 1, 1), &manifest, FixupOrigin::Local),
             FixupAdmission::Enqueued
         );
         assert_eq!(
-            queue.offer(key(&manifest, 1, 1), &manifest),
+            queue.offer(key(&manifest, 1, 1), &manifest, FixupOrigin::Local),
             FixupAdmission::Duplicate
         );
         assert_eq!(queue.pending.len(), 1);
@@ -1588,11 +1998,11 @@ mod tests {
         // A distinct partition of the same tree and the same partition of a
         // distinct tree are both new keys.
         assert_eq!(
-            queue.offer(key(&manifest, 1, 2), &manifest),
+            queue.offer(key(&manifest, 1, 2), &manifest, FixupOrigin::Local),
             FixupAdmission::Enqueued
         );
         assert_eq!(
-            queue.offer(key(&manifest, 2, 1), &manifest),
+            queue.offer(key(&manifest, 2, 1), &manifest, FixupOrigin::Local),
             FixupAdmission::Enqueued
         );
         assert_eq!(queue.pending.len(), 3);
@@ -1603,16 +2013,16 @@ mod tests {
         let manifest = manifest(1);
         let mut queue = FixupQueue::new(2, None);
         assert_eq!(
-            queue.offer(key(&manifest, 1, 1), &manifest),
+            queue.offer(key(&manifest, 1, 1), &manifest, FixupOrigin::Local),
             FixupAdmission::Enqueued
         );
         assert_eq!(
-            queue.offer(key(&manifest, 1, 2), &manifest),
+            queue.offer(key(&manifest, 1, 2), &manifest, FixupOrigin::Local),
             FixupAdmission::Enqueued
         );
         // Pending plus running reached the capacity.
         assert_eq!(
-            queue.offer(key(&manifest, 1, 3), &manifest),
+            queue.offer(key(&manifest, 1, 3), &manifest, FixupOrigin::Local),
             FixupAdmission::Saturated
         );
         assert_eq!(queue.stats.saturated, 1);
@@ -1623,12 +2033,12 @@ mod tests {
         let first = queue.pop().expect("one pending offer");
         assert_eq!(queue.backlog(), 2);
         assert_eq!(
-            queue.offer(key(&manifest, 1, 3), &manifest),
+            queue.offer(key(&manifest, 1, 3), &manifest, FixupOrigin::Local),
             FixupAdmission::Saturated
         );
         // A duplicate of the running key still coalesces rather than failing.
         assert_eq!(
-            queue.offer(key(&manifest, 1, 1), &manifest),
+            queue.offer(key(&manifest, 1, 1), &manifest, FixupOrigin::Local),
             FixupAdmission::Duplicate
         );
 
@@ -1638,7 +2048,7 @@ mod tests {
         // admits again.
         assert_eq!(queue.admitted.len(), 1);
         assert_eq!(
-            queue.offer(key(&manifest, 1, 3), &manifest),
+            queue.offer(key(&manifest, 1, 3), &manifest, FixupOrigin::Local),
             FixupAdmission::Enqueued
         );
         let second = queue.pop().expect("pending offer");
@@ -1656,7 +2066,7 @@ mod tests {
         let mut queue = FixupQueue::new(4, None);
         for partition in 1..=3_u64 {
             assert_eq!(
-                queue.offer(key(&manifest, 1, partition), &manifest),
+                queue.offer(key(&manifest, 1, partition), &manifest, FixupOrigin::Local),
                 FixupAdmission::Enqueued
             );
         }
@@ -1686,10 +2096,11 @@ mod tests {
         // 8 concurrent worker failures (including ErrorKind::Backend) count as 1 wave.
         let mut batch = AdmissionBatch::default();
         for worker in 0..8_u64 {
+            let k = key(&m, 1, worker + 1);
             let eff = queue.apply_outcome(
                 &m,
-                &tree_key(1),
-                pk(worker + 1),
+                &k,
+                FixupOrigin::HintScan,
                 0,
                 RecoveryAction::Error(ErrorKind::Backend),
                 false,
@@ -1709,6 +2120,7 @@ mod tests {
         // keeping ScanNeed::At scheduled (never abandoned).
         let mut t = now;
         let mut saw_saturated = 0_u32;
+        let k1 = key(&m, 1, 1);
         for wave in 1..=15_u32 {
             t += Duration::from_secs(60);
             let ScanSchedule::Run(job) = queue.next_scan_job(t) else {
@@ -1718,8 +2130,8 @@ mod tests {
             queue.tracked_indexes.get_mut(&job.index).unwrap().scanning = false;
             let eff = queue.apply_outcome(
                 &m,
-                &tree_key(1),
-                pk(1),
+                &k1,
+                FixupOrigin::HintScan,
                 0,
                 RecoveryAction::Error(ErrorKind::Backend),
                 false,
@@ -1751,8 +2163,8 @@ mod tests {
         // Progress resets consecutive_error_rescans back to zero.
         queue.apply_outcome(
             &m,
-            &tree_key(1),
-            pk(1),
+            &k1,
+            FixupOrigin::HintScan,
             0,
             RecoveryAction::None,
             true,
@@ -1843,8 +2255,8 @@ mod tests {
         // Partition 5 in tree 1 is waiting on topology.
         queue.apply_outcome(
             &m,
-            &tree_key(1),
-            pk(5),
+            &key(&m, 1, 5),
+            FixupOrigin::Local,
             initial_epoch,
             RecoveryAction::WaitForCompletion,
             false,
@@ -1858,8 +2270,8 @@ mod tests {
         // Completion in healthy tree 2 triggers neither a full-index scan nor re-offers.
         queue.apply_outcome(
             &m,
-            &tree_key(2),
-            pk(9),
+            &key(&m, 2, 9),
+            FixupOrigin::Local,
             initial_epoch,
             RecoveryAction::TopologyCompleted,
             true,
@@ -1873,8 +2285,8 @@ mod tests {
         // Completion in tree 1 directly re-offers blocked partition 5 without full-index scan.
         queue.apply_outcome(
             &m,
-            &tree_key(1),
-            pk(2),
+            &key(&m, 1, 2),
+            FixupOrigin::Local,
             initial_epoch,
             RecoveryAction::TopologyCompleted,
             true,
@@ -1896,8 +2308,8 @@ mod tests {
         let mut race_batch = AdmissionBatch::default();
         queue.apply_outcome(
             &m,
-            &tree_key(1),
-            pk(2),
+            &key(&m, 1, 2),
+            FixupOrigin::Local,
             stale_epoch,
             RecoveryAction::TopologyCompleted,
             true,
@@ -1908,8 +2320,8 @@ mod tests {
         assert_eq!(race_batch.enqueued, 0);
         queue.apply_outcome(
             &m,
-            &tree_key(1),
-            pk(7),
+            &key(&m, 1, 7),
+            FixupOrigin::Local,
             stale_epoch,
             RecoveryAction::WaitForCompletion,
             false,
@@ -1997,6 +2409,317 @@ mod tests {
         let orig_set: HashSet<_> = original.into_iter().collect();
         let shuf_set: HashSet<_> = shuffled.into_iter().collect();
         assert_eq!(orig_set, shuf_set);
+    }
+
+    #[test]
+    fn progress_probe_defers_active_remote_and_takes_over_stalled_after_one_interval() {
+        let m = manifest(1);
+        let mut queue = FixupQueue::new(4, None);
+        let k = key(&m, 1, 7);
+        let interval = Duration::from_millis(500);
+        let t0 = Instant::now();
+
+        // First sight on external hint scan defers by [interval, 1.25*interval].
+        let ProbeDecision::Defer(wait1) =
+            queue.probe_remote_progress(&k, PartitionState::DrainingSplit, 100, 0, interval, t0)
+        else {
+            panic!("first external sight must defer");
+        };
+        assert!(wait1 >= interval && wait1 <= interval + interval / 4);
+
+        // Early recheck before ready_at still defers (no premature takeover).
+        let ProbeDecision::Defer(rem) = queue.probe_remote_progress(
+            &k,
+            PartitionState::DrainingSplit,
+            100,
+            0,
+            interval,
+            t0 + Duration::from_millis(100),
+        ) else {
+            panic!("early recheck must defer remaining window");
+        };
+        assert!(rem > Duration::ZERO);
+
+        // Active remote drain progress (entry_count decreased) refreshes & re-defers.
+        let t1 = t0 + wait1 + Duration::from_millis(1);
+        let ProbeDecision::Defer(wait2) =
+            queue.probe_remote_progress(&k, PartitionState::DrainingSplit, 60, 0, interval, t1)
+        else {
+            panic!("decreasing entry_count must defer");
+        };
+        assert!(wait2 >= interval);
+
+        // Internal count==0 pre-Ready target graph build progress (0 -> 1 -> 2)
+        // also counts as active remote progress and re-defers.
+        let t2 = t1 + wait2 + Duration::from_millis(1);
+        let ProbeDecision::Defer(wait3) =
+            queue.probe_remote_progress(&k, PartitionState::DrainingSplit, 0, 0, interval, t2)
+        else {
+            panic!("reaching count 0 must defer");
+        };
+        let t3 = t2 + wait3 + Duration::from_millis(1);
+        let ProbeDecision::Defer(wait4) =
+            queue.probe_remote_progress(&k, PartitionState::DrainingSplit, 0, 1, interval, t3)
+        else {
+            panic!("building first target graph must defer");
+        };
+        let t4 = t3 + wait4 + Duration::from_millis(1);
+        let ProbeDecision::Defer(wait5) =
+            queue.probe_remote_progress(&k, PartitionState::DrainingSplit, 0, 2, interval, t4)
+        else {
+            panic!("building second target graph must defer");
+        };
+
+        // Unchanged after full probe interval -> stalled/crashed -> immediate takeover
+        // and marked locally owned so subsequent retries never defer again.
+        let t5 = t4 + wait5;
+        assert_eq!(
+            queue.probe_remote_progress(&k, PartitionState::DrainingSplit, 0, 2, interval, t5),
+            ProbeDecision::TakeOver
+        );
+        assert!(!queue.observed_progress.contains_key(&k));
+        assert!(queue.locally_owned.contains_key(&k));
+    }
+
+    #[test]
+    fn progress_probe_never_defers_local_retries_or_zero_interval_and_stays_bounded() {
+        let m = manifest(1);
+        let mut queue = FixupQueue::new(2, None);
+        let now = Instant::now();
+        let interval = Duration::from_secs(60);
+
+        // Zero probe interval disables deferral immediately.
+        let k_zero = key(&m, 1, 99);
+        assert_eq!(
+            queue.probe_remote_progress(
+                &k_zero,
+                PartitionState::Merging,
+                10,
+                0,
+                Duration::ZERO,
+                now
+            ),
+            ProbeDecision::TakeOver
+        );
+        queue.clear_partition_tracking(&k_zero);
+
+        // Locally offered partition that hits a transient error retains local
+        // ownership when rediscovered by a hint scan, so retries never defer.
+        let k_local = key(&m, 1, 1);
+        assert_eq!(
+            queue.offer(k_local.clone(), &m, FixupOrigin::Local),
+            FixupAdmission::Enqueued
+        );
+        let offer = queue.pop().expect("local offer");
+        assert_eq!(offer.origin, FixupOrigin::Local);
+        assert!(queue.finish(&offer.key));
+        let mut batch = AdmissionBatch::default();
+        queue.apply_outcome(
+            &m,
+            &k_local,
+            FixupOrigin::Local,
+            0,
+            RecoveryAction::Error(ErrorKind::RetryableAbort),
+            false,
+            &RuntimeConfig::default(),
+            now,
+            &mut batch,
+        );
+        let rescanned = queue.offer_scanned_batch(&m, [(tree_key(1), pk(1))]);
+        assert_eq!(rescanned.enqueued, 1);
+        let retry_offer = queue.pop().expect("retry offer");
+        assert_eq!(
+            retry_offer.origin,
+            FixupOrigin::Local,
+            "same-process transient-error retry must stay locally owned and never defer"
+        );
+        assert!(queue.finish(&retry_offer.key));
+
+        // Yielded continuation preserves local ownership (does not clear it)
+        // and resets consecutive transient-error rescans when progress was made.
+        assert_eq!(
+            queue
+                .tracked_indexes
+                .get(&m.logical_index_id())
+                .unwrap()
+                .consecutive_error_rescans,
+            1
+        );
+        let yield_offer = FixupOffer {
+            key: k_local.clone(),
+            manifest: Arc::clone(&m),
+            origin: FixupOrigin::Local,
+        };
+        queue.admitted.insert(k_local.clone());
+        queue.yield_back(&yield_offer);
+        queue.apply_outcome(
+            &m,
+            &k_local,
+            FixupOrigin::Local,
+            0,
+            RecoveryAction::Yielded,
+            true,
+            &RuntimeConfig::default(),
+            now,
+            &mut batch,
+        );
+        assert!(
+            queue.locally_owned.contains_key(&k_local),
+            "yielded continuation must keep local ownership"
+        );
+        assert_eq!(
+            queue
+                .tracked_indexes
+                .get(&m.logical_index_id())
+                .unwrap()
+                .consecutive_error_rescans,
+            0,
+            "yielded continuation with progress must reset consecutive error rescans"
+        );
+        let yielded_popped = queue.pop().expect("yielded offer");
+        assert!(queue.finish(&yielded_popped.key));
+
+        // Settling clears ownership and observed progress.
+        queue.apply_outcome(
+            &m,
+            &k_local,
+            FixupOrigin::Local,
+            0,
+            RecoveryAction::None,
+            true,
+            &RuntimeConfig::default(),
+            now,
+            &mut batch,
+        );
+        assert!(!queue.locally_owned.contains_key(&k_local));
+
+        // Bounded observed_progress map caps at fixup_queue_capacity (2) and
+        // protects fresh entries against LRU thrashing when N > capacity remote
+        // partitions stall simultaneously.
+        let k10 = key(&m, 1, 10);
+        let k11 = key(&m, 1, 11);
+        let ProbeDecision::Defer(w10) =
+            queue.probe_remote_progress(&k10, PartitionState::DrainingSplit, 5, 0, interval, now)
+        else {
+            panic!("first sight defers");
+        };
+        let ProbeDecision::Defer(w11) =
+            queue.probe_remote_progress(&k11, PartitionState::DrainingSplit, 5, 0, interval, now)
+        else {
+            panic!("second sight defers");
+        };
+        assert_eq!(queue.observed_progress.len(), 2);
+        // Additional stalled partitions arriving while k10 & k11 are fresh must
+        // defer without evicting k10 or k11.
+        for p in 12..=15_u64 {
+            let k = key(&m, 1, p);
+            assert!(matches!(
+                queue.probe_remote_progress(&k, PartitionState::DrainingSplit, 5, 0, interval, now),
+                ProbeDecision::Defer(_)
+            ));
+            assert_eq!(queue.observed_progress.len(), 2);
+            assert!(queue.observed_progress.contains_key(&k10));
+            assert!(queue.observed_progress.contains_key(&k11));
+        }
+        // Tracked fresh entries deterministically reach TakeOver once ready_at elapses.
+        let ready_t = now + w10.max(w11);
+        assert_eq!(
+            queue.probe_remote_progress(
+                &k10,
+                PartitionState::DrainingSplit,
+                5,
+                0,
+                interval,
+                ready_t
+            ),
+            ProbeDecision::TakeOver
+        );
+        assert!(!queue.observed_progress.contains_key(&k10));
+        assert!(queue.observed_progress.contains_key(&k11));
+
+        // Re-fill slot 2 with k12 at `ready_t` (so k12's stale_at is strictly
+        // later than k11's regardless of jitter). Before k11's stale_at, k13
+        // defers without evicting k11; once now >= k11.stale_at (ready_at +
+        // interval), k13 evicts stale k11 cleanly.
+        let k12 = key(&m, 1, 12);
+        let k13 = key(&m, 1, 13);
+        let _ = queue.probe_remote_progress(
+            &k12,
+            PartitionState::DrainingSplit,
+            5,
+            0,
+            interval,
+            ready_t,
+        );
+        assert_eq!(queue.observed_progress.len(), 2);
+        let stale_t = queue.observed_progress.get(&k11).unwrap().stale_at;
+        let before_stale_t = stale_t - Duration::from_millis(1);
+        assert!(matches!(
+            queue.probe_remote_progress(
+                &k13,
+                PartitionState::DrainingSplit,
+                5,
+                0,
+                interval,
+                before_stale_t
+            ),
+            ProbeDecision::Defer(_)
+        ));
+        assert!(
+            queue.observed_progress.contains_key(&k11),
+            "fresh observation must not be evicted before stale_at"
+        );
+        assert!(matches!(
+            queue.probe_remote_progress(
+                &k13,
+                PartitionState::DrainingSplit,
+                5,
+                0,
+                interval,
+                stale_t
+            ),
+            ProbeDecision::Defer(_)
+        ));
+        assert_eq!(queue.observed_progress.len(), 2);
+        assert!(
+            !queue.observed_progress.contains_key(&k11),
+            "stale observation must be evicted once now >= stale_at"
+        );
+        assert!(queue.observed_progress.contains_key(&k12));
+        assert!(queue.observed_progress.contains_key(&k13));
+    }
+
+    #[test]
+    fn wraparound_ring_scan_partitions_all_65536_buckets_without_gaps_or_overlap() {
+        let m = manifest(7);
+        for start_bucket in [0_u16, 1, 12_345, u16::MAX] {
+            let phase1 = ScanJob {
+                index: m.logical_index_id(),
+                manifest: Arc::clone(&m),
+                start_bucket,
+                wrapped: false,
+                cursor: None,
+                saw_any_hint: false,
+                item_limit: 64,
+            };
+            let full = LogicalRange::maintenance_hints(&m);
+            let r1 = phase1.range();
+            if start_bucket == 0 {
+                assert_eq!(r1.raw().start(), full.raw().start());
+                assert_eq!(r1.raw().end(), full.raw().end());
+            } else {
+                let phase2 = ScanJob {
+                    wrapped: true,
+                    ..phase1
+                };
+                let r2 = phase2.range();
+                assert_eq!(r2.raw().start(), full.raw().start());
+                assert_eq!(r2.raw().end(), r1.raw().start());
+                assert_eq!(r1.raw().end(), full.raw().end());
+                assert!(r2.raw().start() < r2.raw().end());
+                assert!(r1.raw().start() < r1.raw().end());
+            }
+        }
     }
 
     #[test]

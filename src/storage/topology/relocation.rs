@@ -13,9 +13,12 @@ use crate::storage::membership::{added_entry, removed_entry};
 use crate::storage::values::{
     ChildEntry, DrainHeader, IndexManifest, PartitionHeader, PartitionState, PartitionTransition,
     PersistentValue, RecordLocation, ValueCodec, child_entry_digest_u128, expect_child_entry,
-    expect_drain_header, expect_header, expect_state, expect_synopsis, leaf_relocation_value_sizes,
+    expect_drain_header, expect_header, expect_synopsis, leaf_relocation_value_sizes,
 };
-use crate::storage::{MutationBuilder, WriteLogicalTxn};
+use crate::storage::{
+    MAX_TXN_AFFECTED_BYTES, MutationBuilder, WriteLogicalTxn, clear_range_affected_bytes,
+    mutation_affected_bytes, read_conflict_affected_bytes,
+};
 
 use super::{corrupt, stage_child_delta};
 
@@ -172,6 +175,176 @@ impl LeafRelocationCharge {
     }
 }
 
+/// Exact encoded byte length of a `TreeManifest` value (`1 tag + 8 u64`).
+const TREE_MANIFEST_ENCODED_LEN: usize = 1 + 8;
+
+/// Maximum encoded byte length of an atomic leaf split's single `ChildDelta`
+/// (`1 tag + 4 added_len + 16 added_keys + 4 removed_len + 8 removed_key`).
+const ATOMIC_SPLIT_CHILD_DELTA_ENCODED_LEN: usize = 1 + 4 + 16 + 4 + 8;
+
+/// Running transaction-size and affected-data accumulator for conservative
+/// atomic leaf split admission planning.
+struct AtomicBudgetAccount {
+    overhead: usize,
+    mutations: usize,
+    physical_bytes: usize,
+    affected_bytes: usize,
+}
+
+impl AtomicBudgetAccount {
+    const fn new(overhead: usize) -> Self {
+        Self {
+            overhead,
+            mutations: 0,
+            physical_bytes: 0,
+            affected_bytes: 0,
+        }
+    }
+
+    fn charge_read(&mut self, key_len: usize) -> Option<()> {
+        let affected = read_conflict_affected_bytes(key_len, self.overhead).ok()?;
+        self.affected_bytes = self.affected_bytes.checked_add(affected)?;
+        Some(())
+    }
+
+    fn charge_mutation(&mut self, key_len: usize, value_len: usize) -> Option<()> {
+        let physical = key_len.checked_add(self.overhead)?.checked_add(value_len)?;
+        let affected = mutation_affected_bytes(key_len, value_len, self.overhead).ok()?;
+        self.mutations = self.mutations.checked_add(1)?;
+        self.physical_bytes = self.physical_bytes.checked_add(physical)?;
+        self.affected_bytes = self.affected_bytes.checked_add(affected)?;
+        Some(())
+    }
+
+    fn charge_clear_range(&mut self, start_len: usize, end_len: usize) -> Option<()> {
+        let physical = start_len
+            .checked_add(end_len)?
+            .checked_add(self.overhead.checked_mul(2)?)?;
+        let affected = clear_range_affected_bytes(start_len, end_len, self.overhead).ok()?;
+        self.mutations = self.mutations.checked_add(1)?;
+        self.physical_bytes = self.physical_bytes.checked_add(physical)?;
+        self.affected_bytes = self.affected_bytes.checked_add(affected)?;
+        Some(())
+    }
+
+    const fn fits(&self, budget: AdmissionBudget) -> bool {
+        self.mutations <= budget.max_mutations
+            && self.physical_bytes <= budget.max_mutation_bytes
+            && self.affected_bytes <= MAX_TXN_AFFECTED_BYTES
+    }
+}
+
+/// Conservatively estimates whether a 1-transaction atomic leaf split of
+/// `entries` (`(record_id, raw_leaf_entry)` pairs) fits `budget` across
+/// mutation count, physical mutation bytes, and affected-data bytes, including
+/// parent/root updates, optional `TreeManifest` key reservation, and either
+/// transactional range clear or point-delete source retirement.
+///
+/// Returns `false` whenever any bound is exceeded or overflows so callers fall
+/// back seamlessly to the multi-step `expose_split` protocol.
+pub(crate) fn atomic_leaf_split_fits_budget(
+    manifest: &IndexManifest,
+    tree_key: &TreeKey,
+    source: PartitionKey,
+    entries: &[(Bytes, Bytes)],
+    reserved_from_pool: bool,
+    source_removal: super::SourceRemoval,
+    budget: AdmissionBudget,
+) -> bool {
+    atomic_leaf_split_estimate(
+        manifest,
+        tree_key,
+        source,
+        entries,
+        reserved_from_pool,
+        source_removal,
+        budget.mutation_key_overhead_bytes,
+    )
+    .is_some_and(|account| account.fits(budget))
+}
+
+fn atomic_leaf_split_estimate(
+    manifest: &IndexManifest,
+    tree_key: &TreeKey,
+    source: PartitionKey,
+    entries: &[(Bytes, Bytes)],
+    reserved_from_pool: bool,
+    source_removal: super::SourceRemoval,
+    overhead: usize,
+) -> Option<AtomicBudgetAccount> {
+    let values = leaf_relocation_value_sizes(manifest, tree_key).ok()?;
+    let is_root = source == super::root_partition();
+    let uses_clear_range = !is_root && source_removal == super::SourceRemoval::TransactionalClear;
+    let has_synopsis = manifest.has_synopsis();
+    let meta_key = keys::partition_metadata_key_len(tree_key);
+    let child_key = keys::child_entry_key_len(tree_key);
+    let hint_key = keys::maintenance_hint_key_len(tree_key);
+
+    let mut account = AtomicBudgetAccount::new(overhead);
+
+    // Protected read-conflict keys: Manifest, Header(source), and (for non-root)
+    // parent Header + incoming ChildEntry.
+    account.charge_read(keys::MANIFEST_KEY_LEN)?;
+    account.charge_read(meta_key)?;
+    if !is_root {
+        account.charge_read(meta_key)?;
+        account.charge_read(child_key)?;
+    }
+    if !reserved_from_pool {
+        let tk_key = keys::tree_manifest_key_len(tree_key);
+        account.charge_read(tk_key)?;
+        account.charge_mutation(tk_key, TREE_MANIFEST_ENCODED_LEN)?;
+    }
+
+    // Per-entry target LeafEntry put, repointed RecordLocation put, and
+    // source LeafEntry point delete when not using a non-root range clear.
+    for (id, raw_leaf_entry) in entries {
+        let leaf_key = meta_key.checked_add(id.len())?;
+        let loc_key = keys::location_key_len(id);
+        account.charge_mutation(leaf_key, raw_leaf_entry.len())?;
+        account.charge_mutation(loc_key, values.record_location)?;
+        if !uses_clear_range {
+            account.charge_mutation(leaf_key, 0)?;
+        }
+    }
+
+    // Two new Ready targets: Header, optional Synopsis, and possible MaintenanceHint.
+    for _ in 0..2 {
+        account.charge_mutation(meta_key, values.partition_header)?;
+        if has_synopsis {
+            account.charge_mutation(meta_key, values.partition_synopsis)?;
+        }
+        account.charge_mutation(hint_key, 0)?;
+        account.charge_mutation(child_key, values.child_entry)?;
+    }
+
+    // Parent / promoted root Header, ChildDelta put + rolling-window delete,
+    // and source MaintenanceHint delete/transition.
+    account.charge_mutation(meta_key, values.internal_header)?;
+    account.charge_mutation(child_key, ATOMIC_SPLIT_CHILD_DELTA_ENCODED_LEN)?;
+    account.charge_mutation(child_key, 0)?;
+    account.charge_mutation(hint_key, 0)?;
+
+    if !is_root {
+        // Parent ChildEntry(P, L) delete and possible parent MaintenanceHint transition.
+        account.charge_mutation(child_key, 0)?;
+        account.charge_mutation(hint_key, 0)?;
+        if uses_clear_range {
+            let prefix_len = meta_key.checked_sub(1)?;
+            account.charge_clear_range(prefix_len, prefix_len)?;
+        } else {
+            account.charge_mutation(meta_key, 0)?;
+            if has_synopsis {
+                account.charge_mutation(meta_key, 0)?;
+            }
+        }
+    } else if has_synopsis {
+        account.charge_mutation(meta_key, 0)?;
+    }
+
+    Some(account)
+}
+
 /// Stages one verbatim raw leaf entry move without re-encoding the `LeafEntry`
 /// payload: writes `raw_leaf_entry` directly to `target`, deletes the source
 /// entry, and repoints `RecordLocation`.
@@ -259,13 +432,13 @@ pub async fn read_raw_leaf_drain_candidates<T: WriteTxn>(
     let mut raw_entries = txn.batch_get_raw_for_update(entry_keys).await?.into_iter();
     let mut slots: Vec<Option<Bytes>> = vec![None; ids.len()];
     let mut present_positions: Vec<usize> = Vec::new();
-    for (position, id) in ids.iter().enumerate() {
+    for (position, slot) in slots.iter_mut().enumerate() {
         let Some(entry_value) = raw_entries.next() else {
             return Err(Error::new(ErrorKind::Backend));
         };
         if let Some(raw_leaf_entry) = entry_value {
-            codec.validate_leaf_entry(id, &raw_leaf_entry)?;
-            slots[position] = Some(raw_leaf_entry);
+            codec.validate_leaf_entry(&raw_leaf_entry)?;
+            *slot = Some(raw_leaf_entry);
             present_positions.push(position);
         }
     }
@@ -381,7 +554,10 @@ async fn relocate_raw_leaf_entries_inner<T: WriteTxn>(
 
     let is_split = movement == Movement::Split;
     let has_synopsis = manifest.has_synopsis();
-    let per_target_reads = if is_split { 2 } else { 1 } + usize::from(has_synopsis);
+    // FDB conflict isolation: split leaf drain reads ONLY `DrainHeader(target)`
+    // (validating `drain_header.source() == source`) and optional `DrainSynopsis`,
+    // NEVER `Header(target)`!
+    let per_target_reads = 1 + usize::from(has_synopsis);
     let mut read_keys = Vec::with_capacity(1 + targets.len() * per_target_reads);
     read_keys.push(LogicalKey::Header {
         index,
@@ -390,11 +566,6 @@ async fn relocate_raw_leaf_entries_inner<T: WriteTxn>(
     });
     for &target in &targets {
         if is_split {
-            read_keys.push(LogicalKey::State {
-                index,
-                tree_key: tree_key.clone(),
-                partition: target,
-            });
             read_keys.push(LogicalKey::DrainHeader {
                 index,
                 tree_key: tree_key.clone(),
@@ -431,20 +602,26 @@ async fn relocate_raw_leaf_entries_inner<T: WriteTxn>(
     if source_header.level() != 1 || source_header.state() != movement.source_state() {
         return Err(corrupt());
     }
+    if is_split {
+        let PartitionTransition::DrainingSplit { left, right } = source_header.transition() else {
+            return Err(corrupt());
+        };
+        if targets.iter().any(|&t| t != left && t != right) {
+            return Err(corrupt());
+        }
+    }
 
     let mut target_meta = BTreeMap::new();
     let mut synopses = BTreeMap::new();
     for &target in &targets {
         let meta = if is_split {
-            let (Some(state_value), Some(drain_header_value)) = (values.next(), values.next())
-            else {
+            let Some(drain_header_value) = values.next() else {
                 return Err(Error::new(ErrorKind::Backend));
             };
-            match expect_state(state_value)?.ok_or_else(corrupt)? {
-                PartitionTransition::ReceivingSplit { source: s, .. } if s == source => {}
-                _ => return Err(corrupt()),
-            }
             let drain_header = expect_drain_header(drain_header_value)?.ok_or_else(corrupt)?;
+            if drain_header.source() != source {
+                return Err(corrupt());
+            }
             LeafTargetMeta::SplitSidecar(drain_header)
         } else {
             let Some(value) = values.next() else {
@@ -581,18 +758,14 @@ pub async fn read_child_drain_candidates<T: WriteTxn>(
         .collect();
     let values = txn.batch_get_for_update(keys).await?;
     let mut slots = Vec::with_capacity(children.len());
-    for (child, value) in children.iter().zip(values) {
-        match expect_child_entry(value)? {
-            Some(entry) if entry.child() == *child => slots.push(Some(entry)),
-            Some(_) => return Err(corrupt()),
-            None => slots.push(None),
-        }
+    for value in values {
+        slots.push(expect_child_entry(value)?);
     }
     Ok(slots)
 }
 
-/// Atomically moves one batch of verified Child Entries from the draining
-/// source to their chosen targets.
+/// Atomically moves one batch of verified `(child, entry, target)` Child Entries
+/// from the draining source to their chosen targets.
 ///
 /// Internal movement applies the same exact source-delete/target-insert rule
 /// as leaf movement and updates both exact Header counts and cache epochs —
@@ -607,7 +780,7 @@ pub async fn relocate_child_entries<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_key: &TreeKey,
     source: PartitionKey,
-    moves: Vec<(ChildEntry, PartitionKey)>,
+    moves: Vec<(PartitionKey, ChildEntry, PartitionKey)>,
     movement: Movement,
 ) -> Result<usize> {
     relocate_child_entries_with_followups(txn, tree_key, source, moves, movement)
@@ -621,7 +794,7 @@ pub(crate) async fn relocate_child_entries_with_followups<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_key: &TreeKey,
     source: PartitionKey,
-    moves: Vec<(ChildEntry, PartitionKey)>,
+    moves: Vec<(PartitionKey, ChildEntry, PartitionKey)>,
     movement: Movement,
 ) -> Result<(usize, Vec<PartitionKey>)> {
     if moves.is_empty() {
@@ -631,12 +804,12 @@ pub(crate) async fn relocate_child_entries_with_followups<T: WriteTxn>(
     let index = manifest.logical_index_id();
 
     let mut seen_children = BTreeSet::new();
-    for (entry, target) in &moves {
-        if source == *target || !seen_children.insert(entry.child()) {
+    for &(child, _, target) in &moves {
+        if source == target || !seen_children.insert(child) {
             return Err(corrupt());
         }
     }
-    let mut targets: Vec<PartitionKey> = moves.iter().map(|(_, target)| *target).collect();
+    let mut targets: Vec<PartitionKey> = moves.iter().map(|&(_, _, target)| target).collect();
     targets.sort_unstable();
     targets.dedup();
     let mut read_keys = Vec::with_capacity(targets.len() + 1);
@@ -662,6 +835,14 @@ pub(crate) async fn relocate_child_entries_with_followups<T: WriteTxn>(
         if header.state() != movement.target_state() {
             return Err(corrupt());
         }
+        if movement == Movement::Split
+            && !matches!(
+                header.transition(),
+                PartitionTransition::ReceivingSplit { source: s } if s == source
+            )
+        {
+            return Err(corrupt());
+        }
         target_headers.insert(target, header);
     }
     let initial_target_headers = if movement == Movement::Merge {
@@ -678,6 +859,14 @@ pub(crate) async fn relocate_child_entries_with_followups<T: WriteTxn>(
     if source_header.level() <= 1 || source_header.state() != movement.source_state() {
         return Err(corrupt());
     }
+    if movement == Movement::Split {
+        let PartitionTransition::DrainingSplit { left, right } = source_header.transition() else {
+            return Err(corrupt());
+        };
+        if targets.iter().any(|&t| t != left && t != right) {
+            return Err(corrupt());
+        }
+    }
     for target_header in target_headers.values() {
         if target_header.level() != source_header.level() {
             return Err(corrupt());
@@ -690,8 +879,7 @@ pub(crate) async fn relocate_child_entries_with_followups<T: WriteTxn>(
     let mut source_removed = Vec::with_capacity(moved);
     let mut source_digest_removed = 0_u128;
     let mut target_deltas: BTreeMap<PartitionKey, (Vec<PartitionKey>, u128)> = BTreeMap::new();
-    for (entry, target) in moves {
-        let child = entry.child();
+    for (child, entry, target) in moves {
         let entry_digest =
             child_entry_digest_u128(child, entry.centroid(), entry.model().dispersion());
         source_removed.push(child);
@@ -774,15 +962,18 @@ pub(crate) async fn relocate_child_entries_with_followups<T: WriteTxn>(
             }
         }
     }
-    txn.apply(mutations).await?;
+    txn.apply_final(mutations).await?;
     Ok((moved, followups))
 }
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
+
     use crate::api::{DataType, FieldSchema, IndexConfig, LogicalIndexId, Metric, SynopsisConfig};
     use crate::storage::backend::AdmissionBudget;
     use crate::storage::keys::TreeKey;
+    use crate::storage::test_support::{empty_tree_key, id, pk};
     use crate::storage::values::{IndexLifecycle, IndexManifest};
 
     use super::{LeafRelocationCharge, Movement, leaf_relocation_batch_limit};
@@ -1049,8 +1240,8 @@ mod tests {
         use crate::storage::keys::{self, LogicalKey};
         use crate::storage::test_support::{id, pk};
         use crate::storage::values::{
-            DrainHeader, LeafEntry, PartitionHeader, PartitionState, PartitionSynopsis,
-            PartitionTransition, PersistentValue, RecordLocation, ValueCodec,
+            DrainHeader, LeafEntry, PartitionHeader, PartitionSynopsis, PartitionTransition,
+            PersistentValue, RecordLocation, ValueCodec,
         };
 
         use super::{
@@ -1077,7 +1268,7 @@ mod tests {
             };
             let bud = budget(128, 65_536, 0);
 
-            let make_raw_leaf = |rid: &'static [u8], field_val: i64| -> Bytes {
+            let make_raw_leaf = |field_val: i64| -> Bytes {
                 let fields = if with_synopsis {
                     vec![Value::I64(field_val)]
                 } else {
@@ -1086,7 +1277,7 @@ mod tests {
                 let code = ValidatedRaBitQ::quantize(&[1.0_f32, 0.5_f32])
                     .unwrap()
                     .into_bytes();
-                let entry = LeafEntry::new(Bytes::from_static(rid), fields, code);
+                let entry = LeafEntry::new(fields, code);
                 Bytes::from(codec.encode(&PersistentValue::LeafEntry(entry)).unwrap())
             };
             let put_kv = |raw: &mut RawRelocTxn, key: &LogicalKey, value: &PersistentValue| {
@@ -1101,8 +1292,8 @@ mod tests {
             let r1 = Bytes::from_static(b"r1");
             let r2 = Bytes::from_static(b"r2");
             let gone = Bytes::from_static(b"gone");
-            let raw_e1 = make_raw_leaf(b"r1", 10);
-            let raw_e2 = make_raw_leaf(b"r2", 40);
+            let raw_e1 = make_raw_leaf(10);
+            let raw_e2 = make_raw_leaf(40);
 
             put_kv(
                 &mut raw,
@@ -1112,22 +1303,20 @@ mod tests {
                     partition: pk(1),
                 },
                 &PersistentValue::PartitionHeader(
-                    PartitionHeader::new(1, 2, 1, PartitionState::DrainingSplit).unwrap(),
+                    PartitionHeader::new(
+                        1,
+                        2,
+                        1,
+                        None,
+                        PartitionTransition::DrainingSplit {
+                            left: pk(2),
+                            right: pk(3),
+                        },
+                    )
+                    .unwrap(),
                 ),
             );
             for target in [pk(2), pk(3)] {
-                put_kv(
-                    &mut raw,
-                    &LogicalKey::State {
-                        index: id(7),
-                        tree_key: tk.clone(),
-                        partition: target,
-                    },
-                    &PersistentValue::PartitionState(PartitionTransition::ReceivingSplit {
-                        source: pk(1),
-                        started_at_unix_millis: 100,
-                    }),
-                );
                 put_kv(
                     &mut raw,
                     &LogicalKey::DrainHeader {
@@ -1135,7 +1324,7 @@ mod tests {
                         tree_key: tk.clone(),
                         partition: target,
                     },
-                    &PersistentValue::DrainHeader(DrainHeader::empty()),
+                    &PersistentValue::DrainHeader(DrainHeader::empty(pk(1))),
                 );
                 if with_synopsis {
                     put_kv(
@@ -1253,7 +1442,8 @@ mod tests {
                     partition: pk(4),
                 },
                 &PersistentValue::PartitionHeader(
-                    PartitionHeader::new(1, 1, 1, PartitionState::Merging).unwrap(),
+                    PartitionHeader::new(1, 1, 1, Some(pk(1)), PartitionTransition::Merging)
+                        .unwrap(),
                 ),
             );
             // Target pk(5) is Ready at max (2); receiving 1 entry crosses > max (3)
@@ -1266,7 +1456,7 @@ mod tests {
                     partition: pk(5),
                 },
                 &PersistentValue::PartitionHeader(
-                    PartitionHeader::new(1, 2, 1, PartitionState::Ready).unwrap(),
+                    PartitionHeader::new(1, 2, 1, Some(pk(1)), PartitionTransition::Ready).unwrap(),
                 ),
             );
             if with_synopsis {
@@ -1338,5 +1528,122 @@ mod tests {
                 ErrorKind::Corruption
             );
         }
+    }
+
+    #[test]
+    fn atomic_leaf_split_budget_estimate_respects_count_bytes_overhead_and_removal_mode() {
+        let config = IndexConfig::new(4, Metric::L2)
+            .expect("config")
+            .with_fields(vec![FieldSchema::new("x", DataType::I64).expect("field")])
+            .expect("fields")
+            .with_leaf_partition_entries(2, 4)
+            .expect("leaf entries");
+        let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [3; 32]).unwrap();
+        let tk = empty_tree_key();
+        let entries: Vec<(Bytes, Bytes)> = (0_u32..5)
+            .map(|i| (Bytes::from(format!("rec-{i}")), Bytes::from(vec![0_u8; 64])))
+            .collect();
+
+        // Exact estimate on non-root TransactionalClear vs PointDeletes:
+        // PointDeletes adds `entries.len()` source LeafEntry deletes plus Header/Synopsis
+        // deletes instead of one range clear, so it requires strictly more mutations.
+        let clear_est = super::atomic_leaf_split_estimate(
+            &manifest,
+            &tk,
+            pk(2),
+            &entries,
+            true,
+            crate::storage::topology::SourceRemoval::TransactionalClear,
+            16,
+        )
+        .expect("clear estimate");
+        let point_est = super::atomic_leaf_split_estimate(
+            &manifest,
+            &tk,
+            pk(2),
+            &entries,
+            true,
+            crate::storage::topology::SourceRemoval::PointDeletes,
+            16,
+        )
+        .expect("point estimate");
+        assert!(point_est.mutations > clear_est.mutations);
+        assert!(point_est.physical_bytes > clear_est.physical_bytes);
+
+        // Exact boundary fit passes, and shaving 1 mutation or 1 byte rejects.
+        let exact_budget = AdmissionBudget {
+            max_mutations: clear_est.mutations,
+            max_mutation_bytes: clear_est.physical_bytes,
+            mutation_key_overhead_bytes: 16,
+        };
+        assert!(super::atomic_leaf_split_fits_budget(
+            &manifest,
+            &tk,
+            pk(2),
+            &entries,
+            true,
+            crate::storage::topology::SourceRemoval::TransactionalClear,
+            exact_budget,
+        ));
+        assert!(!super::atomic_leaf_split_fits_budget(
+            &manifest,
+            &tk,
+            pk(2),
+            &entries,
+            true,
+            crate::storage::topology::SourceRemoval::TransactionalClear,
+            AdmissionBudget {
+                max_mutations: clear_est.mutations - 1,
+                ..exact_budget
+            },
+        ));
+        assert!(!super::atomic_leaf_split_fits_budget(
+            &manifest,
+            &tk,
+            pk(2),
+            &entries,
+            true,
+            crate::storage::topology::SourceRemoval::TransactionalClear,
+            AdmissionBudget {
+                max_mutation_bytes: clear_est.physical_bytes - 1,
+                ..exact_budget
+            },
+        ));
+
+        // Inline TreeManifest reservation charges +1 mutation over pooled reservation.
+        assert!(!super::atomic_leaf_split_fits_budget(
+            &manifest,
+            &tk,
+            pk(2),
+            &entries,
+            false,
+            crate::storage::topology::SourceRemoval::TransactionalClear,
+            exact_budget,
+        ));
+
+        // Root never uses clear_range, so both removal modes yield identical estimates.
+        let root_clear = super::atomic_leaf_split_estimate(
+            &manifest,
+            &tk,
+            pk(1),
+            &entries,
+            true,
+            crate::storage::topology::SourceRemoval::TransactionalClear,
+            0,
+        )
+        .expect("root clear");
+        let root_point = super::atomic_leaf_split_estimate(
+            &manifest,
+            &tk,
+            pk(1),
+            &entries,
+            true,
+            crate::storage::topology::SourceRemoval::PointDeletes,
+            0,
+        )
+        .expect("root point");
+        assert_eq!(root_clear.mutations, root_point.mutations);
+        assert_eq!(root_clear.physical_bytes, root_point.physical_bytes);
+        assert_eq!(root_clear.affected_bytes, root_point.affected_bytes);
     }
 }

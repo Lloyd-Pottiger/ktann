@@ -133,20 +133,19 @@ without a second escaping pass.
 | `0x01 / 0x01` `RecordGroup` | `0x01` `Location` | `[escaped_id][0x01]` | Authoritative `RecordLocation` (adjacent to `Record`) |
 | `0x01 / 0x01` `RecordGroup` | `0x02` `Payload` | `[escaped_id][0x02]` | Optional `OpaquePayload` |
 | `0x01 / 0x03` `TreeManifest` | — | `[tree_key]` | Per-tree directory entry & Partition Key allocator (`0x02` unused) |
-| `0x01 / 0x04` `Partition` | `0x00` `Header` | `[tree_key][pk: u64 BE][0x00]` | `PartitionHeader` (level, count, cache epoch, state) |
-| `0x01 / 0x04` `Partition` | `0x01` `Synopsis` | `[tree_key][pk: u64 BE][0x01]` | `PartitionSynopsis` (only when schema has tracked non-TK fields) |
-| `0x01 / 0x04` `Partition` | `0x02` `State` | `[tree_key][pk: u64 BE][0x02]` | `PartitionState` (transition keys & `started_at_unix_millis`) |
-| `0x01 / 0x04` `Partition` | `0x03` `Centroid` | `[tree_key][pk: u64 BE][0x03]` | Immutable `PartitionCentroid` |
-| `0x01 / 0x04` `Partition` | `0x04` `LeafEntry` | `[tree_key][pk: u64 BE][0x04][escaped_id]` | Searchable leaf entry (non-Tree-Key fields + RaBitQ code) |
-| `0x01 / 0x04` `Partition` | `0x05` `ChildEntry` | `[tree_key][pk: u64 BE][0x05][child_pk: u64 BE]` | Internal child key + duplicated child centroid |
+| `0x01 / 0x04` `Partition` | `0x00` `Header` | `[tree_key][pk: u64 BE][0x00]` | Single-key `PartitionHeader` (level, count, cache epoch, advisory `parent_hint`, inline transition, internal graph/digest metadata) |
+| `0x01 / 0x04` `Partition` | `0x01` `Synopsis` | `[tree_key][pk: u64 BE][0x01]` | `PartitionSynopsis` (only when schema has tracked non-TK fields; `0x02` unused) |
+| `0x01 / 0x04` `Partition` | `0x03` `Centroid` | `[tree_key][pk: u64 BE][0x03]` | Transient `PartitionCentroid` (exists **iff** `state == ReceivingSplit`) |
+| `0x01 / 0x04` `Partition` | `0x04` `LeafEntry` | `[tree_key][pk: u64 BE][0x04][escaped_id]` | Searchable leaf entry (non-Tree-Key fields + RaBitQ code; ID in key) |
+| `0x01 / 0x04` `Partition` | `0x05` `ChildEntry` | `[tree_key][pk: u64 BE][0x05][child_pk: u64 BE]` | Child centroid & dispersion (`child_pk` in key) |
 | `0x01 / 0x04` `Partition` | `0x06` `GraphDescriptor` | `[tree_key][pk: u64 BE][0x06]` | Local HNSW node count, `graph_epoch`, length, offline binding & checksum |
 | `0x01 / 0x04` `Partition` | `0x07` `GraphChunk` | `[tree_key][pk: u64 BE][0x07][ordinal: u32 BE]` | Contiguous flat-CSR graph payload chunk (includes `base_keys`) |
-| `0x01 / 0x04` `Partition` | `0x08` `DrainHeader` | `[tree_key][pk: u64 BE][0x08]` | Level-1 `ReceivingSplit` drain count/epoch sidecar |
+| `0x01 / 0x04` `Partition` | `0x08` `DrainHeader` | `[tree_key][pk: u64 BE][0x08]` | Level-1 `ReceivingSplit` drain `source`, count, and epoch sidecar |
 | `0x01 / 0x04` `Partition` | `0x09` `DrainSynopsis` | `[tree_key][pk: u64 BE][0x09]` | Level-1 `ReceivingSplit` drain synopsis sidecar |
 | `0x01 / 0x04` `Partition` | `0x0A` `ChildDelta` | `[tree_key][pk: u64 BE][0x0A][epoch: u64 BE]` | Internal membership commit delta (`added`/`removed` keys, rolling window `256`) |
 | `0x01 / 0x05` `BuildState` | — | `—` | Authoritative Bulk Build request identity, phase, fence, digests |
 | `0x01 / 0x06` `BuildUnit` | — | `[stage: u8][unit: u32 BE]` | Per-unit collaborative lease or completion digests |
-| `0x01 / 0x07` `MaintenanceHint` | — | `[tree_key][pk: u64 BE]` | Advisory zero-value key for actionable partitions |
+| `0x01 / 0x07` `MaintenanceHint` | — | `[bucket: u16 BE][tree_key][pk: u64 BE]` | Hash-sharded advisory zero-value key (`bucket = xxh3_64(tree_key \|\| pk_be) as u16`; mismatched bucket is `Corruption`) |
 
 Tree-local keys embed the canonical encoded Tree Key directly; there is no Tree
 ID. The Tree Key codec is memcomparable: byte ordering exactly matches typed
@@ -181,21 +180,20 @@ encodings return `Corruption`.
 | `0x01` | `IndexNameEntry` | `u64 BE` `logical_index_id` |
 | `0x02` | `IndexManifest` | `u16` format, `u8` lifecycle, `u64` id, `u32` dim, `u8` metric, fields (`SynopsisConfig` tag `0=MinMax`, `1=MinMaxBloom`, `2=None`), tree fields, 4 `u32` capacities (`leaf_min/max`, `internal_min/max`), optional graph config (`M`, `ef_construction`, 32B seed), 32B rotation seed |
 | `0x03` | `TreeManifest` | `u64 BE` `partition_key_high_water` (9B total; root is fixed at `PartitionKey(1)`, reserving ranges of 1,024) |
-| `0x04` | `VectorRecord` | `sized16` Record ID, `[f32 LE; dim]`, `sized16<TypedValue>` |
+| `0x04` | `VectorRecord` | `[f32 LE; dim]`, `[TypedValue; schema.fields().len()]` (Record ID is in the key; field count comes from `IndexManifest`) |
 | `0x05` | `OpaquePayload` | `sized32` raw bytes |
 | `0x06` | `RecordLocation` | `sized32` `TreeKey`, `u64 BE` leaf `PartitionKey` |
-| `0x07` | `PartitionHeader` | Leaf (`level == 1`, 18B): `u32` level, `u32` count, `u64` `cache_epoch`, `u8` state; internal (`level > 1`, 58B): plus `u64` `child_edits`, `u64` `graph_epoch`, `u64` `graph_edits`, 16B big-endian homomorphic `child_digest` |
-| `0x08` | `PartitionCentroid` | `[f32 LE; dim]`, `f64 BE` dispersion in `[0, 1]` (`-0.0` rejected) |
-| `0x09` | `ChildEntry` | `u64 BE` child `PartitionKey`, `[f32 LE; dim]`, `f64 BE` dispersion |
-| `0x0a` | `LeafEntry` | `sized16` Record ID, `[TypedValue; non_tree_key_fields]` (no count prefix; 0B on pure-vector/TK-only), `[u8; 8 + dim]` absolute RaBitQ |
-| `0x0b` | `PartitionSynopsis` | `sized16<FieldSynopsis>` for synopsis-tracked non-Tree-Key fields only (used for both `Synopsis` and `DrainSynopsis`) |
-| `0x0c` | `PartitionState` | `u8` variant, `u64 BE` `started_at_unix_millis` (`0` = unavailable), state-specific `u64` keys |
+| `0x07` | `PartitionHeader` | Common (26B + transition): `u32` level, `u32` count, `u64` `cache_epoch`, `u64` advisory `parent_hint` (`0` iff root), `u8` state (`0=Ready` +0B, `1=ReceivingSplit` +`u64 source`, `2=DrainingSplit` +`u64 left, right`, `3=Merging` +0B); internal (`level > 1`): +40B (`u64` `child_edits`, `u64` `graph_epoch`, `u64` `graph_edits`, 16B big-endian homomorphic `child_digest`) |
+| `0x08` | `PartitionCentroid` | `[f32 LE; dim]`, `f64 BE` dispersion in `[0, 1]` (`-0.0` rejected); transient `ReceivingSplit`-only |
+| `0x09` | `ChildEntry` | `[f32 LE; dim]`, `f64 BE` dispersion (child `PartitionKey` is in the key) |
+| `0x0a` | `LeafEntry` | `[TypedValue; non_tree_key_fields]` (no count prefix; 0B on pure-vector/TK-only), `[u8; 8 + dim]` absolute RaBitQ (Record ID is in the key) |
+| `0x0b` | `PartitionSynopsis` | `sized16<FieldSynopsis>` for synopsis-tracked non-Tree-Key fields only (used for both `Synopsis` and `DrainSynopsis`; `0x0c` unused) |
 | `0x0d` | `BuildState` | Immutable `BuildDescriptor` + phase, epoch, `writer_token`, failure, counts, optional `expected_kv_lthash`, split keys |
 | `0x0f` | `BuildWorkspace` | `sized32` root path, 32B token, `u8` collaborative flag (`0x0e` unused) |
 | `0x10` | `BuildUnit` | `0=Leased` (`~50 B`) or `1=Complete` with counts & 3x 64B `LtHash` (`~266 B`) (`0x11` unused) |
 | `0x12` | `GraphDescriptor` | `u32` nodes (`64..=16_386`), `u64` `graph_epoch` (`> 0`), `u64` payload bytes, 16B offline binding, 16B checksum |
 | `0x13` | `GraphChunk` | `sized32` chunk bytes (complete KV value `<= 100,000` bytes; embeds `base_keys`) |
-| `0x14` | `DrainHeader` | `u32 BE` entry count, `u64 BE` `cache_epoch` |
+| `0x14` | `DrainHeader` | `u64 BE` `source`, `u32 BE` entry count, `u64 BE` `cache_epoch` (21B total) |
 | `0x15` | `ChildDelta` | `sized32<u64 BE>` `added`, `sized32<u64 BE>` `removed` (strictly ascending, disjoint, non-empty) |
 | `—` | `MaintenanceHint` | Tagless 0-byte empty slice `b""` |
 
@@ -207,16 +205,25 @@ Key structural invariants on serving values:
   construct/decode. Both `IndexConfig` validation and `IndexManifest`
   construction enforce the same 64 KiB worst-case encoded `PartitionSynopsis`
   limit and reject `MinMaxBloom` on Tree Key fields.
-- **No redundant vector dimension prefix**: `VectorRecord`, `PartitionCentroid`,
-  `ChildEntry`, and Input Snapshot frames encode `f32` vector coordinates in
-  little-endian without a `u32` dimension prefix (`IndexManifest` supplies
-  dimension).
-- **Synopsis & level-1 sidecar invariants**: `Synopsis` and `DrainSynopsis` exist
-  if and only if the schema declares at least one synopsis-tracked non-Tree-Key
-  field (`MinMax` or `MinMaxBloom`, excluding `SynopsisConfig::None` and Tree
-  Key fields). `DrainHeader` (and `DrainSynopsis` when synopsis-tracked) exist if
-  and only if `level == 1` and `state == ReceivingSplit`. Missing required
-  sidecars or stray sidecars/synopses fail closed as `Corruption`.
+- **Deduplicated value bodies & advisory `parent_hint`**: `VectorRecord`,
+  `LeafEntry`, `ChildEntry`, `PartitionCentroid`, and Input Snapshot frames omit
+  redundant vector dimension prefixes, field counts, and key-carried identities
+  (`record_id` / `child_pk`); `IndexManifest` and the key provide them.
+  `PartitionHeader` is the single-key partition authority: `level == 0` is
+  rejected fail-closed, `parent_hint == 0` iff `pk == PartitionKey::ROOT`, and
+  non-root `parent_hint` is an advisory hint set on partition creation / Bulk
+  Build and never rewritten when an ancestor splits or merges.
+- **Transient `Centroid` & level-1 sidecar invariants**: `LogicalKey::Centroid`
+  is transient and exists **if and only if** `state == ReceivingSplit` (written
+  at split exposure, deleted at split completion, never written by Bulk Build);
+  steady-state routing centroids live solely in parent `ChildEntry` values.
+  `Synopsis` and `DrainSynopsis` exist if and only if the schema declares at
+  least one synopsis-tracked non-Tree-Key field (`MinMax` or `MinMaxBloom`,
+  excluding `SynopsisConfig::None` and Tree Key fields). `DrainHeader` (embedding
+  `source: PartitionKey` so split draining validates target ownership without
+  reading `Header(target)`) and `DrainSynopsis` (when synopsis-tracked) exist if
+  and only if `level == 1` and `state == ReceivingSplit`. Missing required keys
+  or stray sidecars/centroids/synopses fail closed as `Corruption`.
 - **Internal `PartitionHeader`, `child_digest`, and `ChildDelta` epoch log**:
   Internal (`level > 1`) headers increment `cache_epoch` by exactly `+1` per
   membership commit (never `+1` per child) and increment `child_edits` by
@@ -284,8 +291,11 @@ Bulk Build binary files use `storage::FORMAT_VERSION = 1`:
     `16,384` items or `64 MiB` of framed data. Each file starts with `KTANNBF`,
     big-endian `FORMAT_VERSION`, kind byte `2`, and a 32-byte schema binding
     over dimension and ordered field schemas. Each frame encodes a big-endian
-    `u32` payload length, canonical source bytes, and an 8-byte big-endian
-    `xxh3_64` per-frame checksum.
+    `u32` payload length, canonical source bytes
+    (`[sized16<record_id>][0x04][vector][fields][has_payload][optional payload]`,
+    allowing Bulk Build to slice `[0x04][vector][fields]` zero-copy directly
+    into serving `LogicalKey::Record`), and an 8-byte big-endian `xxh3_64`
+    per-frame checksum.
   - `segments.bin` (kind byte `1`) binds every segment's item count, byte
     length, and whole-segment SHA-256 digest.
   - `manifest.bin` (`InputManifest`, 90 bytes, kind byte `0`) binds the schema
@@ -322,7 +332,7 @@ typed operations via `ReadLogicalTxn` and `WriteLogicalTxn` for:
 - validating/opening manifests (including zero-allocation `expected_active_manifest_bytes`
   `memcmp` on hot reads) and tree directory pages;
 - reserving persistent IDs;
-- reading records, locations, headers, states, synopses, and entries (including
+- reading records, locations, single-key headers, synopses, and entries (including
   raw slab batched reads `batch_get_raw` / `batch_get_raw_records` and validated
   multi-range scans `batch_scan_raw_validated`);
 - atomically changing record membership, exact metadata, and `MaintenanceHint`

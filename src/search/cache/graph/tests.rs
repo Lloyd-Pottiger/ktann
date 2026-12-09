@@ -7,7 +7,7 @@ use crate::search::local_hnsw::tests::{TestGraph, exact_search};
 use crate::storage::keys;
 use crate::storage::test_support::{MockReadTxn, pk};
 use crate::storage::values::{
-    ChildEntry, GraphChunk, IndexLifecycle, PartitionState, ValueCodec, expect_header,
+    ChildEntry, GraphChunk, IndexLifecycle, PartitionTransition, ValueCodec, expect_header,
 };
 
 const W: usize = 16 * 1024 * 1024;
@@ -106,7 +106,7 @@ struct Fixture {
     manifest: IndexManifest,
     tree: TreeKey,
     header: PartitionHeader,
-    children: Vec<ChildEntry>,
+    children: Vec<(PartitionKey, ChildEntry)>,
     data: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
@@ -154,7 +154,7 @@ impl Fixture {
                     z ^= z >> 31;
                     vec.push((z >> 40) as f32 / (1_u32 << 24) as f32);
                 }
-                ChildEntry::new(pk(u64::from(i) + 2), vec)
+                (pk(u64::from(i) + 2), ChildEntry::new(vec))
             })
             .collect();
         let body = InternalBody::try_from_child_entries(&children, dim, &|| Ok(())).unwrap();
@@ -162,7 +162,8 @@ impl Fixture {
             2,
             count,
             epoch,
-            PartitionState::Ready,
+            None,
+            PartitionTransition::Ready,
             u64::from(count),
             epoch,
             u64::from(count),
@@ -203,9 +204,9 @@ impl Fixture {
             keys::header_key(self.index(), &self.tree, parent),
             PersistentValue::PartitionHeader(self.header),
         );
-        for entry in self.children.clone() {
+        for (child, entry) in self.children.clone() {
             self.put(
-                keys::child_entry_key(self.index(), &self.tree, parent, entry.child()),
+                keys::child_entry_key(self.index(), &self.tree, parent, child),
                 PersistentValue::ChildEntry(entry),
             );
         }
@@ -445,7 +446,7 @@ async fn restored_queries_match_native_search_for_all_metrics() {
             actual_sorted,
             expected
                 .iter()
-                .map(|hit| (fixture.children[hit.node as usize].child(), hit.distance))
+                .map(|hit| (fixture.children[hit.node as usize].0, hit.distance))
                 .collect::<Vec<_>>()
         );
         assert_eq!(stats.distances, restored_stats.distances);
@@ -659,7 +660,7 @@ async fn corrupt_or_cancelled_inputs_never_publish_partial_bodies() {
             3 => fixture.put(
                 keys::header_key(fixture.index(), &fixture.tree, pk(1)),
                 PersistentValue::PartitionHeader(
-                    PartitionHeader::new(1, 64, 1, PartitionState::Ready).unwrap(),
+                    PartitionHeader::new(1, 64, 1, None, PartitionTransition::Ready).unwrap(),
                 ),
             ),
             4 => fixture.put(
@@ -727,7 +728,8 @@ async fn warm_hit_skips_descriptor_and_binding_tampering_is_caught_by_verify_and
             2,
             63,
             1,
-            PartitionState::Ready,
+            None,
+            PartitionTransition::Ready,
             63,
             1,
             63,
@@ -738,7 +740,8 @@ async fn warm_hit_skips_descriptor_and_binding_tampering_is_caught_by_verify_and
             2,
             65,
             1,
-            PartitionState::Ready,
+            None,
+            PartitionTransition::Ready,
             65,
             1,
             65,
@@ -749,7 +752,8 @@ async fn warm_hit_skips_descriptor_and_binding_tampering_is_caught_by_verify_and
             3,
             64,
             1,
-            PartitionState::Ready,
+            None,
+            PartitionTransition::Ready,
             64,
             1,
             64,
@@ -1108,7 +1112,8 @@ async fn below_graph_min_nodes_rejects_read_graph_fail_closed() {
         2,
         crate::storage::values::GRAPH_MIN_NODES - 1,
         1,
-        PartitionState::Ready,
+        None,
+        PartitionTransition::Ready,
     )
     .unwrap();
     let mut txn = fixture.txn();

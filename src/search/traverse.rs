@@ -8,8 +8,8 @@
 //! was prevented by a depleted budget (ADR 0011).
 //!
 //! Current Child Entries reach non-root partitions in every committed state.
-//! A Splitting root exposes only its body; DrainingSplit also injects both
-//! persisted targets at the root level. ReceivingSplit or Merging roots,
+//! A DrainingSplit root also injects both persisted targets at the root level
+//! directly from its inline Header transition. ReceivingSplit or Merging roots,
 //! missing authority, inconsistent levels or counts, duplicate frontier
 //! references, and duplicate candidate Record IDs are Corruption.
 //!
@@ -224,14 +224,14 @@ async fn fetch_metadata_wave<T: ReadOps>(
 
     let mut raw_values = txn.batch_get_raw(&primary_keys).await?.into_iter();
     let mut headers: Vec<Result<PartitionHeader>> = Vec::with_capacity(entries.len());
-    for (slot_idx, sidecar) in sidecars.iter_mut().enumerate() {
+    for (slot_idx, (entry, sidecar)) in entries.iter().zip(sidecars.iter_mut()).enumerate() {
         headers.push(match prefetched_slot.take_if(|(idx, _)| *idx == slot_idx) {
             Some((_, header)) => Ok(header),
             None => raw_values
                 .next()
                 .flatten()
                 .ok_or_else(|| Error::new(ErrorKind::Corruption))
-                .and_then(PartitionHeader::decode_raw),
+                .and_then(|raw| PartitionHeader::decode_raw_for_partition(entry.partition, raw)),
         });
         if matches!(sidecar, SidecarState::PrimarySynopsisRequested) {
             *sidecar = SidecarState::PrimarySynopsis(raw_values.next().flatten());
@@ -578,9 +578,8 @@ impl Traversal<'_> {
 
     /// Charges one funded visit, then validates and prunes it via
     /// [`partition::prepare`].
-    async fn prepare_visit<'a, T: ReadOps>(
+    fn prepare_visit<'a>(
         &mut self,
-        txn: &mut ReadLogicalTxn<'_, T>,
         context: &VisitContext<'a>,
         entry: FrontierEntry,
         prefetched: PrefetchedMetadata,
@@ -591,14 +590,12 @@ impl Traversal<'_> {
             .checked_add(1)
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
         partition::prepare(
-            txn,
             context,
             &mut self.frontier,
             entry,
             prefetched,
             synopses_to_install,
         )
-        .await
     }
 
     /// Advances funded work until the forest drains or the partition budget stops it.
@@ -967,8 +964,7 @@ impl Traversal<'_> {
                 }
                 let prefetched = meta?;
                 if let Some(visit) = self
-                    .prepare_visit(txn, context, entry, prefetched, &mut synopses_to_install)
-                    .await?
+                    .prepare_visit(context, entry, prefetched, &mut synopses_to_install)?
                 {
                     if allow_early_stop && entry.is_leaf() {
                         self.sub_batch_counts.increment(entry.tree);
@@ -1044,8 +1040,7 @@ impl Traversal<'_> {
                 }
             }
             if let Some(visit) = self
-                .prepare_visit(txn, context, entry, prefetched, &mut synopses_to_install)
-                .await?
+                .prepare_visit(context, entry, prefetched, &mut synopses_to_install)?
             {
                 prepared.push(visit);
             }

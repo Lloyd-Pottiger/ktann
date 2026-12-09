@@ -19,7 +19,7 @@ requirements.
 | How do typed predicates, NULLs, Tree Key planning, and synopsis pruning work? | [Filtering](design/filtering.md) |
 | How do traversal, ranking, budgets, and caches work? | [Search](design/search.md) |
 | How do online mutations and incremental splits/merges preserve membership? | [Maintenance](design/maintenance.md) |
-| How are admission, workers, recovery age, shutdown, and verification operated? | [Runtime and operations](design/runtime-operations.md) |
+| How are admission, workers, recovery probing, shutdown, and verification operated? | [Runtime and operations](design/runtime-operations.md) |
 | How is a new index built, recovered, validated, and published? | [Bulk Build](design/bulk-build.md) |
 | How are partition-local graphs built, updated, bound to their source, and sized? | [Partition-local HNSW](design/partition-local-hnsw.md) |
 
@@ -37,7 +37,7 @@ are the single source of truth for current contracts and constants.
 | 0004 | [Use a Tree-Key-sharded K-means forest](adr/0004-sharded-kmeans-forest.md) |
 | 0005 | [Keep exact filter projections and strong leaf synopses](adr/0005-strong-leaf-prefilter.md) |
 | 0006 | [Maintain topology through searchable incremental states](adr/0006-incremental-searchable-topology.md) |
-| 0007 | [Keep exact child membership without reverse parent pointers](adr/0007-exact-internal-membership-without-parent-pointers.md) |
+| 0007 | [Keep exact child membership without authoritative reverse parent pointers](adr/0007-exact-internal-membership-without-parent-pointers.md) |
 | 0008 | [Reselect merge targets through same-level routing](adr/0008-reselect-merge-targets.md) |
 | 0009 | [Use absolute RaBitQ leaves with exact reranking](adr/0009-rabitq-with-exact-reranking.md) |
 | 0010 | [Cache decoded search bodies with snapshot validation](adr/0010-snapshot-validated-partition-cache.md) |

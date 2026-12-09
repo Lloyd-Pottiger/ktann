@@ -4,12 +4,9 @@
 //! directly into [`ChunkAssembler`] during scan, `GraphDescriptor.binding` is
 //! verified offline from embedded `base_keys`, and when `ChildDelta`s cover
 //! `(graph_epoch + 1)..=cache_epoch`, exact conservation
-//! `base_keys + Σ added - Σ removed == live_keys` is proven. Per-tree
-//! fingerprints continue joining Child Entries to stored `PartitionCentroid`s.
+//! `base_keys + Σ added - Σ removed == live_keys` is proven.
 
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
-
-use xxhash_rust::xxh3::Xxh3;
+use std::collections::BTreeSet;
 
 use super::Context;
 use crate::api::{Error, ErrorKind, PartitionKey, Result, VerifyIssueKind};
@@ -23,17 +20,6 @@ use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
     CHILD_DELTA_WINDOW, ChildDelta, GraphDescriptor, PartitionHeader, PersistentValue,
 };
-
-/// Domain seed for per-tree centroid projection consistency fingerprints.
-const CENTROID_FINGERPRINT_SEED: u64 = 0x4b54_414e_4e01_6704;
-
-/// Centroid facts retained until the tree boundary, independent of key order.
-#[derive(Default)]
-struct Projection {
-    header: bool,
-    actual: Option<[u8; 16]>,
-    expected: Option<([u8; 16], PartitionKey)>,
-}
 
 #[derive(Default)]
 struct Body {
@@ -55,7 +41,6 @@ pub(super) struct GraphLedger {
     tree: Option<TreeKey>,
     partition: Option<PartitionKey>,
     body: Body,
-    projections: BTreeMap<PartitionKey, Projection>,
     tree_bytes: u64,
 }
 
@@ -119,30 +104,18 @@ impl GraphLedger {
         match value {
             PersistentValue::PartitionHeader(header) => {
                 self.body.header = Some(*header);
-                if let Some(projection) = self.projection(cx, partition) {
-                    projection.header = true;
-                }
             }
-            PersistentValue::PartitionCentroid(centroid) => {
-                if let Some(projection) = self.projection(cx, partition) {
-                    projection.actual = Some(fingerprint(centroid));
-                }
-            }
-            PersistentValue::ChildEntry(child) => {
-                if let Some(projection) = self.projection(cx, child.child()) {
-                    projection.expected = Some((fingerprint(child.model()), partition));
-                }
+            PersistentValue::ChildEntry(entry) => {
+                let LogicalKey::ChildEntry { child, .. } = key else {
+                    return Err(Error::new(ErrorKind::Corruption));
+                };
                 let dim = cx.manifest.config().dimension();
-                if child.centroid().len() != dim
-                    || self
-                        .body
-                        .keys
-                        .last()
-                        .is_some_and(|&prev| prev >= child.child())
+                if entry.centroid().len() != dim
+                    || self.body.keys.last().is_some_and(|&prev| prev >= *child)
                 {
                     self.body.invalid_children = true;
                 } else if reserve_entry(cx, &mut self.body.keys, &mut self.body.charged, 0) {
-                    self.body.keys.push(child.child());
+                    self.body.keys.push(*child);
                 }
             }
             PersistentValue::GraphDescriptor(descriptor) => {
@@ -222,26 +195,6 @@ impl GraphLedger {
             _ => {}
         }
         Ok(())
-    }
-
-    fn projection(
-        &mut self,
-        cx: &mut Context<'_>,
-        partition: PartitionKey,
-    ) -> Option<&mut Projection> {
-        match self.projections.entry(partition) {
-            Entry::Occupied(entry) => Some(entry.into_mut()),
-            Entry::Vacant(entry) => {
-                // Include B-tree nodes and allocation overhead, not just payloads.
-                let bytes = (3 * size_of::<(PartitionKey, Projection)>() + 64) as u64;
-                cx.charge_memory(bytes);
-                if cx.truncated() {
-                    return None;
-                }
-                self.tree_bytes += bytes;
-                Some(entry.insert(Projection::default()))
-            }
-        }
     }
 
     /// Validates the persisted graph stream without allocating a CSR graph
@@ -412,33 +365,6 @@ impl GraphLedger {
     }
 
     fn close_tree(&mut self, cx: &mut Context<'_>) {
-        for (partition, projection) in std::mem::take(&mut self.projections) {
-            if cx.truncated() {
-                break;
-            }
-            // The root has no incoming projection and need not store a centroid.
-            if projection.header
-                && partition != crate::storage::topology::root_partition()
-                && projection.actual.is_none()
-            {
-                cx.issue(
-                    VerifyIssueKind::Reachability,
-                    self.tree.as_ref(),
-                    Some(partition),
-                    None,
-                );
-            }
-            if let Some((expected, parent)) = projection.expected
-                && projection.actual != Some(expected)
-            {
-                cx.issue(
-                    VerifyIssueKind::Membership,
-                    self.tree.as_ref(),
-                    Some(parent),
-                    None,
-                );
-            }
-        }
         cx.release_memory(self.tree_bytes);
         self.tree_bytes = 0;
         self.tree = None;
@@ -558,22 +484,6 @@ fn verify_base_key_conservation(
             None,
         );
     }
-}
-
-/// Canonical `f32` coordinates (normalizing `-0.0` to `+0.0`) paired with the
-/// exact dispersion bits for per-tree centroid projection verification.
-fn fingerprint(model: &crate::storage::values::PartitionCentroid) -> [u8; 16] {
-    let mut hash = Xxh3::with_seed(CENTROID_FINGERPRINT_SEED);
-    hash.update(&model.dispersion().to_bits().to_le_bytes());
-    for &component in model.components() {
-        let bits = if component == 0.0 {
-            0.0_f32.to_bits()
-        } else {
-            component.to_bits()
-        };
-        hash.update(&bits.to_le_bytes());
-    }
-    hash.digest128().to_le_bytes()
 }
 
 /// Admit geometric Vec growth before allocation, including transient relocation

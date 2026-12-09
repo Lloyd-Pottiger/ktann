@@ -10,9 +10,9 @@ use crate::storage::keys::{
     LogicalKey, MAX_RECORD_ID_BYTES, MAX_STRING_BYTES, MAX_TREE_KEY_BYTES, TreeKey,
     build_state_key, build_unit_key, build_workspace_key, centroid_key, child_entry_key,
     decode_key, drain_header_key, drain_synopsis_key, header_key, index_id_allocator_key,
-    index_range, leaf_entry_key, location_key, maintenance_hint_key, maintenance_hint_range,
-    manifest_key, name_directory_key, partition_range, payload_key, record_key, state_key,
-    synopsis_key, tree_manifest_key,
+    index_range, leaf_entry_key, location_key, maintenance_hint_bucket,
+    maintenance_hint_bucket_range, maintenance_hint_key, maintenance_hint_range, manifest_key,
+    name_directory_key, partition_range, payload_key, record_key, synopsis_key, tree_manifest_key,
 };
 use bytes::Bytes;
 
@@ -147,7 +147,8 @@ fn partition_family_golden_bytes() {
 
     assert_eq!(header_key(id(1), &tree_key, pk(1)), expected(&[0x00]));
     assert_eq!(synopsis_key(id(1), &tree_key, pk(1)), expected(&[0x01]));
-    assert_eq!(state_key(id(1), &tree_key, pk(1)), expected(&[0x02]));
+    // Removed `SUB_STATE` (0x02) must fail closed as Corruption.
+    assert!(is_corrupt(&types, &expected(&[0x02])));
     assert_eq!(centroid_key(id(1), &tree_key, pk(1)), expected(&[0x03]));
     assert_eq!(
         leaf_entry_key(id(1), &tree_key, pk(1), &Bytes::from_static(b"x")).expect("valid id"),
@@ -394,11 +395,6 @@ fn encode_key(key: &LogicalKey) -> Vec<u8> {
             tree_key,
             partition,
         } => synopsis_key(*index, tree_key, *partition),
-        LogicalKey::State {
-            index,
-            tree_key,
-            partition,
-        } => state_key(*index, tree_key, *partition),
         LogicalKey::Centroid {
             index,
             tree_key,
@@ -462,11 +458,6 @@ fn every_key_family_round_trips() {
             partition,
         },
         LogicalKey::Synopsis {
-            index,
-            tree_key: tree_key.clone(),
-            partition,
-        },
-        LogicalKey::State {
             index,
             tree_key: tree_key.clone(),
             partition,
@@ -567,11 +558,6 @@ fn partition_keys_round_trip_at_tree_key_ceiling() {
                 tree_key: tree_key.clone(),
                 partition,
             },
-            LogicalKey::State {
-                index,
-                tree_key: tree_key.clone(),
-                partition,
-            },
             LogicalKey::Centroid {
                 index,
                 tree_key: tree_key.clone(),
@@ -653,7 +639,6 @@ fn decode_rejects_every_truncation_of_every_valid_key() {
         tree_manifest_key(index, &tree_key),
         header_key(index, &tree_key, partition),
         synopsis_key(index, &tree_key, partition),
-        state_key(index, &tree_key, partition),
         centroid_key(index, &tree_key, partition),
         leaf_entry_key(index, &tree_key, partition, &Bytes::from_static(b"x")).expect("valid id"),
         child_entry_key(index, &tree_key, partition, pk(2)),
@@ -684,7 +669,6 @@ fn decode_rejects_trailing_bytes_on_fixed_terminal_keys() {
         tree_manifest_key(index, &tree_key),
         header_key(index, &tree_key, partition),
         synopsis_key(index, &tree_key, partition),
-        state_key(index, &tree_key, partition),
         centroid_key(index, &tree_key, partition),
         child_entry_key(index, &tree_key, partition, pk(2)),
         maintenance_hint_key(index, &tree_key, partition),
@@ -1084,12 +1068,13 @@ fn maintenance_hint_golden_bytes_ordering_and_fail_closed_decode() {
     let tk_a = TreeKey::encode(&types, &[Value::string("a").expect("short")]).expect("canonical");
     let tk_b = TreeKey::encode(&types, &[Value::string("b").expect("short")]).expect("canonical");
 
-    // [scope=0x01][index_id=1 BE][kind=0x07][tree_key="a\0\0"][partition=2 BE]
+    // [scope=0x01][index_id=1 BE][kind=0x07][bucket: u16 BE][tree_key="a\0\0"][partition=2 BE]
+    let bucket = maintenance_hint_bucket(&tk_a, pk(2));
+    let mut expected = b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x07".to_vec();
+    expected.extend_from_slice(&bucket.to_be_bytes());
+    expected.extend_from_slice(b"\x61\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02");
     let encoded = maintenance_hint_key(id(1), &tk_a, pk(2));
-    assert_eq!(
-        encoded,
-        b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x07\x61\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02"
-    );
+    assert_eq!(encoded, expected);
     assert_eq!(
         decode_key(&types, &Bytes::from(encoded.clone())).expect("decode"),
         LogicalKey::MaintenanceHint {
@@ -1099,33 +1084,51 @@ fn maintenance_hint_golden_bytes_ordering_and_fail_closed_decode() {
         }
     );
 
-    // Ordering: (index, tree_key, partition) in ascending canonical order,
-    // contained inside both maintenance_hint_range(index) and index_range(index).
-    let ordered = [
+    // Every hint for index 1 falls inside maintenance_hint_range(1), index_range(1),
+    // and into exactly one half of any wraparound bucket ring split.
+    let hints = [
         maintenance_hint_key(id(1), &tk_a, pk(1)),
         maintenance_hint_key(id(1), &tk_a, pk(2)),
         maintenance_hint_key(id(1), &tk_b, pk(1)),
-        maintenance_hint_key(id(2), &tk_a, pk(1)),
     ];
-    assert!(ordered.windows(2).all(|pair| pair[0] < pair[1]));
-
+    let other_index = maintenance_hint_key(id(2), &tk_a, pk(1));
     let hint_range = maintenance_hint_range(id(1));
     let idx_range = index_range(id(1));
-    for key in &ordered[..3] {
+    for key in &hints {
         assert!(key.as_slice() >= hint_range.start() && key.as_slice() < hint_range.end());
         assert!(key.as_slice() >= idx_range.start() && key.as_slice() < idx_range.end());
     }
-    assert!(ordered[3].as_slice() >= hint_range.end());
+    assert!(other_index.as_slice() >= hint_range.end());
+
+    for split in [0_u16, 1, bucket, bucket.wrapping_add(1), u16::MAX] {
+        let tail = maintenance_hint_bucket_range(id(1), split, None);
+        let head = (split > 0).then(|| maintenance_hint_bucket_range(id(1), 0, Some(split)));
+        for key in &hints {
+            let in_tail = key.as_slice() >= tail.start() && key.as_slice() < tail.end();
+            let in_head = head
+                .as_ref()
+                .is_some_and(|h| key.as_slice() >= h.start() && key.as_slice() < h.end());
+            assert_ne!(
+                in_tail, in_head,
+                "split {split} must partition hints cleanly without overlap or gap"
+            );
+        }
+        assert!(other_index.as_slice() >= tail.end());
+    }
+
+    // Mismatched hash bucket fails closed as Corruption.
+    let mut wrong_bucket = encoded.clone();
+    wrong_bucket[10..12].copy_from_slice(&bucket.wrapping_add(1).to_be_bytes());
+    assert!(is_corrupt(&types, &wrong_bucket));
 
     // Fail-closed decoding: zero index ID, zero PartitionKey, truncated, trailing bytes, bad TreeKey.
-    assert!(is_corrupt(
-        &types,
-        b"\x01\x00\x00\x00\x00\x00\x00\x00\x00\x07\x61\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01"
-    ));
-    assert!(is_corrupt(
-        &types,
-        b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x07\x61\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
-    ));
+    let mut zero_index = encoded.clone();
+    zero_index[1..9].fill(0);
+    assert!(is_corrupt(&types, &zero_index));
+    let mut zero_pk = encoded.clone();
+    let pk_start = zero_pk.len() - 8;
+    zero_pk[pk_start..].fill(0);
+    assert!(is_corrupt(&types, &zero_pk));
     for cut in 0..encoded.len() {
         assert!(is_corrupt(&types, &encoded[..cut]));
     }
@@ -1135,6 +1138,6 @@ fn maintenance_hint_golden_bytes_ordering_and_fail_closed_decode() {
     // Unterminated String TreeKey before partition bytes.
     assert!(is_corrupt(
         &types,
-        b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x07\x61\x00\x00\x00\x00\x00\x00\x00\x01"
+        b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x07\x00\x00\x61\x00\x00\x00\x00\x00\x00\x00\x01"
     ));
 }

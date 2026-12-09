@@ -307,26 +307,25 @@ pub(crate) struct WriteSinks<'a, 'manifest> {
 /// write and corrupt existing bytes fail closed with [`ErrorKind::Corruption`].
 /// Orphan Location, Payload, or Leaf Entry keys are audited offline by
 /// `Index::verify` rather than read on hot inserts (ADR 0019). The target leaf
-/// Header must exist at level 1 in a write-accepting state (`Ready`,
-/// `Splitting`, or `ReceivingSplit`) and the target Synopsis must exist when
-/// synopsis-tracked fields are declared; a missing or non-write-accepting
-/// Header and a missing Synopsis are [`ErrorKind::Corruption`]. The Header's
-/// exact count and cache epoch increase by one, and the Synopsis expands with
-/// the entry's exact projection.
+/// Header must exist at level 1 in a write-accepting state (`Ready` or
+/// `ReceivingSplit`) and the target Synopsis must exist when synopsis-tracked
+/// fields are declared; a missing or non-write-accepting Header and a missing
+/// Synopsis are [`ErrorKind::Corruption`]. The Header's exact count and cache
+/// epoch increase by one, and the Synopsis expands with the entry's exact
+/// projection.
 ///
-/// `record` and `entry` must carry the same Record ID. On any error the
-/// caller must not commit the transaction.
+/// On any error the caller must not commit the transaction.
 #[cfg(any(test, feature = "test-support"))]
 pub async fn insert_record<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     deferred: &mut MutationBuilder<'_>,
+    id: &Bytes,
     record: &VectorRecord,
     payload: Option<&OpaquePayload>,
     target: &RecordLocation,
     entry: &LeafEntry,
 ) -> Result<()> {
-    let manifest = validated_input(txn, record, entry)?;
-    let id = record.record_id();
+    let manifest = txn.require_manifest()?;
     let codec = ValueCodec::for_index(manifest);
     let encoded_record = Bytes::from(codec.encode(&PersistentValue::VectorRecord(record.clone()))?);
     let encoded_payload = payload
@@ -425,23 +424,26 @@ pub(crate) async fn insert_prepared_record<T: WriteTxn>(
 /// ever expand: the target Synopsis expands with the entry's exact projection
 /// and the source Synopsis is left untouched.
 ///
-/// `record` and `entry` must carry the same Record ID. Record-group writes are
-/// queued into `deferred`; Header and Synopsis adjustments accumulate and join
-/// the queued writes. On any error the caller must not commit the
-/// transaction.
+/// Record-group writes for `id` are queued into `deferred`; Header and
+/// Synopsis adjustments accumulate and join the queued writes. On any error
+/// the caller must not commit the transaction.
 #[cfg(any(test, feature = "test-support"))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test-support helper taking explicit key id alongside record, payload, locations, and leaf entry"
+)]
 pub async fn replace_record<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     deferred: &mut MutationBuilder<'_>,
+    id: &Bytes,
     record: &VectorRecord,
     payload: Option<&OpaquePayload>,
     expected: &RecordLocation,
     target: &RecordLocation,
     entry: &LeafEntry,
 ) -> Result<()> {
-    let manifest = validated_input(txn, record, entry)?;
+    let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
-    let id = record.record_id();
     if !txn
         .exists_validated_for_update(record_key(index, id))
         .await?
@@ -652,14 +654,13 @@ async fn delete_record_inner<T: WriteTxn>(
 /// failing closed on malformed bytes or a half-present pair.
 pub(crate) fn classify_raw_location_pair(
     codec: ValueCodec<'_>,
-    id: &Bytes,
     raw_record: Option<Bytes>,
     raw_location: Option<Bytes>,
 ) -> Result<Option<RecordLocation>> {
     match (raw_record, raw_location) {
         (None, None) => Ok(None),
         (Some(record_bytes), Some(location_bytes)) => {
-            codec.validate_vector_record(id, &record_bytes)?;
+            codec.validate_vector_record(&record_bytes)?;
             let location = codec.decode_record_location(location_bytes)?;
             Ok(Some(location))
         }
@@ -685,19 +686,6 @@ pub(crate) async fn warm_keys_for_update<T: WriteTxn>(
             return;
         }
     }
-}
-
-/// Validates caller identity agreement and returns the bound Manifest.
-#[cfg(any(test, feature = "test-support"))]
-fn validated_input<'manifest, T>(
-    txn: &WriteLogicalTxn<'manifest, T>,
-    record: &VectorRecord,
-    entry: &LeafEntry,
-) -> Result<&'manifest IndexManifest> {
-    if record.record_id() != entry.record_id() {
-        return Err(Error::invalid_argument());
-    }
-    txn.require_manifest()
 }
 
 /// Validates that a decoded Header names a write-accepting leaf.
@@ -738,7 +726,8 @@ pub(crate) fn touched_entry(header: PartitionHeader) -> Result<PartitionHeader> 
     adjust_header(header, header.entry_count())
 }
 
-/// Rebuilds a leaf `header` with `entry_count` and the next cache epoch.
+/// Rebuilds a leaf `header` with `entry_count` and the next cache epoch,
+/// preserving `parent_hint` and inline `transition`.
 ///
 /// Internal (`level > 1`) membership commits must use
 /// `PartitionHeader::apply_internal_membership_commit` so `child_edits`,
@@ -751,8 +740,14 @@ fn adjust_header(header: PartitionHeader, entry_count: u32) -> Result<PartitionH
         .cache_epoch()
         .checked_add(1)
         .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-    PartitionHeader::new(1, entry_count, cache_epoch, header.state())
-        .map_err(|_| Error::new(ErrorKind::Corruption))
+    PartitionHeader::new(
+        1,
+        entry_count,
+        cache_epoch,
+        header.parent_hint(),
+        header.transition(),
+    )
+    .map_err(|_| Error::new(ErrorKind::Corruption))
 }
 
 fn record_key(index: LogicalIndexId, id: &Bytes) -> LogicalKey {
@@ -814,7 +809,9 @@ mod tests {
     use crate::api::{IndexConfig, Metric};
     use crate::storage::backend::{AdmissionBudget, HardLimits};
     use crate::storage::test_support::{FailingTxn, empty_tree_key, id, pk};
-    use crate::storage::values::{IndexLifecycle, IndexManifest, PartitionHeader, PartitionState};
+    use crate::storage::values::{
+        IndexLifecycle, IndexManifest, PartitionHeader, PartitionTransition,
+    };
 
     use super::{HeaderUpdate, LeafAccumulator, WriteLogicalTxn};
 
@@ -842,32 +839,36 @@ mod tests {
         let mut leaves = LeafAccumulator::new();
         let cases = [
             // Root staying healthy (3 -> 4): not actionable.
-            (pk(1), PartitionState::Ready, 3, 4),
+            (pk(1), None, PartitionTransition::Ready, 3, 4),
             // Leaf crossing max (4 -> 5): crossed false -> true => actionable.
-            (pk(2), PartitionState::Ready, 4, 5),
+            (pk(2), Some(pk(1)), PartitionTransition::Ready, 4, 5),
             // Already-oversized leaf (5 -> 6, 6 % 4 != 0): not re-offered.
-            (pk(3), PartitionState::Ready, 5, 6),
+            (pk(3), Some(pk(1)), PartitionTransition::Ready, 5, 6),
             // Already-oversized leaf hitting 2 * max (7 -> 8): periodic nudge.
-            (pk(4), PartitionState::Ready, 7, 8),
+            (pk(4), Some(pk(1)), PartitionTransition::Ready, 7, 8),
             // Non-root leaf crossing below min (2 -> 1): crossed false -> true => actionable.
-            (pk(5), PartitionState::Ready, 2, 1),
-            // Already-Splitting leaf growing to 2 * max (7 -> 8): not Ready => not re-offered.
-            (pk(6), PartitionState::Splitting, 7, 8),
+            (pk(5), Some(pk(1)), PartitionTransition::Ready, 2, 1),
             // ReceivingSplit target (4 -> 8): not Ready => not actionable.
-            (pk(7), PartitionState::ReceivingSplit, 4, 8),
+            (
+                pk(7),
+                Some(pk(1)),
+                PartitionTransition::ReceivingSplit { source: pk(6) },
+                4,
+                8,
+            ),
             // Multi-item batch jumping across 2 * max (6 -> 9): periodic nudge.
-            (pk(8), PartitionState::Ready, 6, 9),
+            (pk(8), Some(pk(1)), PartitionTransition::Ready, 6, 9),
             // Delete batch shrinking an oversized leaf onto 2 * max (9 -> 8): not nudged.
-            (pk(9), PartitionState::Ready, 9, 8),
+            (pk(9), Some(pk(1)), PartitionTransition::Ready, 9, 8),
             // Same-leaf upsert at 2 * max (8 -> 8): not nudged.
-            (pk(10), PartitionState::Ready, 8, 8),
+            (pk(10), Some(pk(1)), PartitionTransition::Ready, 8, 8),
         ];
-        for (partition, state, before, after) in cases {
+        for (partition, parent_hint, transition, before, after) in cases {
             leaves.headers.insert(
                 (tk.clone(), partition),
                 HeaderUpdate {
-                    initial: PartitionHeader::new(1, before, 1, state).unwrap(),
-                    header: PartitionHeader::new(1, after, 2, state).unwrap(),
+                    initial: PartitionHeader::new(1, before, 1, parent_hint, transition).unwrap(),
+                    header: PartitionHeader::new(1, after, 2, parent_hint, transition).unwrap(),
                     dirty: true,
                 },
             );

@@ -59,6 +59,8 @@ async fn every_graph_partition_is_audited_even_after_warming_search() {
     let mut chunks = Vec::new();
     let mut centroids = Vec::new();
     let mut children = Vec::new();
+    let mut actual_parent = std::collections::BTreeMap::new();
+    let mut header_parent_hints = std::collections::BTreeMap::new();
     let mut leaf = None;
     let mut small_internal = None;
     for item in page.items() {
@@ -68,12 +70,21 @@ async fn every_graph_partition_is_audited_even_after_warming_search() {
                 descriptors.push((partition, item.clone()));
             }
             LogicalKey::GraphChunk { partition, .. } => chunks.push((partition, item.clone())),
-            LogicalKey::ChildEntry { partition, .. } => children.push((partition, item.clone())),
+            LogicalKey::ChildEntry {
+                partition, child, ..
+            } => {
+                assert!(
+                    actual_parent.insert(child, partition).is_none(),
+                    "each non-root partition must have a unique parent ChildEntry"
+                );
+                children.push((partition, item.clone()));
+            }
             LogicalKey::Centroid { partition, .. } => centroids.push((partition, item.clone())),
             LogicalKey::Header { partition, .. } => {
                 if let PersistentValue::PartitionHeader(h) =
                     codec.decode(&key, item.value().clone()).unwrap()
                 {
+                    header_parent_hints.insert(partition, h.parent_hint());
                     if h.level() == 1 {
                         leaf = Some(partition);
                     } else if h.entry_count() < GRAPH_MIN_NODES {
@@ -89,6 +100,31 @@ async fn every_graph_partition_is_audited_even_after_warming_search() {
         descriptors.len() > 2,
         "exercise more than two graph parents"
     );
+    assert!(
+        centroids.is_empty(),
+        "Bulk Build must never persist steady-state LogicalKey::Centroid keys"
+    );
+    // Verify exact advisory `parent_hint` across all 3 levels (covering the 3-level `lpar` path).
+    let root = PartitionKey::new(1).unwrap();
+    assert_eq!(
+        header_parent_hints.get(&root),
+        Some(&None),
+        "root must have parent_hint == None"
+    );
+    assert_eq!(
+        header_parent_hints.len(),
+        actual_parent.len() + 1,
+        "every non-root partition header must correspond to one incoming ChildEntry"
+    );
+    for (partition, hint) in &header_parent_hints {
+        if *partition != root {
+            assert_eq!(
+                *hint,
+                actual_parent.get(partition).copied(),
+                "3-level Bulk Build partition {partition:?} parent_hint must match actual ChildEntry parent"
+            );
+        }
+    }
     let small_internal =
         small_internal.expect("fixture must include a below-threshold internal partition");
     assert!(
@@ -181,20 +217,14 @@ async fn every_graph_partition_is_audited_even_after_warming_search() {
         .iter()
         .find(|(parent, _)| descriptors.iter().any(|(p, _)| p == parent))
         .expect("child entry under a graph-bearing parent");
-    let key = keys::decode_key(&[], child.key()).unwrap();
-    let PersistentValue::ChildEntry(entry) = codec.decode(&key, child.value().clone()).unwrap()
-    else {
-        panic!()
-    };
     let changed = codec
-        .encode(&PersistentValue::ChildEntry(ChildEntry::new(
-            entry.child(),
-            vec![900.0; 3],
-        )))
+        .encode(&PersistentValue::ChildEntry(ChildEntry::new(vec![
+            900.0;
+            3
+        ])))
         .unwrap();
-    // Modifying a ChildEntry centroid breaks both the parent Header's
-    // homomorphic `child_digest` and the cross-partition `Centroid == ChildEntry`
-    // invariant while keeping the graph's offline `base_keys` binding intact.
+    // Modifying a ChildEntry centroid breaks the parent Header's homomorphic
+    // `child_digest` while keeping the graph's offline `base_keys` binding intact.
     replace(&memory, child.key().clone(), Some(Bytes::from(changed))).await;
     let report = index.verify(VerifyOptions::default()).await.unwrap();
     assert!(
@@ -205,30 +235,33 @@ async fn every_graph_partition_is_audited_even_after_warming_search() {
                 .any(|i| i.kind == VerifyIssueKind::Membership)
     );
     replace(&memory, child.key().clone(), Some(child.value().clone())).await;
-    // The graph still matches its Child Entries, but those projections no
-    // longer match a child's authoritative centroid. Native decoding alone
-    // cannot detect this cross-partition inconsistency.
-    let (_, centroid) = centroids.iter().find(|(p, _)| p.get() != 1).unwrap();
-    let changed = codec
+    // Injecting a stray LogicalKey::Centroid on a Ready partition must be caught
+    // as Reachability because Centroid keys exist only while ReceivingSplit.
+    let stray_centroid_key = Bytes::from(keys::centroid_key(
+        index.logical_index_id(),
+        &tree,
+        leaf.unwrap(),
+    ));
+    let stray_centroid = codec
         .encode(&PersistentValue::PartitionCentroid(PartitionCentroid::new(
             vec![900.0; 3],
         )))
         .unwrap();
-    replace(&memory, centroid.key().clone(), Some(Bytes::from(changed))).await;
+    replace(
+        &memory,
+        stray_centroid_key.clone(),
+        Some(Bytes::from(stray_centroid)),
+    )
+    .await;
     let report = index.verify(VerifyOptions::default()).await.unwrap();
     assert!(
         report.complete
             && report
                 .issues
                 .iter()
-                .any(|i| i.kind == VerifyIssueKind::Membership)
+                .any(|i| i.kind == VerifyIssueKind::Reachability)
     );
-    replace(
-        &memory,
-        centroid.key().clone(),
-        Some(centroid.value().clone()),
-    )
-    .await;
+    replace(&memory, stray_centroid_key, None).await;
     // A structurally valid, binding-valid, checksum-valid graph with unreachable
     // layer-0 nodes (whose full reachability DFS is deferred on cold search under
     // ADR 0019) must still be caught by `Index::verify`.

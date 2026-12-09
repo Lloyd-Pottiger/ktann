@@ -92,7 +92,7 @@ impl Eq for FrontierEntry {}
 #[derive(Clone, Copy)]
 pub(super) enum BatchKind {
     /// One or more guaranteed-funded tree roots whose headers and
-    /// `Ready | Splitting` bodies can be batched together.
+    /// `Ready` bodies can be batched together.
     Roots,
     /// Funded non-root partitions (including `PartitionLocalHnsw` internals and
     /// leaves) whose headers are batched in one `batch_get_raw`.
@@ -1643,7 +1643,7 @@ mod tests {
     #[test]
     fn incremental_fallback_pops_nearest_parent_first_and_tracks_wasted_leaves() {
         use super::HnswFallbackParent;
-        use crate::storage::values::{PartitionHeader, PartitionState};
+        use crate::storage::values::{PartitionHeader, PartitionTransition};
 
         let mut state = PendingLevels::effective_leaves(4, 1, 128).unwrap();
         // Queue 12 HNSW leaves (3 parents * 4 leaves).
@@ -1652,7 +1652,8 @@ mod tests {
                 .push_bounded(1, 0, entry(0, 1, 1_000 + i, i as f64), 128)
                 .unwrap();
         }
-        let header = PartitionHeader::new(2, 64, 0, PartitionState::Ready).unwrap();
+        let header =
+            PartitionHeader::new(2, 64, 0, Some(pk(1)), PartitionTransition::Ready).unwrap();
         // Push parents out of distance order to verify deterministic nearest-first pop.
         for (parent_pk, dist) in [(30_u64, 30.0), (10, 10.0), (20, 20.0)] {
             state

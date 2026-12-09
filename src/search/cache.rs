@@ -430,11 +430,12 @@ impl InternalBody {
     }
 
     /// Validates dimension, strictly ascending child Partition Keys, and finite
-    /// centroid coordinates, converting `entries` into contiguous SoA storage.
+    /// centroid coordinates, converting `(child, ChildEntry)` pairs into
+    /// contiguous SoA storage.
     #[cfg(any(test, feature = "test-support"))]
     #[cfg(test)]
     pub(crate) fn try_from_child_entries(
-        entries: &[ChildEntry],
+        entries: &[(PartitionKey, ChildEntry)],
         dimension: usize,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Self> {
@@ -443,7 +444,7 @@ impl InternalBody {
             dimension,
             entries
                 .iter()
-                .map(|entry| (entry.child(), entry.centroid(), entry.model().dispersion())),
+                .map(|(child, entry)| (*child, entry.centroid(), entry.model().dispersion())),
             check,
         )
     }
@@ -847,11 +848,10 @@ impl InternalBodyBuilder {
             if self.keys.last().is_some_and(|&prev| prev >= child) {
                 return Err(Error::new(ErrorKind::Corruption));
             }
-            let dispersion =
-                codec.decode_child_entry_into(child, &raw_value, &mut self.centroids)?;
+            let dispersion = codec.decode_child_entry_into(&raw_value, &mut self.centroids)?;
             self.digest_sum = self
                 .digest_sum
-                .wrapping_add(child_entry_digest_from_raw(&raw_value));
+                .wrapping_add(child_entry_digest_from_raw(child, &raw_value));
             let index = self.keys.len();
             self.keys.push(child);
             push_lazy_dispersion(&mut self.dispersions, index, dispersion);
@@ -3442,7 +3442,7 @@ pub(super) async fn fetch_child_deltas_batch<R: LogicalReader>(
         for ((req_idx, expected_child, _), value) in chunk.iter().zip(values) {
             let entry =
                 expect_child_entry(value)?.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-            if entry.child() != *expected_child || entry.centroid().len() != dim {
+            if entry.centroid().len() != dim {
                 return Err(Error::new(ErrorKind::Corruption));
             }
             let added = &mut per_req_added[*req_idx];
@@ -3871,7 +3871,7 @@ mod tests {
     };
     use crate::storage::values::{
         ChildEntry, DrainHeader, IndexManifest, LeafEntry, PartitionCentroid, PartitionHeader,
-        PartitionState, PartitionSynopsis, PersistentValue, ValueCodec, expect_header,
+        PartitionSynopsis, PartitionTransition, PersistentValue, ValueCodec, expect_header,
     };
 
     use super::super::rabitq::ValidatedRaBitQ;
@@ -3902,9 +3902,8 @@ mod tests {
         CacheKey::new(index(), tree_key(), pk(partition), kind)
     }
 
-    fn leaf_entry(id: &[u8]) -> LeafEntry {
+    fn leaf_entry() -> LeafEntry {
         LeafEntry::new(
-            Bytes::copy_from_slice(id),
             Vec::new(),
             ValidatedRaBitQ::quantize(&[1.0])
                 .map(ValidatedRaBitQ::into_bytes)
@@ -3912,18 +3911,24 @@ mod tests {
         )
     }
 
-    fn child_entry(child: u64) -> ChildEntry {
-        ChildEntry::new(pk(child), vec![1.0])
+    fn child_entry() -> ChildEntry {
+        ChildEntry::new(vec![1.0])
     }
 
     fn cached_leaf_body(epoch: u64, ids: &[&[u8]]) -> Arc<CachedBody> {
-        let entries: Vec<LeafEntry> = ids.iter().map(|id| leaf_entry(id)).collect();
+        let entries: Vec<(Bytes, LeafEntry)> = ids
+            .iter()
+            .map(|id| (Bytes::copy_from_slice(id), leaf_entry()))
+            .collect();
         let leaf = LeafBody::from_test_entries(1, Metric::L2, &[], entries);
         Arc::new(CachedBody::from_leaf_body(epoch, leaf))
     }
 
     fn cached_internal_body(epoch: u64, children: &[u64]) -> Arc<CachedBody> {
-        let entries: Vec<ChildEntry> = children.iter().map(|child| child_entry(*child)).collect();
+        let entries: Vec<(PartitionKey, ChildEntry)> = children
+            .iter()
+            .map(|child| (pk(*child), child_entry()))
+            .collect();
         Arc::new(CachedBody::from_internal_body(
             epoch,
             2,
@@ -3969,11 +3974,14 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(i, &count)| {
+                let part = i as u64 + 1;
+                let parent_hint = (part != 1).then_some(pk(1));
                 let header =
-                    PartitionHeader::new(1, count, epoch, PartitionState::Ready).expect("header");
+                    PartitionHeader::new(1, count, epoch, parent_hint, PartitionTransition::Ready)
+                        .expect("header");
                 let req = BodyRequest {
                     tree_key: &tree,
-                    partition: pk(i as u64 + 1),
+                    partition: pk(part),
                     header: &header,
                 };
                 BodyScan::new(manifest, &req, BodyKind::Leaf).expect("scan")
@@ -3989,7 +3997,7 @@ mod tests {
         let mut wire = vec![b'i', b'd'];
         wire.extend_from_slice(&packed);
         let wire = Bytes::from(wire);
-        let entry = LeafEntry::new(wire.slice(..2), Vec::new(), wire.slice(2..));
+        let entry = (wire.slice(..2), LeafEntry::new(Vec::new(), wire.slice(2..)));
         assert!(!wire.is_unique());
         let leaf = LeafBody::from_test_entries(768, Metric::Cosine, &[], vec![entry]);
         assert!(
@@ -4032,15 +4040,16 @@ mod tests {
         let code = ValidatedRaBitQ::quantize(&[1.0, 2.0])
             .map(ValidatedRaBitQ::into_bytes)
             .expect("code");
-        let e0 = LeafEntry::new(
+        let e0 = (
             Bytes::from_static(b"r0"),
-            vec![Value::I64(42), Value::String("alpha".to_owned())],
-            code.clone(),
+            LeafEntry::new(
+                vec![Value::I64(42), Value::String("alpha".to_owned())],
+                code.clone(),
+            ),
         );
-        let e1 = LeafEntry::new(
+        let e1 = (
             Bytes::from_static(b"r1"),
-            vec![Value::Null, Value::Null],
-            code,
+            LeafEntry::new(vec![Value::Null, Value::Null], code),
         );
 
         let leaf = LeafBody::from_test_entries(2, Metric::L2, m.leaf_field_schemas(), vec![e0, e1]);
@@ -4057,7 +4066,11 @@ mod tests {
     #[test]
     fn internal_body_omits_dispersions_when_all_zero_and_merges_edits() {
         let zero = InternalBody::try_from_child_entries(
-            &[child_entry(10), child_entry(20), child_entry(30)],
+            &[
+                (pk(10), child_entry()),
+                (pk(20), child_entry()),
+                (pk(30), child_entry()),
+            ],
             1,
             &|| Ok(()),
         )
@@ -4176,7 +4189,7 @@ mod tests {
 
         let mut base = PartitionSynopsis::empty(&m);
         base.expand(&m, &[Value::I64(10)]).expect("expand base");
-        let ready = PartitionHeader::new(1, 1, 5, PartitionState::Ready).expect("ready");
+        let ready = PartitionHeader::new(1, 1, 5, None, PartitionTransition::Ready).expect("ready");
 
         // Install Ready synopsis at epoch 5.
         cache.install_synopsis_batch(vec![syn_install(ready.cache_epoch(), base.clone())]);
@@ -4191,9 +4204,15 @@ mod tests {
         assert!(probed[2].is_none());
 
         // ReceivingSplit uses effective combined epoch `header.with_drain(drain_header).cache_epoch()`.
-        let receiving =
-            PartitionHeader::new(1, 1, 5, PartitionState::ReceivingSplit).expect("receiving");
-        let drain_header = DrainHeader::new(2, 3);
+        let receiving = PartitionHeader::new(
+            1,
+            1,
+            5,
+            Some(pk(2)),
+            PartitionTransition::ReceivingSplit { source: pk(9) },
+        )
+        .expect("receiving");
+        let drain_header = DrainHeader::new(pk(9), 2, 3);
         let combined = receiving.with_drain(drain_header).expect("combined");
         assert_eq!(combined.cache_epoch(), 8);
 
@@ -4386,8 +4405,15 @@ mod tests {
         epoch: u64,
     ) -> (Vec<u8>, Vec<u8>) {
         let key = keys::header_key(index(), &tree_key(), pk(partition));
-        let header = PartitionHeader::new(level, entry_count, epoch, PartitionState::Ready)
-            .expect("valid header");
+        let parent_hint = (partition != 1).then_some(pk(1));
+        let header = PartitionHeader::new(
+            level,
+            entry_count,
+            epoch,
+            parent_hint,
+            PartitionTransition::Ready,
+        )
+        .expect("valid header");
         (
             key,
             encode(manifest, &PersistentValue::PartitionHeader(header)),
@@ -4404,7 +4430,7 @@ mod tests {
         .expect("valid leaf entry key");
         (
             key,
-            encode(manifest, &PersistentValue::LeafEntry(leaf_entry(id))),
+            encode(manifest, &PersistentValue::LeafEntry(leaf_entry())),
         )
     }
 
@@ -4412,7 +4438,7 @@ mod tests {
         let key = keys::child_entry_key(index(), &tree_key(), pk(partition), pk(child));
         (
             key,
-            encode(manifest, &PersistentValue::ChildEntry(child_entry(child))),
+            encode(manifest, &PersistentValue::ChildEntry(child_entry())),
         )
     }
 
@@ -4481,7 +4507,7 @@ mod tests {
             .map(|id| leaf_item(&manifest, 1, &id.to_be_bytes()))
             .collect();
         let mut txn = ReadLogicalTxn::for_index(mock_txn(data), &manifest);
-        let header = PartitionHeader::new(1, 600, 11, PartitionState::Ready).unwrap();
+        let header = PartitionHeader::new(1, 600, 11, None, PartitionTransition::Ready).unwrap();
         let checks = AtomicUsize::new(0);
         let check = || {
             if checks.fetch_add(1, Ordering::Relaxed) >= 1 {
@@ -4581,20 +4607,20 @@ mod tests {
         let mut entries = Vec::new();
         for (child, disp) in [(2, 0.0), (3, 0.375)] {
             let entry = ChildEntry::from_centroid(
-                pk(child),
                 PartitionCentroid::with_dispersion(vec![child as f32], disp).expect("valid"),
             );
             let k = keys::child_entry_key(index(), &tree_key(), pk(1), pk(child));
             let v = encode(&manifest, &PersistentValue::ChildEntry(entry.clone()));
             data.insert(k, v);
-            entries.push(entry);
+            entries.push((pk(child), entry));
         }
         let expected_body = InternalBody::try_from_child_entries(&entries, 1, &|| Ok(())).unwrap();
         let header = PartitionHeader::new_internal(
             2,
             2,
             7,
-            PartitionState::Ready,
+            None,
+            PartitionTransition::Ready,
             2,
             0,
             0,
@@ -4625,40 +4651,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn raw_body_scan_rejects_malformed_keys_and_identity_mismatches() {
+    async fn raw_body_scan_rejects_malformed_keys_and_truncated_values() {
         let manifest = manifest();
         let cache = PartitionCache::new(1 << 20);
         let single_entry_cases = [
-            // Leaf: value's embedded Record ID disagrees with the raw key suffix.
+            // Leaf: empty terminal Record ID (exact prefix key) fails closed.
             (
                 1_u64,
                 1_u32,
-                keys::leaf_entry_key(index(), &tree_key(), pk(1), &Bytes::from_static(b"a"))
-                    .expect("leaf key"),
-                encode(&manifest, &PersistentValue::LeafEntry(leaf_entry(b"b"))),
-            ),
-            // Leaf: empty terminal Record ID (exact prefix key) fails closed.
-            (
-                1,
-                1,
                 keys::leaf_entry_range(index(), &tree_key(), pk(1))
                     .start()
                     .to_vec(),
                 leaf_item(&manifest, 1, b"a").1,
             ),
+            // Leaf: truncated value fails closed.
+            {
+                let (k, mut v) = leaf_item(&manifest, 1, b"a");
+                v.pop();
+                (1, 1, k, v)
+            },
             // Internal: child key with trailing byte fails closed.
             {
                 let (mut k, v) = child_item(&manifest, 2, 3);
                 k.push(0x00);
                 (2, 2, k, v)
             },
-            // Internal: mismatched embedded child ID fails closed.
-            (
-                2,
-                2,
-                keys::child_entry_key(index(), &tree_key(), pk(2), pk(3)),
-                encode(&manifest, &PersistentValue::ChildEntry(child_entry(4))),
-            ),
+            // Internal: truncated child value fails closed.
+            {
+                let (k, mut v) = child_item(&manifest, 2, 3);
+                v.pop();
+                (2, 2, k, v)
+            },
         ];
 
         for (partition, level, entry_key, entry_val) in single_entry_cases {
@@ -4917,8 +4940,12 @@ mod tests {
             .collect();
         let expected_digest = items
             .iter()
-            .fold(0_u128, |acc, (_, v)| {
-                acc.wrapping_add(crate::storage::values::child_entry_digest_from_raw(v))
+            .enumerate()
+            .fold(0_u128, |acc, (idx, (_, v))| {
+                acc.wrapping_add(crate::storage::values::child_entry_digest_from_raw(
+                    pk(2 + idx as u64),
+                    v,
+                ))
             })
             .to_be_bytes();
         builder

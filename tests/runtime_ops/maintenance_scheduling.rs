@@ -26,12 +26,14 @@ use ktann::api::{
     DataType, FieldId, FieldSchema, Index, IndexConfig, LogicalIndexId, Metric, Mutation,
     PartitionKey, Record, RuntimeConfig, SearchRequest, Value,
 };
-use ktann::maintenance::fixup;
+use ktann::maintenance::{fixup, split};
 use ktann::runtime::{GraphMaintenance, RetryPolicy, Runtime};
 use ktann::storage::ReadLogicalTxn;
-use ktann::storage::backend::{Backend, Capabilities, ReadOps, ScanLimits, WriteTxn};
-use ktann::storage::keys::{self, KeyRange, TreeKey};
-use ktann::storage::values::{PartitionState, PersistentValue};
+use ktann::storage::backend::{
+    AdmissionBudget, Backend, Capabilities, HardLimits, ReadOps, ScanLimits, WriteTxn,
+};
+use ktann::storage::keys::{self, KeyRange, LogicalKey, TreeKey};
+use ktann::storage::values::PartitionState;
 use tokio_util::sync::CancellationToken;
 
 use crate::support::oracle::{Model, ModelRecord};
@@ -197,9 +199,9 @@ async fn first_leaf_record_id(
     let items = audit::scan_all(&mut txn, &range)
         .await
         .expect("scan leaf entries");
-    match items.first().expect("leaf has at least one entry").value() {
-        PersistentValue::LeafEntry(entry) => entry.record_id().clone(),
-        other => panic!("expected LeafEntry, got {other:?}"),
+    match items.first().expect("leaf has at least one entry").key() {
+        LogicalKey::LeafEntry { id, .. } => id.clone(),
+        other => panic!("expected LeafEntry key, got {other:?}"),
     }
 }
 
@@ -450,7 +452,23 @@ async fn deletes_drive_merges_to_completion() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queue_loss_leaves_searchable_state_and_reopen_resumes_it() {
-    let backend = backend();
+    // Tight `max_mutations = 20` forces the 5-entry root leaf split onto the
+    // `expose_split` fallback path (7 mutations <= 20) while keeping bounded
+    // drain batches admissible, so `UnknownApplied` lands on `expose_split`.
+    let backend = MemoryBackend::with_test_config(TestConfig::new(
+        HardLimits {
+            max_key_bytes: 1_024,
+            max_value_bytes: 4_096,
+        },
+        AdmissionBudget {
+            max_mutations: 20,
+            max_mutation_bytes: 1 << 20,
+            mutation_key_overhead_bytes: 0,
+        },
+        Capabilities {
+            transactional_clear_range: false,
+        },
+    ));
     let seed_runtime = Runtime::new(backend.clone(), runtime_config(0, 4, 1)).expect("runtime");
     let seed_index = seed_runtime
         .create_index("cold", index_config(1, 4))
@@ -462,21 +480,19 @@ async fn queue_loss_leaves_searchable_state_and_reopen_resumes_it() {
     }
     seed_runtime.shutdown().await.expect("shutdown");
 
-    // An applied unknown begin leaves a durable Splitting source and its
-    // persisted MaintenanceHint after the worker retires, providing a
-    // deterministic queue-loss boundary.
+    // An applied unknown expose leaves a durable DrainingSplit source,
+    // ReceivingSplit targets, and its persisted MaintenanceHint after the
+    // worker retires, providing a deterministic queue-loss boundary.
     let runtime_a = Runtime::new(
         backend.clone(),
         runtime_config(1, 4, 1)
-            .with_stalled_timeout(Duration::from_secs(86_400))
-            .and_then(|config| {
-                config.with_retry_backoff(Duration::from_secs(86_400), Duration::from_secs(86_400))
-            })
+            .with_recovery_probe_interval(Duration::from_secs(86_400))
+            .with_retry_backoff(Duration::from_secs(86_400), Duration::from_secs(86_400))
             .expect("config"),
     )
     .expect("runtime");
     // Let the cold Runtime's first PartitionKeyPool refill commit succeed
-    // normally so the injected UnknownApplied lands on the begin_split commit.
+    // normally so the injected UnknownApplied lands on the expose_split commit.
     backend.push_fault(CommitFault::Normal).expect("refill");
     backend
         .push_fault(CommitFault::UnknownApplied)
@@ -486,20 +502,20 @@ async fn queue_loss_leaves_searchable_state_and_reopen_resumes_it() {
     wait_for_commit(&backend, commits + 1).await;
     wait_for_runtime_debug(&runtime_a, "retired: 1", "worker retires on unknown commit").await;
     let (states, _) = topology(&backend, &index_a).await;
-    assert!(states.contains(&PartitionState::Splitting));
+    assert!(states.contains(&PartitionState::DrainingSplit));
+    assert!(states.contains(&PartitionState::ReceivingSplit));
     // The intermediate state stays searchable while the queue is live.
     assert_records(&index_a, &model).await;
     // Dropping the Runtime loses the queue; durable state and hints stay intact.
     runtime_a.shutdown().await.expect("shutdown");
 
     // A reopened Runtime scans persisted hints automatically on open, observes
-    // a young intermediate state, and defers recovery until the configured
-    // recovery age is reached (without any search or write).
+    // an external DrainingSplit for the first time, records its (state, count)
+    // snapshot, and defers by the configured recovery probe interval (zero
+    // write locks, without any search or write).
     let waiting_runtime = Runtime::new(
         backend.clone(),
-        runtime_config(1, 16, 1)
-            .with_stalled_timeout(Duration::from_secs(86_400))
-            .expect("timeout"),
+        runtime_config(1, 16, 1).with_recovery_probe_interval(Duration::from_secs(86_400)),
     )
     .expect("runtime");
     let waiting_index = waiting_runtime.open_index("cold").await.expect("open");
@@ -507,19 +523,18 @@ async fn queue_loss_leaves_searchable_state_and_reopen_resumes_it() {
     wait_for_runtime_debug(
         &waiting_runtime,
         "settled: 1",
-        "startup hint scan finishes its age check",
+        "startup hint scan finishes its first progress probe",
     )
     .await;
     waiting_runtime.shutdown().await.expect("shutdown");
     assert_eq!(topology(&backend, &waiting_index).await, before);
 
-    // A reopened Runtime whose minimum age is met recovers and converges the
-    // split automatically on open with zero searches and zero writes.
+    // A reopened Runtime with a short probe interval observes unchanged
+    // (DrainingSplit, count) after one probe interval, takes over, and
+    // converges automatically with zero searches and zero writes.
     let runtime_b = Runtime::new(
         backend.clone(),
-        runtime_config(2, 16, 8)
-            .with_stalled_timeout(Duration::from_nanos(1))
-            .expect("timeout"),
+        runtime_config(2, 16, 8).with_recovery_probe_interval(Duration::from_millis(5)),
     )
     .expect("runtime");
     let index_b = runtime_b.open_index("cold").await.expect("open index");
@@ -528,7 +543,7 @@ async fn queue_loss_leaves_searchable_state_and_reopen_resumes_it() {
         &index_b,
         1,
         4,
-        "reopen did not automatically recover Splitting state from persisted hints",
+        "reopen did not automatically recover stalled DrainingSplit from persisted hints",
     )
     .await;
     assert_converged(&backend, &index_b, &model).await;
@@ -562,12 +577,10 @@ async fn lost_oversized_ready_offer_is_rediscovered_after_reopen() {
 
     // A new Runtime begins with an empty queue. Opening the index scans
     // persisted MaintenanceHints and converges the split with zero searches
-    // and zero foreground writes.
+    // and zero foreground writes even with a 24h probe interval (Ready never defers).
     let runtime_b = Runtime::new(
         backend.clone(),
-        runtime_config(1, 16, 1)
-            .with_stalled_timeout(Duration::from_secs(86_400))
-            .expect("timeout"),
+        runtime_config(1, 16, 1).with_recovery_probe_interval(Duration::from_secs(86_400)),
     )
     .expect("runtime");
     let index_b = runtime_b
@@ -587,10 +600,10 @@ async fn lost_oversized_ready_offer_is_rediscovered_after_reopen() {
     runtime_b.shutdown().await.expect("shutdown");
 }
 
-/// Injects an unknown outcome into the first split step and proves the worker
-/// retires without losing searchable state. Both in-process backoff rescanning
-/// and reopen-time hint recovery complete from either the unapplied Ready
-/// state or applied Splitting state without any search or write.
+/// Injects an unknown outcome into the atomic expose_split step and proves the
+/// worker retires without losing searchable state. Both in-process backoff
+/// rescanning and reopen-time hint recovery complete from either the unapplied
+/// Ready state or applied DrainingSplit state without any search or write.
 async fn unknown_outcome_retires_and_rediscovery_resumes(fault: CommitFault, name: &str) {
     let backend = backend();
     let seed_runtime = Runtime::new(backend.clone(), runtime_config(0, 4, 1)).expect("runtime");
@@ -612,7 +625,7 @@ async fn unknown_outcome_retires_and_rediscovery_resumes(fault: CommitFault, nam
     )
     .expect("runtime");
     // Let the cold Runtime's first PartitionKeyPool refill commit succeed
-    // normally so the injected fault lands on the begin_split commit.
+    // normally so the injected fault lands on the expose_split commit.
     backend.push_fault(CommitFault::Normal).expect("refill");
     backend.push_fault(fault).expect("fault");
     let commits = backend.history().len();
@@ -621,23 +634,24 @@ async fn unknown_outcome_retires_and_rediscovery_resumes(fault: CommitFault, nam
     wait_for_runtime_debug(&runtime_a, "retired: 1", "worker retires on unknown commit").await;
 
     let (states, entries) = topology(&backend, &index_a).await;
-    let expected = if fault == CommitFault::UnknownApplied {
-        PartitionState::Splitting
+    if fault == CommitFault::UnknownApplied {
+        // The 1-transaction atomic leaf split committed despite the unknown
+        // outcome: root promoted to level 2 with two Ready leaves.
+        assert_eq!(states.len(), 3);
+        assert!(states.iter().all(|&s| s == PartitionState::Ready));
     } else {
-        PartitionState::Ready
-    };
-    assert!(states.contains(&expected));
+        assert_eq!(states, vec![PartitionState::Ready]);
+    }
     assert_eq!(entries, 5);
     assert_records(&index_a, &model).await;
     runtime_a.shutdown().await.expect("shutdown");
 
     // Reopening recovers from persisted MaintenanceHints without any search or
-    // write, and completes idempotently from either Ready or Splitting.
+    // write, and completes idempotently from either Ready or DrainingSplit
+    // immediately when recovery probe deferral is disabled (`Duration::ZERO`).
     let runtime_b = Runtime::new(
         backend.clone(),
-        runtime_config(1, 4, 8)
-            .with_stalled_timeout(Duration::from_nanos(1))
-            .expect("timeout"),
+        runtime_config(1, 4, 8).with_recovery_probe_interval(Duration::ZERO),
     )
     .expect("runtime");
     let index_b = runtime_b.open_index(name).await.expect("open index");
@@ -661,7 +675,7 @@ async fn unknown_outcome_not_applied_retires_and_rediscovery_resumes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unknown_outcome_applied_is_resumed_idempotently() {
-    // The begin batch applies but reports an unknown outcome; hint recovery
+    // The expose batch applies but reports an unknown outcome; hint recovery
     // observes the applied state and completes without a blind retry.
     unknown_outcome_retires_and_rediscovery_resumes(CommitFault::UnknownApplied, "fault2").await;
 }
@@ -680,18 +694,18 @@ async fn unknown_outcome_recovers_in_process_after_backoff() {
     }
     seed_runtime.shutdown().await.expect("shutdown");
 
+    // Same-process retries after an UnknownApplied commit must NEVER defer
+    // behind a 24h remote-progress probe interval.
     let runtime = Runtime::new(
         backend.clone(),
         runtime_config(1, 4, 8)
-            .with_stalled_timeout(Duration::from_nanos(1))
-            .and_then(|config| {
-                config.with_retry_backoff(Duration::from_millis(5), Duration::from_millis(20))
-            })
+            .with_recovery_probe_interval(Duration::from_secs(86_400))
+            .with_retry_backoff(Duration::from_millis(5), Duration::from_millis(20))
             .expect("config"),
     )
     .expect("runtime");
     // Let the cold Runtime's first PartitionKeyPool refill commit succeed
-    // normally so the injected fault lands on the begin_split commit.
+    // normally so the injected fault lands on the expose_split commit.
     backend.push_fault(CommitFault::Normal).expect("refill");
     backend
         .push_fault(CommitFault::UnknownApplied)
@@ -758,9 +772,7 @@ async fn shutdown_with_pending_work_leaves_durable_state() {
     runtime.shutdown().await.expect("shutdown");
     let runtime = Runtime::new(
         backend.clone(),
-        runtime_config(1, 4, 8)
-            .with_stalled_timeout(Duration::from_nanos(1))
-            .expect("timeout"),
+        runtime_config(1, 4, 8).with_recovery_probe_interval(Duration::ZERO),
     )
     .expect("runtime");
     let index = runtime.open_index("shutdown").await.expect("open index");
@@ -793,8 +805,8 @@ async fn crash_restart_recovers_all_actionable_and_intermediate_states_without_s
     let mut model = Model::new();
     let mut next_id = 0_u16;
 
-    // Seed five independent trees with 5 records each (`min=2, max=4`).
-    for bucket in 1..=5_i64 {
+    // Seed four independent trees with 5 records each (`min=2, max=4`).
+    for bucket in 1..=4_i64 {
         for offset in 0..5_u16 {
             let id = rid_u16(next_id);
             next_id += 1;
@@ -810,60 +822,20 @@ async fn crash_restart_recovers_all_actionable_and_intermediate_states_without_s
     let root = PartitionKey::new(1).expect("root");
     // Bucket 1: oversized Ready root (already actionable with persisted hint).
 
-    // Bucket 2: Splitting source.
-    fixup::advance_partition(
-        &backend,
-        &manifest,
-        &tree_key_for(2),
-        root,
-        1_000,
-        &retry,
-        Some(&graph),
-    )
-    .await
-    .expect("begin split bucket 2");
+    // Bucket 2: DrainingSplit source + two ReceivingSplit targets.
+    split::expose_targets(&backend, &manifest, &tree_key_for(2), root, &retry)
+        .await
+        .expect("expose split bucket 2");
 
-    // Bucket 3: DrainingSplit source + two ReceivingSplit targets.
-    fixup::advance_partition(
-        &backend,
-        &manifest,
-        &tree_key_for(3),
-        root,
-        1_000,
-        &retry,
-        Some(&graph),
-    )
-    .await
-    .expect("begin split bucket 3");
-    fixup::advance_partition(
-        &backend,
-        &manifest,
-        &tree_key_for(3),
-        root,
-        1_001,
-        &retry,
-        Some(&graph),
-    )
-    .await
-    .expect("expose split bucket 3");
-
-    // Buckets 4 & 5: complete split, then delete one record from the 2-entry
+    // Buckets 3 & 4: complete split, then delete one record from the 2-entry
     // leaf to create an undersized Ready non-root leaf (`count=1 < min=2`).
-    let mut underfilled_leaf_5 = None;
-    for bucket in [4_i64, 5_i64] {
+    let mut underfilled_leaf_4 = None;
+    for bucket in [3_i64, 4_i64] {
         let tk = tree_key_for(bucket);
-        for step in 0..16_u64 {
-            fixup::advance_partition(
-                &backend,
-                &manifest,
-                &tk,
-                root,
-                1_000 + step,
-                &retry,
-                Some(&graph),
-            )
-            .await
-            .expect("complete split");
+        for _ in 0..16_u64 {
+            fixup::advance_partition(&backend, &manifest, &tk, root, &retry, Some(&graph))
+                .await
+                .expect("complete split");
             let partitions = audit::list_partitions(&backend, index_id)
                 .await
                 .expect("list partitions");
@@ -887,23 +859,22 @@ async fn crash_restart_recovers_all_actionable_and_intermediate_states_without_s
         let victim = first_leaf_record_id(&backend, index_id, bucket, leaf_pk).await;
         assert!(seed_index.delete(victim.clone()).await.expect("delete"));
         model.remove(&victim);
-        if bucket == 5 {
-            underfilled_leaf_5 = Some(leaf_pk);
+        if bucket == 4 {
+            underfilled_leaf_4 = Some(leaf_pk);
         }
     }
 
-    // Bucket 5: advance the undersized leaf into durable Merging state.
+    // Bucket 4: advance the undersized leaf into durable Merging state.
     fixup::advance_partition(
         &backend,
         &manifest,
-        &tree_key_for(5),
-        underfilled_leaf_5.expect("bucket 5 leaf"),
-        1_000,
+        &tree_key_for(4),
+        underfilled_leaf_4.expect("bucket 4 leaf"),
         &retry,
         Some(&graph),
     )
     .await
-    .expect("begin merge bucket 5");
+    .expect("begin merge bucket 4");
 
     // Confirm all expected states exist before dropping the seeding Runtime.
     let before = audit::list_partitions(&backend, index_id)
@@ -911,11 +882,10 @@ async fn crash_restart_recovers_all_actionable_and_intermediate_states_without_s
         .expect("list partitions");
     let has_state = |state: PartitionState| before.iter().any(|(_, _, h)| h.state() == state);
     assert!(has_state(PartitionState::Ready));
-    assert!(has_state(PartitionState::Splitting));
     assert!(has_state(PartitionState::DrainingSplit));
     assert!(has_state(PartitionState::ReceivingSplit));
     assert!(has_state(PartitionState::Merging));
-    assert_eq!(maintenance_hint_count(&backend, index_id).await, 5);
+    assert_eq!(maintenance_hint_count(&backend, index_id).await, 4);
 
     // Simulate process crash / full Runtime drop (all in-memory state lost).
     seed_runtime.shutdown().await.expect("shutdown seed");
@@ -923,9 +893,7 @@ async fn crash_restart_recovers_all_actionable_and_intermediate_states_without_s
     // Reopen with a fresh Runtime: ZERO searches and ZERO foreground writes!
     let recovery_runtime = Runtime::new(
         backend.clone(),
-        runtime_config(2, 16, 8)
-            .with_stalled_timeout(Duration::from_nanos(1))
-            .expect("timeout"),
+        runtime_config(2, 16, 8).with_recovery_probe_interval(Duration::ZERO),
     )
     .expect("recovery runtime");
     let recovered = recovery_runtime
@@ -937,7 +905,7 @@ async fn crash_restart_recovers_all_actionable_and_intermediate_states_without_s
         &recovered,
         2,
         4,
-        "fresh Runtime did not recover all 5 actionable/intermediate states without search or write",
+        "fresh Runtime did not recover all 4 actionable/intermediate states without search or write",
     )
     .await;
     assert_converged(&backend, &recovered, &model).await;
@@ -1024,35 +992,33 @@ async fn search_is_strictly_read_only_and_enqueues_no_fixups() {
     assert_eq!(counts.clear_range, 0, "search cleared ranges: {counts:?}");
     assert_eq!(backend.history().len(), history_before);
 
-    // Advance into durable Splitting state while workers = 0, then reopen with
-    // an active worker whose stalled_timeout defers recovery.
+    // Advance into durable DrainingSplit state while workers = 0, then reopen
+    // with an active worker whose recovery_probe_interval defers takeover.
     let manifest = crate::support::read_manifest(&backend, index_id).await;
     let seed_config = runtime_config(0, 4, 1);
     let retry = RetryPolicy::for_fixup(&seed_config);
-    let graph = GraphMaintenance::new(&seed_config, CancellationToken::new());
-    fixup::advance_partition(
+    split::expose_targets(
         &backend,
         &manifest,
         &tree_key_for(7),
         PartitionKey::new(1).expect("root"),
-        1_000,
         &retry,
-        Some(&graph),
     )
     .await
-    .expect("begin split");
+    .expect("expose split");
     let (states, _) = topology(&backend, &index).await;
-    assert!(states.contains(&PartitionState::Splitting), "{states:?}");
+    assert!(
+        states.contains(&PartitionState::DrainingSplit),
+        "{states:?}"
+    );
     seed_runtime.shutdown().await.expect("shutdown seed");
 
-    // Part 2: Active maintenance worker (workers = 1) + Splitting partition ->
-    // after startup hint scan finishes its age check, repeated searches perform
-    // ZERO writes and enqueue ZERO Fixups.
+    // Part 2: Active maintenance worker (workers = 1) + DrainingSplit partition ->
+    // after startup hint scan finishes its initial progress probe, repeated
+    // searches perform ZERO writes and enqueue ZERO Fixups.
     let active_runtime = Runtime::new(
         backend.clone(),
-        runtime_config(1, 16, 1)
-            .with_stalled_timeout(Duration::from_secs(86_400))
-            .expect("timeout"),
+        runtime_config(1, 16, 1).with_recovery_probe_interval(Duration::from_secs(86_400)),
     )
     .expect("active runtime");
     let active_index = active_runtime
@@ -1062,7 +1028,7 @@ async fn search_is_strictly_read_only_and_enqueues_no_fixups() {
     wait_for_runtime_debug(
         &active_runtime,
         "settled: 1",
-        "startup scan completes initial age check",
+        "startup scan completes initial progress probe",
     )
     .await;
 
@@ -1343,4 +1309,106 @@ async fn fresh_create_skips_empty_hint_scan_while_idempotent_reopen_scans() {
     .await;
     assert_converged(&backend, &reopened, &model).await;
     runtime_reopen.shutdown().await.expect("shutdown reopen");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn external_progress_probe_defers_active_remote_and_takes_over_stalled() {
+    let backend = backend();
+    let seed = Runtime::new(backend.clone(), runtime_config(0, 4, 8)).expect("seed");
+    let seed_index = seed
+        .create_index("probe-takeover", index_config(2, 4))
+        .await
+        .expect("create");
+    let index_id = seed_index.logical_index_id();
+    let manifest = crate::support::read_manifest(&backend, index_id).await;
+    let mut model = Model::new();
+    for id in 0..12_u8 {
+        insert(&seed_index, &mut model, id, f32::from(id)).await;
+    }
+    let root = PartitionKey::new(1).expect("root");
+    let tk = tree_key_for(7);
+    let retry = RetryPolicy::for_fixup(&runtime_config(0, 4, 8));
+    // Expose the split so `pk(1)` is durably `DrainingSplit(count = 12)` with a hint.
+    let exposed = ktann::maintenance::split::expose_targets(&backend, &manifest, &tk, root, &retry)
+        .await
+        .expect("expose");
+    assert!(matches!(
+        exposed,
+        ktann::maintenance::split::TargetExposure::Exposed { .. }
+    ));
+    seed.shutdown().await.expect("shutdown seed");
+
+    // Reopen with a 200ms probe interval (jittered [200ms, 250ms]): the
+    // recovering peer observes DrainingSplit(12) on startup scan and defers
+    // with zero write locks or commits.
+    let peer = Runtime::new(
+        backend.clone(),
+        runtime_config(1, 16, 8)
+            .with_recovery_probe_interval(Duration::from_millis(200))
+            .with_background_hint_sweep(None)
+            .expect("no sweep"),
+    )
+    .expect("peer");
+    backend.reset_operation_counts();
+    let peer_index = peer.open_index("probe-takeover").await.expect("open peer");
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let root_header = audit::list_partitions(&backend, index_id)
+        .await
+        .expect("list")
+        .into_iter()
+        .find(|(_, pk, _)| *pk == root)
+        .expect("root")
+        .2;
+    assert_eq!(root_header.state(), PartitionState::DrainingSplit);
+    assert_eq!(root_header.entry_count(), 12);
+    assert_eq!(
+        backend.operation_counts().begin_write,
+        0,
+        "first external sight of DrainingSplit must defer with zero write txns"
+    );
+
+    // Simulate active remote progress before the first probe fires: drain one
+    // batch (12 -> 4). On the next probe (~200-250ms), the peer observes
+    // progress (4 < 12) and re-defers for another [200ms, 250ms] with zero writes.
+    let drained = ktann::maintenance::split::drain_batch(&backend, &manifest, &tk, root, &retry)
+        .await
+        .expect("remote drain batch");
+    assert_eq!(
+        drained,
+        ktann::maintenance::split::DrainStep::Drained {
+            moved: 8,
+            remaining: 4,
+        }
+    );
+    backend.reset_operation_counts();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let root_header = audit::list_partitions(&backend, index_id)
+        .await
+        .expect("list")
+        .into_iter()
+        .find(|(_, pk, _)| *pk == root)
+        .expect("root")
+        .2;
+    assert_eq!(root_header.state(), PartitionState::DrainingSplit);
+    assert_eq!(root_header.entry_count(), 4);
+    assert_eq!(
+        backend.operation_counts().begin_write,
+        0,
+        "active remote progress (12 -> 4) must re-defer with zero write txns"
+    );
+
+    // Now the remote writer stalls/crashes at count = 4: after the re-deferred
+    // probe interval elapses with count still 4, the peer takes over and
+    // converges the split cleanly.
+    wait_for_converged_topology(
+        &backend,
+        &peer_index,
+        2,
+        4,
+        "peer did not take over stalled remote DrainingSplit after probe interval",
+    )
+    .await;
+    assert_converged(&backend, &peer_index, &model).await;
+    assert_records(&peer_index, &model).await;
+    peer.shutdown().await.expect("shutdown peer");
 }

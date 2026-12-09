@@ -141,7 +141,6 @@ async fn seed_index_owned_keys(backend: &MemoryBackend, manifest: &IndexManifest
         let raw_value = Bytes::copy_from_slice(
             &codec
                 .encode(&PersistentValue::VectorRecord(VectorRecord::new(
-                    record_id,
                     vec![1.0_f32, 2.0_f32],
                     vec![Value::I64(item as i64)],
                 )))

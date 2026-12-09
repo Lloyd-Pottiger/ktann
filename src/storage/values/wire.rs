@@ -19,6 +19,10 @@ impl Encoder {
         Self { bytes: vec![tag] }
     }
 
+    pub(super) fn raw() -> Self {
+        Self { bytes: Vec::new() }
+    }
+
     pub(super) fn len(&self) -> usize {
         self.bytes.len()
     }
@@ -119,6 +123,14 @@ impl<B: AsRef<[u8]>> Decoder<B> {
             return Err(corrupt());
         }
         Ok(Self { bytes, position: 1 })
+    }
+
+    pub(super) fn raw(bytes: B) -> Result<Self> {
+        let raw = bytes.as_ref();
+        if raw.is_empty() || raw.len() > MAX_VALUE_BYTES {
+            return Err(corrupt());
+        }
+        Ok(Self { bytes, position: 0 })
     }
 
     pub(super) const fn position(&self) -> usize {

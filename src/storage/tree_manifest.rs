@@ -13,8 +13,8 @@ use crate::storage::backend::ReadOps;
 use crate::storage::backend::WriteTxn;
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
-    IndexManifest, PartitionHeader, PartitionState, PartitionSynopsis, PartitionTransition,
-    PersistentValue, TreeManifest, expect_tree_manifest,
+    IndexManifest, PartitionHeader, PartitionSynopsis, PartitionTransition, PersistentValue,
+    TreeManifest, expect_tree_manifest,
 };
 
 /// The outcome of lazily creating one Tree Key's tree.
@@ -72,14 +72,13 @@ pub async fn read_tree_manifest<T: ReadOps>(
 ///
 /// The commit installs the Tree Manifest with stable root Partition Key 1 and
 /// high-water mark 1, the root Header (level 1, zero entries, epoch zero,
-/// Ready), the canonical empty Synopsis, and the Ready State with the supplied
-/// start time. When another transaction already created the tree this call
-/// returns [`TreeCreation::AlreadyExists`] without changing any committed
-/// value.
+/// `parent_hint = None`, `Ready`), and the canonical empty Synopsis when the
+/// schema tracks synopses. When another transaction already created the tree
+/// this call returns [`TreeCreation::AlreadyExists`] without changing any
+/// committed value.
 pub async fn create_tree<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_key: &TreeKey,
-    started_at_unix_millis: u64,
 ) -> Result<TreeCreation> {
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
@@ -103,7 +102,13 @@ pub async fn create_tree<T: WriteTxn>(
             tree_key: tree_key.clone(),
             partition: root,
         },
-        PersistentValue::PartitionHeader(PartitionHeader::new(1, 0, 0, PartitionState::Ready)?),
+        PersistentValue::PartitionHeader(PartitionHeader::new(
+            1,
+            0,
+            0,
+            None,
+            PartitionTransition::Ready,
+        )?),
     )?;
     if manifest.has_synopsis() {
         mutations.put(
@@ -115,16 +120,6 @@ pub async fn create_tree<T: WriteTxn>(
             PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(manifest)),
         )?;
     }
-    mutations.put(
-        LogicalKey::State {
-            index,
-            tree_key: tree_key.clone(),
-            partition: root,
-        },
-        PersistentValue::PartitionState(PartitionTransition::Ready {
-            started_at_unix_millis,
-        }),
-    )?;
     txn.apply(mutations).await?;
     Ok(TreeCreation::Created)
 }

@@ -151,7 +151,7 @@ impl RecordLedger {
             let leaf_fields = cx.manifest.project_leaf_fields(record.fields())?;
             let routing = self.kernel.preprocess(record.vector())?;
             let rabitq = ValidatedRaBitQ::quantize(&routing)?;
-            let entry = LeafEntry::new_validated(id.clone(), leaf_fields, rabitq);
+            let entry = LeafEntry::new_validated(leaf_fields, rabitq);
             let encoded = cx.codec.encode(&PersistentValue::LeafEntry(entry))?;
             Ok((encoded, entry_fingerprint(tree_key.as_bytes())))
         }();

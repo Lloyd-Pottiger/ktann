@@ -173,18 +173,25 @@ fn params() -> Parameters {
     }
 }
 
-fn children(rows: Vec<Vec<f32>>) -> Vec<ChildEntry> {
+fn children(rows: Vec<Vec<f32>>) -> Vec<(PartitionKey, ChildEntry)> {
     rows.into_iter()
         .enumerate()
-        .map(|(i, row)| ChildEntry::new(key(i as u64 * 3 + 10), row))
+        .map(|(i, row)| (key(i as u64 * 3 + 10), ChildEntry::new(row)))
         .collect()
 }
 
-fn body_from_entries(kernel: &VectorKernel, children: &[ChildEntry]) -> InternalBody {
+fn body_from_entries(
+    kernel: &VectorKernel,
+    children: &[(PartitionKey, ChildEntry)],
+) -> InternalBody {
     InternalBody::try_from_child_entries(children, kernel.dimension(), &|| Ok(())).unwrap()
 }
 
-fn build(kernel: &VectorKernel, children: &[ChildEntry], parameters: Parameters) -> TestGraph {
+fn build(
+    kernel: &VectorKernel,
+    children: &[(PartitionKey, ChildEntry)],
+    parameters: Parameters,
+) -> TestGraph {
     let body = body_from_entries(kernel, children);
     TestGraph::build(
         body,
@@ -199,11 +206,16 @@ fn build(kernel: &VectorKernel, children: &[ChildEntry], parameters: Parameters)
 }
 
 // Independent scalar oracle: no graph distance callback or production selector.
-fn oracle(metric: Metric, rows: &[ChildEntry], query: &[f32], beam: usize) -> Vec<Candidate> {
+fn oracle(
+    metric: Metric,
+    rows: &[(PartitionKey, ChildEntry)],
+    query: &[f32],
+    beam: usize,
+) -> Vec<Candidate> {
     let mut hits: Vec<_> = rows
         .iter()
         .enumerate()
-        .map(|(node, child)| {
+        .map(|(node, (_, child))| {
             let distance = match metric {
                 Metric::L2 => query
                     .iter()
@@ -268,12 +280,12 @@ fn rejects_invalid_inputs_and_admits_checked_resource_bounds() {
         children(vec![vec![f32::NAN, 0.0]]),
         children(vec![vec![f32::INFINITY, 0.0]]),
         vec![
-            ChildEntry::new(key(3), [0.0, 0.0]),
-            ChildEntry::new(key(3), [1.0, 1.0]),
+            (key(3), ChildEntry::new([0.0, 0.0])),
+            (key(3), ChildEntry::new([1.0, 1.0])),
         ],
         vec![
-            ChildEntry::new(key(5), [0.0, 0.0]),
-            ChildEntry::new(key(3), [1.0, 1.0]),
+            (key(5), ChildEntry::new([0.0, 0.0])),
+            (key(3), ChildEntry::new([1.0, 1.0])),
         ],
     ] {
         assert_eq!(
@@ -428,12 +440,12 @@ fn singleton_small_and_exhaustive_queries_match_independent_oracle() {
                     hit.distance.to_bits(),
                     kernel
                         .metric_kernel()
-                        .routing_distance_validated(&query, rows[hit.node as usize].centroid())
+                        .routing_distance_validated(&query, rows[hit.node as usize].1.centroid())
                         .to_bits()
                 );
                 assert_eq!(
                     graph.body.keys()[hit.node as usize],
-                    rows[hit.node as usize].child()
+                    rows[hit.node as usize].0
                 );
             }
         }
@@ -471,7 +483,7 @@ fn numeric_range_zero_centroids_and_distance_ties_keep_kernel_semantics() {
                     hit.distance.to_bits(),
                     kernel
                         .metric_kernel()
-                        .routing_distance_validated(&query, rows[hit.node as usize].centroid())
+                        .routing_distance_validated(&query, rows[hit.node as usize].1.centroid())
                         .to_bits()
                 );
                 let oracle_hit = f64_oracle.iter().find(|h| h.node == hit.node).unwrap();
@@ -632,7 +644,10 @@ fn independent_queries_have_good_coverage_for_all_metrics_and_seeds() {
                         hit.distance.to_bits(),
                         kernel
                             .metric_kernel()
-                            .routing_distance_validated(&query, rows[hit.node as usize].centroid())
+                            .routing_distance_validated(
+                                &query,
+                                rows[hit.node as usize].1.centroid(),
+                            )
                             .to_bits()
                     );
                     correct += usize::from(truth.iter().any(|expected| hit.node == expected.node));
@@ -750,11 +765,13 @@ mod persistence_tests;
 fn dispersion_changes_query_navigation_but_not_write_routing() {
     use crate::storage::values::PartitionCentroid;
     let rows = vec![
-        ChildEntry::from_centroid(
+        (
             key(2),
-            PartitionCentroid::with_dispersion(vec![1.0, 0.0], 1.0).unwrap(),
+            ChildEntry::from_centroid(
+                PartitionCentroid::with_dispersion(vec![1.0, 0.0], 1.0).unwrap(),
+            ),
         ),
-        ChildEntry::new(key(3), vec![0.95, 0.3122499]),
+        (key(3), ChildEntry::new(vec![0.95, 0.3122499])),
     ];
     for metric in [Metric::Cosine, Metric::L2, Metric::InnerProduct] {
         let kernel = VectorKernel::new(2, metric, [0; 32]).unwrap();
@@ -783,7 +800,7 @@ fn dispersion_changes_query_navigation_but_not_write_routing() {
         assert_eq!(
             writes[0].distance.to_bits(),
             kernel
-                .placement_distance_validated(&query, rows[0].centroid())
+                .placement_distance_validated(&query, rows[0].1.centroid())
                 .to_bits()
         );
     }
@@ -907,7 +924,7 @@ fn multi_shell_inner_product_hnsw_avoids_repair_collapse_and_preserves_query_and
                 hit.distance.to_bits(),
                 kernel
                     .metric_kernel()
-                    .routing_distance_validated(&query, rows[hit.node as usize].centroid())
+                    .routing_distance_validated(&query, rows[hit.node as usize].1.centroid())
                     .to_bits()
             );
             query_hits += usize::from(exact.iter().any(|e| e.node == hit.node));
@@ -939,7 +956,7 @@ fn multi_shell_inner_product_hnsw_avoids_repair_collapse_and_preserves_query_and
             let mut exact_l2: Vec<(f64, u32)> = rows
                 .iter()
                 .enumerate()
-                .map(|(idx, child)| {
+                .map(|(idx, (_, child))| {
                     (
                         kernel.placement_distance_validated(&write_vec, child.centroid()),
                         idx as u32,
@@ -968,7 +985,7 @@ fn multi_shell_inner_product_hnsw_avoids_repair_collapse_and_preserves_query_and
                     kernel
                         .placement_distance_validated(
                             &write_vec,
-                            rows[hit.node as usize].centroid(),
+                            rows[hit.node as usize].1.centroid(),
                         )
                         .to_bits()
                 );

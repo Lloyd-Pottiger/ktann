@@ -67,7 +67,6 @@ async fn settle<B: Backend>(
     backend: &B,
     index: &Index<B>,
     fault: &dyn Fn(&'static str, usize),
-    clock: &mut u64,
     executor: &ktann::runtime::GraphMaintenance,
     coverage: &mut Coverage,
 ) -> usize {
@@ -93,9 +92,7 @@ async fn settle<B: Backend>(
             .filter(|(_, partition, header)| {
                 matches!(
                     header.state(),
-                    PartitionState::Splitting
-                        | PartitionState::DrainingSplit
-                        | PartitionState::Merging
+                    PartitionState::DrainingSplit | PartitionState::Merging
                 ) || (header.state() == PartitionState::Ready
                     && (header.entry_count()
                         > index.config().max_partition_entries(header.level())
@@ -119,9 +116,7 @@ async fn settle<B: Backend>(
             .min_by_key(|(_, _, header)| {
                 if matches!(
                     header.state(),
-                    PartitionState::Splitting
-                        | PartitionState::DrainingSplit
-                        | PartitionState::Merging
+                    PartitionState::DrainingSplit | PartitionState::Merging
                 ) {
                     0
                 } else if header.entry_count()
@@ -135,14 +130,12 @@ async fn settle<B: Backend>(
         let Some((tree, partition, _header)) = candidate else {
             return committed;
         };
-        *clock += 100;
         fault("topology", attempt);
         let result = ktann::maintenance::fixup::advance_partition(
             backend,
             &manifest,
             tree,
             *partition,
-            *clock,
             &retry,
             Some(executor),
         )
@@ -180,6 +173,11 @@ async fn settle<B: Backend>(
                 } else {
                     coverage.internal_splits += 1;
                 }
+            } else if old_header.state() == PartitionState::Ready
+                && old_header.level() == 1
+                && next.is_none_or(|(_, _, h)| h.level() > old_header.level())
+            {
+                coverage.leaf_splits += 1;
             }
             if old_header.state() == PartitionState::Merging && next.is_none() {
                 coverage.merges += 1;
@@ -224,7 +222,6 @@ pub async fn exercise<B: Backend>(backend: impl Fn() -> B, fault: &dyn Fn(&'stat
         &runtime_config,
         tokio_util::sync::CancellationToken::new(),
     );
-    let mut clock = 1000;
     let mut transitions = 0;
     let mut coverage = Coverage::default();
     for round in 0..3 {
@@ -239,7 +236,7 @@ pub async fn exercise<B: Backend>(backend: impl Fn() -> B, fault: &dyn Fn(&'stat
                 panic!("round {round}, upsert {id}: {error:?}");
             }
         }
-        transitions += settle(&raw, &index, fault, &mut clock, &executor, &mut coverage).await;
+        transitions += settle(&raw, &index, fault, &executor, &mut coverage).await;
         check(&index).await;
         // A fresh handle forces body reload while the previous handle has cached
         // earlier parent epochs. Both must agree after updates and maintenance.
@@ -272,7 +269,7 @@ pub async fn exercise<B: Backend>(backend: impl Fn() -> B, fault: &dyn Fn(&'stat
                 .await
                 .unwrap();
         }
-        transitions += settle(&raw, &index, fault, &mut clock, &executor, &mut coverage).await;
+        transitions += settle(&raw, &index, fault, &executor, &mut coverage).await;
         reader.await.unwrap();
         check(&index).await;
         let report = index.verify(VerifyOptions::default()).await.unwrap();
