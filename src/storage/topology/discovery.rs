@@ -184,20 +184,20 @@ pub(super) async fn resolve_and_lock_parent<T: WriteTxn>(
         .ok_or_else(corrupt)
 }
 
-/// Locks `source`'s unique incoming Child Entry and returns whether at least
-/// one legal same-level `Ready` merge target exists without decoding centroids.
+/// Locks `source`'s unique incoming Child Entry and returns one legal
+/// same-level `Ready` merge peer, if any, without decoding centroids.
 ///
 /// Fast-paths via `source_header.parent_hint()` by update-protecting
 /// `ChildEntry(hint, source)` directly (zero root walk, zero parent `Header`
 /// lock) and short-circuiting on the first `Ready` sibling. Falls back to
 /// root-down level discovery only when the advisory hint is stale or the owning
 /// parent holds zero `Ready` siblings.
-pub(super) async fn lock_incoming_edge_and_has_ready_peer<T: WriteTxn>(
+pub(super) async fn lock_incoming_edge_and_find_ready_peer<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_key: &TreeKey,
     source: PartitionKey,
     source_header: PartitionHeader,
-) -> Result<bool> {
+) -> Result<Option<PartitionKey>> {
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
     let level = source_header.level();
@@ -215,18 +215,18 @@ pub(super) async fn lock_incoming_edge_and_has_ready_peer<T: WriteTxn>(
         )?
         .is_some()
     {
-        if find_first_ready_peer_in_body(txn, manifest, tree_key, hint, source, level, None)
-            .await?
-            .is_some()
+        if let Some((peer, _, _)) =
+            find_first_ready_peer_in_body(txn, manifest, tree_key, hint, source, level, None)
+                .await?
         {
-            return Ok(true);
+            return Ok(Some(peer));
         }
         let parent_bodies = level_bodies(txn, manifest, tree_key, parent_level).await?;
         for &other_parent in &parent_bodies {
             if other_parent == hint {
                 continue;
             }
-            if find_first_ready_peer_in_body(
+            if let Some((peer, _, _)) = find_first_ready_peer_in_body(
                 txn,
                 manifest,
                 tree_key,
@@ -236,12 +236,11 @@ pub(super) async fn lock_incoming_edge_and_has_ready_peer<T: WriteTxn>(
                 None,
             )
             .await?
-            .is_some()
             {
-                return Ok(true);
+                return Ok(Some(peer));
             }
         }
-        return Ok(false);
+        return Ok(None);
     }
 
     let parent_bodies = level_bodies(txn, manifest, tree_key, parent_level).await?;
@@ -257,24 +256,30 @@ pub(super) async fn lock_incoming_edge_and_has_ready_peer<T: WriteTxn>(
     )?
     .ok_or_else(corrupt)?;
 
-    if find_first_ready_peer_in_body(txn, manifest, tree_key, parent, source, level, None)
-        .await?
-        .is_some()
+    if let Some((peer, _, _)) =
+        find_first_ready_peer_in_body(txn, manifest, tree_key, parent, source, level, None).await?
     {
-        return Ok(true);
+        return Ok(Some(peer));
     }
     for &other_parent in &parent_bodies {
         if other_parent == parent {
             continue;
         }
-        if find_first_ready_peer_in_body(txn, manifest, tree_key, other_parent, source, level, None)
-            .await?
-            .is_some()
+        if let Some((peer, _, _)) = find_first_ready_peer_in_body(
+            txn,
+            manifest,
+            tree_key,
+            other_parent,
+            source,
+            level,
+            None,
+        )
+        .await?
         {
-            return Ok(true);
+            return Ok(Some(peer));
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// Scans one parent body's `ChildEntry` keys raw-only in small pages and
@@ -559,44 +564,6 @@ pub(crate) async fn find_first_ready_peer<R: LogicalReader>(
         }
     }
     Ok(None)
-}
-
-/// Finds one legal same-level `Ready` merge peer (`!= source`) starting with
-/// `source_header.parent_hint()` in O(1) and falling back to root-down level
-/// discovery only on a stale hint or when the hinted parent holds no `Ready`
-/// sibling.
-pub(crate) async fn find_first_ready_peer_with_hint<R: LogicalReader>(
-    reader: &mut R,
-    manifest: &IndexManifest,
-    tree_key: &TreeKey,
-    source: PartitionKey,
-    source_header: PartitionHeader,
-) -> Result<Option<PartitionKey>> {
-    let index = manifest.logical_index_id();
-    let level = source_header.level();
-    if let Some(hint) = source_header.parent_hint()
-        && expect_child_entry(
-            reader
-                .get(LogicalKey::ChildEntry {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition: hint,
-                    child: source,
-                })
-                .await?,
-        )?
-        .is_some()
-        && let Some((peer, _, _)) =
-            find_first_ready_peer_in_body(reader, manifest, tree_key, hint, source, level, None)
-                .await?
-    {
-        return Ok(Some(peer));
-    }
-    Ok(
-        find_first_ready_peer(reader, manifest, tree_key, level, source, None)
-            .await?
-            .map(|candidate| candidate.partition()),
-    )
 }
 
 #[cfg(test)]

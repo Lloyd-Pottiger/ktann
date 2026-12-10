@@ -16,8 +16,6 @@
 //! Two-phase dynamic actual-byte batching, key warming, and `remaining == 0`
 //! finalization chaining are shared with [`super::split`] via `super::drain`.
 
-use std::collections::BTreeMap;
-
 use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
@@ -26,11 +24,9 @@ use crate::observe::labels::Operation;
 use crate::runtime::RetryPolicy;
 use crate::runtime::{reads, writes};
 use crate::storage::backend::{Backend, WriteTxn};
-use crate::storage::keys::{LogicalKey, TreeKey};
+use crate::storage::keys::TreeKey;
 use crate::storage::maintenance_hints;
-use crate::storage::values::{
-    IndexManifest, PartitionHeader, PartitionState, PartitionTransition, expect_header,
-};
+use crate::storage::values::{IndexManifest, PartitionTransition};
 use crate::storage::{WriteLogicalTxn, topology};
 
 use super::drain::{
@@ -156,10 +152,11 @@ async fn begin_merge_txn<B: Backend>(
 }
 
 /// Plans a 1-transaction atomic merge of one undersized non-root `Ready` leaf
-/// from the caller's validated read snapshot and executes [`start_merge_txn`],
-/// falling back to `begin_merge` in the same transaction when the leaf changed
-/// concurrently, a chosen target/witness left `Ready`, or the mutation set
-/// exceeds the transaction admission budget.
+/// from the caller's validated read snapshot — routing every entry to a
+/// `Ready` target — and executes [`start_merge_txn`], which falls back to
+/// `begin_merge` in the same transaction when the leaf changed concurrently,
+/// a chosen target or witness left `Ready`, or the mutation set exceeds the
+/// transaction admission budget.
 async fn merge_leaf_start<B: Backend>(
     backend: &B,
     manifest: &IndexManifest,
@@ -172,17 +169,35 @@ async fn merge_leaf_start<B: Backend>(
         mut txn,
         header: source_header,
     } = observed;
-    let source_removal = topology::SourceRemoval::for_capabilities(backend.capabilities());
-    let entry_count = source_header.entry_count();
-    let snapshot_epoch = source_header.cache_epoch();
-
-    if entry_count == 0 {
-        let Some(witness) = topology::find_first_ready_peer_with_hint(
+    let mut moves = Vec::new();
+    if source_header.entry_count() > 0 {
+        let (entries, flat_routings) = training::load_leaf_source(
             &mut txn,
             manifest,
             tree_key,
             source,
             source_header,
+            ctx.cancel,
+        )
+        .await?;
+        if entries.len() as u64 != u64::from(source_header.entry_count()) {
+            return Err(Error::new(ErrorKind::Corruption));
+        }
+        let routing_control = ctx.routing_execution();
+        let slices: Vec<&[f32]> = flat_routings
+            .chunks_exact(manifest.config().dimension())
+            .collect();
+        let Some(selected) = routing::select_merge_targets(
+            &mut txn,
+            manifest,
+            manifest.vector_kernel()?,
+            tree_key,
+            1,
+            source,
+            &slices,
+            None,
+            ctx.cache,
+            routing_control.as_ref(),
         )
         .await?
         else {
@@ -190,73 +205,24 @@ async fn merge_leaf_start<B: Backend>(
                 topology::MergeStart::NoReadyTarget,
             ));
         };
-        drop(txn);
-        let plan = topology::AtomicLeafMergePlan {
-            snapshot_epoch,
-            kind: topology::AtomicLeafMergeKind::Empty { witness },
-            source_removal,
-        };
-        return start_merge_txn(backend, manifest, tree_key, source, ctx, Some(&plan)).await;
+        moves = entries
+            .into_iter()
+            .zip(selected)
+            .map(
+                |((record_id, raw_leaf_entry), target)| topology::RawLeafDrainEntry {
+                    record_id,
+                    raw_leaf_entry,
+                    target: target.partition,
+                },
+            )
+            .collect();
     }
-
-    // Skip scanning and routing a large undersized leaf when the mutation
-    // count alone cannot fit this backend's admission budget.
-    let min_mutations_per_entry = match source_removal {
-        topology::SourceRemoval::TransactionalClear => 2_usize,
-        topology::SourceRemoval::PointDeletes => 3_usize,
-    };
-    let min_mutations = (entry_count as usize)
-        .saturating_mul(min_mutations_per_entry)
-        .saturating_add(4);
-    if min_mutations > backend.admission_budget().max_mutations {
-        drop(txn);
-        return start_merge_txn(backend, manifest, tree_key, source, ctx, None).await;
-    }
-
-    let (entries, flat_routings) = training::load_leaf_source(
-        &mut txn,
-        manifest,
-        tree_key,
-        source,
-        source_header,
-        ctx.cancel,
-    )
-    .await?;
-    if entries.len() as u64 != u64::from(entry_count) {
-        return Err(Error::new(ErrorKind::Corruption));
-    }
-    let dim = manifest.config().dimension();
-    let kernel = manifest.vector_kernel()?;
-    let routing_control = ctx.routing_execution();
-    let slices: Vec<&[f32]> = flat_routings.chunks_exact(dim).collect();
-    let Some(selected) = routing::select_merge_targets(
-        &mut txn,
-        manifest,
-        kernel,
-        tree_key,
-        1,
-        source,
-        &slices,
-        None,
-        ctx.cache,
-        routing_control.as_ref(),
-    )
-    .await?
-    else {
-        return Ok(topology::MergeOrBegin::Begin(
-            topology::MergeStart::NoReadyTarget,
-        ));
-    };
     drop(txn);
 
-    let targets: Vec<PartitionKey> = selected.into_iter().map(|t| t.partition).collect();
     let plan = topology::AtomicLeafMergePlan {
-        snapshot_epoch,
-        kind: topology::AtomicLeafMergeKind::NonEmpty {
-            entries: &entries,
-            targets: &targets,
-        },
-        source_removal,
+        snapshot_epoch: source_header.cache_epoch(),
+        moves: &moves,
+        source_removal: topology::SourceRemoval::for_capabilities(backend.capabilities()),
     };
     start_merge_txn(backend, manifest, tree_key, source, ctx, Some(&plan)).await
 }
@@ -804,7 +770,7 @@ async fn drain_attempt<T: WriteTxn>(
                 }
             }
             let Some(locked_targets) =
-                revalidate_targets(txn, tree_key, level, &used_targets).await?
+                topology::lock_ready_targets(txn, tree_key, level, &used_targets).await?
             else {
                 return Ok(Attempt::Reselect);
             };
@@ -833,7 +799,7 @@ async fn drain_attempt<T: WriteTxn>(
                 }
             }
             let Some(locked_targets) =
-                revalidate_targets(txn, tree_key, level, &used_targets).await?
+                topology::lock_ready_targets(txn, tree_key, level, &used_targets).await?
             else {
                 return Ok(Attempt::Reselect);
             };
@@ -854,53 +820,4 @@ async fn drain_attempt<T: WriteTxn>(
         remaining,
         followups,
     }))
-}
-
-/// Update-protects and revalidates every distinct chosen target inside the
-/// attempt transaction (served from the warmed transaction-local cache),
-/// returning their locked Headers directly for relocation.
-///
-/// A target must still be a `Ready` partition at the source's level: a target
-/// that left `Ready` — or vanished through its own completed merge — between
-/// the read snapshot and this attempt discards the route (`Ok(None)`), and
-/// target selection starts again inside the retry loop (ADR 0008).
-async fn revalidate_targets<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    tree_key: &TreeKey,
-    level: u32,
-    used_targets: &[PartitionKey],
-) -> Result<Option<BTreeMap<PartitionKey, PartitionHeader>>> {
-    if used_targets.is_empty() {
-        return Ok(Some(BTreeMap::new()));
-    }
-    let index = txn.require_manifest()?.logical_index_id();
-    let mut targets = used_targets.to_vec();
-    targets.sort_unstable();
-    targets.dedup();
-    let keys: Vec<LogicalKey> = targets
-        .iter()
-        .map(|target| LogicalKey::Header {
-            index,
-            tree_key: tree_key.clone(),
-            partition: *target,
-        })
-        .collect();
-    let mut locked = BTreeMap::new();
-    for (target, value) in targets
-        .into_iter()
-        .zip(txn.batch_get_for_update(keys).await?)
-    {
-        // A target whose own merge completed in between is simply gone.
-        let Some(header) = expect_header(value)? else {
-            return Ok(None);
-        };
-        if header.level() != level {
-            return Err(Error::new(ErrorKind::Corruption));
-        }
-        if header.state() != PartitionState::Ready {
-            return Ok(None);
-        }
-        locked.insert(target, header);
-    }
-    Ok(Some(locked))
 }

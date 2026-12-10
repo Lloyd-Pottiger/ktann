@@ -33,17 +33,18 @@ mod discovery;
 mod relocation;
 mod transitions;
 
-pub(crate) use discovery::{find_first_ready_peer, find_first_ready_peer_with_hint};
+pub(crate) use discovery::find_first_ready_peer;
 pub use relocation::{
-    LockedChildTargets, LockedLeafTargets, RawLeafDrainEntry, read_child_drain_candidates,
-    read_raw_leaf_drain_candidates, relocate_child_entries, relocate_raw_leaf_entries,
+    LockedChildTargets, LockedLeafTargets, RawLeafDrainEntry, lock_ready_targets,
+    read_child_drain_candidates, read_raw_leaf_drain_candidates, relocate_child_entries,
+    relocate_raw_leaf_entries,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use transitions::begin_merge;
 pub use transitions::{
-    AtomicLeafMergeKind, AtomicLeafMergePlan, AtomicLeafSplitPlan, ExposeOutcome,
-    FinalizeMergeOutcome, FinalizeOutcome, MergeOrBegin, MergeStart, SourceRemoval, SplitStart,
-    finalize_merge, finalize_split, merge_or_begin, split_or_expose,
+    AtomicLeafMergePlan, AtomicLeafSplitPlan, ExposeOutcome, FinalizeMergeOutcome, FinalizeOutcome,
+    MergeOrBegin, MergeStart, SourceRemoval, SplitStart, finalize_merge, finalize_split,
+    merge_or_begin, split_or_expose,
 };
 
 use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result};

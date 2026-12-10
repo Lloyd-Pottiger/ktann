@@ -1,26 +1,23 @@
 //! Atomic split and merge state transitions.
 //! Each operation leaves committed topology searchable and rolls back on error.
 
-use std::collections::{BTreeMap, BTreeSet};
-
 use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
 use crate::storage::backend::{Capabilities, ScanLimits, WriteTxn};
 use crate::storage::keys::{self, LogicalKey, TreeKey};
 use crate::storage::maintenance_hints;
-use crate::storage::membership::added_entry;
 use crate::storage::tree_manifest::reserve_partition_keys;
 use crate::storage::values::{
     CHILD_DELTA_WINDOW, ChildEntry, DrainHeader, IndexManifest, PartitionCentroid, PartitionHeader,
     PartitionState, PartitionSynopsis, PartitionTransition, PersistentValue, RecordLocation,
-    ValueCodec, child_entry_digest_u128, expect_centroid, expect_drain_header,
-    expect_graph_descriptor, expect_header, expect_synopsis,
+    child_entry_digest_u128, expect_centroid, expect_drain_header, expect_graph_descriptor,
+    expect_header, expect_synopsis,
 };
 use crate::storage::{LogicalRange, MutationBuilder, WriteLogicalTxn};
 
-use super::discovery::{lock_incoming_edge_and_has_ready_peer, resolve_and_lock_parent};
-use super::relocation::stage_merge_target_header;
+use super::discovery::{lock_incoming_edge_and_find_ready_peer, resolve_and_lock_parent};
+use super::relocation::{RawLeafDrainEntry, lock_ready_targets, stage_merge_leaf_moves};
 use super::{corrupt, header_for_update, stage_child_delta};
 
 /// The number of split targets one split reserves and exposes; binary fanout
@@ -162,22 +159,10 @@ pub async fn split_or_expose<T: WriteTxn>(
         && split.source_header.cache_epoch() == plan.snapshot_epoch
     {
         let manifest = txn.require_manifest()?;
-        match stage_atomic_leaf_split(txn, manifest, tree_key, &split, plan) {
-            Ok((mutations, clear, outcome))
-                if txn.can_apply_with_clear(&mutations, clear.as_ref()) =>
-            {
-                txn.apply_final(mutations).await?;
-                if let Some(range) = clear {
-                    txn.clear_range(&range).await?;
-                }
-                return Ok(outcome);
-            }
-            // The complete split exceeds this transaction's admission budget:
-            // expose in the same transaction instead. Only `MutationBuilder`
-            // admission returns `LimitExceeded` while staging.
-            Ok(_) => {}
-            Err(error) if error.kind() == ErrorKind::LimitExceeded => {}
-            Err(error) => return Err(error),
+        let staged = stage_atomic_leaf_split(txn, manifest, tree_key, &split, plan);
+        // An over-budget complete split exposes in the same transaction.
+        if let Some(outcome) = apply_if_admitted(txn, staged).await? {
+            return Ok(outcome);
         }
     }
     apply_expose_split_locked(txn, tree_key, &split)
@@ -973,43 +958,20 @@ pub enum MergeStart {
     NoReadyTarget,
 }
 
-/// Snapshot payload for an [`AtomicLeafMergePlan`].
-#[derive(Clone, Copy)]
-pub enum AtomicLeafMergeKind<'a> {
-    /// Empty non-root leaf (`entry_count == 0`): retires in one transaction
-    /// after update-protecting one surviving `Ready` level-1 witness peer so
-    /// concurrent empty-leaf merges cannot remove the tree's final leaf.
-    Empty {
-        /// One legal same-level `Ready` peer (`!= source`) observed in the
-        /// planning snapshot.
-        witness: PartitionKey,
-    },
-    /// Non-empty undersized leaf (`0 < entry_count < min_leaf`): relocates
-    /// every entry verbatim to its snapshot-selected `Ready` target and
-    /// retires the source in one transaction.
-    NonEmpty {
-        /// Snapshot `(record_id, validated_raw_leaf_entry)` pairs.
-        entries: &'a [(Bytes, Bytes)],
-        /// Per-entry destination `Ready` leaf Partition Key aligned with
-        /// `entries`.
-        targets: &'a [PartitionKey],
-    },
-}
-
 /// Pre-planned read-snapshot inputs for attempting a 1-transaction atomic leaf
 /// merge (`Ready` undersized non-root leaf -> retired in one write transaction).
 ///
-/// The caller gathers this plan from one read snapshot at `snapshot_epoch`
-/// (`Header(source).cache_epoch()`). Inside the write transaction, matching
-/// `cache_epoch` proves no foreground mutation modified the leaf since the
-/// snapshot, allowing all entries, locations, target synopses/headers, parent
-/// `ChildDelta`, and source retirement to commit atomically in one transaction.
+/// The caller gathers `moves` — every source entry with its snapshot-selected
+/// `Ready` target, empty for an empty leaf — from one read snapshot at
+/// `snapshot_epoch` (`Header(source).cache_epoch()`). Inside the write
+/// transaction, matching `cache_epoch` proves no foreground mutation modified
+/// the leaf since the snapshot.
 #[derive(Clone, Copy)]
 pub struct AtomicLeafMergePlan<'a> {
     /// `Header(source).cache_epoch()` observed in the planning read snapshot.
     pub snapshot_epoch: u64,
-    /// Empty witness or non-empty relocated entries and targets.
-    pub kind: AtomicLeafMergeKind<'a>,
+    /// Every snapshot source entry with its destination `Ready` leaf.
+    pub moves: &'a [RawLeafDrainEntry],
     /// How the retired non-root source prefix is removed.
     pub source_removal: SourceRemoval,
 }
@@ -1090,10 +1052,13 @@ pub async fn merge_or_begin<T: WriteTxn>(
 /// Attempts the 1-transaction atomic leaf merge for an already-locked `Ready`
 /// level-1 source whose `cache_epoch` matches `plan.snapshot_epoch`.
 ///
-/// Returns `Ok(Some(CompletedAtomic))` on commit staging success, or
-/// `Ok(None)` to fall back to `begin_merge` in the same transaction whenever
-/// a target/witness left `Ready` or the staged mutation set exceeds the
-/// transaction admission budget.
+/// A non-empty source moves every entry verbatim to its planned `Ready`
+/// target. An empty source instead update-protects one same-level `Ready`
+/// witness peer, so concurrent empty-leaf merges cannot remove a tree's last
+/// leaf. Both remove the incoming `ChildEntry` with one parent `ChildDelta`
+/// and retire the source. Returns `Ok(None)` to fall back to `begin_merge` in
+/// the same transaction when a target or witness left `Ready` or the staged
+/// mutation set exceeds the transaction admission budget.
 async fn try_atomic_leaf_merge<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     manifest: &IndexManifest,
@@ -1102,373 +1067,116 @@ async fn try_atomic_leaf_merge<T: WriteTxn>(
     source_header: PartitionHeader,
     plan: &AtomicLeafMergePlan<'_>,
 ) -> Result<Option<MergeOrBegin>> {
-    let index = manifest.logical_index_id();
-    let has_synopsis = manifest.has_synopsis();
-
-    match plan.kind {
-        AtomicLeafMergeKind::Empty { witness } => {
-            if source_header.entry_count() != 0 {
-                return Err(corrupt());
-            }
-            if witness == source {
-                return Err(Error::invalid_argument());
-            }
-            // Coalesce advisory parent hint + witness peer lock into one RTT.
-            let mut warm_keys = Vec::with_capacity(3);
-            if let Some(hint) = source_header.parent_hint() {
-                warm_keys.push(LogicalKey::Header {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition: hint,
-                });
-                warm_keys.push(LogicalKey::ChildEntry {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition: hint,
-                    child: source,
-                });
-            }
-            warm_keys.push(LogicalKey::Header {
-                index,
-                tree_key: tree_key.clone(),
-                partition: witness,
-            });
-            txn.warm_for_update(warm_keys).await?;
-
-            let Some(witness_header) = header_for_update(txn, index, tree_key, witness).await?
-            else {
-                return Ok(None);
-            };
-            if witness_header.level() != 1 {
-                return Err(corrupt());
-            }
-            if witness_header.state() != PartitionState::Ready {
-                return Ok(None);
-            }
-
-            let (parent, parent_before, edge) =
-                resolve_and_lock_parent(txn, tree_key, source, source_header).await?;
-            match stage_atomic_empty_leaf_merge(
-                txn,
-                manifest,
-                tree_key,
-                source,
-                source_header,
-                (parent, parent_before, &edge),
-                plan.source_removal,
-            ) {
-                Ok((mutations, clear, outcome))
-                    if txn.can_apply_with_clear(&mutations, clear.as_ref()) =>
-                {
-                    txn.apply_final(mutations).await?;
-                    if let Some(range) = clear {
-                        txn.clear_range(&range).await?;
-                    }
-                    Ok(Some(outcome))
-                }
-                Ok(_) => Ok(None),
-                Err(error) if error.kind() == ErrorKind::LimitExceeded => Ok(None),
-                Err(error) => Err(error),
-            }
-        }
-        AtomicLeafMergeKind::NonEmpty { entries, targets } => {
-            if entries.is_empty()
-                || entries.len() != targets.len()
-                || entries.len() as u64 != u64::from(source_header.entry_count())
-            {
-                return Err(corrupt());
-            }
-            let mut seen_ids = BTreeSet::new();
-            let mut distinct_targets = Vec::with_capacity(targets.len());
-            for ((record_id, _), &target) in entries.iter().zip(targets) {
-                if target == source || !seen_ids.insert(record_id.as_ref()) {
-                    return Err(corrupt());
-                }
-                distinct_targets.push(target);
-            }
-            drop(seen_ids);
-            distinct_targets.sort_unstable();
-            distinct_targets.dedup();
-
-            // Coalesce advisory parent hint + distinct target Headers/Synopses
-            // into one update-protected round trip.
-            let mut warm_keys =
-                Vec::with_capacity(2 + distinct_targets.len() * (1 + usize::from(has_synopsis)));
-            if let Some(hint) = source_header.parent_hint() {
-                warm_keys.push(LogicalKey::Header {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition: hint,
-                });
-                warm_keys.push(LogicalKey::ChildEntry {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition: hint,
-                    child: source,
-                });
-            }
-            for &target in &distinct_targets {
-                warm_keys.push(LogicalKey::Header {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition: target,
-                });
-                if has_synopsis {
-                    warm_keys.push(LogicalKey::Synopsis {
-                        index,
-                        tree_key: tree_key.clone(),
-                        partition: target,
-                    });
-                }
-            }
-            txn.warm_for_update(warm_keys).await?;
-
-            // Revalidate every distinct target Header (served from cache).
-            let target_header_keys: Vec<LogicalKey> = distinct_targets
-                .iter()
-                .map(|&target| LogicalKey::Header {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition: target,
-                })
-                .collect();
-            let mut locked_targets: BTreeMap<PartitionKey, (PartitionHeader, PartitionHeader)> =
-                BTreeMap::new();
-            for (&target, value) in distinct_targets
-                .iter()
-                .zip(txn.batch_get_for_update(target_header_keys).await?)
-            {
-                let Some(header) = expect_header(value)? else {
-                    return Ok(None);
-                };
-                if header.level() != 1 {
-                    return Err(corrupt());
-                }
-                if header.state() != PartitionState::Ready {
-                    return Ok(None);
-                }
-                locked_targets.insert(target, (header, header));
-            }
-
-            let (parent, parent_before, edge) =
-                resolve_and_lock_parent(txn, tree_key, source, source_header).await?;
-
-            let mut synopses = BTreeMap::new();
-            if has_synopsis {
-                let synopsis_keys: Vec<LogicalKey> = distinct_targets
-                    .iter()
-                    .map(|&target| LogicalKey::Synopsis {
-                        index,
-                        tree_key: tree_key.clone(),
-                        partition: target,
-                    })
-                    .collect();
-                let mut values = txn.batch_get_for_update(synopsis_keys).await?.into_iter();
-                for &target in &distinct_targets {
-                    let Some(val) = values.next() else {
-                        return Err(Error::new(ErrorKind::Backend));
-                    };
-                    synopses.insert(target, (expect_synopsis(val)?.ok_or_else(corrupt)?, false));
-                }
-            }
-
-            match stage_atomic_non_empty_leaf_merge(
-                txn,
-                manifest,
-                tree_key,
-                source,
-                source_header,
-                (parent, parent_before, &edge),
-                entries,
-                targets,
-                locked_targets,
-                synopses,
-                plan.source_removal,
-            ) {
-                Ok((mutations, clear, outcome))
-                    if txn.can_apply_with_clear(&mutations, clear.as_ref()) =>
-                {
-                    txn.apply_final(mutations).await?;
-                    if let Some(range) = clear {
-                        txn.clear_range(&range).await?;
-                    }
-                    Ok(Some(outcome))
-                }
-                Ok(_) => Ok(None),
-                Err(error) if error.kind() == ErrorKind::LimitExceeded => Ok(None),
-                Err(error) => Err(error),
-            }
-        }
+    if plan.moves.len() as u64 != u64::from(source_header.entry_count()) {
+        return Err(corrupt());
     }
-}
-
-/// Stages a 1-transaction retirement of an empty non-root `Ready` leaf without
-/// applying it.
-fn stage_atomic_empty_leaf_merge<'manifest, T: WriteTxn>(
-    txn: &WriteLogicalTxn<'manifest, T>,
-    manifest: &'manifest IndexManifest,
-    tree_key: &TreeKey,
-    source: PartitionKey,
-    source_header: PartitionHeader,
-    (parent, parent_before, edge): (PartitionKey, PartitionHeader, &ChildEntry),
-    source_removal: SourceRemoval,
-) -> Result<(
-    MutationBuilder<'manifest>,
-    Option<LogicalRange>,
-    MergeOrBegin,
-)> {
-    let mut mutations = txn.mutations();
-    let digest_removed =
-        child_entry_digest_u128(source, edge.centroid(), edge.model().dispersion());
-    let parent_after = parent_before.apply_internal_membership_commit(0, 1, 0, digest_removed)?;
-    stage_membership_edit(
-        &mut mutations,
-        manifest,
-        tree_key,
-        parent,
-        parent_before,
-        parent_after,
-        &[],
-        Some(source),
-    )?;
-    let clear_range = stage_source_retirement(
-        &mut mutations,
-        manifest,
-        tree_key,
-        source,
-        source_header,
-        source_removal,
-    )?;
-    Ok((
-        mutations,
-        clear_range,
-        MergeOrBegin::CompletedAtomic {
-            updated_parent: (parent, parent_before, parent_after),
-            target_followups: Vec::new(),
-        },
-    ))
-}
-
-/// Stages a complete 1-transaction relocation + retirement of a non-empty
-/// undersized `Ready` leaf without applying it.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "atomic leaf merge staging takes source, locked parent/targets/synopses, entries, and removal capability"
-)]
-fn stage_atomic_non_empty_leaf_merge<'manifest, T: WriteTxn>(
-    txn: &WriteLogicalTxn<'manifest, T>,
-    manifest: &'manifest IndexManifest,
-    tree_key: &TreeKey,
-    source: PartitionKey,
-    source_header: PartitionHeader,
-    (parent, parent_before, edge): (PartitionKey, PartitionHeader, &ChildEntry),
-    entries: &[(Bytes, Bytes)],
-    targets: &[PartitionKey],
-    mut target_states: BTreeMap<PartitionKey, (PartitionHeader, PartitionHeader)>,
-    mut synopses: BTreeMap<PartitionKey, (PartitionSynopsis, bool)>,
-    source_removal: SourceRemoval,
-) -> Result<(
-    MutationBuilder<'manifest>,
-    Option<LogicalRange>,
-    MergeOrBegin,
-)> {
     let index = manifest.logical_index_id();
-    let has_synopsis = manifest.has_synopsis();
-    let clears_prefix = source_removal == SourceRemoval::TransactionalClear;
-    let codec = ValueCodec::for_index(manifest);
-    let mut fields_buf = Vec::new();
-    let mut mutations = txn.mutations();
+    let mut targets: Vec<PartitionKey> = plan.moves.iter().map(|entry| entry.target).collect();
+    targets.sort_unstable();
+    targets.dedup();
 
-    for ((record_id, raw_leaf_entry), &target) in entries.iter().zip(targets) {
-        let (_, current) = target_states.get_mut(&target).ok_or_else(corrupt)?;
-        *current = added_entry(*current)?;
-        if has_synopsis {
-            codec.decode_leaf_fields_into(raw_leaf_entry, &mut fields_buf)?;
-            let (synopsis, changed) = synopses.get_mut(&target).ok_or_else(corrupt)?;
-            *changed |= synopsis.expand_validated(manifest, &fields_buf);
-        }
-        mutations.put_raw_validated(
-            LogicalKey::LeafEntry {
-                index,
-                tree_key: tree_key.clone(),
-                partition: target,
-                id: record_id.clone(),
-            },
-            raw_leaf_entry.clone(),
-        )?;
-        mutations.put(
-            LogicalKey::Location {
-                index,
-                id: record_id.clone(),
-            },
-            PersistentValue::RecordLocation(RecordLocation::new(tree_key.clone(), target)),
-        )?;
-        if !clears_prefix {
-            mutations.delete(LogicalKey::LeafEntry {
-                index,
-                tree_key: tree_key.clone(),
-                partition: source,
-                id: record_id.clone(),
-            })?;
-        }
-    }
-
-    let mut target_followups = Vec::new();
-    for (target, (initial, current)) in target_states {
-        stage_merge_target_header(
-            &mut mutations,
-            manifest.config(),
+    // Coalesce the advisory incoming edge and target Headers/Synopses into one
+    // update-protected round trip.
+    let mut warm_keys = Vec::with_capacity(2 + 2 * targets.len());
+    if let Some(hint) = source_header.parent_hint() {
+        warm_keys.push(LogicalKey::Header {
             index,
-            tree_key,
-            target,
-            initial,
-            current,
-            &mut target_followups,
-        )?;
+            tree_key: tree_key.clone(),
+            partition: hint,
+        });
+        warm_keys.push(LogicalKey::ChildEntry {
+            index,
+            tree_key: tree_key.clone(),
+            partition: hint,
+            child: source,
+        });
     }
-    for (target, (synopsis, changed)) in synopses {
-        if changed {
-            mutations.put(
-                LogicalKey::Synopsis {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition: target,
-                },
-                PersistentValue::PartitionSynopsis(synopsis),
-            )?;
+    for &partition in &targets {
+        warm_keys.push(LogicalKey::Header {
+            index,
+            tree_key: tree_key.clone(),
+            partition,
+        });
+        if manifest.has_synopsis() {
+            warm_keys.push(LogicalKey::Synopsis {
+                index,
+                tree_key: tree_key.clone(),
+                partition,
+            });
         }
     }
+    if !warm_keys.is_empty() {
+        txn.warm_for_update(warm_keys).await?;
+    }
 
-    let digest_removed =
-        child_entry_digest_u128(source, edge.centroid(), edge.model().dispersion());
-    let parent_after = parent_before.apply_internal_membership_commit(0, 1, 0, digest_removed)?;
-    stage_membership_edit(
-        &mut mutations,
-        manifest,
-        tree_key,
-        parent,
-        parent_before,
-        parent_after,
-        &[],
-        Some(source),
-    )?;
-    let clear_range = stage_source_retirement(
-        &mut mutations,
-        manifest,
-        tree_key,
-        source,
-        source_header,
-        source_removal,
-    )?;
+    if targets.is_empty() {
+        let Some(witness) =
+            lock_incoming_edge_and_find_ready_peer(txn, tree_key, source, source_header).await?
+        else {
+            return Ok(Some(MergeOrBegin::Begin(MergeStart::NoReadyTarget)));
+        };
+        targets.push(witness);
+    }
+    let Some(locked_targets) = lock_ready_targets(txn, tree_key, 1, &targets).await? else {
+        return Ok(None);
+    };
 
-    Ok((
-        mutations,
-        clear_range,
-        MergeOrBegin::CompletedAtomic {
-            updated_parent: (parent, parent_before, parent_after),
-            target_followups,
-        },
-    ))
+    let staged = async {
+        let mut mutations = txn.mutations();
+        let target_followups = stage_merge_leaf_moves(
+            txn,
+            &mut mutations,
+            tree_key,
+            source,
+            &locked_targets,
+            plan.moves,
+            plan.source_removal == SourceRemoval::PointDeletes,
+        )
+        .await?;
+        let updated_parent =
+            stage_remove_incoming_edge(txn, &mut mutations, tree_key, source, source_header)
+                .await?;
+        let clear = stage_source_retirement(
+            &mut mutations,
+            manifest,
+            tree_key,
+            source,
+            source_header,
+            plan.source_removal,
+        )?;
+        Ok((
+            mutations,
+            clear,
+            MergeOrBegin::CompletedAtomic {
+                updated_parent,
+                target_followups,
+            },
+        ))
+    }
+    .await;
+    apply_if_admitted(txn, staged).await
+}
+
+/// Applies one staged atomic transition when it fits the transaction's
+/// admission budget, returning `Ok(None)` so the caller can take its
+/// multi-transaction path in the same transaction otherwise. Only
+/// `MutationBuilder` admission returns `LimitExceeded` while staging.
+async fn apply_if_admitted<T: WriteTxn, O>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    staged: Result<(MutationBuilder<'_>, Option<LogicalRange>, O)>,
+) -> Result<Option<O>> {
+    match staged {
+        Ok((mutations, clear, outcome)) if txn.can_apply_with_clear(&mutations, clear.as_ref()) => {
+            txn.apply_final(mutations).await?;
+            if let Some(range) = clear {
+                txn.clear_range(&range).await?;
+            }
+            Ok(Some(outcome))
+        }
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == ErrorKind::LimitExceeded => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// Applies the durable `Ready -> Merging` transition for an already-locked and
@@ -1480,7 +1188,10 @@ async fn apply_begin_merge_locked<T: WriteTxn>(
     source: PartitionKey,
     header: PartitionHeader,
 ) -> Result<MergeStart> {
-    if !lock_incoming_edge_and_has_ready_peer(txn, tree_key, source, header).await? {
+    if lock_incoming_edge_and_find_ready_peer(txn, tree_key, source, header)
+        .await?
+        .is_none()
+    {
         return Ok(MergeStart::NoReadyTarget);
     }
 
@@ -1793,9 +1504,24 @@ mod tests {
     };
 
     use super::{
-        AtomicLeafMergeKind, AtomicLeafMergePlan, AtomicLeafSplitPlan, ExposeOutcome, MergeOrBegin,
-        MergeStart, SourceRemoval, SplitStart, merge_or_begin, split_or_expose,
+        AtomicLeafMergePlan, AtomicLeafSplitPlan, ExposeOutcome, MergeOrBegin, MergeStart,
+        RawLeafDrainEntry, SourceRemoval, SplitStart, merge_or_begin, split_or_expose,
     };
+
+    fn merge_moves(
+        entries: &[(Bytes, Bytes)],
+        targets: &[crate::api::PartitionKey],
+    ) -> Vec<RawLeafDrainEntry> {
+        entries
+            .iter()
+            .zip(targets)
+            .map(|((record_id, raw_leaf_entry), &target)| RawLeafDrainEntry {
+                record_id: record_id.clone(),
+                raw_leaf_entry: raw_leaf_entry.clone(),
+                target,
+            })
+            .collect()
+    }
 
     #[derive(Default)]
     struct MapWriteTxn {
@@ -2470,10 +2196,7 @@ mod tests {
             let targets = [pk(3), pk(3)];
             let plan = AtomicLeafMergePlan {
                 snapshot_epoch: 7,
-                kind: AtomicLeafMergeKind::NonEmpty {
-                    entries: &entries,
-                    targets: &targets,
-                },
+                moves: &merge_moves(&entries, &targets),
                 source_removal: removal,
             };
             let mut txn = WriteLogicalTxn::for_index(raw, &manifest, limits, budget);
@@ -2609,7 +2332,7 @@ mod tests {
             );
             let empty_plan = AtomicLeafMergePlan {
                 snapshot_epoch: 9,
-                kind: AtomicLeafMergeKind::Empty { witness: pk(3) },
+                moves: &[],
                 source_removal: removal,
             };
             let mut txn_empty = WriteLogicalTxn::for_index(raw_empty, &manifest, limits, budget);
@@ -2681,10 +2404,7 @@ mod tests {
         );
         let plan = AtomicLeafMergePlan {
             snapshot_epoch: 7,
-            kind: AtomicLeafMergeKind::NonEmpty {
-                entries: &entries,
-                targets: &targets,
-            },
+            moves: &merge_moves(&entries, &targets),
             source_removal: SourceRemoval::PointDeletes,
         };
         let mut txn = WriteLogicalTxn::for_index(raw, &manifest, limits, budget);
