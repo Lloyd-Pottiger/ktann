@@ -39,6 +39,9 @@ struct Options {
     report: PathBuf,
     backend: String,
     preserve_index: bool,
+    /// Optional `PartitionCache` budget overriding the Runtime default, for
+    /// measuring cold or undersized-cache serving.
+    partition_cache_bytes: Option<u64>,
 }
 
 /// Runs a single bridge until shutdown or SIGINT, then closes the Runtime.
@@ -54,6 +57,7 @@ pub fn run() -> Result<(), String> {
         report: PathBuf::new(),
         backend: "rocksdb".into(),
         preserve_index: false,
+        partition_cache_bytes: None,
     };
     while let Some(arg) = args.next() {
         let value = args.next().ok_or(
@@ -73,6 +77,10 @@ pub fn run() -> Result<(), String> {
             "--preserve-index" => {
                 options.preserve_index = value.parse::<bool>().map_err(|e| e.to_string())?
             }
+            "--partition-cache-bytes" => {
+                options.partition_cache_bytes =
+                    Some(value.parse::<u64>().map_err(|e| e.to_string())?)
+            }
             _ => return Err(format!("unknown argument {arg}")),
         }
     }
@@ -86,6 +94,12 @@ pub fn run() -> Result<(), String> {
     let runtime_config = RuntimeConfig::default()
         .with_maintenance(0, 1)
         .map_err(|e| e.to_string())?;
+    let runtime_config = match options.partition_cache_bytes {
+        Some(bytes) => runtime_config
+            .with_partition_cache_bytes(bytes)
+            .map_err(|e| e.to_string())?,
+        None => runtime_config,
+    };
     let runtime_config = if let Some(experiment) = &options.experiment {
         runtime_config
             .with_routing_working_bytes(experiment.routing_working_bytes)
