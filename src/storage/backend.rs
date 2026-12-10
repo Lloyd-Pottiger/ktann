@@ -11,9 +11,18 @@
 //!
 //! A [`Backend`] opens a [`ReadTxn`] over one consistent snapshot or a
 //! [`WriteTxn`] that additionally sees its own uncommitted writes
-//! (read-your-writes) and commits them atomically. Conflicts are established
-//! only through update-protected point reads ([`WriteTxn::get_for_update`] and
-//! [`WriteTxn::batch_get_for_update`]); the contract makes no promise about
+//! (read-your-writes) and commits them atomically.
+//!
+//! Conflicts come only from a write transaction's *protected keys*: a commit
+//! fails with `ErrorKind::RetryableAbort` exactly when another transaction
+//! committed a write (put, delete, or add) to one of its protected keys after
+//! this transaction's snapshot. [`WriteTxn::protect`] marks keys without
+//! reading them; [`WriteTxn::get_for_update`] and
+//! [`WriteTxn::batch_get_for_update`] read and protect. Writes themselves never
+//! establish conflicts: two transactions that write the same key without
+//! protecting it both commit, the later commit's put or delete winning and adds
+//! accumulating. [`Mutation::Add`] is therefore the commutative update for
+//! counters shared by concurrent writers. The contract makes no promise about
 //! range conflict semantics.
 //!
 //! A [`WriteTxn`]'s `commit` reports one of three distinguishable outcomes:
@@ -35,8 +44,8 @@
 //!
 //! Every operation takes `&mut self`, serializing access within one
 //! transaction; deliberate parallelism is expressed only through the batch
-//! primitives ([`ReadOps::batch_get`], [`ReadOps::batch_scan`],
-//! [`WriteTxn::batch_get_for_update`], and [`WriteTxn::batch_mutate`]).
+//! primitives ([`ReadOps::batch_get`], [`ReadOps::batch_scan`], and
+//! [`WriteTxn::batch_mutate`]).
 
 use std::fmt;
 use std::future::Future;
@@ -457,7 +466,7 @@ fn scan_successor(key: &[u8], max_key_bytes: usize) -> Vec<u8> {
 
 /// One point mutation in an ordered [`WriteTxn::batch_mutate`].
 ///
-/// Batches carry plain puts and deletes that take effect in input order.
+/// Batches carry puts, deletes, and adds that take effect in input order.
 /// `Debug` is redacted because keys and values may carry sensitive bytes.
 #[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
@@ -474,6 +483,20 @@ pub enum Mutation {
         /// The key.
         key: Bytes,
     },
+    /// Adds `operand` to the value at `key` as unsigned little-endian integers
+    /// of `operand`'s width, wrapping on overflow (see [`add_le`]).
+    ///
+    /// An absent value reads as zero; the stored result is exactly as wide as
+    /// `operand`. Adds commute, never read the value they update, and never
+    /// establish conflicts, so concurrent transactions may add to the same
+    /// key without aborting one another (FoundationDB's `ADD` atomic
+    /// operation). A transaction reading the key afterwards observes the sum.
+    Add {
+        /// The key.
+        key: Bytes,
+        /// The little-endian addend; its length fixes the result width.
+        operand: Bytes,
+    },
 }
 
 impl fmt::Debug for Mutation {
@@ -481,14 +504,47 @@ impl fmt::Debug for Mutation {
         formatter.write_str(match self {
             Self::Put { .. } => "Put([REDACTED])",
             Self::Delete { .. } => "Delete([REDACTED])",
+            Self::Add { .. } => "Add([REDACTED])",
         })
     }
+}
+
+/// Returns `existing + operand` as unsigned little-endian integers of
+/// `operand`'s width, wrapping on overflow: `existing` is zero-extended or
+/// truncated to that width and an absent value reads as zero.
+///
+/// This is the reference semantics of [`Mutation::Add`] (FoundationDB's
+/// `ADD`), shared by adapters that apply adds themselves.
+#[must_use]
+pub fn add_le(existing: Option<&[u8]>, operand: &[u8]) -> Bytes {
+    let existing = existing.unwrap_or_default();
+    let mut sum = Vec::with_capacity(operand.len());
+    let mut carry = 0_u16;
+    for (index, &addend) in operand.iter().enumerate() {
+        let total =
+            u16::from(existing.get(index).copied().unwrap_or(0)) + u16::from(addend) + carry;
+        sum.push(total.to_le_bytes()[0]);
+        carry = total >> 8;
+    }
+    Bytes::from(sum)
+}
+
+/// The operation of one [`PreparedMutation`].
+#[derive(Clone, Copy, Debug)]
+pub enum MutationOp<'a> {
+    /// Writes the value.
+    Put(&'a [u8]),
+    /// Deletes the key.
+    Delete,
+    /// Adds the little-endian operand ([`Mutation::Add`]).
+    Add(&'a [u8]),
 }
 
 /// A point write with a validated value and an adapter-encoded physical key.
 pub struct PreparedMutation {
     key: Bytes,
     value: Option<Bytes>,
+    add: bool,
 }
 
 impl PreparedMutation {
@@ -499,18 +555,21 @@ impl PreparedMutation {
         max_value_bytes: usize,
         encode_key: impl FnOnce(&[u8]) -> Result<Bytes>,
     ) -> Result<Self> {
-        let (key, value) = match mutation {
-            Mutation::Put { key, value } => {
-                if value.len() > max_value_bytes {
-                    return Err(Error::new(ErrorKind::LimitExceeded));
-                }
-                (key, Some(value))
-            }
-            Mutation::Delete { key } => (key, None),
+        let (key, value, add) = match mutation {
+            Mutation::Put { key, value } => (key, Some(value), false),
+            Mutation::Delete { key } => (key, None, false),
+            Mutation::Add { key, operand } => (key, Some(operand), true),
         };
+        if value
+            .as_ref()
+            .is_some_and(|value| value.len() > max_value_bytes)
+        {
+            return Err(Error::new(ErrorKind::LimitExceeded));
+        }
         Ok(Self {
             key: encode_key(&key)?,
             value,
+            add,
         })
     }
 
@@ -537,9 +596,14 @@ impl PreparedMutation {
         &self.key
     }
 
-    /// Value to write, or `None` for a deletion.
-    pub fn value(&self) -> Option<&[u8]> {
-        self.value.as_deref()
+    /// The operation to apply at [`key`](Self::key).
+    #[must_use]
+    pub fn op(&self) -> MutationOp<'_> {
+        match (&self.value, self.add) {
+            (Some(value), false) => MutationOp::Put(value),
+            (Some(operand), true) => MutationOp::Add(operand),
+            (None, _) => MutationOp::Delete,
+        }
     }
 
     /// Physical key and value bytes charged to the transaction.
@@ -625,18 +689,37 @@ pub trait ReadTxn: ReadOps {}
 /// commits or rolls back atomically. It is `Send` but not required to be
 /// `Sync`.
 pub trait WriteTxn: ReadOps {
-    /// Reads the value at `key` and establishes a conflict on that key.
+    /// Protects `keys`: this transaction's commit reports
+    /// `ErrorKind::RetryableAbort` if another transaction committed a write to
+    /// any of them after this transaction's snapshot.
     ///
-    /// A later commit reports `ErrorKind::RetryableAbort` if another
-    /// transaction committed a change to `key` after this read.
-    fn get_for_update(&mut self, key: Bytes) -> impl Future<Output = Result<Option<Bytes>>> + Send;
+    /// Protection performs no I/O and is independent of reading, so a caller
+    /// may read keys at the snapshot first and protect only those whose values
+    /// its writes depend on. Protecting a key this transaction already read
+    /// is equivalent to having read it with [`get_for_update`](Self::get_for_update).
+    fn protect(&mut self, keys: &[Bytes]) -> Result<()>;
 
-    /// Reads the values for `keys` and establishes a conflict on each key,
+    /// Reads the value at `key` and [protects](Self::protect) it.
+    fn get_for_update(&mut self, key: Bytes) -> impl Future<Output = Result<Option<Bytes>>> + Send {
+        async move {
+            let value = self.get(key.clone()).await?;
+            self.protect(std::slice::from_ref(&key))?;
+            Ok(value)
+        }
+    }
+
+    /// Reads the values for `keys` and [protects](Self::protect) each key,
     /// preserving input order and duplicate keys.
     fn batch_get_for_update(
         &mut self,
         keys: Vec<Bytes>,
-    ) -> impl Future<Output = Result<Vec<Option<Bytes>>>> + Send;
+    ) -> impl Future<Output = Result<Vec<Option<Bytes>>>> + Send {
+        async move {
+            let values = self.batch_get(keys.clone()).await?;
+            self.protect(&keys)?;
+            Ok(values)
+        }
+    }
 
     /// Writes or replaces `key` with `value`.
     fn put(&mut self, key: Bytes, value: Bytes) -> impl Future<Output = Result<()>> + Send;
@@ -728,6 +811,26 @@ pub trait Backend: Send + Sync + 'static {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn add_le_wraps_at_operand_width_and_zero_extends_or_truncates_existing() {
+        assert_eq!(add_le(None, &[5, 0]).as_ref(), &[5, 0]);
+        assert_eq!(
+            add_le(Some(&[0xff, 0x01]), &[0x01, 0x00]).as_ref(),
+            &[0x00, 0x02]
+        );
+        assert_eq!(
+            add_le(Some(&[0xff, 0xff]), &[0x01, 0x00]).as_ref(),
+            &[0x00, 0x00]
+        );
+        assert_eq!(add_le(Some(&[0x01]), &[0x01, 0x01]).as_ref(), &[0x02, 0x01]);
+        assert_eq!(add_le(Some(&[0x01, 0x07, 0x09]), &[0x01]).as_ref(), &[0x02]);
+        // Two's-complement operands subtract.
+        assert_eq!(
+            add_le(Some(&[0x03, 0x00]), &[0xff, 0xff]).as_ref(),
+            &[0x02, 0x00]
+        );
+    }
 
     #[test]
     fn batch_stops_encoding_when_physical_bytes_exceed_the_remaining_budget() {

@@ -8,15 +8,25 @@ logical key/value codecs, and typed atomic storage operations.
 `Backend` uses GAT transaction types and stable RPITIT futures. A `ReadTxn`
 offers snapshot `get`, same-order `batch_get`, bounded forward `scan`, and
 same-order multi-range `batch_scan` — one independently paginated page per range
-from one backend interaction. A `WriteTxn` adds `get_for_update`,
-`batch_get_for_update`, `put`, `delete`, bounded `batch_mutate`, optional
-transactional `clear_range`, and consuming `commit`/`rollback`.
+from one backend interaction. A `WriteTxn` adds I/O-free `protect`, the
+read-and-protect conveniences `get_for_update` and `batch_get_for_update`,
+`put`, `delete`, bounded `batch_mutate` (puts, deletes, and commutative
+little-endian `Add`s), optional transactional `clear_range`, and consuming
+`commit`/`rollback`.
+
+Conflicts come only from protected keys: a commit aborts with
+`RetryableAbort` exactly when another transaction committed a put, delete, add,
+or range clear over one of its protected keys after its snapshot. Writes never
+conflict with each other; concurrent puts resolve to the later commit and
+concurrent adds accumulate. An add treats its operand and the stored value as
+unsigned little-endian integers of the operand's width (an absent value reads
+as zero) and wraps on overflow; callers use one width per key.
 
 Every adapter provides:
 
 - one consistent read snapshot and atomic multi-key writes;
-- read-your-writes behavior;
-- update-protected point reads for conflict establishment;
+- read-your-writes behavior, including adds;
+- protected keys as the only source of conflicts;
 - ordered, half-open forward scans with explicit item/byte bounds;
 - hard limits, conservative admission budgets, and declared capabilities;
 - an asynchronous native-resource shutdown hook invoked after Runtime drain;
@@ -65,8 +75,9 @@ omit transactional range clear. See the
 
 ### 3.2 FoundationDB
 
-FoundationDB (`ktann-foundationdb`) maps update-protected reads to
-conflict-establishing reads and supports transactional range clear. `ReadTxn`
+FoundationDB (`ktann-foundationdb`) reads at the snapshot, maps `protect` to
+native point read-conflict ranges and `Add` to the native `ADD` atomic
+operation, and supports transactional range clear. `ReadTxn`
 disables native read-your-writes bookkeeping (preserving its pinned snapshot) and
 may coalesce two adjacent equal-length keys (notably `Record`/`Location`) into
 one bounded range request; `WriteTxn` retains read-your-writes. Snapshot expiry
@@ -79,7 +90,13 @@ transactions to `TransactionTooLarge`. See the
 
 RocksDB (`ktann-rocksdb`) wraps `OptimisticTransactionDB` with a shared
 `BlockingPool` (`RocksDbConfig::blocking_resource_limit`), WAL enabled,
-`sync=true`, and no transactional range clear. The caller-opened database must
+`sync=true`, and no transactional range clear. Its native optimistic
+transaction is only the snapshot read-your-writes buffer: RocksDB would also
+validate written keys, so the adapter validates protected keys against its own
+bounded in-process conflict history and publishes the buffered write batch
+under one per-instance commit lock. Adds are merge operands applied by the
+merge operator `configure_column_family` installs on the default column
+family. The caller-opened database must
 expose the default column family handle; construction rejects it otherwise
 (`InvalidArgument`). `ReadTxn` owns an immutable native snapshot directly,
 serves `batch_get` through RocksDB's batched `MultiGet` on that handle, and

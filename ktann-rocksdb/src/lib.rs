@@ -7,7 +7,8 @@
 //! # Ownership and lifecycle
 //!
 //! The caller opens and configures `rocksdb::OptimisticTransactionDB` with an
-//! explicit default column family (see [`RocksDbBackend::new`]), then passes it
+//! explicit default column family whose options carry the add merge operator
+//! from [`configure_column_family`] (see [`RocksDbBackend::new`]), then passes it
 //! (or an `Arc<OptimisticTransactionDB>`) to [`RocksDbBackend::new`] with a
 //! [`BackendNamespace`]. [`RocksDbReadTxn`] owns its immutable native
 //! snapshot directly without pinning a worker thread across `.await`, while
@@ -30,7 +31,9 @@
 //! let dir = tempfile::tempdir()?;
 //! let mut options = Options::default();
 //! options.create_if_missing(true);
-//! // Column-family settings (block cache, memtable) come from the descriptor.
+//! ktann_rocksdb::configure_column_family(&mut options);
+//! // Column-family settings (block cache, memtable, merge operator) come from
+//! // the descriptor.
 //! let default_cf = ColumnFamilyDescriptor::new(DEFAULT_COLUMN_FAMILY_NAME, options.clone());
 //! let db = OptimisticTransactionDB::open_cf_descriptors(&options, dir.path(), [default_cf])?;
 //! let backend = RocksDbBackend::new(db, BackendNamespace::new("app")?)?;
@@ -61,7 +64,10 @@
 mod backend;
 mod blocking;
 mod config;
+mod conflicts;
 mod observe;
 
-pub use backend::{BackendNamespace, RocksDbBackend, RocksDbReadTxn, RocksDbWriteTxn};
+pub use backend::{
+    BackendNamespace, RocksDbBackend, RocksDbReadTxn, RocksDbWriteTxn, configure_column_family,
+};
 pub use config::RocksDbConfig;

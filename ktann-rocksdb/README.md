@@ -1,8 +1,9 @@
 # KTANN RocksDB adapter
 
 This crate maps KTANN's backend-neutral transactional KV interface onto
-RocksDB's `OptimisticTransactionDB`. It uses explicit snapshots, point-key
-optimistic conflicts, WAL-backed writes, and synchronous commits. Each live
+RocksDB's `OptimisticTransactionDB`. It uses explicit snapshots, adapter-validated
+protected-key conflicts, merge-operator adds, WAL-backed writes, and synchronous
+commits. Each live
 write transaction holds one permit of a bounded native worker pool through
 cleanup, while read transactions own their snapshot directly and acquire a
 blocking permit only across each short native read call without pinning a
@@ -32,6 +33,7 @@ use rocksdb::{ColumnFamilyDescriptor, DEFAULT_COLUMN_FAMILY_NAME, OptimisticTran
 # async fn run() -> ktann::api::Result<()> {
 let mut options = Options::default();
 options.create_if_missing(true);
+ktann_rocksdb::configure_column_family(&mut options);
 let default_cf = ColumnFamilyDescriptor::new(DEFAULT_COLUMN_FAMILY_NAME, options.clone());
 let db = Arc::new(
     OptimisticTransactionDB::open_cf_descriptors(&options, "/tmp/ktann-rocksdb-quickstart", [default_cf])
@@ -76,7 +78,22 @@ input, pinned values) on that handle, and `OptimisticTransactionDB::open` or
 such a database with `InvalidArgument`. RocksDB configures the column family
 from the descriptor's `Options`, not the database `Options`, so put block-based
 table, memtable, and prefix-extractor settings in the descriptor (cloning the
-database `Options` keeps them identical).
+database `Options` keeps them identical). The descriptor must also carry the
+merge operator that `ktann_rocksdb::configure_column_family` installs: KTANN's
+commutative adds are stored as merge operands, and reading one without the
+operator fails.
+
+## Transactions and conflicts
+
+A write transaction reads one snapshot with read-your-writes through a native
+`OptimisticTransaction`, but the adapter never commits that native
+transaction. Commit instead validates the transaction's protected keys
+against the adapter's in-process conflict history and publishes the buffered
+write batch with WAL enabled and `sync=true`. A commit aborts with
+`RetryableAbort` only when another commit wrote a protected key after its
+snapshot; blind writes and adds never conflict, matching FoundationDB. Every
+write to the adapter's Backend Namespace must therefore go through one
+`RocksDbBackend` instance; commits within that instance publish one at a time.
 
 The database must use a comparator whose ordering and equality exactly match
 lexicographic byte ordering. A comparator with different semantics is

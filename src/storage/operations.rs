@@ -2177,7 +2177,9 @@ mod tests {
             .into_backend_mutations()
             .into_iter()
             .map(|mutation| match mutation {
-                Mutation::Put { key, .. } | Mutation::Delete { key } => key,
+                Mutation::Put { key, .. }
+                | Mutation::Delete { key }
+                | Mutation::Add { key, .. } => key,
             })
             .collect::<Vec<_>>();
         assert_eq!(
@@ -2219,6 +2221,10 @@ mod tests {
     }
 
     impl WriteTxn for StubTxn {
+        fn protect(&mut self, _keys: &[Bytes]) -> Result<()> {
+            Ok(())
+        }
+
         async fn get_for_update(&mut self, k: Bytes) -> Result<Option<Bytes>> {
             self.get_for_update_calls += 1;
             Ok(self.data.get(&k).cloned())
@@ -2247,6 +2253,13 @@ mod tests {
                     }
                     Mutation::Delete { key } => {
                         self.data.remove(&key);
+                    }
+                    Mutation::Add { key, operand } => {
+                        let sum = crate::storage::backend::add_le(
+                            self.data.get(&key).map(Bytes::as_ref),
+                            &operand,
+                        );
+                        self.data.insert(key, sum);
                     }
                 }
             }

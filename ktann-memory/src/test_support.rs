@@ -540,6 +540,7 @@ impl Fnv1a {
 pub(crate) fn fingerprint(
     clear_ranges: &[KeyRange],
     pending: &BTreeMap<Bytes, Option<Bytes>>,
+    adds: &BTreeMap<Bytes, Vec<Bytes>>,
 ) -> u64 {
     let mut hasher = Fnv1a::new();
     hasher.write(b"ktann-deterministic-history-v1");
@@ -559,6 +560,13 @@ pub(crate) fn fingerprint(
                 hasher.write(&[2]);
                 hasher.write_field(key);
             }
+        }
+    }
+    for (key, operands) in adds {
+        for operand in operands {
+            hasher.write(&[4]);
+            hasher.write_field(key);
+            hasher.write_field(operand);
         }
     }
     hasher.finish()

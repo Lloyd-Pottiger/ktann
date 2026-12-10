@@ -924,6 +924,11 @@ mod tests {
     }
 
     impl crate::storage::backend::WriteTxn for RawRelocTxn {
+        fn protect(&mut self, keys: &[Bytes]) -> crate::api::Result<()> {
+            self.protected.extend(keys.iter().cloned());
+            Ok(())
+        }
+
         async fn get_for_update(&mut self, key: Bytes) -> crate::api::Result<Option<Bytes>> {
             self.protected.push(key.clone());
             Ok(self.data.get(&key).cloned())
@@ -958,6 +963,13 @@ mod tests {
                     }
                     crate::storage::backend::Mutation::Delete { key } => {
                         self.data.remove(&key);
+                    }
+                    crate::storage::backend::Mutation::Add { key, operand } => {
+                        let sum = crate::storage::backend::add_le(
+                            self.data.get(&key).map(Bytes::as_ref),
+                            &operand,
+                        );
+                        self.data.insert(key, sum);
                     }
                 }
             }

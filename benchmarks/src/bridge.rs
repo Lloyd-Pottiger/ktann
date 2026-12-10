@@ -126,6 +126,7 @@ pub fn run() -> Result<(), String> {
                 usize::try_from(row_bytes).map_err(|_| "row cache exceeds address space")?,
             );
             config.set_row_cache(&row_cache);
+            ktann_rocksdb::configure_column_family(&mut config);
             let runtime_config = runtime_config
                 .with_partition_cache_bytes(cache_bytes - row_bytes)
                 .map_err(|e| e.to_string())?;

@@ -36,6 +36,10 @@ impl ReadOps for ProofTxn {
 }
 
 impl WriteTxn for ProofTxn {
+    fn protect(&mut self, keys: &[Bytes]) -> Result<()> {
+        self.protected.lock().unwrap().extend(keys.iter().cloned());
+        Ok(())
+    }
     async fn get_for_update(&mut self, key: Bytes) -> Result<Option<Bytes>> {
         self.protected.lock().unwrap().push(key.clone());
         self.read.get(key).await

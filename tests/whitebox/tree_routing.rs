@@ -847,6 +847,14 @@ impl<T: ReadOps> ReadOps for RecordingTxn<T> {
 impl<T: ReadTxn> ReadTxn for RecordingTxn<T> {}
 
 impl<T: WriteTxn> WriteTxn for RecordingTxn<T> {
+    fn protect(&mut self, keys: &[Bytes]) -> Result<()> {
+        self.locked_keys
+            .lock()
+            .expect("locked log lock")
+            .extend(keys.iter().cloned());
+        self.inner.protect(keys)
+    }
+
     async fn get_for_update(&mut self, key: Bytes) -> Result<Option<Bytes>> {
         self.read_keys
             .lock()

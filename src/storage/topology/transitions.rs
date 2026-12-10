@@ -1677,6 +1677,11 @@ mod tests {
     }
 
     impl WriteTxn for MapWriteTxn {
+        fn protect(&mut self, keys: &[Bytes]) -> crate::api::Result<()> {
+            self.protected_keys.extend(keys.iter().cloned());
+            Ok(())
+        }
+
         async fn get_for_update(&mut self, key: Bytes) -> crate::api::Result<Option<Bytes>> {
             self.protected_keys.push(key.clone());
             Ok(self.data.get(&key).cloned())
@@ -1712,6 +1717,14 @@ mod tests {
                     Mutation::Delete { key } => {
                         self.written_keys.push(key.clone());
                         self.data.remove(&key);
+                    }
+                    Mutation::Add { key, operand } => {
+                        self.written_keys.push(key.clone());
+                        let sum = crate::storage::backend::add_le(
+                            self.data.get(&key).map(Bytes::as_ref),
+                            &operand,
+                        );
+                        self.data.insert(key, sum);
                     }
                 }
             }

@@ -2447,6 +2447,14 @@ mod tests {
         }
 
         impl WriteTxn for TrackingWriteTxn {
+            fn protect(&mut self, keys: &[Bytes]) -> Result<()> {
+                self.locked_reads
+                    .lock()
+                    .unwrap()
+                    .extend(keys.iter().cloned());
+                Ok(())
+            }
+
             async fn get_for_update(&mut self, key: Bytes) -> Result<Option<Bytes>> {
                 self.locked_reads.lock().unwrap().push(key.clone());
                 self.inner.get(key).await
