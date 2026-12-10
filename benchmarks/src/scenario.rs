@@ -148,11 +148,12 @@ fn smoke_scenarios() -> Vec<ScenarioSpec> {
         common.clone(),
         ScenarioSpec {
             name: "quality-routing-smoke",
-            base_vectors: 512,
+            // Enough `<= 6`-entry leaves that one root crosses `GRAPH_MIN_NODES`.
+            base_vectors: 8_192,
             min_leaf_partition_entries: 2,
             max_leaf_partition_entries: 6,
             min_internal_partition_entries: 64,
-            max_internal_partition_entries: 128,
+            max_internal_partition_entries: 2_048,
             routing_experiment: Some(crate::routing::Experiment::default()),
             maintenance_workers: 0,
             leaf_beam_sweep: vec![4, 16],

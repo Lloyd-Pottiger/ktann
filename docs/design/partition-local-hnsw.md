@@ -2,7 +2,7 @@
 
 Partition-local HNSW reduces the centroid-selection work within wide internal
 partitions while retaining KTANN's tree as the storage and ownership structure.
-Each internal partition with at least `GRAPH_MIN_NODES` (64) Child Entries
+Each internal partition with at least `GRAPH_MIN_NODES` (1,024) Child Entries
 asynchronously builds and refreshes one snapshot-bound local HNSW graph over
 its own Child Entries; smaller internal partitions persist no graph and route
 via exact scan. The partition is the unit of graph loading and maintenance; no
@@ -28,13 +28,13 @@ records (`graph_epoch == 0`, `graph_edits == 0`; stray graph keys are
 In a Local Graph Index:
 
 - **Bulk Build** persists an initial graph (`graph_epoch = 1`, `graph_edits = entry_count`)
-  for every internal partition with `entry_count >= GRAPH_MIN_NODES` (64).
+  for every internal partition with `entry_count >= GRAPH_MIN_NODES` (1,024).
 - **Online topology transitions** never synchronously rewrite persisted graphs.
-  Internal partitions that cross `>= 64` online start at `graph_epoch = 0`
+  Internal partitions that cross `>= 1,024` online start at `graph_epoch = 0`
   (routing via exact scan until the async graph driver commits a graph);
   internal partitions with an existing graph (`graph_epoch > 0`) serve drifted
   snapshots deterministically via `ChildDelta` / `base_to_body` alignment until
-  async rebuild or below-`64` async graph drop completes.
+  async rebuild or below-`1,024` async graph drop completes.
 - **Pre-`Ready` target builds** construct graphs for eligible `ReceivingSplit`
   internal targets in independent single-partition transactions before
   `finalize_split` promotes them to `Ready`, avoiding post-promotion latency
@@ -55,20 +55,20 @@ offline independently of centroid mutations or later base-key deletions.
 
 ### Foreground write routing
 
-Foreground writes use exact scoring for internal bodies with fewer than `1,024`
-nodes (or when `graph_epoch == 0`) and HNSW for bodies with at least `1,024`
-nodes and a persisted graph, selected independently per body from its snapshot
-Header. Both paths score Child Entries with the clustering/placement metric
+Foreground writes use HNSW for internal bodies with a persisted graph and at
+least `GRAPH_MIN_NODES` nodes, and exact scoring otherwise (including stale
+graphs awaiting an asynchronous drop), selected independently per body from its
+snapshot Header. Both paths score Child Entries with the clustering/placement metric
 (`L2` squared Euclidean distance for `L2` and `InnerProduct`, negated dot
 product for `Cosine`, without leaf dispersion), retain the configured write
 beam (`HNSW` uses `max(64, beam)` clamped to body size), and feed the same
 deterministic candidate merge. Indexes without local graphs retain exact write
 routing.
 
-Cohere lifecycle measurements established the `1,024`-node threshold as a
-conservative policy above the measured exact-vs-HNSW crossover. Policy changes
-require fixed-rerank quality and write-lifecycle measurements across
-maintenance, cache, and storage costs.
+Cohere lifecycle measurements placed the write-routing crossover below `1,024`
+nodes, so writes share the graph threshold. Policy changes require
+fixed-rerank quality and write-lifecycle measurements across maintenance,
+cache, and storage costs.
 
 ## Local graph algorithm
 
@@ -154,7 +154,7 @@ execute the exact same snapshot-determined algorithm over live children:
 
 `GraphDescriptor` and `GraphChunk` records live under the owning
 `(LogicalIndexId, TreeKey, PartitionKey)` prefix ([Storage](storage.md#5-logical-keyspace)).
-The descriptor records node count (`64..=16_386`), payload length, and 16-byte
+The descriptor records node count (`1_024..=16_386`), payload length, and 16-byte
 domain-separated XXH3-128 `binding` and `checksum` digests; it is written
 atomically with the owning Header and does not repeat `Header::graph_epoch`,
 which `binding` covers instead. Chunks encode the 16-byte compact header, `base_keys: [u64 LE; nodes]`
@@ -194,6 +194,16 @@ partition visits; selected child bodies consume visits when traversed.
 Warm/cold inline vs blocking-pool execution uses `should_run_hnsw_inline`
 ([Runtime ownership](runtime-operations.md#1-runtime-ownership)).
 
+`GRAPH_MIN_NODES = 1,024` follows end-to-end measurements on frozen Bulk Build
+layouts (one root over `~120..13k` leaves, fixed rerank pool `125` at
+`k = 100`, `ef_search = 64`). HNSW matched Exact recall at every size. On 768D
+Cohere it cost more query CPU than Exact below `~600` children, saved at most
+`~10%` from `~600..1,000` children and only at leaf beams `<= 64`, and saved
+`5-30%` at low beams from `~1,300` children (`> 40%` from `~5k`); at beams
+`>= 128` it saved nothing until `~2.5k` children. On 128D SIFT it saved nothing
+below `~2.3k` children. Below the threshold a graph therefore adds build CPU,
+KV writes, and cold-load reads without a query benefit at the default beam.
+
 ## Decoupled asynchronous graph maintenance
 
 [`maintenance::graph`](../../src/maintenance/graph.rs) owns all online local
@@ -201,7 +211,7 @@ graph builds, drift rebuilds, and stale-graph drops ([ADR 0029](../adr/0029-asyn
 
 - **Actionability & `MaintenanceHint`**: An internal `Ready` partition on a
   Local Graph Index is graph-actionable when:
-  - `entry_count >= GRAPH_MIN_NODES` (64) and (`graph_epoch == 0` OR
+  - `entry_count >= GRAPH_MIN_NODES` (1,024) and (`graph_epoch == 0` OR
     `child_edits.saturating_sub(graph_edits) >= graph_drift_soft(entry_count)`
     where `graph_drift_soft(n) = (n / 32).max(64)`), OR
   - `entry_count < GRAPH_MIN_NODES` and `graph_epoch > 0` (stale graph drop).
@@ -231,7 +241,7 @@ graph builds, drift rebuilds, and stale-graph drops ([ADR 0029](../adr/0029-asyn
      in RAM with zero CPU redo.
   4. On known commit success, install the prepared `InternalGraphBody` into
      `PartitionCache` at the published `(build_epoch, build_edits)` snapshot.
-- **Stale graph drop (`< 64` entries)**: Locks `Manifest`, `Header`, and
+- **Stale graph drop (`< 1,024` entries)**: Locks `Manifest`, `Header`, and
   `GraphDescriptor`, deletes `GraphDescriptor` and all `0..old_chunks`
   `GraphChunk`s, sets `graph_epoch = 0` and `graph_edits = 0` without bumping
   `cache_epoch` or writing a `ChildDelta`, and updates `MaintenanceHint`.

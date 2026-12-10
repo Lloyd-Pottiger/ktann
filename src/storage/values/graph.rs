@@ -22,8 +22,11 @@ pub const GRAPH_CHUNK_BYTES: usize = MAX_GRAPH_VALUE_BYTES - 5;
 /// For a Local Graph Index, internal partitions with `entry_count < GRAPH_MIN_NODES`
 /// route via exact scan and drop any stale persisted graph asynchronously;
 /// internal partitions with `entry_count >= GRAPH_MIN_NODES` build and refresh
-/// a decoupled persisted graph asynchronously.
-pub const GRAPH_MIN_NODES: u32 = 64;
+/// a decoupled persisted graph asynchronously. Foreground write routing uses
+/// the persisted graph at the same threshold. Below it, end-to-end HNSW
+/// routing saves no CPU at the default leaf beam, so a graph would only add
+/// build, storage, and cold-load cost.
+pub const GRAPH_MIN_NODES: u32 = 1_024;
 
 /// Maximum Child Entry count permitted in one persisted partition-local HNSW graph.
 pub const MAX_GRAPH_NODES: u32 = 16_386;

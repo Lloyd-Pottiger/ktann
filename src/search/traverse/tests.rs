@@ -829,7 +829,7 @@ fn three_parent_hnsw_fixture(
         let parent = 2 + parent_idx;
         f.child(&tree, 1, parent, [base_dist, 0.0]);
         f.hnsw_leaf_parent(&tree, parent, |offset| {
-            let leaf = (parent_idx + 1) * 1_000 + offset;
+            let leaf = (parent_idx + 1) * 10_000 + offset;
             let (dist, val) = leaf_spec(parent_idx, offset);
             (leaf, dist, val, true, format!("p{parent}_o{offset}"))
         });
@@ -854,7 +854,7 @@ impl MixedDepthGraph {
         let b = f.tree(1);
         // After both roots, the shallow leaf sorts ahead of B's internal body.
         // Each internal carries GRAPH_MIN_NODES children so persisted HNSW graphs
-        // are mandatory; 63 distant siblings stay outside beam=1.
+        // are mandatory; distant siblings stay outside beam=1.
         for (tree, parent, level, child, dist) in
             [(&a, 1, 2, 2, 0.0), (&b, 1, 3, 2, 10.0), (&b, 2, 2, 3, 1.0)]
         {
@@ -2425,7 +2425,7 @@ async fn lazy_hnsw_three_level_root_fallback_avoids_starvation() {
         f.child_leaf_syn(
             &tree,
             10,
-            1_000 + i,
+            100_000 + i,
             &format!("miss{i}"),
             10,
             1.0 + i as f32,
@@ -2435,8 +2435,9 @@ async fn lazy_hnsw_three_level_root_fallback_avoids_starvation() {
     root_children.push((pk(11), ChildEntry::new(vec![20.0, 0.0])));
     f.child(&tree, 1, 11, [20.0, 0.0]);
     f.header(&tree, 11, 2, 1, PartitionState::Ready);
-    f.child_leaf_syn(&tree, 11, 2_000, "target", 100, 10.0);
-    // 62 distant level-2 siblings to meet GRAPH_MIN_NODES.
+    f.child_leaf_syn(&tree, 11, 200_000, "target", 100, 10.0);
+    // Distant level-2 siblings to meet GRAPH_MIN_NODES; leaf keys stay above
+    // every level-2 Partition Key.
     for extra in 2..u64::from(GRAPH_MIN_NODES) {
         let parent_pk = 10 + extra;
         let dist = 100.0 + extra as f32;
@@ -2446,7 +2447,7 @@ async fn lazy_hnsw_three_level_root_fallback_avoids_starvation() {
         f.child_leaf_syn(
             &tree,
             parent_pk,
-            3_000 + extra,
+            300_000 + extra,
             &format!("far{extra}"),
             0,
             dist,
@@ -2480,7 +2481,7 @@ fn hnsw_internal_cache_lookup_records_single_metric_per_visit() {
         let parent = 10 + parent_idx;
         f.child(&tree, 1, parent, [1.0 + parent_idx as f32, 0.0]);
         f.hnsw_leaf_parent(&tree, parent, |i| {
-            let leaf = (parent_idx + 1) * 1_000 + i;
+            let leaf = (parent_idx + 1) * 10_000 + i;
             (leaf, 1.0 + i as f32 * 0.5, 1, false, format!("r_{leaf}"))
         });
     }

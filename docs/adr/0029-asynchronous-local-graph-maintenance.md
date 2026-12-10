@@ -22,7 +22,7 @@ result independent of `PartitionCache` warmth:
   graph in an independent single-partition transaction before `finalize_split`
   promotes it to `Ready`, avoiding post-promotion latency spikes and parent lock
   contention. Steady-state `Ready` internal partitions build, drift-rebuild
-  (`child_edits - graph_edits >= graph_drift_soft`), or drop stale `< 64`-entry
+  (`child_edits - graph_edits >= graph_drift_soft`), or drop stale `< GRAPH_MIN_NODES`-entry
   graphs asynchronously under livelock-free monotonic `graph_epoch < build_epoch`
   fencing without bumping `cache_epoch` or writing a `ChildDelta`.
 - **Chunked `base_keys` and cache-warmth deterministic bridging**: Each

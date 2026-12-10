@@ -513,7 +513,7 @@ mod direct_encode_tests {
             ef_construction: 64,
             seed: [19; 32],
         };
-        let n = 128;
+        let n = crate::storage::values::GRAPH_MIN_NODES as usize;
         let dim = 16;
 
         for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {

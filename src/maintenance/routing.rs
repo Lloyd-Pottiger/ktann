@@ -82,8 +82,8 @@ use crate::storage::backend::ReadOps;
 use crate::storage::backend::{ScanLimits, WriteTxn};
 use crate::storage::keys::{LogicalKey, MAX_TREE_KEY_BYTES, TreeKey};
 use crate::storage::values::{
-    IndexManifest, PartitionCentroid, PartitionHeader, PartitionState, PartitionTransition,
-    PersistentValue, expect_centroid, expect_header,
+    GRAPH_MIN_NODES, IndexManifest, PartitionCentroid, PartitionHeader, PartitionState,
+    PartitionTransition, PersistentValue, expect_centroid, expect_header,
 };
 use crate::storage::{LogicalReader, WriteLogicalTxn, topology, tree_manifest};
 
@@ -412,10 +412,6 @@ struct PendingBeamMember {
     parent: Option<PartitionKey>,
     distance: f64,
 }
-
-// Select per internal body's snapshot-authoritative node count, not index records.
-const WRITE_HNSW_MIN_NODES: u32 = 1024;
-const _: () = assert!(WRITE_HNSW_MIN_NODES >= crate::storage::values::GRAPH_MIN_NODES);
 
 /// Descends from `root` with the whole group, reading each visited partition
 /// once, retaining several candidate paths per vector, and returning one Route
@@ -1109,8 +1105,9 @@ pub(crate) fn nearer_of_two(
 }
 
 /// Scores one wave of internal bodies across all requesting members using
-/// adaptive local HNSW (for graph-enabled bodies at or above
-/// `WRITE_HNSW_MIN_NODES`) and cached/exact lockstep scans for the rest.
+/// adaptive local HNSW (for bodies holding a persisted graph at or above
+/// `GRAPH_MIN_NODES`, judged by each snapshot Header's node count) and
+/// cached/exact lockstep scans for the rest.
 ///
 /// Optionally skips `exclude_child` during candidate selection (requesting one
 /// extra HNSW neighbor so the excluded partition cannot displace a legal peer)
@@ -1142,7 +1139,7 @@ async fn score_wave_bodies<R: LogicalReader>(
     let graph_route = cache.zip(control).filter(|_| {
         manifest.config().local_graph().is_some()
             && bodies.iter().any(|(_, header)| {
-                header.graph_epoch() > 0 && header.entry_count() >= WRITE_HNSW_MIN_NODES
+                header.graph_epoch() > 0 && header.entry_count() >= GRAPH_MIN_NODES
             })
     });
     // Keep the ordinary exact arm allocation-free beyond its existing wave
@@ -1181,7 +1178,7 @@ async fn score_wave_bodies<R: LogicalReader>(
         let mut exact_body = Vec::new();
         let mut graph_indices = Vec::new();
         for (index, &(partition, header)) in bodies.iter().enumerate() {
-            if header.graph_epoch() > 0 && header.entry_count() >= WRITE_HNSW_MIN_NODES {
+            if header.graph_epoch() > 0 && header.entry_count() >= GRAPH_MIN_NODES {
                 graph_indices.push(index);
             } else {
                 exact_idx.push(index);
@@ -1918,7 +1915,7 @@ mod tests {
     };
 
     use super::{
-        CHILD_SCAN_PAGE, GroupedDescent, WRITE_HNSW_MIN_NODES, child_scan_limits,
+        CHILD_SCAN_PAGE, GRAPH_MIN_NODES, GroupedDescent, child_scan_limits,
         descend_grouped_with_beam,
     };
 
@@ -2020,7 +2017,7 @@ mod tests {
     async fn hnsw_write_routing_checks_selected_child_ownership_without_scanning_unselected_siblings()
      {
         let index = LogicalIndexId::new(7).expect("nonzero index");
-        let n = WRITE_HNSW_MIN_NODES;
+        let n = GRAPH_MIN_NODES;
         let config = IndexConfig::new(1, Metric::L2)
             .expect("config")
             .with_internal_partition_entries(1, n)
@@ -2800,7 +2797,7 @@ mod tests {
     #[tokio::test]
     async fn hnsw_bookkeeping_does_not_overcharge_unselected_entries() {
         let index = LogicalIndexId::new(15).unwrap();
-        let n = WRITE_HNSW_MIN_NODES;
+        let n = GRAPH_MIN_NODES;
         let config = IndexConfig::new(1, Metric::L2)
             .unwrap()
             .with_internal_partition_entries(1, n)

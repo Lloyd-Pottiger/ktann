@@ -435,7 +435,7 @@ impl Backend for SnapshotCut {
 async fn public_search_graph_reads_share_snapshot_and_missing_graph_is_corruption() {
     for mode in [EXACT, HNSW] {
         let memory = MemoryBackend::new();
-        let builder = build_graph_bearing(memory.clone(), Metric::L2, 160, 64, 128).await;
+        let builder = build_graph_bearing(memory.clone(), Metric::L2, 2_560, 64, 2_048).await;
         let delete = Arc::new(Mutex::new(None));
         let runtime = Runtime::new(
             SnapshotCut {
@@ -615,7 +615,7 @@ async fn public_shared_beam_preserves_concentrated_parent_candidates() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn warm_public_routing_reuses_bodies_without_changing_logical_work() {
     let memory = MemoryBackend::new();
-    let builder = build_graph_bearing(memory.clone(), Metric::L2, 160, 64, 128).await;
+    let builder = build_graph_bearing(memory.clone(), Metric::L2, 2_560, 64, 2_048).await;
     for mode in [EXACT, HNSW] {
         let runtime = Runtime::new(
             memory.clone(),

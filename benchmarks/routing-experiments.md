@@ -72,11 +72,13 @@ split/merge maintenance on a bounded prefix of `sift-1m` or `cohere-1m`:
 ```sh
 KTANN_BENCH_DATASET_CACHE=/Users/lloyd/projects/ktann/.benchmark-data/vectordb_bench/dataset \
   cargo run --release -p ktann-benchmarks --bin ktann-mutable-graph -- \
-  sift-1m .benchmark-data/results/mutable-sift-16384 16384 8
+  sift-1m .benchmark-data/results/mutable-sift-65536 65536 8
 ```
 
-The output directory must be new. Defaults are `16,384` records and `8` rounds,
-with optional trailing `INTERNAL_MIN:MAX` (default `32:128`, e.g. `64:512`).
+The output directory must be new. Defaults are `65,536` records and `8` rounds,
+with optional trailing `INTERNAL_MIN:MAX` (default `64:2048`, e.g. `64:4096`).
+Internal partitions persist local graphs only at `GRAPH_MIN_NODES` (1,024)
+children or more.
 Each round rotates update/delete windows, updates 10% from reserved rows,
 deletes 10%, settles maintenance, reinserts that count with fresh IDs, and
 settles again. One hundred held-out queries (`offset 100`) run at the first
