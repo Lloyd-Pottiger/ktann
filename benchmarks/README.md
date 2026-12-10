@@ -15,9 +15,9 @@ comparisons. Results are empirical measurements, not an SLA.
 | [`ktann-vdbbench-bridge`](vdbbench.md) | Bulk Build phase costs and VectorDBBench query/filter workloads | Construction changes and external benchmark comparisons |
 | [`ktann-mutable-graph`](routing-experiments.md#local-graph-update-history-ktann-mutable-graph) | Recall and resource costs after repeated updates, deletes, inserts, and maintenance | Changes to graph updates, routing, or maintenance |
 
-Frozen-layout routing sweeps and targeted `--ignored` micro-diagnostics are
-documented in [Routing experiments](routing-experiments.md). Keep exact-rerank
-budgets fixed when comparing partition sizing and routing.
+Frozen-layout routing sweeps are documented in
+[Routing experiments](routing-experiments.md). Keep exact-rerank budgets fixed
+when comparing partition sizing and routing.
 
 Note on workload focus: `SIFTsmall` provides a quick real-data lifecycle signal,
 `Fashion-MNIST` has only 20 queries in `diagnostic`, and the mixed 95/5 and hot

@@ -1,9 +1,8 @@
-# Routing Experiments, Mutable Graphs, and Micro-Diagnostics
+# Routing Experiments and Mutable Graphs
 
-This guide covers controlled frozen-layout routing sweeps, multi-round mutable
-graph lifecycle measurements, and targeted `--ignored` CPU/scheduling
-diagnostics. For main benchmark profiles and report comparison rules, see the
-[benchmark guide](README.md).
+This guide covers controlled frozen-layout routing sweeps and multi-round
+mutable graph lifecycle measurements. For main benchmark profiles and report
+comparison rules, see the [benchmark guide](README.md).
 
 ## Frozen-layout routing experiments
 
@@ -89,23 +88,3 @@ calibration window (`offset 0`), keeping the exact-rerank pool fixed at `125`.
 exact ground truth, latency/CPU/RSS, uncached topology/graph verification,
 attempted logical mutation bytes/commits/conflicts, maintenance steps, and
 mutation throughput.
-
-## Targeted micro-diagnostics
-
-Run these `--ignored` tests on an otherwise idle host to isolate specific CPU or
-executor costs:
-
-- **Local graph CPU and scratch**:
-  `cargo test --release -p ktann --lib local_routing_performance -- --ignored --nocapture`
-  Constructs deterministic local graphs at 512, 4,096, and 16,384 nodes (128D
-  and 768D) and reports timed search rounds, workspace bytes, and result
-  digests without backend IO.
-- **Candidate membership**:
-  `cargo test --release -p ktann --all-features --lib candidate_membership_performance -- --ignored --nocapture`
-  Benchmarks collection/validation of 32,768 unique IDs across 64 rounds outside
-  scoring, routing, and backend IO.
-- **Search executor scheduling**:
-  `cargo test --release -p ktann --test search_scheduling -- --ignored --nocapture`
-  Runs cold/warm latency, sequential throughput, and a 1 ms timer check on a
-  1-worker multi-thread Tokio runtime (maintenance disabled) for 32x8D and
-  4096x768D leaves.
