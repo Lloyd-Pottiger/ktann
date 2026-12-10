@@ -30,6 +30,8 @@ use crate::storage::{
 };
 
 use super::fixup::{StepOutcome, StepResult, StepStatus};
+use crate::observe::labels::FixupKind;
+use crate::observe::metrics;
 
 /// Target physical mutation byte ceiling for one internal drain batch (`4 MiB`),
 /// further capped by `AdmissionBudget::max_mutation_bytes` and
@@ -720,13 +722,18 @@ pub(super) enum FinalizeStep {
     NotDrained,
 }
 
+/// Records one committed drain batch (`moved > 0`) at its commit point, so the
+/// metric survives a failure of any chained finalization.
+pub(super) fn observe_committed_batch(kind: FixupKind, outcome: &DrainOutcome) {
+    if let DrainOutcome::Drained { moved, .. } = *outcome
+        && moved > 0
+    {
+        metrics::fixup_drain_step(kind, moved);
+    }
+}
+
 /// Shared `DrainOutcome -> remaining == 0 -> finalize -> StepOutcome` chaining
 /// used by both the split and merge state machines.
-///
-/// When finalization chained after a committed batch fails, the step still
-/// reports the committed batch as `Drained`: finalization is idempotent and
-/// the next step re-drives it from the durable state, surfacing any
-/// persistent error there.
 pub(super) async fn finish_drain_step<F, Fut>(
     drain: DrainOutcome,
     on_source_advanced: impl FnOnce() -> Vec<PartitionKey>,
@@ -738,39 +745,28 @@ where
 {
     match drain {
         DrainOutcome::Drained {
-            moved,
             remaining: 0,
             mut followups,
-        } => match finalize().await {
-            Ok(FinalizeStep::Completed(extra)) => {
+            ..
+        } => match finalize().await? {
+            FinalizeStep::Completed(extra) => {
                 followups.extend(extra);
                 Ok(StepOutcome {
-                    status: StepStatus::TopologyCompleted {
-                        drained_entries: (moved > 0).then_some(moved),
-                    },
+                    status: StepStatus::TopologyCompleted,
                     followups,
                 })
             }
-            Ok(FinalizeStep::NotDrained) => Ok(StepOutcome {
-                status: StepStatus::Drained { moved },
+            FinalizeStep::NotDrained => Ok(StepOutcome {
+                status: StepStatus::Drained,
                 followups,
             }),
-            Err(_) if moved > 0 => Ok(StepOutcome {
-                status: StepStatus::Drained { moved },
-                followups,
-            }),
-            Err(error) => Err(error),
         },
-        DrainOutcome::Drained {
-            moved, followups, ..
-        } => Ok(StepOutcome {
-            status: StepStatus::Drained { moved },
+        DrainOutcome::Drained { followups, .. } => Ok(StepOutcome {
+            status: StepStatus::Drained,
             followups,
         }),
         DrainOutcome::SourceAdvanced => Ok(StepOutcome {
-            status: StepStatus::TopologyCompleted {
-                drained_entries: None,
-            },
+            status: StepStatus::TopologyCompleted,
             followups: on_source_advanced(),
         }),
         DrainOutcome::NotDraining => Ok(StepOutcome::status(StepStatus::IDLE)),
@@ -914,37 +910,5 @@ mod tests {
             "expected 512..=1024 children at 1536d within 4 MiB target, got {count}"
         );
         assert!(running.phys_bytes <= INTERNAL_DRAIN_TARGET_BYTES);
-    }
-
-    #[tokio::test]
-    async fn finish_drain_step_reports_committed_drain_when_chained_finalize_fails() {
-        let outcome = super::finish_drain_step(
-            super::DrainOutcome::Drained {
-                moved: 5,
-                remaining: 0,
-                followups: vec![pk(9)],
-            },
-            Vec::new,
-            || async { Err(super::Error::new(ErrorKind::ContentionExhausted)) },
-        )
-        .await
-        .expect("committed drain batch is reported");
-        assert_eq!(outcome.status, super::StepStatus::Drained { moved: 5 });
-        assert_eq!(outcome.followups, vec![pk(9)]);
-
-        // Without a committed batch (source already at count 0), the
-        // finalization error surfaces.
-        let error = super::finish_drain_step(
-            super::DrainOutcome::Drained {
-                moved: 0,
-                remaining: 0,
-                followups: Vec::new(),
-            },
-            Vec::new,
-            || async { Err(super::Error::new(ErrorKind::ContentionExhausted)) },
-        )
-        .await
-        .expect_err("chained finalize error");
-        assert_eq!(error.kind(), ErrorKind::ContentionExhausted);
     }
 }

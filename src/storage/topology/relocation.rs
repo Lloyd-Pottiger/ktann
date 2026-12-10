@@ -207,6 +207,9 @@ pub(super) async fn stage_merge_leaf_moves<T: WriteTxn>(
     let mut target_states: BTreeMap<PartitionKey, (PartitionHeader, PartitionHeader)> =
         BTreeMap::new();
     for entry in moves {
+        if entry.target == source {
+            return Err(corrupt());
+        }
         if let Entry::Vacant(slot) = target_states.entry(entry.target) {
             let &header = locked_targets.get(&entry.target).ok_or_else(corrupt)?;
             slot.insert((header, header));

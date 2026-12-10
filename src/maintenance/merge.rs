@@ -19,7 +19,7 @@
 use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
-use crate::observe::labels::Operation;
+use crate::observe::labels::{FixupKind, Operation};
 #[cfg(feature = "test-support")]
 use crate::runtime::RetryPolicy;
 use crate::runtime::{reads, writes};
@@ -383,7 +383,10 @@ async fn drain_observed<'b, B: Backend>(
         )
         .await?;
         match attempt {
-            writes::AttemptOutcome::Done(outcome) => return Ok(outcome),
+            writes::AttemptOutcome::Done(outcome) => {
+                drain::observe_committed_batch(FixupKind::Merge, &outcome);
+                return Ok(outcome);
+            }
             writes::AttemptOutcome::Retry => {
                 // Reselect targets on a short read snapshot outside any write
                 // transaction so full-level fallbacks never hold write locks
@@ -606,9 +609,7 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
                         target_followups.push(parent);
                     }
                     StepOutcome {
-                        status: StepStatus::TopologyCompleted {
-                            drained_entries: None,
-                        },
+                        status: StepStatus::TopologyCompleted,
                         followups: target_followups,
                     }
                 }

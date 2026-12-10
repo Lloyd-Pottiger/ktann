@@ -18,7 +18,7 @@
 use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
-use crate::observe::labels::Operation;
+use crate::observe::labels::{FixupKind, Operation};
 #[cfg(feature = "test-support")]
 use crate::runtime::RetryPolicy;
 use crate::runtime::{reads, writes};
@@ -405,7 +405,7 @@ async fn drain_observed<B: Backend>(
         left,
         right,
     };
-    writes::run_write_step(
+    let outcome = writes::run_write_step(
         backend,
         writes::WriteControl::Background(ctx.cancel),
         manifest,
@@ -420,7 +420,9 @@ async fn drain_observed<B: Backend>(
             })
         },
     )
-    .await
+    .await?;
+    drain::observe_committed_batch(FixupKind::Split, &outcome);
+    Ok(outcome)
 }
 
 /// One pre-scored internal child candidate.
@@ -854,9 +856,7 @@ pub(crate) async fn advance_observed<B: Backend>(
                     updated_parent,
                     ..
                 } => StepOutcome {
-                    status: StepStatus::TopologyCompleted {
-                        drained_entries: None,
-                    },
+                    status: StepStatus::TopologyCompleted,
                     followups: super::fixup::split_followups(
                         manifest.config(),
                         left,

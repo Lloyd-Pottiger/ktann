@@ -1855,10 +1855,10 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
                 };
                 return out.finish(FixupExecution::Settled, recovery);
             }
-            StepStatus::Began | StepStatus::Exposed | StepStatus::Drained { .. } => {
+            StepStatus::Began | StepStatus::Exposed | StepStatus::Drained => {
                 out.made_progress = true;
             }
-            StepStatus::TopologyCompleted { .. } => {
+            StepStatus::TopologyCompleted => {
                 out.made_progress = true;
                 return out.finish(FixupExecution::Settled, RecoveryAction::TopologyCompleted);
             }
@@ -1915,13 +1915,9 @@ fn observe_step(kind: FixupKind, step: &maintenance_fixup::StepResult) {
             StepStatus::Idle { .. } => metrics::fixup_step(kind, FixupStepResult::Idle),
             StepStatus::Began => metrics::fixup_step(kind, FixupStepResult::Began),
             StepStatus::Exposed => metrics::fixup_step(kind, FixupStepResult::Exposed),
-            StepStatus::Drained { moved } => metrics::fixup_drain_step(kind, moved),
-            StepStatus::TopologyCompleted { drained_entries } => {
-                if let Some(moved) = drained_entries {
-                    metrics::fixup_drain_step(kind, moved);
-                }
-                metrics::fixup_step(kind, FixupStepResult::Completed);
-            }
+            // Committed drain batches are recorded where they commit.
+            StepStatus::Drained => {}
+            StepStatus::TopologyCompleted => metrics::fixup_step(kind, FixupStepResult::Completed),
             StepStatus::GraphCompleted { .. } => {
                 metrics::fixup_step(kind, FixupStepResult::Completed);
             }

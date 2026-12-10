@@ -49,11 +49,9 @@ pub(crate) enum StepStatus {
     /// Both split targets became exposed (`Ready -> DrainingSplit`).
     Exposed,
     /// One structural drain batch committed with remaining source entries.
-    Drained { moved: usize },
+    Drained,
     /// A durable split or merge completed and updated tree topology.
-    /// `drained_entries` is `Some(moved)` when a committed drain batch chained
-    /// straight into finalization in the same step.
-    TopologyCompleted { drained_entries: Option<usize> },
+    TopologyCompleted,
     /// Decoupled graph maintenance published or dropped a partition-local graph.
     /// `recheck` is `true` when the committed Header remains immediately actionable.
     GraphCompleted { recheck: bool },

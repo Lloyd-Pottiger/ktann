@@ -1159,8 +1159,8 @@ async fn try_atomic_leaf_merge<T: WriteTxn>(
 
 /// Applies one staged atomic transition when it fits the transaction's
 /// admission budget, returning `Ok(None)` so the caller can take its
-/// multi-transaction path in the same transaction otherwise. Only
-/// `MutationBuilder` admission returns `LimitExceeded` while staging.
+/// multi-transaction path in the same transaction otherwise. `LimitExceeded`
+/// while staging means the staged transition does not fit this transaction.
 async fn apply_if_admitted<T: WriteTxn, O>(
     txn: &mut WriteLogicalTxn<'_, T>,
     staged: Result<(MutationBuilder<'_>, Option<LogicalRange>, O)>,
