@@ -22,14 +22,15 @@ use crate::storage::keys::MAX_RECORD_ID_BYTES;
 
 use super::CoopBudget;
 use super::cache::LeafBody;
-use super::rabitq::{DistanceBounds, RaBitQQuery, bounds4};
+use super::rabitq::{BLOCK, BlockBounds, DistanceBounds, RaBitQQuery};
 
 /// Small-query floor for the engine-sized exact-rerank candidate pool:
 /// `M = max(16, k + ceil(k / 4))`.
 const DEFAULT_EXACT_RERANK_FLOOR: usize = 16;
 
-/// Entries scored between cooperative async budget checkpoints during leaf scans.
-const COOP_QUANTUM: usize = 64;
+/// Blocks scored between cooperative async budget checkpoints during leaf
+/// scans; every scored block is charged in full.
+const COOP_QUANTUM_BLOCKS: usize = 4;
 
 /// Returns the engine-sized exact-rerank candidate pool capacity for `k`.
 ///
@@ -281,52 +282,64 @@ impl GlobalCandidatePool {
         self.threshold
     }
 
-    /// Scores eligible ordinals in 4-way batches and admits every entry that
-    /// may be among the certification-rank nearest. `None` means the whole
-    /// leaf; predicate matches preserve original ordinals. `leaf_ref` is the
-    /// scanned leaf's snapshot provenance.
+    /// Scores the leaf block by block and admits every eligible entry that may
+    /// be among the certification-rank nearest. `None` means the whole leaf;
+    /// otherwise `eligible` is a bitmap with bit `i % 64` of word `i / 64` set
+    /// for each eligible entry `i`. `leaf_ref` is the scanned leaf's snapshot
+    /// provenance.
     pub(crate) async fn push_leaf(
         &mut self,
         leaf: &LeafBody,
         query: &RaBitQQuery,
-        eligible: Option<&[usize]>,
+        eligible: Option<&[u64]>,
         leaf_ref: Option<LeafRef>,
         coop: &mut CoopBudget,
         check: &(impl Fn() -> Result<()> + Sync),
     ) -> Result<()> {
+        const _: () = assert!(64 % BLOCK == 0);
         check()?;
         if leaf.dimension() != query.dimension() {
             return Err(Error::new(ErrorKind::Corruption));
         }
-        let total = eligible.map_or(leaf.len(), <[usize]>::len);
-        if total == 0 {
-            return Ok(());
-        }
-        let metric = query.metric();
+        let codes = leaf.codes();
         let probe = query.probe(leaf.center().view(), leaf.center().norm_sq());
-        let entry_work = 64 + query.dimension() / 8;
-        let mut offset = 0;
-        while offset < total {
-            let end = (offset + COOP_QUANTUM).min(total);
-            for batch in (offset..end).step_by(4) {
-                let lanes = (end - batch).min(4);
-                let rows: [usize; 4] = std::array::from_fn(|lane| {
-                    let position = batch + lane.min(lanes - 1);
-                    eligible.map_or(position, |ordinals| ordinals[position])
-                });
-                let bounds = bounds4(
-                    metric,
-                    query,
-                    probe,
-                    rows.map(|row| leaf.bits(row)),
-                    rows.map(|row| leaf.factors(row)),
-                );
-                for lane in 0..lanes {
-                    self.admit(leaf.record_id(rows[lane]), bounds[lane], leaf_ref);
+        let block_work = BLOCK * (64 + query.dimension() / 8);
+        let mut bounds = BlockBounds::default();
+        let mut uncharged = 0;
+        for block in 0..codes.block_count() {
+            let first = block * BLOCK;
+            let lanes = (codes.len() - first).min(BLOCK);
+            // Bit `lane` marks an eligible entry `first + lane`.
+            let mut mask = (1_u32 << lanes) - 1;
+            if let Some(bitmap) = eligible {
+                mask &= (bitmap[first / 64] >> (first % 64)) as u32;
+            }
+            if mask == 0 {
+                continue;
+            }
+            uncharged += block_work;
+            query.block_bounds(probe, codes.block(block), &mut bounds);
+            // `admit` changes nothing for an entry whose pessimistic bound is
+            // not below the threshold and whose optimistic bound exceeds it.
+            // The threshold only decreases, so testing against its value at
+            // the block start skips exactly such entries; the others are
+            // admitted in entry order.
+            let threshold = self.threshold;
+            while mask != 0 {
+                let lane = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let screened_out = bounds.optimistic[lane] > threshold;
+                if !screened_out || bounds.pessimistic[lane] < threshold {
+                    self.admit(leaf.record_id(first + lane), bounds.lane(lane), leaf_ref);
                 }
             }
-            coop.consume((end - offset) * entry_work, check).await?;
-            offset = end;
+            if uncharged >= COOP_QUANTUM_BLOCKS * block_work {
+                coop.consume(uncharged, check).await?;
+                uncharged = 0;
+            }
+        }
+        if uncharged > 0 {
+            coop.consume(uncharged, check).await?;
         }
         Ok(())
     }
@@ -670,15 +683,20 @@ mod tests {
                 .sum()
         };
         let eligible: Vec<usize> = (0..vectors.len()).filter(|i| i % 3 != 0).collect();
-        for ordinals in [None, Some(eligible.as_slice())] {
+        let bitmap = bitmap_of(&eligible, vectors.len());
+        for filtered in [false, true] {
             let mut pool = GlobalCandidatePool::new(10, 768).unwrap();
             let mut coop = CoopBudget::new();
-            pool.push_leaf(&entries, &query, ordinals, None, &mut coop, &|| Ok(()))
+            let mask = filtered.then_some(bitmap.as_slice());
+            pool.push_leaf(&entries, &query, mask, None, &mut coop, &|| Ok(()))
                 .await
                 .unwrap();
             let (selected, _) = pool.select().unwrap();
-            let mut nearest: Vec<usize> =
-                ordinals.map_or_else(|| (0..vectors.len()).collect(), <[usize]>::to_vec);
+            let mut nearest: Vec<usize> = if filtered {
+                eligible.clone()
+            } else {
+                (0..vectors.len()).collect()
+            };
             nearest.sort_by(|&a, &b| distance(&vectors[a]).total_cmp(&distance(&vectors[b])));
             let ids: Vec<u32> = selected
                 .iter()
@@ -687,11 +705,104 @@ mod tests {
             for &row in &nearest[..10] {
                 assert!(ids.contains(&(row as u32)), "nearest row {row} certified");
             }
-            assert!(ids.iter().all(|id| ordinals.is_none() || id % 3 != 0));
+            assert!(ids.iter().all(|id| !filtered || id % 3 != 0));
             assert!(
                 selected.len() < nearest.len() / 2,
                 "bounds screen most entries"
             );
         }
+    }
+
+    /// Block scanning certifies exactly what admitting every eligible entry
+    /// one by one would, across leaves sharing one pool, partial last blocks,
+    /// dense and sparse eligibility, and thresholds that drop mid-block.
+    #[tokio::test]
+    async fn block_scans_match_per_entry_admission() {
+        let dimension = 96;
+        let query_vector: Vec<f32> = (0..dimension).map(|d| (d as f32 * 0.37).cos()).collect();
+        let query = RaBitQQuery::new(&query_vector, Metric::L2).unwrap();
+        let leaves: Vec<LeafBody> = [61_u32, 16, 7, 40]
+            .into_iter()
+            .enumerate()
+            .map(|(leaf, len)| {
+                let vectors: Vec<Vec<f32>> = (0..len)
+                    .map(|id| {
+                        // Distances fall within a leaf, so the threshold drops
+                        // inside blocks; leaves alternate near and far.
+                        let spread = 0.05 + (len - id) as f32 * 0.03 + (leaf % 2) as f32;
+                        (0..dimension)
+                            .map(|d| {
+                                let noise = ((id * 29 + d as u32 * 13 + leaf as u32 * 7) % 89)
+                                    as f32
+                                    / 89.0
+                                    - 0.5;
+                                query_vector[d] + spread * noise
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let center = LeafCenter::quantize(&vectors[0]).unwrap();
+                LeafBody::from_test_entries(
+                    center.clone(),
+                    &[],
+                    vectors
+                        .iter()
+                        .enumerate()
+                        .map(|(id, v)| {
+                            let code = ValidatedRaBitQ::encode(v, &center).unwrap();
+                            let record = (leaf as u32) << 16 | id as u32;
+                            (
+                                Bytes::copy_from_slice(&record.to_be_bytes()),
+                                LeafEntry::new(vec![], code.into_bytes()),
+                            )
+                        })
+                        .collect(),
+                )
+            })
+            .collect();
+        let eligibility: [fn(usize) -> bool; 4] = [
+            |_| true,
+            |i| i % 3 != 0,
+            |i| i == 5 || i == 33,
+            |i| i % 16 == 15,
+        ];
+        for eligible in eligibility {
+            for rank in [1, 3, 12] {
+                let mut scanned = GlobalCandidatePool::new(rank, dimension).unwrap();
+                let mut reference = GlobalCandidatePool::new(rank, dimension).unwrap();
+                let mut coop = CoopBudget::new();
+                for leaf in &leaves {
+                    let rows: Vec<usize> = (0..leaf.len()).filter(|&i| eligible(i)).collect();
+                    let bitmap = bitmap_of(&rows, leaf.len());
+                    scanned
+                        .push_leaf(leaf, &query, Some(&bitmap), None, &mut coop, &|| Ok(()))
+                        .await
+                        .unwrap();
+                    let probe = query.probe(leaf.center().view(), leaf.center().norm_sq());
+                    let mut bounds = BlockBounds::default();
+                    for &row in &rows {
+                        query.block_bounds(probe, leaf.codes().block(row / BLOCK), &mut bounds);
+                        reference.admit(leaf.record_id(row), bounds.lane(row % BLOCK), None);
+                    }
+                }
+                let summary = |pool: GlobalCandidatePool| {
+                    let (selected, truncated) = pool.select().unwrap();
+                    let selected: Vec<_> = selected
+                        .iter()
+                        .map(|c| (c.record_id().clone(), c.optimistic().to_bits()))
+                        .collect();
+                    (selected, truncated)
+                };
+                assert_eq!(summary(scanned), summary(reference), "rank {rank}");
+            }
+        }
+    }
+
+    fn bitmap_of(rows: &[usize], len: usize) -> Vec<u64> {
+        let mut bitmap = vec![0_u64; len.div_ceil(64)];
+        for &row in rows {
+            bitmap[row / 64] |= 1 << (row % 64);
+        }
+        bitmap
     }
 }

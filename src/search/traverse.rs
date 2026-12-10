@@ -560,7 +560,9 @@ struct Traversal<'obs> {
     visited_leaf_entries: u64,
     prefetched_root_header: Option<PartitionHeader>,
     prefetched_roots: VecDeque<(u32, Result<PrefetchedMetadata>)>,
-    eligible_scratch: Vec<usize>,
+    /// Eligibility bitmap of the leaf being scanned (bit `i % 64` of word
+    /// `i / 64` marks entry `i`).
+    eligible_scratch: Vec<u64>,
     sub_batch_counts: SubBatchLeafCounts,
     _on_leaf: LeafObserver<'obs>,
 }
@@ -1145,20 +1147,18 @@ impl Traversal<'_> {
             let columns = leaf.columns();
             predicate.validate_leaf_columns(columns)?;
             self.eligible_scratch.clear();
+            let mut eligible = 0_usize;
             let mut start = 0_usize;
             while start < entry_count {
                 let len = (entry_count - start).min(64);
-                let mut mask = predicate.eval_chunk_mask(columns, start, len);
-                while mask != 0 {
-                    let bit = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    self.eligible_scratch.push(start + bit);
-                }
+                let mask = predicate.eval_chunk_mask(columns, start, len);
+                eligible += mask.count_ones() as usize;
+                self.eligible_scratch.push(mask);
                 coop.consume(len * 64, &|| context.execution.checkpoint())
                     .await?;
                 start += len;
             }
-            self.eligible_scratch.len()
+            eligible
         } else {
             entry_count
         };

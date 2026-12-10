@@ -2894,9 +2894,12 @@ pub(super) fn estimated_body_bytes(header: &PartitionHeader, dimension: usize) -
                 bytes.saturating_add(size_of::<CachedBody>())
             })
     } else {
-        // Sign words, factors, and ID overhead per entry plus the center.
+        // FastScan blocks pad entries to whole blocks of sign words plus 22
+        // factor bytes; add a 44-byte ID allowance per entry and the center.
+        let row_bytes = dimension.div_ceil(64).saturating_mul(8);
         (header.entry_count() as usize)
-            .saturating_mul((dimension / 8).saturating_add(64))
+            .next_multiple_of(crate::search::rabitq::BLOCK)
+            .saturating_mul(row_bytes.saturating_add(22 + 44))
             .saturating_add(dimension.saturating_mul(2))
     }
 }
@@ -3984,7 +3987,7 @@ mod tests {
         );
         assert_eq!(leaf.len(), 1);
         assert_eq!(leaf.record_id(0), b"id");
-        assert_eq!(leaf.bits(0).len(), 12);
+        assert_eq!(leaf.codes().row(0).len(), 12);
         assert_eq!(leaf.columns().len(), 0);
         assert_eq!(leaf.columns().heap_bytes(), 0);
     }

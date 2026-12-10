@@ -3,8 +3,10 @@ use proptest::prelude::*;
 
 use crate::api::{ErrorKind, MAX_DIMENSION, Metric};
 
-use super::dot::{DotKernel, bit_planes};
-use super::{LeafCenter, RaBitQQuery, SignFactors, ValidatedRaBitQ, bounds4, codec};
+use super::dot::DotKernel;
+use super::{
+    BLOCK, BlockBounds, LeafCenter, RaBitQQuery, SignBlocks, SignFactors, ValidatedRaBitQ, codec,
+};
 
 // ---------------------------------------------------------------------------
 // `i8` center codec
@@ -228,14 +230,13 @@ fn unscreenable_entries_get_unbounded_distances() {
         ..SignFactors::default()
     };
     let center = LeafCenter::quantize(&[0.0; 4]).unwrap();
-    let query = RaBitQQuery::new(&[0.3, 0.1, -0.2, 0.4], Metric::L2).unwrap();
-    let probe = query.probe(center.view(), center.norm_sq());
-    let bits = [0_u64];
-    let [bounds, ..] = bounds4(Metric::L2, &query, probe, [&bits[..]; 4], [factors; 4]);
-    assert_eq!(
-        (bounds.optimistic, bounds.pessimistic),
-        (f64::NEG_INFINITY, f64::INFINITY)
-    );
+    for kernel in DotKernel::supported() {
+        let query = RaBitQQuery::new(&[0.3, 0.1, -0.2, 0.4], Metric::L2)
+            .unwrap()
+            .with_kernel(kernel);
+        let bounds = rows_bounds(&query, &center, &[vec![0_u64]], &[factors]);
+        assert_eq!(bounds, [(f64::NEG_INFINITY, f64::INFINITY)]);
+    }
 }
 
 #[test]
@@ -261,42 +262,19 @@ fn extreme_magnitudes_never_produce_false_bounds() {
 }
 
 proptest! {
-    /// Every supported kernel returns the exact masked query sum.
+    /// Every supported kernel returns the exact masked query sum of every
+    /// entry, including partial last blocks.
     #[test]
     fn bit_sum_kernels_agree_with_reference(
         (query, rows) in (1_usize..=300).prop_flat_map(|dimension| (
             prop::collection::vec(-127_i8..=127, dimension),
-            prop::collection::vec(prop::collection::vec(any::<u64>(), dimension.div_ceil(64)), 4),
+            prop::collection::vec(
+                prop::collection::vec(any::<u64>(), dimension.div_ceil(64)),
+                1..=40,
+            ),
         )),
     ) {
-        let dimension = query.len();
-        let words = dimension.div_ceil(64);
-        let mut padded = query.clone();
-        padded.resize(words * 64, 0);
-        let planes = bit_planes(&padded);
-        let rows: Vec<Vec<u64>> = rows
-            .into_iter()
-            .map(|mut row| {
-                if dimension % 64 != 0 {
-                    row[words - 1] &= (1_u64 << (dimension % 64)) - 1;
-                }
-                row
-            })
-            .collect();
-        let expected: Vec<i32> = rows
-            .iter()
-            .map(|row| {
-                (0..dimension)
-                    .filter(|&i| row[i / 64] >> (i % 64) & 1 == 1)
-                    .map(|i| i32::from(query[i]))
-                    .sum()
-            })
-            .collect();
-        let bits: [&[u64]; 4] = std::array::from_fn(|lane| rows[lane].as_slice());
-        for kernel in DotKernel::supported() {
-            prop_assert_eq!(kernel.bit_sums(&padded, &planes, bits).to_vec(), expected.clone());
-            prop_assert_eq!(kernel.bit_sums(&padded, &planes, [bits[1]]), [expected[1]]);
-        }
+        assert_bit_sums(&query, rows);
     }
 
     /// Prepared queries produce bit-identical bounds under every kernel.
@@ -319,6 +297,66 @@ proptest! {
             let bounds = code_bounds(&prepared, &center, &code);
             prop_assert_eq!(bounds.0.to_bits(), reference.0.to_bits());
             prop_assert_eq!(bounds.1.to_bits(), reference.1.to_bits());
+        }
+    }
+}
+
+/// Saturated sums at the largest dimension cross every kernel's widening and
+/// flush boundaries.
+#[test]
+fn bit_sums_stay_exact_at_the_largest_dimension() {
+    for value in [127_i8, -127, 0] {
+        let words = MAX_DIMENSION / 64;
+        let mut mixed = vec![0xaaaa_aaaa_aaaa_aaaa_u64; words];
+        mixed[words - 1] = u64::MAX;
+        assert_bit_sums(
+            &vec![value; MAX_DIMENSION],
+            vec![vec![u64::MAX; words], vec![0; words], mixed],
+        );
+    }
+}
+
+/// Every lane of a multi-block leaf gets bit-identical bounds under every
+/// kernel and metric, equal to the per-entry estimator evaluated directly.
+#[test]
+fn block_bounds_match_the_scalar_estimator_across_kernels() {
+    let dimension = 200;
+    let (vectors, center) = seeded_leaf(dimension, 37, 21, 1.0);
+    let (queries, _) = seeded_leaf(dimension, 1, 22, 1.0);
+    let mut rows = Vec::new();
+    let mut factors = Vec::new();
+    for vector in &vectors {
+        let code = ValidatedRaBitQ::encode(vector, &center).unwrap();
+        let mut bits = Vec::new();
+        factors.push(super::decode_into(code.as_bytes(), dimension, &mut bits).unwrap());
+        rows.push(bits);
+    }
+    factors[5] = SignFactors {
+        error_unit: f32::INFINITY,
+        ..SignFactors::default()
+    };
+    let as_bits = |bounds: &[(f64, f64)]| -> Vec<(u64, u64)> {
+        bounds
+            .iter()
+            .map(|b| (b.0.to_bits(), b.1.to_bits()))
+            .collect()
+    };
+    for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
+        let reference: Vec<(f64, f64)> = rows
+            .iter()
+            .zip(&factors)
+            .map(|(row, &factor)| scalar_bounds(metric, &queries[0], &center, row, factor))
+            .collect();
+        for kernel in DotKernel::supported() {
+            let query = RaBitQQuery::new(&queries[0], metric)
+                .unwrap()
+                .with_kernel(kernel);
+            let bounds = rows_bounds(&query, &center, &rows, &factors);
+            assert_eq!(
+                as_bits(&bounds),
+                as_bits(&reference),
+                "{kernel:?} {metric:?}"
+            );
         }
     }
 }
@@ -366,9 +404,142 @@ fn factors_of(code: &ValidatedRaBitQ, dimension: usize) -> SignFactors {
 fn code_bounds(query: &RaBitQQuery, center: &LeafCenter, code: &ValidatedRaBitQ) -> (f64, f64) {
     let mut bits = Vec::new();
     let factors = super::decode_into(code.as_bytes(), query.dimension(), &mut bits).unwrap();
+    rows_bounds(query, center, &[bits], &[factors])[0]
+}
+
+/// Bounds of every row through `query`'s kernel and the FastScan layout.
+fn rows_bounds(
+    query: &RaBitQQuery,
+    center: &LeafCenter,
+    rows: &[Vec<u64>],
+    factors: &[SignFactors],
+) -> Vec<(f64, f64)> {
+    let words = query.dimension().div_ceil(64);
+    let blocks = SignBlocks::from_rows(words, &rows.concat(), factors).unwrap();
+    for (entry, row) in rows.iter().enumerate() {
+        assert_eq!(&blocks.row(entry), row);
+    }
     let probe = query.probe(center.view(), center.norm_sq());
-    let [bounds, ..] = bounds4(query.metric(), query, probe, [&bits; 4], [factors; 4]);
-    (bounds.optimistic, bounds.pessimistic)
+    let mut out = BlockBounds::default();
+    let mut bounds = Vec::new();
+    for block in 0..blocks.block_count() {
+        query.block_bounds(probe, blocks.block(block), &mut out);
+        let lanes = (factors.len() - block * BLOCK).min(BLOCK);
+        bounds.extend((0..lanes).map(|lane| (out.optimistic[lane], out.pessimistic[lane])));
+    }
+    bounds
+}
+
+/// The per-entry estimator bounds evaluated directly from the rotated query,
+/// without kernels, tables, or blocks.
+fn scalar_bounds(
+    metric: Metric,
+    rotated: &[f32],
+    center: &LeafCenter,
+    row: &[u64],
+    factors: SignFactors,
+) -> (f64, f64) {
+    if factors.error_unit.is_infinite() {
+        return (f64::NEG_INFINITY, f64::INFINITY);
+    }
+    let q: Vec<f64> = rotated.iter().map(|&c| f64::from(c)).collect();
+    let norm_sq: f64 = q.iter().map(|q| q * q).sum();
+    let max = q.iter().fold(0.0_f64, |m, q| m.max(q.abs()));
+    let scale = if max == 0.0 { 1.0 } else { max / 127.0 };
+    let a: Vec<i32> = q
+        .iter()
+        .map(|&q| i32::from((q / scale).round().clamp(-127.0, 127.0) as i8))
+        .collect();
+    let quantization_error = q
+        .iter()
+        .zip(&a)
+        .map(|(&q, &a)| {
+            let residual = q - scale * f64::from(a);
+            residual * residual
+        })
+        .sum::<f64>()
+        .sqrt();
+    let bit_sum: i32 = (0..q.len())
+        .filter(|&i| row[i / 64] >> (i % 64) & 1 == 1)
+        .map(|i| a[i])
+        .sum();
+    // `<q, ĉ>` in the probe's fixed eight-lane order.
+    let view = center.view();
+    let mut lanes = [0.0_f64; 8];
+    let blocks = q.len() / 8 * 8;
+    for i in 0..blocks {
+        lanes[i % 8] += q[i] * f64::from(view.codes[i]);
+    }
+    let tail: f64 = (blocks..q.len())
+        .map(|i| q[i] * f64::from(view.codes[i]))
+        .sum();
+    let query_center = f64::from(view.scale) * (lanes.iter().sum::<f64>() + tail);
+    let distance = (norm_sq - 2.0 * query_center + center.norm_sq())
+        .max(0.0)
+        .sqrt();
+    let sign_dot = scale * f64::from(2 * bit_sum - a.iter().sum::<i32>());
+    let center_residual = f64::from(factors.center_residual);
+    let residual_norm = f64::from(factors.residual_norm);
+    let correction = f64::from(factors.alpha) * (sign_dot - f64::from(factors.center_signs));
+    let estimate = query_center + center_residual + correction;
+    let statistical = distance * f64::from(factors.error_unit);
+    let deterministic = quantization_error * residual_norm
+        + 4.0
+            * f64::from(f32::EPSILON)
+            * (query_center.abs() + center_residual.abs() + correction.abs());
+    let vector_norm_sq = center.norm_sq() + 2.0 * center_residual + residual_norm * residual_norm;
+    let rank = |dot: f64| match metric {
+        Metric::InnerProduct => -dot,
+        Metric::Cosine => 1.0 - dot,
+        Metric::L2 => (norm_sq + vector_norm_sq - 2.0 * dot).max(0.0),
+    };
+    (
+        rank(estimate + 2.0 * statistical + deterministic),
+        rank(estimate - 2.0 * statistical - deterministic),
+    )
+}
+
+/// Checks every kernel's block sums of `rows` (trimmed to `query.len()`
+/// dimensions) against the scalar reference.
+fn assert_bit_sums(query: &[i8], rows: Vec<Vec<u64>>) {
+    let dimension = query.len();
+    let words = dimension.div_ceil(64);
+    let mut padded = query.to_vec();
+    padded.resize(words * 64, 0);
+    let rows: Vec<Vec<u64>> = rows
+        .into_iter()
+        .map(|mut row| {
+            if !dimension.is_multiple_of(64) {
+                row[words - 1] &= (1_u64 << (dimension % 64)) - 1;
+            }
+            row
+        })
+        .collect();
+    let expected: Vec<i32> = rows
+        .iter()
+        .map(|row| {
+            (0..dimension)
+                .filter(|&i| row[i / 64] >> (i % 64) & 1 == 1)
+                .map(|i| i32::from(query[i]))
+                .sum()
+        })
+        .collect();
+    let factors = vec![SignFactors::default(); rows.len()];
+    let blocks = SignBlocks::from_rows(words, &rows.concat(), &factors).unwrap();
+    for kernel in DotKernel::supported() {
+        let tables = kernel.tables(&padded);
+        let mut sums = Vec::new();
+        for block in 0..blocks.block_count() {
+            let block_sums = kernel.block_sums(&tables, blocks.block(block));
+            let lanes = (rows.len() - block * BLOCK).min(BLOCK);
+            assert!(
+                block_sums[lanes..].iter().all(|&sum| sum == 0),
+                "{kernel:?}"
+            );
+            sums.extend_from_slice(&block_sums[..lanes]);
+        }
+        assert_eq!(sums, expected, "{kernel:?}");
+    }
 }
 
 fn entry_bounds(query: &RaBitQQuery, center: &LeafCenter, vector: &[f32]) -> (f64, f64) {

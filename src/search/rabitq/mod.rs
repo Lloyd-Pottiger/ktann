@@ -8,11 +8,15 @@
 //! through [`CentroidQuery`]. Callers do not need to know either wire layout
 //! or the query quantization details.
 
+mod blocks;
 mod centroid;
 mod codec;
 #[cfg_attr(
     target_arch = "x86_64",
-    expect(unsafe_code, reason = "runtime-dispatched x86 SIMD integer kernels")
+    expect(
+        unsafe_code,
+        reason = "runtime-dispatched x86 SIMD integer and leaf-scan kernels"
+    )
 )]
 mod dot;
 mod score;
@@ -27,8 +31,9 @@ use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, MAX_DIMENSION, Result};
 
+pub(crate) use blocks::{BLOCK, SignBlocks, SignBlocksBuilder};
 pub(crate) use centroid::{CentroidQuery, CodeRef, code_distance};
-pub(crate) use score::{DistanceBounds, RaBitQQuery, bounds4};
+pub(crate) use score::{BlockBounds, DistanceBounds, RaBitQQuery};
 pub(crate) use sign::{CenterView, SignFactors};
 
 // Validated codes pack the proven vector dimension in a compact u16.
