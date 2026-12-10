@@ -8,28 +8,33 @@
 //! conflicts at every transition are covered (ADR 0008).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use ktann::api::{ErrorKind, Index, IndexConfig, PartitionKey, Value};
+use ktann::api::{
+    DataType, ErrorKind, FieldId, FieldSchema, Index, IndexConfig, LocalGraphConfig, Metric,
+    PartitionKey, Record, SynopsisConfig, Value, VerifyOptions,
+};
 use ktann::maintenance::{merge, split};
 use ktann::runtime::Runtime;
-use ktann::storage::backend::{Backend, WriteTxn};
-use ktann::storage::keys::{self, TreeKey};
-use ktann::storage::values::{IndexManifest, LeafEntry, PartitionState, PartitionTransition};
+use ktann::storage::backend::{AdmissionBudget, Backend, Capabilities, HardLimits, WriteTxn};
+use ktann::storage::keys::{self, LogicalKey, TreeKey};
+use ktann::storage::values::{
+    IndexManifest, LeafEntry, PartitionHeader, PartitionState, PartitionTransition, PersistentValue,
+};
 use ktann::storage::{WriteLogicalTxn, topology};
 
 use crate::support::builders::{create_committed_tree, pk, tree_key, write_txn};
 use crate::support::oracle::{Model, ModelRecord};
 use crate::support::topology_probe::{
     TreeKeys, assert_exact_membership, assert_fault_kind, assert_searchable, backend,
-    backend_with_clear, backend_with_merge_drain_budget, centroid_of, config,
-    drive_merge_to_completion, drive_split_to_completion, edge_of, header_of, leaf_entry_of,
-    leaf_member_ids, location_of, make_runtime, put_entries, reachable_leaves, record, retry, rid,
-    scan_child_entries, scan_leaf_entries, seed_records, stage_drained_branch, state_of,
-    synopsis_of,
+    backend_with_clear, centroid_of, config, drive_merge_to_completion, drive_split_to_completion,
+    edge_of, header_of, leaf_entry_of, leaf_member_ids, location_of, make_runtime, put_entries,
+    reachable_leaves, record, retry, rid, scan_child_entries, scan_leaf_entries, seed_records,
+    stage_drained_branch, state_of, synopsis_of,
 };
-use crate::support::{CommitFault, MemoryBackend, audit, read_manifest};
+use crate::support::{CommitFault, MemoryBackend, TestConfig, audit, read_manifest};
 
 /// Opens a manual-maintenance Runtime and creates one index with `cfg`.
 async fn open_index(
@@ -118,19 +123,84 @@ async fn start_merge(
     );
 }
 
-/// Completes a drained merge on `source` and asserts `MergeCompletion::Completed`.
+/// Completes a drained merge on `source` and asserts finalization.
 async fn finish_merge(
     backend: &MemoryBackend,
     manifest: &IndexManifest,
     key: &TreeKey,
     source: PartitionKey,
 ) {
-    assert_eq!(
+    assert!(matches!(
         merge::complete_merge(backend, manifest, key, source, &retry())
             .await
             .expect("complete"),
-        topology::MergeCompletion::Completed
-    );
+        topology::FinalizeMergeOutcome::Finalized { .. }
+    ));
+}
+
+/// MemoryBackend whose `max_mutations = 31` fits exactly eight leaf merge moves
+/// across two distinct targets with a Synopsis (`1 source Header + 2 * 3 target
+/// keys + 8 * 3 entry moves = 31`; nine entries need `34`).
+fn backend_with_eight_entry_merge_budget() -> MemoryBackend {
+    MemoryBackend::with_test_config(TestConfig::new(
+        HardLimits {
+            max_key_bytes: 1_024,
+            max_value_bytes: 100_000,
+        },
+        AdmissionBudget {
+            max_mutations: 31,
+            max_mutation_bytes: 1 << 20,
+            mutation_key_overhead_bytes: 0,
+        },
+        Capabilities {
+            transactional_clear_range: false,
+        },
+    ))
+}
+
+/// Locks `source` and all distinct merge target Headers in `txn` and delegates
+/// to [`topology::relocate_raw_leaf_entries`].
+async fn relocate_merge_leaf<T: WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    manifest: &IndexManifest,
+    key: &TreeKey,
+    source: PartitionKey,
+    moves: Vec<topology::RawLeafDrainEntry>,
+) -> ktann::api::Result<(usize, Vec<PartitionKey>)> {
+    let index = manifest.logical_index_id();
+    let source_header = topology::header_for_update(txn, index, key, source)
+        .await?
+        .expect("source header");
+    let mut distinct: Vec<PartitionKey> = moves.iter().map(|entry| entry.target).collect();
+    distinct.sort_unstable();
+    distinct.dedup();
+    let keys: Vec<LogicalKey> = distinct
+        .iter()
+        .map(|&partition| LogicalKey::Header {
+            index,
+            tree_key: key.clone(),
+            partition,
+        })
+        .collect();
+    let mut locked_targets: BTreeMap<PartitionKey, PartitionHeader> = BTreeMap::new();
+    for (target, value) in distinct
+        .into_iter()
+        .zip(txn.batch_get_for_update(keys).await?)
+    {
+        let Some(PersistentValue::PartitionHeader(header)) = value else {
+            panic!("expected target header for {target:?}");
+        };
+        locked_targets.insert(target, header);
+    }
+    topology::relocate_raw_leaf_entries(
+        txn,
+        key,
+        source,
+        source_header,
+        topology::LockedLeafTargets::Merge(locked_targets),
+        moves,
+    )
+    .await
 }
 
 /// Reads one update-protected raw leaf drain candidate inside the caller's transaction.
@@ -301,7 +371,7 @@ async fn three_leaf_tree(
 /// A wide-config fixture with the middle leaf (by entry x-order) begun as a
 /// merge source: exactly twelve source entries and two Ready targets with
 /// their persisted routing centroids. The default budget drains the
-/// below-minimum source in one batch; `backend_with_merge_drain_budget`
+/// below-minimum source in one batch; `backend_with_eight_entry_merge_budget`
 /// bounds the batch to eight entries for two-batch reselection coverage.
 struct MiddleLeafMerge {
     runtime: Runtime<MemoryBackend>,
@@ -425,7 +495,7 @@ async fn drain_moves_bounded_batches_to_per_entry_reselected_targets() {
     // The small admission budget bounds each merge batch to eight entries, so
     // the twelve-entry source drains in two batches (the default budget would
     // drain the below-minimum source in one).
-    let backend = backend_with_merge_drain_budget();
+    let backend = backend_with_eight_entry_merge_budget();
     let MiddleLeafMerge {
         runtime,
         index: _,
@@ -706,7 +776,10 @@ async fn an_internal_merge_moves_child_entries_and_removes_the_source() {
     let completed = merge::complete_merge(&backend, &manifest, &key, source, &retry())
         .await
         .expect("complete");
-    assert_eq!(completed, topology::MergeCompletion::Completed);
+    assert!(matches!(
+        completed,
+        topology::FinalizeMergeOutcome::Finalized { .. }
+    ));
     assert_eq!(
         edge_of(&backend, &manifest, &key, pk(1), source).await,
         None
@@ -753,7 +826,10 @@ async fn completion_removes_exactly_the_source_prefix_with_and_without_range_cle
         let completed = merge::complete_merge(&backend, &manifest, &key, pk(2), &retry())
             .await
             .expect("complete");
-        assert_eq!(completed, topology::MergeCompletion::Completed);
+        assert!(matches!(
+            completed,
+            topology::FinalizeMergeOutcome::Finalized { .. }
+        ));
         // Exactly the source's two fixed metadata keys — Header and Synopsis —
         // plus its incoming Child Entry and retired MaintenanceHint are removed
         // (-4), while the parent records one `ChildDelta` epoch entry for the
@@ -804,18 +880,8 @@ async fn advance_rediscovers_and_converges_a_cold_merge() {
         merge::Advance::Idle
     );
 
-    // No worker has run: advance begins the eligible under-minimum partition.
-    let began = merge::advance(&backend, &manifest, &key, pk(2), &retry())
-        .await
-        .expect("advance");
-    assert_eq!(began, merge::Advance::Began);
-    assert_eq!(
-        state_of(&backend, &manifest, &key, pk(2)).await,
-        Some(PartitionTransition::Merging)
-    );
-    assert_searchable(&backend, &manifest, &key, &records).await;
-
-    // The next pass drains the single entry and, at exact zero, completes.
+    // No worker has run: a quiet undersized Ready leaf completes atomically in
+    // one advance pass without entering Merging.
     let completed = merge::advance(&backend, &manifest, &key, pk(2), &retry())
         .await
         .expect("advance");
@@ -842,7 +908,7 @@ async fn advance_rediscovers_and_converges_a_cold_merge() {
         merge::complete_merge(&backend, &manifest, &key, pk(2), &retry())
             .await
             .expect("complete"),
-        topology::MergeCompletion::Completed
+        topology::FinalizeMergeOutcome::AlreadyCompleted
     );
     assert_eq!(
         merge::advance(&backend, &manifest, &key, pk(2), &retry())
@@ -851,6 +917,41 @@ async fn advance_rediscovers_and_converges_a_cold_merge() {
         merge::Advance::Idle
     );
 
+    // Mid-merge rediscovery: an already-Merging partition drains and completes
+    // on the next advance pass.
+    let backend2 = crate::support::topology_probe::backend();
+    let (runtime2, index2, manifest2, key2, mut records2) = two_leaf_tree(&backend2).await;
+    trim_leaf(
+        &index2,
+        &backend2,
+        &manifest2,
+        &key2,
+        pk(2),
+        1,
+        &mut records2,
+    )
+    .await;
+    assert_eq!(
+        merge::begin_merge(&backend2, &manifest2, &key2, pk(2), &retry())
+            .await
+            .expect("begin"),
+        topology::MergeStart::Started
+    );
+    assert_eq!(
+        state_of(&backend2, &manifest2, &key2, pk(2)).await,
+        Some(PartitionTransition::Merging)
+    );
+    assert_searchable(&backend2, &manifest2, &key2, &records2).await;
+    assert_eq!(
+        merge::advance(&backend2, &manifest2, &key2, pk(2), &retry())
+            .await
+            .expect("advance merging"),
+        merge::Advance::Completed
+    );
+    assert_eq!(header_of(&backend2, &manifest2, &key2, pk(2)).await, None);
+    assert_searchable_and_audited(&backend2, &manifest2, &key2, &records2).await;
+
+    runtime2.shutdown().await.expect("shutdown");
     runtime.shutdown().await.expect("shutdown");
 }
 
@@ -972,7 +1073,10 @@ async fn finalize_recovers_from_every_commit_outcome() {
             let completed = topology::finalize_merge(&mut txn, &key, pk(2), removal)
                 .await
                 .expect("finalize op");
-            assert_eq!(completed, topology::MergeCompletion::Completed);
+            assert!(matches!(
+                completed,
+                topology::FinalizeMergeOutcome::Finalized { .. }
+            ));
             let error = txn.commit().await.expect_err("injected fault");
             assert_fault_kind(fault, &error);
 
@@ -982,7 +1086,15 @@ async fn finalize_recovers_from_every_commit_outcome() {
             let redriven = topology::finalize_merge(&mut retry_txn, &key, pk(2), removal)
                 .await
                 .expect("redriven finalize");
-            assert_eq!(redriven, topology::MergeCompletion::Completed);
+            match fault {
+                CommitFault::UnknownApplied => {
+                    assert_eq!(redriven, topology::FinalizeMergeOutcome::AlreadyCompleted);
+                }
+                _ => assert!(matches!(
+                    redriven,
+                    topology::FinalizeMergeOutcome::Finalized { .. }
+                )),
+            }
             retry_txn.commit().await.expect("retry commits");
 
             // The completed topology stands: the source is gone, its incoming
@@ -1073,7 +1185,7 @@ async fn a_concurrent_delete_conflicts_with_a_drain_batch_and_the_retry_skips_it
         read_raw_drain_candidate(&mut attempt, &key, source, victim.clone(), target).await;
     assert!(index.delete(victim.clone()).await.expect("delete"));
     records.retain(|(id, _)| id != &victim);
-    topology::relocate_raw_leaf_entries_with_followups(&mut attempt, &key, source, vec![candidate])
+    relocate_merge_leaf(&mut attempt, &manifest, &key, source, vec![candidate])
         .await
         .expect("relocate op");
     let error = attempt.commit().await.expect_err("delete conflicts");
@@ -1140,7 +1252,7 @@ async fn a_concurrent_target_transition_aborts_the_relocate_and_the_next_batch_r
     let mut attempt = write_txn(&backend, &manifest).await;
     let candidate =
         read_raw_drain_candidate(&mut attempt, &key, pk(3), kept[0].0.clone(), split_target).await;
-    topology::relocate_raw_leaf_entries_with_followups(&mut attempt, &key, pk(3), vec![candidate])
+    relocate_merge_leaf(&mut attempt, &manifest, &key, pk(3), vec![candidate])
         .await
         .expect("relocate op");
     let split_start = split::expose_targets(&backend, &manifest, &key, split_target, &retry())
@@ -1190,7 +1302,7 @@ async fn a_concurrent_target_transition_aborts_the_relocate_and_the_next_batch_r
 async fn a_target_leaving_ready_between_batches_is_skipped_by_reselection() {
     // The small admission budget splits the drain into two batches so the
     // target transition lands between them.
-    let backend = backend_with_merge_drain_budget();
+    let backend = backend_with_eight_entry_merge_budget();
     let MiddleLeafMerge {
         runtime,
         index,
@@ -1549,7 +1661,7 @@ async fn finalize_requires_merging_state_and_an_exact_zero_count() {
         topology::finalize_merge(&mut txn, &key, pk(2), topology::SourceRemoval::PointDeletes)
             .await
             .expect("finalize");
-    assert_eq!(outcome, topology::MergeCompletion::NotDrained);
+    assert_eq!(outcome, topology::FinalizeMergeOutcome::NotDrained);
     txn.rollback().await;
 
     // A non-Merging source has nothing to complete.
@@ -1558,7 +1670,7 @@ async fn finalize_requires_merging_state_and_an_exact_zero_count() {
         topology::finalize_merge(&mut txn, &key, pk(3), topology::SourceRemoval::PointDeletes)
             .await
             .expect("finalize a Ready partition");
-    assert_eq!(outcome, topology::MergeCompletion::NotMerging);
+    assert_eq!(outcome, topology::FinalizeMergeOutcome::NotMerging);
     txn.rollback().await;
 
     runtime.shutdown().await.expect("shutdown");
@@ -1745,5 +1857,132 @@ async fn steps_on_a_dropped_index_report_the_lifecycle_error() {
         .expect_err("a dropped index rejects completion");
     assert_eq!(error.kind(), ErrorKind::IndexNotFound);
 
+    runtime.shutdown().await.expect("shutdown");
+}
+
+/// Dynamic actual-byte batching avoids worst-case Bloom/String batch collapse:
+/// a 24-entry merge under a String + Bloom schema and a 1 MiB budget drains all
+/// 24 short entries in one transaction rather than collapsing to 1–2 entries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bloom_and_string_merge_drains_short_entries_without_batch_collapse() {
+    let backend = MemoryBackend::with_test_config(TestConfig::new(
+        HardLimits {
+            max_key_bytes: 1_024,
+            max_value_bytes: 100_000,
+        },
+        AdmissionBudget {
+            max_mutations: 512,
+            max_mutation_bytes: 1 << 20,
+            mutation_key_overhead_bytes: 64,
+        },
+        Capabilities {
+            transactional_clear_range: false,
+        },
+    ));
+    let cfg = IndexConfig::new(1, Metric::L2)
+        .expect("config")
+        .with_fields(vec![
+            FieldSchema::new("bucket", DataType::I64).expect("bucket"),
+            FieldSchema::new("label", DataType::String)
+                .expect("label")
+                .with_synopsis(SynopsisConfig::MinMaxBloom {
+                    expected_distinct: NonZeroU32::new(16_384).expect("nonzero"),
+                    false_positive_rate: 0.01,
+                })
+                .expect("bloom"),
+        ])
+        .expect("fields")
+        .with_tree_key_fields(vec![FieldId(0)])
+        .expect("tree key")
+        .with_leaf_partition_entries(25, 64)
+        .expect("bounds");
+    let (runtime, index, manifest, key) = open_index(&backend, cfg).await;
+
+    for n in 0..65_u8 {
+        index
+            .insert(
+                Record::new(
+                    rid(n),
+                    vec![f32::from(n)],
+                    vec![Value::I64(1), Value::String(format!("t{n}"))],
+                )
+                .expect("record"),
+            )
+            .await
+            .expect("insert");
+    }
+    complete_split_via_advance(&backend, &manifest, &key, pk(1)).await;
+
+    // Trim pk(2) down to 24 entries (< min 25) and begin merging into pk(3).
+    let mut ids = leaf_member_ids(&backend, &manifest, &key, pk(2)).await;
+    while ids.len() > 24 {
+        let id = ids.pop_first().expect("member");
+        assert!(index.delete(id).await.expect("delete"));
+    }
+    assert_eq!(
+        header_of(&backend, &manifest, &key, pk(2))
+            .await
+            .expect("source header")
+            .entry_count(),
+        24
+    );
+    start_merge(&backend, &manifest, &key, pk(2)).await;
+
+    // Charging one target Bloom and the actual short LeafEntry bytes drains
+    // all 24 entries in one step.
+    let step = merge::drain_batch(&backend, &manifest, &key, pk(2), &retry())
+        .await
+        .expect("single-batch bloom+string merge drain");
+    assert_eq!(
+        step,
+        merge::DrainStep::Drained {
+            moved: 24,
+            remaining: 0,
+        }
+    );
+    finish_merge(&backend, &manifest, &key, pk(2)).await;
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn atomic_leaf_merge_completes_in_one_write_txn_on_local_graph_index() {
+    let backend = backend_with_clear();
+    let cfg = config(2, 4).with_local_graph(LocalGraphConfig::default());
+    let (runtime, index, manifest, key) = open_index(&backend, cfg).await;
+    let mut records = seed_records(&index, 1, 6).await;
+    complete_split_via_advance(&backend, &manifest, &key, pk(1)).await;
+    trim_leaf(&index, &backend, &manifest, &key, pk(2), 1, &mut records).await;
+
+    let parent_before = header_of(&backend, &manifest, &key, pk(1))
+        .await
+        .expect("parent header before");
+    let ops_before = backend.operation_counts();
+    let outcome = merge::advance(&backend, &manifest, &key, pk(2), &retry())
+        .await
+        .expect("atomic leaf merge");
+    let ops_after = backend.operation_counts();
+    assert_eq!(outcome, merge::Advance::Completed);
+    // Exactly one write transaction (zero intermediate Merging transition).
+    assert_eq!(ops_after.begin_write - ops_before.begin_write, 1);
+    assert_eq!(header_of(&backend, &manifest, &key, pk(2)).await, None);
+
+    let parent_after = header_of(&backend, &manifest, &key, pk(1))
+        .await
+        .expect("parent header after");
+    assert_eq!(parent_after.entry_count(), parent_before.entry_count() - 1);
+    assert_eq!(parent_after.cache_epoch(), parent_before.cache_epoch() + 1);
+    assert_eq!(parent_after.child_edits(), parent_before.child_edits() + 1);
+
+    let report = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify");
+    assert!(report.complete, "verify incomplete: {report:?}");
+    assert!(
+        report.issues.is_empty(),
+        "verify issues: {:?}",
+        report.issues
+    );
+    assert_searchable(&backend, &manifest, &key, &records).await;
     runtime.shutdown().await.expect("shutdown");
 }

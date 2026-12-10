@@ -18,7 +18,7 @@ use crate::api::{Error, ErrorKind, PartitionKey, Result};
 use crate::search::numeric::compare_finite;
 
 use super::codec::{
-    COMPACT_HEADER_BYTES, csr_resident_bound, decode_graph, encode_graph, validate_shape,
+    csr_resident_bound, decode_graph, encode_graph, encode_topology, encoded_len, validate_shape,
 };
 
 /// Minimum upper-layer connectivity (`M`).
@@ -173,8 +173,9 @@ pub(crate) fn workspace_bound(n: usize) -> Result<usize> {
         .ok_or_else(limit)
 }
 
-/// Worst-case mutable builder storage for `(n, m)` before freezing to CSR.
-fn mutable_graph_bound(n: usize, m: usize) -> Result<usize> {
+/// Worst-case mutable builder storage for `(n, m)` before freezing to CSR or
+/// encoding directly.
+pub(super) fn mutable_graph_bound(n: usize, m: usize) -> Result<usize> {
     validate_shape(n, m)?;
     let max_level = max_level_for_m(m) as usize;
     let l0_adj = n
@@ -197,20 +198,27 @@ fn mutable_graph_bound(n: usize, m: usize) -> Result<usize> {
         .ok_or_else(limit)
 }
 
-/// Conservative peak working-memory bound for building a flat-CSR graph,
-/// excluding caller-owned centroid projections.
-pub(crate) fn build_bound(n: usize, m: usize) -> Result<usize> {
+/// Conservative peak working-memory bound for building a [`MutableGraph`]
+/// without freezing a resident flat-CSR [`Graph`], excluding caller-owned
+/// centroid projections.
+pub(super) fn mutable_build_bound(n: usize, m: usize) -> Result<usize> {
     validate_shape(n, m)?;
     let mutable = mutable_graph_bound(n, m)?;
-    let csr = csr_resident_bound(n, m)?;
     let scratch = workspace_bound(n)?;
     let aux = n.checked_mul(8).ok_or_else(limit)?;
     mutable
-        .checked_add(csr)
-        .and_then(|v| v.checked_add(scratch))
+        .checked_add(scratch)
         .and_then(|v| v.checked_add(aux))
         .and_then(|v| v.checked_add(16_384))
         .ok_or_else(limit)
+}
+
+/// Conservative peak working-memory bound for building a flat-CSR graph,
+/// excluding caller-owned centroid projections.
+pub(crate) fn build_bound(n: usize, m: usize) -> Result<usize> {
+    let mutable_build = mutable_build_bound(n, m)?;
+    let csr = csr_resident_bound(n, m)?;
+    mutable_build.checked_add(csr).ok_or_else(limit)
 }
 
 /// Exact accounted heap and struct bytes for a [`Workspace`] with the given
@@ -502,6 +510,12 @@ impl Graph {
         self.l0_edges.len()
     }
 
+    /// Total upper-layer adjacency lists in this flat-CSR topology.
+    #[inline]
+    pub(super) fn upper_list_count(&self) -> usize {
+        self.upper_offsets.len().saturating_sub(1)
+    }
+
     /// Total active upper-layer edges in this flat-CSR topology.
     #[inline]
     pub(super) fn upper_edge_count(&self) -> usize {
@@ -539,13 +553,12 @@ impl Graph {
     /// Exact compact little-endian encoded byte length of this graph.
     #[must_use]
     pub(crate) fn encoded_len(&self) -> usize {
-        let upper_list_count = self.upper_offsets.len().saturating_sub(1);
-        COMPACT_HEADER_BYTES
-            + self.n * size_of::<u64>() // base_keys
-            + self.n // levels
-            + self.n // l0 degrees
-            + upper_list_count // upper degrees
-            + (self.l0_edges.len() + self.upper_edges.len()) * size_of::<u16>()
+        encoded_len(
+            self.n,
+            self.upper_list_count(),
+            self.l0_edges.len(),
+            self.upper_edges.len(),
+        )
     }
 
     /// Exact resident memory footprint of this flat-CSR topology.
@@ -576,58 +589,6 @@ impl Graph {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Self> {
         decode_graph(bytes, n, m, check)
-    }
-
-    /// Builds a deterministic flat-CSR HNSW graph in ordinal order `0..base_keys.len()`,
-    /// returning `(graph, peak_working_bytes)`.
-    pub(crate) fn build<D: DistanceEval>(
-        base_keys: Box<[PartitionKey]>,
-        m: usize,
-        ef: usize,
-        seed: u64,
-        distance: &D,
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<(Self, usize)> {
-        let n = base_keys.len();
-        validate_shape(n, m)?;
-        if ef < m || base_keys.windows(2).any(|w| w[0] >= w[1]) {
-            return Err(Error::invalid_argument());
-        }
-        check()?;
-
-        let mut rng = seed;
-        let mut levels = reserved_vec::<u8>(n)?;
-        for idx in 0..n {
-            if idx % 256 == 0 {
-                check()?;
-            }
-            levels.push(sample_level(&mut rng, m));
-        }
-
-        let mut mg = MutableGraph::new(n, m, levels)?;
-        let mut scratch = BuildScratch::new(n, ef.min(n), m)?;
-        let mut calls = 0_usize;
-
-        mg.entry = 0;
-        mg.max_level = mg.levels[0];
-
-        for node in 1..n {
-            check()?;
-            link_node(
-                &mut mg,
-                &mut scratch,
-                node,
-                ef.min(node),
-                distance,
-                &mut calls,
-                check,
-            )?;
-        }
-
-        repair_reachability(&mut mg, &mut scratch, check)?;
-        let peak = mg.allocated_bytes() + scratch.allocated_bytes();
-        drop(scratch);
-        mg.freeze(base_keys, peak, check)
     }
 
     /// Searches for up to `beam.min(live_base_count)` nearest live base nodes
@@ -875,8 +836,8 @@ impl Graph {
     }
 }
 
-/// Flat contiguous mutable builder used during `build`.
-struct MutableGraph {
+/// Flat contiguous mutable builder used during HNSW construction.
+pub(super) struct MutableGraph {
     n: usize,
     m: usize,
     max_level: u8,
@@ -890,6 +851,57 @@ struct MutableGraph {
 }
 
 impl MutableGraph {
+    /// Builds a deterministic HNSW topology in ordinal order `0..n`, returning
+    /// `(mutable_graph, build_peak_bytes)` after releasing construction scratch.
+    pub(super) fn build<D: DistanceEval>(
+        n: usize,
+        m: usize,
+        ef: usize,
+        seed: u64,
+        distance: &D,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<(Self, usize)> {
+        validate_shape(n, m)?;
+        if ef < m {
+            return Err(Error::invalid_argument());
+        }
+        check()?;
+
+        let mut rng = seed;
+        let mut levels = reserved_vec::<u8>(n)?;
+        for idx in 0..n {
+            if idx % 256 == 0 {
+                check()?;
+            }
+            levels.push(sample_level(&mut rng, m));
+        }
+
+        let mut mg = Self::new(n, m, levels)?;
+        let mut scratch = BuildScratch::new(n, ef.min(n), m)?;
+        let mut calls = 0_usize;
+
+        mg.entry = 0;
+        mg.max_level = mg.levels[0];
+
+        for node in 1..n {
+            check()?;
+            link_node(
+                &mut mg,
+                &mut scratch,
+                node,
+                ef.min(node),
+                distance,
+                &mut calls,
+                check,
+            )?;
+        }
+
+        repair_reachability(&mut mg, &mut scratch, check)?;
+        let peak = mg.allocated_bytes() + scratch.allocated_bytes();
+        drop(scratch);
+        Ok((mg, peak))
+    }
+
     fn new(n: usize, m: usize, levels: Vec<u8>) -> Result<Self> {
         let l0_deg = filled_vec(n, 0_u8)?;
         let l0_slots = n.checked_mul(2 * m).ok_or_else(limit)?;
@@ -935,7 +947,7 @@ impl MutableGraph {
         })
     }
 
-    fn allocated_bytes(&self) -> usize {
+    pub(super) fn allocated_bytes(&self) -> usize {
         size_of::<Self>()
             + self.levels.capacity() * size_of::<u8>()
             + self.l0_deg.capacity() * size_of::<u8>()
@@ -1021,14 +1033,19 @@ impl MutableGraph {
         }
     }
 
-    /// Sorts every active neighbor list strictly ascending and packs active
-    /// edges into an immutable flat-CSR [`Graph`], returning `(graph, peak_bytes)`.
-    fn freeze(
-        mut self,
-        base_keys: Box<[PartitionKey]>,
-        prior_peak: usize,
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<(Graph, usize)> {
+    /// Canonical highest populated layer (`0` when no upper adjacency lists exist).
+    #[inline]
+    fn canonical_max_level(&self) -> u8 {
+        if self.upper_deg.is_empty() {
+            0
+        } else {
+            self.max_level
+        }
+    }
+
+    /// Sorts every active neighbor list strictly ascending in place and returns
+    /// `(total_l0_edges, total_upper_edges)`.
+    fn sort_canonical(&mut self, check: &dyn Fn() -> Result<()>) -> Result<(usize, usize)> {
         let mut total_l0_edges = 0_usize;
         let mut total_upper_edges = 0_usize;
         for node in 0..self.n {
@@ -1046,6 +1063,50 @@ impl MutableGraph {
                 }
             }
         }
+        Ok((total_l0_edges, total_upper_edges))
+    }
+
+    /// Sorts every active neighbor list strictly ascending and encodes directly
+    /// into the canonical compact little-endian wire format without allocating a
+    /// throwaway flat-CSR [`Graph`], returning `(encoded_bytes, encode_peak_bytes)`.
+    pub(super) fn encode_canonical(
+        &mut self,
+        base_keys: &[PartitionKey],
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<(Vec<u8>, usize)> {
+        if base_keys.len() != self.n || base_keys.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(Error::invalid_argument());
+        }
+        let (total_l0_edges, total_upper_edges) = self.sort_canonical(check)?;
+        let out = encode_topology(
+            self.n,
+            self.m,
+            self.canonical_max_level(),
+            self.entry,
+            base_keys,
+            &self.levels,
+            total_l0_edges,
+            self.upper_deg.len(),
+            total_upper_edges,
+            |node, layer| self.neighbors(node, layer),
+            check,
+        )?;
+        let encode_peak = self.allocated_bytes() + out.len();
+        Ok((out, encode_peak))
+    }
+
+    /// Sorts every active neighbor list strictly ascending and packs active
+    /// edges into an immutable flat-CSR [`Graph`], returning `(graph, peak_bytes)`.
+    pub(super) fn freeze(
+        mut self,
+        base_keys: Box<[PartitionKey]>,
+        prior_peak: usize,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<(Graph, usize)> {
+        if base_keys.len() != self.n || base_keys.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(Error::invalid_argument());
+        }
+        let (total_l0_edges, total_upper_edges) = self.sort_canonical(check)?;
 
         let mut l0_offsets = reserved_vec::<u32>(self.n + 1)?;
         let mut l0_edges = reserved_vec::<u16>(total_l0_edges)?;
@@ -1086,10 +1147,11 @@ impl MutableGraph {
         }
 
         let mg_bytes = self.allocated_bytes();
+        let max_level = self.canonical_max_level();
         let graph = Graph::from_csr_parts(
             self.n,
             self.m,
-            if has_upper { self.max_level } else { 0 },
+            max_level,
             self.entry,
             base_keys,
             self.levels.into_boxed_slice(),
@@ -1131,7 +1193,7 @@ impl BuildScratch {
         })
     }
 
-    fn allocated_bytes(&self) -> usize {
+    pub(super) fn allocated_bytes(&self) -> usize {
         size_of::<Self>() - size_of::<Workspace>()
             + self.ws.allocated_bytes()
             + (self.work.capacity() + self.reverse_work.capacity()) * size_of::<RankedCandidate>()

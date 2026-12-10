@@ -214,8 +214,6 @@ pub struct OperationCounts {
     pub batch_get_for_update: usize,
     /// `put` calls.
     pub put: usize,
-    /// Unique `insert` calls.
-    pub insert: usize,
     /// `delete` calls.
     pub delete: usize,
     /// `batch_mutate` calls.

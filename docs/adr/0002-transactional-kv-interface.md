@@ -6,7 +6,7 @@ persistent-adapter decisions remain in force.
 
 KTANN supports FoundationDB and RocksDB through adapters that provide consistent
 snapshots, atomic multi-key transactions, ordered range scans, update-protected
-reads, unique insertion, transaction limits, and explicit commit-outcome
+reads, transaction limits, and explicit commit-outcome
 classification. This is a Rust behavioral interface, not a cross-backend
 storage protocol. Each adapter owns its physical keyspace and transaction
 mapping. Adapters do not implement index algorithms; the typed index-storage

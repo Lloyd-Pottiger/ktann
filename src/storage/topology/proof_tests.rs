@@ -3,7 +3,7 @@ use super::*;
 use crate::api::{IndexConfig, LogicalIndexId, Metric};
 use crate::storage::ReadLogicalTxn;
 use crate::storage::backend::{
-    AdmissionBudget, CommitStart, HardLimits, InsertOutcome, Mutation, ReadOps, ScanPage,
+    AdmissionBudget, CommitStart, HardLimits, Mutation, ReadOps, ScanPage,
 };
 use crate::storage::keys;
 use crate::storage::test_support::{MockReadTxn, pk};
@@ -45,9 +45,6 @@ impl WriteTxn for ProofTxn {
         self.read.batch_get(keys).await
     }
     async fn put(&mut self, _: Bytes, _: Bytes) -> Result<()> {
-        unreachable!("proof only reads")
-    }
-    async fn insert(&mut self, _: Bytes, _: Bytes) -> Result<InsertOutcome> {
         unreachable!("proof only reads")
     }
     async fn delete(&mut self, _: Bytes) -> Result<()> {
@@ -189,10 +186,11 @@ async fn begin_merge_peer_check_short_circuits_on_own_parent_and_falls_back_when
     // Fast path: pk(4)'s advisory parent_hint (pk(2)) hits in O(1) and has Ready
     // sibling pk(6) -> returns true without scanning root or sibling parent pk(3).
     let (mut write, protected) = make_write(&rows);
-    assert!(
-        lock_incoming_edge_and_has_ready_peer(&mut write, &tree, pk(4), leaf4_header)
+    assert_eq!(
+        lock_incoming_edge_and_find_ready_peer(&mut write, &tree, pk(4), leaf4_header)
             .await
-            .unwrap()
+            .unwrap(),
+        Some(pk(6))
     );
     let locked = protected.lock().unwrap().clone();
     assert!(locked.contains(&Bytes::from(keys::child_entry_key(
@@ -222,10 +220,11 @@ async fn begin_merge_peer_check_short_circuits_on_own_parent_and_falls_back_when
         PartitionHeader::new(1, 1, 1, Some(pk(2)), PartitionTransition::Merging).unwrap(),
     );
     let (mut write, _) = make_write(&fallback_rows);
-    assert!(
-        lock_incoming_edge_and_has_ready_peer(&mut write, &tree, pk(4), leaf4_header)
+    assert_eq!(
+        lock_incoming_edge_and_find_ready_peer(&mut write, &tree, pk(4), leaf4_header)
             .await
-            .unwrap()
+            .unwrap(),
+        Some(pk(5))
     );
     let read_mock = write.into_raw().read;
     assert_eq!(read_mock.scan_count_with_prefix(&sibling_parent_prefix), 1);
@@ -244,10 +243,11 @@ async fn begin_merge_peer_check_short_circuits_on_own_parent_and_falls_back_when
         );
     }
     let (mut write, _) = make_write(&no_ready_rows);
-    assert!(
-        !lock_incoming_edge_and_has_ready_peer(&mut write, &tree, pk(4), leaf4_header)
+    assert_eq!(
+        lock_incoming_edge_and_find_ready_peer(&mut write, &tree, pk(4), leaf4_header)
             .await
-            .unwrap()
+            .unwrap(),
+        None
     );
 }
 

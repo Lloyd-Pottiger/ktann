@@ -176,6 +176,45 @@ pub(crate) fn build_records(
     Ok(PreparedGraphRecords { records, graph })
 }
 
+/// Builds and directly encodes one internal partition's graph records for
+/// `source.header.cache_epoch()` from sorted [`graph::MutableGraph`], without
+/// freezing a throwaway flat-CSR [`Arc<Graph>`] (Bulk Build).
+pub(crate) fn build_records_direct(
+    body: &InternalBody,
+    kernel: MetricKernel,
+    source: GraphSource<'_>,
+    working_bytes: usize,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<GraphRecords> {
+    let build_epoch = source.header.cache_epoch();
+    if build_epoch == 0
+        || !eligible_for_persisted_graph(source.header.level(), source.header.entry_count())
+        || body.len() > MAX_GRAPH_NODES as usize
+        || source.header.entry_count() as usize != body.len()
+        || body.dimension() != kernel.dimension()
+        || source.parameters.ef_construction < source.parameters.m
+    {
+        return Err(Error::invalid_argument());
+    }
+    let model = GraphMemoryModel::new(body.len(), kernel.dimension(), source.parameters.m)?;
+    if model.build_and_encode_direct(kernel.metric())? > working_bytes {
+        return Err(limit());
+    }
+    let (mut mg, prior_peak) = build_mutable_for_body(
+        body,
+        kernel,
+        source.parameters,
+        source.tree,
+        source.parent,
+        check,
+    )?;
+    let (payload, encode_peak) = mg.encode_canonical(body.keys(), check)?;
+    let peak_bytes = prior_peak.max(encode_peak);
+    drop(mg);
+    ::metrics::histogram!("ktann.routing.native_build_peak_bytes").record(peak_bytes as f64);
+    finalize_records(body.keys(), payload, kernel, source, build_epoch, check)
+}
+
 pub(super) fn persist_graph(
     body: &InternalBody,
     kernel: MetricKernel,
@@ -199,11 +238,32 @@ pub(super) fn persist_graph(
     {
         return Err(limit());
     }
-    let bk_digest = base_keys_digest(graph.base_keys(), check)?;
-    let payload = Bytes::from(graph.encode(check)?);
+    let payload = graph.encode(check)?;
+    finalize_records(
+        graph.base_keys(),
+        payload,
+        kernel,
+        source,
+        graph_epoch,
+        check,
+    )
+}
+
+/// Computes offline binding and payload checksum for already-encoded compact
+/// topology bytes, wrapping them into [`GraphRecords`].
+fn finalize_records(
+    base_keys: &[PartitionKey],
+    payload: Vec<u8>,
+    kernel: MetricKernel,
+    source: GraphSource<'_>,
+    graph_epoch: u64,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<GraphRecords> {
+    let bk_digest = base_keys_digest(base_keys, check)?;
+    let payload = Bytes::from(payload);
     let checksum = payload_checksum(&payload, check)?;
     let descriptor = GraphDescriptor {
-        nodes: body.len() as u32,
+        nodes: base_keys.len() as u32,
         bytes: payload.len() as u64,
         binding: descriptor_binding(source, kernel, graph_epoch, bk_digest),
         checksum,
@@ -410,4 +470,103 @@ fn verify_binding(
         return Err(corrupt());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod direct_encode_tests {
+    use super::*;
+    use crate::api::LogicalIndexId;
+    use crate::search::numeric::VectorKernel;
+    use crate::storage::values::{ChildEntry, PartitionTransition};
+
+    fn fixture_body(metric: Metric, n: usize, dim: usize) -> (InternalBody, MetricKernel) {
+        let kernel = VectorKernel::new(dim, metric, [5; 32]).unwrap();
+        let mut state = 0x51a7_9b23_u64;
+        let rows: Vec<(PartitionKey, ChildEntry)> = (0..n)
+            .map(|i| {
+                let mut v: Vec<f32> = (0..dim)
+                    .map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        ((state >> 40) as f32 / (1_u32 << 24) as f32) * 2.0 - 1.0
+                    })
+                    .collect();
+                if metric == Metric::Cosine {
+                    kernel.normalize_centroid_in_place(&mut v).unwrap();
+                }
+                let key = PartitionKey::new(i as u64 * 7 + 11).unwrap();
+                (key, ChildEntry::new(v))
+            })
+            .collect();
+        let body = InternalBody::try_from_child_entries(&rows, dim, &|| Ok(())).unwrap();
+        (body, kernel.metric_kernel())
+    }
+
+    #[test]
+    fn direct_mutable_graph_encode_is_bit_identical_to_csr_encode() {
+        let tree = TreeKey::encode(&[], &[]).unwrap();
+        let parent = PartitionKey::new(42).unwrap();
+        let index = LogicalIndexId::new(9).unwrap();
+        let params = Parameters {
+            m: 12,
+            ef_construction: 64,
+            seed: [19; 32],
+        };
+        let n = 128;
+        let dim = 16;
+
+        for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
+            let (body, kernel) = fixture_body(metric, n, dim);
+            let header = PartitionHeader::new_internal(
+                2,
+                n as u32,
+                5,
+                None,
+                PartitionTransition::Ready,
+                n as u64,
+                0,
+                0,
+                body.child_digest(),
+            )
+            .unwrap();
+            let source = GraphSource {
+                index,
+                tree: &tree,
+                parent,
+                header,
+                parameters: params,
+            };
+
+            let model = GraphMemoryModel::new(n, dim, params.m).unwrap();
+            let direct_need = model.build_and_encode_direct(metric).unwrap();
+            let projections = model.projections_bytes().unwrap();
+            let csr_build_need = model.build_or_update(projections, metric).unwrap();
+            assert!(
+                direct_need < csr_build_need,
+                "direct encode bound ({direct_need}) must save the CSR allocation vs {csr_build_need}"
+            );
+
+            // Tight budget fails closed before graph work.
+            assert_eq!(
+                build_records_direct(&body, kernel, source, direct_need - 1, &|| {
+                    panic!("must reject before build work")
+                })
+                .unwrap_err()
+                .kind(),
+                ErrorKind::LimitExceeded
+            );
+
+            let via_csr =
+                build_records(&body, kernel, source, 64 * 1024 * 1024, &|| Ok(())).unwrap();
+            let direct =
+                build_records_direct(&body, kernel, source, direct_need, &|| Ok(())).unwrap();
+
+            assert_eq!(direct.descriptor, via_csr.records.descriptor);
+            assert_eq!(direct.body, via_csr.records.body);
+            let direct_chunks: Vec<_> = direct.chunks().collect();
+            let csr_chunks: Vec<_> = via_csr.records.chunks().collect();
+            assert_eq!(direct_chunks, csr_chunks);
+        }
+    }
 }

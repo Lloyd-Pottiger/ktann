@@ -108,15 +108,31 @@ define_label_enum! {
 
 define_label_enum! {
     /// One observed foreground operation or maintenance write step (key `operation`).
+    ///
+    /// Variants are grouped into three contiguous bands so foreground-only and
+    /// write-only metric tables prebuild only reachable series:
+    /// - `0..8`: read-only or wrapper foreground operations (`FOREGROUND` only)
+    /// - `8..18`: mutating foreground operations (`FOREGROUND` and `WRITE`)
+    /// - `18..21`: background maintenance write steps (`WRITE` only)
     pub(crate) enum Operation {
-        /// `Runtime::create_index`.
-        CreateIndex => "create_index",
         /// Bulk Build lifecycle operation.
         AbortBulkBuild => "abort_bulk_build",
         /// Bulk Build lifecycle operation.
         BulkBuildStatus => "bulk_build_status",
         /// Bulk Build lifecycle operation.
         OpenBulkBuild => "open_bulk_build",
+        /// `Runtime::open_index`.
+        OpenIndex => "open_index",
+        /// `Index::get`.
+        Get => "get",
+        /// `Index::batch_get`.
+        BatchGet => "batch_get",
+        /// `Index::search`.
+        Search => "search",
+        /// `Index::verify`.
+        Verify => "verify",
+        /// `Runtime::create_index`.
+        CreateIndex => "create_index",
         /// Bulk Build lifecycle operation.
         StartBulkBuild => "start_bulk_build",
         /// Durable preparation and loading.
@@ -125,8 +141,6 @@ define_label_enum! {
         PublishBulkBuild => "publish_bulk_build",
         /// Reclaim build-owned files.
         CleanupBulkBuild => "cleanup_bulk_build",
-        /// `Runtime::open_index`.
-        OpenIndex => "open_index",
         /// `Runtime::drop_index`.
         DropIndex => "drop_index",
         /// `Index::insert`.
@@ -137,20 +151,42 @@ define_label_enum! {
         Delete => "delete",
         /// `Index::batch_mutate`.
         BatchMutate => "batch_mutate",
-        /// `Index::get`.
-        Get => "get",
-        /// `Index::batch_get`.
-        BatchGet => "batch_get",
-        /// `Index::search`.
-        Search => "search",
-        /// `Index::verify`.
-        Verify => "verify",
         /// One split Fixup write step.
         SplitFixup => "split_fixup",
         /// One merge Fixup write step.
         MergeFixup => "merge_fixup",
         /// One asynchronous partition-local graph Fixup write step.
         GraphFixup => "graph_fixup",
+    }
+}
+
+impl Operation {
+    const WRITE_OFFSET: usize = Self::CreateIndex as usize;
+    const FOREGROUND_LEN: usize = Self::SplitFixup as usize;
+
+    /// Foreground operations emitted on `ktann.operation.*` and
+    /// `ktann.foreground.*` series.
+    pub(crate) const FOREGROUND: &'static [Self] = Self::ALL.split_at(Self::FOREGROUND_LEN).0;
+
+    /// Mutating operations (foreground writes and background Fixups) emitted on
+    /// `ktann.write.*` series.
+    pub(crate) const WRITE: &'static [Self] = Self::ALL.split_at(Self::WRITE_OFFSET).1;
+
+    /// Returns this operation's dense slot in [`Self::FOREGROUND`], or `None`
+    /// for background-only Fixup steps.
+    pub(crate) const fn foreground_index(self) -> Option<usize> {
+        let index = self.index();
+        if index < Self::FOREGROUND_LEN {
+            Some(index)
+        } else {
+            None
+        }
+    }
+
+    /// Returns this operation's dense slot in [`Self::WRITE`], or `None` for
+    /// read-only foreground operations.
+    pub(crate) const fn write_index(self) -> Option<usize> {
+        self.index().checked_sub(Self::WRITE_OFFSET)
     }
 }
 

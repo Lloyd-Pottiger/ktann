@@ -101,6 +101,55 @@ impl ParsedHeader<'_> {
     }
 }
 
+/// Exact compact little-endian wire length for a topology with the given counts.
+#[must_use]
+pub(super) fn encoded_len(
+    n: usize,
+    upper_list_count: usize,
+    l0_edges: usize,
+    upper_edges: usize,
+) -> usize {
+    COMPACT_HEADER_BYTES
+        + n * size_of::<u64>() // base_keys
+        + n // levels
+        + n // l0 degrees
+        + upper_list_count // upper degrees
+        + (l0_edges + upper_edges) * size_of::<u16>()
+}
+
+/// Returns whether every node in `0..n` is reachable from `entry` via directed
+/// layer-0 edges yielded by `neighbors_fn`.
+pub(super) fn is_l0_reachable<I: Iterator<Item = u16>>(
+    n: usize,
+    entry: u16,
+    check: &dyn Fn() -> Result<()>,
+    mut neighbors_fn: impl FnMut(usize) -> I,
+) -> Result<bool> {
+    let word_count = n.div_ceil(64);
+    let mut visited = reserved_vec::<u64>(word_count)?;
+    visited.resize(word_count, 0);
+    let mut stack = reserved_vec::<u16>(n)?;
+    let entry_idx = usize::from(entry);
+    visited[entry_idx / 64] |= 1_u64 << (entry_idx % 64);
+    stack.push(entry);
+    let mut reached = 0_usize;
+    while let Some(node) = stack.pop() {
+        if reached.is_multiple_of(64) {
+            check()?;
+        }
+        reached += 1;
+        for target in neighbors_fn(usize::from(node)) {
+            let idx = usize::from(target);
+            let mask = 1_u64 << (idx % 64);
+            if visited[idx / 64] & mask == 0 {
+                visited[idx / 64] |= mask;
+                stack.push(target);
+            }
+        }
+    }
+    Ok(reached == n)
+}
+
 /// Validates node count (`1..=MAX_ENGINE_NODES`) and upper-layer connectivity
 /// bounds for the CSR engine.
 pub(crate) fn validate_shape(n: usize, m: usize) -> Result<()> {
@@ -339,74 +388,78 @@ pub(crate) fn validate_encoded(
 
     // Verify directed layer-0 reachability from `entry` directly over the
     // validated encoded stream without allocating adjacency arrays.
-    let word_count = n.div_ceil(64);
-    let mut visited = reserved_vec::<u64>(word_count)?;
-    visited.resize(word_count, 0);
-    let mut stack = reserved_vec::<u16>(n)?;
-    let entry_idx = usize::from(entry);
-    visited[entry_idx / 64] |= 1_u64 << (entry_idx % 64);
-    stack.push(entry);
-    let mut reached = 0_usize;
-    while let Some(node) = stack.pop() {
-        if reached.is_multiple_of(64) {
-            check()?;
-        }
-        reached += 1;
-        let offset = l0_byte_offsets[usize::from(node)];
+    let reachable = is_l0_reachable(n, entry, check, |node| {
+        let offset = l0_byte_offsets[node];
         let degree = usize::from(bytes[offset]);
         let start = offset + 1;
         let end = start + degree * size_of::<u16>();
-        for &raw in bytes[start..end].as_chunks::<2>().0 {
-            let target = u16::from_le_bytes(raw);
-            let idx = usize::from(target);
-            let mask = 1_u64 << (idx % 64);
-            if visited[idx / 64] & mask == 0 {
-                visited[idx / 64] |= mask;
-                stack.push(target);
-            }
-        }
-    }
-    if reached != n {
+        bytes[start..end]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+    })?;
+    if !reachable {
         return Err(corrupt());
     }
     check()?;
     materialize_base_keys(base_keys_bytes, n)
 }
 
-/// Encodes an already-canonical flat-CSR [`Graph`] into its exact compact
-/// little-endian wire representation.
+/// Encodes any canonical topology (flat-CSR [`Graph`] or canonically sorted
+/// [`super::graph::MutableGraph`]) into its exact compact little-endian wire
+/// representation.
 ///
-/// Callers admit working memory via [`super::GraphMemoryModel`].
-pub(super) fn encode_graph(graph: &Graph, check: &dyn Fn() -> Result<()>) -> Result<Vec<u8>> {
+/// Callers must supply strictly ascending `base_keys` (`len == n`) and strictly
+/// ascending neighbor lists for every `(node, layer)` in `0..=levels[node]`,
+/// and admit working memory via [`super::GraphMemoryModel`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared compact little-endian topology encoder for CSR Graph and sorted MutableGraph"
+)]
+pub(super) fn encode_topology<'a>(
+    n: usize,
+    m: usize,
+    max_level: u8,
+    entry: u16,
+    base_keys: &[PartitionKey],
+    levels: &[u8],
+    l0_edge_count: usize,
+    upper_list_count: usize,
+    upper_edge_count: usize,
+    neighbors: impl Fn(usize, usize) -> &'a [u16],
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Vec<u8>> {
     check()?;
-    let length = graph.encoded_len();
+    let length = encoded_len(n, upper_list_count, l0_edge_count, upper_edge_count);
     let mut out = reserved_vec::<u8>(length)?;
-    let nodes = u16::try_from(graph.node_count()).map_err(|_| corrupt())?;
-    let m = u8::try_from(graph.connectivity()).map_err(|_| corrupt())?;
-    let l0_edges = u32::try_from(graph.l0_edge_count()).map_err(|_| corrupt())?;
-    let upper_edges = u32::try_from(graph.upper_edge_count()).map_err(|_| corrupt())?;
+    let nodes = u16::try_from(n).map_err(|_| corrupt())?;
+    let m = u8::try_from(m).map_err(|_| corrupt())?;
+    let l0_edges = u32::try_from(l0_edge_count).map_err(|_| corrupt())?;
+    let upper_edges = u32::try_from(upper_edge_count).map_err(|_| corrupt())?;
     out.extend_from_slice(&nodes.to_le_bytes());
     out.push(m);
-    out.push(graph.max_level());
-    out.extend_from_slice(&graph.entry().to_le_bytes());
+    out.push(max_level);
+    out.extend_from_slice(&entry.to_le_bytes());
     out.extend_from_slice(&0_u16.to_le_bytes());
     out.extend_from_slice(&l0_edges.to_le_bytes());
     out.extend_from_slice(&upper_edges.to_le_bytes());
-    for (idx, &key) in graph.base_keys().iter().enumerate() {
+    for (idx, &key) in base_keys.iter().enumerate() {
         if idx % 256 == 0 {
             check()?;
         }
         out.extend_from_slice(&key.get().to_le_bytes());
     }
-    out.extend_from_slice(graph.levels());
-    for (node, &node_level) in graph.levels().iter().enumerate() {
+    out.extend_from_slice(levels);
+    for (node, &node_level) in levels.iter().enumerate() {
         if node % 64 == 0 {
             check()?;
         }
         for layer in 0..=usize::from(node_level) {
-            let neighbors = graph.neighbors(node, layer);
-            out.push(u8::try_from(neighbors.len()).map_err(|_| corrupt())?);
-            for &target in neighbors {
+            let list = neighbors(node, layer);
+            out.push(u8::try_from(list.len()).map_err(|_| corrupt())?);
+            for &target in list {
                 out.extend_from_slice(&target.to_le_bytes());
             }
         }
@@ -414,6 +467,26 @@ pub(super) fn encode_graph(graph: &Graph, check: &dyn Fn() -> Result<()>) -> Res
     debug_assert_eq!(out.len(), length);
     check()?;
     Ok(out)
+}
+
+/// Encodes an already-canonical flat-CSR [`Graph`] into its exact compact
+/// little-endian wire representation.
+///
+/// Callers admit working memory via [`super::GraphMemoryModel`].
+pub(super) fn encode_graph(graph: &Graph, check: &dyn Fn() -> Result<()>) -> Result<Vec<u8>> {
+    encode_topology(
+        graph.node_count(),
+        graph.connectivity(),
+        graph.max_level(),
+        graph.entry(),
+        graph.base_keys(),
+        graph.levels(),
+        graph.l0_edge_count(),
+        graph.upper_list_count(),
+        graph.upper_edge_count(),
+        |node, layer| graph.neighbors(node, layer),
+        check,
+    )
 }
 
 /// Validates and decodes a compact little-endian stream directly into exact

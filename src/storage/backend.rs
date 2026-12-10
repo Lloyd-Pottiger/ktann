@@ -457,9 +457,8 @@ fn scan_successor(key: &[u8], max_key_bytes: usize) -> Vec<u8> {
 
 /// One point mutation in an ordered [`WriteTxn::batch_mutate`].
 ///
-/// Unique insertion is a standalone primitive ([`WriteTxn::insert`]); batches
-/// carry plain puts and deletes that take effect in input order. `Debug` is
-/// redacted because keys and values may carry sensitive bytes.
+/// Batches carry plain puts and deletes that take effect in input order.
+/// `Debug` is redacted because keys and values may carry sensitive bytes.
 #[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum Mutation {
@@ -552,16 +551,6 @@ impl PreparedMutation {
     }
 }
 
-/// The result of a unique [`WriteTxn::insert`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[non_exhaustive]
-pub enum InsertOutcome {
-    /// The key was absent and has been inserted.
-    Inserted,
-    /// The key already exists and was left unchanged.
-    AlreadyExists,
-}
-
 /// The shared snapshot read operations.
 ///
 /// A type implementing [`ReadOps`] reads from one consistent snapshot. It must
@@ -651,16 +640,6 @@ pub trait WriteTxn: ReadOps {
 
     /// Writes or replaces `key` with `value`.
     fn put(&mut self, key: Bytes, value: Bytes) -> impl Future<Output = Result<()>> + Send;
-
-    /// Inserts `value` at `key` only if `key` is absent.
-    ///
-    /// Returns [`InsertOutcome::Inserted`] or [`InsertOutcome::AlreadyExists`]
-    /// without overwriting an existing value.
-    fn insert(
-        &mut self,
-        key: Bytes,
-        value: Bytes,
-    ) -> impl Future<Output = Result<InsertOutcome>> + Send;
 
     /// Deletes `key`; deleting an absent key succeeds.
     fn delete(&mut self, key: Bytes) -> impl Future<Output = Result<()>> + Send;

@@ -18,6 +18,18 @@ use super::wire::{Decoder, Encoder};
 /// `1 tag + 4 level + 4 count + 8 epoch + 8 parent_hint + 1 state + 16 targets`).
 pub(super) const MAX_LEAF_PARTITION_HEADER_ENCODED_LEN: usize = 1 + 4 + 4 + 8 + 8 + 1 + 16;
 
+/// The maximum encoded length of any internal Partition Header: the leaf
+/// maximum plus `8 child_edits + 8 graph_epoch + 8 graph_edits + 16 child_digest`.
+pub(super) const MAX_INTERNAL_PARTITION_HEADER_ENCODED_LEN: usize =
+    MAX_LEAF_PARTITION_HEADER_ENCODED_LEN + 8 + 8 + 8 + 16;
+
+/// The encoded length of an empty `ChildDelta` (`1 tag + 4 added_len +
+/// 4 removed_len`).
+pub(super) const EMPTY_CHILD_DELTA_ENCODED_LEN: usize = 1 + 4 + 4;
+
+/// The encoded length each listed child adds to a `ChildDelta`.
+pub(super) const CHILD_DELTA_CHILD_ENCODED_LEN: usize = 8;
+
 /// Rolling window of retained key-only `ChildDelta` epochs per internal partition.
 ///
 /// Every internal membership commit writes `ChildDelta(new_cache_epoch)` and

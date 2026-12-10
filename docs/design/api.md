@@ -261,7 +261,7 @@ The runtime defaults and caps are:
 | Pending/running fixups | `1,024` | at least worker count (`0` permitted when workers is `0`) |
 | Background hint sweep | `Some(30 s)` (`None` in `read_only()`) | `None` disables periodic sweep; `Some(d)` requires `d > 0` |
 | Recovery probe interval | `500 ms` leaf (`4x` = `2 s` internal, capped at `30 s`) | `Duration::ZERO` disables external-rediscovery deferral |
-| Fixup / foreground attempts | `8` each | at least `1` |
+| Fixup / foreground attempts | `8` each | `1..=256` each (per-transaction conflict retries; independent of the fixed 8-step Fixup worker turn quantum) |
 | Partition cache | Lazy 25% of machine total physical memory | `0` disables; must fit `usize` |
 | Routing working bytes | `256 MiB` | positive (`>= 1`) |
 | Scanned Tree Keys | `4,096` | `65,536` |

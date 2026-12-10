@@ -23,7 +23,7 @@ use tracing::{Instrument as _, Span};
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result, RuntimeConfig};
-use crate::maintenance::{fixup as maintenance_fixup, graph, merge, split};
+use crate::maintenance::fixup::{self as maintenance_fixup, StepStatus};
 use crate::observe::labels::{FixupAdmission, FixupExecution, FixupKind, FixupStepResult};
 use crate::observe::{metrics, trace};
 use crate::storage::backend::{Backend, ReadOps, ScanLimits};
@@ -52,6 +52,13 @@ const RESCAN_MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// Maximum topology-blocked partitions tracked per index before falling back
 /// to index-wide completion rescans.
 const MAX_BLOCKED_PARTITIONS_PER_INDEX: usize = 256;
+
+/// Maximum state-machine steps one worker executes for a single offered
+/// partition per turn before yielding the partition back to the FIFO queue.
+/// Kept separate from `RuntimeConfig::fixup_attempts` (per-transaction
+/// conflict retries) so fairness across queued partitions is independent of
+/// contention retry limits.
+const MAX_STEPS_PER_TURN: usize = 8;
 
 /// Pending fresh-scan trigger for one tracked index.
 #[derive(Clone, Copy)]
@@ -1727,16 +1734,16 @@ async fn count_built_target_graphs<T: ReadOps>(
     Ok(built)
 }
 
-/// Drives one offered partition through its next bounded state-machine steps.
+/// Drives one offered partition through its next bounded state-machine steps
+/// (at most [`MAX_STEPS_PER_TURN`] steps per worker turn before yielding).
 async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> FixupOutcome {
     let mut out = FixupOutcome::new();
     let Some(backend) = inner.accepting_backend() else {
         return out;
     };
     let retry = RetryPolicy::for_fixup(inner.config());
-    let attempts = inner.config().fixup_attempts();
     let mut probe_external = offer.origin == FixupOrigin::HintScan;
-    for _ in 0..attempts {
+    for _ in 0..MAX_STEPS_PER_TURN {
         if inner.maintenance_cancel.is_cancelled() {
             return out.finish(FixupExecution::Retired, RecoveryAction::None);
         }
@@ -1744,7 +1751,7 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
         let preflight =
             maintenance_fixup::preflight(&*backend, &offer.manifest, &key.tree_key, key.partition)
                 .await;
-        let (mut authority, action) = match preflight {
+        let (mut authority, kind) = match preflight {
             Ok(maintenance_fixup::Preflight::Stale { hint_present }) => {
                 if hint_present && !inner.maintenance_cancel.is_cancelled() {
                     clear_stale_hint(
@@ -1819,7 +1826,7 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
             &offer.manifest,
             &key.tree_key,
             key.partition,
-            action,
+            kind,
             authority,
             maintenance_fixup::StepPolicy {
                 runtime: Some(inner.as_ref()),
@@ -1828,89 +1835,41 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
             },
         )
         .await;
-        match step {
-            Ok(maintenance_fixup::Advance::Graph { step, recheck }) => {
-                observe_graph_step(&step);
-                trace::fixup_kind(&Span::current(), FixupKind::Graph);
-                match step {
-                    Ok(graph::Advance::Idle) => {
-                        return out.finish(FixupExecution::Settled, RecoveryAction::None);
-                    }
-                    Ok(graph::Advance::Built { .. } | graph::Advance::Dropped) => {
-                        out.made_progress = true;
-                        if !recheck {
-                            return out.finish(FixupExecution::Settled, RecoveryAction::None);
-                        }
-                    }
-                    Err(error) => {
-                        return out
-                            .finish(FixupExecution::Retired, RecoveryAction::Error(error.kind()));
-                    }
-                }
-            }
-            Ok(maintenance_fixup::Advance::Split { step, followups }) => {
-                observe_split_step(&step);
-                trace::fixup_kind(&Span::current(), FixupKind::Split);
-                match step {
-                    Ok(split::Advance::Idle) => {
-                        return out.finish(FixupExecution::Settled, RecoveryAction::None);
-                    }
-                    Ok(split::Advance::Completed { .. }) => {
-                        out.followups.extend(followups.into_iter().flatten());
-                        out.made_progress = true;
-                        return out
-                            .finish(FixupExecution::Settled, RecoveryAction::TopologyCompleted);
-                    }
-                    Ok(split::Advance::Exposed { .. }) => {
-                        out.followups.extend(followups.into_iter().flatten());
-                        out.made_progress = true;
-                    }
-                    Ok(split::Advance::Drained { .. }) => {
-                        out.made_progress = true;
-                    }
-                    Err(error) => {
-                        return out
-                            .finish(FixupExecution::Retired, RecoveryAction::Error(error.kind()));
-                    }
-                }
-            }
-            Ok(maintenance_fixup::Advance::Merge {
-                step,
-                followups,
-                no_ready_target,
-            }) => {
-                observe_merge_step(&step);
-                trace::fixup_kind(&Span::current(), FixupKind::Merge);
-                out.followups.extend(followups);
-                match step {
-                    Ok(merge::Advance::Idle) => {
-                        let action = if no_ready_target {
-                            RecoveryAction::WaitForCompletion
-                        } else {
-                            RecoveryAction::None
-                        };
-                        return out.finish(FixupExecution::Settled, action);
-                    }
-                    Ok(merge::Advance::Completed) => {
-                        out.made_progress = true;
-                        return out
-                            .finish(FixupExecution::Settled, RecoveryAction::TopologyCompleted);
-                    }
-                    Ok(merge::Advance::Stalled) => {
-                        return out
-                            .finish(FixupExecution::Stalled, RecoveryAction::WaitForCompletion);
-                    }
-                    Ok(merge::Advance::Began | merge::Advance::Drained { .. }) => {
-                        out.made_progress = true;
-                    }
-                    Err(error) => {
-                        return out
-                            .finish(FixupExecution::Retired, RecoveryAction::Error(error.kind()));
-                    }
-                }
-            }
+        observe_step(kind, &step);
+        trace::fixup_kind(&Span::current(), kind);
+        let outcome = match step {
+            Ok(outcome) => outcome,
             Err(error) => {
                 return out.finish(FixupExecution::Retired, RecoveryAction::Error(error.kind()));
+            }
+        };
+        out.followups.extend(outcome.followups);
+        match outcome.status {
+            StepStatus::Idle {
+                wait_for_completion,
+            } => {
+                let recovery = if wait_for_completion {
+                    RecoveryAction::WaitForCompletion
+                } else {
+                    RecoveryAction::None
+                };
+                return out.finish(FixupExecution::Settled, recovery);
+            }
+            StepStatus::Began | StepStatus::Exposed | StepStatus::Drained => {
+                out.made_progress = true;
+            }
+            StepStatus::TopologyCompleted => {
+                out.made_progress = true;
+                return out.finish(FixupExecution::Settled, RecoveryAction::TopologyCompleted);
+            }
+            StepStatus::GraphCompleted { recheck } => {
+                out.made_progress = true;
+                if !recheck {
+                    return out.finish(FixupExecution::Settled, RecoveryAction::None);
+                }
+            }
+            StepStatus::Stalled => {
+                return out.finish(FixupExecution::Stalled, RecoveryAction::WaitForCompletion);
             }
         }
     }
@@ -1948,39 +1907,24 @@ async fn clear_stale_hint<B: Backend>(
     }
 }
 
-/// Records one split advance result without exposing partition identity.
-fn observe_split_step(step: &Result<split::Advance>) {
-    let result = match step {
-        Ok(split::Advance::Idle) => FixupStepResult::Idle,
-        Ok(split::Advance::Exposed { .. }) => FixupStepResult::Exposed,
-        Ok(split::Advance::Drained { .. }) => return,
-        Ok(split::Advance::Completed { .. }) => FixupStepResult::Completed,
-        Err(_) => FixupStepResult::Failed,
-    };
-    metrics::fixup_step(FixupKind::Split, result);
-}
-
-/// Records one merge advance result without exposing partition identity.
-fn observe_merge_step(step: &Result<merge::Advance>) {
-    let result = match step {
-        Ok(merge::Advance::Idle) => FixupStepResult::Idle,
-        Ok(merge::Advance::Began) => FixupStepResult::Began,
-        Ok(merge::Advance::Drained { .. }) => return,
-        Ok(merge::Advance::Stalled) => FixupStepResult::Stalled,
-        Ok(merge::Advance::Completed) => FixupStepResult::Completed,
-        Err(_) => FixupStepResult::Failed,
-    };
-    metrics::fixup_step(FixupKind::Merge, result);
-}
-
-/// Records one decoupled graph advance result without exposing partition identity.
-fn observe_graph_step(step: &Result<graph::Advance>) {
-    let result = match step {
-        Ok(graph::Advance::Idle) => FixupStepResult::Idle,
-        Ok(graph::Advance::Built { .. } | graph::Advance::Dropped) => FixupStepResult::Completed,
-        Err(_) => FixupStepResult::Failed,
-    };
-    metrics::fixup_step(FixupKind::Graph, result);
+/// Records one Fixup state-machine step uniformly in a single place without
+/// exposing partition identity.
+fn observe_step(kind: FixupKind, step: &maintenance_fixup::StepResult) {
+    match step {
+        Ok(outcome) => match outcome.status {
+            StepStatus::Idle { .. } => metrics::fixup_step(kind, FixupStepResult::Idle),
+            StepStatus::Began => metrics::fixup_step(kind, FixupStepResult::Began),
+            StepStatus::Exposed => metrics::fixup_step(kind, FixupStepResult::Exposed),
+            // Committed drain batches are recorded where they commit.
+            StepStatus::Drained => {}
+            StepStatus::TopologyCompleted => metrics::fixup_step(kind, FixupStepResult::Completed),
+            StepStatus::GraphCompleted { .. } => {
+                metrics::fixup_step(kind, FixupStepResult::Completed);
+            }
+            StepStatus::Stalled => metrics::fixup_step(kind, FixupStepResult::Stalled),
+        },
+        Err(_) => metrics::fixup_step(kind, FixupStepResult::Failed),
+    }
 }
 
 #[cfg(test)]

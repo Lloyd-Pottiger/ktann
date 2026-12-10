@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use ktann::api::ErrorKind;
-use ktann::storage::backend::{Backend, InsertOutcome, Mutation, ReadOps, ScanLimits, WriteTxn};
+use ktann::storage::backend::{Backend, Mutation, ReadOps, ScanLimits, WriteTxn};
 use ktann::storage::keys::KeyRange;
 use ktann_rocksdb::{BackendNamespace, RocksDbBackend, RocksDbConfig};
 use rocksdb::{MemtableFactory, OptimisticTransactionDB, Options, SliceTransform};
@@ -229,7 +229,7 @@ async fn rocksdb_adapter_preserves_the_backend_contract() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn concurrent_unique_insert_conflicts_instead_of_overwriting() {
+async fn concurrent_protected_create_conflicts_instead_of_overwriting() {
     let directory = tempfile::tempdir().expect("temporary database directory");
     let namespace = BackendNamespace::new("ktann-issue-34-insert-conflict").expect("namespace");
     let backend = RocksDbBackend::new(open_database(directory.path()), namespace).expect("backend");
@@ -238,23 +238,31 @@ async fn concurrent_unique_insert_conflicts_instead_of_overwriting() {
     let mut second = backend.begin_write().await.expect("begin second");
     assert_eq!(
         first
-            .insert(key(b"unique"), key(b"1"))
+            .get_for_update(key(b"unique"))
             .await
-            .expect("first insert"),
-        InsertOutcome::Inserted,
+            .expect("first read"),
+        None,
     );
     assert_eq!(
         second
-            .insert(key(b"unique"), key(b"2"))
+            .get_for_update(key(b"unique"))
             .await
-            .expect("second insert"),
-        InsertOutcome::Inserted,
+            .expect("second read"),
+        None,
     );
+    first
+        .put(key(b"unique"), key(b"1"))
+        .await
+        .expect("first put");
+    second
+        .put(key(b"unique"), key(b"2"))
+        .await
+        .expect("second put");
 
     first.commit().await.expect("first commit wins");
     // The loser observes RocksDB's real optimistic-conflict error, classified
     // as a retryable abort rather than a silent overwrite.
-    let error = second.commit().await.expect_err("second insert conflicts");
+    let error = second.commit().await.expect_err("second create conflicts");
     assert_eq!(error.kind(), ErrorKind::RetryableAbort);
 
     let mut read = backend.begin_read().await.expect("begin read");

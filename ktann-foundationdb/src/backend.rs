@@ -23,8 +23,8 @@ use futures_util::future::try_join_all;
 use ktann::api::{Error, ErrorKind, Result};
 use ktann::storage::TransactionSize;
 use ktann::storage::backend::{
-    AdmissionBudget, Backend, Capabilities, CommitStart, HardLimits, InsertOutcome, Mutation,
-    PreparedMutation, ReadOps, ReadTxn, ScanLimits, ScanPage, ScanPageBuilder, WriteTxn,
+    AdmissionBudget, Backend, Capabilities, CommitStart, HardLimits, Mutation, PreparedMutation,
+    ReadOps, ReadTxn, ScanLimits, ScanPage, ScanPageBuilder, WriteTxn,
 };
 use ktann::storage::keys::KeyRange;
 
@@ -313,22 +313,6 @@ impl WriteTxn for FoundationDbWriteTxn<'_> {
         self.charge(1, mutation.charged_bytes()?)?;
         apply(&self.transaction, mutation);
         Ok(())
-    }
-
-    async fn insert(&mut self, key: Bytes, value: Bytes) -> Result<InsertOutcome> {
-        let mutation = self.prepare(Mutation::Put { key, value })?;
-        let charged_bytes = mutation.charged_bytes()?;
-        let existing = self
-            .transaction
-            .get(mutation.key(), false)
-            .await
-            .map_err(map_operation_error)?;
-        if existing.is_some() {
-            return Ok(InsertOutcome::AlreadyExists);
-        }
-        self.charge(1, charged_bytes)?;
-        apply(&self.transaction, mutation);
-        Ok(InsertOutcome::Inserted)
     }
 
     async fn delete(&mut self, key: Bytes) -> Result<()> {

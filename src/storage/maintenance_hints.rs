@@ -16,6 +16,7 @@
 //! into an actionable state aborts the cleanup instead of losing the new hint.
 
 use crate::api::{Error, ErrorKind, IndexConfig, LogicalIndexId, PartitionKey, Result};
+use crate::observe::labels::FixupKind;
 use crate::storage::backend::{ReadOps, ScanLimits, WriteTxn};
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
@@ -45,7 +46,8 @@ pub(crate) fn needs_graph_maintenance(config: &IndexConfig, header: PartitionHea
     }
 }
 
-/// Returns whether one committed Header identifies actionable Structure Maintenance.
+/// Classifies one committed Header into its actionable Structure Maintenance
+/// state machine without reading any additional persistent state.
 ///
 /// The stable root never merges. Intermediate split/merge source states remain
 /// actionable regardless of count, while `ReceivingSplit` targets cannot
@@ -54,21 +56,38 @@ pub(crate) fn needs_graph_maintenance(config: &IndexConfig, header: PartitionHea
 /// `Ready` internal partitions are also actionable when they need a decoupled
 /// asynchronous graph build, drift rebuild, or below-threshold graph drop.
 #[must_use]
+pub(crate) fn classify(
+    config: &IndexConfig,
+    partition: PartitionKey,
+    header: PartitionHeader,
+) -> Option<FixupKind> {
+    match header.state() {
+        PartitionState::Ready
+            if header.entry_count() > config.max_partition_entries(header.level()) =>
+        {
+            Some(FixupKind::Split)
+        }
+        PartitionState::Ready
+            if partition != PartitionKey::ROOT
+                && header.entry_count() < config.min_partition_entries(header.level()) =>
+        {
+            Some(FixupKind::Merge)
+        }
+        PartitionState::Ready if needs_graph_maintenance(config, header) => Some(FixupKind::Graph),
+        PartitionState::DrainingSplit => Some(FixupKind::Split),
+        PartitionState::Merging => Some(FixupKind::Merge),
+        PartitionState::Ready | PartitionState::ReceivingSplit => None,
+    }
+}
+
+/// Returns whether one committed Header identifies actionable Structure Maintenance.
+#[must_use]
 pub(crate) fn is_actionable(
     config: &IndexConfig,
     partition: PartitionKey,
     header: PartitionHeader,
 ) -> bool {
-    match header.state() {
-        PartitionState::Ready => {
-            header.entry_count() > config.max_partition_entries(header.level())
-                || (partition != PartitionKey::ROOT
-                    && header.entry_count() < config.min_partition_entries(header.level()))
-                || needs_graph_maintenance(config, header)
-        }
-        PartitionState::DrainingSplit | PartitionState::Merging => true,
-        PartitionState::ReceivingSplit => false,
-    }
+    classify(config, partition, header).is_some()
 }
 
 /// Builds the typed maintenance-hint key for one partition.

@@ -13,8 +13,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bytes::Bytes;
 use ktann::api::{ErrorKind, Result};
 use ktann::storage::backend::{
-    AdmissionBudget, Backend, Capabilities, CommitStart, HardLimits, InsertOutcome, Mutation,
-    ReadOps, ReadTxn, ScanLimits, ScanPage, WriteTxn,
+    AdmissionBudget, Backend, Capabilities, CommitStart, HardLimits, Mutation, ReadOps, ReadTxn,
+    ScanLimits, ScanPage, WriteTxn,
 };
 use ktann::storage::keys::KeyRange;
 
@@ -296,19 +296,6 @@ impl<T: WriteTxn> WriteTxn for MeasuredTxn<T> {
             key.len().saturating_add(value.len()),
         );
         self.inner.put(key, value)
-    }
-
-    fn insert(
-        &mut self,
-        key: Bytes,
-        value: Bytes,
-    ) -> impl Future<Output = Result<InsertOutcome>> + Send {
-        add(&self.counters.mutation_operations, 1);
-        add(
-            &self.counters.mutation_bytes,
-            key.len().saturating_add(value.len()),
-        );
-        self.inner.insert(key, value)
     }
 
     fn delete(&mut self, key: Bytes) -> impl Future<Output = Result<()>> + Send {

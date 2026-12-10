@@ -444,6 +444,15 @@ fn runtime_and_verify_limits_fail_closed() {
             .background_hint_sweep(),
         Some(std::time::Duration::from_secs(5))
     );
+    assert_invalid(RuntimeConfig::default().with_attempts(0, 8));
+    assert_invalid(RuntimeConfig::default().with_attempts(8, 0));
+    assert_invalid(RuntimeConfig::default().with_attempts(257, 8));
+    assert_invalid(RuntimeConfig::default().with_attempts(8, 257));
+    let attempts = RuntimeConfig::default()
+        .with_attempts(1, 256)
+        .expect("attempt bounds accept 1..=256");
+    assert_eq!(attempts.fixup_attempts(), 1);
+    assert_eq!(attempts.foreground_attempts(), 256);
     assert_invalid(VerifyOptions::default().with_issue_limit(10_001));
     assert_invalid(VerifyOptions::default().with_memory_limit_bytes(1_073_741_825));
 }

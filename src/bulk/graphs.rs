@@ -15,7 +15,7 @@ use crate::api::{Error, ErrorKind, PartitionKey, Result};
 use crate::search::cache::InternalBody;
 use crate::search::local_hnsw::{
     GraphMemoryModel,
-    persistence::{GraphSource, build_records},
+    persistence::{GraphSource, build_records_direct},
 };
 use crate::search::numeric::VectorKernel;
 use crate::storage::backend::HardLimits;
@@ -156,10 +156,10 @@ pub(crate) fn build_internal_graph(
         index.config().dimension(),
         local_graph.m() as usize,
     )?;
-    let need = model.build_and_encode(index.config().metric())?;
+    let need = model.build_and_encode_direct(index.config().metric())?;
     let permit = budget.acquire(need, check)?;
     let started = Instant::now();
-    let records = build_records(
+    let records = build_records_direct(
         children,
         kernel.metric_kernel(),
         GraphSource {
@@ -171,8 +171,7 @@ pub(crate) fn build_internal_graph(
         },
         permit.bytes,
         check,
-    )?
-    .records;
+    )?;
     drop(permit);
     ::metrics::histogram!("ktann.routing.build_seconds").record(started.elapsed().as_secs_f64());
     ::metrics::counter!("ktann.routing.stored_graph_bytes").increment(records.descriptor.bytes);

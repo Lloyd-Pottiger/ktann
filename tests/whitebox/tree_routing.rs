@@ -8,8 +8,8 @@ use ktann::maintenance::routing::{
     Route, route_leaf, route_leaf_for_write, route_leaf_for_write_with_beam,
 };
 use ktann::storage::backend::{
-    Backend, CommitStart, InsertOutcome, Mutation as BackendMutation, ReadOps, ReadTxn, ScanLimits,
-    ScanPage, WriteTxn,
+    Backend, CommitStart, Mutation as BackendMutation, ReadOps, ReadTxn, ScanLimits, ScanPage,
+    WriteTxn,
 };
 use ktann::storage::keys::{self, KeyRange, LogicalKey, TreeKey};
 use ktann::storage::values::{
@@ -22,6 +22,7 @@ use crate::support::MemoryBackend;
 use crate::support::builders::{
     create_committed_tree, id, manifest, pk, read_txn, tree_key, write_txn,
 };
+use crate::support::topology_probe::header_of;
 
 fn header_key_at(tree_key: &TreeKey, partition: PartitionKey) -> LogicalKey {
     LogicalKey::Header {
@@ -159,7 +160,9 @@ async fn first_insert_creates_the_tree_and_routes_to_the_empty_root() {
     assert_eq!(route.leaf(), pk(1));
     assert_eq!(route.parent(), None);
     assert_eq!(
-        route.leaf_header(),
+        header_of(&backend, &manifest, &key, route.leaf())
+            .await
+            .expect("header"),
         PartitionHeader::new(1, 0, 0, None, PartitionTransition::Ready).expect("header")
     );
 
@@ -255,7 +258,13 @@ async fn grown_root_routes_to_the_nearest_child_and_breaks_ties() {
             .expect("tree exists");
         assert_eq!(route.leaf(), expected_leaf, "query {query}");
         assert_eq!(route.parent(), Some(pk(1)));
-        assert_eq!(route.leaf_header().level(), 1);
+        assert_eq!(
+            header_of(&backend, &manifest, &key, route.leaf())
+                .await
+                .expect("header")
+                .level(),
+            1
+        );
     }
 
     // The write path agrees with the read path on the same topology.
@@ -866,10 +875,6 @@ impl<T: WriteTxn> WriteTxn for RecordingTxn<T> {
         self.inner.put(key, value).await
     }
 
-    async fn insert(&mut self, key: Bytes, value: Bytes) -> Result<InsertOutcome> {
-        self.inner.insert(key, value).await
-    }
-
     async fn delete(&mut self, key: Bytes) -> Result<()> {
         self.inner.delete(key).await
     }
@@ -1305,4 +1310,91 @@ async fn a_drain_redirect_survives_edges_moved_to_different_parents() {
     txn.commit()
         .await
         .expect("redirect route commits without conflicting on Header(source)");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_tree_batch_mutate_coalesces_root_and_tree_manifest_reads() {
+    use ktann::api::{
+        FieldId, FieldSchema, IndexConfig, Metric, Mutation, Record, RuntimeConfig, Value,
+    };
+    use ktann::runtime::Runtime;
+
+    let backend = MemoryBackend::new();
+    let runtime = Runtime::new(backend.clone(), RuntimeConfig::read_only()).expect("runtime");
+    let cfg = IndexConfig::new(2, Metric::L2)
+        .expect("config")
+        .with_fields(vec![
+            FieldSchema::new("tenant", DataType::I64).expect("field"),
+        ])
+        .expect("fields")
+        .with_tree_key_fields(vec![FieldId(0)])
+        .expect("tree key");
+    let index = runtime
+        .create_index("multi-tree", cfg)
+        .await
+        .expect("create");
+
+    // Cold-start batch creating 6 distinct trees: coalesces all 6 Header(ROOT)
+    // checks into 1 plain `batch_get` and all 6 absent TreeManifest locks into
+    // 1 `batch_get_for_update`, with zero per-tree sequential `get` calls.
+    let cold_batch: Vec<Mutation> = (0_i64..6)
+        .map(|tenant| {
+            Mutation::Insert(
+                Record::new(
+                    Bytes::from(format!("cold-{tenant}")),
+                    vec![tenant as f32, 1.0],
+                    vec![Value::I64(tenant)],
+                )
+                .expect("record"),
+            )
+        })
+        .collect();
+    backend.reset_operation_counts();
+    index.batch_mutate(cold_batch).await.expect("cold batch");
+    let cold_counts = backend.operation_counts();
+    assert_eq!(
+        cold_counts.get, 0,
+        "expected batched root reads, got {cold_counts:?}"
+    );
+    assert_eq!(
+        cold_counts.batch_get, 1,
+        "expected 1 batched root read, got {cold_counts:?}"
+    );
+    // Only the Manifest read uses individual `get_for_update`.
+    assert_eq!(
+        cold_counts.get_for_update, 1,
+        "expected coalesced TreeManifest locks, got {cold_counts:?}"
+    );
+
+    // Steady-state batch across all 6 existing trees: 1 plain `batch_get` for
+    // all 6 root Headers and zero individual `get` calls.
+    let warm_batch: Vec<Mutation> = (0_i64..6)
+        .map(|tenant| {
+            Mutation::Insert(
+                Record::new(
+                    Bytes::from(format!("warm-{tenant}")),
+                    vec![tenant as f32, 2.0],
+                    vec![Value::I64(tenant)],
+                )
+                .expect("record"),
+            )
+        })
+        .collect();
+    backend.reset_operation_counts();
+    index.batch_mutate(warm_batch).await.expect("warm batch");
+    let warm_counts = backend.operation_counts();
+    assert_eq!(
+        warm_counts.get, 0,
+        "expected batched root reads, got {warm_counts:?}"
+    );
+    assert_eq!(
+        warm_counts.batch_get, 1,
+        "expected 1 batched root read, got {warm_counts:?}"
+    );
+    assert_eq!(
+        warm_counts.get_for_update, 1,
+        "expected only Manifest get_for_update, got {warm_counts:?}"
+    );
+
+    runtime.shutdown().await.expect("shutdown");
 }

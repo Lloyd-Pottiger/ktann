@@ -1,208 +1,47 @@
-//! Atomic Leaf Entry and Child Entry moves with bounded transaction admission.
-//! Membership, Record Locations, counts, epochs, and Synopses move together.
+//! Atomic Leaf Entry and Child Entry moves over already-locked headers.
+//! Membership, Record Locations, counts, epochs, and Synopses move together
+//! without re-reading or re-decoding partition headers inside relocation.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
 
-use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result};
-use crate::storage::backend::{AdmissionBudget, WriteTxn};
-use crate::storage::keys::{self, LogicalKey, TreeKey};
+use crate::api::{Error, ErrorKind, IndexConfig, LogicalIndexId, PartitionKey, Result};
+use crate::storage::backend::WriteTxn;
+use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::maintenance_hints;
 use crate::storage::membership::{added_entry, removed_entry};
 use crate::storage::values::{
-    ChildEntry, DrainHeader, IndexManifest, PartitionHeader, PartitionState, PartitionTransition,
-    PersistentValue, RecordLocation, ValueCodec, child_entry_digest_u128, expect_child_entry,
-    expect_drain_header, expect_header, expect_synopsis, leaf_relocation_value_sizes,
+    ChildEntry, DrainHeader, PartitionHeader, PartitionState, PartitionTransition, PersistentValue,
+    RecordLocation, ValueCodec, child_entry_digest_u128, expect_child_entry, expect_header,
+    expect_synopsis,
 };
 use crate::storage::{MutationBuilder, WriteLogicalTxn};
 
 use super::{corrupt, stage_child_delta};
 
-/// The structural movement protocol one entry-relocation batch runs under.
-///
-/// Both state machines move entries with the same atomic insert/delete,
-/// exact-count, cache-epoch, and Record Location rules; they differ only in
-/// the source and target states a move is legal between.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Movement {
-    /// A `DrainingSplit` source draining into its two persisted
-    /// `ReceivingSplit` targets (ADR 0014).
-    Split,
-    /// A `Merging` source draining into per-batch reselected `Ready` targets
+/// Already update-protected and validated leaf target metadata passed by the
+/// drain driver so relocation avoids re-reading and re-decoding target headers.
+#[derive(Clone, Debug)]
+pub enum LockedLeafTargets {
+    /// Fixed `[left, right]` `ReceivingSplit` targets with their locked
+    /// `DrainHeader` sidecars (ADR 0014).
+    Split([(PartitionKey, DrainHeader); 2]),
+    /// Revalidated `Ready` merge targets with their locked primary `Header`s
     /// (ADR 0008).
-    Merge,
+    Merge(BTreeMap<PartitionKey, PartitionHeader>),
 }
 
-impl Movement {
-    /// The only source state a move under this protocol is legal from.
-    fn source_state(self) -> PartitionState {
-        match self {
-            Self::Split => PartitionState::DrainingSplit,
-            Self::Merge => PartitionState::Merging,
-        }
-    }
-
-    /// The only target state a move under this protocol is legal into.
-    fn target_state(self) -> PartitionState {
-        match self {
-            Self::Split => PartitionState::ReceivingSplit,
-            Self::Merge => PartitionState::Ready,
-        }
-    }
-}
-
-/// Returns the largest safe single-source leaf relocation batch for one Backend budget.
-///
-/// The bound charges exact codec sizes for the current Manifest and Tree Key,
-/// the Backend adapter's per-key physical overhead, and the worst target
-/// distribution for the movement protocol. A split may touch both persisted
-/// targets; a merge may route every entry to a different Ready target.
-pub(crate) fn leaf_relocation_batch_limit(
-    manifest: &IndexManifest,
-    tree_key: &TreeKey,
-    movement: Movement,
-    budget: AdmissionBudget,
-) -> Result<usize> {
-    let charge = LeafRelocationCharge::new(manifest, tree_key, budget.mutation_key_overhead_bytes)?;
-    let mut high = budget.max_mutations.saturating_sub(1) / 3;
-    if high == 0 || !charge.fits(1, movement, budget) {
-        return Err(Error::new(ErrorKind::LimitExceeded));
-    }
-
-    // The charge is monotonic in entry count, including the split's second
-    // target at entry two, so binary search finds the exact joint count/byte
-    // bound without iterating once per admissible entry.
-    let mut low = 1_usize;
-    while low < high {
-        let middle = low + (high - low).div_ceil(2);
-        if charge.fits(middle, movement, budget) {
-            low = middle;
-        } else {
-            high = middle - 1;
-        }
-    }
-    Ok(low)
-}
-
-/// Worst-case physical mutation-byte charges for one leaf relocation.
-struct LeafRelocationCharge {
-    source_header: usize,
-    entry: usize,
-    split_target: usize,
-    ready_target: usize,
-    split_target_mutations: usize,
-    merge_target_mutations: usize,
-}
-
-impl LeafRelocationCharge {
-    /// Precomputes conservative relocation costs, including adapter overhead for every physical mutation.
-    fn new(
-        manifest: &IndexManifest,
-        tree_key: &TreeKey,
-        mutation_key_overhead_bytes: usize,
-    ) -> Result<Self> {
-        let values = leaf_relocation_value_sizes(manifest, tree_key)?;
-        let leaf_key = keys::maximum_leaf_entry_key_len(tree_key);
-        let metadata_key = keys::partition_metadata_key_len(tree_key);
-        let hint_key = keys::maintenance_hint_key_len(tree_key);
-        let location_key = keys::maximum_location_key_len();
-        let mutation = |key: usize, value: usize| {
-            key.checked_add(value)
-                .and_then(|bytes| bytes.checked_add(mutation_key_overhead_bytes))
-                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))
-        };
-        let source_header = mutation(metadata_key, values.partition_header)?;
-        let location = mutation(location_key, values.record_location)?;
-        let entry = mutation(leaf_key, values.leaf_entry)?
-            .checked_add(mutation(leaf_key, 0)?)
-            .and_then(|bytes| bytes.checked_add(location))
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-        let (synopsis, split_target_mutations) = if manifest.has_synopsis() {
-            (mutation(metadata_key, values.partition_synopsis)?, 2)
-        } else {
-            (0, 1)
-        };
-        let split_target = mutation(metadata_key, values.drain_header)?
-            .checked_add(synopsis)
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-        // A merge target is Ready and may cross an actionable threshold,
-        // adding one zero-value MaintenanceHint put or delete.
-        let ready_hint = mutation(hint_key, 0)?;
-        let ready_target = mutation(metadata_key, values.partition_header)?
-            .checked_add(synopsis)
-            .and_then(|bytes| bytes.checked_add(ready_hint))
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-        Ok(Self {
-            source_header,
-            entry,
-            split_target,
-            ready_target,
-            split_target_mutations,
-            merge_target_mutations: split_target_mutations + 1,
-        })
-    }
-
-    fn size(&self, entries: usize, movement: Movement) -> Option<(usize, usize)> {
-        let (targets, target_bytes, target_mutations) = match movement {
-            Movement::Split => (
-                entries.min(2),
-                self.split_target,
-                self.split_target_mutations,
-            ),
-            Movement::Merge => (entries, self.ready_target, self.merge_target_mutations),
-        };
-        let mutations = entries
-            .checked_mul(3)
-            .and_then(|count| targets.checked_mul(target_mutations)?.checked_add(count))
-            .and_then(|count| count.checked_add(1))?;
-        let bytes = entries
-            .checked_mul(self.entry)
-            .and_then(|bytes| targets.checked_mul(target_bytes)?.checked_add(bytes))
-            .and_then(|bytes| bytes.checked_add(self.source_header))?;
-        Some((mutations, bytes))
-    }
-
-    fn fits(&self, entries: usize, movement: Movement, budget: AdmissionBudget) -> bool {
-        matches!(
-            self.size(entries, movement),
-            Some((mutations, bytes))
-                if mutations <= budget.max_mutations && bytes <= budget.max_mutation_bytes
-        )
-    }
-}
-
-/// Stages one verbatim raw leaf entry move without re-encoding the `LeafEntry`
-/// payload: writes `raw_leaf_entry` directly to `target`, deletes the source
-/// entry, and repoints `RecordLocation`.
-fn stage_raw_leaf_move(
-    mutations: &mut MutationBuilder<'_>,
-    index: LogicalIndexId,
-    tree_key: &TreeKey,
-    source: PartitionKey,
-    entry: RawLeafDrainEntry,
-) -> Result<()> {
-    let id = entry.record_id;
-    let target = entry.target;
-    mutations.put_raw_validated(
-        LogicalKey::LeafEntry {
-            index,
-            tree_key: tree_key.clone(),
-            partition: target,
-            id: id.clone(),
-        },
-        entry.raw_leaf_entry,
-    )?;
-    mutations.delete(LogicalKey::LeafEntry {
-        index,
-        tree_key: tree_key.clone(),
-        partition: source,
-        id: id.clone(),
-    })?;
-    mutations.put(
-        LogicalKey::Location { index, id },
-        PersistentValue::RecordLocation(RecordLocation::new(tree_key.clone(), target)),
-    )
+/// Already update-protected and validated internal target metadata passed by
+/// the drain driver so relocation needs zero additional header reads.
+#[derive(Clone, Debug)]
+pub enum LockedChildTargets {
+    /// Fixed `[left, right]` `ReceivingSplit` targets with their locked
+    /// internal `Header`s.
+    Split([(PartitionKey, PartitionHeader); 2]),
+    /// Revalidated `Ready` merge targets with their locked internal `Header`s.
+    Merge(BTreeMap<PartitionKey, PartitionHeader>),
 }
 
 /// One verified raw leaf drain entry ready for verbatim relocation without
@@ -225,6 +64,225 @@ impl std::fmt::Debug for RawLeafDrainEntry {
             .field("target", &self.target)
             .finish()
     }
+}
+
+/// Stages one verbatim raw leaf entry move without re-encoding the `LeafEntry`
+/// payload: writes `raw_leaf_entry` directly to `target`, repoints
+/// `RecordLocation`, and deletes the source entry unless the caller clears the
+/// whole retiring source prefix instead.
+pub(super) fn stage_raw_leaf_move(
+    mutations: &mut MutationBuilder<'_>,
+    index: LogicalIndexId,
+    tree_key: &TreeKey,
+    source: PartitionKey,
+    entry: &RawLeafDrainEntry,
+    delete_source_entry: bool,
+) -> Result<()> {
+    let id = &entry.record_id;
+    mutations.put_raw_validated(
+        LogicalKey::LeafEntry {
+            index,
+            tree_key: tree_key.clone(),
+            partition: entry.target,
+            id: id.clone(),
+        },
+        entry.raw_leaf_entry.clone(),
+    )?;
+    if delete_source_entry {
+        mutations.delete(LogicalKey::LeafEntry {
+            index,
+            tree_key: tree_key.clone(),
+            partition: source,
+            id: id.clone(),
+        })?;
+    }
+    mutations.put(
+        LogicalKey::Location {
+            index,
+            id: id.clone(),
+        },
+        PersistentValue::RecordLocation(RecordLocation::new(tree_key.clone(), entry.target)),
+    )
+}
+
+/// Stages one `Ready` merge target's updated `Header`, updates its persistent
+/// `MaintenanceHint` across the actionable boundary, and appends `target` to
+/// `followups` when its post-move Header is actionable.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared leaf/internal merge target commit helper taking identity, header pair, and followup sink"
+)]
+fn stage_merge_target_header(
+    mutations: &mut MutationBuilder<'_>,
+    config: &IndexConfig,
+    index: LogicalIndexId,
+    tree_key: &TreeKey,
+    target: PartitionKey,
+    initial: PartitionHeader,
+    updated: PartitionHeader,
+    followups: &mut Vec<PartitionKey>,
+) -> Result<()> {
+    mutations.put(
+        LogicalKey::Header {
+            index,
+            tree_key: tree_key.clone(),
+            partition: target,
+        },
+        PersistentValue::PartitionHeader(updated),
+    )?;
+    maintenance_hints::stage_transition(
+        mutations, config, index, tree_key, target, initial, updated,
+    )?;
+    if maintenance_hints::is_actionable(config, target, updated) {
+        followups.push(target);
+    }
+    Ok(())
+}
+
+/// Update-protects and revalidates every distinct `target` Header at `level`,
+/// returning the locked Headers for relocation.
+///
+/// A target that left `Ready`, or vanished through its own completed merge,
+/// returns `Ok(None)` so the caller can reselect targets or fall back; a
+/// level mismatch is Corruption.
+pub async fn lock_ready_targets<T: WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    tree_key: &TreeKey,
+    level: u32,
+    targets: &[PartitionKey],
+) -> Result<Option<BTreeMap<PartitionKey, PartitionHeader>>> {
+    let mut targets = targets.to_vec();
+    targets.sort_unstable();
+    targets.dedup();
+    if targets.is_empty() {
+        return Ok(Some(BTreeMap::new()));
+    }
+    let index = txn.require_manifest()?.logical_index_id();
+    let keys: Vec<LogicalKey> = targets
+        .iter()
+        .map(|&partition| LogicalKey::Header {
+            index,
+            tree_key: tree_key.clone(),
+            partition,
+        })
+        .collect();
+    let mut locked = BTreeMap::new();
+    for (target, value) in targets
+        .into_iter()
+        .zip(txn.batch_get_for_update(keys).await?)
+    {
+        let Some(header) = expect_header(value)? else {
+            return Ok(None);
+        };
+        if header.level() != level {
+            return Err(corrupt());
+        }
+        if header.state() != PartitionState::Ready {
+            return Ok(None);
+        }
+        locked.insert(target, header);
+    }
+    Ok(Some(locked))
+}
+
+/// Stages verbatim moves of raw leaf entries from `source` into
+/// [`lock_ready_targets`]-locked `Ready` merge targets: every target
+/// `LeafEntry` and repointed `RecordLocation` (deleting source entries when
+/// `delete_source_entries`), plus each touched target's `Header`,
+/// `MaintenanceHint`, and widened `Synopsis`. The source Header is the
+/// caller's responsibility.
+///
+/// Returns the touched targets whose post-move Header is actionable.
+pub(super) async fn stage_merge_leaf_moves<T: WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    mutations: &mut MutationBuilder<'_>,
+    tree_key: &TreeKey,
+    source: PartitionKey,
+    locked_targets: &BTreeMap<PartitionKey, PartitionHeader>,
+    moves: &[RawLeafDrainEntry],
+    delete_source_entries: bool,
+) -> Result<Vec<PartitionKey>> {
+    let manifest = txn.require_manifest()?;
+    let index = manifest.logical_index_id();
+    let mut target_states: BTreeMap<PartitionKey, (PartitionHeader, PartitionHeader)> =
+        BTreeMap::new();
+    for entry in moves {
+        if entry.target == source {
+            return Err(corrupt());
+        }
+        if let Entry::Vacant(slot) = target_states.entry(entry.target) {
+            let &header = locked_targets.get(&entry.target).ok_or_else(corrupt)?;
+            slot.insert((header, header));
+        }
+    }
+
+    let mut synopses = BTreeMap::new();
+    if manifest.has_synopsis() && !target_states.is_empty() {
+        let read_keys: Vec<LogicalKey> = target_states
+            .keys()
+            .map(|&target| LogicalKey::Synopsis {
+                index,
+                tree_key: tree_key.clone(),
+                partition: target,
+            })
+            .collect();
+        let values = txn.batch_get_for_update(read_keys).await?;
+        if values.len() != target_states.len() {
+            return Err(Error::new(ErrorKind::Backend));
+        }
+        for (&target, value) in target_states.keys().zip(values) {
+            synopses.insert(
+                target,
+                (expect_synopsis(value)?.ok_or_else(corrupt)?, false),
+            );
+        }
+    }
+
+    let codec = ValueCodec::for_index(manifest);
+    let mut fields_buf = Vec::new();
+    for entry in moves {
+        let (_, current) = target_states.get_mut(&entry.target).ok_or_else(corrupt)?;
+        *current = added_entry(*current)?;
+        if let Some((synopsis, changed)) = synopses.get_mut(&entry.target) {
+            codec.decode_leaf_fields_into(&entry.raw_leaf_entry, &mut fields_buf)?;
+            *changed |= synopsis.expand_validated(manifest, &fields_buf);
+        }
+        stage_raw_leaf_move(
+            mutations,
+            index,
+            tree_key,
+            source,
+            entry,
+            delete_source_entries,
+        )?;
+    }
+
+    let mut followups = Vec::new();
+    for (target, (initial, current)) in target_states {
+        stage_merge_target_header(
+            mutations,
+            manifest.config(),
+            index,
+            tree_key,
+            target,
+            initial,
+            current,
+            &mut followups,
+        )?;
+    }
+    for (target, (synopsis, changed)) in synopses {
+        if changed {
+            mutations.put(
+                LogicalKey::Synopsis {
+                    index,
+                    tree_key: tree_key.clone(),
+                    partition: target,
+                },
+                PersistentValue::PartitionSynopsis(synopsis),
+            )?;
+        }
+    }
+    Ok(followups)
 }
 
 /// Re-reads one batch of leaf drain Record IDs inside the drain write
@@ -296,267 +354,169 @@ pub async fn read_raw_leaf_drain_candidates<T: WriteTxn>(
     Ok(slots)
 }
 
-/// Target metadata representation updated during raw leaf relocation: primary
-/// `Header`/`Synopsis` for `Ready` merge targets vs `DrainHeader`/`DrainSynopsis`
-/// sidecars for `ReceivingSplit` split targets (ADR 0014).
-enum LeafTargetMeta {
-    MergePrimary {
-        initial: PartitionHeader,
-        current: PartitionHeader,
-    },
-    SplitSidecar(DrainHeader),
-}
-
-impl LeafTargetMeta {
-    fn add_entry(&mut self) -> Result<()> {
-        match self {
-            Self::MergePrimary { current, .. } => {
-                *current = added_entry(*current)?;
-                Ok(())
-            }
-            Self::SplitSidecar(drain) => {
-                *drain = drain.added_entry()?;
-                Ok(())
-            }
-        }
-    }
-}
-
-/// Atomically relocates pre-validated raw `LeafEntry` bytes from a `Merging`
-/// leaf source to `Ready` targets, reading zero `VectorRecord`s and performing
-/// zero target-entry absence checks.
+/// Atomically relocates pre-validated raw `LeafEntry` bytes from a locked
+/// level-1 source (`DrainingSplit` or `Merging`) into its locked targets.
 ///
-/// Copies each `raw_leaf_entry` verbatim via `put_raw_validated` and decodes
-/// non-Tree-Key fields via `ValueCodec::decode_leaf_fields_into` only when
+/// Reads zero `VectorRecord`s, zero target `LeafEntry` absence checks, and
+/// zero `Header`/`DrainHeader` keys (the caller already update-protected
+/// `source_header` and `targets`). Only touched target synopses are read when
 /// `manifest.has_synopsis()`. Returns `(moved, followups)` where `followups`
 /// names any `Ready` merge target whose post-move Header is actionable.
-pub async fn relocate_raw_leaf_entries_with_followups<T: WriteTxn>(
+pub async fn relocate_raw_leaf_entries<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_key: &TreeKey,
     source: PartitionKey,
+    mut source_header: PartitionHeader,
+    targets: LockedLeafTargets,
     moves: Vec<RawLeafDrainEntry>,
-) -> Result<(usize, Vec<PartitionKey>)> {
-    relocate_raw_leaf_entries_inner(txn, tree_key, source, moves, Movement::Merge).await
-}
-
-/// Atomically moves pre-validated raw `LeafEntry` bytes from one
-/// `DrainingSplit` leaf into its `ReceivingSplit` targets using only their
-/// `DrainHeader` (and `DrainSynopsis` when synopsis-tracked) sidecar keys.
-///
-/// Reads zero `VectorRecord`s, zero target `Header`/`Synopsis` keys, and zero
-/// target `LeafEntry` absence checks, and copies `raw_leaf_entry` verbatim via
-/// `put_raw_validated`.
-pub async fn relocate_split_raw_leaf_entries<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    tree_key: &TreeKey,
-    source: PartitionKey,
-    moves: Vec<RawLeafDrainEntry>,
-) -> Result<usize> {
-    relocate_raw_leaf_entries_inner(txn, tree_key, source, moves, Movement::Split)
-        .await
-        .map(|(moved, _)| moved)
-}
-
-async fn relocate_raw_leaf_entries_inner<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    tree_key: &TreeKey,
-    source: PartitionKey,
-    moves: Vec<RawLeafDrainEntry>,
-    movement: Movement,
 ) -> Result<(usize, Vec<PartitionKey>)> {
     if moves.is_empty() {
         return Ok((0, Vec::new()));
     }
+    if source_header.level() != 1 {
+        return Err(corrupt());
+    }
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
+    let has_synopsis = manifest.has_synopsis();
+
     let mut seen_ids = BTreeSet::new();
-    let mut targets = BTreeSet::new();
     for entry in &moves {
         if source == entry.target || !seen_ids.insert(entry.record_id.as_ref()) {
             return Err(corrupt());
         }
-        targets.insert(entry.target);
     }
     drop(seen_ids);
-
-    let is_split = movement == Movement::Split;
-    let has_synopsis = manifest.has_synopsis();
-    // FDB conflict isolation: split leaf drain reads ONLY `DrainHeader(target)`
-    // (validating `drain_header.source() == source`) and optional `DrainSynopsis`,
-    // never `Header(target)`, so draining does not conflict with foreground writes.
-    let per_target_reads = 1 + usize::from(has_synopsis);
-    let mut read_keys = Vec::with_capacity(1 + targets.len() * per_target_reads);
-    read_keys.push(LogicalKey::Header {
-        index,
-        tree_key: tree_key.clone(),
-        partition: source,
-    });
-    for &target in &targets {
-        if is_split {
-            read_keys.push(LogicalKey::DrainHeader {
-                index,
-                tree_key: tree_key.clone(),
-                partition: target,
-            });
-            if has_synopsis {
-                read_keys.push(LogicalKey::DrainSynopsis {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition: target,
-                });
-            }
-        } else {
-            read_keys.push(LogicalKey::Header {
-                index,
-                tree_key: tree_key.clone(),
-                partition: target,
-            });
-            if has_synopsis {
-                read_keys.push(LogicalKey::Synopsis {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition: target,
-                });
-            }
-        }
-    }
-
-    let mut values = txn.batch_get_for_update(read_keys).await?.into_iter();
-    let Some(source_value) = values.next() else {
-        return Err(Error::new(ErrorKind::Backend));
-    };
-    let mut source_header = expect_header(source_value)?.ok_or_else(corrupt)?;
-    if source_header.level() != 1 || source_header.state() != movement.source_state() {
-        return Err(corrupt());
-    }
-    if is_split {
-        let PartitionTransition::DrainingSplit { left, right } = source_header.transition() else {
-            return Err(corrupt());
-        };
-        if targets.iter().any(|&t| t != left && t != right) {
-            return Err(corrupt());
-        }
-    }
-
-    let mut target_meta = BTreeMap::new();
-    let mut synopses = BTreeMap::new();
-    for &target in &targets {
-        let meta = if is_split {
-            let Some(drain_header_value) = values.next() else {
-                return Err(Error::new(ErrorKind::Backend));
-            };
-            let drain_header = expect_drain_header(drain_header_value)?.ok_or_else(corrupt)?;
-            if drain_header.source() != source {
-                return Err(corrupt());
-            }
-            LeafTargetMeta::SplitSidecar(drain_header)
-        } else {
-            let Some(value) = values.next() else {
-                return Err(Error::new(ErrorKind::Backend));
-            };
-            let header = expect_header(value)?.ok_or_else(corrupt)?;
-            if header.level() != 1 || header.state() != PartitionState::Ready {
-                return Err(corrupt());
-            }
-            LeafTargetMeta::MergePrimary {
-                initial: header,
-                current: header,
-            }
-        };
-        target_meta.insert(target, meta);
-        if has_synopsis {
-            let Some(synopsis_value) = values.next() else {
-                return Err(Error::new(ErrorKind::Backend));
-            };
-            synopses.insert(
-                target,
-                (expect_synopsis(synopsis_value)?.ok_or_else(corrupt)?, false),
-            );
-        }
-    }
 
     let codec = ValueCodec::for_index(manifest);
     let mut fields_buf = Vec::new();
     let moved = moves.len();
-    let mut mutations = txn.mutations();
-    for entry in moves {
-        source_header = removed_entry(source_header)?;
-        target_meta
-            .get_mut(&entry.target)
-            .ok_or_else(corrupt)?
-            .add_entry()?;
-        if has_synopsis {
-            codec.decode_leaf_fields_into(&entry.raw_leaf_entry, &mut fields_buf)?;
-            let (synopsis, changed) = synopses.get_mut(&entry.target).ok_or_else(corrupt)?;
-            *changed |= synopsis.expand_validated(manifest, &fields_buf);
+    let mut followups = Vec::new();
+
+    match targets {
+        LockedLeafTargets::Split([(left, left_drain), (right, right_drain)]) => {
+            let PartitionTransition::DrainingSplit { left: l, right: r } =
+                source_header.transition()
+            else {
+                return Err(corrupt());
+            };
+            if left != l
+                || right != r
+                || left_drain.source() != source
+                || right_drain.source() != source
+            {
+                return Err(corrupt());
+            }
+            let target_keys = [left, right];
+            let mut touched = [false, false];
+            for entry in &moves {
+                if entry.target == left {
+                    touched[0] = true;
+                } else if entry.target == right {
+                    touched[1] = true;
+                } else {
+                    return Err(corrupt());
+                }
+            }
+
+            let mut synopses = [None, None];
+            if has_synopsis {
+                let mut read_keys = Vec::with_capacity(2);
+                for (slot, &target) in target_keys.iter().enumerate() {
+                    if touched[slot] {
+                        read_keys.push(LogicalKey::DrainSynopsis {
+                            index,
+                            tree_key: tree_key.clone(),
+                            partition: target,
+                        });
+                    }
+                }
+                let mut values = txn.batch_get_for_update(read_keys).await?.into_iter();
+                for (slot, is_touched) in touched.into_iter().enumerate() {
+                    if is_touched {
+                        let Some(val) = values.next() else {
+                            return Err(Error::new(ErrorKind::Backend));
+                        };
+                        synopses[slot] = Some((expect_synopsis(val)?.ok_or_else(corrupt)?, false));
+                    }
+                }
+            }
+
+            let mut drain_headers = [left_drain, right_drain];
+            let mut mutations = txn.mutations();
+            for entry in moves {
+                let slot = usize::from(entry.target == right);
+                source_header = removed_entry(source_header)?;
+                drain_headers[slot] = drain_headers[slot].added_entry()?;
+                if let Some((synopsis, changed)) = &mut synopses[slot] {
+                    codec.decode_leaf_fields_into(&entry.raw_leaf_entry, &mut fields_buf)?;
+                    *changed |= synopsis.expand_validated(manifest, &fields_buf);
+                }
+                stage_raw_leaf_move(&mut mutations, index, tree_key, source, &entry, true)?;
+            }
+
+            mutations.put(
+                LogicalKey::Header {
+                    index,
+                    tree_key: tree_key.clone(),
+                    partition: source,
+                },
+                PersistentValue::PartitionHeader(source_header),
+            )?;
+            for (slot, &target) in target_keys.iter().enumerate() {
+                if touched[slot] {
+                    mutations.put(
+                        LogicalKey::DrainHeader {
+                            index,
+                            tree_key: tree_key.clone(),
+                            partition: target,
+                        },
+                        PersistentValue::DrainHeader(drain_headers[slot]),
+                    )?;
+                    if let Some((synopsis, true)) = synopses[slot].take() {
+                        mutations.put(
+                            LogicalKey::DrainSynopsis {
+                                index,
+                                tree_key: tree_key.clone(),
+                                partition: target,
+                            },
+                            PersistentValue::PartitionSynopsis(synopsis),
+                        )?;
+                    }
+                }
+            }
+            txn.apply_final(mutations).await?;
         }
-        stage_raw_leaf_move(&mut mutations, index, tree_key, source, entry)?;
+        LockedLeafTargets::Merge(locked_targets) => {
+            if !matches!(source_header.transition(), PartitionTransition::Merging) {
+                return Err(corrupt());
+            }
+            for _ in &moves {
+                source_header = removed_entry(source_header)?;
+            }
+            let mut mutations = txn.mutations();
+            mutations.put(
+                LogicalKey::Header {
+                    index,
+                    tree_key: tree_key.clone(),
+                    partition: source,
+                },
+                PersistentValue::PartitionHeader(source_header),
+            )?;
+            followups = stage_merge_leaf_moves(
+                txn,
+                &mut mutations,
+                tree_key,
+                source,
+                &locked_targets,
+                &moves,
+                true,
+            )
+            .await?;
+            txn.apply_final(mutations).await?;
+        }
     }
 
-    mutations.put(
-        LogicalKey::Header {
-            index,
-            tree_key: tree_key.clone(),
-            partition: source,
-        },
-        PersistentValue::PartitionHeader(source_header),
-    )?;
-    let mut followups = Vec::new();
-    for (target, meta) in target_meta {
-        match meta {
-            LeafTargetMeta::MergePrimary { initial, current } => {
-                mutations.put(
-                    LogicalKey::Header {
-                        index,
-                        tree_key: tree_key.clone(),
-                        partition: target,
-                    },
-                    PersistentValue::PartitionHeader(current),
-                )?;
-                maintenance_hints::stage_transition(
-                    &mut mutations,
-                    manifest.config(),
-                    index,
-                    tree_key,
-                    target,
-                    initial,
-                    current,
-                )?;
-                if maintenance_hints::is_actionable(manifest.config(), target, current) {
-                    followups.push(target);
-                }
-            }
-            LeafTargetMeta::SplitSidecar(drain_header) => {
-                mutations.put(
-                    LogicalKey::DrainHeader {
-                        index,
-                        tree_key: tree_key.clone(),
-                        partition: target,
-                    },
-                    PersistentValue::DrainHeader(drain_header),
-                )?;
-            }
-        }
-    }
-    for (target, (synopsis, changed)) in synopses {
-        if changed {
-            let key = if is_split {
-                LogicalKey::DrainSynopsis {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition: target,
-                }
-            } else {
-                LogicalKey::Synopsis {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition: target,
-                }
-            };
-            mutations.put(key, PersistentValue::PartitionSynopsis(synopsis))?;
-        }
-    }
-    txn.apply_final(mutations).await?;
     Ok((moved, followups))
 }
 
@@ -591,41 +551,27 @@ pub async fn read_child_drain_candidates<T: WriteTxn>(
     Ok(slots)
 }
 
-/// Atomically moves one batch of verified `(child, entry, target)` Child Entries
-/// from the draining source to their chosen targets.
+/// Atomically moves one batch of verified `(child, entry, target)` Child
+/// Entries from a locked internal source (`level > 1`) into its locked targets.
 ///
-/// Internal movement applies the same exact source-delete/target-insert rule
-/// as leaf movement and updates both exact Header counts and cache epochs —
-/// read and written once per partition per batch — but touches neither Record
-/// Location, Vector Record, nor Synopsis (ADR 0014): exact Child Entry
-/// ownership is the coordination point between adjacent-level maintenance.
-/// The source and every target must be in the states `movement` names, and
-/// every target must sit at the source's level: exact Child Entry ownership
-/// holds only while movement runs inside one structural protocol. Returns the
-/// number of moved entries.
+/// Performs zero additional reads: the caller already update-protected
+/// `source_header` and `targets`. Updates exact counts, `ChildDelta`s, and
+/// `child_digest`s atomically, returning `(moved, followups)` where `followups`
+/// names any `Ready` merge target whose post-move Header is actionable.
 pub async fn relocate_child_entries<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_key: &TreeKey,
     source: PartitionKey,
+    source_header: PartitionHeader,
+    targets: LockedChildTargets,
     moves: Vec<(PartitionKey, ChildEntry, PartitionKey)>,
-    movement: Movement,
-) -> Result<usize> {
-    relocate_child_entries_with_followups(txn, tree_key, source, moves, movement)
-        .await
-        .map(|(moved, _)| moved)
-}
-
-/// Internal [`relocate_child_entries`] returning any `Ready` merge targets
-/// whose post-move Header is actionable for follow-up maintenance admission.
-pub(crate) async fn relocate_child_entries_with_followups<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    tree_key: &TreeKey,
-    source: PartitionKey,
-    moves: Vec<(PartitionKey, ChildEntry, PartitionKey)>,
-    movement: Movement,
 ) -> Result<(usize, Vec<PartitionKey>)> {
     if moves.is_empty() {
         return Ok((0, Vec::new()));
+    }
+    let level = source_header.level();
+    if level <= 1 {
+        return Err(corrupt());
     }
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
@@ -636,69 +582,58 @@ pub(crate) async fn relocate_child_entries_with_followups<T: WriteTxn>(
             return Err(corrupt());
         }
     }
-    let mut targets: Vec<PartitionKey> = moves.iter().map(|&(_, _, target)| target).collect();
-    targets.sort_unstable();
-    targets.dedup();
-    let mut read_keys = Vec::with_capacity(targets.len() + 1);
-    for target in &targets {
-        read_keys.push(LogicalKey::Header {
-            index,
-            tree_key: tree_key.clone(),
-            partition: *target,
-        });
-    }
-    read_keys.push(LogicalKey::Header {
-        index,
-        tree_key: tree_key.clone(),
-        partition: source,
-    });
-    let mut values = txn.batch_get_for_update(read_keys).await?.into_iter();
-    let mut target_headers = BTreeMap::new();
-    for &target in &targets {
-        let Some(value) = values.next() else {
-            return Err(Error::new(ErrorKind::Backend));
-        };
-        let header = expect_header(value)?.ok_or_else(corrupt)?;
-        if header.state() != movement.target_state() {
-            return Err(corrupt());
+    drop(seen_children);
+
+    let (is_merge, target_headers): (bool, BTreeMap<PartitionKey, PartitionHeader>) = match targets
+    {
+        LockedChildTargets::Split([(left, left_header), (right, right_header)]) => {
+            let PartitionTransition::DrainingSplit { left: l, right: r } =
+                source_header.transition()
+            else {
+                return Err(corrupt());
+            };
+            if left != l || right != r {
+                return Err(corrupt());
+            }
+            for header in [left_header, right_header] {
+                if header.level() != level
+                    || !matches!(
+                        header.transition(),
+                        PartitionTransition::ReceivingSplit { source: s } if s == source
+                    )
+                {
+                    return Err(corrupt());
+                }
+            }
+            let mut map = BTreeMap::new();
+            for &(_, _, target) in &moves {
+                if target == left {
+                    map.insert(left, left_header);
+                } else if target == right {
+                    map.insert(right, right_header);
+                } else {
+                    return Err(corrupt());
+                }
+            }
+            (false, map)
         }
-        if movement == Movement::Split
-            && !matches!(
-                header.transition(),
-                PartitionTransition::ReceivingSplit { source: s } if s == source
-            )
-        {
-            return Err(corrupt());
+        LockedChildTargets::Merge(locked_targets) => {
+            if !matches!(source_header.transition(), PartitionTransition::Merging) {
+                return Err(corrupt());
+            }
+            let mut map = BTreeMap::new();
+            for &(_, _, target) in &moves {
+                if let Entry::Vacant(slot) = map.entry(target) {
+                    let &header = locked_targets.get(&target).ok_or_else(corrupt)?;
+                    if header.level() != level || header.state() != PartitionState::Ready {
+                        return Err(corrupt());
+                    }
+                    slot.insert(header);
+                }
+            }
+            (true, map)
         }
-        target_headers.insert(target, header);
-    }
-    let initial_target_headers = if movement == Movement::Merge {
-        target_headers.clone()
-    } else {
-        BTreeMap::new()
     };
-    let Some(source_value) = values.next() else {
-        return Err(Error::new(ErrorKind::Backend));
-    };
-    let source_header = expect_header(source_value)?.ok_or_else(corrupt)?;
-    // Movement is legal only inside the named protocol: the source must be
-    // draining into exactly these targets at an internal level (`level > 1`).
-    if source_header.level() <= 1 || source_header.state() != movement.source_state() {
-        return Err(corrupt());
-    }
-    if movement == Movement::Split {
-        let PartitionTransition::DrainingSplit { left, right } = source_header.transition() else {
-            return Err(corrupt());
-        };
-        if targets.iter().any(|&t| t != left && t != right) {
-            return Err(corrupt());
-        }
-    }
-    for target_header in target_headers.values() {
-        if target_header.level() != source_header.level() {
-            return Err(corrupt());
-        }
-    }
 
     let moved = moves.len();
     let moved_u32 = u32::try_from(moved).map_err(|_| corrupt())?;
@@ -752,11 +687,11 @@ pub(crate) async fn relocate_child_entries_with_followups<T: WriteTxn>(
         PersistentValue::PartitionHeader(source_header),
     )?;
     let mut followups = Vec::new();
-    for (target, header) in target_headers {
+    for (target, initial) in target_headers {
         let (mut added, digest_added) = target_deltas.remove(&target).ok_or_else(corrupt)?;
         added.sort_unstable();
         let added_u32 = u32::try_from(added.len()).map_err(|_| corrupt())?;
-        let updated = header.apply_internal_membership_commit(added_u32, 0, digest_added, 0)?;
+        let updated = initial.apply_internal_membership_commit(added_u32, 0, digest_added, 0)?;
         stage_child_delta(
             &mut mutations,
             index,
@@ -766,16 +701,8 @@ pub(crate) async fn relocate_child_entries_with_followups<T: WriteTxn>(
             added,
             Vec::new(),
         )?;
-        mutations.put(
-            LogicalKey::Header {
-                index,
-                tree_key: tree_key.clone(),
-                partition: target,
-            },
-            PersistentValue::PartitionHeader(updated),
-        )?;
-        if let Some(&initial) = initial_target_headers.get(&target) {
-            maintenance_hints::stage_transition(
+        if is_merge {
+            stage_merge_target_header(
                 &mut mutations,
                 manifest.config(),
                 index,
@@ -783,10 +710,17 @@ pub(crate) async fn relocate_child_entries_with_followups<T: WriteTxn>(
                 target,
                 initial,
                 updated,
+                &mut followups,
             )?;
-            if maintenance_hints::is_actionable(manifest.config(), target, updated) {
-                followups.push(target);
-            }
+        } else {
+            mutations.put(
+                LogicalKey::Header {
+                    index,
+                    tree_key: tree_key.clone(),
+                    partition: target,
+                },
+                PersistentValue::PartitionHeader(updated),
+            )?;
         }
     }
     txn.apply_final(mutations).await?;
@@ -795,174 +729,40 @@ pub(crate) async fn relocate_child_entries_with_followups<T: WriteTxn>(
 
 #[cfg(test)]
 mod tests {
-    use crate::api::{DataType, FieldSchema, IndexConfig, LogicalIndexId, Metric, SynopsisConfig};
-    use crate::storage::backend::AdmissionBudget;
-    use crate::storage::keys::TreeKey;
-    use crate::storage::values::{IndexLifecycle, IndexManifest};
+    use std::collections::BTreeMap;
 
-    use super::{LeafRelocationCharge, Movement, leaf_relocation_batch_limit};
+    use bytes::Bytes;
 
-    fn manifest() -> IndexManifest {
-        let config = IndexConfig::new(128, Metric::L2)
-            .expect("valid dimension")
-            .with_fields(vec![
-                FieldSchema::new("first", DataType::I64).expect("field"),
-                FieldSchema::new("second", DataType::String)
-                    .expect("field")
-                    .with_synopsis(SynopsisConfig::MinMaxBloom {
-                        expected_distinct: std::num::NonZeroU32::new(128).expect("nonzero"),
-                        false_positive_rate: 0.01,
-                    })
-                    .expect("bloom"),
-            ])
-            .expect("valid fields");
-        IndexManifest::new(
-            IndexLifecycle::Active,
-            LogicalIndexId::new(1).expect("nonzero"),
-            config,
-            [0; 32],
-        )
-        .expect("valid manifest")
-    }
+    use crate::api::{DataType, ErrorKind, FieldSchema, IndexConfig, Metric, Value};
+    use crate::search::rabitq::ValidatedRaBitQ;
+    use crate::storage::WriteLogicalTxn;
+    use crate::storage::backend::{AdmissionBudget, HardLimits};
+    use crate::storage::keys::{self, LogicalKey, TreeKey};
+    use crate::storage::test_support::{id, pk};
+    use crate::storage::values::{
+        DrainHeader, IndexLifecycle, IndexManifest, LeafEntry, PartitionHeader, PartitionSynopsis,
+        PartitionTransition, PersistentValue, RecordLocation, ValueCodec,
+    };
 
-    fn tree_key() -> TreeKey {
-        TreeKey::encode(&[], &[]).expect("empty Tree Key")
-    }
-
-    fn budget(mutations: usize, bytes: usize, overhead: usize) -> AdmissionBudget {
-        AdmissionBudget {
-            max_mutations: mutations,
-            max_mutation_bytes: bytes,
-            mutation_key_overhead_bytes: overhead,
-        }
-    }
-
-    #[test]
-    fn leaf_relocation_requires_room_for_one_complete_move() {
-        let manifest = manifest();
-        let tree_key = tree_key();
-        let overhead = 17;
-        for movement in [Movement::Split, Movement::Merge] {
-            let charge = LeafRelocationCharge::new(&manifest, &tree_key, overhead).expect("charge");
-            let (mutations, bytes) = charge.size(1, movement).expect("one move fits usize");
-            assert_eq!(
-                leaf_relocation_batch_limit(
-                    &manifest,
-                    &tree_key,
-                    movement,
-                    budget(mutations, bytes, overhead),
-                )
-                .expect("one move is admissible"),
-                1
-            );
-            assert!(
-                leaf_relocation_batch_limit(
-                    &manifest,
-                    &tree_key,
-                    movement,
-                    budget(mutations - 1, bytes, overhead),
-                )
-                .is_err()
-            );
-            assert!(
-                leaf_relocation_batch_limit(
-                    &manifest,
-                    &tree_key,
-                    movement,
-                    budget(mutations, bytes - 1, overhead),
-                )
-                .is_err()
-            );
-        }
-    }
-
-    #[test]
-    fn leaf_relocation_uses_exact_count_and_byte_boundaries() {
-        let manifest = manifest();
-        let tree_key = tree_key();
-        let overhead = 23;
-        let entries = 37;
-        for movement in [Movement::Split, Movement::Merge] {
-            let charge = LeafRelocationCharge::new(&manifest, &tree_key, overhead).expect("charge");
-            let (mutations, bytes) = charge
-                .size(entries, movement)
-                .expect("test batch fits usize");
-            assert_eq!(
-                leaf_relocation_batch_limit(
-                    &manifest,
-                    &tree_key,
-                    movement,
-                    budget(mutations, usize::MAX, overhead),
-                )
-                .expect("exact count budget"),
-                entries
-            );
-            assert_eq!(
-                leaf_relocation_batch_limit(
-                    &manifest,
-                    &tree_key,
-                    movement,
-                    budget(usize::MAX, bytes, overhead),
-                )
-                .expect("exact byte budget"),
-                entries
-            );
-            assert_eq!(
-                leaf_relocation_batch_limit(
-                    &manifest,
-                    &tree_key,
-                    movement,
-                    budget(mutations - 1, usize::MAX, overhead),
-                )
-                .expect("one fewer mutation"),
-                entries - 1
-            );
-            assert_eq!(
-                leaf_relocation_batch_limit(
-                    &manifest,
-                    &tree_key,
-                    movement,
-                    budget(usize::MAX, bytes - 1, overhead),
-                )
-                .expect("one fewer byte"),
-                entries - 1
-            );
-        }
-    }
-
-    #[test]
-    fn leaf_relocation_selects_the_largest_jointly_admissible_batch() {
-        let manifest = manifest();
-        let tree_key = tree_key();
-        let budget = budget(10_000, 1 << 20, 263);
-        for movement in [Movement::Split, Movement::Merge] {
-            let limit = leaf_relocation_batch_limit(&manifest, &tree_key, movement, budget)
-                .expect("production-sized budget admits a move");
-            let charge =
-                LeafRelocationCharge::new(&manifest, &tree_key, budget.mutation_key_overhead_bytes)
-                    .expect("charge");
-            assert!(charge.fits(limit, movement, budget));
-            assert!(!charge.fits(limit + 1, movement, budget));
-        }
-    }
+    use super::{
+        LockedLeafTargets, RawLeafDrainEntry, read_raw_leaf_drain_candidates,
+        relocate_raw_leaf_entries,
+    };
 
     #[derive(Default)]
     struct RawRelocTxn {
-        data: std::collections::BTreeMap<bytes::Bytes, bytes::Bytes>,
-        protected: Vec<bytes::Bytes>,
-        plain_reads: Vec<bytes::Bytes>,
+        data: BTreeMap<Bytes, Bytes>,
+        protected: Vec<Bytes>,
+        plain_reads: Vec<Bytes>,
     }
 
     impl crate::storage::backend::ReadOps for RawRelocTxn {
-        async fn get(&mut self, key: bytes::Bytes) -> crate::api::Result<Option<bytes::Bytes>> {
+        async fn get(&mut self, key: Bytes) -> crate::api::Result<Option<Bytes>> {
             self.plain_reads.push(key.clone());
             Ok(self.data.get(&key).cloned())
         }
 
-        async fn batch_get(
-            &mut self,
-            keys: Vec<bytes::Bytes>,
-        ) -> crate::api::Result<Vec<Option<bytes::Bytes>>> {
+        async fn batch_get(&mut self, keys: Vec<Bytes>) -> crate::api::Result<Vec<Option<Bytes>>> {
             self.plain_reads.extend(keys.iter().cloned());
             Ok(keys.iter().map(|k| self.data.get(k).cloned()).collect())
         }
@@ -985,36 +785,25 @@ mod tests {
     }
 
     impl crate::storage::backend::WriteTxn for RawRelocTxn {
-        async fn get_for_update(
-            &mut self,
-            key: bytes::Bytes,
-        ) -> crate::api::Result<Option<bytes::Bytes>> {
+        async fn get_for_update(&mut self, key: Bytes) -> crate::api::Result<Option<Bytes>> {
             self.protected.push(key.clone());
             Ok(self.data.get(&key).cloned())
         }
 
         async fn batch_get_for_update(
             &mut self,
-            keys: Vec<bytes::Bytes>,
-        ) -> crate::api::Result<Vec<Option<bytes::Bytes>>> {
+            keys: Vec<Bytes>,
+        ) -> crate::api::Result<Vec<Option<Bytes>>> {
             self.protected.extend(keys.iter().cloned());
             Ok(keys.iter().map(|k| self.data.get(k).cloned()).collect())
         }
 
-        async fn put(&mut self, key: bytes::Bytes, value: bytes::Bytes) -> crate::api::Result<()> {
+        async fn put(&mut self, key: Bytes, value: Bytes) -> crate::api::Result<()> {
             self.data.insert(key, value);
             Ok(())
         }
 
-        async fn insert(
-            &mut self,
-            _: bytes::Bytes,
-            _: bytes::Bytes,
-        ) -> crate::api::Result<crate::storage::backend::InsertOutcome> {
-            unreachable!()
-        }
-
-        async fn delete(&mut self, key: bytes::Bytes) -> crate::api::Result<()> {
+        async fn delete(&mut self, key: Bytes) -> crate::api::Result<()> {
             self.data.remove(&key);
             Ok(())
         }
@@ -1054,23 +843,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn raw_leaf_relocation_moves_split_and_merge_entries_verbatim_without_record_reads() {
-        use bytes::Bytes;
-
-        use crate::api::{ErrorKind, Value};
-        use crate::search::rabitq::ValidatedRaBitQ;
-        use crate::storage::WriteLogicalTxn;
-        use crate::storage::backend::HardLimits;
-        use crate::storage::keys::{self, LogicalKey};
-        use crate::storage::test_support::{id, pk};
-        use crate::storage::values::{
-            DrainHeader, LeafEntry, PartitionHeader, PartitionSynopsis, PartitionTransition,
-            PersistentValue, RecordLocation, ValueCodec,
+    async fn raw_leaf_relocation_moves_split_and_merge_entries_verbatim_without_redundant_reads() {
+        let tk = TreeKey::encode(&[], &[]).expect("empty Tree Key");
+        let limits = HardLimits {
+            max_key_bytes: 1_024,
+            max_value_bytes: 4_096,
         };
-
-        use super::{
-            RawLeafDrainEntry, read_raw_leaf_drain_candidates,
-            relocate_raw_leaf_entries_with_followups, relocate_split_raw_leaf_entries,
+        let bud = AdmissionBudget {
+            max_mutations: 128,
+            max_mutation_bytes: 65_536,
+            mutation_key_overhead_bytes: 0,
         };
 
         for with_synopsis in [false, true] {
@@ -1085,12 +867,6 @@ mod tests {
             }
             let manifest = IndexManifest::new(IndexLifecycle::Active, id(7), cfg, [3; 32]).unwrap();
             let codec = ValueCodec::for_index(&manifest);
-            let tk = tree_key();
-            let limits = HardLimits {
-                max_key_bytes: 1_024,
-                max_value_bytes: 4_096,
-            };
-            let bud = budget(128, 65_536, 0);
 
             let make_raw_leaf = |field_val: i64| -> Bytes {
                 let fields = if with_synopsis {
@@ -1119,38 +895,20 @@ mod tests {
             let raw_e1 = make_raw_leaf(10);
             let raw_e2 = make_raw_leaf(40);
 
-            put_kv(
-                &mut raw,
-                &LogicalKey::Header {
-                    index: id(7),
-                    tree_key: tk.clone(),
-                    partition: pk(1),
+            let split_source_header = PartitionHeader::new(
+                1,
+                2,
+                1,
+                None,
+                PartitionTransition::DrainingSplit {
+                    left: pk(2),
+                    right: pk(3),
                 },
-                &PersistentValue::PartitionHeader(
-                    PartitionHeader::new(
-                        1,
-                        2,
-                        1,
-                        None,
-                        PartitionTransition::DrainingSplit {
-                            left: pk(2),
-                            right: pk(3),
-                        },
-                    )
-                    .unwrap(),
-                ),
-            );
-            for target in [pk(2), pk(3)] {
-                put_kv(
-                    &mut raw,
-                    &LogicalKey::DrainHeader {
-                        index: id(7),
-                        tree_key: tk.clone(),
-                        partition: target,
-                    },
-                    &PersistentValue::DrainHeader(DrainHeader::empty(pk(1))),
-                );
-                if with_synopsis {
+            )
+            .unwrap();
+            let drain_empty = DrainHeader::empty(pk(1));
+            if with_synopsis {
+                for target in [pk(2), pk(3)] {
                     put_kv(
                         &mut raw,
                         &LogicalKey::DrainSynopsis {
@@ -1176,8 +934,8 @@ mod tests {
                     &PersistentValue::RecordLocation(RecordLocation::new(tk.clone(), pk(1))),
                 );
             }
-            // Deliberately seed NO `VectorRecord` rows so any VectorRecord read
-            // or absence failure is immediately caught.
+            // Deliberately omit VectorRecord, source Header, and DrainHeader rows
+            // from `raw.data` to prove relocation never re-reads locked headers.
             let mut txn = WriteLogicalTxn::for_index(raw, &manifest, limits, bud);
             let ids = [r1.clone(), gone.clone(), r2.clone()];
             let targets = [pk(2), pk(2), pk(3)];
@@ -1201,23 +959,31 @@ mod tests {
                 })
                 .collect();
 
-            let moved = relocate_split_raw_leaf_entries(&mut txn, &tk, pk(1), candidates)
-                .await
-                .expect("split raw relocate");
+            let (moved, followups) = relocate_raw_leaf_entries(
+                &mut txn,
+                &tk,
+                pk(1),
+                split_source_header,
+                LockedLeafTargets::Split([(pk(2), drain_empty), (pk(3), drain_empty)]),
+                candidates,
+            )
+            .await
+            .expect("split raw relocate");
             assert_eq!(moved, 2);
+            assert!(followups.is_empty());
 
             let after = txn.into_raw();
-            // Zero VectorRecord reads, zero target LeafEntry absence checks,
-            // zero target primary Header reads.
             assert!(after.plain_reads.is_empty());
             for (rid, target) in [(&r1, pk(2)), (&r2, pk(3))] {
                 let rec_k = Bytes::from(keys::record_key(id(7), rid).unwrap());
                 let target_leaf_k =
                     Bytes::from(keys::leaf_entry_key(id(7), &tk, target, rid).unwrap());
                 let target_hdr_k = Bytes::from(keys::header_key(id(7), &tk, target));
+                let target_drain_k = Bytes::from(keys::drain_header_key(id(7), &tk, target));
                 assert!(!after.protected.contains(&rec_k));
                 assert!(!after.protected.contains(&target_leaf_k));
                 assert!(!after.protected.contains(&target_hdr_k));
+                assert!(!after.protected.contains(&target_drain_k));
                 assert!(!after.data.contains_key(&Bytes::from(
                     keys::leaf_entry_key(id(7), &tk, pk(1), rid).unwrap()
                 )));
@@ -1258,31 +1024,10 @@ mod tests {
 
             // ---- Merge raw relocation (with actionable followup + hint) ----
             let mut merge_raw = RawRelocTxn::default();
-            put_kv(
-                &mut merge_raw,
-                &LogicalKey::Header {
-                    index: id(7),
-                    tree_key: tk.clone(),
-                    partition: pk(4),
-                },
-                &PersistentValue::PartitionHeader(
-                    PartitionHeader::new(1, 1, 1, Some(pk(1)), PartitionTransition::Merging)
-                        .unwrap(),
-                ),
-            );
-            // Target pk(5) is Ready at max (2); receiving 1 entry crosses > max (3)
-            // and must stage a MaintenanceHint + return pk(5) in followups.
-            put_kv(
-                &mut merge_raw,
-                &LogicalKey::Header {
-                    index: id(7),
-                    tree_key: tk.clone(),
-                    partition: pk(5),
-                },
-                &PersistentValue::PartitionHeader(
-                    PartitionHeader::new(1, 2, 1, Some(pk(1)), PartitionTransition::Ready).unwrap(),
-                ),
-            );
+            let merge_source_header =
+                PartitionHeader::new(1, 1, 1, Some(pk(1)), PartitionTransition::Merging).unwrap();
+            let merge_target_header =
+                PartitionHeader::new(1, 2, 1, Some(pk(1)), PartitionTransition::Ready).unwrap();
             if with_synopsis {
                 put_kv(
                     &mut merge_raw,
@@ -1313,10 +1058,16 @@ mod tests {
                 raw_leaf_entry: raw_e1.clone(),
                 target: pk(5),
             }];
-            let (moved, followups) =
-                relocate_raw_leaf_entries_with_followups(&mut merge_txn, &tk, pk(4), moves)
-                    .await
-                    .expect("merge raw relocate");
+            let (moved, followups) = relocate_raw_leaf_entries(
+                &mut merge_txn,
+                &tk,
+                pk(4),
+                merge_source_header,
+                LockedLeafTargets::Merge(BTreeMap::from([(pk(5), merge_target_header)])),
+                moves,
+            )
+            .await
+            .expect("merge raw relocate");
             assert_eq!(moved, 1);
             assert_eq!(followups, vec![pk(5)]);
 
@@ -1325,6 +1076,11 @@ mod tests {
             assert!(!after_merge.protected.contains(&Bytes::from(
                 keys::leaf_entry_key(id(7), &tk, pk(5), &r1).unwrap()
             )));
+            assert!(
+                !after_merge
+                    .protected
+                    .contains(&Bytes::from(keys::header_key(id(7), &tk, pk(5))))
+            );
             assert_eq!(
                 after_merge.data.get(&Bytes::from(
                     keys::leaf_entry_key(id(7), &tk, pk(5), &r1).unwrap()

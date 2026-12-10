@@ -260,7 +260,7 @@ mod keys {
     fn operation_outcome_table(name: &'static str) -> KeyTable2D {
         KeyTable2D::new(
             name,
-            Operation::ALL,
+            Operation::FOREGROUND,
             key::OPERATION,
             Operation::as_str,
             &OperationOutcome::ALL,
@@ -272,7 +272,7 @@ mod keys {
     fn write_attempt_table(name: &'static str) -> KeyTable2D {
         KeyTable2D::new(
             name,
-            Operation::ALL,
+            Operation::WRITE,
             key::OPERATION,
             Operation::as_str,
             WriteAttemptOutcome::ALL,
@@ -283,7 +283,7 @@ mod keys {
 
     // Lazily prebuilt labeled tables for foreground, write, fixup, and verify series.
     pub(super) static FOREGROUND_ADMISSION: LazyLock<Box<[Key]>> = LazyLock::new(|| {
-        Operation::ALL
+        Operation::FOREGROUND
             .iter()
             .map(|&op| {
                 Key::from_parts(
@@ -306,7 +306,7 @@ mod keys {
     pub(super) static WRITE_RETRIES: LazyLock<Box<[Key]>> = LazyLock::new(|| {
         keys_1d(
             names::WRITE_RETRIES,
-            Operation::ALL,
+            Operation::WRITE,
             key::OPERATION,
             Operation::as_str,
         )
@@ -402,7 +402,14 @@ mod keys {
 
 /// Counts one Runtime foreground admission rejection.
 pub(crate) fn foreground_admission_rejected(operation: Operation) {
-    increment_counter(&keys::FOREGROUND_ADMISSION[operation.index()], 1);
+    let Some(index) = operation.foreground_index() else {
+        debug_assert!(
+            false,
+            "background operation cannot hit foreground admission"
+        );
+        return;
+    };
+    increment_counter(&keys::FOREGROUND_ADMISSION[index], 1);
 }
 
 /// Records one successful search stage's elapsed time.
@@ -425,7 +432,10 @@ pub(crate) fn operation_finished(
     outcome: OperationOutcome,
     duration: Duration,
 ) {
-    let row = operation.index();
+    let Some(row) = operation.foreground_index() else {
+        debug_assert!(false, "background operation cannot emit ktann.operation.*");
+        return;
+    };
     let col = outcome.index();
     increment_counter(keys::OPERATION_TOTAL.get(row, col), 1);
     record_histogram(
@@ -436,7 +446,11 @@ pub(crate) fn operation_finished(
 
 /// Counts one whole-attempt write retry.
 pub(crate) fn write_retried(operation: Operation) {
-    increment_counter(&keys::WRITE_RETRIES[operation.index()], 1);
+    let Some(index) = operation.write_index() else {
+        debug_assert!(false, "read-only operation cannot emit ktann.write.*");
+        return;
+    };
+    increment_counter(&keys::WRITE_RETRIES[index], 1);
 }
 
 /// Records one completed whole write attempt and its exact logical mutations.
@@ -446,7 +460,10 @@ pub(crate) fn write_attempt_finished(
     mutations: usize,
     mutation_bytes: usize,
 ) {
-    let row = operation.index();
+    let Some(row) = operation.write_index() else {
+        debug_assert!(false, "read-only operation cannot emit ktann.write.*");
+        return;
+    };
     let col = outcome.index();
     increment_counter(keys::WRITE_ATTEMPTS.get(row, col), 1);
     if mutations > 0 {
@@ -467,8 +484,12 @@ pub(crate) fn write_commit_finished(
     outcome: WriteAttemptOutcome,
     duration: Duration,
 ) {
+    let Some(row) = operation.write_index() else {
+        debug_assert!(false, "read-only operation cannot emit ktann.write.*");
+        return;
+    };
     record_histogram(
-        keys::WRITE_COMMIT_DURATION.get(operation.index(), outcome.index()),
+        keys::WRITE_COMMIT_DURATION.get(row, outcome.index()),
         duration.as_secs_f64(),
     );
 }
@@ -714,8 +735,10 @@ mod tests {
         assert_key_matches(&keys::FIXUP_BACKLOG, names::FIXUP_BACKLOG, &[]);
         assert_key_matches(&keys::BLOOM_FILL_RATIO, names::BLOOM_FILL_RATIO, &[]);
 
-        for &operation in Operation::ALL {
-            let op_idx = operation.index();
+        for &operation in Operation::FOREGROUND {
+            let op_idx = operation
+                .foreground_index()
+                .expect("foreground operation slot");
             assert_key_matches(
                 &keys::FOREGROUND_ADMISSION[op_idx],
                 names::FOREGROUND_ADMISSION,
@@ -723,11 +746,6 @@ mod tests {
                     (key::OPERATION, operation.as_str()),
                     (key::OUTCOME, "rejected"),
                 ],
-            );
-            assert_key_matches(
-                &keys::WRITE_RETRIES[op_idx],
-                names::WRITE_RETRIES,
-                &[(key::OPERATION, operation.as_str())],
             );
             for outcome in OperationOutcome::ALL {
                 let labels = [
@@ -746,6 +764,15 @@ mod tests {
                     &labels,
                 );
             }
+        }
+
+        for &operation in Operation::WRITE {
+            let op_idx = operation.write_index().expect("write operation slot");
+            assert_key_matches(
+                &keys::WRITE_RETRIES[op_idx],
+                names::WRITE_RETRIES,
+                &[(key::OPERATION, operation.as_str())],
+            );
             for &outcome in WriteAttemptOutcome::ALL {
                 let labels = [
                     (key::OPERATION, operation.as_str()),

@@ -18,7 +18,6 @@ use crate::search::cache::graph::{BatchMemory, GraphRead, QueryWorkspace};
 use crate::search::numeric::compare_finite;
 use crate::search::{CoopBudget, beam_width};
 use crate::storage::keys::TreeKey;
-use crate::storage::topology;
 use crate::storage::values::PartitionHeader;
 
 use super::VisitContext;
@@ -154,7 +153,7 @@ impl Frontier {
             .map_err(|_| limit())?;
         let mut referenced = HashSet::new();
         referenced.try_reserve(trees.len()).map_err(|_| limit())?;
-        let root = topology::root_partition();
+        let root = PartitionKey::ROOT;
         for ordinal in (0..trees.len()).rev() {
             let ordinal =
                 u32::try_from(ordinal).map_err(|_| Error::new(ErrorKind::LimitExceeded))?;

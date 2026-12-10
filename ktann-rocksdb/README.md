@@ -151,8 +151,7 @@ cargo test -p ktann-rocksdb
 
 The tests use temporary databases and cover namespace isolation, snapshot
 consistency, read-your-writes, point conflicts, item/byte-bounded ordered scan
-pagination, unique insertion, rollback, unsupported range clear, admission
-limits, cancellation and slow-cleanup scheduling, runtime shutdown, panic
+pagination, rollback, unsupported range clear, admission limits, cancellation and slow-cleanup scheduling, runtime shutdown, panic
 cleanup, and visibility after orderly adapter shutdown and database reopening.
 
 Each test owns a `tempfile` directory that is removed when the test finishes
@@ -161,7 +160,7 @@ other and from any caller-owned database; keys and values are bounded and
 small. The adapter test runs every in-process case from the unchanged shared
 backend suite and adds adapter-specific checks: namespace isolation across one
 database, the 1 MiB scan-page ceiling, admission-budget rejection, a real
-optimistic unique-insert conflict mapping to `RetryableAbort`, one open
+optimistic protected-create conflict mapping to `RetryableAbort`, one open
 snapshot paginating consistently across concurrent commits, decoupled read
 snapshots under a single blocking slot, `current_thread` runtime support,
 sorted `batch_get` result ordering with duplicates, rejection of a database

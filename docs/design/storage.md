@@ -9,9 +9,8 @@ logical key/value codecs, and typed atomic storage operations.
 offers snapshot `get`, same-order `batch_get`, bounded forward `scan`, and
 same-order multi-range `batch_scan` — one independently paginated page per range
 from one backend interaction. A `WriteTxn` adds `get_for_update`,
-`batch_get_for_update`, `put`, unique `insert`, `delete`, bounded
-`batch_mutate`, optional transactional `clear_range`, and consuming
-`commit`/`rollback`.
+`batch_get_for_update`, `put`, `delete`, bounded `batch_mutate`, optional
+transactional `clear_range`, and consuming `commit`/`rollback`.
 
 Every adapter provides:
 
@@ -379,9 +378,9 @@ Backend contract tests run unchanged against Memory, FoundationDB, and RocksDB.
 Core tests use Memory's optional `test-support` controls for faults, replay,
 resource ceilings, and simulated restart; default adapter builds omit this
 instrumentation. Tests cover snapshot consistency, read-your-writes, conflicts,
-unique insertion, gap-free scan pagination across item and byte boundaries,
-empty ranges, oversized values, exact-boundary exhaustion, batched multi-range
-scans, limits, rollback, commit outcome, range-clear capability, and durability.
+gap-free scan pagination across item and byte boundaries, empty ranges,
+oversized values, exact-boundary exhaustion, batched multi-range scans, limits,
+rollback, commit outcome, range-clear capability, and durability.
 
 Codec tests use golden bytes, ordering properties, malformed/noncanonical input,
 and cross-process deterministic vectors for rotation, Bloom, Tree Key, values,

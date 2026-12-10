@@ -6,7 +6,7 @@ use ktann::api::{
     PartitionKey, Value,
 };
 use ktann::storage::backend::{
-    AdmissionBudget, Backend, Capabilities, HardLimits, InsertOutcome, ScanLimits, WriteTxn,
+    AdmissionBudget, Backend, Capabilities, HardLimits, ScanLimits, WriteTxn,
 };
 use ktann::storage::keys::{self, LogicalKey, TreeKey};
 use ktann::storage::values::{
@@ -94,26 +94,20 @@ async fn namespace_manifest_and_name_directory_operations_are_typed() {
     let mut txn =
         WriteLogicalTxn::bootstrap(raw, backend.hard_limits(), backend.admission_budget());
 
-    let inserted = txn
-        .insert(
-            LogicalKey::IndexNameDirectory(name.clone()),
-            PersistentValue::IndexNameEntry(IndexNameEntry::new(id(7))),
-        )
-        .await
-        .expect("typed insert");
-    assert_eq!(inserted, InsertOutcome::Inserted);
-    let size_after_insert = txn.size();
-    let duplicate = txn
-        .insert(
-            LogicalKey::IndexNameDirectory(name.clone()),
-            PersistentValue::IndexNameEntry(IndexNameEntry::new(id(7))),
-        )
-        .await
-        .expect("duplicate insert");
-    assert_eq!(duplicate, InsertOutcome::AlreadyExists);
-    assert_eq!(txn.size(), size_after_insert);
+    assert_eq!(
+        txn.get_for_update(LogicalKey::IndexNameDirectory(name.clone()))
+            .await
+            .expect("check name"),
+        None
+    );
 
     let mut mutations = txn.mutations();
+    mutations
+        .put(
+            LogicalKey::IndexNameDirectory(name.clone()),
+            PersistentValue::IndexNameEntry(IndexNameEntry::new(id(7))),
+        )
+        .expect("queue name");
     mutations
         .put(
             LogicalKey::Manifest(id(7)),
@@ -149,42 +143,6 @@ async fn namespace_manifest_and_name_directory_operations_are_typed() {
             .expect("manifest"),
         Some(PersistentValue::IndexManifest(Box::new(manifest)))
     );
-}
-
-#[tokio::test]
-async fn duplicate_insert_does_not_require_remaining_mutation_budget() {
-    let backend = MemoryBackend::with_test_config(TestConfig {
-        admission_budget: AdmissionBudget {
-            max_mutations: 1,
-            max_mutation_bytes: 1_024,
-            mutation_key_overhead_bytes: 0,
-        },
-        ..TestConfig::default()
-    });
-    let name = IndexName::new("documents").expect("valid name");
-    let raw = backend.begin_write().await.expect("begin write");
-    let mut txn =
-        WriteLogicalTxn::bootstrap(raw, backend.hard_limits(), backend.admission_budget());
-
-    let first = txn
-        .insert(
-            LogicalKey::IndexNameDirectory(name.clone()),
-            PersistentValue::IndexNameEntry(IndexNameEntry::new(id(7))),
-        )
-        .await
-        .expect("first insert");
-    assert_eq!(first, InsertOutcome::Inserted);
-    let full_size = txn.size();
-    let duplicate = txn
-        .insert(
-            LogicalKey::IndexNameDirectory(name),
-            PersistentValue::IndexNameEntry(IndexNameEntry::new(id(7))),
-        )
-        .await
-        .expect("duplicate insert at full budget");
-    assert_eq!(duplicate, InsertOutcome::AlreadyExists);
-    assert_eq!(txn.size(), full_size);
-    txn.commit().await.expect("commit insert");
 }
 
 #[tokio::test]
@@ -702,7 +660,7 @@ fn manifest_write_with_different_immutable_config_is_rejected_when_bound() {
 }
 
 #[tokio::test]
-async fn duplicate_insert_fails_closed_on_corrupt_existing_value() {
+async fn get_for_update_fails_closed_on_corrupt_existing_value() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
     seed_corrupt_record(&backend, &manifest).await;
@@ -714,10 +672,10 @@ async fn duplicate_insert_fails_closed_on_corrupt_existing_value() {
         backend.hard_limits(),
         backend.admission_budget(),
     );
-    // A duplicate insert at the corrupted key must fail closed rather than
-    // report AlreadyExists on undecodable bytes.
+    // An update-protected read at a corrupted key must fail closed rather than
+    // accept undecodable bytes.
     let error = txn
-        .insert(record_key(b"requested"), record())
+        .get_for_update(record_key(b"requested"))
         .await
         .expect_err("corrupt existing value must fail closed");
     assert_eq!(error.kind(), ErrorKind::Corruption);
@@ -725,7 +683,7 @@ async fn duplicate_insert_fails_closed_on_corrupt_existing_value() {
 }
 
 #[tokio::test]
-async fn duplicate_insert_establishes_an_update_protected_conflict() {
+async fn get_for_update_at_exhausted_budget_establishes_conflict() {
     let config = TestConfig {
         admission_budget: AdmissionBudget {
             max_mutations: 1,
@@ -743,17 +701,17 @@ async fn duplicate_insert_establishes_an_update_protected_conflict() {
     {
         let raw = backend.begin_write().await.expect("begin seed");
         let mut txn = WriteLogicalTxn::bootstrap(raw, limits, budget);
-        txn.insert(
+        txn.put(
             LogicalKey::IndexNameDirectory(name.clone()),
             PersistentValue::IndexNameEntry(IndexNameEntry::new(id(7))),
         )
         .await
-        .expect("seed insert");
+        .expect("seed put");
         txn.commit().await.expect("commit seed");
     }
 
-    // Fill this transaction's mutation budget, so a duplicate insert falls into
-    // the budget-exhausted path that must still establish a conflict.
+    // Fill this transaction's mutation budget; an update-protected read must
+    // still succeed and establish a conflict.
     let raw = backend.begin_write().await.expect("begin writer");
     let mut txn = WriteLogicalTxn::bootstrap(raw, limits, budget);
     txn.put(
@@ -762,17 +720,17 @@ async fn duplicate_insert_establishes_an_update_protected_conflict() {
     )
     .await
     .expect("fill budget");
-    let outcome = txn
-        .insert(
-            LogicalKey::IndexNameDirectory(name.clone()),
-            PersistentValue::IndexNameEntry(IndexNameEntry::new(id(8))),
-        )
+    let existing = txn
+        .get_for_update(LogicalKey::IndexNameDirectory(name.clone()))
         .await
-        .expect("duplicate insert");
-    assert_eq!(outcome, InsertOutcome::AlreadyExists);
+        .expect("read existing at full budget");
+    assert_eq!(
+        existing,
+        Some(PersistentValue::IndexNameEntry(IndexNameEntry::new(id(7))))
+    );
 
-    // A concurrent overwrite of the same key must conflict with the duplicate
-    // insert's update-protected read.
+    // A concurrent overwrite of the same key must conflict with the
+    // update-protected read.
     let raw = backend.begin_write().await.expect("begin concurrent");
     let mut concurrent = WriteLogicalTxn::bootstrap(raw, limits, budget);
     concurrent
@@ -784,10 +742,7 @@ async fn duplicate_insert_establishes_an_update_protected_conflict() {
         .expect("concurrent put");
     concurrent.commit().await.expect("concurrent commit");
 
-    let error = txn
-        .commit()
-        .await
-        .expect_err("duplicate insert read conflicts");
+    let error = txn.commit().await.expect_err("protected read conflicts");
     assert_eq!(error.kind(), ErrorKind::RetryableAbort);
 }
 
@@ -875,7 +830,7 @@ async fn reading_a_manifest_with_different_immutable_config_fails_closed() {
 }
 
 #[tokio::test]
-async fn insert_at_exhausted_budget_for_absent_key_returns_limit_exceeded() {
+async fn put_at_exhausted_budget_returns_limit_exceeded() {
     let config = TestConfig {
         admission_budget: AdmissionBudget {
             max_mutations: 1,
@@ -895,15 +850,13 @@ async fn insert_at_exhausted_budget_for_absent_key_returns_limit_exceeded() {
     .await
     .expect("fill budget");
 
-    // The budget is exhausted and the key is absent, so this is a new mutation
-    // that cannot be admitted — it must surface LimitExceeded, not AlreadyExists.
     let error = txn
-        .insert(
+        .put(
             LogicalKey::IndexNameDirectory(IndexName::new("absent").expect("valid name")),
             PersistentValue::IndexNameEntry(IndexNameEntry::new(id(7))),
         )
         .await
-        .expect_err("absent key at exhausted budget");
+        .expect_err("put at exhausted budget");
     assert_eq!(error.kind(), ErrorKind::LimitExceeded);
     txn.rollback().await;
 }
@@ -1105,25 +1058,10 @@ async fn affected_data_includes_conflicts_prefixes_and_actual_value_bytes() {
     assert_eq!(txn.affected_bytes(), conflict + write);
     txn.get_for_update(key.clone()).await.unwrap();
     assert_eq!(txn.affected_bytes(), conflict + write);
-    txn.delete(key.clone()).await.unwrap();
+    txn.delete(key).await.unwrap();
     assert_eq!(
         txn.affected_bytes(),
         conflict + write + 3 * (key_bytes + 17) + 64
-    );
-    txn.rollback().await;
-
-    let mut txn = WriteLogicalTxn::bootstrap(
-        backend.begin_write().await.unwrap(),
-        backend.hard_limits(),
-        budget,
-    );
-    txn.insert(key.clone(), value.clone()).await.unwrap();
-    assert_eq!(txn.affected_bytes(), conflict + write);
-    txn.insert(key, value).await.unwrap();
-    assert_eq!(
-        txn.affected_bytes(),
-        conflict + write,
-        "duplicate insert is cached"
     );
     txn.rollback().await;
 }

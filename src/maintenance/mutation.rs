@@ -365,6 +365,31 @@ async fn route_all<'a, T: WriteTxn>(
             }
         }
     }
+    if groups.len() > 1 {
+        let index = txn.require_manifest()?.logical_index_id();
+        let root_keys: Vec<LogicalKey> = groups
+            .iter()
+            .map(|group| LogicalKey::Header {
+                index,
+                tree_key: group.tree_key.clone(),
+                partition: PartitionKey::ROOT,
+            })
+            .collect();
+        let root_values = txn.batch_get_raw_plain(root_keys).await?;
+        let missing_manifests: Vec<LogicalKey> = groups
+            .iter()
+            .zip(root_values)
+            .filter_map(|(group, value)| {
+                value.is_none().then(|| LogicalKey::TreeManifest {
+                    index,
+                    tree_key: group.tree_key.clone(),
+                })
+            })
+            .collect();
+        if missing_manifests.len() > 1 {
+            txn.warm_for_update(missing_manifests).await?;
+        }
+    }
     let mut routed_groups = Vec::with_capacity(groups.len());
     for group in groups {
         let routings: Vec<&[f32]> = group
@@ -538,7 +563,9 @@ async fn apply_one<T: WriteTxn>(
             }
         }
         Mutation::Delete(id) => {
-            let existed = membership::delete_record_in_batch(txn, writes, id, expected).await?;
+            let existed = membership::delete_record_in_batch(txn, writes, id, expected)
+                .await?
+                .is_some();
             Ok(MutationOutcome::Deleted { existed })
         }
     }

@@ -788,13 +788,6 @@ pub fn location_key(index: LogicalIndexId, id: &Bytes) -> Result<Vec<u8>> {
     record_group_key(index, id, RECORD_LOCATION)
 }
 
-/// Returns the maximum encoded Record Location key length.
-pub(crate) const fn maximum_location_key_len() -> usize {
-    // Index prefix, record-group kind, maximally escaped terminated Record ID,
-    // and Record Location subkind.
-    1 + LOGICAL_INDEX_ID_BYTES + 1 + (2 * MAX_RECORD_ID_BYTES + 2) + 1
-}
-
 /// The Opaque Payload key for `id` in `index`.
 pub fn payload_key(index: LogicalIndexId, id: &Bytes) -> Result<Vec<u8>> {
     record_group_key(index, id, RECORD_PAYLOAD)
@@ -1015,11 +1008,6 @@ pub fn leaf_entry_key(
     Ok(bytes)
 }
 
-/// Returns the maximum encoded Leaf Entry key length for `tree_key`.
-pub(crate) fn maximum_leaf_entry_key_len(tree_key: &TreeKey) -> usize {
-    partition_metadata_key_len(tree_key) + MAX_RECORD_ID_BYTES
-}
-
 /// The Child Entry key for child partition `child` in `partition`.
 #[must_use]
 pub fn child_entry_key(
@@ -1107,6 +1095,22 @@ pub fn maintenance_hint_key(
     bytes.extend_from_slice(tree_key_bytes);
     bytes.extend_from_slice(&partition.get().to_be_bytes());
     bytes
+}
+
+/// The exact encoded length of the `Manifest(index)` key.
+pub(crate) const MANIFEST_KEY_LEN: usize = INDEX_PREFIX_BYTES + 1;
+
+/// Returns the exact encoded length of `Location { index, id }` without
+/// allocating the key.
+pub(crate) fn location_key_len(id: &[u8]) -> usize {
+    let zeros = id.iter().filter(|&&byte| byte == 0x00).count();
+    // Record-group kind, tuple-escaped Record ID, and subkind.
+    INDEX_PREFIX_BYTES + 1 + id.len() + zeros + 2 + 1
+}
+
+/// Returns the exact encoded length of one `ChildEntry` or `ChildDelta` key.
+pub(crate) fn partition_child_key_len(tree_key: &TreeKey) -> usize {
+    partition_metadata_key_len(tree_key) + PARTITION_KEY_BYTES
 }
 
 /// Returns one persistent Structure Maintenance hint key's exact encoded length.
@@ -1548,6 +1552,28 @@ pub(crate) fn tree_manifest_plan_range(
 mod tests {
     use super::*;
     use crate::api::Value;
+
+    #[test]
+    fn key_length_helpers_match_encoded_keys() {
+        let index = LogicalIndexId::new(7).unwrap();
+        let tree_key = TreeKey::encode(&[crate::api::DataType::I64], &[Value::I64(3)]).unwrap();
+        let partition = PartitionKey::new(9).unwrap();
+        assert_eq!(manifest_key(index).len(), MANIFEST_KEY_LEN);
+        for id in [&b"r"[..], b"a\x00b\x00", b""] {
+            let id = Bytes::copy_from_slice(id);
+            if let Ok(key) = location_key(index, &id) {
+                assert_eq!(key.len(), location_key_len(&id));
+            }
+        }
+        assert_eq!(
+            child_entry_key(index, &tree_key, partition, partition).len(),
+            partition_child_key_len(&tree_key)
+        );
+        assert_eq!(
+            child_delta_key(index, &tree_key, partition, 5).len(),
+            partition_child_key_len(&tree_key)
+        );
+    }
 
     #[test]
     fn successor_increments_the_last_non_ff_byte() {

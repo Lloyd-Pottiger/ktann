@@ -19,8 +19,8 @@ use bytes::{Bytes, BytesMut};
 use ktann::api::{Error, ErrorKind, Result};
 use ktann::storage::TransactionSize;
 use ktann::storage::backend::{
-    AdmissionBudget, Backend, Capabilities, CommitStart, HardLimits, InsertOutcome, Mutation,
-    PreparedMutation, ReadOps, ReadTxn, ScanLimits, ScanPage, ScanPageBuilder, WriteTxn,
+    AdmissionBudget, Backend, Capabilities, CommitStart, HardLimits, Mutation, PreparedMutation,
+    ReadOps, ReadTxn, ScanLimits, ScanPage, ScanPageBuilder, WriteTxn,
 };
 use ktann::storage::keys::KeyRange;
 use rocksdb::{
@@ -284,10 +284,6 @@ enum WriteCommand {
         charged_bytes: usize,
         response: oneshot::Sender<Result<()>>,
     },
-    Insert {
-        mutation: PreparedMutation,
-        response: oneshot::Sender<Result<InsertOutcome>>,
-    },
     Commit {
         start: CommitStart,
         ownership: CommitOwnership,
@@ -542,13 +538,6 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
             .await
     }
 
-    async fn insert(&mut self, key: Bytes, value: Bytes) -> Result<InsertOutcome> {
-        let mutation = self.prepare(Mutation::Put { key, value })?;
-        self.worker
-            .request(|response| WriteCommand::Insert { mutation, response })
-            .await
-    }
-
     async fn delete(&mut self, key: Bytes) -> Result<()> {
         let mutation = self.prepare(Mutation::Delete { key })?;
         self.worker
@@ -690,18 +679,6 @@ fn write_actor(
                 }
                 size = charge;
                 Ok(())
-            }),
-            WriteCommand::Insert { mutation, response } => respond(response, || {
-                let snapshot = transaction.snapshot();
-                let mut read_options = ReadOptions::default();
-                read_options.set_snapshot(&snapshot);
-                if get_for_update(&transaction, mutation.key(), &read_options)?.is_some() {
-                    return Ok(InsertOutcome::AlreadyExists);
-                }
-                let charge = size.with_charge(1, mutation.charged_bytes()?, budget)?;
-                apply(&transaction, mutation)?;
-                size = charge;
-                Ok(InsertOutcome::Inserted)
             }),
             WriteCommand::Commit {
                 start,

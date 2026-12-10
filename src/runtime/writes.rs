@@ -279,8 +279,8 @@ pub(super) mod test_backend {
 
     use crate::api::{Error, ErrorKind, Result};
     use crate::storage::backend::{
-        AdmissionBudget, Backend, Capabilities, CommitStart, HardLimits, InsertOutcome, Mutation,
-        ReadOps, ReadTxn, ScanLimits, ScanPage, ScanPageBuilder, WriteTxn,
+        AdmissionBudget, Backend, Capabilities, CommitStart, HardLimits, Mutation, ReadOps,
+        ReadTxn, ScanLimits, ScanPage, ScanPageBuilder, WriteTxn,
     };
     use crate::storage::keys::{self, KeyRange};
 
@@ -516,14 +516,6 @@ pub(super) mod test_backend {
         async fn put(&mut self, key: Bytes, value: Bytes) -> Result<()> {
             self.staged.push(StagedOp::Put { key, value });
             Ok(())
-        }
-
-        async fn insert(&mut self, key: Bytes, value: Bytes) -> Result<InsertOutcome> {
-            if self.view().contains_key(key.as_ref()) {
-                return Ok(InsertOutcome::AlreadyExists);
-            }
-            self.staged.push(StagedOp::Put { key, value });
-            Ok(InsertOutcome::Inserted)
         }
 
         async fn delete(&mut self, key: Bytes) -> Result<()> {
