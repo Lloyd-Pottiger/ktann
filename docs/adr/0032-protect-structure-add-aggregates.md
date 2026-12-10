@@ -34,7 +34,9 @@ Storage follows one rule: structure is protected, aggregates are commutative.
   a leaf across a threshold without any of them observing it. Every counter
   change whose writer does not protect the counter therefore also marks the
   leaf's Maintenance Hint, keeping the hint set a superset of the actionable
-  partitions at every commit without a read. Hint scans confirm marked leaves
+  partitions at every commit without a read. Transitions that rewrite a leaf's
+  structure with its counter unprotected mark it the same way, because a
+  cleanup may delete the hint between their read and commit. Hint scans confirm marked leaves
   against exact views in batches and delete stale hints only with the views
   protected. Split drains skip the marks: completion protects the source
   count every drain batch changes, so promotion sees the drained counts.

@@ -149,12 +149,18 @@ pub(crate) fn stage_new_partition(
     Ok(false)
 }
 
-/// Stages a hint put or delete only when a partition crosses the actionable
-/// boundary from `before` to `after`.
+/// Stages the hint update for a topology transition that rewrites one existing
+/// partition's `Header` from `before` to `after` with that `Header` protected.
 ///
-/// Returns `true` when the partition transitioned from non-actionable to
-/// actionable. Leaving already-actionable and already-healthy partitions
-/// untouched avoids redundant hint writes on hot foreground paths.
+/// An internal partition's protected `Header` is its exact view, so the hint
+/// changes only when the partition crosses the actionable boundary.
+///
+/// A leaf transition protects only the leaf's structure, never its
+/// `LeafCounter`: the count in `before` and `after` may be stale, and a
+/// concurrent stale-hint cleanup that saw the exact pre-transition view may
+/// have just deleted the hint. The transition therefore marks the leaf like an
+/// unprotected counter change and never deletes its hint; a hint scan confirms
+/// the mark against the exact view.
 pub(crate) fn stage_transition(
     mutations: &mut MutationBuilder<'_>,
     config: &IndexConfig,
@@ -163,17 +169,18 @@ pub(crate) fn stage_transition(
     partition: PartitionKey,
     before: PartitionHeader,
     after: PartitionHeader,
-) -> Result<bool> {
-    let was_actionable = is_actionable(config, partition, before);
-    let now_actionable = is_actionable(config, partition, after);
-    if !was_actionable && now_actionable {
-        stage_put(mutations, index, tree_key, partition)?;
-        return Ok(true);
+) -> Result<()> {
+    if after.level() == 1 {
+        return stage_put(mutations, index, tree_key, partition);
     }
-    if was_actionable && !now_actionable {
-        stage_delete(mutations, index, tree_key, partition)?;
+    match (
+        is_actionable(config, partition, before),
+        is_actionable(config, partition, after),
+    ) {
+        (false, true) => stage_put(mutations, index, tree_key, partition),
+        (true, false) => stage_delete(mutations, index, tree_key, partition),
+        _ => Ok(()),
     }
-    Ok(false)
 }
 
 /// Returns whether a persistent hint currently exists for `partition` in `txn`'s snapshot.

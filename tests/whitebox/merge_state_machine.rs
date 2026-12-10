@@ -30,9 +30,9 @@ use crate::support::oracle::{Model, ModelRecord};
 use crate::support::topology_probe::{
     TreeKeys, assert_exact_membership, assert_fault_kind, assert_searchable, backend,
     backend_with_clear, centroid_of, config, drive_merge_to_completion, drive_split_to_completion,
-    edge_of, header_of, leaf_entry_of, leaf_member_ids, location_of, make_runtime, put_entries,
-    reachable_leaves, record, retry, rid, scan_child_entries, scan_leaf_entries, seed_records,
-    stage_drained_branch, state_of, synopsis_of,
+    edge_of, header_of, hint_of, leaf_entry_of, leaf_member_ids, location_of, make_runtime,
+    put_entries, reachable_leaves, record, retry, rid, scan_child_entries, scan_leaf_entries,
+    seed_records, stage_drained_branch, state_of, synopsis_of,
 };
 use crate::support::{CommitFault, MemoryBackend, TestConfig, audit, read_manifest};
 
@@ -1210,6 +1210,36 @@ async fn concurrent_merge_starts_never_leave_a_level_without_a_ready_partition()
     assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
 
     runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_start_keeps_its_source_hinted_across_a_concurrent_hint_cleanup() {
+    let backend = backend();
+    let (manifest, key) = seed_mergeable_leaf(&backend).await;
+    let k = TreeKeys::new(&manifest, &key);
+
+    let mut begin = write_txn(&backend, &manifest).await;
+    assert_eq!(
+        topology::begin_merge(&mut begin, &key, pk(2))
+            .await
+            .expect("begin"),
+        topology::MergeStart::Started
+    );
+    // A stale-hint cleanup that saw a transient in-bounds count commits first;
+    // it protects only the leaf view, which the merge start does not write.
+    let mut cleanup = write_txn(&backend, &manifest).await;
+    cleanup
+        .delete(k.hint_key(pk(2)))
+        .await
+        .expect("delete hint");
+    cleanup.commit().await.expect("cleanup commits");
+    begin.commit().await.expect("merge start commits");
+
+    assert_eq!(
+        state_of(&backend, &manifest, &key, pk(2)).await,
+        Some(PartitionTransition::Merging)
+    );
+    assert!(hint_of(&backend, &manifest, &key, pk(2)).await);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

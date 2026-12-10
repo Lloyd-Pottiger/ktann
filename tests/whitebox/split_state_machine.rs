@@ -27,8 +27,8 @@ use crate::support::builders::{create_committed_tree, pk, read_txn, tree_key, wr
 use crate::support::topology_probe::{
     TreeKeys, all_partitions, assert_exact_membership, assert_fault_kind, assert_searchable,
     backend, backend_with_clear, centroid_of, config, drive_split_to_completion, edge_of,
-    header_of, leaf_entry_of, location_of, make_runtime, put_entries, reachable_leaves, record,
-    retry, rid, scan_child_entries, scan_leaf_entries, seed_records, stage_drained_branch,
+    header_of, hint_of, leaf_entry_of, location_of, make_runtime, put_entries, reachable_leaves,
+    record, retry, rid, scan_child_entries, scan_leaf_entries, seed_records, stage_drained_branch,
     state_of, synopsis_of,
 };
 use crate::support::{CommitFault, MemoryBackend, read_manifest};
@@ -1131,6 +1131,56 @@ async fn a_concurrent_drain_move_conflicts_with_a_foreground_delete() {
     // The retried batch skips the vanished entry; membership stays exact.
     drain_to_zero(&backend, &manifest, &key, pk(1)).await;
     assert_searchable(&backend, &manifest, &key, &records).await;
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn completion_hints_a_promoted_target_whose_mark_a_concurrent_cleanup_deleted() {
+    let backend = backend();
+    let (runtime, _index, manifest, key) = open_index(&backend, config(1, 4)).await;
+    let k = TreeKeys::new(&manifest, &key);
+    seed_completable_non_root_split(&backend, &manifest, &key).await;
+
+    // Completion observes PK 4 within bounds (3 of at most 4 entries).
+    let mut finalize = write_txn(&backend, &manifest).await;
+    topology::finalize_split(
+        &mut finalize,
+        &key,
+        pk(2),
+        topology::SourceRemoval::PointDeletes,
+    )
+    .await
+    .expect("finalize");
+
+    // Concurrent foreground writes push PK 4 past the maximum and mark it; a
+    // cleanup then deletes the mark because a `ReceivingSplit` target is not
+    // actionable. Neither touches the target structure completion protects.
+    let mut concurrent = write_txn(&backend, &manifest).await;
+    let grown_counter = k
+        .header(
+            pk(4),
+            1,
+            5,
+            3,
+            PartitionTransition::ReceivingSplit { source: pk(2) },
+        )
+        .into_iter()
+        .filter(|(key, _)| matches!(key, LogicalKey::LeafCounter { .. }))
+        .collect();
+    put_entries(&mut concurrent, [grown_counter]).await;
+    concurrent
+        .delete(k.hint_key(pk(4)))
+        .await
+        .expect("delete hint");
+    concurrent.commit().await.expect("concurrent writes commit");
+    finalize.commit().await.expect("completion commits");
+
+    let promoted = header_of(&backend, &manifest, &key, pk(4))
+        .await
+        .expect("promoted target");
+    assert_eq!(promoted.transition(), PartitionTransition::Ready);
+    assert_eq!(promoted.entry_count(), 5, "oversized after promotion");
+    assert!(hint_of(&backend, &manifest, &key, pk(4)).await);
     runtime.shutdown().await.expect("shutdown");
 }
 

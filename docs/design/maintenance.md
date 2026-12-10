@@ -386,7 +386,11 @@ counts, concurrent writers can jointly push a leaf across a threshold without
 any of them observing it. Every `LeafCounter` change whose writer does not
 protect the counter therefore also marks the leaf's hint, so the hint set is a
 superset of the actionable partitions at every commit, crash-safe and without
-any foreground read. Only split drains skip the marks: the source is hinted for
+any foreground read. For the same reason a transition that rewrites a leaf's
+structure without protecting its counter (exposure, `begin_merge`, and split
+target promotion) marks the leaf's hint unconditionally and never deletes it:
+its count may be stale, and a stale-hint cleanup may delete the hint between
+the transition's read and its commit. Only split drains skip the marks: the source is hinted for
 its whole transition, and `finalize_split` protects the source count that every
 drain batch changes, so promotion always sees the targets' drained counts;
 foreground writes to a `ReceivingSplit` target still mark it. Hint scans

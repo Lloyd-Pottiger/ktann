@@ -1700,8 +1700,8 @@ mod tests {
             );
         }
 
-        // First call transitions Ready -> DrainingSplit atomically without touching TreeManifest
-        // and without staging a redundant MaintenanceHint put.
+        // First call transitions Ready -> DrainingSplit atomically without touching
+        // TreeManifest, re-marking the source hint a concurrent cleanup may have deleted.
         assert_eq!(
             split_or_expose(
                 &mut txn,
@@ -1724,10 +1724,10 @@ mod tests {
         let raw_after = txn.into_raw();
         assert!(!raw_after.protected_keys.contains(&tree_manifest_raw));
         assert!(!raw_after.written_keys.contains(&tree_manifest_raw));
-        assert!(!raw_after.written_keys.contains(&hint_raw));
+        assert!(raw_after.written_keys.contains(&hint_raw));
         // 2 targets * (Header + LeafCounter + Centroid + LeafCenter) + 1 source
-        // Header = 9 writes.
-        assert_eq!(raw_after.written_keys.len(), 9);
+        // Header + 1 source hint = 10 writes.
+        assert_eq!(raw_after.written_keys.len(), 10);
 
         // Re-driving with different reserved keys observes AlreadyExposed
         // with the originally persisted targets.
