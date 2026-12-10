@@ -16,6 +16,9 @@ use crate::storage::values::{
 };
 use bytes::Bytes;
 
+/// Smallest node count that may persist a graph.
+const MIN_NODES: usize = crate::storage::values::GRAPH_MIN_NODES as usize;
+
 impl TestGraph {
     fn persist(
         &self,
@@ -139,7 +142,7 @@ fn records(graph: &TestGraph) -> GraphRecords {
 #[test]
 fn topology_states_preserve_offline_graph_binding() {
     let kernel = VectorKernel::new(3, Metric::L2, [0; 32]).unwrap();
-    let rows = children(fixture(68, 3, 33));
+    let rows = children(fixture(MIN_NODES + 4, 3, 33));
     let graph = build(&kernel, &rows, parameters());
     let encoded = records(&graph);
     let tree = tree();
@@ -182,7 +185,7 @@ fn topology_states_preserve_offline_graph_binding() {
 #[test]
 fn snapshot_roundtrip_preserves_topology_scores_and_queries() {
     for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
-        for n in [64, 65, 257] {
+        for n in [MIN_NODES, MIN_NODES + 1, 2 * MIN_NODES + 1] {
             let kernel = VectorKernel::new(4, metric, [0; 32]).unwrap();
             let rows = children(fixture(n, 4, 33));
             let graph = build(&kernel, &rows, parameters());
@@ -228,7 +231,7 @@ fn snapshot_roundtrip_preserves_topology_scores_and_queries() {
 #[test]
 fn source_binding_covers_identity_header_configuration_and_base_keys() {
     let kernel = VectorKernel::new(3, Metric::L2, [0; 32]).unwrap();
-    let rows = children(fixture(64, 3, 33));
+    let rows = children(fixture(MIN_NODES, 3, 33));
     let graph = build(&kernel, &rows, parameters());
     let encoded = records(&graph);
     let tree = tree();
@@ -253,15 +256,15 @@ fn source_binding_covers_identity_header_configuration_and_base_keys() {
         // Wrong graph_epoch (43 != the epoch bound into the descriptor, 42)
         header_for(&graph.body, 43, PartitionTransition::Ready),
         // Leaf level (level == 1)
-        PartitionHeader::new(1, 64, 42, None, PartitionTransition::Ready).unwrap(),
+        PartitionHeader::new(1, MIN_NODES as u32, 42, None, PartitionTransition::Ready).unwrap(),
         // graph_epoch == 0
         PartitionHeader::new_internal(
             2,
-            64,
+            MIN_NODES as u32,
             42,
             None,
             PartitionTransition::Ready,
-            64,
+            MIN_NODES as u64,
             0,
             0,
             graph.body.child_digest(),
@@ -615,7 +618,7 @@ fn offline_descriptor_binding_has_golden_bytes_and_is_independent_of_centroids()
 #[test]
 fn below_graph_min_nodes_is_rejected_by_persistence_and_validation() {
     let kernel = VectorKernel::new(4, Metric::L2, [0; 32]).unwrap();
-    let count = crate::storage::values::GRAPH_MIN_NODES as usize - 1;
+    let count = MIN_NODES - 1;
     let rows = children(fixture(count, 4, 33));
     let graph = build(&kernel, &rows, parameters());
     let hdr = header_for(&graph.body, 42, PartitionTransition::Ready);
@@ -656,7 +659,7 @@ fn extreme_inner_product_coordinates_never_overflow_build_geometry() {
 #[test]
 fn pure_rust_validate_encoded_checks_integrity_without_native_restore_budget() {
     let kernel = VectorKernel::new(4, Metric::L2, [0; 32]).unwrap();
-    let rows = children(fixture(256, 4, 33));
+    let rows = children(fixture(2 * MIN_NODES, 4, 33));
     let graph = build(&kernel, &rows, parameters());
     let encoded = records(&graph);
     let tree = tree();
@@ -715,7 +718,7 @@ fn warm_overlay_and_cold_restore_are_bit_identical_under_tombstone_bridging_and_
     let dim = 4;
     let kernel = VectorKernel::new(dim, Metric::L2, [0; 32]).unwrap();
     let mk = kernel.metric_kernel();
-    let base_rows = children(fixture(96, dim, 51));
+    let base_rows = children(fixture(MIN_NODES + 32, dim, 51));
     let base_body = Arc::new(body_from_entries(&kernel, &base_rows));
     let tree = tree();
     let base_hdr = header_for(&base_body, 10, PartitionTransition::Ready);
@@ -920,7 +923,7 @@ fn drifted_graph_beam_exceeding_base_nodes_with_zero_deletions_is_bit_identical(
     let mk = MetricKernel::new(dim, Metric::L2).unwrap();
     let kernel = VectorKernel::new(dim, Metric::L2, [19; 32]).unwrap();
     let tree = TreeKey::encode(&[], &[]).unwrap();
-    let base_rows = children(fixture(64, dim, 404));
+    let base_rows = children(fixture(MIN_NODES, dim, 404));
     let base_body = Arc::new(body_from_entries(&kernel, &base_rows));
     let base_hdr = PartitionHeader::new_internal(
         2,
@@ -956,8 +959,8 @@ fn drifted_graph_beam_exceeding_base_nodes_with_zero_deletions_is_bit_identical(
     )
     .unwrap();
 
-    // n_base = 64, deleted_base = 0, added_live = 100 => live_n = 164 < Δ_hard = 256.
-    // Querying with beam = 80 (> n_base = 64, < live_n = 164) must succeed on both
+    // n_base = MIN_NODES, deleted_base = 0, added_live = 100 < Δ_hard = 256.
+    // Querying with beam = n_base + 16 (> n_base, < live_n) must succeed on both
     // warm (AllLive identity base + overlay) and cold (AllLive mapped base) paths
     // with bit-identical results.
     let added: Vec<(PartitionKey, ChildEntry)> = (0..100_u64)
@@ -981,7 +984,7 @@ fn drifted_graph_beam_exceeding_base_nodes_with_zero_deletions_is_bit_identical(
         PartitionTransition::Ready,
         live_rows.len() as u64,
         10,
-        64,
+        MIN_NODES as u64,
         live_body.child_digest(),
     )
     .unwrap();
@@ -1002,9 +1005,9 @@ fn drifted_graph_beam_exceeding_base_nodes_with_zero_deletions_is_bit_identical(
 
     // Cold-restore memory model must account for `(live_children - n_base)` added
     // candidate slots symmetrically with warm search admission.
-    let model = GraphMemoryModel::new(64, dim, parameters().m).unwrap();
+    let model = GraphMemoryModel::new(MIN_NODES, dim, parameters().m).unwrap();
     let base_cold_bytes = model
-        .cold_restore_for_live(64, built.records.descriptor.bytes as usize, 0)
+        .cold_restore_for_live(MIN_NODES, built.records.descriptor.bytes as usize, 0)
         .unwrap()
         .peak;
     let drifted_cold_bytes = model
@@ -1017,15 +1020,15 @@ fn drifted_graph_beam_exceeding_base_nodes_with_zero_deletions_is_bit_identical(
         "cold_restore_for_live must include added candidate slots: drifted={drifted_cold_bytes} base={base_cold_bytes}"
     );
 
-    let mut warm_ws = Workspace::new(64, 64).unwrap();
-    let mut cold_ws = Workspace::new(64, 64).unwrap();
+    let mut warm_ws = Workspace::new(MIN_NODES, 64).unwrap();
+    let mut cold_ws = Workspace::new(MIN_NODES, 64).unwrap();
     for query in fixture(6, dim, 909) {
         let mut warm_out = Vec::new();
         let mut cold_out = Vec::new();
         let warm_stats = warm
             .search_into(
                 &query,
-                80,
+                MIN_NODES + 16,
                 64,
                 SearchMode::Query,
                 Some(&mut warm_ws),
@@ -1036,7 +1039,7 @@ fn drifted_graph_beam_exceeding_base_nodes_with_zero_deletions_is_bit_identical(
         let cold_stats = cold
             .search_into(
                 &query,
-                80,
+                MIN_NODES + 16,
                 64,
                 SearchMode::Query,
                 Some(&mut cold_ws),
@@ -1044,7 +1047,7 @@ fn drifted_graph_beam_exceeding_base_nodes_with_zero_deletions_is_bit_identical(
                 &|| Ok(()),
             )
             .unwrap();
-        assert_eq!(warm_out.len(), 80);
+        assert_eq!(warm_out.len(), MIN_NODES + 16);
         assert_eq!(warm_out, cold_out);
         assert_eq!(warm_stats, cold_stats);
 
@@ -1052,7 +1055,7 @@ fn drifted_graph_beam_exceeding_base_nodes_with_zero_deletions_is_bit_identical(
         let mut cold_write = Vec::new();
         warm.search_into(
             &query,
-            80,
+            MIN_NODES + 16,
             64,
             SearchMode::Write,
             Some(&mut warm_ws),
@@ -1062,7 +1065,7 @@ fn drifted_graph_beam_exceeding_base_nodes_with_zero_deletions_is_bit_identical(
         .unwrap();
         cold.search_into(
             &query,
-            80,
+            MIN_NODES + 16,
             64,
             SearchMode::Write,
             Some(&mut cold_ws),
@@ -1070,7 +1073,7 @@ fn drifted_graph_beam_exceeding_base_nodes_with_zero_deletions_is_bit_identical(
             &|| Ok(()),
         )
         .unwrap();
-        assert_eq!(warm_write.len(), 80);
+        assert_eq!(warm_write.len(), MIN_NODES + 16);
         assert_eq!(warm_write, cold_write);
     }
 }

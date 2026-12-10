@@ -27,10 +27,10 @@ async fn replace(memory: &MemoryBackend, key: Bytes, value: Option<Bytes>) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_graph_partition_is_audited_even_after_warming_search() {
     let memory = MemoryBackend::new();
-    // 600 records with leaf max=2 (~300 leaves) and internal (64, 128) yields >= 3
+    // 9,600 records with leaf max=2 (~6,400 leaves) and internal (64, 2,048) yields >= 3
     // level-2 internal parents (all >= GRAPH_MIN_NODES, each with a persisted graph)
     // under a level-3 root (< GRAPH_MIN_NODES, which MUST have no persisted graph).
-    let runtime = build_graph_bearing(memory.clone(), Metric::L2, 600, 64, 128).await;
+    let runtime = build_graph_bearing(memory.clone(), Metric::L2, 9_600, 64, 2_048).await;
     let index = runtime.open_index("routing").await.unwrap();
     index.search(request(HNSW, 128, false)).await.unwrap();
     let mut txn = ReadLogicalTxn::bootstrap(memory.begin_read().await.unwrap());
@@ -48,7 +48,7 @@ async fn every_graph_partition_is_audited_even_after_warming_search() {
         .scan(
             &keys::index_range(index.logical_index_id()),
             ScanLimits {
-                item_limit: 10_000,
+                item_limit: 100_000,
                 byte_limit: 16 << 20,
             },
         )
@@ -383,7 +383,7 @@ async fn every_graph_partition_is_audited_even_after_warming_search() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn graph_verify_is_snapshot_bound_and_read_only() {
     let memory = MemoryBackend::new();
-    let builder = build_graph_bearing(memory.clone(), Metric::L2, 160, 64, 128).await;
+    let builder = build_graph_bearing(memory.clone(), Metric::L2, 2_560, 64, 2_048).await;
     let delete = Arc::new(Mutex::new(None));
     let runtime = Runtime::new(
         SnapshotCut {

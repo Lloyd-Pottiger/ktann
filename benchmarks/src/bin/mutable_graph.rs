@@ -208,7 +208,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .into(),
         );
     }
-    let count: usize = args.get(2).map_or(Ok(16384), |s| s.parse())?;
+    let count: usize = args.get(2).map_or(Ok(65536), |s| s.parse())?;
     let rounds: usize = args.get(3).map_or(Ok(8), |s| s.parse())?;
     let (internal_min, internal_max): (u32, u32) = if let Some(bounds) = args.get(4) {
         let (minimum, maximum) = bounds
@@ -216,7 +216,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .ok_or("internal bounds must be MIN:MAX")?;
         (minimum.parse()?, maximum.parse()?)
     } else {
-        (32, 128)
+        // Wide enough for internal partitions to cross `GRAPH_MIN_NODES` and
+        // persist local graphs at the default record count.
+        (64, 2048)
     };
     let metrics = MetricCapture::install()?;
     let output = Path::new(&args[1]);

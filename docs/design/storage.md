@@ -192,7 +192,7 @@ encodings return `Corruption`.
 | `0x0d` | `BuildState` | Immutable `BuildDescriptor` + phase, epoch, `writer_token`, failure, counts, optional `expected_kv_lthash`, split keys |
 | `0x0f` | `BuildWorkspace` | `sized32` root path, 32B token, `u8` collaborative flag (`0x0e` unused) |
 | `0x10` | `BuildUnit` | `0=Leased` (`~50 B`) or `1=Complete` with counts & 3x 64B `LtHash` (`~266 B`) (`0x11` unused) |
-| `0x12` | `GraphDescriptor` | `u32` nodes (`64..=16_386`), `u64` payload bytes, 16B offline binding (covers the Header `graph_epoch`), 16B checksum |
+| `0x12` | `GraphDescriptor` | `u32` nodes (`1_024..=16_386`), `u64` payload bytes, 16B offline binding (covers the Header `graph_epoch`), 16B checksum |
 | `0x13` | `GraphChunk` | `sized32` chunk bytes (complete KV value `<= 100,000` bytes; embeds `base_keys`) |
 | `0x14` | `DrainHeader` | `u64 BE` `source`, `u32 BE` entry count, `u64 BE` `cache_epoch` (21B total) |
 | `0x15` | `ChildDelta` | `sized32<u64 BE>` `added`, `sized32<u64 BE>` `removed` (strictly ascending, disjoint, non-empty) |

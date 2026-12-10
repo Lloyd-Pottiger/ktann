@@ -7,7 +7,8 @@ use crate::search::local_hnsw::tests::{TestGraph, exact_search};
 use crate::storage::keys;
 use crate::storage::test_support::{MockReadTxn, pk};
 use crate::storage::values::{
-    ChildEntry, GraphChunk, IndexLifecycle, PartitionTransition, ValueCodec, expect_header,
+    ChildEntry, GRAPH_MIN_NODES, GraphChunk, IndexLifecycle, PartitionTransition, ValueCodec,
+    expect_header,
 };
 
 const W: usize = 16 * 1024 * 1024;
@@ -113,7 +114,7 @@ struct Fixture {
 
 impl Fixture {
     fn new(metric: Metric, epoch: u64, index: u64) -> Self {
-        Self::with_size(metric, epoch, index, 64, 2)
+        Self::with_size(metric, epoch, index, GRAPH_MIN_NODES, 2)
     }
 
     fn with_size(metric: Metric, epoch: u64, index: u64, count: u32, m: u32) -> Self {
@@ -433,7 +434,7 @@ async fn restored_queries_match_native_search_for_all_metrics() {
             &|| Ok(()),
         )
         .unwrap();
-        let mut scratch = Workspace::new(64, 12).unwrap();
+        let mut scratch = Workspace::new(GRAPH_MIN_NODES as usize, 12).unwrap();
         let query = [0.3, 0.1, 0.2];
         let (expected, stats) = core
             .search(&query, 7, 12, &mut scratch, &|| Ok(()))
@@ -727,37 +728,37 @@ async fn warm_hit_skips_descriptor_and_binding_tampering_is_caught_by_verify_and
     for bad_header in [
         PartitionHeader::new_internal(
             2,
-            63,
+            GRAPH_MIN_NODES - 1,
             1,
             None,
             PartitionTransition::Ready,
-            63,
+            u64::from(GRAPH_MIN_NODES) - 1,
             1,
-            63,
+            u64::from(GRAPH_MIN_NODES) - 1,
             fixture.header.child_digest(),
         )
         .unwrap(),
         PartitionHeader::new_internal(
             2,
-            65,
+            GRAPH_MIN_NODES + 1,
             1,
             None,
             PartitionTransition::Ready,
-            65,
+            u64::from(GRAPH_MIN_NODES) + 1,
             1,
-            65,
+            u64::from(GRAPH_MIN_NODES) + 1,
             fixture.header.child_digest(),
         )
         .unwrap(),
         PartitionHeader::new_internal(
             3,
-            64,
+            GRAPH_MIN_NODES,
             1,
             None,
             PartitionTransition::Ready,
-            64,
+            u64::from(GRAPH_MIN_NODES),
             1,
-            64,
+            u64::from(GRAPH_MIN_NODES),
             fixture.header.child_digest(),
         )
         .unwrap(),
@@ -896,27 +897,33 @@ async fn projection_cache_upgrades_to_graph_and_ignores_same_epoch_projection_fi
 
 #[tokio::test]
 async fn query_workspace_reuses_and_grows_across_graphs_and_skips_exhaustive() {
-    let small = Fixture::with_size(Metric::L2, 1, 1, 64, 4);
-    let medium = Fixture::with_size(Metric::L2, 1, 2, 128, 4);
-    let large = Fixture::with_size(Metric::L2, 1, 3, 256, 4);
+    let small = Fixture::with_size(Metric::L2, 1, 1, GRAPH_MIN_NODES, 4);
+    let medium = Fixture::with_size(Metric::L2, 1, 2, 2 * GRAPH_MIN_NODES, 4);
+    let large = Fixture::with_size(Metric::L2, 1, 3, 4 * GRAPH_MIN_NODES, 4);
     let cache = PartitionCache::new(W as u64);
     let small_graph = small.load(&cache).await;
     let medium_graph = medium.load(&cache).await;
     let large_graph = large.load(&cache).await;
     let query = [0.3_f32, 0.1, 0.2];
     let mut workspace = QueryWorkspace::default();
+    const MEDIUM: usize = 2 * GRAPH_MIN_NODES as usize;
 
     // `beam >= n` must short-circuit without allocating a Workspace.
     let stats = medium_graph
-        .search_with_workspace(&query, 128, 12, SearchMode::Query, &mut workspace, &|| {
-            Ok(())
-        })
+        .search_with_workspace(
+            &query,
+            MEDIUM,
+            12,
+            SearchMode::Query,
+            &mut workspace,
+            &|| Ok(()),
+        )
         .unwrap();
     let mut exhaustive = workspace.candidates().to_vec();
     exhaustive.sort_unstable_by(|a, b| {
         crate::search::numeric::compare_finite(a.1, b.1).then_with(|| a.0.cmp(&b.0))
     });
-    assert_eq!(stats.distances, 128);
+    assert_eq!(stats.distances, MEDIUM);
     assert_eq!(stats.visits, 0);
     assert!(
         workspace.inner.is_none(),
@@ -928,7 +935,7 @@ async fn query_workspace_reuses_and_grows_across_graphs_and_skips_exhaustive() {
         &medium_body,
         MetricKernel::new(3, Metric::L2).unwrap(),
         &query,
-        128,
+        MEDIUM,
     )
     .into_iter()
     .map(|hit| (medium_body.keys()[hit.node as usize], hit.distance))
@@ -944,7 +951,7 @@ async fn query_workspace_reuses_and_grows_across_graphs_and_skips_exhaustive() {
         .as_ref()
         .expect("allocated workspace")
         .max_nodes();
-    assert_eq!(cap_n, 128);
+    assert_eq!(cap_n, MEDIUM);
     assert_eq!(
         workspace.candidates(),
         medium_graph.search(&query, 7, 12, &|| Ok(())).unwrap().0
@@ -966,8 +973,8 @@ async fn query_workspace_reuses_and_grows_across_graphs_and_skips_exhaustive() {
         cap_n
     );
 
-    // Growing `n` (70 -> 128) prepares the retained workspace for the larger graph.
-    let mid70 = Fixture::with_size(Metric::L2, 1, 4, 70, 4)
+    // Growing `n` (`GRAPH_MIN_NODES + 6` -> `2 * GRAPH_MIN_NODES`) prepares the retained workspace for the larger graph.
+    let mid70 = Fixture::with_size(Metric::L2, 1, 4, GRAPH_MIN_NODES + 6, 4)
         .load(&cache)
         .await;
     let mut inplace_ws = QueryWorkspace::default();
@@ -981,7 +988,10 @@ async fn query_workspace_reuses_and_grows_across_graphs_and_skips_exhaustive() {
             &|| Ok(()),
         )
         .unwrap();
-    assert_eq!(inplace_ws.inner.as_ref().unwrap().max_nodes(), 70);
+    assert_eq!(
+        inplace_ws.inner.as_ref().unwrap().max_nodes(),
+        GRAPH_MIN_NODES as usize + 6
+    );
     medium_graph
         .search_with_workspace(
             &query,
@@ -992,7 +1002,7 @@ async fn query_workspace_reuses_and_grows_across_graphs_and_skips_exhaustive() {
             &|| Ok(()),
         )
         .unwrap();
-    assert_eq!(inplace_ws.inner.as_ref().unwrap().max_nodes(), 128);
+    assert_eq!(inplace_ws.inner.as_ref().unwrap().max_nodes(), MEDIUM);
 
     // A larger graph grows cleanly in place and matches fresh-workspace search.
     large_graph
@@ -1003,13 +1013,13 @@ async fn query_workspace_reuses_and_grows_across_graphs_and_skips_exhaustive() {
         large_graph.search(&query, 7, 12, &|| Ok(())).unwrap().0
     );
     let grown = workspace.inner.as_ref().expect("grown workspace");
-    assert_eq!(grown.max_nodes(), 256);
+    assert_eq!(grown.max_nodes(), 4 * GRAPH_MIN_NODES as usize);
 }
 
 #[tokio::test]
 async fn oversized_query_workspace_shrinks_cleanly_under_tight_admit_ceiling() {
-    let small = Fixture::with_size(Metric::L2, 1, 1, 64, 4);
-    let large = Fixture::with_size(Metric::L2, 1, 2, 1024, 4);
+    let small = Fixture::with_size(Metric::L2, 1, 1, GRAPH_MIN_NODES, 4);
+    let large = Fixture::with_size(Metric::L2, 1, 2, 8 * GRAPH_MIN_NODES, 4);
     let cache = PartitionCache::new(W as u64);
     let small_graph = small.load(&cache).await;
     let large_graph = large.load(&cache).await;
@@ -1022,23 +1032,26 @@ async fn oversized_query_workspace_shrinks_cleanly_under_tight_admit_ceiling() {
         .search_with_workspace(
             &query,
             beam,
-            256,
+            8 * GRAPH_MIN_NODES as usize,
             SearchMode::Query,
             &mut workspace,
             &|| Ok(()),
         )
         .unwrap();
     let large_ws_bytes = workspace.allocated_bytes();
-    let small_ws_bound = crate::search::local_hnsw::graph::workspace_bound(64).unwrap();
-    let fresh_small_ws_bytes = Workspace::new(64, ef).unwrap().allocated_bytes();
+    let small_ws_bound =
+        crate::search::local_hnsw::graph::workspace_bound(GRAPH_MIN_NODES as usize).unwrap();
+    let fresh_small_ws_bytes = Workspace::new(GRAPH_MIN_NODES as usize, ef)
+        .unwrap()
+        .allocated_bytes();
     let cand_bytes = beam * size_of::<(PartitionKey, f64)>();
     assert!(
         large_ws_bytes > small_ws_bound,
         "larger parent workspace ({large_ws_bytes}) must exceed small workspace_bound ({small_ws_bound})"
     );
 
-    // Choose a `working_bytes` ceiling 1 byte too tight to reuse the 1024-node
-    // workspace, while still roomy enough for a fresh 64-node workspace + candidates.
+    // Choose a `working_bytes` ceiling 1 byte too tight to reuse the large
+    // workspace, while still roomy enough for a fresh minimum-size workspace + candidates.
     let body_bytes = small_graph.body.bytes as usize;
     let tight_working_bytes = body_bytes + large_ws_bytes - 1;
     let tight_small = RoutingGraph {
@@ -1056,16 +1069,16 @@ async fn oversized_query_workspace_shrinks_cleanly_under_tight_admit_ceiling() {
         small_graph.search(&query, beam, ef, &|| Ok(())).unwrap().0
     );
     let shrunk_ws = workspace.inner.as_ref().expect("shrunk workspace");
-    assert_eq!(shrunk_ws.max_nodes(), 64);
+    assert_eq!(shrunk_ws.max_nodes(), GRAPH_MIN_NODES as usize);
     assert!(workspace.allocated_bytes() <= small_ws_bound + cand_bytes);
 
-    // Oversized candidate buffer from an exhaustive scan (1024 * 16 = 16 KiB)
+    // Oversized candidate buffer from an exhaustive scan over the large graph
     // must also shrink cleanly under a tight ceiling without breaking search.
     let mut wide_cand_ws = QueryWorkspace::default();
     large_graph
         .search_with_workspace(
             &query,
-            1024,
+            8 * GRAPH_MIN_NODES as usize,
             12,
             SearchMode::Query,
             &mut wide_cand_ws,
@@ -1073,7 +1086,7 @@ async fn oversized_query_workspace_shrinks_cleanly_under_tight_admit_ceiling() {
         )
         .unwrap();
     let wide_cand_bytes = wide_cand_ws.allocated_bytes();
-    assert!(wide_cand_bytes >= 1024 * size_of::<(PartitionKey, f64)>());
+    assert!(wide_cand_bytes >= 8 * GRAPH_MIN_NODES as usize * size_of::<(PartitionKey, f64)>());
     let tight_for_cand = RoutingGraph {
         body: Arc::clone(&small_graph.body),
         working_bytes: body_bytes + fresh_small_ws_bytes + cand_bytes,
@@ -1124,15 +1137,22 @@ async fn oversized_query_workspace_shrinks_cleanly_under_tight_admit_ceiling() {
 async fn cold_restore_drops_workspace_only_when_it_exceeds_restore_headroom() {
     use crate::runtime::routing_graph::RoutingExecution;
 
-    let small = Fixture::with_size(Metric::L2, 1, 1, 64, 4);
-    let large = Fixture::with_size(Metric::L2, 2, 1, 1024, 4);
+    let small = Fixture::with_size(Metric::L2, 1, 1, GRAPH_MIN_NODES, 4);
+    let large = Fixture::with_size(Metric::L2, 2, 1, 8 * GRAPH_MIN_NODES, 4);
     let query = [0.3_f32, 0.1, 0.2];
     let warm_cache = PartitionCache::new(W as u64);
     let mut large_ws = QueryWorkspace::default();
     large
         .load(&warm_cache)
         .await
-        .search_with_workspace(&query, 7, 256, SearchMode::Query, &mut large_ws, &|| Ok(()))
+        .search_with_workspace(
+            &query,
+            7,
+            8 * GRAPH_MIN_NODES as usize,
+            SearchMode::Query,
+            &mut large_ws,
+            &|| Ok(()),
+        )
         .unwrap();
     let large_ws_bytes = large_ws.allocated_bytes();
 
@@ -1155,24 +1175,24 @@ async fn cold_restore_drops_workspace_only_when_it_exceeds_restore_headroom() {
 
     // Exact headroom retains the workspace in place; 1 byte tighter drops it before restore.
     let retained = run(exact_fit, large_ws).await;
-    assert_eq!(retained.inner.as_ref().unwrap().max_nodes(), 1024);
+    assert_eq!(
+        retained.inner.as_ref().unwrap().max_nodes(),
+        8 * GRAPH_MIN_NODES as usize
+    );
 
     let dropped = run(exact_fit - 1, retained).await;
-    assert_eq!(dropped.inner.as_ref().unwrap().max_nodes(), 64);
+    assert_eq!(
+        dropped.inner.as_ref().unwrap().max_nodes(),
+        GRAPH_MIN_NODES as usize
+    );
 }
 
 #[tokio::test]
 async fn below_graph_min_nodes_rejects_read_graph_fail_closed() {
     let fixture = Fixture::new(Metric::L2, 1, 1);
     let cache = PartitionCache::new(W as u64);
-    let below_header = PartitionHeader::new(
-        2,
-        crate::storage::values::GRAPH_MIN_NODES - 1,
-        1,
-        None,
-        PartitionTransition::Ready,
-    )
-    .unwrap();
+    let below_header =
+        PartitionHeader::new(2, GRAPH_MIN_NODES - 1, 1, None, PartitionTransition::Ready).unwrap();
     let mut txn = fixture.txn();
     let error = read_graph(
         &mut txn,
@@ -1209,13 +1229,14 @@ async fn graph_batch_coalesces_cold_runs_and_falls_back_on_tight_headroom() {
     let cold_cache = PartitionCache::new(0);
 
     // 1. Ample headroom: 1 batch_get(3) + 1 coalesced 6-leg batch_scan(6).
+    const AMPLE: usize = 4 * W;
     let mut txn = fixture.txn();
     let mut batch = GraphBatch::prepare(
         &mut txn,
         &cold_cache,
         &fixture.manifest,
         &requests,
-        W,
+        AMPLE,
         0,
         &|| Ok(()),
     )
@@ -1232,16 +1253,21 @@ async fn graph_batch_coalesces_cold_runs_and_falls_back_on_tight_headroom() {
         .unwrap();
     for _ in 0..3 {
         let read = batch
-            .next_read(&mut txn, BatchMemory::fixed(W, 0, 0), &|| Ok(()))
+            .next_read(&mut txn, BatchMemory::fixed(AMPLE, 0, 0), &|| Ok(()))
             .await
             .unwrap();
         assert!(matches!(read, GraphRead::Load(_)));
         read.restore(&cold_cache, &|| Ok(())).unwrap();
     }
+    // Child Entry legs page at the 256-item body scan limit; continuation
+    // pages of all three parents stay coalesced.
+    let child_pages = (GRAPH_MIN_NODES as usize).div_ceil(256);
+    let mut coalesced = vec![6];
+    coalesced.resize(child_pages, 3);
     let raw = txn.into_raw();
     assert_eq!(
         (raw.gets, raw.batch_sizes, raw.batch_scan_sizes),
-        (0, vec![3], vec![6])
+        (0, vec![3], coalesced)
     );
 
     // 2. Tight headroom (`working_limit == max_cold`): single batch_get(3) still

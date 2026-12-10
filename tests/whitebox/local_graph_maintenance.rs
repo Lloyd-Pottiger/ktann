@@ -60,7 +60,7 @@ async fn complete_split(
     root_level: u32,
     executor: &GraphMaintenance,
 ) {
-    for _ in 0..512 {
+    for _ in 0..8_192 {
         advance(backend, manifest, tree, partition, executor).await;
         let header = header_of(backend, manifest, tree, partition).await;
         if header.is_none()
@@ -84,7 +84,7 @@ async fn count_graph_keys(
         .scan(
             &index_range(index_id),
             ScanLimits {
-                item_limit: 20_000,
+                item_limit: 200_000,
                 byte_limit: 32 << 20,
             },
         )
@@ -116,7 +116,7 @@ async fn list_child_delta_epochs(
         .scan(
             &index_range(index_id),
             ScanLimits {
-                item_limit: 50_000,
+                item_limit: 200_000,
                 byte_limit: 32 << 20,
             },
         )
@@ -396,13 +396,13 @@ async fn online_maintenance_creates_and_drops_graph_async_across_min_nodes_thres
                 .unwrap()
                 .with_leaf_partition_entries(1, 2)
                 .unwrap()
-                .with_internal_partition_entries(1, 128)
+                .with_internal_partition_entries(1, 2 * GRAPH_MIN_NODES)
                 .unwrap()
                 .with_local_graph(LocalGraphConfig::new(4, 32, [31; 32]).unwrap()),
         )
         .await
         .unwrap();
-    let total_records = 136_u64;
+    let total_records = u64::from(2 * GRAPH_MIN_NODES) + 8;
     for id in 0..total_records {
         index
             .upsert(
@@ -421,7 +421,8 @@ async fn online_maintenance_creates_and_drops_graph_async_across_min_nodes_thres
     let executor =
         GraphMaintenance::new(&runtime_config, tokio_util::sync::CancellationToken::new());
 
-    // Split root leaf -> level 2 (2 children), then split leaves until 63 children.
+    // Split root leaf -> level 2 (2 children), then split leaves until
+    // `GRAPH_MIN_NODES - 1` children.
     complete_split(&backend, &manifest, &tree, pk(1), 2, &executor).await;
     while header_of(&backend, &manifest, &tree, pk(1))
         .await
@@ -440,10 +441,10 @@ async fn online_maintenance_creates_and_drops_graph_async_across_min_nodes_thres
     assert_eq!(
         count_graph_keys(&backend, index.logical_index_id(), pk(1)).await,
         (0, 0),
-        "63 children (< GRAPH_MIN_NODES) must have zero persisted graph keys"
+        "fewer than GRAPH_MIN_NODES children must have zero persisted graph keys"
     );
 
-    // Crossing 63 -> 64 does NOT synchronously build root's graph; root stays
+    // Crossing to GRAPH_MIN_NODES does NOT synchronously build root's graph; root stays
     // `graph_epoch == 0` until async graph maintenance builds it.
     let mut leaves = Vec::new();
     for (child, _) in scan_child_entries(&backend, &manifest, &tree, pk(1)).await {
@@ -491,7 +492,7 @@ async fn online_maintenance_creates_and_drops_graph_async_across_min_nodes_thres
     let report = index.verify(VerifyOptions::default()).await.unwrap();
     assert!(report.complete && report.issues.is_empty(), "{report:?}");
 
-    // Empty one leaf and merge it away, crossing 64 -> 63 (< GRAPH_MIN_NODES).
+    // Empty one leaf and merge it away, crossing below GRAPH_MIN_NODES.
     // Merge does not synchronously drop the graph; asynchronous graph maintenance drops it.
     let target_leaf = scan_child_entries(&backend, &manifest, &tree, pk(1))
         .await
@@ -503,7 +504,7 @@ async fn online_maintenance_creates_and_drops_graph_async_across_min_nodes_thres
         .scan(
             &index_range(index.logical_index_id()),
             ScanLimits {
-                item_limit: 10_000,
+                item_limit: 200_000,
                 byte_limit: 16 << 20,
             },
         )
@@ -577,16 +578,16 @@ async fn pre_ready_target_builds_crash_resume_and_livelock_free_graph_commit() {
                 .unwrap()
                 .with_leaf_partition_entries(1, 2)
                 .unwrap()
-                .with_internal_partition_entries(64, 140)
+                .with_internal_partition_entries(64, 2 * GRAPH_MIN_NODES + 12)
                 .unwrap()
                 .with_local_graph(LocalGraphConfig::new(4, 32, [41; 32]).unwrap()),
         )
         .await
         .unwrap();
 
-    // Seed 286 records so splitting leaves produces 141 leaves (> max_internal = 140),
-    // ensuring both split targets of level-2 root pk(1) get >= 64 children (`>= GRAPH_MIN_NODES`).
-    let total_records = 286_u64;
+    // Seed enough records that splitting leaves produces `max_internal + 1` leaves,
+    // ensuring both split targets of level-2 root pk(1) get `>= GRAPH_MIN_NODES` children.
+    let total_records = u64::from(4 * GRAPH_MIN_NODES) + 30;
     for id in 0..total_records {
         index
             .upsert(
@@ -606,13 +607,13 @@ async fn pre_ready_target_builds_crash_resume_and_livelock_free_graph_commit() {
         GraphMaintenance::new(&runtime_config, tokio_util::sync::CancellationToken::new());
     let retry = RetryPolicy::for_fixup(&runtime_config);
 
-    // Split root leaf -> level 2, then grow level-2 root to 141 children.
+    // Split root leaf -> level 2, then grow level-2 root past `max_internal`.
     complete_split(&backend, &manifest, &tree, pk(1), 2, &executor).await;
     while header_of(&backend, &manifest, &tree, pk(1))
         .await
         .unwrap()
         .entry_count()
-        < 141
+        < 2 * GRAPH_MIN_NODES + 13
     {
         let mut leaves = Vec::new();
         for (child, _) in scan_child_entries(&backend, &manifest, &tree, pk(1)).await {
@@ -678,7 +679,7 @@ async fn pre_ready_target_builds_crash_resume_and_livelock_free_graph_commit() {
     // Livelock-free monotonic `graph_epoch < build_epoch` commit under
     // `RetryableAbort`: insert clustered records near `[0.0, 0.0]` and split
     // overfull leaves under `[left, right]` until one promoted target crosses
-    // soft drift (64 edits => 22 leaf splits = 66 child_edits).
+    // soft drift (`graph_drift_soft` edits; each leaf split adds 3 child_edits).
     let before_headers = [
         (
             left,
@@ -787,16 +788,16 @@ async fn child_delta_rolling_window_eviction_corruption_and_graph_epoch_upgrade(
                 .unwrap()
                 .with_leaf_partition_entries(1, 2)
                 .unwrap()
-                .with_internal_partition_entries(1, 512)
+                .with_internal_partition_entries(1, 8 * GRAPH_MIN_NODES)
                 .unwrap()
                 .with_local_graph(LocalGraphConfig::new(4, 32, [53; 32]).unwrap()),
         )
         .await
         .unwrap();
 
-    // Seed enough records to grow root pk(1) past 64 children and build its graph.
+    // Seed enough records to grow root pk(1) past GRAPH_MIN_NODES children and build its graph.
     let mut next_id = 0_u64;
-    for _ in 0..140 {
+    for _ in 0..2 * GRAPH_MIN_NODES + 12 {
         index
             .upsert(
                 Record::new(
@@ -1008,10 +1009,17 @@ async fn child_delta_rolling_window_eviction_corruption_and_graph_epoch_upgrade(
         )
         .await
         .unwrap();
-    split_one_leaf(next_id).await;
-    next_id += 3;
-    let upgraded_hdr_before = header_of(&backend, &manifest, &tree, pk(1)).await.unwrap();
-    // Force rebuild (we're way past soft drift after >128 leaf splits).
+    // Split leaves until the root's edit drift makes it graph-actionable, then rebuild.
+    let upgraded_hdr_before = loop {
+        split_one_leaf(next_id).await;
+        next_id += 3;
+        let hdr = header_of(&backend, &manifest, &tree, pk(1)).await.unwrap();
+        if hdr.child_edits().saturating_sub(hdr.graph_edits())
+            >= graph_drift_soft(hdr.entry_count())
+        {
+            break hdr;
+        }
+    };
     advance(&backend, &manifest, &tree, pk(1), &executor).await;
     assert_eq!(
         header_of(&backend, &manifest, &tree, pk(1))
@@ -1185,7 +1193,7 @@ async fn warm_catchup_and_cold_load_are_bit_identical_across_bridging_delta_hard
         .unwrap()
         .with_leaf_partition_entries(1, 2)
         .unwrap()
-        .with_internal_partition_entries(1, 512)
+        .with_internal_partition_entries(1, 8 * GRAPH_MIN_NODES)
         .unwrap()
         .with_local_graph(LocalGraphConfig::new(4, 32, [71; 32]).unwrap());
     let warm_index = warm_runtime
@@ -1193,9 +1201,9 @@ async fn warm_catchup_and_cold_load_are_bit_identical_across_bridging_delta_hard
         .await
         .unwrap();
 
-    // Seed 140 records (half tag=1, half tag=2) so root grows to >= 64 leaves.
+    // Seed records (tag=1 every tenth, else tag=2) so root grows to >= GRAPH_MIN_NODES leaves.
     let mut next_id = 0_u64;
-    for _ in 0..140 {
+    for _ in 0..2 * GRAPH_MIN_NODES + 12 {
         let tag = if next_id.is_multiple_of(10) { 1 } else { 2 };
         warm_index
             .upsert(
@@ -1220,7 +1228,7 @@ async fn warm_catchup_and_cold_load_are_bit_identical_across_bridging_delta_hard
         .await
         .unwrap()
         .entry_count()
-        < 72
+        < GRAPH_MIN_NODES + 8
     {
         let mut leaves = Vec::new();
         for (child, _) in scan_child_entries(&backend, &manifest, &tree, pk(1)).await {
@@ -1260,7 +1268,7 @@ async fn warm_catchup_and_cold_load_are_bit_identical_across_bridging_delta_hard
         .scan(
             &index_range(warm_index.logical_index_id()),
             ScanLimits {
-                item_limit: 20_000,
+                item_limit: 200_000,
                 byte_limit: 32 << 20,
             },
         )
@@ -1383,7 +1391,7 @@ async fn warm_catchup_and_cold_load_are_bit_identical_across_bridging_delta_hard
         .await
         .unwrap()
         .entry_count()
-        < 340
+        < GRAPH_MIN_NODES + 8 + 268
     {
         for _ in 0..3_u64 {
             let id = next_id;
@@ -1438,7 +1446,7 @@ async fn atomic_leaf_split_updates_local_graph_parent_with_single_delta_and_trig
                 .unwrap()
                 .with_leaf_partition_entries(1, 2)
                 .unwrap()
-                .with_internal_partition_entries(1, 512)
+                .with_internal_partition_entries(1, 8 * GRAPH_MIN_NODES)
                 .unwrap()
                 .with_local_graph(LocalGraphConfig::new(4, 32, [61; 32]).unwrap()),
         )
@@ -1446,7 +1454,7 @@ async fn atomic_leaf_split_updates_local_graph_parent_with_single_delta_and_trig
         .unwrap();
 
     let mut next_id = 0_u64;
-    for _ in 0..140 {
+    for _ in 0..2 * GRAPH_MIN_NODES + 12 {
         index
             .upsert(
                 Record::new(

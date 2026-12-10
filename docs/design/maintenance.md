@@ -353,7 +353,7 @@ never synchronously build, patch, or rewrite persisted HNSW graphs, and a
 `ReceivingSplit` internal parent accepts child splits.
 
 Instead, [`maintenance::graph`](../../src/maintenance/graph.rs) executes local
-graph builds, soft-drift rebuilds, and below-`64` drops asynchronously as
+graph builds, soft-drift rebuilds, and below-`GRAPH_MIN_NODES` drops asynchronously as
 single-partition write transactions:
 
 1. **Pre-`Ready` independent target builds**: When an internal `DrainingSplit`
@@ -366,8 +366,8 @@ single-partition write transactions:
    finalization.
 2. **Steady-state `Ready` graph fixups**: `storage::maintenance_hints::classify`
    dispatches `Ready` internal partitions with `needs_graph_maintenance`
-   (missing graph at `>= 64` entries, edit drift
-   `child_edits - graph_edits >= graph_drift_soft`, or stale graph at `< 64`
+   (missing graph at `>= GRAPH_MIN_NODES` entries, edit drift
+   `child_edits - graph_edits >= graph_drift_soft`, or stale graph at `< GRAPH_MIN_NODES`
    entries) to `graph::advance_observed` whenever the partition is not already
    eligible for split or merge.
 3. **Livelock-free single-partition publication**: `GraphMaintenance` deduplicates

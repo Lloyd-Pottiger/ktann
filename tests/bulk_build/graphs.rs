@@ -21,11 +21,15 @@ fn worker(dir: &tempfile::TempDir) -> BulkWorkerOptions {
     BulkWorkerOptions::new().with_workspace(root).unwrap()
 }
 
+/// Records whose `leaf-max = 2` Bulk Build layout places `>= GRAPH_MIN_NODES`
+/// leaves under one root, so the root persists a local graph.
+const GRAPH_RECORDS: u64 = 2_560;
+
 fn graph_bearing_config(metric: Metric) -> IndexConfig {
     IndexConfig::new(3, metric)
         .unwrap()
         .with_leaf_partition_entries(1, 2)
-        .and_then(|config| config.with_internal_partition_entries(64, 128))
+        .and_then(|config| config.with_internal_partition_entries(64, 2048))
         .unwrap()
         .with_fields(vec![
             FieldSchema::new("bucket", DataType::I64).unwrap(),
@@ -200,7 +204,7 @@ async fn graph_preparation_failure_is_terminal_hidden_and_identity_bound() {
             &dir.path().join("source"),
             config,
             1 << 20,
-            (0..160).map(|id| Ok(record(id))),
+            (0..GRAPH_RECORDS).map(|id| Ok(record(id))),
         )
         .unwrap();
         let request = construction_options()
@@ -257,7 +261,7 @@ async fn missing_graph_chunk_in_sealed_backend_fails_closed_before_publish() {
         &dir.path().join("source"),
         config,
         1 << 20,
-        (0..160).map(|id| Ok(record(id))),
+        (0..GRAPH_RECORDS).map(|id| Ok(record(id))),
     )
     .unwrap();
     let job = runtime
@@ -299,17 +303,17 @@ async fn high_parallelism_single_tree_graph_build_uses_full_worker_budget() {
     let backend = MemoryBackend::new();
     let runtime = runtime(backend.clone());
     // Single unkeyed 32D tree spanning two segments and two ID buckets (`16,500 > 16,384`)
-    // with `104..=515` leaves (`>= GRAPH_MIN_NODES`) under one root internal node. Under
+    // with `>= GRAPH_MIN_NODES` leaves under one root internal node. Under
     // static `graph_memory_bytes / (tree_conc * graph_threads)` subdivision with
-    // `parallelism = 16`, a `512 KiB` ceiling collapsed to `32 KiB`/thread and failed with
+    // `parallelism = 16`, a `2 MiB` ceiling collapsed to `128 KiB`/thread and failed with
     // `LimitExceeded`. Dynamic `GraphMemoryBudget` grants the root partition up to the full
     // ceiling while keeping total concurrent graph memory bounded.
     let dim = 32;
     let config = IndexConfig::new(dim, Metric::Cosine)
         .unwrap()
-        .with_leaf_partition_entries(32, 160)
+        .with_leaf_partition_entries(4, 12)
         .unwrap()
-        .with_internal_partition_entries(64, 1024)
+        .with_internal_partition_entries(64, 4096)
         .unwrap()
         .with_local_graph(LocalGraphConfig::new(16, 16, [7; 32]).unwrap());
     let count: u64 = 16_500;
@@ -346,7 +350,7 @@ async fn high_parallelism_single_tree_graph_build_uses_full_worker_budget() {
     let options = worker(&dir)
         .with_parallelism(16)
         .unwrap()
-        .with_graph_memory_bytes(512 * 1024)
+        .with_graph_memory_bytes(2 * 1024 * 1024)
         .unwrap()
         .with_memory_bytes(512 * 1024 * 1024)
         .unwrap();
